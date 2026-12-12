@@ -159,6 +159,100 @@ impl DirectArgs{
   }
  }
 }
+/// Zero-allocation inline representation of 1..=4 scalar arguments or a single
+/// flat scalar struct (`1..=4` fields) for direct local Actor sends.
+///
+/// Layout of `meta`:
+/// - bits `0..3`: element count (`1..=4`)
+/// - bit `3`: `is_record` (`1` = single `Value::Record` argument, `0` = positional scalar args)
+/// - bits `4..12`: four 2-bit scalar tags (`0 = U64`, `1 = I64`, `2 = Bool`)
+#[derive(Clone,Copy)]
+pub(crate) struct InlineScalars{
+ pub(crate) meta:u32,
+ pub(crate) values:[u64;4],
+}
+impl InlineScalars{
+ pub(crate) const TAG_U64:u32=0;
+ pub(crate) const TAG_I64:u32=1;
+ pub(crate) const TAG_BOOL:u32=2;
+ #[inline]
+ fn encode_scalar(value:&Value)->Option<(u32,u64)>{
+  match value{
+   Value::U64(v)=>Some((Self::TAG_U64,*v)),
+   Value::I64(v)=>Some((Self::TAG_I64,*v as u64)),
+   Value::Bool(v)=>Some((Self::TAG_BOOL,u64::from(*v))),
+   _=>None,
+  }
+ }
+ #[inline]
+ pub(crate) fn from_slice(values:&[Value],is_record:bool)->Option<Self>{
+  let len=values.len();
+  if len==0||len>4{return None;}
+  let mut meta=(len as u32)|(u32::from(is_record)<<3);
+  let mut packed=[0u64;4];
+  for (i,v) in values.iter().enumerate(){
+   let (tag,bits)=Self::encode_scalar(v)?;
+   meta|=tag<<(4+i*2);
+   packed[i]=bits;
+  }
+  Some(Self{meta,values:packed})
+ }
+ #[inline]
+ pub(crate) fn from_registers<'a>(regs:&[nested::Reg],read:&impl Fn(nested::Reg)->Result<&'a Value,Fault>)->Result<Option<Self>,Fault>{
+  match regs{
+   []=>Ok(None),
+   [reg]=>match read(*reg)?{
+    Value::Record(fields)=>Ok(Self::from_slice(fields,true)),
+    scalar=>Ok(Self::encode_scalar(scalar).map(|(tag,bits)|Self{
+     meta:1|(tag<<4),
+     values:[bits,0,0,0],
+    })),
+   },
+   many if many.len()<=4=>{
+    let mut meta=many.len() as u32;
+    let mut packed=[0u64;4];
+    for (i,&reg) in many.iter().enumerate(){
+     let Some((tag,bits))=Self::encode_scalar(read(reg)?) else{return Ok(None);};
+     meta|=tag<<(4+i*2);
+     packed[i]=bits;
+    }
+    Ok(Some(Self{meta,values:packed}))
+   }
+   _=>Ok(None),
+  }
+ }
+ #[inline]
+ pub(crate) fn len(self)->usize{(self.meta&7) as usize}
+ #[inline]
+ pub(crate) fn is_record(self)->bool{(self.meta&8)!=0}
+ #[inline]
+ pub(crate) fn tag_at(self,index:usize)->u32{(self.meta>>(4+index*2))&3}
+ #[inline]
+ pub(crate) fn single_u64(self)->Option<u64>{(self.meta==1).then_some(self.values[0])}
+ #[inline]
+ pub(crate) fn value_at(self,index:usize)->Value{
+  let bits=self.values[index];
+  match self.tag_at(index){
+   Self::TAG_U64=>Value::U64(bits),
+   Self::TAG_I64=>Value::I64(bits as i64),
+   _=>Value::Bool(bits!=0),
+  }
+ }
+ pub(crate) fn into_direct_args(self)->DirectArgs{
+  let len=self.len();
+  if self.is_record(){
+   let mut fields=Vec::with_capacity(len);
+   for i in 0..len{fields.push(self.value_at(i));}
+   DirectArgs::One(Value::Record(fields))
+  }else if len==1{
+   DirectArgs::One(self.value_at(0))
+  }else{
+   let mut values=Vec::with_capacity(len);
+   for i in 0..len{values.push(self.value_at(i));}
+   DirectArgs::Many(values)
+  }
+ }
+}
 pub(crate) enum InlineOpOutcome{
  Done(Option<Value>),
  Suspend,
@@ -206,6 +300,7 @@ pub(crate) trait DirectSendHost{
  fn table_registry_owner(&self)->Option<(u64,&crate::concurrent::Registry)>{None}
  fn set_turn_scope(&self,_scope:Option<std::sync::Weak<std::sync::atomic::AtomicBool>>){}
  fn mutex_scope(&self)->Option<std::sync::Weak<std::sync::atomic::AtomicBool>>{None}
+ fn send_inline_scalars(&self,_callee:&str,_domain:u64,_slot:u64,_scalars:InlineScalars,_options:&Options)->Result<bool,Fault>{Ok(false)}
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
  fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
@@ -227,6 +322,11 @@ pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str
  let Some((&receiver,payload))=args.split_first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
  let Value::Record(receiver)=read(receiver)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
  let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
+ if let Some(scalars)=InlineScalars::from_registers(payload,&read)?{
+  if host.send_inline_scalars(name,*domain,*slot,scalars,options)?{
+   return Ok(());
+  }
+ }
  let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
  host.send_inline(name,*domain,*slot,payload,options)
 }

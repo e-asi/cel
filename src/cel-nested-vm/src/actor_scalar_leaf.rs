@@ -71,6 +71,15 @@ impl Kind {
             Self::Bool => Value::Bool(bits != 0),
         }
     }
+
+    #[inline]
+    fn matches_tag(self, tag: u32) -> bool {
+        match self {
+            Self::Unsigned => tag == owned_async::InlineScalars::TAG_U64,
+            Self::Signed => tag == owned_async::InlineScalars::TAG_I64,
+            Self::Bool => tag == owned_async::InlineScalars::TAG_BOOL,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +104,7 @@ enum Step {
 
 struct StraightLine {
     args: Box<[Register]>,
+    struct_arg_len: u8,
     steps: Box<[Step]>,
     out: Box<[Register]>,
     stats: crate::eval::Stats,
@@ -239,16 +249,32 @@ impl Leaf {
         contract: &ActorTypeContract,
     ) -> Option<Self> {
         let has_reply = handler.output.is_some();
+        let single_struct_arg = match handler.arguments.as_slice() {
+            [arg] => match &arg.shape {
+                ValueShape::Struct { fields, .. }
+                    if (1..=4).contains(&fields.len())
+                        && fields.iter().all(|(_, s)| Kind::from_shape(s).is_some()) =>
+                {
+                    Some(fields.len())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         if handler
             .output
             .as_ref()
             .is_some_and(|shape| Kind::from_shape(shape).is_none())
             || contract.state.len() > crate::actor::MAX_INLINE_SCALAR_FIELDS
-            || handler
-                .arguments
+            || contract
+                .state
                 .iter()
-                .chain(&contract.state)
                 .any(|field| Kind::from_shape(&field.shape).is_none())
+            || (single_struct_arg.is_none()
+                && handler
+                    .arguments
+                    .iter()
+                    .any(|field| Kind::from_shape(&field.shape).is_none()))
             || executable.native_enabled()
         {
             return None;
@@ -263,7 +289,7 @@ impl Leaf {
                     contract.state.len(),
                     has_reply,
                 ) {
-                    if !has_reply {
+                    if !has_reply && code.struct_arg_len == 0 {
                         if let Some(update) = UnsignedUpdate::prepare(&code, contract.state.len()) {
                             return Some(Self {
                                 code: Code::UnsignedUpdate(update, code.stats),
@@ -277,6 +303,9 @@ impl Leaf {
                     });
                 }
             }
+        }
+        if single_struct_arg.is_some() {
+            return None;
         }
 
         // With no calls, effects, or heap-backed values, the existing frame can
@@ -374,7 +403,7 @@ impl Leaf {
                 if !fits_limits(&code.stats, budget, options) {
                     return None;
                 }
-                let regs = code.eval(state.iter().chain(args))?;
+                let regs = code.eval_slices(state, args)?;
                 let mut output = code
                     .out
                     .iter()
@@ -476,6 +505,42 @@ impl Leaf {
         hot.dirty = true;
         Some(stats)
     }
+
+    #[inline]
+    pub(super) fn run_scalars(
+        &self,
+        hot: &mut HotState,
+        scalars: owned_async::InlineScalars,
+        budget: u32,
+        options: &owned_async::Options,
+    ) -> Option<crate::eval::Stats> {
+        if self.has_reply || options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some() {
+            return None;
+        }
+        match &self.code {
+            Code::UnsignedUpdate(update, stats) => {
+                let arg = scalars.single_u64()?;
+                if !fits_limits(stats, budget, options) {
+                    return None;
+                }
+                update.apply_u64(&mut hot.values, arg)?;
+                hot.dirty = true;
+                Some(*stats)
+            }
+            Code::StraightLine(code) => {
+                if !fits_limits(&code.stats, budget, options) {
+                    return None;
+                }
+                let regs = code.eval_scalars(&hot.values, scalars)?;
+                for (slot, register) in hot.values.iter_mut().zip(code.out.iter()) {
+                    *slot = register.kind.value(regs[register.index]);
+                }
+                hot.dirty = true;
+                Some(code.stats)
+            }
+            Code::ControlFlow(_) => None,
+        }
+    }
 }
 
 impl StraightLine {
@@ -495,13 +560,33 @@ impl StraightLine {
             return None;
         };
         let fields_len = state_len + usize::from(has_reply);
-        if block.exit != Some(Exit::Return(*dest))
-            || fields.len() != fields_len.max(1)
-            || function
-                .kinds
-                .iter()
-                .enumerate()
-                .any(|(index, kind)| index != dest.0 && Kind::from_shape(kind).is_none())
+        if block.exit != Some(Exit::Return(*dest)) || fields.len() != fields_len.max(1) {
+            return None;
+        }
+        let struct_param = if function.parameters.len() == state_len + 1 {
+            let param_reg = function.parameters[state_len];
+            match function.kinds.get(param_reg.0)? {
+                ValueShape::Struct { fields: sfields, .. }
+                    if (1..=4).contains(&sfields.len()) =>
+                {
+                    let kinds = sfields
+                        .iter()
+                        .map(|(_, s)| Kind::from_shape(s))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some((param_reg, kinds))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let struct_reg = struct_param.as_ref().map(|(reg, _)| reg.0);
+        let field_base = function.kinds.len();
+        let extra_slots = struct_param.as_ref().map_or(0, |(_, kinds)| kinds.len());
+        if field_base + extra_slots > MAX_REGISTERS
+            || function.kinds.iter().enumerate().any(|(index, kind)| {
+                index != dest.0 && Some(index) != struct_reg && Kind::from_shape(kind).is_none()
+            })
         {
             return None;
         }
@@ -511,11 +596,26 @@ impl StraightLine {
                 kind: Kind::from_shape(function.kinds.get(index)?)?,
             })
         };
-        let args = function
-            .parameters
-            .iter()
-            .map(|reg| register(reg.0))
-            .collect::<Option<Box<[_]>>>()?;
+        let (args, struct_arg_len) = if let Some((_, field_kinds)) = &struct_param {
+            let mut list = Vec::with_capacity(state_len + field_kinds.len());
+            for reg in &function.parameters[..state_len] {
+                list.push(register(reg.0)?);
+            }
+            for (i, &kind) in field_kinds.iter().enumerate() {
+                list.push(Register {
+                    index: field_base + i,
+                    kind,
+                });
+            }
+            (list.into_boxed_slice(), field_kinds.len() as u8)
+        } else {
+            let list = function
+                .parameters
+                .iter()
+                .map(|reg| register(reg.0))
+                .collect::<Option<Box<[_]>>>()?;
+            (list, 0u8)
+        };
         let out = fields
             .iter()
             .map(|reg| register(reg.0))
@@ -524,6 +624,14 @@ impl StraightLine {
             .iter()
             .map(|op| {
                 Some(match op {
+                    Op::Field {
+                        dest,
+                        source,
+                        index,
+                    } if Some(source.0) == struct_reg && *index < usize::from(struct_arg_len) => {
+                        let _ = register(dest.0)?;
+                        Step::Copy(dest.0, field_base + *index)
+                    }
                     Op::Binary {
                         dest,
                         op,
@@ -551,7 +659,10 @@ impl StraightLine {
                         op: Unary::BitNot,
                         value,
                     } => Step::BitNot(dest.0, value.0),
-                    Op::Clone { dest, source } => Step::Copy(dest.0, source.0),
+                    Op::Clone { dest, source } => {
+                        let _ = register(source.0)?;
+                        Step::Copy(dest.0, source.0)
+                    }
                     Op::Const { dest, value } => {
                         Step::Const(dest.0, register(dest.0)?.kind.bits(value)?)
                     }
@@ -561,6 +672,7 @@ impl StraightLine {
             .collect::<Option<Box<[_]>>>()?;
         let mut code = Self {
             args,
+            struct_arg_len,
             out,
             steps,
             stats: Default::default(),
@@ -568,7 +680,20 @@ impl StraightLine {
 
         // This path has fixed control flow and scalar storage widths. Calibrate
         // its accounting with the ordinary frame before accepting the shortcut.
-        let parameters: Vec<_> = code.args.iter().map(|reg| reg.kind.value(0)).collect();
+        let parameters: Vec<_> = if struct_arg_len > 0 {
+            let mut params: Vec<_> = code.args[..state_len]
+                .iter()
+                .map(|reg| reg.kind.value(0))
+                .collect();
+            let struct_fields: Vec<_> = code.args[state_len..]
+                .iter()
+                .map(|reg| reg.kind.value(0))
+                .collect();
+            params.push(Value::Record(struct_fields));
+            params
+        } else {
+            code.args.iter().map(|reg| reg.kind.value(0)).collect()
+        };
         let mut frame = owned_async::Frame::with_executable(
             Arc::new(CodeImage::new(0, [0; 32], 0, ())),
             Arc::clone(executable),
@@ -579,7 +704,7 @@ impl StraightLine {
         let owned_async::Poll::Complete(Some(Value::Record(expected))) = frame.poll(512) else {
             return None;
         };
-        let regs = code.eval(&parameters)?;
+        let regs = code.eval_slices(&parameters[..state_len], &parameters[state_len..])?;
         let actual = code.out.iter().map(|reg| reg.kind.value(regs[reg.index]));
         if !expected.into_iter().eq(actual) {
             return None;
@@ -602,19 +727,56 @@ impl StraightLine {
         Some(code)
     }
 
-    fn eval<'a>(
-        &self,
-        inputs: impl IntoIterator<Item = &'a Value>,
-    ) -> Option<[u64; MAX_REGISTERS]> {
+    fn eval_slices(&self, state: &[Value], args: &[Value]) -> Option<[u64; MAX_REGISTERS]> {
         let mut registers = [0; MAX_REGISTERS];
-        let mut inputs = inputs.into_iter();
-        for reg in &self.args {
-            registers[reg.index] = reg.kind.bits(inputs.next()?)?;
-        }
-        if inputs.next().is_some() {
+        let payload: &[Value] = if self.struct_arg_len > 0 {
+            let [Value::Record(fields)] = args else {
+                return None;
+            };
+            if fields.len() != usize::from(self.struct_arg_len) {
+                return None;
+            }
+            fields.as_slice()
+        } else {
+            args
+        };
+        if state.len() + payload.len() != self.args.len() {
             return None;
         }
+        for (reg, value) in self.args.iter().zip(state.iter().chain(payload.iter())) {
+            registers[reg.index] = reg.kind.bits(value)?;
+        }
+        self.run_steps(registers)
+    }
 
+    #[inline]
+    fn eval_scalars(
+        &self,
+        state: &[Value],
+        scalars: owned_async::InlineScalars,
+    ) -> Option<[u64; MAX_REGISTERS]> {
+        if (self.struct_arg_len > 0) != scalars.is_record() {
+            return None;
+        }
+        let n = scalars.len();
+        if state.len() + n != self.args.len() {
+            return None;
+        }
+        let mut registers = [0; MAX_REGISTERS];
+        for (reg, value) in self.args[..state.len()].iter().zip(state.iter()) {
+            registers[reg.index] = reg.kind.bits(value)?;
+        }
+        for (i, reg) in self.args[state.len()..].iter().enumerate() {
+            if !reg.kind.matches_tag(scalars.tag_at(i)) {
+                return None;
+            }
+            registers[reg.index] = scalars.values[i];
+        }
+        self.run_steps(registers)
+    }
+
+    #[inline]
+    fn run_steps(&self, mut registers: [u64; MAX_REGISTERS]) -> Option<[u64; MAX_REGISTERS]> {
         for step in &self.steps {
             match *step {
                 Step::Add(dest, a, b) => {

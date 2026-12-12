@@ -98,7 +98,35 @@ impl DirectMessage{
 }
 // The marker is a real node in the original FIFO. The reserved call
 // remains under the actor lock so cancellation can retire it immediately.
-enum Ingress{Send(DirectMessage),SendU64{handler:u32,value:u64},Host(u64)}
+enum Ingress{Send(DirectMessage),SendU64{handler:u32,value:u64},SendScalars{handler:u32,meta:u32,values:[u64;4]},Host(u64)}
+const _: () = assert!(std::mem::size_of::<Ingress>() <= 64);
+
+#[cfg(test)]
+#[test]
+fn inline_scalars_roundtrip_tuple_and_record() {
+    use crate::owned_async::{DirectArgs, InlineScalars};
+    let tuple = [Value::U64(42), Value::I64(-7), Value::Bool(true), Value::U64(u64::MAX)];
+    let packed = InlineScalars::from_slice(&tuple, false).expect("pack 4-scalar tuple");
+    assert_eq!(packed.len(), 4);
+    assert!(!packed.is_record());
+    assert!(packed.single_u64().is_none());
+    let DirectArgs::Many(unpacked) = packed.into_direct_args() else {
+        panic!("expected DirectArgs::Many");
+    };
+    assert_eq!(unpacked, tuple);
+
+    let fields = [Value::U64(99), Value::I64(-123), Value::Bool(false)];
+    let rec = InlineScalars::from_slice(&fields, true).expect("pack 3-field scalar record");
+    assert_eq!(rec.len(), 3);
+    assert!(rec.is_record());
+    let DirectArgs::One(Value::Record(unpacked_fields)) = rec.into_direct_args() else {
+        panic!("expected DirectArgs::One(Value::Record)");
+    };
+    assert_eq!(unpacked_fields, fields);
+
+    let one = InlineScalars::from_slice(&[Value::U64(7)], false).expect("pack single u64");
+    assert_eq!(one.single_u64(), Some(7));
+}
 
 // The first send still wakes immediately. Only the verified scalar loop,
 // on an unbounded target, can stage at most 64 messages under its release
@@ -1104,6 +1132,28 @@ impl ScheduledActor{
   self.try_send_direct_open(handler,arguments,options)
  }
  #[inline]
+ fn try_send_direct_scalars(&self,handler:u32,scalars:crate::owned_async::InlineScalars)->Result<bool,Fault>{
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  self.try_send_direct_scalars_open(handler,scalars)
+ }
+ #[inline]
+ fn try_send_direct_scalars_open(&self,handler:u32,scalars:crate::owned_async::InlineScalars)->Result<bool,Fault>{
+  if self.mailbox_quota.is_some(){return Ok(false);}
+  let _gate=self.env.gate.admit(true)?;
+  let ingress=if let Some(value)=scalars.single_u64(){
+   Ingress::SendU64{handler,value}
+  }else{
+   Ingress::SendScalars{handler,meta:scalars.meta,values:scalars.values}
+  };
+  self.direct_inbox.push(ingress).map_err(|(err,_)|match err{
+   crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
+   crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
+  })?;
+  self.env.trace.record(self.id,"send",Some(handler));
+  self.schedule_inbox();
+  Ok(true)
+ }
+ #[inline]
  fn try_send_direct_open(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   let _gate=self.env.gate.admit(true)?;
   self.send_admitted_unchecked(handler,arguments,options)
@@ -2073,6 +2123,36 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let chain=target.mailbox_quota.is_none();
   Ok(Some(Box::new(BoundSend{target,ticket,handler,pending:0,value:0,first:true,chain,congested:false})))
  }
+ fn send_inline_scalars(&self,callee:&str,domain:u64,slot:u64,scalars:crate::owned_async::InlineScalars,options:&Options)->Result<bool,Fault>{
+  let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){
+   return Ok(false);
+  }
+  let mut cache=self.cache.borrow_mut();
+  if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
+   if let Some(target)=cache.target.as_ref(){
+    if !target.closed_atomic.load(Ordering::Acquire){
+     return target.try_send_direct_scalars_open(cache.handler,scalars);
+    }
+   }
+  }
+  let (target_type,handler)=if cache.target_type!=0&&cache.callee.matches(callee){
+   (cache.target_type,cache.handler)
+  }else{
+   let resolved=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
+   cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+   resolved
+  };
+  let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==target_type) else{
+   return Err(invalid("stale ActorRef or Actor type mismatch"));
+  };
+  let res=target.try_send_direct_scalars(handler,scalars);
+  cache.slot=slot;
+  cache.target=Some(target);
+  res
+ }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
@@ -2446,6 +2526,10 @@ impl ScheduledActor{
    Ingress::SendU64{handler,value}=>{
     let _=state.core.admit_direct_send(handler,crate::owned_async::DirectArgs::One(Value::U64(value)),None,None);
    },
+   Ingress::SendScalars{handler,meta,values}=>{
+    let scalars=crate::owned_async::InlineScalars{meta,values};
+    let _=state.core.admit_direct_send(handler,scalars.into_direct_args(),None,None);
+   },
    Ingress::Host(key)=>{
     if let Some(queued)=state.deferred_host.as_mut().and_then(|calls|calls.remove(&key)){
      if !queued.cancelled(){state.core.queue_reported(queued);}
@@ -2545,6 +2629,26 @@ impl ScheduledActor{
       }
       leaf_streak=0;
       let arguments=crate::owned_async::DirectArgs::One(Value::U64(value));
+      match state.core.run_direct_fast(handler,arguments,None,slice,send_host,&mut burst){
+       Ok(polled)=>polled,
+       Err(arguments)=>{
+        let _=state.core.admit_direct_send(handler,arguments,None,None);
+        state.core.poll_with_send_burst(slice,send_host,&mut burst)
+       }
+      }
+     },
+     Some(Ingress::SendScalars{handler,meta,values})=>{
+      popped_direct+=1;
+      let scalars=crate::owned_async::InlineScalars{meta,values};
+      if !state.stopping{
+       if let Some(used)=state.core.try_run_direct_leaf_scalars(handler,scalars,slice,&mut leaf_reported){
+        burst_remaining=burst_remaining.saturating_sub(used);
+        leaf_streak=(leaf_streak+1)&63;
+        continue;
+       }
+      }
+      leaf_streak=0;
+      let arguments=scalars.into_direct_args();
       match state.core.run_direct_fast(handler,arguments,None,slice,send_host,&mut burst){
        Ok(polled)=>polled,
        Err(arguments)=>{

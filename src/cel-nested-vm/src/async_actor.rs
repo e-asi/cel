@@ -970,6 +970,45 @@ impl Actor{
   }
   Some(stats.fuel_used.max(1))
  }
+ #[inline]
+ pub(crate) fn try_run_direct_leaf_scalars(
+  &mut self,
+  handler_id:u32,
+  scalars:owned_async::InlineScalars,
+  budget:u32,
+  reported_backend:&mut bool,
+ )->Option<u64>{
+  let leaf=self.plan.leaf(handler_id)?;
+  if self.hot_state.is_none(){
+   let signature=self.plan.signature(handler_id)?;
+   let expected_args=if scalars.is_record(){1}else{scalars.len()};
+   if signature.arguments.len()!=expected_args{return None;}
+   let (revision,original,_)=self.store.snapshot_release(&self.plan.contract).ok()?;
+   let WireValue::Record(fields)=original.as_ref() else{return None;};
+   let mut values=Vec::with_capacity(self.plan.contract.state.len());
+   for field in &self.plan.contract.state{
+    let raw=fields.get(&field.id)?;
+    values.push(decode_typed(&field.shape,raw).ok()?);
+   }
+   self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+  }
+  let stats=leaf.run_scalars(self.hot_state.as_mut().unwrap(),scalars,budget,self.options.as_ref())?;
+  self.last_stats=stats;
+  if *reported_backend{
+   if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
+   else{self.record_unreported_stats();}
+  }else{
+   self.record_unreported_stats();
+   *reported_backend=true;
+  }
+  if let Some((id,j))=&self.events{
+   if j.trace.is_enabled(){
+    j.trace.record(*id,"receive",Some(handler_id));
+    j.trace.record(*id,"complete",Some(handler_id));
+   }
+  }
+  Some(stats.fuel_used.max(1))
+ }
  pub(crate) fn run_direct_fast(
   &mut self,
   handler_id:u32,

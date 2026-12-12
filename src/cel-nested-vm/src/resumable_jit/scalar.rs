@@ -711,13 +711,27 @@ fn scalar_send<'a>(f: &Function, op: &'a Op, row_widths: &[Option<usize>]) -> Op
     let (receiver, payload) = args.split_first()?;
     // A projected record aliases its source until the window writes it back.
     // Run its send at the managed checkpoint after that writeback.
-    if !direct_send(op) || row_widths[receiver.0].is_some()
+    if !direct_send(op)
+        || row_widths[receiver.0].is_some()
         || !matches!(f.kinds[receiver.0], ValueShape::Struct { .. })
-        || payload.len() > 1 || payload.first().is_some_and(|reg| Payload::from_shape(&f.kinds[reg.0]).is_none())
     {
         return None;
     }
-    Some((name, args))
+    let ok = match payload {
+        [] => true,
+        [reg] => {
+            Payload::from_shape(&f.kinds[reg.0]).is_some()
+                || (row_widths[reg.0].is_none()
+                    && record::flat_width(&f.kinds[reg.0]).is_some_and(|w| (1..=4).contains(&w)))
+        }
+        many => {
+            many.len() <= 4
+                && many
+                    .iter()
+                    .all(|reg| Payload::from_shape(&f.kinds[reg.0]).is_some())
+        }
+    };
+    ok.then_some((name, args))
 }
 
 /// Cold compile-time diagnostic helper: explains why `scalar::Plan::prepare`
