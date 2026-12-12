@@ -83,17 +83,44 @@ pub const SHELL_ENTRY_ACTOR:&str="__cel_shell_actor_entry";
 type ActorDirectory=actor_directory::Directory<ScheduledActor>;
 // Most direct sends inherit Actor defaults. Allocate an options record only
 // when the sender actually overrides those defaults.
-struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Box<Options>>,reservation:Option<MailboxReservation>}
+struct DirectExtra{options:Option<Box<Options>>,reservation:Option<MailboxReservation>}
+struct DirectMessage{handler:u32,arguments:crate::owned_async::DirectArgs,extra:Option<Box<DirectExtra>>}
+impl DirectMessage{
+ #[inline]
+ fn new(handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>,reservation:Option<MailboxReservation>)->Self{
+  let extra=if options.is_none()&&reservation.is_none(){
+   None
+  }else{
+   Some(Box::new(DirectExtra{options:options.map(Box::new),reservation}))
+  };
+  Self{handler,arguments,extra}
+ }
+}
 // The marker is a real node in the original FIFO. The reserved call
 // remains under the actor lock so cancellation can retire it immediately.
-enum Ingress{Send(DirectMessage),Host(u64)}
+enum Ingress{Send(DirectMessage),SendU64{handler:u32,value:u64},Host(u64)}
 
 // The first send still wakes immediately. Only the verified scalar loop,
-// on an unbounded target, can stage at most eight messages under its release
+// on an unbounded target, can stage at most 64 messages under its release
 // admission ticket. Each node is handled individually after publication.
 struct BoundSend<'a>{
  target:Arc<ScheduledActor>,ticket:release::GateTicket<'a>,handler:u32,
  pending:u8,value:u64,first:bool,chain:bool,congested:bool,
+}
+impl BoundSend<'_>{
+ #[inline]
+ fn flush_batch(&mut self,value:u64,count:u32)->Result<(),Fault>{
+  let _ticket=&self.ticket;
+  let handler=self.handler;
+  let approx=self.target.direct_inbox.push_unbounded_chain((0..count).map(|_|Ingress::SendU64{handler,value}))
+   .map_err(|_|Fault::Cancelled)?;
+  if approx>=4096{
+   self.congested=true;
+  }
+  if self.target.env.trace.is_enabled(){for _ in 0..count{self.target.env.trace.record(self.target.id,"send",Some(handler));}}
+  self.target.schedule_inbox();
+  Ok(())
+ }
 }
 impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
  fn send(&mut self,value:u64)->Result<(),Fault>{
@@ -107,21 +134,34 @@ impl crate::owned_async::ScalarSendRoute for BoundSend<'_>{
   if self.pending==64{self.finish()?;}
   Ok(())
  }
+ fn send_repeat(&mut self,value:u64,count:u32)->Result<u32,Fault>{
+  if count==0{return Ok(0);}
+  if !self.chain{
+   let mut sent=0u32;
+   while sent<count{
+    self.target.send_admitted(self.handler,crate::owned_async::DirectArgs::One(Value::U64(value)),None)?;
+    sent+=1;
+   }
+   return Ok(sent);
+  }
+  let mut sent=0u32;
+  if self.first{
+   self.first=false;
+   self.target.send_admitted(self.handler,crate::owned_async::DirectArgs::One(Value::U64(value)),None)?;
+   sent=1;
+  }
+  if self.pending!=0{self.finish()?;}
+  while sent<count&&!self.congested{
+   let chunk=(count-sent).min(64);
+   self.flush_batch(value,chunk)?;
+   sent+=chunk;
+  }
+  Ok(sent)
+ }
  fn finish(&mut self)->Result<(),Fault>{
   let pending=std::mem::take(&mut self.pending);
   if pending==0{return Ok(());}
-  let _ticket=&self.ticket;
-  let value=self.value;
-  let handler=self.handler;
-  let approx=self.target.direct_inbox.push_unbounded_chain((0..pending).map(|_|Ingress::Send(DirectMessage{
-   handler,arguments:crate::owned_async::DirectArgs::One(Value::U64(value)),options:None,reservation:None,
-  }))).map_err(|_|Fault::Cancelled)?;
-  if approx>=4096{
-   self.congested=true;
-  }
-  if self.target.env.trace.is_enabled(){for _ in 0..pending{self.target.env.trace.record(self.target.id,"send",Some(handler));}}
-  self.target.schedule_inbox();
-  Ok(())
+  self.flush_batch(self.value,u32::from(pending))
  }
  fn congested(&self)->bool{self.congested}
 }
@@ -1081,7 +1121,11 @@ impl ScheduledActor{
  #[inline]
  fn publish_admitted_unchecked(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   let reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments.as_slice())).transpose()?;
-  self.direct_inbox.push(Ingress::Send(DirectMessage{handler,arguments,options:options.map(Box::new),reservation})).map_err(|(err,_)|match err{
+  let ingress=match (&arguments,&options,&reservation){
+   (crate::owned_async::DirectArgs::One(Value::U64(value)),None,None)=>Ingress::SendU64{handler,value:*value},
+   _=>Ingress::Send(DirectMessage::new(handler,arguments,options,reservation)),
+  };
+  self.direct_inbox.push(ingress).map_err(|(err,_)|match err{
    crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
    crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
   })?;
@@ -1984,9 +2028,43 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){return Ok(None);}
-  let (actor_type,handler)=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
-  let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==actor_type) else{
-   return Err(invalid("stale ActorRef or Actor type mismatch"));
+  let (handler,target)={
+   let mut cache=self.cache.borrow_mut();
+   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
+    if let Some(target)=cache.target.as_ref(){
+     if !target.closed_atomic.load(Ordering::Acquire){
+      (cache.handler,Arc::clone(target))
+     }else{
+      let (actor_type,handler)=(cache.target_type,cache.handler);
+      let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==actor_type) else{
+       return Err(invalid("stale ActorRef or Actor type mismatch"));
+      };
+      cache.target=Some(Arc::clone(&target));
+      (handler,target)
+     }
+    }else{
+     let (actor_type,handler)=(cache.target_type,cache.handler);
+     let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==actor_type) else{
+      return Err(invalid("stale ActorRef or Actor type mismatch"));
+     };
+     cache.target=Some(Arc::clone(&target));
+     (handler,target)
+    }
+   }else{
+    let (actor_type,handler)=if cache.target_type!=0&&cache.callee.matches(callee){
+     (cache.target_type,cache.handler)
+    }else{
+     let resolved=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
+     cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+     resolved
+    };
+    let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==actor_type) else{
+     return Err(invalid("stale ActorRef or Actor type mismatch"));
+    };
+    cache.slot=slot;
+    cache.target=Some(Arc::clone(&target));
+    (handler,target)
+   }
   };
   if !Arc::ptr_eq(&self.actor.env.gate,&target.env.gate){return Ok(None);}
   // Never keep a release ticket over a yield. An active upgrade uses the
@@ -2359,7 +2437,14 @@ impl ScheduledActor{
  fn enqueue_ingress(state:&mut State,msg:Ingress){
   match msg{
    Ingress::Send(msg)=>{
-    let _=state.core.admit_direct_send(msg.handler,msg.arguments,msg.options.map(|options|*options),msg.reservation);
+    let (options,reservation)=match msg.extra{
+     Some(extra)=>(extra.options.map(|options|*options),extra.reservation),
+     None=>(None,None),
+    };
+    let _=state.core.admit_direct_send(msg.handler,msg.arguments,options,reservation);
+   },
+   Ingress::SendU64{handler,value}=>{
+    let _=state.core.admit_direct_send(handler,crate::owned_async::DirectArgs::One(Value::U64(value)),None,None);
    },
    Ingress::Host(key)=>{
     if let Some(queued)=state.deferred_host.as_mut().and_then(|calls|calls.remove(&key)){
@@ -2449,9 +2534,28 @@ impl ScheduledActor{
    let fuel_before=if fast_direct||state.core.at_handler_boundary(){0}else{state.core.statistics().fuel_used};
    let polled=if fast_direct{
     match unsafe{self.direct_inbox.pop_ready()}{
+     Some(Ingress::SendU64{handler,value})=>{
+      popped_direct+=1;
+      if !state.stopping{
+       if let Some(used)=state.core.try_run_direct_leaf_u64(handler,value,slice,&mut leaf_reported){
+        burst_remaining=burst_remaining.saturating_sub(used);
+        leaf_streak=(leaf_streak+1)&63;
+        continue;
+       }
+      }
+      leaf_streak=0;
+      let arguments=crate::owned_async::DirectArgs::One(Value::U64(value));
+      match state.core.run_direct_fast(handler,arguments,None,slice,send_host,&mut burst){
+       Ok(polled)=>polled,
+       Err(arguments)=>{
+        let _=state.core.admit_direct_send(handler,arguments,None,None);
+        state.core.poll_with_send_burst(slice,send_host,&mut burst)
+       }
+      }
+     },
      Some(Ingress::Send(msg))=>{
       popped_direct+=1;
-      if !state.stopping&&msg.options.is_none()&&msg.reservation.is_none(){
+      if !state.stopping&&msg.extra.is_none(){
        if let Some(used)=state.core.try_run_direct_leaf(msg.handler,&msg.arguments,slice,&mut leaf_reported){
         burst_remaining=burst_remaining.saturating_sub(used);
         leaf_streak=(leaf_streak+1)&63;
@@ -2459,13 +2563,17 @@ impl ScheduledActor{
        }
       }
       leaf_streak=0;
-      match state.core.run_direct_fast(msg.handler,msg.arguments,msg.options.as_deref(),slice,send_host,&mut burst){
+      let (options,reservation)=match msg.extra{
+       Some(extra)=>(extra.options,extra.reservation),
+       None=>(None,None),
+      };
+      match state.core.run_direct_fast(msg.handler,msg.arguments,options.as_deref(),slice,send_host,&mut burst){
       Ok(polled)=>{
-       if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){state.core.attach_active_mailbox(msg.reservation);}
+       if matches!(&polled,Poll::Awaiting(_)|Poll::Yielded){state.core.attach_active_mailbox(reservation);}
        polled
       }
       Err(arguments)=>{
-       let _=state.core.admit_direct_send(msg.handler,arguments,msg.options.map(|options|*options),msg.reservation);
+       let _=state.core.admit_direct_send(msg.handler,arguments,options.map(|options|*options),reservation);
        state.core.poll_with_send_burst(slice,send_host,&mut burst)
       }
      }},

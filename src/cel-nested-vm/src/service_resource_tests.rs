@@ -585,7 +585,7 @@ fn ordered_host_markers_preserve_unlinked_prefix_multiple_cuts_and_cancel(){
  let receiver=Arc::clone(&room);
  let thread=std::thread::spawn(move||{
   receiver.direct_inbox.push_paused_chain_for_test(std::iter::once(Ingress::Send(DirectMessage{
-   handler:2,arguments:crate::owned_async::DirectArgs::One(Value::U64(2)),options:None,reservation:None,
+   handler:2,arguments:crate::owned_async::DirectArgs::One(Value::U64(2)),extra:None,
   })),||{
    entered.send(()).unwrap();continue_link.recv_timeout(Duration::from_secs(3)).unwrap();
   }).unwrap();

@@ -189,6 +189,11 @@ impl UnsignedUpdate {
         let [Value::U64(input)] = args else {
             return None;
         };
+        self.apply_u64(state, *input)
+    }
+
+    #[inline]
+    fn apply_u64(&self, state: &mut [Value], input: u64) -> Option<()> {
         if state.len() != self.state_len || state.iter().any(|slot| !matches!(slot, Value::U64(_)))
         {
             return None;
@@ -197,9 +202,9 @@ impl UnsignedUpdate {
             return None;
         };
         let (left, right) = if self.argument_first {
-            (*input, *current)
+            (input, *current)
         } else {
-            (*current, *input)
+            (*current, input)
         };
         *current = match self.arithmetic {
             Arithmetic::Add => left.checked_add(right),
@@ -429,6 +434,7 @@ impl Leaf {
         Some((reply?, stats))
     }
 
+    #[inline]
     pub(super) fn run(
         &self,
         image: &Arc<CodeImage>,
@@ -441,6 +447,32 @@ impl Leaf {
             return None;
         }
         let (_, stats) = self.eval(image, &mut hot.values, args, budget, options)?;
+        hot.dirty = true;
+        Some(stats)
+    }
+
+    #[inline]
+    pub(super) fn run_u64(
+        &self,
+        image: &Arc<CodeImage>,
+        hot: &mut HotState,
+        arg: u64,
+        budget: u32,
+        options: &owned_async::Options,
+    ) -> Option<crate::eval::Stats> {
+        if self.has_reply || options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some() {
+            return None;
+        }
+        if let Code::UnsignedUpdate(update, stats) = &self.code {
+            if !fits_limits(stats, budget, options) {
+                return None;
+            }
+            update.apply_u64(&mut hot.values, arg)?;
+            hot.dirty = true;
+            return Some(*stats);
+        }
+        let args = [Value::U64(arg)];
+        let (_, stats) = self.eval(image, &mut hot.values, &args, budget, options)?;
         hot.dirty = true;
         Some(stats)
     }

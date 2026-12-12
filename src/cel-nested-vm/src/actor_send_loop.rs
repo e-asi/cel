@@ -290,32 +290,71 @@ pub(super) fn poll(f: &mut Frame, budget: u32, host: Option<&dyn DirectSendHost>
             }
         };
         if let Some(route) = &mut bound {
-            if let Err(error) = route.send(payload) {
-                effect_cursor(f);
-                return Some(f.fail(Error::Machine(error)));
-            }
-            r.index += 1;
-            q -= 1;
-            if route.congested() {
-                q = 0;
-            }
-            while q > 0 && r.index < r.count {
-                if let Err(error) = f.charge(1) {
-                    effect_cursor(f);
-                    f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
-                    return Some(f.fail(error));
+            if f.options.cancel.is_none() {
+                let first_sent = match route.send_repeat(payload, 1) {
+                    Ok(n) => n,
+                    Err(error) => {
+                        effect_cursor(f);
+                        return Some(f.fail(Error::Machine(error)));
+                    }
+                };
+                r.index += u64::from(first_sent);
+                q -= first_sent;
+                if route.congested() {
+                    q = 0;
                 }
-                f.stats.steps += 1;
+                while q > 0 && r.index < r.count {
+                    if let Err(error) = f.check_control_throttled() {
+                        effect_cursor(f);
+                        f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                        return Some(f.fail(error));
+                    }
+                    let chunk = (r.count - r.index).min(u64::from(q)).min(64) as u32;
+                    let sent = match route.send_repeat(payload, chunk) {
+                        Ok(n) => n,
+                        Err(error) => {
+                            effect_cursor(f);
+                            f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                            return Some(f.fail(Error::Machine(error)));
+                        }
+                    };
+                    f.stats.fuel_used = f.stats.fuel_used.saturating_add(u64::from(sent));
+                    f.stats.steps += u64::from(sent);
+                    r.index += u64::from(sent);
+                    q -= sent;
+                    if route.congested() {
+                        q = 0;
+                        break;
+                    }
+                }
+            } else {
                 if let Err(error) = route.send(payload) {
                     effect_cursor(f);
-                    f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
                     return Some(f.fail(Error::Machine(error)));
                 }
                 r.index += 1;
                 q -= 1;
                 if route.congested() {
                     q = 0;
-                    break;
+                }
+                while q > 0 && r.index < r.count {
+                    if let Err(error) = f.charge(1) {
+                        effect_cursor(f);
+                        f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                        return Some(f.fail(error));
+                    }
+                    f.stats.steps += 1;
+                    if let Err(error) = route.send(payload) {
+                        effect_cursor(f);
+                        f.stats.peak_memory_bytes = f.stats.peak_memory_bytes.max(peak);
+                        return Some(f.fail(Error::Machine(error)));
+                    }
+                    r.index += 1;
+                    q -= 1;
+                    if route.congested() {
+                        q = 0;
+                        break;
+                    }
                 }
             }
             if let Err(error) = route.finish() {

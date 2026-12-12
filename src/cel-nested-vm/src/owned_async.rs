@@ -165,6 +165,15 @@ pub(crate) enum InlineOpOutcome{
 }
 pub(crate) trait ScalarSendRoute {
  fn send(&mut self, value:u64)->Result<(),Fault>;
+ fn send_repeat(&mut self, value:u64, count:u32)->Result<u32,Fault>{
+  let mut sent=0u32;
+  while sent<count{
+   self.send(value)?;
+   sent+=1;
+   if self.congested(){break;}
+  }
+  Ok(sent)
+ }
  fn finish(&mut self)->Result<(),Fault>;
  fn congested(&self)->bool{false}
 }
