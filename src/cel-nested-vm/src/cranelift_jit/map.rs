@@ -188,12 +188,13 @@ pub(super) enum SmallSlots {
 impl SmallSlots {
     #[inline]
     pub(super) fn from_slice(src: &[u64]) -> Self {
-        if src.len() <= 4 {
-            let mut data = [0u64; 4];
-            data[..src.len()].copy_from_slice(src);
-            Self::Inline { len: src.len() as u8, data }
-        } else {
-            Self::Heap(src.into())
+        match src {
+            [a] => Self::Inline { len: 1, data: [*a, 0, 0, 0] },
+            [a, b] => Self::Inline { len: 2, data: [*a, *b, 0, 0] },
+            [a, b, c] => Self::Inline { len: 3, data: [*a, *b, *c, 0] },
+            [a, b, c, d] => Self::Inline { len: 4, data: [*a, *b, *c, *d] },
+            [] => Self::Inline { len: 0, data: [0; 4] },
+            _ => Self::Heap(src.into()),
         }
     }
 
@@ -242,6 +243,236 @@ impl Hash for SmallSlots {
     fn hash<H: Hasher>(&self, state: &mut H) { self.as_slice().hash(state); }
 }
 
+/// Multi-slot map storage with a compact inline `[[u64; 3]; 8]` fast path for
+/// `key_slots == 1, val_slots == 2` maps of `<= 8` entries (e.g. `Map<atom, Term>`,
+/// `Map<u64, Term>`, `Map<String, Term>`, `Map<atom, Option<u64>>`), auto-spilling
+/// to `OrderedTable<SmallSlots, SmallSlots>` on the 9th entry or general shapes.
+#[derive(Clone)]
+pub(super) struct MultiTable {
+    pub flat1x2: [[u64; 3]; 8],
+    pub flat1x2_len: u8,
+    pub table: OrderedTable<SmallSlots, SmallSlots>,
+}
+
+pub(super) enum MultiIter<'a> {
+    Flat(std::slice::Iter<'a, [u64; 3]>),
+    Table(std::slice::Iter<'a, Option<(SmallSlots, SmallSlots)>>),
+}
+
+impl<'a> Iterator for MultiIter<'a> {
+    type Item = (&'a [u64], &'a [u64]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Flat(it) => it.next().map(|e| (&e[..1], &e[1..3])),
+            Self::Table(it) => loop {
+                match it.next()? {
+                    Some((k, v)) => return Some((k.as_slice(), v.as_slice())),
+                    None => continue,
+                }
+            },
+        }
+    }
+}
+
+impl PartialEq for MultiTable {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        if self.flat1x2_len <= 8 && other.flat1x2_len <= 8 {
+            let n = self.flat1x2_len as usize;
+            return self.flat1x2[..n].iter().all(|e| other.get_1x2(e[0]) == Some([e[1], e[2]]));
+        }
+        if self.flat1x2_len == u8::MAX && other.flat1x2_len == u8::MAX {
+            return self.table == other.table;
+        }
+        self.iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl MultiTable {
+    #[inline]
+    pub(super) fn new_flat1x2() -> Self {
+        Self {
+            flat1x2: [[0; 3]; 8],
+            flat1x2_len: 0,
+            table: OrderedTable::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn new_general() -> Self {
+        Self {
+            flat1x2: [[0; 3]; 8],
+            flat1x2_len: u8::MAX,
+            table: OrderedTable::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_table(table: OrderedTable<SmallSlots, SmallSlots>) -> Self {
+        Self {
+            flat1x2: [[0; 3]; 8],
+            flat1x2_len: u8::MAX,
+            table,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_flat1x2(&self) -> bool {
+        self.flat1x2_len <= 8
+    }
+
+    #[inline]
+    pub(super) fn clear_keep_cap(&mut self) {
+        if self.flat1x2_len == u8::MAX {
+            self.table.clear_keep_cap();
+        }
+        self.flat1x2_len = 0;
+    }
+
+    #[inline]
+    pub(super) fn set_mode(&mut self, flat1x2: bool) {
+        if self.flat1x2_len == u8::MAX {
+            self.table.clear_keep_cap();
+        }
+        self.flat1x2_len = if flat1x2 { 0 } else { u8::MAX };
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        if self.flat1x2_len <= 8 {
+            self.flat1x2_len as usize
+        } else {
+            self.table.len()
+        }
+    }
+
+    #[inline]
+    pub(super) fn raw_entries_len(&self) -> usize {
+        if self.flat1x2_len <= 8 {
+            self.flat1x2_len as usize
+        } else {
+            self.table.entries.len()
+        }
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> MultiIter<'_> {
+        if self.flat1x2_len <= 8 {
+            MultiIter::Flat(self.flat1x2[..self.flat1x2_len as usize].iter())
+        } else {
+            MultiIter::Table(self.table.entries.iter())
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_1x2(&self, key: u64) -> Option<[u64; 2]> {
+        if self.flat1x2_len <= 8 {
+            let n = self.flat1x2_len as usize;
+            for e in &self.flat1x2[..n] {
+                if e[0] == key {
+                    return Some([e[1], e[2]]);
+                }
+            }
+            None
+        } else {
+            self.table.get(&[key][..]).and_then(|v| {
+                let s = v.as_slice();
+                (s.len() == 2).then(|| [s[0], s[1]])
+            })
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &[u64]) -> Option<&[u64]> {
+        if self.flat1x2_len <= 8 {
+            let [k] = *key else { return None; };
+            let n = self.flat1x2_len as usize;
+            for e in &self.flat1x2[..n] {
+                if e[0] == k {
+                    return Some(&e[1..3]);
+                }
+            }
+            None
+        } else {
+            self.table.get(key).map(|v| v.as_slice())
+        }
+    }
+
+    #[inline]
+    pub(super) fn at(&self, index: usize) -> Option<((&[u64], &[u64]), usize)> {
+        if self.flat1x2_len <= 8 {
+            let e = self.flat1x2[..self.flat1x2_len as usize].get(index)?;
+            Some(((&e[..1], &e[1..3]), 1))
+        } else {
+            let ((k, v), cost) = self.table.at(index)?;
+            Some(((k.as_slice(), v.as_slice()), cost))
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each_val_mut(&mut self, mut f: impl FnMut(&mut [u64]) -> bool) -> bool {
+        if self.flat1x2_len <= 8 {
+            let n = self.flat1x2_len as usize;
+            for e in &mut self.flat1x2[..n] {
+                if !f(&mut e[1..3]) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            self.table.entries.iter_mut().flatten().all(|(_, v)| f(v.as_mut_slice()))
+        }
+    }
+
+    pub(super) fn spill_to_table(&mut self, heap_bytes: &mut usize, limit: usize) -> bool {
+        if self.flat1x2_len == u8::MAX {
+            return true;
+        }
+        let n = self.flat1x2_len as usize;
+        let flat_charged = n.saturating_mul(24);
+        let prev_heap = *heap_bytes;
+        *heap_bytes = heap_bytes.saturating_sub(flat_charged);
+        self.table.clear_keep_cap();
+        let needed = (n + 1).max(4);
+        if !self.table.reserve_slots(needed, 4, heap_bytes, limit) {
+            *heap_bytes = prev_heap;
+            return false;
+        }
+        for e in &self.flat1x2[..n] {
+            self.table.push_new_unchecked(
+                SmallSlots::from_slice(&e[..1]),
+                SmallSlots::from_slice(&e[1..3]),
+            );
+        }
+        self.flat1x2_len = u8::MAX;
+        true
+    }
+
+    pub(super) fn remove(&mut self, key: &[u64]) -> Option<(SmallSlots, usize)> {
+        if self.flat1x2_len <= 8 {
+            let [k] = *key else { return None; };
+            let n = self.flat1x2_len as usize;
+            for i in 0..n {
+                if self.flat1x2[i][0] == k {
+                    let removed = SmallSlots::from_slice(&self.flat1x2[i][1..3]);
+                    for j in i + 1..n {
+                        self.flat1x2[j - 1] = self.flat1x2[j];
+                    }
+                    self.flat1x2_len = (n - 1) as u8;
+                    return Some((removed, 0));
+                }
+            }
+            None
+        } else {
+            self.table.remove(key)
+        }
+    }
+}
+
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
     pub index: HashMap<K, usize, FastBuildHasher>,
@@ -288,11 +519,20 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         owned_words.checked_mul(size_of::<u64>())?.checked_add(fixed)
     }
 
+    #[inline]
     pub(super) fn reserve_slots(&mut self, needed: usize, owned_words: usize, heap_bytes: &mut usize, limit: usize) -> bool {
         if needed <= self.reserved { return true; }
         let Some(stride) = Self::slot_bytes(owned_words) else { return false; };
+        let delta = needed - self.reserved;
+        if needed <= 8 && self.index.is_empty() && needed <= self.entries.capacity() {
+            let Some(cost) = delta.checked_mul(stride) else { return false; };
+            if cost > limit.saturating_sub(*heap_bytes) { return false; }
+            *heap_bytes += cost;
+            self.reserved = needed;
+            return true;
+        }
         let available = limit.saturating_sub(*heap_bytes) / stride;
-        if needed - self.reserved > available { return false; }
+        if delta > available { return false; }
         let preferred = self.reserved.saturating_mul(2).max(4).max(needed);
         let target = if preferred - self.reserved <= available { preferred } else { needed };
         if target > self.entries.capacity()
@@ -349,6 +589,23 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         }
         let &pos = self.index.get(key)?;
         self.entries.get_mut(pos)?.as_mut().map(|(_, value)| value)
+    }
+
+    /// Insert a key guaranteed not to exist in the table yet (skips duplicate scan).
+    #[inline]
+    pub(super) fn push_new_unchecked(&mut self, key: K, val: V) {
+        if self.index.is_empty() && self.entries.len() < 8 {
+            self.entries.push(Some((key, val)));
+            self.live_len += 1;
+            return;
+        }
+        if self.index.is_empty() && self.live_len > 0 {
+            self.ensure_index();
+        }
+        let pos = self.entries.len();
+        self.index.insert(key.clone(), pos);
+        self.entries.push(Some((key, val)));
+        self.live_len += 1;
     }
 
     pub(super) fn insert(&mut self, key: K, val: V) {
@@ -1020,7 +1277,7 @@ pub(super) enum JitMap {
         val_slots: usize,
         max_len: usize,
         val_shape_id: u32,
-        entries: Arc<OrderedTable<SmallSlots, SmallSlots>>,
+        entries: Arc<MultiTable>,
     },
     Host {
         shapes: Arc<(celc_mir::sum_layout::ValueShape, celc_mir::sum_layout::ValueShape)>,
@@ -1124,9 +1381,13 @@ impl JitMap {
             Self::Scalar { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
             Self::ScalarPersistent { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
             Self::Multi { key_slots, val_slots, entries, .. } => {
-                let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
-                let stride = OrderedTable::<Vec<u64>, Vec<u64>>::slot_bytes(words).unwrap_or(usize::MAX);
-                entries.reserved.saturating_mul(stride)
+                if entries.is_flat1x2() {
+                    entries.len().saturating_mul(24)
+                } else {
+                    let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
+                    let stride = OrderedTable::<Vec<u64>, Vec<u64>>::slot_bytes(words).unwrap_or(usize::MAX);
+                    entries.table.reserved.saturating_mul(stride)
+                }
             }
             Self::Host { key_slots, val_slots, entries, .. } => {
                 if *key_slots == 1 && *val_slots == 1 {
@@ -1210,8 +1471,8 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
                 }
                 JitMap::Multi { entries, .. } => {
                     let ((key, value), cost) = entries.at(index)?;
-                    let [key] = key.as_slice() else { return None };
-                    ctx.vec_tmp[0] = *key;
+                    let [key] = *key else { return None };
+                    ctx.vec_tmp[0] = key;
                     ctx.vec_tmp.get_mut(1..=value.len())?.copy_from_slice(value);
                     cost
                 }
@@ -1364,7 +1625,17 @@ pub(super) extern "C" fn jit_map_new(
             entries: Arc::new(ScalarTable::new()),
         }
     } else {
-        let entries = ctx.recycled_multi_map.take().unwrap_or_else(|| Arc::new(OrderedTable::new()));
+        let is_1x2 = key_slots == 1 && val_slots == 2;
+        let entries = if let Some(mut recycled) = ctx.recycled_multi_map.take() {
+            if let Some(mt) = Arc::get_mut(&mut recycled) {
+                mt.set_mode(is_1x2);
+            }
+            recycled
+        } else if is_1x2 {
+            Arc::new(MultiTable::new_flat1x2())
+        } else {
+            Arc::new(MultiTable::new_general())
+        };
         JitMap::Multi {
             key_slots: key_slots as usize,
             val_slots: val_slots as usize,
@@ -1929,25 +2200,59 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
     let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Multi { key_slots, val_slots, max_len, entries, .. } => {
-            let Some(entries) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+            let Some(mt) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             let (key, value): (&[u64], &[u64]) = match &saved {
                 Some((k, v)) => (k.as_slice(), v.as_slice()),
                 None => (&ctx.map_key_tmp[..*key_slots], &ctx.vec_tmp[..*val_slots]),
             };
-            if let Some(existing) = entries.get_mut(key) {
+            if mt.is_flat1x2() {
+                let k = key[0];
+                let v0 = value[0];
+                let v1 = value[1];
+                let n = mt.flat1x2_len as usize;
+                for e in &mut mt.flat1x2[..n] {
+                    if e[0] == k {
+                        e[1] = v0;
+                        e[2] = v1;
+                        return target_idx as u64;
+                    }
+                }
+                if n >= *max_len {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return 0;
+                }
+                if n < 8 {
+                    if 24 > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                        ctx.fault = FAULT_MEMORY;
+                        return 0;
+                    }
+                    ctx.heap_bytes += 24;
+                    mt.flat1x2[n] = [k, v0, v1];
+                    mt.flat1x2_len = (n + 1) as u8;
+                    return target_idx as u64;
+                }
+                if !mt.spill_to_table(&mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return 0;
+                }
+                mt.table.push_new_unchecked(SmallSlots::from_slice(key), SmallSlots::from_slice(value));
+                return target_idx as u64;
+            }
+            let table = &mut mt.table;
+            if let Some(existing) = table.get_mut(key) {
                 existing.copy_from_slice(value);
                 return target_idx as u64;
             }
-            if entries.len() >= *max_len {
+            if table.len() >= *max_len {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
             }
             let words = key_slots.saturating_mul(2).saturating_add(*val_slots);
-            if !entries.reserve_slots(entries.entries.len() + 1, words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+            if !table.reserve_slots(table.entries.len() + 1, words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
                 ctx.fault = FAULT_MEMORY;
                 return 0;
             }
-            entries.insert(SmallSlots::from_slice(key), SmallSlots::from_slice(value));
+            table.push_new_unchecked(SmallSlots::from_slice(key), SmallSlots::from_slice(value));
         }
         JitMap::Scalar { .. } | JitMap::ScalarPersistent { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -1962,7 +2267,17 @@ pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u
     let ctx = unsafe { &mut *ctx };
     let host_found = match ctx.maps.get(handle as usize) {
         Some(JitMap::Multi { key_slots, entries, .. }) => {
-            return match entries.get(&ctx.map_key_tmp[..*key_slots]) {
+            if entries.is_flat1x2() {
+                return match entries.get_1x2(ctx.map_key_tmp[0]) {
+                    Some([v0, v1]) => {
+                        ctx.vec_tmp[0] = v0;
+                        ctx.vec_tmp[1] = v1;
+                        1
+                    }
+                    None => 0,
+                };
+            }
+            return match entries.table.get(&ctx.map_key_tmp[..*key_slots]) {
                 Some(v) => {
                     ctx.vec_tmp[..v.len()].copy_from_slice(v);
                     1
@@ -2105,7 +2420,7 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
         (
             Some(JitMap::Multi { key_slots: ak, val_slots: av, entries: a, .. }),
             Some(JitMap::Multi { key_slots: bk, val_slots: bv, entries: b, .. }),
-        ) => (u8::from(ak == bk && av == bv && a == b), a.entries.len().max(b.entries.len())),
+        ) => (u8::from(ak == bk && av == bv && a == b), a.raw_entries_len().max(b.raw_entries_len())),
         _ => (0, 0),
     };
     if work > 0 {
@@ -2182,6 +2497,53 @@ mod table_tests {
         assert_eq!(p1.at(0).unwrap().0, &(600, 6000));
         assert_eq!(p1.at(424).unwrap().0, &(2000, 42));
     }
+
+    #[test]
+    fn multi_table_flat1x2_insert_remove_and_spill_parity() {
+        use super::{MultiTable, SmallSlots};
+
+        let mut mt = MultiTable::new_flat1x2();
+        assert!(mt.is_flat1x2());
+        for i in 0u64..8 {
+            mt.flat1x2[i as usize] = [100 + i, i * 10, i * 100];
+            mt.flat1x2_len = (i + 1) as u8;
+        }
+        assert_eq!(mt.len(), 8);
+        assert_eq!(mt.get_1x2(103), Some([30, 300]));
+        assert_eq!(mt.get(&[107]), Some(&[70u64, 700u64][..]));
+        assert_eq!(mt.at(2).unwrap().0, (&[102u64][..], &[20u64, 200u64][..]));
+
+        // Remove middle entry preserving insertion order
+        let (removed, _) = mt.remove(&[103]).expect("remove existing key");
+        assert_eq!(removed.as_slice(), &[30, 300]);
+        assert_eq!(mt.len(), 7);
+        assert_eq!(mt.get_1x2(103), None);
+        assert_eq!(mt.at(3).unwrap().0, (&[104u64][..], &[40u64, 400u64][..]));
+
+        // Spill from flat1x2 to OrderedTable and insert 9th+ entries
+        let mut heap_bytes = 7 * 24;
+        assert!(mt.spill_to_table(&mut heap_bytes, 64 * 1024));
+        assert!(!mt.is_flat1x2());
+        assert_eq!(mt.len(), 7);
+        assert_eq!(mt.get_1x2(104), Some([40, 400]));
+        for i in 8u64..12 {
+            assert!(mt.table.reserve_slots(mt.table.len() + 1, 4, &mut heap_bytes, 64 * 1024));
+            mt.table.push_new_unchecked(SmallSlots::from_slice(&[100 + i]), SmallSlots::from_slice(&[i * 10, i * 100]));
+        }
+        assert_eq!(mt.len(), 11);
+        assert_eq!(mt.get_1x2(111), Some([110, 1100]));
+
+        // Equality between flat1x2 and general table with same entries
+        let mut a = MultiTable::new_flat1x2();
+        let mut b = MultiTable::new_general();
+        for i in 0u64..3 {
+            a.flat1x2[i as usize] = [i + 1, i + 10, i + 20];
+            a.flat1x2_len = (i + 1) as u8;
+            b.table.insert(SmallSlots::from_slice(&[i + 1]), SmallSlots::from_slice(&[i + 10, i + 20]));
+        }
+        assert!(a == b);
+        assert!(b == a);
+    }
 }
 
 const MAX_POOLED_MAPS: usize = 64;
@@ -2189,7 +2551,7 @@ const MAX_POOLED_MAPS: usize = 64;
 type MapPoolBufs = (
     Vec<JitMap>,
     Vec<ScalarMapHeader>,
-    Option<Arc<OrderedTable<SmallSlots, SmallSlots>>>,
+    Option<Arc<MultiTable>>,
 );
 
 thread_local! {
@@ -2212,7 +2574,7 @@ pub(super) fn take_pooled_maps() -> MapPoolBufs {
 pub(super) fn recycle_maps(
     maps: &mut Vec<JitMap>,
     headers: &mut Vec<ScalarMapHeader>,
-    recycled_multi: &mut Option<Arc<OrderedTable<SmallSlots, SmallSlots>>>,
+    recycled_multi: &mut Option<Arc<MultiTable>>,
 ) {
     let mut spare = recycled_multi.take();
     if spare.is_none() {

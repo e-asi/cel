@@ -469,10 +469,11 @@ pub(crate) struct FlatJitPayload {
     pub(crate) texts: [FlatText; FLAT_MAX_TEXTS],
 }
 
+const FLAT_POOL_CAP: usize = 256;
+
 thread_local! {
     static FLAT_POOL: std::cell::RefCell<Vec<Box<FlatJitPayload>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-const FLAT_POOL_CAP: usize = 64;
 
 impl FlatJitPayload {
     #[inline]
@@ -603,30 +604,53 @@ impl FlatJitPayload {
                     return None;
                 }
                 let mut boxed = Self::take_pooled(desc);
-                let mut cursor = 0usize;
                 let mut texts_len = 0u8;
-                for (k, v) in entries.iter() {
-                    if k.len() != 1 || v.len() != vs {
-                        boxed.texts_len = texts_len;
-                        boxed.recycle();
-                        return None;
+                if vs == 2 && entries.is_flat1x2() {
+                    let mut cursor = 0usize;
+                    for e in &entries.flat1x2[..mlen] {
+                        boxed.words[cursor] = e[0];
+                        boxed.words[cursor + 1] = e[1];
+                        boxed.words[cursor + 2] = e[2];
+                        if !matches!(walk, FlatShapeWalk::NoTexts) {
+                            if walk.extract_texts(
+                                ctx,
+                                &mut boxed.words[..total_words],
+                                cursor + 1,
+                                &mut boxed.texts,
+                                &mut texts_len,
+                            ).is_none() {
+                                boxed.texts_len = texts_len;
+                                boxed.recycle();
+                                return None;
+                            }
+                        }
+                        cursor += 3;
                     }
-                    boxed.words[cursor] = k[0];
-                    boxed.words[cursor + 1..cursor + stride].copy_from_slice(v);
-                    if !matches!(walk, FlatShapeWalk::NoTexts) {
-                        if walk.extract_texts(
-                            ctx,
-                            &mut boxed.words[..total_words],
-                            cursor + 1,
-                            &mut boxed.texts,
-                            &mut texts_len,
-                        ).is_none() {
+                } else {
+                    let mut cursor = 0usize;
+                    for (k, v) in entries.iter() {
+                        if k.len() != 1 || v.len() != vs {
                             boxed.texts_len = texts_len;
                             boxed.recycle();
                             return None;
                         }
+                        boxed.words[cursor] = k[0];
+                        boxed.words[cursor + 1..cursor + stride].copy_from_slice(v);
+                        if !matches!(walk, FlatShapeWalk::NoTexts) {
+                            if walk.extract_texts(
+                                ctx,
+                                &mut boxed.words[..total_words],
+                                cursor + 1,
+                                &mut boxed.texts,
+                                &mut texts_len,
+                            ).is_none() {
+                                boxed.texts_len = texts_len;
+                                boxed.recycle();
+                                return None;
+                            }
+                        }
+                        cursor += stride;
                     }
-                    cursor += stride;
                 }
                 boxed.kind = FlatKind::Map {
                     val_slots: *val_slots,

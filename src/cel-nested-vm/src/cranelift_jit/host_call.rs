@@ -2500,6 +2500,9 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         dst.copy_from_slice(src);
         return 0;
     }
+    if let Target::DirectSend { .. } = &call.target {
+        return execute(ctx, call).err().unwrap_or(0);
+    }
     if let Target::TablePoint { fast, .. } = call.target {
         if let Some(status) = try_fast_table_point(ctx, fast) {
             return status;

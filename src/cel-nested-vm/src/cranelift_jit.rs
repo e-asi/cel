@@ -148,7 +148,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) map_scalar_headers: Vec<map::ScalarMapHeader>,
     pub(in crate::cranelift_jit) map_scalar_headers_ptr: *const map::ScalarMapHeader,
-    pub(in crate::cranelift_jit) recycled_multi_map: Option<std::sync::Arc<map::OrderedTable<map::SmallSlots, map::SmallSlots>>>,
+    pub(in crate::cranelift_jit) recycled_multi_map: Option<std::sync::Arc<map::MultiTable>>,
     pub(in crate::cranelift_jit) recycled_vec: Option<ArenaVec<u64>>,
     pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
     pub(in crate::cranelift_jit) heap_inline_ptr: *mut [u64; 4],
@@ -1027,8 +1027,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
                 }
                 map::JitMap::Multi { entries, .. } => std::sync::Arc::get_mut(entries)
                     .expect("budgeted_clone returns unique Rc")
-                    .entries.iter_mut().flatten()
-                    .all(|(_, value)| deep_clone_slots(ctx, v_shape, value)),
+                    .for_each_val_mut(|value| deep_clone_slots(ctx, v_shape, value)),
                 map::JitMap::ScalarPersistent { .. } => true,
                 map::JitMap::Host { .. } => unreachable!("budgeted_clone materializes Host maps"),
             };
@@ -1217,8 +1216,7 @@ pub(in crate::cranelift_jit) fn deep_clone_map_values(
         }
         map::JitMap::Multi { entries, .. } => Arc::get_mut(entries)
             .expect("budgeted_clone returns unique Arc")
-            .entries.iter_mut().flatten()
-            .all(|(_, value)| deep_clone_slots(ctx, plan, value)),
+            .for_each_val_mut(|value| deep_clone_slots(ctx, plan, value)),
         map::JitMap::ScalarPersistent { .. } | map::JitMap::Host { .. } => true,
     }
 }
@@ -1749,7 +1747,7 @@ pub(crate) struct CompiledProgram {
 }
 
 fn scan_shape_pools(shape: &ValueShape, bin: &mut bool, vec: &mut bool, map: &mut bool, heap: &mut bool) {
-    if !*heap && shape.contains_heap() {
+    if !*heap && is_heap_carrier(shape) {
         *heap = true;
     }
     match shape {
@@ -2763,22 +2761,39 @@ impl CompiledProgram {
                             let vs = val_slots as usize;
                             let stride = 1 + vs;
                             let owned_words = 2usize.saturating_add(vs);
+                            let use_flat1x2 = vs == 2 && (len as usize) <= 8;
                             let reused_in_place = if ctx.maps.len() == 1 {
                                 if let map::JitMap::Multi { key_slots: 1, val_slots: mvs, entries, .. } = &mut ctx.maps[0] {
                                     if *mvs == vs {
-                                        let table = Arc::make_mut(entries);
-                                        table.clear_keep_cap();
-                                        let ok = table.reserve_slots(len as usize, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes);
-                                        if ok {
-                                            for chunk in pwords.chunks_exact(stride) {
-                                                table.insert(
-                                                    map::SmallSlots::from_slice(&chunk[..1]),
-                                                    map::SmallSlots::from_slice(&chunk[1..]),
-                                                );
+                                        let mt = Arc::make_mut(entries);
+                                        if use_flat1x2 {
+                                            let cost = (len as usize).saturating_mul(24);
+                                            if cost <= ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                                                ctx.heap_bytes += cost;
+                                                mt.set_mode(true);
+                                                for (i, chunk) in pwords.chunks_exact(3).enumerate() {
+                                                    mt.flat1x2[i] = [chunk[0], chunk[1], chunk[2]];
+                                                }
+                                                mt.flat1x2_len = len as u8;
+                                                ctx.arg_slots[state_slots] = 0;
+                                                Some(true)
+                                            } else {
+                                                Some(false)
                                             }
-                                            ctx.arg_slots[state_slots] = 0;
+                                        } else {
+                                            mt.set_mode(false);
+                                            let ok = mt.table.reserve_slots(len as usize, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes);
+                                            if ok {
+                                                for chunk in pwords.chunks_exact(stride) {
+                                                    mt.table.push_new_unchecked(
+                                                        map::SmallSlots::from_slice(&chunk[..1]),
+                                                        map::SmallSlots::from_slice(&chunk[1..]),
+                                                    );
+                                                }
+                                                ctx.arg_slots[state_slots] = 0;
+                                            }
+                                            Some(ok)
                                         }
-                                        Some(ok)
                                     } else {
                                         None
                                     }
@@ -2796,16 +2811,36 @@ impl CompiledProgram {
                                 let mut arc_table = ctx
                                     .recycled_multi_map
                                     .take()
-                                    .unwrap_or_else(|| Arc::new(map::OrderedTable::new()));
-                                let table = Arc::make_mut(&mut arc_table);
-                                table.clear_keep_cap();
-                                if table.reserve_slots(len as usize, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
-                                    for chunk in pwords.chunks_exact(stride) {
-                                        table.insert(
-                                            map::SmallSlots::from_slice(&chunk[..1]),
-                                            map::SmallSlots::from_slice(&chunk[1..]),
-                                        );
+                                    .unwrap_or_else(|| Arc::new(if use_flat1x2 { map::MultiTable::new_flat1x2() } else { map::MultiTable::new_general() }));
+                                let mt = Arc::make_mut(&mut arc_table);
+                                let ok = if use_flat1x2 {
+                                    let cost = (len as usize).saturating_mul(24);
+                                    if cost <= ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                                        ctx.heap_bytes += cost;
+                                        mt.set_mode(true);
+                                        for (i, chunk) in pwords.chunks_exact(3).enumerate() {
+                                            mt.flat1x2[i] = [chunk[0], chunk[1], chunk[2]];
+                                        }
+                                        mt.flat1x2_len = len as u8;
+                                        true
+                                    } else {
+                                        false
                                     }
+                                } else {
+                                    mt.set_mode(false);
+                                    if mt.table.reserve_slots(len as usize, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                                        for chunk in pwords.chunks_exact(stride) {
+                                            mt.table.push_new_unchecked(
+                                                map::SmallSlots::from_slice(&chunk[..1]),
+                                                map::SmallSlots::from_slice(&chunk[1..]),
+                                            );
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if ok {
                                     let val_shape_id = if let Some(plan) = &hm.val_clone_plan {
                                         if ctx.runtime_clone_plans.is_empty() {
                                             ctx.runtime_clone_plans.push(Arc::clone(plan));
@@ -2855,7 +2890,9 @@ impl CompiledProgram {
 
             let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
             ctx.sync_text_fast();
-            ctx.sync_pure_heap_bytes();
+            if self.uses_heap_cells {
+                ctx.sync_pure_heap_bytes();
+            }
             ctx.heap_bytes += info.frame_bytes;
 
             if status != 0 || ctx.fault != FAULT_NONE || !ctx.output.is_empty() {
@@ -3799,7 +3836,7 @@ fn materialize_host_map(
             val_slots: v_slots,
             max_len,
             val_shape_id,
-            entries: std::sync::Arc::new(hm),
+            entries: std::sync::Arc::new(map::MultiTable::from_table(hm)),
         })
     }
 }

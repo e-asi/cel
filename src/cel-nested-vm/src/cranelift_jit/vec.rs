@@ -433,7 +433,16 @@ pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64)
     let len = ctx.vec_headers[idx].len as usize;
     let slots = vector.elem_slots;
     let next_len = len + 1;
-    if len < vector.capacity && slots <= vector.data.capacity() - vector.data.len() {
+    if slots <= vector.data.capacity() - vector.data.len() {
+        if next_len > vector.capacity {
+            let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
+            vector.capacity = capacity;
+            let cap = fast_cap(vector);
+            ctx.vec_caps[idx] = cap;
+        }
         unsafe { append_reserved_slots(&mut vector.data, &ctx.vec_tmp, slots); }
         ctx.vec_headers[idx].len = next_len as u64;
         return next_len as u64;

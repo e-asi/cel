@@ -1058,7 +1058,7 @@ impl Actor{
   };
   let hot=self.hot_state.as_mut().unwrap();
   let (processed,mut stats,leftover)=pj.compiled.run_direct_flat_batch(
-   &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),64,next_payload,
+   &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),256,next_payload,
   )?;
   hot.dirty=true;
   if self.plan.retain_scalar_state{
