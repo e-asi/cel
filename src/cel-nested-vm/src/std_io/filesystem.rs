@@ -146,7 +146,7 @@ pub(super) fn run(
 /// Per-driver handles avoid sharing open positions between independent VMs.
 #[derive(Default)]
 pub(super) struct Files {
-    entries: Mutex<HashMap<u64, Arc<Mutex<std::io::BufReader<cap_std::fs::File>>>>>,
+    entries: std::sync::RwLock<HashMap<u64, Arc<Mutex<std::io::BufReader<cap_std::fs::File>>>>>,
 }
 
 pub(super) fn is_stream_op(op: &str) -> bool {
@@ -182,7 +182,6 @@ impl Files {
             if dir.metadata(path).is_ok_and(|m| !m.is_file()) {
                 return Err(input("expected regular file"));
             }
-            let mut entries = lock(&self.entries);
             let file = dir.open_with(path, &options)?;
             if !file.metadata()?.is_file() {
                 return Err(input("expected regular file"));
@@ -191,16 +190,28 @@ impl Files {
             let id = NEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| input("file handle space exhausted"))?;
-            entries.insert(id, Arc::new(Mutex::new(std::io::BufReader::new(file))));
+            self.entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, Arc::new(Mutex::new(std::io::BufReader::new(file))));
             return Ok(Value::U64(id));
         }
         let Some(Value::U64(id)) = args.first() else {
             return Err(input("missing file handle"));
         };
         if op == FILE_CLOSE {
-            return Ok(Value::Bool(lock(&self.entries).remove(id).is_some()));
+            return Ok(Value::Bool(
+                self.entries
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id)
+                    .is_some(),
+            ));
         }
-        let entry = lock(&self.entries)
+        let entry = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
             .ok_or_else(|| input("file handle is closed"))?;
@@ -275,7 +286,7 @@ impl Drop for UnpublishedFile {
             if self.store {
                 self.shared.stores.close(id);
             } else {
-                lock(&self.shared.files.entries).remove(&id);
+                self.shared.files.entries.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
             }
         }
     }

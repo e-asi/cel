@@ -7,7 +7,7 @@ pub struct ExportUpdate{pub expected:Binding,pub owner:u64,pub version:u32,pub d
 impl Handle{
  /// Administrative snapshot used to prepare a complete owner directory set.
  pub fn owned_exports(&self,owners:&BTreeSet<u64>)->Vec<(Binding,u64,BTreeSet<u32>)>{
-  lock(&self.shared.exports).values().filter_map(|export|export.owner.filter(|owner|owners.contains(owner)).map(|owner|(export.binding.clone(),owner,export.handlers.clone()))).collect()
+  read_lock(&self.shared.exports).values().filter_map(|export|export.owner.filter(|owner|owners.contains(owner)).map(|owner|(export.binding.clone(),owner,export.handlers.clone()))).collect()
  }
  /// Keep address, owner, wake and group membership. The callback runs under
  /// the export lock and MUST NOT call node APIs. Returning Err leaves the
@@ -25,7 +25,7 @@ impl Handle{
  }
  pub fn update_exports_for_owners_with<T,E>(&self,required:&BTreeSet<u64>,updates:Vec<ExportUpdate>,apply:impl FnOnce()->Result<T,E>)->Result<(Vec<Binding>,T),ExportUpdateError<E>>{
   if required.is_empty()||required.contains(&0){return Err(ExportUpdateError::Directory(Error::Schema));}
-  let mut exports=lock(&self.shared.exports);
+  let mut exports=write_lock(&self.shared.exports);
   if self.is_closed(){return Err(ExportUpdateError::Directory(Error::Closed));}
   let mut seen=std::collections::HashSet::new();let mut names=vec![];
   for update in &updates{

@@ -40,6 +40,8 @@ pub enum Error{Closed,Full,Limit,Protocol,PeerMissing,StaleBinding,UnknownExport
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"remote RPC: {self:?}")}}
 impl std::error::Error for Error{}
 fn lock<T>(value:&Mutex<T>)->MutexGuard<'_,T>{value.lock().unwrap_or_else(|error|error.into_inner())}
+fn read_lock<T>(value:&std::sync::RwLock<T>)->std::sync::RwLockReadGuard<'_,T>{value.read().unwrap_or_else(|error|error.into_inner())}
+fn write_lock<T>(value:&std::sync::RwLock<T>)->std::sync::RwLockWriteGuard<'_,T>{value.write().unwrap_or_else(|error|error.into_inner())}
 fn valid_name(name:&str)->bool{!name.is_empty()&&name.len()<=wire::MAX_NAME_BYTES&&!name.chars().any(char::is_control)}
 struct Bytes{used:Arc<AtomicUsize>,size:usize,budget:usize}
 impl Bytes{
@@ -222,7 +224,7 @@ impl ExportTable{
  fn values(&self)->std::collections::btree_map::Values<'_,String,Export>{self.by_name.values()}
  fn iter(&self)->std::collections::btree_map::Iter<'_,String,Export>{self.by_name.iter()}
 }
-struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:Mutex<ExportTable>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
+struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:std::sync::RwLock<ExportTable>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
  request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,byte_budget:usize,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,pg:Mutex<pg::Source>,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
@@ -299,7 +301,7 @@ impl Incoming{
  /// Recheck after business-queue handoff; an export may have changed schema
  /// since this packet was admitted by the receive thread.
  pub fn export_current(&self)->bool{
-  lock(&self.shared.exports).get_by_addr(&self.binding.address).is_some_and(|export|export.binding==self.binding)
+  read_lock(&self.shared.exports).get_by_addr(&self.binding.address).is_some_and(|export|export.binding==self.binding)
  }
  /// A replacement can only be installed after this exact lease has closed.
  pub fn session_open(&self)->bool{
@@ -402,7 +404,7 @@ impl Endpoint{
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
   let byte_budget=usize::try_from(credit.bytes).unwrap_or(usize::MAX).saturating_mul(peers.len().max(1)).max(BYTE_BUDGET);
-  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:Mutex::new(ExportTable::default()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
+  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:std::sync::RwLock::new(ExportTable::default()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
    request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),byte_budget,monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),pg:Mutex::default(),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
   let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
@@ -482,10 +484,10 @@ impl Handle{
  /// callback on a shared node. Pending work captures this exact callback.
  pub fn with_completion_waker(&self,wake:CompletionWaker)->Self{Self{shared:Arc::clone(&self.shared),wake:Some(wake)}}
  fn callback(&self)->Option<CompletionWaker>{self.wake.clone().or_else(||lock(&self.shared.completion_waker).clone())}
- pub fn unbound_exports(&self)->Vec<Binding>{lock(&self.shared.exports).values().filter(|export|export.owner.is_none()).map(|export|export.binding.clone()).collect()}
+ pub fn unbound_exports(&self)->Vec<Binding>{read_lock(&self.shared.exports).values().filter(|export|export.owner.is_none()).map(|export|export.binding.clone()).collect()}
  pub fn bind_export_context(&self,address:RemoteActor,owner:u64)->Result<(),Error>{
   if owner==0{return Err(Error::Protocol);}
-  let mut exports=lock(&self.shared.exports);let export=exports.get_by_addr_mut(&address).ok_or(Error::UnknownExport)?;
+  let mut exports=write_lock(&self.shared.exports);let export=exports.get_by_addr_mut(&address).ok_or(Error::UnknownExport)?;
   if export.owner.is_some_and(|old|old!=owner){return Err(Error::Full);}
   export.owner=Some(owner);export.wake=self.callback();let wake=export.wake.clone();drop(exports);
   monitor::bind_waker(&self.shared,address,wake);Ok(())
@@ -527,7 +529,7 @@ impl Handle{
  pub fn publish(&self,name:&str,actor:u128,version:u32,directory:[u8;32],handlers:BTreeSet<u32>)->Result<RemoteActor,Error>{
   static NEXT:AtomicU64=AtomicU64::new(1);
   if !valid_name(name)||actor==0||actor==wire::CONTROL_TYPE||version==0||handlers.is_empty()||handlers.contains(&0){return Err(Error::Protocol);}
-  let mut exports=lock(&self.shared.exports);if self.is_closed(){return Err(Error::Closed);}
+  let mut exports=write_lock(&self.shared.exports);if self.is_closed(){return Err(Error::Closed);}
 if exports.contains_key(name){return Err(Error::Full);}
   let slot=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Limit)?;
   let address=RemoteActor{slot,generation:1,owner:self.shared.local.id,owner_epoch:self.shared.local.incarnation};
@@ -589,7 +591,7 @@ if exports.contains_key(name){return Err(Error::Full);}
   Ok(Pending{shared:Arc::clone(&self.shared),reference,receiver,at,alive,reactor:target.reactor})
  }
  pub fn close(&self){
-  if self.shared.closed.swap(true,Ordering::AcqRel){return;}lock(&self.shared.exports).clear();
+  if self.shared.closed.swap(true,Ordering::AcqRel){return;}write_lock(&self.shared.exports).clear();
   for inbox in &self.shared.incoming{inbox.close();}
   for reactor in &self.shared.reactors{reactor.wake();}
   for(name,peer) in &self.shared.peers{let id=lock(&peer.state).lease.connection_id();health::close_peer(&self.shared,name,id,DownReason::Shutdown);peer.changed.notify_all();}

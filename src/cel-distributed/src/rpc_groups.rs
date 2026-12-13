@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub(super) struct Book{members:BTreeMap<String,HashSet<RemoteActor>>}
 pub(super) fn forget(shared:&Shared,address:RemoteActor){let mut book=lock(&shared.groups);book.members.retain(|_,members|{members.remove(&address);!members.is_empty()});}
 fn mutate(shared:&Shared,name:&str,binding:&Binding,join:bool)->Result<bool,Error>{
- if !valid_name(name){return Err(Error::Protocol);}let exports=lock(&shared.exports);
+ if !valid_name(name){return Err(Error::Protocol);}let exports=read_lock(&shared.exports);
  let export=exports.get_by_addr(&binding.address).ok_or(Error::UnknownExport)?;
  if export.binding.actor_type!=binding.actor_type||export.binding.version!=binding.version||export.binding.directory!=binding.directory{return Err(Error::Schema);}
  let mut book=lock(&shared.groups);
@@ -21,7 +21,7 @@ fn mutate(shared:&Shared,name:&str,binding:&Binding,join:bool)->Result<bool,Erro
  book.members.entry(name.into()).or_default().insert(binding.address);Ok(true)
 }
 fn snapshot(shared:&Shared,name:&str,actor:u128,version:u32,directory:[u8;32])->Vec<Binding>{
- let exports=lock(&shared.exports);let book=lock(&shared.groups);let Some(members)=book.members.get(name)else{return vec![]};
+ let exports=read_lock(&shared.exports);let book=lock(&shared.groups);let Some(members)=book.members.get(name)else{return vec![]};
  let mut found=exports.values().filter(|export|members.contains(&export.binding.address)&&export.binding.actor_type==actor&&export.binding.version==version&&export.binding.directory==directory)
   .map(|export|export.binding.clone()).collect::<Vec<_>>();found.sort_by_key(|binding|(binding.address.slot,binding.address.generation));found
 }

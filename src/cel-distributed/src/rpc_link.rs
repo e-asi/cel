@@ -11,7 +11,7 @@ pub(super) fn publish(remote:&mut Remote,reason:MonitorReason,wakes:&mut Vec<Com
 }
 impl Handle{
  pub fn unpublish_address(&self,address:RemoteActor,reason:RemoteExit){
-  let name=lock(&self.shared.exports).name_by_addr(&address).cloned();
+  let name=read_lock(&self.shared.exports).name_by_addr(&address).cloned();
   if let Some(name)=name{self.remove_export(&name,Some(address),reason);}
  }
  /// The embedding supplies its real observer Actor slot, never caller text.
@@ -20,7 +20,7 @@ impl Handle{
   let observer=RemoteActor{slot:observer_slot,generation:1,owner:self.shared.local.id,owner_epoch:self.shared.local.incarnation};
   self.make_monitor(&binding.peer,Some(binding),timeout,Some(observer))
  }
- pub fn exported_bindings(&self)->Vec<Binding>{lock(&self.shared.exports).values().map(|export|export.binding.clone()).collect()}
+ pub fn exported_bindings(&self)->Vec<Binding>{read_lock(&self.shared.exports).values().map(|export|export.binding.clone()).collect()}
  /// Poll only exports owned by this embedding; claim custody survives
  /// delivery pressure and can be restored by dropping the claim.
  pub fn try_claim_link_exit(&self,recipient:RemoteActor)->Result<Option<MonitorClaim>,Error>{

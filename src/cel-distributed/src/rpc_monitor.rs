@@ -109,7 +109,7 @@ impl Handle{
   self.remove_export(name,None,reason)
  }
  fn remove_export(&self,name:&str,expected:Option<RemoteActor>,reason:RemoteExit){
-  let mut exports=lock(&self.shared.exports);
+  let mut exports=write_lock(&self.shared.exports);
   if expected.is_some_and(|address|exports.get(name).is_none_or(|export|export.binding.address!=address)){return;}
   let Some(export)=exports.remove(name) else{return};
   groups::forget(&self.shared,export.binding.address);
@@ -148,7 +148,7 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
  let mut wakes=vec![];
  if matches!(packet.kind,Kind::Watch|Kind::Unwatch|Kind::Link|Kind::Unlink|Kind::LinkExit){
   if packet.route.owner!=shared.local.id||packet.route.owner_epoch!=shared.local.incarnation{return Err(Error::Protocol);}
-  let exports=lock(&shared.exports);let mut book=lock(&shared.monitors);let key=(name.clone(),session,packet.reference);
+  let exports=read_lock(&shared.exports);let mut book=lock(&shared.monitors);let key=(name.clone(),session,packet.reference);
   if let Some(old)=book.remote.get(&key){
    if !matches(&old.packet,&packet){return Err(Error::Protocol);}
    let valid=match packet.kind{

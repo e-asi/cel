@@ -8,11 +8,17 @@ mod http_fields;
 mod ws;
 mod udp;
 
-type Resources = Arc<Mutex<BTreeMap<u64, Entry>>>;
+type Resources = Arc<std::sync::RwLock<BTreeMap<u64, Entry>>>;
+fn read_table(table: &Resources) -> std::sync::RwLockReadGuard<'_, BTreeMap<u64, Entry>> {
+    table.read().unwrap_or_else(|e| e.into_inner())
+}
+fn write_table(table: &Resources) -> std::sync::RwLockWriteGuard<'_, BTreeMap<u64, Entry>> {
+    table.write().unwrap_or_else(|e| e.into_inner())
+}
 /// Close the selected handles and their accepted request streams. Accepted
 /// connections have their own lifetime independent of the listener.
 fn retire_entries(table: &Resources, predicate: impl Fn(u64, &Entry) -> bool) {
-    let mut table = lock(table);
+    let mut table = write_table(table);
     let retired: std::collections::HashSet<_> = table
         .iter()
         .filter_map(|(&id, e)| predicate(id, e).then_some(id))
@@ -64,7 +70,7 @@ impl Context {
         self.bytes
     }
     fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Result<Value, String> {
-        let mut table = lock(&self.table);
+        let mut table = write_table(&self.table);
         let slot = self.slots.acquire().map_err(|e| e.to_string())?;
         if self.parent.is_some_and(|id| !table.contains_key(&id)) {
             return Err("parent session closed".into());
@@ -90,14 +96,14 @@ impl Context {
         Ok(Value::U64(id))
     }
     fn get<T: Any + Send + Sync>(&self, id: u64) -> Result<Arc<T>, String> {
-        lock(&self.table)
+        read_table(&self.table)
             .get(&id)
             .filter(|entry| entry.module == self.module && (!self.owner_only || self.owns(entry)))
             .and_then(|entry| entry.payload.clone().downcast::<T>().ok())
             .ok_or_else(|| "unknown protocol handle or incorrect handle kind".into())
     }
     fn close(&self, id: u64) -> Result<bool, String> {
-        let mut table = lock(&self.table);
+        let mut table = write_table(&self.table);
         let Some(entry) = table.get(&id).filter(|entry| entry.module == self.module) else {
             return Ok(false);
         };
@@ -161,11 +167,11 @@ impl Driver {
     }
     pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
         use std::ops::Bound::{Excluded,Unbounded};
-        Some(self.table.try_lock().ok()?.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|(&id,e)|
+        Some(self.table.try_read().ok()?.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|(&id,e)|
             ObserverResource::Port{id,owner:e.owner.as_ref().map(|o|o.actor_id),protocol:e.module,parent:e.parent}).collect())
     }
     pub(super) fn len(&self) -> usize {
-        lock(&self.table).len()
+        read_table(&self.table).len()
     }
     pub(super) fn retire(&self, actor: u64) {
         retire_entries(&self.table, |_, e| {
@@ -175,7 +181,7 @@ impl Driver {
     pub(super) fn adopt(&self, source: u64, owner: SocketOwner) -> Context {
         let owner = Arc::new(owner);
         let mut adopted = Vec::new();
-        for (&id, entry) in lock(&self.table).iter_mut() {
+        for (&id, entry) in write_table(&self.table).iter_mut() {
             if entry
                 .owner
                 .as_ref()
@@ -254,7 +260,7 @@ impl Driver {
             owner_only,
         };
         let (watched, cancel_handle) = match args.first() {
-            Some(Value::U64(id)) if op != "close" => lock(&self.table)
+            Some(Value::U64(id)) if op != "close" => read_table(&self.table)
                 .get(id)
                 .filter(|entry| entry.module == module && (!owner_only || cx.owns(entry)))
                 .map_or((None, None), |entry| {
@@ -367,7 +373,7 @@ impl Drop for Driver {
             p.task.abort();
             p.job.effect.cancel_wait();
         }
-        lock(&self.table).clear();
+        write_table(&self.table).clear();
     }
 }
 

@@ -312,7 +312,7 @@ fn receive_packet(shared:&Arc<Shared>,name:&NodeName,peer:&Peer,session:u64,pack
   let mut reply=packet.header();reply.kind=Kind::Reply;reply.ttl=0;reply.body=body;
   return enqueue_credited(shared,name,session,&reply,None,None,Some(credit));
  }
- let exports=lock(&shared.exports);
+ let exports=read_lock(&shared.exports);
  if packet.kind==Kind::Lookup{
   if packet.route!=control(&shared.local){return Err(Error::Protocol);}
   if let Some(export)=exports.get(&packet.name){
