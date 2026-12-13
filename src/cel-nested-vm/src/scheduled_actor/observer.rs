@@ -224,15 +224,19 @@ impl Handle {
     ) -> Option<((usize, usize, usize, u64, u64), Vec<ChildInfo>)> {
         let owner = self.0.upgrade()?;
         let life = owner.life.try_read().ok()?;
+        let (groups, children, names, restarts, exits) = life.observer_counts();
+        let exits = exits.saturating_add(owner.direct_exits.load(std::sync::atomic::Ordering::Relaxed));
         Some((
-            life.observer_counts(),
+            (groups, children, names, restarts, exits),
             life.observer_children(after, limit.min(65)),
         ))
     }
     pub fn lifecycle_summary(&self) -> Option<LifecycleSummary> {
         let owner = self.0.upgrade()?;
         let life = owner.life.try_read().ok()?;
-        Some(life.observer_lifecycle_summary())
+        let mut summary = life.observer_lifecycle_summary();
+        summary.exits = summary.exits.saturating_add(owner.direct_exits.load(std::sync::atomic::Ordering::Relaxed));
+        Some(summary)
     }
     pub fn registered_names(
         &self,

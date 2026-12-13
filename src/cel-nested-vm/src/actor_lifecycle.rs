@@ -176,8 +176,9 @@ impl Owner{
   if abnormal{actor.stop_with_reason(ExitReason::failed(format!("remote link {}: {} / {}",event.peer.name,event.reason.kind(),event.reason.name())));}
   false
  }
+ fn mark_actor_lifecycle(&self,id:u64){if let Some(actor)=self.directory.get(id){actor.mark_lifecycle();}}
  pub(crate) fn lifecycle_stats(&self)->LifecycleStats{
-  let _actors=self.read_actors();let life=self.read_life();LifecycleStats{actors:self.directory.len(),monitors:life.monitors.len(),links:life.links.len(),children:life.children.len(),supervisors:life.groups.len(),starting:life.starts.len(),backoff:life.children.values().filter(|child|child.phase==Phase::Backoff).count(),names:life.names.len(),exit_signals:life.traps.values().map(|trap|trap.signals.len()).sum(),restarts:life.restarts,restart_batches:life.restart_batches,exits:life.exits}
+  let _actors=self.read_actors();let life=self.read_life();LifecycleStats{actors:self.directory.len(),monitors:life.monitors.len(),links:life.links.len(),children:life.children.len(),supervisors:life.groups.len(),starting:life.starts.len(),backoff:life.children.values().filter(|child|child.phase==Phase::Backoff).count(),names:life.names.len(),exit_signals:life.traps.values().map(|trap|trap.signals.len()).sum(),restarts:life.restarts,restart_batches:life.restart_batches,exits:life.exits.saturating_add(self.direct_exits.load(Ordering::Relaxed))}
  }
  pub(crate) fn configure_supervision(&self,parent:u64,strategy:RestartStrategy,limit:u64,window:u64)->Result<(),Fault>{
   validate_intensity(limit,window)?;let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
@@ -186,6 +187,7 @@ impl Owner{
    return if group.strategy==strategy&&group.limit==limit as usize&&group.window==Duration::from_millis(window){Ok(())}else{Err(invalid("supervision configuration is fixed for the parent lifetime"))};
   }
   if life.children.values().any(|child|child.parent==parent){return Err(invalid("configure supervision before adding children"));}
+  self.mark_actor_lifecycle(parent);
   life.groups.insert(parent,Group{strategy,limit:limit as usize,window:Duration::from_millis(window),history:VecDeque::new(),backoff:None,failures:0,stable_since:None});Ok(())
  }
  pub(crate) fn supervision_info(&self,parent:u64)->Result<Value,Fault>{
@@ -203,11 +205,13 @@ impl Owner{
  pub(crate) fn trap_exit(&self,caller:u64,enabled:bool)->Result<bool,Fault>{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
+  self.mark_actor_lifecycle(caller);
   let trap=life.traps.entry(caller).or_default();let old=trap.enabled;trap.enabled=enabled;Ok(old)
  }
  pub(crate) fn claim_exit(&self,caller:u64)->Result<(),Fault>{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
+  self.mark_actor_lifecycle(caller);
   let trap=life.traps.entry(caller).or_default();if trap.waiting{return Err(invalid("Actor already has an exit-signal waiter"));}trap.waiting=true;Ok(())
  }
  pub(crate) fn poll_exit(&self,caller:u64)->Result<Option<ExitSignal>,Fault>{
@@ -223,7 +227,9 @@ impl Owner{
   if remove{
    if life.names.get(name)!=Some(&(target,actor_type)){return Ok(false);}life.names.remove(name);return Ok(true);
   }
-  if !self.directory.get(target).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed()){return Err(invalid("cannot register a stale ActorRef"));}
+  let Some(actor)=self.directory.get(target) else{return Err(invalid("cannot register a stale ActorRef"));};
+  actor.mark_lifecycle();
+  if actor.actor_type!=actor_type||actor.is_closed(){return Err(invalid("cannot register a stale ActorRef"));}
   if life.names.contains_key(name){return Ok(false);}
   life.names.insert(name.into(),(target,actor_type));Ok(true)
  }
@@ -233,9 +239,10 @@ impl Owner{
  }
  pub(crate) fn monitor(&self,observer:u64,target:u64,actor_type:u128)->Result<u64,Fault>{
   let actors=self.read_actors();if !active(self,&actors,observer){return Err(Fault::Cancelled);}
+  self.mark_actor_lifecycle(observer);
   let event=match self.directory.get(target){
    Some(actor) if actor.actor_type!=actor_type=>return Err(invalid("monitor target Actor type mismatch")),
-   Some(actor)=>actor.exit_reason(),None=>Some(ExitReason::NoProcess),
+   Some(actor)=>{actor.mark_lifecycle();actor.exit_reason()},None=>Some(ExitReason::NoProcess),
   };
   let id=fresh()?;self.write_life().monitors.insert(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
  }
@@ -263,8 +270,10 @@ impl Owner{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   if self.directory.get(target).is_some_and(|actor|actor.actor_type!=actor_type){return Err(invalid("link target Actor type mismatch"));}
   if remove{return Ok(self.write_life().links.remove(&pair(caller,target)));}
-  let target_live=self.directory.get(target).is_some_and(|actor|actor.actor_type==actor_type&&!actor.is_closed());
-  if !target_live{return Err(invalid("cannot link a stale ActorRef"));}
+  let Some(target_actor)=self.directory.get(target) else{return Err(invalid("cannot link a stale ActorRef"));};
+  self.mark_actor_lifecycle(caller);
+  target_actor.mark_lifecycle();
+  if target_actor.actor_type!=actor_type||target_actor.is_closed(){return Err(invalid("cannot link a stale ActorRef"));}
   if caller==target{return Ok(false);}
   let mut life=self.write_life();
   let key=pair(caller,target);if life.links.contains(&key){return Ok(false);}
@@ -281,6 +290,7 @@ impl Owner{
  pub(crate) fn drain_supervision(&self,parent:u64)->Result<bool,Fault>{
   let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
+  self.mark_actor_lifecycle(parent);
   let changed=life.draining.insert(parent);
   if let Some(batch)=life.pending.remove(&parent){for key in batch.replace{if let Some(child)=life.children.get_mut(&key){child.phase=Phase::Stopped;child.last_error="supervisor is draining".into();}}}
   let starting=life.children.iter().filter(|(_,child)|child.parent==parent&&child.phase==Phase::Starting).map(|(key,child)|(*key,child.current)).collect::<Vec<_>>();
@@ -297,6 +307,8 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   startup::validate_arguments(&life,start.as_ref())?;context=startup::inherit_context(startup::supervision_context(&life,parent,context),None);
   let actor=self.build_actor(Arc::clone(&plan),Arc::clone(&image),capacity,true,true).map_err(|e|invalid(format!("supervised spawn: {e:?}")))?;
   let initializing=start.is_some();if initializing{actor.gate_startup();}
+  self.mark_actor_lifecycle(parent);
+  actor.mark_lifecycle();
   let id=fresh()?;let actor_type=actor.actor_type;let current=Some(actor.id);if !self.publish_actor_bounded(&actor){return Err(invalid("supervised child capacity reached"));}
   life.children.insert(id,Child{parent,actor_type,current,plan,image,capacity,policy,limit:limit as usize,window:Duration::from_millis(window),history:VecDeque::new(),start,context,
    phase:if initializing{Phase::Starting}else{Phase::Ready},failures:0,last_error:String::new()});
@@ -331,6 +343,7 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   let child=&life.children[&id];
   let actor=self.build_actor(Arc::clone(&child.plan),Arc::clone(&child.image),child.capacity,true,true).map_err(|error|invalid(format!("manual child restart: {error:?}")))?;
   let initializing=child.start.is_some()||!life.retiring.is_empty();if initializing{actor.gate_startup();}
+  actor.mark_lifecycle();
   let replacement=actor.id;if !self.publish_actor_bounded(&actor){return Err(invalid("supervisor replacement capacity reached"));}
   let now=Instant::now();let child=life.children.get_mut(&id).unwrap();child.current=Some(replacement);child.history.push_back(now);
   child.context=context;child.phase=if initializing{Phase::Starting}else{Phase::Ready};if let Some(group)=life.groups.get_mut(&parent){group.history.push_back(now);}

@@ -167,7 +167,7 @@ pub(super) fn process_due(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,r
   if !active(owner,actors,parent){retired.extend(staged.into_iter().map(|(_,actor)|actor));continue;}
   let now=Instant::now();let count=staged.len();let mut initializing=Vec::new();
   for (key,actor) in staged{let child=life.children.get_mut(&key).unwrap();child.current=Some(actor.id);child.history.push_back(now);child.context=exit_context(batch.context.clone(),&child.context);child.context.cancel=None;
-   child.phase=if child.start.is_some(){initializing.push(key);Phase::Starting}else{Phase::Ready};owner.publish_actor(&actor);}
+   child.phase=if child.start.is_some(){initializing.push(key);Phase::Starting}else{Phase::Ready};actor.mark_lifecycle();owner.publish_actor(&actor);}
   if let Some(group)=life.groups.get_mut(&parent){group.history.extend(std::iter::repeat_n(now,count));}
   life.restarts=life.restarts.saturating_add(count as u64);life.restart_batches=life.restart_batches.saturating_add(1);
   for key in initializing{launch(owner,actors,life,key);}

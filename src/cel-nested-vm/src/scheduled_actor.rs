@@ -227,7 +227,7 @@ pub(crate) struct Owner{
  actors:std::sync::RwLock<ActorsState>,life:std::sync::RwLock<lifecycle::Lifecycle>,scoped:Mutex<BTreeMap<u64,(u64,Weak<AtomicBool>)>>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timer:Mutex<Option<TimerDriver>>,config:Config,defaults:Arc<Options>,
  io:Mutex<Option<crate::std_io::Driver>>,
- local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,closed_atomic:AtomicBool,gate:Arc<release::Gate>,
+ local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,direct_exits:AtomicU64,closed_atomic:AtomicBool,gate:Arc<release::Gate>,
 }
 impl Owner{
  #[inline]
@@ -262,6 +262,7 @@ impl Owner{
   self.concurrent.finish();
  }
  pub(crate) fn domain(&self)->u64{self.domain}
+ pub(crate) fn mark_actor_used_io(&self,id:u64){if let Some(actor)=self.directory.get(id){actor.mark_used_io();}}
  /// A remote call from a long-lived control frame is finite business work.
  /// Never propagate the rolling control budget to its pending request.
  pub(crate) fn remote_options(&self,mut options:Options)->Options{
@@ -382,7 +383,7 @@ impl Owner{
   let mailbox_quota=core.mailbox_quota();
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),used_io:AtomicBool::new(false),
    state:CachePadded(Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}))),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -495,7 +496,7 @@ impl Service{
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
   let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:Mutex::default(),pg_active:AtomicBool::new(false),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
-   scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate});
+   scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),direct_exits:AtomicU64::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
   Ok(Self{owner})
@@ -709,6 +710,7 @@ struct CompletedDirectRef{
  reply_bytes:usize,
  arrived:Option<Instant>,
 }
+enum DirectStopOutcome{StoppedDirect,StoppedQueued,AlreadyClosed,BusyFallback}
 enum LocalRequestResult{
  Completed(Result<Option<Value>,Fault>),
  Queued,
@@ -768,6 +770,8 @@ pub struct ScheduledActor{
  cancel_pending:AtomicBool,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
+ has_lifecycle:AtomicBool,
+ used_io:AtomicBool,
  state:CachePadded<Mutex<Box<State>>>,
  pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
@@ -913,7 +917,9 @@ impl ScheduledActor{
   },|quota|quota.count())
  }
  /// Admission closes before teardown. A live query never waits for execution.
- pub fn is_closed(&self)->bool{self.closed_atomic.load(Ordering::Acquire)}
+ pub fn is_closed(&self)->bool{self.closed_atomic.load(Ordering::SeqCst)}
+ pub(crate) fn mark_lifecycle(&self){self.has_lifecycle.store(true,Ordering::SeqCst);}
+ pub(crate) fn mark_used_io(&self){self.used_io.store(true,Ordering::SeqCst);}
  pub fn is_ready(&self)->bool{let state=lock(&self.state);state.ready&&!state.closed&&!state.stopping}
  pub(crate) fn gate_startup(&self){lock(&self.state).ready=false;}
  pub(crate) fn finish_startup(&self)->bool{let mut state=lock(&self.state);if state.closed||state.stopping{return false;}state.ready=true;true}
@@ -1264,6 +1270,9 @@ impl ScheduledActor{
   state.partial_write=None;
  }
  fn close_locked(&self,state:&mut State){
+  self.close_locked_inner(state,true);
+ }
+ fn close_locked_inner(&self,state:&mut State,queue_exit:bool){
   if state.closed{return;}
   self.env.trace.record(self.id,"exit",None);
   if state.exit.is_none(){state.exit=Some(Box::new(ExitReason::Shutdown));}
@@ -1272,7 +1281,7 @@ impl ScheduledActor{
   // In particular, collecting a Shared cell after Get must not cancel the
   // caller that is still receiving its already committed reply.
   if let Some(budget)=state.core.current_options().and_then(|options|options.shared).filter(|budget|budget.is_request()){budget.fail(Fault::Cancelled);}
-  self.closed_atomic.store(true,Ordering::Release);
+  self.closed_atomic.store(true,Ordering::SeqCst);
   self.direct_inbox.close();
   state.deferred_host=None;
   state.process_dict=None;
@@ -1293,7 +1302,37 @@ impl ScheduledActor{
   // Publish once, after the exit reason and resources are finalized.
   // Drop of an unpublished/rejected Actor has no owner map entry and
   // must not queue an event. A registered Actor has a strong owner Arc.
-  if self.this.strong_count()!=0{lock(&self.env.exits).push(self.id);}
+  if queue_exit&&self.this.strong_count()!=0{lock(&self.env.exits).push(self.id);}
+ }
+ fn try_stop_direct(&self,owner:&Owner,reason:ExitReason,context:Option<Options>)->DirectStopOutcome{
+  let mut target_state=match self.state.try_lock(){
+   Ok(guard)=>guard,
+   Err(std::sync::TryLockError::Poisoned(error))=>error.into_inner(),
+   Err(std::sync::TryLockError::WouldBlock)=>return DirectStopOutcome::BusyFallback,
+  };
+  if target_state.closed{return DirectStopOutcome::AlreadyClosed;}
+  target_state.exit=Some(Box::new(reason));
+  target_state.exit_context=context.map(Box::new);
+  // Store-Load SeqCst Dekker barrier with monitor/link/register/pg/io:
+  // publish closed_atomic=true before reading has_lifecycle/pg_active/used_io.
+  self.closed_atomic.store(true,Ordering::SeqCst);
+  let can_reap_direct=!self.has_lifecycle.load(Ordering::SeqCst)
+   &&!owner.pg_active.load(Ordering::SeqCst)
+   &&!self.used_io.load(Ordering::SeqCst);
+  self.close_locked_inner(&mut target_state,!can_reap_direct);
+  drop(target_state);
+  if can_reap_direct{
+   let actors_guard=owner.read_actors();
+   if !actors_guard.closed{
+    let retired=owner.directory.remove_returning(self.id);
+    if retired.is_some(){owner.direct_exits.fetch_add(1,Ordering::Relaxed);}
+    drop(actors_guard);
+    drop(retired);
+   }
+   DirectStopOutcome::StoppedDirect
+  }else{
+   DirectStopOutcome::StoppedQueued
+  }
  }
  fn direct_refs_box(&self)->Arc<Mutex<DirectRefBox>>{
   Arc::clone(self.direct_refs.get_or_init(||Arc::new(Mutex::new(DirectRefBox::default()))))
@@ -1522,6 +1561,68 @@ impl ScheduledActor{
     };
     target.try_send_direct(handler,direct_args,options)?;
     return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
+   }
+   // In-worker zero-Driver-hop fast path for local `spawn` / `stop` / `self_ref`.
+   if !local_handle.is_closed(){
+    if let Some((epoch,mailbox,plan,image,result_shape))=local_handle.resolve_direct_spawn(&request.callee){
+     if request.arguments.is_empty()&&result_shape.as_ref()==request.result_shape.as_deref(){
+      let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
+      let actor=owner.build_actor(plan,image,mailbox,true,false).map_err(|error|invalid(format!("Actor spawn admission: {error:?}")))?;
+      let actors_guard=owner.read_actors();
+      if actors_guard.closed||owner.scheduler.is_stopped(){
+       return Err(invalid(format!("Actor spawn admission: {:?}",Error::Closed)));
+      }
+      if local_handle.catalog_epoch()==epoch{
+       if !owner.publish_actor_bounded(&actor){
+        return Err(invalid(format!("Actor spawn admission: {:?}",Error::Full)));
+       }
+       let id=actor.id();
+       drop(actors_guard);
+       return state.core.resume(request.ticket,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(id)]))).map_err(|e|crate::async_actor::fault(&e));
+      }
+     }
+    }
+    if let Some(target_type)=local_handle.resolve_direct_stop(&request.callee){
+     if request.arguments.len()==1&&request.result_shape.is_none(){
+      if let Some(Value::Record(reference))=request.arguments.first(){
+       if let [Value::U64(domain),Value::U64(slot)]=reference.as_slice(){
+        let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
+        if *domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different runtime"));}
+        if owner.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+        if *slot==self.id{
+         if self.actor_type!=target_type||state.closed{return Err(invalid("stale ActorRef or Actor type mismatch"));}
+         state.stopping=true;state.exit=Some(Box::new(ExitReason::Normal));state.core.seal();state.deferred_host=None;
+         return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
+        }
+        let Some(target)=owner.directory.get(*slot).filter(|actor|actor.actor_type==target_type&&!actor.is_closed()) else{
+         return Err(if owner.closed_atomic.load(Ordering::Acquire){Fault::Cancelled}else{invalid("stale ActorRef or Actor type mismatch")});
+        };
+        let context=state.core.current_options().unwrap_or_else(||self.env.defaults.as_ref().clone());
+        match target.try_stop_direct(&owner,ExitReason::Stopped,Some(context)){
+         DirectStopOutcome::StoppedDirect=>{
+          return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
+         }
+         DirectStopOutcome::StoppedQueued=>{
+          local_handle.wake_if_inflight();
+          return state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e));
+         }
+         DirectStopOutcome::AlreadyClosed=>{
+          return Err(if owner.closed_atomic.load(Ordering::Acquire){Fault::Cancelled}else{invalid("stale ActorRef or Actor type mismatch")});
+         }
+         DirectStopOutcome::BusyFallback=>{}
+        }
+       }
+      }
+     }
+    }
+    if let Some(target_type)=local_handle.resolve_direct_self_ref(&request.callee){
+     if request.arguments.is_empty(){
+      let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
+      if owner.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+      if self.actor_type!=target_type||state.closed{return Err(invalid("stale ActorRef or Actor type mismatch"));}
+      return state.core.resume(request.ticket,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(self.id)]))).map_err(|e|crate::async_actor::fault(&e));
+     }
+    }
    }
    // In-worker zero-Driver-hop fast path for local `request` / `receive` / `cancel_request`.
    if let Some(owner)=self.owner.upgrade().filter(|owner|owner.config.service.is_none()){
@@ -1778,6 +1879,7 @@ impl ScheduledActor{
    match result{Ok(true)=>self.env.waits.clock.notify(true),Ok(false)=>{},Err(fault)=>{self.retire_wait(state);return Err(fault);}}
   }
   if standard_io{
+   self.mark_used_io();
    let effect=self.claim_effect(state).ok_or_else(||invalid("standard I/O wait expired before admission"));
    let result=effect.and_then(|effect|self.env.io.as_ref().unwrap().try_submit(effect).map_err(|(fault,_)|fault));
    if let Err(fault)=result{self.retire_wait(state);return Err(fault);}

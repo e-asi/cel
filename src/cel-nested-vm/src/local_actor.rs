@@ -4,7 +4,8 @@
 //! through registry backpressure without repeating admission or execution.
 use std::collections::{BTreeMap,HashMap,VecDeque};
 use std::sync::{Arc,Weak,Mutex,mpsc::{self,Sender,SyncSender,TryRecvError}};
-use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
+use arc_swap::ArcSwap;
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
 use cel_code_lifetime::CodeImage;
@@ -274,8 +275,45 @@ fn build_direct_refs(catalog:&Catalog)->DirectRefRoutes{
  }
  DirectRefRoutes{uses_select,requests,receives,calls,cancel_request}
 }
+struct DirectSpawnEntry{
+ plan:Arc<Plan>,
+ image:Arc<CodeImage>,
+ result_shape:Option<ValueShape>,
+}
+struct DirectLifecycleRoutes{
+ epoch:u64,
+ mailbox:usize,
+ spawns:HashMap<String,DirectSpawnEntry>,
+ stops:HashMap<String,u128>,
+ self_refs:HashMap<String,u128>,
+}
+fn build_direct_lifecycle(catalog:&Catalog,epoch:u64,mailbox:usize)->DirectLifecycleRoutes{
+ let mut spawns=HashMap::new();
+ let mut stops=HashMap::new();
+ let mut self_refs=HashMap::new();
+ for (name,resolved) in &catalog.operations{
+  let Some(plan)=catalog.plans.get(&resolved.operation.actor) else{continue;};
+  match resolved.operation.kind{
+   Kind::Spawn=>{
+    spawns.insert(name.clone(),DirectSpawnEntry{
+     plan:Arc::clone(plan),
+     image:catalog.actor_image(&resolved.operation.actor),
+     result_shape:resolved.result.clone(),
+    });
+   }
+   Kind::Stop=>{
+    stops.insert(name.clone(),plan.contract().actor_type_id);
+   }
+   Kind::SelfRef=>{
+    self_refs.insert(name.clone(),plan.contract().actor_type_id);
+   }
+   _=>{}
+  }
+ }
+ DirectLifecycleRoutes{epoch,mailbox,spawns,stops,self_refs}
+}
 struct Shared{sender:Mutex<Option<Sender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
- business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,direct_sends:std::sync::RwLock<HashMap<String,(u128,u32)>>,direct_refs:std::sync::RwLock<DirectRefRoutes>}
+ business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,mailbox:usize,catalog_epoch:AtomicU64,direct_sends:ArcSwap<HashMap<String,(u128,u32)>>,direct_refs:ArcSwap<DirectRefRoutes>,direct_lifecycle:ArcSwap<DirectLifecycleRoutes>}
 struct Lease{shared:Arc<Shared>,business:AtomicBool}
 impl Drop for Lease{fn drop(&mut self){if self.business.load(Ordering::Acquire){self.shared.business.fetch_sub(1,Ordering::AcqRel);}self.shared.inflight.fetch_sub(1,Ordering::AcqRel);}}
 #[derive(Clone)]
@@ -344,25 +382,38 @@ impl Handle{
  pub(crate) fn catalog_lock(&self)->std::sync::MutexGuard<'_,Arc<Catalog>>{crate::lock(&self.shared.catalog)}
  /// Resolve a local fire-and-forget `send` operation for the lock-free direct
  /// fast path without contending on `Mutex<Arc<Catalog>>`.
+ pub(crate) fn is_closed(&self)->bool{self.shared.closed.load(Ordering::Acquire)}
+ pub(crate) fn catalog_epoch(&self)->u64{self.shared.catalog_epoch.load(Ordering::Acquire)}
  pub(crate) fn resolve_direct_send(&self,callee:&str)->Option<(u128,u32)>{
-  self.shared.direct_sends.read().unwrap_or_else(|e|e.into_inner()).get(callee).copied()
+  self.shared.direct_sends.load().get(callee).copied()
+ }
+ pub(crate) fn resolve_direct_spawn(&self,callee:&str)->Option<(u64,usize,Arc<Plan>,Arc<CodeImage>,Option<ValueShape>)>{
+  let routes=self.shared.direct_lifecycle.load();
+  let entry=routes.spawns.get(callee)?;
+  Some((routes.epoch,routes.mailbox,Arc::clone(&entry.plan),Arc::clone(&entry.image),entry.result_shape.clone()))
+ }
+ pub(crate) fn resolve_direct_stop(&self,callee:&str)->Option<u128>{
+  self.shared.direct_lifecycle.load().stops.get(callee).copied()
+ }
+ pub(crate) fn resolve_direct_self_ref(&self,callee:&str)->Option<u128>{
+  self.shared.direct_lifecycle.load().self_refs.get(callee).copied()
  }
  pub(crate) fn resolve_direct_request(&self,callee:&str)->Option<(u128,u32)>{
-  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  let routes=self.shared.direct_refs.load();
   if routes.uses_select{return None;}
   routes.requests.get(callee).copied()
  }
  pub(crate) fn resolve_direct_call(&self,callee:&str)->Option<(u128,u32)>{
-  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  let routes=self.shared.direct_refs.load();
   routes.calls.get(callee).copied()
  }
  pub(crate) fn resolve_direct_receive(&self,callee:&str)->Option<(u128,u32,bool)>{
-  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  let routes=self.shared.direct_refs.load();
   if routes.uses_select{return None;}
   routes.receives.get(callee).copied()
  }
  pub(crate) fn is_direct_cancel_request(&self,callee:&str)->bool{
-  let routes=self.shared.direct_refs.read().unwrap_or_else(|e|e.into_inner());
+  let routes=self.shared.direct_refs.load();
   !routes.uses_select&&routes.cancel_request.as_deref()==Some(callee)
  }
  pub(crate) fn quiescent(&self)->bool{!self.shared.closed.load(Ordering::Acquire)&&self.shared.inflight.load(Ordering::Acquire)==0}
@@ -376,10 +427,13 @@ impl Handle{
  /// Called only while publishing a catalog under the Actor execution and
  /// catalog fences. All publication mechanisms must update these indexes.
  pub(crate) fn refresh_direct_routes(&self,next:&Catalog){
+  let epoch=self.shared.catalog_epoch.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
   let sends=build_direct_sends(next);
   let refs=build_direct_refs(next);
-  *self.shared.direct_sends.write().unwrap_or_else(|e|e.into_inner())=sends;
-  *self.shared.direct_refs.write().unwrap_or_else(|e|e.into_inner())=refs;
+  let lifecycle=build_direct_lifecycle(next,epoch,self.shared.mailbox);
+  self.shared.direct_sends.store(Arc::new(sends));
+  self.shared.direct_refs.store(Arc::new(refs));
+  self.shared.direct_lifecycle.store(Arc::new(lifecycle));
  }
  #[allow(clippy::result_large_err)] // Return the original one-shot effect without allocating on backpressure.
  pub(crate) fn try_submit(&self,caller:u64,effect:Effect)->Result<(),(Fault,Effect)>{
@@ -457,10 +511,11 @@ pub(crate) struct Driver{handle:Handle,thread:Option<JoinHandle<()>>}
 impl Driver{
  pub(crate) fn start(owner:Weak<Owner>,catalog:Arc<Catalog>,mailbox:usize,node:Option<cel_distributed::rpc_node::Node>)->std::io::Result<Self>{
   let (sender,receiver)=mpsc::channel();
-  let direct_sends=std::sync::RwLock::new(build_direct_sends(&catalog));
-  let direct_refs=std::sync::RwLock::new(build_direct_refs(&catalog));
+  let direct_sends=ArcSwap::from_pointee(build_direct_sends(&catalog));
+  let direct_refs=ArcSwap::from_pointee(build_direct_refs(&catalog));
+  let direct_lifecycle=ArcSwap::from_pointee(build_direct_lifecycle(&catalog,0,mailbox));
   let handle=Handle{shared:Arc::new(Shared{sender:Mutex::new(Some(sender)),closed:AtomicBool::new(false),inflight:AtomicUsize::new(0),wake_pending:AtomicBool::new(false),
-   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),direct_sends,direct_refs})};
+   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),mailbox,catalog_epoch:AtomicU64::new(0),direct_sends,direct_refs,direct_lifecycle})};
   let worker=handle.clone();let thread=thread::Builder::new().name("cel-local-actors".into()).spawn(move||run(owner,mailbox,worker,receiver,node))?;
   Ok(Self{handle,thread:Some(thread)})
  }
@@ -716,6 +771,7 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
  match operation.kind{
   Kind::AdoptScoped=>{
    let source=match owner.scoped_source(job.caller,&job.effect.task_scope(),*slot,actor_type){Ok(source)=>source,Err(fault)=>return Err((fault,job.effect))};
+   owner.mark_actor_used_io(job.caller);
    if let Some(io)=owner.io_handle(){return io.try_adopt(job.effect,Arc::downgrade(&source));}
    result(job.effect,None,job.permit,ready);return Ok(());
   },
@@ -724,6 +780,7 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
    let target=match owner.remote_link_actor(*slot){Ok(target)if target.actor_type==actor_type=>target,_=>{
     result(job.effect,Some(Value::Err(Box::new(Value::Text("socket target Actor is closed or has a different type".into())))),job.permit,ready);return Ok(());
    }};
+   target.mark_used_io();
    let io=match owner.io_handle(){
     Some(io)=>io,None=>return Err((invalid("socket transfer requires standard I/O"),job.effect)),
    };
