@@ -14,7 +14,7 @@ use tokio::{
 };
 
 const MAX_FIELDS: u64 = 256 * 1024;
-const MAX_STREAMS: u32 = 1024;
+const MAX_STREAMS: u32 = 4096;
 type Resolver = RequestResolver<h3_quinn::Connection, Bytes>;
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;

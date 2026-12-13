@@ -26,7 +26,6 @@ fn shard_count_for_workers(workers:usize)->usize{
  if workers<=1{1}else{workers.saturating_mul(2).next_power_of_two().clamp(2,MAX_SHARDS)}
 }
 
-const MAX_CAPACITY:usize=16_777_216;
 const DEFAULT_READY_BYTES:usize=usize::MAX;
 #[allow(dead_code)]
 const MAX_READY_BYTES:usize=usize::MAX;
@@ -403,8 +402,7 @@ impl WaitRegistry{
  pub fn with_reply_budget(
   scheduler:SchedulerHandle,capacity:usize,reply_budget:usize
  )->Result<Self,WaitError>{
-  if capacity==0||capacity>MAX_CAPACITY||
-     reply_budget==0{
+  if capacity==0||reply_budget==0{
    return Err(WaitError::InvalidCapacity);
   }
   let shard_count=shard_count_for_workers(scheduler.worker_count());

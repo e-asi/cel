@@ -260,7 +260,7 @@ impl Replica {
                     if count == 0 || key.0.len() > 1024 || self.snapshot.contains_key(&key) {
                         return Err(Error::Limit);
                     }
-                    self.snapshot_total += count;
+                    self.snapshot_total = self.snapshot_total.checked_add(count).ok_or(Error::Limit)?;
                     self.snapshot.insert(key, count);
                 }
                 if more {
