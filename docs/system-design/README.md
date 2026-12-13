@@ -1,0 +1,35 @@
+# Cel 系统设计与底层实现原理
+
+本目录面向希望深入理解 Cel 编译器、运行时、基础数据结构与并发基础设施实现细节的开发者。每篇文档均严格对应仓库中的真实源码实现，并与偏宏观概览的 [架构与设计索引](../architecture/README.md) 互为补充。
+
+## 一、基础数据结构与值表示
+
+| 文档 | 核心主题 |
+| --- | --- |
+| [值表示与聚合类型实现](values-and-aggregates.md) | 标量、Tuple、Struct、Enum（Sum Type）内存布局、`Atom` 驻留表、`Heap<T>` 句柄与 VM/JIT/LLVM 值桥 |
+| [Map（持久化有序 Map）底层实现](ordered-map.md) | 三档自适应存储、8 路持久化基数树（CoW）、开放寻址 + Fenwick Tree 序索引、JIT Arena 扁平特化 |
+| [序列与字节容器实现](sequences-and-bytes.md) | `List<T>` 推导、`Vec<T>` 扁平槽与越界消除、`String` 带标签句柄、`CowBinary` 五态视图与尾部追加 |
+
+## 二、语言核心机制与编译器原理
+
+| 文档 | 核心主题 |
+| --- | --- |
+| [模式匹配与多子句函数实现原理](pattern-matching.md) | 前端列表/记录/序列模式降级、多子句与守卫求值、常量表提取（直查数组/哈希表）、`receive ... of` 选择器编译 |
+| [所有权、借用检查与 Clone 消除原理](ownership-and-borrowing.md) | AST 部分移动检查、MIR `borrow_shadow` 审计、`Adopt`/`Retain` RC 计划、`UCOW` 边界冻结、逆向活跃性 Clone 消除 |
+| [泛型单态化、Trait 分发与尾调用优化](generics-traits-and-tail-calls.md) | 封闭世界单态化、128 位 FNV-1a 实例命名、Trait 静态选择与关联类型投影、Kosaraju SCC 互尾递归、MIR 小助手内联 |
+
+## 三、Actor 运行时与并发执行原理
+
+| 文档 | 核心主题 |
+| --- | --- |
+| [Actor 消息收发、邮箱与寻址全链路](actor-messaging.md) | 64 分片三态分页 `ActorDirectory`、无锁链式 MPSC 邮箱与无 ABA 节点回收、本地直达与标量叶子、`RefMailbox` O(1) 选择性接收 |
+| [调度器、可恢复执行与时间片抢占](scheduler-and-resumable-jit.md) | Work-Stealing 分片注入器与 Dekker 位图唤醒、无栈异步 MIR、`owned_async` 帧、Cranelift 可恢复 JIT 与 Funded 标量循环、LLVM 检查点段 |
+| [等待登记表、取消竞争与分层时间轮定时器](wait-registry-and-timers.md) | 256 分片 `WaitRegistry` 唯一赢家状态机、4 级 64 槽位图时间轮、多 Worker 分片 64 额度租约与 Windows 高分辨率 Parker |
+
+## 四、共享存储、内存管理与网络传输底层
+
+| 文档 | 核心主题 |
+| --- | --- |
+| [共享表与资源槽目录底层实现](shared-tables-and-slot-dir.md) | 64K 分页代次 `SlotDirectory`、24B `SmallBytes`、`OrderedSet` 动态分区、`CacheTable` 采样 LRU、`ZSet` 56B 父链 Treap、`Bag` 三态自晋升 |
+| [内存分配、逻辑内存计量与代码映像生命周期](memory-and-code-lifetime.md) | 512 KiB MiMalloc/System 分流、`BufferPool`、原生段 `Meter` 与失败防泄漏、`CodeImage` 钉住与 `epoch` 防 ABA 热更新卸载 |
+| [分布式 Wire 协议、Reactor 向量写与信用流控](distributed-wire-and-flow-control.md) | `CELVAL01/02` 逻辑值编码、`CELACT06` 零新分配编解码、`CELPHL03` 握手、`mio` Reactor 空闲直写、双向累积信用流控 |

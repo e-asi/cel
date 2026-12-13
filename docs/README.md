@@ -12,7 +12,7 @@ Cel 是一门静态类型的 Actor 语言。源码使用 `.cer`，工具链的�
 | 查标准库签名和资源语义 | [标准库 API](api/README.md) · [标准库使用约定](api/使用约定.md) · [系统原语](runtime-api/system-primitives.md) |
 | 选择构建产物、部署或热更新 | [构建与部署](deployment/README.md) · [签名发布与热更新](deployment/hot-update.md) |
 | 嵌入 Rust、对接 C ABI 或编写 NIF | [宿主集成与原生扩展](embedding/README.md) |
-| 理解编译器和运行时的设计 | [系统设计索引](architecture/README.md) |
+| 理解编译器和运行时的设计 | [系统设计索引](architecture/README.md) · [底层实现原理（System Design）](system-design/README.md) |
 | 跑回归、验证发布或复现基准 | [测试与性能验收](validation/README.md) |
 
 调用签名、语法规则和运行时契约分别在对应入口集中维护。教程式步骤链接到这些参考页。各执行目标的能力差异见[后端契约](architecture/执行器共同约束与后端契约.md)。源代码位置、测试入口及配置含义随正文列出。

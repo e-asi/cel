@@ -154,10 +154,66 @@
       group: "design",
       title: text("版本切换时进程中断，怎样知道哪些工作已经提交？", "How can recovery tell what committed during an interrupted update?"),
       summary: text(
-        "在线切换先校验签名和状态兼容性，在允许的回合边界迁移，再等待旧请求释放代码映像。协调者超时后，需要用发布日志确认各参与方的提交状态。要在崩溃后恢复外部业务操作，宿主还需接入持久化记录，并设计可对账的请求标识。",
-        "A live update checks the signature and state compatibility, migrates at an allowed turn boundary, and retains old code while requests still use it. After a coordinator timeout, the release log establishes which participants committed. Recovering an external business action also requires host-integrated durable records and a request identity that can be reconciled."
+        "在线切换先校验签名和状态兼容性，在允许的回合边界迁移，再等待旧请求释放代码映像。协调者超时后，需要用发布日志确认各参与方的提交状态。普通 .cer Actor 状态默认仅存于内存，语言本身不提供内置 Actor 持久化；需要跨进程保存状态时由应用显式读写快照，或由嵌入式 Rust 宿主另行接入日志组件。",
+        "A live update checks the signature and state compatibility, migrates at an allowed turn boundary, and retains old code while requests still use it. After a coordinator timeout, the release log establishes which participants committed. Ordinary .cer actors are in-memory only and do not provide built-in actor persistence; cross-process state recovery requires explicit application snapshots or separate Rust host integration."
       ),
-      sources: [source("durability", "协调发布、持久化请求与故障恢复", "Coordinated release, durable requests and crash recovery")]
+      sources: [source("durability", "协调发布、热更新与故障恢复边界", "Coordinated releases, live upgrades and failure boundaries")]
+    },
+    {
+      id: "internals-data-structures",
+      group: "design",
+      title: text("Map、Tuple、Struct、Vec 和 Binary 底层是如何实现的？", "How are Map, Tuple, Struct, Vec, and Binary implemented under the hood?"),
+      summary: text(
+        "了解标量、Tuple、Struct、Enum 与 Atom/Heap 句柄在 VM、Cranelift JIT 和 LLVM 之间的三层布局；拆解持久化有序 Map 的 8 路基数树写时复制与 Fenwick 树索引，以及 Vec 越界消除、String 带标签句柄和 CowBinary 五态视图。",
+        "Inspect how scalars, tuples, structs, enums, atoms, and Heap handles map across the VM, Cranelift JIT, and LLVM; dive into the persistent insertion-ordered Map (8-way radix tree CoW + Fenwick index), Vec bounds elimination, tagged String handles, and five-state CowBinary."
+      ),
+      sources: [
+        source("sd-values-and-aggregates", "值表示与聚合类型实现（Scalar / Tuple / Struct / Enum / Atom / Heap）", "Value representation and aggregate internals"),
+        source("sd-ordered-map", "Map（持久化有序 Map）底层实现", "Persistent insertion-ordered Map internals"),
+        source("sd-sequences-and-bytes", "序列与字节容器实现（List / Vec / String / Binary）", "Sequence and byte container internals")
+      ]
+    },
+    {
+      id: "internals-compiler",
+      group: "design",
+      title: text("模式匹配、所有权、泛型单态化与尾调用是如何编译的？", "How are pattern matching, ownership, generics, and tail calls compiled?"),
+      summary: text(
+        "跟踪模式匹配从前端降级、多子句守卫到 O(1) 常量表提取和 receive 选择器推导的完整链路；查看 AST/MIR 分层所有权与自动 Clone 消除，以及封闭世界泛型单态化、零虚表 Trait 分发和 Kosaraju SCC 互尾递归分组。",
+        "Trace pattern matching from frontend lowering and guards to O(1) constant lookup tables and receive selector inference; examine layered ownership checks, last-use clone elision, closed-world monomorphization, zero-vtable trait dispatch, and Kosaraju SCC tail-call grouping."
+      ),
+      sources: [
+        source("sd-pattern-matching", "模式匹配与多子句函数实现原理", "Pattern matching and multi-clause function internals"),
+        source("sd-ownership-and-borrowing", "所有权、借用检查与 Clone 消除原理", "Ownership, borrow checking and clone elision internals"),
+        source("sd-generics-traits-and-tail-calls", "泛型单态化、Trait 分发与尾调用优化", "Generic monomorphization, trait dispatch and tail-call optimization")
+      ]
+    },
+    {
+      id: "internals-actor-runtime",
+      group: "design",
+      title: text("Actor 消息收发、可恢复 JIT 与分层时间轮如何协同工作？", "How do Actor messaging, resumable JIT, and timing wheels work together?"),
+      summary: text(
+        "深入 64 分片自适应分页 Actor 目录、无锁 MPSC 邮箱与无 ABA 节点回收、O(1) 选择性接收 RefMailbox；以及 Work-Stealing 分片注入器、Cranelift Funded 标量循环寄存器保活、256 分片等待登记表和 4 级位图时间轮。",
+        "Dive into the 64-shard paged Actor directory, lock-free MPSC inbox with ABA-free node recycling, O(1) selective RefMailbox, work-stealing sharded injectors, Cranelift funded scalar loops, 256-shard wait registry, and 4-level bitmap timing wheels."
+      ),
+      sources: [
+        source("sd-actor-messaging", "Actor 消息收发、邮箱与寻址全链路", "Actor messaging, mailboxes and addressing pipeline"),
+        source("sd-scheduler-and-resumable-jit", "调度器、可恢复执行与时间片抢占", "Scheduler, resumable execution and time slicing"),
+        source("sd-wait-registry-and-timers", "等待登记表、取消竞争与分层时间轮定时器", "Wait registry, cancellation races and timing wheels")
+      ]
+    },
+    {
+      id: "internals-storage-network",
+      group: "design",
+      title: text("共享表、内存管理、代码卸载与分布式 Wire 底层怎么设计？", "How are shared tables, memory management, code unloading, and distributed wire built?"),
+      summary: text(
+        "解析 64K 代次资源槽目录、24 字节 SmallBytes、分区 OrderedSet、采样 LRU CacheTable、56 字节父链 Treap ZSet；以及 512 KiB MiMalloc/System 混合分配、CodeImage 热更新安全卸载、CELACT06 零新分配编解码和双向累积信用流控。",
+        "Explore the 64K generational SlotDirectory, 24-byte SmallBytes, range-partitioned OrderedSet, sampled LRU CacheTable, 56-byte Treap ZSet, 512 KiB hybrid allocation, ABA-safe CodeImage unloading, zero-alloc CELACT06 framing, and cumulative credit flow control."
+      ),
+      sources: [
+        source("sd-shared-tables-and-slot-dir", "共享表与资源槽目录底层实现", "Shared tables and resource slot directory internals"),
+        source("sd-memory-and-code-lifetime", "内存分配、逻辑内存计量与代码映像生命周期", "Memory allocation, logical metering and code image lifetime"),
+        source("sd-distributed-wire-and-flow-control", "分布式 Wire 协议、Reactor 向量写与信用流控", "Distributed wire protocol, reactor writes and credit flow control")
+      ]
     },
     ...window.CelPerformanceReading
   ];

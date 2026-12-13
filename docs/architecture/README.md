@@ -10,7 +10,8 @@
 | 编译、Actor 投递、共享表和 I/O 的性能优化怎样工作，实测代价是什么 | [Cel 性能优化方案与原理](性能优化方案与原理.md) |
 | 共享数据怎样存取，动态代码怎样加载，如何采集运行状态 | [共享数据、代码服务与观测](data-services.md) |
 | I/O 怎样从 VM 交给宿主，节点如何发现、认证和传输 | [I/O 与节点通信](io-distribution.md) |
-| 更新如何安全切换，崩溃怎样判断日志和外部效果 | [发布、升级与持久化](release-durability.md) |
+| 更新如何安全切换，崩溃怎样判断日志和外部效果边界 | [发布、热更新与故障恢复边界](release-durability.md) |
 | 如何集成 C ABI、自定义原生实现和宿主驱动 | [宿主集成与原生扩展](../embedding/README.md) |
+| 数据结构、模式匹配、Actor 邮箱、调度器、共享表与 Wire 的底层实现原理 | [底层实现原理专题（system-design）](../system-design/README.md) |
 
 [源码目录图](../../src/README.md)用于找到具体 crate。当前功能回归与验收入口见[测试与性能验收](../validation/README.md)。

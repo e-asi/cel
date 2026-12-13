@@ -1,4 +1,4 @@
-# Releases, upgrades, and durable execution
+# Releases, live upgrades, and failure boundaries
 
 ## From package to active code image
 
@@ -18,9 +18,12 @@ A candidate covers all configured entries in its scope. A coordinator prepares p
 
 When a coordinator or connection fails, reconcile journaled participant states and release IDs. An initiator timeout can coexist with a committed participant. Restoring older business logic still requires a higher counter and a compatible migration and client contract.
 
-## Scope of durable requests
+## Boundary of host-level durable inbox (not built into `.cer` Actors)
 
-A durable inbox records the stable `ActorKey`, instance generation, and request ID. An append-only log, checksum chain, and checkpoints identify the recoverable prefix. Partial tails and acknowledged records need different treatment. Retention and rotation obey ownership fences and sequence watermarks.
+> [!NOTE]
+> **Ordinary `.cer` Actors are in-memory only; the language does not provide built-in Actor state persistence or durable execution.** Actor memory is not automatically persisted across process exits or supervision restarts. Applications that need cross-process state should explicitly persist snapshots (for example via `std::fs`, `std::dets`, `term_to_binary`, or an external store). This section describes the low-level journal component available only to **embedding Rust hosts** that opt in explicitly.
+
+When an embedding Rust host explicitly integrates `cel-inbox`, the low-level inbox records the stable `ActorKey`, instance generation, and request ID. An append-only log, checksum chain, and checkpoints identify the recoverable prefix. Partial tails and acknowledged records need different treatment. Retention and rotation obey ownership fences and sequence watermarks.
 
 | Status | Recovery action |
 | --- | --- |
