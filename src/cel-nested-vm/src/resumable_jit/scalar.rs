@@ -196,16 +196,67 @@ impl Window<'_> {
 struct DirectSendSite {
     name: Box<str>,
     args: Box<[Reg]>,
+    move_mask: u64,
 }
 
 extern "C" fn deliver_scalar_send(state: &mut Window<'_>, site: &DirectSendSite) -> u32 {
     let result = super::catch_native_fault(|| {
         // The window owns the register file until its native code returns.
         // Scalar producers store each value before reaching this effect.
-        let registers = unsafe { std::slice::from_raw_parts(state.registers, state.slots) };
-        crate::owned_async::send_from_registers(state.send_host, &site.name, &site.args, state.options, |reg| {
+        let registers = unsafe { std::slice::from_raw_parts_mut(state.registers, state.slots) };
+        if site.move_mask == 0 {
+            return crate::owned_async::send_from_registers(state.send_host, &site.name, &site.args, state.options, |reg| {
+                registers.get(reg.0).and_then(Option::as_ref).ok_or_else(|| crate::unavailable_register(reg))
+            });
+        }
+        let host = state.send_host.ok_or_else(|| Fault::InvalidValue("local Actor driver is not attached".into()))?;
+        let Some((&receiver, payload)) = site.args.split_first() else {
+            return Err(Fault::InvalidValue("send needs ActorRef".into()));
+        };
+        let (domain, slot) = {
+            let Some(Value::Record(receiver)) = registers.get(receiver.0).and_then(Option::as_ref) else {
+                return Err(Fault::InvalidValue("send needs ActorRef".into()));
+            };
+            let [Value::U64(domain), Value::U64(slot)] = receiver.as_slice() else {
+                return Err(Fault::InvalidValue("invalid send ActorRef".into()));
+            };
+            (*domain, *slot)
+        };
+        if let Some(scalars) = crate::owned_async::InlineScalars::from_registers(payload, &|reg| {
             registers.get(reg.0).and_then(Option::as_ref).ok_or_else(|| crate::unavailable_register(reg))
-        })
+        })? {
+            if host.send_inline_scalars(&site.name, domain, slot, scalars, state.options)? {
+                return Ok(());
+            }
+        }
+        let costs = unsafe { std::slice::from_raw_parts_mut(state.costs, state.slots) };
+        let mut take_or_clone = |arg_idx: usize, reg: Reg| -> Result<Value, Fault> {
+            if arg_idx < 64 && (site.move_mask & (1u64 << arg_idx)) != 0 {
+                let value = registers.get_mut(reg.0).and_then(Option::take).ok_or_else(|| crate::unavailable_register(reg))?;
+                let cost = costs[reg.0];
+                if cost != 0 {
+                    state.finish_epoch();
+                    state.live_bytes = state.live_bytes.saturating_sub(cost);
+                    state.base_bytes = state.base_bytes.saturating_sub(cost);
+                    costs[reg.0] = 0;
+                }
+                Ok(value)
+            } else {
+                registers.get(reg.0).and_then(Option::as_ref).cloned().ok_or_else(|| crate::unavailable_register(reg))
+            }
+        };
+        let payload = match payload {
+            [] => crate::owned_async::DirectArgs::Empty,
+            [reg] => crate::owned_async::DirectArgs::One(take_or_clone(1, *reg)?),
+            many => {
+                let mut values = Vec::with_capacity(many.len());
+                for (i, &reg) in many.iter().enumerate() {
+                    values.push(take_or_clone(i + 1, reg)?);
+                }
+                crate::owned_async::DirectArgs::Many(values)
+            }
+        };
+        host.send_inline(&site.name, domain, slot, payload, state.options)
     });
     #[cfg(test)] test_counters::INLINE_SENDS.set(test_counters::INLINE_SENDS.get() + 1);
     match result {
@@ -717,20 +768,7 @@ fn scalar_send<'a>(f: &Function, op: &'a Op, row_widths: &[Option<usize>]) -> Op
     {
         return None;
     }
-    let ok = match payload {
-        [] => true,
-        [reg] => {
-            Payload::from_shape(&f.kinds[reg.0]).is_some()
-                || (row_widths[reg.0].is_none()
-                    && record::flat_width(&f.kinds[reg.0]).is_some_and(|w| (1..=4).contains(&w)))
-        }
-        many => {
-            many.len() <= 4
-                && many
-                    .iter()
-                    .all(|reg| Payload::from_shape(&f.kinds[reg.0]).is_some())
-        }
-    };
+    let ok = payload.iter().all(|reg| row_widths[reg.0].is_none());
     ok.then_some((name, args))
 }
 
@@ -1526,7 +1564,8 @@ impl Plan {
         for (block, body) in f.blocks.iter().enumerate() {
             for (index, op) in body.operations.iter().enumerate() {
                 if let Some((name, args)) = scalar_send(f, op, &row_widths) {
-                    send_sites.insert((block, index), Box::new(DirectSendSite { name: name.into(), args: args.into() }));
+                    let move_mask = vectors.as_ref().map_or(0u64, |v| v.call_move_mask(block, index));
+                    send_sites.insert((block, index), Box::new(DirectSendSite { name: name.into(), args: args.into(), move_mask }));
                 }
             }
         }
@@ -1763,7 +1802,23 @@ impl Plan {
             live_reads,
             updates,
             leaves,
-            send_sites,
+            send_sites: {
+                let mut send_sites = send_sites;
+                for site in send_sites.values_mut() {
+                    if site.move_mask != 0 {
+                        let mut filtered = site.move_mask;
+                        for (i, &reg) in site.args.iter().enumerate() {
+                            if i < 64 && (filtered & (1u64 << i)) != 0
+                                && (views.iter().any(|v| v.reg == reg) || Payload::from_shape(&f.kinds[reg.0]).is_some())
+                            {
+                                filtered &= !(1u64 << i);
+                            }
+                        }
+                        site.move_mask = filtered;
+                    }
+                }
+                send_sites
+            },
             blocks,
             registers,
             indices,

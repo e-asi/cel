@@ -176,4 +176,94 @@ fn main() {
     }
     "#;
     run_burst("struct_mixed_string", mixed_src, "AuditSink", "AuditSender", workers, pairs, per_pair, per_pair);
+
+    // 4. Mixed struct where receiver reads and branches on String field
+    let mixed_read_src = r#"
+    struct Event { id: u64, tag: String, delta: i64 }
+    actor FilterSink {
+        state { count: u64 = 0; sum: i64 = 0; }
+        on Record(ev: Event) {
+            state.count += 1;
+            add: i64 = case ev.tag == "order.fill" of true -> ev.delta; false -> 0 end;
+            state.sum += add;
+        }
+        on Count() -> u64 { return state.count; }
+    }
+    actor FilterSender {
+        on Run(target: ActorRef<FilterSink>, count: u64) -> u64 {
+            i: u64 = 0;
+            while i < count {
+                ev = Event { id: i, tag: "order.fill", delta: 5 };
+                send(target, FilterSink::Record(ev));
+                i += 1;
+            }
+            return count;
+        }
+    }
+    "#;
+    run_burst("struct_mixed_read_str", mixed_read_src, "FilterSink", "FilterSender", workers, pairs, per_pair, per_pair);
+
+    // 5. Map<atom, Term> message
+    let map_term_src = r#"
+    enum Term { Nil, Int(i64), Str(String), Bool(bool) }
+    actor MapSink {
+        state { count: u64 = 0; sum: i64 = 0; }
+        on OnMap(m: Map<atom, Term>) {
+            state.count += 1;
+            add: i64 = case map_get(m, 'delta') of
+                Some(Term::Int(d)) -> d;
+                _ -> 0
+            end;
+            state.sum += add;
+        }
+        on Count() -> u64 { return state.count; }
+    }
+    actor MapSender {
+        on Run(target: ActorRef<MapSink>, count: u64) -> u64 {
+            i: u64 = 0;
+            while i < count {
+                m: Map<atom, Term> = map_new();
+                map_put(m, 'id', Term::Int(1));
+                map_put(m, 'tag', Term::Str("order.fill"));
+                map_put(m, 'delta', Term::Int(5));
+                send(target, MapSink::OnMap(m));
+                i += 1;
+            }
+            return count;
+        }
+    }
+    "#;
+    run_burst("map_term", map_term_src, "MapSink", "MapSender", workers, pairs, per_pair, per_pair);
+
+    // 6. List (Vec<Term>) message
+    let list_term_src = r#"
+    enum Term { Nil, Int(i64), Str(String), Bool(bool) }
+    actor ListSink {
+        state { count: u64 = 0; sum: i64 = 0; }
+        on OnList(xs: Vec<Term>) {
+            state.count += 1;
+            add: i64 = case len(xs) == 3 of
+                true -> case xs[2] of Term::Int(d) -> d; _ -> 0 end;
+                false -> 0
+            end;
+            state.sum += add;
+        }
+        on Count() -> u64 { return state.count; }
+    }
+    actor ListSender {
+        on Run(target: ActorRef<ListSink>, count: u64) -> u64 {
+            i: u64 = 0;
+            while i < count {
+                xs: Vec<Term> = vec_new();
+                vec_push(xs, Term::Int(1));
+                vec_push(xs, Term::Str("order.fill"));
+                vec_push(xs, Term::Int(5));
+                send(target, ListSink::OnList(xs));
+                i += 1;
+            }
+            return count;
+        }
+    }
+    "#;
+    run_burst("list_term", list_term_src, "ListSink", "ListSender", workers, pairs, per_pair, per_pair);
 }

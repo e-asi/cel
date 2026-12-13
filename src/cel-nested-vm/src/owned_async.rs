@@ -330,6 +330,44 @@ pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str
  let payload=DirectArgs::read_with(payload,|reg|read(reg).cloned())?;
  host.send_inline(name,*domain,*slot,payload,options)
 }
+pub(crate) fn send_from_machine(
+ host:Option<&dyn DirectSendHost>,
+ name:&str,
+ args:&[nested::Reg],
+ options:&Options,
+ machine:&mut Machine,
+ move_mask:u64,
+)->Result<(),Fault>{
+ let host=host.ok_or_else(||Fault::InvalidValue("local Actor driver is not attached".into()))?;
+ let Some((&receiver,payload))=args.split_first() else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+ let (domain,slot)={
+  let Value::Record(receiver)=machine.read_ref(receiver)? else{return Err(Fault::InvalidValue("send needs ActorRef".into()));};
+  let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(Fault::InvalidValue("invalid send ActorRef".into()));};
+  (*domain,*slot)
+ };
+ if let Some(scalars)=InlineScalars::from_registers(payload,&|reg|machine.read_ref(reg))?{
+  if host.send_inline_scalars(name,domain,slot,scalars,options)?{
+   return Ok(());
+  }
+ }
+ let payload=match payload{
+  []=>DirectArgs::Empty,
+  [reg]=>{
+   let val=if (move_mask&(1u64<<1))!=0{machine.take_return(*reg)?}else{machine.read(*reg)?};
+   DirectArgs::One(val)
+  }
+  many=>{
+   let mut values=Vec::with_capacity(many.len());
+   for (i,&reg) in many.iter().enumerate(){
+    let arg_idx=i+1;
+    let val=if arg_idx<64&&(move_mask&(1u64<<arg_idx))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
+    values.push(val);
+   }
+   DirectArgs::Many(values)
+  }
+ };
+ host.send_inline(name,domain,slot,payload,options)
+}
 struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<Arc<ValueShape>>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool,retry_after_load:bool,inline_callee:Option<String>}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
 /// Logical positions only; diagnostics never copy captured/user values.
@@ -1056,6 +1094,26 @@ impl Frame{
   let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
   let initial=live.saturating_mul(2).saturating_add(storage);
   if initial>options.max_memory_bytes{return Err(Error::MemoryExceeded);}
+  self.segment=0;self.finished=false;self.terminal_error=None;
+  self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
+  self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
+  Ok(())
+ }
+ pub(crate) fn reset_reusable_owned(
+  &mut self,
+  state:&[Value],
+  args:DirectArgs,
+  options:&Options,
+ )->Result<(),(Error,DirectArgs)>{
+  self.native_fiber=None;
+  self.local_loop=None;
+  if let Err(err)=control(options){return Err((err,args));}
+  let Some(machine)=self.machine.as_mut() else{
+   return Err((Error::Plan("reusable machine missing".into()),args));
+  };
+  let storage=self.plan.segments()[0].function.kinds.len()*(std::mem::size_of::<Option<Value>>()+std::mem::size_of::<usize>());
+  let (live,initial)=machine.for_jit().reset_single_segment_owned(state,args,options.max_memory_bytes,storage)?;
+  let loading=1+(live as u64)/64;
   self.segment=0;self.finished=false;self.terminal_error=None;
   self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
@@ -2080,9 +2138,11 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   let result=self.frame.charge(1);
   self.budget(result)?;
   self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
-  let machine=self.frame.machine.as_ref().expect("active async segment");
-  send_from_registers(self.send_host,name,args,&self.frame.options,|reg|machine.read_ref(reg))?;
-  self.machine().cursor.next_op+=1;
+  let machine=self.frame.machine.as_mut().expect("active async segment");
+  let move_mask=machine.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+  send_from_machine(self.send_host,name,args,&self.frame.options,machine,move_mask)?;
+  machine.cursor.next_op+=1;
   Ok(())
  }
  fn table_point(&mut self,name:&str,args:&[nested::Reg],dest:nested::Reg)->Result<(bool,u32),Fault>{

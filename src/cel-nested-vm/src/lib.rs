@@ -378,6 +378,100 @@ impl Machine{
   self.terminal=false;
   Ok(live)
  }
+ /// Zero-clone variant of `reset_single_segment`: validates parameter counts,
+ /// logical byte sizes, and memory budget before moving owned `DirectArgs`
+ /// directly into the parameter registers.
+ pub(crate) fn reset_single_segment_owned(
+  &mut self,
+  state:&[Value],
+  args:owned_async::DirectArgs,
+  max_memory_bytes:usize,
+  storage:usize,
+ )->Result<(usize,usize),(owned_async::Error,owned_async::DirectArgs)>{
+  if state.len()+args.len()!=self.function.parameters.len(){
+   return Err((owned_async::Error::Machine(Fault::InvalidValue("Actor parameter count mismatch".into())),args));
+  }
+  let mut live=0usize;
+  let mut state_costs=[0usize;16];
+  let mut arg_costs=[0usize;8];
+  let use_inline_costs=state.len()<=state_costs.len()&&args.len()<=arg_costs.len();
+  let mut heap_costs=Vec::new();
+  if self.memory.is_some(){
+   if !use_inline_costs{heap_costs.reserve(state.len()+args.len());}
+   let mut idx=0usize;
+   for (i,value) in state.iter().enumerate(){
+    let r=self.function.parameters[idx];idx+=1;
+    let cost=match eval::typed_logical_bytes(value,&self.function.kinds[r.0]){
+     Ok(c)=>c,
+     Err(f)=>return Err((owned_async::Error::Machine(f),args)),
+    };
+    let Some(next)=live.checked_add(cost) else{
+     return Err((owned_async::Error::Machine(Fault::InvalidValue("managed frame logical value size overflow".into())),args));
+    };
+    live=next;
+    if use_inline_costs{state_costs[i]=cost;}else{heap_costs.push(cost);}
+   }
+   for (i,value) in args.as_slice().iter().enumerate(){
+    let r=self.function.parameters[idx];idx+=1;
+    let cost=match eval::typed_logical_bytes(value,&self.function.kinds[r.0]){
+     Ok(c)=>c,
+     Err(f)=>return Err((owned_async::Error::Machine(f),args)),
+    };
+    let Some(next)=live.checked_add(cost) else{
+     return Err((owned_async::Error::Machine(Fault::InvalidValue("managed frame logical value size overflow".into())),args));
+    };
+    live=next;
+    if use_inline_costs{arg_costs[i]=cost;}else{heap_costs.push(cost);}
+   }
+  }
+  let initial=live.saturating_mul(2).saturating_add(storage);
+  if initial>max_memory_bytes{
+   return Err((owned_async::Error::MemoryExceeded,args));
+  }
+  for slot in &mut self.registers{*slot=None;}
+  let mut idx=0usize;
+  if let Some(memory)=&mut self.memory{
+   memory.costs.fill(0);
+   memory.views=None;
+   for (i,value) in state.iter().enumerate(){
+    let r=self.function.parameters[idx];idx+=1;
+    memory.costs[r.0]=if use_inline_costs{state_costs[i]}else{heap_costs[i]};
+    self.registers[r.0]=Some(value.clone());
+   }
+   let arg_base=state.len();
+   match args{
+    owned_async::DirectArgs::Empty=>{}
+    owned_async::DirectArgs::One(value)=>{
+     let r=self.function.parameters[idx];
+     memory.costs[r.0]=if use_inline_costs{arg_costs[0]}else{heap_costs[arg_base]};
+     self.registers[r.0]=Some(value);
+    }
+    owned_async::DirectArgs::Many(values)=>{
+     for (i,value) in values.into_iter().enumerate(){
+      let r=self.function.parameters[idx];idx+=1;
+      memory.costs[r.0]=if use_inline_costs{arg_costs[i]}else{heap_costs[arg_base+i]};
+      self.registers[r.0]=Some(value);
+     }
+    }
+   }
+   memory.live=live;
+  }else{
+   for value in state{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value.clone());}
+   match args{
+    owned_async::DirectArgs::Empty=>{}
+    owned_async::DirectArgs::One(value)=>{
+     let r=self.function.parameters[idx];
+     self.registers[r.0]=Some(value);
+    }
+    owned_async::DirectArgs::Many(values)=>{
+     for value in values{let r=self.function.parameters[idx];idx+=1;self.registers[r.0]=Some(value);}
+    }
+   }
+  }
+  self.cursor=Cursor{block:0,next_op:0,entered:false,predecessor:None};
+  self.terminal=false;
+  Ok((live,initial))
+ }
  pub(crate) fn rebudget(&mut self)->Result<(),Fault>{
   if self.memory.is_none(){return Ok(());}
   let mut costs=Vec::with_capacity(self.registers.len());let mut live=0usize;

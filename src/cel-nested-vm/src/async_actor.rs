@@ -1069,7 +1069,7 @@ impl Actor{
      self.options.as_ref()
     }
    };
-   if b.frame.reset_reusable(&hot.values,args.as_slice(),effective).is_err(){
+   if let Err((_,args))=b.frame.reset_reusable_owned(&hot.values,args,effective){
     *burst=None;
     return Err(args);
    }
