@@ -1026,7 +1026,8 @@ impl Actor{
   first:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>,
   budget:u32,
   reported_backend:&mut bool,
-  next_payload:impl FnMut()->Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,
+  mut next_payload:impl FnMut()->Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,
+  mut recycle_payload:impl FnMut(Box<crate::cranelift_jit::flat_msg::FlatJitPayload>),
  )->Result<(u64,Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>),Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>{
   let Some(pj)=self.plan.pure_jit(handler_id) else{return Err(first);};
   if pj.has_output||pj.arg_count!=first.desc.arg_hashes.len()||budget<64{return Err(first);}
@@ -1034,21 +1035,6 @@ impl Actor{
   if state_len==0||state_len>8{return Err(first);}
   let effective=self.options.as_ref();
   if effective.shared.is_some()||effective.max_depth==0||effective.max_memory_bytes==0{return Err(first);}
-  if self.hot_state.is_none(){
-   let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err(first);};
-   let WireValue::Record(fields)=original.as_ref() else{return Err(first);};
-   let mut values=Vec::with_capacity(state_len);
-   for field in &self.plan.contract.state{
-    let Some(raw)=fields.get(&field.id) else{return Err(first);};
-    let Ok(val)=decode_typed(&field.shape,raw) else{return Err(first);};
-    values.push(val);
-   }
-   self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
-  }
-  {
-   let hot=self.hot_state.as_ref().unwrap();
-   if hot.deferred_revisions!=0&&!hot.dirty{return Err(first);}
-  }
   let jit_opts=crate::eval::Options{
    max_depth:effective.max_depth,
    max_memory_bytes:effective.max_memory_bytes,
@@ -1056,14 +1042,47 @@ impl Actor{
    cancel:effective.cancel.clone(),
    deadline:effective.deadline,
   };
-  let hot=self.hot_state.as_mut().unwrap();
-  let (processed,mut stats,leftover)=pj.compiled.run_direct_flat_batch(
-   &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),256,next_payload,
-  )?;
-  hot.dirty=true;
-  if self.plan.retain_scalar_state{
-   let _=self.validate_scalar_hot_values(&self.hot_state.as_ref().unwrap().values);
-  }
+  let (processed,mut stats,leftover)=if self.hot_state.is_none()&&self.plan.retain_scalar_state{
+   let mut first_slot=Some(first);
+   let inline_res=self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|{
+    let payload=first_slot.take()?;
+    match pj.compiled.run_direct_flat_batch(
+     &pj.seg_name,state,payload,&jit_opts,Some(u64::from(budget)),256,&mut next_payload,&mut recycle_payload,
+    ){
+     Ok(done)=>Some(done),
+     Err(returned)=>{first_slot=Some(returned);None}
+    }
+   });
+   match inline_res{
+    Some(done)=>done,
+    None=>return Err(first_slot.expect("inline scalar batch returned payload")),
+   }
+  }else{
+   if self.hot_state.is_none(){
+    let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err(first);};
+    let WireValue::Record(fields)=original.as_ref() else{return Err(first);};
+    let mut values=Vec::with_capacity(state_len);
+    for field in &self.plan.contract.state{
+     let Some(raw)=fields.get(&field.id) else{return Err(first);};
+     let Ok(val)=decode_typed(&field.shape,raw) else{return Err(first);};
+     values.push(val);
+    }
+    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+   }
+   {
+    let hot=self.hot_state.as_ref().unwrap();
+    if hot.deferred_revisions!=0&&!hot.dirty{return Err(first);}
+   }
+   let hot=self.hot_state.as_mut().unwrap();
+   let done=pj.compiled.run_direct_flat_batch(
+    &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),256,next_payload,recycle_payload,
+   )?;
+   hot.dirty=true;
+   if self.plan.retain_scalar_state{
+    let _=self.validate_scalar_hot_values(&self.hot_state.as_ref().unwrap().values);
+   }
+   done
+  };
   stats.backend="cranelift-jit";
   stats.jit_frames="native-stack";
   let used=stats.fuel_used.max(u64::from(processed));

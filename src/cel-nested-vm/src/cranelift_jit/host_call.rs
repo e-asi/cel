@@ -714,7 +714,7 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 }
             }
             if let Some(desc) = flat_desc {
-                if let Some(payload) = super::flat_msg::FlatJitPayload::pack(ctx, desc, payload_args) {
+                if let Some(payload) = super::flat_msg::FlatJitPayload::pack_with_refill(ctx, desc, payload_args, || host.take_recycled_flat(domain, slot)) {
                     if (move_mask & (1u64 << 1)) != 0 {
                         if let [(shape, range)] = payload_args {
                             if let Some(&h) = ctx.arg_slots.get(range.start) {

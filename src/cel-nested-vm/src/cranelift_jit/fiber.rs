@@ -170,7 +170,7 @@ impl FiberResume {
             table_registry,
             cancel_ptr: cancel.map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool),
             has_deadline: deadline.is_some(),
-            deadline: deadline.unwrap_or_else(Instant::now),
+            deadline: deadline.unwrap_or_else(|| *super::DUMMY_DEADLINE.get_or_init(Instant::now)),
             force_fault: 0,
         }
     }
@@ -184,7 +184,7 @@ impl FiberResume {
             table_registry: None,
             cancel_ptr: std::ptr::null(),
             has_deadline: false,
-            deadline: Instant::now(),
+            deadline: *super::DUMMY_DEADLINE.get_or_init(Instant::now),
             force_fault: fault,
         }
     }

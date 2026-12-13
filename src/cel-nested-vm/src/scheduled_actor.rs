@@ -371,8 +371,8 @@ impl Owner{
   let mailbox_quota=core.mailbox_quota();
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
+   state:Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -745,11 +745,12 @@ impl Slot{
  }
 }
 #[allow(clippy::box_collection)]
-struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
  direct_inbox:crate::mpsc_inbox::MpscInbox<Ingress>,
+ flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
  last_direct_ref_bytes:AtomicUsize,
  cancel_pending:AtomicBool,
@@ -2199,6 +2200,15 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   cache.target=Some(target);
   res
  }
+ fn take_recycled_flat(&self,_domain:u64,slot:u64)->Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>{
+  let cache=self.cache.borrow();
+  if cache.slot==slot{
+   if let Some(target)=cache.target.as_ref(){
+    return target.flat_recycle.take_into_pool();
+   }
+  }
+  None
+ }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
@@ -2710,12 +2720,14 @@ impl ScheduledActor{
       popped_direct+=1;
       let fallback_payload=if !state.stopping{
        let mut extra_popped=0usize;
-       match state.core.try_run_direct_leaf_flat_batch(handler,payload,slice,&mut leaf_reported,||{
+       let flat_budget=burst_remaining.min(u64::from(u32::MAX)) as u32;
+       let flat_pending=&mut state.flat_pending;
+       match state.core.try_run_direct_leaf_flat_batch(handler,payload,flat_budget,&mut leaf_reported,||{
         match unsafe{self.direct_inbox.pop_ready_if(|msg|matches!(msg,Ingress::SendFlat{handler:h,..} if *h==handler))}{
          Some(Ingress::SendFlat{payload,..})=>{extra_popped+=1;Some(payload)},
          _=>None,
         }
-       }){
+       },|p|flat_pending.retire(p,&self.flat_recycle)){
         Ok((used,leftover))=>{
          popped_direct+=extra_popped;
          burst_remaining=burst_remaining.saturating_sub(used);

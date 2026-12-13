@@ -2428,6 +2428,7 @@ impl CompiledProgram {
         quantum_limit: Option<u64>,
         max_batch: u32,
         mut next_payload: impl FnMut() -> Option<Box<flat_msg::FlatJitPayload>>,
+        mut recycle_payload: impl FnMut(Box<flat_msg::FlatJitPayload>),
     ) -> Result<(u32, Stats, Option<Box<flat_msg::FlatJitPayload>>), Box<flat_msg::FlatJitPayload>> {
         let Some(info) = self.get_entry(entry) else {
             return Err(first);
@@ -2912,7 +2913,7 @@ impl CompiledProgram {
                 ctx.arg_slots[..state_slots].copy_from_slice(&ctx.ret_slots[..state_slots]);
             }
             ctx.borrowed_texts_len = 0;
-            current.recycle();
+            recycle_payload(current);
 
             if !can_batch || processed >= max_batch || ctx.fuel_used >= q_limit {
                 break;

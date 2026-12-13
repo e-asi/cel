@@ -302,6 +302,7 @@ pub(crate) trait DirectSendHost{
  fn mutex_scope(&self)->Option<std::sync::Weak<std::sync::atomic::AtomicBool>>{None}
  fn send_inline_scalars(&self,_callee:&str,_domain:u64,_slot:u64,_scalars:InlineScalars,_options:&Options)->Result<bool,Fault>{Ok(false)}
  fn send_inline_flat(&self,_callee:&str,_domain:u64,_slot:u64,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>,_options:&Options)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{Ok(Some(payload))}
+ fn take_recycled_flat(&self,_domain:u64,_slot:u64)->Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>{None}
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:DirectArgs,options:&Options)->Result<(),Fault>;
  fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)

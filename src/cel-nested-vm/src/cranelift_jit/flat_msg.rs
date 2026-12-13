@@ -467,26 +467,181 @@ pub(crate) struct FlatJitPayload {
     pub(crate) texts_len: u8,
     pub(crate) words: [u64; FLAT_MAX_WORDS],
     pub(crate) texts: [FlatText; FLAT_MAX_TEXTS],
+    next_free: Option<Box<FlatJitPayload>>,
 }
 
 const FLAT_POOL_CAP: usize = 256;
+const FLAT_RETURN_BATCH: usize = 64;
 
 thread_local! {
     static FLAT_POOL: std::cell::RefCell<Vec<Box<FlatJitPayload>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[repr(align(64))]
+struct CachePaddedFlatPtr(std::sync::atomic::AtomicPtr<FlatJitPayload>);
+
+/// Per-actor lock-free batch recycler (mirrors `MpscInbox::Recycle`):
+/// the exclusive consumer accumulates retired `Box<FlatJitPayload>`s in `State`
+/// across turns and publishes a full batch of `FLAT_RETURN_BATCH` (64) via a
+/// single `store(Release)`. Producers steal the entire chain in one `swap(AcqRel)`
+/// only when their worker-local `FLAT_POOL` is empty, eliminating cross-core
+/// allocator churn and `Arc<FlatMsgDesc>` refcount bouncing.
+pub(crate) struct FlatRecycle {
+    returned: CachePaddedFlatPtr,
+}
+
+unsafe impl Send for FlatRecycle {}
+unsafe impl Sync for FlatRecycle {}
+
+impl FlatRecycle {
+    pub(crate) const fn new() -> Self {
+        Self {
+            returned: CachePaddedFlatPtr(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_relaxed(&self) -> bool {
+        self.returned.0.load(std::sync::atomic::Ordering::Relaxed).is_null()
+    }
+
+    #[inline]
+    pub(crate) fn publish_chain(&self, head: Box<FlatJitPayload>) -> Option<Box<FlatJitPayload>> {
+        use std::sync::atomic::Ordering;
+        if self.returned.0.load(Ordering::Relaxed).is_null() {
+            self.returned.0.store(Box::into_raw(head), Ordering::Release);
+            None
+        } else {
+            Some(head)
+        }
+    }
+
+    #[cold]
+    pub(crate) fn take_into_pool(&self) -> Option<Box<FlatJitPayload>> {
+        use std::sync::atomic::Ordering;
+        if self.returned.0.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        let raw = self.returned.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if raw.is_null() {
+            return None;
+        }
+        let mut first = unsafe { Box::from_raw(raw) };
+        let mut rest = first.next_free.take();
+        if rest.is_some() {
+            let _ = FLAT_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                while let Some(mut node) = rest.take() {
+                    rest = node.next_free.take();
+                    if pool.len() < FLAT_POOL_CAP {
+                        pool.push(node);
+                    }
+                }
+            });
+            while let Some(mut node) = rest.take() {
+                rest = node.next_free.take();
+            }
+        }
+        Some(first)
+    }
+}
+
+impl Drop for FlatRecycle {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let raw = self.returned.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            let mut cur = Some(unsafe { Box::from_raw(raw) });
+            while let Some(mut node) = cur.take() {
+                cur = node.next_free.take();
+            }
+        }
+    }
+}
+
+/// Persistent consumer-owned batch collector stored in `ScheduledActor`'s `State`.
+/// Only publishes full batches of 64 (never 1-element chains on `drive_locked` exit).
+#[derive(Default)]
+pub(crate) struct FlatPendingReturn {
+    head: Option<Box<FlatJitPayload>>,
+    len: usize,
+}
+
+impl FlatPendingReturn {
+    #[inline]
+    pub(crate) fn retire(&mut self, mut payload: Box<FlatJitPayload>, target: &FlatRecycle) {
+        payload.clear_for_reuse();
+        if self.len == FLAT_RETURN_BATCH && target.is_empty_relaxed() {
+            if let Some(head) = self.head.take() {
+                self.len = 0;
+                if let Some(rejected) = target.publish_chain(head) {
+                    self.head = Some(rejected);
+                    self.len = FLAT_RETURN_BATCH;
+                }
+            }
+        }
+        if self.len < FLAT_RETURN_BATCH {
+            payload.next_free = self.head.take();
+            self.head = Some(payload);
+            self.len += 1;
+            if self.len == FLAT_RETURN_BATCH && target.is_empty_relaxed() {
+                if let Some(head) = self.head.take() {
+                    self.len = 0;
+                    if let Some(rejected) = target.publish_chain(head) {
+                        self.head = Some(rejected);
+                        self.len = FLAT_RETURN_BATCH;
+                    }
+                }
+            }
+            return;
+        }
+        payload.recycle();
+    }
+}
+
+impl Drop for FlatPendingReturn {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur.take() {
+            cur = node.next_free.take();
+        }
+    }
+}
+
 impl FlatJitPayload {
     #[inline]
+    fn clear_for_reuse(&mut self) {
+        let tlen = (self.texts_len as usize).min(FLAT_MAX_TEXTS);
+        for i in 0..tlen {
+            if matches!(self.texts[i], FlatText::Heap(_)) {
+                self.texts[i] = FlatText::EMPTY;
+            }
+        }
+        self.texts_len = 0;
+        self.next_free = None;
+    }
+
+    #[inline]
+    #[cfg(test)]
     fn take_pooled(desc: &Arc<FlatMsgDesc>) -> Box<Self> {
+        Self::take_pooled_with(desc, || None)
+    }
+
+    fn take_pooled_with(
+        desc: &Arc<FlatMsgDesc>,
+        refill: impl FnOnce() -> Option<Box<Self>>,
+    ) -> Box<Self> {
         let reused = FLAT_POOL
             .try_with(|pool| pool.borrow_mut().pop())
             .ok()
-            .flatten();
+            .flatten()
+            .or_else(refill);
         if let Some(mut boxed) = reused {
             if !Arc::ptr_eq(&boxed.desc, desc) {
                 boxed.desc = Arc::clone(desc);
             }
             boxed.texts_len = 0;
+            boxed.next_free = None;
             boxed
         } else {
             Box::new(Self {
@@ -501,19 +656,14 @@ impl FlatJitPayload {
                     FlatText::EMPTY,
                     FlatText::EMPTY,
                 ],
+                next_free: None,
             })
         }
     }
 
     #[inline]
     pub(crate) fn recycle(mut self: Box<Self>) {
-        let tlen = (self.texts_len as usize).min(FLAT_MAX_TEXTS);
-        for i in 0..tlen {
-            if matches!(self.texts[i], FlatText::Heap(_)) {
-                self.texts[i] = FlatText::EMPTY;
-            }
-        }
-        self.texts_len = 0;
+        self.clear_for_reuse();
         let _ = FLAT_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < FLAT_POOL_CAP {
@@ -525,14 +675,24 @@ impl FlatJitPayload {
     /// Pack a `DirectSend` call's arguments from `JitContext` into a `Box<FlatJitPayload>`.
     /// Returns `None` if the runtime container exceeds inline bounds (caller falls back
     /// to `decode_entry_value` + `send_inline`).
+    #[cfg(test)]
     pub(crate) fn pack(
         ctx: &JitContext,
         desc: &Arc<FlatMsgDesc>,
         payload_args: &[(ValueShape, Range<usize>)],
     ) -> Option<Box<Self>> {
+        Self::pack_with_refill(ctx, desc, payload_args, || None)
+    }
+
+    pub(crate) fn pack_with_refill(
+        ctx: &JitContext,
+        desc: &Arc<FlatMsgDesc>,
+        payload_args: &[(ValueShape, Range<usize>)],
+        refill: impl FnOnce() -> Option<Box<Self>>,
+    ) -> Option<Box<Self>> {
         match &desc.kind {
             FlatDescKind::Slots { total_slots, walk } => {
-                let mut boxed = Self::take_pooled(desc);
+                let mut boxed = Self::take_pooled_with(desc, refill);
                 let mut cursor = 0usize;
                 for (_, range) in payload_args {
                     let src = &ctx.arg_slots[range.clone()];
@@ -561,7 +721,7 @@ impl FlatJitPayload {
                 if total_words > FLAT_MAX_WORDS {
                     return None;
                 }
-                let mut boxed = Self::take_pooled(desc);
+                let mut boxed = Self::take_pooled_with(desc, refill);
                 let src = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), total_words) };
                 boxed.words[..total_words].copy_from_slice(src);
                 let mut texts_len = 0u8;
@@ -603,7 +763,7 @@ impl FlatJitPayload {
                 if total_words > FLAT_MAX_WORDS {
                     return None;
                 }
-                let mut boxed = Self::take_pooled(desc);
+                let mut boxed = Self::take_pooled_with(desc, refill);
                 let mut texts_len = 0u8;
                 if vs == 2 && entries.is_flat1x2() {
                     let mut cursor = 0usize;
