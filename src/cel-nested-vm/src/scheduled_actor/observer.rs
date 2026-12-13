@@ -169,12 +169,15 @@ impl Handle {
         let overview = includes(Overview);
         let o = self.0.upgrade().ok_or("VM stopped")?;
         let (actor, relations) = {
-            let Ok(s) = o.state.try_lock() else {
+            let Ok(actors) = o.actors.try_read() else {
                 return Ok(None);
             };
-            let actor = s.actors.get(&id).cloned().ok_or("Actor 已退出")?;
+            let actor = actors.actors.get(&id).cloned().ok_or("Actor 已退出")?;
             let relations = if overview {
-                s.life.observer_actor_relations(id)
+                let Ok(life) = o.life.try_read() else {
+                    return Ok(None);
+                };
+                life.observer_actor_relations(id)
             } else {
                 ActorRelations::default()
             };
@@ -211,10 +214,10 @@ impl Handle {
     pub fn stop_actor(&self, id: u64) -> Result<bool, &'static str> {
         let o = self.0.upgrade().ok_or("VM stopped")?;
         let actor = {
-            let Ok(s) = o.state.try_lock() else {
+            let Ok(actors) = o.actors.try_read() else {
                 return Err("VM busy · 请稍后重试");
             };
-            s.actors.get(&id).cloned()
+            actors.actors.get(&id).cloned()
         };
         let Some(actor) = actor else {
             return Ok(false);
@@ -229,16 +232,16 @@ impl Handle {
         limit: usize,
     ) -> Option<((usize, usize, usize, u64, u64), Vec<ChildInfo>)> {
         let owner = self.0.upgrade()?;
-        let state = owner.state.try_lock().ok()?;
+        let life = owner.life.try_read().ok()?;
         Some((
-            state.life.observer_counts(),
-            state.life.observer_children(after, limit.min(65)),
+            life.observer_counts(),
+            life.observer_children(after, limit.min(65)),
         ))
     }
     pub fn lifecycle_summary(&self) -> Option<LifecycleSummary> {
         let owner = self.0.upgrade()?;
-        let state = owner.state.try_lock().ok()?;
-        Some(state.life.observer_lifecycle_summary())
+        let life = owner.life.try_read().ok()?;
+        Some(life.observer_lifecycle_summary())
     }
     pub fn registered_names(
         &self,
@@ -246,8 +249,8 @@ impl Handle {
         limit: usize,
     ) -> Option<Vec<(String, u64, u128)>> {
         let owner = self.0.upgrade()?;
-        let state = owner.state.try_lock().ok()?;
-        Some(state.life.observer_registered_names(after, limit.min(65)))
+        let life = owner.life.try_read().ok()?;
+        Some(life.observer_registered_names(after, limit.min(65)))
     }
     pub fn worker_cpu_micros(&self, start: usize, limit: usize) -> Option<Vec<Option<u64>>> {
         Some(self.0.upgrade()?.scheduler.worker_cpu_micros(start, limit))
@@ -294,7 +297,7 @@ impl Handle {
     }
     pub fn summary(&self) -> Option<Summary> {
         let owner = self.0.upgrade()?;
-        let actors = owner.state.try_lock().ok()?.actors.len();
+        let actors = owner.actors.try_read().ok()?.actors.len();
         let tables = owner.concurrent.observer_tables(None, 0)?.0;
         Some(Summary {
             workers: owner.scheduler.worker_count(),
@@ -341,15 +344,16 @@ impl Handle {
     pub fn actors(&self, after: Option<u64>, limit: usize) -> Option<Vec<ActorInfo>> {
         let owner = self.0.upgrade()?;
         let (page, mut reg_names) = {
-            let state = owner.state.try_lock().ok()?;
-            let page: Vec<_> = state
+            let actors_guard = owner.actors.try_read().ok()?;
+            let life = owner.life.try_read().ok()?;
+            let page: Vec<_> = actors_guard
                 .actors
                 .range((after.map_or(Unbounded, Excluded), Unbounded))
                 .take(limit.min(65))
                 .map(|(_, a)| Arc::clone(a))
                 .collect();
             let ids: Vec<u64> = page.iter().map(|a| a.id).collect();
-            let names = state.life.observer_names_for_actors(&ids);
+            let names = life.observer_names_for_actors(&ids);
             (page, names)
         };
         Some(
@@ -379,16 +383,17 @@ impl Handle {
         }
         let owner = self.0.upgrade()?;
         let (actors, mut reg_names, truncated) = {
-            let state = owner.state.try_lock().ok()?;
-            let truncated = state.actors.len() > MAX_SCAN;
-            let actors: Vec<_> = state
+            let actors_guard = owner.actors.try_read().ok()?;
+            let life = owner.life.try_read().ok()?;
+            let truncated = actors_guard.actors.len() > MAX_SCAN;
+            let actors: Vec<_> = actors_guard
                 .actors
                 .values()
                 .take(MAX_SCAN)
                 .map(Arc::clone)
                 .collect();
             let ids: Vec<u64> = actors.iter().map(|a| a.id).collect();
-            let names = state.life.observer_names_for_actors(&ids);
+            let names = life.observer_names_for_actors(&ids);
             (actors, names, truncated)
         };
         let needle = filter.map(|f| f.to_ascii_lowercase());

@@ -119,7 +119,7 @@ impl CatalogUpgrade{
   let id=fresh()?;
   let mut gates=targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.is_some()){return Err(invalid("a VM publication is already queued"));}
-  for target in &targets{if lock(&target.service.owner.state).closed{return Err(Fault::Cancelled);}}
+  for target in &targets{if target.service.owner.read_actors().closed{return Err(Fault::Cancelled);}}
   for(gate,target)in gates.iter_mut().zip(&targets){target.service.owner.gate.active.store(true,Ordering::SeqCst);**gate=Some((id,ReleasePhase::Draining));target.service.owner.gate.pause.store(target.service.owner.config.service.is_some(),Ordering::Release);}drop(gates);
   Ok(Self{id,targets,migrations,deadline:Instant::now()+timeout,phase:ReleasePhase::Draining,prepared:vec![],members:vec![],result:vec![]})
  }
@@ -151,13 +151,14 @@ impl CatalogUpgrade{
   let mut gates=self.targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.as_ref()!=Some(&(self.id,ReleasePhase::Draining))){return Err(invalid("publication drain fence changed"));}
   if self.targets.iter().any(|target|target.service.owner.gate.has_inflight()){return Ok(None);}
-  let owners=self.targets.iter().map(|target|lock(&target.service.owner.state)).collect::<Vec<_>>();
-  if owners.iter().any(|owner|owner.closed){return Err(Fault::Cancelled);}
-  if owners.iter().any(|owner|owner.life.pending()!=0)||self.targets.iter().any(|target|target.service.owner.lifecycle_reports.load(Ordering::Acquire)!=0){return Ok(None);}
+  let owners_actors=self.targets.iter().map(|target|target.service.owner.read_actors()).collect::<Vec<_>>();
+  let owners_life=self.targets.iter().map(|target|target.service.owner.read_life()).collect::<Vec<_>>();
+  if owners_actors.iter().any(|owner|owner.closed){return Err(Fault::Cancelled);}
+  if owners_life.iter().any(|life|life.pending()!=0)||self.targets.iter().any(|target|target.service.owner.lifecycle_reports.load(Ordering::Acquire)!=0){return Ok(None);}
   if self.targets.iter().any(|target|target.service.io_stats().is_some_and(|stats|if target.service.owner.config.service.is_some(){stats.business_inflight!=0}else{stats.inflight!=0})){return Ok(None);}
   let local=self.targets.iter().map(|target|lock(&target.service.owner.local).as_ref().map(|driver|driver.handle()).ok_or_else(||invalid("publication local driver is absent"))).collect::<Result<Vec<_>,_>>()?;
   if local.iter().zip(&self.targets).any(|(local,target)|if target.service.owner.config.service.is_some(){!local.publication_idle()}else{!local.quiescent()}){return Ok(None);}
-  let actors=owners.iter().map(|owner|owner.actors.values().cloned().collect::<Vec<_>>()).collect::<Vec<_>>();
+  let actors=owners_actors.iter().map(|owner|owner.actors.values().cloned().collect::<Vec<_>>()).collect::<Vec<_>>();
   // Publication holds the admission/owner locks. Do not wait on an Actor
   // which may itself be trying to admit a descendant under those locks.
   let mut guards=Vec::with_capacity(actors.len());
@@ -188,7 +189,7 @@ impl CatalogUpgrade{
    states.iter().any(|state|!settled(state,target.service.owner.config.service.is_some(),!migrations.is_empty()))){return Ok(None);}
   let catalogs=local.iter().map(|local|local.catalog_lock()).collect::<Vec<_>>();
   if catalogs.iter().zip(&self.targets).any(|(current,target)|!Arc::ptr_eq(current,&target.expected)){return Err(invalid("queued publication catalog is stale"));}
-  let children=owners.iter().zip(&self.targets).map(|(owner,target)|owner.life.upgraded_children(&target.next)).collect::<Result<Vec<_>,_>>();
+  let children=owners_life.iter().zip(&self.targets).map(|(life,target)|life.upgraded_children(&target.next)).collect::<Result<Vec<_>,_>>();
   let Ok(children)=children else{return Ok(None);};
   if !freeze{return Ok(Some(vec![]));} // A drain probe does not execute migration callbacks.
   let mut prepared=vec![];let mut bytes=0usize;
@@ -226,7 +227,8 @@ impl CatalogUpgrade{
   if self.phase!=ReleasePhase::Prepared{return Err(invalid("publication is not prepared"));}
   let mut gates=self.targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.as_ref()!=Some(&(self.id,ReleasePhase::Prepared))){return Err(invalid("prepared publication fence changed"));}
-  let mut owners=self.targets.iter().map(|target|lock(&target.service.owner.state)).collect::<Vec<_>>();
+  let owners_actors=self.targets.iter().map(|target|target.service.owner.write_actors()).collect::<Vec<_>>();
+  let mut owners_life=self.targets.iter().map(|target|target.service.owner.write_life()).collect::<Vec<_>>();
   let actors=self.prepared.iter().map(|group|group.actors.clone()).collect::<Vec<_>>();
   let mut guards=Vec::with_capacity(actors.len());
   for group in &actors{
@@ -244,9 +246,9 @@ impl CatalogUpgrade{
   }
   let local=self.targets.iter().map(|target|lock(&target.service.owner.local).as_ref().map(|driver|driver.handle()).ok_or_else(||invalid("publication driver disappeared"))).collect::<Result<Vec<_>,_>>()?;
   let mut catalogs=local.iter().map(|local|local.catalog_lock()).collect::<Vec<_>>();
-  for(index,((owner,group),target))in owners.iter().zip(&self.prepared).zip(&self.targets).enumerate(){
+  for(index,((owner,group),target))in owners_actors.iter().zip(&self.prepared).zip(&self.targets).enumerate(){
    let online=target.service.owner.config.service.is_some();
-   if owner.closed||owner.life.pending()!=0||target.service.io_stats().is_some_and(|stats|if online{stats.business_inflight!=0}else{stats.inflight!=0})||owner.actors.keys().copied().ne(group.actors.iter().map(|actor|actor.id))||if online{!local[index].publication_idle()}else{!local[index].quiescent()}||!Arc::ptr_eq(&catalogs[index],&target.expected){return Err(invalid("prepared VM membership/catalog changed"));}
+   if owner.closed||owners_life[index].pending()!=0||target.service.io_stats().is_some_and(|stats|if online{stats.business_inflight!=0}else{stats.inflight!=0})||owner.actors.keys().copied().ne(group.actors.iter().map(|actor|actor.id))||if online{!local[index].publication_idle()}else{!local[index].quiescent()}||!Arc::ptr_eq(&catalogs[index],&target.expected){return Err(invalid("prepared VM membership/catalog changed"));}
    for((state,revision),waiting)in guards[index].iter().zip(&group.revisions).zip(&group.waits){if !settled(state,online,!self.migrations[index].is_empty())||state.wait.as_ref().map(|slot|(slot.ticket,slot.await_ticket))!=*waiting||state.core.snapshot().0!=*revision{return Err(invalid("prepared Actor changed"));}}
   }
   let mut pins=self.targets.iter().zip(&guards).map(|(target,states)|{
@@ -259,12 +261,12 @@ impl CatalogUpgrade{
    for((state,actor),replacement)in guards[index].iter_mut().zip(&group.actors).zip(std::mem::take(&mut group.states)){
     revisions.push((actor.id,replacement.revision));if let Some(slot)=&mut state.wait{slot.image=self.targets[index].next.image();}retired.push(state.core.swap_replacement(replacement));
    }
-   children_retired.extend(owners[index].life.install_children(std::mem::take(&mut group.children),self.targets[index].next.image()));
+   children_retired.extend(owners_life[index].install_children(std::mem::take(&mut group.children),self.targets[index].next.image()));
    local[index].refresh_direct_routes(&self.targets[index].next);
    *catalogs[index]=Arc::clone(&self.targets[index].next);
    *gates[index]=Some((self.id,ReleasePhase::Committed));
   }
-  drop(pins);drop(catalogs);drop(guards);drop(owners);drop(gates);drop(retired);drop(children_retired);
+  drop(pins);drop(catalogs);drop(guards);drop(owners_life);drop(owners_actors);drop(gates);drop(retired);drop(children_retired);
   for target in &mut self.targets{target.expected=Arc::clone(&target.next);}
   self.members=self.targets.iter().zip(&self.prepared).map(|(target,group)|(target.service.owner.domain,group.actors.iter().map(|actor|actor.id).collect())).collect();
   self.result=revisions;self.phase=ReleasePhase::Committed;Ok(())
@@ -291,7 +293,7 @@ impl CatalogUpgrade{
    target.service.owner.gate.pause_release_mailbox.store(false,Ordering::Release);
    target.service.owner.gate.active.store(false,Ordering::Release);
   }}drop(gates);
-  for target in &self.targets{let actors=lock(&target.service.owner.state).actors.values().cloned().collect::<Vec<_>>();for actor in actors{let mut state=lock(&actor.state);if state.core.pending()>0||!unsafe{actor.direct_inbox.is_empty_consumer()}{actor.schedule(&mut state);}}}
+  for target in &self.targets{let actors=target.service.owner.read_actors().actors.values().cloned().collect::<Vec<_>>();for actor in actors{let mut state=lock(&actor.state);if state.core.pending()>0||!unsafe{actor.direct_inbox.is_empty_consumer()}{actor.schedule(&mut state);}}}
  }
  fn fail(&mut self,fault:Fault){self.clear_gates();self.prepared.clear();self.targets.clear();self.migrations.clear();self.phase=ReleasePhase::Failed(fault);}
 }

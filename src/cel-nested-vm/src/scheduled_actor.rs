@@ -70,7 +70,7 @@ impl Default for Config{
 }
 #[derive(Debug)]
 pub enum Error{InvalidConfig,Closed,Full,Runtime(RuntimeError),Registry(WaitError),Clock(String),Io(String),Actor(Fault)}
-struct ServiceState{closed:bool,actors:BTreeMap<u64,Arc<ScheduledActor>>,life:lifecycle::Lifecycle,scoped:BTreeMap<u64,(u64,Weak<AtomicBool>)>}
+struct ActorsState{closed:bool,actors:BTreeMap<u64,Arc<ScheduledActor>>}
 #[path="scheduled_actor_upgrade.rs"] mod group_upgrade;
 #[cfg(test)]
 #[path="process_reply_tests.rs"] mod process_reply_tests;
@@ -224,23 +224,32 @@ pub(crate) struct Owner{
  // seal from an Actor worker that is currently holding its state lock.
  exits:Arc<Mutex<Vec<u64>>>,
  this:Weak<Owner>,
- state:Mutex<ServiceState>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
+ actors:std::sync::RwLock<ActorsState>,life:std::sync::RwLock<lifecycle::Lifecycle>,scoped:Mutex<BTreeMap<u64,(u64,Weak<AtomicBool>)>>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timer:Mutex<Option<TimerDriver>>,config:Config,defaults:Arc<Options>,
  io:Mutex<Option<crate::std_io::Driver>>,
  local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,closed_atomic:AtomicBool,gate:Arc<release::Gate>,
 }
 impl Owner{
+ #[inline]
+ fn read_actors(&self)->std::sync::RwLockReadGuard<'_,ActorsState>{self.actors.read().unwrap_or_else(|e|e.into_inner())}
+ #[inline]
+ fn write_actors(&self)->std::sync::RwLockWriteGuard<'_,ActorsState>{self.actors.write().unwrap_or_else(|e|e.into_inner())}
+ #[inline]
+ fn read_life(&self)->std::sync::RwLockReadGuard<'_,lifecycle::Lifecycle>{self.life.read().unwrap_or_else(|e|e.into_inner())}
+ #[inline]
+ fn write_life(&self)->std::sync::RwLockWriteGuard<'_,lifecycle::Lifecycle>{self.life.write().unwrap_or_else(|e|e.into_inner())}
  fn flush_actor_stats(&self){
   let (first,others)={
-   let state=lock(&self.state);let mut actors=state.actors.values();
+   let state=self.read_actors();let mut actors=state.actors.values();
    (actors.next().cloned(),actors.cloned().collect::<Vec<_>>())
   };
   for actor in first.into_iter().chain(others){lock(&actor.state).core.flush_unreported_stats();}
  }
  fn close(&self){
   let (actors,starts)={
-   let mut state=lock(&self.state);if state.closed{return;}state.closed=true;self.closed_atomic.store(true,Ordering::Release);let starts=state.life.take_start_calls();state.life.clear();
-   state.scoped.clear();(std::mem::take(&mut state.actors),starts)
+   let mut actors=self.write_actors();if actors.closed{return;}actors.closed=true;self.closed_atomic.store(true,Ordering::Release);
+   let mut life=self.write_life();let starts=life.take_start_calls();life.clear();
+   lock(&self.scoped).clear();(std::mem::take(&mut actors.actors),starts)
   };
   self.directory.clear();
   for actor in actors.values(){actor.shutdown();}
@@ -275,16 +284,19 @@ impl Owner{
  pub(crate) fn spawn_scoped(&self,parent:u64,scope:Weak<AtomicBool>,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize)->Result<Arc<ScheduledActor>,Error>{
   if !scope.upgrade().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Closed);}
   let actor=self.spawn_managed(plan,image,capacity,false,true)?;
-  lock(&self.state).scoped.insert(actor.id,(parent,scope));Ok(actor)
+  lock(&self.scoped).insert(actor.id,(parent,scope));Ok(actor)
  }
  pub(crate) fn scoped_source(&self,parent:u64,scope:&Weak<AtomicBool>,child:u64,kind:u128)->Result<Arc<ScheduledActor>,Fault>{
-  let state=lock(&self.state);
-  if !state.scoped.get(&child).is_some_and(|(owner,current)|*owner==parent&&Weak::ptr_eq(current,scope)){return Err(invalid("task does not belong to the current invocation"));}
-  state.actors.get(&child).filter(|actor|actor.actor_type==kind&&!actor.is_closed()).cloned().ok_or(Fault::Cancelled)
+  let actors=self.read_actors();
+  let scoped=lock(&self.scoped);
+  if !scoped.get(&child).is_some_and(|(owner,current)|*owner==parent&&Weak::ptr_eq(current,scope)){return Err(invalid("task does not belong to the current invocation"));}
+  drop(scoped);
+  actors.actors.get(&child).filter(|actor|actor.actor_type==kind&&!actor.is_closed()).cloned().ok_or(Fault::Cancelled)
  }
  pub(crate) fn reap_scoped(&self){
-  let mut state=lock(&self.state);let retired=state.scoped.iter().filter(|(id,(parent,scope))|!state.actors.contains_key(id)||!state.actors.contains_key(parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in retired{state.scoped.remove(&id);if let Some(actor)=state.actors.get(&id){actor.stop_with_reason(ExitReason::Shutdown);}}
+  let actors=self.read_actors();let mut scoped=lock(&self.scoped);
+  let retired=scoped.iter().filter(|(id,(parent,scope))|!actors.actors.contains_key(id)||!actors.actors.contains_key(parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(id,_)|*id).collect::<Vec<_>>();
+  for id in retired{scoped.remove(&id);if let Some(actor)=actors.actors.get(&id){actor.stop_with_reason(ExitReason::Shutdown);}}
  }
  pub(crate) fn admit(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options)->Result<Call,Fault>{
   self.admit_message(id,actor_type,handler,arguments,options,true,false).map_err(|rejected|rejected.fault)
@@ -317,8 +329,8 @@ impl Owner{
   let _gate=match self.gate.admit(continuation){Ok(g)=>g,Err(fault)=>return Err(Rejected{fault,arguments})};
   // Close, removal and message admission share this seal. No Actor path
   // acquires the owner lock while holding its own execution mutex.
-  let state=lock(&self.state);if state.closed{return Err(Rejected{fault:Fault::Cancelled,arguments});}
-  let Some(target)=state.actors.get(&id).filter(|actor|actor.actor_type==actor_type) else{
+  let actors=self.read_actors();if actors.closed{return Err(Rejected{fault:Fault::Cancelled,arguments});}
+  let Some(target)=actors.actors.get(&id).filter(|actor|actor.actor_type==actor_type) else{
    return Err(Rejected{fault:invalid("stale ActorRef or Actor type mismatch"),arguments});
   };
   let mut options=options;let mut scope=None;
@@ -334,15 +346,15 @@ impl Owner{
     options.shared=Some(budget);
    }
   }
-  let isolated=state.life.isolates_failure(id);
+  let isolated=self.read_life().isolates_failure(id);
   let mut call=if inline_leaf{
    let target=Arc::clone(target);
    // Admission is still fenced by the Owner. Release its directory lock
    // before executing the already-admitted turn under the Actor lock.
-   target.admit_unguarded_then(handler,arguments,&mut options,false,64,true,||drop(state))?
+   target.admit_unguarded_then(handler,arguments,&mut options,false,64,true,||drop(actors))?
   }else{
    let target=Arc::clone(target);
-   drop(state);
+   drop(actors);
    target.admit_unguarded(handler,arguments,&mut options,false,0)?
   };
   call.isolated|=options.shared.as_ref().is_some_and(|budget|budget.is_scoped_work());
@@ -376,7 +388,7 @@ impl Owner{
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
-  let mut state=lock(&self.state);
+  let mut state=self.write_actors();
   if state.closed||self.scheduler.is_stopped(){return Err(Error::Closed);}
   if state.actors.len()>=self.config.max_actors{return Err(Error::Full);}
   state.actors.insert(actor.id,Arc::clone(&actor));
@@ -385,8 +397,8 @@ impl Owner{
  }
  fn pending(&self)->usize{
   let (first,others,lifecycle)={
-   let state=lock(&self.state);let mut actors=state.actors.values();
-   (actors.next().cloned(),actors.cloned().collect::<Vec<_>>(),state.life.pending())
+   let actors_guard=self.read_actors();let life=self.read_life();let mut actors=actors_guard.actors.values();
+   (actors.next().cloned(),actors.cloned().collect::<Vec<_>>(),life.pending())
   };
   // Taking the root separately keeps the common single-Actor snapshot on
   // the stack. Inspect actor state after dropping the directory lock.
@@ -487,7 +499,7 @@ impl Service{
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
-  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:Mutex::default(),pg_active:AtomicBool::new(false),directory:ActorDirectory::default(),exits,this:this.clone(),state:Mutex::new(ServiceState{closed:false,actors:BTreeMap::new(),life:Default::default(),scoped:BTreeMap::new()}),
+  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:Mutex::default(),pg_active:AtomicBool::new(false),directory:ActorDirectory::default(),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false,actors:BTreeMap::new()}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
@@ -502,7 +514,7 @@ impl Service{
  pub fn spawn_with_memory_limit(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,max_memory_bytes:Option<usize>)->Result<Arc<ScheduledActor>,Error>{
   let _gate=self.owner.gate.admit(false).map_err(Error::Actor)?;
   let actor=self.owner.build_actor_with_memory_limit(plan,image,capacity,false,false,max_memory_bytes)?;
-  let mut state=lock(&self.owner.state);
+  let mut state=self.owner.write_actors();
   if state.closed||self.owner.scheduler.is_stopped(){return Err(Error::Closed);}
   if state.actors.len()>=self.owner.config.max_actors{return Err(Error::Full);}
   state.actors.insert(actor.id,Arc::clone(&actor));
@@ -527,7 +539,7 @@ impl Service{
  /// Copy the bounded Actor registry, then try individual frames without
  /// blocking a scheduler slice or holding locks across Actors.
  pub fn diagnostics(&self)->Vec<ActorDiagnostic>{
-  let actors=lock(&self.owner.state).actors.values().cloned().collect::<Vec<_>>();
+  let actors=self.owner.read_actors().actors.values().cloned().collect::<Vec<_>>();
   actors.iter().map(|actor|actor.diagnostic()).collect()
  }
  pub fn enable_events(&self){self.owner.events.enable();}
@@ -551,8 +563,8 @@ impl Service{
  /// for all logical work to settle before taking/resetting request reports.
  pub fn take_local_report_when_idle(&self)->Result<Option<(crate::async_actor::CallReport,crate::local_actor::Stats)>,Fault>{
   let (first,others,lifecycle)={
-   let state=lock(&self.owner.state);let mut actors=state.actors.values();
-   (actors.next().cloned(),actors.cloned().collect::<Vec<_>>(),state.life.pending())
+   let actors_guard=self.owner.read_actors();let life=self.owner.read_life();let mut actors=actors_guard.actors.values();
+   (actors.next().cloned(),actors.cloned().collect::<Vec<_>>(),life.pending())
   };
   if lifecycle!=0||self.owner.lifecycle_reports.load(Ordering::Acquire)!=0{
    return Err(invalid("Actor group still has pending work"));
@@ -592,7 +604,7 @@ impl Owner{
  pub(crate) fn cancel_request(&self,budget:&Arc<crate::owned_async::SharedBudget>){
   budget.fail(Fault::Cancelled);
   self.cancel_lifecycle_request(budget);
-  let actors=lock(&self.state).actors.values().cloned().collect::<Vec<_>>();
+  let actors=self.read_actors().actors.values().cloned().collect::<Vec<_>>();
   for actor in actors{actor.cancel_request(budget);}
  }
 }
