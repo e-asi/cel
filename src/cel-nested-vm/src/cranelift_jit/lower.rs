@@ -69,6 +69,7 @@ pub(super) struct RuntimeHelperIds {
     vec_len: Option<FuncId>,
     vec_cap: Option<FuncId>,
     vec_push1: Option<FuncId>,
+    vec_push2: Option<FuncId>,
     vec_push_tmp: Option<FuncId>,
     vec_push_tmp_len: Option<FuncId>,
     vec_set1: Option<FuncId>,
@@ -96,6 +97,7 @@ pub(super) struct RuntimeHelperIds {
     map_get_text1: Option<FuncId>,
     map_get_text_tmp: Option<FuncId>,
     map_remove1: Option<FuncId>,
+    map_put_1x2: Option<FuncId>,
     map_put_tmp: Option<FuncId>,
     map_get_tmp: Option<FuncId>,
     map_remove_tmp: Option<FuncId>,
@@ -183,6 +185,7 @@ impl RuntimeHelperIds {
             vec_len: None,
             vec_cap: None,
             vec_push1: None,
+            vec_push2: None,
             vec_push_tmp: None,
             vec_push_tmp_len: None,
             vec_set1: None,
@@ -210,6 +213,7 @@ impl RuntimeHelperIds {
             map_get_text1: None,
             map_get_text_tmp: None,
             map_remove1: None,
+            map_put_1x2: None,
             map_put_tmp: None,
             map_get_tmp: None,
             map_remove_tmp: None,
@@ -380,6 +384,10 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.vec_push1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_push1", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
     }
+    fn id_vec_push2(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_push2.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_push2", &[ptr_ty, types::I64, types::I64, types::I64, types::I8], &[types::I64]))
+    }
     fn id_vec_push_tmp(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.vec_push_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_push_tmp", &[ptr_ty, types::I64, types::I8], &[types::I64]))
@@ -487,6 +495,10 @@ impl RuntimeHelperIds {
     fn id_map_remove1(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.map_remove1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_remove1", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_put_1x2(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_put_1x2.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_put_1x2", &[ptr_ty, types::I64, types::I8, types::I64, types::I64, types::I64], &[types::I64]))
     }
     fn id_map_put_tmp(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -728,6 +740,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     vec_len: Option<FuncRef>,
     vec_cap: Option<FuncRef>,
     vec_push1: Option<FuncRef>,
+    vec_push2: Option<FuncRef>,
     vec_push_tmp: Option<FuncRef>,
     vec_push_tmp_len: Option<FuncRef>,
     vec_set1: Option<FuncRef>,
@@ -755,6 +768,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     map_get_text1: Option<FuncRef>,
     map_get_text_tmp: Option<FuncRef>,
     map_remove1: Option<FuncRef>,
+    map_put_1x2: Option<FuncRef>,
     map_put_tmp: Option<FuncRef>,
     map_get_tmp: Option<FuncRef>,
     map_remove_tmp: Option<FuncRef>,
@@ -842,6 +856,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             vec_len: None,
             vec_cap: None,
             vec_push1: None,
+            vec_push2: None,
             vec_push_tmp: None,
             vec_push_tmp_len: None,
             vec_set1: None,
@@ -869,6 +884,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             map_get_text1: None,
             map_get_text_tmp: None,
             map_remove1: None,
+            map_put_1x2: None,
             map_put_tmp: None,
             map_get_tmp: None,
             map_remove_tmp: None,
@@ -1229,6 +1245,17 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.vec_push1(builder.func);
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn vec_push2(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_push2 { return r; }
+        let id = self.ids.id_vec_push2(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_push2 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_push2(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_push2(builder.func);
+        builder.ins().call(fref, args)
+    }
     #[inline] pub(super) fn vec_push_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.vec_push_tmp { return r; }
         let id = self.ids.id_vec_push_tmp(self.module);
@@ -1524,6 +1551,17 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_map_remove1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.map_remove1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_put_1x2(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_put_1x2 { return r; }
+        let id = self.ids.id_map_put_1x2(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_put_1x2 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_put_1x2(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_put_1x2(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn map_put_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {

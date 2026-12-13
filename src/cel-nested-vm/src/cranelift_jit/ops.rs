@@ -644,6 +644,10 @@ fn lower_single_op(
                 if n_slots == 1 {
                     let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
                     helpers.call_vec_push1(builder, &[ctx_ptr, h, packed, m_flag]);
+                } else if n_slots == 2 {
+                    let pv0 = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                    let pv1 = pack_slot_to_i64(builder, regs[value.0][1], elem_layout.slots[1]);
+                    helpers.call_vec_push2(builder, &[ctx_ptr, h, pv0, pv1, m_flag]);
                 } else {
                     store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
                     helpers.call_vec_push_tmp(builder, &[ctx_ptr, h, m_flag]);
@@ -657,6 +661,10 @@ fn lower_single_op(
             let call = if n_slots == 1 {
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
                 helpers.call_vec_push1(builder, &[ctx_ptr, regs[source.0][0], packed, m_flag])
+            } else if n_slots == 2 {
+                let pv0 = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                let pv1 = pack_slot_to_i64(builder, regs[value.0][1], elem_layout.slots[1]);
+                helpers.call_vec_push2(builder, &[ctx_ptr, regs[source.0][0], pv0, pv1, m_flag])
             } else {
                 store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
                 helpers.call_vec_push_tmp(builder, &[ctx_ptr, regs[source.0][0], m_flag])
@@ -764,6 +772,10 @@ fn lower_single_op(
                 let pcall = if elem_layout.slots.len() == 1 {
                     let packed = pack_slot_to_i64(builder, regs[el.0][0], elem_layout.slots[0]);
                     helpers.call_vec_push1(builder, &[ctx_ptr, h, packed, m_flag])
+                } else if elem_layout.slots.len() == 2 {
+                    let pv0 = pack_slot_to_i64(builder, regs[el.0][0], elem_layout.slots[0]);
+                    let pv1 = pack_slot_to_i64(builder, regs[el.0][1], elem_layout.slots[1]);
+                    helpers.call_vec_push2(builder, &[ctx_ptr, h, pv0, pv1, m_flag])
                 } else {
                     store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[el.0], &elem_layout.slots);
                     helpers.call_vec_push_tmp(builder, &[ctx_ptr, h, m_flag])
@@ -979,6 +991,10 @@ fn lower_single_op(
             let call = if v_layout.slots.len() == 1 {
                 let pv = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
                 helpers.call_map_put1(builder, &[ctx_ptr, regs[source.0][0], pk, pv, m_flag])
+            } else if v_layout.slots.len() == 2 {
+                let pv0 = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
+                let pv1 = pack_slot_to_i64(builder, regs[value.0][1], v_layout.slots[1]);
+                helpers.call_map_put_1x2(builder, &[ctx_ptr, regs[source.0][0], m_flag, pk, pv0, pv1])
             } else {
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
                 store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &v_layout.slots);
@@ -1078,6 +1094,79 @@ fn lower_single_op(
                 builder.switch_to_block(merge_blk);
                 builder.seal_block(merge_blk);
                 vec![merge_tag, merge_val]
+            } else if v_layout.slots.len() == 2 {
+                let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let handle = regs[source.0][0];
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
+                let h_off = builder.ins().ishl_imm(handle, 4);
+                let hdr = builder.ins().iadd(hdrs, h_off);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let is_small = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 8);
+
+                let scan_hdr = builder.create_block();
+                let idx_param = builder.append_block_param(scan_hdr, types::I64);
+                let scan_body = builder.create_block();
+                let found_blk = builder.create_block();
+                let scan_next = builder.create_block();
+                let not_found_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let merge_blk = builder.create_block();
+                let merge_tag = builder.append_block_param(merge_blk, types::I8);
+                let merge_v0 = builder.append_block_param(merge_blk, types::I64);
+                let merge_v1 = builder.append_block_param(merge_blk, types::I64);
+
+                let zero64 = builder.ins().iconst(types::I64, 0);
+                builder.ins().brif(is_small, scan_hdr, &[zero64], slow_blk, &[]);
+
+                builder.switch_to_block(scan_hdr);
+                let done = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_param, len);
+                builder.ins().brif(done, not_found_blk, &[], scan_body, &[]);
+
+                builder.switch_to_block(scan_body);
+                builder.seal_block(scan_body);
+                let off16 = builder.ins().ishl_imm(idx_param, 4);
+                let off8 = builder.ins().ishl_imm(idx_param, 3);
+                let e_off = builder.ins().iadd(off16, off8);
+                let slot_addr = builder.ins().iadd(data_ptr, e_off);
+                let k = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                let hit = builder.ins().icmp(IntCC::Equal, k, pk);
+                builder.ins().brif(hit, found_blk, &[], scan_next, &[]);
+
+                builder.switch_to_block(found_blk);
+                builder.seal_block(found_blk);
+                let v0 = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 8);
+                let v1 = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 16);
+                let one8 = builder.ins().iconst(types::I8, 1);
+                builder.ins().jump(merge_blk, &[one8, v0, v1]);
+
+                builder.switch_to_block(scan_next);
+                builder.seal_block(scan_next);
+                let next_idx = builder.ins().iadd_imm(idx_param, 1);
+                builder.ins().jump(scan_hdr, &[next_idx]);
+                builder.seal_block(scan_hdr);
+
+                builder.switch_to_block(not_found_blk);
+                builder.seal_block(not_found_blk);
+                let z8 = builder.ins().iconst(types::I8, 0);
+                let z64 = builder.ins().iconst(types::I64, 0);
+                builder.ins().jump(merge_blk, &[z8, z64, z64]);
+
+                builder.switch_to_block(slow_blk);
+                builder.seal_block(slow_blk);
+                store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
+                let call = helpers.call_map_get_tmp(builder, &[ctx_ptr, handle]);
+                let slow_tag = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                let slow_v0 = load_slot(builder, ctx_ptr, OFF_VEC_TMP, 0);
+                let slow_v1 = load_slot(builder, ctx_ptr, OFF_VEC_TMP, 8);
+                builder.ins().jump(merge_blk, &[slow_tag, slow_v0, slow_v1]);
+
+                builder.switch_to_block(merge_blk);
+                builder.seal_block(merge_blk);
+                vec![merge_tag, merge_v0, merge_v1]
             } else {
                 let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);

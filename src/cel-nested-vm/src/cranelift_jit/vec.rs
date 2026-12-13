@@ -460,6 +460,58 @@ pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64)
     next_len as u64
 }
 
+/// Fast register-argument push for 2-slot elements (e.g. `Vec<Term>`), avoiding `ctx.vec_tmp`.
+pub(super) extern "C" fn jit_vec_push2(
+    ctx: *mut JitContext,
+    handle: u64,
+    v0: u64,
+    v1: u64,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let idx = handle as usize;
+    if moved != 0 {
+        sync_vec_len(ctx, idx);
+        let Some(vector) = ctx.vecs.get_mut(idx) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
+        let len = ctx.vec_headers[idx].len as usize;
+        let next_len = len + 1;
+        if 2 <= vector.data.capacity() - vector.data.len() {
+            if next_len > vector.capacity {
+                let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return 0;
+                };
+                vector.capacity = capacity;
+                let cap = fast_cap(vector);
+                ctx.vec_caps[idx] = cap;
+            }
+            vector.data.push(v0);
+            vector.data.push(v1);
+            ctx.vec_headers[idx].len = next_len as u64;
+            return handle;
+        }
+        let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
+        if !try_reserve_extra(ctx, idx, 2) {
+            return 0;
+        }
+        let vector = &mut ctx.vecs[idx];
+        vector.data.push(v0);
+        vector.data.push(v1);
+        vector.capacity = capacity;
+        sync_vec_header(ctx, idx);
+        return handle;
+    }
+    ctx.vec_tmp[0] = v0;
+    ctx.vec_tmp[1] = v1;
+    jit_vec_push_tmp(ctx, handle, moved)
+}
+
 /// Generic multi-slot push reading element slots from `ctx.vec_tmp[..elem_slots]`.
 pub(super) extern "C" fn jit_vec_push_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     if moved != 0 {

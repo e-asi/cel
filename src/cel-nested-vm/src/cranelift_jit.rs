@@ -2023,6 +2023,7 @@ impl CompiledProgram {
                 "cel_jit_vec_len" => Some(vec::jit_vec_len as *const u8),
                 "cel_jit_vec_cap" => Some(vec::jit_vec_cap as *const u8),
                 "cel_jit_vec_push1" => Some(vec::jit_vec_push1 as *const u8),
+                "cel_jit_vec_push2" => Some(vec::jit_vec_push2 as *const u8),
                 "cel_jit_vec_push_tmp" => Some(vec::jit_vec_push_tmp as *const u8),
                 "cel_jit_vec_push_tmp_len" => Some(vec::jit_vec_push_tmp_len as *const u8),
                 "cel_jit_vec_set1" => Some(vec::jit_vec_set1 as *const u8),
@@ -2050,6 +2051,7 @@ impl CompiledProgram {
                 "cel_jit_map_get_text1" => Some(map::jit_map_get_text1 as *const u8),
                 "cel_jit_map_get_text_tmp" => Some(map::jit_map_get_text_tmp as *const u8),
                 "cel_jit_map_remove1" => Some(map::jit_map_remove1 as *const u8),
+                "cel_jit_map_put_1x2" => Some(map::jit_map_put_1x2 as *const u8),
                 "cel_jit_map_put_tmp" => Some(map::jit_map_put_tmp as *const u8),
                 "cel_jit_map_get_tmp" => Some(map::jit_map_get_tmp as *const u8),
                 "cel_jit_map_remove_tmp" => Some(map::jit_map_remove_tmp as *const u8),
@@ -2805,6 +2807,7 @@ impl CompiledProgram {
                                 None
                             };
                             if let Some(ok) = reused_in_place {
+                                ctx.sync_map_header(0);
                                 ok
                             } else {
                                 ctx.maps.clear();

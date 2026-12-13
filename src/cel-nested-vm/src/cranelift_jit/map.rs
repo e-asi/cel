@@ -76,7 +76,7 @@ fn unpack_cursor(packed: u64) -> (usize, usize) {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ScalarMapHeader {
-    pub ptr: *const [u64; 2],
+    pub ptr: *const u64,
     pub len: u64,
 }
 
@@ -1301,13 +1301,19 @@ impl JitMap {
     pub(super) fn scalar_header(&self) -> ScalarMapHeader {
         match self {
             Self::Scalar { entries, .. } => ScalarMapHeader {
-                ptr: entries.flat.as_ptr(),
+                ptr: entries.flat.as_ptr().cast::<u64>(),
                 len: entries.flat_len,
             },
             Self::ScalarPersistent { entries, .. } => ScalarMapHeader {
-                ptr: entries.flat.as_ptr(),
+                ptr: entries.flat.as_ptr().cast::<u64>(),
                 len: entries.flat_len,
             },
+            Self::Multi { key_slots: 1, val_slots: 2, entries, .. } if entries.is_flat1x2() => {
+                ScalarMapHeader {
+                    ptr: entries.flat1x2.as_ptr().cast::<u64>(),
+                    len: u64::from(entries.flat1x2_len),
+                }
+            }
             _ => ScalarMapHeader {
                 ptr: std::ptr::null(),
                 len: u64::MAX,
@@ -2181,6 +2187,54 @@ pub(super) extern "C" fn jit_map_remove1(
     target_idx as u64
 }
 
+/// Fast register-argument put for 1-slot key, 2-slot value maps (e.g. `Map<atom, Term>`).
+pub(super) extern "C" fn jit_map_put_1x2(
+    ctx: *mut JitContext,
+    handle: u64,
+    moved: u8,
+    k: u64,
+    v0: u64,
+    v1: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if moved != 0 {
+        let idx = handle as usize;
+        if let Some(JitMap::Multi { max_len, entries, .. }) = ctx.maps.get_mut(idx) {
+            if let Some(mt) = Arc::get_mut(entries) {
+                if mt.is_flat1x2() {
+                    let n = mt.flat1x2_len as usize;
+                    for e in &mut mt.flat1x2[..n] {
+                        if e[0] == k {
+                            e[1] = v0;
+                            e[2] = v1;
+                            return handle;
+                        }
+                    }
+                    if n >= *max_len {
+                        ctx.fault = FAULT_INVALID_VALUE;
+                        return 0;
+                    }
+                    if n < 8 {
+                        if 24 > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                            ctx.fault = FAULT_MEMORY;
+                            return 0;
+                        }
+                        ctx.heap_bytes += 24;
+                        mt.flat1x2[n] = [k, v0, v1];
+                        mt.flat1x2_len = (n + 1) as u8;
+                        ctx.map_scalar_headers[idx].len = (n + 1) as u64;
+                        return handle;
+                    }
+                }
+            }
+        }
+    }
+    ctx.map_key_tmp[0] = k;
+    ctx.vec_tmp[0] = v0;
+    ctx.vec_tmp[1] = v1;
+    jit_map_put_tmp(ctx, handle, moved)
+}
+
 /// Multi-slot put: key in `ctx.map_key_tmp[..key_slots]`, value in `ctx.vec_tmp[..val_slots]`.
 pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -2229,6 +2283,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
                     ctx.heap_bytes += 24;
                     mt.flat1x2[n] = [k, v0, v1];
                     mt.flat1x2_len = (n + 1) as u8;
+                    ctx.map_scalar_headers[target_idx].len = (n + 1) as u64;
                     return target_idx as u64;
                 }
                 if !mt.spill_to_table(&mut ctx.heap_bytes, ctx.max_memory_bytes) {
@@ -2236,6 +2291,10 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
                     return 0;
                 }
                 mt.table.push_new_unchecked(SmallSlots::from_slice(key), SmallSlots::from_slice(value));
+                ctx.map_scalar_headers[target_idx] = ScalarMapHeader {
+                    ptr: std::ptr::null(),
+                    len: u64::MAX,
+                };
                 return target_idx as u64;
             }
             let table = &mut mt.table;
@@ -2361,6 +2420,7 @@ pub(super) extern "C" fn jit_map_remove_tmp(ctx: *mut JitContext, handle: u64, m
     }
     match removed {
         Some(v) => {
+            ctx.sync_map_header(target_idx);
             ctx.wide_tmp[0] = 1;
             ctx.vec_tmp[..v.len()].copy_from_slice(&v);
         }
