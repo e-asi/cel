@@ -966,7 +966,7 @@ fn boundary_bytes<'a>(values:impl IntoIterator<Item=&'a Value>)->Result<usize,Er
  let mut bytes=0usize;
  for value in values{
   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
-   .ok_or_else(||Error::Machine(Fault::InvalidValue("Owned async boundary exceeds 64 MiB logical budget".into())))?;
+   .ok_or_else(||Error::Machine(Fault::InvalidValue("Owned async boundary logical byte count overflow".into())))?;
  }
  Ok(bytes)
 }
@@ -1004,7 +1004,7 @@ impl Frame{
    let bytes=match crate::eval::logical_value_bytes(value){Ok(b)=>b,Err(e)=>return Err((e.into(),parameters.into_rejected()))};
    initial=match initial.checked_add(bytes){
     Some(sum)=>sum,
-    None=>return Err((Error::Machine(Fault::InvalidValue("Owned async boundary exceeds 64 MiB logical budget".into())),parameters.into_rejected())),
+    None=>return Err((Error::Machine(Fault::InvalidValue("Owned async boundary logical byte count overflow".into())),parameters.into_rejected())),
    };
   }
   let loading=1+(initial as u64)/64;

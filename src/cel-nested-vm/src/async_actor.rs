@@ -179,7 +179,7 @@ impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).
 // One atomic reservation covers both direct and ordinary admission. The
 // existing nested-VM capacity includes an active turn; bytes only count
 // queued arguments. Unbounded actors carry no quota allocation or RMW.
-const DEFAULT_MAILBOX_BYTES:usize=8*1024*1024;
+const DEFAULT_MAILBOX_BYTES:usize=64*1024*1024;
 const MAILBOX_COUNT_SHIFT:u32=40;
 const MAILBOX_BYTES_MASK:u64=(1u64<<MAILBOX_COUNT_SHIFT)-1;
 const MAILBOX_MAX_PACKED_COUNT:u64=(1u64<<(64-MAILBOX_COUNT_SHIFT))-1;
@@ -1962,10 +1962,11 @@ mod prepared_tests{
 #[test]
 fn mailbox_quota_reserves_count_and_bytes_atomically(){
  let quota=Arc::new(MailboxQuota::new(2));
- let mut a=quota.reserve(5*1024*1024).unwrap();
- assert!(quota.reserve(4*1024*1024).is_err());
+ let half=DEFAULT_MAILBOX_BYTES/2;
+ let mut a=quota.reserve(half+1024*1024).unwrap();
+ assert!(quota.reserve(half).is_err());
  a.start();
- let b=quota.reserve(4*1024*1024).unwrap();
+ let b=quota.reserve(half).unwrap();
  assert_eq!(quota.count(),2);
  assert!(quota.reserve(0).is_err());
  drop(a);drop(b);

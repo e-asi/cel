@@ -257,7 +257,11 @@ impl Replica {
                 }
                 let last = rows.last().map(|(k, _)| k.clone());
                 for (key, count) in rows {
-                    if count == 0 || key.0.len() > 1024 || self.snapshot.contains_key(&key) {
+                    if count == 0
+                        || key.0.len() > 1024
+                        || self.snapshot.len() >= 1_048_576
+                        || self.snapshot.contains_key(&key)
+                    {
                         return Err(Error::Limit);
                     }
                     self.snapshot_total = self.snapshot_total.checked_add(count).ok_or(Error::Limit)?;

@@ -74,7 +74,7 @@ pub use cel_nested_vm::eval::{Options,Outcome};
 
 pub const MAX_SOURCE_BYTES:usize=celc_lexer::MAX_SOURCE_BYTES;
 const MAX_SOURCE_TOKENS:usize=celc_lexer::MAX_SOURCE_TOKENS;
-const MAX_SOURCE_NESTING:usize=64;
+const MAX_SOURCE_NESTING:usize=256;
 const SNIPPET_ENTRY:&str=celc_project::EVAL_SNIPPET_ENTRY;
 const SNIPPET_PREFIX:&str="fn __cel_eval_entry(){\n";
 

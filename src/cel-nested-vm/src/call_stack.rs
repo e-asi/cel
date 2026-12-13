@@ -327,7 +327,7 @@ impl Machine{
    for (r,value) in prepared.function.parameters.iter().copied().zip(parameters){
     let cost=crate::eval::typed_logical_bytes(&value,&prepared.function.kinds[r.0])?;
     live=live.checked_add(cost)
-     .ok_or_else(||Fault::InvalidValue("managed frame exceeds 64 MiB logical value budget".into()))?;
+     .ok_or_else(||Fault::InvalidValue("managed frame logical value byte count overflow".into()))?;
     memory.costs[r.0]=cost;
     self.registers[r.0]=Some(value);
    }
