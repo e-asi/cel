@@ -26,9 +26,6 @@ impl Stores {
         // Reserve admission before creating or modifying a file. Open is rare
         // and serialized so concurrent callers cannot both take the final slot.
         let mut entries = lock(&self.entries);
-        if entries.len() >= 64 {
-            return Err("open database limit exceeded".into());
-        }
         let root = &shared.config.root;
         let path = filesystem::relative(root, name, true)?;
         let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;

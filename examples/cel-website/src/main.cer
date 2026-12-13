@@ -12,13 +12,15 @@ export [main/0].
 // HTTP/1.1 Keep-Alive acceptor (used for local dev and port 80).
 actor Acceptor {
     Listen(listener: u64, runner_url: String) ->
-        while true {
-            socket = case tcp:accept_or_shutdown(listener) of
-                Ok(opened) -> opened;
-                Err(_) -> { return; }
+        running: bool = true,
+        while running {
+            case tcp:accept_or_shutdown(listener) of
+                Ok(socket) ->
+                    _ = routes:serve_connection(socket, clone(runner_url)),
+                    _ = tcp:close(socket);
+                Err(_) ->
+                    if application:is_shutdown_requested() -> running = false; _ -> _ = false end
             end;
-            _ = routes:serve_connection(socket, clone(runner_url));
-            _ = tcp:close(socket);
         }.
     Done() -> return.
 }

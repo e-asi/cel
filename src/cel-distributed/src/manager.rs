@@ -43,8 +43,8 @@ impl ManagerConfig {
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             advertise: None,
             transport: PeerOptions { policy: TransportPolicy::LocalDev, ..PeerOptions::default() },
-            max_peers: 32,
-            export_capacity: 1024,
+            max_peers: 4096,
+            export_capacity: 65_536,
             connect_timeout: Duration::from_secs(5),
             accept_timeout: Duration::from_secs(5),
         })
@@ -64,8 +64,8 @@ impl ManagerConfig {
                 cookie: Some(cookie),
                 ..PeerOptions::default()
             },
-            max_peers: 32,
-            export_capacity: 1024,
+            max_peers: 4096,
+            export_capacity: 65_536,
             connect_timeout: Duration::from_secs(5),
             accept_timeout: Duration::from_secs(5),
         })

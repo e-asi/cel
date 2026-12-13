@@ -27,7 +27,7 @@ pub struct Reactor{
 // Exchange tokens are odd, persistent socket tokens are even, and zero wakes
 // the owner. Both reactors use the same exchange state machine.
 pub(crate) struct Exchanges{
- capacity:usize,next:usize,
+ capacity:Option<usize>,next:usize,
  active:HashMap<Token,Pending>,ids:HashMap<u64,Token>,dirty:VecDeque<Token>,queued:HashSet<Token>,
 }
 impl Reactor{
@@ -59,10 +59,13 @@ impl Reactor{
 impl Exchanges{
  pub(crate) fn new(capacity:usize)->io::Result<Self>{
   if capacity==0{return Err(io::Error::new(io::ErrorKind::InvalidInput,"TCP exchange capacity must be positive"));}
-  Ok(Self{capacity,next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new()})
+  Ok(Self{capacity:Some(capacity),next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new()})
+ }
+ pub(crate) fn unbounded()->Self{
+  Self{capacity:None,next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new()}
  }
  pub(crate) fn submit(&mut self,registry:&Registry,id:u64,address:SocketAddr,request:Vec<u8>,limit:usize,deadline:Instant)->io::Result<()>{
-  if self.active.len()>=self.capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"TCP exchange capacity reached"));}
+  if self.capacity.is_some_and(|cap|self.active.len()>=cap){return Err(io::Error::new(io::ErrorKind::WouldBlock,"TCP exchange capacity reached"));}
   if limit==0||limit>MAX_BYTES||request.len()>MAX_BYTES||self.ids.contains_key(&id){
    return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid TCP exchange limits/identity"));
   }

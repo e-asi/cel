@@ -96,8 +96,8 @@ impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            max_connections: 128,
-            max_registrations: 64,
+            max_connections: 4096,
+            max_registrations: 2048,
             io_timeout: DEFAULT_TIMEOUT,
             allow_remote_queries: false,
         }

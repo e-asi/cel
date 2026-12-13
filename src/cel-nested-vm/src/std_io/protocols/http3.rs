@@ -13,7 +13,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-const MAX_FIELDS: u64 = 16 * 1024;
+const MAX_FIELDS: u64 = 256 * 1024;
 const MAX_STREAMS: u32 = 1024;
 type Resolver = RequestResolver<h3_quinn::Connection, Bytes>;
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;

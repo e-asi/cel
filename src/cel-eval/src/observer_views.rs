@@ -66,24 +66,17 @@ pub(super) async fn sample(
             _ => Err("Unknown action"),
         };
     }
-    let io_group = |s: &cel_nested_vm::std_io::Stats,
-                    workers: usize,
-                    max_inflight: usize,
-                    budget: usize,
-                    sockets: usize| {
+    let io_group = |s: &cel_nested_vm::std_io::Stats, workers: usize| {
         group(
             "标准 I/O 驱动",
             json!([
                 ["文件线程", workers],
                 ["在途操作", s.inflight],
-                ["操作容量", max_inflight],
                 ["请求内存", s.request_bytes, "B"],
-                ["请求预算", budget, "B"],
                 ["已提交", s.submitted],
                 ["已交付", s.delivered],
                 ["已丢弃", s.discarded],
-                ["套接字 / 协议句柄", s.sockets],
-                ["句柄容量", sockets]
+                ["套接字 / 协议句柄", s.sockets]
             ]),
         )
     };
@@ -189,7 +182,7 @@ pub(super) async fn sample(
                         ["共享表", s.tables],
                         [
                             "I/O 句柄",
-                            io.as_ref().map(|x| pct(x.0.sockets, x.4))
+                            io.as_ref().map(|x| x.0.sockets)
                         ],
                         budget_field("回复内存预算", s.waits.reply_budget)
                     ])
@@ -285,7 +278,7 @@ pub(super) async fn sample(
                     (waits.reply_budget != usize::MAX).then_some(waits.reply_budget),
                     Json::Null
                 ],
-                ["io", io.as_ref().map(|x| x.0.request_bytes), io.as_ref().map(|x| x.3), Json::Null]
+                ["io", io.as_ref().map(|x| x.0.request_bytes), Json::Null, Json::Null]
             ]);
             data["breakdown"] = json!([
                 ["共享表载荷(本页)", page_table_bytes, "#167491"],
@@ -584,8 +577,8 @@ pub(super) async fn sample(
             let low = filter.map(|s| s.to_ascii_lowercase());
             let io = available!(h.io());
             let mut groups = vec![transport()];
-            if let Some((s, w, m, b, n)) = io {
-                groups.push(io_group(&s, w, m, b, n));
+            if let Some((s, w)) = io {
+                groups.push(io_group(&s, w));
             }
             let rows = available!(h.resources(view == "ports", after, PAGE + 1).await);
             let mapped: Vec<(u64, Json)> = rows

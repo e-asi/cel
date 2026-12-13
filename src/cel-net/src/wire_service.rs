@@ -39,12 +39,12 @@ pub struct InboundLimits{
 }
 impl Default for InboundLimits{
  fn default()->Self{Self{
-  max_connections:1024,
-  max_connections_per_ip:64,
+  max_connections:65_536,
+  max_connections_per_ip:65_536,
   max_read_chunk:16*1024,
   reactor_commands:2048,
   read_actor_mailbox:4096,
-  max_pending_frames:32,
+  max_pending_frames:1024,
   max_pending_bytes_per_connection:2*cel_wire::MAX_FRAME,
   max_pending_bytes_total:32*cel_wire::MAX_FRAME,
   max_incomplete_bytes_total:16*cel_wire::MAX_FRAME,

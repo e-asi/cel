@@ -3,7 +3,7 @@
 //! This pool is a transitional blocking-I/O offload; real IOCP/epoll and
 //! dedicated async drivers should normally handle high-rate operations.
 use std::panic::{catch_unwind,AssertUnwindSafe};
-use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,TrySendError}};
+use std::sync::{Arc,Mutex,mpsc::{self,Sender,SyncSender,TrySendError}};
 use std::sync::atomic::{AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 
@@ -18,7 +18,8 @@ struct Counts{
  submitted:AtomicUsize,completed:AtomicUsize,
  panicked:AtomicUsize,rejected:AtomicUsize,
 }
-struct Inner{sender:Mutex<Option<SyncSender<Task>>>,counts:Counts}
+enum TaskSender{Bounded(SyncSender<Task>),Unbounded(Sender<Task>)}
+struct Inner{sender:Mutex<Option<TaskSender>>,counts:Counts}
 #[derive(Clone)]
 pub struct EffectHandle{inner:Arc<Inner>}
 impl EffectHandle{
@@ -35,7 +36,8 @@ impl EffectHandle{
   let result={
    let sender=self.inner.sender.lock().unwrap_or_else(|p|p.into_inner());
    match sender.as_ref(){
-    Some(sender)=>sender.try_send(task),
+    Some(TaskSender::Bounded(sender))=>sender.try_send(task),
+    Some(TaskSender::Unbounded(sender))=>sender.send(task).map_err(|e|TrySendError::Disconnected(e.0)),
     None=>Err(TrySendError::Disconnected(task)),
    }
   };
@@ -76,6 +78,16 @@ impl EffectExecutor{
    return Err("effect executor worker count and capacity must be positive");
   }
   let (sender,receiver)=mpsc::sync_channel::<Task>(queue_capacity);
+  Self::spawn_workers(worker_count,TaskSender::Bounded(sender),receiver)
+ }
+ pub fn unbounded(worker_count:usize)->Result<Self,&'static str>{
+  if worker_count==0{
+   return Err("effect executor worker count must be positive");
+  }
+  let (sender,receiver)=mpsc::channel::<Task>();
+  Self::spawn_workers(worker_count,TaskSender::Unbounded(sender),receiver)
+ }
+ fn spawn_workers(worker_count:usize,sender:TaskSender,receiver:mpsc::Receiver<Task>)->Result<Self,&'static str>{
   let shared=Arc::new(Mutex::new(receiver));
   let inner=Arc::new(Inner{
    sender:Mutex::new(Some(sender)),counts:Counts::default()

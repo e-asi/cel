@@ -269,20 +269,13 @@ impl Handle {
             o.config.max_actors,
         ))
     }
-    #[allow(clippy::type_complexity)]
-    pub fn io(&self) -> Option<Option<(crate::std_io::Stats, usize, usize, usize, usize)>> {
+    pub fn io(&self) -> Option<Option<(crate::std_io::Stats, usize)>> {
         let o = self.0.upgrade()?;
         let Some(io) = &o.env.io else {
             return Some(None);
         };
         let (s, c) = io.observer_stats()?;
-        Some(Some((
-            s,
-            c.file_workers,
-            c.max_inflight,
-            c.request_budget,
-            c.max_sockets,
-        )))
+        Some(Some((s, c.file_workers)))
     }
     pub async fn resources(
         &self,

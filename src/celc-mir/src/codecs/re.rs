@@ -2,7 +2,6 @@
 //!
 //! Guaranteed O(N * M) time complexity with strict state and pattern limits,
 //! making it immune to catastrophic backtracking (ReDoS).
-use super::MAX_BYTES;
 use crate::sum_layout::Value;
 
 type Result<T> = std::result::Result<T, String>;
@@ -376,9 +375,6 @@ fn find_from(insts: &[Inst], chars: &[(usize, char)], byte_len: usize, from_idx:
 
 /// Match first occurrence, returning `Option<{byte_offset, byte_length}>` (like Erlang `re:run/2`).
 pub fn run(subject: &str, pattern: &str) -> Result<Value> {
-    if subject.len() > MAX_BYTES {
-        return Err("text exceeds codec byte limit".into());
-    }
     let insts = Compiler::compile(pattern)?;
     let chars: Vec<(usize, char)> = subject.char_indices().collect();
     let found = find_from(&insts, &chars, subject.len(), 0).map(|(s, e)| {
@@ -389,9 +385,6 @@ pub fn run(subject: &str, pattern: &str) -> Result<Value> {
 
 /// Find all non-overlapping matches as `Vec<String>`.
 pub fn find_all(subject: &str, pattern: &str) -> Result<Value> {
-    if subject.len() > MAX_BYTES {
-        return Err("text exceeds codec byte limit".into());
-    }
     let insts = Compiler::compile(pattern)?;
     let chars: Vec<(usize, char)> = subject.char_indices().collect();
     let mut out = Vec::new();

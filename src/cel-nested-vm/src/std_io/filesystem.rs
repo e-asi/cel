@@ -183,9 +183,6 @@ impl Files {
                 return Err(input("expected regular file"));
             }
             let mut entries = lock(&self.entries);
-            if entries.len() >= 1024 {
-                return Err(input("open file limit exceeded"));
-            }
             let file = dir.open_with(path, &options)?;
             if !file.metadata()?.is_file() {
                 return Err(input("expected regular file"));

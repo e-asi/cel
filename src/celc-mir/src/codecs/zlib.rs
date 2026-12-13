@@ -1,9 +1,9 @@
 //! Bounded pure-Rust DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952),
 //! CRC-32 (IEEE 802.3), and Adler-32 codecs.
 //!
-//! All decompression enforces `MAX_BYTES` strictly during decoding to prevent
+//! All decompression enforces `max_codec_bytes()` strictly during decoding to prevent
 //! zip-bomb memory exhaustion.
-use super::MAX_BYTES;
+use super::max_codec_bytes;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -56,7 +56,7 @@ impl BitWriter {
         self.bit_buf |= u64::from(value) << self.bit_len;
         self.bit_len += count;
         while self.bit_len >= 8 {
-            if self.out.len() >= MAX_BYTES {
+            if self.out.len() >= max_codec_bytes() {
                 return Err("compressed output exceeds codec byte limit".into());
             }
             self.out.push((self.bit_buf & 0xFF) as u8);
@@ -78,7 +78,7 @@ impl BitWriter {
 
     fn finish(mut self) -> Result<Vec<u8>> {
         if self.bit_len > 0 {
-            if self.out.len() >= MAX_BYTES {
+            if self.out.len() >= max_codec_bytes() {
                 return Err("compressed output exceeds codec byte limit".into());
             }
             self.out.push((self.bit_buf & 0xFF) as u8);
@@ -143,7 +143,7 @@ fn deflate_stored(data: &[u8]) -> Result<Vec<u8>> {
         let remaining = data.len() - pos;
         let chunk_len = remaining.min(65535);
         let is_final = pos + chunk_len == data.len();
-        if out.len() + 5 + chunk_len > MAX_BYTES {
+        if out.len() + 5 + chunk_len > max_codec_bytes() {
             return Err("compressed output exceeds codec byte limit".into());
         }
         out.push(if is_final { 1 } else { 0 });
@@ -161,7 +161,7 @@ fn deflate_stored(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Raw DEFLATE compression (RFC 1951).
 pub fn deflate_raw(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
+    if data.len() > max_codec_bytes() {
         return Err("binary exceeds codec byte limit".into());
     }
     if data.is_empty() {
@@ -495,20 +495,20 @@ fn inflate_with_consumed(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize)
 
 /// Raw INFLATE decompression (RFC 1951).
 pub fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
+    if data.len() > max_codec_bytes() {
         return Err("binary exceeds codec byte limit".into());
     }
-    let (out, _) = inflate_with_consumed(data, MAX_BYTES)?;
+    let (out, _) = inflate_with_consumed(data, max_codec_bytes())?;
     Ok(out)
 }
 
 /// RFC 1950 zlib compress (CMF/FLG header + DEFLATE + Adler-32 trailer).
 pub fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
+    if data.len() > max_codec_bytes() {
         return Err("binary exceeds codec byte limit".into());
     }
     let deflated = deflate_raw(data)?;
-    if deflated.len() + 6 > MAX_BYTES {
+    if deflated.len() + 6 > max_codec_bytes() {
         return Err("compressed output exceeds codec byte limit".into());
     }
     let mut out = Vec::with_capacity(deflated.len() + 6);
@@ -521,7 +521,7 @@ pub fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// RFC 1950 zlib uncompress with Adler-32 check and output limit.
 pub fn zlib_uncompress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
+    if data.len() > max_codec_bytes() {
         return Err("binary exceeds codec byte limit".into());
     }
     if data.len() < 6 {
@@ -539,7 +539,7 @@ pub fn zlib_uncompress(data: &[u8]) -> Result<Vec<u8>> {
         return Err("preset zlib dictionaries are not supported".into());
     }
     let payload = &data[2..data.len() - 4];
-    let (out, _) = inflate_with_consumed(payload, MAX_BYTES)?;
+    let (out, _) = inflate_with_consumed(payload, max_codec_bytes())?;
     let expected = u32::from_be_bytes([
         data[data.len() - 4],
         data[data.len() - 3],
@@ -554,11 +554,11 @@ pub fn zlib_uncompress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// RFC 1952 gzip compress.
 pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
+    if data.len() > max_codec_bytes() {
         return Err("binary exceeds codec byte limit".into());
     }
     let deflated = deflate_raw(data)?;
-    if deflated.len() + 18 > MAX_BYTES {
+    if deflated.len() + 18 > max_codec_bytes() {
         return Err("compressed output exceeds codec byte limit".into());
     }
     let mut out = Vec::with_capacity(deflated.len() + 18);
@@ -571,7 +571,7 @@ pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// RFC 1952 gunzip with CRC-32 and ISIZE verification.
 pub fn gunzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
+    if data.len() > max_codec_bytes() {
         return Err("binary exceeds codec byte limit".into());
     }
     if data.len() < 18 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 {
@@ -599,7 +599,7 @@ pub fn gunzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
         return Err("truncated gzip stream".into());
     }
     let payload = &data[pos..data.len() - 8];
-    let (out, _) = inflate_with_consumed(payload, MAX_BYTES)?;
+    let (out, _) = inflate_with_consumed(payload, max_codec_bytes())?;
     let trailer = &data[data.len() - 8..];
     let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     let expected_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);

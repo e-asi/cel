@@ -14,7 +14,7 @@ use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
 use std::path::{Path,PathBuf,Component};
-use std::sync::{Arc,Weak,Mutex,MutexGuard,RwLock,mpsc::{self,SyncSender,Receiver,TrySendError}};
+use std::sync::{Arc,Weak,Mutex,MutexGuard,RwLock,mpsc::{self,Sender,SyncSender,Receiver}};
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
@@ -30,7 +30,7 @@ fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())
 fn input(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,message)}
 pub(crate) const TRANSFER:&str="__cel_socket_transfer";
 pub(crate) const ADOPT:&str="__cel_socket_adopt_scoped";
-/// Opt-in limits for file, DNS, exchange, and persistent socket effects.
+/// Configuration for file, DNS, exchange, and persistent socket effects.
 #[derive(Clone,Debug)]
 pub struct Config{
  /// Relative .cer file paths resolve below this existing directory.
@@ -39,24 +39,16 @@ pub struct Config{
  pub environment:HashMap<String,String>,
  /// Whether this driver may acquire process standard input.
  pub stdin_enabled:bool,
- /// Maximum cumulative standard error output per driver.
- pub stderr_limit:usize,
- /// Number of threads for blocking file and DNS operations, 1–8.
+ /// Number of threads for blocking file and DNS operations.
  pub file_workers:usize,
- /// Capacity for outstanding operations, including replies waiting for delivery, 1–128.
- pub max_inflight:usize,
- /// Maximum request payload or declared read length in bytes, 1–512 KiB.
+ /// Maximum single request payload or declared read length in bytes.
  pub max_bytes:usize,
- /// Total admitted request bytes, 1–64 MiB. Operations reserve size before I/O.
- pub request_budget:usize,
- /// Maximum number of live persistent listeners and connections.
- pub max_sockets:usize,
  /// Maximum number of concurrent queued writes per socket behind an active write.
  pub max_queued_writes:usize,
 }
 impl Default for Config{
- fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,stderr_limit:65536,file_workers:2,max_inflight:64,
-  max_bytes:sockets::MAX_BYTES,request_budget:usize::MAX,max_sockets:usize::MAX,
+ fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,file_workers:2,
+  max_bytes:sockets::MAX_BYTES,
   max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES}}
 }
 /// A point-in-time view of driver activity, capacity reservations and totals.
@@ -127,9 +119,8 @@ impl DirectSocketTable{
 struct Shared{
  stores:store::Stores,
  files:filesystem::Files,
- stderr_written:AtomicUsize,
  observer:SyncSender<ObserverQuery>,
- sender:Mutex<Option<SyncSender<Job>>>,waker:WakeHandle,closed:AtomicBool,io_sleeping:AtomicBool,budget:Mutex<Budget>,
+ sender:Mutex<Option<Sender<Job>>>,waker:WakeHandle,closed:AtomicBool,io_sleeping:AtomicBool,budget:Mutex<Budget>,
  direct_sockets:DirectSocketTable,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
  abandoned:Mutex<Vec<u64>>,retiring:Mutex<Vec<(u64,Arc<AtomicBool>)>>,sockets:AtomicUsize,
@@ -206,18 +197,14 @@ impl Handle{
   {
    let mut budget=lock(&self.shared.budget);
    if self.shared.closed.load(Ordering::Acquire){return Err((Fault::Cancelled,effect));}
-   let Some(total)=budget.bytes.checked_add(bytes).filter(|bytes|*bytes<=self.shared.config.request_budget) else{
-    return Err((invalid("standard I/O request budget reached"),effect));
-   };
-   if budget.inflight>=self.shared.config.max_inflight{return Err((invalid("standard I/O capacity reached"),effect));}
-   budget.inflight+=1;if business{budget.business+=1;}budget.bytes=total;*budget.actors.entry(actor).or_default()+=1;
+   budget.inflight+=1;if business{budget.business+=1;}budget.bytes=budget.bytes.saturating_add(bytes);*budget.actors.entry(actor).or_default()+=1;
   }
   let socket_handle=if builtins::is_socket(&effect.request().callee)||effect.request().callee==TRANSFER{match effect.request().arguments.first(){Some(Value::U64(handle))=>Some(*handle),_=>None}}else{None};
   let permit=Permit{shared:Arc::clone(&self.shared),_reservation:Arc::new(Reservation{shared:Arc::clone(&self.shared),bytes,actor,business})};
   let unbounded_accept=effect.unbounded_service_accept();
   let job=Job{effect,permit,socket_handle,target,deadline,unbounded_accept};
   let result={let sender=lock(&self.shared.sender);match sender.as_ref(){
-   Some(sender)=>sender.try_send(job),None=>Err(TrySendError::Disconnected(job)),
+   Some(sender)=>sender.send(job).map_err(|e|e.0),None=>Err(job),
   }};
   match result{
    Ok(())=>{
@@ -225,8 +212,8 @@ impl Handle{
     if self.shared.io_sleeping.load(Ordering::SeqCst){let _=self.shared.waker.wake();}
     Ok(())
    },
-   Err(TrySendError::Full(job))|Err(TrySendError::Disconnected(job))=>{
-    let Job{effect,permit,..}=job;drop(permit);Err((invalid("standard I/O admission closed or full"),effect))
+   Err(job)=>{
+    let Job{effect,permit,..}=job;drop(permit);Err((Fault::Cancelled,effect))
    },
   }
  }
@@ -237,17 +224,16 @@ impl Handle{
 pub(crate) struct Driver{handle:Handle,thread:Option<JoinHandle<()>>}
 impl Driver{
  pub(crate) fn start(mut config:Config,process:crate::process::Context,workers:usize)->io::Result<Self>{
-  if config.max_inflight==0||config.file_workers==0||
-   config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES||config.request_budget==0||config.max_sockets==0{
+  if config.file_workers==0||config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES{
    return Err(input("invalid standard I/O capacities"));
   }
   config.root=config.root.canonicalize()?;
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
-  let sockets=sockets::Reactor::new(config.max_sockets,config.max_inflight)?
+  let sockets=sockets::Reactor::unbounded()?
    .with_max_queued_writes(config.max_queued_writes);
-  let (sender,receiver)=mpsc::sync_channel(config.max_inflight);
+  let (sender,receiver)=mpsc::channel();
   let (observer,queries)=mpsc::sync_channel(4);
-  let shared=Arc::new(Shared{stores:Default::default(),files:Default::default(),stderr_written:AtomicUsize::new(0),observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
+  let shared=Arc::new(Shared{stores:Default::default(),files:Default::default(),observer,sender:Mutex::new(Some(sender)),waker:sockets.waker(),closed:AtomicBool::new(false),io_sleeping:AtomicBool::new(false),
    budget:Mutex::new(Budget{inflight:0,business:0,bytes:0,actors:HashMap::new()}),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0)});
   let handle=Handle{shared:Arc::clone(&shared)};
   let thread=thread::Builder::new().name("cel-standard-io".into()).spawn(move||run(shared,receiver,sockets,queries))?;
@@ -504,7 +490,8 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
 fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,queries:Receiver<ObserverQuery>){
  let mut pool:Option<EffectExecutor>=None;
  let mut dns:Option<EffectExecutor>=None;
- let (sender,completed)=mpsc::sync_channel::<BlockingDone>(shared.config.max_inflight);
+ const BLOCKING_DRAIN_BATCH:usize=256;
+ let (sender,completed)=mpsc::channel::<BlockingDone>();
  let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
  let mut active=active::Subscriptions::default();
  let mut protocols=protocols::Driver::new(sockets.slots());
@@ -619,7 +606,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
     let state=Arc::clone(&shared);let completed=sender.clone();let permit=job.permit.clone();
     let selected=if callee==builtins::DNS_RESOLVE{
      if dns.is_none(){
-      match EffectExecutor::new(2,shared.config.max_inflight){
+      match EffectExecutor::unbounded(2){
        Ok(exec)=>dns=Some(exec),
        Err(error)=>{if let Some(reply)=complete(job,Err(error.into())){replies.push_back(reply);}continue;}
       }
@@ -627,7 +614,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
      dns.as_ref().unwrap().handle()
     }else{
      if pool.is_none(){
-      match EffectExecutor::new(shared.config.file_workers,shared.config.max_inflight){
+      match EffectExecutor::unbounded(shared.config.file_workers){
        Ok(exec)=>pool=Some(exec),
        Err(error)=>{if let Some(reply)=complete(job,Err(error.into())){replies.push_back(reply);}continue;}
       }
@@ -643,12 +630,12 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
       (builtins::FILE_OPEN | builtins::STORE_OPEN, Ok(Value::U64(id))) => Some(filesystem::UnpublishedFile::new(state.clone(), *id, callee==builtins::STORE_OPEN)),
       _ => None,
      };
-     let _=completed.try_send(BlockingDone{opened,id,result,_permit:permit});let _=state.waker.wake();
+     let _=completed.send(BlockingDone{opened,id,result,_permit:permit});let _=state.waker.wake();
     });
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
    }
   }
-  for _ in 0..shared.config.max_inflight{match completed.try_recv(){
+  for _ in 0..BLOCKING_DRAIN_BATCH{match completed.try_recv(){
    Ok(mut done)=>if let Some(entry)=blocking.remove(&done.id){
     let result=if Instant::now()>=entry.job.deadline{drop(done.opened.take());Err("operation timed out".into())}else{done.result};
     if let Some(mut reply)=complete(entry.job,result){reply.opened=done.opened.take();replies.push_back(reply);}
@@ -681,7 +668,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
    for id in cancelled{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){job.effect.cancel_wait();}}
    let cancelled=persistent.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
    for id in cancelled{sockets.cancel(id);if let Some(job)=persistent.remove(&id){job.effect.cancel_wait();}}
-   active.poll(&mut sockets,&mut next,&shared.process,shared.config.max_inflight);
+   active.poll(&mut sockets,&mut next,&shared.process);
   }
   // Publish new replies on the next turn. When only backpressured replies
   // remain, keep the bounded wait instead of spinning on the full mailbox.
@@ -810,8 +797,6 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
  let mut arguments=arguments.into_iter();
  if callee==builtins::WRITE_STDERR {
   let Some(Value::Text(s))=arguments.next() else{return Err(input("expected stderr text"));};
-  shared.stderr_written.try_update(Ordering::Relaxed,Ordering::Relaxed,|total|
-   total.checked_add(s.len()).filter(|sum|*sum<=shared.config.stderr_limit)).map_err(|_|input("stderr output limit exceeded"))?;
   io::stderr().lock().write_all(s.as_bytes())?;
   return Ok(Value::Bool(true));
  }

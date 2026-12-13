@@ -1843,7 +1843,6 @@ impl Registry {
                     }
                     let mut handlers = self.log_handlers.write().unwrap_or_else(|e| e.into_inner());
                     if handlers.contains_key(id) { return Err("log handler already registered".into()); }
-                    if handlers.len() >= 256 { return Err("log handler limit exceeded".into()); }
                     handlers.insert(id.clone(), LogHandler { minimum: *minimum, kind: *kind, handle: *handle });
                     Value::Bool(true)
                 }

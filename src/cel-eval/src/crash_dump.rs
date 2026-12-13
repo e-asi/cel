@@ -152,18 +152,15 @@ fn vm_snapshot_json(handle: &Handle) -> Option<Json> {
         })
         .collect();
 
-    let io_json = io.flatten().map(|(s, file_workers, max_inflight, request_budget, max_sockets)| {
+    let io_json = io.flatten().map(|(s, file_workers)| {
         json!({
             "file_workers": file_workers,
             "inflight": s.inflight,
-            "max_inflight": max_inflight,
             "request_bytes": s.request_bytes,
-            "request_budget": request_budget,
             "submitted": s.submitted,
             "delivered": s.delivered,
             "discarded": s.discarded,
-            "sockets": s.sockets,
-            "max_sockets": max_sockets
+            "sockets": s.sockets
         })
     });
 
@@ -758,11 +755,9 @@ pub fn format_dump_report(dump: &Json, opts: &ViewOptions) -> String {
         if io.is_object() {
             let _ = writeln!(
                 out,
-                "  Std I/O: {} inflight / {} cap | {} sockets / {} cap | request bytes: {}",
+                "  Std I/O: {} inflight | {} sockets | request bytes: {}",
                 io["inflight"].as_u64().unwrap_or(0),
-                io["max_inflight"].as_u64().unwrap_or(0),
                 io["sockets"].as_u64().unwrap_or(0),
-                io["max_sockets"].as_u64().unwrap_or(0),
                 opt_bytes(&io["request_bytes"])
             );
         }

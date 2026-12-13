@@ -850,11 +850,8 @@ struct MetricsSnapshot {
     io_enabled: bool,
     io_workers: usize,
     io_inflight: usize,
-    io_max_inflight: usize,
     io_request_bytes: usize,
-    io_request_budget_bytes: usize,
     io_sockets: usize,
-    io_max_sockets: usize,
     io_submitted_total: u64,
     io_delivered_total: u64,
     io_discarded_total: u64,
@@ -925,29 +922,23 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
         io_enabled,
         io_workers,
         io_inflight,
-        io_max_inflight,
         io_request_bytes,
-        io_request_budget_bytes,
         io_sockets,
-        io_max_sockets,
         io_submitted_total,
         io_delivered_total,
         io_discarded_total,
     ) = match io {
-        Some((s, w, max_inflight, budget, max_sockets)) => (
+        Some((s, w)) => (
             true,
             w,
             s.inflight,
-            max_inflight,
             s.request_bytes,
-            budget,
             s.sockets,
-            max_sockets,
             s.submitted,
             s.delivered,
             s.discarded,
         ),
-        None => (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        None => (false, 0, 0, 0, 0, 0, 0, 0),
     };
 
     Some(MetricsSnapshot {
@@ -970,11 +961,8 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
         io_enabled,
         io_workers,
         io_inflight,
-        io_max_inflight,
         io_request_bytes,
-        io_request_budget_bytes,
         io_sockets,
-        io_max_sockets,
         io_submitted_total,
         io_delivered_total,
         io_discarded_total,
@@ -1021,11 +1009,8 @@ fn render_prometheus(m: &MetricsSnapshot) -> String {
     metric!("ucell_io_enabled", "gauge", "Whether the standard I/O driver is enabled (1 or 0).", u8::from(m.io_enabled));
     metric!("ucell_io_workers", "gauge", "File I/O thread pool workers.", m.io_workers);
     metric!("ucell_io_inflight", "gauge", "In-flight I/O operations currently waiting.", m.io_inflight);
-    metric!("ucell_io_max_inflight", "gauge", "Configured maximum in-flight I/O operations.", m.io_max_inflight);
     metric!("ucell_io_request_bytes", "gauge", "Bytes currently held by in-flight I/O requests.", m.io_request_bytes);
-    metric!("ucell_io_request_budget_bytes", "gauge", "Configured byte budget for in-flight I/O requests.", m.io_request_budget_bytes);
     metric!("ucell_io_sockets", "gauge", "Active managed network sockets.", m.io_sockets);
-    metric!("ucell_io_max_sockets", "gauge", "Configured maximum managed network sockets.", m.io_max_sockets);
     metric!("ucell_io_submitted_total", "counter", "Total I/O operations submitted.", m.io_submitted_total);
     metric!("ucell_io_delivered_total", "counter", "Total I/O completions delivered.", m.io_delivered_total);
     metric!("ucell_io_discarded_total", "counter", "Total I/O completions discarded after caller exit.", m.io_discarded_total);
@@ -1077,11 +1062,8 @@ fn render_metrics_json(m: &MetricsSnapshot) -> Json {
             "enabled": m.io_enabled,
             "workers": m.io_workers,
             "inflight": m.io_inflight,
-            "max_inflight": m.io_max_inflight,
             "request_bytes": m.io_request_bytes,
-            "request_budget_bytes": m.io_request_budget_bytes,
             "sockets": m.io_sockets,
-            "max_sockets": m.io_max_sockets,
             "submitted_total": m.io_submitted_total,
             "delivered_total": m.io_delivered_total,
             "discarded_total": m.io_discarded_total,

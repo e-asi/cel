@@ -2,8 +2,7 @@
 //! removed only when its exact local export retires, never from a log event.
 use super::*;
 use std::collections::HashSet;
-const MAX_GROUPS:usize=4096;
-const MAX_GROUP_MEMBERS:usize=128;
+
 #[derive(Default)]
 pub(super) struct Book{members:BTreeMap<String,HashSet<RemoteActor>>}
 pub(super) fn forget(shared:&Shared,address:RemoteActor){let mut book=lock(&shared.groups);book.members.retain(|_,members|{members.remove(&address);!members.is_empty()});}
@@ -18,9 +17,6 @@ fn mutate(shared:&Shared,name:&str,binding:&Binding,join:bool)->Result<bool,Erro
  }
  if let Some(members)=book.members.get(name){
   if members.contains(&binding.address){return Ok(false);}
-  if members.len()>=MAX_GROUP_MEMBERS{return Err(Error::Limit);}
- }else if book.members.len()>=MAX_GROUPS{
-  return Err(Error::Limit);
  }
  book.members.entry(name.into()).or_default().insert(binding.address);Ok(true)
 }

@@ -507,16 +507,21 @@ pub struct SocketInfo {pub descriptor:u64,pub protocol:&'static str,pub kind:&'s
 enum Socket{Listener(TcpListener),Stream(Arc<DirectTcp>),Tls(Box<TlsStream<TcpStream>>)}
 /// Shared count of live TCP, TLS and application-protocol handles in a VM.
 #[derive(Clone)]
-pub struct SocketSlots { used:Arc<std::sync::atomic::AtomicUsize>, limit:usize }
+pub struct SocketSlots { used:Arc<std::sync::atomic::AtomicUsize>, limit:Option<usize> }
 /// Holds one handle slot until its resource is retired.
 pub struct SocketSlot(SocketSlots);
 impl SocketSlots {
  /// Construct a handle budget shared by the socket reactor and protocol drivers.
- pub fn new(limit:usize)->Self{Self{used:Default::default(),limit}}
+ pub fn new(limit:usize)->Self{Self{used:Default::default(),limit:Some(limit)}}
+ /// Construct an unbounded handle tracker shared by the socket reactor and protocol drivers.
+ pub fn unbounded()->Self{Self{used:Default::default(),limit:None}}
  /// Reserve one slot before publishing a new resource.
  pub fn acquire(&self)->io::Result<SocketSlot>{
-  self.used.try_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<self.limit).then(||n+1))
-    .map(|_|SocketSlot(self.clone())).map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached"))
+  match self.limit {
+   Some(limit)=>self.used.try_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<limit).then(||n+1))
+    .map(|_|SocketSlot(self.clone())).map_err(|_|io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")),
+   None=>{self.used.fetch_add(1,Ordering::AcqRel);Ok(SocketSlot(self.clone()))}
+  }
  }
 }
 impl Drop for SocketSlot{fn drop(&mut self){self.0.used.fetch_sub(1,Ordering::AcqRel);}}
@@ -527,15 +532,21 @@ impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter(
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:usize,max_queued_writes:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
  /// Create a reactor with the given socket and in-flight capacities.
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
+ }
+ /// Create a reactor without artificial socket or in-flight operation caps.
+ pub fn unbounded()->io::Result<Self>{
+  let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
+   exchanges:Exchanges::unbounded(),exchange_completions:vec![]})
  }
  /// Configure the per-socket queued write backpressure limit (0 disables queueing).
  pub fn with_max_queued_writes(mut self,limit:usize)->Self{self.max_queued_writes=limit;self}
@@ -549,7 +560,7 @@ impl Reactor{
  /// Admit a one-shot TCP exchange on the same poll as the persistent sockets.
  /// Its ID is scoped to exchanges, and its socket is closed at completion.
  pub fn submit_exchange(&mut self,id:u64,address:SocketAddr,request:Vec<u8>,limit:usize,deadline:Instant)->io::Result<()>{
-  if self.exchanges.active_count()+self.exchange_completions.len()>=self.inflight{
+  if self.inflight.is_some_and(|limit|self.exchanges.active_count()+self.exchange_completions.len()>=limit){
    return Err(io::Error::new(io::ErrorKind::WouldBlock,"TCP exchange capacity reached"));
   }
   if self.exchange_completions.iter().any(|completion|completion.id==id){return Err(invalid("duplicate TCP exchange ID"));}
@@ -645,9 +656,9 @@ impl Reactor{
  pub fn accept_unbounded(&mut self,id:u64,listener:u64)->io::Result<()>{self.submit_inner(id,Request::Accept(listener),None)}
  fn submit_inner(&mut self,id:u64,request:Request,deadline:Option<Instant>)->io::Result<()>{
   let active=deadline.is_none()&&!matches!(request,Request::Accept(_));
-  let at_capacity=if active{self.active_reads.len()>=self.inflight}else{
-   self.ids.len()-self.active_reads.len()+self.completed.len()>=self.inflight
-  };
+  let at_capacity=self.inflight.is_some_and(|limit|if active{self.active_reads.len()>=limit}else{
+   self.ids.len()-self.active_reads.len()+self.completed.len()>=limit
+  });
   if self.ids.contains_key(&id)||self.completed.iter().any(|done|done.id==id)||at_capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket operation capacity or identity conflict"));}
   if deadline.is_some_and(|at|at<=Instant::now()){return Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"));}
   match request{
@@ -969,7 +980,7 @@ impl Reactor{
     for _ in 0..TURN_CALLS{
      let Some(pending)=resource.accepts.pop_front()else{break};
      if pending.deadline.is_some_and(|at|at<=Instant::now()){self.done(pending.id,Err(io::Error::new(io::ErrorKind::TimedOut,"accept deadline elapsed")));continue;}
-     if self.slots.used.load(Ordering::Acquire)>=self.slots.limit{self.done(pending.id,Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")));continue;}
+     if self.slots.limit.is_some_and(|limit|self.slots.used.load(Ordering::Acquire)>=limit){self.done(pending.id,Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")));continue;}
      match listener.accept(){
       Ok((socket,_))=>{let result=accept_socket(self,socket,tls.as_ref());self.done(pending.id,result);},
       Err(error)if error.kind()==io::ErrorKind::WouldBlock=>{resource.accepts.push_front(pending);blocked=true;break;},

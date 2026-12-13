@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Limits{pub max_headers:usize,pub max_header_bytes:usize,pub max_body:usize}
 impl Default for Limits{
- fn default()->Self{Self{max_headers:100,max_header_bytes:16384,max_body:8*1024*1024}}
+ fn default()->Self{Self{max_headers:1024,max_header_bytes:256*1024,max_body:64*1024*1024}}
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Error{Invalid,TooLarge,Unsupported,Smuggling}

@@ -162,17 +162,6 @@ impl Subscriptions {
         let limit = *limit as usize;
         let previous = self.sockets.get(h);
         let other_bytes = self.reserved - previous.map_or(0, ReceiverState::charge);
-        if !paused {
-            let queued = previous.map_or(0, |s| s.queued_bytes);
-            if other_bytes
-                .checked_add(limit)
-                .and_then(|sum| sum.checked_add(queued))
-                .is_none_or(|sum| sum > config.request_budget)
-                || previous.is_none() && self.sockets.len() >= config.max_inflight
-            {
-                return Err("active subscription capacity reached".into());
-            }
-        }
         if let Some(s) = self.sockets.get_mut(h) {
             if let Some(id) = s.read.take() {
                 reactor.pause_read(id);
@@ -250,7 +239,6 @@ impl Subscriptions {
         reactor: &mut sockets::Reactor,
         next: &mut u64,
         process: &crate::process::Context,
-        max_inflight: usize,
     ) {
         self.calls.retain(|call| {
             if matches!(call.receiver().try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -276,7 +264,6 @@ impl Subscriptions {
                 reactor,
                 next,
                 process,
-                max_inflight,
                 &mut self.calls,
                 &mut self.reads,
                 now,
@@ -297,7 +284,6 @@ impl Subscriptions {
         reactor: &mut sockets::Reactor,
         next: &mut u64,
         process: &crate::process::Context,
-        max_inflight: usize,
         calls: &mut Vec<crate::scheduled_actor::Call>,
         reads: &mut HashMap<u64, u64>,
         now: Instant,
@@ -316,8 +302,9 @@ impl Subscriptions {
             }
             return false;
         }
+        const ACTIVE_CALL_BATCH: usize = 256;
         while let Some(event) = s.events.pop_front() {
-            if calls.len() == max_inflight {
+            if calls.len() >= ACTIVE_CALL_BATCH {
                 s.events.push_front(event);
                 return true;
             }

@@ -382,7 +382,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  }
  if io_root.is_some()&&!allow_io{return Err("--io-root cannot be combined with --no-io".into());}
  if result.runtime.max_actors==0{return Err("--max-actors must be >=1".into());}
- if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{stderr_limit:result.options.max_output_bytes,environment:exposed_env,stdin_enabled:matches!(result.command.as_str(),"run"|"run-project"|"eval"),root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
+ if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{environment:exposed_env,stdin_enabled:matches!(result.command.as_str(),"run"|"run-project"|"eval"),root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
  if result.command=="run"&&result.runtime.service.is_some(){result.runtime.service_update=result.upgrade.clone();}
  Ok(result)
 }
