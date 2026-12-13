@@ -38,6 +38,7 @@ impl FlatText {
         bytes: [0; 23],
     };
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn from_str(s: &str) -> Self {
         let b = s.as_bytes();

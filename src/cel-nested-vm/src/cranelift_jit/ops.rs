@@ -13,7 +13,7 @@ use super::lower::{load_slot, store_slot, store_slots, RuntimeHelperRefs};
 use super::text::{BORROWED_TEXT_TAG, CONST_TEXT_TAG};
 use super::{
     encode_value, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
-    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_FAULT, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_VEC_CAPS_PTR, OFF_VEC_HEADERS_PTR,
+    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_CAPS_PTR, OFF_VEC_HEADERS_PTR,
     OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
     WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
     WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
@@ -987,6 +987,101 @@ fn lower_single_op(
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
             let pk = lower_map_key(builder, k_shape, regs[key.0][0], true, ctx_ptr, fault_block, helpers);
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
+            if moved && v_layout.slots.len() == 2 {
+                let pv0 = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
+                let pv1 = pack_slot_to_i64(builder, regs[value.0][1], v_layout.slots[1]);
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let handle = regs[source.0][0];
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
+                let h_off = builder.ins().ishl_imm(handle, 4);
+                let hdr = builder.ins().iadd(hdrs, h_off);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                let wcap = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
+                let can_inline = builder.ins().icmp(IntCC::UnsignedLessThan, len, wcap);
+
+                let fast_blk = builder.create_block();
+                let scan_hdr = builder.create_block();
+                let idx_param = builder.append_block_param(scan_hdr, types::I64);
+                let scan_body = builder.create_block();
+                let hit_blk = builder.create_block();
+                let scan_next = builder.create_block();
+                let append_blk = builder.create_block();
+                let store_new_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+
+                builder.ins().brif(can_inline, fast_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fast_blk);
+                builder.seal_block(fast_blk);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let zero64 = builder.ins().iconst(types::I64, 0);
+                builder.ins().jump(scan_hdr, &[zero64]);
+
+                builder.switch_to_block(scan_hdr);
+                let scan_done = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_param, len);
+                builder.ins().brif(scan_done, append_blk, &[], scan_body, &[]);
+
+                builder.switch_to_block(scan_body);
+                builder.seal_block(scan_body);
+                let off16 = builder.ins().ishl_imm(idx_param, 4);
+                let off8 = builder.ins().ishl_imm(idx_param, 3);
+                let e_off = builder.ins().iadd(off16, off8);
+                let slot_addr = builder.ins().iadd(data_ptr, e_off);
+                let ek = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                let hit = builder.ins().icmp(IntCC::Equal, ek, pk);
+                builder.ins().brif(hit, hit_blk, &[], scan_next, &[]);
+
+                builder.switch_to_block(hit_blk);
+                builder.seal_block(hit_blk);
+                builder.ins().store(MemFlags::trusted(), pv0, slot_addr, 8);
+                builder.ins().store(MemFlags::trusted(), pv1, slot_addr, 16);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(scan_next);
+                builder.seal_block(scan_next);
+                let next_idx = builder.ins().iadd_imm(idx_param, 1);
+                builder.ins().jump(scan_hdr, &[next_idx]);
+                builder.seal_block(scan_hdr);
+
+                builder.switch_to_block(append_blk);
+                builder.seal_block(append_blk);
+                let heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
+                let limit = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_MEMORY_LIMIT);
+                let room = builder.ins().isub(limit, heap);
+                let le_limit = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, heap, limit);
+                let ge_24 = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, room, 24);
+                let mem_ok = builder.ins().band(le_limit, ge_24);
+                builder.ins().brif(mem_ok, store_new_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(store_new_blk);
+                builder.seal_block(store_new_blk);
+                let new_heap = builder.ins().iadd_imm(heap, 24);
+                builder.ins().store(MemFlags::trusted(), new_heap, ctx_ptr, OFF_LIVE_BYTES);
+                let a_off16 = builder.ins().ishl_imm(len, 4);
+                let a_off8 = builder.ins().ishl_imm(len, 3);
+                let a_off = builder.ins().iadd(a_off16, a_off8);
+                let dst = builder.ins().iadd(data_ptr, a_off);
+                builder.ins().store(MemFlags::trusted(), pk, dst, 0);
+                builder.ins().store(MemFlags::trusted(), pv0, dst, 8);
+                builder.ins().store(MemFlags::trusted(), pv1, dst, 16);
+                let next_len = builder.ins().iadd_imm(len, 1);
+                builder.ins().istore8(MemFlags::trusted(), next_len, data_ptr, 192);
+                builder.ins().istore32(MemFlags::trusted(), next_len, hdr, 8);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(slow_blk);
+                builder.seal_block(slow_blk);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                helpers.call_map_put_1x2(builder, &[ctx_ptr, handle, m_flag, pk, pv0, pv1]);
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(done_blk);
+                builder.seal_block(done_blk);
+                return Ok(Some((*dest, vec![handle])));
+            }
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
             let call = if v_layout.slots.len() == 1 {
                 let pv = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
@@ -1036,7 +1131,7 @@ fn lower_single_op(
                 let h_off = builder.ins().ishl_imm(handle, 4);
                 let hdr = builder.ins().iadd(hdrs, h_off);
                 let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
-                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
                 let is_small = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 8);
 
                 let scan_hdr = builder.create_block();
@@ -1102,7 +1197,7 @@ fn lower_single_op(
                 let h_off = builder.ins().ishl_imm(handle, 4);
                 let hdr = builder.ins().iadd(hdrs, h_off);
                 let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
-                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
                 let is_small = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 8);
 
                 let scan_hdr = builder.create_block();
@@ -1207,8 +1302,27 @@ fn lower_single_op(
                 let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
                 return Ok(Some((*dest, vec![len])));
             }
+            if matches!(&func.kinds[source.0], ValueShape::Map(_)) {
+                let handle = regs[source.0][0];
+                let hdr = sequence_header(builder, ctx_ptr, handle, OFF_MAP_SCALAR_HEADERS_PTR);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                let is_small = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 8);
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+                let out_len = builder.append_block_param(done_blk, types::I64);
+                builder.ins().brif(is_small, done_blk, &[len], slow_blk, &[]);
+                builder.switch_to_block(slow_blk);
+                builder.seal_block(slow_blk);
+                let callee = helpers.map_len(builder.func);
+                let call = builder.ins().call(callee, &[ctx_ptr, handle]);
+                let slow_len = builder.inst_results(call)[0];
+                builder.ins().jump(done_blk, &[slow_len]);
+                builder.switch_to_block(done_blk);
+                builder.seal_block(done_blk);
+                return Ok(Some((*dest, vec![out_len])));
+            }
             let callee = match &func.kinds[source.0] {
-                ValueShape::Map(_) => helpers.map_len(builder.func),
                 ValueShape::Text | ValueShape::HeapText => helpers.text_len(builder.func),
                 other => return Err(format!("unsupported Len shape {other:?}")),
             };
@@ -2216,13 +2330,14 @@ fn emit_text_clone_fast(
     fault_block: Block,
     helpers: &mut RuntimeHelperRefs<'_>,
 ) -> ClifVal {
-    // Const texts have bit 63 set (signed i64 < 0) and are immutable: clone is identity.
-    let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, src, 0);
+    // Const texts (bit 63) and borrowed entry texts (bit 62) are immutable: clone is identity.
+    let top2 = builder.ins().ushr_imm(src, 62);
+    let is_immutable = builder.ins().icmp_imm(IntCC::NotEqual, top2, 0);
     let slow_blk = builder.create_block();
     let done_blk = builder.create_block();
     builder.set_cold_block(slow_blk);
     builder.append_block_param(done_blk, types::I64);
-    builder.ins().brif(is_const, done_blk, &[src], slow_blk, &[]);
+    builder.ins().brif(is_immutable, done_blk, &[src], slow_blk, &[]);
     builder.switch_to_block(slow_blk);
     builder.seal_block(slow_blk);
     let call = helpers.call_text_clone(builder, &[ctx_ptr, src]);

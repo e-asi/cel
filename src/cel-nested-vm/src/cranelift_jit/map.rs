@@ -77,8 +77,16 @@ fn unpack_cursor(packed: u64) -> (usize, usize) {
 #[derive(Clone, Copy)]
 pub(super) struct ScalarMapHeader {
     pub ptr: *const u64,
-    pub len: u64,
+    pub len: u32,
+    pub writable_cap: u32,
 }
+
+const _: () = assert!(
+    std::mem::size_of::<ScalarMapHeader>() == 16
+        && std::mem::offset_of!(ScalarMapHeader, ptr) == 0
+        && std::mem::offset_of!(ScalarMapHeader, len) == 8
+        && std::mem::offset_of!(ScalarMapHeader, writable_cap) == 12
+);
 
 pub(super) struct ScalarTable {
     pub table: OrderedTable<u64, u64>,
@@ -247,12 +255,18 @@ impl Hash for SmallSlots {
 /// `key_slots == 1, val_slots == 2` maps of `<= 8` entries (e.g. `Map<atom, Term>`,
 /// `Map<u64, Term>`, `Map<String, Term>`, `Map<atom, Option<u64>>`), auto-spilling
 /// to `OrderedTable<SmallSlots, SmallSlots>` on the 9th entry or general shapes.
+#[repr(C)]
 #[derive(Clone)]
 pub(super) struct MultiTable {
     pub flat1x2: [[u64; 3]; 8],
     pub flat1x2_len: u8,
     pub table: OrderedTable<SmallSlots, SmallSlots>,
 }
+
+const _: () = assert!(
+    std::mem::offset_of!(MultiTable, flat1x2) == 0
+        && std::mem::offset_of!(MultiTable, flat1x2_len) == 192
+);
 
 pub(super) enum MultiIter<'a> {
     Flat(std::slice::Iter<'a, [u64; 3]>),
@@ -1302,21 +1316,29 @@ impl JitMap {
         match self {
             Self::Scalar { entries, .. } => ScalarMapHeader {
                 ptr: entries.flat.as_ptr().cast::<u64>(),
-                len: entries.flat_len,
+                len: entries.flat_len.min(u32::MAX as u64) as u32,
+                writable_cap: 0,
             },
             Self::ScalarPersistent { entries, .. } => ScalarMapHeader {
                 ptr: entries.flat.as_ptr().cast::<u64>(),
-                len: entries.flat_len,
+                len: entries.flat_len.min(u32::MAX as u64) as u32,
+                writable_cap: 0,
             },
-            Self::Multi { key_slots: 1, val_slots: 2, entries, .. } if entries.is_flat1x2() => {
+            Self::Multi { key_slots: 1, val_slots: 2, max_len, entries, .. } if entries.is_flat1x2() => {
                 ScalarMapHeader {
                     ptr: entries.flat1x2.as_ptr().cast::<u64>(),
-                    len: u64::from(entries.flat1x2_len),
+                    len: u32::from(entries.flat1x2_len),
+                    writable_cap: if Arc::strong_count(entries) == 1 {
+                        (*max_len).min(8) as u32
+                    } else {
+                        0
+                    },
                 }
             }
             _ => ScalarMapHeader {
                 ptr: std::ptr::null(),
-                len: u64::MAX,
+                len: u32::MAX,
+                writable_cap: 0,
             },
         }
     }
@@ -1736,6 +1758,9 @@ pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some(hdr) = ctx.map_scalar_headers.get_mut(idx) {
+        hdr.writable_cap = 0;
+    }
     ctx.push_map(cloned)
 }
 
@@ -2222,7 +2247,7 @@ pub(super) extern "C" fn jit_map_put_1x2(
                         ctx.heap_bytes += 24;
                         mt.flat1x2[n] = [k, v0, v1];
                         mt.flat1x2_len = (n + 1) as u8;
-                        ctx.map_scalar_headers[idx].len = (n + 1) as u64;
+                        ctx.map_scalar_headers[idx].len = (n + 1) as u32;
                         return handle;
                     }
                 }
@@ -2283,7 +2308,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
                     ctx.heap_bytes += 24;
                     mt.flat1x2[n] = [k, v0, v1];
                     mt.flat1x2_len = (n + 1) as u8;
-                    ctx.map_scalar_headers[target_idx].len = (n + 1) as u64;
+                    ctx.map_scalar_headers[target_idx].len = (n + 1) as u32;
                     return target_idx as u64;
                 }
                 if !mt.spill_to_table(&mut ctx.heap_bytes, ctx.max_memory_bytes) {
@@ -2293,7 +2318,8 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
                 mt.table.push_new_unchecked(SmallSlots::from_slice(key), SmallSlots::from_slice(value));
                 ctx.map_scalar_headers[target_idx] = ScalarMapHeader {
                     ptr: std::ptr::null(),
-                    len: u64::MAX,
+                    len: u32::MAX,
+                    writable_cap: 0,
                 };
                 return target_idx as u64;
             }
