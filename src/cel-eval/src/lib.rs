@@ -72,7 +72,7 @@ use celc_parser::{Item,Program};
 use celc_mir::sum_layout::ValueShape;
 pub use cel_nested_vm::eval::{Options,Outcome};
 
-pub const MAX_SOURCE_BYTES:usize=1024*1024*1024;
+pub const MAX_SOURCE_BYTES:usize=celc_lexer::MAX_SOURCE_BYTES;
 const MAX_SOURCE_TOKENS:usize=celc_lexer::MAX_SOURCE_TOKENS;
 const MAX_SOURCE_NESTING:usize=64;
 const SNIPPET_ENTRY:&str=celc_project::EVAL_SNIPPET_ENTRY;

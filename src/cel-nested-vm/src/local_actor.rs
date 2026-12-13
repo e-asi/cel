@@ -3,7 +3,7 @@
 //! monotonically allocated slots are never reused. Replies retain custody
 //! through registry backpressure without repeating admission or execution.
 use std::collections::{BTreeMap,HashMap,VecDeque};
-use std::sync::{Arc,Weak,Mutex,mpsc::{self,SyncSender,TrySendError,TryRecvError}};
+use std::sync::{Arc,Weak,Mutex,mpsc::{self,Sender,SyncSender,TryRecvError}};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
@@ -16,7 +16,6 @@ use crate::state_migration::Migration;
 use crate::wait_registry::LocalReply;
 #[path="ref_actor.rs"]
 mod references;
-const CAPACITY:usize=4096;
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 #[derive(Clone)]
 struct Resolved{operation:Operation,arguments:Vec<ValueShape>,result:Option<ValueShape>}
@@ -275,7 +274,7 @@ fn build_direct_refs(catalog:&Catalog)->DirectRefRoutes{
  }
  DirectRefRoutes{uses_select,requests,receives,calls,cancel_request}
 }
-struct Shared{sender:Mutex<Option<SyncSender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
+struct Shared{sender:Mutex<Option<Sender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
  business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,direct_sends:std::sync::RwLock<HashMap<String,(u128,u32)>>,direct_refs:std::sync::RwLock<DirectRefRoutes>}
 struct Lease{shared:Arc<Shared>,business:AtomicBool}
 impl Drop for Lease{fn drop(&mut self){if self.business.load(Ordering::Acquire){self.shared.business.fetch_sub(1,Ordering::AcqRel);}self.shared.inflight.fetch_sub(1,Ordering::AcqRel);}}
@@ -323,7 +322,7 @@ impl Handle{
  pub(crate) fn install_shell_catalog(&self,next:Arc<Catalog>,limit:usize,deadline:Instant,cancel:Option<Arc<AtomicBool>>)->Result<(),Fault>{
   let (sender,receiver)=mpsc::sync_channel(1);
   crate::lock(&self.shared.sender).as_ref().ok_or(Fault::Cancelled)?
-   .try_send(Command::InstallShellCatalog(ShellInstall{next,limit,deadline,cancel,reply:sender})).map_err(|_|invalid("Shell Actor control queue is closed or full"))?;
+   .send(Command::InstallShellCatalog(ShellInstall{next,limit,deadline,cancel,reply:sender})).map_err(|_|invalid("Shell Actor control queue is closed"))?;
   receiver.recv().map_err(|_|Fault::Cancelled)?
  }
  pub(crate) fn publish_shell_catalog(&self,update:&ShellPublication,apply:impl FnOnce()->Result<(),Fault>)->Result<(),Fault>{
@@ -379,17 +378,15 @@ impl Handle{
  }
  #[allow(clippy::result_large_err)] // Return the original one-shot effect without allocating on backpressure.
  pub(crate) fn try_submit(&self,caller:u64,effect:Effect)->Result<(),(Fault,Effect)>{
-  if self.shared.inflight.try_update(Ordering::AcqRel,Ordering::Acquire,|count|count.checked_add(1).filter(|count|*count<=CAPACITY)).is_err(){
-   return Err((invalid("local Actor operation capacity reached"),effect));
-  }
+  self.shared.inflight.fetch_add(1,Ordering::AcqRel);
   self.shared.business.fetch_add(1,Ordering::AcqRel);
   let permit=Permit{_lease:Arc::new(Lease{shared:Arc::clone(&self.shared),business:AtomicBool::new(true)})};
   let name=&effect.request().callee;
   if effect.execution_options().shared.is_some_and(|budget|budget.is_control())&&(name.rsplit_once("_receive_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())||name.ends_with("_wait_any_0")||name.ends_with("_wait_any_or_shutdown_0")){permit.control();}
   let job=Job{caller,effect,permit};
-  let result={let sender=crate::lock(&self.shared.sender);match sender.as_ref(){Some(sender)=>sender.try_send(Command::Job(job)),None=>Err(TrySendError::Disconnected(Command::Job(job)))}};
-  match result{Ok(())=>Ok(()),Err(TrySendError::Full(Command::Job(job)))|Err(TrySendError::Disconnected(Command::Job(job)))=>{
-   let Job{effect,permit,..}=job;drop(permit);Err((invalid("local Actor driver closed or full"),effect))
+  let result={let sender=crate::lock(&self.shared.sender);match sender.as_ref(){Some(sender)=>sender.send(Command::Job(job)),None=>Err(mpsc::SendError(Command::Job(job)))}};
+  match result{Ok(())=>Ok(()),Err(mpsc::SendError(Command::Job(job)))=>{
+   let Job{effect,permit,..}=job;drop(permit);Err((invalid("local Actor driver closed"),effect))
   },Err(_)=>unreachable!("submitted a Job command")}
  }
  pub(crate) fn wake_if_inflight(&self){
@@ -397,7 +394,7 @@ impl Handle{
  }
  fn wake(&self){
   if self.shared.wake_pending.swap(true,Ordering::AcqRel){return;}
-  let sent=crate::lock(&self.shared.sender).as_ref().is_some_and(|sender|sender.try_send(Command::Wake).is_ok());
+  let sent=crate::lock(&self.shared.sender).as_ref().is_some_and(|sender|sender.send(Command::Wake).is_ok());
   if !sent{self.shared.wake_pending.store(false,Ordering::Release);}
  }
  pub(crate) fn attach_node(&self,node:cel_distributed::rpc::Handle,root:Option<Arc<crate::scheduled_actor::ScheduledActor>>)->Result<(),Fault>{
@@ -405,14 +402,14 @@ impl Handle{
   {
    let queue=crate::lock(&self.shared.sender);
    let queue=queue.as_ref().ok_or_else(||invalid("local Actor driver is closed"))?;
-   queue.try_send(Command::AttachNode(node,root,sender)).map_err(|_|invalid("node attachment control queue is full"))?;
+   queue.send(Command::AttachNode(node,root,sender)).map_err(|_|invalid("node attachment control queue is closed"))?;
   }
   receiver.recv_timeout(Duration::from_secs(1)).map_err(|_|invalid("node attachment was not acknowledged"))?
  }
  pub(crate) fn bind_export(&self,address:cel_distributed::RemoteActor,root:Arc<crate::scheduled_actor::ScheduledActor>)->Result<(),Fault>{
   let(sender,receiver)=mpsc::sync_channel(1);
   crate::lock(&self.shared.sender).as_ref().ok_or_else(||invalid("local Actor driver is closed"))?
-   .try_send(Command::BindExport(address,root,sender)).map_err(|_|invalid("export binding queue is full"))?;
+   .send(Command::BindExport(address,root,sender)).map_err(|_|invalid("export binding queue is closed"))?;
   receiver.recv_timeout(Duration::from_secs(1)).map_err(|_|invalid("export binding was not acknowledged"))?
  }
  fn bind_node_handle(&self,node:cel_distributed::rpc::Handle)->cel_distributed::rpc::Handle{
@@ -454,7 +451,7 @@ impl Handle{
 pub(crate) struct Driver{handle:Handle,thread:Option<JoinHandle<()>>}
 impl Driver{
  pub(crate) fn start(owner:Weak<Owner>,catalog:Arc<Catalog>,mailbox:usize,node:Option<cel_distributed::rpc_node::Node>)->std::io::Result<Self>{
-  let (sender,receiver)=mpsc::sync_channel(CAPACITY+1);
+  let (sender,receiver)=mpsc::channel();
   let direct_sends=std::sync::RwLock::new(build_direct_sends(&catalog));
   let direct_refs=std::sync::RwLock::new(build_direct_refs(&catalog));
   let handle=Handle{shared:Arc::new(Shared{sender:Mutex::new(Some(sender)),closed:AtomicBool::new(false),inflight:AtomicUsize::new(0),wake_pending:AtomicBool::new(false),
@@ -547,7 +544,7 @@ fn queue_reply(reply:Reply,permit:Permit,ready:&mut VecDeque<Ready>){
 }
 fn cycle(edges:&HashMap<u64,u64>,caller:u64,target:u64)->bool{
  let mut cursor=target;
- for _ in 0..=CAPACITY{if cursor==caller{return true;}let Some(next)=edges.get(&cursor) else{return false;};cursor= *next;}
+ for _ in 0..=edges.len(){if cursor==caller{return true;}let Some(next)=edges.get(&cursor) else{return false;};cursor= *next;}
  true
 }
 fn sweep(pending:&mut VecDeque<Pending>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>,handle:&Handle){

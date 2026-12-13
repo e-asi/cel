@@ -257,16 +257,7 @@ impl Replica {
                 }
                 let last = rows.last().map(|(k, _)| k.clone());
                 for (key, count) in rows {
-                    if count == 0
-                        || count > 65536
-                        || key.0.len() > 1024
-                        || self.snapshot.len() >= 65536
-                    {
-                        return Err(Error::Limit);
-                    }
-                    if self.snapshot.contains_key(&key)
-                        || self.snapshot_total.saturating_add(count) > 65536
-                    {
+                    if count == 0 || key.0.len() > 1024 || self.snapshot.contains_key(&key) {
                         return Err(Error::Limit);
                     }
                     self.snapshot_total += count;
@@ -310,7 +301,7 @@ impl Replica {
                         .checked_sub(before)
                         .and_then(|n| n.checked_add(after))
                         .ok_or(Error::Limit)?;
-                    if c.count == 0 || total > 65536 || c.group.len() > 1024 {
+                    if c.count == 0 || c.group.len() > 1024 {
                         return Err(Error::Limit);
                     }
                     staged.insert(key, after);

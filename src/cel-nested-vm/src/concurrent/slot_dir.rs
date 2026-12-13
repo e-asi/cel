@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(super) const MAX_SLOTS: usize = super::MAX_RESOURCES;
 const SLOT_MASK: u64 = (MAX_SLOTS as u64) - 1;
-const SLOT_BITS: u32 = 16;
+const SLOT_BITS: u32 = 20;
 const PAGE_SHIFT: usize = 10;
 const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 const PAGE_MASK: usize = PAGE_SIZE - 1;

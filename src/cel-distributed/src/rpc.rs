@@ -33,7 +33,7 @@ const BYTE_BUDGET:usize=64*1024*1024;
 const DEFAULT_CALL_RESERVE:usize=4*1024;
 const CAPACITY:usize=4096;
 // Reserve a bounded ingress slot for each advertised request frame.
-// The independent 8MiB payload budget is unchanged.
+// The independent 64MiB payload budget is unchanged.
 fn incoming_capacity(config:&CreditConfig,peers:usize)->usize{(config.frames as usize).saturating_mul(peers).max(1)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{Closed,Full,Limit,Protocol,PeerMissing,StaleBinding,UnknownExport,Schema,Timeout,NotSent,DeliveryUnknown,Thread}

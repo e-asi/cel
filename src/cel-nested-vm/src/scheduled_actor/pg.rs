@@ -238,9 +238,6 @@ impl Groups {
         };
         let scope = scope.as_str();
         if op == "start" || scope == "pg" {
-            if !self.scopes.contains_key(scope) && self.scopes.len() >= 4096 {
-                return Err("pg scope budget exceeded".into());
-            }
             self.scopes.entry(scope.into()).or_default();
             if op == "start" {
                 return Ok(Value::Bool(true));
@@ -277,12 +274,6 @@ impl Groups {
                 if op == "join" {
                     if pids.iter().any(|id| !vm.actor_live(*id)) {
                         return Err("expected a live local Actor".into());
-                    }
-                    if self.memberships.saturating_add(pids.len()) > 65536 {
-                        return Err("pg membership budget exceeded".into());
-                    }
-                    if !groups.contains_key(name) && groups.len() >= 4096 {
-                        return Err("pg group budget exceeded".into());
                     }
                     if let Some(node) = &self.node {
                         if pids.is_empty() && !groups.contains_key(name) {
@@ -356,9 +347,6 @@ impl Groups {
                 Ok(Value::Bool(changed))
             }
             ("monitor", Some(_), _) | ("monitor_scope", None, _) => {
-                if self.watches.len() >= 4096 {
-                    return Err("pg monitor budget exceeded".into());
-                }
                 let snapshot = match name {
                     Some(n) => self.all_members(scope, n),
                     None => vector(self.group_names(scope).into_iter().map(|n| {

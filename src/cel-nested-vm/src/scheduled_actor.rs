@@ -473,7 +473,7 @@ impl Service{
   // 1 VM = 1 Actor system. Keep VM instance identity for ActorRef fencing.
   let domain=vm.claim_actor_system().map_err(Error::Runtime)?;
   let scheduler=vm.scheduler_handle();
-  let wait_capacity=config.max_actors.clamp(1024,1_048_576);
+  let wait_capacity=config.max_actors.max(1024);
   let waits=Arc::new(WaitRegistry::new(scheduler.clone(),wait_capacity).map_err(Error::Registry)?);
   let timer_workers=scheduler.worker_count();
   if timer_workers>1{waits.enable_sharded_timers(timer_workers);}

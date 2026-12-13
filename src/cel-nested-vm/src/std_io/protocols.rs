@@ -147,7 +147,6 @@ struct Pending {
     cancel_handle: Option<(u64, &'static str, u64)>,
 }
 pub(super) struct Driver {
-    runtime: Option<tokio::runtime::Runtime>,
     table: Resources,
     slots: sockets::SocketSlots,
     pending: Vec<Pending>,
@@ -155,7 +154,6 @@ pub(super) struct Driver {
 impl Driver {
     pub(super) fn new(slots: sockets::SocketSlots) -> Self {
         Self {
-            runtime: None,
             table: Default::default(),
             slots,
             pending: vec![],
@@ -203,22 +201,15 @@ impl Driver {
         if !job.effect.begin_submission() {
             return;
         }
-        if self.runtime.is_none() {
-            match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(default_io_workers())
-                .enable_all()
-                .thread_name("cel-protocol")
-                .build()
-            {
-                Ok(runtime) => self.runtime = Some(runtime),
-                Err(e) => {
-                    if let Some(reply) = complete(job, Err(e.to_string())) {
-                        replies.push_back(reply);
-                    }
-                    return;
+        let runtime = match shared_protocol_runtime() {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                if let Some(reply) = complete(job, Err(e)) {
+                    replies.push_back(reply);
                 }
+                return;
             }
-        }
+        };
         let (module, op) = job
             .effect
             .request()
@@ -277,7 +268,7 @@ impl Driver {
         let (tx, receiver) = oneshot::channel();
         let wake = shared.waker.clone();
         let reservation = job.permit.clone();
-        let task = self.runtime.as_ref().unwrap().spawn(async move {
+        let task = runtime.spawn(async move {
             let _reservation = reservation;
             let result = if op == "close" {
                 match args.as_slice() {
@@ -377,9 +368,22 @@ impl Drop for Driver {
             p.job.effect.cancel_wait();
         }
         lock(&self.table).clear();
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(2));
-        }
+    }
+}
+
+fn shared_protocol_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(default_io_workers())
+            .enable_all()
+            .thread_name("cel-protocol")
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(e) => Err(e.clone()),
     }
 }
 
@@ -413,9 +417,9 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
             ("String", Value::Text(text))
                 if text.len()
                     <= if matches!(*field, "certificate" | "key" | "ca") {
-                        65536
+                        1024 * 1024
                     } else {
-                        8192
+                        65536
                     } =>
             {
                 text.len()
@@ -434,15 +438,15 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
                 }
                 total
             }
-            ("Vec<Binary>", Value::Vector { elements, .. }) if elements.len() <= 200 => {
+            ("Vec<Binary>", Value::Vector { elements, .. }) if elements.len() <= 1024 => {
                 let mut total = 0;
                 for v in elements {
                     let Value::Bytes(b) = v else {
                         return Err(invalid("header must be binary"));
                     };
                     total += b.len();
-                    if total > 16384 {
-                        return Err(invalid("headers exceed 16KiB"));
+                    if total > 256 * 1024 {
+                        return Err(invalid("headers exceed 256KiB"));
                     }
                 }
                 total

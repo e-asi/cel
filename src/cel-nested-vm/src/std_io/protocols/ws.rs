@@ -133,7 +133,7 @@ fn negotiate(request: &Request, protocols: &[&str]) -> Result<Option<HeaderValue
 
 fn config(limit: usize) -> WebSocketConfig {
     WebSocketConfig::default()
-        .read_buffer_size(limit.clamp(128, 8192))
+        .read_buffer_size(limit.clamp(128, 256 * 1024))
         .write_buffer_size(0)
         .max_write_buffer_size(limit.max(125) + 256)
         .max_message_size(Some(limit))

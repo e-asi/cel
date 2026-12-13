@@ -179,7 +179,6 @@ impl Owner{
    return if group.strategy==strategy&&group.limit==limit as usize&&group.window==Duration::from_millis(window){Ok(())}else{Err(invalid("supervision configuration is fixed for the parent lifetime"))};
   }
   if state.life.children.values().any(|child|child.parent==parent){return Err(invalid("configure supervision before adding children"));}
-  if state.life.groups.len()>=128{return Err(invalid("supervisor group capacity reached"));}
   state.life.groups.insert(parent,Group{strategy,limit:limit as usize,window:Duration::from_millis(window),history:VecDeque::new(),backoff:None,failures:0,stable_since:None});Ok(())
  }
  pub(crate) fn supervision_info(&self,parent:u64)->Result<Value,Fault>{
@@ -258,7 +257,7 @@ impl Owner{
   if !target_live{return Err(invalid("cannot link a stale ActorRef"));}
   if caller==target{return Ok(false);}
   let key=pair(caller,target);if state.life.links.contains(&key){return Ok(false);}
-  if state.life.links.len()>=1024{return Err(invalid("link capacity reached"));}state.life.links.insert(key);Ok(true)
+  state.life.links.insert(key);Ok(true)
  }
  pub(crate) fn exit_actor(&self,target:u64,actor_type:u128,reason:&str,context:Options)->Result<(),Fault>{
   let state=lock(&self.state);if state.closed{return Err(Fault::Cancelled);}
@@ -422,9 +421,7 @@ fn drain_exits(owner:&Owner,state:&mut ServiceState,seeds:&mut BTreeSet<u64>,ret
    let links=state.life.links.iter().filter(|(a,b)|*a==id||*b==id).copied().collect::<Vec<_>>();
    for (a,b) in links{state.life.links.remove(&(a,b));let peer=if a==id{b}else{a};if !active(state,peer){continue;}
     if state.life.traps.get(&peer).is_some_and(|trap|trap.enabled){
-     let full=state.life.traps[&peer].signals.len()>=64||state.life.traps.values().map(|trap|trap.signals.len()).sum::<usize>()>=1024;
-     let serial=if full{Err(invalid("exit signal mailbox capacity reached"))}else{fresh()};
-     match serial{Ok(serial)=>state.life.traps.get_mut(&peer).unwrap().signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()}),Err(error)=>state.actors[&peer].stop_with_reason(ExitReason::failed(format!("{error:?}"))) }
+     match fresh(){Ok(serial)=>state.life.traps.get_mut(&peer).unwrap().signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()}),Err(error)=>state.actors[&peer].stop_with_reason(ExitReason::failed(format!("{error:?}"))) }
     }else if reason.abnormal(){state.actors[&peer].stop_with_reason(ExitReason::failed(format!("linked Actor {id}: {reason:?}")));}
    }
    let owned=state.life.children.iter().filter(|(_,child)|child.parent==id).map(|(key,_)|*key).collect::<Vec<_>>();

@@ -20,7 +20,7 @@ use std::sync::{
 };
 use celc_mir::sum_layout::{Value, ValueShape};
 
-const MAX_RESOURCES: usize = 65_536;
+const MAX_RESOURCES: usize = 1_048_576;
 const MAX_TABLE_NAME_BYTES: usize = 128;
 
 const ACCESS_PUBLIC: u8 = 0;

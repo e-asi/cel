@@ -39,7 +39,7 @@ impl Stores {
             return Err("expected regular database file".into());
         }
         let db = Database::builder()
-            .set_cache_size(2 * 1024 * 1024)
+            .set_cache_size(16 * 1024 * 1024)
             .create_file(file)?;
         let write = db.begin_write()?;
         {
