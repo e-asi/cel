@@ -178,6 +178,9 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) scratch_bin_handles: [u64; 2],
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
+    pub(in crate::cranelift_jit) borrowed_texts: [(*const u8, usize); 8],
+    pub(in crate::cranelift_jit) borrowed_texts_len: usize,
+    pub(in crate::cranelift_jit) allow_borrowed_entry_texts: bool,
     pub(in crate::cranelift_jit) text_fast_handle: u64,
     pub(in crate::cranelift_jit) text_fast_ptr: *mut u8,
     pub(in crate::cranelift_jit) text_fast_len: u64,
@@ -234,8 +237,15 @@ impl Drop for JitContext<'_> {
                 *cell.borrow_mut() = Some(slot);
             }
         }
-        binary::recycle_buffers(&mut self.binaries, &mut self.binary_headers, &mut self.binary_caps);
-        vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.vec_caps);
+        if self.binaries.capacity() > 0 {
+            binary::recycle_buffers(&mut self.binaries, &mut self.binary_headers, &mut self.binary_caps);
+        }
+        if self.vecs.capacity() > 0 || self.recycled_vec.is_some() {
+            vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.vec_caps, &mut self.recycled_vec);
+        }
+        if self.maps.capacity() > 0 {
+            map::recycle_maps(&mut self.maps, &mut self.map_scalar_headers);
+        }
     }
 }
 
@@ -1666,10 +1676,36 @@ struct HostMapParam {
     max_len: usize,
 }
 
+struct VecParamMeta {
+    elem_slots: usize,
+    max_len: Option<usize>,
+    clone_plan: Option<Arc<ClonePlan>>,
+}
+
+enum EntryParams<'a> {
+    ReadOnly(&'a [Value]),
+    InPlaceState(&'a mut [Value]),
+}
+
+impl EntryParams<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::ReadOnly(s) => s,
+            Self::InPlaceState(s) => s,
+        }
+    }
+    #[inline]
+    fn is_in_place(&self) -> bool {
+        matches!(self, Self::InPlaceState(_))
+    }
+}
+
 struct EntryInfo {
     trampoline: EntryTrampoline,
     param_shapes: Vec<ValueShape>,
     param_host_maps: Vec<Option<HostMapParam>>,
+    param_vecs: Vec<Option<VecParamMeta>>,
     result_shape: Option<ValueShape>,
     frame_bytes: usize,
     native_stack: stack::StackPlan,
@@ -1692,6 +1728,7 @@ impl Drop for CodeMemory {
 pub(crate) struct CompiledProgram {
     scratch: slots::ScratchLayout,
     _module: CodeMemory,
+    single_entry: Option<(String, EntryInfo)>,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
     const_bytes: Vec<std::sync::Arc<[u8]>>,
@@ -1701,6 +1738,48 @@ pub(crate) struct CompiledProgram {
     host_heap_ops: host_heap::Operations,
     host_calls: host_call::Calls,
     carrier_abi: bool,
+    uses_binaries: bool,
+    uses_vecs: bool,
+    uses_maps: bool,
+    uses_heap_cells: bool,
+}
+
+fn scan_shape_pools(shape: &ValueShape, bin: &mut bool, vec: &mut bool, map: &mut bool, heap: &mut bool) {
+    if !*heap && shape.contains_heap() {
+        *heap = true;
+    }
+    match shape {
+        ValueShape::Binary => *bin = true,
+        ValueShape::Vector(e) | ValueShape::Array(e, _) | ValueShape::Slice(e) => {
+            *vec = true;
+            scan_shape_pools(e, bin, vec, map, heap);
+        }
+        ValueShape::Map(_) => {
+            *map = true;
+            if let Ok((k, v)) = shape.map_parts() {
+                scan_shape_pools(k, bin, vec, map, heap);
+                scan_shape_pools(v, bin, vec, map, heap);
+            }
+        }
+        ValueShape::Struct { fields, .. } => {
+            for (_, f) in fields {
+                scan_shape_pools(f, bin, vec, map, heap);
+            }
+        }
+        ValueShape::Option(inner) => scan_shape_pools(inner, bin, vec, map, heap),
+        ValueShape::Result(ok, err) => {
+            scan_shape_pools(ok, bin, vec, map, heap);
+            scan_shape_pools(err, bin, vec, map, heap);
+        }
+        ValueShape::Enum { variants, .. } => {
+            for (_, p) in variants {
+                if let Some(ps) = p {
+                    scan_shape_pools(ps, bin, vec, map, heap);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 // Safety: After `finalize_definitions()`, the executable pages in `JITModule`
@@ -1758,9 +1837,14 @@ impl EntryCache {
             ) {
                 Ok(compiled) if compiled.supports(entry) => {
                     let program = Arc::new(compiled);
-                    for name in program.entries.keys() {
+                    if let Some((name, _)) = &program.single_entry {
                         let (callee, _) = lookup(name).expect("compiled function in verified program");
                         let _ = self.entries[callee].set(Ok(Arc::clone(&program)));
+                    } else {
+                        for name in program.entries.keys() {
+                            let (callee, _) = lookup(name).expect("compiled function in verified program");
+                            let _ = self.entries[callee].set(Ok(Arc::clone(&program)));
+                        }
                     }
                 }
                 Ok(_) => { let _ = slot.set(Err(CompileFailure::Invalid(format!("missing compiled trampoline for {entry}")))); }
@@ -2167,6 +2251,19 @@ impl CompiledProgram {
                         }
                         None
                     }).collect(),
+                    param_vecs: func.signature.parameters.iter().map(|shape| {
+                        if let ValueShape::Vector(elem) = shape {
+                            let elem_slots = slot_count(elem)?;
+                            let max_len = shape.sequence_capacity_verified().ok();
+                            let clone_plan = if needs_deep_clone(elem) {
+                                ClonePlan::new(elem).map(Arc::new)
+                            } else {
+                                None
+                            };
+                            return Some(VecParamMeta { elem_slots, max_len, clone_plan });
+                        }
+                        None
+                    }).collect(),
                     param_shapes: func.signature.parameters.clone(),
                     result_shape: func.signature.result.clone(),
                     frame_bytes,
@@ -2175,12 +2272,40 @@ impl CompiledProgram {
             );
         }
 
+        let has_host_calls = !host_calls.is_empty();
+        let mut uses_binaries = has_host_calls;
+        let mut uses_vecs = has_host_calls;
+        let mut uses_maps = has_host_calls;
+        let mut uses_heap_cells = carrier_abi || has_host_calls;
+        if !(uses_binaries && uses_vecs && uses_maps && uses_heap_cells) {
+            for func in by_name.values() {
+                for s in &func.kinds {
+                    scan_shape_pools(s, &mut uses_binaries, &mut uses_vecs, &mut uses_maps, &mut uses_heap_cells);
+                }
+                for s in &func.signature.parameters {
+                    scan_shape_pools(s, &mut uses_binaries, &mut uses_vecs, &mut uses_maps, &mut uses_heap_cells);
+                }
+                if let Some(s) = &func.signature.result {
+                    scan_shape_pools(s, &mut uses_binaries, &mut uses_vecs, &mut uses_maps, &mut uses_heap_cells);
+                }
+            }
+        }
+        let single_entry = if entries.len() == 1 {
+            entries.drain().next()
+        } else {
+            None
+        };
         Ok(Self {
             _module: memory,
             scratch: slots::ScratchLayout::for_functions(by_name.values().copied())?,
             carrier_abi,
+            uses_binaries,
+            uses_vecs,
+            uses_maps,
+            uses_heap_cells,
             host_heap_ops,
             host_calls,
+            single_entry,
             entries,
             const_texts,
             const_bytes,
@@ -2189,8 +2314,16 @@ impl CompiledProgram {
         })
     }
 
+    #[inline]
+    fn get_entry(&self, entry: &str) -> Option<&EntryInfo> {
+        if let Some((k, v)) = &self.single_entry {
+            return (k == entry).then_some(v);
+        }
+        self.entries.get(entry)
+    }
+
     pub(crate) fn supports(&self, entry: &str) -> bool {
-        self.entries.contains_key(entry)
+        self.get_entry(entry).is_some()
     }
 
     #[cfg(test)]
@@ -2242,12 +2375,35 @@ impl CompiledProgram {
         let Some(available_stack) = stacker::remaining_stack() else { return Some(run_stackless()) };
         self.run_with_hosts_inner(
             entry,
-            state,
+            EntryParams::ReadOnly(state),
             args,
             options,
             table_point_host,
             None,
             charge_entry_copy,
+            quantum_limit,
+            None,
+            available_stack,
+        )
+    }
+
+    pub(crate) fn run_direct_state_update(
+        &self,
+        entry: &str,
+        state: &mut [Value],
+        args: &[Value],
+        options: &Options,
+        quantum_limit: Option<u64>,
+    ) -> Option<Outcome> {
+        let available_stack = stacker::remaining_stack()?;
+        self.run_with_hosts_inner(
+            entry,
+            EntryParams::InPlaceState(state),
+            args,
+            options,
+            None,
+            None,
+            false,
             quantum_limit,
             None,
             available_stack,
@@ -2277,7 +2433,7 @@ impl CompiledProgram {
         turn_opts.max_output_bytes = first_resume.max_output_bytes;
         self.run_with_hosts_inner(
             entry,
-            parameters,
+            EntryParams::ReadOnly(parameters),
             &[],
             &turn_opts,
             table_point_host,
@@ -2309,7 +2465,7 @@ impl CompiledProgram {
         let Some(available_stack) = stacker::remaining_stack() else { return Some(run_stackless()) };
         self.run_with_hosts_inner(
             entry,
-            parameters,
+            EntryParams::ReadOnly(parameters),
             &[],
             options,
             table_point_host,
@@ -2324,7 +2480,7 @@ impl CompiledProgram {
     fn run_with_hosts_inner(
         &self,
         entry: &str,
-        parameters: &[Value],
+        mut parameters: EntryParams<'_>,
         params_tail: &[Value],
         options: &Options,
         table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
@@ -2334,7 +2490,7 @@ impl CompiledProgram {
         fiber_cfg: Option<(*const (), *const AtomicBool)>,
         available_stack: usize,
     ) -> Option<Outcome> {
-        let info = self.entries.get(entry)?;
+        let info = self.get_entry(entry)?;
         let make_outcome = |reply, stats, error| Outcome {
             reply,
             output: Vec::new(),
@@ -2344,7 +2500,7 @@ impl CompiledProgram {
         let entry_error = |error| Some(make_outcome(
             None, Stats { backend: "cranelift-jit", ..Stats::default() }, Some(error),
         ));
-        if parameters.len() + params_tail.len() != info.param_shapes.len() {
+        if parameters.as_slice().len() + params_tail.len() != info.param_shapes.len() {
             return entry_error(Error::InvalidValue("entry parameter count mismatch".into()));
         }
 
@@ -2415,10 +2571,28 @@ impl CompiledProgram {
         let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
         let q_limit = quantum_limit.unwrap_or(u64::MAX);
         let initial_slice = q_limit.min(FUEL_SLICE as u64) as i64;
-        let (init_binaries, init_binary_headers, init_binary_caps) = binary::take_pooled_buffers();
-        let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps) = vec::take_pooled_vecs();
+        let (init_binaries, init_binary_headers, init_binary_caps) = if self.uses_binaries {
+            binary::take_pooled_buffers()
+        } else {
+            (binary::BinaryPool::new(), Vec::new(), Vec::new())
+        };
+        let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps, pooled_spare_vec) = if self.uses_vecs {
+            vec::take_pooled_vecs()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), None)
+        };
+        let (pooled_maps, pooled_map_hdrs) = if self.uses_maps {
+            map::take_pooled_maps()
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
         let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
+        let init_map_hdrs_ptr = if pooled_map_hdrs.capacity() > 0 {
+            pooled_map_hdrs.as_ptr()
+        } else {
+            std::ptr::null()
+        };
         let table_reg_owner = table_point_host.and_then(|h| h.table_registry_owner());
         let table_slot_cell = table_point_host.and_then(|h| h.table_slot_cell());
         let init_cached_table = table_slot_cell.and_then(|c| c.borrow_mut().take());
@@ -2432,7 +2606,11 @@ impl CompiledProgram {
         } else {
             std::ptr::null()
         };
-        let mut init_heap_cells = heap_cells::Cells::new();
+        let mut init_heap_cells = if self.uses_heap_cells {
+            heap_cells::Cells::new()
+        } else {
+            heap_cells::Cells::empty()
+        };
         let init_heap_cap = init_heap_cells
             .inline_data
             .capacity()
@@ -2494,11 +2672,11 @@ impl CompiledProgram {
             vec_headers_ptr: init_vec_hdrs_ptr,
             vec_caps: pooled_vec_caps,
             vec_caps_ptr: init_vec_caps_ptr,
-            maps: Vec::new(),
-            map_scalar_headers: Vec::new(),
-            map_scalar_headers_ptr: std::ptr::null(),
+            maps: pooled_maps,
+            map_scalar_headers: pooled_map_hdrs,
+            map_scalar_headers_ptr: init_map_hdrs_ptr,
             recycled_multi_map: None,
-            recycled_vec: None,
+            recycled_vec: pooled_spare_vec,
             heap_cells: init_heap_cells,
             heap_inline_ptr: init_heap_inline_ptr,
             heap_meta_ptr: init_heap_meta_ptr,
@@ -2529,6 +2707,9 @@ impl CompiledProgram {
             scratch_bin_handles: [u64::MAX, u64::MAX],
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
+            borrowed_texts: [(std::ptr::null(), 0); 8],
+            borrowed_texts_len: 0,
+            allow_borrowed_entry_texts: false,
             text_fast_handle: u64::MAX,
             text_fast_ptr: std::ptr::null_mut(),
             text_fast_len: 0,
@@ -2567,7 +2748,17 @@ impl CompiledProgram {
             cached_mutex: None,
         };
         let mut encoded = StackSlotBuf::new();
-        for ((shape, host_map), val) in info.param_shapes.iter().zip(info.param_host_maps.iter()).zip(parameters.iter().chain(params_tail.iter())) {
+        let head_len = parameters.as_slice().len();
+        let in_place_state = parameters.is_in_place();
+        let can_borrow_texts = fiber_cfg.is_none();
+        for (param_idx, (((shape, host_map), vec_meta), val)) in info
+            .param_shapes
+            .iter()
+            .zip(info.param_host_maps.iter())
+            .zip(info.param_vecs.iter())
+            .zip(parameters.as_slice().iter().chain(params_tail.iter()))
+            .enumerate()
+        {
             // Invalid host values need the same diagnostics as interpreted entry calls.
             // Internal VM callers (charge_entry_copy == false) already validated arguments.
             if charge_entry_copy {
@@ -2575,25 +2766,38 @@ impl CompiledProgram {
                     return entry_error(Error::InvalidValue(error.0));
                 }
             }
-            let (size, work) = match crate::eval::entry_copy_cost(val, shape) {
-                Ok(cost) => cost,
-                Err(error) => return entry_error(error),
-            };
-            if size > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
-                return entry_error(Error::MemoryExceeded);
-            }
-            if charge_entry_copy {
-                ctx.slice_fuel = ctx.slice_fuel.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
-                if ctx.slice_fuel < 0 {
-                    match u32::from(jit_safepoint(&mut ctx)) {
-                        FAULT_NONE => {},
-                        FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
-                        FAULT_CANCELLED => return entry_error(Error::Cancelled),
-                        FAULT_QUANTUM => return None,
-                        _ => return None,
+            let skip_cost = !charge_entry_copy
+                && ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) >= (1024 * 1024)
+                && match val {
+                    Value::I64(_) | Value::U64(_) | Value::Bool(_) | Value::Char(_) | Value::Atom(_) | Value::Float(_) | Value::None => true,
+                    Value::Text(s) => s.len() <= 4096,
+                    Value::Record(fs) => fs.len() <= 16,
+                    Value::Vector { elements, .. } => elements.len() <= 32,
+                    Value::Map(m) => m.len() <= 32,
+                    _ => false,
+                };
+            if !skip_cost {
+                let (size, work) = match crate::eval::entry_copy_cost(val, shape) {
+                    Ok(cost) => cost,
+                    Err(error) => return entry_error(error),
+                };
+                if size > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
+                    return entry_error(Error::MemoryExceeded);
+                }
+                if charge_entry_copy {
+                    ctx.slice_fuel = ctx.slice_fuel.saturating_sub(i64::try_from(work).unwrap_or(i64::MAX));
+                    if ctx.slice_fuel < 0 {
+                        match u32::from(jit_safepoint(&mut ctx)) {
+                            FAULT_NONE => {},
+                            FAULT_DEADLINE => return entry_error(Error::DeadlineExceeded),
+                            FAULT_CANCELLED => return entry_error(Error::Cancelled),
+                            FAULT_QUANTUM => return None,
+                            _ => return None,
+                        }
                     }
                 }
             }
+            ctx.allow_borrowed_entry_texts = can_borrow_texts && (!in_place_state || param_idx >= head_len);
             let encoded_arg = if let (Some(hm), Value::Map(entries)) = (host_map, val) {
                 if !entries.is_empty() {
                     let map = map::JitMap::Host {
@@ -2608,6 +2812,32 @@ impl CompiledProgram {
                 } else {
                     encode_entry_value(&mut ctx, shape, val, &mut encoded)
                 }
+            } else if let (Some(vm), ValueShape::Vector(elem), Value::Vector { elements, capacity }) = (vec_meta, shape, val) {
+                if let Some(data) = encode_sequence_with_width(&mut ctx, elem, vm.elem_slots, elements) {
+                    let elem_shape_id = if let Some(plan) = &vm.clone_plan {
+                        let idx = ctx.runtime_clone_plans.len();
+                        ctx.runtime_clone_plans.push(Arc::clone(plan));
+                        RUNTIME_PLAN_TAG | (idx as u32)
+                    } else {
+                        u32::MAX
+                    };
+                    let max_len = vm.max_len.unwrap_or_else(|| elements.len().max(1));
+                    let logical_cap = (*capacity).max(elements.len());
+                    let id = vec::push_vec(
+                        &mut ctx,
+                        vec::JitVec {
+                            elem_slots: vm.elem_slots,
+                            elem_shape_id,
+                            max_len,
+                            capacity: logical_cap,
+                            data,
+                        },
+                    );
+                    encoded.push(id);
+                    Some(())
+                } else {
+                    None
+                }
             } else {
                 encode_entry_value(&mut ctx, shape, val, &mut encoded)
             };
@@ -2618,6 +2848,7 @@ impl CompiledProgram {
                 return entry_error(Error::InvalidValue("unsupported host argument representation".into()));
             }
         }
+        ctx.allow_borrowed_entry_texts = false;
         if encoded.len() > ctx.arg_slots.len() {
             return entry_error(Error::InvalidPlan("JIT argument area is smaller than the encoded call".into()));
         }
@@ -2699,6 +2930,35 @@ impl CompiledProgram {
             });
         }
 
+        if let EntryParams::InPlaceState(state_mut) = &mut parameters {
+            if let Some(shape @ ValueShape::Struct { fields, .. }) = &info.result_shape {
+                if !is_heap_carrier(shape) && fields.len() == state_mut.len() && fields.len() <= 8 {
+                    let mut decoded: [Option<Value>; 8] = Default::default();
+                    let mut cursor = 0;
+                    for (i, (_, fs)) in fields.iter().enumerate() {
+                        let Some((v, used)) = decode_entry_value(&ctx, fs, &ctx.ret_slots[cursor..]) else {
+                            return Some(Outcome {
+                                reply: None,
+                                output,
+                                stats,
+                                error: Some(Error::InvalidValue("invalid JIT result at host boundary".into())),
+                            });
+                        };
+                        cursor += used;
+                        decoded[i] = Some(v);
+                    }
+                    for (dst, src) in state_mut.iter_mut().zip(decoded.iter_mut()) {
+                        *dst = src.take().unwrap();
+                    }
+                    return Some(Outcome {
+                        reply: None,
+                        output,
+                        stats,
+                        error: None,
+                    });
+                }
+            }
+        }
         let reply = match &info.result_shape {
             Some(shape) => {
                 match decode_entry_value(&ctx, shape, &ctx.ret_slots) {
@@ -2723,7 +2983,12 @@ fn logical_frame_bytes(function: &Function) -> usize {
 }
 
 fn encode_sequence(ctx: &mut JitContext, elem: &ValueShape, elements: &[Value]) -> Option<(usize, ArenaVec<u64>)> {
-    let width = ShapeLayout::of(elem)?.slots.len();
+    let width = slot_count(elem)?;
+    let data = encode_sequence_with_width(ctx, elem, width, elements)?;
+    Some((width, data))
+}
+
+fn encode_sequence_with_width(ctx: &mut JitContext, elem: &ValueShape, width: usize, elements: &[Value]) -> Option<ArenaVec<u64>> {
     let words = elements.len().checked_mul(width).or_else(|| { ctx.fault = FAULT_MEMORY; None })?;
     let mut data = vec::try_alloc_words(ctx, words)?;
     match elem {
@@ -2767,7 +3032,7 @@ fn encode_sequence(ctx: &mut JitContext, elem: &ValueShape, elements: &[Value]) 
         },
         _ => for item in elements { encode_entry_value(ctx, elem, item, &mut data)?; },
     }
-    Some((width, data))
+    Some(data)
 }
 
 fn encode_entry_value(
@@ -2783,8 +3048,15 @@ fn encode_entry_value(
             Some(())
         }
         (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {
-            let id = ctx.texts.len() as u64;
             if !map::check_mem(ctx, s.len()) { return None; }
+            if ctx.allow_borrowed_entry_texts && ctx.borrowed_texts_len < ctx.borrowed_texts.len() {
+                let idx = ctx.borrowed_texts_len;
+                ctx.borrowed_texts[idx] = (s.as_ptr(), s.len());
+                ctx.borrowed_texts_len = idx + 1;
+                out.push(text::BORROWED_TEXT_TAG | (idx as u64));
+                return Some(());
+            }
+            let id = ctx.texts.len() as u64;
             ctx.texts.push(s.clone());
             out.push(id);
             Some(())

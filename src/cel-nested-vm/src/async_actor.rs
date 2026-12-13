@@ -961,22 +961,46 @@ impl Actor{
    cancel:effective.cancel.clone(),
    deadline:effective.deadline,
   };
-  let outcome=pj.compiled.run_with_host_split(
-   &pj.seg_name,&self.hot_state.as_ref().unwrap().values,args.as_slice(),
-   &jit_opts,None,false,Some(u64::from(budget)),
-   ||crate::eval::Outcome{
-    reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
-    error:Some(crate::eval::Error::InvalidPlan("direct pure jit fallback".into())),
-   },
-  )?;
-  if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
-  let Some(Value::Record(mut values))=outcome.reply else{return None;};
   let state_len=self.plan.contract.state.len();
-  if pj.has_output&&!values.is_empty(){values.remove(0);}
-  if !pj.has_output&&state_len==0{values.clear();}
-  if values.len()!=state_len{return None;}
-  self.update_hot_values(values).ok()?;
-  let mut stats=outcome.stats;
+  let can_in_place=!pj.has_output
+   &&state_len>0
+   &&state_len<=8
+   &&{let hot=self.hot_state.as_ref().unwrap();hot.deferred_revisions==0||hot.dirty};
+  let mut stats=if can_in_place{
+   let hot=self.hot_state.as_mut().unwrap();
+   let outcome=pj.compiled.run_direct_state_update(
+    &pj.seg_name,&mut hot.values,args.as_slice(),
+    &jit_opts,Some(u64::from(budget)),
+   )?;
+   if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
+   if outcome.reply.is_none(){
+    hot.dirty=true;
+    if self.plan.retain_scalar_state{
+     self.validate_scalar_hot_values(&self.hot_state.as_ref().unwrap().values).ok()?;
+    }
+   }else{
+    let Some(Value::Record(values))=outcome.reply else{return None;};
+    if values.len()!=state_len{return None;}
+    self.update_hot_values(values).ok()?;
+   }
+   outcome.stats
+  }else{
+   let outcome=pj.compiled.run_with_host_split(
+    &pj.seg_name,&self.hot_state.as_ref().unwrap().values,args.as_slice(),
+    &jit_opts,None,false,Some(u64::from(budget)),
+    ||crate::eval::Outcome{
+     reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+     error:Some(crate::eval::Error::InvalidPlan("direct pure jit fallback".into())),
+    },
+   )?;
+   if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
+   let Some(Value::Record(mut values))=outcome.reply else{return None;};
+   if pj.has_output&&!values.is_empty(){values.remove(0);}
+   if !pj.has_output&&state_len==0{values.clear();}
+   if values.len()!=state_len{return None;}
+   self.update_hot_values(values).ok()?;
+   outcome.stats
+  };
   stats.backend="cranelift-jit";
   stats.jit_frames="native-stack";
   self.last_stats=stats;

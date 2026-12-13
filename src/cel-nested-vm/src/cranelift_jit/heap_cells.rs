@@ -61,6 +61,15 @@ impl Drop for Cells {
 }
 
 impl Cells {
+    #[inline]
+    pub(super) fn empty() -> Self {
+        Self {
+            inline_data: Vec::new(),
+            meta: Vec::new(),
+            cons_data: Vec::new(),
+        }
+    }
+
     pub(super) fn new() -> Self {
         let pooled = CELL_POOL
             .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))

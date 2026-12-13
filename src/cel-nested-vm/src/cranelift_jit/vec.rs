@@ -200,12 +200,23 @@ pub(super) fn try_alloc_words(ctx: &mut JitContext, words: usize) -> Option<Aren
     if !check_mem(ctx, bytes) {
         return None;
     }
-    let mut data = ArenaVec::new_in(Arena);
-    if data.try_reserve_exact(words).is_err() {
-        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
-        ctx.fault = FAULT_MEMORY;
-        return None;
-    }
+    let data = if let Some(mut recycled) = ctx.recycled_vec.take() {
+        recycled.clear();
+        if words > recycled.capacity() && recycled.try_reserve(words).is_err() {
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        recycled
+    } else {
+        let mut d = ArenaVec::new_in(Arena);
+        if d.try_reserve_exact(words).is_err() {
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        d
+    };
     Some(data)
 }
 
@@ -1098,14 +1109,14 @@ pub(super) extern "C" fn jit_vec_remove(
 
 const MAX_POOLED_VECS: usize = 4096;
 
-type VecPoolBufs = (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>);
+type VecPoolBufs = (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>, Option<ArenaVec<u64>>);
 
 thread_local! {
     static VEC_POOL: std::cell::RefCell<Option<VecPoolBufs>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn take_pooled_vecs() -> (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>) {
+pub(super) fn take_pooled_vecs() -> VecPoolBufs {
     VEC_POOL.with(|cell| {
         if let Some(mut bufs) = cell.borrow_mut().take() {
             bufs.0.clear();
@@ -1113,7 +1124,7 @@ pub(super) fn take_pooled_vecs() -> (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>)
             bufs.2.clear();
             bufs
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), None)
         }
     })
 }
@@ -1122,11 +1133,26 @@ pub(super) fn recycle_vecs(
     vecs: &mut Vec<JitVec>,
     headers: &mut Vec<VecHeader<u64>>,
     caps: &mut Vec<u64>,
+    recycled: &mut Option<ArenaVec<u64>>,
 ) {
+    let mut spare = recycled.take();
+    if spare.is_none() {
+        for v in vecs.drain(..) {
+            if v.data.capacity() > 0 && v.data.capacity() <= 256 {
+                let mut d = v.data;
+                d.clear();
+                spare = Some(d);
+                break;
+            }
+        }
+    }
     vecs.clear();
     headers.clear();
     caps.clear();
-    if vecs.capacity() == 0 || vecs.capacity() > MAX_POOLED_VECS {
+    if vecs.capacity() == 0 && spare.is_none() {
+        return;
+    }
+    if vecs.capacity() > MAX_POOLED_VECS {
         return;
     }
     let taken_v = std::mem::take(vecs);
@@ -1134,8 +1160,8 @@ pub(super) fn recycle_vecs(
     let taken_c = std::mem::take(caps);
     VEC_POOL.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_v.capacity()) {
-            *slot = Some((taken_v, taken_h, taken_c));
+        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_v.capacity() || (b.3.is_none() && spare.is_some())) {
+            *slot = Some((taken_v, taken_h, taken_c, spare));
         }
     });
 }

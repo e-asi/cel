@@ -9,6 +9,19 @@ use celc_mir::sum_layout::{max_heap_bytes, MAX_TEXT_BYTES};
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
 pub(super) const CONST_TEXT_TAG: u64 = 1u64 << 63;
+pub(super) const BORROWED_TEXT_TAG: u64 = 1u64 << 62;
+const IMMUTABLE_TEXT_TAGS: u64 = CONST_TEXT_TAG | BORROWED_TEXT_TAG;
+
+#[inline]
+pub(super) fn resolve_borrowed<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a str> {
+    let idx = (handle & !BORROWED_TEXT_TAG) as usize;
+    let &(ptr, len) = ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?;
+    if len == 0 {
+        return Some("");
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(unsafe { std::str::from_utf8_unchecked(slice) })
+}
 
 pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a str> {
     if handle == ctx.text_fast_handle {
@@ -22,12 +35,20 @@ pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a st
         let slice = unsafe { std::slice::from_raw_parts(ctx.text_fast_ptr, len) };
         return Some(unsafe { std::str::from_utf8_unchecked(slice) });
     }
+    if (handle & BORROWED_TEXT_TAG) != 0 {
+        return resolve_borrowed(ctx, handle);
+    }
     resolve_string(ctx, handle).map(String::as_str)
 }
 
 pub(super) fn resolve_len_and_cap(ctx: &JitContext<'_>, handle: u64) -> Option<(usize, usize)> {
     if handle == ctx.text_fast_handle {
         return Some((ctx.text_fast_len as usize, ctx.text_fast_cap as usize));
+    }
+    if (handle & BORROWED_TEXT_TAG) != 0 {
+        let idx = (handle & !BORROWED_TEXT_TAG) as usize;
+        let &(_, len) = ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?;
+        return Some((len, len));
     }
     resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
 }
@@ -98,7 +119,7 @@ fn parse_index(ctx: &mut JitContext, raw: u64, is_signed: u8) -> Option<usize> {
 
 pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if (handle & CONST_TEXT_TAG) != 0 {
+    if (handle & IMMUTABLE_TEXT_TAGS) != 0 {
         return handle;
     }
     if handle == ctx.text_fast_handle {
@@ -149,14 +170,20 @@ pub(super) extern "C" fn jit_text_concat(
     let ctx = unsafe { &mut *ctx };
     ctx.sync_text_fast();
     let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { max_heap_bytes() };
-    if moved != 0 && left & CONST_TEXT_TAG == 0 && left != right {
+    if moved != 0 && left & IMMUTABLE_TEXT_TAGS == 0 && left != right {
         let idx = left as usize;
-        let pair = if right & CONST_TEXT_TAG != 0 {
+        let pair: Option<(&mut String, &str)> = if right & CONST_TEXT_TAG != 0 {
             let pool = unsafe { ctx.const_texts.as_ref() };
-            ctx.texts.get_mut(idx).zip(pool.and_then(|p| p.get((right & !CONST_TEXT_TAG) as usize)))
+            ctx.texts.get_mut(idx).zip(pool.and_then(|p| p.get((right & !CONST_TEXT_TAG) as usize)).map(String::as_str))
+        } else if right & BORROWED_TEXT_TAG != 0 {
+            let bidx = (right & !BORROWED_TEXT_TAG) as usize;
+            let borrowed = ctx.borrowed_texts.get(..ctx.borrowed_texts_len).and_then(|s| s.get(bidx)).copied().map(|(ptr, len)| {
+                if len == 0 { "" } else { unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) } }
+            });
+            ctx.texts.get_mut(idx).zip(borrowed)
         } else {
             ctx.texts.get_disjoint_mut([idx, right as usize]).ok()
-                .map(|[dst, src]| (dst, &*src))
+                .map(|[dst, src]| (dst, src.as_str()))
         };
         let Some((dst, suffix)) = pair else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
         if suffix.len() > limit.saturating_sub(dst.len()) || dst.len() > limit {
@@ -220,7 +247,7 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
         return 0;
     };
     let suffix = unsafe { std::str::from_utf8_unchecked(prefix) };
-    if left & CONST_TEXT_TAG != 0 {
+    if left & IMMUTABLE_TEXT_TAGS != 0 {
         let Some(src_len) = resolve_str(ctx, left).map(str::len) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
         let len = src_len + suffix.len();
         if len > max_heap_bytes() { ctx.fault = FAULT_INVALID_VALUE; return 0; }
