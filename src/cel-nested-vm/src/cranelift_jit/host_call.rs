@@ -2642,8 +2642,9 @@ fn write_err_unmetered(ctx: &mut JitContext, msg: String) -> u8 {
     }
     ctx.ret_slots[0] = 1;
     ctx.ret_slots[1] = ctx.texts.len() as u64;
-    ctx.ret_slots[2] = 0;
-    ctx.ret_slots[3] = 0;
+    if ctx.ret_slots.len() > 2 {
+        ctx.ret_slots[2..].fill(0);
+    }
     ctx.texts.push(msg);
     0
 }
