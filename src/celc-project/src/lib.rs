@@ -978,6 +978,7 @@ fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str
  let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
  Ok((linked,loader.modules.into_iter().filter(|m|m.name!=anonymous).map(|m|m.name).collect()))
 }
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MemoryCheckLoad{
  Cached(String),
  Ready{program:Program,fingerprint:String},

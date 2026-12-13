@@ -2437,6 +2437,7 @@ impl CompiledProgram {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn run_direct_flat_batch(
         &self,
         entry: &str,
@@ -2790,8 +2791,8 @@ impl CompiledProgram {
                                             if cost <= ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
                                                 ctx.heap_bytes += cost;
                                                 mt.set_mode(true);
-                                                for (i, chunk) in pwords.chunks_exact(3).enumerate() {
-                                                    mt.flat1x2[i] = [chunk[0], chunk[1], chunk[2]];
+                                                for (i, chunk) in pwords.as_chunks::<3>().0.iter().enumerate() {
+                                                    mt.flat1x2[i] = *chunk;
                                                 }
                                                 mt.flat1x2_len = len as u8;
                                                 ctx.arg_slots[state_slots] = 0;
@@ -2838,8 +2839,8 @@ impl CompiledProgram {
                                     if cost <= ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) {
                                         ctx.heap_bytes += cost;
                                         mt.set_mode(true);
-                                        for (i, chunk) in pwords.chunks_exact(3).enumerate() {
-                                            mt.flat1x2[i] = [chunk[0], chunk[1], chunk[2]];
+                                        for (i, chunk) in pwords.as_chunks::<3>().0.iter().enumerate() {
+                                            mt.flat1x2[i] = *chunk;
                                         }
                                         mt.flat1x2_len = len as u8;
                                         true

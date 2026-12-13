@@ -1355,7 +1355,8 @@ impl Parser<'_>{
   let scrutinee_var=format!("__cel_case_whole_{id}");
   let mut has_alias=false;
   let mut arms=Vec::new();
-  let mut or_type_checks:Vec<(Vec<(list_patterns::CasePattern,Option<String>)>,Vec<String>)>=Vec::new();
+  type OrPatternTypeCheck=(Vec<(list_patterns::CasePattern,Option<String>)>,Vec<String>);
+  let mut or_type_checks:Vec<OrPatternTypeCheck>=Vec::new();
   let mut has_or_guard=false;
   let mut or_guard_counter:usize=0;
   loop{

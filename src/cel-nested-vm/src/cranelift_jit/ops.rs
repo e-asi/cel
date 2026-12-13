@@ -2454,10 +2454,10 @@ fn emit_text_eq_fast(
     // Inline zero-C-call fast path when comparing a borrowed message text against a short const literal.
     let borrowed_lit = if let Some(lit) = const_text_literal(builder, rhs, const_texts).filter(|b| b.len() <= 24) {
         Some((lhs, lit))
-    } else if let Some(lit) = const_text_literal(builder, lhs, const_texts).filter(|b| b.len() <= 24) {
-        Some((rhs, lit))
     } else {
-        None
+        const_text_literal(builder, lhs, const_texts)
+            .filter(|b| b.len() <= 24)
+            .map(|lit| (rhs, lit))
     };
 
     let done_blk = builder.create_block();

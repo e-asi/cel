@@ -756,21 +756,20 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                                             }
                                         }
                                     }
-                                    ValueShape::Vector(_) => {
+                                    ValueShape::Vector(_)
                                         if h + 1 == ctx.vecs.len()
                                             && ctx.scratch_vec_handle != h as u64
-                                            && ctx.scratch_vec_handle2 != h as u64
-                                        {
-                                            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
-                                            if let Some(mut v) = ctx.vecs.pop() {
-                                                ctx.vec_headers.pop();
-                                                ctx.vec_caps.pop();
-                                                let bytes = v.data.capacity().saturating_mul(8);
-                                                ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
-                                                if ctx.recycled_vec.is_none() && v.data.capacity() <= 256 {
-                                                    v.data.clear();
-                                                    ctx.recycled_vec = Some(v.data);
-                                                }
+                                            && ctx.scratch_vec_handle2 != h as u64 =>
+                                    {
+                                        ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+                                        if let Some(mut v) = ctx.vecs.pop() {
+                                            ctx.vec_headers.pop();
+                                            ctx.vec_caps.pop();
+                                            let bytes = v.data.capacity().saturating_mul(8);
+                                            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                                            if ctx.recycled_vec.is_none() && v.data.capacity() <= 256 {
+                                                v.data.clear();
+                                                ctx.recycled_vec = Some(v.data);
                                             }
                                         }
                                     }

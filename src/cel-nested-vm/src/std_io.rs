@@ -1009,7 +1009,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
  }
  drop(replies);
  for reply in completed.try_iter(){drop(reply);}
- for (&handle,_) in &owners{shared.direct_sockets.remove(handle);}
+ for &handle in owners.keys(){shared.direct_sockets.remove(handle);}
  drop(sockets);
  if shard_idx==0{shared.direct_sockets.clear();}
  shard.sockets.store(0,Ordering::Release);

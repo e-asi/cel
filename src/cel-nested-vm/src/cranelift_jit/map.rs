@@ -417,6 +417,7 @@ impl MultiTable {
     }
 
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(super) fn at(&self, index: usize) -> Option<((&[u64], &[u64]), usize)> {
         if self.flat1x2_len <= 8 {
             let e = self.flat1x2[..self.flat1x2_len as usize].get(index)?;
@@ -624,12 +625,10 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
 
     pub(super) fn insert(&mut self, key: K, val: V) {
         if self.index.is_empty() && self.entries.len() < 8 {
-            for slot in &mut self.entries {
-                if let Some((k, v)) = slot {
-                    if *k == key {
-                        *v = val;
-                        return;
-                    }
+            for (k, v) in self.entries.iter_mut().flatten() {
+                if *k == key {
+                    *v = val;
+                    return;
                 }
             }
             self.entries.push(Some((key, val)));

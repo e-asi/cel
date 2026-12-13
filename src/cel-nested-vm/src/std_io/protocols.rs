@@ -160,8 +160,8 @@ impl Context {
                 .entries
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if !map.contains_key(&candidate) {
-                map.insert(candidate, entry);
+            if let std::collections::hash_map::Entry::Vacant(vacant) = map.entry(candidate) {
+                vacant.insert(entry);
                 self.table.count.fetch_add(1, Ordering::Relaxed);
                 break candidate;
             }

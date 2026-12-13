@@ -965,10 +965,10 @@ impl Snapshot {
         }
         items.extend(shell_linked.items);
         let mut traits: Vec<_> = self.linked_traits.iter().enumerate()
-            .filter_map(|(i, t)| trait_visited[i].then(|| (**t).clone())).collect();
+            .filter(|&(i, _)| trait_visited[i]).map(|(_, t)| (**t).clone()).collect();
         traits.extend(shell_linked.traits);
         let mut impls: Vec<_> = self.linked_impls.iter().enumerate()
-            .filter_map(|(i, imp)| impl_visited[i].then(|| (**imp).clone())).collect();
+            .filter(|&(i, _)| impl_visited[i]).map(|(_, imp)| (**imp).clone()).collect();
         impls.extend(shell_linked.impls);
         Ok(Program {
             module: None,

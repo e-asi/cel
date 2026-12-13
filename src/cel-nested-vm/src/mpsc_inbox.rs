@@ -472,7 +472,7 @@ impl<T> MpscInbox<T> {
         if next.is_null() { return None; }
         unsafe {
             let slot = &mut (*(next as *mut DataNode<T>)).value;
-            let Some(val_ref) = slot.as_ref() else { return None; };
+            let val_ref = slot.as_ref()?;
             if !pred(val_ref) { return None; }
             let marker = (*next).boundary.get();
             if marker != 0 { self.consumer.0.consumed_boundary.set(marker); }

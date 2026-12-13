@@ -175,6 +175,7 @@ impl<T> Directory<T>{
         if removed.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
         removed
     }
+    #[cfg(test)]
     pub(super) fn remove(&self,id:u64){
         // Destruction can call back into VM code. Never do it under a shard lock.
         drop(self.remove_returning(id));

@@ -387,6 +387,7 @@ impl Handle{
  pub(crate) fn resolve_direct_send(&self,callee:&str)->Option<(u128,u32)>{
   self.shared.direct_sends.load().get(callee).copied()
  }
+ #[allow(clippy::type_complexity)]
  pub(crate) fn resolve_direct_spawn(&self,callee:&str)->Option<(u64,usize,Arc<Plan>,Arc<CodeImage>,Option<ValueShape>)>{
   let routes=self.shared.direct_lifecycle.load();
   let entry=routes.spawns.get(callee)?;

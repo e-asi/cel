@@ -403,7 +403,7 @@ impl FlatMsgDesc {
         if let [(shape, _)] = payload_args {
             if let ValueShape::Vector(elem) = shape {
                 let elem_slots = slot_count(elem)?;
-                if elem_slots >= 1 && elem_slots <= 8 {
+                if (1..=8).contains(&elem_slots) {
                     let walk = FlatShapeWalk::compile(elem, 0)?;
                     return Some(Arc::new(Self {
                         arg_shapes,
@@ -499,6 +499,7 @@ const FLAT_RETURN_BATCH: usize = 64;
 const FLAT_RECYCLE_SLOTS: usize = 8;
 
 thread_local! {
+    #[allow(clippy::vec_box)]
     static FLAT_POOL: std::cell::RefCell<Vec<Box<FlatJitPayload>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -642,9 +643,9 @@ impl FlatJitPayload {
     #[inline]
     fn clear_for_reuse(&mut self) {
         let tlen = (self.texts_len as usize).min(FLAT_MAX_TEXTS);
-        for i in 0..tlen {
-            if matches!(self.texts[i], FlatText::Heap(_)) {
-                self.texts[i] = FlatText::EMPTY;
+        for text in &mut self.texts[..tlen] {
+            if matches!(text, FlatText::Heap(_)) {
+                *text = FlatText::EMPTY;
             }
         }
         self.texts_len = 0;
@@ -706,6 +707,7 @@ impl FlatJitPayload {
     /// Returns `None` if the runtime container exceeds inline bounds (caller falls back
     /// to `decode_entry_value` + `send_inline`).
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn pack(
         ctx: &JitContext,
         desc: &Arc<FlatMsgDesc>,
@@ -801,18 +803,18 @@ impl FlatJitPayload {
                         boxed.words[cursor] = e[0];
                         boxed.words[cursor + 1] = e[1];
                         boxed.words[cursor + 2] = e[2];
-                        if !matches!(walk, FlatShapeWalk::NoTexts) {
-                            if walk.extract_texts(
+                        if !matches!(walk, FlatShapeWalk::NoTexts)
+                            && walk.extract_texts(
                                 ctx,
                                 &mut boxed.words[..total_words],
                                 cursor + 1,
                                 &mut boxed.texts,
                                 &mut texts_len,
-                            ).is_none() {
-                                boxed.texts_len = texts_len;
-                                boxed.recycle();
-                                return None;
-                            }
+                            ).is_none()
+                        {
+                            boxed.texts_len = texts_len;
+                            boxed.recycle();
+                            return None;
                         }
                         cursor += 3;
                     }
@@ -826,18 +828,18 @@ impl FlatJitPayload {
                         }
                         boxed.words[cursor] = k[0];
                         boxed.words[cursor + 1..cursor + stride].copy_from_slice(v);
-                        if !matches!(walk, FlatShapeWalk::NoTexts) {
-                            if walk.extract_texts(
+                        if !matches!(walk, FlatShapeWalk::NoTexts)
+                            && walk.extract_texts(
                                 ctx,
                                 &mut boxed.words[..total_words],
                                 cursor + 1,
                                 &mut boxed.texts,
                                 &mut texts_len,
-                            ).is_none() {
-                                boxed.texts_len = texts_len;
-                                boxed.recycle();
-                                return None;
-                            }
+                            ).is_none()
+                        {
+                            boxed.texts_len = texts_len;
+                            boxed.recycle();
+                            return None;
                         }
                         cursor += stride;
                     }
@@ -1021,7 +1023,7 @@ mod tests {
         p.kind = FlatKind::Slots;
         p.words_len = 3;
         p.words[0] = 42;
-        p.words[1] = BORROWED_TEXT_TAG | 0;
+        p.words[1] = BORROWED_TEXT_TAG;
         p.words[2] = (-7i64) as u64;
         p.texts[0] = FlatText::from_str("order.fill");
         p.texts_len = 1;
@@ -1049,7 +1051,7 @@ mod tests {
         vp.words[0] = 1; // Term::Int
         vp.words[1] = 99;
         vp.words[2] = 2; // Term::Str
-        vp.words[3] = BORROWED_TEXT_TAG | 0;
+        vp.words[3] = BORROWED_TEXT_TAG;
         vp.texts[0] = FlatText::from_str("a_heap_allocated_string_longer_than_23_bytes");
         vp.texts_len = 1;
         let DirectArgs::One(Value::Vector { elements, capacity }) = (*vp).into_direct_args() else {

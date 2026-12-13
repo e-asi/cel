@@ -13,6 +13,7 @@ use cel_table::{
     zset::ZSetTable,
 };
 
+#[allow(clippy::large_enum_variant)]
 enum Table {
     Set(SnapshotTable),
     Ordered(OrderedSetTable),

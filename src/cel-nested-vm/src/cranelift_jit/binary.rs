@@ -495,11 +495,9 @@ pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
     }
     let id = ctx.binaries.len();
     let wcap = compute_write_cap(&view);
-    if id == ctx.binaries.capacity() {
-        if ctx.binaries.try_reserve(BIN_CHUNK_SIZE).is_err() {
-            ctx.fault = FAULT_MEMORY;
-            return None;
-        }
+    if id == ctx.binaries.capacity() && ctx.binaries.try_reserve(BIN_CHUNK_SIZE).is_err() {
+        ctx.fault = FAULT_MEMORY;
+        return None;
     }
     ctx.binaries.push(view);
     let slice = ctx.binaries[id].as_slice();

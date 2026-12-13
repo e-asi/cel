@@ -18,6 +18,7 @@ fn compile_catalog(source: &str) -> (Arc<Catalog>, Arc<CodeImage>) {
     (catalog, image)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_burst(
     name: &str,
     source: &str,

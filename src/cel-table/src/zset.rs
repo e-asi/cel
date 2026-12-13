@@ -562,6 +562,7 @@ impl TreapNode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit_range<E>(
         nodes: &[Self],
         root: u32,
@@ -674,7 +675,7 @@ impl ZSetInner {
     #[inline]
     fn free_node(&mut self, idx: u32) -> SmallBytes {
         let node = &mut self.nodes[idx as usize];
-        let member = std::mem::replace(&mut node.member, SmallBytes::new());
+        let member = std::mem::take(&mut node.member);
         node.left = NONE;
         node.right = NONE;
         node.parent = NONE;
@@ -820,7 +821,6 @@ impl ZSetTable {
             HashTableEntry::Occupied(occ) => {
                 let idx = *occ.get();
                 let old = nodes[idx as usize].score;
-                drop(occ);
                 guard.move_score(idx, member, old, ord);
                 Ok(false)
             }
@@ -893,7 +893,6 @@ impl ZSetTable {
                 let idx = *occ.get();
                 let old = nodes[idx as usize].score;
                 let updated = OrderedScore::new(old.0 + delta)?;
-                drop(occ);
                 guard.move_score(idx, member, old, updated);
                 Ok(updated.0)
             }

@@ -183,10 +183,10 @@ struct InternalNode {
 impl Drop for InternalNode {
     fn drop(&mut self) {
         let len = self.len as usize;
-        for i in 0..len {
+        for key in &mut self.keys[..len] {
             // SAFETY: slots `0..self.len` are initialized.
             unsafe {
-                self.keys[i].assume_init_drop();
+                key.assume_init_drop();
             }
         }
     }
@@ -1178,7 +1178,7 @@ mod tests {
         for step in 0..8_000u64 {
             let kind = next_u64() % 10;
             let key: Vec<u8> = match next_u64() % 5 {
-                0 => ((next_u64() % 600) as u64).to_be_bytes().to_vec(),
+                0 => (next_u64() % 600).to_be_bytes().to_vec(),
                 1 => {
                     let len = (next_u64() % 7) as usize;
                     let mut v = vec![0u8; len];
@@ -1193,7 +1193,7 @@ mod tests {
                     v.push((next_u64() % 64) as u8);
                     v
                 }
-                _ => ((next_u64() % 1200) as u64).to_be_bytes().to_vec(),
+                _ => (next_u64() % 1200).to_be_bytes().to_vec(),
             };
             if kind < 6 {
                 let ver = step + 1;
@@ -1251,7 +1251,7 @@ mod tests {
         }
 
         let (pivot, right, _rbytes) = tree.split_half();
-        assert!(tree.len() > 0 && right.len() > 0);
+        assert!(!tree.is_empty() && !right.is_empty());
         assert_eq!(tree.len() + right.len(), exp_all.len());
         assert_eq!(right.first_key_value().unwrap().0.as_slice(), pivot.as_slice());
         let mut combined: Vec<(Vec<u8>, u64)> = tree

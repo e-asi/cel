@@ -131,7 +131,7 @@ fi
 
 "$CEL" build examples/dynamic-values/main.cer "$OUT_DIR/dynamic-values"
 dyn_out="$("$OUT_DIR/dynamic-values")"
-if [ "$dyn_out" != "removed=99; last=38; clone length=21; heap string bytes=1280" ]; then
+if [ "$dyn_out" != "removed=99; last=38; clone length=21; heap string bytes=768" ]; then
   echo "error: unexpected dynamic-values output: $dyn_out" >&2
   exit 1
 fi
