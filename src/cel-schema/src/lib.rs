@@ -64,27 +64,45 @@ fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> 
     match v {
         Value::Null => write(out, &[0]),
         Value::Bool(v) => write(out, &[1, u8::from(*v)]),
-        Value::I64(v) => { write(out, &[2])?; write(out, &v.to_le_bytes()) },
-        Value::U64(v) => { write(out, &[3])?; write(out, &v.to_le_bytes()) },
+        Value::I64(v) => {
+            let mut buf = [0u8; 9];
+            buf[0] = 2;
+            buf[1..].copy_from_slice(&v.to_le_bytes());
+            write(out, &buf)
+        }
+        Value::U64(v) => {
+            let mut buf = [0u8; 9];
+            buf[0] = 3;
+            buf[1..].copy_from_slice(&v.to_le_bytes());
+            write(out, &buf)
+        }
         Value::Text(v) => {
-            write(out, &[4])?;
-            number(out, checked_len(v.len())?)?;
+            let mut hdr = [0u8; 5];
+            hdr[0] = 4;
+            hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
+            write(out, &hdr)?;
             write(out, v.as_bytes())
         }
         Value::Bytes(v) => {
-            write(out, &[5])?;
-            number(out, checked_len(v.len())?)?;
+            let mut hdr = [0u8; 5];
+            hdr[0] = 5;
+            hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
+            write(out, &hdr)?;
             write(out, v)
         }
         Value::Array(v) => {
-            write(out, &[6])?;
-            number(out, checked_len(v.len())?)?;
+            let mut hdr = [0u8; 5];
+            hdr[0] = 6;
+            hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
+            write(out, &hdr)?;
             for item in v { encode_into(item, out, depth + 1)?; }
             Ok(())
         }
         Value::Record(v) => {
-            write(out, &[7])?;
-            number(out, checked_len(v.len())?)?;
+            let mut hdr = [0u8; 5];
+            hdr[0] = 7;
+            hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
+            write(out, &hdr)?;
             for (id, item) in v {
                 number(out, *id)?;
                 encode_into(item, out, depth + 1)?;
@@ -192,12 +210,21 @@ impl<'a> Reader<'a> {
             7 => {
                 let len = self.u32()? as usize;
                 let mut result = BTreeMap::new();
-                let mut previous = None;
+                let mut max_seen: Option<u32> = None;
                 for _ in 0..len {
                     let id = self.u32()?;
-                    if result.contains_key(&id) { return Err(Error::DuplicateField(id)); }
-                    if previous.is_some_and(|last|id<=last) {self.canonical=false;}
-                    previous=Some(id);
+                    if let Some(prev_max) = max_seen {
+                        if id <= prev_max {
+                            if id == prev_max || result.contains_key(&id) {
+                                return Err(Error::DuplicateField(id));
+                            }
+                            self.canonical = false;
+                        } else {
+                            max_seen = Some(id);
+                        }
+                    } else {
+                        max_seen = Some(id);
+                    }
                     result.insert(id, self.value(depth + 1)?);
                 }
                 Ok(Value::Record(result))
@@ -262,24 +289,43 @@ impl Schema {
         }
         Ok(())
     }
-    pub fn validate(&self, value: &Value) -> Result<(), Error> {
-        self.validate_definition()?;
+    /// Validate `value` against this schema assuming `validate_definition()`
+    /// has already succeeded (e.g. for schemas stored in a validated registry).
+    pub fn validate_values_unchecked_def(&self, value: &Value) -> Result<(), Error> {
         let Value::Record(record) = value else { return Err(Error::Invalid); };
-        let mut definitions = BTreeMap::new();
-        if self.fields.len()>16 {for field in &self.fields { definitions.insert(field.id, field); }}
+        let mut matched = 0usize;
         for field in &self.fields {
             match record.get(&field.id) {
-                Some(value) if kind_matches(value, field.kind) => {},
+                Some(value) if kind_matches(value, field.kind) => { matched += 1; }
                 Some(_) => return Err(Error::WrongType(field.id)),
-                None if field.default.is_some() => {},
+                None if field.default.is_some() => {}
                 None => return Err(Error::MissingField(field.id)),
             }
         }
-        for id in record.keys() {
-            let known=if self.fields.len()<=16 {self.fields.iter().any(|field|field.id==*id)}else{definitions.contains_key(id)};
-            if !known { return Err(Error::Incompatible(*id)); }
+        // Since field IDs in a validated schema are unique, `matched == record.len()`
+        // proves every key in `record` matched a declared field.
+        if matched < record.len() {
+            if self.fields.len() <= 16 {
+                for id in record.keys() {
+                    if !self.fields.iter().any(|field| field.id == *id) {
+                        return Err(Error::Incompatible(*id));
+                    }
+                }
+            } else {
+                let definitions: BTreeMap<u32, ()> =
+                    self.fields.iter().map(|field| (field.id, ())).collect();
+                for id in record.keys() {
+                    if !definitions.contains_key(id) {
+                        return Err(Error::Incompatible(*id));
+                    }
+                }
+            }
         }
         Ok(())
+    }
+    pub fn validate(&self, value: &Value) -> Result<(), Error> {
+        self.validate_definition()?;
+        self.validate_values_unchecked_def(value)
     }
 
     /// Convert any valid record into the complete canonical in-memory
@@ -330,22 +376,32 @@ impl Schema {
         // Validate once, then build a log-time target field index.
         // Repeated .iter().find() for every state field was quadratic.
         target.validate_definition()?;
-        let target_fields: BTreeMap<u32,&Field> =
-            target.fields.iter().map(|field|(field.id,field)).collect();
         let mut next = BTreeMap::new();
-        for (id, value) in old {
-            let field=target_fields.get(id).ok_or(Error::Incompatible(*id))?;
-            if !kind_matches(value, field.kind) { return Err(Error::Incompatible(*id)); }
-            next.insert(*id, value.clone());
+        if target.fields.len() <= 16 {
+            for (id, value) in old {
+                let field = target.fields.iter().find(|f| f.id == *id)
+                    .ok_or(Error::Incompatible(*id))?;
+                if !kind_matches(value, field.kind) { return Err(Error::Incompatible(*id)); }
+                next.insert(*id, value.clone());
+            }
+        } else {
+            let target_fields: BTreeMap<u32, &Field> =
+                target.fields.iter().map(|field| (field.id, field)).collect();
+            for (id, value) in old {
+                let field = target_fields.get(id).ok_or(Error::Incompatible(*id))?;
+                if !kind_matches(value, field.kind) { return Err(Error::Incompatible(*id)); }
+                next.insert(*id, value.clone());
+            }
         }
         for field in &target.fields {
             if let std::collections::btree_map::Entry::Vacant(entry) = next.entry(field.id) {
                 entry.insert(field.default.clone().ok_or(Error::MissingField(field.id))?);
             }
         }
-        let migrated = Value::Record(next);
-        target.validate(&migrated)?;
-        Ok(migrated)
+        // `target.validate_definition()` verified unique non-zero IDs and default kinds;
+        // every migrated value came from either a kind-checked `old` field present in `target`
+        // or a validated `target` default, so `next` is guaranteed valid for `target`.
+        Ok(Value::Record(next))
     }
 }
 
@@ -476,5 +532,43 @@ mod tests {
         let new = v1.adapt(&v2, &old).unwrap();
         assert_eq!(new, Value::Record(BTreeMap::from([(1, Value::I64(22)), (2, Value::U64(100))])));
         assert!(v2.adapt(&v1, &new).is_err());
+    }
+    #[test]
+    fn non_adjacent_duplicate_and_unsorted_after_dip() {
+        // Record with fields [5, 2, 5] -> DuplicateField(5) even though 5 > 2
+        let dup_after_dip = [
+            7, 3, 0, 0, 0,
+            5, 0, 0, 0, 0,
+            2, 0, 0, 0, 0,
+            5, 0, 0, 0, 0,
+        ];
+        assert_eq!(decode(&dup_after_dip), Err(Error::DuplicateField(5)));
+        // Record with fields [5, 2, 6] -> Invalid (non-canonical), not DuplicateField
+        let unsorted_then_rising = [
+            7, 3, 0, 0, 0,
+            5, 0, 0, 0, 0,
+            2, 0, 0, 0, 0,
+            6, 0, 0, 0, 0,
+        ];
+        assert_eq!(decode(&unsorted_then_rising), Err(Error::Invalid));
+    }
+    #[test]
+    fn adapt_large_and_small_schemas_match_validation() {
+        for count in [4u32, 20] {
+            let v1_fields: Vec<Field> = (1..=count)
+                .map(|id| Field { id, name: format!("f{id}"), kind: Kind::U64, default: Some(Value::U64(id as u64)) })
+                .collect();
+            let mut v2_fields = v1_fields.clone();
+            v2_fields.push(Field { id: count + 1, name: "extra".into(), kind: Kind::Bool, default: Some(Value::Bool(true)) });
+            let v1 = Schema { type_id: 99, version: 1, fields: v1_fields };
+            let v2 = Schema { type_id: 99, version: 2, fields: v2_fields };
+            let src = Value::Record(BTreeMap::from([(1, Value::U64(777))]));
+            let adapted = v1.adapt(&v2, &src).unwrap();
+            v2.validate(&adapted).unwrap();
+            let Value::Record(rec) = adapted else { panic!("record") };
+            assert_eq!(rec.len(), (count + 1) as usize);
+            assert_eq!(rec.get(&1), Some(&Value::U64(777)));
+            assert_eq!(rec.get(&(count + 1)), Some(&Value::Bool(true)));
+        }
     }
 }

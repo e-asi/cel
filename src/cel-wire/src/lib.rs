@@ -46,16 +46,15 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  let size=cel_schema::encoded_size(&envelope.arguments)?;
  if size>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
  let mut out=Vec::with_capacity(HEADER+size);
- out.extend_from_slice(MAGIC);
- out.extend_from_slice(&WIRE_MAJOR.to_le_bytes());
- out.extend_from_slice(&0u16.to_le_bytes());
- out.extend_from_slice(&envelope.actor_type_id.to_le_bytes());
- out.extend_from_slice(&envelope.schema_version.to_le_bytes());
- out.extend_from_slice(&envelope.handler_id.to_le_bytes());
- out.extend_from_slice(&envelope.request_id.to_le_bytes());
- out.extend_from_slice(&(size as u32).to_le_bytes());
- debug_assert_eq!(out.len(),HEADER_WITHOUT_DIGEST);
- out.resize(HEADER,0);
+ let mut hdr=[0u8;HEADER];
+ hdr[0..8].copy_from_slice(MAGIC);
+ hdr[8..10].copy_from_slice(&WIRE_MAJOR.to_le_bytes());
+ hdr[12..28].copy_from_slice(&envelope.actor_type_id.to_le_bytes());
+ hdr[28..32].copy_from_slice(&envelope.schema_version.to_le_bytes());
+ hdr[32..36].copy_from_slice(&envelope.handler_id.to_le_bytes());
+ hdr[36..52].copy_from_slice(&envelope.request_id.to_le_bytes());
+ hdr[52..56].copy_from_slice(&(size as u32).to_le_bytes());
+ out.extend_from_slice(&hdr);
  cel_schema::append_encoded(&envelope.arguments,&mut out)?;
  let checksum=hash(&[&out[..HEADER_WITHOUT_DIGEST],&out[HEADER..]]);
  out[HEADER_WITHOUT_DIGEST..HEADER].copy_from_slice(&checksum);
@@ -100,17 +99,23 @@ fn write<T>(lock:&RwLock<T>)->RwLockWriteGuard<'_,T>{
 /// Each message ID has a separately versioned argument schema. Handler IDs
 /// must not be recycled to change meaning within the same Actor type.
 /// An additive adapter preserves all old fields and fills only new defaults.
+struct RegistryState{
+ entries:HashMap<(u128,u32,u32),Arc<Schema>>,
+ retired_before:HashMap<(u128,u32),u32>,
+}
+impl RegistryState{
+ #[inline]
+ fn is_retired(&self,actor_type_id:u128,handler_id:u32,version:u32)->bool{
+  !self.retired_before.is_empty()
+   && self.retired_before.get(&(actor_type_id,handler_id)).is_some_and(|&min_v|version<min_v)
+ }
+}
 pub struct WireRegistry{
- entries:RwLock<HashMap<(u128,u32,u32),Arc<Schema>>>,
- retired_before:RwLock<HashMap<(u128,u32),u32>>,
+ state:RwLock<RegistryState>,
 }
 impl WireRegistry{
  pub fn new()->Self{
-  Self{entries:RwLock::new(HashMap::new()),retired_before:RwLock::new(HashMap::new())}
- }
- fn is_retired_version(&self,actor_type_id:u128,handler_id:u32,version:u32)->bool{
-  let floors=read(&self.retired_before);
-  floors.get(&(actor_type_id,handler_id)).is_some_and(|&min_v|version<min_v)
+  Self{state:RwLock::new(RegistryState{entries:HashMap::new(),retired_before:HashMap::new()})}
  }
  /// Monotonically retire all schema versions `< min_version` for `(actor_type_id, handler_id)`.
  /// Requires at least one active version `>= min_version` already registered so a handler
@@ -121,19 +126,18 @@ impl WireRegistry{
   if actor_type_id==0||handler_id==0||min_version==0{
    return Err(Error::Version);
   }
-  let mut entries=write(&self.entries);
-  let mut floors=write(&self.retired_before);
-  let has_active=entries.keys().any(|&(a,v,h)|a==actor_type_id&&h==handler_id&&v>=min_version);
+  let mut state=write(&self.state);
+  let has_active=state.entries.keys().any(|&(a,v,h)|a==actor_type_id&&h==handler_id&&v>=min_version);
   if !has_active{return Err(Error::UnknownSchema);}
-  let floor=floors.entry((actor_type_id,handler_id)).or_insert(1);
+  let floor=state.retired_before.entry((actor_type_id,handler_id)).or_insert(1);
   if min_version>*floor{*floor=min_version;}
   let effective=*floor;
-  let before=entries.len();
-  entries.retain(|&(a,v,h),_|!(a==actor_type_id&&h==handler_id&&v<effective));
-  Ok(before-entries.len())
+  let before=state.entries.len();
+  state.entries.retain(|&(a,v,h),_|!(a==actor_type_id&&h==handler_id&&v<effective));
+  Ok(before-state.entries.len())
  }
  pub fn min_active_version(&self,actor_type_id:u128,handler_id:u32)->Option<u32>{
-  read(&self.retired_before).get(&(actor_type_id,handler_id)).copied()
+  read(&self.state).retired_before.get(&(actor_type_id,handler_id)).copied()
  }
  pub fn register(&self,actor_type_id:u128,handler_id:u32,schema:Schema)->Result<(),Error>{
   if actor_type_id==0||handler_id==0||schema.version==0||schema.type_id!=actor_type_id{
@@ -142,15 +146,15 @@ impl WireRegistry{
   // Definition validation must NOT demand concrete values for required
   // arguments. Those are validated for every prepared/received message.
   schema.validate_definition()?;
-  let mut entries=write(&self.entries);
-  if self.is_retired_version(actor_type_id,handler_id,schema.version){
+  let mut state=write(&self.state);
+  if state.is_retired(actor_type_id,handler_id,schema.version){
    return Err(Error::RetiredSchema);
   }
   let key=(actor_type_id,schema.version,handler_id);
-  if entries.contains_key(&key){return Err(Error::DuplicateSchema);}
+  if state.entries.contains_key(&key){return Err(Error::DuplicateSchema);}
   // Enforce pairwise additive compatibility for registered versions: there
   // cannot be an old known ID that changes type or disappears in a newer one.
-  for ((identity,version,id),registered) in entries.iter(){
+  for ((identity,version,id),registered) in state.entries.iter(){
    if *identity!=actor_type_id||*id!=handler_id{continue;}
    let (older,newer)=if *version<schema.version{
     (&**registered,&schema)
@@ -169,27 +173,47 @@ impl WireRegistry{
     }
    }
   }
-  entries.insert(key,Arc::new(schema));Ok(())
+  state.entries.insert(key,Arc::new(schema));Ok(())
  }
  pub fn adapt_to_guest(
   &self,wire:&WireEnvelope,target_version:u32,target_type_id:u128
  )->Result<Value,Error>{
   if wire.actor_type_id!=target_type_id{return Err(Error::WrongActor);}
-  let entries=read(&self.entries);
-  if self.is_retired_version(wire.actor_type_id,wire.handler_id,wire.schema_version){
+  let state=read(&self.state);
+  if state.is_retired(wire.actor_type_id,wire.handler_id,wire.schema_version){
    return Err(Error::RetiredSchema);
   }
-  let previous=entries.get(&(wire.actor_type_id,wire.schema_version,wire.handler_id))
+  let previous=state.entries.get(&(wire.actor_type_id,wire.schema_version,wire.handler_id))
    .ok_or(Error::UnknownSchema)?;
-  let target=entries.get(&(wire.actor_type_id,target_version,wire.handler_id))
+  if wire.schema_version==target_version{
+   // Steady-state same-version fast path: 1 HashMap lookup, 1 prechecked validation, 1 clone.
+   previous.validate_values_unchecked_def(&wire.arguments).map_err(Error::Schema)?;
+   let Value::Record(record)=&wire.arguments else{return Err(Error::InvalidArguments);};
+   let mut args=record.clone();
+   if args.len()<previous.fields.len(){
+    fill_missing_defaults(previous,&mut args)?;
+   }
+   args.insert(0,Value::U64(wire.handler_id as u64));
+   return Ok(Value::Record(args));
+  }
+  let target=state.entries.get(&(wire.actor_type_id,target_version,wire.handler_id))
    .ok_or(Error::UnknownSchema)?;
-  previous.validate(&wire.arguments).map_err(Error::Schema)?;
+  previous.validate_values_unchecked_def(&wire.arguments).map_err(Error::Schema)?;
   // Normalization fills missing fields from defaults, and target migration
   // only occurs in the additive direction.
   if target_version<wire.schema_version{return Err(Error::UnsupportedChange);}
-  let normalized=fill_defaults(previous,&wire.arguments)?;
-  let adapted=previous.adapt(target,&normalized)?;
-  let Value::Record(mut args)=adapted else{return Err(Error::InvalidArguments);};
+  let Value::Record(record)=&wire.arguments else{return Err(Error::InvalidArguments);};
+  let mut args=record.clone();
+  // `register()` already verified pairwise additive compatibility between
+  // `previous` and `target` (same field IDs/kinds in `target`, valid defaults
+  // on all added fields). Fill omitted `previous` defaults first to preserve
+  // exact v1-default precedence, then fill new `target` defaults in one pass.
+  if args.len()<previous.fields.len(){
+   fill_missing_defaults(previous,&mut args)?;
+  }
+  if args.len()<target.fields.len(){
+   fill_missing_defaults(target,&mut args)?;
+  }
   args.insert(0,Value::U64(wire.handler_id as u64));
   Ok(Value::Record(args))
  }
@@ -197,30 +221,26 @@ impl WireRegistry{
   &self,actor_type_id:u128,version:u32,handler_id:u32,
   request_id:u128,arguments:Value
  )->Result<WireEnvelope,Error>{
-  let entries=read(&self.entries);
-  if self.is_retired_version(actor_type_id,handler_id,version){
+  let state=read(&self.state);
+  if state.is_retired(actor_type_id,handler_id,version){
    return Err(Error::RetiredSchema);
   }
-  let schema=entries.get(&(actor_type_id,version,handler_id))
+  let schema=state.entries.get(&(actor_type_id,version,handler_id))
    .ok_or(Error::UnknownSchema)?;
-  schema.validate(&arguments)?;
+  schema.validate_values_unchecked_def(&arguments)?;
   Ok(WireEnvelope{actor_type_id,schema_version:version,handler_id,request_id,arguments})
  }
- pub fn registered_count(&self)->usize{read(&self.entries).len()}
+ pub fn registered_count(&self)->usize{read(&self.state).entries.len()}
 }
 impl Default for WireRegistry{fn default()->Self{Self::new()}}
-fn fill_defaults(schema:&Schema,value:&Value)->Result<Value,Error>{
- let Value::Record(record)=value else{return Err(Error::InvalidArguments);};
- let mut completed=record.clone();
+fn fill_missing_defaults(schema:&Schema,completed:&mut BTreeMap<u32,Value>)->Result<(),Error>{
  for field in &schema.fields{
   if let std::collections::btree_map::Entry::Vacant(e) = completed.entry(field.id) {
    let Some(default)=&field.default else{return Err(Error::InvalidArguments);};
    e.insert(default.clone());
   }
  }
- let normalized=Value::Record(completed);
- schema.validate(&normalized)?;
- Ok(normalized)
+ Ok(())
 }
 #[cfg(test)]
 mod tests{
@@ -465,11 +485,11 @@ impl WireRegistry{
  /// schema-checked registration) BEFORE committing a native release.
  /// Drop old schema entries outside the global RwLock.
  pub fn install_prevalidated(&self,next:Self){
-  let complete=next.entries.into_inner()
-   .unwrap_or_else(|poisoned|poisoned.into_inner());
+  let complete=next.state.into_inner()
+   .unwrap_or_else(|poisoned|poisoned.into_inner()).entries;
   let previous={
-   let mut current=write(&self.entries);
-   std::mem::replace(&mut *current,complete)
+   let mut current=write(&self.state);
+   std::mem::replace(&mut current.entries,complete)
   };
   drop(previous);
  }
@@ -550,5 +570,40 @@ mod catalog_tests{
   // v2 remains active and usable
   let v2_env=registry.prepare(42,2,7,3,Value::Record(BTreeMap::from([(1,Value::I64(9)),(2,Value::Bool(true))]))).unwrap();
   assert!(registry.adapt_to_guest(&v2_env,2,42).is_ok());
+ }
+ #[test]
+ fn adapt_to_guest_same_and_cross_version_preserves_default_precedence_and_errors(){
+  let v1=Schema{type_id:42,version:1,fields:vec![
+   cel_schema::Field{id:1,name:"amount".into(),kind:cel_schema::Kind::I64,default:None},
+   cel_schema::Field{id:2,name:"tag".into(),kind:cel_schema::Kind::Text,default:Some(Value::Text("v1-default".into()))},
+  ]};
+  let v2=Schema{type_id:42,version:2,fields:vec![
+   cel_schema::Field{id:1,name:"amount".into(),kind:cel_schema::Kind::I64,default:None},
+   cel_schema::Field{id:2,name:"tag".into(),kind:cel_schema::Kind::Text,default:Some(Value::Text("v2-default".into()))},
+   cel_schema::Field{id:3,name:"flag".into(),kind:cel_schema::Kind::Bool,default:Some(Value::Bool(true))},
+  ]};
+  let registry=WireRegistry::new();
+  registry.register(42,7,v1).unwrap();
+  registry.register(42,7,v2).unwrap();
+  // Cross-version: omitted field 2 in v1 envelope must get v1-default, field 3 gets v2 default
+  let env_v1=registry.prepare(42,1,7,10,Value::Record(BTreeMap::from([(1,Value::I64(5))]))).unwrap();
+  let adapted=registry.adapt_to_guest(&env_v1,2,42).unwrap();
+  assert_eq!(adapted,Value::Record(BTreeMap::from([
+   (0,Value::U64(7)),(1,Value::I64(5)),(2,Value::Text("v1-default".into())),(3,Value::Bool(true)),
+  ])));
+  // Same-version with omitted defaults
+  let env_v2_partial=registry.prepare(42,2,7,11,Value::Record(BTreeMap::from([(1,Value::I64(8))]))).unwrap();
+  let adapted_same=registry.adapt_to_guest(&env_v2_partial,2,42).unwrap();
+  assert_eq!(adapted_same,Value::Record(BTreeMap::from([
+   (0,Value::U64(7)),(1,Value::I64(8)),(2,Value::Text("v2-default".into())),(3,Value::Bool(true)),
+  ])));
+  // Downgrade rejected
+  assert_eq!(registry.adapt_to_guest(&env_v2_partial,1,42),Err(Error::UnsupportedChange));
+  // Wrong type / unknown field rejected
+  let bad_env=WireEnvelope{
+   actor_type_id:42,schema_version:2,handler_id:7,request_id:12,
+   arguments:Value::Record(BTreeMap::from([(1,Value::I64(8)),(99,Value::Bool(false))])),
+  };
+  assert_eq!(registry.adapt_to_guest(&bad_env,2,42),Err(Error::Schema(cel_schema::Error::Incompatible(99))));
  }
 }

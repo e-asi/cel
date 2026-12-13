@@ -78,17 +78,16 @@ pub fn encode(response:&WireResponse)->Result<Vec<u8>,ResponseError>{
   return Err(ResponseError::TooLarge);
  }
  let mut out=Vec::with_capacity(HEADER+size);
- out.extend_from_slice(MAGIC);
- out.extend_from_slice(&MAJOR.to_le_bytes());
- out.extend_from_slice(&0u16.to_le_bytes());
- out.extend_from_slice(&response.actor_type_id.to_le_bytes());
- out.extend_from_slice(&response.client_schema_version.to_le_bytes());
- out.extend_from_slice(&response.handler_id.to_le_bytes());
- out.extend_from_slice(&response.request_id.to_le_bytes());
- out.extend_from_slice(&(response.status as u16).to_le_bytes());
- out.extend_from_slice(&(size as u32).to_le_bytes());
- debug_assert_eq!(out.len(),HEADER_WITHOUT_DIGEST);
- out.resize(HEADER,0);
+ let mut hdr=[0u8;HEADER];
+ hdr[0..8].copy_from_slice(MAGIC);
+ hdr[8..10].copy_from_slice(&MAJOR.to_le_bytes());
+ hdr[12..28].copy_from_slice(&response.actor_type_id.to_le_bytes());
+ hdr[28..32].copy_from_slice(&response.client_schema_version.to_le_bytes());
+ hdr[32..36].copy_from_slice(&response.handler_id.to_le_bytes());
+ hdr[36..52].copy_from_slice(&response.request_id.to_le_bytes());
+ hdr[52..54].copy_from_slice(&(response.status as u16).to_le_bytes());
+ hdr[54..58].copy_from_slice(&(size as u32).to_le_bytes());
+ out.extend_from_slice(&hdr);
  cel_schema::append_encoded(&response.value,&mut out)?;
  let mut digest=Sha256::new();
  digest.update(&out[..HEADER_WITHOUT_DIGEST]);
