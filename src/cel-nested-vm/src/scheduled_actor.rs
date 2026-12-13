@@ -491,7 +491,7 @@ impl Service{
   let timer=TimerDriver::start_with_poll(&waits,config.tick,256,move||{let process_pending=process.poll();let mutex_pending=waiters.poll();process_pending||mutex_pending}).map_err(|error|Error::Clock(error.to_string()))?;
   let exits=Arc::new(Mutex::new(Vec::new()));
   let defaults=Arc::new(config.frame.clone());
-  let gate=Arc::new(release::Gate::default());
+  let gate=Arc::new(release::Gate::for_workers(timer_workers));
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});

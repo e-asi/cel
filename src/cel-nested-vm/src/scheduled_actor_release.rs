@@ -6,25 +6,28 @@ use crate::async_actor::Replacement;
 use crate::state_migration::Migration;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ReleasePhase{Draining,Prepared,Committed,Released,Aborted,Failed(Fault)}
-const GATE_SHARDS:usize=16;
+fn gate_shards_for_workers(workers:usize)->usize{
+ if workers<=1{1}else{workers.saturating_mul(2).next_power_of_two().clamp(16,256)}
+}
 #[repr(align(64))]
 #[derive(Default)]
 struct PaddedCounter(AtomicUsize);
 #[inline]
-fn gate_shard()->usize{
+fn thread_gate_hash()->usize{
  thread_local!{
-  static SHARD:usize={
+  static HASH:usize={
    use std::hash::{Hash,Hasher};
    let mut h=std::collections::hash_map::DefaultHasher::new();
    std::thread::current().id().hash(&mut h);
-   (h.finish() as usize)&(GATE_SHARDS-1)
+   h.finish() as usize
   };
  }
- SHARD.with(|&s|s)
+ HASH.with(|&s|s)
 }
 pub(super) struct Gate{
  active:AtomicBool,
- inflight:[PaddedCounter;GATE_SHARDS],
+ inflight:Box<[PaddedCounter]>,
+ shard_mask:usize,
  state:Mutex<Option<(u64,ReleasePhase)>>,pub(super) pause:AtomicBool,
  // Set with all execution locks held. Queued turns wait through commit and
  // resume only after the release fence opens.
@@ -32,10 +35,16 @@ pub(super) struct Gate{
  shell_migration_pending:AtomicBool,shell_migration:Mutex<std::collections::BTreeSet<u128>>,
 }
 impl Default for Gate{
- fn default()->Self{
+ fn default()->Self{Self::for_workers(16)}
+}
+impl Gate{
+ pub(super) fn for_workers(workers:usize)->Self{
+  let count=gate_shards_for_workers(workers);
+  let inflight=(0..count).map(|_|PaddedCounter::default()).collect::<Vec<_>>().into_boxed_slice();
   Self{
    active:AtomicBool::new(false),
-   inflight:std::array::from_fn(|_|PaddedCounter::default()),
+   inflight,
+   shard_mask:count-1,
    state:Mutex::new(None),
    pause:AtomicBool::new(false),
    pause_release_mailbox:AtomicBool::new(false),
@@ -63,7 +72,7 @@ impl Gate{
  pub(super) fn is_active(&self)->bool{self.active.load(Ordering::Relaxed)}
  #[inline]
  pub(super) fn try_fast_ticket(&self)->Option<GateTicket<'_>>{
-  let shard=gate_shard();
+  let shard=thread_gate_hash()&self.shard_mask;
   // Full SeqCst Dekker pair with `active.store(true, SeqCst)` in `CatalogUpgrade::queue`
   // and `inflight.load(SeqCst)` in `prepare()` so no fast-path admission can slip past.
   self.inflight[shard].0.fetch_add(1,Ordering::SeqCst);

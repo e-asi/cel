@@ -143,10 +143,54 @@ pub(super) fn run(
     }
 }
 
-/// Per-driver handles avoid sharing open positions between independent VMs.
-#[derive(Default)]
+type FileHandle = Arc<Mutex<std::io::BufReader<cap_std::fs::File>>>;
+
+#[repr(align(64))]
+struct FileShard {
+    entries: std::sync::RwLock<HashMap<u64, FileHandle, std::hash::BuildHasherDefault<FastU64Hasher>>>,
+}
+
+/// Per-driver sharded file handle table scaled with scheduler worker count.
 pub(super) struct Files {
-    entries: std::sync::RwLock<HashMap<u64, Arc<Mutex<std::io::BufReader<cap_std::fs::File>>>>>,
+    shards: Box<[FileShard]>,
+    shard_mask: usize,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Self::for_workers(16)
+    }
+}
+
+impl Files {
+    pub(super) fn for_workers(workers: usize) -> Self {
+        let count = socket_shards_for_workers(workers);
+        let shards = (0..count)
+            .map(|_| FileShard {
+                entries: std::sync::RwLock::new(HashMap::default()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            shard_mask: count - 1,
+        }
+    }
+
+    #[inline]
+    fn shard(&self, id: u64) -> &FileShard {
+        let h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.shards[((h ^ (h >> 32)) as usize) & self.shard_mask]
+    }
+
+    pub(super) fn remove(&self, id: u64) -> bool {
+        self.shard(id)
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .is_some()
+    }
 }
 
 pub(super) fn is_stream_op(op: &str) -> bool {
@@ -190,7 +234,8 @@ impl Files {
             let id = NEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| input("file handle space exhausted"))?;
-            self.entries
+            self.shard(id)
+                .entries
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id, Arc::new(Mutex::new(std::io::BufReader::new(file))));
@@ -200,15 +245,10 @@ impl Files {
             return Err(input("missing file handle"));
         };
         if op == FILE_CLOSE {
-            return Ok(Value::Bool(
-                self.entries
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(id)
-                    .is_some(),
-            ));
+            return Ok(Value::Bool(self.remove(*id)));
         }
         let entry = self
+            .shard(*id)
             .entries
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -286,7 +326,7 @@ impl Drop for UnpublishedFile {
             if self.store {
                 self.shared.stores.close(id);
             } else {
-                self.shared.files.entries.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                self.shared.files.remove(id);
             }
         }
     }

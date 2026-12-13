@@ -8,32 +8,102 @@ mod http_fields;
 mod ws;
 mod udp;
 
-type Resources = Arc<std::sync::RwLock<BTreeMap<u64, Entry>>>;
-fn read_table(table: &Resources) -> std::sync::RwLockReadGuard<'_, BTreeMap<u64, Entry>> {
-    table.read().unwrap_or_else(|e| e.into_inner())
+#[repr(align(64))]
+struct ProtocolShard {
+    entries: std::sync::RwLock<HashMap<u64, Entry, std::hash::BuildHasherDefault<FastU64Hasher>>>,
 }
-fn write_table(table: &Resources) -> std::sync::RwLockWriteGuard<'_, BTreeMap<u64, Entry>> {
-    table.write().unwrap_or_else(|e| e.into_inner())
+
+struct ProtocolTable {
+    shards: Box<[ProtocolShard]>,
+    shard_mask: usize,
+    count: AtomicUsize,
 }
+
+impl Default for ProtocolTable {
+    fn default() -> Self {
+        Self::for_workers(16)
+    }
+}
+
+impl ProtocolTable {
+    fn for_workers(workers: usize) -> Self {
+        let count = socket_shards_for_workers(workers);
+        let shards = (0..count)
+            .map(|_| ProtocolShard {
+                entries: std::sync::RwLock::new(HashMap::default()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            shard_mask: count - 1,
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, id: u64) -> &ProtocolShard {
+        let h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.shards[((h ^ (h >> 32)) as usize) & self.shard_mask]
+    }
+
+    fn contains_key(&self, id: u64) -> bool {
+        self.shard(id)
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+    }
+
+    fn len(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+            let removed = map.len();
+            map.clear();
+            if removed != 0 {
+                self.count.fetch_sub(removed, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+type Resources = Arc<ProtocolTable>;
+
 /// Close the selected handles and their accepted request streams. Accepted
 /// connections have their own lifetime independent of the listener.
 fn retire_entries(table: &Resources, predicate: impl Fn(u64, &Entry) -> bool) {
-    let mut table = write_table(table);
-    let retired: std::collections::HashSet<_> = table
-        .iter()
-        .filter_map(|(&id, e)| predicate(id, e).then_some(id))
-        .collect();
+    let mut retired = std::collections::HashSet::new();
+    for shard in &table.shards {
+        let map = shard.entries.read().unwrap_or_else(|e| e.into_inner());
+        for (&id, e) in map.iter() {
+            if predicate(id, e) {
+                retired.insert(id);
+            }
+        }
+    }
     if retired.is_empty() {
         return;
     }
-    table.retain(|&id, e| {
-        if retired.contains(&id) || e.parent.is_some_and(|parent| retired.contains(&parent)) {
-            e.closed.send_replace(true);
-            false
-        } else {
-            true
+    for shard in &table.shards {
+        let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|&id, e| {
+            if retired.contains(&id) || e.parent.is_some_and(|parent| retired.contains(&parent)) {
+                e.closed.send_replace(true);
+                false
+            } else {
+                true
+            }
+        });
+        let removed = before - map.len();
+        if removed != 0 {
+            table.count.fetch_sub(removed, Ordering::Relaxed);
         }
-    });
+    }
 }
 
 type Payload = Arc<dyn Any + Send + Sync>;
@@ -70,54 +140,95 @@ impl Context {
         self.bytes
     }
     fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Result<Value, String> {
-        let mut table = write_table(&self.table);
         let slot = self.slots.acquire().map_err(|e| e.to_string())?;
-        if self.parent.is_some_and(|id| !table.contains_key(&id)) {
+        if self.parent.is_some_and(|id| !self.table.contains_key(id)) {
             return Err("parent session closed".into());
         }
+        let entry = Entry {
+            _slot: slot,
+            module: self.module,
+            owner: self.owner.clone(),
+            payload: Arc::new(value),
+            parent: self.parent,
+            closed: tokio::sync::watch::channel(false).0,
+        };
         let id = loop {
             let candidate = getrandom::u64().map_err(|err| err.to_string())? | (1 << 63);
-            if !table.contains_key(&candidate) {
+            let mut map = self
+                .table
+                .shard(candidate)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(&candidate) {
+                map.insert(candidate, entry);
+                self.table.count.fetch_add(1, Ordering::Relaxed);
                 break candidate;
             }
         };
-        table.insert(
-            id,
-            Entry {
-                _slot: slot,
-                module: self.module,
-                owner: self.owner.clone(),
-                payload: Arc::new(value),
-                parent: self.parent,
-                closed: tokio::sync::watch::channel(false).0,
-            },
-        );
+        if self.parent.is_some_and(|pid| !self.table.contains_key(pid)) {
+            let mut map = self
+                .table
+                .shard(id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(removed) = map.remove(&id) {
+                removed.closed.send_replace(true);
+                self.table.count.fetch_sub(1, Ordering::Relaxed);
+            }
+            return Err("parent session closed".into());
+        }
         self.created.push(id);
         Ok(Value::U64(id))
     }
     fn get<T: Any + Send + Sync>(&self, id: u64) -> Result<Arc<T>, String> {
-        read_table(&self.table)
+        self.table
+            .shard(id)
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .filter(|entry| entry.module == self.module && (!self.owner_only || self.owns(entry)))
             .and_then(|entry| entry.payload.clone().downcast::<T>().ok())
             .ok_or_else(|| "unknown protocol handle or incorrect handle kind".into())
     }
     fn close(&self, id: u64) -> Result<bool, String> {
-        let mut table = write_table(&self.table);
-        let Some(entry) = table.get(&id).filter(|entry| entry.module == self.module) else {
-            return Ok(false);
-        };
-        if !self.owns(entry) {
-            return Err("only the controlling Actor can close this protocol handle".into());
-        }
-        table.retain(|&key, e| {
-            if key == id || e.parent == Some(id) {
-                e.closed.send_replace(true);
-                false
-            } else {
-                true
+        {
+            let mut map = self
+                .table
+                .shard(id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map.get(&id).filter(|entry| entry.module == self.module) else {
+                return Ok(false);
+            };
+            if !self.owns(entry) {
+                return Err("only the controlling Actor can close this protocol handle".into());
             }
-        });
+            if let Some(removed) = map.remove(&id) {
+                removed.closed.send_replace(true);
+                self.table.count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        // Close any child streams whose parent is `id`.
+        for shard in &self.table.shards {
+            let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+            let before = map.len();
+            map.retain(|_, e| {
+                if e.parent == Some(id) {
+                    e.closed.send_replace(true);
+                    false
+                } else {
+                    true
+                }
+            });
+            let removed = before - map.len();
+            if removed != 0 {
+                self.table.count.fetch_sub(removed, Ordering::Relaxed);
+            }
+        }
         Ok(true)
     }
     #[cfg(test)]
@@ -158,20 +269,29 @@ pub(super) struct Driver {
     pending: Vec<Pending>,
 }
 impl Driver {
-    pub(super) fn new(slots: sockets::SocketSlots) -> Self {
+    pub(super) fn new(slots: sockets::SocketSlots, workers: usize) -> Self {
         Self {
-            table: Default::default(),
+            table: Arc::new(ProtocolTable::for_workers(workers)),
             slots,
             pending: vec![],
         }
     }
     pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
-        use std::ops::Bound::{Excluded,Unbounded};
-        Some(self.table.try_read().ok()?.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|(&id,e)|
-            ObserverResource::Port{id,owner:e.owner.as_ref().map(|o|o.actor_id),protocol:e.module,parent:e.parent}).collect())
+        let mut items=Vec::new();
+        for shard in &self.table.shards{
+            let map=shard.entries.try_read().ok()?;
+            for (&id,e) in map.iter(){
+                if after.is_none_or(|cursor|id>cursor){
+                    items.push((id,ObserverResource::Port{id,owner:e.owner.as_ref().map(|o|o.actor_id),protocol:e.module,parent:e.parent}));
+                }
+            }
+        }
+        items.sort_unstable_by_key(|(id,_)|*id);
+        items.truncate(limit);
+        Some(items.into_iter().map(|(_,res)|res).collect())
     }
     pub(super) fn len(&self) -> usize {
-        read_table(&self.table).len()
+        self.table.len()
     }
     pub(super) fn retire(&self, actor: u64) {
         retire_entries(&self.table, |_, e| {
@@ -181,14 +301,17 @@ impl Driver {
     pub(super) fn adopt(&self, source: u64, owner: SocketOwner) -> Context {
         let owner = Arc::new(owner);
         let mut adopted = Vec::new();
-        for (&id, entry) in write_table(&self.table).iter_mut() {
-            if entry
-                .owner
-                .as_ref()
-                .is_some_and(|entry| entry.actor_id == source)
-            {
-                entry.owner = Some(owner.clone());
-                adopted.push(id);
+        for shard in &self.table.shards {
+            let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+            for (&id, entry) in map.iter_mut() {
+                if entry
+                    .owner
+                    .as_ref()
+                    .is_some_and(|entry| entry.actor_id == source)
+                {
+                    entry.owner = Some(owner.clone());
+                    adopted.push(id);
+                }
             }
         }
         // Reuse the publication guard so cancellation closes adopted resources.
@@ -260,7 +383,12 @@ impl Driver {
             owner_only,
         };
         let (watched, cancel_handle) = match args.first() {
-            Some(Value::U64(id)) if op != "close" => read_table(&self.table)
+            Some(Value::U64(id)) if op != "close" => self
+                .table
+                .shard(*id)
+                .entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(id)
                 .filter(|entry| entry.module == module && (!owner_only || cx.owns(entry)))
                 .map_or((None, None), |entry| {
@@ -373,7 +501,7 @@ impl Drop for Driver {
             p.task.abort();
             p.job.effect.cancel_wait();
         }
-        write_table(&self.table).clear();
+        self.table.clear();
     }
 }
 

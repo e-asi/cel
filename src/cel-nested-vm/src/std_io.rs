@@ -113,8 +113,8 @@ impl Budget{
   lock(&self.actor_shard(actor).counts).contains_key(&actor)
  }
 }
-fn socket_shards_for_workers(workers:usize)->usize{
- if workers<=1{1}else{workers.saturating_mul(2).next_power_of_two().clamp(2,256)}
+pub(super) fn socket_shards_for_workers(workers:usize)->usize{
+ if workers<=1{1}else{workers.saturating_mul(4).next_power_of_two().clamp(16,256)}
 }
 #[derive(Default)]
 struct FastU64Hasher(u64);
@@ -179,6 +179,7 @@ struct ShardHandle{
 struct Shared{
  stores:store::Stores,
  files:filesystem::Files,
+ workers:usize,
  shards:Box<[ShardHandle]>,
  waker:WakeHandle,
  next_shard:AtomicUsize,
@@ -364,7 +365,7 @@ impl Driver{
    query_receivers.push(queries);
   }
   let waker=shard_handles[0].waker.clone();
-  let shared=Arc::new(Shared{stores:Default::default(),files:Default::default(),shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
+  let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),workers,shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
    budget:Budget::new(workers),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
@@ -639,7 +640,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
  let (sender,completed)=mpsc::channel::<BlockingDone>();
  let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
  let mut active=active::Subscriptions::default();
- let mut protocols=(shard_idx==0).then(||protocols::Driver::new(sockets.slots()));
+ let mut protocols=(shard_idx==0).then(||protocols::Driver::new(sockets.slots(),shared.workers));
  let mut owners=BTreeMap::<u64,SocketOwner>::new();
  let mut blocking=HashMap::<u64,Blocking>::new();
  let mut pending_adopts=Vec::<PendingAdopt>::new();
