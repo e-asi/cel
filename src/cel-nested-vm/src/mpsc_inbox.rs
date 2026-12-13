@@ -118,9 +118,12 @@ struct DataNode<T> { header: NodeHeader, value: Option<T> }
 /// Transfer a bounded chain of retired allocations from the exclusive
 /// consumer to one producer. Each exchange takes the entire chain. There is
 /// no compare-and-exchange on a node pointer that can be recycled (ABA).
+const RECYCLE_SLOTS: usize = 8;
+
 struct Recycle {
     stub: NodeHeader,
-    returned: AtomicPtr<NodeHeader>,
+    returned: [AtomicPtr<NodeHeader>; RECYCLE_SLOTS],
+    pub_cursor: Cell<usize>,
     pending: Cell<*mut NodeHeader>,
     pending_count: Cell<usize>,
 }
@@ -129,7 +132,8 @@ impl Recycle {
     fn new() -> Self {
         Self {
             stub: NodeHeader { next: AtomicPtr::new(ptr::null_mut()), boundary: Cell::new(0) },
-            returned: AtomicPtr::new(ptr::null_mut()),
+            returned: [const { AtomicPtr::new(ptr::null_mut()) }; RECYCLE_SLOTS],
+            pub_cursor: Cell::new(0),
             pending: Cell::new(ptr::null_mut()),
             pending_count: Cell::new(0),
         }
@@ -137,34 +141,40 @@ impl Recycle {
 
     #[cold]
     fn take_into_pool(&self, layout: Layout, pool: &mut NodePool) -> Option<*mut u8> {
-        if self.returned.load(Ordering::Relaxed).is_null() { return None; }
-        let first = self.returned.swap(ptr::null_mut(), Ordering::AcqRel);
-        if first.is_null() { return None; }
-        let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
-        while !node.is_null() {
-            let next = unsafe { (*node).next.load(Ordering::Relaxed) };
-            if pool.entries.len() < NODE_POOL_CAP {
-                pool.entries.push(CachedNode { ptr: node.cast(), layout });
-            } else {
-                unsafe { dealloc(node.cast(), layout) };
+        for slot in &self.returned {
+            if slot.load(Ordering::Relaxed).is_null() { continue; }
+            let first = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+            if first.is_null() { continue; }
+            let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
+            while !node.is_null() {
+                let next = unsafe { (*node).next.load(Ordering::Relaxed) };
+                if pool.entries.len() < NODE_POOL_CAP {
+                    pool.entries.push(CachedNode { ptr: node.cast(), layout });
+                } else {
+                    unsafe { dealloc(node.cast(), layout) };
+                }
+                node = next;
             }
-            node = next;
+            return Some(first.cast());
         }
-        Some(first.cast())
+        None
     }
 
     #[cold]
     fn take(&self, layout: Layout) -> Option<*mut u8> {
-        if self.returned.load(Ordering::Relaxed).is_null() { return None; }
-        let first = self.returned.swap(ptr::null_mut(), Ordering::AcqRel);
-        if first.is_null() { return None; }
-        let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
-        while !node.is_null() {
-            let next = unsafe { (*node).next.load(Ordering::Relaxed) };
-            cache_raw_node(node.cast(), layout);
-            node = next;
+        for slot in &self.returned {
+            if slot.load(Ordering::Relaxed).is_null() { continue; }
+            let first = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+            if first.is_null() { continue; }
+            let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
+            while !node.is_null() {
+                let next = unsafe { (*node).next.load(Ordering::Relaxed) };
+                cache_raw_node(node.cast(), layout);
+                node = next;
+            }
+            return Some(first.cast());
         }
-        Some(first.cast())
+        None
     }
 
     /// The caller exclusively owns the consumer and the detached node.
@@ -189,22 +199,33 @@ impl Recycle {
     fn publish(&self) {
         // Only the consumer stores a non-null pointer, and producers only
         // clear it, so a null observation is sufficient to publish here.
-        if self.returned.load(Ordering::Relaxed).is_null() {
-            self.pending_count.set(0);
-            self.returned.store(self.pending.replace(ptr::null_mut()), Ordering::Release);
+        let start = self.pub_cursor.get();
+        for step in 0..RECYCLE_SLOTS {
+            let idx = (start + step) & (RECYCLE_SLOTS - 1);
+            if self.returned[idx].load(Ordering::Relaxed).is_null() {
+                self.pending_count.set(0);
+                self.returned[idx].store(self.pending.replace(ptr::null_mut()), Ordering::Release);
+                self.pub_cursor.set((idx + 1) & (RECYCLE_SLOTS - 1));
+                return;
+            }
         }
     }
 
     fn drain(&self, layout: Layout) {
-        let returned = self.returned.swap(ptr::null_mut(), Ordering::AcqRel);
-        let pending = self.pending.replace(ptr::null_mut());
-        self.pending_count.set(0);
-        for mut node in [returned, pending] {
+        for slot in &self.returned {
+            let mut node = slot.swap(ptr::null_mut(), Ordering::AcqRel);
             while !node.is_null() {
                 let next = unsafe { (*node).next.load(Ordering::Relaxed) };
                 unsafe { dealloc(node.cast(), layout) };
                 node = next;
             }
+        }
+        let mut node = self.pending.replace(ptr::null_mut());
+        self.pending_count.set(0);
+        while !node.is_null() {
+            let next = unsafe { (*node).next.load(Ordering::Relaxed) };
+            unsafe { dealloc(node.cast(), layout) };
+            node = next;
         }
     }
 }
@@ -574,7 +595,7 @@ mod tests {
                 assert_eq!(unsafe { inbox.pop_ready() }, Some(value));
             }
             let recycled = inbox.initialized.get().map(|recycle| unsafe { recycle.as_ref() })
-                .unwrap().returned.load(Ordering::Acquire);
+                .unwrap().returned[0].load(Ordering::Acquire);
             assert!(!recycled.is_null());
             drained.send(()).unwrap();
             recycled

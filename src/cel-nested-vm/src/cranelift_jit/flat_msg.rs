@@ -494,24 +494,25 @@ pub(crate) struct FlatJitPayload {
     next_free: Option<Box<FlatJitPayload>>,
 }
 
-const FLAT_POOL_CAP: usize = 256;
+const FLAT_POOL_CAP: usize = 512;
 const FLAT_RETURN_BATCH: usize = 64;
+const FLAT_RECYCLE_SLOTS: usize = 8;
 
 thread_local! {
     static FLAT_POOL: std::cell::RefCell<Vec<Box<FlatJitPayload>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[repr(align(64))]
-struct CachePaddedFlatPtr(std::sync::atomic::AtomicPtr<FlatJitPayload>);
+struct CachePaddedFlatSlots([std::sync::atomic::AtomicPtr<FlatJitPayload>; FLAT_RECYCLE_SLOTS]);
 
-/// Per-actor lock-free batch recycler (mirrors `MpscInbox::Recycle`):
+/// Per-actor lock-free multi-batch recycler (8 slots x 64 = 512 payloads in flight):
 /// the exclusive consumer accumulates retired `Box<FlatJitPayload>`s in `State`
-/// across turns and publishes a full batch of `FLAT_RETURN_BATCH` (64) via a
-/// single `store(Release)`. Producers steal the entire chain in one `swap(AcqRel)`
-/// only when their worker-local `FLAT_POOL` is empty, eliminating cross-core
-/// allocator churn and `Arc<FlatMsgDesc>` refcount bouncing.
+/// across turns and publishes full batches of `FLAT_RETURN_BATCH` (64) into the
+/// next empty slot via a single `store(Release)`. Producers steal an entire chain
+/// in one `swap(AcqRel)` only when their worker-local `FLAT_POOL` is empty,
+/// absorbing multi-burst producer/consumer skew without cross-core allocator churn.
 pub(crate) struct FlatRecycle {
-    returned: CachePaddedFlatPtr,
+    slots: CachePaddedFlatSlots,
 }
 
 unsafe impl Send for FlatRecycle {}
@@ -520,85 +521,90 @@ unsafe impl Sync for FlatRecycle {}
 impl FlatRecycle {
     pub(crate) const fn new() -> Self {
         Self {
-            returned: CachePaddedFlatPtr(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
+            slots: CachePaddedFlatSlots([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; FLAT_RECYCLE_SLOTS]),
         }
     }
 
     #[inline]
-    pub(crate) fn is_empty_relaxed(&self) -> bool {
-        self.returned.0.load(std::sync::atomic::Ordering::Relaxed).is_null()
-    }
-
-    #[inline]
-    pub(crate) fn publish_chain(&self, head: Box<FlatJitPayload>) -> Option<Box<FlatJitPayload>> {
+    pub(crate) fn publish_chain(&self, head: Box<FlatJitPayload>, cursor: &mut usize) -> Option<Box<FlatJitPayload>> {
         use std::sync::atomic::Ordering;
-        if self.returned.0.load(Ordering::Relaxed).is_null() {
-            self.returned.0.store(Box::into_raw(head), Ordering::Release);
-            None
-        } else {
-            Some(head)
+        let start = *cursor;
+        for step in 0..FLAT_RECYCLE_SLOTS {
+            let idx = (start + step) & (FLAT_RECYCLE_SLOTS - 1);
+            if self.slots.0[idx].load(Ordering::Relaxed).is_null() {
+                self.slots.0[idx].store(Box::into_raw(head), Ordering::Release);
+                *cursor = (idx + 1) & (FLAT_RECYCLE_SLOTS - 1);
+                return None;
+            }
         }
+        Some(head)
     }
 
     #[cold]
     pub(crate) fn take_into_pool(&self) -> Option<Box<FlatJitPayload>> {
         use std::sync::atomic::Ordering;
-        if self.returned.0.load(Ordering::Relaxed).is_null() {
-            return None;
-        }
-        let raw = self.returned.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if raw.is_null() {
-            return None;
-        }
-        let mut first = unsafe { Box::from_raw(raw) };
-        let mut rest = first.next_free.take();
-        if rest.is_some() {
-            let _ = FLAT_POOL.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
+        for slot in &self.slots.0 {
+            if slot.load(Ordering::Relaxed).is_null() {
+                continue;
+            }
+            let raw = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if raw.is_null() {
+                continue;
+            }
+            let mut first = unsafe { Box::from_raw(raw) };
+            let mut rest = first.next_free.take();
+            if rest.is_some() {
+                let _ = FLAT_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    while let Some(mut node) = rest.take() {
+                        rest = node.next_free.take();
+                        if pool.len() < FLAT_POOL_CAP {
+                            pool.push(node);
+                        }
+                    }
+                });
                 while let Some(mut node) = rest.take() {
                     rest = node.next_free.take();
-                    if pool.len() < FLAT_POOL_CAP {
-                        pool.push(node);
-                    }
                 }
-            });
-            while let Some(mut node) = rest.take() {
-                rest = node.next_free.take();
             }
+            return Some(first);
         }
-        Some(first)
+        None
     }
 }
 
 impl Drop for FlatRecycle {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
-        let raw = self.returned.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !raw.is_null() {
-            let mut cur = Some(unsafe { Box::from_raw(raw) });
-            while let Some(mut node) = cur.take() {
-                cur = node.next_free.take();
+        for slot in &self.slots.0 {
+            let raw = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !raw.is_null() {
+                let mut cur = Some(unsafe { Box::from_raw(raw) });
+                while let Some(mut node) = cur.take() {
+                    cur = node.next_free.take();
+                }
             }
         }
     }
 }
 
 /// Persistent consumer-owned batch collector stored in `ScheduledActor`'s `State`.
-/// Only publishes full batches of 64 (never 1-element chains on `drive_locked` exit).
+/// Publishes full batches of 64 across the 8 lock-free `FlatRecycle` slots.
 #[derive(Default)]
 pub(crate) struct FlatPendingReturn {
     head: Option<Box<FlatJitPayload>>,
     len: usize,
+    cursor: usize,
 }
 
 impl FlatPendingReturn {
     #[inline]
     pub(crate) fn retire(&mut self, mut payload: Box<FlatJitPayload>, target: &FlatRecycle) {
         payload.clear_for_reuse();
-        if self.len == FLAT_RETURN_BATCH && target.is_empty_relaxed() {
+        if self.len == FLAT_RETURN_BATCH {
             if let Some(head) = self.head.take() {
                 self.len = 0;
-                if let Some(rejected) = target.publish_chain(head) {
+                if let Some(rejected) = target.publish_chain(head, &mut self.cursor) {
                     self.head = Some(rejected);
                     self.len = FLAT_RETURN_BATCH;
                 }
@@ -608,10 +614,10 @@ impl FlatPendingReturn {
             payload.next_free = self.head.take();
             self.head = Some(payload);
             self.len += 1;
-            if self.len == FLAT_RETURN_BATCH && target.is_empty_relaxed() {
+            if self.len == FLAT_RETURN_BATCH {
                 if let Some(head) = self.head.take() {
                     self.len = 0;
-                    if let Some(rejected) = target.publish_chain(head) {
+                    if let Some(rejected) = target.publish_chain(head, &mut self.cursor) {
                         self.head = Some(rejected);
                         self.len = FLAT_RETURN_BATCH;
                     }
