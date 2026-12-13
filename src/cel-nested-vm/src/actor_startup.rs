@@ -46,7 +46,7 @@ pub(super) fn validate_arguments(life:&Lifecycle,start:Option<&StartupSpec>)->Re
 impl Owner{
  pub(crate) fn configure_backoff(&self,parent:u64,initial:u64,max:u64,jitter:u64,reset:u64)->Result<(),Fault>{
   if max<initial||jitter>50||reset==0||(initial==0&&max!=0){return Err(invalid("invalid backoff: max >= initial, jitter 0..50, reset >= 1 ms"));}
-  let actors=self.read_actors();if !active(&actors,parent){return Err(Fault::Cancelled);}
+  let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
   let config=Backoff{initial,max,jitter,reset:Duration::from_millis(reset)};
   let old=life.groups.get(&parent).ok_or_else(||invalid("configure supervision before its backoff"))?.backoff;
@@ -66,27 +66,27 @@ impl Owner{
   Ok(Value::Record(vec![Value::Text(child.phase.name().into()),Value::U64(child.failures),Value::U64(retry),Value::Text(child.last_error.clone())]))
  }
  pub(crate) fn poll_child_ready(&self,parent:u64,id:u64,actor_type:u128)->Result<Result<Option<u64>,String>,Fault>{
-  let actors=self.read_actors();let life=self.read_life();let child=life.children.get(&id).filter(|child|child.parent==parent&&child.actor_type==actor_type).ok_or_else(||invalid("unknown ChildRef or different owner/type"))?;
-  if let Some(id)=child.current.filter(|id|actors.actors.get(id).is_some_and(|actor|actor.is_ready())){return Ok(Ok(Some(id)));}
+  let _actors=self.read_actors();let life=self.read_life();let child=life.children.get(&id).filter(|child|child.parent==parent&&child.actor_type==actor_type).ok_or_else(||invalid("unknown ChildRef or different owner/type"))?;
+  if let Some(id)=child.current.filter(|id|self.directory.get(*id).is_some_and(|actor|actor.is_ready())){return Ok(Ok(Some(id)));}
   if matches!(child.phase,Phase::Failed|Phase::Stopped){return Ok(Err(if child.last_error.is_empty(){format!("child is {}",child.phase.name())}else{child.last_error.clone()}));}
   Ok(Ok(None))
  }
  pub(crate) fn cancel_lifecycle_request(&self,budget:&Arc<crate::owned_async::SharedBudget>){
-  let actors=self.read_actors();let mut life=self.write_life();let matches=|options:&Options|options.shared.as_ref().is_some_and(|current|Arc::ptr_eq(current,budget));
+  let _actors=self.read_actors();let mut life=self.write_life();let matches=|options:&Options|options.shared.as_ref().is_some_and(|current|Arc::ptr_eq(current,budget));
   let parents=life.pending.iter().filter(|(_,batch)|matches(&batch.context)).map(|(parent,_)|*parent).collect::<Vec<_>>();
   for parent in parents{if let Some(batch)=life.pending.remove(&parent){mark_failed(&mut life,&batch.replace,"restart canceled by request");}}
   let ids=life.starts.iter().filter(|(_,run)|matches(&run.context)).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in ids{if let Some(actor)=actors.actors.get(&id){actor.stop_with_reason(ExitReason::Shutdown);}}
+  for id in ids{if let Some(actor)=self.directory.get(id){actor.stop_with_reason(ExitReason::Shutdown);}}
   if budget.is_scoped_work(){
    let keys=life.children.iter().filter(|(_,child)|matches(&child.context)).map(|(key,_)|*key).collect::<Vec<_>>();
-   for key in keys{if let Some(child)=life.children.remove(&key){if let Some(actor)=child.current.and_then(|id|actors.actors.get(&id)){actor.stop_with_reason(ExitReason::Shutdown);}}}
+   for key in keys{if let Some(child)=life.children.remove(&key){if let Some(actor)=child.current.and_then(|id|self.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}}}
    let live=life.children.keys().copied().collect::<BTreeSet<_>>();
    for batch in life.pending.values_mut(){batch.replace.retain(|key|live.contains(key));}
    life.pending.retain(|_,batch|!batch.replace.is_empty());
   }
  }
 }
-pub(super) fn launch(_owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,key:u64){
+pub(super) fn launch(owner:&Owner,_actors:&ActorsState,life:&mut Lifecycle,key:u64){
  if !life.retiring.is_empty(){return;}
  let child=&life.children[&key];let Some(start)=&child.start else{return;};let id=child.current.unwrap();let context=child.context.clone();
  let deadline=context.deadline.map_or(Instant::now()+start.timeout,|at|at.min(Instant::now()+start.timeout));
@@ -94,13 +94,13 @@ pub(super) fn launch(_owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,key:u
  let budget=context.shared.as_ref().filter(|budget|budget.is_control()).map(|budget|budget.fork_startup());
  if let Some(budget)=&budget{options.shared=Some(Arc::clone(budget));}
  let shape=child.plan.contract().handlers.iter().find(|entry|entry.id==start.handler).and_then(|entry|entry.output.clone()).unwrap();
- let call=actors.actors[&id].try_startup(start.handler,start.arguments.clone(),options);
+ let Some(actor)=owner.directory.get(id) else{return;};let call=actor.try_startup(start.handler,start.arguments.clone(),options);
  match call{
   Ok(call)=>{life.starts.insert(id,StartRun{spec:key,call:Mutex::new(call),context,budget,deadline,shape});},
-  Err(error)=>{let message=format!("startup admission: {:?}",error.fault);mark_failed(life,&[key],&message);life.exit_contexts.insert(id,context);actors.actors[&id].stop_with_reason(ExitReason::failed(message));},
+  Err(error)=>{let message=format!("startup admission: {:?}",error.fault);mark_failed(life,&[key],&message);life.exit_contexts.insert(id,context);actor.stop_with_reason(ExitReason::failed(message));},
  }
 }
-pub(super) fn poll_starts(actors:&ActorsState,life:&mut Lifecycle,reports:&mut Vec<crate::async_actor::CallReport>){
+pub(super) fn poll_starts(owner:&Owner,life:&mut Lifecycle,reports:&mut Vec<crate::async_actor::CallReport>){
  let ids=life.starts.keys().copied().collect::<Vec<_>>();
  for id in ids{
   let run=&life.starts[&id];
@@ -112,7 +112,7 @@ pub(super) fn poll_starts(actors:&ActorsState,life:&mut Lifecycle,reports:&mut V
   let Some(reply)=reply else{continue;};let run=life.starts.remove(&id).unwrap();reports.push(run.call.into_inner().unwrap_or_else(|e|e.into_inner()).report());
   if let Some(budget)=&run.budget{life.finished_budgets.push(Arc::clone(budget));}
   if !life.children.contains_key(&run.spec){continue;}
-  let exit=actors.actors.get(&id).and_then(|actor|actor.exit_reason());
+  let exit=owner.directory.get(id).and_then(|actor|actor.exit_reason());
   if exit==Some(ExitReason::Normal){life.exit_contexts.insert(id,run.context);continue;}
   if life.children[&run.spec].phase==Phase::Stopped||exit==Some(ExitReason::Stopped){continue;}
   let result=reply.and_then(|wire|celc_actor::nested_contract::decode_typed(&run.shape,&wire).map_err(|error|invalid(error.0)));
@@ -126,12 +126,12 @@ pub(super) fn poll_starts(actors:&ActorsState,life:&mut Lifecycle,reports:&mut V
    },
   };
   match outcome{
-   Ok(())=>if let Some(actor)=actors.actors.get(&id){if actor.finish_startup(){let child=life.children.get_mut(&run.spec).unwrap();child.phase=Phase::Ready;child.last_error.clear();}},
+   Ok(())=>if let Some(actor)=owner.directory.get(id){if actor.finish_startup(){let child=life.children.get_mut(&run.spec).unwrap();child.phase=Phase::Ready;child.last_error.clear();}},
    Err((message,controlled))=>{
     mark_failed(life,&[run.spec],&message);
-    let cause=actors.actors.get(&id).and_then(|actor|actor.exit_context()).filter(|context|match (&context.shared,&run.context.shared){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true}).unwrap_or(run.context);
+    let cause=owner.directory.get(id).and_then(|actor|actor.exit_context()).filter(|context|match (&context.shared,&run.context.shared){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true}).unwrap_or(run.context);
     life.exit_contexts.insert(id,cause);
-    if let Some(actor)=actors.actors.get(&id){actor.stop_with_reason(if controlled{ExitReason::Shutdown}else{ExitReason::failed(message)});}
+    if let Some(actor)=owner.directory.get(id){actor.stop_with_reason(if controlled{ExitReason::Shutdown}else{ExitReason::failed(message)});}
    },
   }
  }
@@ -150,24 +150,24 @@ pub(super) fn retry_at(life:&mut Lifecycle,parent:u64)->Instant{
  let delay=base.saturating_sub(spread).saturating_add(seed%(spread.saturating_mul(2)+1)).min(backoff.max);
  now+Duration::from_millis(delay)
 }
-pub(super) fn process_due(owner:&Owner,actors:&mut ActorsState,life:&mut Lifecycle,retired:&mut Vec<Arc<ScheduledActor>>){
+pub(super) fn process_due(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,retired:&mut Vec<Arc<ScheduledActor>>){
  if !life.retiring.is_empty(){return;}
  let due=life.pending.iter().filter(|(_,batch)|Instant::now()>=batch.at||context_error(&batch.context).is_some()).map(|(parent,_)|*parent).collect::<Vec<_>>();
  for parent in due{
   let mut batch=life.pending.remove(&parent).unwrap();batch.replace.retain(|key|life.children.contains_key(key));
-  if !active(actors,parent)||batch.replace.is_empty(){continue;}
+  if !active(owner,actors,parent)||batch.replace.is_empty(){continue;}
   if let Some(error)=context_error(&batch.context){mark_failed(life,&batch.replace,&format!("restart canceled: {error:?}"));continue;}
-  if let Err(error)=check_restart_budget(life,parent,&batch.replace,Instant::now()).and_then(|()|if actors.actors.len()+batch.replace.len()>owner.config.max_actors{Err(invalid("supervisor replacement capacity reached"))}else{Ok(())}){fail_parent(actors,parent,error);continue;}
+  if let Err(error)=check_restart_budget(life,parent,&batch.replace,Instant::now()).and_then(|()|if owner.directory.len()+batch.replace.len()>owner.config.max_actors{Err(invalid("supervisor replacement capacity reached"))}else{Ok(())}){fail_parent(owner,parent,error);continue;}
   let mut staged=Vec::new();let mut failure=None;
   for key in &batch.replace{
    let child=&life.children[key];
    match owner.build_actor(Arc::clone(&child.plan),Arc::clone(&child.image),child.capacity,true,true){Ok(actor)=>{if child.start.is_some(){actor.gate_startup();}staged.push((*key,actor));},Err(error)=>{failure=Some(invalid(format!("supervisor restart: {error:?}")));break;}}
   }
-  if let Some(error)=failure{retired.extend(staged.into_iter().map(|(_,actor)|actor));fail_parent(actors,parent,error);continue;}
-  if !active(actors,parent){retired.extend(staged.into_iter().map(|(_,actor)|actor));continue;}
+  if let Some(error)=failure{retired.extend(staged.into_iter().map(|(_,actor)|actor));fail_parent(owner,parent,error);continue;}
+  if !active(owner,actors,parent){retired.extend(staged.into_iter().map(|(_,actor)|actor));continue;}
   let now=Instant::now();let count=staged.len();let mut initializing=Vec::new();
   for (key,actor) in staged{let child=life.children.get_mut(&key).unwrap();child.current=Some(actor.id);child.history.push_back(now);child.context=exit_context(batch.context.clone(),&child.context);child.context.cancel=None;
-   child.phase=if child.start.is_some(){initializing.push(key);Phase::Starting}else{Phase::Ready};owner.publish_actor(&actor);actors.actors.insert(actor.id,actor);}
+   child.phase=if child.start.is_some(){initializing.push(key);Phase::Starting}else{Phase::Ready};owner.publish_actor(&actor);}
   if let Some(group)=life.groups.get_mut(&parent){group.history.extend(std::iter::repeat_n(now,count));}
   life.restarts=life.restarts.saturating_add(count as u64);life.restart_batches=life.restart_batches.saturating_add(1);
   for key in initializing{launch(owner,actors,life,key);}

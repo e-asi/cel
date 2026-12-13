@@ -81,16 +81,17 @@ pub enum ObserverResource {
 struct ObserverQuery {ports:bool, after:Option<u64>, limit:usize, reply:tokio::sync::oneshot::Sender<Option<Vec<ObserverResource>>>}
 #[repr(align(64))]
 struct ActorBudgetShard{counts:Mutex<HashMap<u64,usize,std::hash::BuildHasherDefault<FastU64Hasher>>>}
-struct Budget{inflight:AtomicUsize,business:AtomicUsize,bytes:AtomicUsize,actors:Box<[ActorBudgetShard]>}
+struct Budget{inflight:AtomicUsize,business:AtomicUsize,bytes:AtomicUsize,actors:Box<[ActorBudgetShard]>,shard_mask:usize}
 impl Budget{
- fn new()->Self{
-  let actors=(0..64).map(|_|ActorBudgetShard{counts:Mutex::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
-  Self{inflight:AtomicUsize::new(0),business:AtomicUsize::new(0),bytes:AtomicUsize::new(0),actors}
+ fn new(workers:usize)->Self{
+  let count=socket_shards_for_workers(workers);
+  let actors=(0..count).map(|_|ActorBudgetShard{counts:Mutex::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
+  Self{inflight:AtomicUsize::new(0),business:AtomicUsize::new(0),bytes:AtomicUsize::new(0),actors,shard_mask:count-1}
  }
  #[inline]
  fn actor_shard(&self,actor:u64)->&ActorBudgetShard{
   let h=actor.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-  &self.actors[((h^(h>>32)) as usize)&63]
+  &self.actors[((h^(h>>32)) as usize)&self.shard_mask]
  }
  #[inline]
  fn reserve(&self,actor:u64,bytes:usize,business:bool){
@@ -152,7 +153,7 @@ impl DirectSocketTable{
  }
 }
 fn reactor_shards_for_workers(workers:usize)->usize{
- if workers<=1{1}else{workers.clamp(2,4)}
+ if workers<=1{1}else{(workers/2).clamp(2,16)}
 }
 #[inline]
 fn shard_for_handle(shared:&Shared,handle:u64)->usize{
@@ -364,7 +365,7 @@ impl Driver{
   }
   let waker=shard_handles[0].waker.clone();
   let shared=Arc::new(Shared{stores:Default::default(),files:Default::default(),shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
-   budget:Budget::new(),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),retiring_budget:Mutex::new(vec![])});
+   budget:Budget::new(workers),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
   for (shard_idx,((reactor,receiver),queries)) in reactors.into_iter().zip(receivers).zip(query_receivers).enumerate(){

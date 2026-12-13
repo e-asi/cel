@@ -83,7 +83,7 @@ fn wait(service:&Service,condition:impl Fn()->bool){let until=Instant::now()+Dur
 fn ready(service:&Service,parent:u64,spec:u64,kind:u128)->Arc<ScheduledActor>{
  let mut id=None;let until=Instant::now()+Duration::from_secs(3);
  while id.is_none(){service.maintain();id=service.owner.poll_child_ready(parent,spec,kind).unwrap().unwrap();assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(1));}
- service.owner.read_actors().actors[&id.unwrap()].clone()
+ service.owner.directory.get(id.unwrap()).unwrap()
 }
 fn peek(actor:&Arc<ScheduledActor>)->String{
  let call=actor.try_call(2,vec![]).unwrap();let wire=call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
@@ -127,7 +127,7 @@ fn reference_http_recovers_workers(native:bool){
  let server=service.spawn(catalog.plans()["Server"].clone(),catalog.image(),8).unwrap();
  let running=server.try_call(1,vec![Value::Text(address.clone()),Value::Bool(false),Value::Text(String::new()),Value::Text(String::new()),Value::U64(2),Value::U64(5000),Value::U64(1000),Value::Text(String::new()),Value::Text(String::new())]).unwrap();
  let kind=catalog.plans()["Worker"].contract().actor_type_id;
- wait(&service,||{let state=service.owner.read_actors();state.actors.values().filter(|actor|actor.actor_type==kind&&actor.is_ready()).count()==2&&service.io_stats().unwrap().sockets>=1});
+ wait(&service,||{service.owner.directory.snapshot_values().iter().filter(|actor|actor.actor_type==kind&&actor.is_ready()).count()==2&&service.io_stats().unwrap().sockets>=1});
  fn request(address:&str,method:&str,target:&str,body:&str)->String{
   let mut socket=std::net::TcpStream::connect(address).unwrap();socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
   write!(socket,"{method} {target} HTTP/1.1\r\nHost: recovery\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
@@ -137,10 +137,10 @@ fn reference_http_recovers_workers(native:bool){
  wait(&service,||service.io_stats().unwrap().sockets==1);
  let mut partial=std::net::TcpStream::connect(&address).unwrap();partial.set_read_timeout(Some(Duration::from_secs(3))).unwrap();partial.write_all(b"POST /echo HTTP/1.1\r\nHost: recovery\r\nContent-Length: 100\r\n\r\nx").unwrap();
  wait(&service,||service.io_stats().unwrap().sockets==2);
- let old={let state=service.owner.read_actors();state.actors.values().filter(|actor|actor.actor_type==kind&&actor.is_ready()).map(|actor|actor.id()).collect::<Vec<_>>()};assert_eq!(old.len(),2);
+ let old=service.owner.directory.snapshot_values().iter().filter(|actor|actor.actor_type==kind&&actor.is_ready()).map(|actor|actor.id()).collect::<Vec<_>>();assert_eq!(old.len(),2);
  let mut cause=service.owner.config.frame.clone();let budget=cause.shared.as_ref().unwrap().fork_service(false);budget.fail(Fault::OutputExceeded);cause.shared=Some(budget);
  for id in &old{service.owner.exit_actor(*id,kind,"injected worker execution failure",cause.clone()).unwrap();}
- wait(&service,||{let state=service.owner.read_actors();state.actors.values().filter(|actor|actor.actor_type==kind&&!old.contains(&actor.id())&&actor.is_ready()).count()==2});
+ wait(&service,||{service.owner.directory.snapshot_values().iter().filter(|actor|actor.actor_type==kind&&!old.contains(&actor.id())&&actor.is_ready()).count()==2});
  let mut byte=[0;1];match partial.read(&mut byte){Ok(0)=>{},Err(e)if matches!(e.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted)=>{},other=>panic!("old half-body connection survived exit: {other:?}")}
  assert!(request(&address,"GET","/record","").contains("survives-worker-exit"));assert!(request(&address,"GET","/health","").contains("true"));assert_eq!(service.lifecycle_stats().restarts,2);
  assert!(request(&address,"POST","/shutdown","").contains("shutting down"));

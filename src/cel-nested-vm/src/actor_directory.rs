@@ -2,10 +2,12 @@
 //! do not change wire representation or allow an old ID to name a new Actor.
 //! Sparse pages allocate only occupied entries. Dense pages use direct slots.
 use std::collections::HashMap;
-use std::sync::{Arc,RwLock};
+use std::sync::{Arc,RwLock,atomic::{AtomicUsize,Ordering}};
 
-const SHARDS:usize=64;
+const DEFAULT_SHARDS:usize=64;
 const PAGE_SLOTS:usize=64;
+#[cfg(test)]
+const SHARDS:usize=DEFAULT_SHARDS;
 const PROMOTE:usize=24;
 const DEMOTE:usize=8;
 
@@ -88,55 +90,177 @@ impl<T> Page<T>{
         }
     }
 }
-type Shard<T>=RwLock<HashMap<u64,Page<T>>>;
+#[repr(align(64))]
+struct Shard<T>{pages:RwLock<HashMap<u64,Page<T>>>}
 
-pub(super) struct Directory<T>{shards:[Shard<T>;SHARDS]}
+fn shards_for_workers(workers:usize)->usize{
+    if workers<=1{1}else{workers.saturating_mul(4).next_power_of_two().clamp(16,256)}
+}
+
+pub(super) struct Directory<T>{shards:Box<[Shard<T>]>,shard_mask:usize,shard_shift:u32,count:AtomicUsize}
 impl<T> Default for Directory<T>{
-    fn default()->Self{Self{shards:std::array::from_fn(|_|RwLock::new(HashMap::new()))}}
+    fn default()->Self{Self::with_shards(DEFAULT_SHARDS)}
 }
 impl<T> Directory<T>{
+    pub(super) fn for_workers(workers:usize)->Self{Self::with_shards(shards_for_workers(workers))}
+    fn with_shards(count:usize)->Self{
+        let shard_count=count.max(1).next_power_of_two();
+        let shards=(0..shard_count).map(|_|Shard{pages:RwLock::new(HashMap::new())}).collect::<Vec<_>>().into_boxed_slice();
+        Self{shards,shard_mask:shard_count-1,shard_shift:shard_count.trailing_zeros(),count:AtomicUsize::new(0)}
+    }
     #[inline]
-    fn address(id:u64)->(usize,u64,u8){
+    fn address(&self,id:u64)->(usize,u64,u8){
         // Stripe consecutive IDs over the shards, then group 64 local IDs
         // per page. No page allocation scales with the maximum ID.
-        let local=id/SHARDS as u64;
-        ((id as usize)&(SHARDS-1),local/PAGE_SLOTS as u64,(local%PAGE_SLOTS as u64) as u8)
+        let local=id>>self.shard_shift;
+        ((id as usize)&self.shard_mask,local/PAGE_SLOTS as u64,(local%PAGE_SLOTS as u64) as u8)
     }
-    pub(super) fn insert(&self,id:u64,actor:Arc<T>){
+    #[inline]
+    fn reconstruct_id(&self,shard:usize,page:u64,slot:u8)->u64{
+        ((page*PAGE_SLOTS as u64+u64::from(slot))<<self.shard_shift)|(shard as u64)
+    }
+    #[inline]
+    pub(super) fn len(&self)->usize{self.count.load(Ordering::Acquire)}
+    pub(super) fn try_insert_bounded(&self,id:u64,actor:Arc<T>,max:usize)->bool{
+        if self.count.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<max).then(||n+1)).is_err(){
+            return false;
+        }
         use std::collections::hash_map::Entry;
-        let (shard,page,slot)=Self::address(id);
+        let (shard,page,slot)=self.address(id);
         let old={
-            let mut pages=self.shards[shard].write().unwrap_or_else(|e|e.into_inner());
+            let mut pages=self.shards[shard].pages.write().unwrap_or_else(|e|e.into_inner());
             match pages.entry(page){
                 Entry::Vacant(entry)=>{entry.insert(Page::One(slot,actor));None}
                 Entry::Occupied(mut entry)=>entry.get_mut().insert(slot,actor),
             }
         };
+        if old.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
+        drop(old);
+        true
+    }
+    pub(super) fn insert(&self,id:u64,actor:Arc<T>){
+        use std::collections::hash_map::Entry;
+        let (shard,page,slot)=self.address(id);
+        let old={
+            let mut pages=self.shards[shard].pages.write().unwrap_or_else(|e|e.into_inner());
+            match pages.entry(page){
+                Entry::Vacant(entry)=>{entry.insert(Page::One(slot,actor));None}
+                Entry::Occupied(mut entry)=>entry.get_mut().insert(slot,actor),
+            }
+        };
+        if old.is_none(){self.count.fetch_add(1,Ordering::AcqRel);}
         drop(old);
     }
     #[inline]
     pub(crate) fn get(&self,id:u64)->Option<Arc<T>>{
-        let (shard,page,slot)=Self::address(id);
-        let pages=self.shards[shard].read().unwrap_or_else(|e|e.into_inner());
+        let (shard,page,slot)=self.address(id);
+        let pages=self.shards[shard].pages.read().unwrap_or_else(|e|e.into_inner());
         pages.get(&page)?.get(slot).cloned()
     }
-    pub(super) fn remove(&self,id:u64){
-        let (shard,page,slot)=Self::address(id);
+    #[inline]
+    pub(super) fn contains_key(&self,id:u64)->bool{
+        let (shard,page,slot)=self.address(id);
+        let pages=self.shards[shard].pages.read().unwrap_or_else(|e|e.into_inner());
+        pages.get(&page).is_some_and(|p|p.get(slot).is_some())
+    }
+    pub(super) fn remove_returning(&self,id:u64)->Option<Arc<T>>{
+        let (shard,page,slot)=self.address(id);
         let removed={
-            let mut pages=self.shards[shard].write().unwrap_or_else(|e|e.into_inner());
-            let Some(entry)=pages.get_mut(&page) else{return};
+            let mut pages=self.shards[shard].pages.write().unwrap_or_else(|e|e.into_inner());
+            let entry=pages.get_mut(&page)?;
             let (removed,empty)=entry.remove(slot);
             if empty{pages.remove(&page);}
             removed
         };
-        // Destruction can call back into VM code. Never do it under a shard lock.
-        drop(removed);
+        if removed.is_some(){self.count.fetch_sub(1,Ordering::AcqRel);}
+        removed
     }
-    pub(super) fn clear(&self){
-        for shard in &self.shards{
-            let old=std::mem::take(&mut *shard.write().unwrap_or_else(|e|e.into_inner()));
-            drop(old);
+    pub(super) fn remove(&self,id:u64){
+        // Destruction can call back into VM code. Never do it under a shard lock.
+        drop(self.remove_returning(id));
+    }
+    #[cfg(test)]
+    pub(super) fn clear(&self){drop(self.clear_returning());}
+    pub(super) fn clear_returning(&self)->Vec<Arc<T>>{
+        let mut all=Vec::with_capacity(self.len());
+        for shard in self.shards.iter(){
+            let old=std::mem::take(&mut *shard.pages.write().unwrap_or_else(|e|e.into_inner()));
+            for page in old.into_values(){
+                match page{
+                    Page::One(_,v)=>all.push(v),
+                    Page::Sparse(entries)=>all.extend(entries.into_iter().map(|(_,v)|v)),
+                    Page::Dense{slots,..}=>all.extend(slots.into_iter().flatten()),
+                }
+            }
         }
+        self.count.store(0,Ordering::Release);
+        all
+    }
+    pub(super) fn snapshot_values(&self)->Vec<Arc<T>>{
+        let mut all=Vec::with_capacity(self.len());
+        for shard in self.shards.iter(){
+            let pages=shard.pages.read().unwrap_or_else(|e|e.into_inner());
+            for page in pages.values(){
+                match page{
+                    Page::One(_,v)=>all.push(Arc::clone(v)),
+                    Page::Sparse(entries)=>all.extend(entries.iter().map(|(_,v)|Arc::clone(v))),
+                    Page::Dense{slots,..}=>all.extend(slots.iter().flatten().map(Arc::clone)),
+                }
+            }
+        }
+        all
+    }
+    pub(super) fn snapshot_entries_sorted(&self)->Vec<(u64,Arc<T>)>{
+        let mut all=Vec::with_capacity(self.len());
+        for (shard_idx,shard) in self.shards.iter().enumerate(){
+            let pages=shard.pages.read().unwrap_or_else(|e|e.into_inner());
+            for (&page_idx,page) in pages.iter(){
+                match page{
+                    Page::One(slot,v)=>all.push((self.reconstruct_id(shard_idx,page_idx,*slot),Arc::clone(v))),
+                    Page::Sparse(entries)=>all.extend(entries.iter().map(|(slot,v)|(self.reconstruct_id(shard_idx,page_idx,*slot),Arc::clone(v)))),
+                    Page::Dense{slots,..}=>{
+                        for (slot,entry) in slots.iter().enumerate(){
+                            if let Some(v)=entry{
+                                all.push((self.reconstruct_id(shard_idx,page_idx,slot as u8),Arc::clone(v)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        all.sort_unstable_by_key(|(id,_)|*id);
+        all
+    }
+    pub(super) fn snapshot_page(&self,after:Option<u64>,limit:usize)->Vec<(u64,Arc<T>)>{
+        let mut all=Vec::new();
+        for (shard_idx,shard) in self.shards.iter().enumerate(){
+            let pages=shard.pages.read().unwrap_or_else(|e|e.into_inner());
+            for (&page_idx,page) in pages.iter(){
+                match page{
+                    Page::One(slot,v)=>{
+                        let id=self.reconstruct_id(shard_idx,page_idx,*slot);
+                        if after.is_none_or(|a|id>a){all.push((id,Arc::clone(v)));}
+                    }
+                    Page::Sparse(entries)=>{
+                        for (slot,v) in entries{
+                            let id=self.reconstruct_id(shard_idx,page_idx,*slot);
+                            if after.is_none_or(|a|id>a){all.push((id,Arc::clone(v)));}
+                        }
+                    }
+                    Page::Dense{slots,..}=>{
+                        for (slot,entry) in slots.iter().enumerate(){
+                            if let Some(v)=entry{
+                                let id=self.reconstruct_id(shard_idx,page_idx,slot as u8);
+                                if after.is_none_or(|a|id>a){all.push((id,Arc::clone(v)));}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        all.sort_unstable_by_key(|(id,_)|*id);
+        all.truncate(limit);
+        all
     }
 }
 
@@ -151,8 +275,8 @@ mod tests{
             let id=base+slot as u64*SHARDS as u64;
             directory.insert(id,Arc::new(id));
         }
-        let (shard,page,_)=Directory::<u64>::address(base);
-        assert!(matches!(directory.shards[shard].read().unwrap().get(&page),Some(Page::Dense{live,..}) if *live==PAGE_SLOTS));
+        let (shard,page,_)=directory.address(base);
+        assert!(matches!(directory.shards[shard].pages.read().unwrap().get(&page),Some(Page::Dense{live,..}) if *live==PAGE_SLOTS));
         for slot in 0..PAGE_SLOTS{
             let id=base+slot as u64*SHARDS as u64;
             assert_eq!(directory.get(id).as_deref(),Some(&id));
@@ -166,9 +290,9 @@ mod tests{
             directory.remove(id);
             assert!(directory.get(id).is_none());
         }
-        assert!(matches!(directory.shards[shard].read().unwrap().get(&page),Some(Page::One(..))));
+        assert!(matches!(directory.shards[shard].pages.read().unwrap().get(&page),Some(Page::One(..))));
         directory.remove(base);
-        assert!(directory.shards[shard].read().unwrap().get(&page).is_none());
+        assert!(directory.shards[shard].pages.read().unwrap().get(&page).is_none());
         assert_eq!(directory.get(far).as_deref(),Some(&far));
         directory.clear();
         assert!(directory.get(far).is_none());

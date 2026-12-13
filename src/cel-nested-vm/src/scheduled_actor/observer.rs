@@ -4,7 +4,6 @@ use super::{ExitReason, Owner, Service, WaitStats};
 pub use crate::std_io::ObserverResource;
 use std::{
     collections::HashMap,
-    ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Weak},
 };
 pub use cel_table::snapshots::RowPreview;
@@ -169,10 +168,7 @@ impl Handle {
         let overview = includes(Overview);
         let o = self.0.upgrade().ok_or("VM stopped")?;
         let (actor, relations) = {
-            let Ok(actors) = o.actors.try_read() else {
-                return Ok(None);
-            };
-            let actor = actors.actors.get(&id).cloned().ok_or("Actor 已退出")?;
+            let actor = o.directory.get(id).ok_or("Actor 已退出")?;
             let relations = if overview {
                 let Ok(life) = o.life.try_read() else {
                     return Ok(None);
@@ -213,12 +209,7 @@ impl Handle {
     }
     pub fn stop_actor(&self, id: u64) -> Result<bool, &'static str> {
         let o = self.0.upgrade().ok_or("VM stopped")?;
-        let actor = {
-            let Ok(actors) = o.actors.try_read() else {
-                return Err("VM busy · 请稍后重试");
-            };
-            actors.actors.get(&id).cloned()
-        };
+        let actor = o.directory.get(id);
         let Some(actor) = actor else {
             return Ok(false);
         };
@@ -297,7 +288,7 @@ impl Handle {
     }
     pub fn summary(&self) -> Option<Summary> {
         let owner = self.0.upgrade()?;
-        let actors = owner.actors.try_read().ok()?.actors.len();
+        let actors = owner.directory.len();
         let tables = owner.concurrent.observer_tables(None, 0)?.0;
         Some(Summary {
             workers: owner.scheduler.worker_count(),
@@ -344,13 +335,13 @@ impl Handle {
     pub fn actors(&self, after: Option<u64>, limit: usize) -> Option<Vec<ActorInfo>> {
         let owner = self.0.upgrade()?;
         let (page, mut reg_names) = {
-            let actors_guard = owner.actors.try_read().ok()?;
+            let _actors_guard = owner.actors.try_read().ok()?;
             let life = owner.life.try_read().ok()?;
-            let page: Vec<_> = actors_guard
-                .actors
-                .range((after.map_or(Unbounded, Excluded), Unbounded))
-                .take(limit.min(65))
-                .map(|(_, a)| Arc::clone(a))
+            let page: Vec<_> = owner
+                .directory
+                .snapshot_page(after, limit.min(65))
+                .into_iter()
+                .map(|(_, a)| a)
                 .collect();
             let ids: Vec<u64> = page.iter().map(|a| a.id).collect();
             let names = life.observer_names_for_actors(&ids);
@@ -383,14 +374,15 @@ impl Handle {
         }
         let owner = self.0.upgrade()?;
         let (actors, mut reg_names, truncated) = {
-            let actors_guard = owner.actors.try_read().ok()?;
+            let _actors_guard = owner.actors.try_read().ok()?;
             let life = owner.life.try_read().ok()?;
-            let truncated = actors_guard.actors.len() > MAX_SCAN;
-            let actors: Vec<_> = actors_guard
-                .actors
-                .values()
+            let truncated = owner.directory.len() > MAX_SCAN;
+            let actors: Vec<_> = owner
+                .directory
+                .snapshot_entries_sorted()
+                .into_iter()
                 .take(MAX_SCAN)
-                .map(Arc::clone)
+                .map(|(_, a)| a)
                 .collect();
             let ids: Vec<u64> = actors.iter().map(|a| a.id).collect();
             let names = life.observer_names_for_actors(&ids);

@@ -9,7 +9,7 @@ impl Owner{
  pub(crate) fn resume_shell_migration(&self,update:&ShellPublication){
   if update.migrations.is_empty(){return;}
   self.gate.set_shell_migration(Default::default());
-  let actors=self.read_actors().actors.values().filter(|actor|update.migrations.contains_key(&actor.actor_type)).cloned().collect::<Vec<_>>();
+  let actors=self.directory.snapshot_values().into_iter().filter(|actor|update.migrations.contains_key(&actor.actor_type)).collect::<Vec<_>>();
   for actor in actors{
    let mut state=lock(&actor.state);
    if state.wait.is_none()&&(state.core.pending()!=0||!unsafe{actor.direct_inbox.is_empty_consumer()}){actor.schedule(&mut state);}
@@ -27,14 +27,15 @@ impl Owner{
   if owner.closed||self.scheduler.is_stopped(){return Err(Fault::Cancelled);}
   // A canceled Shell submission can still be retiring its scoped workers.
   // Keep their operation signatures installed until those workers close.
+  let all_actors=self.directory.snapshot_entries_sorted();
   if update.expected.plans().iter().filter(|(name,_)|celc_actor::select::is_shell_task(name))
-   .any(|(_,plan)|owner.actors.values().any(|actor|actor.actor_type==plan.contract().actor_type_id&&!actor.closed_atomic.load(Ordering::Acquire))){
+   .any(|(_,plan)|all_actors.iter().any(|(_,actor)|actor.actor_type==plan.contract().actor_type_id&&!actor.closed_atomic.load(Ordering::Acquire))){
    return Ok(false);
   }
   let next=&update.next;
   let plans=next.plans().iter().filter(|(name,_)|!celc_actor::select::is_shell_task(name))
    .map(|(name,plan)|(plan.contract().actor_type_id,(name,plan))).collect::<BTreeMap<_,_>>();
-  let actors=owner.actors.values().filter_map(|actor|plans.get(&actor.actor_type).map(|(name,plan)|(Arc::clone(actor),*name,Arc::clone(plan))))
+  let actors=all_actors.into_iter().filter_map(|(_,actor)|plans.get(&actor.actor_type).map(|(name,plan)|(actor,*name,Arc::clone(plan))))
    .collect::<Vec<_>>();
   let mut states=Vec::with_capacity(actors.len());
   for (actor,name,plan) in &actors{
@@ -100,7 +101,7 @@ impl Service{
   let children=life.upgraded_children(&next)?;
   let local=lock(&self.owner.local).as_ref().map(|driver|driver.handle()).ok_or_else(||invalid("local Actor driver is missing"))?;
   if !local.quiescent(){return Err(invalid("local Actor effects are still draining"));}
-  let actors=owner.actors.values().cloned().collect::<Vec<_>>();
+  let actors=self.owner.directory.snapshot_entries_sorted().into_iter().map(|(_,a)|a).collect::<Vec<_>>();
   let mut guards=Vec::with_capacity(actors.len());
   for actor in &actors{
    let mut state=match actor.state.try_lock(){
@@ -244,7 +245,7 @@ mod tests{
   drop(old);assert!(pin.upgrade().is_none());
   assert!(service.owner.terminate_child(first.id(),child,first.actor_type).unwrap());service.maintain();
   let restarted=service.owner.restart_child(first.id(),child,first.actor_type,Options::default()).unwrap();
-  let restarted=service.owner.read_actors().actors[&restarted].clone();assert_eq!(lock(&restarted.state).core.code_image().version,2);
+  let restarted=service.owner.directory.get(restarted).unwrap();assert_eq!(lock(&restarted.state).core.code_image().version,2);
   let call=restarted.try_call(1,vec![Value::I64(1)]).unwrap();assert_eq!(call.receiver().recv_timeout(Duration::from_secs(1)).unwrap().unwrap(),cel_schema::Value::I64(101));
   service.shutdown();vm.shutdown();
  }
