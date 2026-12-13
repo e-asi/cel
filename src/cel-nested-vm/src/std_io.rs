@@ -328,9 +328,9 @@ fn socket_admission(effect:&Effect,config:&Config)->Result<usize,Fault>{
  if !matches_socket_result_shape(request.callee.as_str(),request.result_shape.as_deref()){return Err(invalid("socket reply signature mismatch"));}
  let bytes=match(request.callee.as_str(),request.arguments.as_slice()){
   (builtins::TCP_LISTEN|builtins::TCP_CONNECT,[Value::Text(address)])if address.len()<=128&&!address.contains('\0')=>address.len(),
-  (builtins::TLS_LISTEN,[Value::Text(address),Value::Text(certificate),Value::Text(key)])if address.len()<=128&&!address.contains('\0')&&certificate.len()<=65536&&key.len()<=65536=>address.len()+certificate.len()+key.len(),
+  (builtins::TLS_LISTEN,[Value::Text(address),Value::Text(certificate),Value::Text(key)])if address.len()<=128&&!address.contains('\0')&&certificate.len()<=1024*1024&&key.len()<=1024*1024=>address.len()+certificate.len()+key.len(),
   (builtins::TLS_CONNECT,[Value::Text(address),Value::Text(name)])if address.len()<=128&&!address.contains('\0')&&name.len()<=253&&!name.contains('\0')=>address.len()+name.len(),
-  (builtins::TLS_CONNECT_CA,[Value::Text(address),Value::Text(name),Value::Text(ca)])if address.len()<=128&&!address.contains('\0')&&name.len()<=253&&!name.contains('\0')&&ca.len()<=65536=>address.len()+name.len()+ca.len(),
+  (builtins::TLS_CONNECT_CA,[Value::Text(address),Value::Text(name),Value::Text(ca)])if address.len()<=128&&!address.contains('\0')&&name.len()<=253&&!name.contains('\0')&&ca.len()<=1024*1024=>address.len()+name.len()+ca.len(),
   (builtins::TCP_ACCEPT|builtins::TCP_ACCEPT_SHUTDOWN|builtins::TCP_CLOSE|builtins::TCP_LOCAL_ADDR|builtins::TCP_PEER_ADDR|builtins::TCP_NODELAY|TRANSFER,[Value::U64(_)])=>0,
   (builtins::TCP_READ|builtins::TCP_RAW_SHUTDOWN|builtins::TCP_READ_EXACT|builtins::TCP_EXACT_SHUTDOWN|builtins::TCP_READ_FRAME|builtins::TCP_READ_FRAME2|builtins::TCP_READ_LINE|builtins::TCP_FRAME_SHUTDOWN|builtins::TCP_FRAME2_SHUTDOWN|builtins::TCP_LINE_SHUTDOWN,[Value::U64(_),Value::U64(limit)])if *limit>0&&*limit<=config.max_bytes as u64=>*limit as usize,
   (builtins::TCP_READ_UNTIL|builtins::TCP_UNTIL_SHUTDOWN,[Value::U64(_),Value::Bytes(delimiter),Value::U64(limit)])if !delimiter.is_empty()&&delimiter.len()<=8&&*limit>0&&*limit<=config.max_bytes as u64=>*limit as usize,

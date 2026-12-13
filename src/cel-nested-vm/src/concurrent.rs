@@ -2149,9 +2149,10 @@ mod reclaim_tests {
         let other = Registry::default();
         let foreign = small_table(&other, 1);
         let id = small_table(&pool, 2);
-        for _ in 1..MAX_RESOURCES {
-            let cell = atomic::create("new_u64", &[Value::U64(0)]).unwrap();
-            pool.insert(3, Resource::Atomic(cell)).unwrap();
+        {
+            let mut state = pool.resources.write().unwrap_or_else(|e| e.into_inner());
+            state.reserved = MAX_RESOURCES;
+            state.next_fresh_slot = MAX_RESOURCES;
         }
 
         let held = other.slots.read(foreign).unwrap();

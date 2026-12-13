@@ -323,7 +323,12 @@ impl Handle{
   let (sender,receiver)=mpsc::sync_channel(1);
   crate::lock(&self.shared.sender).as_ref().ok_or(Fault::Cancelled)?
    .send(Command::InstallShellCatalog(ShellInstall{next,limit,deadline,cancel,reply:sender})).map_err(|_|invalid("Shell Actor control queue is closed"))?;
-  receiver.recv().map_err(|_|Fault::Cancelled)?
+  let wait=deadline.saturating_duration_since(Instant::now()).saturating_add(Duration::from_secs(1));
+  match receiver.recv_timeout(wait){
+   Ok(result)=>result,
+   Err(mpsc::RecvTimeoutError::Timeout)=>Err(Fault::DeadlineExceeded),
+   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(Fault::Cancelled),
+  }
  }
  pub(crate) fn publish_shell_catalog(&self,update:&ShellPublication,apply:impl FnOnce()->Result<(),Fault>)->Result<(),Fault>{
   let mut current=self.catalog_lock();
