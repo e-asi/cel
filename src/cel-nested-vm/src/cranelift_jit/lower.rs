@@ -3522,7 +3522,7 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                         continue;
                     }
                 }
-                let id = super::host_call::intern(host_calls, name, leaf, call_args, Some(*dest))?;
+                let id = super::host_call::intern(host_calls, name, leaf, call_args, Some(*dest), 0)?;
                 let layout = ShapeLayout::of(&leaf.kinds[dest.0]).ok_or("unsupported inline const table result")?;
                 if let Some(spec) = super::host_call::inline_const_table_spec(host_calls, id) {
                     let res = emit_inline_const_table(builder, ctx, fault, helpers, id, spec, values[call_args[0].0][0], layout.slots[0]);
@@ -8025,7 +8025,8 @@ pub(super) fn compile_function(
                             st.generic_host_names.push(name.clone());
                         }
                     }
-                    let id = super::host_call::intern(host_calls, name, func, args, dest)?;
+                    let move_mask = vector_plan.as_ref().map_or(0u64, |vp| vp.call_move_mask(b_idx, op_idx));
+                    let id = super::host_call::intern(host_calls, name, func, args, dest, move_mask)?;
                     if let (Some(dest), Some(spec)) = (dest, super::host_call::inline_const_table_spec(host_calls, id)) {
                         let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
                         if args.len() == 1 && regs[args[0].0].len() == 1 && layout.slots.len() == 1 {

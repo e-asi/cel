@@ -458,7 +458,7 @@ fn is_acyclic(func:&nested::Function)->bool{
 fn has_heap_container_shape(shape:&celc_mir::sum_layout::ValueShape)->bool{
  use celc_mir::sum_layout::ValueShape;
  match shape{
-  ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary|ValueShape::HeapText=>true,
+  ValueShape::Vector(_)|ValueShape::Map(_)|ValueShape::Binary|ValueShape::Text|ValueShape::HeapText=>true,
   ValueShape::Struct{fields,..}=>fields.iter().any(|(_,f)|has_heap_container_shape(f)),
   ValueShape::Option(inner)=>has_heap_container_shape(inner),
   ValueShape::Result(ok,err)=>has_heap_container_shape(ok)||has_heap_container_shape(err),
@@ -572,6 +572,8 @@ struct EntryMeta{
  kind:HelperKind,
  acyclic:bool,
  has_print:bool,
+ has_direct_send:bool,
+ touches_heap:bool,
 }
 struct HelperJit{
  plan:Arc<OwnedPlan>,
@@ -594,6 +596,8 @@ impl HelperJit{
    kind:HelperKind::Pure,
    acyclic:is_acyclic(func),
    has_print:false,
+   has_direct_send:false,
+   touches_heap:touches_heap_container(func),
   }).collect();
   let mut edges:Vec<Vec<usize>>=vec![Vec::new();helpers.len()];
   for (i,func) in helpers.iter().enumerate(){
@@ -623,6 +627,9 @@ impl HelperJit{
       if k>helper_meta[i].kind{helper_meta[i].kind=k;}
      }else if let Some(&callee_idx)=index.get(name){
       edges[i].push(callee_idx);
+     }else if celc_async_mir::owned::is_direct_send(name){
+      helper_meta[i].has_direct_send=true;
+      if HelperKind::TablePoint>helper_meta[i].kind{helper_meta[i].kind=HelperKind::TablePoint;}
      }else if is_print(name){
       helper_meta[i].has_print=true;
      }else if func.const_table(name).is_some()
@@ -671,14 +678,17 @@ impl HelperJit{
    for i in 0..helpers.len(){
     let mut k=helper_meta[i].kind;
     let mut p=helper_meta[i].has_print;
+    let mut ds=helper_meta[i].has_direct_send;
     if k==HelperKind::Ineligible{continue;}
     for &callee in &edges[i]{
      if helper_meta[callee].kind>k{k=helper_meta[callee].kind;}
      if helper_meta[callee].has_print{p=true;}
+     if helper_meta[callee].has_direct_send{ds=true;}
     }
-    if k>helper_meta[i].kind || p!=helper_meta[i].has_print{
+    if k>helper_meta[i].kind || p!=helper_meta[i].has_print || ds!=helper_meta[i].has_direct_send{
      helper_meta[i].kind=k;
      helper_meta[i].has_print=p;
+     helper_meta[i].has_direct_send=ds;
      changed=true;
     }
    }
@@ -687,9 +697,10 @@ impl HelperJit{
   for seg in segments{
    let mut acyclic=is_acyclic(&seg.function);
    let bounded_table=is_small_bounded_table_loop(&seg.function);
-   let _=touches_heap_container(&seg.function);
+   let mut touches_heap=touches_heap_container(&seg.function);
    let mut kind=HelperKind::Pure;
    let mut has_print=false;
+   let mut has_direct_send=false;
    if kind!=HelperKind::Ineligible{
     for block in &seg.function.blocks{
      for op in &block.operations{
@@ -708,6 +719,9 @@ impl HelperJit{
         HelperKind::TablePoint
        };
        if k>kind{kind=k;}
+      }else if celc_async_mir::owned::is_direct_send(name){
+       has_direct_send=true;
+       if HelperKind::TablePoint>kind{kind=HelperKind::TablePoint;}
       }else if is_print(name){
        has_print=true;
       }else if name==nested::STACKTRACE || name==nested::CODE_APPLY
@@ -720,15 +734,20 @@ impl HelperJit{
       }else if let Some(&hi)=index.get(name){
        if helper_meta[hi].kind>kind{kind=helper_meta[hi].kind;}
        if helper_meta[hi].has_print{has_print=true;}
+       if helper_meta[hi].has_direct_send{has_direct_send=true;}
+       if helper_meta[hi].touches_heap{touches_heap=true;}
        if !helper_meta[hi].acyclic{acyclic=false;}
       }
      }
     }
    }
+   if has_direct_send && !touches_heap {
+    kind=HelperKind::Ineligible;
+   }
    if kind==HelperKind::TablePoint && acyclic{
     kind=HelperKind::TablePointBounded;
    }
-   seg_meta.push(EntryMeta{kind,acyclic,has_print});
+   seg_meta.push(EntryMeta{kind,acyclic,has_print,has_direct_send,touches_heap});
   }
   let seg_count=segments.len();
   let cache=crate::cranelift_jit::EntryCache::new(seg_count+helpers.len());
@@ -754,6 +773,7 @@ impl HelperJit{
    &&self.seg_meta.first().is_some_and(|meta|
     matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded)
      &&!meta.has_print
+     &&!meta.has_direct_send
      &&!(self.one_shot&&meta.acyclic))
  }
  fn compiled_segment_arc(&self,segment:usize)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
@@ -793,7 +813,7 @@ impl Executable{
     hj.seg_meta.len()==1
      &&matches!(hj.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete))
      &&hj.seg_meta.first().is_some_and(|meta|{
-      matches!(
+      !meta.has_direct_send && matches!(
        meta.kind,
        HelperKind::Pure
         |HelperKind::ClockOnly
@@ -1459,7 +1479,9 @@ impl Frame{
       if let Some((meta,compiled_arc))=seg_jit.as_deref().and_then(|hj|hj.compiled_segment_arc(self.segment)) {
       let compiled=&*compiled_arc;
       let seg_kind=meta.kind;
-      let kind_ok=match seg_kind{
+      let send_ok=!meta.has_direct_send
+       ||(meta.touches_heap&&self.options.shared.is_none()&&self.options.shared_output.is_none()&&self.parents.is_empty()&&self.output_used==0);
+      let kind_ok=send_ok&&match seg_kind{
        HelperKind::Pure=>true,
        HelperKind::ClockOnly=>send_host.is_some(),
        HelperKind::TablePointReadOnly=>send_host.is_some(),

@@ -1060,6 +1060,58 @@ impl FromIterator<Entry> for OrderedMap {
     }
 }
 
+impl OrderedMap {
+    /// Construct an `OrderedMap` directly from an iterator of already-unique entries,
+    /// avoiding any intermediate `Vec` allocation for small maps (`<= SMALL_INLINE_CAP`).
+    pub fn try_from_unique_iter<I>(len_hint: usize, iter: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = Option<Entry>>,
+    {
+        if len_hint == 0 {
+            let mut it = iter.into_iter();
+            if it.next().is_none() {
+                return Some(Self { repr: None });
+            }
+            return None;
+        }
+        if len_hint <= SMALL_INLINE_CAP {
+            let mut items: [Option<Entry>; SMALL_INLINE_CAP] = [None, None, None, None];
+            let mut len = 0usize;
+            for item in iter {
+                let entry = item?;
+                if len < SMALL_INLINE_CAP {
+                    items[len] = Some(entry);
+                    len += 1;
+                } else {
+                    let mut collected = Vec::with_capacity(len_hint.max(len + 1));
+                    for slot in &mut items {
+                        if let Some(e) = slot.take() {
+                            collected.push(e);
+                        }
+                    }
+                    collected.push(entry);
+                    return Some(Self::from(collected));
+                }
+            }
+            if len == 0 {
+                return Some(Self { repr: None });
+            }
+            return Some(Self {
+                repr: Some(MapRepr::Small(Arc::new(SmallOrderedMap {
+                    len: len as u8,
+                    unique_keys: true,
+                    items,
+                }))),
+            });
+        }
+        let mut collected = Vec::with_capacity(len_hint);
+        for item in iter {
+            collected.push(item?);
+        }
+        Some(Self::from(collected))
+    }
+}
+
 impl From<Vec<Entry>> for OrderedMap {
     fn from(entries: Vec<Entry>) -> Self {
         entries.into_iter().collect()

@@ -177,9 +177,75 @@ impl ScalarTable {
     }
 }
 
+/// Compact inline word buffer for multi-slot map keys/values (up to 4 u64 words inline,
+/// zero heap allocation for atoms, scalars, enums like `Term`, Options, Results, and small structs).
+#[derive(Clone, Debug)]
+pub(super) enum SmallSlots {
+    Inline { len: u8, data: [u64; 4] },
+    Heap(Box<[u64]>),
+}
+
+impl SmallSlots {
+    #[inline]
+    pub(super) fn from_slice(src: &[u64]) -> Self {
+        if src.len() <= 4 {
+            let mut data = [0u64; 4];
+            data[..src.len()].copy_from_slice(src);
+            Self::Inline { len: src.len() as u8, data }
+        } else {
+            Self::Heap(src.into())
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { len, data } => &data[..*len as usize],
+            Self::Heap(b) => b,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline { len, data } => &mut data[..*len as usize],
+            Self::Heap(b) => b,
+        }
+    }
+}
+
+impl std::ops::Deref for SmallSlots {
+    type Target = [u64];
+    #[inline]
+    fn deref(&self) -> &[u64] { self.as_slice() }
+}
+
+impl std::ops::DerefMut for SmallSlots {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u64] { self.as_mut_slice() }
+}
+
+impl Borrow<[u64]> for SmallSlots {
+    #[inline]
+    fn borrow(&self) -> &[u64] { self.as_slice() }
+}
+
+impl PartialEq for SmallSlots {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.as_slice() == other.as_slice() }
+}
+
+impl Eq for SmallSlots {}
+
+impl Hash for SmallSlots {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) { self.as_slice().hash(state); }
+}
+
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<Option<(K, V)>>,
     pub index: HashMap<K, usize, FastBuildHasher>,
+    live_len: usize,
     ordinal_cursor: AtomicU64,
     reserved: usize,
 }
@@ -189,8 +255,29 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Self {
             entries: Vec::new(),
             index: HashMap::with_hasher(FastBuildHasher::default()),
+            live_len: 0,
             ordinal_cursor: AtomicU64::new(0),
             reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_keep_cap(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.live_len = 0;
+        self.ordinal_cursor.store(0, Ordering::Relaxed);
+        self.reserved = 0;
+    }
+
+    fn ensure_index(&mut self) {
+        if self.index.is_empty() && self.live_len > 0 {
+            self.index.reserve(self.live_len);
+            for (pos, slot) in self.entries.iter().enumerate() {
+                if let Some((k, _)) = slot {
+                    self.index.insert(k.clone(), pos);
+                }
+            }
         }
     }
 
@@ -208,8 +295,14 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         if needed - self.reserved > available { return false; }
         let preferred = self.reserved.saturating_mul(2).max(4).max(needed);
         let target = if preferred - self.reserved <= available { preferred } else { needed };
-        if self.entries.try_reserve_exact(target - self.entries.len()).is_err()
-            || self.index.try_reserve(target - self.index.len()).is_err() {
+        if target > self.entries.capacity()
+            && self.entries.try_reserve_exact(target - self.entries.len()).is_err()
+        {
+            return false;
+        }
+        if (target > 8 || !self.index.is_empty())
+            && self.index.try_reserve(target.saturating_sub(self.index.len())).is_err()
+        {
             return false;
         }
         *heap_bytes += (target - self.reserved) * stride;
@@ -217,8 +310,9 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         true
     }
 
+    #[inline]
     pub(super) fn len(&self) -> usize {
-        self.index.len()
+        self.live_len
     }
 
     #[inline]
@@ -258,6 +352,22 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     }
 
     pub(super) fn insert(&mut self, key: K, val: V) {
+        if self.index.is_empty() && self.entries.len() < 8 {
+            for slot in &mut self.entries {
+                if let Some((k, v)) = slot {
+                    if *k == key {
+                        *v = val;
+                        return;
+                    }
+                }
+            }
+            self.entries.push(Some((key, val)));
+            self.live_len += 1;
+            return;
+        }
+        if self.index.is_empty() && self.live_len > 0 {
+            self.ensure_index();
+        }
         use std::collections::hash_map::Entry;
         match self.index.entry(key) {
             Entry::Occupied(entry) => {
@@ -267,6 +377,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
                 let key = entry.key().clone();
                 entry.insert(self.entries.len());
                 self.entries.push(Some((key, val)));
+                self.live_len += 1;
             }
         }
     }
@@ -276,10 +387,22 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        if self.index.is_empty() {
+            for slot in &mut self.entries {
+                if slot.as_ref().is_some_and(|(k, _)| Borrow::<Q>::borrow(k) == key) {
+                    let (_, val) = slot.take()?;
+                    self.live_len -= 1;
+                    self.ordinal_cursor.store(0, Ordering::Relaxed);
+                    return Some((val, 0));
+                }
+            }
+            return None;
+        }
         let pos = self.index.remove(key)?;
+        self.live_len -= 1;
         self.ordinal_cursor.store(0, Ordering::Relaxed);
         let (_, val) = self.entries.get_mut(pos)?.take()?;
-        let compact_work = if self.entries.len() > 64 && self.index.len() < self.entries.len().div_ceil(2) {
+        let compact_work = if self.entries.len() > 64 && self.live_len < self.entries.len().div_ceil(2) {
             let scanned = self.entries.len();
             self.compact();
             scanned
@@ -320,13 +443,13 @@ impl<K: Clone, V: Clone> Clone for OrderedTable<K, V> {
     fn clone(&self) -> Self {
         let mut entries = Vec::with_capacity(self.reserved);
         entries.extend(self.entries.iter().cloned());
-        Self { entries, index: self.index.clone(), ordinal_cursor: AtomicU64::new(self.ordinal_cursor.load(Ordering::Relaxed)), reserved: self.reserved }
+        Self { entries, index: self.index.clone(), live_len: self.live_len, ordinal_cursor: AtomicU64::new(self.ordinal_cursor.load(Ordering::Relaxed)), reserved: self.reserved }
     }
 }
 
 impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.index.len() == other.index.len()
+        self.live_len == other.live_len
             && self.entries.iter().flatten().eq(other.entries.iter().flatten())
     }
 }
@@ -703,7 +826,8 @@ impl PartialEq for PersistentScalarTable {
 }
 
 impl PersistentScalarTable {
-    fn from_scalar_table(st: ScalarTable) -> Self {
+    fn from_scalar_table(mut st: ScalarTable) -> Self {
+        st.table.ensure_index();
         let entries = EntryTree::from_vec(st.table.entries);
         Self {
             entries,
@@ -718,10 +842,12 @@ impl PersistentScalarTable {
     fn into_scalar_table(self) -> ScalarTable {
         let entries = self.entries.to_vec();
         let index = Arc::try_unwrap(self.index).unwrap_or_else(|a| (*a).clone());
+        let live_len = index.len();
         ScalarTable {
             table: OrderedTable {
                 entries,
                 index,
+                live_len,
                 ordinal_cursor: AtomicU64::new(0),
                 reserved: self.reserved,
             },
@@ -731,10 +857,13 @@ impl PersistentScalarTable {
     }
 
     fn to_scalar_table(&self) -> ScalarTable {
+        let index = (*self.index).clone();
+        let live_len = index.len();
         ScalarTable {
             table: OrderedTable {
                 entries: self.entries.to_vec(),
-                index: (*self.index).clone(),
+                index,
+                live_len,
                 ordinal_cursor: AtomicU64::new(0),
                 reserved: self.reserved,
             },
@@ -891,11 +1020,10 @@ pub(super) enum JitMap {
         val_slots: usize,
         max_len: usize,
         val_shape_id: u32,
-        entries: Arc<OrderedTable<Vec<u64>, Vec<u64>>>,
+        entries: Arc<OrderedTable<SmallSlots, SmallSlots>>,
     },
     Host {
-        key_shape: celc_mir::sum_layout::ValueShape,
-        val_shape: celc_mir::sum_layout::ValueShape,
+        shapes: Arc<(celc_mir::sum_layout::ValueShape, celc_mir::sum_layout::ValueShape)>,
         key_slots: usize,
         val_slots: usize,
         max_len: usize,
@@ -961,9 +1089,8 @@ impl JitMap {
                 val_shape_id: *val_shape_id,
                 entries: Arc::clone(entries),
             },
-            Self::Host { key_shape, val_shape, key_slots, val_slots, max_len, entries } => Self::Host {
-                key_shape: key_shape.clone(),
-                val_shape: val_shape.clone(),
+            Self::Host { shapes, key_slots, val_slots, max_len, entries } => Self::Host {
+                shapes: Arc::clone(shapes),
                 key_slots: *key_slots,
                 val_slots: *val_slots,
                 max_len: *max_len,
@@ -1015,10 +1142,9 @@ impl JitMap {
 }
 
 fn materialize_host(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
-    let (key_shape, val_shape, key_slots, val_slots, max_len, entries) = match ctx.maps.get(idx)? {
-        JitMap::Host { key_shape, val_shape, key_slots, val_slots, max_len, entries } => (
-            key_shape.clone(),
-            val_shape.clone(),
+    let (shapes, key_slots, val_slots, max_len, entries) = match ctx.maps.get(idx)? {
+        JitMap::Host { shapes, key_slots, val_slots, max_len, entries } => (
+            Arc::clone(shapes),
             *key_slots,
             *val_slots,
             *max_len,
@@ -1026,7 +1152,7 @@ fn materialize_host(ctx: &mut JitContext, idx: usize) -> Option<JitMap> {
         ),
         _ => return None,
     };
-    super::materialize_host_map(ctx, &key_shape, &val_shape, key_slots, val_slots, max_len, &entries)
+    super::materialize_host_map(ctx, &shapes.0, &shapes.1, key_slots, val_slots, max_len, &entries)
 }
 
 /// Load one insertion-ordered entry for MIR Map ordinal traversal. The key
@@ -1037,7 +1163,8 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
         let handle_idx = usize::try_from(handle).ok()?;
         let index = usize::try_from(index).ok()?;
         let host_pair = match ctx.maps.get(handle_idx)? {
-            JitMap::Host { key_shape, val_shape, entries, .. } => {
+            JitMap::Host { shapes, entries, .. } => {
+                let (key_shape, val_shape) = (&shapes.0, &shapes.1);
                 let (k, v) = entries.at(index)?;
                 if let (Some(ks), Some(vs)) = (super::encode_pure_scalar(key_shape, k), super::encode_pure_scalar(val_shape, v)) {
                     ctx.vec_tmp[..2].copy_from_slice(&[ks, vs]);
@@ -1225,12 +1352,13 @@ pub(super) extern "C" fn jit_map_new(
             entries: Arc::new(ScalarTable::new()),
         }
     } else {
+        let entries = ctx.recycled_multi_map.take().unwrap_or_else(|| Arc::new(OrderedTable::new()));
         JitMap::Multi {
             key_slots: key_slots as usize,
             val_slots: val_slots as usize,
             max_len: max_len as usize,
             val_shape_id,
-            entries: Arc::new(OrderedTable::new()),
+            entries,
         }
     };
     ctx.push_map(map)
@@ -1482,7 +1610,8 @@ pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u6
                 return 0;
             }
         },
-        Some(JitMap::Host { key_shape, val_shape, val_slots: 1, entries, .. }) => {
+        Some(JitMap::Host { shapes, val_slots: 1, entries, .. }) => {
+            let (key_shape, val_shape) = (&shapes.0, &shapes.1);
             let Some(host_key) = super::decode_scalar_key(key_shape, key) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
@@ -1521,7 +1650,8 @@ pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u6
 pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, text_handle: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
     let host_fallback = match ctx.maps.get(handle as usize) {
-        Some(JitMap::Host { val_shape, val_slots: 1, entries, .. }) => {
+        Some(JitMap::Host { shapes, val_slots: 1, entries, .. }) => {
+            let val_shape = &shapes.1;
             let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
@@ -1600,7 +1730,8 @@ pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, te
 pub(super) extern "C" fn jit_map_get_text_tmp(ctx: *mut JitContext, handle: u64, text_handle: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
     let host_found = match ctx.maps.get(handle as usize) {
-        Some(JitMap::Host { val_shape, key_slots: 1, entries, .. }) => {
+        Some(JitMap::Host { shapes, key_slots: 1, entries, .. }) => {
+            let val_shape = &shapes.1;
             let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
@@ -1804,7 +1935,7 @@ pub(super) extern "C" fn jit_map_put_tmp(ctx: *mut JitContext, handle: u64, move
                 ctx.fault = FAULT_MEMORY;
                 return 0;
             }
-            entries.insert(key.to_vec(), value.to_vec());
+            entries.insert(SmallSlots::from_slice(key), SmallSlots::from_slice(value));
         }
         JitMap::Scalar { .. } | JitMap::ScalarPersistent { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -1827,13 +1958,21 @@ pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u
                 None => 0,
             };
         }
-        Some(JitMap::Host { key_shape, val_shape, key_slots: 1, entries, .. }) => {
+        Some(JitMap::Host { shapes, key_slots: 1, entries, .. }) => {
+            let (key_shape, val_shape) = (&shapes.0, &shapes.1);
             let Some(host_key) = super::decode_scalar_key(key_shape, ctx.map_key_tmp[0]) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
             };
             match entries.get(&host_key) {
-                Some(v) => Some((val_shape.clone(), v.clone())),
+                Some(v) => {
+                    let mut fast_out = super::StackSlotBuf::new();
+                    if super::encode_value(val_shape, v, &mut fast_out).is_some() {
+                        ctx.vec_tmp[..fast_out.len()].copy_from_slice(&fast_out);
+                        return 1;
+                    }
+                    Some((val_shape.clone(), v.clone()))
+                }
                 None => return 0,
             }
         }
@@ -1843,7 +1982,7 @@ pub(super) extern "C" fn jit_map_get_tmp(ctx: *mut JitContext, handle: u64) -> u
         }
     };
     if let Some((val_shape, val)) = host_found {
-        let mut out = Vec::with_capacity(4);
+        let mut out = super::StackSlotBuf::new();
         if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
             if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
             return 0;

@@ -383,6 +383,7 @@ impl FastTableOp {
 enum Target {
     Nif { module: String, function: String },
     TablePoint { callee: &'static str, fast: FastTableOp },
+    DirectSend { name: String, move_mask: u64, inline_scalars: Option<(u32, usize, usize)> },
     Pattern(Arc<heap_codec::Prepared>),
     ConstTable(Arc<ConstTable>),
     FlatConstTable(Arc<FlatConstTable>),
@@ -406,16 +407,75 @@ pub(super) type Calls = Vec<Call>;
 pub(super) fn recognizes(name: &str) -> bool {
     crate::nif::parse_nif_callee(name).is_some()
         || celc_async_mir::owned::table_point_callee(name).is_some()
+        || celc_async_mir::owned::is_direct_send(name)
         || celc_mir::const_table::is_const_table(name)
         || (heap_codec::is_builtin(name) && super::heap_cells::classify_heap_intrinsic(name).is_none())
 }
 
+fn inline_scalar_tag(shape: &ValueShape) -> Option<u32> {
+    match shape {
+        ValueShape::U64 => Some(crate::owned_async::InlineScalars::TAG_U64),
+        ValueShape::I64 => Some(crate::owned_async::InlineScalars::TAG_I64),
+        ValueShape::Bool => Some(crate::owned_async::InlineScalars::TAG_BOOL),
+        _ => None,
+    }
+}
+
+fn compute_inline_scalars(arguments: &[(ValueShape, Range<usize>)]) -> Option<(u32, usize, usize)> {
+    let (_, payload) = arguments.split_first()?;
+    match payload {
+        [] => None,
+        [(shape, range)] => {
+            if let ValueShape::Struct { fields, .. } = shape {
+                if !super::is_heap_carrier(shape) && !fields.is_empty() && fields.len() <= 4 && range.len() == fields.len() {
+                    let mut meta = (fields.len() as u32) | (1u32 << 3);
+                    for (i, (_, fs)) in fields.iter().enumerate() {
+                        let tag = inline_scalar_tag(fs)?;
+                        meta |= tag << (4 + i * 2);
+                    }
+                    return Some((meta, range.start, fields.len()));
+                }
+            }
+            let tag = inline_scalar_tag(shape)?;
+            if range.len() == 1 {
+                Some((1u32 | (tag << 4), range.start, 1))
+            } else {
+                None
+            }
+        }
+        many if many.len() <= 4 => {
+            let start = many[0].1.start;
+            let mut meta = many.len() as u32;
+            for (i, (shape, range)) in many.iter().enumerate() {
+                let tag = inline_scalar_tag(shape)?;
+                if range.start != start + i || range.len() != 1 {
+                    return None;
+                }
+                meta |= tag << (4 + i * 2);
+            }
+            Some((meta, start, many.len()))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
-    args: &[Reg], dest: Option<Reg>) -> Result<u32, String> {
+    args: &[Reg], dest: Option<Reg>, move_mask: u64) -> Result<u32, String> {
+    let mut offset = 0usize;
+    let arguments = args.iter().map(|arg| {
+        let shape = &function.kinds[arg.0];
+        let width = ShapeLayout::of(shape).ok_or("unsupported host argument")?.slots.len();
+        let start = offset;
+        offset = offset.checked_add(width).ok_or("host argument width overflow")?;
+        Ok((shape.clone(), start..offset))
+    }).collect::<Result<Vec<_>, String>>()?;
     let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
         Target::Nif { module: module.to_owned(), function: function.to_owned() }
     } else if let Some(callee) = celc_async_mir::owned::table_point_callee(name) {
         Target::TablePoint { callee, fast: FastTableOp::classify(callee) }
+    } else if celc_async_mir::owned::is_direct_send(name) {
+        let inline_scalars = compute_inline_scalars(&arguments);
+        Target::DirectSend { name: name.to_owned(), move_mask, inline_scalars }
     } else if let Some(table) = function.const_table(name).cloned() {
         if let Some(flat) = table.jit_encoding(FlatConstTable::try_from) {
             Target::FlatConstTable(flat)
@@ -425,14 +485,6 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     } else {
         Target::Pattern(heap_codec::prepared(name)?)
     };
-    let mut offset = 0usize;
-    let arguments = args.iter().map(|arg| {
-        let shape = &function.kinds[arg.0];
-        let width = ShapeLayout::of(shape).ok_or("unsupported host argument")?.slots.len();
-        let start = offset;
-        offset = offset.checked_add(width).ok_or("host argument width overflow")?;
-        Ok((shape.clone(), start..offset))
-    }).collect::<Result<Vec<_>, String>>()?;
     let result = dest.map(|r|function.kinds[r.0].clone());
     let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
     calls.push(Call { target, arguments, result });
@@ -599,6 +651,135 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                     ctx.codec_error = Some(format!("table point {callee} deferred by host"));
                     return Err(FAULT_HOST_CALL as u8);
                 }
+                Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                    ctx.codec_error = Some(message);
+                    return Err(FAULT_HOST_CALL as u8);
+                }
+                Err(_) => return Err(invalid),
+            }
+        }
+        Target::DirectSend { name, move_mask, inline_scalars } => {
+            let Some(host) = ctx.table_point_host else {
+                ctx.codec_error = Some("local Actor driver is not attached".into());
+                return Err(FAULT_HOST_CALL as u8);
+            };
+            let Some((recv_arg, payload_args)) = call.arguments.split_first() else {
+                ctx.codec_error = Some("send needs ActorRef".into());
+                return Err(FAULT_HOST_CALL as u8);
+            };
+            let recv_slots = &ctx.arg_slots[recv_arg.1.clone()];
+            if recv_slots.len() != 2 {
+                ctx.codec_error = Some("invalid send ActorRef".into());
+                return Err(FAULT_HOST_CALL as u8);
+            }
+            let (domain, slot) = (recv_slots[0], recv_slots[1]);
+            let send_opts = crate::owned_async::Options {
+                deadline: if ctx.has_deadline { Some(ctx.deadline) } else { None },
+                cancel: None,
+                max_depth: ctx.max_depth as usize,
+                max_memory_bytes: ctx.max_memory_bytes,
+                max_output_bytes: ctx.max_output_bytes,
+                shared: None,
+                shared_output: None,
+            };
+            if let Some((meta, start, len)) = *inline_scalars {
+                let mut values = [0u64; 4];
+                values[..len].copy_from_slice(&ctx.arg_slots[start..start + len]);
+                let scalars = crate::owned_async::InlineScalars { meta, values };
+                match host.send_inline_scalars(name, domain, slot, scalars, &send_opts) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        match host.send_inline(name, domain, slot, scalars.into_direct_args(), &send_opts) {
+                            Ok(()) => return Ok(()),
+                            Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                            Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                                ctx.codec_error = Some(message);
+                                return Err(FAULT_HOST_CALL as u8);
+                            }
+                            Err(_) => return Err(invalid),
+                        }
+                    }
+                    Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                    Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                        ctx.codec_error = Some(message);
+                        return Err(FAULT_HOST_CALL as u8);
+                    }
+                    Err(_) => return Err(invalid),
+                }
+            }
+            let mut reclaim_map: Option<usize> = None;
+            let mut reclaim_vec: Option<usize> = None;
+            let payload = match payload_args {
+                [] => crate::owned_async::DirectArgs::Empty,
+                [(shape, range)] => {
+                    let slots = &ctx.arg_slots[range.clone()];
+                    let (value, _) = decode_entry_value(ctx, shape, slots).ok_or(invalid)?;
+                    if (move_mask & (1u64 << 1)) != 0 {
+                        match shape {
+                            ValueShape::Map(_) => if let Some(&h) = slots.first() { reclaim_map = Some(h as usize); },
+                            ValueShape::Vector(_) => if let Some(&h) = slots.first() { reclaim_vec = Some(h as usize); },
+                            _ => {}
+                        }
+                    }
+                    crate::owned_async::DirectArgs::One(value)
+                }
+                many => {
+                    let mut values = Vec::with_capacity(many.len());
+                    for (i, (shape, range)) in many.iter().enumerate() {
+                        let slots = &ctx.arg_slots[range.clone()];
+                        let (value, _) = decode_entry_value(ctx, shape, slots).ok_or(invalid)?;
+                        let arg_idx = i + 1;
+                        if arg_idx < 64 && (move_mask & (1u64 << arg_idx)) != 0 {
+                            match shape {
+                                ValueShape::Map(_) => if let Some(&h) = slots.first() { reclaim_map = Some(h as usize); },
+                                ValueShape::Vector(_) => if let Some(&h) = slots.first() { reclaim_vec = Some(h as usize); },
+                                _ => {}
+                            }
+                        }
+                        values.push(value);
+                    }
+                    crate::owned_async::DirectArgs::Many(values)
+                }
+            };
+            if let Some(h) = reclaim_map {
+                if h + 1 == ctx.maps.len() {
+                    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+                    if let Some(map) = ctx.maps.pop() {
+                        ctx.map_scalar_headers.pop();
+                        let bytes = map.estimated_bytes();
+                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                        if ctx.recycled_multi_map.is_none() {
+                            if let super::map::JitMap::Multi { mut entries, .. } = map {
+                                if let Some(table) = Arc::get_mut(&mut entries) {
+                                    table.clear_keep_cap();
+                                    ctx.recycled_multi_map = Some(entries);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(h) = reclaim_vec {
+                if h + 1 == ctx.vecs.len()
+                    && ctx.scratch_vec_handle != h as u64
+                    && ctx.scratch_vec_handle2 != h as u64
+                {
+                    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+                    if let Some(mut v) = ctx.vecs.pop() {
+                        ctx.vec_headers.pop();
+                        ctx.vec_caps.pop();
+                        let bytes = v.data.capacity().saturating_mul(8);
+                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                        if ctx.recycled_vec.is_none() && v.data.capacity() > 0 && v.data.capacity() <= 256 {
+                            v.data.clear();
+                            ctx.recycled_vec = Some(v.data);
+                        }
+                    }
+                }
+            }
+            match host.send_inline(name, domain, slot, payload, &send_opts) {
+                Ok(()) => None,
                 Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
                 Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
                     ctx.codec_error = Some(message);

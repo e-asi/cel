@@ -258,8 +258,26 @@ pub(super) extern "C" fn jit_vec_new(
         ctx.fault = FAULT_MEMORY;
         return 0;
     };
-    let Some(data) = try_alloc_words(ctx, words) else {
-        return 0;
+    let data = if let Some(recycled) = ctx.recycled_vec.take() {
+        if recycled.capacity() >= words {
+            let bytes = recycled.capacity().saturating_mul(8);
+            if !check_mem(ctx, bytes) {
+                ctx.recycled_vec = Some(recycled);
+                return 0;
+            }
+            recycled
+        } else {
+            ctx.recycled_vec = Some(recycled);
+            let Some(data) = try_alloc_words(ctx, words) else {
+                return 0;
+            };
+            data
+        }
+    } else {
+        let Some(data) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
+        data
     };
     push_vec(ctx, JitVec { elem_slots: slots, elem_shape_id, max_len, capacity: cap, data })
 }

@@ -44,10 +44,11 @@ mod heap_cells;
 mod host_heap;
 mod host_call;
 pub(crate) fn is_host_call(name: &str) -> bool {
-    print_builtin_kind(name).is_some()
-        || name == celc_mir::nested::STACKTRACE
-        || name == celc_mir::nested::CODE_APPLY
-        || host_call::recognizes(name)
+    !celc_async_mir::owned::is_direct_send(name)
+        && (print_builtin_kind(name).is_some()
+            || name == celc_mir::nested::STACKTRACE
+            || name == celc_mir::nested::CODE_APPLY
+            || host_call::recognizes(name))
 }
 mod slots;
 mod stack;
@@ -145,6 +146,8 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) map_scalar_headers: Vec<map::ScalarMapHeader>,
     pub(in crate::cranelift_jit) map_scalar_headers_ptr: *const map::ScalarMapHeader,
+    pub(in crate::cranelift_jit) recycled_multi_map: Option<std::sync::Arc<map::OrderedTable<map::SmallSlots, map::SmallSlots>>>,
+    pub(in crate::cranelift_jit) recycled_vec: Option<ArenaVec<u64>>,
     pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
     pub(in crate::cranelift_jit) heap_inline_ptr: *mut [u64; 4],
     pub(in crate::cranelift_jit) heap_meta_ptr: *mut u8,
@@ -655,7 +658,7 @@ impl SlotBuffer for ArenaVec<u64> {
     fn push(&mut self, word: u64) { ArenaVec::push(self, word); }
 }
 
-struct StackSlotBuf {
+pub(super) struct StackSlotBuf {
     inline: [u64; 16],
     len: usize,
     spill: Vec<u64>,
@@ -663,7 +666,7 @@ struct StackSlotBuf {
 
 impl StackSlotBuf {
     #[inline]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { inline: [0; 16], len: 0, spill: Vec::new() }
     }
 }
@@ -1656,9 +1659,17 @@ fn supports_equal_no_float(shape: &ValueShape) -> bool {
 
 type EntryTrampoline = unsafe extern "C" fn(*mut JitContext, u64) -> i32;
 
+struct HostMapParam {
+    shapes: std::sync::Arc<(ValueShape, ValueShape)>,
+    key_slots: usize,
+    val_slots: usize,
+    max_len: usize,
+}
+
 struct EntryInfo {
     trampoline: EntryTrampoline,
     param_shapes: Vec<ValueShape>,
+    param_host_maps: Vec<Option<HostMapParam>>,
     result_shape: Option<ValueShape>,
     frame_bytes: usize,
     native_stack: stack::StackPlan,
@@ -2139,6 +2150,23 @@ impl CompiledProgram {
                 name,
                 EntryInfo {
                     trampoline,
+                    param_host_maps: func.signature.parameters.iter().map(|shape| {
+                        if let ValueShape::Map(_) = shape {
+                            let (k_shape, v_shape) = shape.map_parts().ok()?;
+                            let key_slots = slot_count(k_shape)?;
+                            let val_slots = slot_count(v_shape)?;
+                            if key_slots == 1 {
+                                let max_len = shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
+                                return Some(HostMapParam {
+                                    shapes: std::sync::Arc::new((k_shape.clone(), v_shape.clone())),
+                                    key_slots,
+                                    val_slots,
+                                    max_len,
+                                });
+                            }
+                        }
+                        None
+                    }).collect(),
                     param_shapes: func.signature.parameters.clone(),
                     result_shape: func.signature.result.clone(),
                     frame_bytes,
@@ -2469,6 +2497,8 @@ impl CompiledProgram {
             maps: Vec::new(),
             map_scalar_headers: Vec::new(),
             map_scalar_headers_ptr: std::ptr::null(),
+            recycled_multi_map: None,
+            recycled_vec: None,
             heap_cells: init_heap_cells,
             heap_inline_ptr: init_heap_inline_ptr,
             heap_meta_ptr: init_heap_meta_ptr,
@@ -2537,7 +2567,7 @@ impl CompiledProgram {
             cached_mutex: None,
         };
         let mut encoded = StackSlotBuf::new();
-        for (shape, val) in info.param_shapes.iter().zip(parameters.iter().chain(params_tail.iter())) {
+        for ((shape, host_map), val) in info.param_shapes.iter().zip(info.param_host_maps.iter()).zip(parameters.iter().chain(params_tail.iter())) {
             // Invalid host values need the same diagnostics as interpreted entry calls.
             // Internal VM callers (charge_entry_copy == false) already validated arguments.
             if charge_entry_copy {
@@ -2564,7 +2594,23 @@ impl CompiledProgram {
                     }
                 }
             }
-            let encoded_arg = encode_entry_value(&mut ctx, shape, val, &mut encoded);
+            let encoded_arg = if let (Some(hm), Value::Map(entries)) = (host_map, val) {
+                if !entries.is_empty() {
+                    let map = map::JitMap::Host {
+                        shapes: std::sync::Arc::clone(&hm.shapes),
+                        key_slots: hm.key_slots,
+                        val_slots: hm.val_slots,
+                        max_len: hm.max_len,
+                        entries: entries.clone(),
+                    };
+                    encoded.push(ctx.push_map(map));
+                    Some(())
+                } else {
+                    encode_entry_value(&mut ctx, shape, val, &mut encoded)
+                }
+            } else {
+                encode_entry_value(&mut ctx, shape, val, &mut encoded)
+            };
             if ctx.fault == FAULT_MEMORY || ctx.heap_bytes > ctx.max_memory_bytes {
                 return entry_error(Error::MemoryExceeded);
             }
@@ -2746,7 +2792,7 @@ fn encode_entry_value(
         (ValueShape::Vector(elem), Value::Vector { elements, capacity }) => {
             let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
             let elem_shape_id = register_runtime_clone_plan(ctx, elem);
-            let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
+            let max_len = shape.sequence_capacity_verified().unwrap_or(elements.len().max(1));
             let logical_cap = (*capacity).max(elements.len());
             let id = vec::push_vec(
                 ctx,
@@ -2765,7 +2811,7 @@ fn encode_entry_value(
         | (ValueShape::Slice(elem), Value::Slice(elements)) => {
             let (elem_slots, data) = encode_sequence(ctx, elem, elements)?;
             let elem_shape_id = register_runtime_clone_plan(ctx, elem);
-            let max_len = shape.sequence_capacity().unwrap_or(elements.len().max(1));
+            let max_len = shape.sequence_capacity_verified().unwrap_or(elements.len().max(1));
             let id = vec::push_vec(
                 ctx,
                 vec::JitVec {
@@ -2781,13 +2827,12 @@ fn encode_entry_value(
         }
         (ValueShape::Map(_), Value::Map(entries)) => {
             let (k_shape, v_shape) = shape.map_parts().ok()?;
-            let k_slots = ShapeLayout::of(k_shape)?.slots.len();
-            let v_slots = ShapeLayout::of(v_shape)?.slots.len();
-            let max_len = shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
+            let k_slots = slot_count(k_shape)?;
+            let v_slots = slot_count(v_shape)?;
+            let max_len = shape.sequence_capacity_verified().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
             let map = if !entries.is_empty() && k_slots == 1 {
                 map::JitMap::Host {
-                    key_shape: k_shape.clone(),
-                    val_shape: v_shape.clone(),
+                    shapes: std::sync::Arc::new((k_shape.clone(), v_shape.clone())),
                     key_slots: k_slots,
                     val_slots: v_slots,
                     max_len,
@@ -2815,7 +2860,7 @@ fn encode_entry_value(
             Some(())
         }
         (ValueShape::Option(inner), Value::None) => {
-            let total_payload = ShapeLayout::of(inner)?.slots.len();
+            let total_payload = slot_count(inner)?;
             out.push(0);
             for _ in 0..total_payload { out.push(0); }
             Some(())
@@ -2826,7 +2871,7 @@ fn encode_entry_value(
             Some(())
         }
         (ValueShape::Result(ok, err), Value::Ok(v)) => {
-            let max_payload = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            let max_payload = slot_count(ok)?.max(slot_count(err)?);
             out.push(0);
             let start = out.len();
             encode_entry_value(ctx, ok, v, out)?;
@@ -2834,7 +2879,7 @@ fn encode_entry_value(
             Some(())
         }
         (ValueShape::Result(ok, err), Value::Err(v)) => {
-            let max_payload = ShapeLayout::of(ok)?.slots.len().max(ShapeLayout::of(err)?.slots.len());
+            let max_payload = slot_count(ok)?.max(slot_count(err)?);
             out.push(1);
             let start = out.len();
             encode_entry_value(ctx, err, v, out)?;
@@ -2842,8 +2887,7 @@ fn encode_entry_value(
             Some(())
         }
         (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
-            let layout = ShapeLayout::of(shape)?;
-            let max_payload = layout.slots.len() - 1;
+            let max_payload = slot_count(shape)? - 1;
             let (_, payload_shape) = variants.get(*tag as usize)?;
             out.push(u64::from(*tag));
             let start = out.len();
@@ -2941,7 +2985,7 @@ fn materialize_host_map(
             let (mut ks, mut vs) = (Vec::with_capacity(k_slots), Vec::with_capacity(v_slots));
             encode_map_key(ctx, k_shape, k, &mut ks)?;
             encode_entry_value(ctx, v_shape, v, &mut vs)?;
-            hm.insert(ks, vs);
+            hm.insert(map::SmallSlots::from_slice(&ks), map::SmallSlots::from_slice(&vs));
         }
         let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
         Some(map::JitMap::Multi {
@@ -3039,31 +3083,37 @@ fn decode_entry_value(
             match m {
                 map::JitMap::Host { entries, .. } => Some((Value::Map(entries.clone()), 1)),
                 map::JitMap::Scalar { entries: hm, .. } => {
-                    let mut entries = Vec::with_capacity(hm.len());
-                    for (k, v) in hm.iter() {
-                        let kv = decode_map_key(ctx, k_shape, &[*k])?;
-                        let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
-                        entries.push((kv, vv));
-                    }
-                    Some((Value::Map(entries.into()), 1))
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        hm.len(),
+                        hm.iter().map(|(k, v)| {
+                            let kv = decode_map_key(ctx, k_shape, &[*k])?;
+                            let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
                 }
                 map::JitMap::ScalarPersistent { entries: hm, .. } => {
-                    let mut entries = Vec::with_capacity(hm.len());
-                    for (k, v) in hm.iter() {
-                        let kv = decode_map_key(ctx, k_shape, &[*k])?;
-                        let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
-                        entries.push((kv, vv));
-                    }
-                    Some((Value::Map(entries.into()), 1))
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        hm.len(),
+                        hm.iter().map(|(k, v)| {
+                            let kv = decode_map_key(ctx, k_shape, &[*k])?;
+                            let (vv, _) = decode_entry_value(ctx, v_shape, &[*v])?;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
                 }
                 map::JitMap::Multi { entries: hm, .. } => {
-                    let mut entries = Vec::with_capacity(hm.len());
-                    for (k, v) in hm.iter() {
-                        let kv = decode_map_key(ctx, k_shape, k)?;
-                        let (vv, _) = decode_entry_value(ctx, v_shape, v)?;
-                        entries.push((kv, vv));
-                    }
-                    Some((Value::Map(entries.into()), 1))
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        hm.len(),
+                        hm.iter().map(|(k, v)| {
+                            let kv = decode_map_key(ctx, k_shape, k)?;
+                            let (vv, _) = decode_entry_value(ctx, v_shape, v)?;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
                 }
             }
         }
@@ -3078,7 +3128,7 @@ fn decode_entry_value(
             Some((Value::Record(out), cursor))
         }
         ValueShape::Option(inner) => {
-            let layout = ShapeLayout::of(shape)?;
+            let width = slot_count(shape)?;
             let tag = *slots.first()? as u8;
             let val = if tag == 0 {
                 Value::None
@@ -3086,10 +3136,10 @@ fn decode_entry_value(
                 let (v, _) = decode_entry_value(ctx, inner, &slots[1..])?;
                 Value::Some(Box::new(v))
             };
-            Some((val, layout.slots.len()))
+            Some((val, width))
         }
         ValueShape::Result(ok, err) => {
-            let layout = ShapeLayout::of(shape)?;
+            let width = slot_count(shape)?;
             let tag = *slots.first()? as u8;
             let val = if tag == 0 {
                 let (v, _) = decode_entry_value(ctx, ok, &slots[1..])?;
@@ -3098,17 +3148,17 @@ fn decode_entry_value(
                 let (v, _) = decode_entry_value(ctx, err, &slots[1..])?;
                 Value::Err(Box::new(v))
             };
-            Some((val, layout.slots.len()))
+            Some((val, width))
         }
         ValueShape::Enum { variants, .. } => {
-            let layout = ShapeLayout::of(shape)?;
+            let width = slot_count(shape)?;
             let tag = u32::try_from(*slots.first()?).ok()?;
             let (_, pshape) = variants.get(tag as usize)?;
             let payload = match pshape {
                 Some(ps) => Some(Box::new(decode_entry_value(ctx, ps, &slots[1..])?.0)),
                 None => None,
             };
-            Some((Value::Variant { tag, payload }, layout.slots.len()))
+            Some((Value::Variant { tag, payload }, width))
         }
         _ => decode_value(shape, slots),
     }
