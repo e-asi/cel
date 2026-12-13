@@ -763,6 +763,12 @@ impl HelperJit{
   self.cache.require_arc(seg_name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
 }
+pub(crate) struct DirectPureJit{
+ pub(crate) compiled:Arc<crate::cranelift_jit::CompiledProgram>,
+ pub(crate) seg_name:Arc<str>,
+ pub(crate) arg_count:usize,
+ pub(crate) has_output:bool,
+}
 pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
  helper_jits:HashMap<String,Arc<HelperJit>>,
@@ -771,6 +777,16 @@ pub struct Executable{
 }
 impl Executable{
  pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
+ pub(crate) fn direct_pure_acyclic_jit(&self,arg_count:usize,has_output:bool)->Option<DirectPureJit>{
+  if self.native_enabled(){return None;}
+  let hj=self.helper_jits.get(self.program.entry().name())?;
+  if hj.seg_meta.len()!=1{return None;}
+  if !matches!(hj.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete)){return None;}
+  let (meta,compiled)=hj.compiled_segment_arc(0)?;
+  if meta.kind!=HelperKind::Pure||!meta.acyclic||meta.has_print{return None;}
+  let seg_name:Arc<str>=hj.plan.segments()[0].function.name.as_str().into();
+  Some(DirectPureJit{compiled,seg_name,arg_count,has_output})
+ }
  pub(crate) fn is_inline_host_entry_eligible(&self)->bool{
   !self.native_enabled()
    &&self.helper_jits.get(self.program.entry().name()).is_some_and(|hj|{

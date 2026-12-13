@@ -42,12 +42,12 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>}
 impl Plan{
  pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
  pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
   let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),inline_host_handlers:BTreeSet::new(),leaves:Vec::new().into_boxed_slice()})
+  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),inline_host_handlers:BTreeSet::new(),leaves:Vec::new().into_boxed_slice(),pure_jits:Vec::new().into_boxed_slice()})
  }
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -107,7 +107,11 @@ impl Plan{
    f.shape,celc_mir::sum_layout::ValueShape::I64|celc_mir::sum_layout::ValueShape::U64|celc_mir::sum_layout::ValueShape::Bool
   ));
   let leaves:Box<[Option<local_leaf::Leaf>]>=contract.handlers.iter().map(|h|handlers.get(&h.id).and_then(|exe|local_leaf::Leaf::prepare(exe,h,&contract))).collect();
-  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves})
+  let pure_jits:Box<[Option<owned_async::DirectPureJit>]>=contract.handlers.iter().enumerate().map(|(idx,h)|{
+   if leaves[idx].is_some(){return None;}
+   handlers.get(&h.id).and_then(|exe|exe.direct_pure_acyclic_jit(h.arguments.len(),h.output.is_some()))
+  }).collect();
+  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,pure_jits})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  #[inline]
@@ -119,6 +123,10 @@ impl Plan{
  #[inline]
  fn leaf(&self,id:u32)->Option<&local_leaf::Leaf>{
   self.handler_index(id).and_then(|index|self.leaves.get(index)?.as_ref())
+ }
+ #[inline]
+ fn pure_jit(&self,id:u32)->Option<&owned_async::DirectPureJit>{
+  self.handler_index(id).and_then(|index|self.pure_jits.get(index)?.as_ref())
  }
  pub(crate) fn require_shell_compatible(&self,next:&Self)->Result<(),Fault>{
   if self.contract.directory_hash!=next.contract.directory_hash
@@ -902,10 +910,41 @@ impl Actor{
   budget:u32,
   reported_backend:&mut bool,
  )->Option<u64>{
-  let leaf=self.plan.leaf(handler_id)?;
+  if let Some(leaf)=self.plan.leaf(handler_id){
+   if self.hot_state.is_none(){
+    let signature=self.plan.signature(handler_id)?;
+    if signature.arguments.len()!=args.len(){return None;}
+    let (revision,original,_)=self.store.snapshot_release(&self.plan.contract).ok()?;
+    let WireValue::Record(fields)=original.as_ref() else{return None;};
+    let mut values=Vec::with_capacity(self.plan.contract.state.len());
+    for field in &self.plan.contract.state{
+     let raw=fields.get(&field.id)?;
+     values.push(decode_typed(&field.shape,raw).ok()?);
+    }
+    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+   }
+   let stats=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,self.options.as_ref())?;
+   self.last_stats=stats;
+   if *reported_backend{
+    if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
+    else{self.record_unreported_stats();}
+   }else{
+    self.record_unreported_stats();
+    *reported_backend=true;
+   }
+   if let Some((id,j))=&self.events{
+    if j.trace.is_enabled(){
+     j.trace.record(*id,"receive",Some(handler_id));
+     j.trace.record(*id,"complete",Some(handler_id));
+    }
+   }
+   return Some(stats.fuel_used.max(1));
+  }
+  let pj=self.plan.pure_jit(handler_id)?;
+  if pj.arg_count!=args.len()||budget<64{return None;}
+  let effective=self.options.as_ref();
+  if effective.shared.is_some()||effective.max_depth==0||effective.max_memory_bytes==0{return None;}
   if self.hot_state.is_none(){
-   let signature=self.plan.signature(handler_id)?;
-   if signature.arguments.len()!=args.len(){return None;}
    let (revision,original,_)=self.store.snapshot_release(&self.plan.contract).ok()?;
    let WireValue::Record(fields)=original.as_ref() else{return None;};
    let mut values=Vec::with_capacity(self.plan.contract.state.len());
@@ -915,7 +954,31 @@ impl Actor{
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
-  let stats=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,self.options.as_ref())?;
+  let jit_opts=crate::eval::Options{
+   max_depth:effective.max_depth,
+   max_memory_bytes:effective.max_memory_bytes,
+   max_output_bytes:effective.max_output_bytes,
+   cancel:effective.cancel.clone(),
+   deadline:effective.deadline,
+  };
+  let outcome=pj.compiled.run_with_host_split(
+   &pj.seg_name,&self.hot_state.as_ref().unwrap().values,args.as_slice(),
+   &jit_opts,None,false,Some(u64::from(budget)),
+   ||crate::eval::Outcome{
+    reply:None,output:Vec::new(),stats:crate::eval::Stats::default(),
+    error:Some(crate::eval::Error::InvalidPlan("direct pure jit fallback".into())),
+   },
+  )?;
+  if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
+  let Some(Value::Record(mut values))=outcome.reply else{return None;};
+  let state_len=self.plan.contract.state.len();
+  if pj.has_output&&!values.is_empty(){values.remove(0);}
+  if !pj.has_output&&state_len==0{values.clear();}
+  if values.len()!=state_len{return None;}
+  self.update_hot_values(values).ok()?;
+  let mut stats=outcome.stats;
+  stats.backend="cranelift-jit";
+  stats.jit_frames="native-stack";
   self.last_stats=stats;
   if *reported_backend{
    if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
