@@ -54,6 +54,29 @@ impl FlatText {
     }
 
     #[inline]
+    pub(crate) fn set_str(&mut self, s: &str) {
+        let b = s.as_bytes();
+        if b.len() <= 23 {
+            match self {
+                Self::Inline { len, bytes } => {
+                    bytes[..b.len()].copy_from_slice(b);
+                    *len = b.len() as u8;
+                }
+                Self::Heap(_) => {
+                    let mut bytes = [0u8; 23];
+                    bytes[..b.len()].copy_from_slice(b);
+                    *self = Self::Inline {
+                        len: b.len() as u8,
+                        bytes,
+                    };
+                }
+            }
+        } else {
+            *self = Self::Heap(Box::from(s));
+        }
+    }
+
+    #[inline]
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Inline { len, bytes } => {
@@ -189,7 +212,7 @@ impl FlatShapeWalk {
                 if tidx >= FLAT_MAX_TEXTS {
                     return None;
                 }
-                texts[tidx] = FlatText::from_str(s);
+                texts[tidx].set_str(s);
                 *texts_len = (tidx + 1) as u8;
                 words[slot_idx] = BORROWED_TEXT_TAG | (tidx as u64);
                 Some(())
@@ -203,7 +226,7 @@ impl FlatShapeWalk {
                     if tidx >= FLAT_MAX_TEXTS {
                         return None;
                     }
-                    texts[tidx] = FlatText::from_str(s);
+                    texts[tidx].set_str(s);
                     *texts_len = (tidx + 1) as u8;
                     words[slot_idx] = BORROWED_TEXT_TAG | (tidx as u64);
                 }

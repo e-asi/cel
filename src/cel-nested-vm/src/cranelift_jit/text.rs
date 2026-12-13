@@ -15,7 +15,8 @@ const IMMUTABLE_TEXT_TAGS: u64 = CONST_TEXT_TAG | BORROWED_TEXT_TAG;
 #[inline]
 pub(super) fn resolve_borrowed<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a str> {
     let idx = (handle & !BORROWED_TEXT_TAG) as usize;
-    let &(ptr, len) = ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?;
+    let bt = *ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?;
+    let (ptr, len) = (bt.ptr, bt.len);
     if len == 0 {
         return Some("");
     }
@@ -47,7 +48,7 @@ pub(super) fn resolve_len_and_cap(ctx: &JitContext<'_>, handle: u64) -> Option<(
     }
     if (handle & BORROWED_TEXT_TAG) != 0 {
         let idx = (handle & !BORROWED_TEXT_TAG) as usize;
-        let &(_, len) = ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?;
+        let len = ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?.len;
         return Some((len, len));
     }
     resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
@@ -177,8 +178,8 @@ pub(super) extern "C" fn jit_text_concat(
             ctx.texts.get_mut(idx).zip(pool.and_then(|p| p.get((right & !CONST_TEXT_TAG) as usize)).map(String::as_str))
         } else if right & BORROWED_TEXT_TAG != 0 {
             let bidx = (right & !BORROWED_TEXT_TAG) as usize;
-            let borrowed = ctx.borrowed_texts.get(..ctx.borrowed_texts_len).and_then(|s| s.get(bidx)).copied().map(|(ptr, len)| {
-                if len == 0 { "" } else { unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) } }
+            let borrowed = ctx.borrowed_texts.get(..ctx.borrowed_texts_len).and_then(|s| s.get(bidx)).copied().map(|bt| {
+                if bt.len == 0 { "" } else { unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bt.ptr, bt.len)) } }
             });
             ctx.texts.get_mut(idx).zip(borrowed)
         } else {

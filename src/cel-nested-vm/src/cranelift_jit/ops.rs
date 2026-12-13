@@ -1,7 +1,7 @@
 //! Instruction-level Cranelift IR lowering for pure scalar/struct/sum MIR ops.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, MemFlags, Value as ClifVal};
+use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, InstructionData, MemFlags, Opcode, Value as ClifVal, ValueDef};
 use cranelift_frontend::FunctionBuilder;
 use celc_mir::nested::{Binary, Function, Op, Reg, TextQuery, Unary};
 use celc_mir::sum_layout::{FloatKind, Value, ValueShape};
@@ -10,10 +10,10 @@ use celc_parser::narrow::NarrowInt;
 use celc_parser::wide::WideInt;
 
 use super::lower::{load_slot, store_slot, store_slots, RuntimeHelperRefs};
-use super::text::CONST_TEXT_TAG;
+use super::text::{BORROWED_TEXT_TAG, CONST_TEXT_TAG};
 use super::{
     encode_value, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
-    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_FAULT, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_VEC_CAPS_PTR, OFF_VEC_HEADERS_PTR,
+    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_FAULT, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_VEC_CAPS_PTR, OFF_VEC_HEADERS_PTR,
     OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
     WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
     WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
@@ -1374,7 +1374,7 @@ fn lower_single_op(
                 return Ok(Some((*dest, vec![eq])));
             }
             if matches!(shape, ValueShape::Text | ValueShape::HeapText) {
-                let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], helpers);
+                let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], const_texts, helpers);
                 return Ok(Some((*dest, vec![eq])));
             }
             let eq = lower_equal(builder, ctx_ptr, helpers, fault_block, shape, &regs[left.0], &regs[right.0]);
@@ -1415,7 +1415,7 @@ fn lower_single_op(
         Op::Binary { dest, op, left, right } => {
             let shape = &func.kinds[left.0];
             if matches!(shape, ValueShape::Text | ValueShape::HeapText) && *op == Binary::NotEqual {
-                let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], helpers);
+                let eq = emit_text_eq_fast(builder, ctx_ptr, regs[left.0][0], regs[right.0][0], const_texts, helpers);
                 let ne = builder.ins().bxor_imm(eq, 1);
                 return Ok(Some((*dest, vec![ne])));
             }
@@ -1504,7 +1504,7 @@ fn lower_equal(
     }
     match shape {
         ValueShape::Text | ValueShape::HeapText => {
-            emit_text_eq_fast(builder, ctx_ptr, lhs[0], rhs[0], helpers)
+            emit_text_eq_fast(builder, ctx_ptr, lhs[0], rhs[0], &[], helpers)
         }
         ValueShape::Binary => {
             let call = helpers.call_binary_eq(builder, &[ctx_ptr, lhs[0], rhs[0]]);
@@ -2234,11 +2234,98 @@ fn emit_text_clone_fast(
     builder.block_params(done_blk)[0]
 }
 
+fn const_text_literal<'a>(
+    builder: &FunctionBuilder,
+    val: ClifVal,
+    const_texts: &'a [String],
+) -> Option<&'a [u8]> {
+    if let ValueDef::Result(inst, 0) = builder.func.dfg.value_def(val) {
+        if let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = builder.func.dfg.insts[inst] {
+            let bits = imm.bits() as u64;
+            if (bits & CONST_TEXT_TAG) != 0 {
+                let idx = (bits & !CONST_TEXT_TAG) as usize;
+                return const_texts.get(idx).map(String::as_bytes);
+            }
+        }
+    }
+    None
+}
+
+fn emit_inline_bytes_eq(builder: &mut FunctionBuilder, ptr: ClifVal, lit: &[u8]) -> ClifVal {
+    let n = lit.len();
+    match n {
+        0 => builder.ins().iconst(types::I8, 1),
+        1 => {
+            let b = builder.ins().load(types::I8, MemFlags::trusted(), ptr, 0);
+            builder.ins().icmp_imm(IntCC::Equal, b, i64::from(lit[0]))
+        }
+        2 => {
+            let w = builder.ins().load(types::I16, MemFlags::trusted(), ptr, 0);
+            let c = u16::from_ne_bytes([lit[0], lit[1]]);
+            builder.ins().icmp_imm(IntCC::Equal, w, i64::from(c))
+        }
+        3 => {
+            let w0 = builder.ins().load(types::I16, MemFlags::trusted(), ptr, 0);
+            let c0 = u16::from_ne_bytes([lit[0], lit[1]]);
+            let e0 = builder.ins().icmp_imm(IntCC::Equal, w0, i64::from(c0));
+            let b2 = builder.ins().load(types::I8, MemFlags::trusted(), ptr, 2);
+            let e1 = builder.ins().icmp_imm(IntCC::Equal, b2, i64::from(lit[2]));
+            builder.ins().band(e0, e1)
+        }
+        4 => {
+            let w = builder.ins().load(types::I32, MemFlags::trusted(), ptr, 0);
+            let c = u32::from_ne_bytes(lit[0..4].try_into().unwrap());
+            builder.ins().icmp_imm(IntCC::Equal, w, i64::from(c))
+        }
+        5..=7 => {
+            let w0 = builder.ins().load(types::I32, MemFlags::trusted(), ptr, 0);
+            let w1 = builder.ins().load(types::I32, MemFlags::trusted(), ptr, (n - 4) as i32);
+            let c0 = builder.ins().iconst(types::I32, i64::from(u32::from_ne_bytes(lit[0..4].try_into().unwrap())));
+            let c1 = builder.ins().iconst(types::I32, i64::from(u32::from_ne_bytes(lit[n - 4..n].try_into().unwrap())));
+            let d0 = builder.ins().bxor(w0, c0);
+            let d1 = builder.ins().bxor(w1, c1);
+            let diff = builder.ins().bor(d0, d1);
+            builder.ins().icmp_imm(IntCC::Equal, diff, 0)
+        }
+        8 => {
+            let w = builder.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+            let c = builder.ins().iconst(types::I64, u64::from_ne_bytes(lit[0..8].try_into().unwrap()) as i64);
+            builder.ins().icmp(IntCC::Equal, w, c)
+        }
+        9..=16 => {
+            let w0 = builder.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+            let w1 = builder.ins().load(types::I64, MemFlags::trusted(), ptr, (n - 8) as i32);
+            let c0 = builder.ins().iconst(types::I64, u64::from_ne_bytes(lit[0..8].try_into().unwrap()) as i64);
+            let c1 = builder.ins().iconst(types::I64, u64::from_ne_bytes(lit[n - 8..n].try_into().unwrap()) as i64);
+            let d0 = builder.ins().bxor(w0, c0);
+            let d1 = builder.ins().bxor(w1, c1);
+            let diff = builder.ins().bor(d0, d1);
+            builder.ins().icmp_imm(IntCC::Equal, diff, 0)
+        }
+        17..=24 => {
+            let w0 = builder.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+            let w1 = builder.ins().load(types::I64, MemFlags::trusted(), ptr, 8);
+            let w2 = builder.ins().load(types::I64, MemFlags::trusted(), ptr, (n - 8) as i32);
+            let c0 = builder.ins().iconst(types::I64, u64::from_ne_bytes(lit[0..8].try_into().unwrap()) as i64);
+            let c1 = builder.ins().iconst(types::I64, u64::from_ne_bytes(lit[8..16].try_into().unwrap()) as i64);
+            let c2 = builder.ins().iconst(types::I64, u64::from_ne_bytes(lit[n - 8..n].try_into().unwrap()) as i64);
+            let d0 = builder.ins().bxor(w0, c0);
+            let d1 = builder.ins().bxor(w1, c1);
+            let d2 = builder.ins().bxor(w2, c2);
+            let d01 = builder.ins().bor(d0, d1);
+            let diff = builder.ins().bor(d01, d2);
+            builder.ins().icmp_imm(IntCC::Equal, diff, 0)
+        }
+        _ => unreachable!("lit.len() <= 24 checked by caller"),
+    }
+}
+
 fn emit_text_eq_fast(
     builder: &mut FunctionBuilder,
     ctx_ptr: ClifVal,
     lhs: ClifVal,
     rhs: ClifVal,
+    const_texts: &[String],
     helpers: &mut RuntimeHelperRefs<'_>,
 ) -> ClifVal {
     // Const texts are globally deduplicated per CompiledProgram:
@@ -2248,11 +2335,58 @@ fn emit_text_eq_fast(
     let both_bits = builder.ins().band(lhs, rhs);
     let both_const = builder.ins().icmp_imm(IntCC::SignedLessThan, both_bits, 0);
     let fast = builder.ins().bor(same, both_const);
-    let slow_blk = builder.create_block();
+
+    // Inline zero-C-call fast path when comparing a borrowed message text against a short const literal.
+    let borrowed_lit = if let Some(lit) = const_text_literal(builder, rhs, const_texts).filter(|b| b.len() <= 24) {
+        Some((lhs, lit))
+    } else if let Some(lit) = const_text_literal(builder, lhs, const_texts).filter(|b| b.len() <= 24) {
+        Some((rhs, lit))
+    } else {
+        None
+    };
+
     let done_blk = builder.create_block();
-    builder.set_cold_block(slow_blk);
     builder.append_block_param(done_blk, types::I8);
-    builder.ins().brif(fast, done_blk, &[same], slow_blk, &[]);
+    let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+
+    if let Some((other, lit)) = borrowed_lit {
+        let check_borrowed_blk = builder.create_block();
+        let cmp_len_blk = builder.create_block();
+        let cmp_bytes_blk = builder.create_block();
+        builder.ins().brif(fast, done_blk, &[same], check_borrowed_blk, &[]);
+
+        builder.switch_to_block(check_borrowed_blk);
+        builder.seal_block(check_borrowed_blk);
+        let tag_bits = builder.ins().ushr_imm(other, 62);
+        let is_borrowed = builder.ins().icmp_imm(IntCC::Equal, tag_bits, 1);
+        let tag_mask = builder.ins().iconst(types::I64, BORROWED_TEXT_TAG as i64);
+        let idx = builder.ins().bxor(other, tag_mask);
+        let blen = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_BORROWED_TEXTS_LEN);
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, blen);
+        let ok = builder.ins().band(is_borrowed, in_bounds);
+        builder.ins().brif(ok, cmp_len_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(cmp_len_blk);
+        builder.seal_block(cmp_len_blk);
+        let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+        let base_off = builder.ins().iadd_imm(ctx_ptr, i64::from(OFF_BORROWED_TEXTS));
+        let entry_off = builder.ins().ishl_imm(idx, 4);
+        let entry_addr = builder.ins().iadd(base_off, entry_off);
+        let str_len = builder.ins().load(types::I64, MemFlags::trusted(), entry_addr, 8);
+        let len_eq = builder.ins().icmp_imm(IntCC::Equal, str_len, lit.len() as i64);
+        let zero8 = builder.ins().iconst(types::I8, 0);
+        builder.ins().brif(len_eq, cmp_bytes_blk, &[], done_blk, &[zero8]);
+
+        builder.switch_to_block(cmp_bytes_blk);
+        builder.seal_block(cmp_bytes_blk);
+        let str_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), entry_addr, 0);
+        let eq = emit_inline_bytes_eq(builder, str_ptr, lit);
+        builder.ins().jump(done_blk, &[eq]);
+    } else {
+        builder.ins().brif(fast, done_blk, &[same], slow_blk, &[]);
+    }
+
     builder.switch_to_block(slow_blk);
     builder.seal_block(slow_blk);
     let call = helpers.call_text_eq(builder, &[ctx_ptr, lhs, rhs]);

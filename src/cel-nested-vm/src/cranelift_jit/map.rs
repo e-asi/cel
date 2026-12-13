@@ -1547,7 +1547,7 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
         }
         KeySource::Text(handle) if (handle & super::text::BORROWED_TEXT_TAG) != 0 => {
             let bidx = (handle & !super::text::BORROWED_TEXT_TAG) as usize;
-            let Some(&(ptr, len)) = ctx.borrowed_texts.get(..ctx.borrowed_texts_len).and_then(|s| s.get(bidx)) else {
+            let Some(&super::BorrowedText { ptr, len }) = ctx.borrowed_texts.get(..ctx.borrowed_texts_len).and_then(|s| s.get(bidx)) else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return None;
             };

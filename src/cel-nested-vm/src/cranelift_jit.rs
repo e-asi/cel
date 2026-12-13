@@ -180,7 +180,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) scratch_bin_handles: [u64; 2],
     clone_plans: *const Vec<ClonePlan>,
     pub texts: Vec<String>,
-    pub(in crate::cranelift_jit) borrowed_texts: [(*const u8, usize); 8],
+    pub(in crate::cranelift_jit) borrowed_texts: [BorrowedText; 8],
     pub(in crate::cranelift_jit) borrowed_texts_len: usize,
     pub(in crate::cranelift_jit) allow_borrowed_entry_texts: bool,
     pub(in crate::cranelift_jit) text_fast_handle: u64,
@@ -343,6 +343,22 @@ pub(super) const OFF_TEXT_FAST_HANDLE: i32 = offset_of!(JitContext, text_fast_ha
 pub(super) const OFF_TEXT_FAST_PTR: i32 = offset_of!(JitContext, text_fast_ptr) as i32;
 pub(super) const OFF_TEXT_FAST_LEN: i32 = offset_of!(JitContext, text_fast_len) as i32;
 pub(super) const OFF_TEXT_FAST_CAP: i32 = offset_of!(JitContext, text_fast_cap) as i32;
+pub(super) const OFF_BORROWED_TEXTS: i32 = offset_of!(JitContext, borrowed_texts) as i32;
+pub(super) const OFF_BORROWED_TEXTS_LEN: i32 = offset_of!(JitContext, borrowed_texts_len) as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(in crate::cranelift_jit) struct BorrowedText {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl BorrowedText {
+    pub(in crate::cranelift_jit) const EMPTY: Self = Self {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+}
 
 pub(super) const WIDE_OP_ADD: u32 = 0;
 pub(super) const WIDE_OP_SUB: u32 = 1;
@@ -2618,7 +2634,7 @@ impl CompiledProgram {
             scratch_bin_handles: [u64::MAX, u64::MAX],
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
-            borrowed_texts: [(std::ptr::null(), 0usize); 8],
+            borrowed_texts: [BorrowedText::EMPTY; 8],
             borrowed_texts_len: 0,
             allow_borrowed_entry_texts: false,
             text_fast_handle: u64::MAX,
@@ -2686,7 +2702,7 @@ impl CompiledProgram {
             let tlen = current.texts_len as usize;
             for i in 0..tlen {
                 let s = current.texts[i].as_str();
-                ctx.borrowed_texts[i] = (s.as_ptr(), s.len());
+                ctx.borrowed_texts[i] = BorrowedText { ptr: s.as_ptr(), len: s.len() };
             }
             ctx.borrowed_texts_len = tlen;
             ctx.heap_bytes = base_heap_bytes;
@@ -3282,7 +3298,7 @@ impl CompiledProgram {
             scratch_bin_handles: [u64::MAX, u64::MAX],
             clone_plans: &self.clone_plans,
             texts: Vec::new(),
-            borrowed_texts: [(std::ptr::null(), 0); 8],
+            borrowed_texts: [BorrowedText::EMPTY; 8],
             borrowed_texts_len: 0,
             allow_borrowed_entry_texts: false,
             text_fast_handle: u64::MAX,
@@ -3626,7 +3642,7 @@ fn encode_entry_value(
             if !map::check_mem(ctx, s.len()) { return None; }
             if ctx.allow_borrowed_entry_texts && ctx.borrowed_texts_len < ctx.borrowed_texts.len() {
                 let idx = ctx.borrowed_texts_len;
-                ctx.borrowed_texts[idx] = (s.as_ptr(), s.len());
+                ctx.borrowed_texts[idx] = BorrowedText { ptr: s.as_ptr(), len: s.len() };
                 ctx.borrowed_texts_len = idx + 1;
                 out.push(text::BORROWED_TEXT_TAG | (idx as u64));
                 return Some(());
