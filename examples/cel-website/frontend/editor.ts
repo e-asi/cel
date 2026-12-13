@@ -73,7 +73,7 @@
     <button class="ce-edge" type="button" aria-controls="ce-drawer"><span aria-hidden="true">‹/›</span><span data-label="title"></span></button>
     <div class="ce-backdrop" aria-hidden="true" hidden></div>
     <aside id="ce-drawer" aria-labelledby="ce-heading" hidden>
-      <header class="ce-head"><h2 id="ce-heading" data-label="title"></h2><button type="button" class="ce-hide" data-aria="close"><span aria-hidden="true">×</span></button></header>
+      <header class="ce-head"><h2 id="ce-heading" data-label="title"></h2><button type="button" class="ce-hide" data-aria="close" data-title="close"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3l5 5-5 5"/></svg></button></header>
       <div class="ce-controls">
         <label><span data-label="file"></span><select id="ce-files"></select></label>
         <label><span data-label="mode"></span><select id="ce-mode"><option value="program" data-label="program"></option><option value="snippet" data-label="snippet"></option></select></label>
@@ -320,6 +320,7 @@
   function render() {
     root.querySelectorAll<HTMLElement>('[data-label]').forEach(node => { node.textContent = t(node.dataset.label as Label); });
     root.querySelectorAll<HTMLElement>('[data-aria]').forEach(node => { node.setAttribute('aria-label', t(node.dataset.aria as Label)); });
+    root.querySelectorAll<HTMLElement>('[data-title]').forEach(node => { node.title = t(node.dataset.title as Label); });
     edge.setAttribute('aria-label', t('open'));
     edge.setAttribute('aria-expanded', String(state.open));
     syncDrawer();

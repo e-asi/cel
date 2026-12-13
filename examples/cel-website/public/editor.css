@@ -31,8 +31,16 @@ body.ce-modal-open { overflow: hidden; }
 .ce-head, .ce-runbar, .ce-output-head { display: flex; align-items: center; justify-content: space-between; }
 .ce-head { padding: 14px 20px; min-height: 64px; border-bottom: 1px solid var(--line); flex: none; }
 #ce-heading { font-size: 19px; margin: 0; font-weight: 650; letter-spacing: -.035em; }
-.ce-hide { height: 34px; width: 34px; font-size: 24px !important; line-height: 1; border: 1px solid var(--edge); border-radius: 50%; background: transparent; color: inherit; }
-.ce-hide:hover { background: var(--surface); border-color: var(--accent); }
+.ce-hide {
+  position: fixed; top: 50%; right: var(--ce-width); transform: translateY(-50%); z-index: 61;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 64px; padding: 0;
+  border: 1px solid var(--edge); border-right: 0; border-radius: 8px 0 0 8px;
+  background: var(--panel); color: var(--muted);
+  box-shadow: -4px 0 16px #02051066;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.ce-hide:hover { background: var(--surface); color: var(--accent); border-color: var(--accent); }
 .ce-controls { display: grid; grid-template-columns: minmax(0,1fr) minmax(0, .68fr); gap: 12px; padding: 14px 18px; }
 .ce-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 550; color: var(--muted); }
 .ce-controls select { min-width: 0; width: 100%; border: 1px solid var(--edge); background: var(--code); border-radius: 4px; color: var(--ink); padding: 6px; }
@@ -74,12 +82,17 @@ body.ce-modal-open { overflow: hidden; }
 @media (max-width: 1099px) {
   #ce-drawer { height: var(--ce-height, 100dvh); }
   .ce-head { min-height: 56px; padding-block: 5px; }
-  .ce-hide { height: 44px; width: 44px; }
+  .ce-hide { width: 32px; height: 68px; }
 }
 @media (max-width: 660px) {
   #ce-drawer { width: 100%; }
   .ce-edge { top: auto; bottom: max(16px, env(safe-area-inset-bottom)); min-height: 44px; padding: 9px 12px; writing-mode: horizontal-tb; }
   .ce-head { padding-top: max(5px, env(safe-area-inset-top)); }
+  .ce-hide {
+    position: static; transform: none; width: 44px; height: 44px;
+    border: 1px solid var(--edge); border-radius: 50%;
+    background: transparent; color: inherit; box-shadow: none;
+  }
   .ce-controls { padding-block: 9px 12px; }
   #cel-editor .ce-controls select { min-height: 44px; font-size: 16px; }
   .ce-code { --ce-codefont: 16px/24px var(--mono, Consolas, monospace); }

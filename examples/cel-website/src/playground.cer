@@ -4,36 +4,62 @@ import std.http;
 import std.http_client;
 import std.binary;
 import std.json;
+import std.lists;
 import std.string;
-export [submit/5].
+export [submit/5, run_api/4].
 
-forward(socket: u64, runner_url: String, body: Binary): Result<u64, String> ->
-    data = case binary:to_utf8(body) of
-        Ok(text) -> case json:parse(text) of
-            Ok(parsed) -> parsed;
-            Err(_) -> { return web_reply:send_problem(socket, 400, "请求正文须为 JSON。"); }
-        end;
-        Err(_) -> { return web_reply:send_problem(socket, 400, "源码须使用 UTF-8 编码。"); }
-    end,
-    source = json:as_str(json:get(clone(data), "source") ?? json:null()) ?? "",
-    mode = json:as_str(json:get(data, "mode") ?? json:null()) ?? "",
-    if string:is_empty(clone(source)) -> return web_reply:send_problem(socket, 400, "请先输入源码。"); end,
-    if string:length(clone(source)) > 32768 -> return web_reply:send_problem(socket, 413, "源码上限为 32 KiB。"); end,
-    if mode != "program" andalso mode != "snippet" -> return web_reply:send_problem(socket, 400, "未知运行模式。"); end,
-    payload = json:object(#{"source" => json:str(source), "mode" => json:str(mode)}),
-    request_body = binary:from_utf8(json:stringify(payload)),
-    case http_client:request("POST", runner_url, web_reply:headers("application/json"), request_body) of
-        Ok(response) ->
-            status = json:as_u64(json:get(response.head, "status") ?? json:null()) ?? 502,
-            web_reply:send_response(socket, status, "application/json; charset=utf-8", response.body);
-        Err(_) -> web_reply:send_problem(socket, 503, "运行服务暂不可用，请稍后重试。")
+problem_json(message: String): Binary ->
+    diagnostic = json:object(#{
+        "stage" => json:str("website"),
+        "code" => json:str("E_WEBSITE"),
+        "message" => json:str(message)
+    }),
+    issues = lists:duplicate(1, diagnostic),
+    error = json:object(#{"ok" => json:bool(false), "diagnostics" => json:array(issues)}),
+    binary:from_utf8(json:stringify(error)).
+
+forward_api(runner_url: String, body: Binary): {u64, String, Binary} ->
+    case binary:to_utf8(body) of
+        Err(_) -> {400, "application/json; charset=utf-8", problem_json("源码须使用 UTF-8 编码。")};
+        Ok(text) ->
+            case json:parse(text) of
+                Err(_) -> {400, "application/json; charset=utf-8", problem_json("请求正文须为 JSON。")};
+                Ok(data) ->
+                    source = json:as_str(json:get(clone(data), "source") ?? json:null()) ?? "",
+                    mode = json:as_str(json:get(clone(data), "mode") ?? json:null()) ?? "",
+                    if string:is_empty(clone(source)) ->
+                        {400, "application/json; charset=utf-8", problem_json("请先输入源码。")};
+                       string:length(clone(source)) > 32768 ->
+                        {413, "application/json; charset=utf-8", problem_json("源码上限为 32 KiB。")};
+                       mode != "program" andalso mode != "snippet" ->
+                        {400, "application/json; charset=utf-8", problem_json("未知运行模式。")};
+                       _ ->
+                        payload = json:object(#{"source" => json:str(source), "mode" => json:str(mode)}),
+                        request_body = binary:from_utf8(json:stringify(payload)),
+                        case http_client:request("POST", runner_url, web_reply:headers("application/json"), request_body) of
+                            Ok(response) ->
+                                status = json:as_u64(json:get(response.head, "status") ?? json:null()) ?? 502,
+                                {status, "application/json; charset=utf-8", response.body};
+                            Err(_) ->
+                                {503, "application/json; charset=utf-8", problem_json("运行服务暂不可用，请稍后重试。")}
+                        end
+                    end
+            end
+    end.
+
+run_api(runner_url: String, method: String, content_type: String, body: Binary): {u64, String, Binary} ->
+    if method != "POST" ->
+        {405, "application/json; charset=utf-8", problem_json("请使用 POST 提交代码。")};
+       _ ->
+        media_type = string:split(content_type, ";")[0],
+        if string:lower_ascii(string:trim(media_type)) != "application/json" ->
+            {415, "application/json; charset=utf-8", problem_json("请使用 application/json 提交源码。")};
+           _ ->
+            forward_api(runner_url, body)
+        end
     end.
 
 submit(socket: u64, runner_url: String, method: String, head: Json, body: Binary): Result<u64, String> ->
-    if method != "POST" -> return web_reply:send_problem(socket, 405, "请使用 POST 提交代码。"); end,
     content_type = http:header(head, "content-type") ?? "",
-    media_type = string:split(content_type, ";")[0],
-    if string:lower_ascii(string:trim(media_type)) != "application/json" ->
-        return web_reply:send_problem(socket, 415, "请使用 application/json 提交源码。");
-    end,
-    forward(socket, runner_url, body).
+    {status, mime, reply_body} = run_api(runner_url, method, content_type, body),
+    web_reply:send_response(socket, status, mime, reply_body).
