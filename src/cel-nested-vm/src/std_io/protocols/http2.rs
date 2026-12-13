@@ -15,6 +15,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const MAX_STREAMS: u32 = 1024;
 const HEAD_LIMIT: u32 = 256 * 1024;
 const MAX_FRAME: usize = 16 * 1024;
+const SEND_BUFFER: usize = 512 * 1024;
 
 fn error(e: impl Display) -> String {
     e.to_string()
@@ -57,7 +58,7 @@ impl Listener {
         let mut connection = server::Builder::new()
             .max_header_list_size(HEAD_LIMIT)
             .max_concurrent_streams(MAX_STREAMS)
-            .max_send_buffer_size(MAX_FRAME)
+            .max_send_buffer_size(SEND_BUFFER)
             .handshake::<_, Bytes>(transport)
             .await
             .map_err(error)?;
@@ -142,7 +143,7 @@ impl Client {
         };
         let (sender, connection) = client::Builder::new()
             .max_header_list_size(HEAD_LIMIT)
-            .max_send_buffer_size(MAX_FRAME)
+            .max_send_buffer_size(SEND_BUFFER)
             .enable_push(false)
             .handshake::<_, Bytes>(transport)
             .await

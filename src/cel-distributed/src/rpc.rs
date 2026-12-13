@@ -29,9 +29,9 @@ pub use credit::{CreditConfig,BatchConfig};
 pub use crate::transport::reactor::Stats as ReactorStats;
 use wire::{Packet,Kind};
 pub const MAX_BODY:usize=wire::MAX_BODY;
-const BYTE_BUDGET:usize=8*1024*1024;
+const BYTE_BUDGET:usize=64*1024*1024;
 const DEFAULT_CALL_RESERVE:usize=4*1024;
-const CAPACITY:usize=128;
+const CAPACITY:usize=4096;
 // Reserve a bounded ingress slot for each advertised request frame.
 // The independent 8MiB payload budget is unchanged.
 fn incoming_capacity(config:&CreditConfig,peers:usize)->usize{(config.frames as usize).saturating_mul(peers).max(1)}

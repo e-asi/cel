@@ -46,8 +46,11 @@ pub struct Config{
  /// Maximum number of concurrent queued writes per socket behind an active write.
  pub max_queued_writes:usize,
 }
+pub(super) fn default_io_workers()->usize{
+ std::thread::available_parallelism().map(usize::from).unwrap_or(2).max(2)
+}
 impl Default for Config{
- fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,file_workers:2,
+ fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,file_workers:default_io_workers(),
   max_bytes:sockets::MAX_BYTES,
   max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES}}
 }
@@ -126,7 +129,7 @@ struct Shared{
  abandoned:Mutex<Vec<u64>>,retiring:Mutex<Vec<(u64,Arc<AtomicBool>)>>,sockets:AtomicUsize,
 }
 struct Reservation{shared:Arc<Shared>,bytes:usize,actor:u64,business:bool}
-impl Drop for Reservation{fn drop(&mut self){let mut budget=lock(&self.shared.budget);budget.inflight-=1;if self.business{budget.business-=1;}budget.bytes-=self.bytes;if let Some(count)=budget.actors.get_mut(&self.actor){*count-=1;if *count==0{budget.actors.remove(&self.actor);}}}}
+impl Drop for Reservation{fn drop(&mut self){let mut budget=lock(&self.shared.budget);budget.inflight-=1;if self.business{budget.business-=1;}budget.bytes=budget.bytes.saturating_sub(self.bytes);if let Some(count)=budget.actors.get_mut(&self.actor){*count-=1;if *count==0{budget.actors.remove(&self.actor);}}}}
 #[derive(Clone)]
 struct Permit{shared:Arc<Shared>,_reservation:Arc<Reservation>}
 struct Job{effect:Effect,permit:Permit,socket_handle:Option<u64>,target:Option<Weak<ScheduledActor>>,deadline:Instant,unbounded_accept:bool}
@@ -606,7 +609,7 @@ fn run(shared:Arc<Shared>,receiver:Receiver<Job>,mut sockets:sockets::Reactor,qu
     let state=Arc::clone(&shared);let completed=sender.clone();let permit=job.permit.clone();
     let selected=if callee==builtins::DNS_RESOLVE{
      if dns.is_none(){
-      match EffectExecutor::unbounded(2){
+      match EffectExecutor::unbounded(shared.config.file_workers){
        Ok(exec)=>dns=Some(exec),
        Err(error)=>{if let Some(reply)=complete(job,Err(error.into())){replies.push_back(reply);}continue;}
       }

@@ -10,7 +10,7 @@ const DIRECTORY: [u8; 32] = *b"cel.pg.membership.directory.v001";
 const TYPE: u128 = u128::from_be_bytes(*b"cel.pg.directory");
 const PAGE: usize = 24;
 const JOURNAL: usize = 4096;
-const REPLY_LIMIT: usize = 256 * 1024;
+const REPLY_LIMIT: usize = MAX_BODY;
 type Key = (String, u64);
 type Rows = BTreeMap<Key, u64>;
 

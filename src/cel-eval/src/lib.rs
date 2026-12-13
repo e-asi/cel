@@ -140,12 +140,12 @@ type Result<T>=std::result::Result<T,Vec<Diagnostic>>;
 
 fn source_tokens(source:&str)->Result<Vec<celc_lexer::Token>>{
  if source.len()>MAX_SOURCE_BYTES{
-  return Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT","dynamic source exceeds 64 KiB")]);
+  return Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT",format!("dynamic source exceeds {} bytes",MAX_SOURCE_BYTES))]);
  }
  let tokens=celc_lexer::tokenize(source).map_err(|errors|errors.into_iter().map(|error|
   Diagnostic::source("lex","E_LEX",error.message,source,error.span)).collect::<Vec<_>>())?;
  if tokens.len()>MAX_SOURCE_TOKENS{
-  return Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT","dynamic source exceeds 4096 tokens")]);
+  return Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT",format!("dynamic source exceeds {} tokens",MAX_SOURCE_TOKENS))]);
  }
  Ok(tokens)
 }

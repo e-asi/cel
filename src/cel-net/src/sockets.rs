@@ -21,7 +21,7 @@ pub const MAX_BYTES:usize=u32::MAX as usize;
 /// Bound the number of Packet4 messages in a single socket operation.
 pub const MAX_FRAMES:usize=128;
 /// Default bound for queued concurrent writes waiting behind an active socket write.
-pub const DEFAULT_MAX_QUEUED_WRITES:usize=64;
+pub const DEFAULT_MAX_QUEUED_WRITES:usize=1024;
 static NEXT_HANDLE:AtomicU64=AtomicU64::new(1);
 fn invalid(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidInput,message)}
 fn closed()->io::Error{io::Error::new(io::ErrorKind::Interrupted,"socket closed or operation cancelled")}

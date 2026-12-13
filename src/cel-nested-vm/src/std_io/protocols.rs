@@ -205,7 +205,7 @@ impl Driver {
         }
         if self.runtime.is_none() {
             match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(default_io_workers())
                 .enable_all()
                 .thread_name("cel-protocol")
                 .build()

@@ -30,9 +30,9 @@ fn transport() -> Arc<TransportConfig> {
     transport
         .max_concurrent_bidi_streams(MAX_STREAMS.into())
         .max_concurrent_uni_streams(8u32.into())
-        .stream_receive_window((128 * 1024u32).into())
-        .receive_window((1024 * 1024u32).into())
-        .send_window(1024 * 1024)
+        .stream_receive_window((1024 * 1024u32).into())
+        .receive_window((8 * 1024 * 1024u32).into())
+        .send_window(8 * 1024 * 1024)
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0);
     Arc::new(transport)
@@ -52,8 +52,8 @@ fn listen(address: SocketAddr, cert: &str, key: &str) -> Result<Listener> {
     let crypto = QuicServerConfig::try_from(tls).map_err(error)?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     cfg.transport_config(transport())
-        .max_incoming(32)
-        .incoming_buffer_size_total(1024 * 1024);
+        .max_incoming(4096)
+        .incoming_buffer_size_total(32 * 1024 * 1024);
     Ok(Listener(Endpoint::server(cfg, address).map_err(error)?))
 }
 
