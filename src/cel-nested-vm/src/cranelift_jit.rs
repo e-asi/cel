@@ -56,6 +56,8 @@ mod stack;
 mod lower;
 pub(crate) use lower::inline_scalar_leaf;
 mod fuel_register;
+#[path = "cranelift_jit/flat_msg.rs"]
+pub(crate) mod flat_msg;
 #[path = "cranelift_jit/map.rs"]
 mod map;
 #[path = "cranelift_jit/ops.rs"]
@@ -243,8 +245,8 @@ impl Drop for JitContext<'_> {
         if self.vecs.capacity() > 0 || self.recycled_vec.is_some() {
             vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.vec_caps, &mut self.recycled_vec);
         }
-        if self.maps.capacity() > 0 {
-            map::recycle_maps(&mut self.maps, &mut self.map_scalar_headers);
+        if self.maps.capacity() > 0 || self.recycled_multi_map.is_some() {
+            map::recycle_maps(&mut self.maps, &mut self.map_scalar_headers, &mut self.recycled_multi_map);
         }
     }
 }
@@ -1674,6 +1676,7 @@ struct HostMapParam {
     key_slots: usize,
     val_slots: usize,
     max_len: usize,
+    val_clone_plan: Option<Arc<ClonePlan>>,
 }
 
 struct VecParamMeta {
@@ -1704,6 +1707,7 @@ impl EntryParams<'_> {
 struct EntryInfo {
     trampoline: EntryTrampoline,
     param_shapes: Vec<ValueShape>,
+    param_shape_hashes: Vec<u64>,
     param_host_maps: Vec<Option<HostMapParam>>,
     param_vecs: Vec<Option<VecParamMeta>>,
     result_shape: Option<ValueShape>,
@@ -2241,11 +2245,17 @@ impl CompiledProgram {
                             let val_slots = slot_count(v_shape)?;
                             if key_slots == 1 {
                                 let max_len = shape.sequence_capacity().unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
+                                let val_clone_plan = if needs_deep_clone(v_shape) {
+                                    ClonePlan::new(v_shape).map(Arc::new)
+                                } else {
+                                    None
+                                };
                                 return Some(HostMapParam {
                                     shapes: std::sync::Arc::new((k_shape.clone(), v_shape.clone())),
                                     key_slots,
                                     val_slots,
                                     max_len,
+                                    val_clone_plan,
                                 });
                             }
                         }
@@ -2264,6 +2274,7 @@ impl CompiledProgram {
                         }
                         None
                     }).collect(),
+                    param_shape_hashes: func.signature.parameters.iter().map(flat_msg::shape_fingerprint).collect(),
                     param_shapes: func.signature.parameters.clone(),
                     result_shape: func.signature.result.clone(),
                     frame_bytes,
@@ -2408,6 +2419,529 @@ impl CompiledProgram {
             None,
             available_stack,
         )
+    }
+
+    pub(crate) fn run_direct_flat_batch(
+        &self,
+        entry: &str,
+        state: &mut [Value],
+        first: Box<flat_msg::FlatJitPayload>,
+        options: &Options,
+        quantum_limit: Option<u64>,
+        max_batch: u32,
+        mut next_payload: impl FnMut() -> Option<Box<flat_msg::FlatJitPayload>>,
+    ) -> Result<(u32, Stats, Option<Box<flat_msg::FlatJitPayload>>), Box<flat_msg::FlatJitPayload>> {
+        let Some(info) = self.get_entry(entry) else {
+            return Err(first);
+        };
+        let state_len = state.len();
+        let arg_count = first.desc.arg_hashes.len();
+        if state_len + arg_count != info.param_shapes.len()
+            || info.param_shape_hashes[state_len..] != first.desc.arg_hashes[..]
+        {
+            return Err(first);
+        }
+        let Some(result_shape @ ValueShape::Struct { fields: res_fields, .. }) = &info.result_shape else {
+            return Err(first);
+        };
+        if is_heap_carrier(result_shape) || res_fields.len() != state_len || state_len > 8 {
+            return Err(first);
+        }
+        let Some(available_stack) = stacker::remaining_stack() else {
+            return Err(first);
+        };
+        let effective_cancel_ptr = options
+            .cancel
+            .as_ref()
+            .map_or(std::ptr::null(), |arc| arc.as_ref() as *const AtomicBool);
+        if !effective_cancel_ptr.is_null() && unsafe { &*effective_cancel_ptr }.load(Ordering::Acquire) {
+            return Err(first);
+        }
+        if let Some(deadline) = options.deadline {
+            if Instant::now() >= deadline {
+                return Err(first);
+            }
+        }
+        if options.max_depth == 0 || info.frame_bytes > options.max_memory_bytes {
+            return Err(first);
+        }
+        let words = self.scratch.words();
+        let extra = if words > slots::INLINE_WORDS { words * size_of::<u64>() } else { 0 };
+        if extra > options.max_memory_bytes - info.frame_bytes {
+            return Err(first);
+        }
+        let mut inline = [0; slots::INLINE_WORDS];
+        let mut overflow;
+        let storage = if words <= inline.len() {
+            &mut inline[..words]
+        } else {
+            overflow = Vec::new();
+            if overflow.try_reserve_exact(words).is_err() {
+                return Err(first);
+            }
+            overflow.resize(words, 0);
+            &mut overflow
+        };
+        let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
+        let q_limit = quantum_limit.unwrap_or(u64::MAX);
+        let initial_slice = q_limit.min(FUEL_SLICE as u64) as i64;
+        let (init_binaries, init_binary_headers, init_binary_caps) = if self.uses_binaries {
+            binary::take_pooled_buffers()
+        } else {
+            (binary::BinaryPool::new(), Vec::new(), Vec::new())
+        };
+        let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps, pooled_spare_vec) = if self.uses_vecs {
+            vec::take_pooled_vecs()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), None)
+        };
+        let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if self.uses_maps {
+            map::take_pooled_maps()
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+        let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
+        let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
+        let init_map_hdrs_ptr = if pooled_map_hdrs.capacity() > 0 {
+            pooled_map_hdrs.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let init_binary_headers_ptr = if init_binary_headers.capacity() > 0 {
+            init_binary_headers.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let init_binary_caps_ptr = if init_binary_caps.capacity() > 0 {
+            init_binary_caps.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let mut init_heap_cells = if self.uses_heap_cells {
+            heap_cells::Cells::new()
+        } else {
+            heap_cells::Cells::empty()
+        };
+        let init_heap_cap = init_heap_cells
+            .inline_data
+            .capacity()
+            .min(init_heap_cells.meta.capacity()) as u64;
+        let init_heap_inline_ptr = if init_heap_cap > 0 {
+            init_heap_cells.inline_data.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        let init_heap_meta_ptr = if init_heap_cap > 0 {
+            init_heap_cells.meta.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        let init_mem_room = (options.max_memory_bytes.saturating_sub(65536) / 33) as u64;
+        let init_heap_pure_cap = init_heap_cap.min(init_mem_room);
+        let (init_cons_ptr, init_cons_cap_bytes) = if init_heap_cells.cons_data.capacity() > 0 {
+            init_heap_cells.cons_data.push([0, 0]);
+            let phys_bytes = (init_heap_cells.cons_data.capacity() as u64) << 4;
+            let cons_mem_room = (options.max_memory_bytes.saturating_sub(65536) as u64) & !15u64;
+            (
+                init_heap_cells.cons_data.as_mut_ptr(),
+                phys_bytes.min(16u64.saturating_add(cons_mem_room)),
+            )
+        } else {
+            (
+                &heap_cells::EMPTY_CONS_SENTINEL as *const [u64; 2] as *mut [u64; 2],
+                16u64,
+            )
+        };
+        let mut ctx = JitContext {
+            slice_fuel: initial_slice,
+            stack_floor: 0,
+            stack_plan: &info.native_stack,
+            max_depth: options.max_depth as u64,
+            peak_depth: options.max_depth as u64,
+            fault: FAULT_NONE,
+            _pad: 0,
+            fuel_used: 0,
+            quantum_limit: q_limit,
+            slice_granted: initial_slice,
+            cancel_ptr: effective_cancel_ptr,
+            has_deadline: options.deadline.is_some(),
+            deadline: options.deadline.unwrap_or_else(|| *DUMMY_DEADLINE.get_or_init(Instant::now)),
+            arg_slots,
+            ret_slots,
+            wide_tmp: [0; 2],
+            vec_tmp,
+            map_key_tmp,
+            binaries: init_binaries,
+            binary_headers: init_binary_headers,
+            binary_headers_ptr: init_binary_headers_ptr,
+            binary_caps: init_binary_caps,
+            binary_caps_ptr: init_binary_caps_ptr,
+            pinned_binary_buffers: Vec::new(),
+            vecs: pooled_vecs,
+            vec_headers: pooled_vec_hdrs,
+            vec_headers_ptr: init_vec_hdrs_ptr,
+            vec_caps: pooled_vec_caps,
+            vec_caps_ptr: init_vec_caps_ptr,
+            maps: pooled_maps,
+            map_scalar_headers: pooled_map_hdrs,
+            map_scalar_headers_ptr: init_map_hdrs_ptr,
+            recycled_multi_map: pooled_multi_map,
+            recycled_vec: pooled_spare_vec,
+            heap_cells: init_heap_cells,
+            heap_inline_ptr: init_heap_inline_ptr,
+            heap_meta_ptr: init_heap_meta_ptr,
+            heap_cells_len: 0,
+            heap_cells_cap: init_heap_cap,
+            heap_pure_prefix: 0,
+            heap_pure_cap: init_heap_pure_cap,
+            heap_pure_base_len: 0,
+            cons_cells_ptr: init_cons_ptr,
+            cons_bytes_len: 16,
+            cons_bytes_cap: init_cons_cap_bytes,
+            cons_bytes_base: 16,
+            scratch_vec_handle: u64::MAX,
+            scratch_vec_slots: 0,
+            scratch_vec_handle2: u64::MAX,
+            scratch_vec_slots2: 0,
+            heap_cell_words: ArenaVec::new_in(Arena),
+            host_cells: Vec::new(),
+            host_vm_cells: std::collections::HashMap::new(),
+            host_cells_ptr: std::ptr::null_mut(),
+            host_cells_len: 0,
+            host_cells_cap: 0,
+            host_heap_ops: &self.host_heap_ops,
+            host_calls: &self.host_calls,
+            const_texts: &self.const_texts,
+            const_bytes: &self.const_bytes,
+            ephemeral_blob_bufs: [Vec::new(), Vec::new()],
+            scratch_bin_handles: [u64::MAX, u64::MAX],
+            clone_plans: &self.clone_plans,
+            texts: Vec::new(),
+            borrowed_texts: [(std::ptr::null(), 0usize); 8],
+            borrowed_texts_len: 0,
+            allow_borrowed_entry_texts: false,
+            text_fast_handle: u64::MAX,
+            text_fast_ptr: std::ptr::null_mut(),
+            text_fast_len: 0,
+            text_fast_cap: 0,
+            map_strings: indexmap::IndexSet::new(),
+            string_key_cache: [None; map::KEY_CACHE_SIZE],
+            output: Vec::new(),
+            max_output_bytes: options.max_output_bytes,
+            heap_bytes: extra + info.frame_bytes,
+            max_memory_bytes: options.max_memory_bytes,
+            codec_error: None,
+            peak_heap_bytes: 0,
+            scalar_next_depth: 0,
+            scalar_peak_bytes: 0,
+            table_point_host: None,
+            cached_table: None,
+            table_slot_cell: None,
+            pdict_cell: None,
+            table_registry: None,
+            cached_atomic: None,
+            cached_atomic_id: 0,
+            cached_atomic_closed_ptr: std::ptr::null(),
+            cached_atomic_val_ptr: std::ptr::null(),
+            last_atomic_miss_id: 0,
+            call_rem_depth: options.max_depth as u64,
+            used_resumable_bridge: false,
+            cancel: options.cancel.as_ref(),
+            resumable_host: None,
+            bridge_error: None,
+            native_frames: Vec::new(),
+            fiber_yielder: std::ptr::null(),
+            last_yield_fuel: 0,
+            in_fiber: false,
+            runtime_clone_plans: Vec::new(),
+            cached_mutex_scope: None,
+            cached_mutex: None,
+        };
+        let mut encoded = StackSlotBuf::new();
+        for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
+            if encode_entry_value(&mut ctx, shape, val, &mut encoded).is_none() {
+                return Err(first);
+            }
+        }
+        let state_slots = encoded.len();
+        if state_slots > ctx.arg_slots.len() {
+            return Err(first);
+        }
+        ctx.arg_slots[..state_slots].copy_from_slice(&encoded);
+        let base_heap_bytes = ctx.heap_bytes;
+        let can_batch = max_batch > 1
+            && !self.uses_heap_cells
+            && !self.uses_binaries
+            && info.param_shapes[..state_len]
+                .iter()
+                .zip(res_fields.iter())
+                .all(|(p, (_, r))| p == r && flat_msg::is_pure_scalar_shape(p));
+
+        let mut processed = 0u32;
+        let mut current = first;
+        let mut leftover: Option<Box<flat_msg::FlatJitPayload>> = None;
+
+        loop {
+            let tlen = current.texts_len as usize;
+            for i in 0..tlen {
+                let s = current.texts[i].as_str();
+                ctx.borrowed_texts[i] = (s.as_ptr(), s.len());
+            }
+            ctx.borrowed_texts_len = tlen;
+            ctx.heap_bytes = base_heap_bytes;
+
+            let pwords = &current.words[..current.words_len as usize];
+            let load_ok = match current.kind {
+                flat_msg::FlatKind::Slots => {
+                    if state_slots + pwords.len() <= ctx.arg_slots.len() {
+                        ctx.arg_slots[state_slots..state_slots + pwords.len()].copy_from_slice(pwords);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                flat_msg::FlatKind::Vec { elem_slots, len, capacity } => {
+                    if let Some(vm) = info.param_vecs.get(state_len).and_then(Option::as_ref) {
+                        if vm.elem_slots == elem_slots as usize && state_slots < ctx.arg_slots.len() {
+                            let max_len = vm.max_len.unwrap_or_else(|| (len as usize).max(1));
+                            let logical_cap = (capacity as usize).max(len as usize);
+                            if ctx.vecs.len() == 1 && ctx.vecs[0].elem_slots == vm.elem_slots {
+                                let v = &mut ctx.vecs[0];
+                                let need_bytes = pwords.len().max(v.data.capacity()).saturating_mul(8);
+                                if ctx.heap_bytes.saturating_add(need_bytes) <= ctx.max_memory_bytes {
+                                    ctx.heap_bytes = ctx.heap_bytes.saturating_add(need_bytes);
+                                    v.data.clear();
+                                    v.data.extend_from_slice(pwords);
+                                    v.max_len = max_len;
+                                    v.capacity = logical_cap;
+                                    vec::sync_vec_header(&mut ctx, 0);
+                                    ctx.arg_slots[state_slots] = 0;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                ctx.vecs.clear();
+                                ctx.vec_headers.clear();
+                                ctx.vec_caps.clear();
+                                if let Some(mut data) = vec::try_alloc_words(&mut ctx, pwords.len()) {
+                                    data.extend_from_slice(pwords);
+                                    let elem_shape_id = if let Some(plan) = &vm.clone_plan {
+                                        if ctx.runtime_clone_plans.is_empty() {
+                                            ctx.runtime_clone_plans.push(Arc::clone(plan));
+                                        }
+                                        RUNTIME_PLAN_TAG
+                                    } else {
+                                        u32::MAX
+                                    };
+                                    let id = vec::push_vec(
+                                        &mut ctx,
+                                        vec::JitVec {
+                                            elem_slots: vm.elem_slots,
+                                            elem_shape_id,
+                                            max_len,
+                                            capacity: logical_cap,
+                                            data,
+                                        },
+                                    );
+                                    ctx.arg_slots[state_slots] = id;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                flat_msg::FlatKind::Map { val_slots, len } => {
+                    if let Some(hm) = info.param_host_maps.get(state_len).and_then(Option::as_ref) {
+                        if hm.val_slots == val_slots as usize && hm.key_slots == 1 && state_slots < ctx.arg_slots.len() {
+                            let vs = val_slots as usize;
+                            let stride = 1 + vs;
+                            let owned_words = 2usize.saturating_add(vs);
+                            let reused_in_place = if ctx.maps.len() == 1 {
+                                if let map::JitMap::Multi { key_slots: 1, val_slots: mvs, entries, .. } = &mut ctx.maps[0] {
+                                    if *mvs == vs {
+                                        let table = Arc::make_mut(entries);
+                                        table.clear_keep_cap();
+                                        let ok = table.reserve_slots(len as usize, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes);
+                                        if ok {
+                                            for chunk in pwords.chunks_exact(stride) {
+                                                table.insert(
+                                                    map::SmallSlots::from_slice(&chunk[..1]),
+                                                    map::SmallSlots::from_slice(&chunk[1..]),
+                                                );
+                                            }
+                                            ctx.arg_slots[state_slots] = 0;
+                                        }
+                                        Some(ok)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(ok) = reused_in_place {
+                                ok
+                            } else {
+                                ctx.maps.clear();
+                                ctx.map_scalar_headers.clear();
+                                let mut arc_table = ctx
+                                    .recycled_multi_map
+                                    .take()
+                                    .unwrap_or_else(|| Arc::new(map::OrderedTable::new()));
+                                let table = Arc::make_mut(&mut arc_table);
+                                table.clear_keep_cap();
+                                if table.reserve_slots(len as usize, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                                    for chunk in pwords.chunks_exact(stride) {
+                                        table.insert(
+                                            map::SmallSlots::from_slice(&chunk[..1]),
+                                            map::SmallSlots::from_slice(&chunk[1..]),
+                                        );
+                                    }
+                                    let val_shape_id = if let Some(plan) = &hm.val_clone_plan {
+                                        if ctx.runtime_clone_plans.is_empty() {
+                                            ctx.runtime_clone_plans.push(Arc::clone(plan));
+                                        }
+                                        RUNTIME_PLAN_TAG
+                                    } else {
+                                        u32::MAX
+                                    };
+                                    let id = ctx.push_map(map::JitMap::Multi {
+                                        key_slots: 1,
+                                        val_slots: vs,
+                                        max_len: hm.max_len,
+                                        val_shape_id,
+                                        entries: arc_table,
+                                    });
+                                    ctx.arg_slots[state_slots] = id;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if !load_ok || ctx.fault != FAULT_NONE || ctx.heap_bytes > ctx.max_memory_bytes {
+                if processed == 0 {
+                    return Err(current);
+                }
+                leftover = Some(current);
+                break;
+            }
+
+            let rem_budget = q_limit.saturating_sub(ctx.fuel_used);
+            let slice_now = rem_budget.min(FUEL_SLICE as u64) as i64;
+            ctx.slice_fuel = slice_now;
+            ctx.slice_granted = slice_now;
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            ctx.heap_bytes -= info.frame_bytes;
+            ctx.scalar_next_depth = ctx.max_depth;
+            ctx.scalar_peak_bytes = ctx.heap_bytes;
+
+            let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
+            ctx.sync_text_fast();
+            ctx.sync_pure_heap_bytes();
+            ctx.heap_bytes += info.frame_bytes;
+
+            if status != 0 || ctx.fault != FAULT_NONE || !ctx.output.is_empty() {
+                if processed == 0 {
+                    return Err(current);
+                }
+                leftover = Some(current);
+                break;
+            }
+
+            let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+            ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
+            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+            processed += 1;
+
+            if can_batch {
+                ctx.arg_slots[..state_slots].copy_from_slice(&ctx.ret_slots[..state_slots]);
+            }
+            ctx.borrowed_texts_len = 0;
+            current.recycle();
+
+            if !can_batch || processed >= max_batch || ctx.fuel_used >= q_limit {
+                break;
+            }
+            if !effective_cancel_ptr.is_null() && unsafe { &*effective_cancel_ptr }.load(Ordering::Acquire) {
+                break;
+            }
+            if ctx.has_deadline && Instant::now() >= ctx.deadline {
+                break;
+            }
+
+            // Reset any ephemeral containers created during the handler before next message.
+            if !ctx.texts.is_empty() {
+                ctx.texts.clear();
+                ctx.text_fast_handle = u64::MAX;
+            }
+            if !ctx.map_strings.is_empty() {
+                ctx.map_strings.clear();
+                ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+            }
+            if ctx.vecs.len() > 1 {
+                ctx.vecs.truncate(1);
+                ctx.vec_headers.truncate(1);
+                ctx.vec_caps.truncate(1);
+                ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+                ctx.vec_caps_ptr = ctx.vec_caps.as_ptr();
+            }
+            if ctx.maps.len() > 1 {
+                ctx.maps.truncate(1);
+                ctx.map_scalar_headers.truncate(1);
+                ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+            }
+
+            let Some(next) = next_payload() else {
+                break;
+            };
+            if info.param_shape_hashes[state_len..] != next.desc.arg_hashes[..] {
+                leftover = Some(next);
+                break;
+            }
+            current = next;
+        }
+
+        let actual_peak_depth = ctx.max_depth.saturating_sub(ctx.peak_depth);
+        let peak_memory_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+        let stats = Stats {
+            fuel_used: ctx.fuel_used,
+            steps: ctx.fuel_used,
+            max_depth: actual_peak_depth as usize,
+            peak_memory_bytes,
+            jit_unaccounted: false,
+            backend: "cranelift-jit",
+            jit_frames: "native-stack",
+        };
+        let src_slots = if can_batch { &ctx.arg_slots[..state_slots] } else { &ctx.ret_slots[..] };
+        let mut decoded: [Option<Value>; 8] = Default::default();
+        let mut cursor = 0;
+        for (i, (_, fs)) in res_fields.iter().enumerate() {
+            let (v, used) = decode_entry_value(&ctx, fs, &src_slots[cursor..]).expect("state decode");
+            cursor += used;
+            decoded[i] = Some(v);
+        }
+        for (dst, src) in state.iter_mut().zip(decoded.iter_mut()) {
+            *dst = src.take().unwrap();
+        }
+        Ok((processed, stats, leftover))
     }
 
     pub(super) fn run_inside_fiber(
@@ -2581,10 +3115,10 @@ impl CompiledProgram {
         } else {
             (Vec::new(), Vec::new(), Vec::new(), None)
         };
-        let (pooled_maps, pooled_map_hdrs) = if self.uses_maps {
+        let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if self.uses_maps {
             map::take_pooled_maps()
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None)
         };
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
         let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
@@ -2675,7 +3209,7 @@ impl CompiledProgram {
             maps: pooled_maps,
             map_scalar_headers: pooled_map_hdrs,
             map_scalar_headers_ptr: init_map_hdrs_ptr,
-            recycled_multi_map: None,
+            recycled_multi_map: pooled_multi_map,
             recycled_vec: pooled_spare_vec,
             heap_cells: init_heap_cells,
             heap_inline_ptr: init_heap_inline_ptr,

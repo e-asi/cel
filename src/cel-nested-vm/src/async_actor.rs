@@ -1020,6 +1020,72 @@ impl Actor{
   Some(stats.fuel_used.max(1))
  }
  #[inline]
+ pub(crate) fn try_run_direct_leaf_flat_batch(
+  &mut self,
+  handler_id:u32,
+  first:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>,
+  budget:u32,
+  reported_backend:&mut bool,
+  next_payload:impl FnMut()->Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,
+ )->Result<(u64,Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>),Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>{
+  let Some(pj)=self.plan.pure_jit(handler_id) else{return Err(first);};
+  if pj.has_output||pj.arg_count!=first.desc.arg_hashes.len()||budget<64{return Err(first);}
+  let state_len=self.plan.contract.state.len();
+  if state_len==0||state_len>8{return Err(first);}
+  let effective=self.options.as_ref();
+  if effective.shared.is_some()||effective.max_depth==0||effective.max_memory_bytes==0{return Err(first);}
+  if self.hot_state.is_none(){
+   let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err(first);};
+   let WireValue::Record(fields)=original.as_ref() else{return Err(first);};
+   let mut values=Vec::with_capacity(state_len);
+   for field in &self.plan.contract.state{
+    let Some(raw)=fields.get(&field.id) else{return Err(first);};
+    let Ok(val)=decode_typed(&field.shape,raw) else{return Err(first);};
+    values.push(val);
+   }
+   self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+  }
+  {
+   let hot=self.hot_state.as_ref().unwrap();
+   if hot.deferred_revisions!=0&&!hot.dirty{return Err(first);}
+  }
+  let jit_opts=crate::eval::Options{
+   max_depth:effective.max_depth,
+   max_memory_bytes:effective.max_memory_bytes,
+   max_output_bytes:effective.max_output_bytes,
+   cancel:effective.cancel.clone(),
+   deadline:effective.deadline,
+  };
+  let hot=self.hot_state.as_mut().unwrap();
+  let (processed,mut stats,leftover)=pj.compiled.run_direct_flat_batch(
+   &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),64,next_payload,
+  )?;
+  hot.dirty=true;
+  if self.plan.retain_scalar_state{
+   let _=self.validate_scalar_hot_values(&self.hot_state.as_ref().unwrap().values);
+  }
+  stats.backend="cranelift-jit";
+  stats.jit_frames="native-stack";
+  let used=stats.fuel_used.max(u64::from(processed));
+  self.last_stats=stats;
+  if *reported_backend{
+   if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
+   else{self.record_unreported_stats();}
+  }else{
+   self.record_unreported_stats();
+   *reported_backend=true;
+  }
+  if let Some((id,j))=&self.events{
+   if j.trace.is_enabled(){
+    for _ in 0..processed{
+     j.trace.record(*id,"receive",Some(handler_id));
+     j.trace.record(*id,"complete",Some(handler_id));
+    }
+   }
+  }
+  Ok((used,leftover))
+ }
+ #[inline]
  pub(crate) fn try_run_direct_leaf_u64(
   &mut self,
   handler_id:u32,

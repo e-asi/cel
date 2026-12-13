@@ -98,7 +98,7 @@ impl DirectMessage{
 }
 // The marker is a real node in the original FIFO. The reserved call
 // remains under the actor lock so cancellation can retire it immediately.
-enum Ingress{Send(DirectMessage),SendU64{handler:u32,value:u64},SendScalars{handler:u32,meta:u32,values:[u64;4]},Host(u64)}
+enum Ingress{Send(DirectMessage),SendU64{handler:u32,value:u64},SendScalars{handler:u32,meta:u32,values:[u64;4]},SendFlat{handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>},Host(u64)}
 const _: () = assert!(std::mem::size_of::<Ingress>() <= 64);
 
 #[cfg(test)]
@@ -1153,6 +1153,22 @@ impl ScheduledActor{
   self.schedule_inbox();
   Ok(true)
  }
+ fn try_send_direct_flat(&self,handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+  self.try_send_direct_flat_open(handler,payload)
+ }
+ #[inline]
+ fn try_send_direct_flat_open(&self,handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
+  if self.mailbox_quota.is_some(){return Ok(Some(payload));}
+  let _gate=self.env.gate.admit(true)?;
+  self.direct_inbox.push(Ingress::SendFlat{handler,payload}).map_err(|(err,_)|match err{
+   crate::mpsc_inbox::PushError::Closed=>Fault::Cancelled,
+   crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
+  })?;
+  self.env.trace.record(self.id,"send",Some(handler));
+  self.schedule_inbox();
+  Ok(None)
+ }
  #[inline]
  fn try_send_direct_open(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
   let _gate=self.env.gate.admit(true)?;
@@ -2153,6 +2169,36 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   cache.target=Some(target);
   res
  }
+ fn send_inline_flat(&self,callee:&str,domain:u64,slot:u64,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>,options:&Options)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
+  let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){
+   return Ok(Some(payload));
+  }
+  let mut cache=self.cache.borrow_mut();
+  if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
+   if let Some(target)=cache.target.as_ref(){
+    if !target.closed_atomic.load(Ordering::Acquire){
+     return target.try_send_direct_flat_open(cache.handler,payload);
+    }
+   }
+  }
+  let (target_type,handler)=if cache.target_type!=0&&cache.callee.matches(callee){
+   (cache.target_type,cache.handler)
+  }else{
+   let resolved=local.resolve_direct_send(callee).ok_or_else(||invalid("unknown direct send operation"))?;
+   cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+   resolved
+  };
+  let Some(target)=owner.directory.get(slot).filter(|actor|actor.actor_type==target_type) else{
+   return Err(invalid("stale ActorRef or Actor type mismatch"));
+  };
+  let res=target.try_send_direct_flat(handler,payload);
+  cache.slot=slot;
+  cache.target=Some(target);
+  res
+ }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
@@ -2530,6 +2576,9 @@ impl ScheduledActor{
     let scalars=crate::owned_async::InlineScalars{meta,values};
     let _=state.core.admit_direct_send(handler,scalars.into_direct_args(),None,None);
    },
+   Ingress::SendFlat{handler,payload}=>{
+    let _=state.core.admit_direct_send(handler,payload.into_direct_args(),None,None);
+   },
    Ingress::Host(key)=>{
     if let Some(queued)=state.deferred_host.as_mut().and_then(|calls|calls.remove(&key)){
      if !queued.cancelled(){state.core.queue_reported(queued);}
@@ -2649,6 +2698,38 @@ impl ScheduledActor{
       }
       leaf_streak=0;
       let arguments=scalars.into_direct_args();
+      match state.core.run_direct_fast(handler,arguments,None,slice,send_host,&mut burst){
+       Ok(polled)=>polled,
+       Err(arguments)=>{
+        let _=state.core.admit_direct_send(handler,arguments,None,None);
+        state.core.poll_with_send_burst(slice,send_host,&mut burst)
+       }
+      }
+     },
+     Some(Ingress::SendFlat{handler,payload})=>{
+      popped_direct+=1;
+      let fallback_payload=if !state.stopping{
+       let mut extra_popped=0usize;
+       match state.core.try_run_direct_leaf_flat_batch(handler,payload,slice,&mut leaf_reported,||{
+        match unsafe{self.direct_inbox.pop_ready_if(|msg|matches!(msg,Ingress::SendFlat{handler:h,..} if *h==handler))}{
+         Some(Ingress::SendFlat{payload,..})=>{extra_popped+=1;Some(payload)},
+         _=>None,
+        }
+       }){
+        Ok((used,leftover))=>{
+         popped_direct+=extra_popped;
+         burst_remaining=burst_remaining.saturating_sub(used);
+         leaf_streak=(leaf_streak+1)&63;
+         if let Some(p)=leftover{Some(p)}else{continue;}
+        }
+        Err(p)=>Some(p),
+       }
+      }else{
+       Some(payload)
+      };
+      let payload=fallback_payload.unwrap();
+      leaf_streak=0;
+      let arguments=payload.into_direct_args();
       match state.core.run_direct_fast(handler,arguments,None,slice,send_host,&mut burst){
        Ok(polled)=>polled,
        Err(arguments)=>{

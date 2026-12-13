@@ -424,6 +424,31 @@ impl<T> MpscInbox<T> {
         }
     }
 
+    /// Conditionally pop the next ready item only if `pred` returns true.
+    /// Leaves the queue untouched when `pred` returns false.
+    /// Caller must hold exclusive consumer access.
+    #[inline]
+    pub(crate) unsafe fn pop_ready_if(&self, pred: impl FnOnce(&T) -> bool) -> Option<T> {
+        let recycle = unsafe { self.initialized.get()?.as_ref() };
+        let tail = unsafe { *self.tail.get() };
+        let next = unsafe { (*tail).next.load(Ordering::Acquire) };
+        if next.is_null() { return None; }
+        unsafe {
+            let slot = &mut (*(next as *mut DataNode<T>)).value;
+            let Some(val_ref) = slot.as_ref() else { return None; };
+            if !pred(val_ref) { return None; }
+            let marker = (*next).boundary.get();
+            if marker != 0 { self.consumed_boundary.set(marker); }
+            let was_stub = *self.tail_is_stub.get();
+            *self.tail.get() = next;
+            *self.tail_is_stub.get() = false;
+            let value = slot.take();
+            if !was_stub { recycle.retire::<T>(tail); }
+            if self.capacity > 0 { self.len.fetch_sub(1, Ordering::AcqRel); }
+            value
+        }
+    }
+
     /// Ordered admission may wait for a previously exchanged head.
     /// The normal scheduler path uses pop_ready, not this method.
     pub(crate) unsafe fn pop(&self) -> Option<T> {

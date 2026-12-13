@@ -2186,35 +2186,62 @@ mod table_tests {
 
 const MAX_POOLED_MAPS: usize = 64;
 
+type MapPoolBufs = (
+    Vec<JitMap>,
+    Vec<ScalarMapHeader>,
+    Option<Arc<OrderedTable<SmallSlots, SmallSlots>>>,
+);
+
 thread_local! {
-    static MAP_POOL: std::cell::RefCell<Option<(Vec<JitMap>, Vec<ScalarMapHeader>)>> =
+    static MAP_POOL: std::cell::RefCell<Option<MapPoolBufs>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn take_pooled_maps() -> (Vec<JitMap>, Vec<ScalarMapHeader>) {
+pub(super) fn take_pooled_maps() -> MapPoolBufs {
     MAP_POOL.with(|cell| {
         if let Some(mut bufs) = cell.borrow_mut().take() {
             bufs.0.clear();
             bufs.1.clear();
             bufs
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None)
         }
     })
 }
 
-pub(super) fn recycle_maps(maps: &mut Vec<JitMap>, headers: &mut Vec<ScalarMapHeader>) {
+pub(super) fn recycle_maps(
+    maps: &mut Vec<JitMap>,
+    headers: &mut Vec<ScalarMapHeader>,
+    recycled_multi: &mut Option<Arc<OrderedTable<SmallSlots, SmallSlots>>>,
+) {
+    let mut spare = recycled_multi.take();
+    if spare.is_none() {
+        for m in maps.drain(..) {
+            if let JitMap::Multi { mut entries, .. } = m {
+                if let Some(table) = Arc::get_mut(&mut entries) {
+                    if table.len() <= 64 {
+                        table.clear_keep_cap();
+                        spare = Some(entries);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     maps.clear();
     headers.clear();
-    if maps.capacity() == 0 || maps.capacity() > MAX_POOLED_MAPS {
+    if maps.capacity() == 0 && spare.is_none() {
+        return;
+    }
+    if maps.capacity() > MAX_POOLED_MAPS {
         return;
     }
     let taken_m = std::mem::take(maps);
     let taken_h = std::mem::take(headers);
     MAP_POOL.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_m.capacity()) {
-            *slot = Some((taken_m, taken_h));
+        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_m.capacity() || (b.2.is_none() && spare.is_some())) {
+            *slot = Some((taken_m, taken_h, spare));
         }
     });
 }

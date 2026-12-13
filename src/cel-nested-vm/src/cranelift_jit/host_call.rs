@@ -383,7 +383,7 @@ impl FastTableOp {
 enum Target {
     Nif { module: String, function: String },
     TablePoint { callee: &'static str, fast: FastTableOp },
-    DirectSend { name: String, move_mask: u64, inline_scalars: Option<(u32, usize, usize)> },
+    DirectSend { name: String, move_mask: u64, inline_scalars: Option<(u32, usize, usize)>, flat_desc: Option<Arc<super::flat_msg::FlatMsgDesc>> },
     Pattern(Arc<heap_codec::Prepared>),
     ConstTable(Arc<ConstTable>),
     FlatConstTable(Arc<FlatConstTable>),
@@ -475,7 +475,12 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
         Target::TablePoint { callee, fast: FastTableOp::classify(callee) }
     } else if celc_async_mir::owned::is_direct_send(name) {
         let inline_scalars = compute_inline_scalars(&arguments);
-        Target::DirectSend { name: name.to_owned(), move_mask, inline_scalars }
+        let flat_desc = if inline_scalars.is_none() {
+            arguments.split_first().and_then(|(_, payload)| super::flat_msg::FlatMsgDesc::compile(payload))
+        } else {
+            None
+        };
+        Target::DirectSend { name: name.to_owned(), move_mask, inline_scalars, flat_desc }
     } else if let Some(table) = function.const_table(name).cloned() {
         if let Some(flat) = table.jit_encoding(FlatConstTable::try_from) {
             Target::FlatConstTable(flat)
@@ -659,7 +664,7 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                 Err(_) => return Err(invalid),
             }
         }
-        Target::DirectSend { name, move_mask, inline_scalars } => {
+        Target::DirectSend { name, move_mask, inline_scalars, flat_desc } => {
             let Some(host) = ctx.table_point_host else {
                 ctx.codec_error = Some("local Actor driver is not attached".into());
                 return Err(FAULT_HOST_CALL as u8);
@@ -706,6 +711,76 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                         return Err(FAULT_HOST_CALL as u8);
                     }
                     Err(_) => return Err(invalid),
+                }
+            }
+            if let Some(desc) = flat_desc {
+                if let Some(payload) = super::flat_msg::FlatJitPayload::pack(ctx, desc, payload_args) {
+                    if (move_mask & (1u64 << 1)) != 0 {
+                        if let [(shape, range)] = payload_args {
+                            if let Some(&h) = ctx.arg_slots.get(range.start) {
+                                let h = h as usize;
+                                match shape {
+                                    ValueShape::Map(_) => {
+                                        if h + 1 == ctx.maps.len() {
+                                            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+                                            if let Some(map) = ctx.maps.pop() {
+                                                ctx.map_scalar_headers.pop();
+                                                let bytes = map.estimated_bytes();
+                                                ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                                                if ctx.recycled_multi_map.is_none() {
+                                                    if let super::map::JitMap::Multi { mut entries, .. } = map {
+                                                        if let Some(table) = Arc::get_mut(&mut entries) {
+                                                            table.clear_keep_cap();
+                                                            ctx.recycled_multi_map = Some(entries);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ValueShape::Vector(_) => {
+                                        if h + 1 == ctx.vecs.len()
+                                            && ctx.scratch_vec_handle != h as u64
+                                            && ctx.scratch_vec_handle2 != h as u64
+                                        {
+                                            ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+                                            if let Some(mut v) = ctx.vecs.pop() {
+                                                ctx.vec_headers.pop();
+                                                ctx.vec_caps.pop();
+                                                let bytes = v.data.capacity().saturating_mul(8);
+                                                ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                                                if ctx.recycled_vec.is_none() && v.data.capacity() <= 256 {
+                                                    v.data.clear();
+                                                    ctx.recycled_vec = Some(v.data);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    match host.send_inline_flat(name, domain, slot, payload, &send_opts) {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(payload)) => {
+                            match host.send_inline(name, domain, slot, payload.into_direct_args(), &send_opts) {
+                                Ok(()) => return Ok(()),
+                                Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                                Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                                    ctx.codec_error = Some(message);
+                                    return Err(FAULT_HOST_CALL as u8);
+                                }
+                                Err(_) => return Err(invalid),
+                            }
+                        }
+                        Err(Fault::MemoryExceeded) => return Err(FAULT_MEMORY as u8),
+                        Err(Fault::InvalidPlan(message)) | Err(Fault::InvalidValue(message)) => {
+                            ctx.codec_error = Some(message);
+                            return Err(FAULT_HOST_CALL as u8);
+                        }
+                        Err(_) => return Err(invalid),
+                    }
                 }
             }
             let mut reclaim_map: Option<usize> = None;
