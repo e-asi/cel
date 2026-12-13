@@ -346,6 +346,127 @@ impl EntryTree {
     }
 }
 
+const SMALL_INLINE_CAP: usize = 4;
+
+#[derive(Clone)]
+struct SmallOrderedMap {
+    len: u8,
+    unique_keys: bool,
+    items: [Option<Entry>; SMALL_INLINE_CAP],
+}
+
+impl SmallOrderedMap {
+    #[inline]
+    fn single(key: Value, value: Value) -> Self {
+        Self {
+            len: 1,
+            unique_keys: true,
+            items: [Some((key, value)), None, None, None],
+        }
+    }
+
+    #[inline]
+    fn from_vec(entries: Vec<Entry>, unique_keys: bool) -> Self {
+        debug_assert!(entries.len() <= SMALL_INLINE_CAP);
+        let mut items: [Option<Entry>; SMALL_INLINE_CAP] = [None, None, None, None];
+        let len = entries.len() as u8;
+        for (slot, entry) in items.iter_mut().zip(entries) {
+            *slot = Some(entry);
+        }
+        Self {
+            len,
+            unique_keys,
+            items,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<Entry>] {
+        &self.items[..self.len as usize]
+    }
+
+    #[inline]
+    fn probe(&self, key: &Value) -> (Option<usize>, usize, usize) {
+        let items = self.as_slice();
+        for (idx, item) in items.iter().enumerate() {
+            if let Some((candidate, _)) = item.as_ref() {
+                if candidate == key {
+                    return (Some(idx), 0, idx + 1);
+                }
+            }
+        }
+        (None, 0, items.len())
+    }
+
+    #[inline]
+    fn probe_text(&self, key: &str) -> Option<usize> {
+        let items = self.as_slice();
+        for (idx, item) in items.iter().enumerate() {
+            if let Some((Value::Text(t), _)) = item.as_ref() {
+                if t == key {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push(&mut self, entry: Entry) {
+        let idx = self.len as usize;
+        debug_assert!(idx < SMALL_INLINE_CAP);
+        self.items[idx] = Some(entry);
+        self.len += 1;
+    }
+
+    fn remove(&mut self, index: usize) -> Option<Entry> {
+        let len = self.len as usize;
+        debug_assert!(index < len);
+        let removed = self.items[index].take();
+        for i in index..len - 1 {
+            self.items[i] = self.items[i + 1].take();
+        }
+        self.len -= 1;
+        removed
+    }
+
+    fn into_large_with(self, extra: Entry) -> OrderedMapInner {
+        let mut leaf = LeafNode::new();
+        for item in self.items.into_iter().take(self.len as usize) {
+            leaf.push(item);
+        }
+        leaf.push(Some(extra));
+        let len = leaf.len as usize;
+        OrderedMapInner {
+            entries: EntryTree {
+                root: EntryNode::Leaf(Arc::new(leaf)),
+                len,
+                shift: 0,
+            },
+            index: None,
+            unique_keys: self.unique_keys,
+        }
+    }
+
+    fn to_large_with(&self, extra: Entry) -> OrderedMapInner {
+        let mut leaf = LeafNode::new();
+        for item in self.as_slice() {
+            leaf.push(item.clone());
+        }
+        leaf.push(Some(extra));
+        let len = leaf.len as usize;
+        OrderedMapInner {
+            entries: EntryTree {
+                root: EntryNode::Leaf(Arc::new(leaf)),
+                len,
+                shift: 0,
+            },
+            index: None,
+            unique_keys: self.unique_keys,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct OrderedMapInner {
     entries: EntryTree,
@@ -363,9 +484,15 @@ impl Default for OrderedMapInner {
     }
 }
 
+#[derive(Clone)]
+enum MapRepr {
+    Small(Arc<SmallOrderedMap>),
+    Large(Arc<OrderedMapInner>),
+}
+
 #[derive(Clone, Default)]
 pub struct OrderedMap {
-    inner: Option<Arc<OrderedMapInner>>,
+    repr: Option<MapRepr>,
 }
 
 #[derive(Clone)]
@@ -388,53 +515,64 @@ pub struct UpdateWork<'a> {
 
 impl OrderedMap {
     #[inline]
+    #[cfg(test)]
     fn inner_ref(&self) -> Option<&OrderedMapInner> {
-        self.inner.as_deref()
-    }
-
-    #[inline]
-    fn inner_mut(&mut self) -> &mut OrderedMapInner {
-        let arc = self
-            .inner
-            .get_or_insert_with(|| Arc::new(OrderedMapInner::default()));
-        Arc::make_mut(arc)
+        match self.repr.as_ref()? {
+            MapRepr::Large(arc) => Some(arc),
+            MapRepr::Small(_) => None,
+        }
     }
 
     /// True when this map is empty or uniquely owned (in-place mutation avoids CoW clone).
     #[inline]
     pub fn is_unique(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_none_or(|arc| Arc::strong_count(arc) == 1)
+        match self.repr.as_ref() {
+            None => true,
+            Some(MapRepr::Small(arc)) => Arc::strong_count(arc) == 1,
+            Some(MapRepr::Large(arc)) => Arc::strong_count(arc) == 1,
+        }
     }
 
     #[inline]
     pub fn has_unique_keys(&self) -> bool {
-        self.inner_ref().is_none_or(|inner| inner.unique_keys)
+        match self.repr.as_ref() {
+            None => true,
+            Some(MapRepr::Small(small)) => small.unique_keys,
+            Some(MapRepr::Large(inner)) => inner.unique_keys,
+        }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.inner_ref().map_or(0, |inner| {
-            inner
+        match self.repr.as_ref() {
+            None => 0,
+            Some(MapRepr::Small(small)) => small.len as usize,
+            Some(MapRepr::Large(inner)) => inner
                 .index
                 .as_ref()
-                .map_or(inner.entries.len(), |index| index.len)
-        })
+                .map_or(inner.entries.len(), |index| index.len),
+        }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    #[inline]
     pub fn storage_bytes(&self) -> usize {
-        let Some(inner) = self.inner_ref() else {
-            return 0;
-        };
-        inner.entries.storage_bytes()
-            + inner.index.as_ref().map_or(0, |index| {
-                std::mem::size_of::<Index>()
-                    + (index.slots.capacity() + index.order.capacity()) * std::mem::size_of::<u32>()
-            })
+        match self.repr.as_ref() {
+            None => 0,
+            Some(MapRepr::Small(_)) => std::mem::size_of::<SmallOrderedMap>(),
+            Some(MapRepr::Large(inner)) => {
+                inner.entries.storage_bytes()
+                    + inner.index.as_ref().map_or(0, |index| {
+                        std::mem::size_of::<Index>()
+                            + (index.slots.capacity() + index.order.capacity())
+                                * std::mem::size_of::<u32>()
+                    })
+            }
+        }
     }
 
     pub fn iter(&self) -> MapIter<'_> {
@@ -443,54 +581,94 @@ impl OrderedMap {
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
         let mut out = Vec::new();
-        if let Some(arc) = self.inner.as_mut() {
-            let inner = Arc::make_mut(arc);
-            out.reserve(inner.entries.len());
-            inner.entries.root.collect_values_mut(&mut out);
+        match self.repr.as_mut() {
+            None => {}
+            Some(MapRepr::Small(arc)) => {
+                let small = Arc::make_mut(arc);
+                let len = small.len as usize;
+                out.reserve(len);
+                for entry in &mut small.items[..len] {
+                    if let Some((_, value)) = entry.as_mut() {
+                        out.push(value);
+                    }
+                }
+            }
+            Some(MapRepr::Large(arc)) => {
+                let inner = Arc::make_mut(arc);
+                out.reserve(inner.entries.len());
+                inner.entries.root.collect_values_mut(&mut out);
+            }
         }
         out.into_iter()
     }
 
     pub fn at(&self, ordinal: usize) -> Option<&Entry> {
-        let inner = self.inner_ref()?;
-        if ordinal >= self.len() {
-            return None;
+        match self.repr.as_ref()? {
+            MapRepr::Small(small) => small.as_slice().get(ordinal)?.as_ref(),
+            MapRepr::Large(inner) => {
+                if ordinal >= self.len() {
+                    return None;
+                }
+                let pos = match &inner.index {
+                    Some(index) if index.len != inner.entries.len() => index.position(ordinal),
+                    _ => ordinal,
+                };
+                inner.entries.get(pos)?.as_ref()
+            }
         }
-        let pos = match &inner.index {
-            Some(index) if index.len != inner.entries.len() => index.position(ordinal),
-            _ => ordinal,
-        };
-        inner.entries.get(pos)?.as_ref()
     }
 
+    #[inline]
     pub fn get(&self, key: &Value) -> Option<&Value> {
-        let inner = self.inner_ref()?;
-        inner
-            .probe(key)
-            .0
-            .map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1)
+        match self.repr.as_ref()? {
+            MapRepr::Small(small) => small
+                .probe(key)
+                .0
+                .map(|position| &small.items[position].as_ref().unwrap().1),
+            MapRepr::Large(inner) => inner
+                .probe(key)
+                .0
+                .map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
+        }
     }
 
     /// Preflight cost for the actual lookup.
+    #[inline]
     pub fn get_text(&self, key: &str) -> Option<&Value> {
-        let inner = self.inner_ref()?;
-        let position = inner.probe_text(key)?;
-        Some(&inner.entries.get(position).unwrap().as_ref().unwrap().1)
+        match self.repr.as_ref()? {
+            MapRepr::Small(small) => {
+                let position = small.probe_text(key)?;
+                Some(&small.items[position].as_ref().unwrap().1)
+            }
+            MapRepr::Large(inner) => {
+                let position = inner.probe_text(key)?;
+                Some(&inner.entries.get(position).unwrap().as_ref().unwrap().1)
+            }
+        }
     }
 
     pub fn lookup_work(&self, key: &Value) -> (Option<&Value>, usize) {
-        let Some(inner) = self.inner_ref() else {
-            return (None, 0);
-        };
-        let (position, _, probes) = inner.probe(key);
-        (
-            position.map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
-            probes,
-        )
+        match self.repr.as_ref() {
+            None => (None, 0),
+            Some(MapRepr::Small(small)) => {
+                let (position, _, probes) = small.probe(key);
+                (
+                    position.map(|position| &small.items[position].as_ref().unwrap().1),
+                    probes,
+                )
+            }
+            Some(MapRepr::Large(inner)) => {
+                let (position, _, probes) = inner.probe(key);
+                (
+                    position.map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
+                    probes,
+                )
+            }
+        }
     }
 
     pub fn update_work(&self, key: &Value, inserting: bool) -> UpdateWork<'_> {
-        let Some(inner) = self.inner_ref() else {
+        let Some(repr) = self.repr.as_ref() else {
             return UpdateWork {
                 value: None,
                 position: None,
@@ -501,74 +679,178 @@ impl OrderedMap {
             };
         };
         let shared = !self.is_unique();
-        let (position, slot, probes) = inner.probe(key);
-        let rebuild = match (&inner.index, inserting, position) {
-            (Some(index), true, None) => inner.entries.len() * 2 >= index.slots.len(),
-            (None, true, None) => inner.entries.len() == SMALL_MAP_LIMIT,
-            (Some(index), false, Some(_)) => (index.len - 1) * 2 <= inner.entries.len(),
-            _ => false,
-        };
-        let allocates = shared
-            || (inserting
-                && position.is_none()
-                && (inner.entries.will_allocate_on_push()
-                    || inner
-                        .index
-                        .as_ref()
-                        .is_some_and(|index| index.order.len() == index.order.capacity())))
-            || rebuild;
-        UpdateWork {
-            value: position.map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
-            position,
-            slot,
-            probes,
-            rebuild,
-            allocates,
+        match repr {
+            MapRepr::Small(small) => {
+                let (position, slot, probes) = small.probe(key);
+                let allocates = shared
+                    || (inserting && position.is_none() && small.len as usize == SMALL_INLINE_CAP);
+                UpdateWork {
+                    value: position.map(|position| &small.items[position].as_ref().unwrap().1),
+                    position,
+                    slot,
+                    probes,
+                    rebuild: false,
+                    allocates,
+                }
+            }
+            MapRepr::Large(inner) => {
+                let (position, slot, probes) = inner.probe(key);
+                let rebuild = match (&inner.index, inserting, position) {
+                    (Some(index), true, None) => inner.entries.len() * 2 >= index.slots.len(),
+                    (None, true, None) => inner.entries.len() == SMALL_MAP_LIMIT,
+                    (Some(index), false, Some(_)) => (index.len - 1) * 2 <= inner.entries.len(),
+                    _ => false,
+                };
+                let allocates = shared
+                    || (inserting
+                        && position.is_none()
+                        && (inner.entries.will_allocate_on_push()
+                            || inner
+                                .index
+                                .as_ref()
+                                .is_some_and(|index| index.order.len() == index.order.capacity())))
+                    || rebuild;
+                UpdateWork {
+                    value: position
+                        .map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
+                    position,
+                    slot,
+                    probes,
+                    rebuild,
+                    allocates,
+                }
+            }
         }
     }
 
     pub fn ordinal_work(&self) -> usize {
-        let Some(inner) = self.inner_ref() else {
-            return 1;
-        };
-        if self.len() == inner.entries.len() {
-            1
-        } else {
-            inner.entries.len().ilog2() as usize + 1
+        match self.repr.as_ref() {
+            None | Some(MapRepr::Small(_)) => 1,
+            Some(MapRepr::Large(inner)) => {
+                if self.len() == inner.entries.len() {
+                    1
+                } else {
+                    inner.entries.len().ilog2() as usize + 1
+                }
+            }
         }
     }
 
+    #[inline]
     pub fn put(&mut self, key: Value, value: Value) {
-        let inner = self.inner_mut();
-        let (position, slot, _) = inner.probe(&key);
-        inner.put_probed(key, value, position, slot);
+        let _ = self.put_returning_old(key, value);
+    }
+
+    /// Insert or overwrite `key`, returning the previous value if `key` was already present.
+    pub fn put_returning_old(&mut self, key: Value, value: Value) -> Option<Value> {
+        match &mut self.repr {
+            None => {
+                self.repr = Some(MapRepr::Small(Arc::new(SmallOrderedMap::single(key, value))));
+                None
+            }
+            Some(MapRepr::Small(arc)) => {
+                let (position, _, _) = arc.probe(&key);
+                if let Some(pos) = position {
+                    let small = Arc::make_mut(arc);
+                    return Some(std::mem::replace(
+                        &mut small.items[pos].as_mut().unwrap().1,
+                        value,
+                    ));
+                }
+                if (arc.len as usize) < SMALL_INLINE_CAP {
+                    let small = Arc::make_mut(arc);
+                    small.push((key, value));
+                    return None;
+                }
+                self.promote_small_with((key, value));
+                None
+            }
+            Some(MapRepr::Large(arc)) => {
+                let inner = Arc::make_mut(arc);
+                let (position, slot, _) = inner.probe(&key);
+                inner.put_probed_returning_old(key, value, position, slot)
+            }
+        }
+    }
+
+    fn promote_small_with(&mut self, extra: Entry) {
+        let Some(MapRepr::Small(arc)) = self.repr.take() else {
+            unreachable!("promote_small_with called on non-small map");
+        };
+        let large = match Arc::try_unwrap(arc) {
+            Ok(small) => small.into_large_with(extra),
+            Err(shared) => shared.to_large_with(extra),
+        };
+        self.repr = Some(MapRepr::Large(Arc::new(large)));
     }
 
     /// Insert or overwrite using a `(position, slot)` previously returned by
     /// `update_work` on this unmodified map, avoiding a second hash probe.
     pub fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, slot: usize) {
-        self.inner_mut().put_probed(key, value, position, slot);
+        match &mut self.repr {
+            None => {
+                debug_assert!(position.is_none());
+                self.repr = Some(MapRepr::Small(Arc::new(SmallOrderedMap::single(key, value))));
+            }
+            Some(MapRepr::Small(arc)) => {
+                if let Some(pos) = position {
+                    let small = Arc::make_mut(arc);
+                    small.items[pos].as_mut().unwrap().1 = value;
+                } else if (arc.len as usize) < SMALL_INLINE_CAP {
+                    let small = Arc::make_mut(arc);
+                    small.push((key, value));
+                } else {
+                    self.promote_small_with((key, value));
+                }
+            }
+            Some(MapRepr::Large(arc)) => {
+                Arc::make_mut(arc).put_probed(key, value, position, slot);
+            }
+        }
     }
 
     pub fn remove(&mut self, key: &Value) -> Option<Value> {
-        let (position, slot, _) = self.inner_ref()?.probe(key);
-        position?;
-        self.inner_mut().remove_probed(position, slot)
+        match &mut self.repr {
+            None => None,
+            Some(MapRepr::Small(arc)) => {
+                let pos = arc.probe(key).0?;
+                Arc::make_mut(arc).remove(pos).map(|(_, v)| v)
+            }
+            Some(MapRepr::Large(arc)) => {
+                let (position, slot, _) = arc.probe(key);
+                position?;
+                Arc::make_mut(arc).remove_probed(position, slot)
+            }
+        }
     }
 
     /// Remove using a `(position, slot)` previously returned by `update_work`
     /// on this unmodified map, avoiding a second hash probe.
     pub fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
-        position?;
-        self.inner_mut().remove_probed(position, slot)
+        let pos = position?;
+        match &mut self.repr {
+            None => None,
+            Some(MapRepr::Small(arc)) => Arc::make_mut(arc).remove(pos).map(|(_, v)| v),
+            Some(MapRepr::Large(arc)) => Arc::make_mut(arc).remove_probed(Some(pos), slot),
+        }
     }
 }
 
 impl OrderedMapInner {
-    fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, mut slot: usize) {
+    fn put_probed(&mut self, key: Value, value: Value, position: Option<usize>, slot: usize) {
+        let _ = self.put_probed_returning_old(key, value, position, slot);
+    }
+
+    fn put_probed_returning_old(
+        &mut self,
+        key: Value,
+        value: Value,
+        position: Option<usize>,
+        mut slot: usize,
+    ) -> Option<Value> {
         if let Some(position) = position {
-            self.entries.get_mut(position).unwrap().as_mut().unwrap().1 = value;
-            return;
+            let entry = self.entries.get_mut(position).unwrap().as_mut().unwrap();
+            return Some(std::mem::replace(&mut entry.1, value));
         }
         if self.index.as_ref().is_some_and(|index| self.entries.len() * 2 >= index.slots.len()) {
             self.rebuild();
@@ -583,6 +865,7 @@ impl OrderedMapInner {
         } else if self.entries.len() > SMALL_MAP_LIMIT {
             self.rebuild();
         }
+        None
     }
 
     fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
@@ -752,7 +1035,14 @@ impl FromIterator<Entry> for OrderedMap {
         // logical value. Keep malformed entries available for that check.
         let collected: Vec<Entry> = entries.into_iter().collect();
         if collected.is_empty() {
-            return Self { inner: None };
+            return Self { repr: None };
+        }
+        if collected.len() <= SMALL_INLINE_CAP {
+            return Self {
+                repr: Some(MapRepr::Small(Arc::new(SmallOrderedMap::from_vec(
+                    collected, false,
+                )))),
+            };
         }
         let can_index = collected.len() > SMALL_MAP_LIMIT
             && collected.iter().all(|(key, _)| map_key(key).is_ok());
@@ -765,7 +1055,7 @@ impl FromIterator<Entry> for OrderedMap {
             inner.rebuild();
         }
         Self {
-            inner: Some(Arc::new(inner)),
+            repr: Some(MapRepr::Large(Arc::new(inner))),
         }
     }
 }
@@ -778,9 +1068,10 @@ impl From<Vec<Entry>> for OrderedMap {
 
 impl PartialEq for OrderedMap {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.inner, &other.inner) {
+        match (&self.repr, &other.repr) {
             (None, None) => true,
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (Some(MapRepr::Small(a)), Some(MapRepr::Small(b))) if Arc::ptr_eq(a, b) => true,
+            (Some(MapRepr::Large(a)), Some(MapRepr::Large(b))) if Arc::ptr_eq(a, b) => true,
             _ => self.len() == other.len() && self.iter().eq(other.iter()),
         }
     }
@@ -896,8 +1187,16 @@ impl<'a> IntoIterator for &'a OrderedMap {
     type IntoIter = MapIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        match self.inner_ref() {
-            Some(inner) if !inner.entries.is_empty() => MapIter::from_root(&inner.entries.root),
+        match self.repr.as_ref() {
+            Some(MapRepr::Small(small)) if small.len > 0 => MapIter {
+                stack: [(&[], 0); 12],
+                depth: 0,
+                leaf: small.as_slice(),
+                leaf_idx: 0,
+            },
+            Some(MapRepr::Large(inner)) if !inner.entries.is_empty() => {
+                MapIter::from_root(&inner.entries.root)
+            }
             _ => MapIter::empty(),
         }
     }
@@ -968,14 +1267,17 @@ mod tests {
             map.put(Value::U64(key), Value::U64(key));
         }
         assert!(map.is_unique());
-        let ptr_before = Arc::as_ptr(map.inner.as_ref().unwrap());
+        let ptr_before = map.inner_ref().unwrap() as *const OrderedMapInner;
         map.put(Value::U64(0), Value::U64(999));
-        assert_eq!(Arc::as_ptr(map.inner.as_ref().unwrap()), ptr_before);
+        assert_eq!(map.inner_ref().unwrap() as *const OrderedMapInner, ptr_before);
 
         let snapshot = map.clone();
         assert!(!map.is_unique());
         assert!(!snapshot.is_unique());
-        assert!(Arc::ptr_eq(map.inner.as_ref().unwrap(), snapshot.inner.as_ref().unwrap()));
+        assert_eq!(
+            map.inner_ref().unwrap() as *const OrderedMapInner,
+            snapshot.inner_ref().unwrap() as *const OrderedMapInner
+        );
 
         map.put(Value::U64(1), Value::U64(777));
         assert!(map.is_unique());

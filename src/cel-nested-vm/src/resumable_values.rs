@@ -81,10 +81,28 @@ primitives!(machine,moved;
      (Value::Text(literal),Some(Value::Text(current))) if current.capacity()==literal.len()&&current==literal){
      return Ok(());
     }
-    machine.write(*dest,value.clone())
+    let known=match value{
+     Value::I64(_)|Value::U64(_)|Value::Bool(_)|Value::Char(_)|Value::Float(_)|Value::Wide(_)|Value::None=>
+      Some(std::mem::size_of::<Value>()),
+     Value::Atom(name)=>Some(std::mem::size_of::<Value>()+name.len()),
+     Value::Text(text)=>Some(std::mem::size_of::<Value>()+text.len()),
+     _=>None,
+    };
+    let cloned=value.clone();
+    if known.is_some()&&!matches!(machine.kind(*dest)?,ValueShape::Narrow(_)|ValueShape::Text){
+     machine.store_with_cost(*dest,cloned,known)
+    }else{
+     machine.write(*dest,cloned)
+    }
    },
  Array{dest,elements} => {
-    let values=elements.iter().map(|r|machine.read(*r)).collect::<Result<Vec<_>,_>>()?;
+    let mask=machine.vectors.as_ref()
+     .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+    let mut i=0usize;
+    let values=record_fields(elements,|r|{
+     let idx=i; i+=1;
+     if idx<64&&(mask&(1u64<<idx))!=0{machine.take_return(r)}else{machine.read(r)}
+    })?;
     machine.write_built(*dest,Value::Array(values))
    },
  Len{dest,source} => {
@@ -93,13 +111,13 @@ primitives!(machine,moved;
      Value::Map(entries)=>entries.len(),Value::Bytes(bytes)=>bytes.len(),
      _=>return Err(Fault::InvalidPlan("length requires a sequence".into())),
     };
-    machine.write(*dest,Value::U64(len as u64))
+    machine.store_with_cost(*dest,Value::U64(len as u64),Some(std::mem::size_of::<Value>()))
    },
  Capacity{dest,source} => {
     let Value::Vector{capacity,..}=machine.read_ref(*source)? else{
      return Err(Fault::InvalidPlan("capacity requires Vec".into()));
     };
-    machine.write(*dest,Value::U64(*capacity as u64))
+    machine.store_with_cost(*dest,Value::U64(*capacity as u64),Some(std::mem::size_of::<Value>()))
    },
  VecNew{dest,capacity} => {
     let capacity=machine.sequence_index(*capacity)?;
@@ -118,22 +136,30 @@ primitives!(machine,moved;
  VecClone{dest,source} => {
     let value=machine.operand(*source,moved)?;machine.write_built(*dest,value)
    },
- MapNew{dest} => machine.write(*dest,Value::Map(Default::default())),
- MapPut{dest,source,key,value} => {
-    let key=machine.read(*key)?;let value=machine.read(*value)?;
-    let Value::Map(mut entries)=machine.operand(*source,moved)? else{
-     return Err(Fault::InvalidPlan("map update requires Map".into()));
-    };
-    entries.put(key,value);
-    machine.write_built(*dest,Value::Map(entries))
-   },
+ MapNew{dest} => machine.store_with_cost(*dest,Value::Map(Default::default()),Some(std::mem::size_of::<Value>())),
+ MapPut{dest,source,key,value} => machine.put_map(*dest,*source,*key,*value,moved),
  MapGet{dest,source,key} => {
-    let Value::Map(entries)=machine.read_ref(*source)? else{
-     return Err(Fault::InvalidPlan("map lookup requires Map".into()));
+    let move_src=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
+    let value=if move_src{
+     let Value::Map(mut entries)=machine.take_return(*source)? else{
+      return Err(Fault::InvalidPlan("map lookup requires Map".into()));
+     };
+     let key=machine.read_ref(*key)?;
+     let found=if entries.is_unique(){
+      entries.remove(key)
+     }else{
+      entries.get(key).cloned()
+     };
+     found.map(|value|Value::Some(Box::new(value))).unwrap_or(Value::None)
+    }else{
+     let Value::Map(entries)=machine.read_ref(*source)? else{
+      return Err(Fault::InvalidPlan("map lookup requires Map".into()));
+     };
+     let key=machine.read_ref(*key)?;
+     entries.get(key).map(|value|Value::Some(Box::new(value.clone()))).unwrap_or(Value::None)
     };
-    let key=machine.read_ref(*key)?;
-    let value=entries.get(key).map(|value|Value::Some(Box::new(value.clone()))).unwrap_or(Value::None);
-    machine.write(*dest,value)
+    machine.write_built(*dest,value)
    },
  MapRemove{dest,updated,source,key} => {
     let key=machine.read(*key)?;
@@ -157,11 +183,14 @@ primitives!(machine,moved;
  BinaryPush{dest,source,value} => machine.push_binary(*dest,*source,*value,moved),
  VecPush{dest,source,value} => machine.push_vector(*dest,*source,*value,moved),
  VecInsert{dest,source,index,value} => {
+    let move_val=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
     let (mut elements,capacity)=machine.vector(*source,moved)?;
     let index=machine.sequence_index(*index)?;
     if index>elements.len(){return Err(Fault::InvalidValue("Vec insertion index out of bounds".into()));}
     let capacity=machine.grown_capacity(*source,capacity,elements.len()+1)?;
-    elements.insert(index,machine.read(*value)?);
+    let item=if move_val{machine.take_return(*value)?}else{machine.read(*value)?};
+    elements.insert(index,item);
     machine.write_built(*dest,Value::Vector{elements,capacity})
    },
  VecReserve{dest,source,additional} => {
@@ -240,12 +269,32 @@ primitives!(machine,moved;
       .ok_or_else(||Fault::InvalidValue("map generator index out of bounds".into()))?;
      return machine.write(*dest,Value::Record(vec![key,value]));
     }
-    let values: &[Value]=match machine.read_ref(*source)?{
-     Value::Array(v)|Value::Slice(v)=>v.as_slice(),
-     Value::Vector{elements,..}=>elements.as_slice(),
-     _=>return Err(Fault::InvalidPlan("index requires an array or slice".into())),
+    let move_src=machine.vectors.as_ref()
+     .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
+    let value=if move_src{
+     match machine.take_return(*source)?{
+      Value::Array(mut v)|Value::Slice(mut v)=>{
+       if index>=v.len(){return Err(Fault::InvalidValue("sequence index out of bounds".into()));}
+       v.swap_remove(index)
+      }
+      Value::Vector{mut elements,..}=>{
+       if index>=elements.len(){return Err(Fault::InvalidValue("sequence index out of bounds".into()));}
+       if elements.is_unique(){
+        elements.remove(index)
+       }else{
+        elements[index].clone()
+       }
+      }
+      _=>return Err(Fault::InvalidPlan("index requires an array or slice".into())),
+     }
+    }else{
+     let values: &[Value]=match machine.read_ref(*source)?{
+      Value::Array(v)|Value::Slice(v)=>v.as_slice(),
+      Value::Vector{elements,..}=>elements.as_slice(),
+      _=>return Err(Fault::InvalidPlan("index requires an array or slice".into())),
+     };
+     values.get(index).cloned().ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?
     };
-    let value=values.get(index).cloned().ok_or_else(||Fault::InvalidValue("sequence index out of bounds".into()))?;
     machine.write_built(*dest,value)
    },
  WithIndex{dest,source,index,value} => {
@@ -335,12 +384,29 @@ primitives!(machine,moved;
  Record{dest,fields} => {
     let mask=machine.vectors.as_ref()
      .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+    let metered=machine.memory.is_some();
+    let slot=std::mem::size_of::<Value>();
+    let mut extra_bytes=0usize;
+    let mut all_known=metered;
     let mut i=0usize;
     let values=record_fields(fields,|r|{
      let idx=i; i+=1;
-     if idx<64&&(mask&(1u64<<idx))!=0{machine.take_return(r)}else{machine.read(r)}
+     if idx<64&&(mask&(1u64<<idx))!=0{
+      if all_known{
+       extra_bytes=extra_bytes.checked_add(machine.register_bytes(r)?-slot).ok_or(Fault::MemoryExceeded)?;
+      }
+      machine.take_return(r)
+     }else{
+      let v=machine.read(r)?;
+      if all_known&&!is_scalar_value(&v){all_known=false;}
+      Ok(v)
+     }
     })?;
-    machine.write_built(*dest,Value::Record(values))
+    let cost=if all_known{
+     Some(slot.checked_add(values.capacity().checked_mul(slot).ok_or(Fault::MemoryExceeded)?)
+      .and_then(|n|n.checked_add(extra_bytes)).ok_or(Fault::MemoryExceeded)?)
+    }else{None};
+    machine.write_built_with_cost(*dest,Value::Record(values),cost)
    },
  Field{dest,source,index} => {
     let move_src=machine.vectors.as_ref()
@@ -381,9 +447,22 @@ primitives!(machine,moved;
  Make{dest,variant,payload} => {
     let move_payload=machine.vectors.as_ref()
      .is_some_and(|v|(v.call_move_mask(machine.cursor.block,machine.cursor.next_op)&1)!=0);
-    let inner=match payload{
-     Some(r)=>Some(Box::new(if move_payload{machine.take_return(*r)?}else{machine.read(*r)?})),
-     None=>None,
+    let metered=machine.memory.is_some();
+    let slot=std::mem::size_of::<Value>();
+    let (inner,cost)=match payload{
+     Some(r)=>{
+      if move_payload{
+       let child_bytes=if metered{Some(machine.register_bytes(*r)?)}else{None};
+       let v=machine.take_return(*r)?;
+       let cost=child_bytes.map(|b|slot.checked_add(b).ok_or(Fault::MemoryExceeded)).transpose()?;
+       (Some(Box::new(v)),cost)
+      }else{
+       let v=machine.read(*r)?;
+       let cost=if metered&&is_scalar_value(&v){Some(slot*2)}else{None};
+       (Some(Box::new(v)),cost)
+      }
+     },
+     None=>(None,if metered{Some(slot)}else{None}),
     };
     let value=match (variant,inner){
      (SumVariant::None,None)=>Value::None,
@@ -393,11 +472,11 @@ primitives!(machine,moved;
      (SumVariant::Named(tag),payload)=>Value::Variant{tag:*tag,payload},
      _=>return Err(Fault::InvalidPlan("constructor arity mismatch".into())),
     };
-    machine.write_built(*dest,value)
+    machine.write_built_with_cost(*dest,value,cost)
    },
  Test{dest,source,variant} => {
     let (matches,_)=machine.variant(*source,*variant)?;
-    machine.write(*dest,Value::Bool(matches))
+    machine.store_with_cost(*dest,Value::Bool(matches),Some(std::mem::size_of::<Value>()))
    },
  Extract{dest,source,variant} => {
     let move_src=machine.vectors.as_ref()
@@ -410,7 +489,7 @@ primitives!(machine,moved;
      (Value::Float(left),Value::Float(right))=>left.equal(*right),
      _=>left==right,
     };
-    machine.write(*dest,Value::Bool(equal))
+    machine.store_with_cost(*dest,Value::Bool(equal),Some(std::mem::size_of::<Value>()))
    },
  Unary{dest,op,value} => {
     use celc_mir::sum_layout::WideValue;

@@ -566,6 +566,10 @@ impl Machine{
   self.kind(r)?.validate_built_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
   self.store(r,value)
  }
+ fn write_built_with_cost(&mut self,r:Reg,value:Value,known_cost:Option<usize>)->Result<(),Fault>{
+  self.kind(r)?.validate_built_value(&value).map_err(|e|Fault::InvalidValue(e.0))?;
+  self.store_with_cost(r,value,known_cost)
+ }
  fn store(&mut self,r:Reg,value:Value)->Result<(),Fault>{
   self.store_with_cost(r,value,None)
  }
@@ -715,12 +719,17 @@ impl Machine{
  fn push_vector(&mut self,dest:Reg,source:Reg,value:Reg,moved:bool)->Result<(),Fault>{
   // A moved vector retains all old allocations. Cloning can shrink spare
   // capacity at any nesting level, so only reuse the cost on ownership transfer.
+  let move_val=self.vectors.as_ref()
+   .is_some_and(|v|(v.call_move_mask(self.cursor.block,self.cursor.next_op)&1)!=0);
   let previous=if moved&&self.memory.is_some(){Some(self.register_bytes(source)?)}else{None};
+  let moved_val_bytes=if move_val&&previous.is_some(){Some(self.register_bytes(value)?)}else{None};
   let (mut elements,capacity)=self.vector(source,moved)?;
   let old_slots=capacity.max(elements.capacity());
   let capacity=self.grown_capacity(source,capacity,elements.len()+1)?;
-  let item=self.read(value)?;
-  let child=if previous.is_some()&&!is_scalar_value(&item){
+  let item=if move_val{self.take_return(value)?}else{self.read(value)?};
+  let child=if let Some(val_bytes)=moved_val_bytes{
+   val_bytes-std::mem::size_of::<Value>()
+  }else if previous.is_some()&&!is_scalar_value(&item){
    eval::typed_logical_bytes(&item,self.kind(value)?)?-std::mem::size_of::<Value>()
   }else{0};
   elements.push(item);
@@ -732,6 +741,46 @@ impl Machine{
   let result=Value::Vector{elements,capacity};
   self.kind(dest)?.validate_built_value(&result).map_err(|e|Fault::InvalidValue(e.0))?;
   self.store_with_cost(dest,result,cost)
+ }
+ fn put_map(&mut self,dest:Reg,source:Reg,key_reg:Reg,val_reg:Reg,moved:bool)->Result<(),Fault>{
+  let mask=self.vectors.as_ref()
+   .map_or(0u64,|v|v.call_move_mask(self.cursor.block,self.cursor.next_op));
+  let move_key=(mask&1)!=0;
+  let move_val=(mask&2)!=0;
+  let metered=self.memory.is_some();
+  let previous=if moved&&metered{Some(self.register_bytes(source)?)}else{None};
+  let moved_key_bytes=if move_key&&previous.is_some(){Some(self.register_bytes(key_reg)?)}else{None};
+  let moved_val_bytes=if move_val&&previous.is_some(){Some(self.register_bytes(val_reg)?)}else{None};
+  let key=if move_key{self.take_return(key_reg)?}else{self.read(key_reg)?};
+  let value=if move_val{self.take_return(val_reg)?}else{self.read(val_reg)?};
+  let Value::Map(mut entries)=self.operand(source,moved)? else{
+   return Err(Fault::InvalidPlan("map update requires Map".into()));
+  };
+  let was_unique=previous.is_some()&&entries.is_unique();
+  let old_storage=if was_unique{entries.storage_bytes()}else{0};
+  let slot=std::mem::size_of::<Value>();
+  let key_extra=if was_unique{
+   if let Some(b)=moved_key_bytes{b-slot}
+   else if is_scalar_value(&key){0}
+   else{eval::typed_logical_bytes(&key,self.kind(key_reg)?)?-slot}
+  }else{0};
+  let val_extra=if was_unique{
+   if let Some(b)=moved_val_bytes{b-slot}
+   else if is_scalar_value(&value){0}
+   else{eval::typed_logical_bytes(&value,self.kind(val_reg)?)?-slot}
+  }else{0};
+  let replaced=entries.put_returning_old(key,value);
+  let cost=if let (Some(prev),true)=(previous,was_unique){
+   let new_storage=entries.storage_bytes();
+   let base=prev.checked_sub(old_storage).and_then(|n|n.checked_add(new_storage)).ok_or(Fault::MemoryExceeded)?;
+   if let Some(old_val)=replaced{
+    let old_extra=if is_scalar_value(&old_val){0}else{eval::typed_logical_bytes(&old_val,self.kind(val_reg)?)?-slot};
+    Some(base.checked_sub(old_extra).and_then(|n|n.checked_add(val_extra)).ok_or(Fault::MemoryExceeded)?)
+   }else{
+    Some(base.checked_add(key_extra).and_then(|n|n.checked_add(val_extra)).ok_or(Fault::MemoryExceeded)?)
+   }
+  }else{None};
+  self.write_built_with_cost(dest,Value::Map(entries),cost)
  }
  fn grown_capacity(&self,source:Reg,capacity:usize,needed:usize)->Result<usize,Fault>{
   let maximum=self.kind(source)?.sequence_capacity_verified().map_err(|e|Fault::InvalidPlan(e.0))?;

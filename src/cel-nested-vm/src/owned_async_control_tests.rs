@@ -1600,7 +1600,7 @@ fn scalar_map_get_and_vec_insert_match_the_original_workloads() {
     let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
     let prefix = kernels.split_once("fn text_search").unwrap().0;
     for (name, expected, expected_fuel) in [
-        ("map_updates", 80_861_937, 6_045_581),
+        ("map_updates", 80_861_937, 6_045_533),
         ("insertion_sort", 921_767_548, 792_965),
     ] {
         let source =

@@ -404,6 +404,7 @@ fn owns_heap_container(shape: &ValueShape) -> bool {
         ValueShape::Vector(_)
         | ValueShape::Map(_)
         | ValueShape::Binary
+        | ValueShape::Text
         | ValueShape::HeapText
         | ValueShape::Array(_, _)
         | ValueShape::Slice(_) => true,
@@ -708,7 +709,7 @@ impl VectorPlan {
                         }
                     }
                     match op {
-                        Op::Call { args, .. } | Op::CallUnit { args, .. } | Op::Record { fields: args, .. } => {
+                        Op::Call { args, .. } | Op::CallUnit { args, .. } | Op::Record { fields: args, .. } | Op::Array { elements: args, .. } => {
                             let mut mask = 0u64;
                             for (arg_idx, &arg) in args.iter().enumerate() {
                                 if arg_idx < 64
@@ -757,6 +758,63 @@ impl VectorPlan {
                             => {
                                 plan.call_moves.insert((index, operation), 1);
                             }
+                        Op::MapPut { source, key, value, .. } => {
+                            let mut mask = 0u64;
+                            if is_tracked(*key)
+                                && owns_heap_container(&function.kinds[key.0])
+                                && !live.contains(key)
+                                && key != source
+                                && key != value
+                            {
+                                mask |= 1u64;
+                            }
+                            if is_tracked(*value)
+                                && owns_heap_container(&function.kinds[value.0])
+                                && !live.contains(value)
+                                && value != source
+                                && value != key
+                            {
+                                mask |= 2u64;
+                            }
+                            if mask != 0 {
+                                plan.call_moves.insert((index, operation), mask);
+                            }
+                        }
+                        Op::VecPush { source, value, .. } | Op::VecInsert { source, value, .. } => {
+                            if is_tracked(*value)
+                                && owns_heap_container(&function.kinds[value.0])
+                                && !live.contains(value)
+                                && value != source
+                            {
+                                plan.call_moves.insert((index, operation), 1);
+                            }
+                        }
+                        Op::MapGet { source, key, .. } => {
+                            if is_tracked(*source)
+                                && !live.contains(source)
+                                && source != key
+                                && function.kinds[source.0]
+                                    .map_parts()
+                                    .is_ok_and(|(_, val_shape)| owns_heap_container(val_shape))
+                            {
+                                plan.call_moves.insert((index, operation), 1);
+                            }
+                        }
+                        Op::Index { source, index: idx_reg, .. } => {
+                            let elem_heap = match &function.kinds[source.0] {
+                                ValueShape::Vector(elem)
+                                | ValueShape::Array(elem, _)
+                                | ValueShape::Slice(elem) => owns_heap_container(elem),
+                                _ => false,
+                            };
+                            if elem_heap
+                                && is_tracked(*source)
+                                && !live.contains(source)
+                                && source != idx_reg
+                            {
+                                plan.call_moves.insert((index, operation), 1);
+                            }
+                        }
                         _ => {}
                     }
                     for reg in operand_iter(op) {
