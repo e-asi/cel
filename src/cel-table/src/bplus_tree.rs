@@ -1,0 +1,1271 @@
+//! Prefix-accelerated slab-allocated B+Tree for `OrderedSetTable`.
+//!
+//! Stores 8-byte big-endian key prefixes contiguously at the start of every node
+//! (`[u64; CAP]`) so branchless binary search runs in pure 64-bit register
+//! comparisons and touches `SmallBytes` only on prefix ties. Keys and values use
+//! `MaybeUninit` + `ptr::copy` shifts for zero-overhead node initialization and
+//! fast sequential insert/delete.
+
+use crate::small_bytes::SmallBytes;
+use crate::snapshots::Row;
+use std::cmp::Ordering;
+use std::mem::MaybeUninit;
+use std::ptr;
+
+const LEAF_CAP: usize = 16;
+const INTERNAL_CAP: usize = 32;
+const MAX_HEIGHT: usize = 16;
+const NONE: u32 = u32::MAX;
+
+#[inline(always)]
+pub(crate) fn key_prefix(k: &[u8]) -> u64 {
+    if k.len() >= 8 {
+        u64::from_be_bytes(k[..8].try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..k.len()].copy_from_slice(k);
+        u64::from_be_bytes(buf)
+    }
+}
+
+struct LeafNode {
+    prefixes: [u64; LEAF_CAP],
+    len: u16,
+    next: u32,
+    prev: u32,
+    keys: [MaybeUninit<SmallBytes>; LEAF_CAP],
+    vals: [MaybeUninit<Row>; LEAF_CAP],
+}
+
+impl Drop for LeafNode {
+    fn drop(&mut self) {
+        let len = self.len as usize;
+        for i in 0..len {
+            // SAFETY: slots `0..self.len` are initialized.
+            unsafe {
+                self.keys[i].assume_init_drop();
+                self.vals[i].assume_init_drop();
+            }
+        }
+    }
+}
+
+impl LeafNode {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            prefixes: [0u64; LEAF_CAP],
+            len: 0,
+            next: NONE,
+            prev: NONE,
+            keys: [const { MaybeUninit::uninit() }; LEAF_CAP],
+            vals: [const { MaybeUninit::uninit() }; LEAF_CAP],
+        }
+    }
+
+    #[inline(always)]
+    fn key(&self, idx: usize) -> &SmallBytes {
+        debug_assert!(idx < self.len as usize);
+        // SAFETY: `idx < self.len`.
+        unsafe { self.keys[idx].assume_init_ref() }
+    }
+
+    #[inline(always)]
+    fn val(&self, idx: usize) -> &Row {
+        debug_assert!(idx < self.len as usize);
+        // SAFETY: `idx < self.len`.
+        unsafe { self.vals[idx].assume_init_ref() }
+    }
+
+    #[inline(always)]
+    fn val_mut(&mut self, idx: usize) -> &mut Row {
+        debug_assert!(idx < self.len as usize);
+        // SAFETY: `idx < self.len`.
+        unsafe { self.vals[idx].assume_init_mut() }
+    }
+
+    #[inline(always)]
+    fn search(&self, key: &[u8], kp: u64) -> Result<usize, usize> {
+        let len = self.len as usize;
+        let mut lo = 0usize;
+        let mut hi = len;
+        // Branchless lower_bound on contiguous u64 prefixes.
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if self.prefixes[mid] < kp {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        while lo < len && self.prefixes[lo] == kp {
+            match self.key(lo).cmp_slice(key) {
+                Ordering::Less => lo += 1,
+                Ordering::Equal => return Ok(lo),
+                Ordering::Greater => return Err(lo),
+            }
+        }
+        Err(lo)
+    }
+
+    /// Insert `(kp, key, row)` at `pos` when `self.len < LEAF_CAP`.
+    #[inline]
+    fn insert_at(&mut self, pos: usize, kp: u64, key: SmallBytes, row: Row) {
+        let len = self.len as usize;
+        debug_assert!(len < LEAF_CAP && pos <= len);
+        let tail = len - pos;
+        if tail > 0 {
+            // SAFETY: `pos + tail == len < LEAF_CAP`, ranges are within bounds.
+            unsafe {
+                ptr::copy(
+                    self.prefixes.as_ptr().add(pos),
+                    self.prefixes.as_mut_ptr().add(pos + 1),
+                    tail,
+                );
+                ptr::copy(
+                    self.keys.as_ptr().add(pos),
+                    self.keys.as_mut_ptr().add(pos + 1),
+                    tail,
+                );
+                ptr::copy(
+                    self.vals.as_ptr().add(pos),
+                    self.vals.as_mut_ptr().add(pos + 1),
+                    tail,
+                );
+            }
+        }
+        self.prefixes[pos] = kp;
+        self.keys[pos].write(key);
+        self.vals[pos].write(row);
+        self.len = (len + 1) as u16;
+    }
+
+    /// Remove and return entry at `pos`.
+    #[inline]
+    fn remove_at(&mut self, pos: usize) -> (SmallBytes, Row) {
+        let len = self.len as usize;
+        debug_assert!(pos < len);
+        // SAFETY: `pos < len` is initialized; shifted slots replace it and `len` is decremented.
+        unsafe {
+            let k = self.keys[pos].assume_init_read();
+            let v = self.vals[pos].assume_init_read();
+            let tail = len - 1 - pos;
+            if tail > 0 {
+                ptr::copy(
+                    self.prefixes.as_ptr().add(pos + 1),
+                    self.prefixes.as_mut_ptr().add(pos),
+                    tail,
+                );
+                ptr::copy(
+                    self.keys.as_ptr().add(pos + 1),
+                    self.keys.as_mut_ptr().add(pos),
+                    tail,
+                );
+                ptr::copy(
+                    self.vals.as_ptr().add(pos + 1),
+                    self.vals.as_mut_ptr().add(pos),
+                    tail,
+                );
+            }
+            self.len = (len - 1) as u16;
+            (k, v)
+        }
+    }
+}
+
+struct InternalNode {
+    prefixes: [u64; INTERNAL_CAP],
+    len: u16,
+    children: [u32; INTERNAL_CAP + 1],
+    keys: [MaybeUninit<SmallBytes>; INTERNAL_CAP],
+}
+
+impl Drop for InternalNode {
+    fn drop(&mut self) {
+        let len = self.len as usize;
+        for i in 0..len {
+            // SAFETY: slots `0..self.len` are initialized.
+            unsafe {
+                self.keys[i].assume_init_drop();
+            }
+        }
+    }
+}
+
+impl InternalNode {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            prefixes: [0u64; INTERNAL_CAP],
+            len: 0,
+            children: [NONE; INTERNAL_CAP + 1],
+            keys: [const { MaybeUninit::uninit() }; INTERNAL_CAP],
+        }
+    }
+
+    #[inline(always)]
+    fn key(&self, idx: usize) -> &SmallBytes {
+        debug_assert!(idx < self.len as usize);
+        // SAFETY: `idx < self.len`.
+        unsafe { self.keys[idx].assume_init_ref() }
+    }
+
+    /// Returns child index `c` in `0..=self.len` such that all keys `< keys[c]`
+    /// and `>= keys[c - 1]` route to `children[c]`.
+    #[inline(always)]
+    fn search_child(&self, key: &[u8], kp: u64) -> usize {
+        let len = self.len as usize;
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if self.prefixes[mid] < kp {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        while lo < len
+            && self.prefixes[lo] == kp
+            && self.key(lo).cmp_slice(key) != Ordering::Greater
+        {
+            lo += 1;
+        }
+        lo
+    }
+
+    /// Insert separator `(kp, key)` at `pos` and `right_child` at `pos + 1`
+    /// when `self.len < INTERNAL_CAP`.
+    #[inline]
+    fn insert_at(&mut self, pos: usize, kp: u64, key: SmallBytes, right_child: u32) {
+        let len = self.len as usize;
+        debug_assert!(len < INTERNAL_CAP && pos <= len);
+        let tail = len - pos;
+        if tail > 0 {
+            // SAFETY: `pos + tail == len < INTERNAL_CAP`.
+            unsafe {
+                ptr::copy(
+                    self.prefixes.as_ptr().add(pos),
+                    self.prefixes.as_mut_ptr().add(pos + 1),
+                    tail,
+                );
+                ptr::copy(
+                    self.keys.as_ptr().add(pos),
+                    self.keys.as_mut_ptr().add(pos + 1),
+                    tail,
+                );
+                ptr::copy(
+                    self.children.as_ptr().add(pos + 1),
+                    self.children.as_mut_ptr().add(pos + 2),
+                    tail,
+                );
+            }
+        }
+        self.prefixes[pos] = kp;
+        self.keys[pos].write(key);
+        self.children[pos + 1] = right_child;
+        self.len = (len + 1) as u16;
+    }
+
+    /// Remove child at `child_pos` when `self.len > 0` (at least 2 children).
+    #[inline]
+    fn remove_child(&mut self, child_pos: usize) {
+        let len = self.len as usize;
+        debug_assert!(len > 0 && child_pos <= len);
+        let key_pos = if child_pos == 0 { 0 } else { child_pos - 1 };
+        // SAFETY: `key_pos < len` is initialized; shifted slots replace it and `len` is decremented.
+        unsafe {
+            self.keys[key_pos].assume_init_drop();
+            let key_tail = len - 1 - key_pos;
+            if key_tail > 0 {
+                ptr::copy(
+                    self.prefixes.as_ptr().add(key_pos + 1),
+                    self.prefixes.as_mut_ptr().add(key_pos),
+                    key_tail,
+                );
+                ptr::copy(
+                    self.keys.as_ptr().add(key_pos + 1),
+                    self.keys.as_mut_ptr().add(key_pos),
+                    key_tail,
+                );
+            }
+            let child_tail = len - child_pos;
+            if child_tail > 0 {
+                ptr::copy(
+                    self.children.as_ptr().add(child_pos + 1),
+                    self.children.as_mut_ptr().add(child_pos),
+                    child_tail,
+                );
+            }
+            self.children[len] = NONE;
+            self.len = (len - 1) as u16;
+        }
+    }
+}
+
+pub(crate) struct BPlusTree {
+    leaves: Vec<LeafNode>,
+    internals: Vec<InternalNode>,
+    free_leaves: Vec<u32>,
+    free_internals: Vec<u32>,
+    root: u32,
+    head_leaf: u32,
+    tail_leaf: u32,
+    len: usize,
+    height: u8,
+}
+
+impl Default for BPlusTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) enum Entry<'a> {
+    Occupied(OccupiedEntry<'a>),
+    Vacant(VacantEntry<'a>),
+}
+
+pub(crate) struct OccupiedEntry<'a> {
+    row: &'a mut Row,
+}
+
+impl<'a> OccupiedEntry<'a> {
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self) -> &mut Row {
+        self.row
+    }
+}
+
+pub(crate) struct VacantEntry<'a> {
+    tree: &'a mut BPlusTree,
+    kp: u64,
+    leaf_idx: u32,
+    pos: usize,
+    path: [(u32, u8); MAX_HEIGHT],
+    path_len: usize,
+}
+
+impl<'a> VacantEntry<'a> {
+    #[inline]
+    pub(crate) fn insert(self, key: SmallBytes, row: Row) {
+        self.tree.insert_at_vacant(
+            self.kp,
+            key,
+            row,
+            self.leaf_idx,
+            self.pos,
+            &self.path[..self.path_len],
+        );
+    }
+}
+
+impl BPlusTree {
+    pub(crate) fn new() -> Self {
+        Self {
+            leaves: Vec::new(),
+            internals: Vec::new(),
+            free_leaves: Vec::new(),
+            free_internals: Vec::new(),
+            root: NONE,
+            head_leaf: NONE,
+            tail_leaf: NONE,
+            len: 0,
+            height: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn alloc_leaf(&mut self) -> u32 {
+        if let Some(idx) = self.free_leaves.pop() {
+            let leaf = &mut self.leaves[idx as usize];
+            debug_assert_eq!(leaf.len, 0);
+            leaf.next = NONE;
+            leaf.prev = NONE;
+            idx
+        } else {
+            let idx = self.leaves.len() as u32;
+            self.leaves.push(LeafNode::new());
+            idx
+        }
+    }
+
+    #[inline]
+    fn alloc_internal(&mut self) -> u32 {
+        if let Some(idx) = self.free_internals.pop() {
+            let node = &mut self.internals[idx as usize];
+            debug_assert_eq!(node.len, 0);
+            idx
+        } else {
+            let idx = self.internals.len() as u32;
+            self.internals.push(InternalNode::new());
+            idx
+        }
+    }
+
+    #[inline(always)]
+    fn find_leaf(&self, key: &[u8], kp: u64) -> u32 {
+        let mut cur = self.root;
+        let mut level = self.height;
+        while level > 1 {
+            let node = &self.internals[cur as usize];
+            let child_pos = node.search_child(key, kp);
+            cur = node.children[child_pos];
+            level -= 1;
+        }
+        cur
+    }
+
+    #[inline(always)]
+    fn find_leaf_with_path(
+        &self,
+        key: &[u8],
+        kp: u64,
+        path: &mut [(u32, u8); MAX_HEIGHT],
+    ) -> (u32, usize) {
+        let mut cur = self.root;
+        let mut level = self.height;
+        let mut depth = 0usize;
+        while level > 1 {
+            let node = &self.internals[cur as usize];
+            let child_pos = node.search_child(key, kp);
+            path[depth] = (cur, child_pos as u8);
+            depth += 1;
+            cur = node.children[child_pos];
+            level -= 1;
+        }
+        (cur, depth)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&Row> {
+        if self.height == 0 {
+            return None;
+        }
+        let kp = key_prefix(key);
+        let leaf_idx = self.find_leaf(key, kp);
+        let leaf = &self.leaves[leaf_idx as usize];
+        match leaf.search(key, kp) {
+            Ok(pos) => Some(leaf.val(pos)),
+            Err(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &[u8]) -> Option<&mut Row> {
+        if self.height == 0 {
+            return None;
+        }
+        let kp = key_prefix(key);
+        let leaf_idx = self.find_leaf(key, kp);
+        let leaf = &mut self.leaves[leaf_idx as usize];
+        match leaf.search(key, kp) {
+            Ok(pos) => Some(leaf.val_mut(pos)),
+            Err(_) => None,
+        }
+    }
+
+    /// Lookup `key` once for either in-place mutation (`Occupied`) or zero-research
+    /// insertion (`Vacant`). Never constructs a `SmallBytes` key on lookup/update.
+    #[inline]
+    pub(crate) fn entry<'a>(&'a mut self, key: &[u8]) -> Entry<'a> {
+        let kp = key_prefix(key);
+        if self.height == 0 {
+            return Entry::Vacant(VacantEntry {
+                tree: self,
+                kp,
+                leaf_idx: NONE,
+                pos: 0,
+                path: [(0, 0); MAX_HEIGHT],
+                path_len: 0,
+            });
+        }
+        let mut path = [(0u32, 0u8); MAX_HEIGHT];
+        let (leaf_idx, path_len) = self.find_leaf_with_path(key, kp, &mut path);
+        match self.leaves[leaf_idx as usize].search(key, kp) {
+            Ok(pos) => Entry::Occupied(OccupiedEntry {
+                row: self.leaves[leaf_idx as usize].val_mut(pos),
+            }),
+            Err(pos) => Entry::Vacant(VacantEntry {
+                tree: self,
+                kp,
+                leaf_idx,
+                pos,
+                path,
+                path_len,
+            }),
+        }
+    }
+
+    fn insert_at_vacant(
+        &mut self,
+        kp: u64,
+        key: SmallBytes,
+        row: Row,
+        leaf_idx: u32,
+        pos: usize,
+        path: &[(u32, u8)],
+    ) {
+        if leaf_idx == NONE {
+            let idx = self.alloc_leaf();
+            let leaf = &mut self.leaves[idx as usize];
+            leaf.prefixes[0] = kp;
+            leaf.keys[0].write(key);
+            leaf.vals[0].write(row);
+            leaf.len = 1;
+            self.root = idx;
+            self.head_leaf = idx;
+            self.tail_leaf = idx;
+            self.height = 1;
+            self.len = 1;
+            return;
+        }
+        if (self.leaves[leaf_idx as usize].len as usize) < LEAF_CAP {
+            self.leaves[leaf_idx as usize].insert_at(pos, kp, key, row);
+            self.len += 1;
+            return;
+        }
+        // Split full leaf (LEAF_CAP -> mid + (LEAF_CAP - mid + 1))
+        let right_idx = self.alloc_leaf();
+        let mid = LEAF_CAP / 2;
+        let move_count = LEAF_CAP - mid;
+        let old_next = self.leaves[leaf_idx as usize].next;
+        let (left, right) = if leaf_idx < right_idx {
+            let (a, b) = self.leaves.split_at_mut(right_idx as usize);
+            (&mut a[leaf_idx as usize], &mut b[0])
+        } else {
+            let (a, b) = self.leaves.split_at_mut(leaf_idx as usize);
+            (&mut b[0], &mut a[right_idx as usize])
+        };
+        // SAFETY: `left` and `right` are disjoint leaves; slots `mid..LEAF_CAP` are initialized
+        // in `left` and transferred to `right[0..move_count]` as `left.len` becomes `mid`.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                left.prefixes.as_ptr().add(mid),
+                right.prefixes.as_mut_ptr(),
+                move_count,
+            );
+            ptr::copy_nonoverlapping(
+                left.keys.as_ptr().add(mid),
+                right.keys.as_mut_ptr(),
+                move_count,
+            );
+            ptr::copy_nonoverlapping(
+                left.vals.as_ptr().add(mid),
+                right.vals.as_mut_ptr(),
+                move_count,
+            );
+        }
+        left.len = mid as u16;
+        right.len = move_count as u16;
+        right.prev = leaf_idx;
+        right.next = old_next;
+        left.next = right_idx;
+        if pos <= mid {
+            left.insert_at(pos, kp, key, row);
+        } else {
+            right.insert_at(pos - mid, kp, key, row);
+        }
+        let mut promo_p = right.prefixes[0];
+        let mut promo_k = right.key(0).clone();
+        if old_next != NONE {
+            self.leaves[old_next as usize].prev = right_idx;
+        } else {
+            self.tail_leaf = right_idx;
+        }
+        self.len += 1;
+
+        // Propagate split up internal levels
+        let mut new_right = right_idx;
+        let mut depth = path.len();
+        while depth > 0 {
+            depth -= 1;
+            let (parent_idx, child_pos) = path[depth];
+            let ins_pos = child_pos as usize;
+            if (self.internals[parent_idx as usize].len as usize) < INTERNAL_CAP {
+                self.internals[parent_idx as usize].insert_at(ins_pos, promo_p, promo_k, new_right);
+                return;
+            }
+            // Split full internal node (32 + 1 = 33 keys -> 16 left + 1 promoted + 16 right)
+            let right_int_idx = self.alloc_internal();
+            let mut tmp_p = [0u64; INTERNAL_CAP + 1];
+            let mut tmp_k = [const { MaybeUninit::<SmallBytes>::uninit() }; INTERNAL_CAP + 1];
+            let mut tmp_c = [NONE; INTERNAL_CAP + 2];
+            // SAFETY: all `0..INTERNAL_CAP` keys of `left` are moved out into `tmp_k`, then
+            // partitioned cleanly into `left` (`0..split_mid`), `promo_k` (`split_mid`),
+            // and `right` (`split_mid+1..=INTERNAL_CAP`).
+            unsafe {
+                {
+                    let left = &mut self.internals[parent_idx as usize];
+                    if ins_pos > 0 {
+                        ptr::copy_nonoverlapping(left.prefixes.as_ptr(), tmp_p.as_mut_ptr(), ins_pos);
+                        ptr::copy_nonoverlapping(left.keys.as_ptr(), tmp_k.as_mut_ptr(), ins_pos);
+                    }
+                    tmp_p[ins_pos] = promo_p;
+                    tmp_k[ins_pos].write(promo_k);
+                    let rem = INTERNAL_CAP - ins_pos;
+                    if rem > 0 {
+                        ptr::copy_nonoverlapping(
+                            left.prefixes.as_ptr().add(ins_pos),
+                            tmp_p.as_mut_ptr().add(ins_pos + 1),
+                            rem,
+                        );
+                        ptr::copy_nonoverlapping(
+                            left.keys.as_ptr().add(ins_pos),
+                            tmp_k.as_mut_ptr().add(ins_pos + 1),
+                            rem,
+                        );
+                    }
+                    ptr::copy_nonoverlapping(left.children.as_ptr(), tmp_c.as_mut_ptr(), ins_pos + 1);
+                    tmp_c[ins_pos + 1] = new_right;
+                    ptr::copy_nonoverlapping(
+                        left.children.as_ptr().add(ins_pos + 1),
+                        tmp_c.as_mut_ptr().add(ins_pos + 2),
+                        INTERNAL_CAP - ins_pos,
+                    );
+                    left.len = 0;
+                }
+                let split_mid = INTERNAL_CAP / 2; // 16
+                {
+                    let left = &mut self.internals[parent_idx as usize];
+                    ptr::copy_nonoverlapping(tmp_p.as_ptr(), left.prefixes.as_mut_ptr(), split_mid);
+                    ptr::copy_nonoverlapping(tmp_k.as_ptr(), left.keys.as_mut_ptr(), split_mid);
+                    ptr::copy_nonoverlapping(tmp_c.as_ptr(), left.children.as_mut_ptr(), split_mid + 1);
+                    left.len = split_mid as u16;
+                }
+                promo_p = tmp_p[split_mid];
+                promo_k = tmp_k[split_mid].assume_init_read();
+                let right_keys = INTERNAL_CAP - split_mid; // 16
+                {
+                    let right = &mut self.internals[right_int_idx as usize];
+                    ptr::copy_nonoverlapping(
+                        tmp_p.as_ptr().add(split_mid + 1),
+                        right.prefixes.as_mut_ptr(),
+                        right_keys,
+                    );
+                    ptr::copy_nonoverlapping(
+                        tmp_k.as_ptr().add(split_mid + 1),
+                        right.keys.as_mut_ptr(),
+                        right_keys,
+                    );
+                    ptr::copy_nonoverlapping(
+                        tmp_c.as_ptr().add(split_mid + 1),
+                        right.children.as_mut_ptr(),
+                        right_keys + 1,
+                    );
+                    right.len = right_keys as u16;
+                }
+            }
+            new_right = right_int_idx;
+        }
+
+        // Root split: allocate new root internal node
+        let new_root = self.alloc_internal();
+        let old_root = self.root;
+        let root_node = &mut self.internals[new_root as usize];
+        root_node.prefixes[0] = promo_p;
+        root_node.keys[0].write(promo_k);
+        root_node.children[0] = old_root;
+        root_node.children[1] = new_right;
+        root_node.len = 1;
+        self.root = new_root;
+        self.height += 1;
+    }
+
+    pub(crate) fn remove_entry(&mut self, key: &[u8]) -> Option<(SmallBytes, Row)> {
+        if self.height == 0 {
+            return None;
+        }
+        let kp = key_prefix(key);
+        let mut path = [(0u32, 0u8); MAX_HEIGHT];
+        let (leaf_idx, path_len) = self.find_leaf_with_path(key, kp, &mut path);
+        let pos = self.leaves[leaf_idx as usize].search(key, kp).ok()?;
+        let removed = self.leaves[leaf_idx as usize].remove_at(pos);
+        self.len -= 1;
+
+        if self.leaves[leaf_idx as usize].len == 0 {
+            self.unlink_empty_leaf(leaf_idx, &path[..path_len]);
+        }
+        Some(removed)
+    }
+
+    fn unlink_empty_leaf(&mut self, leaf_idx: u32, path: &[(u32, u8)]) {
+        let prev = self.leaves[leaf_idx as usize].prev;
+        let next = self.leaves[leaf_idx as usize].next;
+        if prev != NONE {
+            self.leaves[prev as usize].next = next;
+        } else {
+            self.head_leaf = next;
+        }
+        if next != NONE {
+            self.leaves[next as usize].prev = prev;
+        } else {
+            self.tail_leaf = prev;
+        }
+        self.leaves[leaf_idx as usize].prev = NONE;
+        self.leaves[leaf_idx as usize].next = NONE;
+        self.free_leaves.push(leaf_idx);
+
+        if self.height == 1 {
+            self.root = NONE;
+            self.height = 0;
+            return;
+        }
+
+        let mut depth = path.len();
+        while depth > 0 {
+            depth -= 1;
+            let (parent_idx, child_pos) = path[depth];
+            if self.internals[parent_idx as usize].len > 0 {
+                self.internals[parent_idx as usize].remove_child(child_pos as usize);
+                // Collapse single-child root internal node(s)
+                while self.height > 1 && self.internals[self.root as usize].len == 0 {
+                    let old_root = self.root;
+                    let only_child = self.internals[old_root as usize].children[0];
+                    self.internals[old_root as usize].children[0] = NONE;
+                    self.free_internals.push(old_root);
+                    self.root = only_child;
+                    self.height -= 1;
+                }
+                return;
+            }
+            // Parent had only 1 child (now empty): free parent and continue upward
+            self.internals[parent_idx as usize].children[0] = NONE;
+            self.free_internals.push(parent_idx);
+        }
+        self.root = NONE;
+        self.height = 0;
+    }
+
+    #[inline]
+    pub(crate) fn first_key_value(&self) -> Option<(&SmallBytes, &Row)> {
+        if self.head_leaf == NONE {
+            return None;
+        }
+        let leaf = &self.leaves[self.head_leaf as usize];
+        debug_assert!(leaf.len > 0);
+        Some((leaf.key(0), leaf.val(0)))
+    }
+
+    #[inline]
+    pub(crate) fn last_key_value(&self) -> Option<(&SmallBytes, &Row)> {
+        if self.tail_leaf == NONE {
+            return None;
+        }
+        let leaf = &self.leaves[self.tail_leaf as usize];
+        debug_assert!(leaf.len > 0);
+        let idx = leaf.len as usize - 1;
+        Some((leaf.key(idx), leaf.val(idx)))
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> Iter<'_> {
+        Iter {
+            tree: self,
+            leaf: self.head_leaf,
+            pos: 0,
+        }
+    }
+
+    /// Forward iterator over all entries with key `> key` (exclusive).
+    #[inline]
+    pub(crate) fn range_after(&self, key: &[u8]) -> Iter<'_> {
+        if self.height == 0 {
+            return Iter { tree: self, leaf: NONE, pos: 0 };
+        }
+        let kp = key_prefix(key);
+        let leaf_idx = self.find_leaf(key, kp);
+        let leaf = &self.leaves[leaf_idx as usize];
+        let pos = match leaf.search(key, kp) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        };
+        if pos < leaf.len as usize {
+            Iter { tree: self, leaf: leaf_idx, pos }
+        } else {
+            Iter { tree: self, leaf: leaf.next, pos: 0 }
+        }
+    }
+
+    /// Reverse iterator over all entries with key `< key` (exclusive).
+    #[inline]
+    pub(crate) fn range_before_rev(&self, key: &[u8]) -> RevIter<'_> {
+        if self.height == 0 {
+            return RevIter { tree: self, leaf: NONE, pos: 0 };
+        }
+        let kp = key_prefix(key);
+        let leaf_idx = self.find_leaf(key, kp);
+        let leaf = &self.leaves[leaf_idx as usize];
+        let idx = match leaf.search(key, kp) {
+            Ok(i) | Err(i) => i,
+        };
+        if idx > 0 {
+            RevIter { tree: self, leaf: leaf_idx, pos: idx - 1 }
+        } else if leaf.prev != NONE {
+            let prev = leaf.prev;
+            let plen = self.leaves[prev as usize].len as usize;
+            RevIter { tree: self, leaf: prev, pos: plen - 1 }
+        } else {
+            RevIter { tree: self, leaf: NONE, pos: 0 }
+        }
+    }
+
+    /// Forward iterator over all entries with key `>= start`.
+    #[inline]
+    pub(crate) fn range_from(&self, start: &[u8]) -> Iter<'_> {
+        if self.height == 0 {
+            return Iter { tree: self, leaf: NONE, pos: 0 };
+        }
+        let kp = key_prefix(start);
+        let leaf_idx = self.find_leaf(start, kp);
+        let leaf = &self.leaves[leaf_idx as usize];
+        let pos = match leaf.search(start, kp) {
+            Ok(i) | Err(i) => i,
+        };
+        if pos < leaf.len as usize {
+            Iter { tree: self, leaf: leaf_idx, pos }
+        } else {
+            Iter { tree: self, leaf: leaf.next, pos: 0 }
+        }
+    }
+
+    /// Forward iterator over all entries with `start <= key <= end`.
+    #[inline]
+    pub(crate) fn range_inclusive<'a>(&'a self, start: &[u8], end: &'a [u8]) -> RangeIter<'a> {
+        if self.height == 0 || start > end {
+            return RangeIter {
+                inner: Iter { tree: self, leaf: NONE, pos: 0 },
+                end,
+                end_prefix: 0,
+            };
+        }
+        RangeIter {
+            inner: self.range_from(start),
+            end,
+            end_prefix: key_prefix(end),
+        }
+    }
+
+    /// Split this tree in half at a leaf boundary, returning `(pivot_key, right_tree, right_bytes)`.
+    pub(crate) fn split_half(&mut self) -> (SmallBytes, Self, usize) {
+        debug_assert!(self.len >= 2);
+        let target = self.len / 2;
+        let mut seen = 0usize;
+        let mut cur = self.head_leaf;
+        let mut left_tail = NONE;
+        while cur != NONE {
+            let l = self.leaves[cur as usize].len as usize;
+            if seen + l > target && seen > 0 {
+                break;
+            }
+            seen += l;
+            left_tail = cur;
+            cur = self.leaves[cur as usize].next;
+        }
+        let mut right_leaves: Vec<LeafNode> = Vec::new();
+        let mut right_len = 0usize;
+        let mut right_bytes = 0usize;
+        let mut rcur = cur;
+        while rcur != NONE {
+            let next = self.leaves[rcur as usize].next;
+            let mut moved = std::mem::replace(&mut self.leaves[rcur as usize], LeafNode::new());
+            let mlen = moved.len as usize;
+            right_len += mlen;
+            for i in 0..mlen {
+                right_bytes += moved.key(i).len() + moved.val(i).bytes.len();
+            }
+            let new_idx = right_leaves.len() as u32;
+            moved.prev = if new_idx == 0 { NONE } else { new_idx - 1 };
+            moved.next = NONE;
+            if new_idx > 0 {
+                right_leaves[(new_idx - 1) as usize].next = new_idx;
+            }
+            right_leaves.push(moved);
+            self.free_leaves.push(rcur);
+            rcur = next;
+        }
+        let pivot = right_leaves[0].key(0).clone();
+        if left_tail != NONE {
+            self.leaves[left_tail as usize].next = NONE;
+            self.tail_leaf = left_tail;
+        }
+        self.len = seen;
+        self.rebuild_internals_from_leaves();
+
+        let mut right = Self {
+            head_leaf: 0,
+            tail_leaf: (right_leaves.len() - 1) as u32,
+            leaves: right_leaves,
+            internals: Vec::new(),
+            free_leaves: Vec::new(),
+            free_internals: Vec::new(),
+            root: NONE,
+            len: right_len,
+            height: 0,
+        };
+        right.rebuild_internals_from_leaves();
+        (pivot, right, right_bytes)
+    }
+
+    /// Rebuild internal levels bottom-up from the current doubly-linked leaf chain.
+    fn rebuild_internals_from_leaves(&mut self) {
+        self.internals.clear();
+        self.free_internals.clear();
+        if self.head_leaf == NONE {
+            self.root = NONE;
+            self.height = 0;
+            return;
+        }
+        let mut level_nodes: Vec<(u64, SmallBytes, u32)> = Vec::new();
+        let mut cur = self.head_leaf;
+        while cur != NONE {
+            let leaf = &self.leaves[cur as usize];
+            debug_assert!(leaf.len > 0);
+            level_nodes.push((leaf.prefixes[0], leaf.key(0).clone(), cur));
+            cur = leaf.next;
+        }
+        if level_nodes.len() == 1 {
+            self.root = level_nodes[0].2;
+            self.height = 1;
+            return;
+        }
+        let mut height = 1u8;
+        let max_children = INTERNAL_CAP + 1;
+        while level_nodes.len() > 1 {
+            height += 1;
+            let mut next_level: Vec<(u64, SmallBytes, u32)> = Vec::new();
+            let total = level_nodes.len();
+            let mut i = 0usize;
+            while i < total {
+                let rem = total - i;
+                let take = if rem <= max_children {
+                    rem
+                } else if rem < max_children + 2 {
+                    rem / 2
+                } else {
+                    max_children
+                };
+                let int_idx = self.internals.len() as u32;
+                let mut node = InternalNode::new();
+                let first_p = level_nodes[i].0;
+                let first_k = level_nodes[i].1.clone();
+                node.children[0] = level_nodes[i].2;
+                for j in 1..take {
+                    node.prefixes[j - 1] = level_nodes[i + j].0;
+                    node.keys[j - 1].write(level_nodes[i + j].1.clone());
+                    node.children[j] = level_nodes[i + j].2;
+                }
+                node.len = (take - 1) as u16;
+                self.internals.push(node);
+                next_level.push((first_p, first_k, int_idx));
+                i += take;
+            }
+            level_nodes = next_level;
+        }
+        self.root = level_nodes[0].2;
+        self.height = height;
+    }
+
+    /// Remove all entries with `start <= key <= end`, returning `(removed_entries, removed_bytes)`.
+    pub(crate) fn remove_range(&mut self, start: &[u8], end: &[u8]) -> (Vec<(SmallBytes, Row)>, usize) {
+        if self.height == 0 || start > end {
+            return (Vec::new(), 0);
+        }
+        let start_p = key_prefix(start);
+        let end_p = key_prefix(end);
+        let mut cur = self.find_leaf(start, start_p);
+        let mut removed = Vec::new();
+        let mut removed_bytes = 0usize;
+        let mut any_leaf_emptied = false;
+        while cur != NONE {
+            let next = self.leaves[cur as usize].next;
+            let leaf = &mut self.leaves[cur as usize];
+            let len = leaf.len as usize;
+            let lo = match leaf.search(start, start_p) {
+                Ok(i) | Err(i) => i,
+            };
+            if lo >= len {
+                cur = next;
+                continue;
+            }
+            let mut hi = lo;
+            let mut hit_end = false;
+            while hi < len {
+                let p = leaf.prefixes[hi];
+                let past_end = if p > end_p {
+                    true
+                } else if p < end_p {
+                    false
+                } else {
+                    leaf.key(hi).cmp_slice(end) == Ordering::Greater
+                };
+                if past_end {
+                    hit_end = true;
+                    break;
+                }
+                hi += 1;
+            }
+            let count = hi - lo;
+            if count > 0 {
+                // SAFETY: slots `lo..hi` are moved out into `removed`, then `hi..len` are shifted
+                // down by `count`, and `leaf.len` is reduced by `count`.
+                unsafe {
+                    for i in lo..hi {
+                        let k = leaf.keys[i].assume_init_read();
+                        let v = leaf.vals[i].assume_init_read();
+                        removed_bytes += k.len() + v.bytes.len();
+                        removed.push((k, v));
+                    }
+                    let tail = len - hi;
+                    if tail > 0 {
+                        ptr::copy(
+                            leaf.prefixes.as_ptr().add(hi),
+                            leaf.prefixes.as_mut_ptr().add(lo),
+                            tail,
+                        );
+                        ptr::copy(
+                            leaf.keys.as_ptr().add(hi),
+                            leaf.keys.as_mut_ptr().add(lo),
+                            tail,
+                        );
+                        ptr::copy(
+                            leaf.vals.as_ptr().add(hi),
+                            leaf.vals.as_mut_ptr().add(lo),
+                            tail,
+                        );
+                    }
+                }
+                leaf.len = (len - count) as u16;
+                self.len -= count;
+                if leaf.len == 0 {
+                    let prev = leaf.prev;
+                    let nxt = leaf.next;
+                    leaf.prev = NONE;
+                    leaf.next = NONE;
+                    if prev != NONE {
+                        self.leaves[prev as usize].next = nxt;
+                    } else {
+                        self.head_leaf = nxt;
+                    }
+                    if nxt != NONE {
+                        self.leaves[nxt as usize].prev = prev;
+                    } else {
+                        self.tail_leaf = prev;
+                    }
+                    self.free_leaves.push(cur);
+                    any_leaf_emptied = true;
+                }
+            }
+            if hit_end {
+                break;
+            }
+            cur = next;
+        }
+        if any_leaf_emptied {
+            self.rebuild_internals_from_leaves();
+        }
+        (removed, removed_bytes)
+    }
+}
+
+pub(crate) struct Iter<'a> {
+    tree: &'a BPlusTree,
+    leaf: u32,
+    pos: usize,
+}
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = (&'a SmallBytes, &'a Row);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.leaf == NONE {
+            return None;
+        }
+        let leaf = &self.tree.leaves[self.leaf as usize];
+        let item = (leaf.key(self.pos), leaf.val(self.pos));
+        self.pos += 1;
+        if self.pos >= leaf.len as usize {
+            self.leaf = leaf.next;
+            self.pos = 0;
+        }
+        Some(item)
+    }
+}
+
+pub(crate) struct RevIter<'a> {
+    tree: &'a BPlusTree,
+    leaf: u32,
+    pos: usize,
+}
+
+impl<'a> Iterator for RevIter<'a> {
+    type Item = (&'a SmallBytes, &'a Row);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.leaf == NONE {
+            return None;
+        }
+        let leaf = &self.tree.leaves[self.leaf as usize];
+        let item = (leaf.key(self.pos), leaf.val(self.pos));
+        if self.pos > 0 {
+            self.pos -= 1;
+        } else {
+            let prev = leaf.prev;
+            self.leaf = prev;
+            if prev != NONE {
+                self.pos = self.tree.leaves[prev as usize].len as usize - 1;
+            }
+        }
+        Some(item)
+    }
+}
+
+pub(crate) struct RangeIter<'a> {
+    inner: Iter<'a>,
+    end: &'a [u8],
+    end_prefix: u64,
+}
+
+impl<'a> Iterator for RangeIter<'a> {
+    type Item = (&'a SmallBytes, &'a Row);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inner.leaf == NONE {
+            return None;
+        }
+        let leaf = &self.inner.tree.leaves[self.inner.leaf as usize];
+        let p = leaf.prefixes[self.inner.pos];
+        if p > self.end_prefix
+            || (p == self.end_prefix && leaf.key(self.inner.pos).cmp_slice(self.end) == Ordering::Greater)
+        {
+            self.inner.leaf = NONE;
+            return None;
+        }
+        self.inner.next()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn differential_against_btreemap() {
+        let mut tree = BPlusTree::new();
+        let mut ref_map: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut rng: u64 = 0x9e3779b97f4a7c15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for step in 0..8_000u64 {
+            let kind = next_u64() % 10;
+            let key: Vec<u8> = match next_u64() % 5 {
+                0 => ((next_u64() % 600) as u64).to_be_bytes().to_vec(),
+                1 => {
+                    let len = (next_u64() % 7) as usize;
+                    let mut v = vec![0u8; len];
+                    for b in &mut v {
+                        *b = (next_u64() % 4) as u8;
+                    }
+                    v
+                }
+                2 => format!("prefix:{:04}:tail:{:02}", next_u64() % 200, next_u64() % 5).into_bytes(),
+                3 => {
+                    let mut v = b"same8byt".to_vec();
+                    v.push((next_u64() % 64) as u8);
+                    v
+                }
+                _ => ((next_u64() % 1200) as u64).to_be_bytes().to_vec(),
+            };
+            if kind < 6 {
+                let ver = step + 1;
+                let row = Row {
+                    version: ver,
+                    bytes: SmallBytes::from_slice(&ver.to_be_bytes()),
+                };
+                match tree.entry(&key) {
+                    Entry::Occupied(mut occ) => *occ.get_mut() = row,
+                    Entry::Vacant(vac) => vac.insert(SmallBytes::from_slice(&key), row),
+                }
+                ref_map.insert(key, ver);
+            } else if kind < 9 {
+                let got = tree.remove_entry(&key).map(|(_, r)| r.version);
+                let exp = ref_map.remove(&key);
+                assert_eq!(got, exp);
+            } else {
+                let got = tree.get(&key).map(|r| r.version);
+                let exp = ref_map.get(&key).copied();
+                assert_eq!(got, exp);
+            }
+            assert_eq!(tree.len(), ref_map.len());
+        }
+
+        let got_all: Vec<(Vec<u8>, u64)> = tree
+            .iter()
+            .map(|(k, r)| (k.as_slice().to_vec(), r.version))
+            .collect();
+        let exp_all: Vec<(Vec<u8>, u64)> = ref_map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        assert_eq!(got_all, exp_all);
+
+        assert_eq!(
+            tree.first_key_value().map(|(k, r)| (k.as_slice().to_vec(), r.version)),
+            ref_map.first_key_value().map(|(k, &v)| (k.clone(), v))
+        );
+        assert_eq!(
+            tree.last_key_value().map(|(k, r)| (k.as_slice().to_vec(), r.version)),
+            ref_map.last_key_value().map(|(k, &v)| (k.clone(), v))
+        );
+
+        for (k, _) in &exp_all {
+            let next_got = tree.range_after(k).next().map(|(k, r)| (k.as_slice().to_vec(), r.version));
+            let next_exp = ref_map
+                .range::<[u8], _>((std::ops::Bound::Excluded(k.as_slice()), std::ops::Bound::Unbounded))
+                .next()
+                .map(|(k, &v)| (k.clone(), v));
+            assert_eq!(next_got, next_exp);
+
+            let prev_got = tree.range_before_rev(k).next().map(|(k, r)| (k.as_slice().to_vec(), r.version));
+            let prev_exp = ref_map
+                .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(k.as_slice())))
+                .next_back()
+                .map(|(k, &v)| (k.clone(), v));
+            assert_eq!(prev_got, prev_exp);
+        }
+
+        let (pivot, right, _rbytes) = tree.split_half();
+        assert!(tree.len() > 0 && right.len() > 0);
+        assert_eq!(tree.len() + right.len(), exp_all.len());
+        assert_eq!(right.first_key_value().unwrap().0.as_slice(), pivot.as_slice());
+        let mut combined: Vec<(Vec<u8>, u64)> = tree
+            .iter()
+            .chain(right.iter())
+            .map(|(k, r)| (k.as_slice().to_vec(), r.version))
+            .collect();
+        assert_eq!(combined, exp_all);
+
+        for (k, _) in combined.drain(..) {
+            let _ = tree.remove_entry(&k);
+        }
+        assert!(tree.is_empty());
+        assert!(tree.first_key_value().is_none());
+        assert!(tree.last_key_value().is_none());
+    }
+}

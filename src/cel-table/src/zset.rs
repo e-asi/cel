@@ -112,13 +112,13 @@ impl RangeStack {
 /// Parent-linked Order-Statistic Treap node stored in a contiguous `Vec<TreapNode>`
 /// slab (56 bytes exact, filling alignment padding with `parent: u32`).
 struct TreapNode {
-    score: OrderedScore,
-    member: SmallBytes,
     priority: u64,
+    score: OrderedScore,
     size: u32,
     left: u32,
     right: u32,
     parent: u32,
+    member: SmallBytes,
 }
 
 const _: () = assert!(std::mem::size_of::<TreapNode>() == 56);
@@ -370,7 +370,7 @@ impl TreapNode {
         }
         let mut cur = p;
         while cur != NONE {
-            Self::update(nodes, cur);
+            nodes[cur as usize].size -= 1;
             cur = nodes[cur as usize].parent;
         }
         root

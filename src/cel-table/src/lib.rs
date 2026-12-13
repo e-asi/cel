@@ -3,6 +3,7 @@ pub mod bag;
 pub mod ets;
 pub mod cache;
 pub mod zset;
+mod bplus_tree;
 mod fast_hash;
 pub mod ordered_set;
 pub mod small_bytes;
@@ -196,6 +197,7 @@ impl<T> StripedRwLock<T> {
     }
 
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn try_read(&self) -> Option<StripedReadGuard<'_, T>> {
         if self.writer.load(Ordering::Acquire) {
@@ -228,6 +230,7 @@ impl<T> StripedRwLock<T> {
         StripedWriteGuard { lock: self, _guard: guard }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
