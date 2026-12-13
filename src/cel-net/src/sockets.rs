@@ -106,6 +106,11 @@ pub struct Completion {
     /// Socket result or the I/O error that ended the operation.
     pub result: io::Result<Value>,
 }
+/// An accepted TCP stream (and optional TLS server config) not yet registered on a reactor.
+pub struct AcceptedStream {
+    stream: TcpStream,
+    tls: Option<Arc<ServerConfig>>,
+}
 enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usize>},Frames(usize),Line,Until(Vec<u8>)}
 enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize},WriteVectored{chunks:Vec<Vec<u8>>,chunk_idx:usize,offset:usize,reported:usize},WriteFrames{frames:Vec<Arc<Vec<u8>>>,headers:Vec<[u8;4]>,part_idx:usize,offset:usize,reported:usize}}
 struct Pending{id:u64,deadline:Option<Instant>,work:Work}
@@ -532,24 +537,39 @@ impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter(
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
  /// Create a reactor with the given socket and in-flight capacities.
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],accepted:vec![],
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
  /// Create a reactor without artificial socket or in-flight operation caps.
  pub fn unbounded()->io::Result<Self>{
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],accepted:vec![],
    exchanges:Exchanges::unbounded(),exchange_completions:vec![]})
  }
  /// Configure the per-socket queued write backpressure limit (0 disables queueing).
  pub fn with_max_queued_writes(mut self,limit:usize)->Self{self.max_queued_writes=limit;self}
+ /// Share an existing `SocketSlots` tracker across multiple reactor shards.
+ pub fn with_shared_slots(mut self,slots:SocketSlots)->Self{self.slots=slots;self}
+ /// Encode a 4-bit shard tag in the low bits of handles allocated by this reactor.
+ pub fn with_handle_shard(mut self,shard:u8)->Self{self.handle_shard=Some(shard&0xF);self}
+ /// Defer registration of accepted streams so the caller can distribute them across shards.
+ pub fn with_deferred_accept(mut self,enabled:bool)->Self{self.defer_accept=enabled;self}
+ /// Drain accepted streams deferred during `poll()` when deferred accept is enabled.
+ pub fn take_accepted(&mut self)->Vec<(u64,AcceptedStream)>{std::mem::take(&mut self.accepted)}
+ /// Register a previously accepted stream on this reactor and return its handle.
+ pub fn register_accepted(&mut self,accepted:AcceptedStream)->io::Result<u64>{
+  match accept_socket(self,accepted.stream,accepted.tls.as_ref())?{
+   Value::Handle(handle)=>Ok(handle),
+   _=>unreachable!(),
+  }
+ }
  /// Shortens the handshake window; used by tests that must not wait ten seconds.
  #[cfg(test)]
  pub(crate) fn with_handshake_timeout(mut self,window:Duration)->Self{self.handshake=window;self}
@@ -585,7 +605,7 @@ impl Reactor{
  /// Check for an existing resource with no pending accept, read or write.
  pub fn is_idle(&self,handle:u64)->bool{self.resources.get(&handle).is_some_and(|resource|resource.accepts.is_empty()&&resource.read.is_none()&&resource.write.is_none()&&resource.write_queue.is_empty())}
  /// Hint whether the next `poll(timeout)` call may block waiting for OS events.
- pub fn is_poll_blocking_hint(&self)->bool{self.completed.is_empty()&&self.dirty.is_empty()}
+ pub fn is_poll_blocking_hint(&self)->bool{self.completed.is_empty()&&self.accepted.is_empty()&&self.dirty.is_empty()}
  /// Return the shared direct-I/O handle for an established plain TCP stream.
  pub fn direct_tcp(&self,handle:u64)->Option<Arc<DirectTcp>>{
   match &self.resources.get(&handle)?.socket{
@@ -602,7 +622,12 @@ impl Reactor{
  }
  fn insert(&mut self,mut socket:Socket,tls:Option<Arc<ServerConfig>>)->io::Result<u64>{
   let slot=self.slots.acquire()?;
-  let handle=NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
+  let handle=if let Some(shard)=self.handle_shard{
+   let seq=NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|(id<(u64::MAX>>4)).then(||id+1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
+   (seq<<4)|u64::from(shard)
+  }else{
+   NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?
+  };
   let token=Token(self.next);self.next=self.next.checked_add(2).ok_or_else(||io::Error::other("socket token exhausted"))?;
   match &mut socket{
    Socket::Listener(socket)=>self.poll.registry().register(socket,token,Interest::READABLE)?,
@@ -657,9 +682,9 @@ impl Reactor{
  fn submit_inner(&mut self,id:u64,request:Request,deadline:Option<Instant>)->io::Result<()>{
   let active=deadline.is_none()&&!matches!(request,Request::Accept(_));
   let at_capacity=self.inflight.is_some_and(|limit|if active{self.active_reads.len()>=limit}else{
-   self.ids.len()-self.active_reads.len()+self.completed.len()>=limit
+   self.ids.len()-self.active_reads.len()+self.completed.len()+self.accepted.len()>=limit
   });
-  if self.ids.contains_key(&id)||self.completed.iter().any(|done|done.id==id)||at_capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket operation capacity or identity conflict"));}
+  if self.ids.contains_key(&id)||self.completed.iter().any(|done|done.id==id)||self.accepted.iter().any(|(pending_id,_)|*pending_id==id)||at_capacity{return Err(io::Error::new(io::ErrorKind::WouldBlock,"socket operation capacity or identity conflict"));}
   if deadline.is_some_and(|at|at<=Instant::now()){return Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"));}
   match request{
    Request::Listen(address)=>{let handle=self.insert(Socket::Listener(TcpListener::bind(address)?),None)?;self.done(id,Ok(Value::Handle(handle)));},
@@ -895,6 +920,10 @@ impl Reactor{
    if let Ok(Value::Handle(handle))=completion.result{self.close(handle);}
    return true;
   }
+  if let Some(index)=self.accepted.iter().position(|(pending_id,_)|*pending_id==id){
+   self.accepted.remove(index);
+   return true;
+  }
   let Some(handle)=self.ids.remove(&id)else{return false;};self.active_reads.remove(&id);
   let Some(mut resource)=self.resources.remove(&handle)else{return false;};
   let mut removed=false;let mut stream=false;
@@ -924,12 +953,12 @@ impl Reactor{
    .chain(self.resources.values().filter_map(|resource|resource.handshake))
    .map(|at|at.saturating_duration_since(now)).min().unwrap_or(timeout);
   let until=if connecting{until.min(CONNECT_RETRY)}else{until};
-  let skip_poll=self.completed.is_empty()&&!self.dirty.is_empty()&&!connecting&&self.exchanges.active_count()==0&&self.dirty_streak<16;
+  let skip_poll=self.completed.is_empty()&&self.accepted.is_empty()&&!self.dirty.is_empty()&&!connecting&&self.exchanges.active_count()==0&&self.dirty_streak<16;
   if skip_poll{
    self.dirty_streak+=1;
   }else{
    self.dirty_streak=0;
-   let timeout=if self.completed.is_empty()&&self.dirty.is_empty(){self.exchanges.wait_timeout(now,timeout.min(until))}else{Duration::ZERO};
+   let timeout=if self.completed.is_empty()&&self.accepted.is_empty()&&self.dirty.is_empty(){self.exchanges.wait_timeout(now,timeout.min(until))}else{Duration::ZERO};
    match self.poll.poll(&mut self.events,Some(timeout)){Ok(())=>{},Err(error)if error.kind()==io::ErrorKind::Interrupted=>self.events.clear(),Err(error)=>return Err(error)}
    self.exchanges.drive(self.poll.registry(),&self.events,&mut self.exchange_completions);
    let ready=self.events.iter().filter_map(|event|self.tokens.get(&event.token()).copied()).collect::<Vec<_>>();for handle in ready{self.queue(handle);}
@@ -982,7 +1011,15 @@ impl Reactor{
      if pending.deadline.is_some_and(|at|at<=Instant::now()){self.done(pending.id,Err(io::Error::new(io::ErrorKind::TimedOut,"accept deadline elapsed")));continue;}
      if self.slots.limit.is_some_and(|limit|self.slots.used.load(Ordering::Acquire)>=limit){self.done(pending.id,Err(io::Error::new(io::ErrorKind::WouldBlock,"socket capacity reached")));continue;}
      match listener.accept(){
-      Ok((socket,_))=>{let result=accept_socket(self,socket,tls.as_ref());self.done(pending.id,result);},
+      Ok((socket,_))=>{
+       if self.defer_accept{
+        self.active_reads.remove(&pending.id);
+        self.ids.remove(&pending.id);
+        self.accepted.push((pending.id,AcceptedStream{stream:socket,tls:tls.clone()}));
+       }else{
+        let result=accept_socket(self,socket,tls.as_ref());self.done(pending.id,result);
+       }
+      },
       Err(error)if error.kind()==io::ErrorKind::WouldBlock=>{resource.accepts.push_front(pending);blocked=true;break;},
       Err(error)if error.kind()==io::ErrorKind::Interrupted=>{resource.accepts.push_front(pending);},
       Err(error)=>self.done(pending.id,Err(error)),
