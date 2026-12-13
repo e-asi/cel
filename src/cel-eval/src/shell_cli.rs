@@ -661,11 +661,18 @@ fn apply_type_ahead(
 }
 
 #[cfg(unix)]
+type InteractiveSubmitOutcome = (
+    std::result::Result<(Execution, Option<ValueShape>), Vec<Diagnostic>>,
+    bool,
+    Vec<u8>,
+);
+
+#[cfg(unix)]
 fn submit_interactive_unix(
     session: &mut Session,
     source: &str,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (std::result::Result<(Execution, Option<ValueShape>), Vec<Diagnostic>>, bool, Vec<u8>) {
+) -> InteractiveSubmitOutcome {
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
     cancel.store(false, Ordering::Release);
