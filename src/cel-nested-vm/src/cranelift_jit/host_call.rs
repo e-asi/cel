@@ -603,19 +603,37 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         }
         _ => {}
     }
-    ctx.sync_text_fast();
-    super::vec::sync_all_vec_lens(ctx);
     let invalid = FAULT_INVALID_VALUE as u8;
-    if !matches!(call.target, Target::ResumableBridge { .. }) {
-        let mut bytes = 0usize;
-        let mut work = 0u64;
-        for (shape, range) in &call.arguments {
-            let slots = ctx.arg_slots.get(range.clone()).ok_or(invalid)?;
-            let (size, cost) = codecs::measure(ctx, shape, slots).ok_or(invalid)?;
-            bytes = bytes.saturating_add(size);
-            work = work.saturating_add(cost);
+    if let Target::DirectSend { inline_scalars, .. } = &call.target {
+        // Match `owned_async::FrameHost::before` and `actor_send_loop` (1 fuel/send)
+        // instead of charging heavy codec preflight + walking payloads twice.
+        // Debit before reading `ctx.table_point_host` since `jit_safepoint` may yield
+        // and rebind transient host pointers on resume.
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let control = super::jit_safepoint(ctx);
+            if control != 0 {
+                return Err(control);
+            }
         }
-        codecs::preflight(ctx, None, bytes, work)?;
+        if inline_scalars.is_none() {
+            ctx.sync_text_fast();
+            super::vec::sync_all_vec_lens(ctx);
+        }
+    } else {
+        ctx.sync_text_fast();
+        super::vec::sync_all_vec_lens(ctx);
+        if !matches!(call.target, Target::ResumableBridge { .. }) {
+            let mut bytes = 0usize;
+            let mut work = 0u64;
+            for (shape, range) in &call.arguments {
+                let slots = ctx.arg_slots.get(range.clone()).ok_or(invalid)?;
+                let (size, cost) = codecs::measure(ctx, shape, slots).ok_or(invalid)?;
+                bytes = bytes.saturating_add(size);
+                work = work.saturating_add(cost);
+            }
+            codecs::preflight(ctx, None, bytes, work)?;
+        }
     }
     let result = match &call.target {
         Target::Nif { module, function } => {
