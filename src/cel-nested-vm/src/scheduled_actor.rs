@@ -372,7 +372,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),
-   state:Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
+   state:CachePadded(Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}))),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -746,6 +746,13 @@ impl Slot{
 }
 #[allow(clippy::box_collection)]
 struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+#[repr(align(64))]
+struct CachePadded<T>(T);
+impl<T> std::ops::Deref for CachePadded<T>{
+ type Target=T;
+ #[inline]
+ fn deref(&self)->&T{&self.0}
+}
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
  mailbox_quota:Option<Arc<MailboxQuota>>,
@@ -756,7 +763,7 @@ pub struct ScheduledActor{
  cancel_pending:AtomicBool,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
- state:Mutex<Box<State>>,
+ state:CachePadded<Mutex<Box<State>>>,
  pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
 #[doc(hidden)]
@@ -1938,6 +1945,18 @@ struct InlineSendCtx<'a>{
  recv_cache:std::cell::RefCell<InlineRecvCache>,
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
  pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
+ staged:std::cell::RefCell<StagedDirectBatch>,
+}
+const STAGED_DIRECT_BATCH:usize=64;
+struct StagedDirectBatch{
+ target:Option<Arc<ScheduledActor>>,
+ items:Vec<Ingress>,
+}
+impl StagedDirectBatch{
+ fn new()->Self{Self{target:None,items:Vec::new()}}
+}
+impl Drop for InlineSendCtx<'_>{
+ fn drop(&mut self){let _=self.flush_staged();}
 }
 static EMPTY_SCOPE:std::sync::Weak<std::sync::atomic::AtomicBool>=std::sync::Weak::new();
 impl<'a> InlineSendCtx<'a>{
@@ -1959,6 +1978,7 @@ impl<'a> InlineSendCtx<'a>{
    recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
    direct_tcp:std::cell::RefCell::new(None),
    pending_inline_call:std::cell::Cell::new(None),
+   staged:std::cell::RefCell::new(StagedDirectBatch::new()),
   }
  }
  #[inline]
@@ -1978,6 +1998,54 @@ impl<'a> InlineSendCtx<'a>{
  fn take_process_dict(&self)->Option<Box<crate::process_dict::Dictionary>>{self.process_dict.borrow_mut().take()}
  fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
  fn take_cached_table(&self)->Option<crate::concurrent::TableSlot>{self.cached_table.borrow_mut().take()}
+ #[inline]
+ fn flush_staged(&self)->Result<(),Fault>{
+  let mut staged=self.staged.borrow_mut();
+  if staged.items.is_empty(){return Ok(());}
+  let Some(target)=staged.target.take() else{staged.items.clear();return Ok(());};
+  let _gate=target.env.gate.admit(true)?;
+  let trace_on=target.env.trace.is_enabled();
+  if trace_on{
+   for item in &staged.items{
+    let h=match item{
+     Ingress::SendScalars{handler,..}|Ingress::SendFlat{handler,..}|Ingress::SendU64{handler,..}=>Some(*handler),
+     _=>None,
+    };
+    target.env.trace.record(target.id,"send",h);
+   }
+  }
+  let res=target.direct_inbox.push_unbounded_chain(staged.items.drain(..));
+  match res{
+   Ok(_)=>{
+    target.schedule_inbox();
+    Ok(())
+   }
+   Err(_)=>Err(Fault::Cancelled),
+  }
+ }
+ #[inline]
+ fn stage_direct(&self,target:&Arc<ScheduledActor>,ingress:Ingress)->Result<(),Fault>{
+  let need_flush={
+   let staged=self.staged.borrow();
+   if let Some(cur)=staged.target.as_ref(){
+    !Arc::ptr_eq(cur,target)
+   }else{false}
+  };
+  if need_flush{self.flush_staged()?;}
+  let full={
+   let mut staged=self.staged.borrow_mut();
+   if staged.target.is_none(){
+    staged.target=Some(Arc::clone(target));
+    if staged.items.capacity()<STAGED_DIRECT_BATCH{
+     staged.items.reserve(STAGED_DIRECT_BATCH);
+    }
+   }
+   staged.items.push(ingress);
+   staged.items.len()>=STAGED_DIRECT_BATCH
+  };
+  if full{self.flush_staged()?;}
+  Ok(())
+ }
 }
 impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn code_apply_prepare(&self,args:&[&Value],result:Option<&celc_mir::sum_layout::ValueShape>)->crate::scheduled_actor::code::DynamicApplyPlan{
@@ -2091,6 +2159,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  // Hold one resolved local route only for this bounded, nonblocking
  // source slice. Every element still checks closure, quota and admission.
  fn bind_scalar_send(&self,callee:&str,domain:u64,slot:u64,options:&Options)->Result<Option<crate::owned_async::BoundScalarSend<'_>>,Fault>{
+  self.flush_staged()?;
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
@@ -2151,6 +2220,10 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
    if let Some(target)=cache.target.as_ref(){
     if !target.closed_atomic.load(Ordering::Acquire){
+     if target.mailbox_quota.is_none()&&!target.env.gate.is_active(){
+      self.stage_direct(target,Ingress::SendScalars{handler:cache.handler,meta:scalars.meta,values:scalars.values})?;
+      return Ok(true);
+     }
      return target.try_send_direct_scalars_open(cache.handler,scalars);
     }
    }
@@ -2181,6 +2254,10 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
    if let Some(target)=cache.target.as_ref(){
     if !target.closed_atomic.load(Ordering::Acquire){
+     if target.mailbox_quota.is_none()&&!target.env.gate.is_active(){
+      self.stage_direct(target,Ingress::SendFlat{handler:cache.handler,payload})?;
+      return Ok(None);
+     }
      return target.try_send_direct_flat_open(cache.handler,payload);
     }
    }
@@ -2210,6 +2287,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   None
  }
  fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
+  self.flush_staged()?;
   let Some(local)=self.local else{return Err(invalid("local Actor driver is not attached"));};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
@@ -2244,6 +2322,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   res
  }
  fn request_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  self.flush_staged()?;
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
@@ -2345,6 +2424,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   }
  }
  fn receive_inline(&self,callee:&str,reference:&Value,timeout:&Value,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  self.flush_staged()?;
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
@@ -2430,6 +2510,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   direct.try_write_frames_partial(self.actor.id,&slices[..frames.len()],max_bytes)
  }
  fn call_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  self.flush_staged()?;
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
   let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
@@ -2606,6 +2687,19 @@ impl ScheduledActor{
   }
   if popped>0{unsafe{self.direct_inbox.note_popped_unbounded(popped,self.direct_inbox.is_empty_consumer());}}
  }
+ #[inline]
+ fn wait_for_next_direct(&self)->bool{
+  if self.env.scheduler.worker_count()<=1{return false;}
+  // Only wait briefly when a producer has already exchanged `head` and is
+  // mid-link (`!is_empty_consumer()`), avoiding spurious `again=true` re-runs
+  // without wasting cycles on genuinely empty inboxes.
+  if unsafe{self.direct_inbox.is_empty_consumer()}{return false;}
+  for _ in 0..16u32{
+   if unsafe{self.direct_inbox.has_ready_consumer()}{return true;}
+   std::hint::spin_loop();
+  }
+  unsafe{self.direct_inbox.has_ready_consumer()}
+ }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
   self.drive_with_turn_limit(state,budget,512)
  }
@@ -2676,7 +2770,12 @@ impl ScheduledActor{
    // poll's actual work, including size-dependent fuel, against the shared burst.
    let fuel_before=if fast_direct||state.core.at_handler_boundary(){0}else{state.core.statistics().fuel_used};
    let polled=if fast_direct{
-    match unsafe{self.direct_inbox.pop_ready()}{
+    let next_direct=unsafe{self.direct_inbox.pop_ready()}.or_else(||{
+     if popped_direct>0&&!state.stopping&&self.wait_for_next_direct(){
+      unsafe{self.direct_inbox.pop_ready()}
+     }else{None}
+    });
+    match next_direct{
      Some(Ingress::SendU64{handler,value})=>{
       popped_direct+=1;
       if !state.stopping{
@@ -2723,10 +2822,16 @@ impl ScheduledActor{
        let flat_budget=burst_remaining.min(u64::from(u32::MAX)) as u32;
        let flat_pending=&mut state.flat_pending;
        match state.core.try_run_direct_leaf_flat_batch(handler,payload,flat_budget,&mut leaf_reported,||{
-        match unsafe{self.direct_inbox.pop_ready_if(|msg|matches!(msg,Ingress::SendFlat{handler:h,..} if *h==handler))}{
-         Some(Ingress::SendFlat{payload,..})=>{extra_popped+=1;Some(payload)},
-         _=>None,
+        let pred=|msg:&Ingress|matches!(msg,Ingress::SendFlat{handler:h,..} if *h==handler);
+        if let Some(Ingress::SendFlat{payload,..})=unsafe{self.direct_inbox.pop_ready_if(pred)}{
+         extra_popped+=1;return Some(payload);
         }
+        if !unsafe{self.direct_inbox.has_ready_consumer()}&&self.wait_for_next_direct(){
+         if let Some(Ingress::SendFlat{payload,..})=unsafe{self.direct_inbox.pop_ready_if(pred)}{
+          extra_popped+=1;return Some(payload);
+         }
+        }
+        None
        },|p|flat_pending.retire(p,&self.flat_recycle)){
         Ok((used,leftover))=>{
          popped_direct+=extra_popped;
@@ -2786,6 +2891,7 @@ impl ScheduledActor{
    }else{
     state.core.poll_with_send_burst(slice,send_host,&mut burst)
    };
+   if let Some(ctx)=&send_ctx{let _=ctx.flush_staged();}
    let charge_turn=|remaining:u64, used:u64|remaining.saturating_sub(used.saturating_sub(fuel_before).max(1));
    if !matches!(polled,Poll::Idle|Poll::Awaiting(_)){
     burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);

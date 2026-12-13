@@ -121,8 +121,8 @@ struct DataNode<T> { header: NodeHeader, value: Option<T> }
 const RECYCLE_SLOTS: usize = 8;
 
 struct Recycle {
-    stub: NodeHeader,
-    returned: [AtomicPtr<NodeHeader>; RECYCLE_SLOTS],
+    stub: CachePadded<NodeHeader>,
+    returned: CachePadded<[AtomicPtr<NodeHeader>; RECYCLE_SLOTS]>,
     pub_cursor: Cell<usize>,
     pending: Cell<*mut NodeHeader>,
     pending_count: Cell<usize>,
@@ -131,8 +131,8 @@ struct Recycle {
 impl Recycle {
     fn new() -> Self {
         Self {
-            stub: NodeHeader { next: AtomicPtr::new(ptr::null_mut()), boundary: Cell::new(0) },
-            returned: [const { AtomicPtr::new(ptr::null_mut()) }; RECYCLE_SLOTS],
+            stub: CachePadded(NodeHeader { next: AtomicPtr::new(ptr::null_mut()), boundary: Cell::new(0) }),
+            returned: CachePadded([const { AtomicPtr::new(ptr::null_mut()) }; RECYCLE_SLOTS]),
             pub_cursor: Cell::new(0),
             pending: Cell::new(ptr::null_mut()),
             pending_count: Cell::new(0),
@@ -141,7 +141,7 @@ impl Recycle {
 
     #[cold]
     fn take_into_pool(&self, layout: Layout, pool: &mut NodePool) -> Option<*mut u8> {
-        for slot in &self.returned {
+        for slot in &self.returned.0 {
             if slot.load(Ordering::Relaxed).is_null() { continue; }
             let first = slot.swap(ptr::null_mut(), Ordering::AcqRel);
             if first.is_null() { continue; }
@@ -162,7 +162,7 @@ impl Recycle {
 
     #[cold]
     fn take(&self, layout: Layout) -> Option<*mut u8> {
-        for slot in &self.returned {
+        for slot in &self.returned.0 {
             if slot.load(Ordering::Relaxed).is_null() { continue; }
             let first = slot.swap(ptr::null_mut(), Ordering::AcqRel);
             if first.is_null() { continue; }
@@ -202,9 +202,9 @@ impl Recycle {
         let start = self.pub_cursor.get();
         for step in 0..RECYCLE_SLOTS {
             let idx = (start + step) & (RECYCLE_SLOTS - 1);
-            if self.returned[idx].load(Ordering::Relaxed).is_null() {
+            if self.returned.0[idx].load(Ordering::Relaxed).is_null() {
                 self.pending_count.set(0);
-                self.returned[idx].store(self.pending.replace(ptr::null_mut()), Ordering::Release);
+                self.returned.0[idx].store(self.pending.replace(ptr::null_mut()), Ordering::Release);
                 self.pub_cursor.set((idx + 1) & (RECYCLE_SLOTS - 1));
                 return;
             }
@@ -212,7 +212,7 @@ impl Recycle {
     }
 
     fn drain(&self, layout: Layout) {
-        for slot in &self.returned {
+        for slot in &self.returned.0 {
             let mut node = slot.swap(ptr::null_mut(), Ordering::AcqRel);
             while !node.is_null() {
                 let next = unsafe { (*node).next.load(Ordering::Relaxed) };
@@ -230,12 +230,16 @@ impl Recycle {
     }
 }
 
-pub(crate) struct MpscInbox<T> {
-    head: CachePadded<AtomicPtr<NodeHeader>>,
+struct ConsumerState {
     tail: UnsafeCell<*mut NodeHeader>,
     tail_is_stub: UnsafeCell<bool>,
     issued_boundary: Cell<u64>,
     consumed_boundary: Cell<u64>,
+}
+
+pub(crate) struct MpscInbox<T> {
+    head: CachePadded<AtomicPtr<NodeHeader>>,
+    consumer: CachePadded<ConsumerState>,
     initialized: OnceLock<NonNull<Recycle>>,
     len: AtomicUsize,
     capacity: usize,
@@ -250,10 +254,12 @@ impl<T> MpscInbox<T> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             head: CachePadded(AtomicPtr::new(ptr::null_mut())),
-            tail: UnsafeCell::new(ptr::null_mut()),
-            tail_is_stub: UnsafeCell::new(true),
-            issued_boundary: Cell::new(0),
-            consumed_boundary: Cell::new(0),
+            consumer: CachePadded(ConsumerState {
+                tail: UnsafeCell::new(ptr::null_mut()),
+                tail_is_stub: UnsafeCell::new(true),
+                issued_boundary: Cell::new(0),
+                consumed_boundary: Cell::new(0),
+            }),
             initialized: OnceLock::new(),
             len: AtomicUsize::new(0),
             capacity,
@@ -266,10 +272,10 @@ impl<T> MpscInbox<T> {
     fn ensure_initialized(&self) -> &Recycle {
         let recycle = self.initialized.get_or_init(|| {
             let recycle = NonNull::from(Box::leak(Box::new(Recycle::new())));
-            let stub = unsafe { &raw mut (*recycle.as_ptr()).stub };
+            let stub = unsafe { &raw mut (*recycle.as_ptr()).stub.0 };
             // No consumer reads tail before observing the once-cell fence.
             // No producer exchanges head until initialization completes.
-            unsafe { *self.tail.get() = stub; }
+            unsafe { *self.consumer.0.tail.get() = stub; }
             self.head.0.store(stub, Ordering::Release);
             recycle
         });
@@ -278,10 +284,20 @@ impl<T> MpscInbox<T> {
     }
 
     /// Caller must hold exclusive consumer access.
+    /// Fast consumer-only check for an already-linked next node without touching `head`.
+    #[inline]
+    pub(crate) unsafe fn has_ready_consumer(&self) -> bool {
+        if self.initialized.get().is_some() {
+            let tail = unsafe { *self.consumer.0.tail.get() };
+            return !unsafe { (*tail).next.load(Ordering::Acquire) }.is_null();
+        }
+        false
+    }
+
     #[inline]
     pub(crate) unsafe fn is_empty_consumer(&self) -> bool {
         if self.initialized.get().is_some() {
-            let tail = unsafe { *self.tail.get() };
+            let tail = unsafe { *self.consumer.0.tail.get() };
             // Ready work does not need to touch the producer-owned cache line.
             let next_null = unsafe { (*tail).next.load(Ordering::Acquire).is_null() };
             return next_null && tail == self.head.0.load(Ordering::SeqCst);
@@ -429,15 +445,15 @@ impl<T> MpscInbox<T> {
     #[inline]
     pub(crate) unsafe fn pop_ready(&self) -> Option<T> {
         let recycle = unsafe { self.initialized.get()?.as_ref() };
-        let tail = unsafe { *self.tail.get() };
+        let tail = unsafe { *self.consumer.0.tail.get() };
         let next = unsafe { (*tail).next.load(Ordering::Acquire) };
         if next.is_null() { return None; }
         unsafe {
             let marker = (*next).boundary.get();
-            if marker != 0 { self.consumed_boundary.set(marker); }
-            let was_stub = *self.tail_is_stub.get();
-            *self.tail.get() = next;
-            *self.tail_is_stub.get() = false;
+            if marker != 0 { self.consumer.0.consumed_boundary.set(marker); }
+            let was_stub = *self.consumer.0.tail_is_stub.get();
+            *self.consumer.0.tail.get() = next;
+            *self.consumer.0.tail_is_stub.get() = false;
             let value = (*(next as *mut DataNode<T>)).value.take();
             if !was_stub { recycle.retire::<T>(tail); }
             if self.capacity > 0 { self.len.fetch_sub(1, Ordering::AcqRel); }
@@ -451,7 +467,7 @@ impl<T> MpscInbox<T> {
     #[inline]
     pub(crate) unsafe fn pop_ready_if(&self, pred: impl FnOnce(&T) -> bool) -> Option<T> {
         let recycle = unsafe { self.initialized.get()?.as_ref() };
-        let tail = unsafe { *self.tail.get() };
+        let tail = unsafe { *self.consumer.0.tail.get() };
         let next = unsafe { (*tail).next.load(Ordering::Acquire) };
         if next.is_null() { return None; }
         unsafe {
@@ -459,10 +475,10 @@ impl<T> MpscInbox<T> {
             let Some(val_ref) = slot.as_ref() else { return None; };
             if !pred(val_ref) { return None; }
             let marker = (*next).boundary.get();
-            if marker != 0 { self.consumed_boundary.set(marker); }
-            let was_stub = *self.tail_is_stub.get();
-            *self.tail.get() = next;
-            *self.tail_is_stub.get() = false;
+            if marker != 0 { self.consumer.0.consumed_boundary.set(marker); }
+            let was_stub = *self.consumer.0.tail_is_stub.get();
+            *self.consumer.0.tail.get() = next;
+            *self.consumer.0.tail_is_stub.get() = false;
             let value = slot.take();
             if !was_stub { recycle.retire::<T>(tail); }
             if self.capacity > 0 { self.len.fetch_sub(1, Ordering::AcqRel); }
@@ -487,13 +503,13 @@ impl<T> MpscInbox<T> {
     /// and recycles that node before the caller reacquires the execution lock.
     pub(crate) unsafe fn snapshot_boundary(&self) -> DrainBoundary {
         let head = self.head.0.load(Ordering::Acquire);
-        if head.is_null() || head == unsafe { *self.tail.get() } {
-            return DrainBoundary(self.consumed_boundary.get());
+        if head.is_null() || head == unsafe { *self.consumer.0.tail.get() } {
+            return DrainBoundary(self.consumer.0.consumed_boundary.get());
         }
         let marker = unsafe { &(*head).boundary };
         if marker.get() == 0 {
-            let next = self.issued_boundary.get().checked_add(1).expect("drain boundary exhausted");
-            self.issued_boundary.set(next);
+            let next = self.consumer.0.issued_boundary.get().checked_add(1).expect("drain boundary exhausted");
+            self.consumer.0.issued_boundary.set(next);
             marker.set(next);
         }
         DrainBoundary(marker.get())
@@ -501,7 +517,7 @@ impl<T> MpscInbox<T> {
 
     /// The caller holds exclusive consumer access for the duration of this pass.
     pub(crate) unsafe fn try_drain_until(&self, boundary: DrainBoundary, mut consume: impl FnMut(T)) -> bool {
-        while self.consumed_boundary.get() < boundary.0 {
+        while self.consumer.0.consumed_boundary.get() < boundary.0 {
             let Some(value) = (unsafe { self.pop_ready() }) else { return false; };
             consume(value);
         }
@@ -513,7 +529,7 @@ impl<T> MpscInbox<T> {
     pub(crate) unsafe fn try_drain_snapshot(&self, mut consume: impl FnMut(T)) -> bool {
         let head = self.head.0.load(Ordering::Acquire);
         if head.is_null() { return true; }
-        while unsafe { *self.tail.get() } != head {
+        while unsafe { *self.consumer.0.tail.get() } != head {
             let Some(value) = (unsafe { self.pop_ready() }) else { return false; };
             consume(value);
         }
@@ -525,7 +541,7 @@ impl<T> MpscInbox<T> {
     pub(crate) unsafe fn drain_snapshot(&self, mut consume: impl FnMut(T)) {
         if self.initialized.get().is_none() { return; }
         let boundary = self.head.0.load(Ordering::Acquire);
-        while unsafe { *self.tail.get() } != boundary {
+        while unsafe { *self.consumer.0.tail.get() } != boundary {
             if let Some(value) = unsafe { self.pop() } { consume(value); }
             else { break; }
         }
@@ -535,8 +551,8 @@ impl<T> MpscInbox<T> {
 impl<T> Drop for MpscInbox<T> {
     fn drop(&mut self) {
         while unsafe { self.pop() }.is_some() {}
-        let tail = *self.tail.get_mut();
-        if !*self.tail_is_stub.get_mut() {
+        let tail = *self.consumer.0.tail.get_mut();
+        if !*self.consumer.0.tail_is_stub.get_mut() {
             unsafe { free_data_node(tail as *mut DataNode<T>); }
         }
         if let Some(recycle) = self.initialized.take() {
@@ -595,7 +611,7 @@ mod tests {
                 assert_eq!(unsafe { inbox.pop_ready() }, Some(value));
             }
             let recycled = inbox.initialized.get().map(|recycle| unsafe { recycle.as_ref() })
-                .unwrap().returned[0].load(Ordering::Acquire);
+                .unwrap().returned.0[0].load(Ordering::Acquire);
             assert!(!recycled.is_null());
             drained.send(()).unwrap();
             recycled

@@ -486,12 +486,12 @@ pub(crate) enum FlatKind {
 
 pub(crate) struct FlatJitPayload {
     pub(crate) desc: Arc<FlatMsgDesc>,
+    next_free: Option<Box<FlatJitPayload>>,
     pub(crate) kind: FlatKind,
     pub(crate) words_len: u16,
     pub(crate) texts_len: u8,
     pub(crate) words: [u64; FLAT_MAX_WORDS],
     pub(crate) texts: [FlatText; FLAT_MAX_TEXTS],
-    next_free: Option<Box<FlatJitPayload>>,
 }
 
 const FLAT_POOL_CAP: usize = 512;

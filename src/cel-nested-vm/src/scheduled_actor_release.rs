@@ -60,6 +60,8 @@ impl Drop for GateTicket<'_>{
 }
 impl Gate{
  #[inline]
+ pub(super) fn is_active(&self)->bool{self.active.load(Ordering::Relaxed)}
+ #[inline]
  pub(super) fn try_fast_ticket(&self)->Option<GateTicket<'_>>{
   let shard=gate_shard();
   // Full SeqCst Dekker pair with `active.store(true, SeqCst)` in `CatalogUpgrade::queue`
