@@ -36,6 +36,36 @@ fn hash(parts:&[&[u8]])->[u8;32]{
  for part in parts{h.update(part);}
  h.finalize().into()
 }
+/// O(top-level fields) guaranteed lower bound on canonical payload length.
+/// Exact for flat records containing scalars/text/bytes so large payloads
+/// avoid repeated `Vec` reallocations without a full recursive sizing pass.
+pub(crate) fn shallow_encoded_lower_bound(value:&Value)->usize{
+ match value{
+  Value::Null=>1,
+  Value::Bool(_)=>2,
+  Value::I64(_)|Value::U64(_)=>9,
+  Value::Text(s)=>5usize.saturating_add(s.len()),
+  Value::Bytes(b)=>5usize.saturating_add(b.len()),
+  Value::Array(items)=>5usize.saturating_add(items.len()),
+  Value::Record(fields)=>{
+   let mut total:usize=5;
+   for v in fields.values(){
+    total=total.saturating_add(4);
+    let item=match v{
+     Value::Null=>1,
+     Value::Bool(_)=>2,
+     Value::I64(_)|Value::U64(_)=>9,
+     Value::Text(s)=>5usize.saturating_add(s.len()),
+     Value::Bytes(b)=>5usize.saturating_add(b.len()),
+     Value::Array(items)=>5usize.saturating_add(items.len()),
+     Value::Record(sub)=>5usize.saturating_add(sub.len().saturating_mul(5)),
+    };
+    total=total.saturating_add(item);
+   }
+   total
+  }
+ }
+}
 pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  if envelope.schema_version==0||envelope.handler_id==0{
   return Err(Error::Version);
@@ -43,11 +73,11 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  if !matches!(envelope.arguments,Value::Record(_)){
   return Err(Error::InvalidArguments);
  }
- let est_fields=match &envelope.arguments{
-  Value::Record(fields)=>fields.len(),
-  _=>0,
- };
- let mut out=Vec::with_capacity(HEADER.saturating_add(est_fields.saturating_mul(16).min(4096)));
+ let est_payload=shallow_encoded_lower_bound(&envelope.arguments);
+ if est_payload>MAX_FRAME.saturating_sub(HEADER){
+  return Err(Error::TooLarge);
+ }
+ let mut out=Vec::with_capacity(HEADER.saturating_add(est_payload));
  let mut hdr=[0u8;HEADER];
  hdr[0..8].copy_from_slice(MAGIC);
  hdr[8..10].copy_from_slice(&WIRE_MAJOR.to_le_bytes());
@@ -56,7 +86,7 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  hdr[32..36].copy_from_slice(&envelope.handler_id.to_le_bytes());
  hdr[36..52].copy_from_slice(&envelope.request_id.to_le_bytes());
  out.extend_from_slice(&hdr);
- cel_schema::append_encoded(&envelope.arguments,&mut out)?;
+ cel_schema::append_encoded_bounded(&envelope.arguments,&mut out,MAX_FRAME)?;
  let size=out.len()-HEADER;
  if size>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
  out[52..56].copy_from_slice(&(size as u32).to_le_bytes());

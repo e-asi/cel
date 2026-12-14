@@ -16,8 +16,9 @@ const DEFAULT_MAX_HEADERS: usize = 1024;
 const DEFAULT_MAX_CHUNKS: usize = 1_048_576;
 const MAX_TARGET: usize = 64 * 1024;
 
-fn env_limit(var: &str, default: usize) -> usize {
-    std::env::var(var)
+fn env_limit(primary: &str, legacy: &str, default: usize) -> usize {
+    std::env::var(primary)
+        .or_else(|_| std::env::var(legacy))
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
@@ -26,17 +27,17 @@ fn env_limit(var: &str, default: usize) -> usize {
 
 pub fn max_http_header_bytes() -> usize {
     static VAL: OnceLock<usize> = OnceLock::new();
-    *VAL.get_or_init(|| env_limit("UCELL_HTTP_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES))
+    *VAL.get_or_init(|| env_limit("CEL_HTTP_MAX_HEADER_BYTES", "UCELL_HTTP_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES))
 }
 
 pub fn max_http_headers() -> usize {
     static VAL: OnceLock<usize> = OnceLock::new();
-    *VAL.get_or_init(|| env_limit("UCELL_HTTP_MAX_HEADERS", DEFAULT_MAX_HEADERS))
+    *VAL.get_or_init(|| env_limit("CEL_HTTP_MAX_HEADERS", "UCELL_HTTP_MAX_HEADERS", DEFAULT_MAX_HEADERS))
 }
 
 pub fn max_http_chunks() -> usize {
     static VAL: OnceLock<usize> = OnceLock::new();
-    *VAL.get_or_init(|| env_limit("UCELL_HTTP_MAX_CHUNKS", DEFAULT_MAX_CHUNKS))
+    *VAL.get_or_init(|| env_limit("CEL_HTTP_MAX_CHUNKS", "UCELL_HTTP_MAX_CHUNKS", DEFAULT_MAX_CHUNKS))
 }
 
 fn split_head(bytes: &[u8]) -> Option<(&[u8], &[u8], usize)> {

@@ -623,7 +623,7 @@ function tools(){
   bar.append(fileInp,button('加载本地 .dump 文件',()=>fileInp.click()));
   const dl=button('下载当前 .dump',()=>{
    if(!loadedDump)return;
-   const prefix=loadedDump.kind==='panic_crash'?'ucell_crash':'ucell_snapshot';
+   const prefix=loadedDump.kind==='panic_crash'?'cel_crash':'cel_snapshot';
    exportJson(prefix+'-'+(loadedDump.timestamp_unix_ms||Date.now())+'.dump',loadedDump);
   });
   dl.disabled=!loadedDump;
@@ -1161,7 +1161,7 @@ function renderCrashDump(force=false){
  renderedDump=loadedDump;
  const host=$('extra');host.replaceChildren();
  if(!loadedDump){
-  const empty=node('div','点击上方「采集实时快照」抓取当前 VM 状态，或「加载本地 .dump 文件」离线查看 ucell_crash.dump / ucell_snapshot.dump。');
+  const empty=node('div','点击上方「采集实时快照」抓取当前 VM 状态，或「加载本地 .dump 文件」离线查看 cel_crash.dump / cel_snapshot.dump。');
   empty.className='card empty';host.append(empty);return;
  }
  const d=loadedDump;

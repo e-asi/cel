@@ -48,14 +48,16 @@ pub enum Error {
     WrongType(u32), WrongIdentity, Incompatible(u32), TrailingData,
 }
 
-fn write(out: &mut Vec<u8>, input: &[u8]) -> Result<(), Error> {
-    if out.len().checked_add(input.len()).is_none() {
+fn write(out: &mut Vec<u8>, input: &[u8], max_total_len: usize) -> Result<(), Error> {
+    if out.len().checked_add(input.len()).is_none_or(|end| end > max_total_len) {
         return Err(Error::Limit);
     }
     out.extend_from_slice(input);
     Ok(())
 }
-fn number(out: &mut Vec<u8>, x: u32) -> Result<(), Error> { write(out, &x.to_le_bytes()) }
+fn number(out: &mut Vec<u8>, x: u32, max_total_len: usize) -> Result<(), Error> {
+    write(out, &x.to_le_bytes(), max_total_len)
+}
 fn checked_len(len: usize) -> Result<u32, Error> {
     u32::try_from(len).map_err(|_| Error::Limit)
 }
@@ -63,55 +65,60 @@ pub const MAX_DEPTH: usize = 128;
 const MAX_ARRAY_ITEMS: usize = 1_000_000;
 const INITIAL_ARRAY_CAP: usize = 1024;
 
-fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
+fn encode_into(
+    v: &Value,
+    out: &mut Vec<u8>,
+    depth: usize,
+    max_total_len: usize,
+) -> Result<(), Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Limit);
     }
     match v {
-        Value::Null => write(out, &[0]),
-        Value::Bool(v) => write(out, &[1, u8::from(*v)]),
+        Value::Null => write(out, &[0], max_total_len),
+        Value::Bool(v) => write(out, &[1, u8::from(*v)], max_total_len),
         Value::I64(v) => {
             let mut buf = [0u8; 9];
             buf[0] = 2;
             buf[1..].copy_from_slice(&v.to_le_bytes());
-            write(out, &buf)
+            write(out, &buf, max_total_len)
         }
         Value::U64(v) => {
             let mut buf = [0u8; 9];
             buf[0] = 3;
             buf[1..].copy_from_slice(&v.to_le_bytes());
-            write(out, &buf)
+            write(out, &buf, max_total_len)
         }
         Value::Text(v) => {
             let mut hdr = [0u8; 5];
             hdr[0] = 4;
             hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
-            write(out, &hdr)?;
-            write(out, v.as_bytes())
+            write(out, &hdr, max_total_len)?;
+            write(out, v.as_bytes(), max_total_len)
         }
         Value::Bytes(v) => {
             let mut hdr = [0u8; 5];
             hdr[0] = 5;
             hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
-            write(out, &hdr)?;
-            write(out, v)
+            write(out, &hdr, max_total_len)?;
+            write(out, v, max_total_len)
         }
         Value::Array(v) => {
             let mut hdr = [0u8; 5];
             hdr[0] = 6;
             hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
-            write(out, &hdr)?;
-            for item in v { encode_into(item, out, depth + 1)?; }
+            write(out, &hdr, max_total_len)?;
+            for item in v { encode_into(item, out, depth + 1, max_total_len)?; }
             Ok(())
         }
         Value::Record(v) => {
             let mut hdr = [0u8; 5];
             hdr[0] = 7;
             hdr[1..].copy_from_slice(&checked_len(v.len())?.to_le_bytes());
-            write(out, &hdr)?;
+            write(out, &hdr, max_total_len)?;
             for (id, item) in v {
-                number(out, *id)?;
-                encode_into(item, out, depth + 1)?;
+                number(out, *id, max_total_len)?;
+                encode_into(item, out, depth + 1, max_total_len)?;
             }
             Ok(())
         }
@@ -164,15 +171,29 @@ pub fn encoded_size(value:&Value)->Result<usize,Error>{
 
 pub fn encode(v: &Value) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(encoded_size(v)?);
-    encode_into(v, &mut out, 0)?;
+    encode_into(v, &mut out, 0, usize::MAX)?;
     Ok(out)
 }
 
 /// Append canonical bytes without a temporary payload allocation. The total
 /// output (including its prefix) stays bounded; errors restore its old length.
 pub fn append_encoded(value:&Value,out:&mut Vec<u8>)->Result<(),Error>{
-    let start=out.len();
-    if let Err(error)=encode_into(value,out,0){out.truncate(start);return Err(error);}
+    append_encoded_bounded(value,out,usize::MAX)
+}
+
+/// Append canonical bytes without a temporary payload allocation, failing fast
+/// with `Error::Limit` before `out.len()` would exceed `max_total_len`.
+/// On any error, `out` is truncated back to its original length.
+pub fn append_encoded_bounded(
+    value: &Value,
+    out: &mut Vec<u8>,
+    max_total_len: usize,
+) -> Result<(), Error> {
+    let start = out.len();
+    if let Err(error) = encode_into(value, out, 0, max_total_len) {
+        out.truncate(start);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -454,6 +475,25 @@ mod tests {
         let mut deep=Value::Null;
         for _ in 0..64{deep=Value::Array(vec![deep]);}
         append_encoded(&deep,&mut out).unwrap();
+    }
+
+    #[test]
+    fn append_encoded_bounded_fails_fast_and_truncates_cleanly() {
+        let payload = Value::Record(BTreeMap::from([
+            (1, Value::Text("hello".into())),
+            (2, Value::Bytes(vec![7u8; 64])),
+        ]));
+        let exact = encoded_size(&payload).unwrap();
+        let mut out = vec![0xAA, 0xBB];
+        let start = out.len();
+        assert_eq!(
+            append_encoded_bounded(&payload, &mut out, start + exact - 1),
+            Err(Error::Limit)
+        );
+        assert_eq!(out, vec![0xAA, 0xBB], "buffer must not retain partial bytes on Limit");
+        append_encoded_bounded(&payload, &mut out, start + exact).unwrap();
+        assert_eq!(out.len(), 2 + exact);
+        assert_eq!(decode(&out[2..]).unwrap(), payload);
     }
     #[test]
     fn canonical_reader_rejects_nested_order_duplicates_and_bad_scalar_bytes(){

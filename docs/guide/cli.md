@@ -192,7 +192,7 @@ cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
 
 启用 Observer HTTP 服务时，除交互式看板外，还提供可供监控系统抓取的鉴权指标接口（携带 `Authorization: Bearer <token>` 或 `?token=<token>`）：
 
-- `GET /metrics`：Prometheus 文本格式（`text/plain; version=0.0.4`），导出邮箱积压（`ucell_mailbox_*`）、调度队列与 CPU（`ucell_scheduler_*`）、异步等待与 I/O 队列（`ucell_waits_*`、`ucell_io_*`）、Actor/表规模及宿主 RSS。
+- `GET /metrics`：Prometheus 文本格式（`text/plain; version=0.0.4`），导出邮箱积压（`cel_mailbox_*`）、调度队列与 CPU（`cel_scheduler_*`）、异步等待与 I/O 队列（`cel_waits_*`、`cel_io_*`）、Actor/表规模及宿主 RSS。
 - `GET /metrics.json`：稳定 JSON 结构（`schema_version: 1`），字段与 Prometheus 指标一一对应。
 
 ### doc

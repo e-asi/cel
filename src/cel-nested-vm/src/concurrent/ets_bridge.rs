@@ -1,4 +1,4 @@
-//! VM bridge between UCell `Value` and the four ETS row tables (`EtsSet`, `EtsOrderedSet`,
+//! VM bridge between Cel `Value` and the four ETS row tables (`EtsSet`, `EtsOrderedSet`,
 //! `EtsBag`, `EtsDuplicateBag`).
 
 use super::reclaim::ManagedTable;

@@ -983,43 +983,43 @@ fn render_prometheus(m: &MetricsSnapshot) -> String {
             let _ = writeln!(out, "{} {}", $name, $val);
         };
     }
-    metric!("ucell_actors_total", "gauge", "Current live actor count.", m.actors_total);
-    metric!("ucell_tables_total", "gauge", "Current live ETS and managed table count.", m.tables_total);
-    metric!("ucell_mailbox_sample_available", "gauge", "Whether mailbox backlog sampling succeeded (1) or was unavailable (0).", u8::from(m.mailbox.is_some()));
+    metric!("cel_actors_total", "gauge", "Current live actor count.", m.actors_total);
+    metric!("cel_tables_total", "gauge", "Current live ETS and managed table count.", m.tables_total);
+    metric!("cel_mailbox_sample_available", "gauge", "Whether mailbox backlog sampling succeeded (1) or was unavailable (0).", u8::from(m.mailbox.is_some()));
     if let Some(mb) = &m.mailbox {
-        metric!("ucell_mailbox_actors_sampled", "gauge", "Actors sampled for mailbox backlog metrics.", mb.actors_sampled);
-        metric!("ucell_mailbox_pending_messages_total", "gauge", "Sum of pending mailbox messages across sampled actors.", mb.pending_total);
-        metric!("ucell_mailbox_pending_max", "gauge", "Maximum pending mailbox messages on a single actor.", mb.pending_max);
-        metric!("ucell_mailbox_bytes_total", "gauge", "Sum of mailbox bytes across sampled actors.", mb.bytes_total);
-        metric!("ucell_mailbox_bytes_max", "gauge", "Maximum mailbox bytes on a single actor.", mb.bytes_max);
+        metric!("cel_mailbox_actors_sampled", "gauge", "Actors sampled for mailbox backlog metrics.", mb.actors_sampled);
+        metric!("cel_mailbox_pending_messages_total", "gauge", "Sum of pending mailbox messages across sampled actors.", mb.pending_total);
+        metric!("cel_mailbox_pending_max", "gauge", "Maximum pending mailbox messages on a single actor.", mb.pending_max);
+        metric!("cel_mailbox_bytes_total", "gauge", "Sum of mailbox bytes across sampled actors.", mb.bytes_total);
+        metric!("cel_mailbox_bytes_max", "gauge", "Maximum mailbox bytes on a single actor.", mb.bytes_max);
     }
-    metric!("ucell_scheduler_workers", "gauge", "Configured scheduler worker threads.", m.scheduler_workers);
-    metric!("ucell_scheduler_awake_workers", "gauge", "Scheduler workers currently awake.", m.scheduler_awake_workers);
-    metric!("ucell_scheduler_injector_queue_depth", "gauge", "Global scheduler injector queue depth.", m.scheduler_injector_depth);
-    metric!("ucell_scheduler_run_queue_depth", "gauge", "Total runnable tasks queued across scheduler injector and workers.", m.scheduler_run_queue_depth);
-    metric!("ucell_scheduler_run_queue_max", "gauge", "Maximum local run queue depth on any worker.", m.scheduler_run_queue_max);
-    metric!("ucell_scheduler_cpu_micros_total", "counter", "Total scheduler worker CPU time in microseconds.", m.scheduler_cpu_micros_total);
-    metric!("ucell_scheduler_sampled_at_ms", "gauge", "Scheduler monotonic sample timestamp in milliseconds.", m.scheduler_sampled_at_ms);
-    metric!("ucell_waits_registered", "gauge", "Registered async wait handles.", m.waits_registered);
-    metric!("ucell_waits_pending", "gauge", "Pending async waits (timers, I/O, and replies).", m.waits_pending);
-    metric!("ucell_waits_ready", "gauge", "Ready async wait completions awaiting delivery.", m.waits_ready);
-    metric!("ucell_waits_deadlines", "gauge", "Active armed deadline/timer entries.", m.waits_deadlines);
-    metric!("ucell_waits_reply_bytes", "gauge", "Buffered async wait reply bytes.", m.waits_reply_bytes);
-    metric!("ucell_waits_reply_budget_bytes", "gauge", "Configured async wait reply byte budget.", m.waits_reply_budget_bytes);
-    metric!("ucell_io_enabled", "gauge", "Whether the standard I/O driver is enabled (1 or 0).", u8::from(m.io_enabled));
-    metric!("ucell_io_workers", "gauge", "File I/O thread pool workers.", m.io_workers);
-    metric!("ucell_io_inflight", "gauge", "In-flight I/O operations currently waiting.", m.io_inflight);
-    metric!("ucell_io_request_bytes", "gauge", "Bytes currently held by in-flight I/O requests.", m.io_request_bytes);
-    metric!("ucell_io_sockets", "gauge", "Active managed network sockets.", m.io_sockets);
-    metric!("ucell_io_submitted_total", "counter", "Total I/O operations submitted.", m.io_submitted_total);
-    metric!("ucell_io_delivered_total", "counter", "Total I/O completions delivered.", m.io_delivered_total);
-    metric!("ucell_io_discarded_total", "counter", "Total I/O completions discarded after caller exit.", m.io_discarded_total);
-    metric!("ucell_lifecycle_restarts_total", "counter", "Total supervised child restarts.", m.lifecycle_restarts_total);
-    metric!("ucell_lifecycle_exits_total", "counter", "Total actor exits observed.", m.lifecycle_exits_total);
-    metric!("ucell_lifecycle_monitors", "gauge", "Active actor monitors.", m.lifecycle_monitors);
-    metric!("ucell_lifecycle_links", "gauge", "Active actor links.", m.lifecycle_links);
+    metric!("cel_scheduler_workers", "gauge", "Configured scheduler worker threads.", m.scheduler_workers);
+    metric!("cel_scheduler_awake_workers", "gauge", "Scheduler workers currently awake.", m.scheduler_awake_workers);
+    metric!("cel_scheduler_injector_queue_depth", "gauge", "Global scheduler injector queue depth.", m.scheduler_injector_depth);
+    metric!("cel_scheduler_run_queue_depth", "gauge", "Total runnable tasks queued across scheduler injector and workers.", m.scheduler_run_queue_depth);
+    metric!("cel_scheduler_run_queue_max", "gauge", "Maximum local run queue depth on any worker.", m.scheduler_run_queue_max);
+    metric!("cel_scheduler_cpu_micros_total", "counter", "Total scheduler worker CPU time in microseconds.", m.scheduler_cpu_micros_total);
+    metric!("cel_scheduler_sampled_at_ms", "gauge", "Scheduler monotonic sample timestamp in milliseconds.", m.scheduler_sampled_at_ms);
+    metric!("cel_waits_registered", "gauge", "Registered async wait handles.", m.waits_registered);
+    metric!("cel_waits_pending", "gauge", "Pending async waits (timers, I/O, and replies).", m.waits_pending);
+    metric!("cel_waits_ready", "gauge", "Ready async wait completions awaiting delivery.", m.waits_ready);
+    metric!("cel_waits_deadlines", "gauge", "Active armed deadline/timer entries.", m.waits_deadlines);
+    metric!("cel_waits_reply_bytes", "gauge", "Buffered async wait reply bytes.", m.waits_reply_bytes);
+    metric!("cel_waits_reply_budget_bytes", "gauge", "Configured async wait reply byte budget.", m.waits_reply_budget_bytes);
+    metric!("cel_io_enabled", "gauge", "Whether the standard I/O driver is enabled (1 or 0).", u8::from(m.io_enabled));
+    metric!("cel_io_workers", "gauge", "File I/O thread pool workers.", m.io_workers);
+    metric!("cel_io_inflight", "gauge", "In-flight I/O operations currently waiting.", m.io_inflight);
+    metric!("cel_io_request_bytes", "gauge", "Bytes currently held by in-flight I/O requests.", m.io_request_bytes);
+    metric!("cel_io_sockets", "gauge", "Active managed network sockets.", m.io_sockets);
+    metric!("cel_io_submitted_total", "counter", "Total I/O operations submitted.", m.io_submitted_total);
+    metric!("cel_io_delivered_total", "counter", "Total I/O completions delivered.", m.io_delivered_total);
+    metric!("cel_io_discarded_total", "counter", "Total I/O completions discarded after caller exit.", m.io_discarded_total);
+    metric!("cel_lifecycle_restarts_total", "counter", "Total supervised child restarts.", m.lifecycle_restarts_total);
+    metric!("cel_lifecycle_exits_total", "counter", "Total actor exits observed.", m.lifecycle_exits_total);
+    metric!("cel_lifecycle_monitors", "gauge", "Active actor monitors.", m.lifecycle_monitors);
+    metric!("cel_lifecycle_links", "gauge", "Active actor links.", m.lifecycle_links);
     if let Some(rss) = m.host_rss_bytes {
-        metric!("ucell_host_rss_bytes", "gauge", "Process resident set size in bytes.", rss);
+        metric!("cel_host_rss_bytes", "gauge", "Process resident set size in bytes.", rss);
     }
     out
 }

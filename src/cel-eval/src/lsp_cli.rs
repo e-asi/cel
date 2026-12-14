@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-const USAGE: &str = "Usage: cel lsp [--root DIR]\n\nStarts the UCell (.cer) Language Server over stdio (JSON-RPC 2.0).";
+const USAGE: &str = "Usage: cel lsp [--root DIR]\n\nStarts the Cel (.cer) Language Server over stdio (JSON-RPC 2.0).";
 
 const KEYWORDS: &[&str] = &[
     "module", "import", "export", "export_all", "struct", "enum", "actor", "trait", "impl",

@@ -1,4 +1,4 @@
-//! Runtime health snapshots and lock-free panic crash dumps (`ucell_crash.dump`),
+//! Runtime health snapshots and lock-free panic crash dumps (`cel_crash.dump`),
 //! plus the `cel crash-dump <file>` CLI inspector.
 //!
 //! Two strictly separated dump kinds share one versioned JSON schema:
@@ -20,8 +20,8 @@ use serde_json::{json, Value as Json};
 pub const FORMAT_VERSION: u64 = 1;
 pub const KIND_HEALTHY_SNAPSHOT: &str = "healthy_snapshot";
 pub const KIND_PANIC_CRASH: &str = "panic_crash";
-pub const DEFAULT_CRASH_DUMP_PATH: &str = "ucell_crash.dump";
-pub const DEFAULT_SNAPSHOT_PATH: &str = "ucell_snapshot.dump";
+pub const DEFAULT_CRASH_DUMP_PATH: &str = "cel_crash.dump";
+pub const DEFAULT_SNAPSHOT_PATH: &str = "cel_snapshot.dump";
 
 const MAX_DUMP_ACTORS: usize = 256;
 const MAX_DUMP_TABLES: usize = 256;
@@ -29,7 +29,7 @@ const MAX_DUMP_TABLES: usize = 256;
 const CLI_USAGE: &str = "usage:
   cel crash-dump <FILE> [--json] [--actors] [--tables] [--backtrace] [--top N]
 
-Inspect a UCell runtime health snapshot or panic crash dump (.dump).
+Inspect a Cel runtime health snapshot or panic crash dump (.dump).
 
 options:
   --json       Print the raw structured JSON dump
@@ -253,7 +253,7 @@ fn write_json_atomic(path: &Path, value: &Json) -> Result<(), String> {
         ".{}.tmp.{}",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("ucell_dump"),
+            .unwrap_or("cel_dump"),
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
@@ -288,7 +288,7 @@ pub fn write_panic_dump(
 }
 
 fn resolve_panic_dump_path() -> Option<PathBuf> {
-    if let Ok(env_val) = std::env::var("UCELL_CRASH_DUMP") {
+    if let Ok(env_val) = std::env::var("CEL_CRASH_DUMP").or_else(|_| std::env::var("UCELL_CRASH_DUMP")) {
         let trimmed = env_val.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("off")
@@ -318,7 +318,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// Install a process-wide panic hook that writes a lock-free `panic_crash` dump
 /// before delegating to the previous panic hook.
 ///
-/// The dump path is controlled by `UCELL_CRASH_DUMP` (set to `off`/`0`/`none` to
+/// The dump path is controlled by `CEL_CRASH_DUMP` (or legacy `UCELL_CRASH_DUMP`; set to `off`/`0`/`none` to
 /// disable) and falls back to `default_path` when the environment variable is unset.
 #[cfg(unix)]
 mod fatal_signal {
@@ -497,7 +497,7 @@ mod fatal_signal {
                 }
                 let mut notice = [0u8; 160];
                 let mut nw = StackBuf::new(&mut notice);
-                nw.push_str("ucell: fatal signal ");
+                nw.push_str("cel: fatal signal ");
                 nw.push_str(signal_name(sig));
                 nw.push_str(" (crash dump written)\n");
                 let nlen = nw.len();
@@ -570,7 +570,7 @@ pub fn install_panic_dump_hook(default_path: Option<&str>) {
                         .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
                     let bt = std::backtrace::Backtrace::force_capture().to_string();
                     if write_panic_dump(&path, &reason, location.as_deref(), &bt).is_ok() {
-                        eprintln!("ucell: crash dump written to {}", path.display());
+                        eprintln!("cel: crash dump written to {}", path.display());
                     }
                 }
                 IN_PANIC_DUMP.store(false, Ordering::Release);
@@ -659,7 +659,7 @@ pub fn format_dump_report(dump: &Json, opts: &ViewOptions) -> String {
         other => other,
     };
 
-    let _ = writeln!(out, "=== UCell Dump Report ({kind_label}) ===");
+    let _ = writeln!(out, "=== Cel Dump Report ({kind_label}) ===");
     let _ = writeln!(
         out,
         "Format: v{} | Timestamp: {} ms | PID: {} | Thread: {}",

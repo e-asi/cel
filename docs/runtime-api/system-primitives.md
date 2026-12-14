@@ -261,7 +261,7 @@ JSON 文本、嵌套深度与节点规模使用编解码、类型深度和 wire 
 
 ## HTTP/1.x 报文
 
-HTTP/1 头部默认预算为 256 KiB 和 1024 个头字段，分别由 `UCELL_HTTP_MAX_HEADER_BYTES` 和 `UCELL_HTTP_MAX_HEADERS` 在首次使用时配置。完整报文解析的实现上限为 64 MiB。限量头部函数接收本次字节预算。头部解析可报告 `chunked`，调用者收齐分块后可单独解码。完整请求和响应解析使用已知长度，头部解析拒绝同时出现的 Transfer-Encoding 和 Content-Length。[实现](../../src/celc-mir/src/http.rs)
+HTTP/1 头部默认预算为 256 KiB 和 1024 个头字段，分别由 `CEL_HTTP_MAX_HEADER_BYTES` 和 `CEL_HTTP_MAX_HEADERS`（兼容旧名 `UCELL_HTTP_MAX_*`）在首次使用时配置。完整报文解析的实现上限为 64 MiB。限量头部函数接收本次字节预算。头部解析可报告 `chunked`，调用者收齐分块后可单独解码。完整请求和响应解析使用已知长度，头部解析拒绝同时出现的 Transfer-Encoding 和 Content-Length。[实现](../../src/celc-mir/src/http.rs)
 
 | 签名 | 行为 |
 | --- | --- |

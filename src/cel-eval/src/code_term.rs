@@ -1,4 +1,4 @@
-//! Zero-JSON direct conversion between UCell `Term` (`std.term`) and typed MIR `Value`.
+//! Zero-JSON direct conversion between Cel `Term` (`std.term`) and typed MIR `Value`.
 use celc_async_mir::builtins::STD_TERM_MANGLED;
 use celc_mir::{
     atom::AtomId,

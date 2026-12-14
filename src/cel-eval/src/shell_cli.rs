@@ -19,7 +19,7 @@ node(). displays the local name; nodes(). lists connected visible peers.\n\
 setcookie(\"secret\"). sets the cookie for new connections on a named Shell.\n\
 reset(). clears bindings, definitions, modules, and local Actors.\n\
 :eval <expr>, :exports <mod>, :purge <mod> run sandboxed eval, inspect exports, and soft-purge old module code.\n\
-:dump [file] writes a healthy runtime snapshot (default: ucell_snapshot.dump); inspect with `cel crash-dump <file>`.\n\
+:dump [file] writes a healthy runtime snapshot (default: cel_snapshot.dump); inspect with `cel crash-dump <file>`.\n\
 End every Shell submission with '.' (use ',' between expressions, ';' between branches).\n\
 Use the arrow keys to edit earlier lines or recall a submission. Tab completes names and lists matches.\n\
 Use abort() or :abort to discard pending multiline input.\n\

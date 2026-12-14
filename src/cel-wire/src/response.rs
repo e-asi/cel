@@ -73,11 +73,11 @@ pub fn fixed_reply_size(value:&Value)->Option<usize>{
 }
 pub fn encode(response:&WireResponse)->Result<Vec<u8>,ResponseError>{
  valid(response)?;
- let size=cel_schema::encoded_size(&response.value)?;
- if size>MAX_FRAME.saturating_sub(HEADER){
+ let est_payload=crate::shallow_encoded_lower_bound(&response.value);
+ if est_payload>MAX_FRAME.saturating_sub(HEADER){
   return Err(ResponseError::TooLarge);
  }
- let mut out=Vec::with_capacity(HEADER+size);
+ let mut out=Vec::with_capacity(HEADER.saturating_add(est_payload));
  let mut hdr=[0u8;HEADER];
  hdr[0..8].copy_from_slice(MAGIC);
  hdr[8..10].copy_from_slice(&MAJOR.to_le_bytes());
@@ -86,9 +86,13 @@ pub fn encode(response:&WireResponse)->Result<Vec<u8>,ResponseError>{
  hdr[32..36].copy_from_slice(&response.handler_id.to_le_bytes());
  hdr[36..52].copy_from_slice(&response.request_id.to_le_bytes());
  hdr[52..54].copy_from_slice(&(response.status as u16).to_le_bytes());
- hdr[54..58].copy_from_slice(&(size as u32).to_le_bytes());
  out.extend_from_slice(&hdr);
- cel_schema::append_encoded(&response.value,&mut out)?;
+ cel_schema::append_encoded_bounded(&response.value,&mut out,MAX_FRAME)?;
+ let size=out.len()-HEADER;
+ if size>MAX_FRAME.saturating_sub(HEADER){
+  return Err(ResponseError::TooLarge);
+ }
+ out[54..58].copy_from_slice(&(size as u32).to_le_bytes());
  let mut digest=Sha256::new();
  digest.update(&out[..HEADER_WITHOUT_DIGEST]);
  digest.update(&out[HEADER..]);

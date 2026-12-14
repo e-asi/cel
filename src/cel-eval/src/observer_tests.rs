@@ -604,15 +604,15 @@ async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
     assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"), "got: {prom}");
     assert!(prom.contains("text/plain; version=0.0.4"));
     for needle in [
-        "ucell_actors_total ",
-        "ucell_mailbox_pending_messages_total ",
-        "ucell_mailbox_pending_max ",
-        "ucell_scheduler_workers 2",
-        "ucell_scheduler_run_queue_depth ",
-        "ucell_waits_pending ",
-        "ucell_io_inflight ",
-        "ucell_io_sockets 0",
-        "ucell_mailbox_sample_available 1",
+        "cel_actors_total ",
+        "cel_mailbox_pending_messages_total ",
+        "cel_mailbox_pending_max ",
+        "cel_scheduler_workers 2",
+        "cel_scheduler_run_queue_depth ",
+        "cel_waits_pending ",
+        "cel_io_inflight ",
+        "cel_io_sockets 0",
+        "cel_mailbox_sample_available 1",
     ] {
         assert!(prom.contains(needle), "missing `{needle}` in:\n{prom}");
     }
