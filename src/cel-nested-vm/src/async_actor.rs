@@ -1381,7 +1381,7 @@ impl Actor{
   }
   self.flush_logs(&mut active);let execution_failed=result.is_err();
   self.last_stats=active.frame.statistics();
-  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
+  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output(),#[cfg(feature="actor-profile")] timing:None};}
   else{self.collect_unreported_output(&active.frame);self.record_unreported_stats();}
   let handler=active.call.handler_id;
   if active.call.reply.is_discard()&&self.hot_state_eligible(){
@@ -1596,7 +1596,7 @@ impl Actor{
   let Some(mut active)=self.current.take() else{return false;};
   self.flush_logs(&mut active);self.publish_failure(&active,&fault,"retire");
   self.last_stats=active.frame.statistics();
-  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output()};}
+  if let Some(report)=&active.report{*crate::lock(report)=CallReport{stats:self.last_stats,output:active.frame.take_output(),#[cfg(feature="actor-profile")] timing:active.timing.take()};}
   else{self.collect_unreported_output(&active.frame);self.record_unreported_stats();}
   self.last_failure=Some(Box::new(fault.clone()));active.frame.cancel();let _=active.call.reply.send(Err(fault));true
  }

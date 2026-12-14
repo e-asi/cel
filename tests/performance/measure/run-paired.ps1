@@ -55,7 +55,7 @@ if ($WithRust) {
 
 if ($WithCpp) {
     $cxx = if ($env:CXX) { $env:CXX } else { 'clang++' }
-    $suffix = if ($IsWindows) { '.exe' } else { '' }
+    $suffix = if ($IsWindows -or $env:OS -eq 'Windows_NT') { '.exe' } else { '' }
     $cppCrud = Join-Path $work "cpp-struct-crud$suffix"
     & $cxx -std=c++20 -O3 -march=native (Join-Path $PSScriptRoot 'struct_crud.cpp') -o $cppCrud
     if ($LASTEXITCODE -ne 0) { throw 'C++ struct benchmark compilation failed' }

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param(
     [switch]$Full,
     [switch]$OrderedAndActorSet,
@@ -12,7 +12,8 @@ param(
     [string]$ResultsRoot = 'artifacts/performance'
 )
 $ErrorActionPreference = 'Stop'
-$exe = if ($IsWindows) { '.exe' } else { '' }
+$isWin = $IsWindows -or $env:OS -eq 'Windows_NT'
+$exe = if ($isWin) { '.exe' } else { '' }
 if ($RequireFaster) { $ActorSetOnly = $true }
 
 function Invoke-Ets($mode, $kind, $count, $workers) {
@@ -20,14 +21,26 @@ function Invoke-Ets($mode, $kind, $count, $workers) {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $start.RedirectStandardInput = $start.RedirectStandardError = $true
-    foreach ($arg in @('+S',"${workers}:$workers",'-noshell','-pa',$beam,'-s','ets_compare','main','-extra',$mode,$kind,$count,$workers)) {
-        $start.ArgumentList.Add([string]$arg)
+    $argItems = @('+S',"${workers}:$workers",'-noshell','-pa',$beam,'-s','ets_compare','main','-extra',$mode,$kind,$count,$workers)
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        foreach ($arg in $argItems) { $start.ArgumentList.Add([string]$arg) }
+    } else {
+        $start.Arguments = ($argItems | ForEach-Object {
+            $s = [string]$_
+            if ($s -match '[\s"]') { '"' + ($s -replace '"', '\"') + '"' } else { $s }
+        }) -join ' '
     }
     $child = [Diagnostics.Process]::Start($start)
     try {
         $errors = $child.StandardError.ReadToEndAsync()
         $samples = [ordered]@{}
-        $stages = @(while ($null -ne ($line = $child.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromMinutes(20)).GetAwaiter().GetResult())) {
+        $stages = @(while ($true) {
+            $readTask = $child.StandardOutput.ReadLineAsync()
+            if (-not $readTask.Wait([TimeSpan]::FromMinutes(20))) {
+                throw "ETS $mode/$kind timed out"
+            }
+            $line = $readTask.Result
+            if ($null -eq $line) { break }
             if ($line -match '^memory (base|full) (\d+) (\d+)$') {
                 $stage, $beamPid, $tableBytes = $Matches[1], [int]$Matches[2], [long]$Matches[3]
                 $process = [Diagnostics.Process]::GetProcessById($beamPid)
@@ -43,7 +56,11 @@ function Invoke-Ets($mode, $kind, $count, $workers) {
         if ($child.ExitCode) { throw "ETS $mode/$kind failed: $($errors.GetAwaiter().GetResult())" }
         return @{stages=$stages; memory=$samples}
     } finally {
-        if (!$child.HasExited) { $child.Kill($true) }
+        if (!$child.HasExited) {
+            try {
+                if ($PSVersionTable.PSVersion.Major -ge 7) { $child.Kill($true) } else { $child.Kill() }
+            } catch {}
+        }
         $child.Dispose()
     }
 }
@@ -101,7 +118,7 @@ function Measure-Case($mode, $kind, $count, $workers, $trial, $order) {
             default {'Insert,Read,Update,Verify,Delete'}
         }
         if (($data.stages.phase -join ',') -ne $expected -or
-            @($data.stages | Where-Object { !([double]::IsFinite($_.mops)) -or $_.mops -le 0 }).Count) {
+            @($data.stages | Where-Object { [double]::IsNaN([double]$_.mops) -or [double]::IsInfinity([double]$_.mops) -or [double]$_.mops -le 0 }).Count) {
             throw "Invalid phases for $mode/$kind/$runtime"
         }
         if ($mode -notin 'hot','ops' -and ($data.memory.base -le 0 -or $data.memory.full -le 0)) {
@@ -126,7 +143,7 @@ try {
     $erlc = (Get-Command erlc -ErrorAction SilentlyContinue).Source
     $withEts = $false
     $version = $null
-    $target = [IO.Path]::GetFullPath('target', (Get-Location).Path)
+    $target = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path 'target'))
     $env:TMP = $env:TEMP = (New-Item -ItemType Directory "$target/tmp" -Force).FullName
     $examples = Join-Path $target 'release/examples'
     $runId = [guid]::NewGuid().ToString('N')
@@ -154,8 +171,8 @@ try {
     )
     cargo build --locked --release --target-dir $target -p cel-eval --example managed_table_crud @extraExamples
     if ($LASTEXITCODE) { throw 'Cargo build failed' }
-    $cpu = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-    if ($IsWindows) {
+    $cpu = if ($isWin) { $env:PROCESSOR_IDENTIFIER } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
+    if ($isWin) {
         $processor = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name
         if ($processor) { $cpu = $processor.Trim() }
         elseif ($env:PROCESSOR_IDENTIFIER) { $cpu = $env:PROCESSOR_IDENTIFIER }

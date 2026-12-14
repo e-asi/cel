@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param([string]$OutputDirectory, [string]$BeforeExecutable, [string]$BeforeNativeExecutable)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -36,7 +36,8 @@ try {
             ForEach-Object { $_.linked_paths } | Sort-Object -Unique |
             ForEach-Object { '-L'; $_ }
     )
-    $exe = if ($IsWindows) { '.exe' } else { '' }
+    $isWin = $IsWindows -or $env:OS -eq 'Windows_NT'
+    $exe = if ($isWin) { '.exe' } else { '' }
     $vmBench = Join-Path $output "cel-bench$exe"
     $nativeBench = Join-Path $output "cel-native-bench$exe"
     $nativeIr = Join-Path $output 'cel-native.ll'
@@ -95,11 +96,11 @@ try {
                 Workload = $kernel
                 Input = $size
                 CelUs = [Math]::Round($vm / 1000, 2)
-                CelBeforeUs = if ($BeforeExecutable) { [Math]::Round($before / 1000, 2) }
-                CelSpeedup = if ($BeforeExecutable) { [Math]::Round($before / $vm, 2) }
+                CelBeforeUs = $(if ($BeforeExecutable) { [Math]::Round($before / 1000, 2) })
+                CelSpeedup = $(if ($BeforeExecutable) { [Math]::Round($before / $vm, 2) })
                 NativeUs = [Math]::Round($native / 1000, 2)
-                NativeBeforeUs = if ($BeforeNativeExecutable) { [Math]::Round($nativeBefore / 1000, 2) }
-                NativeSpeedup = if ($BeforeNativeExecutable) { [Math]::Round($nativeBefore / $native, 2) }
+                NativeBeforeUs = $(if ($BeforeNativeExecutable) { [Math]::Round($nativeBefore / 1000, 2) })
+                NativeSpeedup = $(if ($BeforeNativeExecutable) { [Math]::Round($nativeBefore / $native, 2) })
                 RustUs = [Math]::Round([double]$rows['rust'][$key].median_ns / 1000, 2)
                 ErlangUs = [Math]::Round([double]$rows['erlang'][$key].median_ns / 1000, 2)
                 CelFuel = [long]$rows['cel'][$key].fuel
@@ -109,17 +110,17 @@ try {
     $summary | Export-Csv -NoTypeInformation (Join-Path $output 'summary.csv')
     @{
         timestampUtc = [DateTime]::UtcNow.ToString('o')
-        cpu = if ($IsWindows) {
+        cpu = $(if ($isWin) {
             $processor = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue
             if ($processor) { $processor.Name } else { $env:PROCESSOR_IDENTIFIER }
-        } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
-        os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
+        } else { [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() })
+        os = $(if ($isWin) { [Environment]::OSVersion.VersionString } else { [Runtime.InteropServices.RuntimeInformation]::OSDescription })
         rustc = (rustc --version | Out-String).Trim()
         clang = (& $clang --version | Select-Object -First 1)
         erlang = (& $erl -noshell +S 1:1 -eval 'io:format("OTP ~s, ~s, ~p", [erlang:system_info(otp_release),erlang:system_info(version),erlang:system_info(emu_flavor)]),halt().' | Out-String).Trim()
         workloadSha256 = (Get-FileHash (Join-Path $sources 'workload.cer')).Hash
-        beforeSha256 = if ($BeforeExecutable) { (Get-FileHash -LiteralPath $BeforeExecutable).Hash }
-        nativeBeforeSha256 = if ($BeforeNativeExecutable) { (Get-FileHash -LiteralPath $BeforeNativeExecutable).Hash }
+        beforeSha256 = $(if ($BeforeExecutable) { (Get-FileHash -LiteralPath $BeforeExecutable).Hash })
+        nativeBeforeSha256 = $(if ($BeforeNativeExecutable) { (Get-FileHash -LiteralPath $BeforeNativeExecutable).Hash })
         vmBenchSha256 = (Get-FileHash -LiteralPath $vmBench).Hash
         nativeBenchSha256 = (Get-FileHash -LiteralPath $nativeBench).Hash
     } | ConvertTo-Json | Set-Content (Join-Path $output 'environment.json')

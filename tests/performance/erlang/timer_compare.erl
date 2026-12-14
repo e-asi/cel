@@ -15,7 +15,11 @@ read_process_kb(Prefix) ->
 
 windows_process_values(Expression) ->
     Pid = list_to_integer(os:getpid()),
-    Command = io_lib:format("pwsh -NoLogo -NoProfile -NonInteractive -Command \"$p = [Diagnostics.Process]::GetProcessById(~B); ~s\"", [Pid, Expression]),
+    Shell = case os:find_executable("pwsh") of
+        false -> "powershell";
+        _ -> "pwsh"
+    end,
+    Command = io_lib:format("~s -NoLogo -NoProfile -NonInteractive -Command \"$p = [Diagnostics.Process]::GetProcessById(~B); ~s\"", [Shell, Pid, Expression]),
     Output = os:cmd(lists:flatten(Command)),
     [list_to_integer(Value) || Value <- string:tokens(Output, " \r\n\t")].
 

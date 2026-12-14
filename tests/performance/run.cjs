@@ -94,8 +94,16 @@ function erlang(name, beam, module, entry, args = [], flags = []) {
     run(name, 'erl', ['-noshell', '+S', width, ...flags, '-pa', beam, '-s', module, entry, '-extra', ...args]);
 }
 
+function resolvePwsh() {
+    if (process.platform !== 'win32') return 'pwsh';
+    const probe = spawnSync('pwsh', ['-v'], { stdio: 'ignore', windowsHide: true });
+    if (!probe.error && probe.status === 0) return 'pwsh';
+    return 'powershell';
+}
+const pwshExe = resolvePwsh();
+
 function pwsh(name, file, args, timeout) {
-    run(name, 'pwsh', ['-NoLogo', '-NoProfile', '-File', script(file), ...args], timeout);
+    run(name, pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script(file), ...args], timeout);
 }
 
 // Keep paths literal when invoking a PowerShell script with an array parameter.
@@ -173,9 +181,9 @@ function containers() {
 function tables() {
     const driver = '& ' + psLiteral(script('ets-comparison-windows.ps1'));
     const counts = quick ? '1024' : '100000,1000000,10000000';
-    run('ets-comparison', 'pwsh', ['-NoLogo', '-NoProfile', '-Command',
+    run('ets-comparison', pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
         `${driver} -Counts ${counts} -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials 1 -ResultsRoot ${psLiteral(stamp('ets'))}`], 1_800_000);
-    run('ets-actor-set', 'pwsh', ['-NoLogo', '-NoProfile', '-Command',
+    run('ets-actor-set', pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
         `${driver} -ActorSetOnly -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials ${quick ? 1 : 5} -ResultsRoot ${psLiteral(stamp('ets-set'))}`]);
 }
 

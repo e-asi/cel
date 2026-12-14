@@ -24,17 +24,18 @@ try {
     }
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
-    $exe = if ($IsWindows) { '.exe' } else { '' }
-    $extension = if ($IsWindows) { 'dll' } else { 'so' }
-    $prefix = if ($IsWindows) { '' } else { 'lib' }
-    $target = if ($IsWindows) { 'x86_64-pc-windows-msvc' } else { 'x86_64-unknown-linux-gnu' }
+    $isWin = $IsWindows -or $env:OS -eq 'Windows_NT'
+    $exe = if ($isWin) { '.exe' } else { '' }
+    $extension = if ($isWin) { 'dll' } else { 'so' }
+    $prefix = if ($isWin) { '' } else { 'lib' }
+    $target = if ($isWin) { 'x86_64-pc-windows-msvc' } else { 'x86_64-unknown-linux-gnu' }
     $compiler = Join-Path $metadata.target_directory "release/celc$exe"
     $worker = Join-Path $metadata.target_directory "release/examples/actor-host-bench$exe"
     $syncWorker = Join-Path $metadata.target_directory "release/examples/actor-sync-host-bench$exe"
     # Fixed signing seed used only for these local benchmark packages.
     $key = Join-Path $out 'benchmark.key'
     [IO.File]::WriteAllBytes($key, [byte[]](@(83) * 32))
-    if (!$IsWindows) {
+    if (!$isWin) {
         & chmod 600 $key
         if ($LASTEXITCODE) { throw 'Set benchmark key permissions failed' }
     }
@@ -109,7 +110,7 @@ try {
     }
     $erlang = & erl -noshell +S 2:2 -pa $out -s hosted_bench main -extra $Items $Calls
     if ($LASTEXITCODE) { throw 'Hosted Erlang benchmark failed' }
-    & erl -noshell +S 2:2 -eval 'io:format("~s~p~n",[erlang:system_info(system_version),erlang:system_info(os_monotonic_time_source)]), halt().' |
+    & erl -noshell +S 2:2 -eval 'io:put_chars(erlang:system_info(system_version)), io:write(erlang:system_info(os_monotonic_time_source)), io:nl(), halt().' |
         Set-Content -LiteralPath (Join-Path $out 'erlang-clock.txt')
     if ($LASTEXITCODE) { throw 'Record Erlang clock failed' }
     @('scheduler_budget,backend,items,calls,requests_per_second,p50_us,p95_us,p99_us';
