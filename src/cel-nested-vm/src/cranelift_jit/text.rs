@@ -329,21 +329,34 @@ pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u6
 }
 
 pub(super) extern "C" fn jit_text_len(ctx: *mut JitContext, handle: u64) -> u64 {
-    let ctx = unsafe { &*ctx };
-    resolve_str(ctx, handle).map_or(0, |s| s.len() as u64)
+    let ctx = unsafe { &mut *ctx };
+    match resolve_str(ctx, handle) {
+        Some(s) => s.len() as u64,
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
 }
 
 pub(super) extern "C" fn jit_text_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
-    let ctx = unsafe { &*ctx };
+    let ctx = unsafe { &mut *ctx };
     if left == right {
-        return u8::from(resolve_str(ctx, left).is_some());
+        if resolve_str(ctx, left).is_some() {
+            return 1;
+        }
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
     }
     if (left & right & CONST_TEXT_TAG) != 0 {
         return 0;
     }
     match (resolve_str(ctx, left), resolve_str(ctx, right)) {
         (Some(a), Some(b)) => u8::from(a == b),
-        _ => 0,
+        _ => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
     }
 }
 

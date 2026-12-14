@@ -263,10 +263,13 @@ struct Pending {
     receiver: oneshot::Receiver<(Result<Value, String>, Context)>,
     cancel_handle: Option<(u64, &'static str, u64)>,
 }
+const RETIRE_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
+
 pub(super) struct Driver {
     table: Resources,
     slots: sockets::SocketSlots,
     pending: Vec<Pending>,
+    next_retire_sweep: Instant,
 }
 impl Driver {
     pub(super) fn new(slots: sockets::SocketSlots, workers: usize) -> Self {
@@ -274,6 +277,7 @@ impl Driver {
             table: Arc::new(ProtocolTable::for_workers(workers)),
             slots,
             pending: vec![],
+            next_retire_sweep: Instant::now() + RETIRE_SWEEP_INTERVAL,
         }
     }
     pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
@@ -444,9 +448,13 @@ impl Driver {
     }
     pub(super) fn poll(&mut self, replies: &mut VecDeque<Completed>) {
         use oneshot::error::TryRecvError;
-        retire_entries(&self.table, |_, e| {
-            e.owner.as_ref().is_some_and(|o| o.expired())
-        });
+        let now = Instant::now();
+        if now >= self.next_retire_sweep {
+            self.next_retire_sweep = now + RETIRE_SWEEP_INTERVAL;
+            retire_entries(&self.table, |_, e| {
+                e.owner.as_ref().is_some_and(|o| o.expired())
+            });
+        }
         let mut i = 0;
         while i < self.pending.len() {
             let item = &mut self.pending[i];

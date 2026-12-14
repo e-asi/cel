@@ -56,6 +56,9 @@ impl WebShell {
         let session = self.session.as_mut().expect("session initialized");
         let (execution, raw) = session.submit_with_shape(source.trim()).map_err(diagnostic)?;
         let outcome = execution.outcome;
+        // Cap a single failed/timed-out submission to 1/4 of SESSION_FUEL so one
+        // runaway loop hitting the 250ms deadline in release JIT does not lock the
+        // entire debug shell immediately; 4 consecutive runaway loops still trip the cap.
         let fuel_charge = if outcome.error.is_some() {
             outcome.stats.fuel_used.min(SESSION_FUEL / 4)
         } else {
