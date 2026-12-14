@@ -246,5 +246,6 @@ cel publish request BATCH.conf NODE EXPORT ENTRY 'Handler(constants)' --bundle F
 | `CEL_VALUE_RUNTIME_LIBRARY` | 原生段使用的值运行时库路径。 |
 | `CEL_NATIVE_CACHE`、`CEL_NATIVE_CACHE_MAX` | 原生段磁盘缓存开关和条目数。 |
 | `CEL_BACKEND_OBSERVABILITY=1` | 为执行报告的 `stats` 增加后端与帧模式字段。 |
+| `CEL_CRASH_DUMP`（兼容 `UCELL_CRASH_DUMP`） | 崩溃转储输出路径（设为 `off`/`none`/`0` 关闭）；默认文件名已由旧名 `ucell_crash.dump` / `ucell_snapshot.dump` 迁移为 `cel_crash.dump` / `cel_snapshot.dump`。 |
 
 编译布局、类型、wire 与 codec 配额见[值布局与资源预算](../language/语义契约.md#值布局与资源预算)。Rust 宿主与原生扩展见[宿主手册](../embedding/README.md)。底层 `celc` 的专用调试命令以该程序自己的帮助为准。

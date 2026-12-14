@@ -327,6 +327,50 @@ mod tests{
    fields:vec![Field{id:1,name:"other".into(),kind:Kind::U64,default:None}]};
   assert_eq!(registry.register(42,7,broken),Err(Error::UnsupportedChange));
  }
+ #[test]
+ fn shallow_encoded_lower_bound_never_exceeds_exact_encoded_size(){
+  let cases=vec![
+   Value::Null,
+   Value::Bool(false),
+   Value::Bool(true),
+   Value::I64(i64::MIN),
+   Value::U64(u64::MAX),
+   Value::Text(String::new()),
+   Value::Text("hello 世界".into()),
+   Value::Bytes(vec![]),
+   Value::Bytes(vec![0xAB;4096]),
+   Value::Array(vec![]),
+   Value::Array(vec![Value::Null;10]),
+   Value::Array(vec![Value::Text("x".into()),Value::Array(vec![Value::U64(1)])]),
+   Value::Record(BTreeMap::new()),
+   Value::Record(BTreeMap::from([
+    (1,Value::Null),
+    (2,Value::Bool(true)),
+    (3,Value::I64(-42)),
+    (4,Value::U64(99)),
+    (5,Value::Text("payload".into())),
+    (6,Value::Bytes(vec![1,2,3,4,5])),
+   ])),
+   Value::Record(BTreeMap::from([
+    (1,Value::Array(vec![])),
+    (2,Value::Array(vec![Value::Null,Value::I64(7),Value::Bytes(vec![9;128])])),
+    (3,Value::Record(BTreeMap::new())),
+    (4,Value::Record(BTreeMap::from([
+     (10,Value::Null),
+     (20,Value::Text("nested".into())),
+     (30,Value::Record(BTreeMap::from([(1,Value::Bool(false))]))),
+    ]))),
+   ])),
+  ];
+  for (i,v) in cases.iter().enumerate(){
+   let lb=shallow_encoded_lower_bound(v);
+   let exact=cel_schema::encoded_size(v).unwrap();
+   assert!(lb<=exact,"case {i}: lower bound {lb} exceeded exact encoded_size {exact}");
+  }
+  // Flat record with scalars/text/bytes should be exact (0 reallocs).
+  let flat=&cases[13];
+  assert_eq!(shallow_encoded_lower_bound(flat),cel_schema::encoded_size(flat).unwrap());
+ }
 }
 
 
