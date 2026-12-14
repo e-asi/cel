@@ -2663,6 +2663,18 @@ fn write_err_unmetered(ctx: &mut JitContext, msg: String) -> u8 {
     0
 }
 
+#[inline(always)]
+fn resolve_table_slot<'a>(
+    ctx: &'a mut JitContext,
+    reg: &crate::concurrent::Registry,
+    id: u64,
+) -> Option<&'a crate::concurrent::TableSlot> {
+    if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        return ctx.cached_table.as_ref();
+    }
+    resolve_table_slot_cold(ctx, reg, id)
+}
+
 #[cold]
 #[inline(never)]
 fn resolve_table_slot_cold<'a>(
@@ -2958,11 +2970,7 @@ pub(super) extern "C" fn jit_table_get_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_get_host_slow(ctx, id, key, ordered);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key);
@@ -3005,11 +3013,7 @@ pub(super) extern "C" fn jit_table_put_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_put_host_slow(ctx, id, key, val, ordered, if_absent);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
@@ -3047,11 +3051,7 @@ pub(super) extern "C" fn jit_table_remove_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_remove_host_slow(ctx, id, key, ordered);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::table_remove_on_slot(slot, owner, ordered, key)
@@ -3093,11 +3093,7 @@ pub(super) extern "C" fn jit_ordered_next_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_ordered_next_host_slow(ctx, id, key, is_rev);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = if is_rev {
@@ -3205,11 +3201,7 @@ pub(super) extern "C" fn jit_ordered_first_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_ordered_first_host_slow(ctx, id, is_rev);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = if is_rev {
@@ -3287,11 +3279,7 @@ pub(super) extern "C" fn jit_ordered_walk_u64_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_ordered_walk_u64_host_slow(ctx, id, key, little, is_edge, is_rev, reuse_handle);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         ctx.ret_slots[3] = 0;
         ctx.wide_tmp[0] = 0;
         return write_closed_handle_err(ctx);
@@ -3470,11 +3458,7 @@ pub(super) extern "C" fn jit_table_get_len_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_get_len_host_slow(ctx, id, key, ordered);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key);
@@ -3522,11 +3506,7 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_get_u64_host_slow(ctx, id, key, ordered, little);
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little);
@@ -3563,11 +3543,7 @@ pub(super) extern "C" fn jit_cache_get_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::cache_get_on_slot(slot, owner, key);
@@ -3587,11 +3563,7 @@ pub(super) extern "C" fn jit_cache_get_u64_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = crate::concurrent::Registry::cache_get_u64_on_slot(slot, owner, key, little);
@@ -3615,11 +3587,7 @@ pub(super) extern "C" fn jit_cache_put_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = if with_ttl {
@@ -3642,11 +3610,7 @@ pub(super) extern "C" fn jit_cache_key_op_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     if op == 2 {
@@ -3678,11 +3642,7 @@ pub(super) extern "C" fn jit_bag_kv_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = match op {
@@ -3708,11 +3668,7 @@ pub(super) extern "C" fn jit_zset_score_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     let res = if incr {
@@ -3735,11 +3691,7 @@ pub(super) extern "C" fn jit_zset_member_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return FAULT_HOST_CALL as u8;
     };
-    let slot = if ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
-        ctx.cached_table.as_ref().unwrap()
-    } else if let Some(s) = resolve_table_slot_cold(ctx, reg, id) {
-        s
-    } else {
+    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
         return write_closed_handle_err(ctx);
     };
     if op == 2 {

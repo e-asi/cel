@@ -43,9 +43,11 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  if !matches!(envelope.arguments,Value::Record(_)){
   return Err(Error::InvalidArguments);
  }
- let size=cel_schema::encoded_size(&envelope.arguments)?;
- if size>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
- let mut out=Vec::with_capacity(HEADER+size);
+ let est_fields=match &envelope.arguments{
+  Value::Record(fields)=>fields.len(),
+  _=>0,
+ };
+ let mut out=Vec::with_capacity(HEADER.saturating_add(est_fields.saturating_mul(16).min(4096)));
  let mut hdr=[0u8;HEADER];
  hdr[0..8].copy_from_slice(MAGIC);
  hdr[8..10].copy_from_slice(&WIRE_MAJOR.to_le_bytes());
@@ -53,9 +55,11 @@ pub fn encode(envelope:&WireEnvelope)->Result<Vec<u8>,Error>{
  hdr[28..32].copy_from_slice(&envelope.schema_version.to_le_bytes());
  hdr[32..36].copy_from_slice(&envelope.handler_id.to_le_bytes());
  hdr[36..52].copy_from_slice(&envelope.request_id.to_le_bytes());
- hdr[52..56].copy_from_slice(&(size as u32).to_le_bytes());
  out.extend_from_slice(&hdr);
  cel_schema::append_encoded(&envelope.arguments,&mut out)?;
+ let size=out.len()-HEADER;
+ if size>MAX_FRAME.saturating_sub(HEADER){return Err(Error::TooLarge);}
+ out[52..56].copy_from_slice(&(size as u32).to_le_bytes());
  let checksum=hash(&[&out[..HEADER_WITHOUT_DIGEST],&out[HEADER..]]);
  out[HEADER_WITHOUT_DIGEST..HEADER].copy_from_slice(&checksum);
  Ok(out)

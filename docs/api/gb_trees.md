@@ -1,6 +1,6 @@
 # 模块 `gb_trees`
 
-按键升序的不可变字典，使用排序向量表示。查找为 O(log n)，插入和删除可能移动 O(n) 项。
+> **复杂度提示**：`gb_trees` 底层使用排序 `Vec<{K, V}>`，**查找为 O(log n)，但单次 `insert` / `enter` / `delete` / `take` 为 O(n)**（与 Erlang 平衡树同名模块不同）。批量构建请使用 `gb_trees:from_list/1`（O(n log n)）；需要高频增量有序更新时请优先使用 ETS `ordered_set`（B+ 树，O(log n)）。
 
 ## 导出类型
 

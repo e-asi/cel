@@ -1737,7 +1737,11 @@ fn promote_scalar_to_persistent(ctx: &mut JitContext, idx: usize) {
         }),
     };
     let old = std::mem::replace(&mut ctx.maps[idx], placeholder);
-    let JitMap::Scalar { max_len, entries, .. } = old else { unreachable!() };
+    let JitMap::Scalar { max_len, entries, .. } = old else {
+        ctx.maps[idx] = old;
+        ctx.fault = FAULT_INVALID_VALUE;
+        return;
+    };
     let st = Arc::try_unwrap(entries).unwrap_or_else(|a| (*a).clone());
     ctx.maps[idx] = JitMap::ScalarPersistent {
         max_len,
@@ -1792,20 +1796,20 @@ pub(super) extern "C" fn jit_map_put1(
                 }
             }
             if outer_unique {
-                let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+                let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
                 let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
                 st.entries.set_value(pos, val);
                 st.update_flat_existing(key, val);
                 ctx.sync_map_header(idx);
                 return idx as u64;
             }
-            let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { unreachable!() };
+            let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             let mut new_st = (**entries).clone();
             new_st.entries.set_value(pos, val);
             new_st.update_flat_existing(key, val);
             let new_arc = Arc::new(new_st);
             if moved != 0 {
-                let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+                let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
                 *entries = new_arc;
                 ctx.sync_map_header(idx);
                 return idx as u64;
@@ -1833,7 +1837,7 @@ pub(super) extern "C" fn jit_map_put1(
             }
         }
         if outer_unique {
-            let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+            let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             if st.entries.len() == st.reserved {
                 let next_len = st.entries.len() + 1;
@@ -1846,7 +1850,7 @@ pub(super) extern "C" fn jit_map_put1(
             ctx.sync_map_header(idx);
             return idx as u64;
         }
-        let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { unreachable!() };
+        let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
         let mut new_st = (**entries).clone();
         if new_st.entries.len() == new_st.reserved {
             let next_len = new_st.entries.len() + 1;
@@ -1858,7 +1862,7 @@ pub(super) extern "C" fn jit_map_put1(
         new_st.insert_new(key, val);
         let new_arc = Arc::new(new_st);
         if moved != 0 {
-            let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
+            let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             *entries = new_arc;
             ctx.sync_map_header(idx);
             return idx as u64;
@@ -2121,13 +2125,17 @@ pub(super) extern "C" fn jit_map_remove1(
                 entries: Arc::new(ScalarTable::new()),
             };
             let old = std::mem::replace(&mut ctx.maps[idx], placeholder);
-            let JitMap::ScalarPersistent { entries, .. } = old else { unreachable!() };
+            let JitMap::ScalarPersistent { entries, .. } = old else {
+                ctx.maps[idx] = old;
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            };
             match Arc::try_unwrap(entries) {
                 Ok(pst) => pst.into_scalar_table(),
                 Err(arc) => arc.to_scalar_table(),
             }
         } else {
-            let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { unreachable!() };
+            let JitMap::ScalarPersistent { entries, .. } = &ctx.maps[idx] else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             entries.to_scalar_table()
         };
         let (removed, compact_work) = match st.remove(&key) {

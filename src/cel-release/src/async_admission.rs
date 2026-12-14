@@ -147,12 +147,15 @@ impl AsyncAdmission{
    let Some(journal)=journal_guard.as_ref() else{
     return Err(AdmissionError::DurableJournal);
    };
-   journal.advance(needed_watermark)
-    .map_err(|_|AdmissionError::DurableJournal)?;
+   let observed_highest=match journal.advance(needed_watermark){
+    Ok(())=>needed_watermark,
+    Err(cel_counter::Error::Rollback)=>journal.highest(),
+    Err(_)=>return Err(AdmissionError::DurableJournal),
+   };
    drop(journal_guard);
    let mut state=lock(&self.inner);
-   if needed_watermark>state.reserved_through{
-    state.reserved_through=needed_watermark;
+   if observed_highest>state.reserved_through{
+    state.reserved_through=observed_highest;
    }
   }
  }
@@ -243,5 +246,42 @@ mod tests{
   assert_eq!(pool.reserve(actor).err(),Some(AdmissionError::GlobalFull));
   drop((first,second));
   assert!(pool.reserve(actor).is_ok());
+ }
+
+ #[test]
+ fn durable_concurrent_reservations_retry_on_rollback_without_spurious_failure(){
+  let dir=std::env::temp_dir().join(format!(
+   "cel-async-admission-concurrent-{}-{}",
+   std::process::id(),
+   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  let journal=CounterJournal::open(&dir.join("instances.counterlog")).unwrap();
+  let pool=AsyncAdmission::durable(journal,4096,4096).unwrap();
+  // Advance across multiple 65536-ID journal blocks under 8-thread contention.
+  let threads=8usize;
+  let per_thread=20_000usize;
+  let mut handles=Vec::with_capacity(threads);
+  for t in 0..threads{
+   let pool=pool.clone();
+   handles.push(thread::spawn(move||{
+    let actor=ActorId{slot:(t+1) as u64,generation:1};
+    let mut ids=Vec::with_capacity(per_thread);
+    for _ in 0..per_thread{
+     let permit=pool.reserve(actor).expect("durable concurrent reserve must never fail");
+     ids.push(permit.instance());
+    }
+    ids
+   }));
+  }
+  let mut all=HashSet::with_capacity(threads*per_thread);
+  for handle in handles{
+   for id in handle.join().unwrap(){
+    assert!(all.insert(id),"duplicate instance id {id}");
+   }
+  }
+  assert_eq!(all.len(),threads*per_thread);
+  assert_eq!(pool.stats().active,0);
+  let _=std::fs::remove_dir_all(&dir);
  }
 }

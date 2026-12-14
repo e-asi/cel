@@ -932,7 +932,10 @@ pub(super) extern "C" fn jit_vec_extend(
             if idx == oidx {
                 ctx.vecs[idx].data.extend_from_within(..extra_words);
             } else {
-                let [dest, source] = ctx.vecs.get_disjoint_mut([idx, oidx]).expect("validated distinct handles");
+                let Ok([dest, source]) = ctx.vecs.get_disjoint_mut([idx, oidx]) else {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return 0;
+                };
                 dest.data.extend_from_slice(&source.data[..extra_words]);
             }
         } else {

@@ -279,8 +279,13 @@ impl JitContext<'_> {
                 if dst.len() != new_len {
                     let mask = self.string_key_cache.len() - 1; self.string_key_cache[(handle as usize) & mask] = None;
                 }
-                unsafe {
-                    dst.as_mut_vec().set_len(new_len);
+                debug_assert!(new_len <= dst.capacity());
+                if new_len <= dst.capacity() {
+                    unsafe {
+                        dst.as_mut_vec().set_len(new_len);
+                    }
+                } else {
+                    self.fault = FAULT_INVALID_VALUE;
                 }
             }
         }
@@ -1991,8 +1996,13 @@ impl CompiledProgram {
         let isa = HOST_ISA
             .get_or_init(|| {
                 let mut flag_builder = settings::builder();
+                let opt_level = match std::env::var("CEL_JIT_OPT_LEVEL").as_deref() {
+                    Ok("none") => "none",
+                    Ok("speed_and_size") => "speed_and_size",
+                    _ => "speed",
+                };
                 flag_builder
-                    .set("opt_level", "speed")
+                    .set("opt_level", opt_level)
                     .map_err(|e| format!("cranelift flag error: {e}"))?;
                 flag_builder
                     .set("use_colocated_libcalls", "false")
