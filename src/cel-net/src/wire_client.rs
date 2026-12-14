@@ -513,7 +513,7 @@ fn run(
      write_blocked=false;
      write_ready = !pending.is_empty();
     }
-    if event.is_error()||event.is_write_closed(){fatal=true;}
+    if event.is_error()||(event.is_write_closed()&&!read_ready){fatal=true;}
    }
   }
  }

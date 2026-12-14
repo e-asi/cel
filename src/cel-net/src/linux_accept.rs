@@ -132,7 +132,7 @@ impl EpollAcceptor{
             if state.stopped||state.ready.len()>=self.capacity{return Ok(0);}
         }
         let mut event=libc::epoll_event{events:0,u64:0};
-        let millis=timeout.as_millis().min(i32::MAX as u128) as i32;
+        let millis=if timeout.is_zero(){0}else{timeout.as_millis().max(1).min(i32::MAX as u128) as i32};
         let n=unsafe{
             libc::epoll_wait(self.fd.as_raw_fd(),&mut event,1,millis)
         };
@@ -172,6 +172,15 @@ impl EpollAcceptor{
             let stream=unsafe{TcpStream::from_raw_fd(raw)};
             let peer=match stream.peer_addr(){
                 Ok(peer)=>peer,
+                Err(error) if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotConnected
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                )=>{
+                    drop(stream);
+                    continue;
+                }
                 Err(error)=>{
                     drop(stream);
                     let _=self.rearm(&mut state);

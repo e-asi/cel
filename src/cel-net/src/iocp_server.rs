@@ -63,8 +63,10 @@ impl IocpServerPump{
         match accepted.attach_to(&self.transport){
             Ok(socket)=>PumpEvent::Attached{token,socket},
             Err((error,accepted))=>{
-                debug_assert!(self.blocked.is_none());
-                self.blocked=Some(accepted);
+                if error.kind()==io::ErrorKind::WouldBlock{
+                    debug_assert!(self.blocked.is_none());
+                    self.blocked=Some(accepted);
+                }
                 PumpEvent::Backpressured{error}
             }
         }

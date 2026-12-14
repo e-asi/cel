@@ -386,15 +386,27 @@ impl EpollIoDriver{
                         Err(error)=>schedule_error=Some(error),
                     }
                 }
-                // Do not rearm EOF/error sockets. The Host can consume
-                // the event and call unregister/queue.cancel to close.
-                if !read.eof&&read.error.is_none()&&
-                   schedule_error.is_none()&&!ready.error{
-                    let interest=if queue.pending_bytes(token)>0{
-                        EpollInterest::READ_WRITE
-                    }else{EpollInterest::READ};
-                    if let Err(error)=reactor.rearm(token,interest){
-                        schedule_error=Some(error);
+                // Do not rearm errored sockets; on half-close (read.eof), still
+                // rearm EPOLLOUT if outbound bytes remain queued to flush.
+                if read.error.is_none()&&schedule_error.is_none()&&!ready.error{
+                    let pending=queue.pending_bytes(token)>0;
+                    let interest=if !read.eof{
+                        Some(if pending{EpollInterest::READ_WRITE}else{EpollInterest::READ})
+                    }else if pending{
+                        Some(EpollInterest::WRITE)
+                    }else{
+                        None
+                    };
+                    if let Some(interest)=interest{
+                        if let Err(error)=reactor.rearm(token,interest){
+                            schedule_error=Some(error);
+                        }else if interest==EpollInterest::READ&&queue.pending_bytes(token)>0{
+                            // Close race where enqueue_and_rearm ran between our first
+                            // pending_bytes() check and rearm(READ).
+                            if let Err(error)=reactor.rearm(token,EpollInterest::READ_WRITE){
+                                schedule_error=Some(error);
+                            }
+                        }
                     }
                 }
             }

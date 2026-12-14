@@ -171,13 +171,25 @@ impl ActorWireServer{
     *lock(&diagnostics)=Some("read event before ingress publication".into());
     return ActorDecision::Stop;
    };
-   let result=lock(&ingress).on_event(event);
+   let (result,should_notify)={
+    let mut guard=lock(&ingress);
+    let result=guard.on_event(event);
+    let should_notify=guard.needs_retry()||guard.next_timeout_delay().is_some();
+    (result,should_notify)
+   };
    if let Err(error)=result{
     *lock(&diagnostics)=Some(format!("{error:?}"));
    }
-   retry.notify();
+   if should_notify{
+    retry.notify();
+   }
    ActorDecision::Continue
   }).map_err(|error|io::Error::other(format!("cannot spawn inbound Actor: {error:?}")))?;
+  struct ReaderGuard<'a>(&'a ActorRef<ReadEvent>,bool);
+  impl Drop for ReaderGuard<'_>{
+   fn drop(&mut self){if !self.1{self.0.close();}}
+  }
+  let mut reader_guard=ReaderGuard(&reader,false);
   // Two-phase startup: an external peer cannot be accepted until the
   // route, RetryDriver and backpressure policy have been published.
   let reactor=TcpReadReactor::bind_credit_controlled_paused_with_peer_limit(
@@ -220,6 +232,8 @@ impl ActorWireServer{
   let start=reactor.handle().start_accepting_confirmed()
    .map_err(|error|io::Error::other(format!("cannot queue listener activation: {error:?}")))?;
   start.wait(Duration::from_secs(2))?;
+  reader_guard.1=true;
+  drop(reader_guard);
   Ok(Self{reader,reactor,retry,ingress,last_ingress_error,host_inbox})
  }
  pub fn local_addr(&self)->SocketAddr{self.reactor.local_addr()}

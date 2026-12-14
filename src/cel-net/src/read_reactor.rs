@@ -425,7 +425,12 @@ fn run(
       let update=if conn.paused||conn.pending.is_some()||conn.closing{
        pause(&poll,conn)
       }else{arm(&poll,conn)};
-      if update.is_err(){failed_actor=true;break;}
+      if update.is_err(){
+       ready.remove(&id);
+       send_ready.remove(&id);
+       close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+       continue;
+      }
       // Submissions are NOT kernel WRITABLE signals. A socket that
       // already returned WouldBlock must wait for the OS edge.
       if !conn.write_blocked{send_ready.insert(id);}
@@ -440,7 +445,10 @@ fn run(
      ready.remove(&id);
      if let Some(conn)=sessions.get_mut(&id){
       conn.paused=true;
-      if pause(&poll,conn).is_err(){failed_actor=true;break;}
+      if pause(&poll,conn).is_err(){
+       send_ready.remove(&id);
+       close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+      }
      }
     }
     Ok(Command::Resume(id))=>{
@@ -450,7 +458,12 @@ fn run(
       if conn.closing{continue;}
       conn.paused=false;
       if conn.pending.is_none(){
-       if arm(&poll,conn).is_err(){failed_actor=true;break;}
+       if arm(&poll,conn).is_err(){
+        ready.remove(&id);
+        send_ready.remove(&id);
+        close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+        continue;
+       }
        ready.insert(id);
       }
      }
@@ -526,12 +539,24 @@ fn run(
   }
   for (id,failure) in failed_writes{
    ready.remove(&id);
+   let os_error=match failure{
+    WriteFailure::Socket(code)=>Some(code),
+    WriteFailure::Closed=>None,
+   };
+   let mut notify_closed=false;
    if let Some(conn)=sessions.get_mut(&id){
     // Report the real OS failure before the generic socket close drains
     // any remaining pending work. Each reservation is refunded once.
     fail_writes(&shared,conn,failure);
+    if !conn.closing{
+     conn.closing=true;
+     notify_closed=true;
+    }
    }
    close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+   if notify_closed{
+    let _=actor.try_send(ReadEvent::Closed{connection:id,os_error});
+   }
   }
   if failed_actor{break;}
   // Pending data was read before deregistration; it remains owned by
@@ -569,7 +594,9 @@ fn run(
      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
      Err(e)=>{
       conn.closing=true;
-      conn.closed_at=None; // Fatal read error: no grace period.
+      // Preserve a bounded grace window so ReadEvent::Closed can be delivered
+      // even if the actor mailbox is momentarily full on this turn.
+      conn.closed_at=Some(Instant::now());
 
       conn.pending=Some(ReadEvent::Closed{
        connection:id,os_error:e.raw_os_error()
@@ -632,7 +659,8 @@ fn run(
        | io::ErrorKind::BrokenPipe
      )=>continue,
      Err(e) if matches!(e.raw_os_error(),Some(24|23|12|105))=>{
-      accept_pending=false;pending_exists=true;break;
+      // Keep accept_pending true so edge-triggered listeners retry once FDs free up.
+      pending_exists=true;break;
      }
      Err(_)=>{failed_actor=true;break;}
     };

@@ -96,14 +96,23 @@ impl WireRetryDriver{
        }
       }
      }
-     let delay=match (needs_retry,deadline_delay){
+     let (after_retry,after_deadline)={
+      let ingress=lock(&ingress);
+      (ingress.needs_retry(),ingress.next_timeout_delay())
+     };
+     let delay=match (after_retry,after_deadline){
       (true,Some(deadline))=>retry_interval.min(deadline),
       (true,None)=>retry_interval,
       (false,Some(deadline))=>deadline,
       (false,None)=>break,
      };
-     let wake=lock(&worker_control.notification);
+     let mut wake=lock(&worker_control.notification);
      if wake.stopping{break;}
+     if wake.pending{
+      wake.pending=false;
+      drop(wake);
+      continue;
+     }
      let (mut wake,_)=worker_control.changed.wait_timeout(wake,delay)
       .unwrap_or_else(|e|e.into_inner());
      if wake.stopping{break;}

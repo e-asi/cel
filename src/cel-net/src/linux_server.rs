@@ -91,7 +91,9 @@ impl LinuxServerPump{
         match accepted.attach(&self.reactor,EpollInterest::READ,pin){
             Ok(token)=>ServerAccept::Attached{accept_id:id,token,peer},
             Err((error,accepted))=>{
-                self.blocked=Some(accepted);
+                if error.kind()==io::ErrorKind::WouldBlock{
+                    self.blocked=Some(accepted);
+                }
                 ServerAccept::Backpressured{error}
             }
         }

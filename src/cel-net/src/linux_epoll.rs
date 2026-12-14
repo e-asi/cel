@@ -192,13 +192,18 @@ impl EpollReactor{
             return Err((io::Error::new(io::ErrorKind::WouldBlock,
                     "epoll socket capacity"),stream));
         }
-        let (slot,generation)=if let Some(&slot)=state.free.last(){
+        let mut reused=None;
+        while let Some(&slot)=state.free.last(){
             let previous=&state.slots[slot as usize];
-            let next=match previous.generation.checked_add(1){
-                Some(next)=>next,
-                None=>return Err((io::Error::other("epoll generation exhausted"),stream)),
-            };
-            (slot,next)
+            if let Some(next)=previous.generation.checked_add(1){
+                reused=Some((slot,next));
+                break;
+            }
+            // Permanently retire exhausted generation slots instead of wedging register().
+            state.free.pop();
+        }
+        let (slot,generation)=if let Some(pair)=reused{
+            pair
         }else{
             let slot=match u32::try_from(state.slots.len()){
                 Ok(slot)=>slot,
@@ -319,7 +324,7 @@ impl EpollReactor{
         if events.len()<self.batch{
             events.resize(self.batch,libc::epoll_event{events:0,u64:0});
         }
-        let millis=timeout.as_millis().min(i32::MAX as u128) as i32;
+        let millis=if timeout.is_zero(){0}else{timeout.as_millis().max(1).min(i32::MAX as u128) as i32};
         let count=unsafe{
             libc::epoll_wait(
                 self.fd.as_raw_fd(),events.as_mut_ptr(),

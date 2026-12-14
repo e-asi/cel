@@ -316,12 +316,12 @@ impl DirectTcp{
   match try_once(stream,buffer){
    Some(Some(out))=>Some(out),
    Some(None) if brief_retry_us>0=>{
-    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let until=Instant::now()+Duration::from_micros(brief_retry_us.min(500));
     let mut spins=0u32;
     loop{
      std::hint::spin_loop();
      spins=spins.wrapping_add(1);
-     if spins&15==0
+     if spins&3==0
       && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
      match try_once(stream,buffer){
       Some(Some(out))=>return Some(out),
@@ -392,12 +392,12 @@ impl DirectTcp{
   match read_frames_slab(stream,buffer,limit,max_frames){
    Ok(Some(res))=>Some(res),
    Ok(None) if brief_retry_us>0=>{
-    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let until=Instant::now()+Duration::from_micros(brief_retry_us.min(500));
     let mut spins=0u32;
     loop{
      std::hint::spin_loop();
      spins=spins.wrapping_add(1);
-     if spins&15==0
+     if spins&3==0
       && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
      match read_frames_slab(stream,buffer,limit,max_frames){
       Ok(Some(res))=>return Some(res),
@@ -426,12 +426,12 @@ impl DirectTcp{
   match read_frames(stream,buffer,limit,max_frames){
    Ok(Progress::Complete(Value::Frames(frames)))=>Some(frames),
    Ok(Progress::Blocked) if brief_retry_us>0=>{
-    let until=Instant::now()+Duration::from_micros(brief_retry_us);
+    let until=Instant::now()+Duration::from_micros(brief_retry_us.min(500));
     let mut spins=0u32;
     loop{
      std::hint::spin_loop();
      spins=spins.wrapping_add(1);
-     if spins&15==0
+     if spins&3==0
       && (!self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||Instant::now()>=until){return None;}
      match read_frames(stream,buffer,limit,max_frames){
       Ok(Progress::Complete(Value::Frames(frames)))=>return Some(frames),
@@ -1073,6 +1073,7 @@ impl Reactor{
         // write, and an idle client cannot be killed by the handshake window.
         Ok(Progress::Complete(_))=>match session.flush(){
          Ok(())=>if session.is_handshaking(){Ok(Progress::Blocked)}else{Ok(Progress::Complete(Value::Count(0)))},
+         Err(error)if error.kind()==io::ErrorKind::Interrupted=>Ok(Progress::More),
          Err(error)if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>Ok(Progress::Blocked),
          Err(error)=>Err(error),
         },
@@ -1084,6 +1085,14 @@ impl Reactor{
        Ok(progress)=>{again|=matches!(progress,Progress::More);resource.write=Some(pending);},
        Err(error)=>{self.done(pending.id,Err(error));fatal=true;},
       }
+     }
+    }
+    if !fatal&&session.is_handshaking()&&resource.write.is_none()&&resource.read.is_none(){
+     match session.flush(){
+      Ok(())=>{},
+      Err(error) if error.kind()==io::ErrorKind::Interrupted=>{again=true;},
+      Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::NotConnected)=>{},
+      Err(_)=>{fatal=true;},
      }
     }
     if !fatal{
@@ -1367,8 +1376,14 @@ fn read_frames_slab<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_
    let mut pos=0usize;
    for _ in 0..count{
     let size=u32::from_be_bytes([slice[pos],slice[pos+1],slice[pos+2],slice[pos+3]]) as usize;
-    ranges.push(((base+pos+4) as u32,size as u32));
-    pos+=4+size;
+    let start=base.checked_add(pos).and_then(|v|v.checked_add(4))
+     .and_then(|v|u32::try_from(v).ok())
+     .ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"frame offset overflows u32"))?;
+    let len=u32::try_from(size)
+     .map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"frame length overflows u32"))?;
+    ranges.push((start,len));
+    pos=pos.checked_add(4).and_then(|v|v.checked_add(size))
+     .ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"frame cursor overflow"))?;
    }
    let backing=Arc::clone(&buffer.data);
    buffer.consume(pos);

@@ -120,6 +120,9 @@ impl ReplyDecoder{
   }
  }
  fn consume(&mut self,mut input:&[u8])->Result<Vec<WireReply>,Error>{
+  const MAX_FEED_CHUNK:usize=4*1024*1024;
+  const MAX_BATCH:usize=4096;
+  if input.len()>MAX_FEED_CHUNK{return Err(Error::TooLarge);}
   let mut done=Vec::new();
   while !input.is_empty(){
    if self.expected.is_none(){
@@ -136,6 +139,7 @@ impl ReplyDecoder{
    let take=(expected-self.frame.len()).min(input.len());
    self.frame.extend_from_slice(&input[..take]);input=&input[take..];
    if self.frame.len()==expected{
+    if done.len()>=MAX_BATCH{return Err(Error::TooLarge);}
     done.push(decode(&self.frame)?);
     self.frame.clear();self.expected=None;
    }

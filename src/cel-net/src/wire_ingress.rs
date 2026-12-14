@@ -392,14 +392,16 @@ impl WireIngress{
    .filter(|(_,s)|s.closed||!s.credit_outstanding||!s.pending.is_empty())
    .map(|(id,_)|*id).collect();
   let mut blocked=0;
+  let mut first_error=None;
   for id in retry{
    match self.retry(id){
     Ok(Admission::Backpressured)=>blocked+=1,
     Ok(Admission::Armed|Admission::Closed)=>{},
     Err(Error::Reactor(ReadError::Full))=>blocked+=1,
-    Err(error)=>return Err(error),
+    Err(error)=>{if first_error.is_none(){first_error=Some(error);}},
    }
   }
+  if let Some(error)=first_error{return Err(error);}
   Ok(blocked+self.close_pending.len())
  }
  pub fn pending(&self,connection:u64)->Option<usize>{
