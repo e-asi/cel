@@ -179,7 +179,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) ephemeral_blob_bufs: [Vec<u8>; 2],
     pub(in crate::cranelift_jit) scratch_bin_handles: [u64; 2],
     clone_plans: *const Vec<ClonePlan>,
-    pub texts: Vec<String>,
+    pub texts: text::TextArena,
     pub(in crate::cranelift_jit) borrowed_texts: [BorrowedText; 8],
     pub(in crate::cranelift_jit) borrowed_texts_len: usize,
     pub(in crate::cranelift_jit) allow_borrowed_entry_texts: bool,
@@ -274,7 +274,7 @@ impl JitContext<'_> {
         let handle = self.text_fast_handle;
         if handle != u64::MAX {
             self.text_fast_handle = u64::MAX;
-            if let Some(dst) = self.texts.get_mut(handle as usize) {
+            if let Some(dst) = self.texts.get_mut_unique(handle as usize) {
                 let new_len = self.text_fast_len as usize;
                 if dst.len() != new_len {
                     let mask = self.string_key_cache.len() - 1; self.string_key_cache[(handle as usize) & mask] = None;
@@ -2648,7 +2648,7 @@ impl CompiledProgram {
             ephemeral_blob_bufs: [Vec::new(), Vec::new()],
             scratch_bin_handles: [u64::MAX, u64::MAX],
             clone_plans: &self.clone_plans,
-            texts: Vec::new(),
+            texts: text::TextArena::new(),
             borrowed_texts: [BorrowedText::EMPTY; 8],
             borrowed_texts_len: 0,
             allow_borrowed_entry_texts: false,
@@ -3312,7 +3312,7 @@ impl CompiledProgram {
             ephemeral_blob_bufs: [Vec::new(), Vec::new()],
             scratch_bin_handles: [u64::MAX, u64::MAX],
             clone_plans: &self.clone_plans,
-            texts: Vec::new(),
+            texts: text::TextArena::new(),
             borrowed_texts: [BorrowedText::EMPTY; 8],
             borrowed_texts_len: 0,
             allow_borrowed_entry_texts: false,
