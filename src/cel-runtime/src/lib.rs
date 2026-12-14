@@ -414,6 +414,11 @@ where
 pub type Vm = Runtime;
 pub type VmError = RuntimeError;
 
+struct ActorRegistry {
+    entries: Vec<Weak<dyn ShutdownActor>>,
+    next_compact_at: usize,
+}
+
 pub struct Runtime {
     instance_id: u64,
     actor_system_attached: std::sync::atomic::AtomicBool,
@@ -423,8 +428,9 @@ pub struct Runtime {
     shutdown_requested: std::sync::atomic::AtomicBool,
     next_slot: AtomicU64,
     // Registry is weak and grows with live Actors. Compact stale entries
-    // at geometric thresholds to bound churn costs on very large systems.
-    actors: Mutex<Vec<Weak<dyn ShutdownActor>>>,
+    // at a doubling watermark so live counts near a power of two never
+    // trigger O(N^2) repeated scans.
+    actors: Mutex<ActorRegistry>,
     shutdown_hooks: Mutex<Vec<Box<dyn FnOnce()+Send+'static>>>,
 
 }
@@ -928,7 +934,10 @@ impl Runtime {
             scheduler: Scheduler::new(worker_count, messages_per_turn),
             shutdown_requested: std::sync::atomic::AtomicBool::new(false),
             next_slot: AtomicU64::new(1),
-            actors: Mutex::new(Vec::new()),
+            actors: Mutex::new(ActorRegistry {
+                entries: Vec::new(),
+                next_compact_at: 65_536,
+            }),
             shutdown_hooks: Mutex::new(Vec::new()),
         })
     }
@@ -987,10 +996,11 @@ impl Runtime {
                self.scheduler.handle().is_stopped(){
                 return Err(RuntimeError::Shutdown);
             }
-            if actors.len()>=65_536 && actors.len().is_power_of_two(){
-                actors.retain(|actor|actor.strong_count()>0);
+            if actors.entries.len() >= actors.next_compact_at {
+                actors.entries.retain(|actor| actor.strong_count() > 0);
+                actors.next_compact_at = actors.entries.len().saturating_mul(2).max(65_536);
             }
-            actors.push(Arc::downgrade(&shutdown));
+            actors.entries.push(Arc::downgrade(&shutdown));
         }
         Ok(ActorRef {
             id, scheduler: self.scheduler.handle(), mailbox, runner,
@@ -1006,7 +1016,8 @@ impl Runtime {
     fn seal_actor_admission(&self)->Vec<Weak<dyn ShutdownActor>>{
         let mut actors=lock(&self.actors);
         self.shutdown_requested.store(true,Ordering::Release);
-        std::mem::take(&mut *actors)
+        actors.next_compact_at = 65_536;
+        std::mem::take(&mut actors.entries)
     }
     pub fn shutdown(&mut self) {
         let actors=self.seal_actor_admission();

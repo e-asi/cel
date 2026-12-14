@@ -187,7 +187,15 @@ fn decode_ucm<'a>(raw: &'a [u8], module: &str) -> Result<(&'a str, Option<&'a st
 }
 
 pub(super) fn read_ucm(path: &Path, module: &str, limit: u64) -> Result<(String, Option<String>), String> {
-    let raw = fs::read(path).map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
+    use std::io::Read;
+    let max_pkg_bytes = limit.saturating_mul(4).saturating_add(256 * 1024);
+    let mut raw = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(max_pkg_bytes.saturating_add(1)).read_to_end(&mut raw))
+        .map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
+    if raw.len() as u64 > max_pkg_bytes {
+        return Err(format!("module {module} package exceeds size limit"));
+    }
     let (source, info) = decode_ucm(&raw, module)?;
     if source.len() as u64 > limit { return Err(format!("module {module} exceeds source size limit")); }
     Ok((source.into(), info.map(str::to_owned)))
@@ -407,6 +415,11 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
         }
         sources.insert(name.clone(), source);
     }
+    // Precompute macro references once per module to avoid O(N^2) re-scanning.
+    let macro_refs: std::collections::HashMap<&str, Vec<String>> = sources
+        .iter()
+        .map(|(name, src)| (name.as_str(), super::discovery::scan_macro_module_refs(src)))
+        .collect();
     // If any macro provider module changed, invalidate consumers whose .ccm hit cache.
     if !needs_write.is_empty() {
         let mut dirty: std::collections::HashSet<String> =
@@ -418,7 +431,7 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
                 if dirty.contains(name) {
                     continue;
                 }
-                let refs = super::discovery::scan_macro_module_refs(&sources[name]);
+                let refs = &macro_refs[name.as_str()];
                 if refs.iter().any(|r| r != name && dirty.contains(r)) {
                     let ucm_path = out_dir.join(format!("{name}.ccm"));
                     let compile = options.metadata(&cfg.root, path, &sources[name]);
@@ -435,8 +448,9 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
     if require_entry && !sources.contains_key(&cfg.entry) {
         return Err(format!("missing package entry module {}", cfg.entry));
     }
+    let mut parse_cache = super::ParsedModuleCache::default();
     if sources.contains_key(&cfg.entry) {
-        let (program, _) = super::load_memory_image(&sources, &cfg.entry, false).map_err(|e| e.0)?;
+        let (program, _) = super::load_memory_image_cached(&sources, &cfg.entry, false, &mut parse_cache).map_err(|e| e.0)?;
         check(program)?;
     }
     // Every published/compiled module must be checked as a library root so
@@ -446,18 +460,18 @@ fn compile_modules(cfg: &ProjectConfig, require_entry: bool, options: &CompileOp
         if name == &cfg.entry {
             continue;
         }
-        let (program, _) = super::load_memory_library(&sources, name).map_err(|e| e.0)?;
+        let (program, _) = super::load_memory_library_cached(&sources, name, &mut parse_cache).map_err(|e| e.0)?;
         check(program)?;
     }
 
-    let mut loader = super::Loader::from_sources(&sources);
+    let mut loader = super::Loader::from_sources_cached(&sources, &mut parse_cache);
     let mut ready = Vec::with_capacity(needs_write.len());
     for (name, output, path, compile) in needs_write {
         let source = &sources[name];
         // Macro providers must be available before parsing an otherwise independent library.
-        for owner in super::discovery::scan_macro_module_refs(source) {
-            if &owner != name && loader.module_exists(&owner).map_err(|e| e.0)? {
-                loader.visit(&owner).map_err(|e| e.0)?;
+        for owner in &macro_refs[name.as_str()] {
+            if owner != name && loader.module_exists(owner).map_err(|e| e.0)? {
+                loader.visit(owner).map_err(|e| e.0)?;
             }
         }
         let (program, _) = celc_parser::parse_module_file_with_macros(source, path, &loader.exported_macros)

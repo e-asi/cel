@@ -316,7 +316,9 @@ impl IocpAcceptor{
         let mut transferred=0u32;
         let mut key=0usize;
         let mut overlapped=ptr::null_mut();
-        let millis=timeout.as_millis().min(u32::MAX as u128) as u32;
+        let millis=if timeout.is_zero(){0}else{
+            timeout.as_millis().clamp(1,(u32::MAX-1) as u128) as u32
+        };
         let status=unsafe{
             GetQueuedCompletionStatus(self.port,&mut transferred,
                                       &mut key,&mut overlapped,millis)

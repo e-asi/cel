@@ -59,8 +59,14 @@ fn number(out: &mut Vec<u8>, x: u32) -> Result<(), Error> { write(out, &x.to_le_
 fn checked_len(len: usize) -> Result<u32, Error> {
     u32::try_from(len).map_err(|_| Error::Limit)
 }
+pub const MAX_DEPTH: usize = 128;
+const MAX_ARRAY_ITEMS: usize = 1_000_000;
+const INITIAL_ARRAY_CAP: usize = 1024;
+
 fn encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-    let _ = depth;
+    if depth > MAX_DEPTH {
+        return Err(Error::Limit);
+    }
     match v {
         Value::Null => write(out, &[0]),
         Value::Bool(v) => write(out, &[1, u8::from(*v)]),
@@ -122,7 +128,9 @@ pub fn encoded_size(value:&Value)->Result<usize,Error>{
         Ok(result)
     }
     fn walk(value:&Value,depth:usize)->Result<usize,Error>{
-        let _ = depth;
+        if depth > MAX_DEPTH {
+            return Err(Error::Limit);
+        }
         match value {
             Value::Null=>Ok(1),
             Value::Bool(_)=>Ok(2),
@@ -181,7 +189,9 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
-        let _ = depth;
+        if depth > MAX_DEPTH {
+            return Err(Error::Limit);
+        }
         let tag = self.take(1)?[0];
         match tag {
             0 => Ok(Value::Null),
@@ -203,12 +213,23 @@ impl<'a> Reader<'a> {
             }
             6 => {
                 let len = self.u32()? as usize;
-                let mut result = Vec::with_capacity(len);
+                if len > MAX_ARRAY_ITEMS {
+                    return Err(Error::Limit);
+                }
+                let remaining = self.input.len().saturating_sub(self.offset);
+                if len > remaining {
+                    return Err(Error::Truncated);
+                }
+                let mut result = Vec::with_capacity(len.min(INITIAL_ARRAY_CAP));
                 for _ in 0..len { result.push(self.value(depth + 1)?); }
                 Ok(Value::Array(result))
             }
             7 => {
                 let len = self.u32()? as usize;
+                let remaining = self.input.len().saturating_sub(self.offset);
+                if len.saturating_mul(5) > remaining {
+                    return Err(Error::Truncated);
+                }
                 let mut result = BTreeMap::new();
                 let mut max_seen: Option<u32> = None;
                 for _ in 0..len {
@@ -570,5 +591,31 @@ mod tests {
             assert_eq!(rec.get(&1), Some(&Value::U64(777)));
             assert_eq!(rec.get(&(count + 1)), Some(&Value::Bool(true)));
         }
+    }
+
+    #[test]
+    fn decode_rejects_unbounded_array_prealloc_and_deep_recursion() {
+        // 5-byte payload claiming 0xFFFF_FFFF array elements must not OOM.
+        let oom_array = [6u8, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(decode(&oom_array), Err(Error::Limit));
+        // Truncated array length within MAX_ARRAY_ITEMS but larger than input.
+        let trunc_array = [6u8, 0x10, 0x00, 0x00, 0x00];
+        assert_eq!(decode(&trunc_array), Err(Error::Truncated));
+        // Truncated record count claiming more entries than remaining bytes.
+        let trunc_rec = [7u8, 0x10, 0x00, 0x00, 0x00];
+        assert_eq!(decode(&trunc_rec), Err(Error::Truncated));
+        // Deeply nested value exceeding MAX_DEPTH must fail cleanly in encode/encoded_size/decode.
+        let mut deep = Value::Null;
+        for _ in 0..=(MAX_DEPTH + 2) {
+            deep = Value::Array(vec![deep]);
+        }
+        assert_eq!(encoded_size(&deep), Err(Error::Limit));
+        assert_eq!(encode(&deep), Err(Error::Limit));
+        let mut wire = Vec::new();
+        for _ in 0..=(MAX_DEPTH + 2) {
+            wire.extend_from_slice(&[6, 1, 0, 0, 0]);
+        }
+        wire.push(0);
+        assert_eq!(decode(&wire), Err(Error::Limit));
     }
 }

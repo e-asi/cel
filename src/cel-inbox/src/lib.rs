@@ -557,8 +557,10 @@ impl DurableInbox{
   if state.poisoned{return Err(Error::Poisoned);}
   if state.sealed{return Err(Error::Sealed);}
   if let Some(fence)=self.owner_fence.as_ref(){
-   if actor.is_some_and(|actor|actor!=fence.owner.actor)||
-      fence.verify().is_err(){
+   if actor.is_some_and(|actor|actor!=fence.owner.actor){
+    return Err(Error::Fenced);
+   }
+   if fence.verify().is_err(){
     state.sealed=true;
     return Err(Error::Fenced);
    }
@@ -582,11 +584,12 @@ impl DurableInbox{
  }
  fn append(
   &self,state:&mut JournalState,key:RequestKey,
-  entry:&Entry,phase:Phase,payload:&[u8]
+  release_id:&[u8;32],request_fingerprint:&[u8;32],phase:Phase,payload:&[u8]
  )->Result<(),Error>{
   if state.poisoned{return Err(Error::Poisoned);}
   if state.sealed{return Err(Error::Sealed);}
   if key.request_id==0||key.actor.durable_id==0||key.actor.incarnation==0{return Err(Error::Invalid);}
+  let payload_len=u32::try_from(payload.len()).map_err(|_|Error::Capacity)?;
   let sequence=state.sequence.checked_add(1).ok_or(Error::Capacity)?;
   let old=JournalHead{
    sequence:state.sequence,tip:state.last_digest
@@ -597,10 +600,10 @@ impl DurableInbox{
   bytes.extend_from_slice(&key.actor.durable_id.to_le_bytes());
   bytes.extend_from_slice(&key.actor.incarnation.to_le_bytes());
   bytes.extend_from_slice(&key.request_id.to_le_bytes());
-  bytes.extend_from_slice(&entry.release_id);
-  bytes.extend_from_slice(&entry.request_fingerprint);
+  bytes.extend_from_slice(release_id);
+  bytes.extend_from_slice(request_fingerprint);
   bytes.push(phase as u8);
-  bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+  bytes.extend_from_slice(&payload_len.to_le_bytes());
   debug_assert_eq!(bytes.len(),FIXED);
   bytes.extend_from_slice(payload);
   let hash=digest(&state.last_digest,&bytes);
@@ -656,7 +659,7 @@ impl DurableInbox{
    release_id,request_fingerprint:fingerprint,
    phase:Phase::Prepared,frame:frame.to_vec(),response:None
   };
-  self.append(&mut journal,key,&entry,Phase::Prepared,frame)?;
+  self.append(&mut journal,key,&entry.release_id,&entry.request_fingerprint,Phase::Prepared,frame)?;
   journal.entries.insert(key,entry);
   Ok(Admission::New)
  }
@@ -665,9 +668,12 @@ impl DurableInbox{
  pub fn mark_dispatched(&self,key:RequestKey)->Result<(),Error>{
   let mut journal=lock(&self.inner);
   self.check_owner(&mut journal,Some(key.actor))?;
-  let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
-  if entry.phase!=Phase::Prepared{return Err(Error::State);}
-  self.append(&mut journal,key,&entry,Phase::IntentLogged,&[])?;
+  let (release_id,request_fingerprint)={
+   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?;
+   if entry.phase!=Phase::Prepared{return Err(Error::State);}
+   (entry.release_id,entry.request_fingerprint)
+  };
+  self.append(&mut journal,key,&release_id,&request_fingerprint,Phase::IntentLogged,&[])?;
   journal.entries.get_mut(&key).ok_or(Error::Corrupt)?.phase=Phase::IntentLogged;
   Ok(())
  }
@@ -677,13 +683,16 @@ impl DurableInbox{
   if !valid_payload(reply,false){return Err(Error::Invalid);}
   let mut journal=lock(&self.inner);
   self.check_owner(&mut journal,Some(key.actor))?;
-  let entry=journal.entries.get(&key).ok_or(Error::Invalid)?.clone();
-  if entry.phase==Phase::Committed{
-   if entry.response.as_deref()==Some(reply){return Ok(());}
-   return Err(Error::Conflict);
-  }
-  if entry.phase!=Phase::IntentLogged{return Err(Error::State);}
-  self.append(&mut journal,key,&entry,Phase::Committed,reply)?;
+  let (release_id,request_fingerprint)={
+   let entry=journal.entries.get(&key).ok_or(Error::Invalid)?;
+   if entry.phase==Phase::Committed{
+    if entry.response.as_deref()==Some(reply){return Ok(());}
+    return Err(Error::Conflict);
+   }
+   if entry.phase!=Phase::IntentLogged{return Err(Error::State);}
+   (entry.release_id,entry.request_fingerprint)
+  };
+  self.append(&mut journal,key,&release_id,&request_fingerprint,Phase::Committed,reply)?;
   let live=journal.entries.get_mut(&key).ok_or(Error::Corrupt)?;
   live.phase=Phase::Committed;
   live.response=Some(reply.to_vec());
@@ -2042,6 +2051,20 @@ mod tests{
   let inbox=DurableInbox::open(&path).unwrap();
   assert_eq!(inbox.pending_reconciliation().len(),1);
   assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::Uncertain);
+  std::fs::remove_file(path).unwrap();
+ }
+
+ #[test]
+ fn foreign_actor_key_returns_fenced_without_sealing_healthy_inbox(){
+  let path=path();
+  let authority=std::sync::Arc::new(TestOwnerAuthority{epoch:std::sync::atomic::AtomicU64::new(1)});
+  let inbox=owned_inbox(&path,authority);
+  let frame=encode(&Value::Record(BTreeMap::new())).unwrap();
+  let foreign_key=RequestKey{actor:ActorKey{durable_id:99,incarnation:1},request_id:1};
+  assert!(matches!(inbox.prepare(foreign_key,[1;32],[2;32],&frame),Err(Error::Fenced)));
+  // Healthy inbox must still accept requests for its actual owner (not permanently sealed).
+  assert_eq!(inbox.prepare(key(),[1;32],[2;32],&frame).unwrap(),Admission::New);
+  drop(inbox);
   std::fs::remove_file(path).unwrap();
  }
 }

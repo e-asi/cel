@@ -477,18 +477,51 @@ impl WireRegistry{
  /// acquiring the publication lock; no partly installed version is exposed.
  pub fn install_catalogs(&self,catalogs:&[MessageCatalog])->Result<(),Error>{
   let next=Self::from_catalogs(catalogs)?;
-  self.install_prevalidated(next);
+  self.try_install_prevalidated(next)
+ }
+ /// Checked atomic publication of an already validated directory that rejects
+ /// any schema version below this registry's monotonic `retired_before` floor.
+ pub fn try_install_prevalidated(&self,next:Self)->Result<(),Error>{
+  let next_state=next.state.into_inner()
+   .unwrap_or_else(|poisoned|poisoned.into_inner());
+  let previous={
+   let mut current=write(&self.state);
+   for &(a,v,h) in next_state.entries.keys(){
+    if current.is_retired(a,h,v){
+     return Err(Error::RetiredSchema);
+    }
+   }
+   for (key,floor) in next_state.retired_before{
+    let entry=current.retired_before.entry(key).or_insert(1);
+    if floor>*entry{*entry=floor;}
+   }
+   let mut complete=next_state.entries;
+   if !current.retired_before.is_empty(){
+    complete.retain(|&(a,v,h),_|!current.is_retired(a,h,v));
+   }
+   std::mem::replace(&mut current.entries,complete)
+  };
+  drop(previous);
   Ok(())
  }
  /// Infallible publication of an ALREADY validated whole directory.
  /// The caller must build next via from_catalogs (or equivalent
  /// schema-checked registration) BEFORE committing a native release.
+ /// Preserves monotonic `retired_before` floors and strips retired versions.
  /// Drop old schema entries outside the global RwLock.
  pub fn install_prevalidated(&self,next:Self){
-  let complete=next.state.into_inner()
-   .unwrap_or_else(|poisoned|poisoned.into_inner()).entries;
+  let next_state=next.state.into_inner()
+   .unwrap_or_else(|poisoned|poisoned.into_inner());
   let previous={
    let mut current=write(&self.state);
+   for (key,floor) in next_state.retired_before{
+    let entry=current.retired_before.entry(key).or_insert(1);
+    if floor>*entry{*entry=floor;}
+   }
+   let mut complete=next_state.entries;
+   if !current.retired_before.is_empty(){
+    complete.retain(|&(a,v,h),_|!current.is_retired(a,h,v));
+   }
    std::mem::replace(&mut current.entries,complete)
   };
   drop(previous);
@@ -605,5 +638,26 @@ mod catalog_tests{
    arguments:Value::Record(BTreeMap::from([(1,Value::I64(8)),(99,Value::Bool(false))])),
   };
   assert_eq!(registry.adapt_to_guest(&bad_env,2,42),Err(Error::Schema(cel_schema::Error::Incompatible(99))));
+ }
+
+ #[test]
+ fn install_prevalidated_preserves_retired_floor_and_strips_retired_versions(){
+  let c1=MessageCatalog{actor_type_id:77,version:1,messages:vec![
+   MessageDescriptor{id:1,name:"Ping".into(),arguments:vec![],output:None}
+  ]};
+  let c2=MessageCatalog{actor_type_id:77,version:2,messages:vec![
+   MessageDescriptor{id:1,name:"Ping".into(),arguments:vec![],output:None}
+  ]};
+  let live=WireRegistry::from_catalogs(&[c1.clone(),c2.clone()]).unwrap();
+  assert_eq!(live.retire_versions_below(77,1,2),Ok(1));
+  // Checked install_catalogs must reject catalogs that include retired v1.
+  assert_eq!(live.install_catalogs(&[c1.clone(),c2.clone()]),Err(Error::RetiredSchema));
+  // Infallible install_prevalidated preserves floor and strips retired v1.
+  let next=WireRegistry::from_catalogs(&[c1,c2]).unwrap();
+  live.install_prevalidated(next);
+  assert_eq!(live.min_active_version(77,1),Some(2));
+  assert_eq!(live.registered_count(),1);
+  assert_eq!(live.prepare(77,1,1,9,Value::Record(BTreeMap::new())),Err(Error::RetiredSchema));
+  assert!(live.prepare(77,2,1,10,Value::Record(BTreeMap::new())).is_ok());
  }
 }

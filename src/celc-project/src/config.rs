@@ -127,7 +127,10 @@ impl ProjectConfig {
             for (name, spec) in &project.deps {
                 let dir = match spec {
                     DepSpec::Path(path) => project.root.join(path),
-                    DepSpec::Git { .. } => self.deps_dir().join(name),
+                    DepSpec::Git { .. } => {
+                        super::deps::validate_dep_name(name)?;
+                        self.deps_dir().join(name)
+                    }
                 };
                 pending.push(Self::load(&dir)?);
             }
@@ -287,26 +290,27 @@ impl<'a> TermParser<'a> {
 
     fn parse_string(&mut self) -> Result<String, String> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while self.pos < self.src.len() {
             let b = self.src[self.pos];
             self.pos += 1;
             if b == b'"' {
-                return Ok(out);
+                return String::from_utf8(out)
+                    .map_err(|_| "invalid UTF-8 in string literal in config".to_owned());
             }
             if b == b'\\' && self.pos < self.src.len() {
                 let esc = self.src[self.pos];
                 self.pos += 1;
                 match esc {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    other => out.push(other as char),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    other => out.push(other),
                 }
             } else {
-                out.push(b as char);
+                out.push(b);
             }
         }
         Err("unterminated string literal in config".into())

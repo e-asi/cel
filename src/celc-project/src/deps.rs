@@ -166,16 +166,31 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
     })
 }
 
+fn validate_git_arg(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return Err(format!("invalid git {label}: `{value}`"));
+    }
+    Ok(())
+}
+
 fn clone_git(url: &str, target: &Path, git_ref: &GitRef) -> Result<(), String> {
+    validate_git_arg(url, "url")?;
     let mut cmd = Command::new("git");
     cmd.arg("clone").arg("--quiet");
     match git_ref {
         GitRef::Branch(b) | GitRef::Tag(b) => {
+            validate_git_arg(b, "ref")?;
             cmd.arg("--branch").arg(b);
         }
-        GitRef::Default | GitRef::Rev(_) => {}
+        GitRef::Rev(rev) => {
+            validate_git_arg(rev, "rev")?;
+        }
+        GitRef::Default => {}
     }
-    cmd.arg(url).arg(target);
+    cmd.arg("--").arg(url).arg(target);
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run git clone for {url}: {e}"))?;
@@ -184,12 +199,13 @@ fn clone_git(url: &str, target: &Path, git_ref: &GitRef) -> Result<(), String> {
         return Err(format!("git clone {url} failed: {}", stderr.trim()));
     }
     if let GitRef::Rev(rev) = git_ref {
-        run_git(target, &["checkout", "--quiet", rev])?;
+        run_git(target, &["checkout", "--quiet", "--detach", rev, "--"])?;
     }
     Ok(())
 }
 
 fn sync_origin_url(target: &Path, expected_url: &str) -> Result<(), String> {
+    validate_git_arg(expected_url, "url")?;
     let out = Command::new("git")
         .current_dir(target)
         .args(["remote", "get-url", "origin"])
@@ -198,7 +214,7 @@ fn sync_origin_url(target: &Path, expected_url: &str) -> Result<(), String> {
     if out.status.success() {
         let current = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if current != expected_url {
-            run_git(target, &["remote", "set-url", "origin", expected_url])?;
+            run_git(target, &["remote", "set-url", "origin", "--", expected_url])?;
         }
     }
     Ok(())
@@ -244,20 +260,27 @@ fn verify_clean_worktree(target: &Path, name: &str) -> Result<(), String> {
 fn checkout_remote_ref(target: &Path, git_ref: &GitRef) -> Result<(), String> {
     match git_ref {
         GitRef::Default => {
-            if run_git(target, &["checkout", "--quiet", "--detach", "origin/HEAD"]).is_err() {
+            if run_git(target, &["checkout", "--quiet", "--detach", "origin/HEAD", "--"]).is_err() {
                 run_git(target, &["pull", "--ff-only", "--quiet"])?;
             }
             Ok(())
         }
         GitRef::Branch(b) => {
+            validate_git_arg(b, "branch")?;
             let remote_ref = format!("origin/{b}");
-            if run_git(target, &["checkout", "--quiet", "--detach", &remote_ref]).is_err() {
-                run_git(target, &["checkout", "--quiet", b])?;
+            if run_git(target, &["checkout", "--quiet", "--detach", &remote_ref, "--"]).is_err() {
+                run_git(target, &["checkout", "--quiet", b, "--"])?;
             }
             Ok(())
         }
-        GitRef::Tag(t) => run_git(target, &["checkout", "--quiet", "--detach", t]),
-        GitRef::Rev(r) => run_git(target, &["checkout", "--quiet", "--detach", r]),
+        GitRef::Tag(t) => {
+            validate_git_arg(t, "tag")?;
+            run_git(target, &["checkout", "--quiet", "--detach", t, "--"])
+        }
+        GitRef::Rev(r) => {
+            validate_git_arg(r, "rev")?;
+            run_git(target, &["checkout", "--quiet", "--detach", r, "--"])
+        }
     }
 }
 
@@ -286,7 +309,7 @@ fn git_head_rev(dir: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn validate_dep_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_dep_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -451,5 +474,15 @@ mod lock_security_tests {
         let parsed = load_lock_file(&lock).unwrap();
         assert_eq!(parsed.get("dep").unwrap().1, sha);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_args_reject_leading_dash_and_control_chars() {
+        assert!(validate_git_arg("--upload-pack=evil", "url").is_err());
+        assert!(validate_git_arg("-oProxyCommand=evil", "ref").is_err());
+        assert!(validate_git_arg("https://example.com/a.git
+", "url").is_err());
+        assert!(validate_git_arg("https://example.com/a.git", "url").is_ok());
+        assert!(validate_git_arg("main", "branch").is_ok());
     }
 }

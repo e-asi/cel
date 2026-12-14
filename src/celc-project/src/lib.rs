@@ -1019,11 +1019,30 @@ pub(crate) fn load_memory_for_check(
  Ok(MemoryCheckLoad::Ready{program:linked,fingerprint:fp})
 }
 
-pub(crate) fn load_memory_library(modules:&BTreeMap<String,String>,root:&str)->Result<(Program,Vec<String>)>{
- let mut loader=Loader::from_sources(modules);
+pub(crate) fn load_memory_library_cached(modules:&BTreeMap<String,String>,root:&str,cache:&mut ParsedModuleCache)->Result<(Program,Vec<String>)>{
+ let mut loader=Loader::from_sources_cached(modules,cache);
  loader.visit(root)?;
  loader.finalize_module_info()?;
  let linked=link_modules(&loader.modules,root,false,Some(root))?;
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
+}
+pub(crate) fn load_memory_image_cached(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool,cache:&mut ParsedModuleCache)->Result<(Program,Vec<String>)>{
+ if !valid_module(entry){return fail("invalid root module");}
+ let mut loader=Loader::from_sources_cached(modules,cache);
+ loader.visit(entry)?;
+ loader.finalize_module_info()?;
+ let root_module=loader.modules.iter().rev().find(|m|m.name==entry).ok_or_else(||Error("empty module project".into()))?;
+ let entry_main=root_module.program.items.iter().find_map(|item|
+  match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
+ ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;
+ if entry_main.is_async&&native_entry||!entry_main.type_params.is_empty()||!entry_main.params.is_empty(){
+  return fail("project main must be parameterless and non-generic; native main must be synchronous");
+ }
+ let linked=link_modules(&loader.modules,entry,native_entry,None)?;
+ if native_entry{
+  celc_parser::native_entry::validate_main_return(&linked)
+   .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
+ }
  Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
 }
 pub fn load_in_memory_dynamic(modules:&BTreeMap<String,String>,entry:&str)->Result<Program>{
@@ -1367,7 +1386,11 @@ fn rewrite_actor(actor:&Actor,resolver:&Resolver<'_>)->Result<Actor>{
   handler.output=handler.output.as_ref().map(|ty|scope.ty(ty,&actor.type_params)).transpose()?;
   handler.body=rewrite_function_body(handler,&scope)?;
  }
- for upgrade in &mut emitted.upgrades{upgrade.body=rewrite_body(&upgrade.body,&scope,std::slice::from_ref(&upgrade.old_parameter))?;}
+ for upgrade in &mut emitted.upgrades{
+  let mut upgrade_scope=scope.clone();
+  upgrade_scope.locals.insert(upgrade.old_parameter.clone());
+  upgrade.body=rewrite_body(&upgrade.body,&upgrade_scope,&actor.type_params)?;
+ }
  Ok(emitted)
 }
 fn rewrite_modules<'a>(modules:&'a [Module],functions:&Exports,types:&TypeExports,allow_async:bool)->Result<(Program,Vec<&'a Module>)>{
