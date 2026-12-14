@@ -6,17 +6,18 @@ import std.http3;
 import std.lists;
 import std.os;
 import std.string;
+import std.table;
 import std.tcp;
 export [main/0].
 
 // HTTP/1.1 Keep-Alive acceptor (used for local dev and port 80).
 actor Acceptor {
-    Listen(listener: u64, runner_url: String) ->
+    Listen(listener: u64, cache: u64, runner_url: String) ->
         running: bool = true,
         while running {
             case tcp:accept_or_shutdown(listener) of
                 Ok(socket) ->
-                    _ = routes:serve_connection(socket, clone(runner_url)),
+                    _ = routes:serve_connection(socket, cache, clone(runner_url)),
                     _ = tcp:close(socket);
                 Err(_) ->
                     if application:is_shutdown_requested() -> running = false; _ -> _ = false end
@@ -25,22 +26,37 @@ actor Acceptor {
     Done() -> return.
 }
 
-// Native HTTP/2 (TLS ALPN h2) session acceptor.
-// The accepting Actor owns and responds to each request handle it accepts.
+// Per-session HTTP/2 stream worker: multiple workers share one session handle
+// so slow /api/run requests never block parallel static-asset streams.
+actor H2StreamWorker {
+    Serve(session: u64, cache: u64, runner_url: String, alt_svc: String) ->
+        alive: bool = true,
+        while alive {
+            case http2:accept_request_timeout(session, 15000) of
+                Ok(req) ->
+                    _ = routes:serve_h2_request(req, cache, clone(runner_url), clone(alt_svc));
+                Err(_) ->
+                    alive = false
+            end;
+        }.
+    Done() -> return.
+}
+
+// Native HTTP/2 (TLS ALPN h2) session acceptor & controller.
+// Spawns 4 concurrent stream workers per session and closes the session after they drain.
 actor H2Acceptor {
-    Listen(listener: u64, runner_url: String) ->
+    Listen(listener: u64, cache: u64, runner_url: String, alt_svc: String) ->
         running: bool = true,
         while running {
             case http2:accept_timeout(listener, 3000) of
                 Ok(session) ->
-                    alive: bool = true,
-                    while alive {
-                        case http2:accept_request_timeout(session, 15000) of
-                            Ok(req) ->
-                                _ = routes:serve_h2_request(req, clone(runner_url));
-                            Err(_) ->
-                                alive = false
-                        end;
+                    workers: Vec<ActorRef<H2StreamWorker>> = [spawn(H2StreamWorker) || index <- lists:seq(1, 4)],
+                    for worker in clone(workers) {
+                        send(worker, H2StreamWorker::Serve(session, cache, clone(runner_url), clone(alt_svc)));
+                    },
+                    for worker in workers {
+                        call(worker, H2StreamWorker::Done());
+                        stop(worker, H2StreamWorker);
                     },
                     _ = http2:close(session);
                 Err(_) ->
@@ -50,21 +66,35 @@ actor H2Acceptor {
     Done() -> return.
 }
 
-// Native HTTP/3 (QUIC UDP 443) session acceptor.
+// Per-session HTTP/3 (QUIC) stream worker for concurrent stream multiplexing.
+actor H3StreamWorker {
+    Serve(session: u64, cache: u64, runner_url: String) ->
+        alive: bool = true,
+        while alive {
+            case http3:accept_request_timeout(session, 15000) of
+                Ok(req) ->
+                    _ = routes:serve_h3_request(req, cache, clone(runner_url));
+                Err(_) ->
+                    alive = false
+            end;
+        }.
+    Done() -> return.
+}
+
+// Native HTTP/3 (QUIC UDP) session acceptor & controller.
 actor H3Acceptor {
-    Listen(listener: u64, runner_url: String) ->
+    Listen(listener: u64, cache: u64, runner_url: String) ->
         running: bool = true,
         while running {
             case http3:accept_timeout(listener, 3000) of
                 Ok(session) ->
-                    alive: bool = true,
-                    while alive {
-                        case http3:accept_request_timeout(session, 15000) of
-                            Ok(req) ->
-                                _ = routes:serve_h3_request(req, clone(runner_url));
-                            Err(_) ->
-                                alive = false
-                        end;
+                    workers: Vec<ActorRef<H3StreamWorker>> = [spawn(H3StreamWorker) || index <- lists:seq(1, 4)],
+                    for worker in clone(workers) {
+                        send(worker, H3StreamWorker::Serve(session, cache, clone(runner_url)));
+                    },
+                    for worker in workers {
+                        call(worker, H3StreamWorker::Done());
+                        stop(worker, H3StreamWorker);
                     },
                     _ = http3:close(session);
                 Err(_) ->
@@ -74,11 +104,20 @@ actor H3Acceptor {
     Done() -> return.
 }
 
+// Derives Alt-Svc header value from the configured HTTPS/QUIC listen address.
+build_alt_svc(address: String): String ->
+    parts = string:split(address, ":"),
+    n = len(clone(parts)),
+    port = if n >= 2 -> string:trim(parts[n - 1]); _ -> "443" end,
+    effective = if string:length(clone(port)) == 0 -> "443"; _ -> port end,
+    string:concat("h3=\":", string:concat(effective, "\"; ma=86400")).
+
 run_http1_only(address: String, runner_url: String): Result<u64, String> ->
+    cache = table:new(512, 67108864)?,
     listener = tcp:listen(address)?,
-    workers: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 16)],
+    workers: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 64)],
     for worker in clone(workers) {
-        send(worker, Acceptor::Listen(listener, clone(runner_url)));
+        send(worker, Acceptor::Listen(listener, cache, clone(runner_url)));
     },
     application:wait_shutdown(),
     for worker in workers {
@@ -86,6 +125,7 @@ run_http1_only(address: String, runner_url: String): Result<u64, String> ->
         stop(worker, Acceptor);
     },
     _ = tcp:close(listener)?,
+    _ = table:close(cache),
     Ok(0).
 
 open_extra_http(http_address: String): Result<Option<u64>, String> ->
@@ -94,22 +134,24 @@ open_extra_http(http_address: String): Result<Option<u64>, String> ->
     end.
 
 run_modern_https(address: String, http_address: String, runner_url: String, tls_cert: String, tls_key: String): Result<u64, String> ->
+    cache = table:new(512, 67108864)?,
+    alt_svc = build_alt_svc(clone(address)),
     h2_listener = http2:listen(clone(address), clone(tls_cert), clone(tls_key))?,
     h3_listener = http3:listen(address, tls_cert, tls_key)?,
-    h2_acceptors: Vec<ActorRef<H2Acceptor>> = [spawn(H2Acceptor) || index <- lists:seq(1, 8)],
+    h2_acceptors: Vec<ActorRef<H2Acceptor>> = [spawn(H2Acceptor) || index <- lists:seq(1, 32)],
     for acc in clone(h2_acceptors) {
-        send(acc, H2Acceptor::Listen(h2_listener, clone(runner_url)));
+        send(acc, H2Acceptor::Listen(h2_listener, cache, clone(runner_url), clone(alt_svc)));
     },
-    h3_acceptors: Vec<ActorRef<H3Acceptor>> = [spawn(H3Acceptor) || index <- lists:seq(1, 8)],
+    h3_acceptors: Vec<ActorRef<H3Acceptor>> = [spawn(H3Acceptor) || index <- lists:seq(1, 32)],
     for acc in clone(h3_acceptors) {
-        send(acc, H3Acceptor::Listen(h3_listener, clone(runner_url)));
+        send(acc, H3Acceptor::Listen(h3_listener, cache, clone(runner_url)));
     },
     extra_http = open_extra_http(http_address)?,
     http_acceptors: Vec<ActorRef<Acceptor>> = case clone(extra_http) of
         Some(http_listener) ->
-            ws: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 8)],
+            ws: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 32)],
             for worker in clone(ws) {
-                send(worker, Acceptor::Listen(http_listener, clone(runner_url)));
+                send(worker, Acceptor::Listen(http_listener, cache, clone(runner_url)));
             },
             ws;
         None ->
@@ -123,10 +165,19 @@ run_modern_https(address: String, http_address: String, runner_url: String, tls_
         Some(http_listener) -> _ = tcp:close(http_listener);
         None -> _ = true
     end,
+    for acc in h2_acceptors {
+        call(acc, H2Acceptor::Done());
+        stop(acc, H2Acceptor);
+    },
+    for acc in h3_acceptors {
+        call(acc, H3Acceptor::Done());
+        stop(acc, H3Acceptor);
+    },
     for acc in http_acceptors {
         call(acc, Acceptor::Done());
         stop(acc, Acceptor);
     },
+    _ = table:close(cache),
     Ok(0).
 
 main(): Result<u64, String> ->

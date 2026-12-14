@@ -12,7 +12,10 @@ import std.binary;
 import std.string;
 import std.re;
 import std.zlib;
-export [serve/2, serve_connection/2, serve_h2_request/2, serve_h3_request/2].
+import std.table;
+import std.crypto;
+import std.hex;
+export [serve/2, serve_connection/3, serve_h2_request/4, serve_h3_request/3].
 
 matches_asset(target: String, pattern: String): bool ->
     case re:is_match(target, pattern) of
@@ -64,7 +67,86 @@ wants_keep_alive(head: Json): bool ->
     _ -> true
     end.
 
-serve_one(socket: u64, runner_url: String, timeout_ms: u64, allow_keep_alive: bool): Result<bool, String> ->
+compute_etag(bytes: Binary): String ->
+    case crypto:sha256(bytes) of
+        Ok(digest) ->
+            hex_str = hex:encode(digest),
+            short_hex = string:slice(hex_str, 0, 16),
+            string:concat("\"", string:concat(short_hex, "\""));
+        Err(_) -> ""
+    end.
+
+etag_matches(if_none_match: String, etag: String): bool ->
+    if string:length(clone(etag)) == 0 orelse string:length(clone(if_none_match)) == 0 ->
+        false;
+       _ ->
+        trimmed = string:trim(if_none_match),
+        trimmed == "*" orelse string:contains(trimmed, etag)
+    end.
+
+cache_key(prefix: String, file: String): Binary ->
+    binary:from_utf8(string:concat(prefix, file)).
+
+// Loads an asset from the shared std.table cache (raw + pre-compressed gzip + ETag).
+// Falls back to disk read and populates the cache on first miss.
+load_cached_asset(cache: u64, file: String, content_type: String, want_gzip: bool, head_only: bool): Result<{Binary, bool, String}, String> ->
+    etag_k = cache_key("etag:", clone(file)),
+    raw_k = cache_key("raw:", clone(file)),
+    gz_k = cache_key("gz:", clone(file)),
+    if cache != 0 ->
+        case table:get(cache, clone(etag_k)) of
+            Ok(Some(etag_bytes)) ->
+                etag = case binary:to_utf8(etag_bytes) of Ok(s) -> s; Err(_) -> "" end,
+                if head_only ->
+                    return Ok({binary:from_utf8(""), false, etag});
+                   want_gzip ->
+                    case table:get(cache, clone(gz_k)) of
+                        Ok(Some(gz_bytes)) -> return Ok({gz_bytes, true, etag});
+                        _ -> _ = false
+                    end;
+                   _ -> _ = false
+                end,
+                case table:get(cache, clone(raw_k)) of
+                    Ok(Some(raw_bytes)) -> return Ok({raw_bytes, false, etag});
+                    _ -> _ = false
+                end;
+            _ -> _ = false
+        end;
+       _ -> _ = false
+    end,
+    bytes = fs:read(clone(file))?,
+    etag = compute_etag(clone(bytes)),
+    if cache != 0 ->
+        _ = table:put_if_absent(cache, raw_k, clone(bytes)),
+        if string:length(clone(etag)) > 0 ->
+            _ = table:put_if_absent(cache, etag_k, binary:from_utf8(clone(etag)));
+           _ -> _ = false
+        end;
+       _ -> _ = false
+    end,
+    if is_compressible(content_type) andalso len(clone(bytes)) >= 512 ->
+        case zlib:gzip(clone(bytes)) of
+            Ok(gz_bytes) ->
+                if cache != 0 ->
+                    _ = table:put_if_absent(cache, gz_k, clone(gz_bytes));
+                   _ -> _ = false
+                end,
+                if head_only -> Ok({binary:from_utf8(""), false, etag});
+                   want_gzip -> Ok({gz_bytes, true, etag});
+                   _ -> Ok({bytes, false, etag})
+                end;
+            Err(_) ->
+                if head_only -> Ok({binary:from_utf8(""), false, etag});
+                   _ -> Ok({bytes, false, etag})
+                end
+        end;
+       head_only ->
+        Ok({binary:from_utf8(""), false, etag});
+       _ ->
+        Ok({bytes, false, etag})
+    end.
+
+serve_one(socket: u64, cache: u64, runner_url: String, timeout_ms: u64, allow_keep_alive: bool): Result<bool, String> ->
     case http1:recv_request(socket, 262144, timeout_ms) of
         Ok(None) -> Ok(false);
         Err(reason) ->
@@ -79,28 +161,35 @@ serve_one(socket: u64, runner_url: String, timeout_ms: u64, allow_keep_alive: bo
             end;
         Ok(Some(request)) ->
             method = json:as_str(json:get(clone(request.head), "method") ?? json:null()) ?? "",
-            target = json:as_str(json:get(clone(request.head), "target") ?? json:null()) ?? "",
+            raw_target = json:as_str(json:get(clone(request.head), "target") ?? json:null()) ?? "",
+            target = extract_path(raw_target),
             keep_alive = allow_keep_alive andalso wants_keep_alive(clone(request.head)),
             if target == "/api/run" ->
-                _ = playground:submit(socket, runner_url, method, request.head, request.body)?,
-                Ok(false);
+                _ = playground:submit_keep_alive(socket, runner_url, method, request.head, request.body, keep_alive)?,
+                Ok(keep_alive);
                method != "GET" andalso method != "HEAD" ->
                 _ = web_reply:send_problem(socket, 405, "此页面只接受 GET 请求。")?,
                 Ok(false);
                target == "/api/health" ->
                 body = if method == "HEAD" -> binary:from_utf8(""); _ -> binary:from_utf8("{\"ok\":true}") end,
-                _ = web_reply:send_asset(socket, 200, "application/json", body, keep_alive, false, "no-store")?,
+                _ = web_reply:send_cached_asset(socket, 200, "application/json", body, keep_alive, false, "no-store", "")?,
                 Ok(keep_alive);
                _ ->
                 case find_asset(target) of
                     Some({file, content_type}) ->
-                        case fs:read(clone(file)) of
-                            Ok(bytes) ->
-                                gzip_ok = method == "GET" andalso wants_gzip(clone(request.head), clone(content_type)),
-                                payload = if method == "HEAD" -> binary:from_utf8(""); _ -> bytes end,
-                                cache = if file == "index.html" -> "public, max-age=60"; _ -> "public, max-age=300" end,
-                                _ = web_reply:send_asset(socket, 200, content_type, payload, keep_alive, gzip_ok, cache)?,
-                                Ok(keep_alive);
+                        head_only = method == "HEAD",
+                        gzip_ok = (not head_only) andalso wants_gzip(clone(request.head), clone(content_type)),
+                        if_none_match = http:header(clone(request.head), "if-none-match") ?? "",
+                        cache_ctl = if clone(file) == "index.html" -> "public, max-age=60"; _ -> "public, max-age=300" end,
+                        case load_cached_asset(cache, clone(file), clone(content_type), gzip_ok, head_only) of
+                            Ok({payload, is_gz, etag}) ->
+                                if etag_matches(if_none_match, clone(etag)) ->
+                                    _ = web_reply:send_not_modified(socket, keep_alive, cache_ctl, etag)?,
+                                    Ok(keep_alive);
+                                   _ ->
+                                    _ = web_reply:send_cached_asset(socket, 200, content_type, payload, keep_alive, is_gz, cache_ctl, etag)?,
+                                    Ok(keep_alive)
+                                end;
                             Err(_) ->
                                 if string:starts_with(clone(file), "api-help/") orelse string:starts_with(file, "articles/") ->
                                     _ = web_reply:send_problem(socket, 404, "没有这个资源。")?,
@@ -117,12 +206,12 @@ serve_one(socket: u64, runner_url: String, timeout_ms: u64, allow_keep_alive: bo
             end
     end.
 
-serve_connection(socket: u64, runner_url: String): Result<u64, String> ->
+serve_connection(socket: u64, cache: u64, runner_url: String): Result<u64, String> ->
     count: u64 = 0,
     keep: bool = true,
     while keep andalso count < 100 {
         timeout_ms: u64 = if count == 0 -> 5000; _ -> 15000 end;
-        keep = case serve_one(socket, clone(runner_url), timeout_ms, count + 1 < 100) of
+        keep = case serve_one(socket, cache, clone(runner_url), timeout_ms, count + 1 < 100) of
             Ok(next) -> next;
             Err(_) -> false
         end;
@@ -131,7 +220,7 @@ serve_connection(socket: u64, runner_url: String): Result<u64, String> ->
     Ok(count).
 
 serve(socket: u64, runner_url: String): Result<u64, String> ->
-    _ = serve_one(socket, runner_url, 5000, false)?,
+    _ = serve_one(socket, 0, runner_url, 5000, false)?,
     Ok(0).
 
 problem_body(message: String): Binary ->
@@ -144,45 +233,68 @@ problem_body(message: String): Binary ->
     error = json:object(#{"ok" => json:bool(false), "diagnostics" => json:array(issues)}),
     binary:from_utf8(json:stringify(error)).
 
-find_header_value(parts: Vec<Binary>, target_name: String): String ->
+// Single-pass extraction of accept-encoding, content-type, and if-none-match from H2/H3 parts.
+extract_modern_headers(parts: Vec<Binary>): {String, String, String} ->
     n = len(parts),
     i: u64 = 3,
-    found = "",
+    accept_encoding = "",
+    content_type = "",
+    if_none_match = "",
     while i + 1 < n {
         name = case binary:to_utf8(clone(parts[i])) of
             Ok(s) -> string:lower_ascii(s);
             Err(_) -> ""
         end;
-        if name == clone(target_name) ->
-            found = case binary:to_utf8(clone(parts[i + 1])) of
+        if name == "accept-encoding" ->
+            accept_encoding = case binary:to_utf8(clone(parts[i + 1])) of
+                Ok(v) -> string:lower_ascii(v);
+                Err(_) -> ""
+            end;
+           name == "content-type" ->
+            content_type = case binary:to_utf8(clone(parts[i + 1])) of
                 Ok(v) -> v;
                 Err(_) -> ""
-            end,
-            i = n;
-           _ ->
-            i += 2
+            end;
+           name == "if-none-match" ->
+            if_none_match = case binary:to_utf8(clone(parts[i + 1])) of
+                Ok(v) -> v;
+                Err(_) -> ""
+            end;
+           _ -> _ = false
         end;
+        i += 2;
     },
-    found.
+    {accept_encoding, content_type, if_none_match}.
 
-build_modern_headers(content_type: String, is_gzip: bool, cache_control: String, advertise_h3: bool): Vec<Binary> ->
+build_modern_headers(content_type: String, is_gzip: bool, cache_control: String, etag: String, alt_svc: String): Vec<Binary> ->
     out: Vec<Binary> = vec:new(),
-    vec:push(out, binary:from_utf8("content-type")),
-    vec:push(out, binary:from_utf8(content_type)),
+    if string:length(clone(content_type)) > 0 ->
+        vec:push(out, binary:from_utf8("content-type")),
+        vec:push(out, binary:from_utf8(content_type));
+       _ -> _ = false
+    end,
     vec:push(out, binary:from_utf8("cache-control")),
     vec:push(out, binary:from_utf8(cache_control)),
     vec:push(out, binary:from_utf8("x-content-type-options")),
     vec:push(out, binary:from_utf8("nosniff")),
-    if is_gzip ->
-        vec:push(out, binary:from_utf8("content-encoding")),
-        vec:push(out, binary:from_utf8("gzip")),
+    if string:length(clone(etag)) > 0 ->
+        vec:push(out, binary:from_utf8("etag")),
+        vec:push(out, binary:from_utf8(etag)),
+        vec:push(out, binary:from_utf8("vary")),
+        vec:push(out, binary:from_utf8("Accept-Encoding"));
+       is_gzip ->
         vec:push(out, binary:from_utf8("vary")),
         vec:push(out, binary:from_utf8("Accept-Encoding"));
        _ -> _ = false
     end,
-    if advertise_h3 ->
+    if is_gzip ->
+        vec:push(out, binary:from_utf8("content-encoding")),
+        vec:push(out, binary:from_utf8("gzip"));
+       _ -> _ = false
+    end,
+    if string:length(clone(alt_svc)) > 0 ->
         vec:push(out, binary:from_utf8("alt-svc")),
-        vec:push(out, binary:from_utf8("h3=\":443\"; ma=86400"));
+        vec:push(out, binary:from_utf8(alt_svc));
        _ -> _ = false
     end,
     out.
@@ -204,67 +316,63 @@ extract_path(raw_uri: String): String ->
         "/"
     end.
 
-dispatch_modern(parts: Vec<Binary>, runner_url: String, advertise_h3: bool): {u64, Vec<Binary>, Binary} ->
+dispatch_modern(parts: Vec<Binary>, cache: u64, runner_url: String, alt_svc: String): {u64, Vec<Binary>, Binary} ->
     if len(clone(parts)) < 3 ->
-        {400, build_modern_headers("application/json; charset=utf-8", false, "no-store", advertise_h3), problem_body("无法读取 HTTP 请求。")};
+        {400, build_modern_headers("application/json; charset=utf-8", false, "no-store", "", alt_svc), problem_body("无法读取 HTTP 请求。")};
        _ ->
         method = case binary:to_utf8(clone(parts[0])) of Ok(s) -> s; Err(_) -> "" end,
         raw_uri = case binary:to_utf8(clone(parts[1])) of Ok(s) -> s; Err(_) -> "" end,
         target = extract_path(raw_uri),
         req_body = clone(parts[2]),
-        accept_encoding = string:lower_ascii(find_header_value(clone(parts), "accept-encoding")),
-        content_type_in = find_header_value(parts, "content-type"),
+        {accept_encoding, content_type_in, if_none_match} = extract_modern_headers(parts),
         if target == "/api/run" ->
             {status, mime, reply_body} = playground:run_api(runner_url, method, content_type_in, req_body),
-            {status, build_modern_headers(mime, false, "no-store", advertise_h3), reply_body};
+            {status, build_modern_headers(mime, false, "no-store", "", alt_svc), reply_body};
            method != "GET" andalso method != "HEAD" ->
-            {405, build_modern_headers("application/json; charset=utf-8", false, "no-store", advertise_h3), problem_body("此页面只接受 GET 请求。")};
+            {405, build_modern_headers("application/json; charset=utf-8", false, "no-store", "", alt_svc), problem_body("此页面只接受 GET 请求。")};
            target == "/api/health" ->
             body = if method == "HEAD" -> binary:from_utf8(""); _ -> binary:from_utf8("{\"ok\":true}") end,
-            {200, build_modern_headers("application/json", false, "no-store", advertise_h3), body};
+            {200, build_modern_headers("application/json", false, "no-store", "", alt_svc), body};
            _ ->
             case find_asset(target) of
                 Some({file, content_type}) ->
-                    case fs:read(clone(file)) of
-                        Ok(bytes) ->
-                            cache = if file == "index.html" -> "public, max-age=60"; _ -> "public, max-age=300" end,
-                            if method == "HEAD" ->
-                                {200, build_modern_headers(content_type, false, cache, advertise_h3), binary:from_utf8("")};
-                               is_compressible(clone(content_type)) andalso string:contains(accept_encoding, "gzip") andalso len(clone(bytes)) >= 512 ->
-                                case zlib:gzip(clone(bytes)) of
-                                    Ok(gz) -> {200, build_modern_headers(content_type, true, cache, advertise_h3), gz};
-                                    Err(_) -> {200, build_modern_headers(content_type, false, cache, advertise_h3), bytes}
-                                end;
+                    head_only = method == "HEAD",
+                    want_gzip = (not head_only) andalso is_compressible(clone(content_type)) andalso string:contains(accept_encoding, "gzip"),
+                    cache_ctl = if clone(file) == "index.html" -> "public, max-age=60"; _ -> "public, max-age=300" end,
+                    case load_cached_asset(cache, clone(file), clone(content_type), want_gzip, head_only) of
+                        Ok({payload, is_gz, etag}) ->
+                            if etag_matches(if_none_match, clone(etag)) ->
+                                {304, build_modern_headers("", false, cache_ctl, etag, alt_svc), binary:from_utf8("")};
                                _ ->
-                                {200, build_modern_headers(content_type, false, cache, advertise_h3), bytes}
+                                {200, build_modern_headers(content_type, is_gz, cache_ctl, etag, alt_svc), payload}
                             end;
                         Err(_) ->
                             if string:starts_with(clone(file), "api-help/") orelse string:starts_with(file, "articles/") ->
-                                {404, build_modern_headers("application/json; charset=utf-8", false, "no-store", advertise_h3), problem_body("没有这个资源。")};
+                                {404, build_modern_headers("application/json; charset=utf-8", false, "no-store", "", alt_svc), problem_body("没有这个资源。")};
                                _ ->
-                                {500, build_modern_headers("application/json; charset=utf-8", false, "no-store", advertise_h3), problem_body("无法读取站点资源。")}
+                                {500, build_modern_headers("application/json; charset=utf-8", false, "no-store", "", alt_svc), problem_body("无法读取站点资源。")}
                             end
                     end;
                 None ->
-                    {404, build_modern_headers("application/json; charset=utf-8", false, "no-store", advertise_h3), problem_body("没有这个页面。")}
+                    {404, build_modern_headers("application/json; charset=utf-8", false, "no-store", "", alt_svc), problem_body("没有这个页面。")}
             end
         end
     end.
 
-serve_h2_request(request: u64, runner_url: String): Result<bool, String> ->
+serve_h2_request(request: u64, cache: u64, runner_url: String, alt_svc: String): Result<bool, String> ->
     case http2:read_request_timeout(request, 5000) of
         Ok(parts) ->
-            {status, hdrs, body} = dispatch_modern(parts, runner_url, true),
+            {status, hdrs, body} = dispatch_modern(parts, cache, runner_url, alt_svc),
             http2:respond_timeout(request, status, hdrs, body, 5000);
         Err(_) ->
             _ = http2:close(request),
             Ok(false)
     end.
 
-serve_h3_request(request: u64, runner_url: String): Result<bool, String> ->
+serve_h3_request(request: u64, cache: u64, runner_url: String): Result<bool, String> ->
     case http3:read_request_timeout(request, 5000) of
         Ok(parts) ->
-            {status, hdrs, body} = dispatch_modern(parts, runner_url, false),
+            {status, hdrs, body} = dispatch_modern(parts, cache, runner_url, ""),
             http3:respond_timeout(request, status, hdrs, body, 5000);
         Err(_) ->
             _ = http3:close(request),

@@ -6,7 +6,7 @@ import std.binary;
 import std.json;
 import std.lists;
 import std.string;
-export [submit/5, run_api/4].
+export [submit/5, submit_keep_alive/6, run_api/4].
 
 problem_json(message: String): Binary ->
     diagnostic = json:object(#{
@@ -60,6 +60,9 @@ run_api(runner_url: String, method: String, content_type: String, body: Binary):
     end.
 
 submit(socket: u64, runner_url: String, method: String, head: Json, body: Binary): Result<u64, String> ->
+    submit_keep_alive(socket, runner_url, method, head, body, false).
+
+submit_keep_alive(socket: u64, runner_url: String, method: String, head: Json, body: Binary, keep_alive: bool): Result<u64, String> ->
     content_type = http:header(head, "content-type") ?? "",
     {status, mime, reply_body} = run_api(runner_url, method, content_type, body),
-    web_reply:send_response(socket, status, mime, reply_body).
+    web_reply:send_response_keep_alive(socket, status, mime, reply_body, keep_alive).

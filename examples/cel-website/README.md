@@ -7,11 +7,11 @@
 需要当前分支的 Cel 可执行文件及 Node.js 20 或更高版本。已编译的网页资源位于 `public/`，首次预览可直接使用。以下命令在仓库根目录执行。
 
 ```sh
-cargo build --locked -p cel
+cargo build --release --locked -p cel
 node examples/cel-website/serve.mjs
 ```
 
-打开[中文官网](http://127.0.0.1:4816/#/zh/)或[英文官网](http://127.0.0.1:4816/#/en/)。启动器优先使用 `CEL_BIN` 指定的可执行文件，再查找仓库内最近构建的 Cel，最后查找 PATH 中的 `cel`。使用 Ctrl+C 停止。
+打开[中文官网](http://127.0.0.1:4816/#/zh/)或[英文官网](http://127.0.0.1:4816/#/en/)。启动器优先使用 `CEL_BIN` 指定的可执行文件，其次优先选用 `target/release/cel`，再回退到 `target/debug/cel` 与 PATH 中的 `cel`。使用 Ctrl+C 停止。
 
 ## 后端工程
 

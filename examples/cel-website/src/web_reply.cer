@@ -3,8 +3,17 @@ import std.http1;
 import std.binary;
 import std.json;
 import std.lists;
+import std.string;
 import std.zlib;
-export [headers/1, send_response/4, send_problem/3, send_asset/7].
+export [
+    headers/1,
+    send_response/4,
+    send_response_keep_alive/5,
+    send_problem/3,
+    send_asset/7,
+    send_cached_asset/8,
+    send_not_modified/4
+].
 
 headers(content_type: String): Json ->
     json:object(#{
@@ -13,13 +22,53 @@ headers(content_type: String): Json ->
         "X-Content-Type-Options" => json:str("nosniff")
     }).
 
-asset_headers(content_type: String, keep_alive: bool, is_gzip: bool, cache_control: String): Json ->
+response_headers(content_type: String, keep_alive: bool): Json ->
+    if keep_alive ->
+        json:object(#{
+            "Content-Type" => json:str(content_type),
+            "Cache-Control" => json:str("no-store"),
+            "Connection" => json:str("keep-alive"),
+            "Keep-Alive" => json:str("timeout=15, max=100"),
+            "X-Content-Type-Options" => json:str("nosniff")
+        });
+    _ ->
+        json:object(#{
+            "Content-Type" => json:str(content_type),
+            "Cache-Control" => json:str("no-store"),
+            "Connection" => json:str("close"),
+            "X-Content-Type-Options" => json:str("nosniff")
+        })
+    end.
+
+asset_headers(content_type: String, keep_alive: bool, is_gzip: bool, cache_control: String, etag: String): Json ->
     conn = if keep_alive -> "keep-alive"; _ -> "close" end,
-    if is_gzip ->
+    has_etag = string:length(clone(etag)) > 0,
+    if is_gzip andalso has_etag ->
         json:object(#{
             "Content-Type" => json:str(content_type),
             "Content-Encoding" => json:str("gzip"),
             "Vary" => json:str("Accept-Encoding"),
+            "ETag" => json:str(etag),
+            "Cache-Control" => json:str(cache_control),
+            "Connection" => json:str(conn),
+            "Keep-Alive" => json:str("timeout=15, max=100"),
+            "X-Content-Type-Options" => json:str("nosniff")
+        });
+       is_gzip ->
+        json:object(#{
+            "Content-Type" => json:str(content_type),
+            "Content-Encoding" => json:str("gzip"),
+            "Vary" => json:str("Accept-Encoding"),
+            "Cache-Control" => json:str(cache_control),
+            "Connection" => json:str(conn),
+            "Keep-Alive" => json:str("timeout=15, max=100"),
+            "X-Content-Type-Options" => json:str("nosniff")
+        });
+       has_etag ->
+        json:object(#{
+            "Content-Type" => json:str(content_type),
+            "Vary" => json:str("Accept-Encoding"),
+            "ETag" => json:str(etag),
             "Cache-Control" => json:str(cache_control),
             "Connection" => json:str(conn),
             "Keep-Alive" => json:str("timeout=15, max=100"),
@@ -35,20 +84,38 @@ asset_headers(content_type: String, keep_alive: bool, is_gzip: bool, cache_contr
         })
     end.
 
+send_cached_asset(socket: u64, status: u64, content_type: String, body: Binary, keep_alive: bool, is_gzip: bool, cache_control: String, etag: String): Result<u64, String> ->
+    http1:send_response(socket, status, asset_headers(content_type, keep_alive, is_gzip, cache_control, etag), body, 5000).
+
+send_not_modified(socket: u64, keep_alive: bool, cache_control: String, etag: String): Result<u64, String> ->
+    conn = if keep_alive -> "keep-alive"; _ -> "close" end,
+    hdrs = json:object(#{
+        "ETag" => json:str(etag),
+        "Vary" => json:str("Accept-Encoding"),
+        "Cache-Control" => json:str(cache_control),
+        "Connection" => json:str(conn),
+        "Keep-Alive" => json:str("timeout=15, max=100"),
+        "X-Content-Type-Options" => json:str("nosniff")
+    }),
+    http1:send_response(socket, 304, hdrs, binary:from_utf8(""), 5000).
+
 send_asset(socket: u64, status: u64, content_type: String, body: Binary, keep_alive: bool, try_gzip: bool, cache_control: String): Result<u64, String> ->
     if try_gzip andalso len(clone(body)) >= 512 ->
         case zlib:gzip(clone(body)) of
             Ok(compressed) ->
-                http1:send_response(socket, status, asset_headers(content_type, keep_alive, true, cache_control), compressed, 5000);
+                http1:send_response(socket, status, asset_headers(content_type, keep_alive, true, cache_control, ""), compressed, 5000);
             Err(_) ->
-                http1:send_response(socket, status, asset_headers(content_type, keep_alive, false, cache_control), body, 5000)
+                http1:send_response(socket, status, asset_headers(content_type, keep_alive, false, cache_control, ""), body, 5000)
         end;
     _ ->
-        http1:send_response(socket, status, asset_headers(content_type, keep_alive, false, cache_control), body, 5000)
+        http1:send_response(socket, status, asset_headers(content_type, keep_alive, false, cache_control, ""), body, 5000)
     end.
 
 send_response(socket: u64, status: u64, content_type: String, body: Binary): Result<u64, String> ->
     http1:send_response(socket, status, headers(content_type), body, 5000).
+
+send_response_keep_alive(socket: u64, status: u64, content_type: String, body: Binary, keep_alive: bool): Result<u64, String> ->
+    http1:send_response(socket, status, response_headers(content_type, keep_alive), body, 5000).
 
 send_problem(socket: u64, status: u64, message: String): Result<u64, String> ->
     diagnostic = json:object(#{

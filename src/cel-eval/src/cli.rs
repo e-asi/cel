@@ -46,6 +46,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   cel run - [--json]
   cel eval CODE [--json] [--timeout-ms N]
   cel eval --stdin [--program] [--json]
+  cel eval --batch [--json]                 persistent NDJSON eval worker (fresh VM per line)
   cel run-project ROOT_DIR ENTRY_MODULE [--json] [--grace-ms N] [-- APP_ARGS...]
   cel serve FILE.cer --actor NAME [--check] [--request 'Handler(constants)']
   cel serve-node FILE.cer --actor NAME --export NAME --export-handler HANDLER ...
@@ -116,7 +117,7 @@ Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
 pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"lsp"|"crash-dump")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
- command:String,input:Vec<String>,stdin:bool,program:bool,json:bool,options:Options,
+ command:String,input:Vec<String>,stdin:bool,batch:bool,program:bool,json:bool,options:Options,
  runtime:Runtime,
  serve_actor:Option<String>,timeout_ms:Option<u64>,request_checks:Vec<String>,module_root:Option<std::path::PathBuf>,
  export:Option<String>,export_handlers:Vec<String>,max_requests:Option<u64>,
@@ -129,7 +130,7 @@ struct Arguments{
 }
 fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  let command=args.first().filter(|command|recognizes(command)).ok_or(USAGE)?.clone();
- let mut result=Arguments{command,input:Vec::new(),stdin:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false,max_atoms:None};
+ let mut result=Arguments{command,input:Vec::new(),stdin:false,batch:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false,max_atoms:None};
  let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut exposed_env=std::collections::HashMap::new();let mut allow_io=true;
  let mut node_name=None;let mut peer=None;let mut accepting=false;let mut discovery=None;let mut cookie_env=None;let mut local_dev=false;let mut node_timeout=None;
  let mut node_listen=None;let mut node_advertise=None;let mut peer_discovery=None;
@@ -157,7 +158,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       index+=1;let limit=args.get(index).ok_or("--max-atoms requires a positive integer")?.parse::<usize>().map_err(|_|"invalid --max-atoms")?;
       celc_mir::atom::validate_limit(limit).map_err(|e|e.to_string())?;result.max_atoms=Some(limit);
      },
-     "--json"=>result.json=true,"--stdin"=>result.stdin=true,"--program"=>result.program=true,
+     "--json"=>result.json=true,"--stdin"=>result.stdin=true,"--batch"=>{result.batch=true;result.json=true;},"--program"=>result.program=true,
     "-pa"|"-pz"=>{
      index+=1;let dir=std::path::PathBuf::from(args.get(index).ok_or("code path option requires a directory")?);
      if value=="-pa"{result.runtime.code_path.prepend.push(dir)}else{result.runtime.code_path.append.push(dir)}
@@ -303,7 +304,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  }
  let valid=match result.command.as_str(){
   "run"=>result.input.len()==1&&!result.stdin&&!result.program,
-  "eval"=>(result.stdin&&result.input.is_empty())||(!result.stdin&&result.input.len()==1),
+  "eval"=>(result.batch&&!result.stdin&&!result.program&&result.input.is_empty())||(result.stdin&&result.input.is_empty())||(!result.stdin&&result.input.len()==1),
   "run-project"=>result.input.len()==2&&!result.stdin&&!result.program,
   "serve"|"serve-node"=>result.input.len()==1&&result.input[0]!="-"&&!result.stdin&&!result.program&&!result.runtime.async_snippet,
   "shell"=>result.input.is_empty()&&!result.stdin&&!result.program&&!result.runtime.async_snippet,
@@ -321,6 +322,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  if result.runtime.service.is_some()&&(!matches!(result.command.as_str(),"run"|"run-project")||actor.is_some()){return Err("--service supports run/run-project without --actor".into());}
  if result.command=="serve-node"{crate::service_status::validate_resident(&result.runtime)}else{crate::service_status::validate(&result.runtime)}.map_err(|errors|errors[0].message.clone())?;
  if result.control_stdin&&result.command!="serve-node"{return Err("--control-stdin requires serve-node".into());}
+ if result.batch&&result.command!="eval"{return Err("--batch requires eval".into());}
  if grace_set&&!matches!(result.command.as_str(),"run"|"run-project"|"eval"|"serve-node"){return Err("--grace-ms applies to run, run-project, eval or serve-node".into());}
  result.runtime.process=cel_nested_vm::process::Context::new(startup,std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
  result.runtime.handle_signals=matches!(result.command.as_str(),"run"|"run-project"|"eval"|"serve-node");
@@ -431,7 +433,7 @@ pub fn run(args:&[String])->i32{
   if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}
  }
  if args.len()==2&&args[1]=="--help"{println!("{USAGE}");return 0;}
- let json_requested=args.first().is_some_and(|command|matches!(command.as_str(),"serve"|"serve-node"))||args.iter().take_while(|arg|arg.as_str()!="--").any(|arg|arg=="--json");
+ let json_requested=args.first().is_some_and(|command|matches!(command.as_str(),"serve"|"serve-node"))||args.iter().take_while(|arg|arg.as_str()!="--").any(|arg|arg=="--json"||arg=="--batch");
  let parsed=match arguments(args){
   Ok(parsed)=>parsed,Err(error)=>{
    return render(Err(vec![Diagnostic::new("arguments","E_ARGUMENTS",error)]),json_requested);
@@ -445,6 +447,7 @@ pub fn run(args:&[String])->i32{
  if parsed.command=="serve"{return resident::run(parsed);}
  if parsed.command=="serve-node"{return node::run(parsed);}
  if parsed.command=="shell"{return shell::run(parsed);}
+ if parsed.command=="eval"&&parsed.batch{return run_eval_batch(parsed);}
  let evaluation=if parsed.command=="run-project"{
   crate::evaluate_project_with_runtime(Path::new(&parsed.input[0]),&parsed.input[1],parsed.options,parsed.runtime)
  }else if parsed.command=="run"&&parsed.input[0]!="-"{
@@ -467,6 +470,57 @@ pub fn run(args:&[String])->i32{
   })
  };
  render(evaluation,parsed.json)
+}
+fn run_eval_batch(parsed:Arguments)->i32{
+ use std::io::BufRead;
+ let stdin=io::stdin();
+ let mut stdout=io::stdout().lock();
+ let mut reader=io::BufReader::new(stdin.lock());
+ let mut line=String::new();
+ loop{
+  line.clear();
+  match reader.read_line(&mut line){
+   Ok(0)=>return 0,
+   Ok(_)=>{},
+   Err(_)=>return 1,
+  }
+  let trimmed=line.trim();
+  if trimmed.is_empty(){continue;}
+  let evaluation=match serde_json::from_str::<serde_json::Value>(trimmed){
+   Ok(serde_json::Value::Object(map))=>{
+    let mode=match map.get("mode").and_then(serde_json::Value::as_str){
+     Some("program")=>Ok(Mode::Program),
+     Some("snippet")=>Ok(Mode::Snippet),
+     _=>Err(vec![Diagnostic::new("input","E_INPUT","batch request requires mode 'program' or 'snippet'")]),
+    };
+    let source=match map.get("source").and_then(serde_json::Value::as_str){
+     Some(s) if s.len()<=MAX_SOURCE_BYTES=>Ok(s),
+     Some(_)=>Err(vec![Diagnostic::new("input","E_SOURCE_LIMIT","dynamic source exceeds source size limit")]),
+     None=>Err(vec![Diagnostic::new("input","E_INPUT","batch request requires string 'source'")]),
+    };
+    match (mode,source){
+     (Ok(mode),Ok(source))=>{
+      let mut options=parsed.options.clone();
+      options.deadline=parsed.timeout_ms.and_then(|ms|Instant::now().checked_add(Duration::from_millis(ms)));
+      let mut runtime=parsed.runtime.clone();
+      runtime.handle_signals=false;
+      if let Ok(proc_ctx)=cel_nested_vm::process::Context::new(Vec::new(),std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))){
+       runtime.process=proc_ctx;
+      }
+      crate::evaluate_source(source,"<stdin>",mode,options,runtime)
+     }
+     (Err(e),_)|(_,Err(e))=>Err(e),
+    }
+   }
+   _=>Err(vec![Diagnostic::new("input","E_INPUT","batch request must be a JSON object")]),
+  };
+  let encoded=match encode_report(&evaluation){
+   Ok(encoded)=>encoded,
+   Err(())=>String::from(
+    "{\"ok\":false,\"exitCode\":1,\"result\":null,\"stdout\":\"\",\"diagnostics\":[{\"stage\":\"output\",\"code\":\"E_JSON_LIMIT\",\"message\":\"structured result exceeds output capacity\"}],\"checkedOnly\":false,\"resultType\":null,\"stats\":null}"),
+  };
+  if writeln!(stdout,"{encoded}").is_err()||stdout.flush().is_err(){return 1;}
+ }
 }
 fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
  let status=match &result{Ok(execution) if execution.outcome.error.is_none()=>0,_=>1};
