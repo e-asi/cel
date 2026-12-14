@@ -535,11 +535,13 @@ impl BPlusTree {
             self.len += 1;
             return;
         }
-        // Split full leaf (LEAF_CAP -> mid + (LEAF_CAP - mid + 1))
+        // Split full leaf: right-edge sequential append keeps `left` at 100% fill
+        // instead of 50/50, halving leaf memory on sequential loads.
         let right_idx = self.alloc_leaf();
-        let mid = LEAF_CAP / 2;
-        let move_count = LEAF_CAP - mid;
         let old_next = self.leaves[leaf_idx as usize].next;
+        let right_edge_append = pos == LEAF_CAP && old_next == NONE;
+        let mid = if right_edge_append { LEAF_CAP } else { LEAF_CAP / 2 };
+        let move_count = LEAF_CAP - mid;
         let (left, right) = if leaf_idx < right_idx {
             let (a, b) = self.leaves.split_at_mut(right_idx as usize);
             (&mut a[leaf_idx as usize], &mut b[0])
@@ -547,31 +549,33 @@ impl BPlusTree {
             let (a, b) = self.leaves.split_at_mut(leaf_idx as usize);
             (&mut b[0], &mut a[right_idx as usize])
         };
-        // SAFETY: `left` and `right` are disjoint leaves; slots `mid..LEAF_CAP` are initialized
-        // in `left` and transferred to `right[0..move_count]` as `left.len` becomes `mid`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                left.prefixes.as_ptr().add(mid),
-                right.prefixes.as_mut_ptr(),
-                move_count,
-            );
-            ptr::copy_nonoverlapping(
-                left.keys.as_ptr().add(mid),
-                right.keys.as_mut_ptr(),
-                move_count,
-            );
-            ptr::copy_nonoverlapping(
-                left.vals.as_ptr().add(mid),
-                right.vals.as_mut_ptr(),
-                move_count,
-            );
+        if move_count > 0 {
+            // SAFETY: `left` and `right` are disjoint leaves; slots `mid..LEAF_CAP` are initialized
+            // in `left` and transferred to `right[0..move_count]` as `left.len` becomes `mid`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    left.prefixes.as_ptr().add(mid),
+                    right.prefixes.as_mut_ptr(),
+                    move_count,
+                );
+                ptr::copy_nonoverlapping(
+                    left.keys.as_ptr().add(mid),
+                    right.keys.as_mut_ptr(),
+                    move_count,
+                );
+                ptr::copy_nonoverlapping(
+                    left.vals.as_ptr().add(mid),
+                    right.vals.as_mut_ptr(),
+                    move_count,
+                );
+            }
         }
         left.len = mid as u16;
         right.len = move_count as u16;
         right.prev = leaf_idx;
         right.next = old_next;
         left.next = right_idx;
-        if pos <= mid {
+        if !right_edge_append && pos <= mid {
             left.insert_at(pos, kp, key, row);
         } else {
             right.insert_at(pos - mid, kp, key, row);
@@ -897,10 +901,36 @@ impl BPlusTree {
         let pivot = right_leaves[0].key(0).clone();
         if left_tail != NONE {
             self.leaves[left_tail as usize].next = NONE;
-            self.tail_leaf = left_tail;
         }
+        // Compact left leaves into a tightly-sized Vec so split-off partitions
+        // do not retain ~50% dead `free_leaves` capacity forever.
+        let mut left_leaves: Vec<LeafNode> = Vec::with_capacity(seen.div_ceil(LEAF_CAP).max(1));
+        let mut lcur = self.head_leaf;
+        while lcur != NONE {
+            let next = self.leaves[lcur as usize].next;
+            let mut moved = std::mem::replace(&mut self.leaves[lcur as usize], LeafNode::new());
+            let new_idx = left_leaves.len() as u32;
+            moved.prev = if new_idx == 0 { NONE } else { new_idx - 1 };
+            moved.next = NONE;
+            if new_idx > 0 {
+                left_leaves[(new_idx - 1) as usize].next = new_idx;
+            }
+            left_leaves.push(moved);
+            lcur = next;
+        }
+        left_leaves.shrink_to_fit();
+        self.head_leaf = if left_leaves.is_empty() { NONE } else { 0 };
+        self.tail_leaf = if left_leaves.is_empty() {
+            NONE
+        } else {
+            (left_leaves.len() - 1) as u32
+        };
+        self.leaves = left_leaves;
+        self.free_leaves.clear();
+        self.free_leaves.shrink_to_fit();
         self.len = seen;
         self.rebuild_internals_from_leaves();
+        self.internals.shrink_to_fit();
 
         let mut right = Self {
             head_leaf: 0,
@@ -1267,5 +1297,50 @@ mod tests {
         assert!(tree.is_empty());
         assert!(tree.first_key_value().is_none());
         assert!(tree.last_key_value().is_none());
+    }
+
+    #[test]
+    fn sequential_insert_right_edge_fill_and_split_half_compaction() {
+        let mut tree = BPlusTree::new();
+        let n = 1024u32;
+        for i in 0..n {
+            let key = i.to_be_bytes().to_vec();
+            let row = Row {
+                version: i as u64,
+                bytes: SmallBytes::from_slice(&key),
+            };
+            match tree.entry(&key) {
+                Entry::Occupied(mut occ) => *occ.get_mut() = row,
+                Entry::Vacant(vac) => vac.insert(SmallBytes::from_slice(&key), row),
+            }
+        }
+        assert_eq!(tree.len(), n as usize);
+        // Right-edge sequential split keeps leaves near 100% full instead of 50%.
+        let min_leaves = (n as usize).div_ceil(LEAF_CAP);
+        assert!(
+            tree.leaves.len() <= min_leaves + 2,
+            "expected near-full sequential leaves (<= {}), got {}",
+            min_leaves + 2,
+            tree.leaves.len()
+        );
+
+        let (pivot, right, _rbytes) = tree.split_half();
+        assert!(tree.free_leaves.is_empty(), "left free_leaves should be compacted");
+        assert!(
+            tree.leaves.capacity() <= tree.leaves.len() + 2,
+            "left leaves capacity should shrink after split_half: len={} cap={}",
+            tree.leaves.len(),
+            tree.leaves.capacity()
+        );
+        assert_eq!(tree.len() + right.len(), n as usize);
+        assert_eq!(right.first_key_value().unwrap().0.as_slice(), pivot.as_slice());
+
+        let got: Vec<u64> = tree
+            .iter()
+            .chain(right.iter())
+            .map(|(_k, r)| r.version)
+            .collect();
+        let exp: Vec<u64> = (0..n as u64).collect();
+        assert_eq!(got, exp);
     }
 }

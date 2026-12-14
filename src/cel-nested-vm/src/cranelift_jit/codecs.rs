@@ -547,9 +547,8 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                 return status;
             }
             let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            let val = celc_mir::codecs::json_is_null_raw(raw);
-            ctx.ret_slots[0] = u64::from(val);
-            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            ctx.ret_slots[0] = u64::from(celc_mir::codecs::json_is_null_raw(raw));
+            return 0;
         }
         ValueBuiltin::JsonAsString => {
             let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {

@@ -56,6 +56,7 @@ impl LeafNode {
         self.len -= 1;
         removed
     }
+
 }
 
 #[derive(Clone)]
@@ -85,6 +86,7 @@ impl BranchNode {
         self.children[idx] = Some(child);
         self.len += 1;
     }
+
 }
 
 #[derive(Clone)]
@@ -161,6 +163,7 @@ impl EntryNode {
             }
         }
     }
+
 
     fn collect_some(&self, out: &mut Vec<Entry>) {
         match self {
@@ -445,6 +448,9 @@ impl SmallOrderedMap {
             },
             index: None,
             unique_keys: self.unique_keys,
+            delta_len: 0,
+            delta_pos: [0; DELTA_CAP],
+            delta_entries: [const { None }; DELTA_CAP],
         }
     }
 
@@ -463,15 +469,39 @@ impl SmallOrderedMap {
             },
             index: None,
             unique_keys: self.unique_keys,
+            delta_len: 0,
+            delta_pos: [0; DELTA_CAP],
+            delta_entries: [const { None }; DELTA_CAP],
         }
     }
 }
 
-#[derive(Clone)]
+const DELTA_CAP: usize = 8;
+
 struct OrderedMapInner {
     entries: EntryTree,
     index: Option<Arc<Index>>,
     unique_keys: bool,
+    delta_len: u8,
+    delta_pos: [u32; DELTA_CAP],
+    delta_entries: [Option<Entry>; DELTA_CAP],
+}
+
+impl Clone for OrderedMapInner {
+    #[inline]
+    fn clone(&self) -> Self {
+        let len = self.delta_len as usize;
+        let mut delta_entries: [Option<Entry>; DELTA_CAP] = [const { None }; DELTA_CAP];
+        delta_entries[..len].clone_from_slice(&self.delta_entries[..len]);
+        Self {
+            entries: self.entries.clone(),
+            index: self.index.clone(),
+            unique_keys: self.unique_keys,
+            delta_len: self.delta_len,
+            delta_pos: self.delta_pos,
+            delta_entries,
+        }
+    }
 }
 
 impl Default for OrderedMapInner {
@@ -480,6 +510,99 @@ impl Default for OrderedMapInner {
             entries: EntryTree::default(),
             index: None,
             unique_keys: true,
+            delta_len: 0,
+            delta_pos: [0; DELTA_CAP],
+            delta_entries: [const { None }; DELTA_CAP],
+        }
+    }
+}
+
+impl OrderedMapInner {
+    #[inline]
+    fn entry_at(&self, position: usize) -> Option<&Entry> {
+        let n = self.delta_len as usize;
+        if n != 0 {
+            let pos = position as u32;
+            for i in 0..n {
+                if self.delta_pos[i] == pos {
+                    return self.delta_entries[i].as_ref();
+                }
+            }
+        }
+        self.entries.get(position)?.as_ref()
+    }
+
+    #[inline]
+    fn flush_deltas(&mut self) {
+        let n = self.delta_len as usize;
+        if n == 0 {
+            return;
+        }
+        for i in 0..n {
+            let pos = self.delta_pos[i] as usize;
+            let entry = self.delta_entries[i].take();
+            *self.entries.get_mut(pos).unwrap() = entry;
+        }
+        self.delta_len = 0;
+    }
+
+    /// Create a persistent snapshot with an existing key at `position` overwritten,
+    /// buffering up to `DELTA_CAP` updates in the flat delta array before amortizing a tree flush.
+    #[inline]
+    fn clone_with_delta_overwrite(&self, position: usize, key: Value, value: Value) -> Self {
+        let pos = position as u32;
+        let n = self.delta_len as usize;
+        // Check if `pos` is already buffered in delta
+        for i in 0..n {
+            if self.delta_pos[i] == pos {
+                let mut delta_entries: [Option<Entry>; DELTA_CAP] = [const { None }; DELTA_CAP];
+                for j in 0..n {
+                    if j != i {
+                        delta_entries[j] = self.delta_entries[j].clone();
+                    }
+                }
+                delta_entries[i] = Some((key, value));
+                return Self {
+                    entries: self.entries.clone(),
+                    index: self.index.clone(),
+                    unique_keys: self.unique_keys,
+                    delta_len: self.delta_len,
+                    delta_pos: self.delta_pos,
+                    delta_entries,
+                };
+            }
+        }
+        if n < DELTA_CAP {
+            let mut delta_pos = self.delta_pos;
+            let mut delta_entries: [Option<Entry>; DELTA_CAP] = [const { None }; DELTA_CAP];
+            delta_entries[..n].clone_from_slice(&self.delta_entries[..n]);
+            delta_pos[n] = pos;
+            delta_entries[n] = Some((key, value));
+            return Self {
+                entries: self.entries.clone(),
+                index: self.index.clone(),
+                unique_keys: self.unique_keys,
+                delta_len: (n + 1) as u8,
+                delta_pos,
+                delta_entries,
+            };
+        }
+        // Delta buffer full: flush all buffered deltas + the new update into a new EntryTree in one batch.
+        let mut entries = self.entries.clone();
+        for i in 0..n {
+            let p = self.delta_pos[i] as usize;
+            if let Some(e) = self.delta_entries[i].as_ref() {
+                *entries.get_mut(p).unwrap() = Some(e.clone());
+            }
+        }
+        *entries.get_mut(position).unwrap() = Some((key, value));
+        Self {
+            entries,
+            index: self.index.clone(),
+            unique_keys: self.unique_keys,
+            delta_len: 0,
+            delta_pos: [0; DELTA_CAP],
+            delta_entries: [const { None }; DELTA_CAP],
         }
     }
 }
@@ -595,6 +718,7 @@ impl OrderedMap {
             }
             Some(MapRepr::Large(arc)) => {
                 let inner = Arc::make_mut(arc);
+                inner.flush_deltas();
                 out.reserve(inner.entries.len());
                 inner.entries.root.collect_values_mut(&mut out);
             }
@@ -613,7 +737,7 @@ impl OrderedMap {
                     Some(index) if index.len != inner.entries.len() => index.position(ordinal),
                     _ => ordinal,
                 };
-                inner.entries.get(pos)?.as_ref()
+                inner.entry_at(pos)
             }
         }
     }
@@ -628,7 +752,7 @@ impl OrderedMap {
             MapRepr::Large(inner) => inner
                 .probe(key)
                 .0
-                .map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
+                .map(|position| &inner.entry_at(position).unwrap().1),
         }
     }
 
@@ -642,7 +766,7 @@ impl OrderedMap {
             }
             MapRepr::Large(inner) => {
                 let position = inner.probe_text(key)?;
-                Some(&inner.entries.get(position).unwrap().as_ref().unwrap().1)
+                Some(&inner.entry_at(position).unwrap().1)
             }
         }
     }
@@ -660,7 +784,7 @@ impl OrderedMap {
             Some(MapRepr::Large(inner)) => {
                 let (position, _, probes) = inner.probe(key);
                 (
-                    position.map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
+                    position.map(|position| &inner.entry_at(position).unwrap().1),
                     probes,
                 )
             }
@@ -712,7 +836,7 @@ impl OrderedMap {
                     || rebuild;
                 UpdateWork {
                     value: position
-                        .map(|position| &inner.entries.get(position).unwrap().as_ref().unwrap().1),
+                        .map(|position| &inner.entry_at(position).unwrap().1),
                     position,
                     slot,
                     probes,
@@ -738,6 +862,20 @@ impl OrderedMap {
 
     #[inline]
     pub fn put(&mut self, key: Value, value: Value) {
+        if let Some(MapRepr::Large(arc)) = &mut self.repr {
+            if let Some(inner) = Arc::get_mut(arc) {
+                let (position, slot, _) = inner.probe(&key);
+                inner.put_probed(key, value, position, slot);
+                return;
+            }
+            let (position, slot, _) = arc.probe(&key);
+            if let Some(pos) = position {
+                *arc = Arc::new(arc.clone_with_delta_overwrite(pos, key, value));
+                return;
+            }
+            Arc::make_mut(arc).put_probed(key, value, None, slot);
+            return;
+        }
         let _ = self.put_returning_old(key, value);
     }
 
@@ -766,9 +904,17 @@ impl OrderedMap {
                 None
             }
             Some(MapRepr::Large(arc)) => {
-                let inner = Arc::make_mut(arc);
-                let (position, slot, _) = inner.probe(&key);
-                inner.put_probed_returning_old(key, value, position, slot)
+                if let Some(inner) = Arc::get_mut(arc) {
+                    let (position, slot, _) = inner.probe(&key);
+                    return inner.put_probed_returning_old(key, value, position, slot);
+                }
+                let (position, slot, _) = arc.probe(&key);
+                if let Some(pos) = position {
+                    let old = arc.entry_at(pos).unwrap().1.clone();
+                    *arc = Arc::new(arc.clone_with_delta_overwrite(pos, key, value));
+                    return Some(old);
+                }
+                Arc::make_mut(arc).put_probed_returning_old(key, value, None, slot)
             }
         }
     }
@@ -804,7 +950,13 @@ impl OrderedMap {
                 }
             }
             Some(MapRepr::Large(arc)) => {
-                Arc::make_mut(arc).put_probed(key, value, position, slot);
+                if let Some(inner) = Arc::get_mut(arc) {
+                    inner.put_probed(key, value, position, slot);
+                } else if let Some(pos) = position {
+                    *arc = Arc::new(arc.clone_with_delta_overwrite(pos, key, value));
+                } else {
+                    Arc::make_mut(arc).put_probed(key, value, None, slot);
+                }
             }
         }
     }
@@ -849,9 +1001,19 @@ impl OrderedMapInner {
         mut slot: usize,
     ) -> Option<Value> {
         if let Some(position) = position {
+            if self.delta_len != 0 {
+                let pos_u32 = position as u32;
+                for i in 0..self.delta_len as usize {
+                    if self.delta_pos[i] == pos_u32 {
+                        let entry = self.delta_entries[i].as_mut().unwrap();
+                        return Some(std::mem::replace(&mut entry.1, value));
+                    }
+                }
+            }
             let entry = self.entries.get_mut(position).unwrap().as_mut().unwrap();
             return Some(std::mem::replace(&mut entry.1, value));
         }
+        self.flush_deltas();
         if self.index.as_ref().is_some_and(|index| self.entries.len() * 2 >= index.slots.len()) {
             self.rebuild();
             slot = self.probe(&key).1;
@@ -870,6 +1032,7 @@ impl OrderedMapInner {
 
     fn remove_probed(&mut self, position: Option<usize>, slot: usize) -> Option<Value> {
         let position = position?;
+        self.flush_deltas();
         let removed = if let Some(index) = &mut self.index {
             let idx = Arc::make_mut(index);
             idx.slots[slot] = DELETED;
@@ -949,6 +1112,7 @@ impl OrderedMapInner {
     }
 
     fn rebuild(&mut self) {
+        self.flush_deltas();
         let compacted = self.entries.compact_from();
         let len = compacted.len();
         self.entries = EntryTree::from_entries(compacted);
@@ -1050,6 +1214,9 @@ impl FromIterator<Entry> for OrderedMap {
             entries: EntryTree::from_entries(collected),
             index: None,
             unique_keys: false,
+            delta_len: 0,
+            delta_pos: [0; DELTA_CAP],
+            delta_entries: [const { None }; DELTA_CAP],
         };
         if can_index {
             inner.rebuild();
@@ -1146,6 +1313,8 @@ pub struct MapIter<'a> {
     depth: u8,
     leaf: &'a [Option<Entry>],
     leaf_idx: usize,
+    pos: u32,
+    delta: Option<(&'a [u32], &'a [Option<Entry>])>,
 }
 
 impl<'a> MapIter<'a> {
@@ -1156,11 +1325,13 @@ impl<'a> MapIter<'a> {
             depth: 0,
             leaf: &[],
             leaf_idx: 0,
+            pos: 0,
+            delta: None,
         }
     }
 
     #[inline]
-    fn from_root(mut node: &'a EntryNode) -> Self {
+    fn from_root(mut node: &'a EntryNode, delta: Option<(&'a [u32], &'a [Option<Entry>])>) -> Self {
         let mut stack: [(&'a [Option<EntryNode>], usize); 12] = [(&[], 0); 12];
         let mut depth = 0u8;
         loop {
@@ -1171,6 +1342,8 @@ impl<'a> MapIter<'a> {
                         depth,
                         leaf: leaf.as_slice(),
                         leaf_idx: 0,
+                        pos: 0,
+                        delta,
                     };
                 }
                 EntryNode::Branch(branch) => {
@@ -1195,7 +1368,16 @@ impl<'a> Iterator for MapIter<'a> {
         loop {
             while self.leaf_idx < self.leaf.len() {
                 let item = &self.leaf[self.leaf_idx];
+                let cur_pos = self.pos;
                 self.leaf_idx += 1;
+                self.pos += 1;
+                if let Some((positions, entries)) = self.delta {
+                    for i in 0..positions.len() {
+                        if positions[i] == cur_pos {
+                            return entries[i].as_ref();
+                        }
+                    }
+                }
                 if let Some(entry) = item.as_ref() {
                     return Some(entry);
                 }
@@ -1249,9 +1431,17 @@ impl<'a> IntoIterator for &'a OrderedMap {
                 depth: 0,
                 leaf: small.as_slice(),
                 leaf_idx: 0,
+                pos: 0,
+                delta: None,
             },
             Some(MapRepr::Large(inner)) if !inner.entries.is_empty() => {
-                MapIter::from_root(&inner.entries.root)
+                let delta = if inner.delta_len != 0 {
+                    let n = inner.delta_len as usize;
+                    Some((&inner.delta_pos[..n], &inner.delta_entries[..n]))
+                } else {
+                    None
+                };
+                MapIter::from_root(&inner.entries.root, delta)
             }
             _ => MapIter::empty(),
         }
@@ -1340,5 +1530,61 @@ mod tests {
         assert!(snapshot.is_unique());
         assert_eq!(map.get(&Value::U64(1)), Some(&Value::U64(777)));
         assert_eq!(snapshot.get(&Value::U64(1)), Some(&Value::U64(1)));
+    }
+
+    #[test]
+    fn delta_buffer_overwrites_flush_and_isolation_across_retained_snapshots() {
+        let mut map = OrderedMap::default();
+        let mut ref_entries: Vec<(Value, Value)> = Vec::new();
+        for k in 0..64u64 {
+            map.put(Value::U64(k), Value::U64(k));
+            ref_entries.push((Value::U64(k), Value::U64(k)));
+        }
+
+        let mut snapshots: Vec<(OrderedMap, Vec<(Value, Value)>)> = Vec::new();
+        // Perform 14 retained existing-key overwrites (including repeat overwrites of the same key
+        // and crossing DELTA_CAP = 8 to exercise delta flush).
+        let updates: &[(u64, u64)] = &[
+            (5, 1005),
+            (10, 1010),
+            (5, 2005),
+            (15, 1015),
+            (20, 1020),
+            (25, 1025),
+            (30, 1030),
+            (35, 1035),
+            (40, 1040),
+            (45, 1045), // crosses DELTA_CAP -> triggers flush
+            (50, 1050),
+            (5, 3005),
+            (63, 1063),
+            (0, 1000),
+        ];
+
+        for &(k, v) in updates {
+            snapshots.push((map.clone(), ref_entries.clone()));
+            map.put(Value::U64(k), Value::U64(v));
+            ref_entries[k as usize].1 = Value::U64(v);
+        }
+        snapshots.push((map.clone(), ref_entries.clone()));
+
+        for (snap, expected) in &snapshots {
+            assert_eq!(snap.len(), expected.len());
+            let iter_vec: Vec<(Value, Value)> = snap.iter().cloned().collect();
+            assert_eq!(&iter_vec, expected);
+            for (idx, (k, v)) in expected.iter().enumerate() {
+                assert_eq!(snap.get(k), Some(v));
+                assert_eq!(snap.at(idx), Some(&(k.clone(), v.clone())));
+            }
+            let dense: OrderedMap = expected.iter().cloned().collect();
+            assert_eq!(snap, &dense);
+        }
+
+        // Verify remove after buffered deltas preserves remaining entries.
+        let mut after_remove = snapshots[4].0.clone();
+        assert_eq!(after_remove.remove(&Value::U64(5)), Some(Value::U64(2005)));
+        assert_eq!(after_remove.get(&Value::U64(5)), None);
+        assert_eq!(after_remove.len(), 63);
+        assert_eq!(snapshots[4].0.get(&Value::U64(5)), Some(&Value::U64(2005)));
     }
 }

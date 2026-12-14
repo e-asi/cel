@@ -49,7 +49,10 @@ add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
 del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
     n = len(s),
     if n > 0 andalso s[0] == elem ->
-        _ = vec_remove(s, 0),
+        return s[1..n];
+    end,
+    if n > 0 andalso s[n - 1] == elem ->
+        _ = vec:pop(s),
         return s;
     end,
     lo: u64 = 0,

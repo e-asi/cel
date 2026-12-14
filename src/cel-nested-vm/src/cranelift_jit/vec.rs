@@ -1678,6 +1678,28 @@ pub(super) extern "C" fn jit_vec_remove(
     }
     let start = pos * slots;
     if moved != 0 {
+        if (pos == 0 || pos + 1 == len)
+            && matches!(ctx.vecs[idx].data, VecStorage::Shared { .. })
+        {
+            let mut removed =
+                SavedSlots::copy_from(&ctx.vecs[idx].data.as_slice()[start..start + slots]);
+            if !super::deep_clone_by_id(ctx, elem_shape_id, removed.as_mut_slice()) {
+                return 0;
+            }
+            ctx.vec_tmp[..slots].copy_from_slice(removed.as_slice());
+            if let VecStorage::Shared {
+                start: s, end: e, ..
+            } = &mut ctx.vecs[idx].data
+            {
+                if pos == 0 {
+                    *s += slots;
+                } else {
+                    *e -= slots;
+                }
+            }
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
         if !ensure_owned(ctx, idx, 0) {
             return 0;
         }
@@ -1686,7 +1708,11 @@ pub(super) extern "C" fn jit_vec_remove(
             return 0;
         };
         ctx.vec_tmp[..slots].copy_from_slice(&buf[start..start + slots]);
-        buf.drain(start..start + slots);
+        if pos + 1 == len {
+            buf.truncate(start);
+        } else {
+            buf.drain(start..start + slots);
+        }
         sync_vec_header(ctx, idx);
         handle
     } else {

@@ -83,7 +83,6 @@ struct BagBucket {
     items: BagItems,
     value_bytes: usize,
     page_base: AtomicU64,
-    cached_arcs: OnceLock<Vec<Arc<[u8]>>>,
 }
 
 impl BagBucket {
@@ -93,7 +92,6 @@ impl BagBucket {
             value_bytes: value.len(),
             items: BagItems::One(value),
             page_base: AtomicU64::new(0),
-            cached_arcs: OnceLock::new(),
         }
     }
 
@@ -111,10 +109,9 @@ impl BagBucket {
         value: SmallBytes,
         allow_duplicates: bool,
         hasher: FastBuildHasher,
-    ) -> Option<Vec<Arc<[u8]>>> {
+    ) {
         self.value_bytes += value.len();
         *self.page_base.get_mut() = 0;
-        let retired_cache = self.cached_arcs.take();
         match &mut self.items {
             BagItems::One(_) => {
                 let BagItems::One(first) =
@@ -141,14 +138,13 @@ impl BagBucket {
                 set.insert(value);
             }
         }
-        retired_cache
     }
 
     fn remove_matching(
         &mut self,
         value: &[u8],
         evicted: &mut Vec<SmallBytes>,
-    ) -> Option<Vec<Arc<[u8]>>> {
+    ) {
         let start = evicted.len();
         match &mut self.items {
             BagItems::One(v) => {
@@ -162,7 +158,9 @@ impl BagBucket {
                 }
             }
             BagItems::Indexed(set) => {
-                let removed = set.swap_take(value)?;
+                let Some(removed) = set.swap_take(value) else {
+                    return;
+                };
                 evicted.push(removed);
                 if set.len() < DEDUP_PROMOTE_THRESHOLD / 2 {
                     self.items = BagItems::List(set.drain(..).collect());
@@ -188,9 +186,7 @@ impl BagBucket {
         if removed != 0 {
             self.value_bytes -= removed * value.len();
             *self.page_base.get_mut() = 0;
-            return self.cached_arcs.take();
         }
-        None
     }
 }
 
@@ -443,7 +439,7 @@ impl BagTable {
                 row_lease,
                 byte_lease,
             } = &mut *map;
-            let (add_bytes, retired_cache) = match buckets.entry(
+            let add_bytes = match buckets.entry(
                 hash,
                 |entry| entry.key.eq_slice(key_ref),
                 |entry| hasher.hash_bytes(entry.key.as_slice()),
@@ -470,12 +466,12 @@ impl BagTable {
                         }
                         return Err(Error::ByteLimit);
                     }
-                    let retired = occ.get_mut().bucket.push(
+                    occ.get_mut().bucket.push(
                         SmallBytes::from_slice(value),
                         self.allow_duplicates,
                         hasher,
                     );
-                    (add_bytes, retired)
+                    add_bytes
                 }
                 HashTableEntry::Vacant(vac) => {
                     let add_bytes = key_ref
@@ -506,7 +502,7 @@ impl BagTable {
                         key: SmallBytes::from_cow(owned_key.take().unwrap()),
                         bucket: BagBucket::with_first(SmallBytes::from_slice(value)),
                     });
-                    (add_bytes, None)
+                    add_bytes
                 }
             };
             *objects += 1;
@@ -518,7 +514,6 @@ impl BagTable {
                 .bytes
                 .store(*bytes, Ordering::Release);
             drop(map);
-            drop(retired_cache);
             return Ok(true);
         }
         unreachable!()
@@ -548,7 +543,7 @@ impl BagTable {
         Some(((end < bucket.items.len()).then_some(end as u64), rows))
     }
 
-    pub fn lookup(&self, key: &[u8], max_bytes: usize) -> Result<Vec<Arc<[u8]>>, Error> {
+    pub fn lookup(&self, key: &[u8], max_bytes: usize) -> Result<Vec<SmallBytes>, Error> {
         self.lookup_budgeted(
             key,
             LookupBudget {
@@ -563,7 +558,7 @@ impl BagTable {
         &self,
         key: &[u8],
         budget: LookupBudget,
-    ) -> Result<Vec<Arc<[u8]>>, Error> {
+    ) -> Result<Vec<SmallBytes>, Error> {
         let (hash, shard_idx) = self.hash_and_shard(key);
         let map = self.shards[shard_idx]
             .0
@@ -579,12 +574,12 @@ impl BagTable {
         if bucket.value_bytes > budget.max_bytes {
             return Err(Error::ByteLimit);
         }
-        let arcs = bucket.cached_arcs.get_or_init(|| {
-            (0..bucket.items.len())
-                .map(|i| bucket.items.at(i).to_arc())
-                .collect()
-        });
-        Ok(arcs.clone())
+        let out = match &bucket.items {
+            BagItems::One(v) => vec![v.clone()],
+            BagItems::List(items) => items.clone(),
+            BagItems::Indexed(set) => set.iter().cloned().collect(),
+        };
+        Ok(out)
     }
 
     pub fn lookup_for_each<E>(
@@ -770,14 +765,13 @@ impl BagTable {
         let (hash, shard_idx) = self.hash_and_shard(key);
         let mut removed_entry: Option<BagEntry> = None;
         let mut removed_vals: Vec<SmallBytes> = Vec::new();
-        let mut retired_cache: Option<Vec<Arc<[u8]>>> = None;
         {
             let mut map = self.shards[shard_idx]
                 .0
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if let Ok(mut occ) = map.buckets.find_entry(hash, |e| e.key.eq_slice(key)) {
-                retired_cache = occ
+                occ
                     .get_mut()
                     .bucket
                     .remove_matching(value, &mut removed_vals);
@@ -809,7 +803,6 @@ impl BagTable {
             }
         }
         let count = removed_vals.len();
-        drop(retired_cache);
         drop(removed_entry);
         drop(removed_vals);
         count
@@ -1044,7 +1037,7 @@ mod tests {
             let expected = t.lookup(b"k1", usize::MAX).unwrap();
             let mut got = Vec::new();
             let n = t.lookup_for_each::<()>(b"k1", usize::MAX, |v| {
-                got.push(v.to_arc());
+                got.push(v.clone());
                 Ok(())
             }).unwrap();
             assert_eq!(n, expected.len());

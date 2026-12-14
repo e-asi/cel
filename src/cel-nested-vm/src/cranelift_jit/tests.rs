@@ -1495,6 +1495,35 @@ fn atom_array_slice_and_full_vec_methods_match_mir() {
 }
 
 #[test]
+fn vec_remove_front_and_back_on_shared_view_matches_mir() {
+    let program = build_program(
+        r#"
+        fn shared_scalar_remove() -> u64 {
+            arr: [u64; 5] = [10, 20, 30, 40, 50];
+            v: Vec<u64> = vec_from(arr);
+            s = v[0..5];
+            first = vec_remove(s, 0);
+            last = vec_remove(s, len(s) - 1);
+            return first + last + len(s) + s[0] + s[len(s) - 1] + v[0] + v[4];
+        }
+        fn shared_string_remove() -> u64 {
+            v: Vec<String> = vec_new();
+            vec_push(v, "alpha");
+            vec_push(v, "beta");
+            vec_push(v, "gamma");
+            vec_push(v, "delta");
+            s = v[0..4];
+            first = vec_remove(s, 0);
+            last = vec_remove(s, len(s) - 1);
+            return len(first) + len(last) + len(s) + len(s[0]) + len(v[0]) + len(v[3]);
+        }
+        "#,
+    );
+    assert_matches_mir(&program, "shared_scalar_remove", &[]);
+    assert_matches_mir(&program, "shared_string_remove", &[]);
+}
+
+#[test]
 fn map_scalar_and_struct_operations_match_mir() {
     let program = build_program(
         r#"
