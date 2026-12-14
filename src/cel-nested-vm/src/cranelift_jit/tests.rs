@@ -3972,3 +3972,147 @@ fn text_fast_armed_clone_and_same_source_concat_match_mir() {
     assert_matches_mir(&program, "same_source_cow_concat", &[]);
     assert_matches_mir(&program, "four_way_fanout_mutate_last", &[]);
 }
+
+#[test]
+fn vec_slice_head_tail_and_cow_isolation_match_mir() {
+    let program = build_program(r#"
+        fn sum_list_match(xs: Vec<u64>) -> u64 {
+            cur = xs;
+            acc: u64 = 0;
+            while len(cur) > 0 {
+                case cur of
+                    [h | t] -> begin
+                        acc += h;
+                        cur = t;
+                    end;
+                    _ -> begin
+                        break;
+                    end
+                end;
+            }
+            return acc;
+        }
+
+        fn sum_10k_head_tail() -> u64 {
+            xs: Vec<u64> = vec_new();
+            i: u64 = 1;
+            while i <= 10000 {
+                vec_push(xs, i);
+                i += 1;
+            }
+            return sum_list_match(xs);
+        }
+
+        fn slice_cow_bidirectional_scalars() -> Vec<u64> {
+            arr: [u64; 6] = [10, 20, 30, 40, 50, 60];
+            orig: Vec<u64> = vec_from(arr);
+            sub = orig[1..5];
+            // Mutate slice via WithIndex and push
+            sub[0] = 999;
+            vec_push(sub, 777);
+            // Mutate original via WithIndex and pop
+            orig[2] = 888;
+            popped = case vec_pop(orig) of Some(v) -> v; None -> 0 end;
+            // Pop, reverse, swap, remove, truncate on fresh Shared slice views
+            sub2 = orig[0..4];
+            sub2_popped = case vec_pop(sub2) of Some(v) -> v; None -> 0 end;
+            sub3 = orig[0..4];
+            vec_reverse(sub3);
+            vec_swap(sub3, 0, 2);
+            removed = vec_remove(sub3, 1);
+            sub4 = orig[1..4];
+            vec_truncate(sub4, 2);
+            out: Vec<u64> = vec_new();
+            vec_push(out, orig[0]);
+            vec_push(out, orig[1]);
+            vec_push(out, orig[2]);
+            vec_push(out, len(orig));
+            vec_push(out, sub[0]);
+            vec_push(out, sub[1]);
+            vec_push(out, sub[4]);
+            vec_push(out, len(sub));
+            vec_push(out, popped);
+            vec_push(out, sub2_popped);
+            vec_push(out, len(sub2));
+            vec_push(out, removed);
+            vec_push(out, sub3[0]);
+            vec_push(out, len(sub4));
+            vec_push(out, sub4[1]);
+            return out;
+        }
+
+        fn slice_cow_nested_strings() -> String {
+            orig: Vec<String> = vec_new();
+            vec_push(orig, "alpha");
+            vec_push(orig, "beta");
+            vec_push(orig, "gamma");
+            vec_push(orig, "delta");
+            sub = orig[1..3];
+            sub[0] = str_concat(sub[0], "_sub");
+            orig[1] = str_concat(orig[1], "_orig");
+            return str_concat(orig[1], str_concat("|", sub[0]));
+        }
+
+        fn slice_cow_nested_vecs() -> Vec<u64> {
+            a: Vec<u64> = vec_new();
+            vec_push(a, 1);
+            vec_push(a, 2);
+            b: Vec<u64> = vec_new();
+            vec_push(b, 10);
+            vec_push(b, 20);
+            c: Vec<u64> = vec_new();
+            vec_push(c, 100);
+            vec_push(c, 200);
+            outer: Vec<Vec<u64>> = vec_new();
+            vec_push(outer, a);
+            vec_push(outer, b);
+            vec_push(outer, c);
+            sub = outer[1..3];
+            // Mutate sub[0] (replaces element 0 of sub with a fresh vec)
+            replacement: Vec<u64> = vec_new();
+            vec_push(replacement, 999);
+            sub[0] = replacement;
+            // Pop from sub2 (Shared Vec<Vec<u64>>) to test deep-clone on Shared pop
+            sub2 = outer[0..2];
+            popped_vec = case vec_pop(sub2) of Some(v) -> v; None -> vec_new() end;
+            vec_push(popped_vec, 777);
+            out: Vec<u64> = vec_new();
+            vec_push(out, len(outer[1]));
+            vec_push(out, outer[1][0]);
+            vec_push(out, sub[0][0]);
+            vec_push(out, len(popped_vec));
+            vec_push(out, popped_vec[2]);
+            return out;
+        }
+
+        fn slice_cow_tight_memory() -> u64 {
+            xs: Vec<u64> = vec_new();
+            i: u64 = 0;
+            while i < 256 {
+                vec_push(xs, i);
+                i += 1;
+            }
+            sub = xs[0..256];
+            // Detaching sub requires 256 * 8 = 2048 B
+            sub[0] = 42;
+            return sub[0] + xs[0];
+        }
+    "#);
+    assert_matches_mir(&program, "slice_cow_bidirectional_scalars", &[]);
+    assert_matches_mir(&program, "slice_cow_nested_strings", &[]);
+    assert_matches_mir(&program, "slice_cow_nested_vecs", &[]);
+
+    // Tight memory budget: slicing succeeds, CoW detach must fault cleanly with MemoryExceeded
+    let tight = Options { max_memory_bytes: 3000, ..Options::default() };
+    let faulted = program.run_with_engine("slice_cow_tight_memory", &[], tight, Engine::CraneliftJit);
+    assert!(matches!(faulted.error, Some(Error::MemoryExceeded)), "expected MemoryExceeded, got {:?}", faulted.error);
+
+    // 10k [h | t] loop on Cranelift JIT: O(n) completes in milliseconds with exact sum n*(n+1)/2
+    let opts = Options { max_memory_bytes: 64 * 1024 * 1024, ..Options::default() };
+    let t0 = std::time::Instant::now();
+    let jit = program.run_with_engine("sum_10k_head_tail", &[], opts, Engine::CraneliftJit);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(jit.error, None, "sum_10k_head_tail failed: {:?}", jit.error);
+    assert_eq!(jit.reply, Some(Value::U64(50_005_000)));
+    eprintln!("[bench] sum_10k_head_tail (10,000 [h|t] steps): {elapsed_ms:.2} ms");
+}

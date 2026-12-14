@@ -272,10 +272,13 @@ pub(super) fn lower_op(
             let nslots = elem_layout.slots.len();
             if moved && nslots >= 1 {
                 let h = regs[source.0][0];
-                let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
-                let h_off = builder.ins().ishl_imm(h, 4);
-                let hdr_addr = builder.ins().iadd(hdrs, h_off);
-                let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr_addr, 8);
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                let cap_off = builder.ins().ishl_imm(h, 3);
+                let cap_addr = builder.ins().iadd(caps, cap_off);
+                let fast_cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let fast_blk = builder.create_block();
+                let slow_blk = builder.create_block();
                 let some_blk = builder.create_block();
                 let none_blk = builder.create_block();
                 let done_blk = builder.create_block();
@@ -283,6 +286,16 @@ pub(super) fn lower_op(
                 for _ in 0..nslots {
                     builder.append_block_param(done_blk, types::I64);
                 }
+                // Shared slice views have fast_cap == 0 and route through jit_vec_pop
+                // so header.len stays synced and owned elements are detached cleanly.
+                builder.ins().brif(fast_cap, fast_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fast_blk);
+                builder.seal_block(fast_blk);
+                let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let h_off = builder.ins().ishl_imm(h, 4);
+                let hdr_addr = builder.ins().iadd(hdrs, h_off);
+                let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr_addr, 8);
                 builder.ins().brif(cur_len, some_blk, &[], none_blk, &[]);
 
                 builder.switch_to_block(some_blk);
@@ -315,6 +328,20 @@ pub(super) fn lower_op(
                     none_args.push(zero_i64);
                 }
                 builder.ins().jump(done_blk, &none_args);
+
+                builder.switch_to_block(slow_blk);
+                builder.seal_block(slow_blk);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                let _call = helpers.call_vec_pop(builder, &[ctx_ptr, h, m_flag]);
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                let tag = builder.ins().ireduce(types::I8, raw_tag);
+                let mut slow_args = Vec::with_capacity(1 + nslots);
+                slow_args.push(tag);
+                for i in 0..nslots {
+                    slow_args.push(load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8));
+                }
+                builder.ins().jump(done_blk, &slow_args);
 
                 builder.switch_to_block(done_blk);
                 builder.seal_block(done_blk);
@@ -697,11 +724,23 @@ fn lower_single_op(
             let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
             let nslots = elem_layout.slots.len();
             if nslots >= 1 && moved {
-                // Inline fast path for exclusive Vec/Array element store (including multi-slot structs).
-                // When updating the same `(source, index)` just loaded, skip storing unchanged fields.
+                // Inline fast path for exclusive Owned Vec/Array element store (including multi-slot structs).
+                // Shared slice views report fast_cap == 0 and route through the CoW runtime helper first.
+                let h = regs[source.0][0];
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
+                let cap_off = builder.ins().ishl_imm(h, 3);
+                let cap_addr = builder.ins().iadd(caps, cap_off);
+                let fast_cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let fast_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                builder.ins().brif(fast_cap, fast_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fast_blk);
+                builder.seal_block(fast_blk);
                 let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
-                let hdr_off = builder.ins().ishl_imm(regs[source.0][0], 4);
+                let hdr_off = builder.ins().ishl_imm(h, 4);
                 let hdr = builder.ins().iadd(hdrs, hdr_off);
                 let idx = regs[index.0][0];
                 if !index_read.guarded {
@@ -725,7 +764,26 @@ fn lower_single_op(
                     let packed = pack_slot_to_i64(builder, val, ty);
                     builder.ins().store(MemFlags::trusted(), packed, elem_addr, (i as i32) * 8);
                 }
-                return Ok(Some((*dest, vec![regs[source.0][0]])));
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(slow_blk);
+                builder.seal_block(slow_blk);
+                let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
+                let s_flag = builder.ins().iconst(types::I8, is_signed);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                if nslots == 1 {
+                    let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                    helpers.call_vec_set1(builder, &[ctx_ptr, h, regs[index.0][0], s_flag, packed, m_flag]);
+                } else {
+                    store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
+                    helpers.call_vec_set_tmp(builder, &[ctx_ptr, h, regs[index.0][0], s_flag, m_flag]);
+                }
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(done_blk);
+                builder.seal_block(done_blk);
+                return Ok(Some((*dest, vec![h])));
             }
             let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
             let s_flag = builder.ins().iconst(types::I8, is_signed);

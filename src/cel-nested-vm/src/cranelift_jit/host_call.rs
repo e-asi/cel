@@ -764,14 +764,16 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                                             && ctx.scratch_vec_handle2 != h as u64 =>
                                     {
                                         ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
-                                        if let Some(mut v) = ctx.vecs.pop() {
+                                        if let Some(v) = ctx.vecs.pop() {
                                             ctx.vec_headers.pop();
                                             ctx.vec_caps.pop();
-                                            let bytes = v.data.capacity().saturating_mul(8);
-                                            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
-                                            if ctx.recycled_vec.is_none() && v.data.capacity() <= 256 {
-                                                v.data.clear();
-                                                ctx.recycled_vec = Some(v.data);
+                                            if let super::vec::VecStorage::Owned(mut data) = v.data {
+                                                let bytes = data.capacity().saturating_mul(8);
+                                                ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                                                if ctx.recycled_vec.is_none() && data.capacity() <= 256 {
+                                                    data.clear();
+                                                    ctx.recycled_vec = Some(data);
+                                                }
                                             }
                                         }
                                     }
@@ -862,14 +864,16 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                     && ctx.scratch_vec_handle2 != h as u64
                 {
                     ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
-                    if let Some(mut v) = ctx.vecs.pop() {
+                    if let Some(v) = ctx.vecs.pop() {
                         ctx.vec_headers.pop();
                         ctx.vec_caps.pop();
-                        let bytes = v.data.capacity().saturating_mul(8);
-                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
-                        if ctx.recycled_vec.is_none() && v.data.capacity() > 0 && v.data.capacity() <= 256 {
-                            v.data.clear();
-                            ctx.recycled_vec = Some(v.data);
+                        if let super::vec::VecStorage::Owned(mut data) = v.data {
+                            let bytes = data.capacity().saturating_mul(8);
+                            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                            if ctx.recycled_vec.is_none() && data.capacity() > 0 && data.capacity() <= 256 {
+                                data.clear();
+                                ctx.recycled_vec = Some(data);
+                            }
                         }
                     }
                 }
@@ -1211,7 +1215,7 @@ fn push_pair_vec<K: AsRef<[u8]>>(
             elem_shape_id: super::BINARY_PAIR_PLAN_ID,
             max_len,
             capacity: count,
-            data,
+            data: super::vec::VecStorage::Owned(data),
         },
     ))
 }
@@ -1346,7 +1350,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                         elem_shape_id: super::BINARY_PAIR_PLAN_ID,
                         max_len,
                         capacity: count,
-                        data,
+                        data: super::vec::VecStorage::Owned(data),
                     },
                 );
                 ctx.ret_slots[0] = 0;
@@ -1518,7 +1522,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                     elem_shape_id: super::BINARY_PAIR_PLAN_ID,
                                     max_len,
                                     capacity: count,
-                                    data,
+                                    data: super::vec::VecStorage::Owned(data),
                                 },
                             );
                             ctx.ret_slots[0] = 0;
@@ -1691,7 +1695,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                     elem_shape_id: super::BINARY_PAIR_PLAN_ID,
                                     max_len,
                                     capacity: count,
-                                    data,
+                                    data: super::vec::VecStorage::Owned(data),
                                 },
                             );
                             ctx.ret_slots[0] = 0;
@@ -1812,7 +1816,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                     elem_shape_id: super::BINARY_PAIR_PLAN_ID,
                                     max_len,
                                     capacity: count,
-                                    data,
+                                    data: super::vec::VecStorage::Owned(data),
                                 },
                             );
                             ctx.ret_slots[0] = 0;
@@ -2205,7 +2209,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                 elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
                                 max_len,
                                 capacity: count,
-                                data,
+                                data: super::vec::VecStorage::Owned(data),
                             },
                         );
                         ctx.ret_slots[0] = 0;
@@ -2313,7 +2317,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                 elem_shape_id: super::BINARY_F64_PAIR_PLAN_ID,
                                 max_len,
                                 capacity: count,
-                                data,
+                                data: super::vec::VecStorage::Owned(data),
                             },
                         );
                         ctx.ret_slots[0] = 0;
@@ -2407,7 +2411,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
                                 elem_shape_id: super::BINARY_F64_PAIR_PLAN_ID,
                                 max_len,
                                 capacity: count,
-                                data,
+                                data: super::vec::VecStorage::Owned(data),
                             },
                         );
                         ctx.ret_slots[0] = 0;

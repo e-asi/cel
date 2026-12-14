@@ -1015,19 +1015,22 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
                 let idx = new_h as usize;
                 vec::sync_vec_len(ctx, idx);
                 let elem_slots = ctx.vecs[idx].elem_slots;
-                // jit_vec_clone allocated a separate buffer. Move it out while
+                // jit_vec_clone allocated a separate Owned buffer. Move it out while
                 // cloning children, which may append new handles to ctx.vecs.
-                let mut data = std::mem::replace(&mut ctx.vecs[idx].data, ArenaVec::new_in(Arena));
+                let Some(mut data) = ctx.vecs[idx].data.take_owned() else {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return false;
+                };
                 let count = data.len() / elem_slots;
                 for i in 0..count {
                     let start = i * elem_slots;
                     if !deep_clone_slots(ctx, elem, &mut data[start..start + elem_slots]) {
-                        ctx.vecs[idx].data = data;
+                        ctx.vecs[idx].data = vec::VecStorage::Owned(data);
                         vec::sync_vec_header(ctx, idx);
                         return false;
                     }
                 }
-                ctx.vecs[idx].data = data;
+                ctx.vecs[idx].data = vec::VecStorage::Owned(data);
                 vec::sync_vec_header(ctx, idx);
             }
             slots[0] = new_h;
@@ -2740,13 +2743,18 @@ impl CompiledProgram {
                         if vm.elem_slots == elem_slots as usize && state_slots < ctx.arg_slots.len() {
                             let max_len = vm.max_len.unwrap_or_else(|| (len as usize).max(1));
                             let logical_cap = (capacity as usize).max(len as usize);
-                            if ctx.vecs.len() == 1 && ctx.vecs[0].elem_slots == vm.elem_slots {
+                            if ctx.vecs.len() == 1
+                                && ctx.vecs[0].elem_slots == vm.elem_slots
+                                && !ctx.vecs[0].data.is_shared()
+                            {
                                 let v = &mut ctx.vecs[0];
-                                let need_bytes = pwords.len().max(v.data.capacity()).saturating_mul(8);
+                                let need_bytes = pwords.len().max(v.data.owned_capacity()).saturating_mul(8);
                                 if ctx.heap_bytes.saturating_add(need_bytes) <= ctx.max_memory_bytes {
                                     ctx.heap_bytes = ctx.heap_bytes.saturating_add(need_bytes);
-                                    v.data.clear();
-                                    v.data.extend_from_slice(pwords);
+                                    if let Some(buf) = v.data.as_owned_mut() {
+                                        buf.clear();
+                                        buf.extend_from_slice(pwords);
+                                    }
                                     v.max_len = max_len;
                                     v.capacity = logical_cap;
                                     vec::sync_vec_header(&mut ctx, 0);
@@ -2776,7 +2784,7 @@ impl CompiledProgram {
                                             elem_shape_id,
                                             max_len,
                                             capacity: logical_cap,
-                                            data,
+                                            data: vec::VecStorage::Owned(data),
                                         },
                                     );
                                     ctx.arg_slots[state_slots] = id;
@@ -3439,7 +3447,7 @@ impl CompiledProgram {
                             elem_shape_id,
                             max_len,
                             capacity: logical_cap,
-                            data,
+                            data: vec::VecStorage::Owned(data),
                         },
                     );
                     encoded.push(id);
@@ -3682,7 +3690,7 @@ fn encode_entry_value(
                     elem_shape_id,
                     max_len,
                     capacity: logical_cap,
-                    data,
+                    data: vec::VecStorage::Owned(data),
                 },
             );
             out.push(id);
@@ -3700,7 +3708,7 @@ fn encode_entry_value(
                     elem_shape_id,
                     max_len,
                     capacity: elements.len(),
-                    data,
+                    data: vec::VecStorage::Owned(data),
                 },
             );
             out.push(id);

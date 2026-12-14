@@ -674,7 +674,7 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
             let mut freed_vec_bytes = 0usize;
             for v in &ctx.vecs[saved_vec_len..] {
                 freed_vec_bytes = freed_vec_bytes
-                    .saturating_add(v.data.capacity().saturating_mul(size_of::<u64>()));
+                    .saturating_add(v.data.owned_capacity().saturating_mul(size_of::<u64>()));
             }
             ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_vec_bytes);
             ctx.vecs.truncate(saved_vec_len);
