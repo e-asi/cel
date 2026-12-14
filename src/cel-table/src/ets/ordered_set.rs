@@ -1028,12 +1028,7 @@ impl EtsOrderedSet {
         filter: &RowFilter,
         updates: &[(usize, CellValue)],
     ) -> Result<usize, EtsError> {
-        for &(col, _) in updates {
-            if self.schema.is_key_col(col) {
-                return Err(EtsError::ImmutableKeyColumn(col));
-            }
-            let _ = self.schema.col_desc(col)?;
-        }
+        self.schema.validate_updates(updates)?;
         let mut replaced = 0usize;
         let dir = self.partitions.read();
         for part in dir.iter() {

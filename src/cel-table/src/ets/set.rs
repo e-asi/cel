@@ -1107,12 +1107,7 @@ impl EtsSet {
         filter: &RowFilter,
         updates: &[(usize, CellValue)],
     ) -> Result<usize, EtsError> {
-        for &(col, _) in updates {
-            if self.schema.is_key_col(col) {
-                return Err(EtsError::ImmutableKeyColumn(col));
-            }
-            let _ = self.schema.col_desc(col)?;
-        }
+        self.schema.validate_updates(updates)?;
         let mut replaced = 0usize;
         let schema = &self.schema;
         for s in self.shards.iter() {
@@ -1124,12 +1119,10 @@ impl EtsSet {
             for entry in shard.table.iter_mut() {
                 if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
                     let old_b = entry.row.approx_bytes() as u64;
-                    let mut staged = entry.row.to_payload();
                     for (col, val) in updates {
-                        staged.set_col(schema, *col, val.clone())?;
+                        entry.row.set_col(schema, *col, val.clone())?;
                     }
-                    let new_b = staged.approx_bytes() as u64;
-                    entry.row = StoredRow::from_payload(staged);
+                    let new_b = entry.row.approx_bytes() as u64;
                     if new_b >= old_b {
                         delta_add += new_b - old_b;
                     } else {

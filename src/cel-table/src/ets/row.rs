@@ -186,6 +186,22 @@ impl RowSchema {
         self.key_cols.contains(&col)
     }
 
+    /// Pre-validate every `(col, val)` update against this schema before acquiring shard locks.
+    pub fn validate_updates(&self, updates: &[(usize, CellValue)]) -> Result<(), EtsError> {
+        for (col, val) in updates {
+            if self.is_key_col(*col) {
+                return Err(EtsError::ImmutableKeyColumn(*col));
+            }
+            let desc = self.col_desc(*col)?;
+            match (desc.slot, val) {
+                (ColSlot::Fixed { .. }, CellValue::Scalar(_))
+                | (ColSlot::Var { .. }, CellValue::Bytes(_)) => {}
+                _ => return Err(EtsError::TypeMismatch { col: *col }),
+            }
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn col_desc(&self, col: usize) -> Result<ColDesc, EtsError> {
         self.cols.get(col).copied().ok_or(EtsError::InvalidColumn(col))

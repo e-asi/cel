@@ -575,6 +575,35 @@ fn select_replace_prevalidates_type_before_mutating() {
 }
 
 #[test]
+fn select_replace_mixed_valid_and_invalid_updates_are_atomic() {
+    let schema = Arc::new(RowSchema::new(
+        &[
+            ColType::Fixed(ScalarKind::U64),
+            ColType::Fixed(ScalarKind::I64),
+            ColType::Var(VarKind::String),
+        ],
+        0,
+    ));
+    let set = EtsSet::new(Arc::clone(&schema));
+    let oset = EtsOrderedSet::new(Arc::clone(&schema));
+    for k in 1u64..=4 {
+        let row = RowPayload::build(&schema, &[k, k], &[SmallBytes::from_slice(b"init")]).unwrap();
+        set.insert(row.clone());
+        oset.insert(row);
+    }
+    let mixed = vec![(1usize, CellValue::Scalar(999)), (2usize, CellValue::Scalar(777))];
+    assert!(matches!(set.select_replace(&RowFilter::True, &mixed), Err(EtsError::TypeMismatch { col: 2 })));
+    assert!(matches!(oset.select_replace(&RowFilter::True, &mixed), Err(EtsError::TypeMismatch { col: 2 })));
+    let no_match = RowFilter::ColScalar { col: 0, op: CmpOp::Eq, value: 999_999 };
+    assert!(matches!(set.select_replace(&no_match, &mixed), Err(EtsError::TypeMismatch { col: 2 })));
+    assert!(matches!(oset.select_replace(&no_match, &mixed), Err(EtsError::TypeMismatch { col: 2 })));
+    for k in 1u64..=4 {
+        assert_eq!(set.lookup(KeyRef::U64(k)).unwrap().unwrap().fixed_at(1), k);
+        assert_eq!(oset.lookup(KeyRef::U64(k)).unwrap().fixed_at(1), k);
+    }
+}
+
+#[test]
 fn f64_filter_canonicalizes_negative_zero() {
     let schema = Arc::new(RowSchema::new(&[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::F64)], 0));
     let set = EtsSet::new(Arc::clone(&schema));
