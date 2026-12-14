@@ -766,7 +766,6 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                                         ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
                                         if let Some(v) = ctx.vecs.pop() {
                                             ctx.vec_headers.pop();
-                                            ctx.vec_caps.pop();
                                             if let super::vec::VecStorage::Owned(mut data) = v.data {
                                                 let bytes = data.capacity().saturating_mul(8);
                                                 ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
@@ -866,7 +865,6 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                     ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
                     if let Some(v) = ctx.vecs.pop() {
                         ctx.vec_headers.pop();
-                        ctx.vec_caps.pop();
                         if let super::vec::VecStorage::Owned(mut data) = v.data {
                             let bytes = data.capacity().saturating_mul(8);
                             ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
@@ -2974,10 +2972,22 @@ pub(super) extern "C" fn jit_table_get_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_get_host_slow(ctx, id, key, ordered);
     };
-    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
-        return write_closed_handle_err(ctx);
+    let res = if let Some(slot) = ctx.cached_table.as_ref().filter(|s| s.id == id && !s.is_closed()) {
+        crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key)
+    } else if ctx.cached_table_id != id {
+        ctx.cached_table_id = id;
+        let Some(r) = reg.with_table_slot(id, |slot| {
+            crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key)
+        }) else {
+            return write_closed_handle_err(ctx);
+        };
+        r
+    } else {
+        let Some(slot) = resolve_table_slot_cold(ctx, reg, id) else {
+            return write_closed_handle_err(ctx);
+        };
+        crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key)
     };
-    let res = crate::concurrent::Registry::table_get_on_slot(slot, owner, ordered, key);
     write_result_opt_small_bytes_unmetered(ctx, res)
 }
 
@@ -3017,11 +3027,23 @@ pub(super) extern "C" fn jit_table_put_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_put_host_slow(ctx, id, key, val, ordered, if_absent);
     };
-    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
-        return write_closed_handle_err(ctx);
-    };
-    let res = crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
-        .map(u64::from);
+    let res = if let Some(slot) = ctx.cached_table.as_ref().filter(|s| s.id == id && !s.is_closed()) {
+        crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
+    } else if ctx.cached_table_id != id {
+        ctx.cached_table_id = id;
+        let Some(r) = reg.with_table_slot(id, |slot| {
+            crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
+        }) else {
+            return write_closed_handle_err(ctx);
+        };
+        r
+    } else {
+        let Some(slot) = resolve_table_slot_cold(ctx, reg, id) else {
+            return write_closed_handle_err(ctx);
+        };
+        crate::concurrent::Registry::table_put_on_slot(slot, owner, ordered, key, val, if_absent)
+    }
+    .map(u64::from);
     write_result_u64_unmetered(ctx, res)
 }
 
@@ -3462,10 +3484,22 @@ pub(super) extern "C" fn jit_table_get_len_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_get_len_host_slow(ctx, id, key, ordered);
     };
-    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
-        return write_closed_handle_err(ctx);
+    let res = if let Some(slot) = ctx.cached_table.as_ref().filter(|s| s.id == id && !s.is_closed()) {
+        crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key)
+    } else if ctx.cached_table_id != id {
+        ctx.cached_table_id = id;
+        let Some(r) = reg.with_table_slot(id, |slot| {
+            crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key)
+        }) else {
+            return write_closed_handle_err(ctx);
+        };
+        r
+    } else {
+        let Some(slot) = resolve_table_slot_cold(ctx, reg, id) else {
+            return write_closed_handle_err(ctx);
+        };
+        crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key)
     };
-    let res = crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key);
     write_result_opt_scalar_unmetered(ctx, res)
 }
 
@@ -3510,10 +3544,22 @@ pub(super) extern "C" fn jit_table_get_u64_bytes(
     let Some((owner, reg)) = ctx.table_registry else {
         return jit_table_get_u64_host_slow(ctx, id, key, ordered, little);
     };
-    let Some(slot) = resolve_table_slot(ctx, reg, id) else {
-        return write_closed_handle_err(ctx);
+    let res = if let Some(slot) = ctx.cached_table.as_ref().filter(|s| s.id == id && !s.is_closed()) {
+        crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little)
+    } else if ctx.cached_table_id != id {
+        ctx.cached_table_id = id;
+        let Some(r) = reg.with_table_slot(id, |slot| {
+            crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little)
+        }) else {
+            return write_closed_handle_err(ctx);
+        };
+        r
+    } else {
+        let Some(slot) = resolve_table_slot_cold(ctx, reg, id) else {
+            return write_closed_handle_err(ctx);
+        };
+        crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little)
     };
-    let res = crate::concurrent::Registry::table_get_u64_on_slot(slot, owner, ordered, key, little);
     write_result_opt_u64_unmetered(ctx, res)
 }
 

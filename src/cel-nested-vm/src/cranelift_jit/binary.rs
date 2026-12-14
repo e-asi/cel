@@ -679,7 +679,6 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
             ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_vec_bytes);
             ctx.vecs.truncate(saved_vec_len);
             ctx.vec_headers.truncate(saved_vec_len);
-            ctx.vec_caps.truncate(saved_vec_len);
             if ctx.scratch_vec_handle != u64::MAX && (ctx.scratch_vec_handle as usize) >= saved_vec_len {
                 ctx.scratch_vec_handle = u64::MAX;
             }
