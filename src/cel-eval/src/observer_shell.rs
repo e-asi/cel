@@ -56,7 +56,12 @@ impl WebShell {
         let session = self.session.as_mut().expect("session initialized");
         let (execution, raw) = session.submit_with_shape(source.trim()).map_err(diagnostic)?;
         let outcome = execution.outcome;
-        self.fuel = self.fuel.saturating_add(outcome.stats.fuel_used);
+        let fuel_charge = if outcome.error.is_some() {
+            outcome.stats.fuel_used.min(SESSION_FUEL / 4)
+        } else {
+            outcome.stats.fuel_used
+        };
+        self.fuel = self.fuel.saturating_add(fuel_charge);
         if let Some(error) = outcome.error { return Err(format!("{}: {error}", error.code())); }
         let mut output = String::from_utf8_lossy(&outcome.output).into_owned();
         if output.len() > DISPLAY_BYTES { return Ok("[output exceeds the display limit]".into()); }

@@ -472,10 +472,19 @@ pub(super) fn sync_binary_len(ctx: &mut JitContext, idx: usize) {
     let hdr_len = ctx.binary_headers[idx].len as usize;
     if let Some(CowBinary::Shared { data, start, end }) = ctx.binaries.get_mut(idx) {
         if *start == 0 && *end != hdr_len {
+            if data.strong_count() != 1 || data.is_pinned() {
+                debug_assert!(false, "sync_binary_len called on shared or pinned binary");
+                ctx.fault = FAULT_INVALID_VALUE;
+                return;
+            }
             let vec = unsafe { &mut *data.get() };
             debug_assert!(hdr_len <= vec.capacity());
-            unsafe { vec.set_len(hdr_len); }
-            *end = hdr_len;
+            if hdr_len <= vec.capacity() {
+                unsafe { vec.set_len(hdr_len); }
+                *end = hdr_len;
+            } else {
+                ctx.fault = FAULT_INVALID_VALUE;
+            }
         }
     }
 }

@@ -76,10 +76,19 @@ fn sync_logical_cap(mut cap: usize, len: usize, max_len: usize) -> usize {
 pub(super) fn sync_vec_len(ctx: &mut JitContext, idx: usize) {
     if let (Some(v), Some(h)) = (ctx.vecs.get_mut(idx), ctx.vec_headers.get(idx)) {
         let len = h.len as usize;
-        let target = len * v.elem_slots;
+        let Some(target) = len.checked_mul(v.elem_slots) else {
+            debug_assert!(false, "sync_vec_len overflow");
+            ctx.fault = FAULT_INVALID_VALUE;
+            return;
+        };
         if v.data.len() != target {
             debug_assert!(target <= v.data.capacity());
-            unsafe { v.data.set_len(target); }
+            if target <= v.data.capacity() {
+                unsafe { v.data.set_len(target); }
+            } else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return;
+            }
         }
         if len > v.capacity {
             v.capacity = sync_logical_cap(v.capacity, len, v.max_len);
@@ -89,16 +98,29 @@ pub(super) fn sync_vec_len(ctx: &mut JitContext, idx: usize) {
 
 #[inline]
 pub(super) fn sync_all_vec_lens(ctx: &mut JitContext) {
+    let mut invalid = false;
     for (v, h) in ctx.vecs.iter_mut().zip(ctx.vec_headers.iter()) {
         let len = h.len as usize;
-        let target = len * v.elem_slots;
+        let Some(target) = len.checked_mul(v.elem_slots) else {
+            debug_assert!(false, "sync_all_vec_lens overflow");
+            invalid = true;
+            continue;
+        };
         if v.data.len() != target {
             debug_assert!(target <= v.data.capacity());
-            unsafe { v.data.set_len(target); }
+            if target <= v.data.capacity() {
+                unsafe { v.data.set_len(target); }
+            } else {
+                invalid = true;
+                continue;
+            }
         }
         if len > v.capacity {
             v.capacity = sync_logical_cap(v.capacity, len, v.max_len);
         }
+    }
+    if invalid {
+        ctx.fault = FAULT_INVALID_VALUE;
     }
 }
 
