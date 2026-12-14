@@ -74,7 +74,10 @@ impl Config{
   }else if let Some(variable)=&self.cookie_env{
    // Do not put credential bytes in errors, Debug values or node events.
    let mut secret=std::env::var(variable).map_err(|_|format!("cookie environment variable {variable} is missing or not UTF-8"))?.into_bytes();
-   let cookie=Cookie::new(&secret);secret.fill(0);let cookie=cookie.map_err(|_|"cookie must contain 16..=512 bytes")?;
+   let cookie=Cookie::new(&secret);
+   for byte in &mut secret{unsafe{std::ptr::write_volatile(byte,0);}}
+   std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+   let cookie=cookie.map_err(|_|"cookie must contain 16..=512 bytes")?;
    ManagerConfig::shared_secret(identity.clone(),cookie,self.listen).map_err(|e|e.to_string())?
   }else{ManagerConfig::local_dev(identity.clone()).map_err(|e|e.to_string())?};
   config.listen=self.listen;config.advertise=self.advertise;

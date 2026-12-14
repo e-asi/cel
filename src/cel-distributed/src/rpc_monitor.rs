@@ -73,7 +73,7 @@ fn cancel(weak:&Weak<Shared>,reference:Reference,slot:&Arc<Slot>){
   if local.packet.is_none()||local.remote_done||local.cleanup_done||(!local.sent&&!local.writing){book.local.remove(&reference);}
   peer
  };
- if let Some(peer)=shared.peers.get(&peer){peer.changed.notify_all();}
+ if let Some(peer)=shared.peers.get(&peer){let _guard=lock(&peer.state);peer.changed.notify_all();}
 }
 impl Handle{
  pub fn monitor_stats(&self)->MonitorStats{let book=lock(&self.shared.monitors);MonitorStats{local:book.local.len(),remote:book.remote.len()}}
@@ -116,7 +116,7 @@ impl Handle{
   let mut book=lock(&self.shared.monitors);
   for remote in book.remote.values_mut().filter(|remote|remote.packet.route==export.binding.address){remote.down=Some(reason);remote.ack_pending=false;}
   book.remote.retain(|_,remote|!(remote.packet.route==export.binding.address&&remote.ended));
-  drop(book);drop(exports);for peer in self.shared.peers.values(){peer.changed.notify_all();}
+  drop(book);drop(exports);for peer in self.shared.peers.values(){let _guard=lock(&peer.state);peer.changed.notify_all();}
  }
  /// Bound the graceful attempt to send already queued DOWN controls. A
  /// successful flush is a local write proof, never a remote receipt.

@@ -8,7 +8,7 @@ struct Member{identity:NodeIdentity,scope:String,last:Option<Reply>,pending:Opti
 pub struct Coordinator{node:Handle,transaction:Reference,release:[u8;32],members:Vec<Member>,phase:CoordinatorPhase,commit_decided:bool,deadline:Instant,timeout:Duration,drain_ms:u32}
 impl Coordinator{
  pub fn new(node:Handle,participants:Vec<(NodeName,String)>,release:[u8;32],drain:Duration,request_timeout:Duration)->Result<Self,Error>{
-  if participants.is_empty()||release==[0;32]||drain<Duration::from_millis(1)||request_timeout<Duration::from_millis(1){return Err(Error::Limit);}
+  if participants.is_empty()||release==[0;32]||drain<Duration::from_millis(1)||drain>Duration::from_secs(60)||request_timeout<Duration::from_millis(1)||request_timeout>Duration::from_secs(60){return Err(Error::Limit);}
   let mut seen=BTreeSet::new();let mut members=vec![];
   for(peer,scope)in participants{
    if !seen.insert((peer.clone(),scope.clone()))||scope.is_empty(){return Err(Error::Protocol);}

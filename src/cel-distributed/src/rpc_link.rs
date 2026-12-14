@@ -48,6 +48,6 @@ impl Monitor{
    if local.remote_done||local.cleanup_done{return Ok(());}
    local.exit=Some(reason);local.cancelled=true;local.peer.name.clone()
   };
-  if let Some(peer)=shared.peers.get(&name){peer.changed.notify_all();}Ok(())
+  if let Some(peer)=shared.peers.get(&name){let _guard=lock(&peer.state);peer.changed.notify_all();}Ok(())
  }
 }

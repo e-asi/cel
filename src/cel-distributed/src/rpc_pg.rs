@@ -78,6 +78,9 @@ pub(super) fn is_directory(packet: &Packet, node: &NodeIdentity) -> bool {
 impl Handle {
     /// The scheduler calls this only after committing a local join or leave.
     pub fn pg_publish(&self, scope: &str, group: &str, pid: u64, join: bool, count: u64) {
+        if count == 0 {
+            return;
+        }
         let mut source = lock(&self.shared.pg);
         // Bound retained change records across all scopes on this node.
         if source.history_order.len() == JOURNAL {
@@ -90,7 +93,8 @@ impl Handle {
         let published = source.scopes.entry(scope.to_owned()).or_default();
         let key = (group.to_owned(), pid);
         if join {
-            *published.rows.entry(key).or_default() += count;
+            let entry = published.rows.entry(key).or_default();
+            *entry = entry.saturating_add(count);
         } else if let Some(current) = published.rows.get_mut(&key) {
             *current = current.saturating_sub(count);
             if *current == 0 {
@@ -99,7 +103,7 @@ impl Handle {
         } else {
             return;
         }
-        published.revision += 1;
+        published.revision = published.revision.saturating_add(1);
         published.history.push_back(Change {
             group: group.into(),
             pid,
@@ -271,6 +275,7 @@ impl Replica {
                     self.cursor = Cursor::Snapshot(revision, last.ok_or(Error::Protocol)?);
                 } else {
                     let rows = std::mem::take(&mut self.snapshot);
+                    self.snapshot_total = 0;
                     self.replace(node, rows, events);
                     self.cursor = Cursor::Since(revision);
                 }
@@ -288,6 +293,7 @@ impl Replica {
                 // Only the touched keys (at most PAGE) require temporary state.
                 let mut staged = BTreeMap::new();
                 let mut total = self.total;
+                let mut live_len = self.rows.len();
                 for c in &changes {
                     let key = (c.group.clone(), c.pid);
                     let before = staged
@@ -307,6 +313,14 @@ impl Replica {
                         .ok_or(Error::Limit)?;
                     if c.count == 0 || c.group.len() > 1024 {
                         return Err(Error::Limit);
+                    }
+                    if before == 0 && after > 0 {
+                        live_len += 1;
+                        if live_len > 1_048_576 {
+                            return Err(Error::Limit);
+                        }
+                    } else if before > 0 && after == 0 {
+                        live_len = live_len.saturating_sub(1);
                     }
                     staged.insert(key, after);
                 }
@@ -383,6 +397,7 @@ impl Reader {
                     Err(_) => {
                         view.cursor = Cursor::Initial;
                         view.snapshot.clear();
+                        view.snapshot_total = 0;
                         view.next = now + Duration::from_millis(250);
                     }
                 }

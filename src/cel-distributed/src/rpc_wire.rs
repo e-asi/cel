@@ -24,7 +24,7 @@ pub(super) fn valid(packet:&Packet)->Result<(),Error>{
  if packet.actor==CONTROL_TYPE{
   let common=packet.version==1&&packet.directory==[0;32]&&packet.handler==0&&packet.route.slot==0&&packet.route.generation==1;
   let valid=match packet.kind{
-   Kind::Release=>valid_name(&packet.name)&&packet.ttl>0&&crate::release::Command::decode(&packet.body).is_ok(),
+   Kind::Release=>valid_name(&packet.name)&&packet.ttl>0&&packet.ttl<=60_000&&crate::release::Command::decode(&packet.body).is_ok(),
    Kind::Released=>packet.name.is_empty()&&packet.ttl==0&&crate::release::Reply::decode(&packet.body).is_ok(),
    Kind::Error=>packet.name.is_empty()&&packet.ttl==0&&packet.body.len()<=MAX_REJECTION&&std::str::from_utf8(&packet.body).is_ok(),_=>false,
   };return if common&&valid{Ok(())}else{Err(Error::Protocol)};

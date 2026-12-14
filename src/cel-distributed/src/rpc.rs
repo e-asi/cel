@@ -222,7 +222,6 @@ impl ExportTable{
  }
  fn clear(&mut self){self.by_name.clear();self.by_addr.clear();}
  fn values(&self)->std::collections::btree_map::Values<'_,String,Export>{self.by_name.values()}
- fn iter(&self)->std::collections::btree_map::Iter<'_,String,Export>{self.by_name.iter()}
 }
 struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:std::sync::RwLock<ExportTable>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
@@ -453,7 +452,7 @@ impl ReceiveShard{
  /// receive credit until it is replied to or dropped.
  /// Cooperative single-peer endpoints return one request at a time.
  pub fn receive_batch_timeout(&self,timeout:Duration,output:&mut Vec<Incoming>,limit:usize)->Result<usize,Error>{
-  if limit==0{return Err(Error::Limit);}
+  if limit==0||limit>CAPACITY||timeout>Duration::from_secs(60){return Err(Error::Limit);}
   output.clear();
   // Keep cooperative socket polling on the single-peer path.
   if limit==1||self.handle.shared.drivers[0].eligible{

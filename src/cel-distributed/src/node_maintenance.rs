@@ -46,7 +46,7 @@ impl Maintenance{
  pub fn set_cookie(&self,cookie:Cookie)->Result<(),String>{
   let (applied,ack)=mpsc::sync_channel(1);
   self.cookies.send(CookieUpdate{cookie,applied}).map_err(|_|"node maintenance has stopped")?;
-  self.shared.wake.notify_all();
+  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
   ack.recv().map_err(|_|"node maintenance has stopped".into())
  }
  pub fn info(&self)->RegistrationInfo{
@@ -56,7 +56,8 @@ impl Maintenance{
  }
  pub fn observer(&self)->RegistrationObserver{RegistrationObserver{shared:Arc::clone(&self.shared)}}
  pub fn shutdown(&mut self){
-  self.shared.stop.store(true,Ordering::Release);self.shared.wake.notify_all();
+  self.shared.stop.store(true,Ordering::Release);
+  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
   if let Some(thread)=self.thread.take(){if thread.thread().id()!=thread::current().id(){let _=thread.join();}}
  }
 }

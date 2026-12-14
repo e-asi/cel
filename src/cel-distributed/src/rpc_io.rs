@@ -89,12 +89,16 @@ fn control_ref()->Result<Reference,Error>{Reference::fresh().map_err(|_|Error::L
 pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Write>,controls:Receiver<health::Control>){
  let peer=&shared.peers[&name];let mut jobs:[VecDeque<Write>;2]=[VecDeque::new(),VecDeque::new()];let mut pending_control=None;let mut reply_burst=0usize;
  let mut receipt=crate::transport::receipt::Receipt::new();let mut initial_credit_session=0u64;
+ let mut next_expiry:Option<Instant>=None;
  while !shared.closed.load(Ordering::Acquire){
   // An inbound-only peer has no local Pending entries to expire.
-  if peer.active.load(Ordering::Acquire)!=0{expire(&shared,&name);}
+  if peer.active.load(Ordering::Acquire)!=0&&next_expiry.is_none_or(|at|Instant::now()>=at){
+   expire(&shared,&name);
+   next_expiry=None;
+  }
   // Separate FIFO lanes preserve call order while replies can bypass a
   // request whose independent window is exhausted. No batching linger.
-  for _ in 0..CAPACITY+64{match receiver.try_recv(){Ok(job)=>jobs[usize::from(job.reference.is_none())].push_back(job),Err(_)=>break}}
+  for _ in 0..CAPACITY+64{match receiver.try_recv(){Ok(job)=>{if job.reference.is_some(){next_expiry=None;}jobs[usize::from(job.reference.is_none())].push_back(job);},Err(_)=>break}}
   let(lease,live)={let state=lock(&peer.state);(Arc::clone(&state.lease),state.health.down.is_none()&&state.lease.is_open())};
   let session=lease.connection_id();
   for lane in &mut jobs{
@@ -184,8 +188,10 @@ pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Wri
    }
    continue;
   }
-  let next=if peer.active.load(Ordering::Acquire)==0{None}else{
-   shared.waiting.min_deadline_for_peer(&name)
+  let next=if peer.active.load(Ordering::Acquire)==0{next_expiry=None;None}else{
+   let earliest=shared.waiting.min_deadline_for_peer(&name);
+   next_expiry=earliest;
+   earliest
   };
   let mut state=lock(&peer.state);
   if shared.closed.load(Ordering::Acquire)||state.lease.connection_id()!=session||state.health.down.is_some()||state.credit.needs_announce()||state.responses.needs_announce()||monitor::has_work(&shared,&name,session){continue;}

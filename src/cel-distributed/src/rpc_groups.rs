@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::HashSet;
 
+const MAX_GROUP_MEMBERS:usize=128;
+
 #[derive(Default)]
 pub(super) struct Book{members:BTreeMap<String,HashSet<RemoteActor>>}
 pub(super) fn forget(shared:&Shared,address:RemoteActor){let mut book=lock(&shared.groups);book.members.retain(|_,members|{members.remove(&address);!members.is_empty()});}
@@ -17,12 +19,14 @@ fn mutate(shared:&Shared,name:&str,binding:&Binding,join:bool)->Result<bool,Erro
  }
  if let Some(members)=book.members.get(name){
   if members.contains(&binding.address){return Ok(false);}
+  if members.len()>=MAX_GROUP_MEMBERS{return Err(Error::Full);}
  }
  book.members.entry(name.into()).or_default().insert(binding.address);Ok(true)
 }
 fn snapshot(shared:&Shared,name:&str,actor:u128,version:u32,directory:[u8;32])->Vec<Binding>{
  let exports=read_lock(&shared.exports);let book=lock(&shared.groups);let Some(members)=book.members.get(name)else{return vec![]};
- let mut found=exports.values().filter(|export|members.contains(&export.binding.address)&&export.binding.actor_type==actor&&export.binding.version==version&&export.binding.directory==directory)
+ let mut found=members.iter().filter_map(|addr|exports.get_by_addr(addr))
+  .filter(|export|export.binding.actor_type==actor&&export.binding.version==version&&export.binding.directory==directory)
   .map(|export|export.binding.clone()).collect::<Vec<_>>();found.sort_by_key(|binding|(binding.address.slot,binding.address.generation));found
 }
 impl Handle{
@@ -44,9 +48,14 @@ pub(super) fn receive(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:Pack
  let mut response=packet.header();response.ttl=0;
  if packet.kind==Kind::GroupQuery{
   if packet.route!=control(&shared.local){return Err(Error::Protocol);}
-  let members=snapshot(shared,&packet.name,packet.actor,packet.version,packet.directory);response.kind=Kind::GroupMembers;
-  response.body.extend_from_slice(&(members.len() as u16).to_le_bytes());
-  for member in members{response.body.extend_from_slice(&member.address.slot.to_le_bytes());response.body.extend_from_slice(&member.address.generation.to_le_bytes());}
+  let members=snapshot(shared,&packet.name,packet.actor,packet.version,packet.directory);
+  if members.len()>MAX_GROUP_MEMBERS||u16::try_from(members.len()).is_err(){
+   response.kind=Kind::Error;response.body=b"group exceeds wire limit".to_vec();
+  }else{
+   response.kind=Kind::GroupMembers;
+   response.body.extend_from_slice(&(members.len() as u16).to_le_bytes());
+   for member in members{response.body.extend_from_slice(&member.address.slot.to_le_bytes());response.body.extend_from_slice(&member.address.generation.to_le_bytes());}
+  }
  }else{
   let binding=Binding{peer:shared.local.name.clone(),connection_id:0,address:packet.route,actor_type:packet.actor,version:packet.version,directory:packet.directory};
   let changed=if packet.name.starts_with("$spawn:"){Err(Error::Protocol)}else{mutate(shared,&packet.name,&binding,packet.kind==Kind::GroupJoin)};

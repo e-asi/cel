@@ -125,11 +125,6 @@ impl Handle {
             .and_then(|()| stream.set_write_timeout(None))
             .and_then(|()| stream.set_nonblocking(true))
             .map_err(|e| support::io_error(e, Operation::Configure, 0))?;
-        *relay = Some(Relay {
-            handle: self.clone(),
-            id,
-            pending: Arc::new(AtomicUsize::new(0)),
-        });
         if self
             .control
             .sender
@@ -142,6 +137,11 @@ impl Handle {
         {
             return connection.fail(TransportError::Backpressure(Backpressure::Allocation));
         }
+        *relay = Some(Relay {
+            handle: self.clone(),
+            id,
+            pending: Arc::new(AtomicUsize::new(0)),
+        });
         self.wake();
         Ok(())
     }

@@ -30,9 +30,11 @@ impl Handle{
   let mut seen=std::collections::HashSet::new();let mut names=vec![];
   for update in &updates{
    if !required.contains(&update.owner)||update.version<=update.expected.version||update.handlers.is_empty()||update.handlers.contains(&0)||!seen.insert(update.expected.address){return Err(ExportUpdateError::Directory(Error::Schema));}
-   let(name,export)=exports.iter().find(|(_,export)|export.binding==update.expected).ok_or(ExportUpdateError::Directory(Error::StaleBinding))?;
+   let name=exports.name_by_addr(&update.expected.address).cloned().ok_or(ExportUpdateError::Directory(Error::StaleBinding))?;
+   let export=exports.get(&name).ok_or(ExportUpdateError::Directory(Error::StaleBinding))?;
+   if export.binding!=update.expected{return Err(ExportUpdateError::Directory(Error::StaleBinding));}
    if export.owner!=Some(update.owner)||export.handlers!=update.handlers{return Err(ExportUpdateError::Directory(Error::Schema));}
-   names.push(name.clone());
+   names.push(name);
   }
   if exports.values().any(|export|export.owner.is_some_and(|owner|required.contains(&owner))&&!seen.contains(&export.binding.address)){return Err(ExportUpdateError::Directory(Error::Schema));}
   let mut bindings=Vec::with_capacity(updates.len());
