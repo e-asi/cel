@@ -107,9 +107,12 @@ fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)
  for name in &external{
   if *name==entry||crate::builtins::is_builtin(name)||!source.get(name).is_some_and(|function|function.is_async){return fail("external async names must name declared non-entry async functions");}
  }
+ let builtin_program=prepare_owned_program(program)?;
+ let fn_map=builtin_program.items.iter().filter_map(|item|if let Item::Function(f)=item{Some((f.name.as_str(),f))}else{None}).collect::<HashMap<_,_>>();
+ if fn_map.keys().any(|name|name.starts_with(PREFIX)){return fail("reserved Owned async function prefix");}
  let mut queue=VecDeque::from([entry.to_owned()]);let mut selected=HashSet::from([entry.to_owned()]);let mut functions=BTreeMap::new();
  while let Some(name)=queue.pop_front(){
-  let plan=lower_function(program,&name,managed)?;
+  let plan=lower_prepared_function(&builtin_program,&fn_map,&name,managed)?;
   for segment in plan.segments(){
    if let SegmentExit::Await{callee,..}=&segment.exit{
     if crate::builtins::is_builtin(callee)||crate::builtins::is_local_actor(callee)||external.contains(callee.as_str()){continue;}
@@ -330,31 +333,37 @@ pub(super) fn compile_segments(
 /// Lower an already concrete program. Await callees must have declared exact
 /// signatures; the host receives an intent and supplies the typed reply. This
 /// function never invokes a callee or automatically retries an effect.
-pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{lower_function(program,function,false)}
-fn lower_function(program:&Program,function:&str,managed:bool)->Result<OwnedPlan>{
+pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
  if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
- let builtin_program=crate::builtins::inject(program)?;
- let program=&builtin_program;
- if !program.imports.is_empty(){return fail("link Owned async project imports before lowering");}
- let mut diagnostics=celc_hir::check_owned_async_vm(program).into_iter().map(|e|e.message).collect::<Vec<_>>();
- diagnostics.extend(celc_effects::check_owned_async_vm(program).into_iter().map(|e|e.message));
- diagnostics.extend(celc_ownership::check(program).into_iter().map(|e|e.message));
- if !diagnostics.is_empty(){return fail(diagnostics.join("; "));}
- let functions=program.items.iter().filter_map(|item|if let Item::Function(f)=item{Some((f.name.as_str(),f))}else{None}).collect::<HashMap<_,_>>();
- let source=functions.get(function).copied().ok_or_else(||Error(format!("unknown Owned async function {function}")))?;
+ let builtin_program=prepare_owned_program(program)?;
+ let functions=builtin_program.items.iter().filter_map(|item|if let Item::Function(f)=item{Some((f.name.as_str(),f))}else{None}).collect::<HashMap<_,_>>();
  if functions.keys().any(|name|name.starts_with(PREFIX)){return fail("reserved Owned async function prefix");}
+ lower_prepared_function(&builtin_program,&functions,function,false)
+}
+fn prepare_owned_program(program:&Program)->Result<Program>{
+ let builtin_program=crate::builtins::inject(program)?;
+ if !builtin_program.imports.is_empty(){return fail("link Owned async project imports before lowering");}
+ let mut diagnostics=celc_hir::check_owned_async_vm(&builtin_program).into_iter().map(|e|e.message).collect::<Vec<_>>();
+ diagnostics.extend(celc_effects::check_owned_async_vm(&builtin_program).into_iter().map(|e|e.message));
+ diagnostics.extend(celc_ownership::check(&builtin_program).into_iter().map(|e|e.message));
+ if !diagnostics.is_empty(){return fail(diagnostics.join("; "));}
+ Ok(builtin_program)
+}
+fn lower_prepared_function(program:&Program,functions:&HashMap<&str,&ast::Function>,function:&str,managed:bool)->Result<OwnedPlan>{
+ if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
+ let source=functions.get(function).copied().ok_or_else(||Error(format!("unknown Owned async function {function}")))?;
  if !source.is_async||!source.type_params.is_empty(){return fail("Owned async requires a concrete async function");}
  let inferred=celc_hir::infer_async_locals(program,function)
   .map_err(|errors|Error(errors.into_iter().map(|error|error.message).collect::<Vec<_>>().join("; ")))?;
  // Preserve validation on the source CFG, including reserved identifiers and
  // await budgets. A legal plan still runs if ordinary MIR cannot represent a region.
- let canonical=lower_validated(program,&inferred,&functions,false)?;
+ let canonical=lower_validated(program,&inferred,functions,false)?;
  if managed && canonical.segments.iter().any(|seg|matches!(&seg.exit,SegmentExit::Await{..})) {
   if let Some(rewritten)=table_points::rewrite(program,&inferred) {
    if let Some(source)=rewritten.items.iter().find_map(|item|match item{
     Item::Function(f) if f.name==function=>Some(f),_=>None,
    }){
-    if let Ok(inline)=lower_validated(&rewritten,source,&functions,true){return Ok(inline);}
+    if let Ok(inline)=lower_validated(&rewritten,source,functions,true){return Ok(inline);}
    }
   }
  }

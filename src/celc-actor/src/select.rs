@@ -94,6 +94,7 @@ impl Expansion{
    E::Array(values)=>E::Array(values.iter().map(|v|self.expression(v)).collect::<Result<_>>()?),
    E::Index{base,index}=>E::Index{base:Box::new(self.expression(base)?),index:Box::new(self.expression(index)?)},
    E::Slice{base,start,end}=>E::Slice{base:Box::new(self.expression(base)?),start:start.as_deref().map(|v|self.expression(v).map(Box::new)).transpose()?,end:end.as_deref().map(|v|self.expression(v).map(Box::new)).transpose()?},
+   E::Case{scrutinee,arms}=>E::Case{scrutinee:Box::new(self.expression(scrutinee)?),arms:arms.iter().map(|a|Ok(celc_parser::MatchArm{pattern:a.pattern.clone(),body:self.body(&a.body)?})).collect::<Result<_>>()?},
    other=>other.clone(),
   })
  }

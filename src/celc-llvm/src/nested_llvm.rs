@@ -290,7 +290,7 @@ fn borrows_until_return(f:&Function)->bool{
 pub(super) struct Writer{
  pub(super) lines:Vec<String>,next:usize,current_label:String,
  tails:HashMap<usize,String>,pub(super) recoverable:bool,
- allocas:Vec<String>,stack_bytes:usize,
+ pub(super) allocas:Vec<String>,stack_bytes:usize,
  literals:Vec<String>,literal_prefix:String,borrowed_text:HashSet<Reg>,
  ownership_helpers:Vec<(ValueShape,bool,String)>,ownership_helper_lines:usize,
  managed:Vec<(Reg,ValueShape,String)>,
@@ -1335,6 +1335,30 @@ impl Writer{
      let address=self.byte_pointer(&pointer,&offset.to_string());let selected=self.temp();
      self.line(format!("{selected} = load {}, ptr {address}, align 1",ty(child)?));
      self.manage_value(child,&selected,retain)?;
+    }
+   }
+   ValueShape::Array(child,len)=>{
+    if child.contains_heap()&&*len>0{
+     let stride=size(child)?;
+     let child_ty=ty(child)?;
+     let id=self.next;self.next+=1;
+     let idx_slot=format!("%managed_arr_i{id}");
+     self.allocas.push(format!("  {idx_slot} = alloca i64, align 8"));
+     self.line(format!("store i64 0, ptr {idx_slot}, align 8"));
+     self.line(format!("br label %managedarr{id}.head"));
+     self.label(format!("managedarr{id}.head"));
+     let idx=self.temp();self.line(format!("{idx} = load i64, ptr {idx_slot}, align 8"));
+     let cond=self.temp();self.line(format!("{cond} = icmp ult i64 {idx}, {len}"));
+     self.line(format!("br i1 {cond}, label %managedarr{id}.body, label %managedarr{id}.done"));
+     self.label(format!("managedarr{id}.body"));
+     let byte_off=self.temp();self.line(format!("{byte_off} = mul i64 {idx}, {stride}"));
+     let address=self.byte_pointer(&pointer,&byte_off);
+     let selected=self.temp();self.line(format!("{selected} = load {child_ty}, ptr {address}, align 1"));
+     self.manage_value(child,&selected,retain)?;
+     let next_idx=self.temp();self.line(format!("{next_idx} = add i64 {idx}, 1"));
+     self.line(format!("store i64 {next_idx}, ptr {idx_slot}, align 8"));
+     self.line(format!("br label %managedarr{id}.head"));
+     self.label(format!("managedarr{id}.done"));
     }
    }
    _=>return fail("unsupported managed aggregate layout"),
@@ -2553,13 +2577,34 @@ impl Writer{
   let entry=self.lines.iter().position(|line|line=="bb0:")
    .ok_or_else(||CodegenError("native function has no entry block".into()))?+1;
   self.lines.splice(entry..entry,self.allocas.iter().cloned());
-  let mut content=self.lines.join("\n");
-  for (block,tail) in &self.tails{
-   content=content.replace(&format!("__nested_tail_{block}__"),tail);
+  if !self.tails.is_empty(){
+   const MARKER:&str="__nested_tail_";
+   for line in &mut self.lines{
+    if !line.contains(MARKER){continue;}
+    let mut rebuilt=String::with_capacity(line.len());
+    let mut rest=line.as_str();
+    while let Some(pos)=rest.find(MARKER){
+     rebuilt.push_str(&rest[..pos]);
+     let after=&rest[pos+MARKER.len()..];
+     let Some(end)=after.find("__") else{
+      return fail("unresolved native nested phi predecessor label");
+     };
+     let block:usize=after[..end].parse()
+      .map_err(|_|CodegenError("unresolved native nested phi predecessor label".into()))?;
+     let Some(tail)=self.tails.get(&block) else{
+      return fail("unresolved native nested phi predecessor label");
+     };
+     rebuilt.push_str(tail);
+     rest=&after[end+2..];
+    }
+    rebuilt.push_str(rest);
+    *line=rebuilt;
+   }
   }
-  if content.contains("__nested_tail_"){
+  if self.lines.iter().any(|line|line.contains("__nested_tail_")){
    return fail("unresolved native nested phi predecessor label");
   }
+  let content=self.lines.join("\n");
   if self.lines.len()+self.ownership_helper_lines>MAX_NATIVE_IR_LINES{return fail("managed LLVM expansion budget exceeded");}
   Ok(if self.literals.is_empty(){content}else{format!("{}\n{content}",self.literals.join("\n"))})
  }
@@ -2723,21 +2768,43 @@ exit:
 @.cel.owned.end = internal global ptr null
 define internal ptr @.cel.owned.alloc(i64 %size) {
 entry:
+  %bad_size = icmp slt i64 %size, 0
+  br i1 %bad_size, label %oom, label %align
+align:
+  %padded = add i64 %size, 7
+  %aligned = and i64 %padded, -8
+  %overflow = icmp slt i64 %aligned, %size
+  br i1 %overflow, label %oom, label %check
+check:
   %cursor = load ptr, ptr @.cel.owned.cursor, align 8
   %end = load ptr, ptr @.cel.owned.end, align 8
-  %next = getelementptr i8, ptr %cursor, i64 %size
-  %fits = icmp ule ptr %next, %end
+  %has_slab = icmp ne ptr %cursor, null
+  br i1 %has_slab, label %try_bump, label %grow
+try_bump:
+  %c_int = ptrtoint ptr %cursor to i64
+  %e_int = ptrtoint ptr %end to i64
+  %avail = sub i64 %e_int, %c_int
+  %fits = icmp ule i64 %aligned, %avail
   br i1 %fits, label %bump, label %grow
 bump:
+  %next = getelementptr i8, ptr %cursor, i64 %aligned
   store ptr %next, ptr @.cel.owned.cursor, align 8
   ret ptr %cursor
 grow:
-  %block = call ptr @malloc(i64 1048576)
-  %bounded = getelementptr i8, ptr %block, i64 1048576
+  %big = icmp ugt i64 %aligned, 1048576
+  %chunk = select i1 %big, i64 %aligned, i64 1048576
+  %block = call ptr @malloc(i64 %chunk)
+  %is_null = icmp eq ptr %block, null
+  br i1 %is_null, label %oom, label %init
+init:
+  %bounded = getelementptr i8, ptr %block, i64 %chunk
   store ptr %bounded, ptr @.cel.owned.end, align 8
-  %used = getelementptr i8, ptr %block, i64 %size
+  %used = getelementptr i8, ptr %block, i64 %aligned
   store ptr %used, ptr @.cel.owned.cursor, align 8
   ret ptr %block
+oom:
+  call void @llvm.trap()
+  unreachable
 }
 "#.into());
  }
@@ -2859,12 +2926,34 @@ pub fn emit_owned_segments(functions:&[Function],entries:&[String])->Result<Stri
   let mut lines=vec![format!("define {}i32 @cel_native_segment_{index}(ptr %inputs, ptr %output, ptr %fuel) {{",if cfg!(windows){"dllexport "}else{""}.to_owned()),"entry:".into()];
   let mut args=Vec::new();
   for(i,shape)in function.signature.parameters.iter().enumerate(){let t=ty(shape)?;
-   lines.extend([format!("  %slot{i} = getelementptr ptr, ptr %inputs, i64 {i}"),format!("  %input{i} = load ptr, ptr %slot{i}, align 8"),format!("  %value{i} = load {t}, ptr %input{i}, align 1")]);args.push(format!("{t} %value{i}"));
+   lines.extend([format!("  %slot{i} = getelementptr ptr, ptr %inputs, i64 {i}"),format!("  %input{i} = load ptr, ptr %slot{i}, align 8")]);
+   if matches!(shape,ValueShape::Bool){
+    lines.extend([
+     format!("  %raw{i} = load i8, ptr %input{i}, align 1"),
+     format!("  %valid_bool{i} = icmp ule i8 %raw{i}, 1"),
+     format!("  br i1 %valid_bool{i}, label %bool_ok{i}, label %failure"),
+     format!("bool_ok{i}:"),
+     format!("  %value{i} = trunc i8 %raw{i} to i1"),
+    ]);
+   }else{
+    lines.push(format!("  %value{i} = load {t}, ptr %input{i}, align 1"));
+   }
+   args.push(format!("{t} %value{i}"));
   }
   args.push("ptr %fuel".into());let result=return_ty(function)?;
   lines.push(format!("  %result = call {result} @{}({})",symbol(name)?,args.join(", ")));
   lines.extend([format!("  %ok = extractvalue {result} %result, 0"),"  br i1 %ok, label %success, label %failure".into(),"success:".into()]);
-  if let Some(shape)=&function.signature.result{let t=ty(shape)?;lines.extend([format!("  %reply = extractvalue {result} %result, 1"),format!("  store {t} %reply, ptr %output, align 1")]);}
+  if let Some(shape)=&function.signature.result{let t=ty(shape)?;
+   lines.push(format!("  %reply = extractvalue {result} %result, 1"));
+   if matches!(shape,ValueShape::Bool){
+    lines.extend([
+     "  %reply_b = zext i1 %reply to i8".into(),
+     "  store i8 %reply_b, ptr %output, align 1".into(),
+    ]);
+   }else{
+    lines.push(format!("  store {t} %reply, ptr %output, align 1"));
+   }
+  }
   lines.extend(["  ret i32 0".into(),"failure:".into(),"  ret i32 1".into(),"}".into()]);output.push_str(&lines.join("\n"));output.push('\n');
  }
  Ok(output)

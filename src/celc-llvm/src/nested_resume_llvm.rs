@@ -530,6 +530,11 @@ impl<'a> Emitter<'a>{
   self.label("invalid_frame");
   self.line("ret i32 3");
   self.writer.lines.push("}".into());
+  if !self.writer.allocas.is_empty(){
+   let entry=self.writer.lines.iter().position(|line|line=="entry:")
+    .ok_or_else(||CodegenError("native stackless function has no entry block".into()))?+1;
+   self.writer.lines.splice(entry..entry,self.writer.allocas.iter().cloned());
+  }
   Ok(self.writer.lines.join("\n"))
  }
 }
@@ -570,10 +575,12 @@ pub fn emit_function(f:&Function)->Result<NativeStateMachine>{
  let mut declarations=vec![
   "; cel native stackless recursive MIR; frame is private and version-pinned".to_owned(),
  ];
- for kind in ["sadd","uadd","ssub","usub","smul","umul"]{
-  declarations.push(format!(
-   "declare {{ i64, i1 }} @llvm.{kind}.with.overflow.i64(i64,i64)"
-  ));
+ for width in ["i8","i16","i32","i64"]{
+  for kind in ["sadd","uadd","ssub","usub","smul","umul"]{
+   declarations.push(format!(
+    "declare {{ {width}, i1 }} @llvm.{kind}.with.overflow.{width}({width},{width})"
+   ));
+  }
  }
  declarations.push(func);
  let entry_symbol=format!("cel_stackless_{}",

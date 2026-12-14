@@ -65,7 +65,7 @@ mod __cel_native_async_handlers {
   ActorHandle,ByteSpan,MutableByteSpan,NativeAsyncEvent,NativeAsyncOutcome,
   GuestStatus,GuestAsyncV1,
   CEL_ASYNC_MAGIC,CEL_ASYNC_MAJOR,CEL_ASYNC_MINOR,
-  ASYNC_EVENT_START,ASYNC_EVENT_REPLY,ASYNC_EVENT_TIMEOUT,
+  ASYNC_EVENT_START,ASYNC_EVENT_REPLY,ASYNC_EVENT_TIMEOUT,ASYNC_EVENT_CANCEL,
  };
  use cel_schema::{Value,encode,decode};
 "#);
@@ -164,7 +164,7 @@ mod __cel_native_async_handlers {
     let inner=encode(&Value::Record(fields)).map_err(|_|())?;
     Ok((selector,inner))
    }
-   ASYNC_EVENT_REPLY|ASYNC_EVENT_TIMEOUT=>{
+   ASYNC_EVENT_REPLY|ASYNC_EVENT_TIMEOUT|ASYNC_EVENT_CANCEL=>{
     if fields.len()!=5{return Err(());}
     let Some(Value::Bytes(frame_id))=fields.get(&5) else{return Err(());};
     let selector=if false{0}
@@ -256,8 +256,12 @@ mod __cel_native_async_handlers {
   result:*mut MutableByteSpan,outcome:*mut NativeAsyncOutcome
  )->i32{
   match catch_unwind(AssertUnwindSafe(||{
-   let (selected,mut bytes)=route(frame,event).map_err(|_|())?;
-   let source=ByteSpan{ptr:bytes.as_ptr(),len:bytes.len()};
+   let (selected,mut bytes)=if event.kind==ASYNC_EVENT_CANCEL{
+    route(frame,event).unwrap_or((0,Vec::new()))
+   }else{
+    route(frame,event).map_err(|_|())?
+   };
+   let source=if bytes.is_empty(){frame}else{ByteSpan{ptr:bytes.as_ptr(),len:bytes.len()}};
    let status=unsafe{match selected{
 "#);
  for (i,_) in projects.iter().enumerate(){
