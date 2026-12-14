@@ -3935,3 +3935,40 @@ fn mir_vs_cranelift_jit_differential_wide_ints_binary_text_and_fuel() {
         }
     }
 }
+
+#[test]
+fn text_fast_armed_clone_and_same_source_concat_match_mir() {
+    let program = build_program(r#"
+        fn armed_clone_both_mutate() -> String {
+            s: String = "";
+            i: u64 = 0;
+            while i < 8 {
+                s = str_concat(s, "abcd");
+                i += 1;
+            }
+            c = clone(s);
+            s = str_concat(s, "_ORIG");
+            c = str_concat(c, "_COPY");
+            return str_concat(s, str_concat("|", c));
+        }
+
+        fn same_source_cow_concat() -> String {
+            t1: String = str_concat("a", "bc");
+            t2 = clone(t1);
+            t1 = str_concat(t1, t2);
+            return str_concat(t1, str_concat(":", t2));
+        }
+
+        fn four_way_fanout_mutate_last() -> String {
+            base: String = str_concat("payload_", "0123456789");
+            a = clone(base);
+            b = clone(base);
+            c = clone(base);
+            c = str_concat(c, "_v4");
+            return str_concat(str_concat(base, "|"), str_concat(str_concat(a, "|"), str_concat(b, str_concat("|", c))));
+        }
+    "#);
+    assert_matches_mir(&program, "armed_clone_both_mutate", &[]);
+    assert_matches_mir(&program, "same_source_cow_concat", &[]);
+    assert_matches_mir(&program, "four_way_fanout_mutate_last", &[]);
+}

@@ -287,6 +287,9 @@ impl JitContext<'_> {
                 } else {
                     self.fault = FAULT_INVALID_VALUE;
                 }
+            } else {
+                debug_assert!(false, "sync_text_fast called on shared or invalid text handle");
+                self.fault = FAULT_INVALID_VALUE;
             }
         }
     }

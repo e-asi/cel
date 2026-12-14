@@ -44,11 +44,16 @@ impl TextSlot {
         let mut cow_extra = 0usize;
         if let TextSlot::Shared(rc) = self {
             if Rc::strong_count(rc) == 1 {
-                let owned = match std::mem::replace(self, TextSlot::Owned(String::new())) {
-                    TextSlot::Shared(rc) => Rc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone()),
-                    TextSlot::Owned(s) => s,
-                };
-                *self = TextSlot::Owned(owned);
+                match std::mem::replace(self, TextSlot::Owned(String::new())) {
+                    TextSlot::Shared(rc) => match Rc::try_unwrap(rc) {
+                        Ok(owned) => *self = TextSlot::Owned(owned),
+                        Err(rc) => {
+                            *self = TextSlot::Shared(rc);
+                            return Err(FAULT_INVALID_VALUE);
+                        }
+                    },
+                    TextSlot::Owned(s) => *self = TextSlot::Owned(s),
+                }
             } else {
                 let target_cap = rc.len().saturating_add(extra_cap);
                 if target_cap > max_extra_budget {
@@ -514,6 +519,8 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
         ctx.text_fast_ptr = unsafe { dst.as_mut_vec().as_mut_ptr() };
         ctx.text_fast_len = dst.len() as u64;
         ctx.text_fast_cap = dst.capacity().min(max_heap_bytes()) as u64;
+    } else {
+        debug_assert!(false, "jit_text_append_word re-arm expected unique owned text slot");
     }
     left
 }
@@ -732,4 +739,55 @@ mod tests {
         assert_eq!(arena[cloned_id].len(), 4096);
         assert_eq!(arena[0].as_ptr(), arena[cloned_id].as_ptr());
     }
+
+    #[test]
+    fn text_arena_concat_cow_same_source_and_const_suffix() {
+        let mut arena = TextArena::new();
+        arena.push("abc".to_string());
+        let t2 = arena.clone_slot(0).unwrap() as usize;
+        assert_eq!(t2, 1);
+
+        // Same-source moved concat: t1 = t1 + t2 while both share the same Rc.
+        let (dst, suffix, cow_extra) = arena.make_mut_and_str_checked(0, t2, usize::MAX).unwrap();
+        assert!(cow_extra > 0);
+        let suffix_owned = suffix.to_string();
+        dst.push_str(&suffix_owned);
+        assert_eq!(arena[0], "abcabc");
+        assert_eq!(arena[t2], "abc");
+
+        // Clone again and append a const-like suffix via make_mut_checked.
+        let t3 = arena.clone_slot(0).unwrap() as usize;
+        let (dst3, cow_extra3) = arena.make_mut_checked(t3, 4, usize::MAX).unwrap();
+        assert!(cow_extra3 > 0);
+        dst3.push_str("_end");
+        assert_eq!(arena[0], "abcabc");
+        assert_eq!(arena[t3], "abcabc_end");
+    }
+
+    #[test]
+    fn text_arena_four_way_fanout_mutation_preserves_siblings() {
+        let mut arena = TextArena::new();
+        arena.push("fanout_payload_1234567890".to_string());
+        let orig_ptr = arena[0].as_ptr();
+        let h1 = arena.clone_slot(0).unwrap() as usize;
+        let h2 = arena.clone_slot(0).unwrap() as usize;
+        let h3 = arena.clone_slot(0).unwrap() as usize;
+        assert_eq!(arena[h1].as_ptr(), orig_ptr);
+        assert_eq!(arena[h2].as_ptr(), orig_ptr);
+        assert_eq!(arena[h3].as_ptr(), orig_ptr);
+
+        // Mutate the 4th handle; the first 3 must remain unchanged and still share orig_ptr.
+        let (dst3, cow_extra) = arena.make_mut_checked(h3, 4, usize::MAX).unwrap();
+        assert!(cow_extra > 0);
+        dst3.push_str("_v4!");
+        assert_eq!(arena[0], "fanout_payload_1234567890");
+        assert_eq!(arena[h1], "fanout_payload_1234567890");
+        assert_eq!(arena[h2], "fanout_payload_1234567890");
+        assert_eq!(arena[h3], "fanout_payload_1234567890_v4!");
+        assert_eq!(arena[0].as_ptr(), orig_ptr);
+        assert_eq!(arena[h1].as_ptr(), orig_ptr);
+        assert_eq!(arena[h2].as_ptr(), orig_ptr);
+        assert_ne!(arena[h3].as_ptr(), orig_ptr);
+    }
+
 }
