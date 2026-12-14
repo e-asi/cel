@@ -6,14 +6,29 @@ use celc_parser::Program;
 
 pub mod native_link;
 
+fn offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let mut start = byte_offset.min(source.len());
+    while !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    let prefix = &source[..start];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, col)
+}
+
 pub fn parse_program_text(source: &str, path: &Path) -> Result<Program, String> {
     celc_parser::parse_file(source, path).map_err(|errors| {
         errors
             .iter()
             .map(|error| {
+                let (line, col) = offset_to_line_col(source, error.span.start);
                 format!(
-                    "{}..{}: {}",
-                    error.span.start, error.span.end, error.message
+                    "{}:{}:{}: parse error: {}",
+                    path.display(),
+                    line,
+                    col,
+                    error.message
                 )
             })
             .collect::<Vec<_>>()
@@ -30,15 +45,24 @@ pub fn parsed_program(path: &Path) -> Result<Program, String> {
 pub fn check_program(parsed: Program) -> Result<Program, String> {
     if parsed.items.iter().all(|item| matches!(item, celc_parser::Item::Function(f) if !f.is_async)) {
         return cel_eval::prepare_native_program(parsed).map_err(|diagnostics| {
-            diagnostics.into_iter().map(|d| format!("{}: {}", d.code, d.message))
-                .collect::<Vec<_>>().join("\n")
+            diagnostics
+                .into_iter()
+                .map(|d| match d.location {
+                    Some(loc) => format!("{}:{}: {}: {}", loc.line, loc.column, d.code, d.message),
+                    None => format!("{}: {}", d.code, d.message),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         });
     }
     let ast = celc_mir::monomorphize::specialize(&parsed)
         .map_err(|error| format!("generic specialization: {}", error.0))?;
     let mut diagnostics: Vec<_> = celc_hir::check(&ast)
         .into_iter()
-        .map(|d| format!("{}: {}", d.code, d.message))
+        .map(|d| match d.format_location() {
+            Some(loc) => format!("{loc}: {}: {}", d.code, d.message),
+            None => format!("{}: {}", d.code, d.message),
+        })
         .collect();
     diagnostics.extend(
         celc_effects::check(&ast)

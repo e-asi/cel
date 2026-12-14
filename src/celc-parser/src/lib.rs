@@ -605,7 +605,12 @@ impl Parser<'_>{
   let mut statements=Vec::new();
   while !self.at(close)&&!self.eof(){
    if self.starts_pattern_assignment(){
-    statements.extend(self.pattern_bindings()?);
+    let loc=self.source_loc(self.current().span.start);
+    let bindings=self.pattern_bindings()?;
+    if let (Some(loc),Some(spans))=(loc,&mut self.current_spans){
+     for _ in 0..bindings.len(){spans.statements.push(loc);}
+    }
+    statements.extend(bindings);
     if !self.eat(";")&&!self.at(close){return self.fail("expected semicolon");}
     continue;
    }

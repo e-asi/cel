@@ -761,7 +761,7 @@ impl Session {
             celc_hir::infer_async_shell(&typed, ENTRY)
         } else { celc_hir::infer_shell(&program, ENTRY) };
         let (output, inferred_parameters) = inference
-            .map_err(|errors| errors.into_iter().map(|error| Diagnostic::new("type", error.code, error.message)).collect::<Vec<_>>())?;
+            .map_err(|errors| errors.into_iter().map(Diagnostic::from_hir).collect::<Vec<_>>())?;
         let output_shape = output.as_ref().map(|ty| ValueShape::parse_with_defs(ty, &program.types))
             .transpose().map_err(|error| vec![Diagnostic::new("type", "E_SHELL_TYPE", error.0)])?;
         if managed && (incoming.iter().any(|binding| shared_capability(&binding.shape))

@@ -92,6 +92,12 @@ impl Diagnostic{
  pub fn new(stage:&'static str,code:impl Into<String>,message:impl Into<String>)->Self{
   Self{stage,code:code.into(),message:message.into(),location:None}
  }
+ pub(crate) fn from_hir(error:celc_hir::Diagnostic)->Self{
+  let location=error.location.filter(|loc|loc.line>0).map(|loc|Location{
+   start:0,end:0,line:loc.line as usize,column:loc.column as usize,
+  });
+  Self{stage:"type",code:error.code.into(),message:error.message,location}
+ }
  fn source(stage:&'static str,code:&str,message:String,source:&str,span:Range<usize>)->Self{
   let mut start=span.start.min(source.len());
   while !source.is_char_boundary(start){start-=1;}
@@ -198,8 +204,8 @@ fn prepare(ast:Program,mode:Mode,native_entry:bool)->Result<Program>{
  let mut ast=celc_async_mir::callables::prepare_synchronous(&ast).map_err(|error|vec![
   Diagnostic::new("specialize","E_SPECIALIZE",error.0)])?;
  if mode==Mode::Snippet{
-  let output=celc_hir::infer_tail(&ast,SNIPPET_ENTRY).map_err(|errors|errors.into_iter().map(|error|
-   Diagnostic::new("type",error.code,error.message)).collect::<Vec<_>>())?;
+  let output=celc_hir::infer_tail(&ast,SNIPPET_ENTRY).map_err(|errors|errors.into_iter().map(
+   Diagnostic::from_hir).collect::<Vec<_>>())?;
   if let Some(Item::Function(entry))=ast.items.iter_mut().find(|item|
    matches!(item,Item::Function(function) if function.name==SNIPPET_ENTRY)){
    entry.output=output;
@@ -216,8 +222,7 @@ fn check_specialized(ast:&Program)->Result<()>{
 }
 fn check_specialized_profile(ast:&Program,native_entry:bool)->Result<()>{
  let types=if native_entry{celc_hir::check(ast)}else{celc_hir::check_dynamic(ast)};
- let mut errors:Vec<_>=types.into_iter().map(|error|
-  Diagnostic::new("type",error.code,error.message)).collect();
+ let mut errors:Vec<_>=types.into_iter().map(Diagnostic::from_hir).collect();
  errors.extend(celc_effects::check(ast).into_iter().map(|error|
   Diagnostic::new("effect",error.code,error.message)));
  errors.extend(celc_ownership::check(ast).into_iter().map(|error|

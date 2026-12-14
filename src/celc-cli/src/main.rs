@@ -1110,7 +1110,11 @@ mod stackless_build_tests{
    };
    assert_eq!(vm.len(),1,"{source}");
    assert_eq!(vm[0].code,code,"{source}");
-   assert_eq!(native,format!("{}: {}",vm[0].code,vm[0].message),"{source}");
+   let expected_vm=match &vm[0].location{
+    Some(loc)=>format!("{}:{}: {}: {}",loc.line,loc.column,vm[0].code,vm[0].message),
+    None=>format!("{}: {}",vm[0].code,vm[0].message),
+   };
+   assert_eq!(native,expected_vm,"{source}");
   }
  }
  #[test]

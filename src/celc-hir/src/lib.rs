@@ -64,12 +64,70 @@ impl Ty{
  fn is_integer(&self)->bool{matches!(self,Self::I64|Self::U64|Self::Narrow(_)|Self::Wide(_))}
  fn is_numeric(&self)->bool{self.is_integer()||matches!(self,Self::Float(_))}
 }
+impl std::fmt::Display for Ty{
+ fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+  match self{
+   Self::I64=>f.write_str("i64"),
+   Self::U64=>f.write_str("u64"),
+   Self::Narrow(kind)=>f.write_str(kind.name()),
+   Self::Wide(kind)=>f.write_str(kind.name()),
+   Self::Float(kind)=>f.write_str(kind.name()),
+   Self::Bool=>f.write_str("bool"),
+   Self::Atom=>f.write_str("atom"),
+   Self::Char=>f.write_str("char"),
+   Self::String=>f.write_str("String"),
+   Self::Unit=>f.write_str(VOID_TYPE),
+   Self::Option(inner)=>write!(f,"Option<{inner}>"),
+   Self::Result(ok,err)=>write!(f,"Result<{ok}, {err}>"),
+   Self::Array(inner,count)=>write!(f,"[{inner}; {count}]"),
+   Self::Slice(inner)=>write!(f,"[{inner}]"),
+   Self::Vec(inner)=>write!(f,"Vec<{inner}>"),
+   Self::Map(key,value)=>write!(f,"Map<{key}, {value}>"),
+   Self::Binary=>f.write_str("Binary"),
+   Self::Tuple(elements)=>{
+    f.write_str("(")?;
+    for (i,el) in elements.iter().enumerate(){
+     if i>0{f.write_str(", ")?;}
+     write!(f,"{el}")?;
+    }
+    f.write_str(")")
+   }
+   Self::Other(name)=>f.write_str(name),
+  }
+ }
+}
 pub use celc_parser::comprehension::{ResultDemand, can_discard_comprehension};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Diagnostic{pub code:&'static str,pub message:String}
+pub struct Diagnostic{
+ pub code:&'static str,
+ pub message:String,
+ pub location:Option<celc_parser::SourceLoc>,
+ pub file:Option<String>,
+}
+impl Diagnostic{
+ pub fn format_location(&self)->Option<String>{
+  let loc=self.location.filter(|l|l.line>0)?;
+  match self.file.as_deref().filter(|f|!f.is_empty()){
+   Some(file)=>Some(format!("{file}:{}:{}",loc.line,loc.column)),
+   None=>Some(format!("{}:{}",loc.line,loc.column)),
+  }
+ }
+}
 fn err(code:&'static str,message:impl Into<String>)->Diagnostic{
- Diagnostic{code,message:message.into()}
+ Diagnostic{code,message:message.into(),location:None,file:None}
+}
+fn stamp_diagnostics(
+ diagnostics:&mut [Diagnostic],
+ spans:Option<&celc_parser::FunctionSpans>,
+ loc:Option<celc_parser::SourceLoc>,
+){
+ let loc=loc.filter(|l|l.line>0).or_else(||spans.map(|s|s.decl).filter(|l|l.line>0));
+ let file=spans.filter(|s|!s.file.is_empty()).map(|s|s.file.as_str());
+ for d in diagnostics{
+  if d.location.is_none(){d.location=loc;}
+  if d.file.is_none(){d.file=file.map(str::to_owned);}
+ }
 }
 fn string_heap_limit()->usize{celc_parser::value_limits::max_heap_bytes().unwrap_or(celc_parser::value_limits::DEFAULT_MAX_HEAP_BYTES)}
 // Constant text facts are an optimization, not a language capacity limit.
@@ -318,7 +376,7 @@ impl Context<'_>{
   for value in values{
    let actual=self.resolve_expected(value,element.as_ref());
    if let Some(expected)=&element{
-    if !compatible(expected,&actual,value){self.diagnostics.push(err("TypeMismatch",format!("array element expects {expected:?}, got {actual:?}")));}
+    if !compatible(expected,&actual,value){self.diagnostics.push(err("TypeMismatch",format!("array element must have type `{expected}`, but got `{actual}`")));}
    }else{element=Some(actual);}
   }
   let element=element.unwrap_or_else(||{
@@ -333,7 +391,7 @@ impl Context<'_>{
   let actual=self.resolve_expected(expr,expected);
   if let Some(expected)=expected{
    if !compatible(expected,&actual,expr){
-    self.diagnostics.push(err("TypeMismatch",format!("expected {expected:?}, got {actual:?}")));
+    self.diagnostics.push(err("TypeMismatch",format!("type mismatch: expected `{expected}`, but got `{actual}`")));
    }
    expected.clone()
   }else{actual}
@@ -567,7 +625,7 @@ impl Context<'_>{
      if payload{
       let actual=self.resolve_expected(argument,element.as_ref());
       if let Some(expected)=&element{
-       if !compatible(expected,&actual,argument){self.diagnostics.push(err("TypeMismatch",format!("{name} payload expects {expected:?}, got {actual:?}")));}
+       if !compatible(expected,&actual,argument){self.diagnostics.push(err("TypeMismatch",format!("`{name}` payload expects `{expected}`, but got `{actual}`")));}
       }
      }else if name=="vec_extend"&&index==1{
       let actual=self.resolve(argument);
@@ -787,7 +845,7 @@ impl Context<'_>{
       let actual=self.resolve_expected(&arguments[0],Some(payload));
       if !compatible(payload,&actual,&arguments[0]){
        self.diagnostics.push(err("TypeMismatch",format!(
-        "{name} expects {payload:?}, got {actual:?}"
+        "`{name}` expects `{payload}`, but got `{actual}`"
        )));
       }
      }
@@ -1000,7 +1058,7 @@ impl Context<'_>{
      let actual=self.resolve_expected(value,expected.as_ref());
      if let Some(expected)=expected{
       if !compatible(&expected,&actual,value){
-       self.diagnostics.push(err("TypeMismatch",format!("field {name}.{key} expects {expected:?}, got {actual:?}")));
+       self.diagnostics.push(err("TypeMismatch",format!("field `{name}.{key}` expects `{expected}`, but got `{actual}`")));
       }
      }else{
       self.diagnostics.push(err("UnknownField",format!("unknown initializer {name}.{key}")));
@@ -1026,7 +1084,7 @@ impl Context<'_>{
     if let Some(target)=celc_parser::narrow::checked_cast_target(operator){
      let value=self.resolve(operand);
      if !matches!(value,Ty::I64|Ty::U64|Ty::Narrow(_)|Ty::Wide(_)){
-      self.diagnostics.push(err("TypeMismatch",format!("as? {target} requires a fixed-width integer operand, got {value:?}")));
+      self.diagnostics.push(err("TypeMismatch",format!("`as? {target}` requires a fixed-width integer operand, but got `{value}`")));
      }
      let target_ty=match target{
       "i64"=>Ty::I64,
@@ -1057,7 +1115,7 @@ impl Context<'_>{
      return Ty::Other("<borrowed-reference>".into());
     }
     let expected=if operator=="!"{Ty::Bool}else if matches!(value,Ty::Float(_)|Ty::Wide(WideInt::I128))||matches!(value,Ty::Narrow(kind) if kind.signed()){value.clone()}else{Ty::I64};
-    if value!=expected{self.diagnostics.push(err("TypeMismatch",format!("{operator} needs {expected:?}, got {value:?}")));}
+    if value!=expected{self.diagnostics.push(err("TypeMismatch",format!("operator `{operator}` requires `{expected}`, but got `{value}`")));}
     expected
    }
    Expr::Call{callee,arguments}=>{
@@ -1148,7 +1206,7 @@ impl Context<'_>{
       let actual=self.resolve_expected(argument,expected.as_ref());
       if let Some(expected)=&expected{
        if !compatible(expected,&actual,argument){
-        self.diagnostics.push(err("TypeMismatch",format!("{name} expects {expected:?}, got {actual:?}")));
+        self.diagnostics.push(err("TypeMismatch",format!("`{name}` expects `{expected}`, but got `{actual}`")));
        }
       }
      }
@@ -1180,7 +1238,7 @@ impl Context<'_>{
       let actual=self.resolve_expected(arg,Some(&expected));
       if !compatible(&expected,&actual,arg){
        self.diagnostics.push(err("TypeMismatch",
-        format!("{name} expects {expected:?}, got {actual:?}")));
+        format!("`{name}` expects `{expected}`, but got `{actual}`")));
       }
      }
      return Ty::Unit;
@@ -1218,7 +1276,7 @@ impl Context<'_>{
      let actual=self.resolve_expected(arg,params.get(index));
      if let Some(expected)=params.get(index){
       if !compatible(expected,&actual,arg){
-       self.diagnostics.push(err("TypeMismatch",format!("argument {index}: expected {expected:?}, got {actual:?}")));
+       self.diagnostics.push(err("TypeMismatch",format!("argument {} expects `{expected}`, but got `{actual}`",index+1)));
       }
      }
     }
@@ -1324,7 +1382,7 @@ impl Context<'_>{
     let selected=expected.unwrap_or_else(||actual.clone());
     if let Some(inferred)=&mut self.inferred_types{inferred.insert(std::ptr::from_ref(s),selected.to_ast());}
     if !compatible(&selected,&actual,value){
-     self.diagnostics.push(err("TypeMismatch",format!("{name}: {selected:?} cannot hold {actual:?}")));
+     self.diagnostics.push(err("TypeMismatch",format!("variable `{name}` has type `{selected}` and cannot hold a value of type `{actual}`")));
     }
     if self.locals.insert(name.clone(),selected).is_some(){
      self.diagnostics.push(err("DuplicateBinding",format!("duplicate binding {name}")));
@@ -1341,8 +1399,8 @@ impl Context<'_>{
       (expr.is_none()&&self.return_ty==Ty::Unit);
     if !accepted{
      let message=if self.return_ty==Ty::Unit{"void function cannot return a value".into()}
-      else if expr.is_none(){format!("expected a return value of type {:?}",self.return_ty)}
-      else{format!("expected {:?}, got {actual:?}",self.return_ty)};
+      else if expr.is_none(){format!("missing return value: this function must return `{}`",self.return_ty)}
+      else{format!("return type mismatch: expected `{}`, but got `{actual}`",self.return_ty)};
      self.diagnostics.push(err("ReturnType",message));
     }
    }
@@ -1427,7 +1485,7 @@ impl Context<'_>{
        let actual=if is_assignment(expr){self.resolve(expr);Ty::Unit}else{self.resolve_expected(expr,result.as_ref())};
        if let Some(expected)=result.as_ref(){
         if !compatible(expected,&actual,expr){
-         self.diagnostics.push(err("TypeMismatch",format!("case branch expects {expected:?}, got {actual:?}")));
+         self.diagnostics.push(err("TypeMismatch",format!("`case` branch expects `{expected}`, but got `{actual}`")));
         }
        }else{*result=Some(actual);}
       }else if let Some(statement)=tail{
@@ -1511,7 +1569,7 @@ impl Context<'_>{
       Pattern::Atom(name)=>{
        if scrutinee_ty!=Ty::Atom{
         self.diagnostics.push(err("PatternTypeMismatch",
-         format!("atom pattern {name:?} for {scrutinee_ty:?}")));
+         format!("atom pattern `:{name}` cannot match a value of type `{scrutinee_ty}`")));
        }
        if !atoms.insert(name){
         self.diagnostics.push(err("UnreachablePattern",
@@ -1521,7 +1579,7 @@ impl Context<'_>{
       Pattern::Bool(value)=>{
        if scrutinee_ty!=Ty::Bool{
         self.diagnostics.push(err("PatternTypeMismatch",
-         format!("boolean pattern for {scrutinee_ty:?}")));
+         format!("boolean pattern cannot match a value of type `{scrutinee_ty}`")));
        }
        if !bool_seen.insert(*value){
         self.diagnostics.push(err("UnreachablePattern",
@@ -1533,7 +1591,7 @@ impl Context<'_>{
         || (matches!(scrutinee_ty,Ty::U64|Ty::Wide(WideInt::U128))&&*value<0)
         || matches!(scrutinee_ty,Ty::Narrow(kind) if !kind.contains(i128::from(*value))){
         self.diagnostics.push(err("PatternTypeMismatch",
-         format!("integer pattern {value} for {scrutinee_ty:?}")));
+         format!("integer pattern `{value}` cannot match a value of type `{scrutinee_ty}`")));
        }
        if !integers.insert(*value){
         self.diagnostics.push(err("UnreachablePattern",
@@ -1543,7 +1601,7 @@ impl Context<'_>{
       Pattern::UnsignedInteger(value)=>{
        if !matches!(scrutinee_ty,Ty::U64|Ty::Wide(WideInt::U128|WideInt::I128)){
         self.diagnostics.push(err("PatternTypeMismatch",
-         format!("unsigned integer pattern {value} for {scrutinee_ty:?}")));
+         format!("unsigned integer pattern `{value}` cannot match a value of type `{scrutinee_ty}`")));
        }
        if !wide_integers.insert(*value){
         self.diagnostics.push(err("UnreachablePattern",
@@ -1575,7 +1633,7 @@ impl Context<'_>{
         }
        }else{
         self.diagnostics.push(err("PatternTypeMismatch",
-         format!("variant {name} for {scrutinee_ty:?}")));
+         format!("variant `{name}` cannot match a value of type `{scrutinee_ty}`")));
        }
       }
      }
@@ -1736,15 +1794,17 @@ fn has_aggregate_statements(body:&[Statement],types:&AggregateTypes,
 }
 fn check_fn(
  f:&Function, fields:&HashMap<String,Ty>,
- functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,mode:CheckMode
+ functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,mode:CheckMode,
+ spans:Option<&celc_parser::FunctionSpans>
 )->Vec<Diagnostic>{
- check_fn_locals(f,fields,functions,types,mode,None)
+ check_fn_locals(f,fields,functions,types,mode,spans,None)
 }
 enum LocalInference<'a>{Roots(&'a mut Vec<(usize,Type)>),All(&'a mut HashMap<*const Statement,Type>)}
 struct CheckMode{in_actor:bool,native_entry:bool,managed_vm:bool,pool:TypePool}
 fn check_fn_locals(
  f:&Function, fields:&HashMap<String,Ty>,
  functions:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,mode:CheckMode,
+ spans:Option<&celc_parser::FunctionSpans>,
  mut inferred:Option<LocalInference<'_>>
 )->Vec<Diagnostic>{
  let CheckMode{in_actor,native_entry,managed_vm,pool}=mode;
@@ -1791,20 +1851,25 @@ fn check_fn_locals(
  // return, so it is checked against the declared return type instead
  // of being resolved without context. Without this, `None` and `Some`
  // in tail position could not infer their payload type.
+ stamp_diagnostics(&mut ctx.diagnostics,spans,spans.map(|s|s.decl));
  let total=f.body.len();
  for (index,stmt) in f.body.iter().enumerate(){
+  let before=ctx.diagnostics.len();
+  let stmt_loc=spans.and_then(|s|s.statements.get(index).copied());
   if index+1==total&&f.output.is_some(){
    if let Statement::Expr(expr)=stmt{
     let expected=ctx.return_ty.clone();
     let actual=ctx.resolve_expected(expr,Some(&expected));
     if !compatible(&expected,&actual,expr){
      ctx.diagnostics.push(err("ReturnType",format!(
-      "implicit return of {actual:?} cannot satisfy {expected:?}")));
+      "function tail expression has type `{actual}`, which does not match declared return type `{expected}`")));
     }
+    stamp_diagnostics(&mut ctx.diagnostics[before..],spans,stmt_loc);
     continue;
    }
   }
   ctx.stmt(stmt);
+  stamp_diagnostics(&mut ctx.diagnostics[before..],spans,stmt_loc);
   if let (Some(LocalInference::Roots(inferred)),Statement::Let{name,ty:None,..})=(inferred.as_mut(),stmt){
    if let Some(ty)=ctx.locals.get(name){inferred.push((index,ty.to_ast()));}
   }
@@ -1817,14 +1882,16 @@ fn check_fn_locals(
  let tail_returns=matches!(f.body.last(),Some(Statement::Expr(_)));
  if f.output.is_some()&&ctx.return_ty!=Ty::Unit&&
     !block_returns(&f.body,types)&&!tail_returns{
+  let before=ctx.diagnostics.len();
   ctx.diagnostics.push(err("MissingReturn",format!(
-   "function {} can fall through without returning {:?}",f.name,ctx.return_ty
+   "function `{}` must return `{}` on every code path, but can reach the end without returning",f.name,ctx.return_ty
   )));
+  stamp_diagnostics(&mut ctx.diagnostics[before..],spans,spans.map(|s|s.decl));
  }
  if let Some(LocalInference::All(inferred))=inferred{*inferred=ctx.inferred_types.take().unwrap_or_default();}
  ctx.diagnostics
 }
-fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,actor_vm:bool,pool:&TypePool)->Vec<Diagnostic>{
+fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&AggregateTypes,actor_vm:bool,pool:&TypePool,spans:&HashMap<String,celc_parser::FunctionSpans>)->Vec<Diagnostic>{
  let mut errs=Vec::new();let mut fields=HashMap::new();
  if actor_vm&&(!actor.params.is_empty()||!actor.upgrades.is_empty()){
   errs.push(err("ActorVmProfileUnsupported","Actor VM constructor parameters and source upgrade blocks are not supported"));
@@ -1884,7 +1951,8 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&Aggregate
   if actor_vm&&handler.is_async{
    errs.push(err("ActorVmAsyncUnsupported","Owned Actor VM handlers must be synchronous; async uses a separate frame profile"));
   }
-  errs.extend(check_fn(handler,&fields,funcs,types,CheckMode{in_actor:true,native_entry:!actor_vm,managed_vm:actor_vm&&!handler.is_async,pool:pool.clone()}));
+  let handler_spans=spans.get(&celc_parser::actor_handler_span_key(&actor.name,&handler.name));
+  errs.extend(check_fn(handler,&fields,funcs,types,CheckMode{in_actor:true,native_entry:!actor_vm,managed_vm:actor_vm&&!handler.is_async,pool:pool.clone()},handler_spans));
  }
  let mut edges=HashSet::new();
  for upgrade in &actor.upgrades{
@@ -1950,7 +2018,7 @@ fn infer_async_function(program:&Program,name:&str,all:bool)->Result<Function,Ve
  let mut function=function.clone();
  let collector=if all{LocalInference::All(&mut all_types)}else{LocalInference::Roots(&mut inferred)};
  let diagnostics=check_fn_locals(&function,&HashMap::new(),&functions,&types,
-  CheckMode{in_actor:false,native_entry:false,managed_vm:true,pool:TypePool::default()},Some(collector));
+  CheckMode{in_actor:false,native_entry:false,managed_vm:true,pool:TypePool::default()},program.spans.get(&function.name),Some(collector));
  if !diagnostics.is_empty(){return Err(diagnostics);}
  // Expression branches may check their locals while inferring an enclosing
  // statement. Annotate statement bodies by identity rather than visit order.
@@ -2055,7 +2123,12 @@ fn infer_shell_profile(program:&Program,name:&str,allow_async:bool)->Result<(Opt
   Some(statement @ Statement::Expr(expr)) if is_assignment(expr)=>{context.stmt(statement);Ty::Unit},
   _=>tail.map(|expr|context.resolve(expr)).unwrap_or(Ty::Unit),
  };
- if !context.diagnostics.is_empty(){return Err(context.diagnostics);}
+ if !context.diagnostics.is_empty(){
+  let fn_spans=program.spans.get(&function.name);
+  let tail_loc=fn_spans.and_then(|s|s.statements.last().copied());
+  stamp_diagnostics(&mut context.diagnostics,fn_spans,tail_loc);
+  return Err(context.diagnostics);
+ }
  let bindings=ordered.into_iter().filter_map(|name|context.locals.get(&name)
   .map(|ty|Parameter{name,ty:ty.to_ast()})).collect();
  Ok((if result==Ty::Unit{None}else{Some(result.to_ast())},bindings))
@@ -2086,7 +2159,12 @@ fn infer_tail_profile(program:&Program,name:&str,allow_async:bool)->Result<Optio
  // and reports ALL prefix diagnostics, including invalid early returns.
  context.diagnostics.clear();
  let result=tail.map(|expr|context.resolve(expr)).unwrap_or(Ty::Unit);
- if !context.diagnostics.is_empty(){return Err(context.diagnostics);}
+ if !context.diagnostics.is_empty(){
+  let fn_spans=program.spans.get(&function.name);
+  let tail_loc=fn_spans.and_then(|s|s.statements.last().copied());
+  stamp_diagnostics(&mut context.diagnostics,fn_spans,tail_loc);
+  return Err(context.diagnostics);
+ }
  Ok(if result==Ty::Unit{None}else{Some(result.to_ast())})
 }
 pub fn check(program:&Program)->Vec<Diagnostic>{check_profile(program,true,false,false)}
@@ -2137,10 +2215,10 @@ fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm
       "function {} must be specialized before HIR type checking",f.name
      )));
     }else{
-     errors.extend(check_fn(f,&HashMap::new(),&functions,&types,CheckMode{in_actor:false,native_entry,managed_vm:owned_async_vm&&f.is_async,pool:pool.clone()}));
+     errors.extend(check_fn(f,&HashMap::new(),&functions,&types,CheckMode{in_actor:false,native_entry,managed_vm:owned_async_vm&&f.is_async,pool:pool.clone()},program.spans.get(&f.name)));
     }
    },
-   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions,&types,actor_vm,&pool)),
+   Item::Actor(actor)=>errors.extend(check_actor(actor,&functions,&types,actor_vm,&pool,&program.spans)),
   }
  }
  errors
@@ -2919,5 +2997,21 @@ mod large_dynamic_element_tests {
   let source="struct Large{data:[i64;64]} struct Containers{items:Vec<Large>,table:Map<u64,Large>} fn use_large(items:Vec<Large>,table:Map<u64,Large>){}";
   let errors=check(&parse(source).unwrap());
   assert!(errors.is_empty(),"{errors:?}");
+ }
+
+ #[test]
+ fn type_diagnostics_include_line_column_and_surface_type_names(){
+  let source="fn main() -> i64 {\n    x: i64 = true;\n    return x;\n}\n";
+  let ast=parse(source).unwrap();
+  let errors=check(&ast);
+  assert!(!errors.is_empty());
+  let diag=&errors[0];
+  let loc=diag.location.expect("HIR diagnostic should carry line and column");
+  assert_eq!(loc.line,2);
+  assert!(loc.column>=1,"expected 1-based column, got {}",loc.column);
+  assert!(diag.message.contains("`i64`")&&diag.message.contains("`bool`"),
+   "expected readable surface types in message, got: {}",diag.message);
+  assert!(!diag.message.contains("I64")&&!diag.message.contains("Bool"),
+   "message should not leak raw Rust Debug type names: {}",diag.message);
  }
 }

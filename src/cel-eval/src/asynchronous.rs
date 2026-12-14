@@ -51,7 +51,7 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
   if mode==Mode::Snippet{
    let typed=builtins::inject(&ast).map_err(|e|error("type","E_BUILTIN",e.0))?;
    let output=celc_hir::infer_async_tail(&typed,entry).map_err(|errors|errors.into_iter()
-    .map(|e|Diagnostic::new("type",e.code,e.message)).collect::<Vec<_>>())?;
+    .map(Diagnostic::from_hir).collect::<Vec<_>>())?;
    if let Some(Item::Function(function))=ast.items.iter_mut().find(|item|matches!(item,Item::Function(function) if function.name==entry)){function.output=output;}
   }
   let function=ast.items.iter().find_map(|item|match item{Item::Function(function) if function.name==entry=>Some(function.clone()),_=>None})
