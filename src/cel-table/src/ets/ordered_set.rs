@@ -629,20 +629,47 @@ impl EtsOrderedSet {
     pub fn delete_all_objects(&self) -> usize {
         let mut dir = self.partitions.write();
         let mut count = 0usize;
-        for (i, part) in dir.iter().enumerate() {
+        // Detach and clear non-root partitions first while root still retains its upper_bound,
+        // subtracting exact per-partition counts/bytes under each partition lock so racing writers
+        // can never insert out-of-range keys into root or have their counts clobbered by store(0).
+        for part in dir.iter().skip(1) {
             let mut guard = part.data.write().unwrap_or_else(|p| p.into_inner());
-            count += guard.entries.len();
+            let local_len = guard.entries.len();
+            let local_bytes: u64 = guard
+                .entries
+                .iter()
+                .map(|e| e.row.approx_bytes() as u64)
+                .sum();
             guard.entries.clear();
             guard.upper_bound = None;
-            if i > 0 {
-                guard.detached = true;
+            guard.detached = true;
+            if local_len > 0 {
+                self.total_len.fetch_sub(local_len as u64, AtomicOrdering::Relaxed);
+                self.sub_bytes(local_bytes);
+                count += local_len;
             }
         }
-        dir.truncate(1);
-        self.has_split.store(false, AtomicOrdering::Release);
-        self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
-        self.total_len.store(0, AtomicOrdering::Relaxed);
-        self.total_approx_bytes.store(0, AtomicOrdering::Relaxed);
+        // Now clear root and reset directory metadata while holding root's write lock so
+        // subsequent writers observe a consistent single-partition state.
+        if let Some(root) = dir.first().cloned() {
+            let mut guard = root.data.write().unwrap_or_else(|p| p.into_inner());
+            let local_len = guard.entries.len();
+            let local_bytes: u64 = guard
+                .entries
+                .iter()
+                .map(|e| e.row.approx_bytes() as u64)
+                .sum();
+            guard.entries.clear();
+            guard.upper_bound = None;
+            if local_len > 0 {
+                self.total_len.fetch_sub(local_len as u64, AtomicOrdering::Relaxed);
+                self.sub_bytes(local_bytes);
+                count += local_len;
+            }
+            dir.truncate(1);
+            self.has_split.store(false, AtomicOrdering::Release);
+            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+        }
         count
     }
 

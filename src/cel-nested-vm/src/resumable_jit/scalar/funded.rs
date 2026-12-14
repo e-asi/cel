@@ -232,12 +232,27 @@ pub(super) fn emit(
         let enough = b
             .ins()
             .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, q64, bound[i]);
-        let enter = b.ins().band(funded, enough);
+        let cancelled = b
+            .ins()
+            .atomic_load(types::I8, MemFlags::trusted(), batches.cancel);
+        let failed = b
+            .ins()
+            .atomic_load(types::I8, MemFlags::trusted(), met.shared_failed);
+        let interrupted = b.ins().bor(cancelled, failed);
+        let ready = b.ins().band(funded, enough);
+        let enter = b.ins().band_not(ready, interrupted);
         b.ins().brif(enter, ingress, &[], precise[i], &[]);
     }
     b.switch_to_block(ingress);
+    let peak = b.ins().iconst(types::I32, 3);
+    b.def_var(met.touched, peak);
     let q = b.use_var(met.quantum);
-    let granted = b.ins().uextend(types::I64, q);
+    let q64 = b.ins().uextend(types::I64, q);
+    // Cap each funded run to at most 4,096 reductions so cancellation and shared-budget
+    // failure are still observed promptly on large quanta without polling atomics on every
+    // loop iteration.
+    let cancel_stride = b.ins().iconst(types::I64, 4096);
+    let granted = b.ins().umin(q64, cancel_stride);
     b.def_var(slice_fuel, granted);
     for (i, &slot) in file.slots.iter().enumerate() {
         if slot.literal.is_some() || !used_slots[i] {
@@ -298,25 +313,19 @@ pub(super) fn emit(
         let phis = b.block_params(label).to_vec();
         let carried = carries[i];
         if header[i] {
-            let cancelled = b
-                .ins()
-                .atomic_load(types::I8, MemFlags::trusted(), batches.cancel);
-            let failed = b
-                .ins()
-                .atomic_load(types::I8, MemFlags::trusted(), met.shared_failed);
-            let interrupted = b.ins().bor(cancelled, failed);
             let sf = b.use_var(slice_fuel);
             let short = b.ins().icmp_imm(IntCC::UnsignedLessThan, sf, bound[i]);
-            let leave = b.ins().bor(short, interrupted);
             let run = b.create_block();
             let interrupted = b.create_block();
             // Entering a funded loop already proved all register variants are
             // valid (`stable == 1`), so side-exiting syncs the single counter
             // and jumps directly to `validated[i]`.
             let exit_target = validated[i].unwrap();
-            b.ins().brif(leave, interrupted, &[], run, &[]);
+            b.ins().brif(short, interrupted, &[], run, &[]);
             b.switch_to_block(interrupted);
             b.set_cold_block(interrupted);
+            let pos = b.ins().iconst(types::I32, i as i64);
+            b.def_var(current, pos);
             file.flush_loop(b, &written_indices);
             carried.debit_single(b, slice_fuel);
             batch::sync_slice_fuel(b, met, slice_fuel, granted);
@@ -334,9 +343,13 @@ pub(super) fn emit(
             };
             file.write(b, *dest, value, &mut Cache::Loop);
         }
-        let total = batches.emit(b, i, Cache::Loop, carried, Some((slice_fuel, granted, &written_indices)))?;
-        let pred = b.ins().iconst(types::I32, i as i64);
-        b.def_var(prev, pred);
+        let total = batches.emit(
+            b,
+            i,
+            Cache::Loop,
+            carried,
+            Some((slice_fuel, granted, &written_indices, current)),
+        )?;
         let edge = |b: &mut FunctionBuilder, j: usize| -> Result<_, String> {
             let allow_hot = hot[j].is_some()
                 && plans[j]
@@ -351,12 +364,16 @@ pub(super) fn emit(
         };
         match block.exit.as_ref().unwrap() {
             Exit::Jump(to) => {
-                let pos = b.ins().iconst(types::I32, to.0 as i64);
-                b.def_var(current, pos);
                 let (label, args, stays_hot) = edge(b, to.0)?;
+                if header[to.0] || !stays_hot {
+                    let pred = b.ins().iconst(types::I32, i as i64);
+                    b.def_var(prev, pred);
+                }
                 let debit = if stays_hot { total.sub(carries[to.0]) } else { total };
                 debit.debit_single(b, slice_fuel);
                 if !stays_hot {
+                    let pos = b.ins().iconst(types::I32, to.0 as i64);
+                    b.def_var(current, pos);
                     file.flush_loop(b, &written_indices);
                     batch::sync_slice_fuel(b, met, slice_fuel, granted);
                 }
@@ -364,28 +381,31 @@ pub(super) fn emit(
             }
             Exit::Branch { condition, yes, no } => {
                 let test = file.read(b, *condition, &Cache::Loop);
-                let y = b.ins().iconst(types::I32, yes.0 as i64);
-                let n = b.ins().iconst(types::I32, no.0 as i64);
-                let pos = b.ins().select(test, y, n);
-                b.def_var(current, pos);
                 let mut fixups = Vec::new();
                 let mut branch_edge = |b: &mut FunctionBuilder, j| -> Result<_, String> {
                     let (target, args, stays_hot) = edge(b, j)?;
                     let pending = if stays_hot { total.sub(carries[j]) } else { total };
-                    if stays_hot && pending == Charge::default() {
+                    let needs_prev = header[j] || !stays_hot;
+                    if stays_hot && !needs_prev && pending == Charge::default() {
                         return Ok((target, args));
                     }
                     let adjust = b.create_block();
-                    fixups.push((adjust, pending, target, args, stays_hot));
+                    fixups.push((adjust, j, pending, target, args, stays_hot, needs_prev));
                     Ok((adjust, Vec::new()))
                 };
                 let (y, ya) = branch_edge(b, yes.0)?;
                 let (n, na) = branch_edge(b, no.0)?;
                 b.ins().brif(test, y, &ya, n, &na);
-                for (adjust, pending, target, args, stays_hot) in fixups {
+                for (adjust, j, pending, target, args, stays_hot, needs_prev) in fixups {
                     b.switch_to_block(adjust);
+                    if needs_prev {
+                        let pred = b.ins().iconst(types::I32, i as i64);
+                        b.def_var(prev, pred);
+                    }
                     pending.debit_single(b, slice_fuel);
                     if !stays_hot {
+                        let pos = b.ins().iconst(types::I32, j as i64);
+                        b.def_var(current, pos);
                         file.flush_loop(b, &written_indices);
                         batch::sync_slice_fuel(b, met, slice_fuel, granted);
                     }

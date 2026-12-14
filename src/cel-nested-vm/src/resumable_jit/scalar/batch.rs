@@ -139,16 +139,19 @@ impl BatchEmitter<'_> {
         i: usize,
         mut cache: Cache,
         carried: Charge,
-        single_fuel: Option<(Variable, V, &[usize])>,
+        single_fuel: Option<(Variable, V, &[usize], Variable)>,
     ) -> Result<Charge, String> {
+        let block_id = i;
         let phis = self.plans[i].as_ref().unwrap().phis;
         let ops = &self.f.blocks[i].operations[phis..];
         let cost = BatchCost {
             reduction: self.reductions[i],
         };
         let met = self.meter;
-        let peak = b.ins().iconst(types::I32, 3);
-        b.def_var(met.touched, peak);
+        if single_fuel.is_none() {
+            let peak = b.ins().iconst(types::I32, 3);
+            b.def_var(met.touched, peak);
+        }
         let charged = carried.add(cost.entry());
         let mut faults = Vec::new();
         for (i, op) in ops.iter().enumerate() {
@@ -178,7 +181,9 @@ impl BatchEmitter<'_> {
                 };
                 b.switch_to_block(block);
                 b.set_cold_block(block);
-                if let Some((slice_fuel, granted, written_slots)) = single_fuel {
+                if let Some((slice_fuel, granted, written_slots, current)) = single_fuel {
+                    let pos = b.ins().iconst(types::I32, block_id as i64);
+                    b.def_var(current, pos);
                     self.file.flush_loop(b, written_slots);
                     prefix.debit_single(b, slice_fuel);
                     sync_slice_fuel(b, met, slice_fuel, granted);
