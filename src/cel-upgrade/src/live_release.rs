@@ -269,20 +269,27 @@ impl<'a,M:Send+'static> PausedReleaseSession<'a,M>{
         ->Result<PublishedActorBatch<'a,M>,LiveReleaseError>{
         if !self.all_quiescent(){return Err(LiveReleaseError::NotQuiescent);}
         let receipt=self.receipt.as_ref().ok_or(LiveReleaseError::NotMigrated)?;
-        if healthy{
-            receipt.verify_published(&self.cells)?;
-        }else{
-            // If another coordinator already published a different
-            // (version,epoch), do NOT restore states to the old image
-            // while leaving that newer image active. This check
-            // catches a superseded release BEFORE any state mutation.
-            self.coordinator.verify_rollback_publication()?;
-            receipt.rollback(&self.cells)
-                .map_err(|_|LiveReleaseError::RollbackConflict)?;
-        }
         let publisher=self.publication.as_ref()
             .ok_or(LiveReleaseError::NotMigrated)?;
-        self.coordinator.commit_permitted(healthy,publisher)?;
+        if healthy{
+            receipt.verify_published(&self.cells)?;
+            self.coordinator.commit_permitted(true,publisher)?;
+        }else{
+            // Verify both publication authority and cell consistency BEFORE
+            // mutating either CodeRegistry or Actor cells. Commit the registry
+            // rollback first so a failed commit_permitted never splits cell
+            // state from CodeRegistry or breaks retry.
+            self.coordinator.verify_rollback_publication()?;
+            receipt.verify_published(&self.cells)
+                .map_err(|_|LiveReleaseError::RollbackConflict)?;
+            let rejected_version=*crate::lock(&self.coordinator.target);
+            self.coordinator.commit_permitted(false,publisher)?;
+            receipt.rollback(&self.cells)
+                .map_err(|_|LiveReleaseError::RollbackConflict)?;
+            if let Some(version)=rejected_version{
+                self.coordinator.registry.retire_if_unpinned(version);
+            }
+        }
         self.receipt=None;
         // Carry the SAME writer permit into the final Actor resume:
         // competing direct CodeRegistry activations remain fenced.

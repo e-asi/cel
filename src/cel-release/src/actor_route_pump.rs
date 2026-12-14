@@ -347,6 +347,7 @@ mod tests{
             let mut state=super::super::lock(&releases.state);
             state.active=Some(id);
             state.images.insert(id,Prepared{
+   catalog:None,
                 info:ReleaseInfo{release_id:id,version:188,
                     release_counter:1,state_schema:1,active:true},
                 code,program,async_contract:Some(directory),async_patch:None,migration_source:None

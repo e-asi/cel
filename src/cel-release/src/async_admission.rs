@@ -31,7 +31,6 @@ struct State{
  /// The highest instance reserved on stable storage before use.
  /// A crash skips any allocated-but-unused IDs from the last block.
  reserved_through:u64,
- journal:Option<CounterJournal>,
  max_global:usize,
  max_per_actor:usize,
  active:usize,
@@ -43,6 +42,7 @@ struct State{
 #[derive(Clone)]
 pub struct AsyncAdmission{
  inner:Arc<Mutex<State>>,
+ journal:Arc<Mutex<Option<CounterJournal>>>,
 }
 pub struct AsyncPermit{
  inner:Arc<Mutex<State>>,
@@ -68,11 +68,14 @@ impl AsyncAdmission{
  pub fn new(max_global:usize,max_per_actor:usize)
  ->Result<Self,AdmissionError>{
   if max_global==0||max_per_actor==0{return Err(AdmissionError::InvalidLimit);}
-  Ok(Self{inner:Arc::new(Mutex::new(State{
-   next_instance:1,reserved_through:u32::MAX as u64,
-   journal:None,max_global,max_per_actor,active:0,
-   per_actor:HashMap::new(),
-  }))})
+  Ok(Self{
+   inner:Arc::new(Mutex::new(State{
+    next_instance:1,reserved_through:u32::MAX as u64,
+    max_global,max_per_actor,active:0,
+    per_actor:HashMap::new(),
+   })),
+   journal:Arc::new(Mutex::new(None)),
+  })
  }
  /// A crash-recovered allocator backed by the SAME private, exclusive
  /// CounterJournal semantics as release activation. It persistently
@@ -89,11 +92,14 @@ impl AsyncAdmission{
   let previous=journal.highest();
   let next=previous.checked_add(1)
    .ok_or(AdmissionError::InstanceExhausted)?;
-  Ok(Self{inner:Arc::new(Mutex::new(State{
-   next_instance:next,reserved_through:previous,
-   journal:Some(journal),max_global,max_per_actor,active:0,
-   per_actor:HashMap::new(),
-  }))})
+  Ok(Self{
+   inner:Arc::new(Mutex::new(State{
+    next_instance:next,reserved_through:previous,
+    max_global,max_per_actor,active:0,
+    per_actor:HashMap::new(),
+   })),
+   journal:Arc::new(Mutex::new(Some(journal))),
+  })
  }
  /// Decreasing a limit does not invalidate already-running work.
  /// New reservations fail while use exceeds the new limit.
@@ -115,32 +121,40 @@ impl AsyncAdmission{
   }
  }
  pub fn reserve(&self,actor:ActorId)->Result<AsyncPermit,AdmissionError>{
-  let mut state=lock(&self.inner);
-  if state.active>=state.max_global{return Err(AdmissionError::GlobalFull);}
-  if state.per_actor.get(&actor).copied().unwrap_or(0)>=state.max_per_actor{
-   return Err(AdmissionError::ActorFull);
-  }
-  let instance=u32::try_from(state.next_instance)
-   .map_err(|_|AdmissionError::InstanceExhausted)?;
-  if instance==0{return Err(AdmissionError::InstanceExhausted);}
-  if state.next_instance>state.reserved_through{
-   let watermark=state.next_instance.saturating_add(65535)
-    .min(u32::MAX as u64);
-   let Some(journal)=state.journal.as_ref() else{
+  loop{
+   let needed_watermark={
+    let mut state=lock(&self.inner);
+    if state.active>=state.max_global{return Err(AdmissionError::GlobalFull);}
+    if state.per_actor.get(&actor).copied().unwrap_or(0)>=state.max_per_actor{
+     return Err(AdmissionError::ActorFull);
+    }
+    let instance=u32::try_from(state.next_instance)
+     .map_err(|_|AdmissionError::InstanceExhausted)?;
+    if instance==0{return Err(AdmissionError::InstanceExhausted);}
+    if state.next_instance<=state.reserved_through{
+     state.next_instance+=1; // never wraps or recycles a u32 identity
+     state.active+=1;
+     *state.per_actor.entry(actor).or_insert(0)+=1;
+     return Ok(AsyncPermit{
+      inner:Arc::clone(&self.inner),actor,instance
+     });
+    }
+    state.next_instance.saturating_add(65535).min(u32::MAX as u64)
+   };
+   // Persist the upper limit OUTSIDE self.inner so permit drops and
+   // concurrent readers never block on fsync.
+   let journal_guard=lock(&self.journal);
+   let Some(journal)=journal_guard.as_ref() else{
     return Err(AdmissionError::DurableJournal);
    };
-   // Persist the upper limit BEFORE any ID from this block can be
-   // published. On fsync error the journal poisons itself.
-   journal.advance(watermark)
+   journal.advance(needed_watermark)
     .map_err(|_|AdmissionError::DurableJournal)?;
-   state.reserved_through=watermark;
+   drop(journal_guard);
+   let mut state=lock(&self.inner);
+   if needed_watermark>state.reserved_through{
+    state.reserved_through=needed_watermark;
+   }
   }
-  state.next_instance+=1; // never wraps or recycles a u32 identity
-  state.active+=1;
-  *state.per_actor.entry(actor).or_insert(0)+=1;
-  Ok(AsyncPermit{
-   inner:Arc::clone(&self.inner),actor,instance
-  })
  }
 }
 #[cfg(test)]

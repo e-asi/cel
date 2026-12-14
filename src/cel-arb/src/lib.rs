@@ -71,11 +71,13 @@ fn descriptors(b:&Bundle)->Result<Vec<u8>,Error>{
  }
  Ok(out)
 }
-fn root(manifest:&[u8],index:&[u8])->[u8;32]{
+fn root(manifest:&[u8],index:&[u8])->Result<[u8;32],Error>{
+ let manifest_len=u32::try_from(manifest.len()).map_err(|_|Error::Limit)?;
+ let index_len=u32::try_from(index.len()).map_err(|_|Error::Limit)?;
  let mut h=Sha256::new();
- h.update(DOMAIN_CONTENT);h.update((manifest.len() as u32).to_le_bytes());
- h.update(manifest);h.update((index.len() as u32).to_le_bytes());h.update(index);
- h.finalize().into()
+ h.update(DOMAIN_CONTENT);h.update(manifest_len.to_le_bytes());
+ h.update(manifest);h.update(index_len.to_le_bytes());h.update(index);
+ Ok(h.finalize().into())
 }
 fn signing_bytes(root:&[u8;32],target:&str,abi:u32,key_id:&str,counter:u64)->Vec<u8>{
  let mut data=Vec::new();data.extend_from_slice(DOMAIN_RELEASE);
@@ -89,7 +91,7 @@ pub fn sign(b:&Bundle,key:&SigningKey,key_id:&str,counter:u64)->Result<Vec<u8>,E
  validate(b)?;
  if key_id.is_empty()||!key_id.is_ascii(){return Err(Error::Limit);}
  let idx=descriptors(b)?;
- let content_root=root(&b.manifest,&idx);
+ let content_root=root(&b.manifest,&idx)?;
  let signature=key.sign(&signing_bytes(&content_root,&b.target,b.abi_major,key_id,counter));
  let mut out=Vec::new();out.extend_from_slice(MAGIC);out.extend_from_slice(&1u16.to_le_bytes());
  out.extend_from_slice(&b.abi_major.to_le_bytes());u32vec(&mut out,b.manifest.len())?;
@@ -136,6 +138,11 @@ pub fn verify(bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,minimum_counter:
  if counter<minimum_counter{return Err(Error::Rollback);}
  let target=r.string(target_len)?;
  let key_id=r.string(key_len)?;
+ // Authenticate signer and Ed25519 signature BEFORE allocating/copying
+ // manifest, iterating untrusted entry counts, or hashing payload bytes.
+ trusted.get(&key_id).ok_or(Error::Unsigned)?
+ .verify(&signing_bytes(&signed_root,&target,abi,&key_id,counter),&signature)
+ .map_err(|_|Error::Signature)?;
  let manifest=r.take(manifest_len)?.to_vec();
  let index_start=r.p;
  let mut paths=HashSet::new();
@@ -157,11 +164,8 @@ pub fn verify(bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,minimum_counter:
   if logical!=stored{return Err(Error::Unsupported);}
   pending.push((name,kind,len,logical));
  }
- let calculated=root(&manifest,&bytes[index_start..r.p]);
+ let calculated=root(&manifest,&bytes[index_start..r.p])?;
  if calculated!=signed_root{return Err(Error::Hash);}
- trusted.get(&key_id).ok_or(Error::Unsigned)?
- .verify(&signing_bytes(&signed_root,&target,abi,&key_id,counter),&signature)
- .map_err(|_|Error::Signature)?;
  let mut entries=BTreeMap::new();
  for (name,kind,len,digest) in pending{
   let chunk=r.take(len)?;
@@ -188,5 +192,26 @@ mod tests{
   assert!(matches!(verify(&broken,&keys,0),Err(Error::Hash)));
   let mut extra=bytes;extra.push(0);
   assert!(matches!(verify(&extra,&keys,0),Err(Error::Invalid)));
+ }
+
+ #[test]
+ fn unsigned_or_bad_signature_rejected_before_manifest_or_entry_parsing(){
+  let signing=SigningKey::from_bytes(&[7;32]);
+  let keys=HashMap::from([("local".into(),signing.verifying_key())]);
+  // Craft a minimal header with huge manifest_len & entry count and invalid signature.
+  let mut crafted=Vec::new();
+  crafted.extend_from_slice(MAGIC);
+  crafted.extend_from_slice(&1u16.to_le_bytes());
+  crafted.extend_from_slice(&1u32.to_le_bytes());
+  crafted.extend_from_slice(&u32::MAX.to_le_bytes()); // manifest_len
+  crafted.extend_from_slice(&u32::MAX.to_le_bytes()); // count
+  crafted.extend_from_slice(&5u64.to_le_bytes());
+  crafted.extend_from_slice(&1u16.to_le_bytes());
+  crafted.extend_from_slice(&5u16.to_le_bytes());
+  crafted.extend_from_slice(&[0u8;32]);
+  crafted.extend_from_slice(&[0u8;64]);
+  crafted.extend_from_slice(b"x");
+  crafted.extend_from_slice(b"local");
+  assert_eq!(verify(&crafted,&keys,5).unwrap_err(),Error::Signature);
  }
 }

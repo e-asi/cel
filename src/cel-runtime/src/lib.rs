@@ -460,6 +460,9 @@ impl<M:Send+'static> ActorPause<M>{
     pub fn same_target(&self,other:&Self)->bool{
         Arc::ptr_eq(&self.mailbox,&other.mailbox)
     }
+    pub fn target_identity(&self)->usize{
+        Arc::as_ptr(&self.mailbox) as usize
+    }
     pub fn is_quiescent(&self)->bool{
         self.is_quiescent_with_queued_work(0)
     }

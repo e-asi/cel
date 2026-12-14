@@ -149,15 +149,21 @@ impl UpgradeCoordinator {
         // own rollback transaction; staging an older release as "new"
         // must not bypass ActorStore's monotonic CodeImage boundary.
         if version<=baseline.version{
+            drop(phase);
+            dispose_guest(baseline);
             return Err(UpgradeError::WrongVersion);
         }
-        let staged=lock(&self.staged);
-        if staged.as_ref().is_some_and(|image|
-            image.release_id==baseline.release_id
-        ){
+        let same_release={
+            let staged=lock(&self.staged);
+            staged.as_ref().is_some_and(|image|
+                image.release_id==baseline.release_id
+            )
+        };
+        if same_release{
+            drop(phase);
+            dispose_guest(baseline);
             return Err(UpgradeError::WrongVersion);
         }
-        drop(staged);
         *lock(&self.previous)=Some(baseline);
         *lock(&self.baseline_epoch)=Some(epoch);
         *phase = ReleasePhase::Preflight;
@@ -849,12 +855,11 @@ pub fn migrate_additive_paused_batch_bounded<M:Send+'static>(
     // ActorId values are only unique WITHIN one Runtime. Paused
     // Actors may come from multiple Runtime instances; compare the
     // underlying mailbox identity instead of slot/generation numbers.
-    let mut unique=Vec::<&ActorPause<M>>::with_capacity(entries.len());
+    let mut unique=std::collections::HashSet::with_capacity(entries.len());
     for (pause,_) in entries{
-        if unique.iter().any(|earlier|pause.same_target(*earlier)){
+        if !unique.insert(pause.target_identity()){
             return Err(UpgradeError::StateConflict);
         }
-        unique.push(*pause);
     }
     let cells=entries.iter().map(|(_,cell)|*cell).collect::<Vec<_>>();
     migrate_additive_batch_checkpointed_bounded(

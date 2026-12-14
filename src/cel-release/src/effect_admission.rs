@@ -124,7 +124,7 @@ impl EffectAdmission{
  pub fn offloaded<F>(
   &self,actor:ActorId,pool:EffectHandle,effect:F
  )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
- where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   self.offloaded_inner(actor,pool,None,effect)
  }
  /// Start a deadline at Effect ADMISSION, not at worker dequeue.
@@ -138,16 +138,16 @@ impl EffectAdmission{
   &self,actor:ActorId,pool:EffectHandle,
   timers:Arc<TimerService>,deadline:Duration,effect:F
  )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
- where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   self.offloaded_inner(actor,pool,Some((timers,deadline)),effect)
  }
  fn offloaded_inner<F>(
   &self,actor:ActorId,pool:EffectHandle,
   timeout:Option<(Arc<TimerService>,Duration)>,effect:F
  )->impl Fn(AwaitRequest,ReplyPort)+Send+'static
- where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+ where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
   let ledger=self.clone();
-  let shared=Arc::new(Mutex::new(effect));
+  let shared=Arc::new(effect);
   move |request,port|{
    let permit=match ledger.reserve(actor){
     Ok(permit)=>permit,
@@ -197,7 +197,6 @@ impl EffectAdmission{
      return;
     }
     let outcome=catch_unwind(AssertUnwindSafe(||{
-     let callback=lock(&callback);
      (*callback)(request,port);
     }));
     let panicked=outcome.is_err();

@@ -99,7 +99,7 @@ impl ResidencyRegistry{
   // under it: guest/library destruction can re-enter registration APIs.
   let retired=entries.remove(&id);
   drop(entries);
-  drop(retired);
+  let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(move||drop(retired)));
   true
  }
  pub fn contains(&self,id:[u8;32])->bool{lock(&self.images).contains_key(&id)}

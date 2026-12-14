@@ -273,7 +273,7 @@ impl PendingAsyncRoute{
         &mut self,releases:&ReleaseManager,runtime:&Runtime,
         pool:EffectHandle,mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncSession>,Error>
-    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+    where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
         // A queued Effect belongs to the originating Actor incarnation.
         // Recheck the parent immediately BEFORE external I/O begins.
         // Offloaded callbacks may still execute AFTER the waiting
@@ -304,7 +304,7 @@ impl PendingAsyncRoute{
         &mut self,releases:&ReleaseManager,runtime:&Runtime,
         pool:EffectHandle,mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncCommitSession>,Error>
-    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+    where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
         // A queued Effect belongs to the originating Actor incarnation.
         // Recheck the parent immediately BEFORE external I/O begins.
         // Offloaded callbacks may still execute AFTER the waiting
@@ -340,7 +340,7 @@ impl PendingAsyncRoute{
         pool:EffectHandle,timers:Arc<TimerService>,deadline:Duration,
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncSession>,Error>
-    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+    where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
         // Offloaded callbacks may still execute AFTER the waiting
         // continuation has timed out and released its own ImagePin.
         // Every worker task must retain a separate Callback pin from
@@ -368,7 +368,7 @@ impl PendingAsyncRoute{
         pool:EffectHandle,timers:Arc<TimerService>,deadline:Duration,
         mailbox_capacity:usize,budget:u32,effect:F
     )->Result<Option<AsyncCommitSession>,Error>
-    where F:Fn(AwaitRequest,ReplyPort)+Send+'static{
+    where F:Fn(AwaitRequest,ReplyPort)+Send+Sync+'static{
         // Offloaded callbacks may still execute AFTER the waiting
         // continuation has timed out and released its own ImagePin.
         // Every worker task must retain a separate Callback pin from
@@ -646,6 +646,7 @@ mod tests{
             let mut state=super::super::lock(&releases.state);
             state.active=Some(id);
             state.images.insert(id,Prepared{
+   catalog:None,
                 info:ReleaseInfo{release_id:id,version:1,
                     release_counter:1,state_schema:2,active:true},
                 code,program,async_contract:Some(manifest),async_patch:None,migration_source:None,

@@ -209,6 +209,7 @@ struct Prepared{
  info:ReleaseInfo,
  code:Arc<CodeImage>,
  program:Arc<GuestProgram>,
+ catalog:Option<MessageCatalog>,
  /// Canonical bytes read from the VerifiedBundle; never an unsigned
  /// sidecar or runtime-supplied pointer.
  async_contract:Option<Vec<u8>>,
@@ -249,7 +250,12 @@ struct State{
  highest_release_counter:u64,
  active:Option<[u8;32]>,
  images:BTreeMap<[u8;32],Prepared>,
- catalogs:Vec<MessageCatalog>,
+ catalog_epoch:u64,
+}
+impl State{
+ fn active_catalogs(&self)->Vec<MessageCatalog>{
+  self.images.values().filter_map(|entry|entry.catalog.clone()).collect()
+ }
 }
 /// Collect only unreferenced inactive programs while holding the
 /// release-state mutex. CALLER MUST destroy the detached entries outside
@@ -275,6 +281,7 @@ pub struct ReleaseManager{
  max_retained:usize,
  async_admission:AsyncAdmission,
  effect_admission:EffectAdmission,
+ activation_lock:Mutex<()>,
  state:Mutex<State>,
 }
 impl ReleaseManager{
@@ -307,9 +314,10 @@ impl ReleaseManager{
    async_admission,
    effect_admission:EffectAdmission::new(4096,64)
     .expect("nonzero native Actor Effect limits"),
+   activation_lock:Mutex::new(()),
    state:Mutex::new(State{
     highest_release_counter:lower_bound,active:None,
-    images:BTreeMap::new(),catalogs:Vec::new(),
+    images:BTreeMap::new(),catalog_epoch:0,
    }),
   })
  }
@@ -370,7 +378,7 @@ impl ReleaseManager{
   )?;
   let migration_source=verified_guest_source(&verified,&schema,catalog.as_ref(),async_contract.as_deref())?;
   let release_id=verified.release_id();
-  {
+  let (prevalidated_epoch,prevalidated_registry)={
    let state=lock(&self.state);
    if state.images.contains_key(&release_id)||
     self.lifetimes.contains(release_id){
@@ -380,13 +388,16 @@ impl ReleaseManager{
    if state.images.values().any(|entry|entry.info.version==code_version){
     return Err(Error::DuplicateRelease);
    }
-   if let Some(catalog)=&catalog{
-    let mut proposed=state.catalogs.clone();
+   let epoch=state.catalog_epoch;
+   let mut proposed=if catalog.is_some(){Some(state.active_catalogs())}else{None};
+   drop(state);
+   let registry=if let (Some(catalog),Some(proposed))=(&catalog,&mut proposed){
     proposed.push(catalog.clone());
-    WireRegistry::from_catalogs(&proposed)
-     .map_err(|e|Error::Wire(format!("{e:?}")))?;
-   }
-  }
+    Some(WireRegistry::from_catalogs(proposed)
+     .map_err(|e|Error::Wire(format!("{e:?}")))?)
+   }else{None};
+   (epoch,registry)
+  };
   let staged=self.cache.stage(&verified,module_path,&self.target)
    .map_err(|e|Error::Cache(format!("{e:?}")))?;
   // SAFETY: the caller has provisioned trusted signer keys and protected the
@@ -434,11 +445,15 @@ impl ReleaseManager{
   // any externally visible publication. Never install a new catalog
   // ahead of the CodeImage that contains its implementation.
   let ready=if let Some(catalog)=&catalog{
-   let mut proposed=state.catalogs.clone();
-   proposed.push(catalog.clone());
-   let registry=WireRegistry::from_catalogs(&proposed)
-    .map_err(|e|Error::Wire(format!("{e:?}")))?;
-   Some((proposed,registry))
+   let registry=if state.catalog_epoch==prevalidated_epoch{
+    prevalidated_registry.expect("prevalidated wire registry")
+   }else{
+    let mut proposed=state.active_catalogs();
+    proposed.push(catalog.clone());
+    WireRegistry::from_catalogs(&proposed)
+     .map_err(|e|Error::Wire(format!("{e:?}")))?
+   };
+   Some(registry)
   }else{None};
   // After this fallible register, all remaining operations are locally
   // infallible: publish code first, then atomically swap the prevalidated
@@ -446,11 +461,11 @@ impl ReleaseManager{
   self.lifetimes.register(Arc::clone(&code))
    .map_err(|e|Error::Lifecycle(format!("{e:?}")))?;
   state.images.insert(release_id,Prepared{
-   info,code,program,async_contract,async_patch,migration_source
+   info,code,program,catalog,async_contract,async_patch,migration_source
   });
-  if let Some((proposed,registry))=ready{
+  if let Some(registry)=ready{
    self.wire_registry.install_prevalidated(registry);
-   state.catalogs=proposed;
+   state.catalog_epoch=state.catalog_epoch.wrapping_add(1);
   }
   Ok(release_id)
  }
@@ -510,19 +525,23 @@ impl ReleaseManager{
  pub fn wire_registry(&self)->Arc<WireRegistry>{Arc::clone(&self.wire_registry)}
  /// Publish the default image for future Actors. Existing Actors are unchanged.
  pub fn activate(&self,id:[u8;32])->Result<Arc<GuestProgram>,Error>{
-  let mut state=lock(&self.state);
-  let release=state.images.get(&id).ok_or(Error::NotPrepared)?;
-  if release.info.release_counter<state.highest_release_counter||
-   (state.active.is_some()&&state.active!=Some(id)&&
-    release.info.release_counter<=state.highest_release_counter){
-   return Err(Error::RollbackForbidden);
-  }
-  let counter=release.info.release_counter;
-  let program=Arc::clone(&release.program);
-  // Crash-consistency barrier: persist the release floor before publishing
-  // the active version to other threads. Failed persistence rejects activate.
+  let _activate_guard=lock(&self.activation_lock);
+  let (counter,program)={
+   let state=lock(&self.state);
+   let release=state.images.get(&id).ok_or(Error::NotPrepared)?;
+   if release.info.release_counter<state.highest_release_counter||
+    (state.active.is_some()&&state.active!=Some(id)&&
+     release.info.release_counter<=state.highest_release_counter){
+    return Err(Error::RollbackForbidden);
+   }
+   (release.info.release_counter,Arc::clone(&release.program))
+  };
+  // Crash-consistency barrier: persist the release floor OUTSIDE self.state
+  // before publishing the active version. Failed persistence rejects activate.
   self.counter.advance(counter)
    .map_err(|e|Error::Counter(format!("{e:?}")))?;
+  let mut state=lock(&self.state);
+  if !state.images.contains_key(&id){return Err(Error::NotPrepared);}
   state.highest_release_counter=state.highest_release_counter.max(counter);
   state.active=Some(id);
   Ok(program)
@@ -592,7 +611,8 @@ impl ReleaseManager{
       Error::Migration("running ARB has no signed GuestV1 Actor source".into()))
     }).collect::<Result<Vec<_>,_>>()?
    };
-   let mut budget=eval::Options{deadline:Some(deadline),max_output_bytes:0,..Default::default()};
+   const MAX_STAGED_BATCH_BYTES:usize=64*1024*1024;
+   let mut budget=eval::Options{deadline:Some(deadline),max_output_bytes:MAX_STAGED_BATCH_BYTES,..Default::default()};
    let mut plans=HashMap::new();
    let mut candidates=Vec::with_capacity(snapshots.len());
    let mut bytes=0usize;
@@ -606,12 +626,14 @@ impl ReleaseManager{
     let value=decode(&snapshot.ticket.snapshot).map_err(GuestError::Schema)?;
     let candidate=plan.apply(&value,&mut budget).map_err(map_error)?;
     bytes=bytes.checked_add(cel_schema::encoded_size(&candidate).map_err(GuestError::Schema)?)
-     
+     .filter(|&total|total<=MAX_STAGED_BATCH_BYTES)
      .ok_or_else(||Error::Migration("GuestV1 batch exceeds staged state budget".into()))?;
     candidates.push(candidate);
    }
-   let state=lock(&self.state);
-   if state.active!=Some(id){return Err(Error::NotActive);}
+   {
+    let state=lock(&self.state);
+    if state.active!=Some(id){return Err(Error::NotActive);}
+   }
    Ok(batch.commit_compatible(&target,&snapshots,candidates,deadline)?)
   })();
   // Even failed preparation reopens the original mailbox queue.
@@ -1033,6 +1055,14 @@ impl ReleaseManager{
   // Detach under the release lock. The retired GuestProgram must not
   // be destroyed before dropping the state guard.
   let (stale,retired)=detach_retired(&mut state,&self.lifetimes);
+  let removed_catalog=retired.iter().any(|entry|entry.catalog.is_some());
+  if removed_catalog{
+   let remaining=state.active_catalogs();
+   if let Ok(registry)=WireRegistry::from_catalogs(&remaining){
+    self.wire_registry.install_prevalidated(registry);
+    state.catalog_epoch=state.catalog_epoch.wrapping_add(1);
+   }
+  }
   drop(state);
   drop(retired);
   // Registry reclamation also detaches CodeImages under its mutex and
@@ -1181,7 +1211,7 @@ mod tests{
   }
   let state=Arc::new(Mutex::new(State{
    highest_release_counter:1,active:None,
-   images:BTreeMap::new(),catalogs:Vec::new()
+   images:BTreeMap::new(),catalog_epoch:0
   }));
   let lifetimes=ResidencyRegistry::new();
   let id=[110u8;32];
@@ -1199,6 +1229,7 @@ mod tests{
   ).unwrap());
   let extra=Arc::clone(&program);
   lock(&state).images.insert(id,Prepared{
+   catalog:None,
    info:ReleaseInfo{release_id:id,version:1,release_counter:1,
     state_schema:1,active:false},
    code,program,async_contract:None,async_patch:None,migration_source:None
@@ -1225,7 +1256,7 @@ mod tests{
  fn active_or_pinned_image_must_not_be_detached(){
   let state=Mutex::new(State{
    highest_release_counter:1,active:Some([111u8;32]),
-   images:BTreeMap::new(),catalogs:Vec::new()
+   images:BTreeMap::new(),catalog_epoch:0
   });
   let lifetimes=ResidencyRegistry::new();
   let id=[111u8;32];
@@ -1236,6 +1267,7 @@ mod tests{
    |_,_,_|Ok(Value::Null)
   ).unwrap());
   lock(&state).images.insert(id,Prepared{
+   catalog:None,
    info:ReleaseInfo{release_id:id,version:1,release_counter:1,
     state_schema:1,active:true},code,program,async_contract:None,async_patch:None,migration_source:None
   });
