@@ -255,9 +255,11 @@ pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
 
 pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
     let v = &ctx.vecs[idx];
+    let len = v.len();
+    debug_assert!(len <= u32::MAX as usize, "JitVec length {len} exceeds u32::MAX");
     ctx.vec_headers[idx] = JitVecHeader {
         ptr: v.data.as_ptr(),
-        len: v.len() as u32,
+        len: len as u32,
         fast_cap: fast_cap_u32(v),
     };
 }
@@ -338,6 +340,8 @@ fn clone_children(ctx: &mut JitContext, data: &mut [u64], elem_slots: usize, sha
 }
 
 fn grown_capacity(capacity: usize, needed: usize, max_len: usize) -> Option<usize> {
+    // JitVecHeader stores `len` as `u32`; clamp `max_len` so growth faults cleanly instead of truncating.
+    let max_len = max_len.min(u32::MAX as usize);
     if needed > max_len {
         return None;
     }
@@ -456,7 +460,7 @@ pub(super) extern "C" fn jit_vec_new(
     let Some(cap) = parse_index(ctx, cap_raw, is_signed) else {
         return 0;
     };
-    let max_len = max_len as usize;
+    let max_len = (max_len as usize).min(u32::MAX as usize);
     if cap > max_len {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;

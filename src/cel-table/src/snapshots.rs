@@ -124,6 +124,7 @@ struct Revision(AtomicU64);
 
 #[inline(always)]
 fn pack_hot_key(key: &[u8]) -> u64 {
+    debug_assert!(key.len() <= 8);
     let mut buf = [0u8; 8];
     buf[..key.len()].copy_from_slice(key);
     u64::from_le_bytes(buf)
@@ -219,6 +220,10 @@ impl HotKeyCache {
     }
 
     /// Wait-free read of `(val_len, val_u64_le)` on cache hit; `None` on miss or concurrent write.
+    /// NOTE: Only guarantees `(len, 8-byte integer payload)` for `get_len`/`get_u64` (same-length
+    /// non-8-byte overwrites skip publishing) and MUST NOT be used for raw `get()`. Readers do not
+    /// acquire the shard lock, so a concurrent reader may briefly observe the prior value during
+    /// the `map write -> publish -> unlock` window (same-thread reads are always linearizable).
     #[inline(always)]
     fn try_get(&self, hash: u64, key: &[u8]) -> Option<(usize, u64)> {
         if key.len() > 8 {

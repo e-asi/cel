@@ -177,19 +177,41 @@ struct Diamond {
     no: DiamondNode,
 }
 
+fn diamonds_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("CEL_NO_JIT_DIAMONDS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 fn diamond_op_ok(f: &Function, op: &Op, file: RegisterFile<'_>) -> bool {
     match op {
-        Op::Const { value, .. } => literal_bits(value).is_some(),
-        Op::Clone { .. } => true,
-        Op::Equal { left, .. } => !matches!(f.kinds[left.0], ValueShape::Float(_)),
-        Op::Unary {
-            op: Unary::Not | Unary::IntCast | Unary::BitNot,
-            value,
-            ..
-        } => matches!(
-            f.kinds[value.0],
-            ValueShape::I64 | ValueShape::U64 | ValueShape::Bool | ValueShape::Char
-        ),
+        Op::Const { dest, value } => {
+            Payload::from_shape(&f.kinds[dest.0]).is_some() && literal_bits(value).is_some()
+        }
+        Op::Clone { dest, source } => {
+            Payload::from_shape(&f.kinds[dest.0]).is_some()
+                && Payload::from_shape(&f.kinds[source.0]).is_some()
+        }
+        Op::Equal { left, right, .. } => {
+            Payload::from_shape(&f.kinds[left.0]).is_some()
+                && Payload::from_shape(&f.kinds[right.0]).is_some()
+                && !matches!(f.kinds[left.0], ValueShape::Float(_))
+        }
+        Op::Unary { dest, op, value } => match op {
+            Unary::Not => matches!(f.kinds[value.0], ValueShape::Bool),
+            Unary::IntCast => matches!(
+                (&f.kinds[value.0], &f.kinds[dest.0]),
+                (
+                    ValueShape::I64 | ValueShape::U64,
+                    ValueShape::I64 | ValueShape::U64
+                )
+            ),
+            Unary::BitNot => matches!(f.kinds[value.0], ValueShape::I64 | ValueShape::U64),
+            _ => false,
+        },
         Op::Binary {
             op, left, right, ..
         } => match f.kinds[left.0] {
@@ -465,6 +487,13 @@ fn plan_diamond(
                 return None;
             }
         }
+        if let Some(Exit::ReturnCaptured { reply, values }) = &blk.exit {
+            if reply.is_some_and(|r| defined_in_diamond[r.0])
+                || values.iter().any(|r| defined_in_diamond[r.0])
+            {
+                return None;
+            }
+        }
     }
 
     Some((
@@ -521,7 +550,7 @@ fn emit_diamond_block_ops(
                     Unary::Not => b.ins().bxor_imm(x, 1),
                     Unary::IntCast => x,
                     Unary::BitNot => b.ins().bnot(x),
-                    _ => unreachable!(),
+                    _ => return Err("unsupported unary op in funded diamond".into()),
                 };
                 (*dest, v)
             }
@@ -546,7 +575,7 @@ fn emit_diamond_block_ops(
                             Binary::Greater => IntCC::UnsignedGreaterThan,
                             Binary::GreaterEqual => IntCC::UnsignedGreaterThanOrEqual,
                             Binary::NotEqual => IntCC::NotEqual,
-                            _ => unreachable!(),
+                            _ => return Err("unsupported char op in funded diamond".into()),
                         };
                         let c = b.ins().icmp(cc, x, y);
                         b.ins().uextend(types::I64, c)
@@ -562,7 +591,7 @@ fn emit_diamond_block_ops(
                                     (Binary::Subtract, false) => b.ins().usub_overflow(x, y),
                                     (Binary::Multiply, true) => b.ins().smul_overflow(x, y),
                                     (Binary::Multiply, false) => b.ins().umul_overflow(x, y),
-                                    _ => unreachable!(),
+                                    _ => return Err("unsupported arith op in funded diamond".into()),
                                 };
                                 let bad = b.ins().band(taken, ov);
                                 *any_ov = Some(match *any_ov {
@@ -590,11 +619,11 @@ fn emit_diamond_block_ops(
                             }
                         }
                     }
-                    _ => unreachable!(),
+                    _ => return Err("unsupported binary shape in funded diamond".into()),
                 };
                 (*dest, v)
             }
-            _ => unreachable!(),
+            _ => return Err("unsupported op in funded diamond".into()),
         };
         local_vals.insert(dest, val);
         if let Some(idx) = file.indices[dest.0] {
@@ -776,6 +805,7 @@ pub(super) fn emit(
     }
     let mut diamonds: Vec<Option<Diamond>> = (0..f.blocks.len()).map(|_| None).collect();
     let mut skipped = vec![false; f.blocks.len()];
+    if !diamonds_disabled() {
     for &i in &order {
         if !active[i] || skipped[i] {
             continue;
@@ -799,6 +829,7 @@ pub(super) fn emit(
                 diamonds[i] = Some(diamond);
             }
         }
+    }
     }
     let hot: Vec<_> = plans
         .iter()

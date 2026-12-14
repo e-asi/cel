@@ -3388,3 +3388,148 @@ fn native_fiber_flushes_shared_output_on_yield_and_preserves_output_on_cancel() 
     assert_eq!(c.poll(64), Poll::Failed(Error::Cancelled));
     assert_eq!(c.output(), b"AAAA");
 }
+
+#[test]
+fn funded_diamond_if_else_match_mir() {
+    let src = "async fn entry(n: u64, seed: u64) -> u64 {
+        x: u64 = seed;
+        a: u64 = 0;
+        b: u64 = 0;
+        i: u64 = 0;
+        while i < n {
+            x = (x * 48271 + 1) % 65521;
+            if x % 2 == 0 -> begin
+                t1: u64 = x + 3;
+                a += t1;
+                b += 1;
+            end;
+                _ -> begin
+                t2: u64 = x / 3;
+                a += t2;
+                b += 2;
+            end
+            end
+            i += 1;
+        }
+        return a + b;
+    }";
+    let mut fast = frame(src, &[Value::U64(1024), Value::U64(37)], Options::default());
+    fast.set_strict_audit(true);
+    let mut reference = frame(src, &[Value::U64(1024), Value::U64(37)], Options::default());
+    reference.set_strict_audit(true);
+    let body = reference.machine.as_mut().unwrap().take_jit_body().unwrap().1;
+    assert!(body.scalar.is_some());
+    loop {
+        let actual = fast.poll(64);
+        let mut expected = Poll::Yielded;
+        for _ in 0..64 {
+            let mut host = FrameHost { frame: &mut reference, error: None, send_host: None, poll_budget: 0 };
+            match body.run(&mut host, &mut 1) {
+                Ok(crate::resumable_jit::Stop::Yielded) => (),
+                Ok(crate::resumable_jit::Stop::Complete(done)) => {
+                    expected = reference.complete_segment(done.reply, None).unwrap();
+                    break;
+                }
+                Err(e) => { expected = Poll::Failed(host.error.unwrap_or(Error::Machine(e))); break; }
+                _ => panic!("unexpected stop"),
+            }
+        }
+        assert_eq!(actual, expected);
+        let fa = fast.statistics();
+        let fb = reference.statistics();
+        assert_eq!((fa.steps, fa.fuel_used), (fb.steps, fb.fuel_used));
+        if actual != Poll::Yielded { break; }
+        let ma = fast.machine.as_ref().unwrap();
+        let mb = reference.machine.as_ref().unwrap();
+        assert_eq!((ma.cursor, &ma.registers), (mb.cursor, &mb.registers));
+    }
+}
+
+#[test]
+fn funded_diamond_overflow_bail_matches_fault() {
+    let src = "async fn entry(n: u64, flag: u64, big: i64) -> i64 {
+        acc: i64 = 0;
+        i: u64 = 0;
+        while i < n {
+            if flag == 0 -> begin
+                acc = big + 1;
+            end;
+                _ -> begin
+                acc = acc + 1;
+            end
+            end
+            i += 1;
+        }
+        return acc;
+    }";
+    let mut safe = frame(src, &[Value::U64(32), Value::U64(1), Value::I64(i64::MAX)], Options::default());
+    safe.set_strict_audit(true);
+    let safe_res = loop {
+        match safe.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert_eq!(safe_res, Poll::Complete(Some(Value::I64(32))));
+
+    let mut ovf = frame(src, &[Value::U64(32), Value::U64(0), Value::I64(i64::MAX)], Options::default());
+    ovf.set_strict_audit(true);
+    let ovf_res = loop {
+        match ovf.poll(4096) {
+            Poll::Yielded => {}
+            other => break other,
+        }
+    };
+    assert!(matches!(ovf_res, Poll::Failed(Error::Machine(Fault::Arithmetic))), "got {ovf_res:?}");
+}
+
+#[test]
+fn funded_diamond_nested_taken_mask() {
+    let src = "async fn entry(n: u64, seed: u64) -> u64 {
+        x: u64 = seed;
+        total: u64 = 0;
+        i: u64 = 0;
+        while i < n {
+            x = (x * 48271 + 1) % 65521;
+            tag: u64 = x % 4;
+            if tag == 0 -> begin total += x; end;
+                tag == 1 -> begin total += x + 1; end;
+                tag == 2 -> begin total += x / 3; end;
+                _ -> begin total += x + 7; end
+            end
+            i += 1;
+        }
+        return total;
+    }";
+    let mut fast = frame(src, &[Value::U64(256), Value::U64(41)], Options::default());
+    fast.set_strict_audit(true);
+    let mut reference = frame(src, &[Value::U64(256), Value::U64(41)], Options::default());
+    reference.set_strict_audit(true);
+    let body = reference.machine.as_mut().unwrap().take_jit_body().unwrap().1;
+    assert!(body.scalar.is_some());
+    loop {
+        let actual = fast.poll(32);
+        let target_fuel = fast.statistics().fuel_used;
+        let mut expected = Poll::Yielded;
+        while reference.statistics().fuel_used < target_fuel {
+            let mut host = FrameHost { frame: &mut reference, error: None, send_host: None, poll_budget: 0 };
+            match body.run(&mut host, &mut 1) {
+                Ok(crate::resumable_jit::Stop::Yielded) => (),
+                Ok(crate::resumable_jit::Stop::Complete(done)) => {
+                    expected = reference.complete_segment(done.reply, None).unwrap();
+                    break;
+                }
+                Err(e) => { expected = Poll::Failed(host.error.unwrap_or(Error::Machine(e))); break; }
+                _ => panic!("unexpected stop"),
+            }
+        }
+        assert_eq!(actual, expected);
+        let fa = fast.statistics();
+        let fb = reference.statistics();
+        assert_eq!((fa.steps, fa.fuel_used), (fb.steps, fb.fuel_used));
+        if actual != Poll::Yielded { break; }
+        let ma = fast.machine.as_ref().unwrap();
+        let mb = reference.machine.as_ref().unwrap();
+        assert_eq!((ma.cursor, &ma.registers), (mb.cursor, &mb.registers));
+    }
+}
