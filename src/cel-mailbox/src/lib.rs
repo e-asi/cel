@@ -96,21 +96,68 @@ impl<M,K> SendBatchError<M,K>{
  }
 }
 struct Node<M,K>{
+ sequence:u64,
  tag:K,value:Option<M>,
- /// Intrusive global FIFO links.
- previous:Option<u64>,next:Option<u64>,
- /// Intrusive per-tag FIFO links. Avoid allocating a separate VecDeque
- /// of sequence IDs for every distinct tag.
- tag_previous:Option<u64>,tag_next:Option<u64>,
+ /// Intrusive global FIFO links (slab indices).
+ previous:Option<usize>,next:Option<usize>,
+ /// Intrusive per-tag FIFO links (slab indices). Avoid allocating a separate
+ /// VecDeque of sequence IDs for every distinct tag and eliminate per-node hashing.
+ tag_previous:Option<usize>,tag_next:Option<usize>,
 }
 #[derive(Default)]
 struct TagList{
- first:Option<u64>,last:Option<u64>,len:usize,
+ first:Option<usize>,last:Option<usize>,len:usize,
+}
+struct NodeSlab<M,K>{
+ slots:Vec<Option<Node<M,K>>>,
+ free:Vec<usize>,
+ live:usize,
+}
+impl<M,K> Default for NodeSlab<M,K>{
+ fn default()->Self{Self{slots:Vec::new(),free:Vec::new(),live:0}}
+}
+impl<M,K> NodeSlab<M,K>{
+ #[inline]
+ fn len(&self)->usize{self.live}
+ #[inline]
+ fn is_empty(&self)->bool{self.live==0}
+ #[inline]
+ fn insert(&mut self,node:Node<M,K>)->usize{
+  self.live+=1;
+  if let Some(idx)=self.free.pop(){
+   self.slots[idx]=Some(node);
+   idx
+  }else{
+   let idx=self.slots.len();
+   self.slots.push(Some(node));
+   idx
+  }
+ }
+ #[inline]
+ fn get(&self,idx:usize)->Option<&Node<M,K>>{
+  self.slots.get(idx)?.as_ref()
+ }
+ #[inline]
+ fn get_mut(&mut self,idx:usize)->Option<&mut Node<M,K>>{
+  self.slots.get_mut(idx)?.as_mut()
+ }
+ #[inline]
+ fn remove(&mut self,idx:usize)->Option<Node<M,K>>{
+  let node=self.slots.get_mut(idx)?.take()?;
+  self.live-=1;
+  self.free.push(idx);
+  Some(node)
+ }
+ fn try_reserve(&mut self,additional:usize)->Result<(),std::collections::TryReserveError>{
+  let need=additional.saturating_sub(self.free.len());
+  if need>0{self.slots.try_reserve(need)?;}
+  Ok(())
+ }
 }
 struct Queue<M,K>{
- nodes:HashMap<u64,Node<M,K>,FastBuildHasher>,
+ nodes:NodeSlab<M,K>,
  by_tag:HashMap<K,TagList,FastBuildHasher>,
- first:Option<u64>,last:Option<u64>,
+ first:Option<usize>,last:Option<usize>,
  next_sequence:u64,closed:bool,capacity:usize,claimed:usize,waiters:usize,
 }
 pub struct TaggedMailbox<M,K=Tag> where K:Copy+Eq+Hash+Ord{
@@ -120,7 +167,7 @@ pub struct TaggedMailbox<M,K=Tag> where K:Copy+Eq+Hash+Ord{
 /// commit. Dropping the receipt restores the value at precisely that position.
 /// No user payload is cloned or destroyed while holding the queue mutex.
 pub struct ReceiveClaim<M,K=Tag> where K:Copy+Eq+Hash+Ord{
- mailbox:Arc<TaggedMailbox<M,K>>,sequence:u64,key:K,value:Option<M>,
+ mailbox:Arc<TaggedMailbox<M,K>>,slot:usize,sequence:u64,key:K,value:Option<M>,
 }
 impl<M,K:Copy+Eq+Hash+Ord> ReceiveClaim<M,K>{
  pub fn key(&self)->K{self.key}
@@ -129,7 +176,9 @@ impl<M,K:Copy+Eq+Hash+Ord> ReceiveClaim<M,K>{
  pub fn commit(mut self)->M{
   let retired = {
    let mut state = lock(&self.mailbox.state);
-   let retired = state.detach(self.sequence);
+   let retired = if state.nodes.get(self.slot).is_some_and(|n|n.sequence==self.sequence){
+    state.detach(self.slot)
+   }else{None};
    self.mailbox.notify_receivers(&state);
    retired
   };
@@ -143,7 +192,7 @@ impl<M,K:Copy+Eq+Hash+Ord> Drop for ReceiveClaim<M,K>{
   let mut value=Some(value);
   {
    let mut state=lock(&self.mailbox.state);
-   if let Some(node)=state.nodes.get_mut(&self.sequence){
+   if let Some(node)=state.nodes.get_mut(self.slot).filter(|n|n.sequence==self.sequence){
     debug_assert!(node.value.is_none());node.value=value.take();state.claimed-=1;
    }
    self.mailbox.notify_receivers(&state);
@@ -167,40 +216,39 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
  /// Caller already owns the queue lock and has reserved BOTH slot
  /// capacity and the entire sequence number range.
  fn append_unchecked(&mut self,tag:K,value:M){
-  let seq=self.next_sequence;
+  let sequence=self.next_sequence;
   self.next_sequence+=1;
   let previous=self.last;
-  let tag_previous=self.by_tag.get(&tag).and_then(|list|list.last);
-  let node=Node{
-   tag,value:Some(value),previous,next:None,
+  let list=self.by_tag.entry(tag).or_default();
+  let tag_previous=list.last;
+  let slot=self.nodes.insert(Node{
+   sequence,tag,value:Some(value),previous,next:None,
    tag_previous,tag_next:None,
-  };
+  });
+  if list.first.is_none(){list.first=Some(slot);}
+  list.last=Some(slot);
+  list.len+=1;
   if let Some(last)=previous{
-   self.nodes.get_mut(&last).expect("global last node").next=Some(seq);
+   self.nodes.get_mut(last).expect("global last node").next=Some(slot);
   }else{
-   self.first=Some(seq);
+   self.first=Some(slot);
   }
   if let Some(last)=tag_previous{
-   self.nodes.get_mut(&last).expect("tag last node").tag_next=Some(seq);
+   self.nodes.get_mut(last).expect("tag last node").tag_next=Some(slot);
   }
-  self.last=Some(seq);
-  self.nodes.insert(seq,node);
-  let list=self.by_tag.entry(tag).or_default();
-  if list.first.is_none(){list.first=Some(seq);}
-  list.last=Some(seq);
-  list.len+=1;
+  self.last=Some(slot);
  }
- fn detach(&mut self,seq:u64)->Option<Node<M,K>>{
-  let node=self.nodes.remove(&seq)?;
+ fn detach(&mut self,slot:usize)->Option<Node<M,K>>{
+  let node=self.nodes.remove(slot)?;
   if node.value.is_none(){self.claimed-=1;}
   if let Some(previous)=node.previous{
-   self.nodes.get_mut(&previous).expect("previous global node")
+   self.nodes.get_mut(previous).expect("previous global node")
     .next=node.next;
   }else{
    self.first=node.next;
   }
   if let Some(next)=node.next{
-   self.nodes.get_mut(&next).expect("next global node")
+   self.nodes.get_mut(next).expect("next global node")
     .previous=node.previous;
   }else{
    self.last=node.previous;
@@ -208,11 +256,11 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
   // Unlink the same message from its tag list in O(1), without an
   // independently allocated VecDeque and without retaining dead IDs.
   if let Some(previous)=node.tag_previous{
-   self.nodes.get_mut(&previous).expect("previous tag node")
+   self.nodes.get_mut(previous).expect("previous tag node")
     .tag_next=node.tag_next;
   }
   if let Some(next)=node.tag_next{
-   self.nodes.get_mut(&next).expect("next tag node")
+   self.nodes.get_mut(next).expect("next tag node")
     .tag_previous=node.tag_previous;
   }
   if let Entry::Occupied(mut occ)=self.by_tag.entry(node.tag){
@@ -220,24 +268,24 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
    if list.len<=1{
     occ.remove();
    }else{
-    if list.first==Some(seq){list.first=node.tag_next;}
-    if list.last==Some(seq){list.last=node.tag_previous;}
+    if list.first==Some(slot){list.first=node.tag_next;}
+    if list.last==Some(slot){list.last=node.tag_previous;}
     list.len-=1;
    }
   }
   Some(node)
  }
  fn pop_tag(&mut self,tag:K)->Option<M>{
-  let seq=self.by_tag.get(&tag)?.first?;
-  self.nodes.get(&seq)?.value.as_ref()?;
-  let node=self.detach(seq).expect("tag head links to live node");
+  let slot=self.by_tag.get(&tag)?.first?;
+  self.nodes.get(slot)?.value.as_ref()?;
+  let node=self.detach(slot).expect("tag head links to live node");
   debug_assert!(node.tag==tag);
   node.value
  }
  fn pop_first(&mut self)->Option<(K,M)>{
-  let seq=self.first?;
-  self.nodes.get(&seq)?.value.as_ref()?;
-  let node=self.detach(seq).expect("global first links to live node");
+  let slot=self.first?;
+  self.nodes.get(slot)?.value.as_ref()?;
+  let node=self.detach(slot).expect("global first links to live node");
   Some((node.tag,node.value.expect("unclaimed node")))
  }
  /// Return the OLDEST global message matching any of the supplied tags.
@@ -245,11 +293,11 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
  /// O(mailbox_size)); each list is ordered by its sequence number.
  /// Repeated/absent tags do not change ordering or correctness.
  fn pop_select(&mut self,tags:&[K])->Option<(K,M)>{
-  let seq=tags.iter()
+  let (_,slot)=tags.iter()
    .filter_map(|tag|self.by_tag.get(tag).and_then(|list|list.first))
-   .filter(|seq|self.nodes.get(seq).is_some_and(|node|node.value.is_some()))
-   .min()?;
-  let node=self.detach(seq).expect("selected tag head remains indexed");
+   .filter_map(|slot|self.nodes.get(slot).filter(|n|n.value.is_some()).map(|n|(n.sequence,slot)))
+   .min_by_key(|&(seq,_)|seq)?;
+  let node=self.detach(slot).expect("selected tag head remains indexed");
   Some((node.tag,node.value.expect("unclaimed node")))
  }
  /// Merge each selected per-tag FIFO by global sequence, without
@@ -265,22 +313,26 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
   let mut candidates=BinaryHeap::new();
   for &tag in tags{
    if seen.insert(tag){
-    if let Some(seq)=self.by_tag.get(&tag).and_then(|list|list.first){
-     if self.nodes.get(&seq).is_some_and(|node|node.value.is_some()){candidates.push(Reverse((seq,tag)));}
+    if let Some(slot)=self.by_tag.get(&tag).and_then(|list|list.first){
+     if let Some(node)=self.nodes.get(slot).filter(|n|n.value.is_some()){
+      candidates.push(Reverse((node.sequence,slot,tag)));
+     }
     }
    }
   }
   for _ in 0..limit{
-   let Some(Reverse((seq,tag)))=candidates.pop() else{break;};
+   let Some(Reverse((_,slot,tag)))=candidates.pop() else{break;};
    debug_assert_eq!(
     self.by_tag.get(&tag).and_then(|list|list.first),
-    Some(seq),
+    Some(slot),
     "selective heap head must be current"
    );
-   let node=self.detach(seq).expect("heap head links to live node");
+   let node=self.detach(slot).expect("heap head links to live node");
    result.push((tag,node.value.expect("unclaimed node")));
    if let Some(next)=self.by_tag.get(&tag).and_then(|list|list.first){
-    if self.nodes.get(&next).is_some_and(|node|node.value.is_some()){candidates.push(Reverse((next,tag)));}
+    if let Some(node)=self.nodes.get(next).filter(|n|n.value.is_some()){
+     candidates.push(Reverse((node.sequence,next,tag)));
+    }
    }
   }
   result
@@ -290,7 +342,7 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
  pub fn new(capacity:usize)->Self{
   Self{
    state:Mutex::new(Queue{
-    nodes:HashMap::with_hasher(FastBuildHasher),by_tag:HashMap::with_hasher(FastBuildHasher),
+    nodes:NodeSlab::default(),by_tag:HashMap::with_hasher(FastBuildHasher),
     first:None,last:None,next_sequence:1,
     closed:false,capacity,claimed:0,waiters:0,
    }),wake:Condvar::new(),
@@ -304,11 +356,12 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
  /// blocks that key's next value until commit/release, preserving key FIFO.
  pub fn try_claim(self:&Arc<Self>,key:K)->Result<Option<ReceiveClaim<M,K>>,RecvError>{
   let mut state=lock(&self.state);
-  if let Some(sequence)=state.by_tag.get(&key).and_then(|list|list.first){
-   if let Some(node)=state.nodes.get_mut(&sequence){
+  if let Some(slot)=state.by_tag.get(&key).and_then(|list|list.first){
+   if let Some(node)=state.nodes.get_mut(slot){
     if let Some(value)=node.value.take(){
+     let sequence=node.sequence;
      state.claimed+=1;
-     return Ok(Some(ReceiveClaim{mailbox:Arc::clone(self),sequence,key,value:Some(value)}));
+     return Ok(Some(ReceiveClaim{mailbox:Arc::clone(self),slot,sequence,key,value:Some(value)}));
     }
    }
   }
@@ -319,11 +372,12 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
  pub fn try_claim_select(self:&Arc<Self>,keys:&[K])->Result<Option<ReceiveClaim<M,K>>,RecvError>{
   let mut state=lock(&self.state);
   let candidate=keys.iter().filter_map(|key|state.by_tag.get(key).and_then(|list|list.first))
-   .filter(|sequence|state.nodes.get(sequence).is_some_and(|node|node.value.is_some())).min();
-  if let Some(sequence)=candidate{
-   let node=state.nodes.get_mut(&sequence).expect("indexed claim");
+   .filter_map(|slot|state.nodes.get(slot).filter(|n|n.value.is_some()).map(|n|(n.sequence,slot)))
+   .min_by_key(|&(seq,_)|seq);
+  if let Some((sequence,slot))=candidate{
+   let node=state.nodes.get_mut(slot).expect("indexed claim");
    let key=node.tag;let value=node.value.take();state.claimed+=1;
-   return Ok(Some(ReceiveClaim{mailbox:Arc::clone(self),sequence,key,value}));
+   return Ok(Some(ReceiveClaim{mailbox:Arc::clone(self),slot,sequence,key,value}));
   }
   if state.closed&&state.claimed==0{Err(RecvError::Closed)}else{Ok(None)}
  }
@@ -366,8 +420,8 @@ impl<M,K:Copy+Eq+Hash+Ord> TaggedMailbox<M,K>{
   self.wake.notify_all();
   let mut messages=Vec::with_capacity(pending.len());
   let mut next=head;
-  while let Some(seq)=next{
-   let node=pending.remove(&seq).expect("global FIFO chain is intact");
+  while let Some(slot)=next{
+   let node=pending.remove(slot).expect("global FIFO chain is intact");
    next=node.next;
    if let Some(value)=node.value{messages.push((node.tag,value));}
   }
@@ -1033,8 +1087,8 @@ mod tests{
     reference.len());
    assert_eq!(state.first.is_none(),reference.is_empty());
    if let Some(first)=reference.first(){
-    let sequence=state.first.unwrap();
-    let node=state.nodes.get(&sequence).unwrap();
+    let slot=state.first.unwrap();
+    let node=state.nodes.get(slot).unwrap();
     assert_eq!((node.tag,node.value.as_ref().copied().unwrap()),*first);
    }
   }
