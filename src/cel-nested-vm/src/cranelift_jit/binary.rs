@@ -639,12 +639,6 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
                             let cap = unsafe { (&*data.get()).capacity() };
                             freed_bytes = freed_bytes.saturating_add(cap);
                         }
-                        CowBinary::ArcSlice { data, .. } => {
-                            freed_bytes = freed_bytes.saturating_add(data.len());
-                        }
-                        CowBinary::External { data, .. } => {
-                            freed_bytes = freed_bytes.saturating_add(data.len());
-                        }
                         _ => {}
                     }
                 }
@@ -826,8 +820,16 @@ pub(super) extern "C" fn jit_fill_ephemeral_blob(
     const_id: u64,
 ) -> *const u8 {
     let ctx = unsafe { &mut *ctx };
+    if ctx.const_bytes.is_null() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return std::ptr::null();
+    }
     let pool = unsafe { &*ctx.const_bytes };
-    let tail: &[u8] = pool[const_id as usize].as_ref();
+    let Some(tail_entry) = pool.get(const_id as usize) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return std::ptr::null();
+    };
+    let tail: &[u8] = tail_entry.as_ref();
     let total = 8 + tail.len();
     let buf = &mut ctx.ephemeral_blob_bufs[(slot_idx & 1) as usize];
     if buf.len() != total {
@@ -1073,7 +1075,11 @@ unsafe fn append_bytes_persistent_raw(
                 (vec.len(), vec.as_ptr())
             };
             if new_ptr != vec_ptr {
-                refresh_shared_headers(ctx, data_rc.as_ptr(), new_ptr);
+                if data_rc.strong_count() == 2 {
+                    ctx.binary_headers[idx].ptr = unsafe { new_ptr.add(start) };
+                } else {
+                    refresh_shared_headers(ctx, data_rc.as_ptr(), new_ptr);
+                }
             }
             return push_view(ctx, CowBinary::Shared { data: data_rc, start, end: new_end }).unwrap_or(0);
         }
@@ -1365,6 +1371,10 @@ pub(super) extern "C" fn jit_binary_from_u64_concat(
         return 0;
     }
     let len = (len_and_bad & 0x7f) as usize;
+    if len > 8 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
     let r_idx = right as usize;
     sync_binary_len(ctx, r_idx);
     let prefix = packed.to_le_bytes();
@@ -1414,6 +1424,10 @@ pub(super) extern "C" fn jit_binary_push_u64(
         return 0;
     }
     let len = (len_and_bad & 0x7f) as usize;
+    if len > 8 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
     let bytes = packed.to_le_bytes();
     if let Some(res) = try_append_bytes_in_place(ctx, handle as usize, &bytes[..len]) {
         return res;

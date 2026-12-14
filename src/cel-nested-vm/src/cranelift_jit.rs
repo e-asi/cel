@@ -275,8 +275,12 @@ impl JitContext<'_> {
         if handle != u64::MAX {
             self.text_fast_handle = u64::MAX;
             if let Some(dst) = self.texts.get_mut(handle as usize) {
+                let new_len = self.text_fast_len as usize;
+                if dst.len() != new_len {
+                    let mask = self.string_key_cache.len() - 1; self.string_key_cache[(handle as usize) & mask] = None;
+                }
                 unsafe {
-                    dst.as_mut_vec().set_len(self.text_fast_len as usize);
+                    dst.as_mut_vec().set_len(new_len);
                 }
             }
         }

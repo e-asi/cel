@@ -743,8 +743,10 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                                             ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
                                             if let Some(map) = ctx.maps.pop() {
                                                 ctx.map_scalar_headers.pop();
-                                                let bytes = map.estimated_bytes();
-                                                ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                                                if map.is_unique() && !matches!(map, super::map::JitMap::Host { .. }) {
+                                                    let bytes = map.estimated_bytes();
+                                                    ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                                                }
                                                 if ctx.recycled_multi_map.is_none() {
                                                     if let super::map::JitMap::Multi { mut entries, .. } = map {
                                                         if let Some(table) = Arc::get_mut(&mut entries) {
@@ -839,8 +841,10 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
                     ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
                     if let Some(map) = ctx.maps.pop() {
                         ctx.map_scalar_headers.pop();
-                        let bytes = map.estimated_bytes();
-                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                        if map.is_unique() && !matches!(map, super::map::JitMap::Host { .. }) {
+                            let bytes = map.estimated_bytes();
+                            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(bytes);
+                        }
                         if ctx.recycled_multi_map.is_none() {
                             if let super::map::JitMap::Multi { mut entries, .. } = map {
                                 if let Some(table) = Arc::get_mut(&mut entries) {
@@ -1248,7 +1252,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
         }
         FastTableOp::PdictGet => {
             if let Some(cell) = ctx.pdict_cell {
-                let dict_ref = cell.borrow();
+                let Ok(dict_ref) = cell.try_borrow() else { return Some(FAULT_HOST_CALL as u8); };
                 let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
                 let found_handle = match dict_ref.as_deref().and_then(|d| d.get_ref(key)) {
                     None => {
@@ -1285,7 +1289,8 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
             let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
             let val = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
             let res = if let Some(cell) = ctx.pdict_cell {
-                crate::process_dict::put_raw(&mut cell.borrow_mut(), key, val)
+                let Ok(mut guard) = cell.try_borrow_mut() else { return Some(FAULT_HOST_CALL as u8); };
+                crate::process_dict::put_raw(&mut guard, key, val)
             } else {
                 host.pdict_put_raw(key, val)?
             };
@@ -1294,7 +1299,8 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
         FastTableOp::PdictErase => {
             let key = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[0] as usize)?;
             let res = if let Some(cell) = ctx.pdict_cell {
-                crate::process_dict::erase_raw(&mut cell.borrow_mut(), key)
+                let Ok(mut guard) = cell.try_borrow_mut() else { return Some(FAULT_HOST_CALL as u8); };
+                crate::process_dict::erase_raw(&mut guard, key)
             } else {
                 host.pdict_erase_raw(key)?
             };
@@ -1302,7 +1308,7 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
         }
         FastTableOp::PdictEntries => {
             if let Some(cell) = ctx.pdict_cell {
-                let dict_ref = cell.borrow();
+                let Ok(dict_ref) = cell.try_borrow() else { return Some(FAULT_HOST_CALL as u8); };
                 let count = dict_ref.as_deref().map_or(0, |d| d.len());
                 let Some(mut data) = super::vec::try_alloc_words(ctx, count.checked_mul(2)?) else {
                     return Some(FAULT_MEMORY as u8);
@@ -1373,7 +1379,8 @@ fn try_fast_table_point(ctx: &mut JitContext, fast: FastTableOp) -> Option<u8> {
         }
         FastTableOp::PdictSize => {
             let res = if let Some(cell) = ctx.pdict_cell {
-                Ok(crate::process_dict::size_raw(&cell.borrow()))
+                let Ok(guard) = cell.try_borrow() else { return Some(FAULT_HOST_CALL as u8); };
+                Ok(crate::process_dict::size_raw(&guard))
             } else {
                 host.pdict_size_raw()?
             };
@@ -2523,16 +2530,18 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         dst.copy_from_slice(src);
         return 0;
     }
-    if let Target::DirectSend { .. } = &call.target {
-        return execute(ctx, call).err().unwrap_or(0);
-    }
-    if let Target::TablePoint { fast, .. } = call.target {
-        if let Some(status) = try_fast_table_point(ctx, fast) {
-            return status;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Target::DirectSend { .. } = &call.target {
+            return execute(ctx, call).err().unwrap_or(0);
         }
-    }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(ctx, call))) {
-        Ok(res) => res.err().unwrap_or(0),
+        if let Target::TablePoint { fast, .. } = call.target {
+            if let Some(status) = try_fast_table_point(ctx, fast) {
+                return status;
+            }
+        }
+        execute(ctx, call).err().unwrap_or(0)
+    })) {
+        Ok(status) => status,
         Err(_) => super::FAULT_TRAP as u8,
     }
 }

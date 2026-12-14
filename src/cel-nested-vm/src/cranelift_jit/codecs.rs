@@ -361,7 +361,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                 return FAULT_CODEC as u8;
             };
             ctx.ret_slots[0] = val as u64;
-            return jit_safepoint(ctx);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::BinaryReadF64 => {
             if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
@@ -390,7 +390,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                 return FAULT_CODEC as u8;
             };
             ctx.ret_slots[0] = val.to_bits();
-            return jit_safepoint(ctx);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::BinaryReadUtf8Char => {
             if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
@@ -436,7 +436,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                     ctx.ret_slots[2] = 0;
                 }
             }
-            return jit_safepoint(ctx);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonStringify => {
             let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {

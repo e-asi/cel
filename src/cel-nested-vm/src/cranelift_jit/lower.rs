@@ -4529,7 +4529,7 @@ fn shape_forbids_binary_rewind(shape: &ValueShape) -> bool {
         | ValueShape::Text
         | ValueShape::HeapText
         | ValueShape::Wide(_) => false,
-        ValueShape::Option(e) | ValueShape::Array(e, _) | ValueShape::Slice(e) => {
+        ValueShape::Option(e) => {
             shape_forbids_binary_rewind(e)
         }
         ValueShape::Result(ok, err) => {

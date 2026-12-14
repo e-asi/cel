@@ -297,9 +297,9 @@ impl PartialEq for MultiTable {
         }
         if self.flat1x2_len <= 8 && other.flat1x2_len <= 8 {
             let n = self.flat1x2_len as usize;
-            return self.flat1x2[..n].iter().all(|e| other.get_1x2(e[0]) == Some([e[1], e[2]]));
+            return self.flat1x2[..n] == other.flat1x2[..n];
         }
-        self.iter().all(|(k, v)| other.get(k) == Some(v))
+        self.iter().eq(other.iter())
     }
 }
 
@@ -1793,7 +1793,7 @@ pub(super) extern "C" fn jit_map_put1(
             }
             if outer_unique {
                 let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
-                let st = Arc::get_mut(entries).expect("verified unique Arc");
+                let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
                 st.entries.set_value(pos, val);
                 st.update_flat_existing(key, val);
                 ctx.sync_map_header(idx);
@@ -1834,7 +1834,7 @@ pub(super) extern "C" fn jit_map_put1(
         }
         if outer_unique {
             let JitMap::ScalarPersistent { entries, .. } = &mut ctx.maps[idx] else { unreachable!() };
-            let st = Arc::get_mut(entries).expect("verified unique Arc");
+            let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
             if st.entries.len() == st.reserved {
                 let next_len = st.entries.len() + 1;
                 if !st.reserve_slots(next_len, &mut ctx.heap_bytes, ctx.max_memory_bytes) {

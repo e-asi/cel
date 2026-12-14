@@ -835,7 +835,8 @@ pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved:
         sync_vec_header(ctx, idx);
         handle
     } else {
-        push_vec(ctx, JitVec { elem_slots, elem_shape_id, max_len, capacity: cap, data: ArenaVec::new_in(Arena) })
+        let new_cap = if reset_capacity != 0 { 0 } else { cap };
+        push_vec(ctx, JitVec { elem_slots, elem_shape_id, max_len, capacity: new_cap, data: ArenaVec::new_in(Arena) })
     }
 }
 

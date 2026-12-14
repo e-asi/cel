@@ -1204,6 +1204,31 @@ impl RowPayload {
     /// Exact whole-row equality across all columns (used by `EtsBag` dedup and `delete_object`).
     #[inline]
     pub fn row_eq(&self, schema: &RowSchema, other: &Self) -> bool {
+        let has_f64 = schema.cols.iter().any(|c| matches!(c.slot, ColSlot::Fixed { kind: ScalarKind::F64, .. }));
+        if has_f64 {
+            for c in &schema.cols {
+                match c.slot {
+                    ColSlot::Fixed { slot, kind: ScalarKind::F64 } => {
+                        let a = canonical_f64_bits(f64::from_bits(self.fixed_at(slot as usize)));
+                        let b = canonical_f64_bits(f64::from_bits(other.fixed_at(slot as usize)));
+                        if a != b {
+                            return false;
+                        }
+                    }
+                    ColSlot::Fixed { slot, .. } => {
+                        if self.fixed_at(slot as usize) != other.fixed_at(slot as usize) {
+                            return false;
+                        }
+                    }
+                    ColSlot::Var { slot, .. } => {
+                        if self.var_at(slot as usize) != other.var_at(slot as usize) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         match (self, other) {
             (Self::InlineFixed(a), Self::InlineFixed(b)) => {
                 a[..schema.fixed_count] == b[..schema.fixed_count]
@@ -1228,8 +1253,16 @@ impl RowPayload {
     #[inline]
     pub fn hash_whole_row(&self, schema: &RowSchema, hasher: &FastBuildHasher) -> u64 {
         let mut h = hasher.build_hasher();
-        for i in 0..schema.fixed_count {
-            h.write_u64(self.fixed_at(i));
+        for c in &schema.cols {
+            if let ColSlot::Fixed { slot, kind } = c.slot {
+                let bits = self.fixed_at(slot as usize);
+                let canon = if kind == ScalarKind::F64 {
+                    canonical_f64_bits(f64::from_bits(bits))
+                } else {
+                    bits
+                };
+                h.write_u64(canon);
+            }
         }
         for i in 0..schema.var_count {
             let b = self.var_at(i).as_slice();

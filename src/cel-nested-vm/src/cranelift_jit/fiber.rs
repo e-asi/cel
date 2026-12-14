@@ -220,6 +220,8 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     ctx.cached_atomic_id = 0;
     ctx.cached_atomic_closed_ptr = std::ptr::null();
     ctx.cached_atomic_val_ptr = std::ptr::null();
+    ctx.cached_mutex = None;
+    ctx.cached_mutex_scope = None;
 
     let delta = ctx.fuel_used.saturating_sub(ctx.last_yield_fuel);
     ctx.last_yield_fuel = ctx.fuel_used;

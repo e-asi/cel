@@ -1840,6 +1840,7 @@ impl ScheduledActor{
       }
      }
      if local_handle.is_direct_cancel_request(&request.callee){
+      if request.arguments.is_empty(){return Err(Fault::InvalidValue("cancel_request expects 1 argument".into()));}
       let selected=parse_ref_value(&request.arguments[0])?;
       if state.last_direct_ref.as_ref().is_some_and(|last|last.reference==selected){
        state.last_direct_ref=None;self.last_direct_ref_bytes.store(0,Ordering::Release);

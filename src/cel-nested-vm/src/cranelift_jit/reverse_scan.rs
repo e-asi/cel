@@ -206,7 +206,9 @@ impl Scan {
         let ready = b.create_block();
         b.append_block_param(ready, types::I64);
         let check = b.create_block();
-        let count = b.ins().umin(start, credit);
+        let zero = b.ins().iconst(types::I64, 0);
+        let pos_credit = b.ins().smax(credit, zero);
+        let count = b.ins().umin(start, pos_credit);
         b.ins().brif(count, check, &[], ready, &[start]);
         b.switch_to_block(check);
         let header = sequence_header(b, ctx, regs[self.vector.0][0], OFF_VEC_HEADERS_PTR);
