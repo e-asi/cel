@@ -80,18 +80,63 @@ button, a, input, select, textarea, summary { touch-action: manipulation; }
 .site-header { border-bottom: 1px solid var(--line); background: var(--paper); position: sticky; top: 0; z-index: 5; }
 .site-bar, .site-wrap, .foot-inner { width: min(1280px, 100%); margin-inline: auto; padding-inline: clamp(22px, 5vw, 82px); }
 .site-bar { min-height: 68px; display: flex; align-items: center; gap: clamp(20px, 3.3vw, 52px); }
-.site-brand { text-decoration: none; display: inline-flex; gap: 8px; align-items: center; color: var(--ink); flex: none; }
-.site-brand cel-signal { display: block; flex: none; width: 40px; height: 40px; }
+.site-brand { text-decoration: none; display: inline-flex; gap: 9px; align-items: center; color: var(--ink); flex: none; }
+.site-brand cel-signal { position: relative; display: block; flex: none; width: 48px; height: 48px; animation: cel-signal-float 4.6s ease-in-out infinite; transition: transform .16s ease; }
+.site-brand:active cel-signal { transform: scale(.94); }
 .site-brand cel-signal:empty { background: url("/cel-signal.png") center / contain no-repeat; }
-.site-brand cel-signal canvas { display: block; width: 100%; height: 100%; }
+.site-brand cel-signal .cel-signal-art { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; user-select: none; }
+.site-brand cel-signal .cel-signal-fx { position: absolute; inset: 0; display: block; width: 100%; height: 100%; pointer-events: none; }
+@keyframes cel-signal-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-1px); }
+}
 .brand-word {
-  font-family: "Baskervville", Georgia, "Times New Roman", serif;
-  font-size: 42px;
-  font-weight: 700;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 40px;
   line-height: 1;
-  letter-spacing: -.045em;
-  color: #b83998;
-  padding-right: .05em;
+  filter:
+    drop-shadow(0 0 8px rgba(212, 68, 178, 0.36))
+    drop-shadow(0 0 18px rgba(154, 44, 168, 0.2));
+  transition: filter .25s ease;
+}
+.brand-word img {
+  display: block;
+  height: 100%;
+  width: auto;
+  user-select: none;
+  pointer-events: none;
+}
+.brand-word::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    112deg,
+    transparent 26%,
+    rgba(255, 224, 248, 0.45) 48%,
+    rgba(255, 255, 255, 0.65) 50%,
+    rgba(255, 224, 248, 0.4) 52%,
+    transparent 74%
+  );
+  background-size: 260% 100%;
+  background-position: 140% 0;
+  mix-blend-mode: screen;
+  -webkit-mask: url("/cel-wordmark.png") center / contain no-repeat;
+  mask: url("/cel-wordmark.png") center / contain no-repeat;
+  animation: cel-word-sheen 7.5s ease-in-out infinite;
+}
+.site-brand:hover .brand-word,
+.site-brand:focus-visible .brand-word {
+  filter:
+    drop-shadow(0 0 12px rgba(235, 92, 200, 0.58))
+    drop-shadow(0 0 24px rgba(176, 60, 198, 0.32));
+}
+@keyframes cel-word-sheen {
+  0%, 62% { background-position: 140% 0; }
+  88%, 100% { background-position: -60% 0; }
 }
 .main-nav { display: flex; align-items: stretch; min-height: 68px; gap: clamp(15px, 2.3vw, 35px); }
 .main-nav a, .site-actions a { text-decoration: none; white-space: nowrap; }
@@ -391,8 +436,8 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
 }
 .site-footer { border-top: 1px solid var(--line); }
 .foot-inner { display: flex; min-height: 90px; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-block: 20px; }
-.foot-inner .brand-word { font-size: 30px; }
-.foot-inner cel-signal { width: 30px; height: 30px; }
+.foot-inner .brand-word { height: 26px; }
+.foot-inner cel-signal { width: 34px; height: 34px; }
 .foot-links { display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }.foot-links a { text-underline-offset: 3px; }
 @media(max-width: 960px) {
   .site-bar { gap: 20px; }.main-nav { gap: 14px; }.site-actions { gap: 10px; }
@@ -402,7 +447,8 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
   .hero { grid-template-columns: 1fr; }.hero-copy > p { max-width: 650px; }.actor-figure { max-width: 680px; }.hero h1 br { display: none; }
   .site-home::before { height: 620px; background-position: center, center, 68% center; }
   .site-bar { min-height: 65px; gap: 12px; }
-  .site-bar cel-signal { width: 36px; height: 36px; }
+  .site-bar cel-signal { width: 42px; height: 42px; }
+  .site-bar .brand-word { height: 34px; }
   .main-nav {
     display: none; position: absolute; inset: 100% 0 auto; min-height: 0;
     padding: 12px 18px; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px;
@@ -444,4 +490,4 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
   .portal-links:has(> a:nth-child(3)) { margin-inline-start: -47px; gap: 10px; }
   .portal-links:has(> a:nth-child(3)) a { font-size: 13px; }
 }
-@media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; } }

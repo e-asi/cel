@@ -28,6 +28,7 @@ find_asset(target: String): Option<{String, String}> ->
         "/" | "/index.html" -> Some({"index.html", "text/html; charset=utf-8"});
         "/site.css" -> Some({"site.css", "text/css; charset=utf-8"});
         "/cel-signal.png" -> Some({"cel-signal.png", "image/png"});
+        "/cel-wordmark.png" -> Some({"cel-wordmark.png", "image/png"});
         "/actor-lightpaths.jpg" -> Some({"actor-lightpaths.jpg", "image/jpeg"});
         "/start-lightpaths.jpg" -> Some({"start-lightpaths.jpg", "image/jpeg"});
         "/guide.css" -> Some({"guide.css", "text/css; charset=utf-8"});

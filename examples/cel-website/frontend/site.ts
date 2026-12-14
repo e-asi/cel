@@ -416,7 +416,7 @@ main(): i64 ->
   function href(route = "", locale: Locale = lang) { return `#/${locale}/${route}`; }
   const arrow = '<span class="arrow" aria-hidden="true">→</span>';
   function brand() {
-    return `<a class="site-brand" href="${href()}" aria-label="${t("Cel 首页","Cel home")}"><cel-signal aria-hidden="true"></cel-signal><span class="brand-word" aria-hidden="true">Cel</span></a>`;
+    return `<a class="site-brand" href="${href()}" aria-label="${t("Cel 首页","Cel home")}"><cel-signal aria-hidden="true"></cel-signal><span class="brand-word" aria-hidden="true"><img src="/cel-wordmark.png" alt="" decoding="async"></span></a>`;
   }
   function code(source: string) {
     const tokens = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|\|\||\|>|<-|:=|=>|\?=|\?{1,2}|\.\.=?|<<|>>|<=|>=|\b(?:actor|case|of|end|state|module|export|import|struct|enum|if|else|when|while|for|in|maybe|fn_ref|return|defer|receive|after|andalso|orelse|true|false|main|[iu](?:8|16|32|64)|f(?:32|64)|String|bool|atom|void|Map|List|Vec|Result|Option|Binary|Term|Ref|Fn|[0-9]+)\b)/g;

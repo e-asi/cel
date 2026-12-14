@@ -3,220 +3,238 @@
     const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     let introduced = false;
     const states = {
-        broadcasting: { light: "#ecdcff", tint: "#c19aff", shade: "#8058d3", zh: "紫色 · 广播", en: "Violet · broadcasting" },
-        waiting: { light: "#fff0cc", tint: "#ffc16b", shade: "#b56c2c", zh: "琥珀色 · 等待", en: "Amber · waiting" },
-        idle: { light: "#f4f5ff", tint: "#c4cad8", shade: "#777e90", zh: "银灰色 · 空闲", en: "Silver · idle" },
-        ready: { light: "#cefffc", tint: "#5ee6dc", shade: "#258d9c", zh: "青色 · 就绪", en: "Aqua · ready" },
-        running: { light: "#dceaff", tint: "#79a3ff", shade: "#4a69cc", zh: "蓝色 · 运行", en: "Blue · running" },
-        done: { light: "#ebffd1", tint: "#a1df85", shade: "#51996a", zh: "绿色 · 完成", en: "Green · complete" }
+        broadcasting: { color: "#d694ff", core: "#ffffff", zh: "紫色 · 广播", en: "Violet · broadcasting" },
+        waiting: { color: "#ffae42", core: "#fff7db", zh: "琥珀色 · 等待", en: "Amber · waiting" },
+        idle: { color: "#e4ecff", core: "#ffffff", zh: "银灰色 · 空闲", en: "Silver · idle" },
+        ready: { color: "#3ef4ff", core: "#ebffff", zh: "青色 · 就绪", en: "Aqua · ready" },
+        running: { color: "#5eabff", core: "#eef6ff", zh: "蓝色 · 运行", en: "Blue · running" },
+        done: { color: "#76f763", core: "#f4ffe0", zh: "绿色 · 完成", en: "Green · complete" }
     };
-    const amber = { state: "waiting", x: 13, y: 8.8, radius: 5.3, sag: -4, launchDelay: 40 };
-    const blue = { state: "running", x: 81, y: 27, radius: 6.9, sag: -3, launchDelay: 115 };
-    const green = { state: "done", x: 62, y: 45, radius: 7.3, sag: 5, launchDelay: 195 };
-    const satellites = [
-        amber,
-        { state: "idle", x: 23.5, y: 24.5, radius: 4.9, sag: 1, launchDelay: 30 },
-        { state: "ready", x: 13.5, y: 43, radius: 5.6, sag: 11, launchDelay: 60 },
-        blue, green
+    // Coordinates calibrated to the 512x512 cel-signal.png in 0..100 space.
+    const die = { x: 49.5, y: 69.0 };
+    const hub = { x: 50.0, y: 33.0 };
+    const orange = { x: 18.5, y: 19.0 };
+    const silver = { x: 28.0, y: 32.5 };
+    const cyan = { x: 19.5, y: 48.5 };
+    const blue = { x: 79.5, y: 22.0 };
+    const green = { x: 63.0, y: 54.0 };
+    const orbList = [
+        { pos: hub, color: states.broadcasting.color, r: 15, phase: 0.0 },
+        { pos: orange, color: states.waiting.color, r: 11, phase: 0.9 },
+        { pos: silver, color: states.idle.color, r: 9, phase: 1.8 },
+        { pos: cyan, color: states.ready.color, r: 11, phase: 2.7 },
+        { pos: blue, color: states.running.color, r: 12, phase: 3.6 },
+        { pos: green, color: states.done.color, r: 12, phase: 4.5 }
     ];
-    // Milliseconds from first paint. Each recipient lights up when its own packet arrives.
-    const firstSend = 900;
-    const sendSpacing = 210;
-    const broadcastTravel = 1120;
-    const lastArrival = firstSend + (satellites.length - 1) * sendSpacing + broadcastTravel;
-    const peerTravel = 760;
-    const amberReplyAt = firstSend + satellites.indexOf(amber) * sendSpacing + broadcastTravel + 210;
-    const amberReplyArrival = amberReplyAt + peerTravel;
-    const requestAt = lastArrival + 200;
-    const replyAt = requestAt + peerTravel + 230;
-    const blueReceivesAt = replyAt + peerTravel;
-    const relayAt = blueReceivesAt + 190;
-    const hubReceivesAt = relayAt + peerTravel;
-    const duration = hubReceivesAt + 420;
-    const repliesToHub = new Map([
-        [amber, amberReplyAt], [blue, relayAt]
-    ]);
-    function ramp(time, start, end) {
-        return Math.min(1, Math.max(0, (time - start) / (end - start)));
+    // Continuous color-matched signal balls gliding along the artwork's glowing arcs & chip traces.
+    const ambientPaths = [
+        // Upper sweeping violet-blue orbit: Orange -> Blue
+        { p0: orange, p1: { x: 49, y: 10 }, p2: blue, color: "#d494ff", core: "#ffffff", speed: 0.52, offset: 0.00 },
+        // Left sweeping warm amber orbit: Orange -> Green
+        { p0: orange, p1: { x: 15, y: 44 }, p2: green, color: "#ffad3b", core: "#fff6d6", speed: 0.46, offset: 0.28 },
+        // Lower sweeping electric cyan orbit: Cyan -> Blue
+        { p0: cyan, p1: { x: 54, y: 52 }, p2: blue, color: "#3cf4ff", core: "#ebffff", speed: 0.56, offset: 0.54 },
+        // Right emerald orbit: Blue -> Green
+        { p0: blue, p1: { x: 81, y: 45 }, p2: green, color: "#76f763", core: "#f4ffe0", speed: 0.60, offset: 0.78 },
+        // Chip gold circuit trace: Die -> Left gold pad
+        { p0: die, p1: { x: 33, y: 63 }, p2: { x: 20, y: 71 }, color: "#ffca4f", core: "#fff8db", speed: 0.64, offset: 0.16 },
+        // Chip cyan circuit trace: Die -> Right-bottom cyan pad
+        { p0: die, p1: { x: 71, y: 70 }, p2: { x: 44, y: 79 }, color: "#42f6ff", core: "#ebffff", speed: 0.64, offset: 0.66 }
+    ];
+    // Radial broadcast paths triggered on click / hover.
+    const burstSpokes = [
+        { p0: hub, p1: { x: 35, y: 23 }, p2: orange, color: states.waiting.color, core: states.waiting.core, delay: 0.12 },
+        { p0: hub, p1: { x: 39, y: 32 }, p2: silver, color: states.idle.color, core: states.idle.core, delay: 0.16 },
+        { p0: hub, p1: { x: 34, y: 43 }, p2: cyan, color: states.ready.color, core: states.ready.core, delay: 0.20 },
+        { p0: hub, p1: { x: 65, y: 26 }, p2: blue, color: states.running.color, core: states.running.core, delay: 0.18 },
+        { p0: hub, p1: { x: 58, y: 44 }, p2: green, color: states.done.color, core: states.done.core, delay: 0.23 }
+    ];
+    const sparkles = [
+        { x: 32, y: 15, r: 1.4, phase: 0.3, speed: 2.3, color: "#ffe2b0" },
+        { x: 67, y: 13, r: 1.4, phase: 1.5, speed: 2.0, color: "#bfe4ff" },
+        { x: 78, y: 42, r: 1.4, phase: 2.7, speed: 2.5, color: "#a6ffbc" },
+        { x: 36, y: 47, r: 1.3, phase: 3.9, speed: 2.1, color: "#b6f7ff" },
+        { x: 61, y: 27, r: 1.3, phase: 5.0, speed: 2.4, color: "#f0ccff" }
+    ];
+    const burstDuration = 1500;
+    function ramp(v, start, end) {
+        return Math.min(1, Math.max(0, (v - start) / (end - start)));
     }
-    function fill(ctx, path, color) {
-        ctx.fillStyle = color;
-        ctx.fill(new Path2D(path));
+    function quadAt(p0, p1, p2, t) {
+        const u = 1 - t;
+        return {
+            x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+            y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y
+        };
     }
-    function line(ctx, path, color, width) {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = width;
-        ctx.stroke(new Path2D(path));
-    }
-    function board(ctx) {
-        const face = ctx.createLinearGradient(24, 49, 62, 91);
-        face.addColorStop(0, "#62558c");
-        face.addColorStop(0.45, "#352d56");
-        face.addColorStop(1, "#191d34");
-        const edge = ctx.createLinearGradient(5, 70, 93, 79);
-        edge.addColorStop(0, "#3f335f");
-        edge.addColorStop(0.42, "#9772e8");
-        edge.addColorStop(0.49, "#45396f");
-        edge.addColorStop(1, "#30465f");
-        fill(ctx, "M4 66 L51 49 L92 65 L92 70 Q92 72 89 73 L48 90 Q45 91.5 42 90 L7 76 Q4 75 4 72 Z", edge);
-        const top = "M6 65 L46 48 Q49 46.7 52 48 L90 63.5 Q94 65.2 90 67 L48 85 Q45 86.4 42 85 L6 70 Q.5 67.4 6 65 Z";
-        fill(ctx, top, face);
-        line(ctx, top, "#b5a2e5", 1.5);
-        // Route the traces around the central pad along the board's axes.
-        line(ctx, "M14 67 L26 62 L32 62 L38 64.5 M23 72 L29.5 69.3 L36 69.3 L41 67.2", "#9684b9", 1.6);
-        line(ctx, "M51.5 53.5 L60 57 L60 59.5 L72 64.5 L72 67.5 L59.5 73 L53.5 73 L41 78.3", "#8584ae", 1.45);
-        line(ctx, "M46 69.5 L46 71.5 L38 75 L34.5 75 M65 58 L68 59.3 L73 59.3 L80 62.3", "#8584ae", 0.95);
-        // Plated vias appear elliptical in this view, with the dark bore visible.
-        ctx.fillStyle = "#302942";
-        ctx.strokeStyle = "#b6a1ed";
-        ctx.lineWidth = 1.1;
-        for (const [x, y] of [[14, 67], [23, 72], [51.5, 53.5], [41, 78.3]]) {
-            ctx.beginPath();
-            ctx.ellipse(x, y, 2.1, 1.4, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-        }
-        line(ctx, "M20 75 L41 83 M50 86 L71 77", "#b6a1ed", 1);
-        fill(ctx, "M36 64 L45 60.3 Q47 59.4 49 60.3 L57 63.7 Q59.5 65 57 66.2 L48 70 Q46.5 70.6 45 70 L36 66.3 Q33.5 65 36 64 Z", "#bba4ff");
-        fill(ctx, "M39 65 L47 61.8 L54.7 65 L47 68.4 Z", "#493875");
-    }
-    function sphere(ctx, point, radius, state, highlight = 0) {
-        const { x, y } = point;
-        const metal = ctx.createRadialGradient(x - 0.4 * radius, y - 0.5 * radius, 0.04 * radius, x + 0.02 * radius, y + 0.1 * radius, 1.25 * radius);
-        metal.addColorStop(0, "#fffaff");
-        const color = states[state];
-        metal.addColorStop(0.24, color.light);
-        metal.addColorStop(0.58, color.tint);
-        metal.addColorStop(0.82, color.shade);
-        metal.addColorStop(1, color.tint);
-        ctx.beginPath();
-        ctx.arc(x, y, radius, 0, 2 * Math.PI);
-        ctx.fillStyle = metal;
-        ctx.fill();
-        if (highlight > 0.001) {
-            ctx.save();
-            ctx.globalAlpha = highlight;
-            ctx.fillStyle = color.light;
-            ctx.fill();
-            ctx.restore();
-        }
-    }
-    function halo(ctx, p, radius, color, intensity) {
-        if (intensity < 0.01)
+    function glow(ctx, x, y, r, color, alpha) {
+        if (alpha <= 0.008)
             return;
-        const glow = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, radius);
-        glow.addColorStop(0, "#ffffff");
-        glow.addColorStop(0.48, color);
-        glow.addColorStop(1, color + "00");
+        const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+        g.addColorStop(0, "#ffffff");
+        g.addColorStop(0.32, color);
+        g.addColorStop(1, color + "00");
         ctx.save();
-        ctx.globalAlpha = intensity;
-        ctx.fillStyle = glow;
-        ctx.fillRect(p.x - radius, p.y - radius, radius * 2, radius * 2);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = g;
+        ctx.fillRect(x - r, y - r, r * 2, r * 2);
         ctx.restore();
     }
-    function filament(ctx, from, to, sag, reveal, pulse, track = "#c3b3f4", packet = "#ece0ff") {
-        if (reveal <= 0)
+    // Draw a crisp, high-contrast glowing signal ball with a luminous comet tail.
+    function drawSignalBall(ctx, p0, p1, p2, t, color, core, radius, tailLen, alpha = 1) {
+        if (t <= 0 || t >= 1 || alpha <= 0.01)
             return;
-        const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 + sag };
-        const onCurve = (t) => ({
-            x: from.x + (to.x - from.x) * t,
-            y: (1 - t) ** 2 * from.y + 2 * (1 - t) * t * mid.y + t * t * to.y
-        });
-        const end = onCurve(reveal);
-        ctx.beginPath();
-        ctx.moveTo(from.x, from.y);
-        ctx.quadraticCurveTo(from.x + (mid.x - from.x) * reveal, from.y + (mid.y - from.y) * reveal, end.x, end.y);
-        ctx.strokeStyle = "#a29ae336";
-        ctx.lineWidth = 5.4;
-        ctx.stroke();
-        ctx.strokeStyle = track;
-        ctx.lineWidth = 1.8;
-        ctx.stroke();
-        if (pulse > 0 && pulse < 1) {
-            const p = onCurve(pulse);
-            const tail = onCurve(Math.max(0, pulse - 0.19));
-            line(ctx, `M${tail.x} ${tail.y} L${p.x} ${p.y}`, packet, 2.9);
-            ctx.fillStyle = "#efffff";
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, 2.45, 0, 2 * Math.PI);
-            ctx.fill();
-        }
-    }
-    function draw(ctx, progress) {
-        const elapsed = progress * duration;
-        const scale = ctx.canvas.width / 96;
-        ctx.setTransform(scale, 0, 0, scale, 0, 0);
-        ctx.clearRect(0, 0, 96, 96);
+        const fade = Math.min(1, t * 8, (1 - t) * 8) * alpha;
+        if (fade <= 0.01)
+            return;
+        // Tapered glowing comet tail
+        const steps = 8;
+        ctx.save();
         ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        board(ctx);
-        const contact = { x: 47, y: 64 };
-        const ignition = ramp(elapsed, 0, 460);
-        if (ignition < 1) {
-            ctx.save();
-            ctx.globalAlpha = 1 - ignition;
-            ctx.translate(contact.x, contact.y + 1);
-            ctx.scale(1 + ignition * 3, 1 + ignition * 3);
-            line(ctx, "M-6 0 L0 -2.5 L6 0 L0 2.5 Z", "#d6c2ff", 1);
-            ctx.restore();
+        ctx.globalCompositeOperation = "lighter";
+        for (let i = 0; i < steps; i++) {
+            const f0 = i / steps;
+            const f1 = (i + 1) / steps;
+            const t0 = Math.max(0, t - f0 * tailLen);
+            const t1 = Math.max(0, t - f1 * tailLen);
+            if (t0 <= t1)
+                continue;
+            const a0 = quadAt(p0, p1, p2, t0);
+            const a1 = quadAt(p0, p1, p2, t1);
+            ctx.strokeStyle = color;
+            ctx.globalAlpha = (1 - f0) * 0.85 * fade;
+            ctx.lineWidth = Math.max(1.0, radius * 1.15 * (1 - f0 * 0.72));
+            ctx.beginPath();
+            ctx.moveTo(a0.x, a0.y);
+            ctx.lineTo(a1.x, a1.y);
+            ctx.stroke();
         }
-        if (elapsed <= 45)
-            return;
-        // The nodes rise from their shared pad and stay at their final height.
-        function launch(x, y, delay) {
-            const t = ramp(elapsed, 45 + delay, 765 + delay);
-            const spread = 1 - (1 - t) ** 2;
-            const rise = 1 - (1 - t) ** 3;
-            return { x: contact.x + (x - contact.x) * spread, y: contact.y + (y - contact.y) * rise };
+        ctx.restore();
+        const head = quadAt(p0, p1, p2, t);
+        // Outer colored bloom
+        glow(ctx, head.x, head.y, radius * 3.1, color, 0.9 * fade);
+        // Subtle dark contrast rim so the ball stays unmistakable over bright artwork
+        ctx.save();
+        ctx.globalAlpha = 0.55 * fade;
+        ctx.fillStyle = "#120a24";
+        ctx.beginPath();
+        ctx.arc(head.x, head.y, radius * 1.18, 0, Math.PI * 2);
+        ctx.fill();
+        // Vivid colored bead
+        ctx.globalAlpha = fade;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(head.x, head.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+        // Hot white specular center
+        ctx.fillStyle = core;
+        ctx.beginPath();
+        ctx.arc(head.x - radius * 0.18, head.y - radius * 0.18, radius * 0.58, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+    }
+    function drawFx(ctx, burstProgress, ambientSec) {
+        const size = ctx.canvas.width;
+        const scale = size / 100;
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        ctx.clearRect(0, 0, 100, 100);
+        const breath = 0.5 + 0.5 * Math.sin(ambientSec * 2.0);
+        const burstActive = burstProgress < 1;
+        // 1. Breathing glow on chip die & orbs
+        const dieFlash = burstActive ? Math.sin(Math.PI * ramp(burstProgress, 0, 0.35)) : 0;
+        glow(ctx, die.x, die.y, 16 + 8 * dieFlash, "#7ef6ff", 0.18 + 0.14 * breath + 0.55 * dieFlash);
+        for (const orb of orbList) {
+            const b = 0.5 + 0.5 * Math.sin(ambientSec * 1.8 + orb.phase);
+            glow(ctx, orb.pos.x, orb.pos.y, orb.r, orb.color, 0.08 + 0.10 * b);
         }
-        const hub = launch(48, 22, 0);
-        const receivers = satellites.map((node, index) => ({
-            node,
-            point: launch(node.x, node.y, node.launchDelay),
-            sendAt: firstSend + index * sendSpacing
-        }));
-        const spread = 0.12 + 0.88 * ramp(elapsed, 45, 490);
-        for (const { node, point, sendAt } of receivers) {
-            const link = ramp(elapsed, sendAt - 300, sendAt + 120);
-            const returnAt = repliesToHub.get(node);
-            if (returnAt !== undefined && elapsed > returnAt && elapsed < returnAt + peerTravel) {
-                const reply = ramp(elapsed, returnAt, returnAt + peerTravel);
-                filament(ctx, point, hub, node.sag, link, reply, undefined, states[node.state].tint);
+        // 2. Continuous ambient color-matched signal balls gliding along the rings & chip traces
+        for (const path of ambientPaths) {
+            const cycle = (ambientSec * path.speed + path.offset) % 1;
+            drawSignalBall(ctx, path.p0, path.p1, path.p2, cycle, path.color, path.core, 3.3, 0.28, 0.95);
+        }
+        // 3. Click / Hover burst sequence: Die -> Hub -> 5 colored balls out -> Orbit relay!
+        if (burstActive) {
+            // Phase A: Chip die shoots a bright cyan-violet pulse up into the Purple Hub
+            const upT = ramp(burstProgress, 0.0, 0.24);
+            if (upT > 0 && upT < 1) {
+                drawSignalBall(ctx, die, { x: 50, y: 51 }, hub, upT, "#7ef6ff", "#ffffff", 4.4, 0.34, 1);
             }
-            else {
-                const packet = ramp(elapsed, sendAt, sendAt + broadcastTravel);
-                filament(ctx, hub, point, node.sag, link, packet);
+            // Expanding bright energy ring from chip die
+            const ringT = ramp(burstProgress, 0.0, 0.48);
+            if (ringT > 0 && ringT < 1) {
+                const ease = 1 - (1 - ringT) ** 2;
+                ctx.save();
+                ctx.globalCompositeOperation = "lighter";
+                ctx.globalAlpha = (1 - ringT) * 0.85;
+                ctx.strokeStyle = "#9ef8ff";
+                ctx.lineWidth = 2.6 * (1 - ringT * 0.45);
+                ctx.beginPath();
+                ctx.ellipse(die.x, die.y - ease * 18, 6 + ease * 36, 3 + ease * 16, 0, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+            }
+            // Hub flash
+            const hubFlash = Math.sin(Math.PI * ramp(burstProgress, 0.15, 0.42));
+            glow(ctx, hub.x, hub.y, 24, states.broadcasting.color, 0.85 * hubFlash);
+            // Phase B: 5 bright color-matched signal balls shoot from Hub to each orb
+            for (const spoke of burstSpokes) {
+                const t = ramp(burstProgress, spoke.delay, spoke.delay + 0.34);
+                if (t > 0 && t < 1) {
+                    drawSignalBall(ctx, spoke.p0, spoke.p1, spoke.p2, t, spoke.color, spoke.core, 4.2, 0.32, 1);
+                }
+                const arrive = Math.sin(Math.PI * ramp(burstProgress, spoke.delay + 0.28, spoke.delay + 0.54));
+                if (arrive > 0.01) {
+                    glow(ctx, spoke.p2.x, spoke.p2.y, 18, spoke.color, 0.88 * arrive);
+                }
+            }
+            // Phase C: Fast relay signal balls racing around the outer colored rings + chip traces
+            const relayT = ramp(burstProgress, 0.44, 0.96);
+            if (relayT > 0 && relayT < 1) {
+                drawSignalBall(ctx, orange, { x: 49, y: 10 }, blue, relayT, "#ffbe4d", "#ffffff", 4.0, 0.34, 1);
+                drawSignalBall(ctx, cyan, { x: 54, y: 52 }, blue, relayT, "#3cf8ff", "#ffffff", 4.0, 0.34, 1);
+                drawSignalBall(ctx, blue, { x: 81, y: 45 }, green, relayT, "#7cf868", "#ffffff", 4.0, 0.34, 1);
+                drawSignalBall(ctx, die, { x: 33, y: 63 }, { x: 20, y: 71 }, relayT, "#ffd04d", "#ffffff", 3.6, 0.30, 1);
+                drawSignalBall(ctx, die, { x: 71, y: 70 }, { x: 44, y: 79 }, relayT, "#44f8ff", "#ffffff", 3.6, 0.30, 1);
             }
         }
-        // The reply follows the outgoing curve in reverse after the green node receives the message.
-        const peerLink = ramp(elapsed, lastArrival, requestAt);
-        if (elapsed < replyAt) {
-            filament(ctx, blue, green, 15, peerLink, ramp(elapsed, requestAt, requestAt + peerTravel), "#91b9c1", states.running.tint);
+        // 4. Twinkling stardust glints
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        for (const s of sparkles) {
+            const tw = 0.5 + 0.5 * Math.sin(ambientSec * s.speed + s.phase);
+            if (tw < 0.35)
+                continue;
+            const alpha = ((tw - 0.35) / 0.65) * (burstActive ? 0.95 : 0.78);
+            const sx = s.x;
+            const sy = s.y + Math.sin(ambientSec * 0.9 + s.phase) * 0.6;
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = s.color;
+            ctx.beginPath();
+            ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
+            ctx.fill();
+            const arm = s.r * 2.6 * tw;
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 0.7;
+            ctx.beginPath();
+            ctx.moveTo(sx - arm, sy);
+            ctx.lineTo(sx + arm, sy);
+            ctx.moveTo(sx, sy - arm);
+            ctx.lineTo(sx, sy + arm);
+            ctx.stroke();
         }
-        else {
-            filament(ctx, green, blue, 15, peerLink, ramp(elapsed, replyAt, replyAt + peerTravel), "#91b9c1", states.done.tint);
-        }
-        halo(ctx, green, 15, states.done.tint, 0.6 * Math.sin(Math.PI * ramp(elapsed, requestAt + peerTravel, replyAt)));
-        halo(ctx, blue, 15, states.running.tint, 0.6 * Math.sin(Math.PI * ramp(elapsed, blueReceivesAt, relayAt)));
-        for (const { node, point, sendAt } of receivers) {
-            const sinceArrival = elapsed - (sendAt + broadcastTravel);
-            const arrival = 0.64 * Math.sin(Math.PI * ramp(sinceArrival, 0, 300));
-            halo(ctx, point, node.radius * 2.3, states[node.state].tint, arrival);
-            sphere(ctx, point, node.radius * spread, node.state);
-        }
-        const emission = 0.78 * Math.sin(Math.PI * ramp(elapsed, firstSend - 250, firstSend + (satellites.length - 1) * sendSpacing));
-        halo(ctx, hub, 17, states.broadcasting.tint, emission);
-        const acknowledgement = Math.sin(Math.PI * ramp(elapsed, amberReplyArrival, amberReplyArrival + 280));
-        halo(ctx, hub, 18, states.waiting.tint, 0.75 * acknowledgement);
-        const finalPulse = Math.sin(Math.PI * ramp(elapsed, hubReceivesAt, duration));
-        halo(ctx, hub, 20, states.broadcasting.tint, 0.85 * finalPulse);
-        sphere(ctx, hub, 9.2 * spread, "broadcasting", 0.55 * finalPulse);
+        ctx.restore();
     }
     class CelSignal extends HTMLElement {
+        img = document.createElement("img");
         canvas = document.createElement("canvas");
         ctx = this.canvas.getContext("2d");
         frame = 0;
         link = null;
+        observer = null;
+        visible = true;
+        burstStart = null;
+        ambientOrigin = performance.now();
         connectedCallback() {
             this.link = this.closest("a");
             if (this.link) {
@@ -224,43 +242,104 @@
                 const legend = Object.values(states).map(state => state[lang]).join(lang === "zh" ? "，" : ", ");
                 this.link.setAttribute("aria-description", legend);
             }
+            this.img.className = "cel-signal-art";
+            this.img.src = "/cel-signal.png";
+            this.img.alt = "";
+            this.img.decoding = "async";
+            this.canvas.className = "cel-signal-fx";
+            const dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+            this.canvas.width = this.canvas.height = Math.round(96 * dpr);
+            this.replaceChildren(this.img, this.canvas);
             if (!this.ctx)
                 return;
-            this.canvas.width = this.canvas.height = 192;
-            this.replaceChildren(this.canvas);
-            this.link?.addEventListener("pointerenter", this.play);
-            this.link?.addEventListener("focus", this.play);
-            reducedMotion.addEventListener("change", this.still);
-            this.still();
+            const target = this.link ?? this;
+            target.addEventListener("pointerenter", this.triggerBurst);
+            target.addEventListener("pointerdown", this.restartBurst);
+            target.addEventListener("focus", this.triggerBurst);
+            reducedMotion.addEventListener("change", this.onPolicyChange);
+            document.addEventListener("visibilitychange", this.onPolicyChange);
+            if ("IntersectionObserver" in window) {
+                this.observer = new IntersectionObserver(entries => {
+                    this.visible = entries.some(entry => entry.isIntersecting);
+                    this.syncLoop();
+                }, { threshold: 0.05 });
+                this.observer.observe(this);
+            }
             if (!introduced && this.closest("header")) {
                 introduced = true;
-                this.play();
+                this.burstStart = performance.now();
             }
+            this.syncLoop();
         }
         disconnectedCallback() {
-            cancelAnimationFrame(this.frame);
-            this.frame = 0;
-            this.link?.removeEventListener("pointerenter", this.play);
-            this.link?.removeEventListener("focus", this.play);
-            reducedMotion.removeEventListener("change", this.still);
+            this.stopLoop();
+            this.observer?.disconnect();
+            this.observer = null;
+            const target = this.link ?? this;
+            target.removeEventListener("pointerenter", this.triggerBurst);
+            target.removeEventListener("pointerdown", this.restartBurst);
+            target.removeEventListener("focus", this.triggerBurst);
+            reducedMotion.removeEventListener("change", this.onPolicyChange);
+            document.removeEventListener("visibilitychange", this.onPolicyChange);
         }
-        still = () => {
-            cancelAnimationFrame(this.frame);
-            this.frame = 0;
-            if (this.ctx)
-                draw(this.ctx, 1);
+        stopLoop() {
+            if (this.frame) {
+                cancelAnimationFrame(this.frame);
+                this.frame = 0;
+            }
+        }
+        onPolicyChange = () => {
+            this.syncLoop();
         };
-        play = () => {
-            const ctx = this.ctx;
-            if (!ctx || reducedMotion.matches || this.frame)
+        triggerBurst = () => {
+            if (!this.ctx || reducedMotion.matches)
                 return;
-            const start = performance.now();
-            const tick = (now) => {
-                const time = ramp(now - start, 0, duration);
-                draw(ctx, time);
-                this.frame = time < 1 ? requestAnimationFrame(tick) : 0;
-            };
-            tick(start);
+            if (this.burstStart !== null)
+                return;
+            this.burstStart = performance.now();
+            this.syncLoop();
+        };
+        restartBurst = () => {
+            if (!this.ctx)
+                return;
+            this.burstStart = performance.now();
+            if (!this.frame) {
+                this.frame = requestAnimationFrame(this.tick);
+            }
+        };
+        syncLoop() {
+            if (!this.ctx)
+                return;
+            if (reducedMotion.matches && this.burstStart === null) {
+                this.stopLoop();
+                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                return;
+            }
+            if (document.hidden || !this.visible) {
+                this.stopLoop();
+                return;
+            }
+            if (!this.frame) {
+                this.frame = requestAnimationFrame(this.tick);
+            }
+        }
+        tick = (now) => {
+            this.frame = 0;
+            const ctx = this.ctx;
+            if (!ctx || document.hidden || !this.visible)
+                return;
+            let burstProgress = 1;
+            if (this.burstStart !== null) {
+                burstProgress = ramp(now - this.burstStart, 0, burstDuration);
+                if (burstProgress >= 1) {
+                    this.burstStart = null;
+                }
+            }
+            const ambientSec = (now - this.ambientOrigin) / 1000;
+            drawFx(ctx, burstProgress, ambientSec);
+            if (!reducedMotion.matches || this.burstStart !== null) {
+                this.frame = requestAnimationFrame(this.tick);
+            }
         };
     }
     customElements.define("cel-signal", CelSignal);
