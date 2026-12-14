@@ -575,7 +575,7 @@ impl Session {
             Expr::Case{scrutinee,arms}=>{expr(scrutinee,names);for arm in arms{body(&arm.body,names);}},
             Expr::Variable(n)if celc_parser::is_anonymous_name(n)=>names.push(n.clone()),
             Expr::Call{callee,arguments}=>{expr(callee,names);for a in arguments{expr(a,names);}},
-            Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>expr(operand,names),
+            Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}|Expr::Typed{expression:operand,..}=>expr(operand,names),
             Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{expr(left,names);expr(right,names);},
             Expr::Record{fields,..}=>for(_,e)in fields{expr(e,names);},Expr::Array(v)=>for e in v{expr(e,names);},
             Expr::Slice{base,start,end}=>{expr(base,names);for e in start.iter().chain(end){expr(e,names);}},

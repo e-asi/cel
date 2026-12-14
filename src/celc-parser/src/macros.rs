@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAX_DEPTH: usize = 1024;
+const MAX_EXPANDED_TOKENS: usize = 1_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct MacroDefinitions(BTreeMap<(String, Option<usize>), Arc<Definition>>);
@@ -94,6 +95,7 @@ pub(super) struct State<'a> {
     pub expression_depth: usize,
     spellings: Option<Vec<Arc<str>>>,
     depth: usize,
+    expanded_tokens: usize,
     temporary: usize,
 }
 
@@ -463,10 +465,19 @@ impl Parser<'_> {
                 let (_, selector) = body.next().expect("peeked macro selector");
                 expanded.push(generated(selector.token.kind.clone(), Arc::clone(&selector.spelling)));
             } else if let Some(index) = parameter(&lexeme.token.kind) {
+                let added = arguments[index].len().saturating_add(2);
+                self.macros.expanded_tokens = self.macros.expanded_tokens.saturating_add(added);
+                if self.macros.expanded_tokens > MAX_EXPANDED_TOKENS {
+                    return Err(span_error(call, format!("macro expansion of ?{name} exceeds {MAX_EXPANDED_TOKENS} expanded tokens")));
+                }
                 expanded.push(generated(Kind::Symbol("("), "".into()));
                 expanded.extend(arguments[index].iter().cloned());
                 expanded.push(generated(Kind::Symbol(")"), "".into()));
             } else {
+                self.macros.expanded_tokens = self.macros.expanded_tokens.saturating_add(1);
+                if self.macros.expanded_tokens > MAX_EXPANDED_TOKENS {
+                    return Err(span_error(call, format!("macro expansion of ?{name} exceeds {MAX_EXPANDED_TOKENS} expanded tokens")));
+                }
                 expanded.push(generated(lexeme.token.kind.clone(), Arc::clone(&lexeme.spelling)));
             }
         }

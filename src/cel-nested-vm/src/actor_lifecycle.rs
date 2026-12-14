@@ -51,7 +51,7 @@ impl ExitSignal{pub(crate) fn value(&self)->Value{Value::Record(vec![Value::U64(
 #[derive(Default)]
 struct Trapping{enabled:bool,waiting:bool,signals:VecDeque<ExitSignal>}
 #[derive(Default)]
-pub(super) struct Lifecycle{draining:BTreeSet<u64>,monitors:BTreeMap<u64,Monitor>,links:BTreeSet<(u64,u64)>,children:BTreeMap<u64,Child>,groups:BTreeMap<u64,Group>,starts:BTreeMap<u64,StartRun>,pending:BTreeMap<u64,RestartBatch>,retiring:BTreeMap<u64,Arc<AtomicBool>>,finished_budgets:Vec<Arc<crate::owned_async::SharedBudget>>,exit_contexts:BTreeMap<u64,Options>,names:BTreeMap<String,(u64,u128)>,traps:BTreeMap<u64,Trapping>,restarts:u64,restart_batches:u64,exits:u64}
+pub(super) struct Lifecycle{draining:BTreeSet<u64>,monitors:BTreeMap<u64,Monitor>,monitors_by_target:BTreeMap<u64,BTreeSet<u64>>,monitors_by_observer:BTreeMap<u64,BTreeSet<u64>>,links:BTreeSet<(u64,u64)>,links_by_actor:BTreeMap<u64,BTreeSet<u64>>,children:BTreeMap<u64,Child>,groups:BTreeMap<u64,Group>,starts:BTreeMap<u64,StartRun>,pending:BTreeMap<u64,RestartBatch>,retiring:BTreeMap<u64,Arc<AtomicBool>>,finished_budgets:Vec<Arc<crate::owned_async::SharedBudget>>,exit_contexts:BTreeMap<u64,Options>,names:BTreeMap<String,(u64,u128)>,traps:BTreeMap<u64,Trapping>,restarts:u64,restart_batches:u64,exits:u64}
 impl Lifecycle{
  pub(super) fn observer_children(&self,after:Option<u64>,limit:usize)->Vec<super::observer::ChildInfo>{
   use std::ops::Bound::{Excluded,Unbounded};
@@ -136,12 +136,49 @@ impl Lifecycle{
   for(id,plan)in updates{if let Some(child)=self.children.get_mut(&id){retired.push((std::mem::replace(&mut child.plan,plan),std::mem::replace(&mut child.image,Arc::clone(&image))));}}
   retired
  }
- pub(super) fn clear(&mut self){self.draining.clear();self.monitors.clear();self.links.clear();self.children.clear();self.groups.clear();self.starts.clear();self.pending.clear();self.retiring.clear();self.finished_budgets.clear();self.exit_contexts.clear();self.names.clear();self.traps.clear();}
+ fn insert_monitor(&mut self,id:u64,monitor:Monitor){
+  self.monitors_by_target.entry(monitor.target).or_default().insert(id);
+  self.monitors_by_observer.entry(monitor.observer).or_default().insert(id);
+  self.monitors.insert(id,monitor);
+ }
+ fn remove_monitor(&mut self,id:u64)->Option<Monitor>{
+  let monitor=self.monitors.remove(&id)?;
+  if let Some(set)=self.monitors_by_target.get_mut(&monitor.target){
+   set.remove(&id);
+   if set.is_empty(){self.monitors_by_target.remove(&monitor.target);}
+  }
+  if let Some(set)=self.monitors_by_observer.get_mut(&monitor.observer){
+   set.remove(&id);
+   if set.is_empty(){self.monitors_by_observer.remove(&monitor.observer);}
+  }
+  Some(monitor)
+ }
+ fn insert_link(&mut self,a:u64,b:u64)->bool{
+  let key=pair(a,b);
+  if !self.links.insert(key){return false;}
+  self.links_by_actor.entry(key.0).or_default().insert(key.1);
+  self.links_by_actor.entry(key.1).or_default().insert(key.0);
+  true
+ }
+ fn remove_link(&mut self,a:u64,b:u64)->bool{
+  let key=pair(a,b);
+  if !self.links.remove(&key){return false;}
+  if let Some(set)=self.links_by_actor.get_mut(&key.0){
+   set.remove(&key.1);
+   if set.is_empty(){self.links_by_actor.remove(&key.0);}
+  }
+  if let Some(set)=self.links_by_actor.get_mut(&key.1){
+   set.remove(&key.0);
+   if set.is_empty(){self.links_by_actor.remove(&key.1);}
+  }
+  true
+ }
+ pub(super) fn clear(&mut self){self.draining.clear();self.monitors.clear();self.monitors_by_target.clear();self.monitors_by_observer.clear();self.links.clear();self.links_by_actor.clear();self.children.clear();self.groups.clear();self.starts.clear();self.pending.clear();self.retiring.clear();self.finished_budgets.clear();self.exit_contexts.clear();self.names.clear();self.traps.clear();}
  pub(super) fn pending(&self)->usize{self.starts.len()+self.pending.len()+self.retiring.len()+self.finished_budgets.len()}
  pub(super) fn take_start_calls(&mut self)->Vec<Call>{std::mem::take(&mut self.starts).into_values().map(|run|run.call.into_inner().unwrap_or_else(|e|e.into_inner())).collect()}
  pub(super) fn isolates_failure(&self,id:u64)->bool{
-  self.monitors.values().any(|monitor|monitor.target==id)||self.links.iter().any(|(a,b)|{
-   let peer=if *a==id{Some(b)}else if *b==id{Some(a)}else{None};peer.is_some_and(|peer|self.traps.get(peer).is_some_and(|trap|trap.enabled))
+  self.monitors_by_target.contains_key(&id)||self.links_by_actor.get(&id).is_some_and(|peers|{
+   peers.iter().any(|peer|self.traps.get(peer).is_some_and(|trap|trap.enabled))
   })
  }
 }
@@ -244,7 +281,7 @@ impl Owner{
    Some(actor) if actor.actor_type!=actor_type=>return Err(invalid("monitor target Actor type mismatch")),
    Some(actor)=>{actor.mark_lifecycle();actor.exit_reason()},None=>Some(ExitReason::NoProcess),
   };
-  let id=fresh()?;self.write_life().monitors.insert(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
+  let id=fresh()?;self.write_life().insert_monitor(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
  }
  pub(crate) fn monitor_target(&self,observer:u64,id:u64,actor_type:u128)->Result<u64,Fault>{
   let life=self.read_life();Ok(owned_monitor_ref(&life,observer,id,actor_type)?.target)
@@ -257,27 +294,26 @@ impl Owner{
   let life=self.read_life();Ok(owned_monitor_ref(&life,observer,id,actor_type)?.event.clone())
  }
  pub(crate) fn complete_down(&self,observer:u64,id:u64,actor_type:u128){
-  let mut life=self.write_life();if owned_monitor(&mut life,observer,id,actor_type).is_ok(){life.monitors.remove(&id);}
+  let mut life=self.write_life();if owned_monitor(&mut life,observer,id,actor_type).is_ok(){life.remove_monitor(id);}
  }
  pub(crate) fn release_down(&self,observer:u64,id:u64,actor_type:u128){
   let mut life=self.write_life();if let Ok(monitor)=owned_monitor(&mut life,observer,id,actor_type){monitor.waiting=false;}
  }
  pub(crate) fn demonitor(&self,observer:u64,id:u64,actor_type:u128)->Result<bool,Fault>{
   let mut life=self.write_life();if !life.monitors.contains_key(&id){return Ok(false);}
-  owned_monitor(&mut life,observer,id,actor_type)?;life.monitors.remove(&id);Ok(true)
+  owned_monitor(&mut life,observer,id,actor_type)?;life.remove_monitor(id);Ok(true)
  }
  pub(crate) fn link(&self,caller:u64,target:u64,actor_type:u128,remove:bool)->Result<bool,Fault>{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   if self.directory.get(target).is_some_and(|actor|actor.actor_type!=actor_type){return Err(invalid("link target Actor type mismatch"));}
-  if remove{return Ok(self.write_life().links.remove(&pair(caller,target)));}
+  if remove{return Ok(self.write_life().remove_link(caller,target));}
   let Some(target_actor)=self.directory.get(target) else{return Err(invalid("cannot link a stale ActorRef"));};
   self.mark_actor_lifecycle(caller);
   target_actor.mark_lifecycle();
   if target_actor.actor_type!=actor_type||target_actor.is_closed(){return Err(invalid("cannot link a stale ActorRef"));}
   if caller==target{return Ok(false);}
   let mut life=self.write_life();
-  let key=pair(caller,target);if life.links.contains(&key){return Ok(false);}
-  life.links.insert(key);Ok(true)
+  Ok(life.insert_link(caller,target))
  }
  pub(crate) fn exit_actor(&self,target:u64,actor_type:u128,reason:&str,context:Options)->Result<(),Fault>{
   if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
@@ -444,10 +480,31 @@ fn drain_exits(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,seeds:&mut B
    if owner.pg_active.load(Ordering::Acquire){lock(&owner.pg).retire(id);}
    if let Some(actor)=owner.directory.remove_returning(id){retired.push(actor);if let Some(io)=owner.io_handle(){life.retiring.insert(id,io.retire_actor(id));}}life.exits=life.exits.saturating_add(1);life.draining.remove(&id);
    life.names.retain(|_,(target,_)|*target!=id);life.traps.remove(&id);life.groups.remove(&id);life.pending.remove(&id);
-   life.monitors.retain(|_,monitor|monitor.observer!=id);
-   for monitor in life.monitors.values_mut().filter(|monitor|monitor.target==id){if monitor.event.is_none(){monitor.event=Some(reason.clone());}}
-   let links=life.links.iter().filter(|(a,b)|*a==id||*b==id).copied().collect::<Vec<_>>();
-   for (a,b) in links{life.links.remove(&(a,b));let peer=if a==id{b}else{a};if !active(owner,actors,peer){continue;}
+   if let Some(obs_ids)=life.monitors_by_observer.remove(&id){
+    for mon_id in obs_ids{
+     if let Some(mon)=life.monitors.remove(&mon_id){
+      if let Some(set)=life.monitors_by_target.get_mut(&mon.target){
+       set.remove(&mon_id);
+       if set.is_empty(){life.monitors_by_target.remove(&mon.target);}
+      }
+     }
+    }
+   }
+   if let Some(target_ids)=life.monitors_by_target.get(&id).cloned(){
+    for mon_id in target_ids{
+     if let Some(monitor)=life.monitors.get_mut(&mon_id){
+      if monitor.event.is_none(){monitor.event=Some(reason.clone());}
+     }
+    }
+   }
+   let peers=life.links_by_actor.remove(&id).unwrap_or_default();
+   for peer in peers{
+    life.links.remove(&pair(id,peer));
+    if let Some(set)=life.links_by_actor.get_mut(&peer){
+     set.remove(&id);
+     if set.is_empty(){life.links_by_actor.remove(&peer);}
+    }
+    if !active(owner,actors,peer){continue;}
     if life.traps.get(&peer).is_some_and(|trap|trap.enabled){
      match fresh(){Ok(serial)=>life.traps.get_mut(&peer).unwrap().signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()}),Err(error)=>{if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("{error:?}")));}} }
     }else if reason.abnormal(){if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("linked Actor {id}: {reason:?}")));}}

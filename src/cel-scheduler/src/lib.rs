@@ -130,13 +130,13 @@ impl Shared{
   if (word.load(Ordering::Relaxed)&bit)!=0{
    word.fetch_and(!bit,Ordering::SeqCst);
    if !self.external[shard_idx].injector.is_empty(){
-    word.fetch_or(bit,Ordering::Release);
+    word.fetch_or(bit,Ordering::SeqCst);
    }
   }
  }
  #[inline]
  fn has_external_work(&self)->bool{
-  self.external_nonempty.iter().any(|w|w.load(Ordering::Acquire)!=0)
+  self.external_nonempty.iter().any(|w|w.load(Ordering::SeqCst)!=0)
  }
  fn wake_idle(&self)->bool{
   let n=self.threads.get().map_or(1,|t|t.len().max(1));
@@ -372,7 +372,7 @@ fn try_steal_outcome(
  if poll_external && shared.has_external_work(){
   for offset in 0..ext_len{
    let shard_idx=(home_ext+offset)&shared.ext_mask;
-   if (shared.external_nonempty[shard_idx>>6].load(Ordering::Relaxed)&(1u64<<(shard_idx&63)))==0{
+   if (shared.external_nonempty[shard_idx>>6].load(Ordering::SeqCst)&(1u64<<(shard_idx&63)))==0{
     continue;
    }
    for _ in 0..3{match shared.external[shard_idx].injector.steal_batch_and_pop(local){
@@ -398,7 +398,7 @@ fn try_steal_outcome(
   if shared.has_external_work(){
    for offset in 0..ext_len{
     let shard_idx=(home_ext+round+offset)&shared.ext_mask;
-    if (shared.external_nonempty[shard_idx>>6].load(Ordering::Relaxed)&(1u64<<(shard_idx&63)))==0{
+    if (shared.external_nonempty[shard_idx>>6].load(Ordering::SeqCst)&(1u64<<(shard_idx&63)))==0{
      continue;
     }
     match shared.external[shard_idx].injector.steal_batch_and_pop(local){

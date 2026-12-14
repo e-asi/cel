@@ -886,6 +886,11 @@ impl Actor{
    SyncLocalOutcome::Fallback=>Ok(None),
   }
  }
+ pub(crate) fn attach_current_cancel(&mut self,flag:&Arc<AtomicBool>){
+  if let Some(active)=self.current.as_mut(){
+   active.frame.set_cancel(Arc::clone(flag));
+  }
+ }
  pub(crate) fn can_fast_direct(&self)->bool{
   self.queue.is_empty()&&self.can_reuse_direct_frame()
  }
@@ -1044,18 +1049,21 @@ impl Actor{
   };
   let (processed,mut stats,leftover)=if self.hot_state.is_none()&&self.plan.retain_scalar_state{
    let mut first_slot=Some(first);
-   let inline_res=self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|{
+   let inline_res=self.store.try_inline_scalar_batch(&self.plan.contract,&self.image,256,|state|{
     let payload=first_slot.take()?;
     match pj.compiled.run_direct_flat_batch(
      &pj.seg_name,state,payload,&jit_opts,Some(u64::from(budget)),256,&mut next_payload,&mut recycle_payload,
     ){
-     Ok(done)=>Some(done),
+     Ok(done)=>Some((u64::from(done.0),done)),
      Err(returned)=>{first_slot=Some(returned);None}
     }
    });
    match inline_res{
     Some(done)=>done,
-    None=>return Err(first_slot.expect("inline scalar batch returned payload")),
+    None=>match first_slot{
+     Some(payload)=>return Err(payload),
+     None=>return Ok((0,None)),
+    },
    }
   }else{
    if self.hot_state.is_none(){
@@ -1078,6 +1086,9 @@ impl Actor{
     &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),256,next_payload,recycle_payload,
    )?;
    hot.dirty=true;
+   if done.0>1{
+    hot.deferred_revisions=hot.deferred_revisions.saturating_add(u64::from(done.0-1));
+   }
    if self.plan.retain_scalar_state{
     let _=self.validate_scalar_hot_values(&self.hot_state.as_ref().unwrap().values);
    }

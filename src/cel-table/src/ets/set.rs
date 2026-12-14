@@ -1120,23 +1120,30 @@ impl EtsSet {
             let shard = &mut *shard_guard;
             let mut delta_add = 0u64;
             let mut delta_sub = 0u64;
+            let mut local_replaced = 0usize;
             for entry in shard.table.iter_mut() {
                 if !entry.is_tombstone() && filter.matches(schema, &entry.row) {
                     let old_b = entry.row.approx_bytes() as u64;
+                    let mut staged = entry.row.to_payload();
                     for (col, val) in updates {
-                        entry.row.set_col(schema, *col, val.clone())?;
+                        staged.set_col(schema, *col, val.clone())?;
                     }
-                    let new_b = entry.row.approx_bytes() as u64;
+                    let new_b = staged.approx_bytes() as u64;
+                    entry.row = StoredRow::from_payload(staged);
                     if new_b >= old_b {
                         delta_add += new_b - old_b;
                     } else {
                         delta_sub += old_b - new_b;
                     }
                     entry.bump_version_in_epoch(&shard.next_version);
-                    replaced += 1;
+                    local_replaced += 1;
                 }
             }
-            shard.adjust_bytes(delta_sub, delta_add);
+            if local_replaced > 0 {
+                shard.adjust_bytes(delta_sub, delta_add);
+                shard.bump_epoch_mut();
+                replaced += local_replaced;
+            }
         }
         Ok(replaced)
     }

@@ -1180,6 +1180,9 @@ impl Frame{
  pub(crate) fn uses_cancel_flag(&self,flag:&Arc<AtomicBool>)->bool{
   self.options.cancel.as_ref().is_some_and(|current|Arc::ptr_eq(current,flag))
  }
+ pub(crate) fn set_cancel(&mut self,flag:Arc<AtomicBool>){
+  self.options.cancel=Some(flag);
+ }
  pub fn waiting_ticket(&self)->Option<AwaitTicket>{self.waiting.as_ref().map(|waiting|waiting.ticket)}
  /// The host owns submission once this succeeds. There is no automatic
  /// resubmission, retry, remote delivery guarantee or hidden blocking I/O.

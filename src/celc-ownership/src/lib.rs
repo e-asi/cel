@@ -876,7 +876,7 @@ impl Scanner{
     }
     let lhs=self.expr(left,false);
     let rhs=self.expr(right,false);
-    if matches!(operator.as_str(),"=="|"!="|"<"|">"|"<="|">=")||
+    if matches!(operator.as_str(),"=="|"!="|"<"|">"|"<="|">="|"=:="|"=/=")||
        lhs==Kind::Copy&&rhs==Kind::Copy{
      Kind::Copy
     }else{Kind::Owned}

@@ -1130,10 +1130,16 @@ fn finish_result_opt_pair(
                 }
                 let kh = super::binary::push_slice_prechecked(ctx, ks.as_slice());
                 let vh = super::binary::push_slice_prechecked(ctx, vs.as_slice());
-                ctx.ret_slots[0] = 0;
-                ctx.ret_slots[1] = 1;
-                ctx.ret_slots[2] = kh;
-                ctx.ret_slots[3] = vh;
+                if ctx.ret_slots.len() >= 4 {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 1;
+                    ctx.ret_slots[2] = kh;
+                    ctx.ret_slots[3] = vh;
+                }
+                ctx.slice_fuel -= 2;
+                if ctx.slice_fuel <= 0 {
+                    return super::jit_safepoint(ctx);
+                }
                 return 0;
             }
             let extra = (if ks.len() > 23 { ks.len() } else { 0 })

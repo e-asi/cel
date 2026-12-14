@@ -935,11 +935,15 @@ pub(super) extern "C" fn jit_vec_extend(
                 dest.data.extend_from_slice(&source.data[..extra_words]);
             }
         } else {
-            let Some(extra) = copy_elements(ctx, oidx, 0..extra_words, shape_id) else {
+            let Some(mut extra) = copy_elements(ctx, oidx, 0..extra_words, shape_id) else {
                 return 0;
             };
             ctx.vecs[idx].data.extend_from_slice(&extra);
-            ctx.heap_bytes -= extra.capacity() * 8;
+            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(extra_words.saturating_mul(8));
+            if ctx.recycled_vec.is_none() && extra.capacity() <= 256 {
+                extra.clear();
+                ctx.recycled_vec = Some(extra);
+            }
         }
         ctx.vecs[idx].capacity = new_logical_cap;
         sync_vec_header(ctx, idx);

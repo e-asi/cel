@@ -778,6 +778,11 @@ pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
 }
 
 #[inline(always)]
+pub(crate) fn cmp_f64_canonical(a: f64, b: f64) -> Ordering {
+    f64::from_bits(canonical_f64_bits(a)).total_cmp(&f64::from_bits(canonical_f64_bits(b)))
+}
+
+#[inline(always)]
 pub(crate) fn hash_u64(v: u64, seed: u64) -> u64 {
     // Rapid 64-bit avalanche mix (wyhash/splitmix64 style), 3 ops.
     let mut x = v ^ seed;
@@ -1093,7 +1098,7 @@ impl RowPayload {
                 (self.fixed_at(*slot as usize) as i64).cmp(&k)
             }
             (KeyKind::SingleF64 { slot }, KeyRef::F64(k)) => {
-                f64::from_bits(self.fixed_at(*slot as usize)).total_cmp(&k)
+                cmp_f64_canonical(f64::from_bits(self.fixed_at(*slot as usize)), k)
             }
             (KeyKind::SingleBytes { slot }, KeyRef::Bytes(k)) => {
                 self.var_at(*slot as usize).as_slice().cmp(k)
@@ -1108,7 +1113,7 @@ impl RowPayload {
                             (self.fixed_at(slot as usize) as i64).cmp(&v)
                         }
                         (ColSlot::Fixed { slot, kind: ScalarKind::F64 }, KeyAtom::F64(v)) => {
-                            f64::from_bits(self.fixed_at(slot as usize)).total_cmp(&v)
+                            cmp_f64_canonical(f64::from_bits(self.fixed_at(slot as usize)), v)
                         }
                         (ColSlot::Fixed { slot, .. }, KeyAtom::U64(v)) => {
                             self.fixed_at(slot as usize).cmp(&v)
@@ -1141,8 +1146,7 @@ impl RowPayload {
             KeyKind::SingleI64 { slot } => {
                 (self.fixed_at(*slot as usize) as i64).cmp(&(other.fixed_at(*slot as usize) as i64))
             }
-            KeyKind::SingleF64 { slot } => f64::from_bits(self.fixed_at(*slot as usize))
-                .total_cmp(&f64::from_bits(other.fixed_at(*slot as usize))),
+            KeyKind::SingleF64 { slot } => cmp_f64_canonical(f64::from_bits(self.fixed_at(*slot as usize)), f64::from_bits(other.fixed_at(*slot as usize))),
             KeyKind::SingleBytes { slot } => {
                 self.var_at(*slot as usize).as_slice().cmp(other.var_at(*slot as usize).as_slice())
             }
@@ -1158,8 +1162,7 @@ impl RowPayload {
                                 .cmp(&(other.fixed_at(slot as usize) as i64))
                         }
                         ColSlot::Fixed { slot, kind: ScalarKind::F64 } => {
-                            f64::from_bits(self.fixed_at(slot as usize))
-                                .total_cmp(&f64::from_bits(other.fixed_at(slot as usize)))
+                            cmp_f64_canonical(f64::from_bits(self.fixed_at(slot as usize)), f64::from_bits(other.fixed_at(slot as usize)))
                         }
                         ColSlot::Fixed { slot, .. } => {
                             self.fixed_at(slot as usize).cmp(&other.fixed_at(slot as usize))
@@ -1331,7 +1334,7 @@ pub(crate) fn row_key_cmp_ref<R: RowView>(row: &R, schema: &RowSchema, key: KeyR
             (row.fixed_at(*slot as usize) as i64).cmp(&k)
         }
         (KeyKind::SingleF64 { slot }, KeyRef::F64(k)) => {
-            f64::from_bits(row.fixed_at(*slot as usize)).total_cmp(&k)
+            cmp_f64_canonical(f64::from_bits(row.fixed_at(*slot as usize)), k)
         }
         (KeyKind::SingleBytes { slot }, KeyRef::Bytes(k)) => {
             row.var_at(*slot as usize).as_slice().cmp(k)
@@ -1346,7 +1349,7 @@ pub(crate) fn row_key_cmp_ref<R: RowView>(row: &R, schema: &RowSchema, key: KeyR
                         (row.fixed_at(slot as usize) as i64).cmp(&v)
                     }
                     (ColSlot::Fixed { slot, kind: ScalarKind::F64 }, KeyAtom::F64(v)) => {
-                        f64::from_bits(row.fixed_at(slot as usize)).total_cmp(&v)
+                        cmp_f64_canonical(f64::from_bits(row.fixed_at(slot as usize)), v)
                     }
                     (ColSlot::Fixed { slot, .. }, KeyAtom::U64(v)) => {
                         row.fixed_at(slot as usize).cmp(&v)
@@ -1376,8 +1379,7 @@ pub(crate) fn row_key_cmp_row<A: RowView, B: RowView>(a: &A, schema: &RowSchema,
         KeyKind::SingleI64 { slot } => {
             (a.fixed_at(*slot as usize) as i64).cmp(&(b.fixed_at(*slot as usize) as i64))
         }
-        KeyKind::SingleF64 { slot } => f64::from_bits(a.fixed_at(*slot as usize))
-            .total_cmp(&f64::from_bits(b.fixed_at(*slot as usize))),
+        KeyKind::SingleF64 { slot } => cmp_f64_canonical(f64::from_bits(a.fixed_at(*slot as usize)), f64::from_bits(b.fixed_at(*slot as usize))),
         KeyKind::SingleBytes { slot } => {
             a.var_at(*slot as usize).as_slice().cmp(b.var_at(*slot as usize).as_slice())
         }
@@ -1393,8 +1395,7 @@ pub(crate) fn row_key_cmp_row<A: RowView, B: RowView>(a: &A, schema: &RowSchema,
                             .cmp(&(b.fixed_at(slot as usize) as i64))
                     }
                     ColSlot::Fixed { slot, kind: ScalarKind::F64 } => {
-                        f64::from_bits(a.fixed_at(slot as usize))
-                            .total_cmp(&f64::from_bits(b.fixed_at(slot as usize)))
+                        cmp_f64_canonical(f64::from_bits(a.fixed_at(slot as usize)), f64::from_bits(b.fixed_at(slot as usize)))
                     }
                     ColSlot::Fixed { slot, .. } => {
                         a.fixed_at(slot as usize).cmp(&b.fixed_at(slot as usize))

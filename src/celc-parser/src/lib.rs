@@ -315,7 +315,38 @@ pub const CODE_CHANGE_STATE: &str = "__cel_shell_migration_next";
 pub fn legacy_arrow_tail(tokens:&[Token])->bool{
  let Some(eof)=tokens.last()else{return false;};
  let mut lookahead=Parser::new(tokens.iter().take(512).cloned().chain(std::iter::once(eof.clone())).collect());
- lookahead.ty().is_ok()&&(lookahead.at("{")||lookahead.at("begin")||lookahead.at("where"))
+ if lookahead.ty().is_err(){return false;}
+ if lookahead.at("begin")||lookahead.at("where"){return true;}
+ if !lookahead.at("{"){return false;}
+ // Distinguish struct literals (`Point { x: 1 }`, `Point { ..base }`, `Point {} end`)
+ // from legacy `-> ReturnType { body }` blocks (which may start with `x: Type = expr;`).
+ let after_brace = lookahead.pos + 1;
+ let looks_like_struct_start =
+  (matches!(lookahead.tokens.get(after_brace), Some(Token{kind:Kind::Ident(_),..}))
+   && matches!(lookahead.tokens.get(after_brace + 1), Some(Token{kind:Kind::Symbol(":"),..})))
+  || matches!(lookahead.tokens.get(after_brace), Some(Token{kind:Kind::Symbol(".."),..}))
+  || (matches!(lookahead.tokens.get(after_brace), Some(Token{kind:Kind::Symbol("}"),..}))
+      && matches!(lookahead.tokens.get(after_brace + 1), Some(Token{kind:Kind::Keyword("end") | Kind::Symbol(")" | "," | ";" | "."),..})));
+ if looks_like_struct_start {
+  let mut depth = 0usize;
+  let mut has_block_syntax = false;
+  for tok in lookahead.tokens.iter().skip(after_brace) {
+   match &tok.kind {
+    Kind::Symbol("{" | "(" | "[") => depth += 1,
+    Kind::Symbol("}" | ")" | "]") => {
+     if depth == 0 { break; }
+     depth -= 1;
+    }
+    Kind::Symbol(";" | "=") if depth == 0 => { has_block_syntax = true; break; }
+    Kind::Eof => break,
+    _ => {}
+   }
+  }
+  if !has_block_syntax {
+   return false;
+  }
+ }
+ true
 }
 struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted:Vec<Function>,type_scope:Vec<(String,Option<String>)>,where_scope:Vec<WherePredicate>,inferred_receives:bool,snippet:bool,
  code_change:bool,constants:std::collections::HashMap<String,Function>,macros:macros::State<'a>,

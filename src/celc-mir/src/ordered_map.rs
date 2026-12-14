@@ -1077,7 +1077,8 @@ impl OrderedMap {
         if len_hint <= SMALL_INLINE_CAP {
             let mut items: [Option<Entry>; SMALL_INLINE_CAP] = [None, None, None, None];
             let mut len = 0usize;
-            for item in iter {
+            let mut it = iter.into_iter();
+            while let Some(item) = it.next() {
                 let entry = item?;
                 if len < SMALL_INLINE_CAP {
                     items[len] = Some(entry);
@@ -1090,6 +1091,9 @@ impl OrderedMap {
                         }
                     }
                     collected.push(entry);
+                    for rest in it {
+                        collected.push(rest?);
+                    }
                     return Some(Self::from(collected));
                 }
             }

@@ -364,6 +364,10 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
                 return Err(u32::from(fault));
             }
         }
+        let needed = if entry.compact_tag { 2 + FAST_MAX_WORDS } else { 1 + len };
+        if ctx.ret_slots.len() < needed {
+            return Err(FAULT_INVALID_VALUE);
+        }
         ctx.ret_slots[0] = 0;
         if entry.compact_tag {
             ctx.ret_slots[1] = (meta >> 24) & 0xFF;

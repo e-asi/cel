@@ -299,9 +299,6 @@ impl PartialEq for MultiTable {
             let n = self.flat1x2_len as usize;
             return self.flat1x2[..n].iter().all(|e| other.get_1x2(e[0]) == Some([e[1], e[2]]));
         }
-        if self.flat1x2_len == u8::MAX && other.flat1x2_len == u8::MAX {
-            return self.table == other.table;
-        }
         self.iter().all(|(k, v)| other.get(k) == Some(v))
     }
 }

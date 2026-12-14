@@ -303,6 +303,25 @@ impl ActorStore{
   guard.revision=revision;
   Some(reply)
  }
+ /// Commit a verified batch of `delta` scalar state transitions.
+ pub(crate) fn try_inline_scalar_batch<R>(
+  &self,contract:&ActorTypeContract,image:&CodeImage,max_delta:u64,
+  evaluate:impl FnOnce(&mut [Value])->Option<(u64,R)>,
+ )->Option<R>{
+  let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
+  Self::check_guard(&guard,contract).ok()?;
+  Self::check_image(&guard,image).ok()?;
+  let _=guard.revision.checked_add(max_delta)?;
+  let (delta,reply)=match contract.state.len(){
+   0=>evaluate(&mut []),
+   1=>Self::inline_scalar_fields::<1,_>(&mut guard.state,contract,evaluate),
+   2..=4=>Self::inline_scalar_fields::<4,_>(&mut guard.state,contract,evaluate),
+   5..=MAX_INLINE_SCALAR_FIELDS=>Self::inline_scalar_fields::<MAX_INLINE_SCALAR_FIELDS,_>(&mut guard.state,contract,evaluate),
+   _=>None,
+  }?;
+  guard.revision=guard.revision.checked_add(delta)?;
+  Some(reply)
+ }
  fn inline_scalar_fields<const N:usize,R>(
   state:&mut Arc<WireValue>,contract:&ActorTypeContract,evaluate:impl FnOnce(&mut [Value])->Option<R>,
  )->Option<R>{

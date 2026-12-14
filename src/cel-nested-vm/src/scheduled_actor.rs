@@ -384,7 +384,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),used_io:AtomicBool::new(false),
-   state:CachePadded(Mutex::new(Box::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None}))),actor_type,fail_stop,isolated}))
+   state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -772,7 +772,7 @@ pub struct ScheduledActor{
  closed_atomic:AtomicBool,
  has_lifecycle:AtomicBool,
  used_io:AtomicBool,
- state:CachePadded<Mutex<Box<State>>>,
+ state:CachePadded<Mutex<State>>,
  pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
 #[doc(hidden)]
@@ -1024,8 +1024,15 @@ impl ScheduledActor{
      Ok(Some((invocation,failed,yielded)))=>{
       self.env.trace.record(self.id,"admit",Some(handler));
       if failed{self.close_failed_turn(&mut state);}
-      if yielded{self.schedule(&mut state);}else{self.env.trace.record(self.id,"complete",Some(handler));}
-      let (cancel,actor)=if yielded{(Some(Arc::new(AtomicBool::new(false))),self.this.clone())}else{(None,Weak::new())};
+      let (cancel,actor)=if yielded{
+       let flag=options.cancel.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false)));
+       state.core.attach_current_cancel(&flag);
+       self.schedule(&mut state);
+       (Some(flag),self.this.clone())
+      }else{
+       self.env.trace.record(self.id,"complete",Some(handler));
+       (None,Weak::new())
+      };
       return Ok(Call{invocation,cancel,actor,isolated:self.isolated,scope:None,control:false});
      }
      Ok(None)=>{}
@@ -1042,8 +1049,15 @@ impl ScheduledActor{
      Ok(Some((invocation,failed,yielded)))=>{
       self.env.trace.record(self.id,"admit",Some(handler));
       if failed{self.close_failed_turn(&mut state);}
-      if yielded{self.schedule(&mut state);}else{self.env.trace.record(self.id,"complete",Some(handler));}
-      let (cancel,actor)=if yielded{(Some(Arc::new(AtomicBool::new(false))),self.this.clone())}else{(None,Weak::new())};
+      let (cancel,actor)=if yielded{
+       let flag=options.cancel.clone().unwrap_or_else(||Arc::new(AtomicBool::new(false)));
+       state.core.attach_current_cancel(&flag);
+       self.schedule(&mut state);
+       (Some(flag),self.this.clone())
+      }else{
+       self.env.trace.record(self.id,"complete",Some(handler));
+       (None,Weak::new())
+      };
       return Ok(Call{invocation,cancel,actor,isolated:self.isolated,scope:None,control:false});
      }
      Ok(None)=>{}
@@ -1115,7 +1129,7 @@ impl ScheduledActor{
   self.schedule_admitted(state,inline,run_inline,if leaf_only{1}else{512});
   Ok(Call{invocation,cancel:Some(cancel),actor:self.this.clone(),isolated:self.isolated,scope:None,control:options.shared.as_ref().is_some_and(|budget|budget.is_control())})
  }
- fn schedule_admitted(&self,mut state:MutexGuard<'_,Box<State>>,inline:u32,run_inline:bool,turn_limit:usize){
+ fn schedule_admitted(&self,mut state:MutexGuard<'_,State>,inline:u32,run_inline:bool,turn_limit:usize){
   if run_inline&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
    // The atomic token also covers direct inbox producers which do not
    // take state. Reserving it prevents a competing scheduler execution.
@@ -1761,6 +1775,7 @@ impl ScheduledActor{
       }
      }
      if let Some((target_type,handler,unwrap))=local_handle.resolve_direct_receive(&request.callee){
+      if request.arguments.len()<2{return Err(invalid("receive requires (ref, timeout)"));}
       let selected=parse_ref_value(&request.arguments[0])?;
       let Value::U64(milliseconds)=request.arguments[1] else{return Err(invalid("receive timeout requires u64 milliseconds"));};
       let at=Instant::now().checked_add(Duration::from_millis(milliseconds)).ok_or_else(||invalid("receive timeout overflow"))?;
@@ -2331,10 +2346,12 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
       self.stage_direct(target,Ingress::SendScalars{handler:cache.handler,meta:scalars.meta,values:scalars.values})?;
       return Ok(true);
      }
+     self.flush_staged()?;
      return target.try_send_direct_scalars_open(cache.handler,scalars);
     }
    }
   }
+  self.flush_staged()?;
   let (target_type,handler)=if cache.target_type!=0&&cache.callee.matches(callee){
    (cache.target_type,cache.handler)
   }else{
@@ -2365,10 +2382,12 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
       self.stage_direct(target,Ingress::SendFlat{handler:cache.handler,payload})?;
       return Ok(None);
      }
+     self.flush_staged()?;
      return target.try_send_direct_flat_open(cache.handler,payload);
     }
    }
   }
+  self.flush_staged()?;
   let (target_type,handler)=if cache.target_type!=0&&cache.callee.matches(callee){
    (cache.target_type,cache.handler)
   }else{
@@ -2738,7 +2757,7 @@ impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=self.env.local.get(){local.wake_if_inflight();}}
  /// Admit after already published directs. Capture the FIFO boundary under the
  /// consumer lock; the token survives another worker draining while we yield.
- fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,Box<State>>{
+ fn lock_and_fold_directs(&self)->std::sync::MutexGuard<'_,State>{
   let mut state=lock(&self.state);
   let boundary=unsafe{self.direct_inbox.snapshot_boundary()};
   let mut spins=0u32;

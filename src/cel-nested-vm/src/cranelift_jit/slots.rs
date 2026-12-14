@@ -51,9 +51,10 @@ impl ScratchLayout {
     pub(super) fn for_functions<'a>(
         functions: impl Iterator<Item = &'a Function>,
     ) -> Result<Self, String> {
-        // Fixed-width heap and codec helpers may access three scratch words
-        // even in a program whose MIR contains only single-slot registers.
-        let mut value = 3;
+        // Fixed-width heap, table pair, and codec helpers may write up to
+        // 2 + FAST_MAX_WORDS (= 5) scratch words even when a call discards its
+        // return value via Op::CallUnit.
+        let mut value = 6;
         let mut arguments = 0;
         for function in functions {
             let widths = function
