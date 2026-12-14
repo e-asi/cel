@@ -643,6 +643,7 @@ fn finish_pending(mut entry:Pending,edges:&mut HashMap<u64,u64>,ready:&mut VecDe
  None
 }
 fn sweep_down(owner:&Owner,weak:&Weak<Owner>,waiting:&mut Vec<DownWait>,edges:&mut HashMap<u64,u64>,ready:&mut VecDeque<Ready>){
+ if waiting.is_empty(){return;}
  let mut keep=Vec::new();
  for entry in waiting.drain(..){
   if !entry.effect.is_pending(){owner.release_down(entry.caller,entry.monitor,entry.actor_type);edges.remove(&entry.caller);continue;}
@@ -660,6 +661,7 @@ fn sweep_down(owner:&Owner,weak:&Weak<Owner>,waiting:&mut Vec<DownWait>,edges:&m
  *waiting=keep;
 }
 fn sweep_exit(owner:&Owner,weak:&Weak<Owner>,waiting:&mut Vec<ExitWait>,ready:&mut VecDeque<Ready>){
+ if waiting.is_empty(){return;}
  let mut keep=Vec::new();for entry in waiting.drain(..){
   if !entry.effect.is_pending(){owner.release_exit(entry.caller);continue;}
   match owner.poll_exit(entry.caller){
@@ -674,6 +676,7 @@ fn sweep_exit(owner:&Owner,weak:&Weak<Owner>,waiting:&mut Vec<ExitWait>,ready:&m
 }
 #[allow(clippy::result_large_err)] // Return the original linear capability on rejection.
 fn sweep_children(owner:&Owner,waiting:&mut Vec<ChildWait>,ready:&mut VecDeque<Ready>){
+ if waiting.is_empty(){return;}
  let mut keep=Vec::new();for entry in waiting.drain(..){
   if !entry.effect.is_pending(){continue;}
   match owner.poll_child_ready(entry.caller,entry.child,entry.actor_type){
@@ -877,18 +880,22 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
  }
  let mut references=references::State::new(mailbox,node.as_ref().map(|node|handle.bind_node_handle(node.endpoint.handle())));
  let mut pending=VecDeque::new();let mut waiting=Vec::new();let mut signals=Vec::new();let mut children=Vec::new();let mut edges=HashMap::new();let mut ready=VecDeque::new();
+ const LOCAL_ACTOR_COMMAND_BATCH:usize=64;
  let mut timers=ActorTimers::new();
  let mut shell_update=None;
+ let mut batch:Vec<Job>=Vec::with_capacity(LOCAL_ACTOR_COMMAND_BATCH);
  while !handle.shared.closed.load(Ordering::Acquire){
-  let command=match receiver.recv_timeout(timers.next_wait()){
-   Ok(Command::Job(job))=>Some(job),
-   Ok(Command::Wake)=>{handle.shared.wake_pending.store(false,Ordering::Release);None},
+  let mut disconnected=false;
+  let mut stop_batching=false;
+  match receiver.recv_timeout(timers.next_wait()){
+   Ok(Command::Job(job))=>batch.push(job),
+   Ok(Command::Wake)=>{handle.shared.wake_pending.store(false,Ordering::Release);},
    Ok(Command::AttachNode(node,root,reply))=>{
     let attached=references.attach_node(handle.bind_node_handle(node.clone()),root);
     if attached.is_ok(){if let Some(owner)=owner.upgrade(){crate::lock(&owner.pg).attach(node);}}
-    let _=reply.try_send(attached);None
+    let _=reply.try_send(attached);
    },
-   Ok(Command::BindExport(address,root,reply))=>{let _=reply.try_send(references.bind_export(address,root));None},
+   Ok(Command::BindExport(address,root,reply))=>{let _=reply.try_send(references.bind_export(address,root));},
    Ok(Command::InstallShellCatalog(install))=>{
     if shell_update.is_some(){let _=install.reply.try_send(Err(invalid("a Shell Actor update is already queued")));}
     else{match ShellPublication::prepare(&handle,&install){
@@ -898,11 +905,37 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
      }else{let _=install.reply.try_send(Err(Fault::Cancelled));},
      Err(fault)=>{let _=install.reply.try_send(Err(fault));}
     }}
-    None
+    stop_batching=true;
    },
-   Err(mpsc::RecvTimeoutError::Timeout)=>None,Err(mpsc::RecvTimeoutError::Disconnected)=>break,
-  };
-  // Sweep after receiving a command: a later mailbox turn cannot inherit
+   Err(mpsc::RecvTimeoutError::Timeout)=>{stop_batching=true;},
+   Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+  }
+  while !stop_batching&&batch.len()<LOCAL_ACTOR_COMMAND_BATCH{
+   match receiver.try_recv(){
+    Ok(Command::Job(job))=>batch.push(job),
+    Ok(Command::Wake)=>{handle.shared.wake_pending.store(false,Ordering::Release);},
+    Ok(Command::AttachNode(node,root,reply))=>{
+     let attached=references.attach_node(handle.bind_node_handle(node.clone()),root);
+     if attached.is_ok(){if let Some(owner)=owner.upgrade(){crate::lock(&owner.pg).attach(node);}}
+     let _=reply.try_send(attached);
+    },
+    Ok(Command::BindExport(address,root,reply))=>{let _=reply.try_send(references.bind_export(address,root));},
+    Ok(Command::InstallShellCatalog(install))=>{
+     if shell_update.is_some(){let _=install.reply.try_send(Err(invalid("a Shell Actor update is already queued")));}
+     else{match ShellPublication::prepare(&handle,&install){
+      Ok(update)=>if let Some(owner)=owner.upgrade(){
+       owner.pause_shell_migration(&update);
+       shell_update=Some((update,install.reply));
+      }else{let _=install.reply.try_send(Err(Fault::Cancelled));},
+      Err(fault)=>{let _=install.reply.try_send(Err(fault));}
+     }}
+     break;
+    },
+    Err(mpsc::TryRecvError::Empty)=>break,
+    Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break;},
+   }
+  }
+  // Sweep once per drained batch: a later mailbox turn cannot inherit
   // a stale wait edge from an earlier, already-completed invocation.
   sweep(&mut pending,&mut edges,&mut ready,&handle);
   // Release canceled claims before another receive checks an immediate
@@ -912,15 +945,30 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
   for _ in 0..ready.len(){
    if let Some(entry)=ready.pop_front().unwrap().deliver(&handle){ready.push_back(entry);}
   }
-  if let Some(job)=command{
-   if job.effect.is_pending(){
-    let catalog=Arc::clone(&crate::lock(&handle.shared.catalog));
-    let Some(owner)=owner.upgrade() else{job.effect.cancel_wait();break;};
-    if let Err((fault,effect))=route(&owner,&handle,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references,&mut timers){handle.failure(fault.clone());effect.fail(fault);}
-    // Replies produced by routing and newly registered waiters whose target
-    // message or signal already arrived can be delivered on the next sweep.
-    if !ready.is_empty()||references.has_waiters()||!waiting.is_empty()||!signals.is_empty()||!children.is_empty(){handle.wake();}
-   }else{job.effect.cancel_wait();}
+  if !batch.is_empty(){
+   let Some(live)=owner.upgrade() else{
+    for job in batch.drain(..){job.effect.cancel_wait();}
+    break;
+   };
+   let catalog=Arc::clone(&crate::lock(&handle.shared.catalog));
+   let prev_waiting=waiting.len();
+   let prev_signals=signals.len();
+   let prev_children=children.len();
+   for job in batch.drain(..){
+    if job.effect.is_pending(){
+     if let Err((fault,effect))=route(&live,&handle,&catalog,mailbox,job,&mut pending,&mut waiting,&mut signals,&mut children,&mut edges,&mut ready,&mut references,&mut timers){handle.failure(fault.clone());effect.fail(fault);}
+    }else{job.effect.cancel_wait();}
+   }
+   // Immediately satisfy newly registered waiters whose target already arrived
+   // and deliver newly produced replies without an extra Wake round-trip.
+   if waiting.len()>prev_waiting{sweep_down(&live,&owner,&mut waiting,&mut edges,&mut ready);}
+   if signals.len()>prev_signals{sweep_exit(&live,&owner,&mut signals,&mut ready);}
+   if children.len()>prev_children{sweep_children(&live,&mut children,&mut ready);}
+   if references.has_waiters(){references.sweep(&live,&handle,&mut ready);}
+   for _ in 0..ready.len(){
+    if let Some(entry)=ready.pop_front().unwrap().deliver(&handle){ready.push_back(entry);}
+   }
+   if !ready.is_empty(){handle.wake();}
   }
   // Even a cancelled effect must allow a queued update to check its deadline.
   // No Owner Arc survives the blocking receive at the top of the loop.
@@ -934,6 +982,7 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
     }
    }
   }else{break;}
+  if disconnected{break;}
  }
  if let Some((update,reply))=shell_update.take(){
   if let Some(owner)=owner.upgrade(){owner.resume_shell_migration(&update);}

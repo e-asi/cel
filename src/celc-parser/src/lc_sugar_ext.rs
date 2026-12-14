@@ -585,6 +585,11 @@ impl Parser<'_> {
                                     ],
                                 };
                             }
+                        } else {
+                            self.diagnostics.push(Diagnostic {
+                                span: 0..0,
+                                message: "`?` with active `defer` requires an explicit `Option` or `Result` return type".into(),
+                            });
                         }
                     }
                 }
@@ -736,6 +741,12 @@ mod cleanup_tests{
     #[test]
     fn cleanup_local_loop_can_break(){
         assert!(parse("f(): i64 -> defer begin while true { break; } end, 2.").is_ok());
+    }
+    #[test]
+    fn try_with_active_defer_requires_explicit_option_or_result_return(){
+        let errors = parse("f(x: Option<i64>) -> defer 1, x?.").expect_err("inferred return with defer + ?");
+        assert!(errors.iter().any(|e| e.message.contains("`?` with active `defer`")), "{errors:?}");
+        assert!(parse("f(x: Option<i64>): Option<i64> -> defer 1, Some(x?).").is_ok());
     }
 }
 
