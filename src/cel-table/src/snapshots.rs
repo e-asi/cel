@@ -114,12 +114,137 @@ pub struct SnapshotTable {
     max_entries: usize,
     max_bytes: usize,
     revisions: Vec<Revision>,
+    hot_cache: Vec<HotKeyCache>,
 }
 
 // A version is compared only for its own key. Keep independent writers
 // off a global revision counter and preserve revisions across removal.
 #[repr(align(64))]
 struct Revision(AtomicU64);
+
+#[inline(always)]
+fn pack_hot_key(key: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..key.len()].copy_from_slice(key);
+    u64::from_le_bytes(buf)
+}
+
+/// Cache-line-aligned wait-free seqlock caching the most recently written short key (<= 8 bytes)
+/// per shard for lock-free `get_len` and `get_u64` point lookups under heavy reader/writer contention.
+#[repr(align(64))]
+struct HotKeyCache {
+    /// 0 = empty; odd = writer updating; even > 0 = stable.
+    seq: AtomicU64,
+    key_hash: AtomicU64,
+    key_word: AtomicU64,
+    /// Low 8 bits = key_len (0..=8, 0xFF = invalid); upper 56 bits = value byte length.
+    meta: AtomicU64,
+    /// If value length == 8, raw 8 bytes stored as little-endian u64; otherwise 0.
+    val_u64_le: AtomicU64,
+}
+
+impl HotKeyCache {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            key_hash: AtomicU64::new(0),
+            key_word: AtomicU64::new(0),
+            meta: AtomicU64::new(0xFF),
+            val_u64_le: AtomicU64::new(0),
+        }
+    }
+
+    /// Publish an updated/inserted short key. Caller MUST hold the shard's write lock.
+    #[inline(always)]
+    fn publish(&self, hash: u64, key_len: usize, key_word: u64, val: &[u8]) {
+        debug_assert!(key_len <= 8);
+        if val.len() > (u64::MAX >> 8) as usize {
+            self.invalidate_if_hash(hash);
+            return;
+        }
+        let meta = ((val.len() as u64) << 8) | (key_len as u64);
+        let val_u64_le = if val.len() == 8 {
+            u64::from_le_bytes(val.try_into().unwrap())
+        } else {
+            0
+        };
+        let cur_seq = self.seq.load(Ordering::Relaxed);
+        if cur_seq != 0
+            && self.key_hash.load(Ordering::Relaxed) == hash
+            && self.key_word.load(Ordering::Relaxed) == key_word
+            && self.meta.load(Ordering::Relaxed) == meta
+            && (val.len() != 8 || self.val_u64_le.load(Ordering::Relaxed) == val_u64_le)
+        {
+            return;
+        }
+        let next_odd = cur_seq.wrapping_add(1) | 1;
+        self.seq.store(next_odd, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.key_hash.store(hash, Ordering::Relaxed);
+        self.key_word.store(key_word, Ordering::Relaxed);
+        self.meta.store(meta, Ordering::Relaxed);
+        self.val_u64_le.store(val_u64_le, Ordering::Relaxed);
+        self.seq.store(next_odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Invalidate if the cached entry matches `hash`. Caller MUST hold the shard's write lock.
+    #[inline(always)]
+    fn invalidate_if_hash(&self, hash: u64) {
+        let cur_seq = self.seq.load(Ordering::Relaxed);
+        if cur_seq == 0 || self.key_hash.load(Ordering::Relaxed) != hash {
+            return;
+        }
+        self.invalidate_all();
+    }
+
+    /// Unconditionally invalidate the cached entry. Caller MUST hold the shard's write lock.
+    #[inline(always)]
+    fn invalidate_all(&self) {
+        let cur_seq = self.seq.load(Ordering::Relaxed);
+        if cur_seq == 0 {
+            return;
+        }
+        let next_odd = cur_seq.wrapping_add(1) | 1;
+        self.seq.store(next_odd, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.meta.store(0xFF, Ordering::Relaxed);
+        self.seq.store(next_odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Reset exclusively during table pool recycling (`Drop`).
+    #[inline(always)]
+    fn reset_mut(&mut self) {
+        *self.seq.get_mut() = 0;
+        *self.meta.get_mut() = 0xFF;
+    }
+
+    /// Wait-free read of `(val_len, val_u64_le)` on cache hit; `None` on miss or concurrent write.
+    #[inline(always)]
+    fn try_get(&self, hash: u64, key: &[u8]) -> Option<(usize, u64)> {
+        if key.len() > 8 {
+            return None;
+        }
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        let h = self.key_hash.load(Ordering::Relaxed);
+        let kw = self.key_word.load(Ordering::Relaxed);
+        let meta = self.meta.load(Ordering::Relaxed);
+        let v = self.val_u64_le.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Relaxed);
+        if s1 != s2 {
+            return None;
+        }
+        let klen = (meta & 0xFF) as usize;
+        if h == hash && klen == key.len() && kw == pack_hot_key(key) {
+            Some(((meta >> 8) as usize, v))
+        } else {
+            None
+        }
+    }
+}
 
 impl RowPreview {
     pub(crate) fn from_slices(key:&[u8],value:&[u8])->Self{
@@ -143,6 +268,7 @@ impl SnapshotTable {
                     max_entries: entries,
                     max_bytes,
                     revisions: pooled.revisions,
+                    hot_cache: pooled.hot_cache,
                 };
             }
         }
@@ -158,6 +284,7 @@ impl SnapshotTable {
             max_entries: entries,
             max_bytes,
             revisions: (0..shards).map(|_| Revision(AtomicU64::new(0))).collect(),
+            hot_cache: (0..shards).map(|_| HotKeyCache::new()).collect(),
         }
     }
 
@@ -221,6 +348,9 @@ impl SnapshotTable {
     pub fn get_len(&self, key: &[u8]) -> Option<usize> {
         let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
+        if let Some((len, _)) = self.hot_cache[shard].try_get(hash, key) {
+            return Some(len);
+        }
         self.shards[shard].read()
             .entries
             .raw_entry_v1()
@@ -234,6 +364,14 @@ impl SnapshotTable {
     pub fn get_u64(&self, key: &[u8], little: bool) -> Option<(usize, u64)> {
         let hash = self.shard_hash.hash_bytes(key);
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
+        if let Some((len, val_le)) = self.hot_cache[shard].try_get(hash, key) {
+            let val = if len == 8 {
+                if little { val_le } else { val_le.swap_bytes() }
+            } else {
+                0
+            };
+            return Some((len, val));
+        }
         self.shards[shard].read()
             .entries
             .raw_entry_v1()
@@ -298,6 +436,7 @@ impl SnapshotTable {
         }
         let mut owned_key = Some(key);
         let key_ref = owned_key.as_deref().unwrap();
+        let hot_key = (key_ref.len() <= 8).then(|| (key_ref.len(), pack_hot_key(key_ref)));
         let hash = self.shard_hash.hash_bytes(key_ref);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         for attempt in 0..3 {
@@ -405,6 +544,9 @@ impl SnapshotTable {
             self.shard_live[shard_idx]
                 .bytes
                 .store(*payload_bytes, Ordering::Release);
+            if let Some((klen, kword)) = hot_key {
+                self.hot_cache[shard_idx].publish(hash, klen, kword, bytes);
+            }
             drop(guard);
             drop(retired);
             return Ok(true);
@@ -447,6 +589,7 @@ impl SnapshotTable {
             self.shard_live[shard_idx]
                 .bytes
                 .store(live_bytes, Ordering::Release);
+            self.hot_cache[shard_idx].invalidate_if_hash(hash);
             if entries.len() <= 256 && entries.capacity() >= 8192 {
                 entries.shrink_to_fit();
             }
@@ -477,6 +620,7 @@ impl SnapshotTable {
                     .release_global(old.payload_bytes + old.byte_lease.credit);
                 self.shard_live[shard_idx].rows.store(0, Ordering::Release);
                 self.shard_live[shard_idx].bytes.store(0, Ordering::Release);
+                self.hot_cache[shard_idx].invalidate_all();
                 old
             };
             total += old.entries.len();
@@ -706,6 +850,9 @@ impl SnapshotTable {
         if !slot.bytes.try_overwrite_in_place(&encoded) {
             slot.bytes = SmallBytes::from_slice(&encoded);
         }
+        if key.len() <= 8 {
+            self.hot_cache[shard_idx].publish(hash, key.len(), pack_hot_key(key), &encoded);
+        }
         Ok(next)
     }
 }
@@ -719,6 +866,7 @@ struct PooledShards {
     shard_hash: FastBuildHasher,
     shard_live: Vec<ShardLive>,
     revisions: Vec<Revision>,
+    hot_cache: Vec<HotKeyCache>,
 }
 
 fn shard_pool() -> &'static Mutex<Vec<PooledShards>> {
@@ -758,12 +906,14 @@ impl Drop for SnapshotTable {
             *self.shard_live[i].rows.get_mut() = 0;
             *self.shard_live[i].bytes.get_mut() = 0;
             *self.revisions[i].0.get_mut() = 0;
+            self.hot_cache[i].reset_mut();
         }
         let pooled = PooledShards {
             shards: std::mem::take(&mut self.shards),
             shard_hash: self.shard_hash,
             shard_live: std::mem::take(&mut self.shard_live),
             revisions: std::mem::take(&mut self.revisions),
+            hot_cache: std::mem::take(&mut self.hot_cache),
         };
         if let Ok(mut pool) = pool_ref.try_lock() {
             if pool.len() < MAX_POOLED_TABLES {

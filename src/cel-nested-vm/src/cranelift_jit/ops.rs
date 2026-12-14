@@ -13,7 +13,7 @@ use super::lower::{load_slot, store_slot, store_slots, RuntimeHelperRefs};
 use super::text::{BORROWED_TEXT_TAG, CONST_TEXT_TAG};
 use super::{
     encode_value, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
-    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_CAPS_PTR, OFF_VEC_HEADERS_PTR,
+    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_HEADERS_PTR,
     OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
     WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
     WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
@@ -273,12 +273,13 @@ pub(super) fn lower_op(
             if moved && nslots >= 1 {
                 let h = regs[source.0][0];
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
-                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                let cap_off = builder.ins().ishl_imm(h, 3);
-                let cap_addr = builder.ins().iadd(caps, cap_off);
-                let fast_cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let h_off = builder.ins().ishl_imm(h, 4);
+                let hdr_addr = builder.ins().iadd(hdrs, h_off);
+                let fast_cap = builder.ins().uload32(MemFlags::trusted(), hdr_addr, 12);
                 let fast_blk = builder.create_block();
                 let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
                 let some_blk = builder.create_block();
                 let none_blk = builder.create_block();
                 let done_blk = builder.create_block();
@@ -292,16 +293,13 @@ pub(super) fn lower_op(
 
                 builder.switch_to_block(fast_blk);
                 builder.seal_block(fast_blk);
-                let hdrs = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
-                let h_off = builder.ins().ishl_imm(h, 4);
-                let hdr_addr = builder.ins().iadd(hdrs, h_off);
-                let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr_addr, 8);
+                let cur_len = builder.ins().uload32(MemFlags::trusted(), hdr_addr, 8);
                 builder.ins().brif(cur_len, some_blk, &[], none_blk, &[]);
 
                 builder.switch_to_block(some_blk);
                 builder.seal_block(some_blk);
                 let new_len = builder.ins().iadd_imm(cur_len, -1);
-                builder.ins().store(MemFlags::trusted(), new_len, hdr_addr, 8);
+                builder.ins().istore32(MemFlags::trusted(), new_len, hdr_addr, 8);
                 let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), hdr_addr, 0);
                 let base_idx = if nslots == 1 {
                     new_len
@@ -639,11 +637,8 @@ fn lower_single_op(
                 let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
                 let hdr_off = builder.ins().ishl_imm(h, 4);
                 let hdr = builder.ins().iadd(hdrs, hdr_off);
-                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
-                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                let cap_off = builder.ins().ishl_imm(h, 3);
-                let cap_addr = builder.ins().iadd(caps, cap_off);
-                let cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                let cap = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
                 let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
                 let fast_blk = builder.create_block();
                 let slow_blk = builder.create_block();
@@ -664,7 +659,7 @@ fn lower_single_op(
                     builder.ins().store(MemFlags::trusted(), packed, dst, (i as i32) * 8);
                 }
                 let next_len = builder.ins().iadd_imm(len, 1);
-                builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                builder.ins().istore32(MemFlags::trusted(), next_len, hdr, 8);
                 builder.ins().jump(done_blk, &[]);
                 builder.switch_to_block(slow_blk);
                 let m_flag = builder.ins().iconst(types::I8, 1);
@@ -728,23 +723,21 @@ fn lower_single_op(
                 // Shared slice views report fast_cap == 0 and route through the CoW runtime helper first.
                 let h = regs[source.0][0];
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
-                let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                let cap_off = builder.ins().ishl_imm(h, 3);
-                let cap_addr = builder.ins().iadd(caps, cap_off);
-                let fast_cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let hdr_off = builder.ins().ishl_imm(h, 4);
+                let hdr = builder.ins().iadd(hdrs, hdr_off);
+                let fast_cap = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
                 let fast_blk = builder.create_block();
                 let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
                 let done_blk = builder.create_block();
                 builder.ins().brif(fast_cap, fast_blk, &[], slow_blk, &[]);
 
                 builder.switch_to_block(fast_blk);
                 builder.seal_block(fast_blk);
-                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
-                let hdr_off = builder.ins().ishl_imm(h, 4);
-                let hdr = builder.ins().iadd(hdrs, hdr_off);
                 let idx = regs[index.0][0];
                 if !index_read.guarded {
-                    let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                    let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
                     let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
                     trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
                 }
@@ -1357,7 +1350,11 @@ fn lower_single_op(
             };
             if let Some(offset) = offset {
                 let hdr = sequence_header(builder, ctx_ptr, regs[source.0][0], offset);
-                let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                let len = if offset == OFF_VEC_HEADERS_PTR {
+                    builder.ins().uload32(MemFlags::trusted(), hdr, 8)
+                } else {
+                    builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8)
+                };
                 return Ok(Some((*dest, vec![len])));
             }
             if matches!(&func.kinds[source.0], ValueShape::Map(_)) {
@@ -1412,7 +1409,11 @@ fn lower_single_op(
                 let header = sequence_header(builder, ctx_ptr, regs[source.0][0], offset);
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
                 let data = builder.ins().load(ptr_ty, MemFlags::trusted(), header, 0);
-                let len = builder.ins().load(types::I64, MemFlags::trusted(), header, 8);
+                let len = if offset == OFF_VEC_HEADERS_PTR {
+                    builder.ins().uload32(MemFlags::trusted(), header, 8)
+                } else {
+                    builder.ins().load(types::I64, MemFlags::trusted(), header, 8)
+                };
                 (data, len)
             });
             let idx = regs[index.0][0];

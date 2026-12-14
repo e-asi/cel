@@ -15,6 +15,7 @@ fn targets(exit: &Exit) -> impl Iterator<Item = usize> {
 struct Region {
     header: Vec<bool>,
     active: Vec<bool>,
+    order: Vec<usize>,
     bound: Vec<i64>,
     carries: Vec<Charge>,
     used_slots: Vec<bool>,
@@ -143,11 +144,597 @@ impl Region {
         Some(Self {
             header,
             active,
+            order,
             bound,
             carries: carries.into_iter().map(Option::unwrap_or_default).collect(),
             used_slots,
             written_slots,
         })
+    }
+}
+
+/// Tree representation of an acyclic pure-scalar if/else-if/else diamond inside
+/// a funded loop that can be lowered branchlessly with `select` (`cmov`).
+enum DiamondNode {
+    Leaf {
+        pred: usize,
+    },
+    Jump {
+        block: usize,
+        next: Box<DiamondNode>,
+    },
+    Branch {
+        block: usize,
+        cond: Reg,
+        yes: Box<DiamondNode>,
+        no: Box<DiamondNode>,
+    },
+}
+
+struct Diamond {
+    join: usize,
+    yes: DiamondNode,
+    no: DiamondNode,
+}
+
+fn diamond_op_ok(f: &Function, op: &Op, file: RegisterFile<'_>) -> bool {
+    match op {
+        Op::Const { value, .. } => literal_bits(value).is_some(),
+        Op::Clone { .. } => true,
+        Op::Equal { left, .. } => !matches!(f.kinds[left.0], ValueShape::Float(_)),
+        Op::Unary {
+            op: Unary::Not | Unary::IntCast | Unary::BitNot,
+            value,
+            ..
+        } => matches!(
+            f.kinds[value.0],
+            ValueShape::I64 | ValueShape::U64 | ValueShape::Bool | ValueShape::Char
+        ),
+        Op::Binary {
+            op, left, right, ..
+        } => match f.kinds[left.0] {
+            ValueShape::I64 | ValueShape::U64 => match op {
+                Binary::Add
+                | Binary::Subtract
+                | Binary::Multiply
+                | Binary::Bits(Bitwise::And | Bitwise::Or | Bitwise::Xor)
+                | Binary::Less
+                | Binary::LessEqual
+                | Binary::Greater
+                | Binary::GreaterEqual
+                | Binary::NotEqual => true,
+                Binary::Divide | Binary::Remainder => {
+                    matches!(f.kinds[left.0], ValueShape::U64)
+                        && file
+                            .const_rhs(*right, &Cache::Loop)
+                            .is_some_and(|d| d > 0)
+                }
+                Binary::Bits(Bitwise::Left | Bitwise::Right) => file
+                    .const_rhs(*right, &Cache::Loop)
+                    .is_some_and(|s| s < 64),
+            },
+            ValueShape::Bool => matches!(op, Binary::NotEqual),
+            ValueShape::Char => matches!(
+                op,
+                Binary::Less
+                    | Binary::LessEqual
+                    | Binary::Greater
+                    | Binary::GreaterEqual
+                    | Binary::NotEqual
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn plan_diamond(
+    f: &Function,
+    root: usize,
+    yes: usize,
+    no: usize,
+    active: &[bool],
+    header: &[bool],
+    plans: &[Option<LoopBlock>],
+    preds: &[usize],
+    file: RegisterFile<'_>,
+    skipped: &[bool],
+) -> Option<(Diamond, Vec<usize>)> {
+    if yes == no {
+        return None;
+    }
+    // Find the first common reachable active non-header block from `yes` and `no`.
+    let mut yes_reach = vec![false; f.blocks.len()];
+    let mut q = std::collections::VecDeque::new();
+    let mut visited = 0usize;
+    if active[yes] && !header[yes] {
+        yes_reach[yes] = true;
+        q.push_back(yes);
+    }
+    while let Some(b) = q.pop_front() {
+        visited += 1;
+        if visited > 16 {
+            break;
+        }
+        if let Some(exit) = &f.blocks[b].exit {
+            for next in targets(exit) {
+                if next != root && active[next] && !header[next] && !yes_reach[next] {
+                    yes_reach[next] = true;
+                    q.push_back(next);
+                }
+            }
+        }
+    }
+    let mut join = None;
+    let mut no_seen = vec![false; f.blocks.len()];
+    q.clear();
+    visited = 0;
+    if active[no] && !header[no] {
+        no_seen[no] = true;
+        q.push_back(no);
+    }
+    while let Some(b) = q.pop_front() {
+        if yes_reach[b] {
+            join = Some(b);
+            break;
+        }
+        visited += 1;
+        if visited > 16 {
+            break;
+        }
+        if let Some(exit) = &f.blocks[b].exit {
+            for next in targets(exit) {
+                if next != root && active[next] && !header[next] && !no_seen[next] {
+                    no_seen[next] = true;
+                    q.push_back(next);
+                }
+            }
+        }
+    }
+    let join = join?;
+    if !active[join]
+        || header[join]
+        || skipped[join]
+        || plans[join]
+            .as_ref()
+            .and_then(|p| p.view_phi_preds.as_ref())
+            .is_some()
+    {
+        return None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_node(
+        f: &Function,
+        pred: usize,
+        b: usize,
+        join: usize,
+        active: &[bool],
+        header: &[bool],
+        plans: &[Option<LoopBlock>],
+        preds: &[usize],
+        file: RegisterFile<'_>,
+        skipped: &[bool],
+        interior: &mut Vec<usize>,
+        leaf_preds: &mut Vec<usize>,
+        total_ops: &mut usize,
+    ) -> Option<DiamondNode> {
+        if b == join {
+            leaf_preds.push(pred);
+            return Some(DiamondNode::Leaf { pred });
+        }
+        if !active[b]
+            || header[b]
+            || skipped[b]
+            || preds[b] != 1
+            || interior.contains(&b)
+            || interior.len() >= 12
+        {
+            return None;
+        }
+        let plan = plans[b].as_ref()?;
+        if plan.phis != 0 || plan.view_phi_preds.is_some() {
+            return None;
+        }
+        let ops = &f.blocks[b].operations;
+        *total_ops += ops.len();
+        if *total_ops > 24 || !ops.iter().all(|op| diamond_op_ok(f, op, file)) {
+            return None;
+        }
+        interior.push(b);
+        match f.blocks[b].exit.as_ref()? {
+            Exit::Jump(to) => {
+                let next = build_node(
+                    f, b, to.0, join, active, header, plans, preds, file, skipped, interior,
+                    leaf_preds, total_ops,
+                )?;
+                Some(DiamondNode::Jump {
+                    block: b,
+                    next: Box::new(next),
+                })
+            }
+            Exit::Branch {
+                condition,
+                yes,
+                no,
+            } => {
+                let y = build_node(
+                    f, b, yes.0, join, active, header, plans, preds, file, skipped, interior,
+                    leaf_preds, total_ops,
+                )?;
+                let n = build_node(
+                    f, b, no.0, join, active, header, plans, preds, file, skipped, interior,
+                    leaf_preds, total_ops,
+                )?;
+                Some(DiamondNode::Branch {
+                    block: b,
+                    cond: *condition,
+                    yes: Box::new(y),
+                    no: Box::new(n),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    let mut interior = Vec::new();
+    let mut leaf_preds = Vec::new();
+    let mut total_ops = 0usize;
+    let yes_node = build_node(
+        f,
+        root,
+        yes,
+        join,
+        active,
+        header,
+        plans,
+        preds,
+        file,
+        skipped,
+        &mut interior,
+        &mut leaf_preds,
+        &mut total_ops,
+    )?;
+    let no_node = build_node(
+        f,
+        root,
+        no,
+        join,
+        active,
+        header,
+        plans,
+        preds,
+        file,
+        skipped,
+        &mut interior,
+        &mut leaf_preds,
+        &mut total_ops,
+    )?;
+    if interior.is_empty() {
+        return None;
+    }
+
+    // Verify all join Phis are scalar and cover every leaf predecessor.
+    let join_phis = plans[join].as_ref()?.phis;
+    for op in &f.blocks[join].operations[..join_phis] {
+        if !is_scalar_phi(f, op) {
+            return None;
+        }
+        let Op::Phi { sources, .. } = op else {
+            return None;
+        };
+        for &pred in &leaf_preds {
+            if !sources.iter().any(|(p, _)| p.0 == pred) {
+                return None;
+            }
+        }
+    }
+
+    // Ensure no register defined inside the diamond escapes except via join Phis.
+    let mut defined_in_diamond = vec![false; f.kinds.len()];
+    for &b in &interior {
+        for op in &f.blocks[b].operations {
+            for reg in defined_register_iter(op) {
+                defined_in_diamond[reg.0] = true;
+            }
+        }
+    }
+    let mut in_interior = vec![false; f.blocks.len()];
+    for &b in &interior {
+        in_interior[b] = true;
+    }
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if in_interior[bi] {
+            continue;
+        }
+        let skip_ops = if bi == join { join_phis } else { 0 };
+        for op in &blk.operations[skip_ops..] {
+            for reg in operand_iter(op) {
+                if defined_in_diamond[reg.0] {
+                    return None;
+                }
+            }
+        }
+        if let Some(Exit::Branch { condition, .. }) = blk.exit {
+            if defined_in_diamond[condition.0] {
+                return None;
+            }
+        }
+        if let Some(Exit::Return(reg)) = blk.exit {
+            if defined_in_diamond[reg.0] {
+                return None;
+            }
+        }
+    }
+
+    Some((
+        Diamond {
+            join,
+            yes: yes_node,
+            no: no_node,
+        },
+        interior,
+    ))
+}
+
+fn read_diamond_reg(
+    b: &mut FunctionBuilder,
+    file: RegisterFile<'_>,
+    local_vals: &HashMap<Reg, V>,
+    reg: Reg,
+) -> V {
+    local_vals
+        .get(&reg)
+        .copied()
+        .unwrap_or_else(|| file.read(b, reg, &Cache::Loop))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_diamond_block_ops(
+    b: &mut FunctionBuilder,
+    f: &Function,
+    file: RegisterFile<'_>,
+    dummy_fault: Block,
+    block_id: usize,
+    taken: V,
+    local_vals: &mut HashMap<Reg, V>,
+    any_ov: &mut Option<V>,
+) -> Result<(), String> {
+    let mut cache = Cache::Loop;
+    for op in &f.blocks[block_id].operations {
+        let (dest, val) = match op {
+            Op::Const { dest, value } => (
+                *dest,
+                b.ins()
+                    .iconst(types::I64, literal_bits(value).unwrap() as i64),
+            ),
+            Op::Clone { dest, source } => (*dest, read_diamond_reg(b, file, local_vals, *source)),
+            Op::Equal { dest, left, right } => {
+                let x = read_diamond_reg(b, file, local_vals, *left);
+                let y = read_diamond_reg(b, file, local_vals, *right);
+                let eq = b.ins().icmp(IntCC::Equal, x, y);
+                (*dest, b.ins().uextend(types::I64, eq))
+            }
+            Op::Unary { dest, op, value } => {
+                let x = read_diamond_reg(b, file, local_vals, *value);
+                let v = match op {
+                    Unary::Not => b.ins().bxor_imm(x, 1),
+                    Unary::IntCast => x,
+                    Unary::BitNot => b.ins().bnot(x),
+                    _ => unreachable!(),
+                };
+                (*dest, v)
+            }
+            Op::Binary {
+                dest,
+                op,
+                left,
+                right,
+            } => {
+                let x = read_diamond_reg(b, file, local_vals, *left);
+                let y = read_diamond_reg(b, file, local_vals, *right);
+                let shape = &f.kinds[left.0];
+                let v = match shape {
+                    ValueShape::Bool => {
+                        let ne = b.ins().icmp(IntCC::NotEqual, x, y);
+                        b.ins().uextend(types::I64, ne)
+                    }
+                    ValueShape::Char => {
+                        let cc = match op {
+                            Binary::Less => IntCC::UnsignedLessThan,
+                            Binary::LessEqual => IntCC::UnsignedLessThanOrEqual,
+                            Binary::Greater => IntCC::UnsignedGreaterThan,
+                            Binary::GreaterEqual => IntCC::UnsignedGreaterThanOrEqual,
+                            Binary::NotEqual => IntCC::NotEqual,
+                            _ => unreachable!(),
+                        };
+                        let c = b.ins().icmp(cc, x, y);
+                        b.ins().uextend(types::I64, c)
+                    }
+                    ValueShape::I64 | ValueShape::U64 => {
+                        let signed = matches!(shape, ValueShape::I64);
+                        match op {
+                            Binary::Add | Binary::Subtract | Binary::Multiply => {
+                                let (res, ov) = match (op, signed) {
+                                    (Binary::Add, true) => b.ins().sadd_overflow(x, y),
+                                    (Binary::Add, false) => b.ins().uadd_overflow(x, y),
+                                    (Binary::Subtract, true) => b.ins().ssub_overflow(x, y),
+                                    (Binary::Subtract, false) => b.ins().usub_overflow(x, y),
+                                    (Binary::Multiply, true) => b.ins().smul_overflow(x, y),
+                                    (Binary::Multiply, false) => b.ins().umul_overflow(x, y),
+                                    _ => unreachable!(),
+                                };
+                                let bad = b.ins().band(taken, ov);
+                                *any_ov = Some(match *any_ov {
+                                    Some(prev) => b.ins().bor(prev, bad),
+                                    None => bad,
+                                });
+                                res
+                            }
+                            _ => {
+                                let rhs_const = file.const_rhs(*right, &cache);
+                                let res = crate::cranelift_jit::lower_int_binary(
+                                    b,
+                                    *op,
+                                    signed,
+                                    x,
+                                    y,
+                                    rhs_const,
+                                    dummy_fault,
+                                )?;
+                                if b.func.dfg.value_type(res) == types::I64 {
+                                    res
+                                } else {
+                                    b.ins().uextend(types::I64, res)
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                (*dest, v)
+            }
+            _ => unreachable!(),
+        };
+        local_vals.insert(dest, val);
+        if let Some(idx) = file.indices[dest.0] {
+            if file.slots[idx].literal.is_none() {
+                let prev_v = file.read(b, dest, &cache);
+                let committed = b.ins().select(taken, val, prev_v);
+                file.write(b, dest, committed, &mut cache);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_diamond_node(
+    b: &mut FunctionBuilder,
+    f: &Function,
+    file: RegisterFile<'_>,
+    dummy_fault: Block,
+    node: &DiamondNode,
+    taken: V,
+    local_vals: &mut HashMap<Reg, V>,
+    any_ov: &mut Option<V>,
+) -> Result<(), String> {
+    match node {
+        DiamondNode::Leaf { .. } => Ok(()),
+        DiamondNode::Jump { block, next } => {
+            emit_diamond_block_ops(b, f, file, dummy_fault, *block, taken, local_vals, any_ov)?;
+            emit_diamond_node(b, f, file, dummy_fault, next, taken, local_vals, any_ov)
+        }
+        DiamondNode::Branch {
+            block,
+            cond,
+            yes,
+            no,
+        } => {
+            emit_diamond_block_ops(b, f, file, dummy_fault, *block, taken, local_vals, any_ov)?;
+            let c_val = read_diamond_reg(b, file, local_vals, *cond);
+            let c = b.ins().icmp_imm(IntCC::NotEqual, c_val, 0);
+            let taken_yes = b.ins().band(taken, c);
+            let not_c = b.ins().bxor_imm(c, 1);
+            let taken_no = b.ins().band(taken, not_c);
+            emit_diamond_node(b, f, file, dummy_fault, yes, taken_yes, local_vals, any_ov)?;
+            emit_diamond_node(b, f, file, dummy_fault, no, taken_no, local_vals, any_ov)
+        }
+    }
+}
+
+enum CostVal {
+    Const(i64),
+    Dyn(V),
+}
+
+fn eval_diamond_cost(
+    b: &mut FunctionBuilder,
+    file: RegisterFile<'_>,
+    local_vals: &HashMap<Reg, V>,
+    reductions: &[u64],
+    node: &DiamondNode,
+) -> CostVal {
+    match node {
+        DiamondNode::Leaf { .. } => CostVal::Const(0),
+        DiamondNode::Jump { block, next } => {
+            let own = reductions[*block] as i64;
+            match eval_diamond_cost(b, file, local_vals, reductions, next) {
+                CostVal::Const(c) => CostVal::Const(own + c),
+                CostVal::Dyn(v) => {
+                    if own == 0 {
+                        CostVal::Dyn(v)
+                    } else {
+                        CostVal::Dyn(b.ins().iadd_imm(v, own))
+                    }
+                }
+            }
+        }
+        DiamondNode::Branch {
+            block,
+            cond,
+            yes,
+            no,
+        } => {
+            let own = reductions[*block] as i64;
+            let cy = eval_diamond_cost(b, file, local_vals, reductions, yes);
+            let cn = eval_diamond_cost(b, file, local_vals, reductions, no);
+            match (cy, cn) {
+                (CostVal::Const(y), CostVal::Const(n)) if y == n => CostVal::Const(own + y),
+                (y, n) => {
+                    let yv = match y {
+                        CostVal::Const(c) => b.ins().iconst(types::I64, own + c),
+                        CostVal::Dyn(v) => {
+                            if own == 0 {
+                                v
+                            } else {
+                                b.ins().iadd_imm(v, own)
+                            }
+                        }
+                    };
+                    let nv = match n {
+                        CostVal::Const(c) => b.ins().iconst(types::I64, own + c),
+                        CostVal::Dyn(v) => {
+                            if own == 0 {
+                                v
+                            } else {
+                                b.ins().iadd_imm(v, own)
+                            }
+                        }
+                    };
+                    let c = read_diamond_reg(b, file, local_vals, *cond);
+                    CostVal::Dyn(b.ins().select(c, yv, nv))
+                }
+            }
+        }
+    }
+}
+
+fn eval_diamond_phi(
+    b: &mut FunctionBuilder,
+    file: RegisterFile<'_>,
+    local_vals: &HashMap<Reg, V>,
+    node: &DiamondNode,
+    sources: &[(celc_mir::nested::Block, Reg)],
+) -> Result<V, String> {
+    match node {
+        DiamondNode::Leaf { pred } => {
+            let (_, reg) = sources
+                .iter()
+                .find(|(p, _)| p.0 == *pred)
+                .ok_or("missing diamond Phi edge")?;
+            Ok(read_diamond_reg(b, file, local_vals, *reg))
+        }
+        DiamondNode::Jump { next, .. } => eval_diamond_phi(b, file, local_vals, next, sources),
+        DiamondNode::Branch { cond, yes, no, .. } => {
+            let vy = eval_diamond_phi(b, file, local_vals, yes, sources)?;
+            let vn = eval_diamond_phi(b, file, local_vals, no, sources)?;
+            if vy == vn {
+                return Ok(vy);
+            }
+            let c = read_diamond_reg(b, file, local_vals, *cond);
+            Ok(b.ins().select(c, vy, vn))
+        }
     }
 }
 
@@ -170,6 +757,7 @@ pub(super) fn emit(
     let Some(Region {
         header,
         active,
+        order,
         bound,
         carries,
         used_slots,
@@ -178,12 +766,46 @@ pub(super) fn emit(
     else {
         return Ok(precise);
     };
+    let mut preds = vec![0usize; f.blocks.len()];
+    for blk in &f.blocks {
+        if let Some(exit) = &blk.exit {
+            for t in targets(exit) {
+                preds[t] += 1;
+            }
+        }
+    }
+    let mut diamonds: Vec<Option<Diamond>> = (0..f.blocks.len()).map(|_| None).collect();
+    let mut skipped = vec![false; f.blocks.len()];
+    for &i in &order {
+        if !active[i] || skipped[i] {
+            continue;
+        }
+        if let Some(Exit::Branch { yes, no, .. }) = f.blocks[i].exit {
+            if let Some((diamond, interior)) = plan_diamond(
+                f,
+                i,
+                yes.0,
+                no.0,
+                &active,
+                &header,
+                plans,
+                &preds,
+                file,
+                &skipped,
+            ) {
+                for b_id in interior {
+                    skipped[b_id] = true;
+                }
+                diamonds[i] = Some(diamond);
+            }
+        }
+    }
     let hot: Vec<_> = plans
         .iter()
         .enumerate()
         .zip(&active)
         .map(|((i, plan), &enabled)| {
-            enabled.then(|| {
+            (enabled && !skipped[i]).then(|| {
                 let entry = b.create_block();
                 let count = plan.as_ref().unwrap().phis;
                 for op in &f.blocks[i].operations[..count] {
@@ -307,7 +929,12 @@ pub(super) fn emit(
         let args = phi_values(b, i, None)?;
         b.ins().jump(hot[i].unwrap(), &args);
     }
-    for (i, block) in f.blocks.iter().enumerate().filter(|(i, _)| active[*i]) {
+    for (i, block) in f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| active[*i] && !skipped[*i])
+    {
         let label = hot[i].unwrap();
         b.switch_to_block(label);
         let phis = b.block_params(label).to_vec();
@@ -369,7 +996,11 @@ pub(super) fn emit(
                     let pred = b.ins().iconst(types::I32, i as i64);
                     b.def_var(prev, pred);
                 }
-                let debit = if stays_hot { total.sub(carries[to.0]) } else { total };
+                let debit = if stays_hot {
+                    total.sub(carries[to.0])
+                } else {
+                    total
+                };
                 debit.debit_single(b, slice_fuel);
                 if !stays_hot {
                     let pos = b.ins().iconst(types::I32, to.0 as i64);
@@ -380,11 +1011,106 @@ pub(super) fn emit(
                 b.ins().jump(label, &args);
             }
             Exit::Branch { condition, yes, no } => {
+                if let Some(diamond) = &diamonds[i] {
+                    let root_val = file.read(b, *condition, &Cache::Loop);
+                    let root_cond = b.ins().icmp_imm(IntCC::NotEqual, root_val, 0);
+                    let not_root = b.ins().bxor_imm(root_cond, 1);
+                    let mut local_vals = HashMap::new();
+                    let mut any_ov = None;
+                    emit_diamond_node(b, f, file, met.done, &diamond.yes, root_cond, &mut local_vals, &mut any_ov)?;
+                    emit_diamond_node(b, f, file, met.done, &diamond.no, not_root, &mut local_vals, &mut any_ov)?;
+                    if let Some(bad) = any_ov {
+                        let ok_blk = b.create_block();
+                        let ov_blk = b.create_block();
+                        let exit_yes = b.create_block();
+                        let exit_no = b.create_block();
+                        b.ins().brif(bad, ov_blk, &[], ok_blk, &[]);
+                        b.switch_to_block(ov_blk);
+                        b.set_cold_block(ov_blk);
+                        let pred = b.ins().iconst(types::I32, i as i64);
+                        b.def_var(prev, pred);
+                        file.flush_loop(b, &written_indices);
+                        total.debit_single(b, slice_fuel);
+                        batch::sync_slice_fuel(b, met, slice_fuel, granted);
+                        b.ins().brif(root_cond, exit_yes, &[], exit_no, &[]);
+                        b.switch_to_block(exit_yes);
+                        b.set_cold_block(exit_yes);
+                        let py = b.ins().iconst(types::I32, yes.0 as i64);
+                        b.def_var(current, py);
+                        b.ins().jump(labels[yes.0], &[]);
+                        b.switch_to_block(exit_no);
+                        b.set_cold_block(exit_no);
+                        let pn = b.ins().iconst(types::I32, no.0 as i64);
+                        b.def_var(current, pn);
+                        b.ins().jump(labels[no.0], &[]);
+                        b.switch_to_block(ok_blk);
+                    }
+                    let cy = eval_diamond_cost(b, file, &local_vals, batches.reductions, &diamond.yes);
+                    let cn = eval_diamond_cost(b, file, &local_vals, batches.reductions, &diamond.no);
+                    let base_delta = total.cost - carries[diamond.join].cost;
+                    match (cy, cn) {
+                        (CostVal::Const(y), CostVal::Const(n)) if y == n => {
+                            Charge {
+                                cost: base_delta + y,
+                            }
+                            .debit_single(b, slice_fuel);
+                        }
+                        (y, n) => {
+                            let yv = match y {
+                                CostVal::Const(c) => b.ins().iconst(types::I64, base_delta + c),
+                                CostVal::Dyn(v) => {
+                                    if base_delta == 0 {
+                                        v
+                                    } else {
+                                        b.ins().iadd_imm(v, base_delta)
+                                    }
+                                }
+                            };
+                            let nv = match n {
+                                CostVal::Const(c) => b.ins().iconst(types::I64, base_delta + c),
+                                CostVal::Dyn(v) => {
+                                    if base_delta == 0 {
+                                        v
+                                    } else {
+                                        b.ins().iadd_imm(v, base_delta)
+                                    }
+                                }
+                            };
+                            let debit = b.ins().select(root_val, yv, nv);
+                            let sf = b.use_var(slice_fuel);
+                            let left = b.ins().isub(sf, debit);
+                            b.def_var(slice_fuel, left);
+                        }
+                    }
+                    let join_phis = plans[diamond.join].as_ref().unwrap().phis;
+                    let mut args = Vec::with_capacity(join_phis);
+                    for op in &f.blocks[diamond.join].operations[..join_phis] {
+                        if is_scalar_phi(f, op) {
+                            let Op::Phi { sources, .. } = op else {
+                                unreachable!()
+                            };
+                            let vy = eval_diamond_phi(b, file, &local_vals, &diamond.yes, sources)?;
+                            let vn = eval_diamond_phi(b, file, &local_vals, &diamond.no, sources)?;
+                            let v = if vy == vn {
+                                vy
+                            } else {
+                                b.ins().select(root_val, vy, vn)
+                            };
+                            args.push(v);
+                        }
+                    }
+                    b.ins().jump(hot[diamond.join].unwrap(), &args);
+                    continue;
+                }
                 let test = file.read(b, *condition, &Cache::Loop);
                 let mut fixups = Vec::new();
                 let mut branch_edge = |b: &mut FunctionBuilder, j| -> Result<_, String> {
                     let (target, args, stays_hot) = edge(b, j)?;
-                    let pending = if stays_hot { total.sub(carries[j]) } else { total };
+                    let pending = if stays_hot {
+                        total.sub(carries[j])
+                    } else {
+                        total
+                    };
                     let needs_prev = header[j] || !stays_hot;
                     if stays_hot && !needs_prev && pending == Charge::default() {
                         return Ok((target, args));

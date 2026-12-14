@@ -25,7 +25,7 @@ use super::{
     OFF_CONS_CELLS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP, OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR,
     OFF_HEAP_META_PTR, OFF_HEAP_PURE_BASE_LEN, OFF_HEAP_PURE_CAP, OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP,
     OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS, OFF_SCRATCH_VEC_HANDLE2, OFF_SCRATCH_VEC_SLOTS2, OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR,
-    OFF_LIVE_BYTES, OFF_VEC_CAPS_PTR, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
+    OFF_LIVE_BYTES, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
     OFF_STACK_FLOOR, OFF_VEC_TMP,
 };
 
@@ -7400,7 +7400,7 @@ pub(super) fn compile_function(
                     let hdrs0 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
                     let hdr_off0 = builder.ins().ishl_imm(h, 4);
                     let hdr0 = builder.ins().iadd(hdrs0, hdr_off0);
-                    builder.ins().store(MemFlags::trusted(), len, hdr0, 8);
+                    builder.ins().istore32(MemFlags::trusted(), len, hdr0, 8);
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
                     let call = helpers.call_vec_push_tmp_len(&mut builder, &[ctx_ptr, h]);
                     let slow_len = builder.inst_results(call)[0];
@@ -7408,10 +7408,7 @@ pub(super) fn compile_function(
                     let hdrs1 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
                     let hdr1 = builder.ins().iadd(hdrs1, hdr_off0);
                     let new_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr1, 0);
-                    let caps1 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                    let cap_off1 = builder.ins().ishl_imm(h, 3);
-                    let cap_addr1 = builder.ins().iadd(caps1, cap_off1);
-                    let new_cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr1, 0);
+                    let new_cap = builder.ins().uload32(MemFlags::trusted(), hdr1, 12);
                     builder.def_var(*sv_ptr, new_ptr);
                     builder.def_var(*sv_len, slow_len);
                     builder.def_var(*sv_cap, new_cap);
@@ -7459,11 +7456,8 @@ pub(super) fn compile_function(
                     let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
                     let hdr_off = builder.ins().ishl_imm(handle, 4);
                     let hdr = builder.ins().iadd(hdrs, hdr_off);
-                    let len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
-                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                    let cap_off = builder.ins().ishl_imm(handle, 3);
-                    let cap_addr = builder.ins().iadd(caps, cap_off);
-                    let cap = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                    let cap = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
                     let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
                     let fast_blk = builder.create_block();
                     let slow_blk = builder.create_block();
@@ -7485,7 +7479,7 @@ pub(super) fn compile_function(
                         builder.ins().store(MemFlags::trusted(), packed, dst, (i as i32) * 8);
                     }
                     let next_len = builder.ins().iadd_imm(len, 1);
-                    builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                    builder.ins().istore32(MemFlags::trusted(), next_len, hdr, 8);
                     builder.ins().jump(done_blk, &[next_len]);
                     builder.switch_to_block(slow_blk);
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
@@ -7606,11 +7600,8 @@ pub(super) fn compile_function(
                     let hdr = builder.ins().iadd(hdrs, hdr_off);
                     let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
                     let zero = builder.ins().iconst(types::I64, 0);
-                    builder.ins().store(MemFlags::trusted(), zero, hdr, 8);
-                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                    let cap_off = builder.ins().ishl_imm(h, 3);
-                    let cap_addr = builder.ins().iadd(caps, cap_off);
-                    let cap_v = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    builder.ins().istore32(MemFlags::trusted(), zero, hdr, 8);
+                    let cap_v = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
                     builder.ins().stack_store(h, *sv_handle, 0);
                     builder.def_var(*sv_ptr, data_p);
                     builder.def_var(*sv_len, zero);
@@ -7673,12 +7664,9 @@ pub(super) fn compile_function(
                     let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
                     let zero = builder.ins().iconst(types::I64, 0);
                     if use_scratch2 {
-                        builder.ins().store(MemFlags::trusted(), zero, hdr, 8);
+                        builder.ins().istore32(MemFlags::trusted(), zero, hdr, 8);
                     }
-                    let caps = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_CAPS_PTR);
-                    let cap_off = builder.ins().ishl_imm(h, 3);
-                    let cap_addr = builder.ins().iadd(caps, cap_off);
-                    let cap_v = builder.ins().load(types::I64, MemFlags::trusted(), cap_addr, 0);
+                    let cap_v = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
                     builder.ins().stack_store(h, *sv_handle, 0);
                     builder.def_var(*sv_ptr, data_p);
                     builder.def_var(*sv_len, zero);

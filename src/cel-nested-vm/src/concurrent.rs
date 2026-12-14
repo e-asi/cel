@@ -673,6 +673,20 @@ impl Registry {
         self.slots.clone_arc(id)
     }
 
+    /// Wait-free slot lookup without cloning or dropping the underlying `Arc<SlotEntry>`.
+    #[inline]
+    pub(crate) fn with_table_slot<R>(
+        &self,
+        id: u64,
+        f: impl FnOnce(&slot_dir::SlotEntry<Resource>) -> R,
+    ) -> Option<R> {
+        let entry = self.slots.read(id)?;
+        if entry.is_closed() {
+            return None;
+        }
+        Some(f(&entry))
+    }
+
     #[inline]
     pub(crate) fn table_get_on_slot(
         slot_entry: &slot_dir::SlotEntry<Resource>,

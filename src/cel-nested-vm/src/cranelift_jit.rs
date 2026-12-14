@@ -141,10 +141,8 @@ pub(super) struct JitContext<'a> {
     binary_caps_ptr: *const u64,
     pub(in crate::cranelift_jit) pinned_binary_buffers: Vec<binary::SharedBytes>,
     pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
-    pub(in crate::cranelift_jit) vec_headers: Vec<vec::VecHeader>,
-    pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::VecHeader,
-    pub(in crate::cranelift_jit) vec_caps: Vec<u64>,
-    pub(in crate::cranelift_jit) vec_caps_ptr: *const u64,
+    pub(in crate::cranelift_jit) vec_headers: Vec<vec::JitVecHeader>,
+    pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::JitVecHeader,
     pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
     pub(in crate::cranelift_jit) map_scalar_headers: Vec<map::ScalarMapHeader>,
     pub(in crate::cranelift_jit) map_scalar_headers_ptr: *const map::ScalarMapHeader,
@@ -203,6 +201,7 @@ pub(super) struct JitContext<'a> {
     scalar_peak_bytes: usize,
     pub(in crate::cranelift_jit) table_point_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
     pub(in crate::cranelift_jit) cached_table: Option<crate::concurrent::TableSlot>,
+    pub(in crate::cranelift_jit) cached_table_id: u64,
     pub(in crate::cranelift_jit) table_slot_cell: Option<&'a std::cell::RefCell<Option<crate::concurrent::TableSlot>>>,
     pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
     pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
@@ -243,7 +242,7 @@ impl Drop for JitContext<'_> {
             binary::recycle_buffers(&mut self.binaries, &mut self.binary_headers, &mut self.binary_caps);
         }
         if self.vecs.capacity() > 0 || self.recycled_vec.is_some() {
-            vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.vec_caps, &mut self.recycled_vec);
+            vec::recycle_vecs(&mut self.vecs, &mut self.vec_headers, &mut self.recycled_vec);
         }
         if self.maps.capacity() > 0 || self.recycled_multi_map.is_some() {
             map::recycle_maps(&mut self.maps, &mut self.map_scalar_headers, &mut self.recycled_multi_map);
@@ -332,7 +331,6 @@ pub(super) const OFF_MAP_KEY_TMP: i32 = offset_of!(JitContext, map_key_tmp) as i
 pub(super) const OFF_BINARY_HEADERS_PTR: i32 = offset_of!(JitContext, binary_headers_ptr) as i32;
 pub(super) const OFF_BINARY_CAPS_PTR: i32 = offset_of!(JitContext, binary_caps_ptr) as i32;
 pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
-pub(super) const OFF_VEC_CAPS_PTR: i32 = offset_of!(JitContext, vec_caps_ptr) as i32;
 pub(super) const OFF_MAP_SCALAR_HEADERS_PTR: i32 = offset_of!(JitContext, map_scalar_headers_ptr) as i32;
 pub(super) const OFF_HEAP_INLINE_PTR: i32 = offset_of!(JitContext, heap_inline_ptr) as i32;
 pub(super) const OFF_HEAP_META_PTR: i32 = offset_of!(JitContext, heap_meta_ptr) as i32;
@@ -2528,10 +2526,10 @@ impl CompiledProgram {
         } else {
             (binary::BinaryPool::new(), Vec::new(), Vec::new())
         };
-        let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps, pooled_spare_vec) = if self.uses_vecs {
+        let (pooled_vecs, pooled_vec_hdrs, pooled_spare_vec) = if self.uses_vecs {
             vec::take_pooled_vecs()
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         };
         let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if self.uses_maps {
             map::take_pooled_maps()
@@ -2539,7 +2537,6 @@ impl CompiledProgram {
             (Vec::new(), Vec::new(), None)
         };
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
-        let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
         let init_map_hdrs_ptr = if pooled_map_hdrs.capacity() > 0 {
             pooled_map_hdrs.as_ptr()
         } else {
@@ -2618,8 +2615,6 @@ impl CompiledProgram {
             vecs: pooled_vecs,
             vec_headers: pooled_vec_hdrs,
             vec_headers_ptr: init_vec_hdrs_ptr,
-            vec_caps: pooled_vec_caps,
-            vec_caps_ptr: init_vec_caps_ptr,
             maps: pooled_maps,
             map_scalar_headers: pooled_map_hdrs,
             map_scalar_headers_ptr: init_map_hdrs_ptr,
@@ -2674,6 +2669,7 @@ impl CompiledProgram {
             scalar_peak_bytes: 0,
             table_point_host: None,
             cached_table: None,
+            cached_table_id: 0,
             table_slot_cell: None,
             pdict_cell: None,
             table_registry: None,
@@ -2766,7 +2762,6 @@ impl CompiledProgram {
                             } else {
                                 ctx.vecs.clear();
                                 ctx.vec_headers.clear();
-                                ctx.vec_caps.clear();
                                 if let Some(mut data) = vec::try_alloc_words(&mut ctx, pwords.len()) {
                                     data.extend_from_slice(pwords);
                                     let elem_shape_id = if let Some(plan) = &vm.clone_plan {
@@ -2982,9 +2977,7 @@ impl CompiledProgram {
             if ctx.vecs.len() > 1 {
                 ctx.vecs.truncate(1);
                 ctx.vec_headers.truncate(1);
-                ctx.vec_caps.truncate(1);
                 ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
-                ctx.vec_caps_ptr = ctx.vec_caps.as_ptr();
             }
             if ctx.maps.len() > 1 {
                 ctx.maps.truncate(1);
@@ -3193,10 +3186,10 @@ impl CompiledProgram {
         } else {
             (binary::BinaryPool::new(), Vec::new(), Vec::new())
         };
-        let (pooled_vecs, pooled_vec_hdrs, pooled_vec_caps, pooled_spare_vec) = if self.uses_vecs {
+        let (pooled_vecs, pooled_vec_hdrs, pooled_spare_vec) = if self.uses_vecs {
             vec::take_pooled_vecs()
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         };
         let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if self.uses_maps {
             map::take_pooled_maps()
@@ -3204,7 +3197,6 @@ impl CompiledProgram {
             (Vec::new(), Vec::new(), None)
         };
         let init_vec_hdrs_ptr = pooled_vec_hdrs.as_ptr();
-        let init_vec_caps_ptr = pooled_vec_caps.as_ptr();
         let init_map_hdrs_ptr = if pooled_map_hdrs.capacity() > 0 {
             pooled_map_hdrs.as_ptr()
         } else {
@@ -3287,8 +3279,6 @@ impl CompiledProgram {
             vecs: pooled_vecs,
             vec_headers: pooled_vec_hdrs,
             vec_headers_ptr: init_vec_hdrs_ptr,
-            vec_caps: pooled_vec_caps,
-            vec_caps_ptr: init_vec_caps_ptr,
             maps: pooled_maps,
             map_scalar_headers: pooled_map_hdrs,
             map_scalar_headers_ptr: init_map_hdrs_ptr,
@@ -3343,6 +3333,7 @@ impl CompiledProgram {
             scalar_peak_bytes: 0,
             table_point_host,
             cached_table: init_cached_table,
+            cached_table_id: 0,
             table_slot_cell,
             pdict_cell: table_point_host.and_then(|h| h.pdict_cell()),
             table_registry: table_reg_owner,

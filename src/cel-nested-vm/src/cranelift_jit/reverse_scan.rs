@@ -212,7 +212,7 @@ impl Scan {
         b.ins().brif(count, check, &[], ready, &[start]);
         b.switch_to_block(check);
         let header = sequence_header(b, ctx, regs[self.vector.0][0], OFF_VEC_HEADERS_PTR);
-        let len = b.ins().load(types::I64, MemFlags::trusted(), header, 8);
+        let len = b.ins().uload32(MemFlags::trusted(), header, 8);
         let valid = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, start, len);
         let begin = b.create_block();
         b.ins().brif(valid, begin, &[], ready, &[start]);

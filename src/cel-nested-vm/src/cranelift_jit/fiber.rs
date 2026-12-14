@@ -215,6 +215,7 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     // Release cached Arc<SlotEntry> handles on yield so closed tables/atomics
     // reclaim memory and resource quotas immediately while this fiber is parked.
     ctx.cached_table = None;
+    ctx.cached_table_id = 0;
     ctx.table_slot_cell = None;
     ctx.cached_atomic = None;
     ctx.cached_atomic_id = 0;

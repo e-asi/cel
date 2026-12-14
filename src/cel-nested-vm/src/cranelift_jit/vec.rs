@@ -12,13 +12,24 @@ use std::ops::Range;
 use std::rc::Rc;
 
 const SLICE_VIEW_OVERHEAD_BYTES: usize =
-    std::mem::size_of::<JitVec>() + std::mem::size_of::<VecHeader<u64>>() + std::mem::size_of::<u64>();
+    std::mem::size_of::<JitVec>() + std::mem::size_of::<JitVecHeader>();
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct VecHeader<T = u64> {
+pub(super) struct VecHeader<T = u8> {
     pub ptr: *const T,
     pub len: u64,
+}
+
+/// Packed 16-byte vector header shared between Rust and Cranelift JIT fast paths.
+/// `len` (+8) and `fast_cap` (+12) share the same cache line as `ptr` (+0), eliminating
+/// a separate capacity array load on `WithIndex`, `VecPop`, and `VecPush`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct JitVecHeader {
+    pub ptr: *const u64,
+    pub len: u32,
+    pub fast_cap: u32,
 }
 
 pub(super) enum VecStorage {
@@ -224,28 +235,31 @@ pub(super) fn sync_all_vec_lens(ctx: &mut JitContext) {
     }
 }
 
+#[inline(always)]
+fn fast_cap_u32(v: &JitVec) -> u32 {
+    fast_cap(v).min(u64::from(u32::MAX)) as u32
+}
+
 pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
-    let hdr = VecHeader {
+    let hdr = JitVecHeader {
         ptr: v.data.as_ptr(),
-        len: v.len() as u64,
+        len: v.len() as u32,
+        fast_cap: fast_cap_u32(&v),
     };
-    let cap = fast_cap(&v);
     let id = ctx.vecs.len() as u64;
     ctx.vecs.push(v);
     ctx.vec_headers.push(hdr);
-    ctx.vec_caps.push(cap);
     ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
-    ctx.vec_caps_ptr = ctx.vec_caps.as_ptr();
     id
 }
 
 pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
     let v = &ctx.vecs[idx];
-    ctx.vec_headers[idx] = VecHeader {
+    ctx.vec_headers[idx] = JitVecHeader {
         ptr: v.data.as_ptr(),
-        len: v.len() as u64,
+        len: v.len() as u32,
+        fast_cap: fast_cap_u32(v),
     };
-    ctx.vec_caps[idx] = fast_cap(v);
 }
 
 impl JitVec {
@@ -524,7 +538,7 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
 
 pub(super) extern "C" fn jit_vec_len(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &*ctx };
-    ctx.vec_headers.get(handle as usize).map_or(0, |h| h.len)
+    ctx.vec_headers.get(handle as usize).map_or(0, |h| u64::from(h.len))
 }
 
 pub(super) extern "C" fn jit_vec_cap(ctx: *mut JitContext, handle: u64) -> u64 {
@@ -559,7 +573,7 @@ pub(super) extern "C" fn jit_vec_push1(
     if moved != 0 && len < vector.capacity && len < vector.data.owned_capacity() {
         if let VecStorage::Owned(buf) = &mut vector.data {
             buf.push(val);
-            ctx.vec_headers[idx].len = (len + 1) as u64;
+            ctx.vec_headers[idx].len = (len + 1) as u32;
             return handle;
         }
     }
@@ -578,8 +592,11 @@ pub(super) extern "C" fn jit_vec_push1(
         };
         buf.push(val);
         vector.capacity = new_logical_cap;
-        ctx.vec_headers[idx] = VecHeader { ptr: vector.data.as_ptr(), len: (len + 1) as u64 };
-        ctx.vec_caps[idx] = fast_cap(vector);
+        ctx.vec_headers[idx] = JitVecHeader {
+            ptr: vector.data.as_ptr(),
+            len: (len + 1) as u32,
+            fast_cap: fast_cap_u32(vector),
+        };
         handle
     } else {
         let elem_shape_id = ctx.vecs[idx].elem_shape_id;
@@ -661,13 +678,12 @@ pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64)
                 return 0;
             };
             vector.capacity = capacity;
-            let cap = fast_cap(vector);
-            ctx.vec_caps[idx] = cap;
+            ctx.vec_headers[idx].fast_cap = fast_cap_u32(vector);
         }
         if let VecStorage::Owned(buf) = &mut vector.data {
             unsafe { append_reserved_slots(buf, &ctx.vec_tmp, slots); }
         }
-        ctx.vec_headers[idx].len = next_len as u64;
+        ctx.vec_headers[idx].len = next_len as u32;
         return next_len as u64;
     }
     let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
@@ -725,14 +741,13 @@ pub(super) extern "C" fn jit_vec_push2(
                     return 0;
                 };
                 vector.capacity = capacity;
-                let cap = fast_cap(vector);
-                ctx.vec_caps[idx] = cap;
+                ctx.vec_headers[idx].fast_cap = fast_cap_u32(vector);
             }
             if let VecStorage::Owned(buf) = &mut vector.data {
                 buf.push(v0);
                 buf.push(v1);
             }
-            ctx.vec_headers[idx].len = next_len as u64;
+            ctx.vec_headers[idx].len = next_len as u32;
             return handle;
         }
         let Some(capacity) = grown_capacity(vector.capacity, next_len, vector.max_len) else {
@@ -1576,7 +1591,7 @@ pub(super) extern "C" fn jit_vec_pop(ctx: *mut JitContext, handle: u64, moved: u
                     if let Some(val) = buf.pop() {
                         ctx.vec_tmp[0] = val;
                         ctx.wide_tmp[0] = 1;
-                        ctx.vec_headers[idx].len = buf.len() as u64;
+                        ctx.vec_headers[idx].len = buf.len() as u32;
                     } else {
                         ctx.wide_tmp[0] = 0;
                     }
@@ -1743,7 +1758,7 @@ pub(super) extern "C" fn jit_vec_remove(
 
 const MAX_POOLED_VECS: usize = 4096;
 
-type VecPoolBufs = (Vec<JitVec>, Vec<VecHeader<u64>>, Vec<u64>, Option<ArenaVec<u64>>);
+type VecPoolBufs = (Vec<JitVec>, Vec<JitVecHeader>, Option<ArenaVec<u64>>);
 
 thread_local! {
     static VEC_POOL: std::cell::RefCell<Option<VecPoolBufs>> =
@@ -1755,18 +1770,16 @@ pub(super) fn take_pooled_vecs() -> VecPoolBufs {
         if let Some(mut bufs) = cell.borrow_mut().take() {
             bufs.0.clear();
             bufs.1.clear();
-            bufs.2.clear();
             bufs
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         }
     })
 }
 
 pub(super) fn recycle_vecs(
     vecs: &mut Vec<JitVec>,
-    headers: &mut Vec<VecHeader<u64>>,
-    caps: &mut Vec<u64>,
+    headers: &mut Vec<JitVecHeader>,
     recycled: &mut Option<ArenaVec<u64>>,
 ) {
     let mut spare = recycled.take();
@@ -1783,7 +1796,6 @@ pub(super) fn recycle_vecs(
     }
     vecs.clear();
     headers.clear();
-    caps.clear();
     if vecs.capacity() == 0 && spare.is_none() {
         return;
     }
@@ -1792,11 +1804,10 @@ pub(super) fn recycle_vecs(
     }
     let taken_v = std::mem::take(vecs);
     let taken_h = std::mem::take(headers);
-    let taken_c = std::mem::take(caps);
     VEC_POOL.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_v.capacity() || (b.3.is_none() && spare.is_some())) {
-            *slot = Some((taken_v, taken_h, taken_c, spare));
+        if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_v.capacity() || (b.2.is_none() && spare.is_some())) {
+            *slot = Some((taken_v, taken_h, spare));
         }
     });
 }
