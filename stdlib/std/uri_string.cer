@@ -99,15 +99,17 @@ parse(uri: String): Map<String, String> ->
     // 3. scheme (scheme:...)
     case str:find(clone(rest), ":") of
         Some(pos) -> {
-            prefix = str:slice(clone(rest), 0, pos);
-            slash = str:find(clone(prefix), "/");
-            case slash of
-                None -> {
-                    map:put(out, "scheme", prefix);
-                    rest = str:slice(rest, pos + 1, str:len(clone(rest)));
-                };
-                Some(_) -> {}
-            end
+            if pos > 0 -> begin
+                prefix = str:slice(clone(rest), 0, pos);
+                slash = str:find(clone(prefix), "/");
+                case slash of
+                    None -> {
+                        map:put(out, "scheme", prefix);
+                        rest = str:slice(rest, pos + 1, str:len(clone(rest)));
+                    };
+                    Some(_) -> {}
+                end
+            end end
         };
         None -> {}
     end,
@@ -170,7 +172,12 @@ recompose(parts: Map<String, String>): String ->
         end
     end end,
     case map:get(parts, "path") of
-        Some(p) -> { out = str:concat(out, p); };
+        Some(p) -> {
+            if has_host andalso str:len(clone(p)) > 0 andalso not str:starts_with(clone(p), "/") ->
+                begin out = str:concat(out, "/"); end
+            end;
+            out = str:concat(out, p);
+        };
         None -> {}
     end,
     case map:get(parts, "query") of

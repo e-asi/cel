@@ -3740,7 +3740,10 @@ fn find_local_scratch_vec(
                     }
                 }
                 Op::VecPush { dest, source, value } if aliases.contains(source) => {
-                    if aliases.contains(value) || !aliases.contains(dest) {
+                    if !vector_plan.is_some_and(|p| p.moves_update_source(b_idx, op_idx))
+                        || aliases.contains(value)
+                        || !aliases.contains(dest)
+                    {
                         return None;
                     }
                 }
@@ -4218,22 +4221,50 @@ fn find_elided_clones(
                 for blk in &func.blocks {
                     for o in &blk.operations {
                         match o {
-                            Op::Field { dest: d, source: s, .. }
+                            Op::Field { dest: d, source: s, .. } => {
                                 if src_aliases.contains(s)
                                     && !tainted.contains(d)
-                                    && !func.kinds[d.0].is_copy_value() =>
-                            {
-                                if src_aliases.insert(*d) {
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && src_aliases.insert(*d)
+                                {
+                                    schanged = true;
+                                }
+                                if src_aliases.contains(d)
+                                    && !tainted.contains(s)
+                                    && !func.kinds[s.0].is_copy_value()
+                                    && src_aliases.insert(*s)
+                                {
                                     schanged = true;
                                 }
                             }
-                            Op::Phi { dest: d, sources }
+                            Op::Index { dest: d, source: s, .. } => {
+                                if src_aliases.contains(d)
+                                    && !tainted.contains(s)
+                                    && !func.kinds[s.0].is_copy_value()
+                                    && src_aliases.insert(*s)
+                                {
+                                    schanged = true;
+                                }
+                            }
+                            Op::Phi { dest: d, sources } => {
                                 if !tainted.contains(d)
                                     && !func.kinds[d.0].is_copy_value()
                                     && sources.iter().any(|(_, s)| src_aliases.contains(s))
-                                && src_aliases.insert(*d) => {
+                                    && src_aliases.insert(*d)
+                                {
                                     schanged = true;
                                 }
+                                if src_aliases.contains(d) {
+                                    for (_, s) in sources {
+                                        if !tainted.contains(s)
+                                            && !func.kinds[s.0].is_copy_value()
+                                            && src_aliases.insert(*s)
+                                        {
+                                            schanged = true;
+                                        }
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }

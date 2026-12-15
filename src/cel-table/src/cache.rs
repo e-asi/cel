@@ -785,19 +785,31 @@ impl CacheTable {
     pub fn remove(&self, key: &[u8]) -> bool {
         let (hash, idx) = self.hash_and_shard(key);
         let slot = &self.shards[idx].0;
-        let dropped = {
+        let now = self.now_ms();
+        let (was_live, dropped) = {
             let mut guard = slot.lock.write().unwrap_or_else(|e| e.into_inner());
-            let Some((freed, val)) = guard.remove_key_hashed(hash, key) else {
+            let RawEntryMut::Occupied(occ) = guard
+                .entries
+                .raw_entry_mut_v1()
+                .from_hash(hash, |k| k.eq_slice(key))
+            else {
                 return false;
             };
+            let expired = occ.get().is_expired(now);
+            let (k, entry) = occ.swap_remove_entry();
+            let freed = k.len() + entry.value.len();
+            guard.payload_bytes -= freed;
             self.byte_quota.release(&mut guard.byte_lease, freed);
             self.row_quota.release(&mut guard.row_lease, 1);
             slot.live.rows.store(guard.entries.len(), Ordering::Release);
             slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
-            val
+            if expired {
+                self.expirations.0.fetch_add(1, Ordering::Relaxed);
+            }
+            (!expired, (k, entry.value))
         };
         drop(dropped);
-        true
+        was_live
     }
 
     /// Actively sweep expired entries with BOTH an eviction budget AND a strict

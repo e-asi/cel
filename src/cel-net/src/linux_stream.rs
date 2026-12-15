@@ -75,6 +75,7 @@ struct QueueState{
     total:usize,
     messages:usize,
     closed:bool,
+    eof_tokens:std::collections::HashSet<EpollToken>,
 }
 /// All accepted queue submissions are owned by this Host queue until
 /// their short nonblocking write finishes or Host explicitly cancels.
@@ -101,6 +102,7 @@ impl EpollWriteQueue{
             state:Mutex::new(QueueState{
                 pending:HashMap::new(),total:0,
                 messages:0,closed:false,
+                eof_tokens:std::collections::HashSet::new(),
             }),
             global_budget,per_connection_budget,max_message,turn_budget,
         })
@@ -170,7 +172,7 @@ impl EpollWriteQueue{
         let remaining={
             let mut state=lock(&self.state);
             if state.closed{return Err(io::Error::other("write queue closed"));}
-            let queue=state.pending.remove(&token).unwrap_or_default();
+            let queue={ state.eof_tokens.remove(&token); state.pending.remove(&token) }.unwrap_or_default();
             // Ownership remains in this function while writing. The
             // queue state mutex prevents competing flushes/enqueues
             // from overtaking this token's earlier writes.
@@ -389,6 +391,9 @@ impl EpollIoDriver{
                 // Do not rearm errored sockets; on half-close (read.eof), still
                 // rearm EPOLLOUT if outbound bytes remain queued to flush.
                 if read.error.is_none()&&schedule_error.is_none()&&!ready.error{
+                    if read.eof {
+                        queue.mark_read_eof(token);
+                    }
                     let pending=queue.pending_bytes(token)>0;
                     let interest=if !read.eof{
                         Some(if pending{EpollInterest::READ_WRITE}else{EpollInterest::READ})
@@ -443,12 +448,18 @@ impl EpollWriteQueue{
     /// Atomically admit the bounded write then notify epoll that
     /// EPOLLOUT is required. An admission error gives back the original
     /// bytes and pin; a rearm error leaves data owned by this queue.
+    pub fn mark_read_eof(&self, token: EpollToken) {
+        let mut state = lock(&self.state);
+        state.eof_tokens.insert(token);
+    }
     pub fn enqueue_and_rearm(
         &self,reactor:&EpollReactor,token:EpollToken,
         bytes:Vec<u8>,pin:Option<ImagePin>
     )->Result<(),ScheduleWriteError>{
         self.enqueue(token,bytes,pin).map_err(ScheduleWriteError::Rejected)?;
-        reactor.rearm(token,EpollInterest::READ_WRITE)
+        let eof = lock(&self.state).eof_tokens.contains(&token);
+        let interest = if eof { EpollInterest::WRITE } else { EpollInterest::READ_WRITE };
+        reactor.rearm(token,interest)
             .map_err(ScheduleWriteError::AdmittedButRearm)
     }
 }

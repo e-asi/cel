@@ -75,8 +75,17 @@ chunks(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String
     http:decode_chunked(binary:concat_parts(parts)?, limit).
 
 body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: u64): Result<Binary, String> ->
-    if option:is_some(http:header(clone(head), "transfer-encoding")) ->
-        return chunks(socket, limit, start, timeout);
+    case http:header(clone(head), "transfer-encoding") of
+        Some(te) -> {
+            te_low = string:lowercase(te);
+            if str:contains(clone(te_low), "chunked") ->
+                return chunks(socket, limit, start, timeout);
+            end;
+            if string:trim(te_low) != "identity" ->
+                return Err("unsupported Transfer-Encoding");
+            end;
+        };
+        None -> {}
     end,
     if option:is_some(http:header(clone(head), "content-length")) ->
         length = json:get(head, "content_length") ?? json:null(),
@@ -114,8 +123,9 @@ recv_response(socket: u64, method: String, max_body: u64, timeout_ms: u64): Resu
         Some(head) ->
             field = json:get(clone(head), "status") ?? json:null(),
             status = json:as_u64(field) ?? 0,
-            empty = method == "HEAD" orelse status < 200 orelse status == 204 orelse status == 304
-                orelse (method == "CONNECT" andalso status >= 200 andalso status < 300),
+            m_up = string:uppercase(method),
+            empty = m_up == "HEAD" orelse status < 200 orelse status == 204 orelse status == 304
+                orelse (m_up == "CONNECT" andalso status >= 200 andalso status < 300),
             bytes = if empty -> <<>>; _ -> body(socket, clone(head), true, max_body, start, timeout_ms)? end,
             Ok(Some(Message { head, body: bytes }))
     end.

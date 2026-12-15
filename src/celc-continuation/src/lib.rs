@@ -99,7 +99,12 @@ fn scalar_expr_profile(expr:&Expr)->Result<()>{
    scalar_expr_profile(operand),
   Expr::Case{scrutinee,arms}=>{
    scalar_expr_profile(scrutinee)?;
-   for arm in arms{scalar_body_profile(&arm.body)?;}
+   for arm in arms{
+    if matches!(&arm.pattern,Pattern::Variant{name,..} if name.contains("::")){
+     return fail("async continuations do not support qualified enum patterns");
+    }
+    scalar_body_profile(&arm.body)?;
+   }
    Ok(())
   },
   Expr::Binary{left,right,..}=>{scalar_expr_profile(left)?;scalar_expr_profile(right)},

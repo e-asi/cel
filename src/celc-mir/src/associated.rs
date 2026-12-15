@@ -79,10 +79,12 @@ impl Registry {
         item: &str,
         active: &mut HashSet<String>,
     ) -> Result<Type> {
-        let key = format!("assoc:{}:{}:{item}", i.trait_name, type_name(ty)?);
+        let ty_str = type_name(ty)?;
+        let key = format!("assoc:{}:{ty_str}:{item}", i.trait_name);
         if !active.insert(key.clone()) {
             return fail("recursive associated type");
         }
+        let result = (|| -> Result<Type> {
         let definition = i
             .associated_types
             .iter()
@@ -90,8 +92,8 @@ impl Registry {
             .ok_or_else(|| Error(format!("missing associated type {item}")))?;
         let vars = i.type_params.iter().cloned().collect();
         let mut bindings = HashMap::new();
-        bind_formal(&i.for_type, &type_name(ty)?, &vars, &mut bindings)?;
-        bindings.insert("Self".into(), type_name(ty)?);
+        bind_formal(&i.for_type, &ty_str, &vars, &mut bindings)?;
+        bindings.insert("Self".into(), ty_str);
         fn resolve(
             r: &Registry,
             t: &Type,
@@ -139,7 +141,8 @@ impl Registry {
                     .collect::<Result<_>>()?,
             })
         }
-        let result = resolve(self, &definition.ty, i, ty, &bindings, active, 0);
+        resolve(self, &definition.ty, i, ty, &bindings, active, 0)
+        })();
         active.remove(&key);
         result
     }
@@ -161,47 +164,56 @@ impl Registry {
         i: &ImplDecl,
         active: &mut HashSet<String>,
     ) -> Result<()> {
-        let key = format!("contract:{trait_name}:{}", type_name(ty)?);
+        let ty_str = type_name(ty)?;
+        let key = format!("contract:{trait_name}:{ty_str}");
         if !active.insert(key.clone()) {
             return Ok(());
         }
-        let declaration = self.traits.iter().find(|t| t.name == trait_name).ok_or_else(|| Error(format!("unknown trait {trait_name}")))?;
-        let mut bindings = HashMap::from([("Self".into(), type_name(ty)?)]);
-        for a in &declaration.associated_types {
-            bindings.insert(
-                format!("Self::{}", a.name),
-                type_name(&self.selected_associated(i, ty, &a.name, active)?)?,
-            );
-        }
-        for item in self.associated_names(trait_name)? {
-            let key = format!("Self::{item}");
-            if bindings.contains_key(&key) {
-                continue;
+        let outcome = (|| -> Result<()> {
+            let declaration = self
+                .traits
+                .iter()
+                .find(|t| t.name == trait_name)
+                .ok_or_else(|| Error(format!("unknown trait {trait_name}")))?;
+            let mut bindings = HashMap::from([("Self".into(), ty_str.clone())]);
+            for a in &declaration.associated_types {
+                bindings.insert(
+                    format!("Self::{}", a.name),
+                    type_name(&self.selected_associated(i, ty, &a.name, active)?)?,
+                );
             }
-            if let Ok(owner) = self.association_owner(Some(trait_name), &item) {
-                bindings.insert(key, type_name(&self.associated(owner, ty, &item, active)?)?);
+            for item in self.associated_names(trait_name)? {
+                let item_key = format!("Self::{item}");
+                if bindings.contains_key(&item_key) {
+                    continue;
+                }
+                if let Ok(owner) = self.association_owner(Some(trait_name), &item) {
+                    bindings.insert(item_key, type_name(&self.associated(owner, ty, &item, active)?)?);
+                }
             }
-        }
-        let parents =
-            super::requirements::substitute_bound(declaration.supertraits.as_deref(), &bindings)?;
-        let prerequisite = format!("prerequisite:{trait_name}:{}", type_name(ty)?);
-        if parents.is_some() {
-            active.insert(prerequisite.clone());
-        }
-        self.bound_inner(parents.as_deref(), ty, active)?;
-        active.remove(&prerequisite);
-        for p in &declaration.where_clause {
-            let subject = substitute(&p.ty, &bindings)?;
-            let bound = super::requirements::substitute_bound(Some(&p.bound), &bindings)?;
-            self.bound_inner(bound.as_deref(), &subject, active)?;
-        }
-        for a in &declaration.associated_types {
-            let concrete = self.selected_associated(i, ty, &a.name, active)?;
-            let bound = super::requirements::substitute_bound(a.bound.as_deref(), &bindings)?;
-            self.bound_inner(bound.as_deref(), &concrete, active)?;
-        }
+            let parents =
+                super::requirements::substitute_bound(declaration.supertraits.as_deref(), &bindings)?;
+            let prerequisite = format!("prerequisite:{trait_name}:{ty_str}");
+            if parents.is_some() {
+                active.insert(prerequisite.clone());
+            }
+            let parent_res = self.bound_inner(parents.as_deref(), ty, active);
+            active.remove(&prerequisite);
+            parent_res?;
+            for p in &declaration.where_clause {
+                let subject = substitute(&p.ty, &bindings)?;
+                let bound = super::requirements::substitute_bound(Some(&p.bound), &bindings)?;
+                self.bound_inner(bound.as_deref(), &subject, active)?;
+            }
+            for a in &declaration.associated_types {
+                let concrete = self.selected_associated(i, ty, &a.name, active)?;
+                let bound = super::requirements::substitute_bound(a.bound.as_deref(), &bindings)?;
+                self.bound_inner(bound.as_deref(), &concrete, active)?;
+            }
+            Ok(())
+        })();
         active.remove(&key);
-        Ok(())
+        outcome
     }
     /// Add checked dependent substitutions after an owner's type is inferred.
     /// Equal result hints constrain the projection but never infer its owner.

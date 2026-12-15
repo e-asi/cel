@@ -521,6 +521,13 @@ pub fn pack_project_checked(
         return Err("std.observer_assets is reserved for the packaged Observer frontend".into());
     }
 
+    if Path::new(&cfg.dist_dir).is_absolute()
+        || Path::new(&cfg.dist_dir)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("unsafe dist_dir path '{}': must be relative without '..'", cfg.dist_dir.display()));
+    }
     let dist_dir = cfg.root.join(&cfg.dist_dir);
     let output = match explicit_out {
         Some(p) => p.to_path_buf(),
@@ -532,6 +539,13 @@ pub fn pack_project_checked(
             } else {
                 &cfg.app
             };
+            if stem.is_empty()
+                || stem == "."
+                || stem == ".."
+                || stem.chars().any(|c| matches!(c, '/' | '\\' | '\0' | '"' | '&' | '|' | '<' | '>' | '%' | '\r' | '\n'))
+            {
+                return Err(format!("unsafe package/escript name '{stem}'"));
+            }
             let ext = if executable { "cps" } else { "cpl" };
             dist_dir.join(format!("{stem}.{ext}"))
         }

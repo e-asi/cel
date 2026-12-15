@@ -85,49 +85,56 @@ impl Registry {
         ty: &Type,
         active: &mut HashSet<String>,
     ) -> Result<&ImplDecl> {
-        let key = format!("{trait_name}:{}", type_name(ty)?);
+        let ty_str = type_name(ty)?;
+        let key = format!("{trait_name}:{ty_str}");
         if !active.insert(key.clone()) {
             return fail("recursive trait requirement");
         }
-        let mut found = None;
-        for i in self
-            .implementations
-            .iter()
-            .filter(|i| i.trait_name == trait_name)
-        {
-            let vars = i.type_params.iter().cloned().collect();
-            let mut b = HashMap::new();
-            if bind_formal(&i.for_type, &type_name(ty)?, &vars, &mut b).is_err() {
-                continue;
+        let outcome = (|| -> Result<&ImplDecl> {
+            let mut found = None;
+            for i in self
+                .implementations
+                .iter()
+                .filter(|i| i.trait_name == trait_name)
+            {
+                let vars = i.type_params.iter().cloned().collect();
+                let mut b = HashMap::new();
+                if bind_formal(&i.for_type, &ty_str, &vars, &mut b).is_err() {
+                    continue;
+                }
+                b.insert("Self".into(), ty_str.clone());
+                let mut assoc_ok = true;
+                for a in &i.associated_types {
+                    match self
+                        .selected_associated(i, ty, &a.name, active)
+                        .and_then(|t| type_name(&t))
+                    {
+                        Ok(resolved) => {
+                            b.insert(format!("Self::{}", a.name), resolved);
+                        }
+                        Err(_) => {
+                            assoc_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !assoc_ok {
+                    continue;
+                }
+                if self
+                    .finish_inner(&i.type_params, &i.type_bounds, &i.where_clause, &mut b, active)
+                    .is_err()
+                {
+                    continue;
+                }
+                if found.replace(i).is_some() {
+                    return fail("ambiguous trait implementation");
+                }
             }
-            b.insert("Self".into(), type_name(ty)?);
-            for a in &i.associated_types {
-                b.insert(
-                    format!("Self::{}", a.name),
-                    type_name(&self.selected_associated(i, ty, &a.name, active)?)?,
-                );
-            }
-            if self.finish_inner(
-                &i.type_params,
-                &i.type_bounds,
-                &i.where_clause,
-                &mut b,
-                active,
-            ).is_err() {
-                continue;
-            }
-            if found.replace(i).is_some() {
-                active.remove(&key);
-                return fail("ambiguous trait implementation");
-            }
-        }
+            found.ok_or_else(|| Error(format!("{ty_str} does not implement {trait_name}")))
+        })();
         active.remove(&key);
-        found.ok_or_else(|| {
-            Error(format!(
-                "{} does not implement {trait_name}",
-                type_name(ty).unwrap_or_default()
-            ))
-        })
+        outcome
     }
     fn bound_inner(
         &self,

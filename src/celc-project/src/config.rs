@@ -211,11 +211,12 @@ enum Term {
 struct TermParser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> TermParser<'a> {
     fn new(text: &'a str) -> Self {
-        Self { src: text.as_bytes(), pos: 0 }
+        Self { src: text.as_bytes(), pos: 0, depth: 0 }
     }
 
     fn skip_ws(&mut self) {
@@ -266,24 +267,40 @@ impl<'a> TermParser<'a> {
     }
 
     fn parse_seq(&mut self, open: u8, close: u8) -> Result<Vec<Term>, String> {
+        if self.depth >= 128 {
+            return Err("config nesting depth exceeds limit (128)".to_owned());
+        }
         debug_assert_eq!(self.src[self.pos], open);
         self.pos += 1;
+        self.depth += 1;
         let mut items = Vec::new();
         loop {
             self.skip_ws();
             if self.src.get(self.pos) == Some(&close) {
                 self.pos += 1;
+                self.depth -= 1;
                 return Ok(items);
             }
-            items.push(self.parse_term()?);
+            let term = self.parse_term();
+            match term {
+                Ok(t) => items.push(t),
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            }
             self.skip_ws();
             match self.src.get(self.pos) {
                 Some(&b',') => self.pos += 1,
                 Some(&c) if c == close => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(items);
                 }
-                _ => return Err(format!("expected ',' or '{}' at byte {}", close as char, self.pos)),
+                _ => {
+                    self.depth -= 1;
+                    return Err(format!("expected ',' or '{}' at byte {}", close as char, self.pos));
+                }
             }
         }
     }

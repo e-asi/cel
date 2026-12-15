@@ -276,7 +276,10 @@ impl ServerState {
                     .unwrap_or("")
                     .to_string();
                 let text = params
-                    .pointer("/contentChanges/0/text")
+                    .pointer("/contentChanges")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|item| item.get("text"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 if let (false, Some(new_text)) = (uri.is_empty(), text) {
@@ -737,7 +740,10 @@ impl ServerState {
         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
             return Value::Null;
         };
-        if new_name.is_empty() || !new_name.chars().all(is_ident_char) {
+        if new_name.is_empty()
+            || !new_name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            || !new_name.chars().all(is_ident_char)
+        {
             return Value::Null;
         }
         let Some(old_name) = self.symbol_at_params(params) else {
@@ -1266,7 +1272,9 @@ fn scan_declarations(source: &str) -> Vec<DeclInfo> {
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = if rest.len() >= 10 && rest[..9].eq_ignore_ascii_case("localhost") && rest.as_bytes()[9] == b'/' {
+    let rest = if rest.as_bytes().get(..9).is_some_and(|b| b.eq_ignore_ascii_case(b"localhost"))
+        && rest.as_bytes().get(9) == Some(&b'/')
+    {
         &rest[9..]
     } else {
         rest

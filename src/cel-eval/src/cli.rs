@@ -161,7 +161,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
    }
    positional=true;index+=1;continue;
   }
-  if !positional&&value.starts_with("--"){
+  if !positional&&(value.starts_with("--")||matches!(value.as_str(),"-pa"|"-pz")){
    match value.as_str(){
     "--max-atoms"=>{
       if result.max_atoms.is_some(){return Err("duplicate --max-atoms".into());}

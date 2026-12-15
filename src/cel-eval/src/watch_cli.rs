@@ -41,7 +41,11 @@ fn scan_dir(root: &Path, ext: &str, out: &mut BTreeMap<String, FileStamp>) -> Re
     for entry in entries.flatten() {
         let p = entry.path();
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if p.is_dir() {
+        let Ok(sym_meta) = fs::symlink_metadata(&p) else { continue; };
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
+        if sym_meta.is_dir() {
             if matches!(name, "target" | ".git" | "vendor" | "node_modules" | "cbin" | "ebin") {
                 continue;
             }

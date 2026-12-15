@@ -944,7 +944,10 @@ impl Reactor{
   let now=Instant::now();
   // Retire stalled handshakes before anything else so a half-open connection
   // cannot hold a slot, an fd or a peer's patience indefinitely.
-  let stalled=self.resources.iter().filter(|(_,resource)|resource.handshake.is_some_and(|at|at<=now)).map(|(handle,_)|*handle).collect::<Vec<_>>();
+  let stalled=self.resources.iter().filter(|(_,resource)|{
+   resource.handshake.is_some_and(|at|at<=now)
+    || matches!(&resource.socket, Socket::Stream(direct) if direct.closed.load(Ordering::Acquire))
+  }).map(|(handle,_)|*handle).collect::<Vec<_>>();
   for handle in stalled{self.close(handle);}
   let expired=self.resources.values().flat_map(Resource::pending).filter(|pending|pending.deadline.is_some_and(|at|at<=now)).map(|pending|pending.id).collect::<Vec<_>>();
   for id in expired{if self.cancel(id){self.done(id,Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed")));}}

@@ -1516,18 +1516,38 @@ pub fn fuse_vec_producer_consumer_for_jit(
             continue;
         }
 
-        // Find the single `VecPush(v_phi, push_elem)` in `p_blocks`.
+        // Find the single `VecPush(v_phi, push_elem)` in `p_blocks`, and ensure the
+        // producer loop has no observable side effects that fusion could reorder across traps.
         let mut pushes: Vec<(usize, usize, Reg, Reg)> = Vec::new();
+        let mut p_body_pure = true;
         for &bi in &p_blocks {
             for (oi, op) in func.blocks[bi].operations.iter().enumerate() {
-                if let Op::VecPush { dest, source, value } = op {
-                    if *source == v_phi {
+                match op {
+                    Op::VecPush { dest, source, value } if *source == v_phi => {
                         pushes.push((bi, oi, *dest, *value));
+                    }
+                    Op::Const { .. }
+                    | Op::Phi { .. }
+                    | Op::Binary { .. }
+                    | Op::Unary { .. }
+                    | Op::Equal { .. }
+                    | Op::Len { .. }
+                    | Op::Index { .. }
+                    | Op::Field { .. }
+                    | Op::Clone { .. }
+                    | Op::Slice { .. } => {}
+                    Op::Call { name, .. } if is_pure_scalar_callee(name) => {}
+                    _ => {
+                        p_body_pure = false;
+                        break;
                     }
                 }
             }
+            if !p_body_pure {
+                break;
+            }
         }
-        if pushes.len() != 1 {
+        if !p_body_pure || pushes.len() != 1 {
             continue;
         }
         let (push_blk, push_oi, v_push, push_elem) = pushes[0];

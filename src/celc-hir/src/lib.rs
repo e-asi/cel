@@ -968,10 +968,13 @@ impl Context<'_>{
    Expr::Variable(name)=>self.locals.get(name).cloned(),
    Expr::Group(inner)=>self.place_type(inner),
    Expr::Field{base,name} if self.in_actor&&matches!(base.as_ref(),Expr::Variable(value) if value=="state")=>self.fields.get(name).cloned(),
-   Expr::Field{base,name}=>{
-    let Ty::Other(owner)=self.place_type(base)? else{return None;};
-    if owner=="Json"{return None;}
-    self.types.field_type(&owner,name).map(Ty::from_ast)
+   Expr::Field{base,name}=>match self.place_type(base)?{
+    Ty::Other(owner)=>{
+     if owner=="Json"{return None;}
+     self.types.field_type(&owner,name).map(Ty::from_ast)
+    }
+    Ty::Tuple(elements)=>name.parse::<usize>().ok().and_then(|idx|elements.get(idx).cloned()),
+    _=>None,
    }
    Expr::Index{base,..}=>match self.place_type(base)?{
     Ty::Array(element,_)|Ty::Slice(element)|Ty::Vec(element)=>Some(*element),Ty::Binary=>Some(Ty::U64),_=>None,

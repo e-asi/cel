@@ -76,6 +76,7 @@ dirname(path: String): String ->
 /// 返回扩展名（含前导 `.`），无扩展名返回 `""`，对应 Erlang `filename:extension/1`。
 extension(path: String): String ->
     base = basename(path),
+    if base == "." orelse base == ".." -> return ""; end,
     bytes = std::text::encode_utf8(clone(base)),
     n = len(bytes),
     i = n,

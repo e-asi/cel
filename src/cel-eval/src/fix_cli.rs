@@ -77,7 +77,31 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
             idx += 2;
             continue;
         }
-        if style == Style::Erlang && raw == "|" && next_raw == Some("|") {
+        let is_comp_bar = {
+            let mut depth = 0i32;
+            let mut found = false;
+            let start = if raw == "|" && next_raw == Some("|") { idx + 2 } else { idx + 1 };
+            for t in &tokens[start..] {
+                let s = &source[t.span.clone()];
+                match s {
+                    "[" | "{" | "(" | "<<" => depth += 1,
+                    "]" | "}" | ")" | ">>" => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    "<-" | "<=" if depth == 0 => {
+                        found = true;
+                        break;
+                    }
+                    ";" | "." if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            found
+        };
+        if style == Style::Erlang && raw == "|" && next_raw == Some("|") && !is_comp_bar {
             rewritten.push_str("orelse");
             edits += 1;
             cursor = next_adj.unwrap().span.end;
@@ -86,7 +110,7 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
         }
         let replacement = match (style, raw) {
             (Style::Erlang, "&&") => Some("andalso"),
-            (Style::Erlang, "||") => Some("orelse"),
+            (Style::Erlang, "||") if !is_comp_bar => Some("orelse"),
             (Style::Rust, "andalso") => Some("&&"),
             (Style::Rust, "orelse") => Some("||"),
             _ => None,

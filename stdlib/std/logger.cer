@@ -100,7 +100,24 @@ format_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>)
 /// 按全局阈值输出单行 JSON 日志（若 `level < global_level()` 则静默返回 `false`）。
 log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): bool ->
     if level < global_level() -> return false; end,
-    result:unwrap_or(emit(level, format_json(level, tag, msg, fields)), false).
+    fmap: Map<String, Json> = map:new(),
+    n = len(fields),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(fields[i]);
+        map:put(fmap, k, json:str(v));
+        i += 1
+    },
+    obj: Map<String, Json> = map:new(),
+    map:put(obj, "level", json:str(level_name(level))),
+    map:put(obj, "tag", json:str(tag)),
+    map:put(obj, "msg", json:str(msg)),
+    if len(fmap) > 0 -> map:put(obj, "fields", json:object(fmap)) end,
+    case get_process_metadata() of
+        Ok(meta) -> { if (json:size(clone(meta)) ?? 0) > 0 -> begin map:put(obj, "meta", meta); end end };
+        Err(_) -> {}
+    end,
+    result:unwrap_or(emit_raw(level, json:stringify(json:object(obj))), false).
 
 /// 格式化单行分级日志：`[LEVEL] [tag] msg`。
 format(level: u64, tag: String, msg: String): String ->
@@ -223,12 +240,7 @@ add_handler(id: String, minimum: u64, device: io::Device): Result<bool,String> -
 /// 注销一个日志设备，返回是否存在该名称。
 remove_handler(id: String): Result<bool,String> -> std::logger::remove(id).
 
-/// 将同一条日志连同当前 Actor 元数据写给各个已登记的设备。
-emit(level: u64, line: String): Result<bool,String> ->
-    metadata = get_process_metadata()?,
-    if (json:size(clone(metadata)) ?? 0) > 0 ->
-        line = str:concat(line,str:concat(" ",json:stringify(metadata)))
-    end,
+emit_raw(level: u64, line: String): Result<bool,String> ->
     line = str:concat(line,"\n"), print(clone(line)),
     targets = std::logger::targets(level)?,
     delivered = true,
@@ -240,6 +252,14 @@ emit(level: u64, line: String): Result<bool,String> ->
         if result:is_err(outcome) -> delivered = false end
     },
     Ok(delivered).
+
+/// 将同一条日志连同当前 Actor 元数据写给各个已登记的设备。
+emit(level: u64, line: String): Result<bool,String> ->
+    metadata = get_process_metadata()?,
+    if (json:size(clone(metadata)) ?? 0) > 0 ->
+        line = str:concat(line,str:concat(" ",json:stringify(metadata)))
+    end,
+    emit_raw(level, line).
 
 /// 校验字符串是否为指定长度的十六进制串且不全为 0。
 fn is_valid_hex_id(value: String, expected_len: u64) -> bool {
@@ -267,7 +287,13 @@ traceparent_format(trace_id: String, span_id: String, sampled: bool): Result<Str
 /// 解析 W3C `traceparent` 头，返回 `{trace_id, parent_span, sampled}`。
 traceparent_parse(header: String): Result<{String, String, bool}, String> ->
     trimmed = string:trim(header),
-    if str:len(clone(trimmed)) != 55 -> return Err("invalid traceparent length"); end,
+    raw_bytes = binary:from_utf8(clone(trimmed)),
+    if len(raw_bytes) != 55 -> return Err("invalid traceparent length"); end,
+    bi: u64 = 0,
+    while bi < 55 {
+        if raw_bytes[bi] >= 128 -> return Err("invalid traceparent non-ascii"); end;
+        bi += 1;
+    },
     version = str:slice(clone(trimmed), 0, 2),
     sep1 = str:slice(clone(trimmed), 2, 3),
     trace_id = str:slice(clone(trimmed), 3, 35),
