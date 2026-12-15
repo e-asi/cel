@@ -364,7 +364,7 @@ serve_h2_request(request: u64, cache: u64, runner_url: String, alt_svc: String):
     case http2:read_request_timeout(request, 5000) of
         Ok(parts) ->
             {status, hdrs, body} = dispatch_modern(parts, cache, runner_url, alt_svc),
-            http2:respond_timeout(request, status, hdrs, body, 5000);
+            http2:respond_timeout(request, status, hdrs, body, 30000);
         Err(_) ->
             _ = http2:close(request),
             Ok(false)
@@ -374,7 +374,7 @@ serve_h3_request(request: u64, cache: u64, runner_url: String): Result<bool, Str
     case http3:read_request_timeout(request, 5000) of
         Ok(parts) ->
             {status, hdrs, body} = dispatch_modern(parts, cache, runner_url, ""),
-            http3:respond_timeout(request, status, hdrs, body, 5000);
+            http3:respond_timeout(request, status, hdrs, body, 30000);
         Err(_) ->
             _ = http3:close(request),
             Ok(false)
