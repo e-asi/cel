@@ -1,0 +1,9 @@
+module main_test.
+import test;
+
+async test_cron_idempotent_buckets(): Result<bool, String> ->
+    {runs, skipped} = await cron_scheduler:run_schedule_demo(),
+    case test:assert_eq_i64(runs, 3, "3 distinct 5s buckets executed") of
+        Ok(_) -> test:assert_eq_i64(skipped, 1, "1 duplicate tick within same bucket skipped");
+        Err(e) -> Err(e)
+    end.

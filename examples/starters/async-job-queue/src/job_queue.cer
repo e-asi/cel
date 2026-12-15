@@ -1,0 +1,40 @@
+//! 异步任务队列模板：有界任务入队、失败重试配额与死信计数 Actor。
+module job_queue.
+export [main/0, run_queue_demo/0].
+
+actor JobBroker {
+    state {
+        max_retries: i64 = 2,
+        completed: i64 = 0,
+        retried: i64 = 0,
+        dead_lettered: i64 = 0
+    }
+
+    on Execute(attempts: i64, should_succeed: bool) -> String {
+        return if should_succeed ->
+            state.completed = state.completed + 1,
+            "completed";
+        attempts < state.max_retries ->
+            state.retried = state.retried + 1,
+            "retry";
+        _ ->
+            state.dead_lettered = state.dead_lettered + 1,
+            "dlq"
+        end;
+    }
+
+    on Metrics() -> {i64, i64, i64} {
+        return {state.completed, state.retried, state.dead_lettered};
+    }
+}
+
+async fn run_queue_demo() -> {i64, i64, i64} {
+    broker: ActorRef<JobBroker> = await spawn(JobBroker);
+    _ = await call(broker, JobBroker::Execute(0, true));
+    _ = await call(broker, JobBroker::Execute(0, false));
+    _ = await call(broker, JobBroker::Execute(1, false));
+    _ = await call(broker, JobBroker::Execute(2, false));
+    return await call(broker, JobBroker::Metrics());
+}
+
+async fn main() -> {i64, i64, i64} { return await run_queue_demo(); }

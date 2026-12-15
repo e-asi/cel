@@ -1,0 +1,17 @@
+module main_test.
+import test;
+
+test_frame_heartbeat(): Result<bool, String> ->
+    case gateway:encode_frame("PING", "") of
+        Ok(frame) ->
+            case gateway:decode_frame(frame) of
+                Ok({op, payload}) ->
+                    test:assert_eq_str(gateway:handle_frame(op, payload), "PONG", "heartbeat pong");
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.
+
+async test_rate_limiter_enforces_quota(): Result<bool, String> ->
+    rejected = await gateway:run_demo(),
+    test:assert_eq_i64(rejected, 1, "4th request should be rate-limited").

@@ -1,0 +1,20 @@
+//! 多环境配置叠加与密钥注入模板：基于 `std/config`（base + env overlay + 必填校验）。
+module app_config.
+import config;
+export [main/0, load_effective/2].
+
+/// 将基础配置与环境覆盖合并，并读取最终 `{env, port, tls_enabled}`。
+load_effective(base_text: String, overlay_text: String): Result<{String, i64, bool}, String> ->
+    base = config:parse(base_text)?,
+    overlay = config:parse(overlay_text)?,
+    merged = config:merge(base, overlay)?,
+    env_name = config:required(merged, "env")?,
+    port = config:integer(merged, "port", 8080)?,
+    tls = config:boolean(merged, "tls", false)?,
+    Ok({env_name, port, tls}).
+
+main(): Result<{String, i64, bool}, String> ->
+    load_effective(
+        "env=dev\nport=8080\ntls=false",
+        "env=prod\nport=8443\ntls=true"
+    ).

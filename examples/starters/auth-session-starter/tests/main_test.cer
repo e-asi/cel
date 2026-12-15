@@ -1,0 +1,20 @@
+module main_test.
+import test;
+
+test_hmac_sign_and_tamper_detection(): Result<bool, String> ->
+    case auth_session:sign_token("s3cr3t", "uid=42") of
+        Ok(sig) ->
+            case auth_session:verify_token("s3cr3t", "uid=42", sig) of
+                Ok(valid) ->
+                    case test:assert_true(valid, "valid token passes verification") of
+                        Ok(_) ->
+                            case auth_session:verify_token("s3cr3t", "uid=99", sig) of
+                                Ok(tampered) -> test:assert_true(not tampered, "tampered payload rejected");
+                                Err(e) -> Err(e)
+                            end;
+                        Err(e) -> Err(e)
+                    end;
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

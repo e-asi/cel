@@ -1,0 +1,21 @@
+//! 游戏实时排行榜模板：基于 `std/zset_table`（O(log N) 增删改与 Top-N 区间查询）。
+module leaderboard.
+import zset_table;
+export [main/0, run_leaderboard_demo/0].
+
+/// 写入玩家分数、增量更新并查询冠军排名与 Top-3 数量，返回 `{alice_rank, top_count}`。
+run_leaderboard_demo(): Result<{u64, u64}, String> ->
+    tbl = zset_table:new(10000, 4194304)?,
+    _a = zset_table:zadd(tbl, <<"alice">>, 1200.0)?,
+    _b = zset_table:zadd(tbl, <<"bob">>, 1500.0)?,
+    _c = zset_table:zadd(tbl, <<"carol">>, 980.0)?,
+    _inc = zset_table:zincrby(tbl, <<"alice">>, 450.0)?,
+    top3 = zset_table:zrevrange(tbl, 0, 2)?,
+    rank_opt = zset_table:zrevrank(tbl, <<"alice">>) ?,
+    _closed = zset_table:close(tbl)?,
+    case rank_opt of
+        Some(rank) -> Ok({rank, len(top3)});
+        None -> Err("alice_missing")
+    end.
+
+main(): Result<{u64, u64}, String> -> run_leaderboard_demo().

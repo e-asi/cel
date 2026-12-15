@@ -1,0 +1,13 @@
+module main_test.
+import test;
+
+async test_port_worker_pool_auto_recovery(): Result<bool, String> ->
+    {active, restarts, tripped} = await worker_pool:run_pool_recovery_demo(),
+    case test:assert_eq_i64(active, 2, "pool maintains 2 active workers") of
+        Ok(_) ->
+            case test:assert_eq_i64(restarts, 2, "recorded 2 restarts") of
+                Ok(_) -> test:assert_true(not tripped, "circuit breaker not tripped within budget");
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

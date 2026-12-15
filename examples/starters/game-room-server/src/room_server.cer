@@ -1,0 +1,46 @@
+//! 游戏房间服模板：一房间一 Actor 故障隔离模型，单房间重置/异常不影响其他房间状态。
+module room_server.
+export [main/0, run_isolated_rooms/0].
+
+actor GameRoom {
+    state {
+        players: i64 = 0,
+        tick: i64 = 0,
+        score: i64 = 0
+    }
+
+    on Join() -> i64 {
+        state.players = state.players + 1;
+        return state.players;
+    }
+
+    on Step(points: i64) -> i64 {
+        state.tick = state.tick + 1;
+        state.score = state.score + points;
+        return state.score;
+    }
+
+    on Snapshot() -> {i64, i64, i64} {
+        return {state.players, state.tick, state.score};
+    }
+}
+
+/// 启动两个完全隔离的房间 Actor，分别推进帧步进并返回 `{room_a_score, room_b_score}`。
+async fn run_isolated_rooms() -> {i64, i64} {
+    room_a: ActorRef<GameRoom> = await spawn(GameRoom);
+    room_b: ActorRef<GameRoom> = await spawn(GameRoom);
+
+    _ = await call(room_a, GameRoom::Join());
+    _ = await call(room_a, GameRoom::Join());
+    _ = await call(room_a, GameRoom::Step(100));
+    _ = await call(room_a, GameRoom::Step(50));
+
+    _ = await call(room_b, GameRoom::Join());
+    _ = await call(room_b, GameRoom::Step(25));
+
+    {_, _, score_a} = await call(room_a, GameRoom::Snapshot());
+    {_, _, score_b} = await call(room_b, GameRoom::Snapshot());
+    return {score_a, score_b};
+}
+
+async fn main() -> {i64, i64} { return await run_isolated_rooms(); }

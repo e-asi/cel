@@ -1,0 +1,39 @@
+//! 定时调度任务模板：周期调度 Actor（幂等防重入 + 触发次数统计，可与 `std/timer` 组合）。
+module cron_scheduler.
+export [main/0, run_schedule_demo/0].
+
+actor CronRunner {
+    state {
+        interval_sec: i64 = 5,
+        last_bucket: i64 = -1,
+        runs: i64 = 0,
+        skipped_duplicates: i64 = 0
+    }
+
+    on Tick(now_sec: i64) -> bool {
+        bucket = now_sec / state.interval_sec;
+        return if bucket == state.last_bucket ->
+            state.skipped_duplicates = state.skipped_duplicates + 1,
+            false;
+        _ ->
+            state.last_bucket = bucket,
+            state.runs = state.runs + 1,
+            true
+        end;
+    }
+
+    on Stats() -> {i64, i64} {
+        return {state.runs, state.skipped_duplicates};
+    }
+}
+
+async fn run_schedule_demo() -> {i64, i64} {
+    cron: ActorRef<CronRunner> = await spawn(CronRunner);
+    _ = await call(cron, CronRunner::Tick(0));
+    _ = await call(cron, CronRunner::Tick(3));
+    _ = await call(cron, CronRunner::Tick(5));
+    _ = await call(cron, CronRunner::Tick(10));
+    return await call(cron, CronRunner::Stats());
+}
+
+async fn main() -> {i64, i64} { return await run_schedule_demo(); }

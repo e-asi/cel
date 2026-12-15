@@ -1,0 +1,20 @@
+module main_test.
+import test;
+
+test_hash_chain_tamper_detection(): Result<bool, String> ->
+    case audit_log:main() of
+        Ok(tail) ->
+            case audit_log:verify_chain("user:login:alice", "role:grant:alice:admin", tail) of
+                Ok(ok) ->
+                    case test:assert_true(ok, "valid chain matches tail") of
+                        Ok(_) ->
+                            case audit_log:verify_chain("user:login:bob", "role:grant:alice:admin", tail) of
+                                Ok(tampered) -> test:assert_true(not tampered, "tampered history rejected");
+                                Err(e) -> Err(e)
+                            end;
+                        Err(e) -> Err(e)
+                    end;
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

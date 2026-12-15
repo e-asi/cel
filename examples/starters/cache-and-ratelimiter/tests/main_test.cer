@@ -1,0 +1,16 @@
+module main_test.
+import test;
+
+test_cache_table_ttl_and_stats(): Result<bool, String> ->
+    case cache_service:run_cache_demo() of
+        Ok({val, hits, misses}) ->
+            case test:assert_eq_str(val, "premium", "cached value") of
+                Ok(_) ->
+                    case test:assert_true(hits == 1, "1 cache hit") of
+                        Ok(_) -> test:assert_true(misses == 1, "1 cache miss");
+                        Err(e) -> Err(e)
+                    end;
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

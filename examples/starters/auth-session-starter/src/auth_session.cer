@@ -1,0 +1,20 @@
+//! 认证会话模板：基于 `std/crypto` 的 HMAC-SHA256 签名令牌与常量时间验签（防时序侧信道）。
+module auth_session.
+import crypto;
+import binary;
+export [main/0, sign_token/2, verify_token/3].
+
+/// 对会话载荷计算 HMAC-SHA256 十六进制签名。
+sign_token(secret: String, payload: String): Result<String, String> ->
+    mac = crypto:hmac_sha256(binary:from_utf8(secret), binary:from_utf8(payload))?,
+    Ok(binary:to_hex(mac)).
+
+/// 使用 `crypto:hash_equals` 常量时间验证令牌签名。
+verify_token(secret: String, payload: String, sig_hex: String): Result<bool, String> ->
+    expected = crypto:hmac_sha256(binary:from_utf8(secret), binary:from_utf8(payload))?,
+    provided = binary:from_hex(sig_hex)?,
+    Ok(crypto:hash_equals(expected, provided)).
+
+main(): Result<bool, String> ->
+    sig = sign_token("dev-secret-key", "uid=1001&role=admin")?,
+    verify_token("dev-secret-key", "uid=1001&role=admin", sig).

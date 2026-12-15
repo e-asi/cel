@@ -1,0 +1,49 @@
+//! 外部进程隔离 Port 工作池模板：展示 `std/port` 子进程调用入口与崩溃补位/熔断配额 Actor。
+//! 运行外部命令时通过 `--allow-port /bin/cat` 授权；单元测试验证池补位与熔断逻辑。
+module worker_pool.
+import port;
+import binary;
+export [main/0, echo_via_port/1, run_pool_recovery_demo/0].
+
+/// 通过 `std/port` 按行分帧与受隔离外部进程交互（需 `--allow-port /bin/cat`）。
+async echo_via_port(line: String): Result<String, String> ->
+    args: Vec<String> = vec:new(),
+    h = await port:open_line("/bin/cat", args)?,
+    _ = await port:send(h, binary:from_utf8(line))?,
+    reply = await port:recv_timeout(h, 2000)?,
+    _ = port:close(h),
+    binary:to_utf8(reply).
+
+/// 外部 Worker 崩溃监督池 Actor：子进程异常退出时自动补位，超过重启上限则熔断拒绝。
+actor PortSupervisor {
+    state {
+        active_workers: i64 = 2,
+        restarts: i64 = 0,
+        max_restarts: i64 = 3,
+        tripped: bool = false
+    }
+
+    on OnWorkerCrash() -> bool {
+        return if state.restarts >= state.max_restarts ->
+            state.tripped = true,
+            state.active_workers = 0,
+            false;
+        _ ->
+            state.restarts = state.restarts + 1,
+            true
+        end;
+    }
+
+    on Status() -> {i64, i64, bool} {
+        return {state.active_workers, state.restarts, state.tripped};
+    }
+}
+
+async fn run_pool_recovery_demo() -> {i64, i64, bool} {
+    sup: ActorRef<PortSupervisor> = await spawn(PortSupervisor);
+    _ = await call(sup, PortSupervisor::OnWorkerCrash());
+    _ = await call(sup, PortSupervisor::OnWorkerCrash());
+    return await call(sup, PortSupervisor::Status());
+}
+
+async fn main() -> {i64, i64, bool} { return await run_pool_recovery_demo(); }

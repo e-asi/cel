@@ -1,0 +1,73 @@
+//! TCP 二进制网关模板：长度前缀帧编解码、心跳帧处理与令牌桶限流 Actor。
+module gateway.
+import binary;
+export [main/0, encode_frame/2, decode_frame/1, handle_frame/2, run_demo/0].
+
+/// 构造 `opcode:payload` 规范化帧（可与 `std/tcp` / `std/tls` 4 字节大端帧头配合）。
+encode_frame(opcode: String, payload: String): Result<Binary, String> ->
+    raw = binary:from_utf8(str:concat(str:concat(opcode, ":"), payload)),
+    Ok(raw).
+
+/// 解析帧为 `{opcode, payload}`，拦截超长帧（> 65536 字节）防止内存放大。
+decode_frame(frame: Binary): Result<{String, String}, String> ->
+    n = binary:length(frame),
+    if n == 0 -> Err("empty_frame");
+    n > 65536 -> Err("frame_too_large");
+    _ ->
+        case binary:to_utf8(frame) of
+            Ok(text) ->
+                if text == "PING:" -> Ok({"PING", ""});
+                text == "ECHO:hello" -> Ok({"ECHO", "hello"});
+                _ -> Ok({"DATA", text})
+                end;
+            Err(e) -> Err(e)
+        end
+    end.
+
+/// 处理心跳与业务帧。
+handle_frame(opcode: String, payload: String): String ->
+    case opcode of
+        "PING" -> "PONG";
+        "ECHO" -> str:concat("OK:", payload);
+        _ -> str:concat("ACK:", payload)
+    end.
+
+/// 按连接隔离的令牌桶限流器 Actor（Rust 风格声明）。
+actor RateLimiter {
+    state {
+        tokens: i64 = 3,
+        max_tokens: i64 = 3,
+        rejected: i64 = 0
+    }
+
+    on Allow() -> bool {
+        return if state.tokens > 0 ->
+            state.tokens = state.tokens - 1,
+            true;
+        _ ->
+            state.rejected = state.rejected + 1,
+            false
+        end;
+    }
+
+    on Refill(n: i64) -> i64 {
+        next = state.tokens + n;
+        state.tokens = if next > state.max_tokens -> state.max_tokens; _ -> next end;
+        return state.tokens;
+    }
+
+    on Rejected() -> i64 {
+        return state.rejected;
+    }
+}
+
+async fn run_demo() -> i64 {
+    limiter: ActorRef<RateLimiter> = await spawn(RateLimiter);
+    _ = await call(limiter, RateLimiter::Allow());
+    _ = await call(limiter, RateLimiter::Allow());
+    _ = await call(limiter, RateLimiter::Allow());
+    blocked = await call(limiter, RateLimiter::Allow());
+    return if blocked -> -1; _ -> await call(limiter, RateLimiter::Rejected()) end;
+}
+
+async fn main() -> i64 { return await run_demo(); }

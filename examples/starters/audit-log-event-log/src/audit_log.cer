@@ -1,0 +1,21 @@
+//! 防篡改审计日志模板：基于 `std/crypto` SHA-256 哈希链的只追加事件日志（可结合 `std/disk_log` 落盘）。
+module audit_log.
+import crypto;
+import binary;
+export [main/0, chain_hash/2, verify_chain/3].
+
+/// 计算单条审计事件的链式哈希：`SHA256(prev_hash + "|" + event)`。
+chain_hash(prev_hash: String, event: String): Result<String, String> ->
+    joined = str:concat(str:concat(prev_hash, "|"), event),
+    digest = crypto:sha256(binary:from_utf8(joined))?,
+    Ok(binary:to_hex(digest)).
+
+/// 校验两条连续事件从创世哈希出发是否匹配目标链尾哈希。
+verify_chain(e1: String, e2: String, expected_tail: String): Result<bool, String> ->
+    h1 = chain_hash("GENESIS", e1)?,
+    h2 = chain_hash(h1, e2)?,
+    Ok(h2 == expected_tail).
+
+main(): Result<String, String> ->
+    h1 = chain_hash("GENESIS", "user:login:alice")?,
+    chain_hash(h1, "role:grant:alice:admin").

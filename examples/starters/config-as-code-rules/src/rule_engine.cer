@@ -1,0 +1,58 @@
+//! 配置即代码（Config-as-Code）规则表模板：将静态规则编译为常量分派并支持 Actor 零停机热切换与一键回滚。
+module rule_engine.
+export [main/0, eval_rule/2, run_hot_swap_demo/0].
+
+/// v1 与 v2 编译期常量规则表（零磁盘 IO、常量时间匹配）。
+eval_rule(version: i64, tier: String): i64 ->
+    case version of
+        1 ->
+            case tier of
+                "vip" -> 20;
+                "member" -> 10;
+                _ -> 0
+            end;
+        2 ->
+            case tier of
+                "vip" -> 35;
+                "member" -> 15;
+                _ -> 5
+            end;
+        _ -> 0
+    end.
+
+/// 规则版本控制器 Actor：记录当前版本与上一版本，支持热切换与瞬间回滚。
+actor RuleSwitcher {
+    state {
+        active: i64 = 1,
+        previous: i64 = 1
+    }
+
+    on Switch(next_ver: i64) -> i64 {
+        state.previous = state.active;
+        state.active = next_ver;
+        return state.active;
+    }
+
+    on Rollback() -> i64 {
+        prev = state.previous;
+        state.previous = state.active;
+        state.active = prev;
+        return state.active;
+    }
+
+    on Discount(tier: String) -> i64 {
+        return eval_rule(state.active, tier);
+    }
+}
+
+async fn run_hot_swap_demo() -> {i64, i64, i64} {
+    eng: ActorRef<RuleSwitcher> = await spawn(RuleSwitcher);
+    d1 = await call(eng, RuleSwitcher::Discount("vip"));
+    _ = await call(eng, RuleSwitcher::Switch(2));
+    d2 = await call(eng, RuleSwitcher::Discount("vip"));
+    _ = await call(eng, RuleSwitcher::Rollback());
+    d3 = await call(eng, RuleSwitcher::Discount("vip"));
+    return {d1, d2, d3};
+}
+
+async fn main() -> {i64, i64, i64} { return await run_hot_swap_demo(); }

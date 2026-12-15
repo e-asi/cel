@@ -259,7 +259,7 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
         ("Option<f64>", S::Option(s)) => {
             matches!(s.as_ref(), S::Float(celc_mir::sum_layout::FloatKind::F64))
         }
-        ("Vec<{Binary,f64}>", S::Vector(s)) => matches!(
+        ("Vec<{Binary,f64}>" | "Vec<{Binary, f64}>", S::Vector(s)) => matches!(
             s.as_ref(),
             S::Struct { fields, .. }
                 if s.is_tuple()

@@ -1,0 +1,22 @@
+//! 分片 TTL 缓存与限流模板：基于 `std/cache_table`（毫秒 TTL + 采样 LRU 淘汰 + 命中统计）。
+module cache_service.
+import cache_table;
+import binary;
+export [main/0, run_cache_demo/0].
+
+/// 写入带 TTL 的键并执行命中/未命中查询，返回 `{value, hits, misses}`。
+run_cache_demo(): Result<{String, u64, u64}, String> ->
+    tbl = cache_table:new(1024, 1048576)?,
+    _ = cache_table:put_ex(tbl, binary:from_utf8("user:42"), binary:from_utf8("premium"), 60000)?,
+    hit_opt = cache_table:get(tbl, binary:from_utf8("user:42"))?,
+    _ = cache_table:get(tbl, binary:from_utf8("user:missing"))?,
+    {hits, misses, _, _} = cache_table:stats(tbl)?,
+    _ = cache_table:close(tbl)?,
+    case hit_opt of
+        Some(raw) ->
+            val = binary:to_utf8(raw)?,
+            Ok({val, hits, misses});
+        None -> Err("cache_miss")
+    end.
+
+main(): Result<{String, u64, u64}, String> -> run_cache_demo().

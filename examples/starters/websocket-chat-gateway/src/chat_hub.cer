@@ -1,0 +1,58 @@
+//! WebSocket 实时聊天网关模板：房间广播中心 Actor + 慢消费者背压丢弃保护（可与 `std/ws` 与 `std/pg` 组合）。
+module chat_hub.
+export [main/0, run_broadcast_demo/0].
+
+/// 单个连接会话 Actor：维护有界发送队列上限，超出时丢弃而非无限膨胀内存。
+actor ClientSession {
+    state {
+        max_queue: i64 = 2,
+        queued: i64 = 0,
+        delivered: i64 = 0,
+        dropped: i64 = 0
+    }
+
+    on Push(msg: String) -> bool {
+        _ = msg;
+        return if state.queued >= state.max_queue ->
+            state.dropped = state.dropped + 1,
+            false;
+        _ ->
+            state.queued = state.queued + 1,
+            state.delivered = state.delivered + 1,
+            true
+        end;
+    }
+
+    on Drain() -> i64 {
+        flushed = state.queued;
+        state.queued = 0;
+        return flushed;
+    }
+
+    on Stats() -> {i64, i64} {
+        return {state.delivered, state.dropped};
+    }
+}
+
+/// 模拟两个客户端（一个正常消费，一个慢消费者背压保护），返回 `{fast_delivered, slow_dropped}`。
+async fn run_broadcast_demo() -> {i64, i64} {
+    fast: ActorRef<ClientSession> = await spawn(ClientSession);
+    slow: ActorRef<ClientSession> = await spawn(ClientSession);
+
+    _ = await call(fast, ClientSession::Push("m1"));
+    _ = await call(fast, ClientSession::Drain());
+    _ = await call(fast, ClientSession::Push("m2"));
+    _ = await call(fast, ClientSession::Drain());
+    _ = await call(fast, ClientSession::Push("m3"));
+
+    _ = await call(slow, ClientSession::Push("m1"));
+    _ = await call(slow, ClientSession::Push("m2"));
+    _ = await call(slow, ClientSession::Push("m3"));
+    _ = await call(slow, ClientSession::Push("m4"));
+
+    {fast_del, _} = await call(fast, ClientSession::Stats());
+    {_, slow_drop} = await call(slow, ClientSession::Stats());
+    return {fast_del, slow_drop};
+}
+
+async fn main() -> {i64, i64} { return await run_broadcast_demo(); }

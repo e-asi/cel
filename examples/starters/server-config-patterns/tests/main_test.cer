@@ -1,0 +1,16 @@
+module main_test.
+import test;
+
+test_config_overlay(): Result<bool, String> ->
+    case app_config:main() of
+        Ok({env_name, port, tls}) ->
+            case test:assert_eq_str(env_name, "prod", "overlay env") of
+                Ok(_) ->
+                    case test:assert_eq_i64(port, 8443, "overlay port") of
+                        Ok(_) -> test:assert_true(tls, "overlay tls enabled");
+                        Err(e) -> Err(e)
+                    end;
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

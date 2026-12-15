@@ -1,0 +1,9 @@
+module main_test.
+import test;
+
+async test_isolated_game_rooms(): Result<bool, String> ->
+    {score_a, score_b} = await room_server:run_isolated_rooms(),
+    case test:assert_eq_i64(score_a, 150, "room A score") of
+        Ok(_) -> test:assert_eq_i64(score_b, 25, "room B score isolated from room A");
+        Err(e) -> Err(e)
+    end.

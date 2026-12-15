@@ -1,0 +1,13 @@
+module main_test.
+import test;
+
+async test_rule_hot_swap_and_rollback(): Result<bool, String> ->
+    {d1, d2, d3} = await rule_engine:run_hot_swap_demo(),
+    case test:assert_eq_i64(d1, 20, "v1 vip discount") of
+        Ok(_) ->
+            case test:assert_eq_i64(d2, 35, "v2 vip discount after hot swap") of
+                Ok(_) -> test:assert_eq_i64(d3, 20, "rollback restores v1 discount");
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

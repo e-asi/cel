@@ -1,0 +1,12 @@
+module main_test.
+import test;
+
+test_zset_leaderboard_top3(): Result<bool, String> ->
+    case leaderboard:run_leaderboard_demo() of
+        Ok({alice_rank, top_count}) ->
+            case test:assert_true(alice_rank == 0, "alice should be rank #0 after +450") of
+                Ok(_) -> test:assert_true(top_count == 3, "top3 count should be 3");
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.
