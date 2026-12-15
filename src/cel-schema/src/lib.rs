@@ -8,6 +8,7 @@ pub use async_directory::AsyncActorDirectory;
 pub mod async_state_patch;
 pub use async_state_patch::{AsyncStatePatchPlan,FieldPatch,PatchOp,PatchInput};
 pub mod async_patch_directory;
+pub mod bridge;
 pub use async_patch_directory::AsyncStatePatchDirectory;
 
 

@@ -211,13 +211,24 @@ impl ServerState {
                     "id": id.unwrap_or(Value::Null),
                     "result": {
                         "capabilities": {
-                            "textDocumentSync": 1,
+                            "textDocumentSync": {
+                                "openClose": true,
+                                "change": 1,
+                                "save": { "includeText": true }
+                            },
                             "completionProvider": {
                                 "triggerCharacters": [":", "."]
                             },
                             "definitionProvider": true,
                             "hoverProvider": true,
-                            "documentSymbolProvider": true
+                            "documentSymbolProvider": true,
+                            "documentFormattingProvider": true,
+                            "referencesProvider": true,
+                            "renameProvider": true,
+                            "signatureHelpProvider": {
+                                "triggerCharacters": ["(", ","]
+                            },
+                            "workspaceSymbolProvider": true
                         },
                         "serverInfo": {
                             "name": "cel-lsp",
@@ -320,12 +331,71 @@ impl ServerState {
                     "result": hover
                 })]
             }
+            "textDocument/didSave" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.documents.get(&uri).cloned());
+                if let (false, Some(saved_text)) = (uri.is_empty(), text) {
+                    let diag = self.build_diagnostics_notification(&uri, &saved_text);
+                    self.documents.insert(uri, saved_text);
+                    vec![diag]
+                } else {
+                    Vec::new()
+                }
+            }
             "textDocument/documentSymbol" => {
                 let symbols = self.handle_document_symbols(&params);
                 vec![json!({
                     "jsonrpc": "2.0",
                     "id": id.unwrap_or(Value::Null),
                     "result": symbols
+                })]
+            }
+            "textDocument/formatting" => {
+                let edits = self.handle_formatting(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": edits
+                })]
+            }
+            "textDocument/references" => {
+                let refs = self.handle_references(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": refs
+                })]
+            }
+            "textDocument/rename" => {
+                let edit = self.handle_rename(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": edit
+                })]
+            }
+            "textDocument/signatureHelp" => {
+                let sig = self.handle_signature_help(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": sig
+                })]
+            }
+            "workspace/symbol" => {
+                let syms = self.handle_workspace_symbols(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": syms
                 })]
             }
             _ => {
@@ -595,6 +665,176 @@ impl ServerState {
             })
             .collect();
         Value::Array(symbols)
+    }
+
+    fn handle_formatting(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(source) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let Ok(formatted) = celc_parser::formatter::format_source(source) else {
+            return Value::Null;
+        };
+        if &formatted == source {
+            return json!([]);
+        }
+        let range = span_to_range(source, 0, source.len());
+        json!([{ "range": range, "newText": formatted }])
+    }
+
+    fn collect_ident_occurrences(&self, target: &str) -> Vec<(String, usize, usize)> {
+        let mut hits = Vec::new();
+        let mut uris: Vec<&String> = self.documents.keys().collect();
+        uris.sort();
+        for uri in uris {
+            let src = &self.documents[uri];
+            if let Ok(tokens) = celc_lexer::tokenize(src) {
+                for tok in tokens {
+                    if tok.kind == celc_lexer::Kind::Eof {
+                        break;
+                    }
+                    if &src[tok.span.clone()] == target {
+                        hits.push((uri.clone(), tok.span.start, tok.span.end));
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn symbol_at_params(&self, params: &Value) -> Option<String> {
+        let uri = params.pointer("/textDocument/uri").and_then(Value::as_str)?;
+        let line = params.pointer("/position/line").and_then(Value::as_u64)? as usize;
+        let col = params.pointer("/position/character").and_then(Value::as_u64)? as usize;
+        let src = self.documents.get(uri)?;
+        let offset = position_to_offset(src, line, col);
+        let token = qualified_identifier_at(src, offset)?;
+        let simple = token
+            .rsplit_once(':')
+            .or_else(|| token.rsplit_once('.'))
+            .map_or(token.as_str(), |(_, rhs)| rhs);
+        if simple.is_empty() { None } else { Some(simple.to_string()) }
+    }
+
+    fn handle_references(&self, params: &Value) -> Value {
+        let Some(sym) = self.symbol_at_params(params) else {
+            return json!([]);
+        };
+        let locs: Vec<Value> = self
+            .collect_ident_occurrences(&sym)
+            .into_iter()
+            .filter_map(|(uri, start, end)| {
+                let src = self.documents.get(&uri)?;
+                Some(location_json(&uri, src, start, end))
+            })
+            .collect();
+        Value::Array(locs)
+    }
+
+    fn handle_rename(&self, params: &Value) -> Value {
+        let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        if new_name.is_empty() || !new_name.chars().all(is_ident_char) {
+            return Value::Null;
+        }
+        let Some(old_name) = self.symbol_at_params(params) else {
+            return Value::Null;
+        };
+        let mut changes = serde_json::Map::new();
+        for (uri, start, end) in self.collect_ident_occurrences(&old_name) {
+            let Some(src) = self.documents.get(&uri) else { continue; };
+            let range = span_to_range(src, start, end);
+            changes
+                .entry(uri)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "range": range, "newText": new_name }));
+        }
+        json!({ "changes": Value::Object(changes) })
+    }
+
+    fn handle_signature_help(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(line) = params.pointer("/position/line").and_then(Value::as_u64) else {
+            return Value::Null;
+        };
+        let Some(col) = params.pointer("/position/character").and_then(Value::as_u64) else {
+            return Value::Null;
+        };
+        let Some(src) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let offset = position_to_offset(src, line as usize, col as usize);
+        let prefix = &src[..offset.min(src.len())];
+        let mut depth = 0usize;
+        let mut active_param = 0u64;
+        let mut open_paren = None;
+        for (idx, ch) in prefix.char_indices().rev() {
+            match ch {
+                ')' => depth += 1,
+                '(' => {
+                    if depth == 0 {
+                        open_paren = Some(idx);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => active_param += 1,
+                _ => {}
+            }
+        }
+        let Some(paren_idx) = open_paren else {
+            return Value::Null;
+        };
+        let callee = trailing_qualified_token(prefix[..paren_idx].trim_end());
+        if callee.is_empty() {
+            return Value::Null;
+        }
+        let fn_name = callee
+            .rsplit_once(':')
+            .or_else(|| callee.rsplit_once('.'))
+            .map_or(callee, |(_, rhs)| rhs);
+        for decl in scan_declarations(src) {
+            if decl.name == fn_name {
+                let sig = extract_signature_line(src, decl.start_offset);
+                return json!({
+                    "signatures": [{ "label": sig }],
+                    "activeSignature": 0,
+                    "activeParameter": active_param
+                });
+            }
+        }
+        Value::Null
+    }
+
+    fn handle_workspace_symbols(&self, params: &Value) -> Value {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let mut out = Vec::new();
+        let mut uris: Vec<&String> = self.documents.keys().collect();
+        uris.sort();
+        for uri in uris {
+            let src = &self.documents[uri];
+            for decl in scan_declarations(src) {
+                if query.is_empty() || decl.name.to_lowercase().contains(&query) {
+                    out.push(json!({
+                        "name": decl.name,
+                        "kind": decl.kind,
+                        "location": location_json(uri, src, decl.start_offset, decl.end_offset)
+                    }));
+                }
+            }
+        }
+        Value::Array(out)
     }
 
     fn resolve_module_names(&self, mod_ref: &str, imports: &[String]) -> Vec<String> {
@@ -1498,5 +1738,62 @@ mod tests {
         let std_md = std_hover[0]["result"]["contents"]["value"].as_str().unwrap();
         assert!(std_md.contains("permanent_child(id: String): ChildSpec"), "got: {std_md}");
         assert!(std_md.contains("常驻子进程规格"), "got: {std_md}");
+    }
+
+    #[test]
+    fn lsp_supports_formatting_references_rename_signature_help_and_workspace_symbol() {
+        let mut state = ServerState::default();
+        let uri = "file:///tmp/demo.cer";
+        let src = "add(a: i64, b: i64): i64 ->  a  +  b.\nmain(): i64 -> add(1, 2).\n";
+
+        let _ = state.handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": src } }
+        }));
+
+        // formatting
+        let fmt_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 10, "method": "textDocument/formatting",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        let new_text = fmt_res[0]["result"][0]["newText"].as_str().expect("formatted text");
+        assert!(new_text.contains("a + b."));
+
+        // references on `add`
+        let ref_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 11, "method": "textDocument/references",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 1 } }
+        }));
+        assert_eq!(ref_res[0]["result"].as_array().unwrap().len(), 2);
+
+        // rename `add` -> `sum2`
+        let ren_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 12, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 1 }, "newName": "sum2" }
+        }));
+        assert_eq!(ren_res[0]["result"]["changes"][uri].as_array().unwrap().len(), 2);
+
+        // signatureHelp at second arg of `add(1, 2)`
+        let sig_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 13, "method": "textDocument/signatureHelp",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 22 } }
+        }));
+        assert_eq!(sig_res[0]["result"]["activeParameter"], 1);
+        assert!(sig_res[0]["result"]["signatures"][0]["label"].as_str().unwrap().contains("add("));
+
+        // workspace/symbol
+        let ws_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 14, "method": "workspace/symbol",
+            "params": { "query": "add" }
+        }));
+        assert_eq!(ws_res[0]["result"].as_array().unwrap().len(), 1);
+
+        // didSave
+        let save_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "method": "textDocument/didSave",
+            "params": { "textDocument": { "uri": uri }, "text": new_text }
+        }));
+        assert_eq!(save_res[0]["method"], "textDocument/publishDiagnostics");
     }
 }

@@ -72,7 +72,7 @@ standard_modules! {
     "calendar", "cel", "code", "config", "crypto", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
     "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
-    "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "process_dict",
+    "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process_dict",
     "proplists", "queue", "rand", "re", "result", "set", "sets", "stack", "string", "supervisor", "sys",
     "table", "tcp", "term", "test", "time", "timer", "tls", "tree", "uri_string",
     "udp", "unicode", "utTc" => "std_ut_tc", "ws", "zip", "zlib", "zset_table",

@@ -1,0 +1,52 @@
+//! 外部进程隔离 Port 标准库模块（类似 Erlang `port`）。
+//! 支持 `line`、`packet4`/`p4`、`packet2`/`p2`、`packet1`/`p1` 与 `raw` 分帧，
+//! 需通过 `--allow-port CMD` 显式授权，Actor 退出时自动终止子进程。
+module port.
+export [
+    open/3,
+    open_line/2,
+    open_packet4/2,
+    send/2,
+    recv/1,
+    recv_timeout/2,
+    exit_status/1,
+    os_pid/1,
+    close/1
+].
+
+/// 打开受隔离的外部子进程，返回 Port 句柄。
+/// `framing` 可选 `"line"`、`"packet4"`/`"p4"`、`"packet2"`/`"p2"`、`"packet1"`/`"p1"` 或 `"raw"`。
+async open(command: String, args: Vec<String>, framing: String): Result<u64, String> ->
+    await std::port::open(command, args, framing).
+
+/// 以按行分帧（`line`）打开外部子进程。
+async open_line(command: String, args: Vec<String>): Result<u64, String> ->
+    await std::port::open(command, args, "line").
+
+/// 以 4 字节大端长度前缀（`packet4`）打开外部子进程。
+async open_packet4(command: String, args: Vec<String>): Result<u64, String> ->
+    await std::port::open(command, args, "packet4").
+
+/// 向 Port 的标准输入发送一帧数据（受有界队列背压保护）。
+async send(handle: u64, data: Binary): Result<bool, String> ->
+    await std::port::send(handle, data).
+
+/// 从 Port 的标准输出读取下一帧数据；子进程退出时返回 `Err("port_closed:...")`。
+async recv(handle: u64): Result<Binary, String> ->
+    await std::port::recv(handle).
+
+/// 带毫秒超时的 Port 读取。
+async recv_timeout(handle: u64, timeout_ms: u64): Result<Binary, String> ->
+    await std::port::recv_timeout(handle, timeout_ms).
+
+/// 查询子进程状态：`"running"`、`"exit:<code>"` 或 `"signal"`。
+async exit_status(handle: u64): Result<String, String> ->
+    await std::port::exit_status(handle).
+
+/// 获取子进程 OS PID。
+async os_pid(handle: u64): Result<u64, String> ->
+    await std::port::os_pid(handle).
+
+/// 关闭 Port 并终止对应外部子进程。
+async close(handle: u64): Result<bool, String> ->
+    await std::port::close(handle).

@@ -181,7 +181,7 @@ pub fn inject(program:&Program)->Result<Program>{
   };
   program.items.push(Item::Function(function));
  }
- for (module,ops) in [("http2",HTTP_OPS),("http3",HTTP_OPS),("ws",WS_OPS),("udp",UDP_OPS)].into_iter().chain(CONCURRENT.iter().copied()) {
+ for (module,ops) in [("http2",HTTP_OPS),("http3",HTTP_OPS),("ws",WS_OPS),("udp",UDP_OPS),("port",PORT_OPS)].into_iter().chain(CONCURRENT.iter().copied()) {
   for (op,args,result) in ops {
    let name=format!("std::{module}::{op}");
    program.items.push(Item::Function(signature(&name,args,Some(result))));

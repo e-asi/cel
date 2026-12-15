@@ -1,0 +1,8 @@
+module main_test.
+import test;
+
+test_routes(): Result<bool, String> ->
+    case test:assert_eq_str(http_router:route("/healthz"), "200 OK {\"status\":\"ok\"}", "healthz") of
+        Ok(_) -> test:assert_eq_str(http_router:route("/unknown"), "404 Not Found", "404");
+        Err(e) -> Err(e)
+    end.

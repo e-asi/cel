@@ -27,6 +27,12 @@ mod doc_cli;
 mod test_cli;
 #[path="fmt_cli.rs"]
 mod fmt_cli;
+#[path="fix_cli.rs"]
+mod fix_cli;
+#[path="grammar_cli.rs"]
+mod grammar_cli;
+#[path="watch_cli.rs"]
+mod watch_cli;
 #[path="lsp_cli.rs"]
 mod lsp_cli;
 
@@ -40,7 +46,10 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   cel release [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   cel upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   cel doc [DIR] [--out OUT_DIR] [--json]     generate Markdown API docs from //! & /// comments
-  cel fmt FILE.cer|- [--check]               lossless whitespace formatting
+  cel fmt FILE.cer|- [--style erlang|rust] [--check] [--write]  lossless whitespace formatting
+  cel fix [PATH] [--style erlang|rust] [--check] [--json]       safe mechanical style fixer
+  cel grammar [--ebnf|--json|--textmate]                        emit canonical grammar synced with lexer
+  cel watch [DIR] [--interval-ms N] [--ext EXT] [--once]        watch files and emit NDJSON events
   cel test [PATH] [--filter PAT] [--allow-io] [--json] run .cer unit tests (test_* / *_test / main)
   cel run FILE.cer|FILE.cpl|FILE.cps [--json] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
   cel run - [--json]
@@ -67,6 +76,8 @@ Options: --memory-bytes N --output-bytes N --max-depth N
   --async                  legacy explicit snippet mode (suspension is inferred)
   --actor NAME --handler NAME_OR_ID [--arg CONSTANT]...
   --allow-env NAME          expose a named environment variable to os:getenv (repeatable)
+  --allow-port CMD          allow spawning external port command CMD (repeatable; `*` for dev)
+  --max-ports N             maximum concurrent external port processes (default 32)
   --io-root DIR             set file I/O root directory (default: .); I/O is enabled by default
   --no-io                   disable file and network I/O (--allow-io is kept for compatibility)
   --check                  compile/verify only, without starting the VM
@@ -113,7 +124,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"lsp"|"crash-dump")||build_cli::recognizes(command)}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"fix"|"grammar"|"watch"|"lsp"|"crash-dump")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,batch:bool,program:bool,json:bool,options:Options,
@@ -130,7 +141,7 @@ struct Arguments{
 fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  let command=args.first().filter(|command|recognizes(command)).ok_or(USAGE)?.clone();
  let mut result=Arguments{command,input:Vec::new(),stdin:false,batch:false,program:false,json:false,options:Options::default(),runtime:Runtime::default(),serve_actor:None,timeout_ms:None,request_checks:Vec::new(),module_root:None,export:None,export_handlers:vec![],max_requests:None,spawn:Default::default(),upgrade:None,schema_version:1,upgrade_spawn:false,control_stdin:false,max_atoms:None};
- let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut exposed_env=std::collections::HashMap::new();let mut allow_io=true;
+ let mut actor=None;let mut handler=None;let mut call_args=Vec::new();let mut io_root=None;let mut exposed_env=std::collections::HashMap::new();let mut allow_io=true;let mut allowed_ports:Vec<String>=Vec::new();let mut max_ports:usize=32;
  let mut node_name=None;let mut peer=None;let mut accepting=false;let mut discovery=None;let mut cookie_env=None;let mut local_dev=false;let mut node_timeout=None;
  let mut node_listen=None;let mut node_advertise=None;let mut peer_discovery=None;
  let mut heartbeat=None;let mut node_dead=None;
@@ -232,7 +243,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       _=>unreachable!(),
      }
     },
-    "--actor"|"--handler"|"--arg"|"--io-root"|"--allow-env"|"--request"|"--module-root"=>{
+    "--actor"|"--handler"|"--arg"|"--io-root"|"--allow-env"|"--allow-port"|"--request"|"--module-root"=>{
      index+=1;let argument=args.get(index).ok_or_else(||format!("{value} requires a value"))?.clone();
      match value.as_str(){
       "--actor"=>{if actor.replace(argument).is_some(){return Err("duplicate --actor".into());}},
@@ -242,13 +253,17 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
        if argument.is_empty()||argument.contains(['=', '\0']){return Err("invalid environment variable name".into());}
        if let Ok(value)=std::env::var(&argument){exposed_env.insert(argument.to_owned(),value);}
       }
+      "--allow-port"=>{
+       if argument.is_empty()||argument.contains('\0'){return Err("invalid port command name".into());}
+       allowed_ports.push(argument);
+      }
       "--io-root"=>io_root=Some(std::path::PathBuf::from(argument)),
       "--module-root"=>{if result.module_root.replace(std::path::PathBuf::from(argument)).is_some(){return Err("duplicate --module-root".into());}},
       "--request"=>{result.request_checks.push(argument);},
       _=>unreachable!(),
      }
     },
-    "--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--mailbox-capacity"|"--workers"|"--schedulers"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
+    "--timeout-ms"|"--memory-bytes"|"--output-bytes"|"--max-depth"|"--max-actors"|"--max-ports"|"--mailbox-capacity"|"--workers"|"--schedulers"|"--node-timeout-ms"|"--node-heartbeat-ms"|"--node-dead-ms"|"--node-reg-retry-ms"|"--node-reg-retry-max-ms"|"--max-requests"|"--node-reconnect-ms"|"--node-reconnect-max-ms"|"--node-reconnect-attempt-ms"|"--node-credit-frames"|"--node-credit-bytes"|"--node-batch-messages"|"--node-batch-bytes"=>{
      index+=1;
      let number=args.get(index).ok_or_else(||format!("{value} requires a positive integer"))?
       .parse::<u64>().map_err(|_|format!("{value} requires a positive integer"))?;
@@ -262,6 +277,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
       "--output-bytes"=>result.options.max_output_bytes=usize::try_from(number).map_err(|_|"output limit is too large")?,
       "--max-depth"=>result.options.max_depth=usize::try_from(number).map_err(|_|"depth limit is too large")?,
       "--max-actors"=>result.runtime.max_actors=usize::try_from(number).map_err(|_|"Actor limit is too large")?,
+      "--max-ports"=>max_ports=usize::try_from(number).map_err(|_|"port limit is too large")?,
       "--mailbox-capacity"=>result.runtime.mailbox_capacity=usize::try_from(number).map_err(|_|"mailbox limit is too large")?,
       "--workers"|"--schedulers"=>result.runtime.schedulers=usize::try_from(number).map_err(|_|"worker count is too large")?,
       "--node-timeout-ms"=>node_timeout=Some(number),
@@ -366,7 +382,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  }
  if io_root.is_some()&&!allow_io{return Err("--io-root cannot be combined with --no-io".into());}
  if result.runtime.max_actors==0{return Err("--max-actors must be >=1".into());}
- if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{environment:exposed_env,stdin_enabled:matches!(result.command.as_str(),"run"|"run-project"|"eval"),root:io_root.unwrap_or_else(||".".into()),..Default::default()});}
+ if allow_io{result.runtime.io=Some(cel_nested_vm::std_io::Config{environment:exposed_env,stdin_enabled:matches!(result.command.as_str(),"run"|"run-project"|"eval"),root:io_root.unwrap_or_else(||".".into()),allowed_ports,max_ports,..Default::default()});}
  if result.command=="run"&&result.runtime.service.is_some(){result.runtime.service_update=result.upgrade.clone();}
  Ok(result)
 }
@@ -410,6 +426,9 @@ pub fn run(args:&[String])->i32{
   if cmd=="doc"{return doc_cli::run(&args[1..]);}
   if cmd=="test"{return test_cli::run(&args[1..]);}
   if cmd=="fmt"{return fmt_cli::run(&args[1..]);}
+  if cmd=="fix"{return fix_cli::run(&args[1..]);}
+  if cmd=="grammar"{return grammar_cli::run(&args[1..]);}
+  if cmd=="watch"{return watch_cli::run(&args[1..]);}
   if cmd=="lsp"{return lsp_cli::run(&args[1..]);}
   if cmd=="crash-dump"{return crate::crash_dump::run_cli(&args[1..]);}
   if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}

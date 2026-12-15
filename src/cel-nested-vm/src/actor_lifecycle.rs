@@ -606,17 +606,81 @@ impl ScheduledActor {
  /// Never block on a service or another Actor while the calling Actor owns
  /// its turn lock. A busy target can still be reported as busy.
  pub(super) fn inspect_actor(&self,state:&State,op:&str,args:&[Value])->Result<Value,String>{
-  let [Value::U64(id)]=args else{return Err("expected Actor ID".into());};
-  if op=="get_status" && *id==self.id {return Ok(Value::Text(self.diagnostic_locked(Some(state),false).status.into()));}
+  let (id, trace_flag) = match (op, args) {
+   ("trace", [Value::U64(id), Value::Bool(flag)]) => (*id, Some(*flag)),
+   (_, [Value::U64(id)]) => (*id, None),
+   _ => return Err("invalid sys actor arguments".into()),
+  };
+  if op=="get_status" && id==self.id {
+   let status = if self.is_suspended() { "suspended" } else { self.diagnostic_locked(Some(state),false).status };
+   return Ok(Value::Text(status.into()));
+  }
+  if op=="is_suspended" && id==self.id {return Ok(Value::Bool(self.is_suspended()));}
+  if op=="trace" && id==self.id {
+   let flag = trace_flag.unwrap_or(false);
+   self.set_traced(flag);
+   self.env.trace.record(self.id, if flag { "sys_trace_on" } else { "sys_trace_off" }, None);
+   return Ok(Value::Bool(flag));
+  }
+  if op=="get_state_summary" && id==self.id {
+   let d = self.diagnostic_locked(Some(state), false);
+   return Ok(Value::Text(format!(
+    "{{\"id\":{},\"status\":\"{}\",\"suspended\":{},\"traced\":{},\"pending\":{},\"code_version\":{},\"schema_version\":{}}}",
+    self.id,
+    if self.is_suspended() { "suspended" } else { d.status },
+    self.is_suspended(),
+    self.is_traced(),
+    d.pending.unwrap_or(0),
+    d.code_version.unwrap_or(0),
+    d.schema_version.unwrap_or(1)
+   )));
+  }
   let owner=self.owner.upgrade().ok_or("VM stopped")?;
   let actors=owner.actors.try_read().map_err(|_|"Actor directory busy")?;
-  let target=owner.directory.get(*id).ok_or("unknown Actor")?;
+  let target=owner.directory.get(id).ok_or("unknown Actor")?;
   match op {
-   "get_status"=>{drop(actors); Ok(Value::Text(target.diagnostic().status.into()))}
+   "get_status"=>{
+    drop(actors);
+    let status = if target.is_suspended() { "suspended" } else { target.diagnostic().status };
+    Ok(Value::Text(status.into()))
+   }
+   "suspend"=>{
+    if id==self.id { return Err("an Actor cannot suspend itself".into()); }
+    drop(actors);
+    target.env.trace.record(id, "sys_suspend", None);
+    Ok(Value::Bool(target.suspend_actor()))
+   }
+   "resume"=>{
+    drop(actors);
+    target.env.trace.record(id, "sys_resume", None);
+    Ok(Value::Bool(target.resume_actor()))
+   }
+   "is_suspended"=>{drop(actors); Ok(Value::Bool(target.is_suspended()))}
+   "trace"=>{
+    let flag = trace_flag.unwrap_or(false);
+    drop(actors);
+    target.set_traced(flag);
+    target.env.trace.record(id, if flag { "sys_trace_on" } else { "sys_trace_off" }, None);
+    Ok(Value::Bool(flag))
+   }
+   "get_state_summary"=>{
+    drop(actors);
+    let d = target.diagnostic();
+    Ok(Value::Text(format!(
+     "{{\"id\":{},\"status\":\"{}\",\"suspended\":{},\"traced\":{},\"pending\":{},\"code_version\":{},\"schema_version\":{}}}",
+     id,
+     if target.is_suspended() { "suspended" } else { d.status },
+     target.is_suspended(),
+     target.is_traced(),
+     d.pending.unwrap_or(0),
+     d.code_version.unwrap_or(0),
+     d.schema_version.unwrap_or(1)
+    )))
+   }
    "count_children"=>{
     let life=owner.life.try_read().map_err(|_|"Actor directory busy")?;
     let mut total=0;let mut active=0;
-    for child in life.children.values().filter(|c|c.parent==*id){
+    for child in life.children.values().filter(|c|c.parent==id){
      total+=1; if child.phase.name()=="ready"{active+=1;}
     }
     Ok(Value::Record(vec![Value::U64(total),Value::U64(active)]))
@@ -624,7 +688,7 @@ impl ScheduledActor {
    "which_children"=>{
     let life=owner.life.try_read().map_err(|_|"Actor directory busy")?;
     let mut children=Vec::new();
-    for (spec,child) in life.children.iter().filter(|(_,c)|c.parent==*id){
+    for (spec,child) in life.children.iter().filter(|(_,c)|c.parent==id){
      if children.len()>=celc_mir::sum_layout::max_container_items(){return Err("child listing exceeds container budget".into());}
      children.push(Value::Record(vec![Value::U64(*spec),Value::U64(child.current.unwrap_or(0)),Value::Text(child.phase.name().into())]));
     }

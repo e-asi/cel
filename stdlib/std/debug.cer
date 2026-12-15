@@ -1,4 +1,4 @@
-//! 运行时调试与执行堆栈观测模块。
+//! 运行时调试、执行堆栈与 Actor 观测模块。
 module debug.
 export_all.
 
@@ -9,3 +9,11 @@ stacktrace(): String -> std::debug::stacktrace().
 print_stacktrace(): void ->
     print(std::debug::stacktrace()),
     print("\n").
+
+/// 开关指定 Actor 的运行时追踪标记（等价于 `sys:trace/2`）。
+trace_actor(id: u64, enabled: bool): Result<bool,String> ->
+    std::sys::trace(id, enabled).
+
+/// 非阻塞读取指定 Actor 的只读状态摘要（等价于 `sys:get_state/1`）。
+actor_state(id: u64): Result<String,String> ->
+    std::sys::get_state_summary(id).

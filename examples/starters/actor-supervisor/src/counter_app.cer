@@ -1,0 +1,25 @@
+//! 最小有状态 Actor 服务模板（展示同步 call、状态管理与 sys 观测）。
+module counter_app.
+export [main/0, run_counter/0].
+
+actor Counter {
+    state { value: i64 = 0 }
+
+    on Add(delta: i64) -> i64 {
+        state.value = state.value + delta;
+        return state.value;
+    }
+
+    on Get() -> i64 {
+        return state.value;
+    }
+}
+
+async fn run_counter() -> i64 {
+    c: ActorRef<Counter> = await spawn(Counter);
+    _ = await call(c, Counter::Add(5));
+    _ = await call(c, Counter::Add(37));
+    return await call(c, Counter::Get());
+}
+
+async fn main() -> i64 { return await run_counter(); }

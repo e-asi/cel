@@ -45,11 +45,17 @@ pub struct Config{
  pub max_bytes:usize,
  /// Maximum number of concurrent queued writes per socket behind an active write.
  pub max_queued_writes:usize,
+ /// External commands permitted for `std::port::open` (empty = denied).
+ pub allowed_ports:Vec<String>,
+ /// Maximum concurrent external port processes.
+ pub max_ports:usize,
 }
 impl Default for Config{
  fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,file_workers:0,
   max_bytes:sockets::MAX_BYTES,
-  max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES}}
+  max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES,
+  allowed_ports:Vec::new(),
+  max_ports:32}}
 }
 /// A point-in-time view of driver activity, capacity reservations and totals.
 #[derive(Clone,Copy,Debug)]

@@ -1,0 +1,12 @@
+//! 最小 CLI 工具模板（展示自动导入的 `cel` 基础函数与纯计算逻辑）。
+module cli_tool.
+export [main/0, summarize/1, count_items/1].
+
+summarize(xs: Vec<i64>): i64 ->
+    lists:sum(xs).
+
+count_items(xs: Vec<i64>): u64 ->
+    length(xs).
+
+main(): i64 ->
+    summarize(lists:seq(1, 3)).

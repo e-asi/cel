@@ -1,0 +1,168 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "fileTypes": [
+    "cer",
+    "cel"
+  ],
+  "name": "Cel",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#atoms"
+    },
+    {
+      "include": "#macros"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "atoms": {
+      "patterns": [
+        {
+          "match": ":[a-zA-Z_][a-zA-Z0-9_]*",
+          "name": "constant.other.symbol.atom.cel"
+        }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        {
+          "match": "//[!/].*$",
+          "name": "comment.line.documentation.cel"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.cel"
+        },
+        {
+          "match": "%.*$",
+          "name": "comment.line.percentage.cel"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.cel"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "\\b(begin|end|case|of|when|if|else|select)\\b",
+          "name": "keyword.control.cel"
+        },
+        {
+          "match": "\\b(const)\\b",
+          "name": "storage.type.cel"
+        },
+        {
+          "match": "\\b()\\b",
+          "name": "constant.language.cel"
+        },
+        {
+          "match": "\\b(andalso|orelse|not|band|bnot|bor|bxor|bsl|bsr)\\b",
+          "name": "keyword.operator.word.cel"
+        },
+        {
+          "match": "\\b(module|import|export|export_all|struct|enum|actor|trait|impl|fn|async|on|while|for|in|break|continue|return|defer|maybe|move|by|where|codec|spawn|send|await|receive|fn_ref|true|false|Ok|Err|Some|None)\\b",
+          "name": "keyword.other.contextual.cel"
+        }
+      ]
+    },
+    "macros": {
+      "patterns": [
+        {
+          "match": "\\?[A-Za-z_][A-Za-z0-9_:]*",
+          "name": "entity.name.function.preprocessor.cel"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.cel"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.cel"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.float.cel"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*\\b",
+          "name": "constant.numeric.integer.cel"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "match": "(->|=>|::|<<|>>|<=|>=|==|!=|\\|\\||&&|:=|\\+\\+|--|[+\\-*/%=<>!&|^~])",
+          "name": "keyword.operator.cel"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "name": "string.quoted.triple.cel"
+        },
+        {
+          "begin": "r\"",
+          "end": "\"",
+          "name": "string.quoted.raw.cel"
+        },
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.cel",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.cel"
+            },
+            {
+              "begin": "\\$\\{",
+              "end": "\\}",
+              "name": "meta.embedded.expression.cel"
+            }
+          ]
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "match": "\\b(i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|bool|char|void|String|Binary|Atom|Vec|Map|Set|Option|Result|ActorRef|Pid|Port)\\b",
+          "name": "storage.type.primitive.cel"
+        },
+        {
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b",
+          "name": "entity.name.type.cel"
+        }
+      ]
+    }
+  },
+  "scopeName": "source.cel"
+}

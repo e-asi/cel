@@ -1,35 +1,111 @@
-//! 单元测试断言辅助模块。
+//! 单元测试断言与属性测试辅助模块。
 module test.
 import io_lib;
 export_all.
 
-/// 断言条件为 `true`，失败时返回 `Err(msg)`。
+format_failure(msg: String, detail: String): String ->
+    trace: String = std::debug::stacktrace(),
+    "${msg}\n  ${detail}\nstacktrace:\n${trace}".
+
+/// 断言条件为 `true`，失败时返回含调用栈的 `Err`。
 assert_true(cond: bool, msg: String): Result<bool, String> ->
-    if cond -> Ok(true); _ -> Err(msg) end.
+    if cond -> Ok(true);
+    _ -> Err(format_failure(msg, "expected: true\n  actual:   false"))
+    end.
 
-/// 断言条件为 `false`，失败时返回 `Err(msg)`。
+/// 断言条件为 `false`，失败时返回含调用栈的 `Err`。
 assert_false(cond: bool, msg: String): Result<bool, String> ->
-    if not cond -> Ok(true); _ -> Err(msg) end.
+    if not cond -> Ok(true);
+    _ -> Err(format_failure(msg, "expected: false\n  actual:   true"))
+    end.
 
-/// 断言两个 `i64` 值相等，失败时返回 `Err(msg)`。
+/// 断言两个 `i64` 值相等，失败时返回结构化 diff 与调用栈。
 assert_eq_i64(actual: i64, expected: i64, msg: String): Result<bool, String> ->
-    if actual == expected -> Ok(true); _ -> Err(msg) end.
+    if actual == expected -> Ok(true);
+    _ -> Err(format_failure(
+        msg,
+        io_lib:format("expected: ~p\n  actual:   ~p\n  diff:     actual - expected = ~p", [expected, actual, actual - expected])
+    ))
+    end.
 
-/// 断言两个 `u64` 值相等，失败时返回 `Err(msg)`。
+/// 断言两个 `u64` 值相等，失败时返回结构化 diff 与调用栈。
 assert_eq_u64(actual: u64, expected: u64, msg: String): Result<bool, String> ->
-    if actual == expected -> Ok(true); _ -> Err(msg) end.
+    if actual == expected -> Ok(true);
+    _ -> Err(format_failure(
+        msg,
+        io_lib:format("expected: ~p\n  actual:   ~p", [expected, actual])
+    ))
+    end.
 
-/// 断言两个 `bool` 值相等，失败时返回 `Err(msg)`。
+/// 断言两个 `bool` 值相等，失败时返回结构化 diff 与调用栈。
 assert_eq_bool(actual: bool, expected: bool, msg: String): Result<bool, String> ->
-    if actual == expected -> Ok(true); _ -> Err(msg) end.
+    if actual == expected -> Ok(true);
+    _ -> Err(format_failure(
+        msg,
+        io_lib:format("expected: ~p\n  actual:   ~p", [expected, actual])
+    ))
+    end.
 
-/// 断言两个 `String` 值相等，失败时返回 `Err(msg)`。
+/// 断言两个 `String` 值相等，失败时返回结构化 diff 与调用栈。
 assert_eq_str(actual: String, expected: String, msg: String): Result<bool, String> ->
-    if str:eq(actual, expected) -> Ok(true); _ -> Err(msg) end.
+    if str:eq(actual, expected) -> Ok(true);
+    _ -> Err(format_failure(
+        msg,
+        io_lib:format("expected: ~p\n  actual:   ~p", [expected, actual])
+    ))
+    end.
 
-/// 比较两个同型值。失败消息包含实际值和期望值的结构化表示。
+/// 比较两个同型值。失败消息包含实际值、期望值的结构化表示与调用栈。
 assert_eq<T>(actual: T, expected: T, msg: String): Result<bool, String> ->
     case {clone(actual), clone(expected)} of
         {same, same} -> Ok(true);
-        _ -> Err(io_lib:format("~s: actual=~p expected=~p", [msg, actual, expected]))
+        _ -> Err(format_failure(
+            msg,
+            io_lib:format("expected: ~p\n  actual:   ~p", [expected, actual])
+        ))
     end.
+
+/// 断言两个同型值不相等，相等时返回结构化 diff 与调用栈。
+assert_ne<T>(actual: T, unexpected: T, msg: String): Result<bool, String> ->
+    case {clone(actual), clone(unexpected)} of
+        {same, same} -> Err(format_failure(
+            msg,
+            io_lib:format("unexpected equal value: ~p", [actual])
+        ));
+        _ -> Ok(true)
+    end.
+
+/// 断言 `Result` 为 `Ok(_)`。
+assert_ok<T, E>(res: Result<T, E>, msg: String): Result<bool, String> ->
+    case res of
+        Ok(_) -> Ok(true);
+        Err(e) -> Err(format_failure(msg, io_lib:format("expected: Ok(_)\n  actual:   Err(~p)", [e])))
+    end.
+
+/// 断言 `Result` 为 `Err(_)`。
+assert_err<T, E>(res: Result<T, E>, msg: String): Result<bool, String> ->
+    case res of
+        Err(_) -> Ok(true);
+        Ok(v) -> Err(format_failure(msg, io_lib:format("expected: Err(_)\n  actual:   Ok(~p)", [v])))
+    end.
+
+/// 确定性属性测试辅助：基于线性同余生成器在 `[min_val, max_val]` 内生成 `trials` 个 `i64` 样本验证谓词。
+/// 失败时返回包含种子与反例值的结构化 `Err`。
+fn for_all_i64(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64, bool>, msg: String) -> Result<bool, String> {
+    span: i64 = if max_val >= min_val -> (max_val - min_val) + 1; _ -> 1 end;
+    rng: i64 = seed;
+    i: i64 = 0;
+    while i < trials {
+        rng = ((rng * 1103515245) + 12345) % 2147483647;
+        pos: i64 = if rng < 0 -> 0 - rng; _ -> rng end;
+        sample: i64 = min_val + (pos % span);
+        if not prop(sample) ->
+            return Err(format_failure(
+                msg,
+                io_lib:format("property failed at trial ~p/~p (rng=~p, counterexample=~p)", [i + 1, trials, rng, sample])
+            ));
+        end;
+        i = i + 1;
+    }
+    return Ok(true);
+}

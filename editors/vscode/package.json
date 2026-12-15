@@ -1,0 +1,46 @@
+{
+  "name": "cel-lang",
+  "displayName": "Cel Language Support",
+  "description": "Syntax highlighting and Language Server (cel lsp) support for Cel (.cer / .cel)",
+  "version": "0.1.0",
+  "publisher": "cel-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:cel"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "cel",
+        "aliases": ["Cel", "cel", "cer"],
+        "extensions": [".cer", ".cel"],
+        "configuration": "../shared/language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cel",
+        "scopeName": "source.cel",
+        "path": "../shared/cel.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Cel",
+      "properties": {
+        "cel.lsp.path": {
+          "type": "string",
+          "default": "cel",
+          "description": "Path to the `cel` executable used to launch `cel lsp`."
+        },
+        "cel.lsp.extraArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional arguments passed to `cel lsp`."
+        }
+      }
+    }
+  }
+}

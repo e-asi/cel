@@ -7,6 +7,7 @@ mod http3;
 mod http_fields;
 mod ws;
 mod udp;
+mod port;
 
 #[repr(align(64))]
 struct ProtocolShard {
@@ -271,6 +272,7 @@ pub(super) struct Driver {
     workers: usize,
     pending: Vec<Pending>,
     next_retire_sweep: Instant,
+    active_ports: Arc<AtomicUsize>,
 }
 impl Driver {
     pub(super) fn new(slots: sockets::SocketSlots, workers: usize) -> Self {
@@ -280,6 +282,7 @@ impl Driver {
             workers: workers.max(1),
             pending: vec![],
             next_retire_sweep: Instant::now() + RETIRE_SWEEP_INTERVAL,
+            active_ports: Arc::new(AtomicUsize::new(0)),
         }
     }
     pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
@@ -356,6 +359,7 @@ impl Driver {
         let module = match module {
             "ws" => "ws",
             "udp" => "udp",
+            "port" => "port",
             "http2" => "http2",
             "http3" => "http3",
             _ => unreachable!(),
@@ -407,6 +411,11 @@ impl Driver {
         };
         let (tx, receiver) = oneshot::channel();
         let wake = shared.waker.clone();
+        let port_policy = port::PortPolicy {
+            allowed_ports: shared.config.allowed_ports.clone(),
+            max_ports: shared.config.max_ports,
+            active_ports: self.active_ports.clone(),
+        };
         let reservation = job.permit.clone();
         let task = runtime.spawn(async move {
             let _reservation = reservation;
@@ -427,6 +436,7 @@ impl Driver {
                 let operation = async {
                     match module {
                         "udp" => udp::run(&mut cx, &op, args).await,
+                        "port" => port::run(&mut cx, &port_policy, &op, args).await,
                         "ws" => ws::run(&mut cx, &op, args).await,
                         "http2" => http2::run(&mut cx, &op, args).await,
                         _ => http3::run(&mut cx, &op, args).await,
@@ -545,6 +555,7 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
         "u64" => ValueShape::U64,
         "String" => ValueShape::HeapText,
         "bool" => ValueShape::Bool,
+        "Binary" => ValueShape::Binary,
         "Vec<Binary>" => binaries(),
         "{String,u64}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64]),
         "{String,u64,Binary}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary]),
@@ -580,8 +591,8 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
                     let Value::Text(s) = v else {
                         return Err(invalid("expected protocol name"));
                     };
-                    if s.len() > 128 {
-                        return Err(invalid("protocol name exceeds 128 bytes"));
+                    if s.len() > 4096 {
+                        return Err(invalid("protocol/port string argument exceeds 4096 bytes"));
                     }
                     total += s.len();
                 }
@@ -603,7 +614,7 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
             _ => return Err(invalid("protocol argument type or size limit")),
         };
     }
-    if matches!(out, "Vec<Binary>" | "{String,u64,Binary}") {
+    if matches!(out, "Binary" | "Vec<Binary>" | "{String,u64,Binary}") {
         size += config.max_bytes + 16384;
     }
     Ok(size)

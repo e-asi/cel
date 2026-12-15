@@ -369,7 +369,13 @@ fn run_suite(args: TestArgs) -> i32 {
             };
             println!("  {tag} {} ({} ms{bk})", r.name, r.duration_ms);
             if let Some(ref err) = r.error {
-                println!("       -> {err}");
+                for (line_idx, line) in err.lines().enumerate() {
+                    if line_idx == 0 {
+                        println!("       -> {line}");
+                    } else {
+                        println!("          {line}");
+                    }
+                }
             }
         }
         let status = if failed == 0 { "ok" } else { "FAILED" };
@@ -570,7 +576,10 @@ fn run_test_file(
                 } else {
                     let fail_reason = match &exec.outcome.reply {
                         Some(Value::Bool(false)) => Some("test returned false".into()),
-                        Some(Value::Err(inner)) => Some(format!("test returned Err({inner:?})")),
+                        Some(Value::Err(inner)) => match inner.as_ref() {
+                            Value::Text(msg) => Some(msg.clone()),
+                            other => Some(format!("test returned Err({other:?})")),
+                        },
                         Some(Value::Ok(inner))
                             if matches!(inner.as_ref(), Value::Bool(false)) =>
                         {

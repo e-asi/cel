@@ -1,0 +1,15 @@
+//! 最小 HTTP 路由与结构化响应模板（可组合 `std/http` / `std/logger` 挂载真实端口）。
+module http_router.
+import logger;
+export [main/0, route/1].
+
+route(path: String): String ->
+    case path of
+        "/healthz" -> "200 OK {\"status\":\"ok\"}";
+        "/readyz" -> "200 OK {\"ready\":true}";
+        _ -> "404 Not Found"
+    end.
+
+main(): String ->
+    _ = logger:set_trace_context("req-1", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true),
+    route("/healthz").

@@ -1,0 +1,20 @@
+//! 使用 `std/port` 拉起外部 `cel watch` 子进程并响应文件变更的最小示例。
+//! 运行示例：
+//!   cel run-project examples/watch-rebuild main --allow-port cel
+module main.
+import port;
+export [main/0].
+
+async main(): Result<Binary, String> ->
+    case await port:open_line("cel", ["watch", "examples/watch-rebuild/src", "--once", "--json"]) of
+        Ok(p) ->
+            res = await port:recv_timeout(p, 5000),
+            _ = await port:close(p),
+            case res of
+                Ok(line) ->
+                    print("watch-port bytes received\n"),
+                    Ok(line);
+                Err(e) -> Err(e)
+            end;
+        Err(e) -> Err(e)
+    end.

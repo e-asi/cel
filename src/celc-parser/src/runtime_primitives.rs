@@ -94,10 +94,19 @@ pub fn protocol_signature(name:&str)->Option<(&'static [(&'static str,&'static s
   "http2"|"http3"=>HTTP_OPS,
   "ws"=>WS_OPS,
   "udp"=>UDP_OPS,
+  "port"=>PORT_OPS,
   _=>return None,
  }.iter().find(|(key,_,_)|*key==op).map(|(_,args,result)|(*args,*result))
 }
 pub type ProtocolOp=(&'static str,&'static [(&'static str,&'static str)],&'static str);
+pub const PORT_OPS:&[ProtocolOp]=&[
+ ("open",&[("command","String"),("args","Vec<String>"),("framing","String")],"u64"),
+ ("send",&[("port","u64"),("data","Binary")],"bool"),
+ ("recv",&[("port","u64")],"Binary"),
+ ("exit_status",&[("port","u64")],"String"),
+ ("os_pid",&[("port","u64")],"u64"),
+ ("close",&[("port","u64")],"bool"),
+];
 pub const UDP_OPS:&[ProtocolOp]=&[
  ("open",&[("port","u64"),("ip","String")],"u64"),
  ("local_addr",&[("socket","u64")],"{String,u64}"),
@@ -162,6 +171,11 @@ const LOGGER_OPS: &[ProtocolOp] = &[
 ];
 const SYS_OPS:&[ProtocolOp]=&[
  ("get_status",&[("actor","u64")],"String"),
+ ("suspend",&[("actor","u64")],"bool"),
+ ("resume",&[("actor","u64")],"bool"),
+ ("is_suspended",&[("actor","u64")],"bool"),
+ ("trace",&[("actor","u64"),("enabled","bool")],"bool"),
+ ("get_state_summary",&[("actor","u64")],"String"),
  ("which_children",&[("parent","u64")],"Vec<{u64,u64,String}>"),
  ("count_children",&[("parent","u64")],"{u64,u64}"),
 ];
