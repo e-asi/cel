@@ -1,0 +1,55 @@
+//! 分布式集群模板：`std/distributed` 节点拓扑快照 + `std/crypto` HMAC-SHA256 发现令牌签名校验 + 主节点故障切换 Actor。
+module cluster_node.
+import distributed;
+import crypto;
+import binary;
+import hex;
+import os;
+export [main/0, sign_discovery_token/2, verify_discovery_token/3, run_cluster_failover/0].
+
+/// 使用集群共享密钥对节点发现报文做 HMAC-SHA256 签名（对应 S1-6 discovery HMAC）。
+sign_discovery_token(cookie: Binary, node_addr: String): Result<String, String> ->
+    mac = crypto:hmac("sha256", cookie, binary:from_utf8(node_addr))?,
+    Ok(hex:encode(mac)).
+
+/// 常量时间校验节点发现令牌，防伪造节点加入。
+verify_discovery_token(cookie: Binary, node_addr: String, sig_hex: String): Result<bool, String> ->
+    expected = crypto:hmac("sha256", cookie, binary:from_utf8(node_addr))?,
+    actual = hex:decode(sig_hex)?,
+    Ok(crypto:hash_equals(expected, actual)).
+
+actor ClusterCoordinator {
+    state {
+        leader: String = "node-a@127.0.0.1:9101",
+        standby: String = "node-b@127.0.0.1:9102",
+        failovers: i64 = 0
+    }
+
+    on OnLeaderDown() -> String {
+        prev = state.leader;
+        state.leader = state.standby;
+        state.standby = prev;
+        state.failovers = state.failovers + 1;
+        return state.leader;
+    }
+
+    on Status() -> {String, i64} {
+        return {state.leader, state.failovers};
+    }
+}
+
+async fn run_cluster_failover() -> Result<String, String> {
+    cookie = <<"cluster-secret-cookie">>;
+    sig = sign_discovery_token(clone(cookie), "node-b@127.0.0.1:9102")?;
+    verified = verify_discovery_token(cookie, "node-b@127.0.0.1:9102", sig)?;
+    self_name = distributed:self_node();
+    coord: ActorRef<ClusterCoordinator> = await spawn(ClusterCoordinator);
+    new_leader = await call(coord, ClusterCoordinator::OnLeaderDown());
+    {_, failovers} = await call(coord, ClusterCoordinator::Status());
+    return Ok("self=${self_name},hmac=${verified},leader=${new_leader},failovers=${failovers}");
+}
+
+async main(): Result<String, String> ->
+    _ = os:args(),
+    r = await run_cluster_failover(),
+    r.

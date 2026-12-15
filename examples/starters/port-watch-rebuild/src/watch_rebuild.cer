@@ -1,0 +1,64 @@
+//! 文件监听自动重建模板：基于 `std/port` 拉起外部 `cel watch --once --json` / 构建子进程 + 防抖去重调度 Actor。
+module watch_rebuild.
+import port;
+import binary;
+import os;
+export [main/0, run_watch_once/2, run_debounce_demo/0].
+
+actor RebuildDebouncer {
+    state {
+        last_epoch_ms: u64 = 0,
+        min_gap_ms: u64 = 200,
+        builds_triggered: i64 = 0,
+        coalesced: i64 = 0
+    }
+
+    on OnFileEvent(now_ms: u64) -> bool {
+        return if state.last_epoch_ms > 0 andalso (now_ms - state.last_epoch_ms) < state.min_gap_ms ->
+            state.coalesced = state.coalesced + 1,
+            false;
+        _ ->
+            state.last_epoch_ms = now_ms,
+            state.builds_triggered = state.builds_triggered + 1,
+            true
+        end;
+    }
+
+    on Stats() -> {i64, i64} {
+        return {state.builds_triggered, state.coalesced};
+    }
+}
+
+/// 通过 `std/port` 真实执行 `cel watch <dir> --once --json` 并返回首行变更事件（需 `--allow-port <cel_bin>`）。
+async run_watch_once(cel_bin: String, watch_dir: String): Result<String, String> ->
+    args: Vec<String> = vec:new(),
+    vec:push(args, "watch"),
+    vec:push(args, watch_dir),
+    vec:push(args, "--once"),
+    vec:push(args, "--json"),
+    h_res = await port:open_line(cel_bin, args),
+    h = h_res?,
+    r_res = await port:recv_timeout(h, 5000),
+    _ = await port:close(h),
+    line = r_res?,
+    binary:to_utf8(line).
+
+async fn run_debounce_demo() -> {i64, i64} {
+    d: ActorRef<RebuildDebouncer> = await spawn(RebuildDebouncer);
+    _ = await call(d, RebuildDebouncer::OnFileEvent(1000));
+    _ = await call(d, RebuildDebouncer::OnFileEvent(1050));
+    _ = await call(d, RebuildDebouncer::OnFileEvent(1300));
+    return await call(d, RebuildDebouncer::Stats());
+}
+
+async main(): Result<String, String> ->
+    args = os:args(),
+    if len(args) >= 2 ->
+        c = clone(args)[0],
+        w = args[1],
+        r = await run_watch_once(c, w),
+        r;
+    _ ->
+        {builds, coalesced} = await run_debounce_demo(),
+        Ok("builds=${builds},coalesced=${coalesced}")
+    end.

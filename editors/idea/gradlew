@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable Gradle wrapper for editors/idea (Gradle 8.10.2).
+# Uses local `gradle` if available, otherwise downloads the pinned Gradle 8.10.2
+# distribution declared in gradle/wrapper/gradle-wrapper.properties into ~/.gradle/wrapper/dists.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GRADLE_VERSION="8.10.2"
+DIST_ROOT="${GRADLE_USER_HOME:-$HOME/.gradle}/wrapper/dists/gradle-${GRADLE_VERSION}"
+GRADLE_BIN="${DIST_ROOT}/gradle-${GRADLE_VERSION}/bin/gradle"
+
+if command -v gradle >/dev/null 2>&1; then
+  exec gradle -p "$SCRIPT_DIR" "$@"
+fi
+
+if [ ! -x "$GRADLE_BIN" ]; then
+  mkdir -p "$DIST_ROOT"
+  ZIP_PATH="${DIST_ROOT}/gradle-${GRADLE_VERSION}-bin.zip"
+  echo "Downloading Gradle ${GRADLE_VERSION}..." >&2
+  curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o "$ZIP_PATH"
+  unzip -q -o "$ZIP_PATH" -d "$DIST_ROOT"
+  rm -f "$ZIP_PATH"
+fi
+
+exec "$GRADLE_BIN" -p "$SCRIPT_DIR" "$@"

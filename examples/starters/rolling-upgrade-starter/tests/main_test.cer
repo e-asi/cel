@@ -1,0 +1,7 @@
+module main_test.
+import test;
+
+async test_rolling_upgrade_and_rollback(): Result<bool, String> ->
+    res = await rolling_upgrade:run_upgrade_and_rollback(),
+    summary = res?,
+    test:assert_true(summary == "v2_counter=50,v2_ver=2,rb_counter=40,rb_ver=1", "v1->v2 upgrade preserves state and rollback restores snapshot").

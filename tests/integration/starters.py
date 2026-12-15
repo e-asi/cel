@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Starter matrix smoke-test runner (`tests/integration/starters.py`).
+"""Starter matrix verification runner (`tests/integration/starters.py`).
 
-Verifies every starter project under `examples/starters/` passes `cel test --json`
-and checks that `editors/shared/cel.tmLanguage.json` stays in sync with `cel grammar --textmate`.
+Enforces four gates on every starter project under `examples/starters/`:
+  1. Stdlib-only policy: `.cer` files must not call raw `std::` intrinsics directly.
+  2. `cel check <starter>` passes.
+  3. `cel test <starter> --json` passes with >= 1 passing test and 0 failures.
+  4. `node <starter>/verify.cjs --cel <cel>` exists and passes end-to-end smoke verification.
+Also verifies `editors/shared/cel.tmLanguage.json` matches `cel grammar --textmate` when `--check-grammar` is passed.
 """
 import argparse
 import json
-import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+
+RAW_STD_CALL_RE = re.compile(r"\bstd::[a-zA-Z_]")
 
 
 def resolve_cel_bin(explicit: str | None) -> str:
@@ -19,6 +26,16 @@ def resolve_cel_bin(explicit: str | None) -> str:
         if Path(candidate).is_file():
             return str(Path(candidate).resolve())
     return "cel"
+
+
+def check_no_raw_std(starter: Path) -> list[str]:
+    violations: list[str] = []
+    for cer in sorted(starter.rglob("*.cer")):
+        for lineno, line in enumerate(cer.read_text(encoding="utf-8").splitlines(), start=1):
+            code = line.split("//", 1)[0]
+            if RAW_STD_CALL_RE.search(code):
+                violations.append(f"{cer}:{lineno}: {line.strip()}")
+    return violations
 
 
 def main() -> int:
@@ -36,19 +53,51 @@ def main() -> int:
 
     failures = 0
     for starter in starters:
-        proc = subprocess.run(
-            [cel, "test", str(starter), "--json"],
-            capture_output=True,
-            text=True,
-        )
-        ok = proc.returncode == 0
-        summary = proc.stdout.strip() or proc.stderr.strip()
-        if ok:
-            data = json.loads(summary)
-            print(f"PASS starter {starter.name}: {data.get('passed', 0)} passed ({data.get('durationMs', 0)} ms)")
-        else:
-            print(f"FAIL starter {starter.name}: {summary}", file=sys.stderr)
+        # Gate 1: stdlib-only policy (no raw std:: intrinsics in starter .cer files)
+        violations = check_no_raw_std(starter)
+        if violations:
+            print(f"FAIL starter {starter.name} [stdlib-only]: raw std:: calls found:\n  " + "\n  ".join(violations), file=sys.stderr)
             failures += 1
+            continue
+
+        # Gate 2: cel check
+        chk = subprocess.run([cel, "check", str(starter)], capture_output=True, text=True)
+        if chk.returncode != 0:
+            msg = chk.stdout.strip() or chk.stderr.strip()
+            print(f"FAIL starter {starter.name} [cel check]: {msg}", file=sys.stderr)
+            failures += 1
+            continue
+
+        # Gate 3: cel test --json
+        proc = subprocess.run([cel, "test", str(starter), "--json"], capture_output=True, text=True)
+        summary = proc.stdout.strip() or proc.stderr.strip()
+        if proc.returncode != 0:
+            print(f"FAIL starter {starter.name} [cel test]: {summary}", file=sys.stderr)
+            failures += 1
+            continue
+        data = json.loads(summary)
+        passed = data.get("passed", 0)
+        failed = data.get("failed", 0)
+        if not data.get("ok") or passed < 1 or failed != 0:
+            print(f"FAIL starter {starter.name} [cel test]: invalid summary {summary}", file=sys.stderr)
+            failures += 1
+            continue
+
+        # Gate 4: verify.cjs
+        verify_script = starter / "verify.cjs"
+        if not verify_script.is_file():
+            print(f"FAIL starter {starter.name} [verify.cjs]: missing {verify_script}", file=sys.stderr)
+            failures += 1
+            continue
+        ver = subprocess.run(["node", str(verify_script), "--cel", cel], capture_output=True, text=True)
+        if ver.returncode != 0:
+            msg = ver.stdout.strip() or ver.stderr.strip()
+            print(f"FAIL starter {starter.name} [verify.cjs]: {msg}", file=sys.stderr)
+            failures += 1
+            continue
+
+        ver_line = ver.stdout.strip().splitlines()[-1] if ver.stdout.strip() else "ok"
+        print(f"PASS starter {starter.name}: check=ok, test={passed} ({data.get('durationMs', 0)} ms), {ver_line}")
 
     if args.check_grammar:
         tm_path = Path("editors/shared/cel.tmLanguage.json")
@@ -59,6 +108,7 @@ def main() -> int:
         else:
             print("PASS grammar sync: editors/shared/cel.tmLanguage.json matches celc-lexer")
 
+    print(f"SUMMARY: {len(starters) - failures}/{len(starters)} starters passed all 4 gates")
     return 0 if failures == 0 else 1
 
 

@@ -1,0 +1,8 @@
+module main_test.
+import test;
+
+async test_mmo_zone_aoi(): Result<bool, String> ->
+    res = await mmo_zone:run_zone_tick(),
+    {bcast, _} = res?,
+    ok = (bcast == 2) andalso mmo_zone:in_aoi(0, 0, 3, 4, 5) andalso (not mmo_zone:in_aoi(0, 0, 10, 10, 5)),
+    test:assert_true(ok, "mmo zone shard AOI broadcast count == 2").

@@ -202,3 +202,45 @@ jobs:
           name: compiler-smoke-ir-linux
           path: target/compiler-smoke-linux/
           if-no-files-found: ignore
+
+  ide-plugins:
+    name: IDE plugins package gate (VS Code + IntelliJ IDEA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Lint and package VS Code extension (.vsix)
+        working-directory: editors/vscode
+        run: |
+          npm run lint
+          npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository
+          ls -lh *.vsix
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build IntelliJ IDEA plugin (.zip)
+        working-directory: editors/idea
+        run: |
+          chmod +x ./gradlew
+          ./gradlew buildPlugin --no-daemon
+          ls -lh build/distributions/*.zip
+
+      - name: Upload packaged IDE plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: cel-ide-plugins
+          path: |
+            editors/vscode/*.vsix
+            editors/idea/build/distributions/*.zip
+          if-no-files-found: error

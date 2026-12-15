@@ -1,0 +1,11 @@
+module main_test.
+import test;
+
+test_upload_quota(): Result<bool, String> ->
+    r_ok = upload_service:check_quota(512, 1024),
+    r_err = upload_service:check_quota(2048, 1024),
+    ok = case {r_ok, r_err} of
+        {Ok(512), Err(_)} -> true;
+        _ -> false
+    end,
+    test:assert_true(ok, "upload quota accepts <= max and rejects > max").

@@ -1,0 +1,8 @@
+module main_test.
+import test;
+
+async test_quic_stream_route(): Result<bool, String> ->
+    {s1, b1} = quic_server:route_stream("/stream", "chunk-1"),
+    {s2, b2} = quic_server:route_stream("/healthz", ""),
+    ok = (s1 == 200) andalso (b1 == "quic-ack:chunk-1") andalso (s2 == 200) andalso (b2 == "ok"),
+    test:assert_true(ok, "quic stream routes").

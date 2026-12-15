@@ -1,0 +1,45 @@
+//! MMO 大世界分片地图服模板：按 Zone 分片 Actor + `std/ets` 实体坐标表 + AOI 视距广播过滤。
+module mmo_zone.
+import ets;
+import os;
+export [main/0, in_aoi/5, run_zone_tick/0].
+
+/// 判断实体 `(x, y)` 是否在观察者 `(cx, cy)` 半径 `radius`（欧氏距离平方）的 AOI 视距内。
+in_aoi(cx: i64, cy: i64, x: i64, y: i64, radius: i64): bool ->
+    dx = x - cx,
+    dy = y - cy,
+    (dx * dx + dy * dy) <= (radius * radius).
+
+actor ZoneShard {
+    state {
+        zone_id: String = "zone-01",
+        ticks: i64 = 0,
+        broadcasts: i64 = 0
+    }
+
+    on StepAoi(cx: i64, cy: i64, radius: i64) -> Result<{i64, u64}, String> {
+        tbl = ets:new_set("u64,i64,i64", 1)?;
+        // 校验 3 个实体的 AOI 视距：101、102 在附近，103 在远端
+        visible: i64 = 0;
+        if in_aoi(cx, cy, 12, 14, radius) -> visible = visible + 1; _ -> visible = visible end;
+        if in_aoi(cx, cy, 18, 10, radius) -> visible = visible + 1; _ -> visible = visible end;
+        if in_aoi(cx, cy, 200, 200, radius) -> visible = visible + 1; _ -> visible = visible end;
+        tbl_len = ets:len(tbl)?;
+        _ = ets:close(tbl)?;
+        state.ticks = state.ticks + 1;
+        state.broadcasts = state.broadcasts + visible;
+        return Ok({state.broadcasts, tbl_len});
+    }
+}
+
+async fn run_zone_tick() -> Result<{i64, u64}, String> {
+    shard: ActorRef<ZoneShard> = await spawn(ZoneShard);
+    res = await call(shard, ZoneShard::StepAoi(10, 10, 20));
+    return res;
+}
+
+async main(): Result<String, String> ->
+    _ = os:args(),
+    res = await run_zone_tick(),
+    {broadcasts, _} = res?,
+    Ok("zone=zone-01,aoi_broadcasts=${broadcasts}").
