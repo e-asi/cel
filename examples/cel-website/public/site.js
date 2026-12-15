@@ -1184,6 +1184,69 @@ main(): i64 ->
         const title = t("找不到此页", "Page not found");
         page.innerHTML = `<div class="site-wrap sub-wrap">${crumbs(title)}${pageHead(title, "")}${routeButton("", t("回到首页", "Back to home"), true)}</div>`;
     }
+    const scriptLoads = new Map();
+    function loadScript(src) {
+        let pending = scriptLoads.get(src);
+        if (!pending) {
+            pending = new Promise((resolve, reject) => {
+                const script = document.createElement("script");
+                script.src = src;
+                script.onload = () => resolve();
+                script.onerror = () => {
+                    scriptLoads.delete(src);
+                    reject(new Error(`Failed to load ${src}`));
+                };
+                document.head.appendChild(script);
+            });
+            scriptLoads.set(src, pending);
+        }
+        return pending;
+    }
+    const styleLoads = new Set();
+    function loadStyle(href) {
+        if (styleLoads.has(href))
+            return;
+        styleLoads.add(href);
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = href;
+        document.head.appendChild(link);
+    }
+    async function ensureStdlib() {
+        if (!window.CelStdlib)
+            await loadScript("stdlib-data.js");
+    }
+    async function ensureGuide() {
+        loadStyle("guide.css");
+        if (!window.CelGuide) {
+            await loadScript("guide-data.js");
+            await loadScript("guide-workshop.js");
+            await loadScript("guide.js");
+        }
+    }
+    async function ensureReading() {
+        if (!window.CelReading) {
+            await loadScript("performance-reading.js");
+            await loadScript("reading.js");
+        }
+    }
+    function updateTitle(section) {
+        const title = page.querySelector("h1")?.textContent?.trim();
+        document.title = section && title ? `${title} · Cel` : t("Cel 编程语言", "The Cel Programming Language");
+    }
+    function runLazy(version, section, loader, onReady) {
+        page.innerHTML = `<div class="site-wrap sub-wrap"><p class="api-empty">${t("正在加载页面内容…", "Loading page…")}</p></div>`;
+        void loader().then(() => {
+            if (version !== navigationVersion)
+                return;
+            onReady();
+            updateTitle(section);
+        }).catch(() => {
+            if (version !== navigationVersion)
+                return;
+            page.innerHTML = `<div class="site-wrap sub-wrap"><p class="api-empty">${t("页面脚本加载失败，请刷新重试。", "Failed to load page script. Please refresh.")}</p></div>`;
+        });
+    }
     function render() {
         const version = ++navigationVersion;
         const oldPath = path;
@@ -1221,28 +1284,47 @@ main(): i64 ->
         shell.classList.toggle("reading-view", section === "docs" && part === "read");
         if (!section)
             home();
-        else if (section === "learn" && window.CelGuide)
-            window.CelGuide.render({ lang, path, root: page });
-        else if (section === "docs" && part === "read" && rest.length === 1 && rest[0])
-            void reader(rest[0], new URLSearchParams(query).get("section"), previousSection, version);
+        else if (section === "learn") {
+            if (window.CelGuide)
+                window.CelGuide.render({ lang, path, root: page });
+            else
+                runLazy(version, section, ensureGuide, () => window.CelGuide?.render({ lang, path, root: page }));
+        }
+        else if (section === "docs" && part === "read" && rest.length === 1 && rest[0]) {
+            if (window.CelReading)
+                void reader(rest[0], new URLSearchParams(query).get("section"), previousSection, version);
+            else
+                runLazy(version, section, ensureReading, () => void reader(rest[0], new URLSearchParams(query).get("section"), previousSection, version));
+        }
         else if (rest.length)
             missing();
         else if (section === "start" && !part)
             start(new URLSearchParams(query).get("step"));
-        else if (section === "docs" && !part)
-            docsHub();
-        else if (section === "docs" && (part === "guides" || part === "design" || part === "performance"))
-            curated(part);
+        else if (section === "docs" && !part) {
+            if (window.CelReading)
+                docsHub();
+            else
+                runLazy(version, section, ensureReading, () => docsHub());
+        }
+        else if (section === "docs" && (part === "guides" || part === "design" || part === "performance")) {
+            if (window.CelReading)
+                curated(part);
+            else
+                runLazy(version, section, ensureReading, () => curated(part));
+        }
         else if (section === "docs")
             docs(part, new URLSearchParams(query));
-        else if (section === "stdlib")
-            library(part, query);
+        else if (section === "stdlib") {
+            if (window.CelStdlib)
+                library(part, query);
+            else
+                runLazy(version, section, ensureStdlib, () => library(part, query));
+        }
         else if (section === "examples" && !part)
             examples(new URLSearchParams(query).get("topic"));
         else
             missing();
-        const title = page.querySelector("h1")?.textContent?.trim();
-        document.title = section && title ? `${title} · Cel` : t("Cel 编程语言", "The Cel Programming Language");
+        updateTitle(section);
         document.querySelector('meta[name="description"]').content = t("Cel 编程语言的学习指南、语言参考、标准库与在线代码编辑器。", "The Cel language guide, documentation, standard library, and online code editor.");
         window.CelEditor?.setLanguage(lang);
         if (mounted) {
