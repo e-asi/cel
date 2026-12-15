@@ -39,6 +39,37 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
         let raw = &source[tok.span.clone()];
         let next_adj = tokens.get(idx + 1).filter(|n| n.kind != Kind::Eof && n.span.start == tok.span.end);
         let next_raw = next_adj.map(|n| &source[n.span.clone()]);
+        if style == Style::Erlang
+            && raw == "module"
+            && tokens.get(idx + 1).is_some_and(|t| matches!(t.kind, Kind::Ident(_)))
+            && tokens
+                .get(idx + 2)
+                .is_some_and(|t| t.kind != Kind::Eof && &source[t.span.clone()] == ";")
+        {
+            let ident_tok = &tokens[idx + 1];
+            let semi_tok = &tokens[idx + 2];
+            rewritten.push_str(&source[tok.span.start..semi_tok.span.start]);
+            rewritten.push('.');
+            edits += 1;
+            cursor = semi_tok.span.end;
+            let _ = ident_tok;
+            idx += 3;
+            continue;
+        }
+        if style == Style::Erlang
+            && raw == "export_all"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.kind != Kind::Eof && &source[t.span.clone()] == ";")
+        {
+            let semi_tok = &tokens[idx + 1];
+            rewritten.push_str(&source[tok.span.start..semi_tok.span.start]);
+            rewritten.push('.');
+            edits += 1;
+            cursor = semi_tok.span.end;
+            idx += 2;
+            continue;
+        }
         if style == Style::Erlang && raw == "&" && next_raw == Some("&") {
             rewritten.push_str("andalso");
             edits += 1;

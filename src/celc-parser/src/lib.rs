@@ -28,6 +28,7 @@ struct ClauseHeadPattern{
 }
 mod syntax_sugar;
 pub mod formatter;
+pub mod legacy_lint;
 pub use celc_lexer::MAX_ATOM_BYTES;
 pub const TUPLE_TYPE: &str = "__cel_tuple";
 pub const FIELD_INDEX_MARKER: &str = "__cel_field_index";
@@ -311,12 +312,12 @@ pub fn starts_type_alias(tokens:&[Token])->bool{
 }
 enum BlockTail{Discard,Value,Return}
 pub const CODE_CHANGE_STATE: &str = "__cel_shell_migration_next";
-/// The older return annotation used the arrow before the return type.
+/// Detect block-style `-> ReturnType { ... }` or `-> ReturnType where ...` arrow tails.
 pub fn legacy_arrow_tail(tokens:&[Token])->bool{
  let Some(eof)=tokens.last()else{return false;};
  let mut lookahead=Parser::new(tokens.iter().take(512).cloned().chain(std::iter::once(eof.clone())).collect());
  if lookahead.ty().is_err(){return false;}
- if lookahead.at("begin")||lookahead.at("where"){return true;}
+ if lookahead.at("where"){return true;}
  if !lookahead.at("{"){return false;}
  // Distinguish struct literals (`Point { x: 1 }`, `Point { ..base }`, `Point {} end`)
  // from legacy `-> ReturnType { body }` blocks (which may start with `x: Type = expr;`).

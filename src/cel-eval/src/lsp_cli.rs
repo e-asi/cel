@@ -895,7 +895,7 @@ impl ServerState {
     fn build_diagnostics_notification(&self, uri: &str, source: &str) -> Value {
         let path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from("buffer.cer"));
         let line_index = LineIndex::new(source);
-        let diagnostics: Vec<Value> = match celc_parser::parse_module_file(source, &path) {
+        let mut diagnostics: Vec<Value> = match celc_parser::parse_module_file(source, &path) {
             Err(errs) => errs
                 .into_iter()
                 .map(|d| {
@@ -960,6 +960,15 @@ impl ServerState {
                 }
             }
         };
+        for w in celc_parser::legacy_lint::lint_legacy_syntax(source) {
+            diagnostics.push(json!({
+                "range": span_to_range(source, w.span.start, w.span.end),
+                "severity": 2,
+                "code": w.code,
+                "source": "cel-lint",
+                "message": w.message
+            }));
+        }
         json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",

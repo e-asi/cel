@@ -56,6 +56,18 @@ jobs:
       - name: Actor counter demo
         run: cargo run -q -p actor-counter
 
+      - name: Compatibility golden samples gate (S2-#43)
+        run: |
+          cargo test -p cel-arb --test compat_golden --locked
+          cargo test -p cel-distributed --lib --locked -- compat_golden
+          cargo test -p celc-project --lib --locked -- compat_golden
+
+      - name: Starters & TextMate grammar sync gate
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p cel --locked
+          python3 tests/integration/starters.py --cel target/debug/cel --check-grammar
+
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
