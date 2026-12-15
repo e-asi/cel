@@ -60,7 +60,7 @@ pub(super) fn scan_macro_module_refs(source: &str) -> Vec<String> {
                 while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                     j += 1;
                 }
-                if j < bytes.len() && bytes[j] == b':' && bytes.get(j + 1) != Some(&b':') {
+                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b':') {
                     let mod_name = &source[start..j];
                     if seen.insert(mod_name.to_owned()) {
                         out.push(mod_name.to_owned());
