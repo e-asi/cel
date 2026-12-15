@@ -5,7 +5,7 @@
 | 职责 | 入口 |
 | --- | --- |
 | 命令行与源码执行 | [cel-cli](cel-cli/)（统一主入口）、[cel-eval](cel-eval/)、[celc-cli](celc-cli/)（底层调试兼容） |
-| 编译器 | [lexer](celc-lexer/)、[parser](celc-parser/)、[HIR](celc-hir/)、[MIR](celc-mir/)、[多文件项目与打包](celc-project/)、[LLVM](celc-llvm/) |
+| 编译器 | [lexer](celc-lexer/)、[parser](celc-parser/)、[HIR](celc-hir/)、[MIR](celc-mir/)、[多文件项目与打包](celc-project/) |
 | VM、JIT、Actor 和调度 | [cel-nested-vm](cel-nested-vm/)（Tier 0 + Tier 1 Cranelift JIT）、[cel-runtime](cel-runtime/)、[cel-scheduler](cel-scheduler/)、[cel-mailbox](cel-mailbox/)、[cel-supervisor](cel-supervisor/) |
 | 系统能力与节点通信 | [cel-io](cel-io/)、[cel-net](cel-net/)、[cel-tls](cel-tls/)、[cel-distributed](cel-distributed/)、[cel-noded](cel-noded/) |
 | 原生 ABI、NIF、加载和热更新 | [cel-abi](cel-abi/)、[cel-nif](cel-nif/)、[cel-value-runtime](cel-value-runtime/)、[cel-loader](cel-loader/)、[cel-upgrade](cel-upgrade/)、[cel-release](cel-release/) |

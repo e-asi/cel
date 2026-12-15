@@ -7,7 +7,7 @@ Cel 语言将 Erlang 风格的模式匹配（`case ... of`、多子句函数、`
 1. **前端语法与结构降级（`celc-parser`）**：将列表、元组、结构体记录、Map、枚举变体、整数范围、二进制段、重复绑定变量、`when` 守卫以及多子句函数统一解析为内部模式 IR（`CasePattern` / `ListElement` / `FunctionRow`），在前端完成可达性与静态穷尽性检查后，降级为仅包含基础 `Pattern`（字面量、浅层 `Variant`、`Wildcard`）的 `Expr::Case` / `Statement::Match` 与内置协议调用（`__cel_list_pattern_*`）。
 2. **选择器推导与记录定型（`celc-parser`）**：在模块链接和泛型特化之前，通过 `receive_selectors` 静态推导 `receive ref of ...` 省略的回复选择器，并通过 `record_lowering` 完成结构体默认字段补全与记录更新展开。
 3. **类型化序列特化与常量表提取（`celc-mir`）**：在类型化降级阶段，`sequence_patterns` 根据具体容器类型（`List<T>` / `Array` / `Vec` / `Slice`）将序列协议重写为直接 `Cons`/`Empty` 拆解或索引操作；在 MIR 构建阶段（`nested.rs` / `const_table.rs`），对大规模纯常量 `case` 或单列多子句函数执行 **Tier A 常量查找表（O(1)）** 与 **Tier B 整数二分查找树（O(log N)）** 优化。
-4. **跨挂起点匹配与原生代码生成（`celc-async-mir` / `celc-llvm`）**：当 `match` 位于 `async` 状态机边界时，`control_match` 将各分支的活跃输入打包为受检的 tagged packet；在 LLVM 后端，`const_tables.rs` 将 `ConstTable` 物化为只读全局常量数组与无锁查找函数。
+4. **跨挂起点匹配与常量表执行（`celc-async-mir` / `cel-nested-vm`）**：当 `match` 位于 `async` 状态机边界时，`control_match` 将各分支的活跃输入打包为受检的 tagged packet；运行时与 Cranelift JIT 直接消费只读 `ConstTable` 实现 O(1) 查找。
 
 ---
 
@@ -36,7 +36,7 @@ flowchart TD
     I -->|"是 (Tier A: >=8 项且结果可移植)"| J1["ConstTable: Dense 数组 / SparseInt / Atoms 哈希表"]
     I -->|"否, 但整数臂 >=8 (Tier B)"| J2["emit_int_bst: 平衡整数二分查找树"]
     I -->|"其他"| J3["常规 CFG 分支链"]
-    J1 --> K["celc-llvm: const_tables::emit 生成只读全局表与 .lookup"]
+    J1 --> K["cel-nested-vm: Cranelift JIT / VM 直接查只读 ConstTable"]
     H --> L["celc-async-mir: control_match 生成跨挂起点 tagged packet"]
 ```
 
@@ -140,7 +140,7 @@ flowchart TD
 | 二进制模式（`BinaryCoverage`） | 追踪精确字节长度集合 `exact` 与无约束尾段覆盖起点 `from`，连续收缩 `from`；当 `from == Some(0)` 时判定穷尽（例如 `<<>>` 与 `<<_, _/binary>>` 组合）。 |
 | MIR 兜底检查（`nested.rs`） | 对最终基础 `Match` 校验 `Bool`（真假全覆盖）与 `Enum`（全变体覆盖）；非穷尽且无 `_` 报 `nonexhaustive nested match requires final wildcard`，已穷尽又带 `_` 报 `unreachable nested wildcard after exhaustive match`。 |
 
-### 3.3 常量表提取优化与分级回退（`celc-mir/src/nested.rs` & `const_table.rs` & `celc-llvm/src/const_tables.rs`）
+### 3.3 常量表提取优化与分级回退（`celc-mir/src/nested.rs` & `const_table.rs`）
 
 当 MIR 降低 `Match` 时，按三级策略决定分发实现：
 
@@ -168,7 +168,7 @@ flowchart LR
      - Atom 键在编译期通过 `AtomId::try_intern` 驻留后存入 `Storage::Atoms`；运行时按文本查表时 `AtomId::existing` 不会为未命中键分配新 Atom。
    - **MIR 形态**：整个 `match` 被折叠为**单个基本块 + 单条 `Op::Call { name: "__cel_const_table_<id>", args: [source] }`**，彻底消除数十万分支带来的 CFG/Phi 节点爆炸。
 
-2. **Tier A 的 LLVM AOT 物化（`celc-llvm/src/const_tables.rs`）**
+2. **Tier A 的运行时与 JIT 物化（历史 LLVM AOT 后端已移除）**
    - 不依赖运行时进程注册表，将表直接编译为 LLVM IR 私有只读常量数组与 `define private i64 @.<name>.lookup(...)`：
      - **Dense 表**：生成 `@.<name>.rows` 数组，`lookup` 计算 `%idx = sub i64 %key, min`，无符号比较 `icmp ult %idx, len` 后直接 load 行号（`0` 代表默认行）。
      - **SparseInt / Atoms 表**：离线构建开放寻址线性探测哈希表（初始容量为 `next_power_of_two(max(2, 2 * len))`，单键最大探测步数 `64`，冲突超限则容量翻倍，上限 `8_388_608` 槽）。整数使用 64 位 SplitMix 风格混合 `HASH_MULT = 0xff51afd7ed558ccd`；Atom 先在 IR 循环中计算 FNV-1a 64 位哈希（`FNV_OFFSET = 14695981039346656037`, `FNV_PRIME = 10995981039346656037` -> 源码实际 `FNV_PRIME = 1099511628211`），命中哈希槽后再校验字节长度并调用 `@memcmp` 确认字节完全一致。
@@ -246,5 +246,4 @@ flowchart LR
 | 序列模式 MIR 特化 | [sequence_patterns.rs](../../src/celc-mir/src/sequence_patterns.rs) | `DIRECT_LIST_LIMIT`、`try_direct_list_uncons_case/stmt`、`sequence_coverage` |
 | 常量表数据结构与注册表 | [const_table.rs](../../src/celc-mir/src/const_table.rs) | `ConstTable`、`Storage::{Dense, SparseInt, Atoms}`、`FastHasher`、弱引用全局表 |
 | MIR 分支与常量表提取 | [nested.rs](../../src/celc-mir/src/nested.rs) | Tier A `ConstTable` 提取与 Tier B `emit_int_bst`（`L2080-L2170`） |
-| LLVM 只读常量表生成 | [const_tables.rs](../../src/celc-llvm/src/const_tables.rs) | 开放寻址哈希构建、FNV-1a Atom 查找、`.lookup` 与 `.values` IR 生成 |
 | 异步状态机匹配打包 | [control_match.rs](../../src/celc-async-mir/src/control_match.rs) | 跨挂起点 `packet` 枚举构造与 `verify` 签名校验 |

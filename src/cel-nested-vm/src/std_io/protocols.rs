@@ -515,6 +515,10 @@ impl Drop for Driver {
     }
 }
 
+/// Process-wide shared Tokio runtime for protocol I/O drivers.
+/// Only the first caller's `workers` count configures the pool size; subsequent
+/// `Driver` instances in the same process reuse that runtime rather than spawning
+/// duplicate Tokio worker pools.
 fn shared_protocol_runtime(workers: usize) -> Result<&'static tokio::runtime::Runtime, String> {
     static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();

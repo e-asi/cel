@@ -602,27 +602,6 @@ impl Machine{
   }
   Ok(None)
  }
- pub(crate) fn step_pinned(&mut self,function:&Arc<Function>)->Result<Option<Completed>,Fault>{
-  if !Arc::ptr_eq(function,&self.function){return Err(invalid("instruction pin differs from active function"));}
-  if !self.cursor.entered{self.enter()?;return Ok(None);}
-  // Pin immutable code while registers/call frames change. Borrowing the Op
-  // avoids cloning its variadic operands, names and aggregate constants at
-  // every interpreter step (the operation still owns any result copies).
-  let block=function.blocks.get(self.cursor.block).ok_or_else(||invalid("unknown call block"))?;
-  if let Some(operation)=block.operations.get(self.cursor.next_op){
-   match operation{
-    Op::Call{dest,name,args}=>self.begin_call(name,args,Some(*dest))?,
-    Op::CallUnit{name,args}=>self.begin_call(name,args,None)?,
-    Op::Record{dest,fields} if !self.function.recoverable&&self.cursor.next_op+1==block.operations.len()
-     &&matches!(block.exit,Some(nested::Exit::Return(ret)) if ret==*dest)=>{self.record_return(*dest,fields)?;self.cursor.next_op+=1;},
-    other=>{let moved=self.vectors.as_ref().is_some_and(|v|v.moves_update_source(self.cursor.block,self.cursor.next_op));self.operation_moving(other,moved)?;self.cursor.next_op+=1;},
-   }
-   Ok(None)
-  }else{
-   let exit=block.exit.as_ref().ok_or_else(||invalid("unterminated call block"))?;
-   self.exit(exit)
-  }
- }
 }
 
 #[cfg(test)]

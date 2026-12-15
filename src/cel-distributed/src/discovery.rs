@@ -8,14 +8,14 @@
 use crate::cookie::Cookie;
 use crate::node::{NodeIdentity, NodeName};
 use crate::NodeId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_DISCOVERY_PORT: u16 = 45_369;
 pub const MAX_NAME_BYTES: usize = crate::node::MAX_NODE_NAME_BYTES;
@@ -29,9 +29,13 @@ const LOOKUP: u8 = 2;
 const LIST: u8 = 3;
 const RESPONSE: u8 = 0x80;
 const FLAG_AUTH_HMAC: u8 = 0x01;
+const AUTH_TIMESTAMP_BYTES: usize = 8;
 const AUTH_NONCE_BYTES: usize = 16;
 const AUTH_TAG_BYTES: usize = 32;
-const AUTH_TRAILER_BYTES: usize = AUTH_NONCE_BYTES + AUTH_TAG_BYTES;
+const AUTH_TRAILER_BYTES: usize = AUTH_TIMESTAMP_BYTES + AUTH_NONCE_BYTES + AUTH_TAG_BYTES;
+const AUTH_MAX_CLOCK_SKEW_MS: u64 = 30_000;
+const AUTH_REPLAY_RETENTION: Duration = Duration::from_secs(60);
+const AUTH_MAX_REPLAY_ENTRIES: usize = 8_192;
 const AUTH_DOMAIN: &[u8] = b"cel-discovery-v1\0";
 const HEADER_SIZE: usize = 16;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -179,8 +183,42 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+struct ReplayCache {
+    seen: HashMap<[u8; AUTH_NONCE_BYTES], Instant>,
+    order: VecDeque<([u8; AUTH_NONCE_BYTES], Instant)>,
+}
+impl ReplayCache {
+    fn new() -> Self {
+        Self { seen: HashMap::new(), order: VecDeque::new() }
+    }
+    fn check_and_record(&mut self, nonce: [u8; AUTH_NONCE_BYTES], now: Instant) -> bool {
+        while let Some((old_nonce, recorded_at)) = self.order.front().copied() {
+            if now.saturating_duration_since(recorded_at) <= AUTH_REPLAY_RETENTION {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&old_nonce).copied() == Some(recorded_at) {
+                self.seen.remove(&old_nonce);
+            }
+        }
+        if self.seen.contains_key(&nonce) {
+            return false;
+        }
+        if self.seen.len() >= AUTH_MAX_REPLAY_ENTRIES {
+            if let Some((evicted, recorded_at)) = self.order.pop_front() {
+                if self.seen.get(&evicted).copied() == Some(recorded_at) {
+                    self.seen.remove(&evicted);
+                }
+            }
+        }
+        self.seen.insert(nonce, now);
+        self.order.push_back((nonce, now));
+        true
+    }
+}
 struct Registry {
     state: Mutex<RegistryState>,
+    replay: Mutex<ReplayCache>,
     limit: usize,
 }
 struct RegistryState {
@@ -279,6 +317,7 @@ impl DiscoveryServer {
             listener,
             registry: Arc::new(Registry {
                 state: Mutex::new(RegistryState { next_generation: 1, entries: BTreeMap::new() }),
+                replay: Mutex::new(ReplayCache::new()),
                 limit: config.max_registrations,
             }),
             config,
@@ -346,7 +385,7 @@ fn serve_connection(
     cookie: Option<&Cookie>,
 ) -> Result<(), Error> {
     let (operation, flags, raw_payload) = read_frame(&mut stream)?;
-    let payload = match verify_request_auth(operation, flags, &raw_payload, cookie) {
+    let payload = match verify_request_auth(operation, flags, &raw_payload, cookie, &registry.replay) {
         Ok(body) => body,
         Err(status) => return respond(&mut stream, operation, Err(status)),
     };
@@ -586,15 +625,23 @@ fn decode_response((operation, _flags, payload): (u8, u8, Vec<u8>), expected: u8
     };
     Err(Error::Remote(status))
 }
-fn auth_message(operation: u8, body: &[u8], nonce: &[u8; AUTH_NONCE_BYTES]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(1 + body.len() + AUTH_NONCE_BYTES);
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+fn auth_message(
+    operation: u8, body: &[u8], timestamp_ms: &[u8; AUTH_TIMESTAMP_BYTES], nonce: &[u8; AUTH_NONCE_BYTES],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(1 + body.len() + AUTH_TIMESTAMP_BYTES + AUTH_NONCE_BYTES);
     msg.push(operation);
     msg.extend_from_slice(body);
+    msg.extend_from_slice(timestamp_ms);
     msg.extend_from_slice(nonce);
     msg
 }
 fn verify_request_auth<'a>(
-    operation: u8, flags: u8, payload: &'a [u8], cookie: Option<&Cookie>,
+    operation: u8, flags: u8, payload: &'a [u8], cookie: Option<&Cookie>, replay: &Mutex<ReplayCache>,
 ) -> Result<&'a [u8], Status> {
     let has_hmac = (flags & FLAG_AUTH_HMAC) != 0;
     if (flags & !FLAG_AUTH_HMAC) != 0 {
@@ -607,15 +654,25 @@ fn verify_request_auth<'a>(
             }
             let split = payload.len() - AUTH_TRAILER_BYTES;
             let body = &payload[..split];
-            let nonce: [u8; AUTH_NONCE_BYTES] = payload[split..split + AUTH_NONCE_BYTES]
+            let ts_end = split + AUTH_TIMESTAMP_BYTES;
+            let nonce_end = ts_end + AUTH_NONCE_BYTES;
+            let ts_bytes: [u8; AUTH_TIMESTAMP_BYTES] = payload[split..ts_end]
                 .try_into().map_err(|_| Status::Unauthorized)?;
-            let tag: [u8; AUTH_TAG_BYTES] = payload[split + AUTH_NONCE_BYTES..]
+            let nonce: [u8; AUTH_NONCE_BYTES] = payload[ts_end..nonce_end]
                 .try_into().map_err(|_| Status::Unauthorized)?;
-            if cookie.matches(AUTH_DOMAIN, &auth_message(operation, body, &nonce), &tag) {
-                Ok(body)
-            } else {
-                Err(Status::Unauthorized)
+            let tag: [u8; AUTH_TAG_BYTES] = payload[nonce_end..]
+                .try_into().map_err(|_| Status::Unauthorized)?;
+            if !cookie.matches(AUTH_DOMAIN, &auth_message(operation, body, &ts_bytes, &nonce), &tag) {
+                return Err(Status::Unauthorized);
             }
+            let ts_ms = u64::from_be_bytes(ts_bytes);
+            if now_unix_ms().abs_diff(ts_ms) > AUTH_MAX_CLOCK_SKEW_MS {
+                return Err(Status::Unauthorized);
+            }
+            if !locked(replay).check_and_record(nonce, Instant::now()) {
+                return Err(Status::Unauthorized);
+            }
+            Ok(body)
         }
         (Some(_), false) => Err(Status::Unauthorized),
         (None, true) => {
@@ -631,11 +688,13 @@ fn write_request_before(
     stream: &mut TcpStream, operation: u8, body: &[u8], cookie: Option<&Cookie>, deadline: Instant,
 ) -> Result<(), Error> {
     if let Some(cookie) = cookie {
+        let ts_bytes = now_unix_ms().to_be_bytes();
         let mut nonce = [0u8; AUTH_NONCE_BYTES];
         getrandom::fill(&mut nonce).map_err(|_| Error::Protocol("random nonce generation failed"))?;
-        let tag = cookie.sign(AUTH_DOMAIN, &auth_message(operation, body, &nonce));
+        let tag = cookie.sign(AUTH_DOMAIN, &auth_message(operation, body, &ts_bytes, &nonce));
         let mut signed = Vec::with_capacity(body.len() + AUTH_TRAILER_BYTES);
         signed.extend_from_slice(body);
+        signed.extend_from_slice(&ts_bytes);
         signed.extend_from_slice(&nonce);
         signed.extend_from_slice(&tag);
         write_frame_with_flags_before(stream, operation, FLAG_AUTH_HMAC, &signed, deadline)
@@ -863,5 +922,36 @@ mod auth_tests {
         assert!(client.lookup(&id.name).unwrap().is_some());
         assert_eq!(client.list(10).unwrap().len(), 1);
         reg.close().unwrap();
+    }
+
+    #[test]
+    fn discovery_cookie_rejects_replayed_and_expired_signed_frames() {
+        let cookie = Cookie::new(b"discovery-replay-secret-2026").unwrap();
+        let replay = Mutex::new(ReplayCache::new());
+        let body = b"";
+        let now_ts = now_unix_ms().to_be_bytes();
+        let nonce = [0x42u8; AUTH_NONCE_BYTES];
+        let tag = cookie.sign(AUTH_DOMAIN, &auth_message(LIST, body, &now_ts, &nonce));
+        let mut signed = Vec::new();
+        signed.extend_from_slice(body);
+        signed.extend_from_slice(&now_ts);
+        signed.extend_from_slice(&nonce);
+        signed.extend_from_slice(&tag);
+
+        // First delivery succeeds.
+        assert_eq!(verify_request_auth(LIST, FLAG_AUTH_HMAC, &signed, Some(&cookie), &replay), Ok(&[][..]));
+        // Exact replay is rejected.
+        assert_eq!(verify_request_auth(LIST, FLAG_AUTH_HMAC, &signed, Some(&cookie), &replay), Err(Status::Unauthorized));
+
+        // Expired timestamp (> 30s old) with a fresh nonce is rejected.
+        let stale_ts = now_unix_ms().saturating_sub(AUTH_MAX_CLOCK_SKEW_MS + 5_000).to_be_bytes();
+        let nonce2 = [0x99u8; AUTH_NONCE_BYTES];
+        let tag2 = cookie.sign(AUTH_DOMAIN, &auth_message(LIST, body, &stale_ts, &nonce2));
+        let mut stale = Vec::new();
+        stale.extend_from_slice(body);
+        stale.extend_from_slice(&stale_ts);
+        stale.extend_from_slice(&nonce2);
+        stale.extend_from_slice(&tag2);
+        assert_eq!(verify_request_auth(LIST, FLAG_AUTH_HMAC, &stale, Some(&cookie), &replay), Err(Status::Unauthorized));
     }
 }

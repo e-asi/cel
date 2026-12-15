@@ -29,16 +29,34 @@ enum ControlCommand {
 #[derive(Clone)]
 pub struct NodeControl{shared:Arc<Shared>,controls:SyncSender<ControlCommand>}
 impl NodeControl{
- pub fn connect_peer(&self,peer:&NodeName,timeout:Duration)->Result<bool,String>{
+ pub fn start_connect_peer(&self,peer:&NodeName,timeout:Duration)->Result<Receiver<Result<bool,String>>,String>{
   let (reply,rx)=mpsc::sync_channel(1);
-  self.controls.send(ControlCommand::Connect{peer:peer.clone(),timeout,reply}).map_err(|_|"node maintenance has stopped")?;
-  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+  match self.controls.try_send(ControlCommand::Connect{peer:peer.clone(),timeout,reply}){
+   Ok(())=>{
+    {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+    Ok(rx)
+   }
+   Err(mpsc::TrySendError::Full(_))=>Err("node control queue is full".into()),
+   Err(mpsc::TrySendError::Disconnected(_))=>Err("node maintenance has stopped".into()),
+  }
+ }
+ pub fn start_disconnect_peer(&self,peer:&NodeName)->Result<Receiver<Result<bool,String>>,String>{
+  let (reply,rx)=mpsc::sync_channel(1);
+  match self.controls.try_send(ControlCommand::Disconnect{peer:peer.clone(),reply}){
+   Ok(())=>{
+    {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+    Ok(rx)
+   }
+   Err(mpsc::TrySendError::Full(_))=>Err("node control queue is full".into()),
+   Err(mpsc::TrySendError::Disconnected(_))=>Err("node maintenance has stopped".into()),
+  }
+ }
+ pub fn connect_peer(&self,peer:&NodeName,timeout:Duration)->Result<bool,String>{
+  let rx=self.start_connect_peer(peer,timeout)?;
   rx.recv().map_err(|_|"node maintenance has stopped".to_string())?
  }
  pub fn disconnect_peer(&self,peer:&NodeName)->Result<bool,String>{
-  let (reply,rx)=mpsc::sync_channel(1);
-  self.controls.send(ControlCommand::Disconnect{peer:peer.clone(),reply}).map_err(|_|"node maintenance has stopped")?;
-  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+  let rx=self.start_disconnect_peer(peer)?;
   rx.recv().map_err(|_|"node maintenance has stopped".to_string())?
  }
 }
@@ -113,10 +131,14 @@ fn run(mut manager:NodeManager,handle:rpc::Handle,recovery:DiscoveryRecovery,sha
     }
     ControlCommand::Connect{peer,timeout,reply}=>{
      let res=(||{
+      if shared.stop.load(Ordering::Acquire){return Err("node maintenance is stopping".into());}
       if let Some(info)=handle.peer_info(&peer){
        if info.connected{return Ok(true);}
       }
-      let deadline=Instant::now()+timeout;
+      // Cap each maintenance-loop connect attempt so control commands and
+      // graceful shutdown cannot be stalled for an arbitrary caller deadline.
+      let bounded=timeout.min(Duration::from_secs(5));
+      let deadline=Instant::now()+bounded;
       let report=manager.establish_before(&peer,false,deadline);
       for event in report.events{handle.record_connection_failure(event);}
       let node=report.outcome.map_err(|e|e.to_string())?;

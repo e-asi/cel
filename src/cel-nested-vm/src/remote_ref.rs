@@ -4,6 +4,7 @@ use cel_distributed::node::NodeName;
 use celc_actor::nested_contract::TypedReply;
 enum LookupResult{Import,Boolean,Members}
 pub(super) struct Lookup{caller:u64,pub(super) effect:Effect,permit:Permit,pending:rpc::Pending,kind:LookupResult}
+pub(super) struct PendingControl{caller:u64,effect:Effect,permit:Permit,rx:std::sync::mpsc::Receiver<Result<bool,String>>}
 fn timeout(options:&crate::owned_async::Options)->Result<Duration,Fault>{
  let remaining=options.deadline.map_or(Duration::from_secs(30),|at|at.saturating_duration_since(Instant::now())).min(Duration::from_secs(60));
  if remaining<Duration::from_millis(1){Err(Fault::DeadlineExceeded)}else{Ok(remaining)}
@@ -50,23 +51,25 @@ impl State{
      return Ok(());
     }
    };
-   let outcome=if operation.kind==Kind::ConnectNode{
+   if operation.kind==Kind::ConnectNode{
     if let Some(control)=&self.node_control{
      let wait=timeout(&owner.remote_options(job.effect.execution_options())).unwrap_or(Duration::from_secs(5));
-     control.connect_peer(&peer,wait)
-    }else{
-     Err("node control plane is unavailable".into())
+     match control.start_connect_peer(&peer,wait){
+      Ok(rx)=>{self.control_ops.push(PendingControl{caller:job.caller,effect:job.effect,permit:job.permit,rx});return Ok(());}
+      Err(msg)=>{result(job.effect,Some(Value::Err(Box::new(Value::Text(msg)))),job.permit,ready);return Ok(());}
+     }
     }
-   }else if let Some(control)=&self.node_control{
-    control.disconnect_peer(&peer)
-   }else{
-    Ok(remote.disconnect_peer(&peer))
-   };
-   let value=match outcome{
-    Ok(ok)=>Value::Ok(Box::new(Value::Bool(ok))),
-    Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
-   };
-   result(job.effect,Some(value),job.permit,ready);return Ok(());
+    result(job.effect,Some(Value::Err(Box::new(Value::Text("node control plane is unavailable".into())))),job.permit,ready);
+    return Ok(());
+   }
+   if let Some(control)=&self.node_control{
+    match control.start_disconnect_peer(&peer){
+     Ok(rx)=>{self.control_ops.push(PendingControl{caller:job.caller,effect:job.effect,permit:job.permit,rx});return Ok(());}
+     Err(msg)=>{result(job.effect,Some(Value::Err(Box::new(Value::Text(msg)))),job.permit,ready);return Ok(());}
+    }
+   }
+   let ok=remote.disconnect_peer(&peer);
+   result(job.effect,Some(Value::Ok(Box::new(Value::Bool(ok)))),job.permit,ready);return Ok(());
   }
   if operation.kind==Kind::NodeInfo{
    let [Value::Text(name)]=job.effect.request().arguments.as_slice() else{return fail(invalid("node_info requires a node name String"),job)};
@@ -177,6 +180,23 @@ impl State{
    let reply=match found{Ok(value)=>Value::Ok(Box::new(value)),Err(reason)=>Value::Err(Box::new(Value::Text(reason)))};
    result(lookup.effect,Some(reply),lookup.permit,ready);
   }self.lookups=keep;
+  let mut keep_ctrl=Vec::new();
+  for op in std::mem::take(&mut self.control_ops){
+   if !owner.actor_live(op.caller)||!op.effect.is_pending(){continue;}
+   match op.rx.try_recv(){
+    Err(std::sync::mpsc::TryRecvError::Empty)=>{keep_ctrl.push(op);}
+    Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
+     result(op.effect,Some(Value::Err(Box::new(Value::Text("node maintenance has stopped".into())))),op.permit,ready);
+    }
+    Ok(Ok(ok))=>{
+     result(op.effect,Some(Value::Ok(Box::new(Value::Bool(ok)))),op.permit,ready);
+    }
+    Ok(Err(msg))=>{
+     result(op.effect,Some(Value::Err(Box::new(Value::Text(msg)))),op.permit,ready);
+    }
+   }
+  }
+  self.control_ops=keep_ctrl;
  }
  fn import_bindings(&mut self,owner:&Owner,bindings:Vec<rpc::Binding>)->Result<Vec<Value>,String>{
   if let Some(first)=bindings.first(){self.imports.retain(|_,old|old.peer!=first.peer||old.connection_id==first.connection_id);}

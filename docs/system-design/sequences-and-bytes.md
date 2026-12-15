@@ -59,7 +59,6 @@ pub(super) struct JitVec {
 ### 3.3 序列视图复用与容量提示优化
 
 - **序列视图复用（[sequence_views.rs](../../src/cel-nested-vm/src/cranelift_jit/sequence_views.rs)）**：`index_views` 逆向扫描 CFG（带 `budget = 65536` 防极端图退化），若某次 `Op::Index` 的所有到达路径都经过同一条 `Op::Len` 且中间无写副作用（仅允许纯标量运算、Copy 类型索引、`std_list__cons` 或内联标量叶子调用），则直接复用已缓存的 `(ptr, len)` 视图，避免重复加载 `VecHeader`。
-- **LLVM 计数向量容量提示（[counted_vectors.rs](../../src/celc-llvm/src/counted_vectors.rs)）**：在 LLVM 后端，`capacity_hints` 识别经典模式 `v = Vec::new(); i = 0; while i < n { vec:push(v, ...); i += 1 }`（要求 `v` 为私有局部、元素为 Copy 值且容量不可被外部观测），直接为 `Op::VecNew` 注入容量提示 `n`，消除循环中的多次倍增重分配。
 - **循环融合与私有 Vec 重置**：在 MIR 的 [simplify_cfg.rs](../../src/celc-mir/src/simplify_cfg.rs) 与 [private_vec.rs](../../src/celc-mir/src/vector_liveness/private_vec.rs) 中，对不逃逸的局部中间向量可执行生产-消费循环融合与缓冲复用。
 
 ---
@@ -138,6 +137,5 @@ flowchart TD
 | 私有 Vec 重置分析 | [private_vec.rs](../../src/celc-mir/src/vector_liveness/private_vec.rs) | 局部私有 Vec 缓冲复用分析 |
 | JIT Vec Arena 运行时 | [cranelift_jit/vec.rs](../../src/cel-nested-vm/src/cranelift_jit/vec.rs) | `JitVec`、`VecHeader`、`SavedSlots` 与容量同步 |
 | JIT 序列视图复用 | [sequence_views.rs](../../src/cel-nested-vm/src/cranelift_jit/sequence_views.rs) | `index_views` 只读区段 `(ptr, len)` 缓存复用 |
-| LLVM 计数向量提示 | [counted_vectors.rs](../../src/celc-llvm/src/counted_vectors.rs) | `capacity_hints` 识别定长 push 循环预分配 |
 | JIT Text / String 运行时 | [cranelift_jit/text.rs](../../src/cel-nested-vm/src/cranelift_jit/text.rs) | `CONST_TEXT_TAG` / `BORROWED_TEXT_TAG`、`text_fast_*` 缓存 |
 | JIT Binary 运行时 | [cranelift_jit/binary.rs](../../src/cel-nested-vm/src/cranelift_jit/binary.rs) | `CowBinary` 五态布局、`SharedBytes` 尾部追加与 `PinnedSlice` |

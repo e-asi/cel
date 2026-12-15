@@ -1,13 +1,13 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 try {
-    # Manual compiler gate. This checks Rust and textual LLVM emission;
-    # it does not invoke clang or claim native execution/VM acceptance.
+    # Manual compiler gate. This checks Rust compiler crates and textual MIR emission;
+    # it does not claim full VM execution acceptance.
     $packages = @(
         'celc', 'celc-lexer', 'celc-parser', 'celc-hir',
         'celc-effects', 'celc-ownership', 'celc-project',
-        'celc-mir', 'celc-llvm', 'celc-continuation',
-        'celc-async-mir', 'celc-async-llvm', 'celc-native-async',
+        'celc-mir', 'celc-continuation',
+        'celc-async-mir',
         'celc-actor', 'celc-compat', 'celc-packager'
     )
     $testArgs = @('test', '--locked', '--no-fail-fast')
@@ -30,15 +30,15 @@ try {
         examples/hello, examples/generic-scalar -Filter '*.cer' -File |
         Sort-Object FullName)
     foreach ($source in $sources) {
-        $name = $source.Directory.Name + '-' + $source.BaseName + '.ll'
-        & $compiler emit-llvm $source.FullName (Join-Path $output $name)
-        if ($LASTEXITCODE -ne 0) { throw "LLVM emission failed: $($source.FullName)" }
+        $name = $source.Directory.Name + '-' + $source.BaseName + '.mir'
+        & $compiler emit-mir $source.FullName (Join-Path $output $name)
+        if ($LASTEXITCODE -ne 0) { throw "MIR emission failed: $($source.FullName)" }
     }
     foreach ($project in @('module-project', 'tagged-project', 'mixed-project')) {
-        & $compiler emit-project-llvm (Join-Path examples $project) app.main (Join-Path $output "$project.ll")
-        if ($LASTEXITCODE -ne 0) { throw "Project LLVM emission failed: $project" }
+        & $compiler emit-project-mir (Join-Path examples $project) app.main (Join-Path $output "$project.mir")
+        if ($LASTEXITCODE -ne 0) { throw "Project MIR emission failed: $project" }
     }
-    Write-Output "Compiler smoke passed: $($sources.Count) sources and 3 module projects; IR in $output"
+    Write-Output "Compiler smoke passed: $($sources.Count) sources and 3 module projects; MIR in $output"
 }
 finally {
     Pop-Location

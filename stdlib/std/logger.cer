@@ -141,38 +141,63 @@ error(min_level: u64, tag: String, msg: String): bool ->
 
 /// 以 debug 级别记录格式化消息，受全局阈值（`set_level` / `CEL_LOG_LEVEL`）过滤，自动追加换行。
 debug<A>(pattern: String, args: A): bool ->
-    log(global_level(), level_debug(), "", io_lib:format(pattern, args)).
+    min_level = global_level(),
+    if !should_log(min_level, level_debug()) -> return false; end,
+    log(min_level, level_debug(), "", io_lib:format(pattern, args)).
 
 /// 以 info 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 info<A>(pattern: String, args: A): bool ->
-    log(global_level(), level_info(), "", io_lib:format(pattern, args)).
+    min_level = global_level(),
+    if !should_log(min_level, level_info()) -> return false; end,
+    log(min_level, level_info(), "", io_lib:format(pattern, args)).
 
 /// 以 notice 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 notice<A>(pattern: String, args: A): bool ->
-    log(global_level(), level_notice(), "", io_lib:format(pattern, args)).
+    min_level = global_level(),
+    if !should_log(min_level, level_notice()) -> return false; end,
+    log(min_level, level_notice(), "", io_lib:format(pattern, args)).
 
 /// 以 warning 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 warning<A>(pattern: String, args: A): bool ->
-    log(global_level(), level_warning(), "", io_lib:format(pattern, args)).
+    min_level = global_level(),
+    if !should_log(min_level, level_warning()) -> return false; end,
+    log(min_level, level_warning(), "", io_lib:format(pattern, args)).
 
 /// 以 error 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 error<A>(pattern: String, args: A): bool ->
-    log(global_level(), level_error(), "", io_lib:format(pattern, args)).
+    min_level = global_level(),
+    if !should_log(min_level, level_error()) -> return false; end,
+    log(min_level, level_error(), "", io_lib:format(pattern, args)).
 
 /// 记录不带数据参数的 DEBUG 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
-debug(pattern: String): bool -> log(global_level(), level_debug(), "", io_lib:format(pattern)).
+debug(pattern: String): bool ->
+    min_level = global_level(),
+    if !should_log(min_level, level_debug()) -> return false; end,
+    log(min_level, level_debug(), "", io_lib:format(pattern)).
 
 /// 记录不带数据参数的 INFO 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
-info(pattern: String): bool -> log(global_level(), level_info(), "", io_lib:format(pattern)).
+info(pattern: String): bool ->
+    min_level = global_level(),
+    if !should_log(min_level, level_info()) -> return false; end,
+    log(min_level, level_info(), "", io_lib:format(pattern)).
 
 /// 记录不带数据参数的 NOTICE 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
-notice(pattern: String): bool -> log(global_level(), level_notice(), "", io_lib:format(pattern)).
+notice(pattern: String): bool ->
+    min_level = global_level(),
+    if !should_log(min_level, level_notice()) -> return false; end,
+    log(min_level, level_notice(), "", io_lib:format(pattern)).
 
 /// 记录不带数据参数的 WARNING 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
-warning(pattern: String): bool -> log(global_level(), level_warning(), "", io_lib:format(pattern)).
+warning(pattern: String): bool ->
+    min_level = global_level(),
+    if !should_log(min_level, level_warning()) -> return false; end,
+    log(min_level, level_warning(), "", io_lib:format(pattern)).
 
 /// 记录不带数据参数的 ERROR 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
-error(pattern: String): bool -> log(global_level(), level_error(), "", io_lib:format(pattern)).
+error(pattern: String): bool ->
+    min_level = global_level(),
+    if !should_log(min_level, level_error()) -> return false; end,
+    log(min_level, level_error(), "", io_lib:format(pattern)).
 
 /// 替换当前 Actor 的日志元数据，字段以 JSON 对象保存，随 Actor 退出释放。
 set_process_metadata(fields: Json): Result<bool, String> ->

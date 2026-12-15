@@ -25,7 +25,7 @@ flowchart LR
 | 类型、效果、所有权 | 解析名义类型实例、校验计算类型与目标剖面、推导挂起、检查移动和借用。链接和降级过程按需重新检查特化产物。 | [受管准备](../../src/cel-eval/src/lib.rs) · [HIR](../../src/celc-hir/) · [效果](../../src/celc-effects/) · [所有权](../../src/celc-ownership/) |
 | MIR | 类型化的值形状、寄存器、基本块和控制转移。把不同表面语法收敛到可被解释器与编译器消费的表示。 | [MIR](../../src/celc-mir/) |
 | Actor 与续延计划 | 分配消息和状态身份。把可挂起运算变成带类型的请求、继续位置与活跃值。验证跨等待帧的表示和恢复条件。 | [Actor 编译](../../src/celc-actor/) · [异步 MIR](../../src/celc-async-mir/) · [异步准备](../../src/cel-eval/src/asynchronous.rs) |
-| 后端 | Cranelift 机器码、可恢复计划或 LLVM IR。LLVM 独立构建经 clang 链接；受管原生段按宿主契约挂接。 | [Cranelift](../../src/cel-nested-vm/src/cranelift_jit.rs) · [LLVM](../../src/celc-llvm/) · [原生链接](../../src/celc-cli/src/native_link.rs) |
+| 后端 | Cranelift 原生栈 JIT、Cranelift 可恢复 JIT 与 MIR/字节码对照引擎。 | [Cranelift](../../src/cel-nested-vm/src/cranelift_jit.rs) · [受管执行器](../../src/cel-nested-vm/src/eval.rs) |
 
 同步和异步走不同准备路径，但共享前端值、函数签名和语言规则。同步片段的尾类型先推导，再确定执行报告的结果形状。Actor 入口需要在形成执行计划时固定类型身份、Handler 参数与返回值、初始状态以及效果约束。编译器在降低 `?`、复杂赋值和挂起表达式时仍须保留源码的副作用顺序。
 

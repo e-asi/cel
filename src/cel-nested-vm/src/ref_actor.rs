@@ -103,7 +103,7 @@ struct Request { caller:u64,reference:Reference,actor:u128,handler:u32,work:Work
 impl Drop for Request{fn drop(&mut self){if let Work::Local(Some(call))=&self.work{call.cancel();}}}
 struct Receive { caller:u64,reference:Reference,actor:u128,handler:u32,at:Option<Instant>,effect:Effect,permit:Permit,unwrap:bool }
 struct Select{caller:u64,keys:Vec<Reference>,at:Option<Instant>,shutdown:bool,effect:Effect,permit:Permit}
-pub(super) struct State { scoped:HashMap<(u64,Reference),Weak<AtomicBool>>,selects:Vec<Select>,capacity:usize,inboxes:HashMap<u64,Inbox>,requests:Vec<Request>,receives:Vec<Receive>,bytes:Arc<AtomicUsize>,remote:Option<rpc::Handle>,node_control:Option<cel_distributed::rpc_node::NodeControl>,imports:BTreeMap<u64,rpc::Binding>,next_import:u64,lookups:Vec<remote::Lookup>,watches:watch::State,links:links::State }
+pub(super) struct State { scoped:HashMap<(u64,Reference),Weak<AtomicBool>>,selects:Vec<Select>,capacity:usize,inboxes:HashMap<u64,Inbox>,requests:Vec<Request>,receives:Vec<Receive>,bytes:Arc<AtomicUsize>,remote:Option<rpc::Handle>,node_control:Option<cel_distributed::rpc_node::NodeControl>,imports:BTreeMap<u64,rpc::Binding>,next_import:u64,lookups:Vec<remote::Lookup>,control_ops:Vec<remote::PendingControl>,watches:watch::State,links:links::State }
 fn reference(value:&Value)->Result<Reference,Fault>{
  let Value::Record(parts)=value else{return Err(invalid("Ref carrier is missing"));};
  let [Value::U64(a),Value::U64(b),Value::U64(serial)]=parts.as_slice() else{return Err(invalid("invalid Ref carrier"));};
@@ -112,11 +112,11 @@ fn reference(value:&Value)->Result<Reference,Fault>{
 fn value(reference:Reference)->Value{Value::Record(reference.parts().into_iter().map(Value::U64).collect())}
 fn ok(payload:Value)->Value{Value::Ok(Box::new(Value::Some(Box::new(payload))))}
 impl State{
- pub(super) fn new(capacity:usize,remote:Option<rpc::Handle>)->Self{Self{scoped:HashMap::new(),selects:Vec::new(),capacity,inboxes:HashMap::new(),requests:vec![],receives:vec![],bytes:Arc::new(AtomicUsize::new(0)),remote,node_control:None,imports:BTreeMap::new(),next_import:1,lookups:vec![],watches:watch::State::default(),links:links::State::default()}}
+ pub(super) fn new(capacity:usize,remote:Option<rpc::Handle>)->Self{Self{scoped:HashMap::new(),selects:Vec::new(),capacity,inboxes:HashMap::new(),requests:vec![],receives:vec![],bytes:Arc::new(AtomicUsize::new(0)),remote,node_control:None,imports:BTreeMap::new(),next_import:1,lookups:vec![],control_ops:vec![],watches:watch::State::default(),links:links::State::default()}}
  pub(super) fn set_node_control(&mut self,control:cel_distributed::rpc_node::NodeControl){self.node_control=Some(control);}
  pub(super) fn has_waiters(&self)->bool{!self.receives.is_empty()||!self.selects.is_empty()}
  pub(super) fn attach_node(&mut self,node:rpc::Handle,root:Option<Arc<crate::scheduled_actor::ScheduledActor>>)->Result<(),Fault>{
-  if self.remote.is_some()||!self.lookups.is_empty()||!self.requests.is_empty()||!self.imports.is_empty(){return Err(invalid("node context is already attached or active"));}
+  if self.remote.is_some()||!self.lookups.is_empty()||!self.control_ops.is_empty()||!self.requests.is_empty()||!self.imports.is_empty(){return Err(invalid("node context is already attached or active"));}
   if let Some(root)=root{self.links.bind_root(&node,root)?;}
   self.remote=Some(node);Ok(())
  }

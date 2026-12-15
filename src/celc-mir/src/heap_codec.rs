@@ -39,6 +39,9 @@ pub fn codec_name(kind: &str, shape: &S) -> Result<String, String> {
         "from_term" => TERM_DECODE,
         _ => return Err("unknown codec kind".into()),
     };
+    if matches!(kind, "to_json" | "from_json") {
+        validate_json_shape(shape, 0)?;
+    }
     encoded_name(prefix, &encode(shape))
 }
 pub fn is_owned(name: &str) -> bool {
@@ -1102,6 +1105,63 @@ pub fn prepared(name: &str) -> Result<Arc<Prepared>, String> {
     }
     Ok(built)
 }
+fn map_entry_shapes(entry: &S) -> Result<(&S, &S), String> {
+    if let S::Struct { name, fields } = entry {
+        if name == "__cel_map_entry"
+            && fields.len() == 2
+            && fields[0].0 == "key"
+            && fields[1].0 == "value"
+        {
+            return Ok((&fields[0].1, &fields[1].1));
+        }
+    }
+    Err("invalid Map entry shape for JSON codec".into())
+}
+
+fn validate_json_shape(shape: &S, depth: usize) -> Result<(), String> {
+    if depth > crate::sum_layout::max_type_depth() {
+        return Err("JSON codec type depth limit exceeded".into());
+    }
+    match shape {
+        S::I64
+        | S::U64
+        | S::Narrow(_)
+        | S::Float(_)
+        | S::Bool
+        | S::Char
+        | S::Text
+        | S::HeapText
+        | S::Atom
+        | S::Binary => Ok(()),
+        S::Option(inner) | S::Vector(inner) | S::Array(inner, _) | S::Slice(inner) => {
+            validate_json_shape(inner, depth + 1)
+        }
+        S::Map(entry) => {
+            let (key_shape, val_shape) = map_entry_shapes(entry)?;
+            if !matches!(key_shape, S::Text | S::HeapText) {
+                return Err("JSON codec only supports Map with String keys".into());
+            }
+            validate_json_shape(val_shape, depth + 1)
+        }
+        S::Struct { fields, .. } => {
+            for (_, fshape) in fields {
+                validate_json_shape(fshape, depth + 1)?;
+            }
+            Ok(())
+        }
+        S::Enum { variants, .. } => {
+            for (_, vshape) in variants {
+                if let Some(pshape) = vshape {
+                    validate_json_shape(pshape, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        S::Wide(k) => Err(format!("JSON codec does not support wide integer `{}`", k.name())),
+        S::Result(_, _) => Err("JSON codec does not support Result fields".into()),
+    }
+}
+
 fn value_to_json(shape: &S, v: &V, depth: usize, nodes: &mut usize) -> Result<J, String> {
     if depth > crate::sum_layout::max_type_depth() || *nodes == 0 {
         return Err("JSON codec depth or node limit exceeded".into());
@@ -1140,7 +1200,11 @@ fn value_to_json(shape: &S, v: &V, depth: usize, nodes: &mut usize) -> Result<J,
             }
             Ok(J::Array(out))
         }
-        (S::Map(val_shape), V::Map(entries)) => {
+        (S::Map(entry), V::Map(entries)) => {
+            let (key_shape, val_shape) = map_entry_shapes(entry)?;
+            if !matches!(key_shape, S::Text | S::HeapText) {
+                return Err("JSON object keys in Map must be String".into());
+            }
             let mut obj = serde_json::Map::new();
             for (k, val) in entries.iter() {
                 let V::Text(key) = k else { return Err("JSON object keys in Map must be String".into()); };
@@ -1198,7 +1262,13 @@ fn json_to_value(shape: &S, j: &J, depth: usize, nodes: &mut usize) -> Result<V,
                 return Err("non-finite float in JSON".into());
             }
             let fv = match kind {
-                crate::sum_layout::FloatKind::F32 => crate::sum_layout::FloatValue::F32((f as f32).to_bits()),
+                crate::sum_layout::FloatKind::F32 => {
+                    let f32_val = f as f32;
+                    if !f32_val.is_finite() {
+                        return Err("f32 overflow in JSON".into());
+                    }
+                    crate::sum_layout::FloatValue::F32(f32_val.to_bits())
+                }
                 crate::sum_layout::FloatKind::F64 => crate::sum_layout::FloatValue::F64(f.to_bits()),
             };
             Ok(V::Float(fv))
@@ -1219,6 +1289,10 @@ fn json_to_value(shape: &S, j: &J, depth: usize, nodes: &mut usize) -> Result<V,
         }
         S::Binary => {
             let arr = j.as_array().ok_or("expected byte array for Binary in JSON")?;
+            let limit = shape.sequence_capacity().map_err(|e| e.0)?;
+            if arr.len() > limit {
+                return Err("JSON Binary exceeds sequence capacity".into());
+            }
             let mut bytes = Vec::with_capacity(arr.len());
             for item in arr {
                 let b = item.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("expected byte (0..=255) in Binary JSON")?;
@@ -1235,6 +1309,10 @@ fn json_to_value(shape: &S, j: &J, depth: usize, nodes: &mut usize) -> Result<V,
         }
         S::Vector(elem) => {
             let arr = j.as_array().ok_or("expected JSON array for Vec")?;
+            let limit = shape.sequence_capacity().map_err(|e| e.0)?;
+            if arr.len() > limit {
+                return Err("JSON Vec exceeds sequence capacity".into());
+            }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 out.push(json_to_value(elem, item, depth + 1, nodes)?);
@@ -1253,8 +1331,16 @@ fn json_to_value(shape: &S, j: &J, depth: usize, nodes: &mut usize) -> Result<V,
             }
             Ok(V::Array(out))
         }
-        S::Map(val_shape) => {
+        S::Map(entry) => {
+            let (key_shape, val_shape) = map_entry_shapes(entry)?;
+            if !matches!(key_shape, S::Text | S::HeapText) {
+                return Err("JSON object keys in Map must be String".into());
+            }
             let obj = j.as_object().ok_or("expected JSON object for Map")?;
+            let limit = shape.sequence_capacity().map_err(|e| e.0)?;
+            if obj.len() > limit {
+                return Err("JSON Map exceeds sequence capacity".into());
+            }
             let mut map = crate::ordered_map::OrderedMap::default();
             for (k, val) in obj {
                 map.put(V::Text(k.clone()), json_to_value(val_shape, val, depth + 1, nodes)?);
@@ -1663,5 +1749,53 @@ mod rc_safety_tests {
         let encoded = name(&wide_struct, false).expect("4100-field struct heap schema");
         let prepared = Prepared::new(&encoded).expect("decode 4100-field struct heap schema");
         assert_eq!(prepared.shape, wide_struct);
+    }
+
+    #[test]
+    fn json_codec_roundtrips_map_and_rejects_non_string_keys_and_f32_overflow() {
+        let map_shape = S::Map(Box::new(S::Struct {
+            name: "__cel_map_entry".into(),
+            fields: vec![("key".into(), S::HeapText), ("value".into(), S::I64)],
+        }));
+        let record_shape = S::Struct {
+            name: "Config".into(),
+            fields: vec![("scores".into(), map_shape.clone())],
+        };
+        let enc_name = codec_name("to_json", &record_shape).unwrap();
+        let dec_name = codec_name("from_json", &record_shape).unwrap();
+
+        let mut map = crate::ordered_map::OrderedMap::default();
+        map.put(V::Text("alpha".into()), V::I64(10));
+        map.put(V::Text("beta".into()), V::I64(-5));
+        let original = V::Record(vec![V::Map(map)]);
+
+        let encoded = execute(&enc_name, &[&original]).unwrap();
+        let V::Text(ref json_str) = encoded else { panic!("expected JSON text"); };
+        assert!(json_str.contains(r#""alpha":10"#), "{json_str}");
+        assert!(json_str.contains(r#""beta":-5"#), "{json_str}");
+
+        let decoded = execute(&dec_name, &[&encoded]).unwrap();
+        assert_eq!(decoded, V::Ok(Box::new(original)));
+
+        // Non-String Map key rejected at compile time (codec_name)
+        let int_map_shape = S::Map(Box::new(S::Struct {
+            name: "__cel_map_entry".into(),
+            fields: vec![("key".into(), S::I64), ("value".into(), S::I64)],
+        }));
+        assert!(codec_name("to_json", &int_map_shape).is_err());
+        assert!(codec_name("from_json", &int_map_shape).is_err());
+        // Wide / Result rejected for JSON codec at compile time, still allowed for term codec
+        assert!(codec_name("to_json", &S::Wide(crate::sum_layout::WideInt::I128)).is_err());
+        assert!(codec_name("to_term", &S::Wide(crate::sum_layout::WideInt::I128)).is_ok());
+
+        // f32 overflow rejected rather than silently becoming infinity
+        let f32_dec = codec_name("from_json", &S::Float(crate::sum_layout::FloatKind::F32)).unwrap();
+        let overflow_res = execute(&f32_dec, &[&V::Text("1e40".into())]).unwrap();
+        assert!(matches!(overflow_res, V::Err(_)), "expected Err for f32 overflow, got {overflow_res:?}");
+        let valid_res = execute(&f32_dec, &[&V::Text("3.5".into())]).unwrap();
+        assert_eq!(
+            valid_res,
+            V::Ok(Box::new(V::Float(crate::sum_layout::FloatValue::F32(3.5f32.to_bits()))))
+        );
     }
 }

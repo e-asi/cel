@@ -327,15 +327,6 @@ pub fn generate(
  }).ok_or_else(||CodegenError(format!("Actor not found: {actor_name}")))?;
  generate_actor(program,actor,version,workspace_root,false)
 }
-pub(crate) fn generate_llvm_base(
- program:&Program,actor_name:&str,version:u32,workspace_root:&Path
-)->Result<GeneratedActor>{
- if version==0{return reject("state schema version must be > 0");}
- let actor=program.items.iter().find_map(|item|match item{
-  Item::Actor(a) if a.name==actor_name=>Some(a),_=>None,
- }).ok_or_else(||CodegenError(format!("Actor not found: {actor_name}")))?;
- generate_actor(program,actor,version,workspace_root,true)
-}
 // The LLVM wrapper generator skips the bootstrap expression emitter.
 // Check unsupported sequence syntax before either backend can emit glue.
 fn reject_sequence_body(body:&[Statement])->Result<()>{

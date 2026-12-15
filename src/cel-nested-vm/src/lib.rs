@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};
 use cel_code_lifetime::CodeImage;
 use cel_scheduler::{Runnable,SchedulerHandle};
-use celc_mir::nested::{self,Binary,Exit,Function,Op,Reg,Signature,TextQuery,Unary};
+use celc_mir::nested::{self,Binary,Function,Op,Reg,Signature,TextQuery,Unary};
 use celc_mir::sum_layout::{SumVariant,Value,ValueShape};
 /// Cold companion to `read_ref`. Keeping the message formatting out of the
 /// dispatch path is what lets the hot accessor stay inlinable.
@@ -813,24 +813,6 @@ impl Machine{
      shape.validate_verified_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
     }
     Ok(Completed{reply,state})
- }
- fn exit(&mut self,exit:&Exit)->Result<Option<Completed>,Fault>{
-  match exit{
-   Exit::Jump(to)=>{self.jump(to.0)?;Ok(None)}
-   Exit::Branch{condition,yes,no}=>{
-    let Value::Bool(test)=self.read(*condition)? else{
-     return Err(Fault::InvalidPlan("non-bool branch".into()));
-    };
-    self.jump(if test{yes.0}else{no.0})?;Ok(None)
-   }
-   Exit::ReturnCaptured{reply,values}=>self.capture_return(*reply,values).map(Some),
-   Exit::Return(reg) if !self.function.recoverable=>{
-    let value=self.take_return(*reg)?;self.return_ordinary(Some(value))
-   },
-   Exit::ReturnUnit if !self.function.recoverable=>self.return_ordinary(None),
-   Exit::Return(_)|Exit::ReturnUnit=>Err(Fault::InvalidPlan("ordinary return in captured Actor entry".into())),
-   Exit::Trap=>Err(Fault::ExplicitTrap),
-  }
  }
  /// One fuel unit per block entry (including all Phis), operation or
  /// terminator. Budget=0 yields before touching the next instruction.
