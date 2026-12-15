@@ -55,18 +55,23 @@ union<T>(a: Set<T>, b: Set<T>): Set<T> ->
     },
     out.
 
-/// 交集，对应 Erlang `sets:intersection/2`。
-intersection<T>(a: Set<T>, b: Set<T>): Set<T> ->
+intersection_iter<T>(small: Set<T>, large: Set<T>): Set<T> ->
     entries: Map<T, bool> = map:new(),
-    ks = [k || k := _ <- a.entries],
+    ks = [k || k := _ <- small.entries],
     n = len(ks),
     i: u64 = 0,
     while i < n {
         k = clone(ks[i]);
-        if map:has(b.entries, clone(k)) -> map:put(entries, k, true) end
+        if map:has(large.entries, clone(k)) -> map:put(entries, k, true) end
         i += 1;
     },
     Set { entries }.
+
+/// 交集，对应 Erlang `sets:intersection/2`。
+intersection<T>(a: Set<T>, b: Set<T>): Set<T> ->
+    if len(a.entries) <= len(b.entries) -> intersection_iter(a, b);
+    _ -> intersection_iter(b, a)
+    end.
 
 /// 差集（`a \ b`），对应 Erlang `sets:subtract/2`。
 subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
@@ -82,6 +87,7 @@ subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
 
 /// 判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
 is_subset<T>(a: Set<T>, b: Set<T>): bool ->
+    if len(a.entries) > len(b.entries) -> return false; end,
     ks = [k || k := _ <- a.entries],
     n = len(ks),
     i: u64 = 0,
@@ -91,16 +97,21 @@ is_subset<T>(a: Set<T>, b: Set<T>): bool ->
     },
     true.
 
-/// 判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
-is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
-    ks = [k || k := _ <- a.entries],
+disjoint_iter<T>(small: Set<T>, large: Set<T>): bool ->
+    ks = [k || k := _ <- small.entries],
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if map:has(b.entries, clone(ks[i])) -> return false; end
+        if map:has(large.entries, clone(ks[i])) -> return false; end
         i += 1;
     },
     true.
+
+/// 判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
+is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
+    if len(a.entries) <= len(b.entries) -> disjoint_iter(a, b);
+    _ -> disjoint_iter(b, a)
+    end.
 
 /// 按集合的遍历顺序累加；空集合返回 initial。
 fold<T, A>(f: Fn<T, A, A>, initial: A, items: Set<T>): A ->

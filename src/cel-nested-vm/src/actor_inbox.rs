@@ -153,8 +153,8 @@ impl ActorInbox{
    ));
   }
   let validation=call.arguments.iter().zip(&handler.arguments)
-   .try_for_each(|(argument,field)|field.shape.encode(argument)
-    .map(|_|()).map_err(|e|Fault::InvalidValue(e.0))
+   .try_for_each(|(argument,field)|field.shape.validate_value(argument)
+    .map_err(|e|Fault::InvalidValue(e.0))
    );
   if let Err(fault)=validation{
    return Err(IngressError::Invalid(fault,call));
@@ -204,7 +204,7 @@ impl ActorInbox{
     return Err(Fault::InvalidValue("Actor batched argument arity mismatch".into()));
    }
    for (field,value) in handler.arguments.iter().zip(&call.arguments){
-    field.shape.encode(value).map_err(|e|Fault::InvalidValue(e.0))?;
+    field.shape.validate_value(value).map_err(|e|Fault::InvalidValue(e.0))?;
    }
    Ok(())
   });

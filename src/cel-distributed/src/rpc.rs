@@ -225,7 +225,7 @@ impl ExportTable{
 }
 struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:std::sync::RwLock<ExportTable>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
- request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,byte_budget:usize,monitors:Mutex<monitor::Book>,groups:Mutex<groups::Book>,pg:Mutex<pg::Source>,
+ request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,byte_budget:usize,monitors:Mutex<monitor::Book>,monitor_entries:AtomicUsize,groups:Mutex<groups::Book>,pg:Mutex<pg::Source>,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
 #[derive(Clone,Copy,Debug)]
 pub struct HandoffStats{pub direct_submissions:u64,pub queued_submissions:u64,pub idle_socket_completions:u64}
@@ -405,7 +405,7 @@ impl Endpoint{
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
   let byte_budget=usize::try_from(credit.bytes).unwrap_or(usize::MAX).saturating_mul(peers.len().max(1)).max(BYTE_BUDGET);
   let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:std::sync::RwLock::new(ExportTable::default()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
-   request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),byte_budget,monitors:Mutex::new(monitor::Book::default()),groups:Mutex::new(groups::Book::default()),pg:Mutex::default(),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
+   request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),byte_budget,monitors:Mutex::new(monitor::Book::default()),monitor_entries:AtomicUsize::new(0),groups:Mutex::new(groups::Book::default()),pg:Mutex::default(),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
   let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
   for (index,driver) in shared.drivers.iter().enumerate(){

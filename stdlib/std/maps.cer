@@ -118,9 +118,13 @@ update<K, V>(key: K, value: V, m: Map<K, V>): Result<Map<K, V>, String> ->
 
 /// 对已有值应用回调，缺键时返回 Err。
 update_with<K, V>(key: K, f: Fn<V, V>, m: Map<K, V>): Result<Map<K, V>, String> ->
-    old = get(clone(key), clone(m))?,
-    map:put(m, key, f(old)),
-    Ok(m).
+    case map:get(m, clone(key)) of
+        Some(old) -> {
+            map:put(m, key, f(old));
+            Ok(m)
+        };
+        None -> Err("missing map key")
+    end.
 
 /// 缺键时直接插入 initial，只有命中时调用 f。
 update_with<K, V>(key: K, f: Fn<V, V>, initial: V, m: Map<K, V>): Map<K, V> ->

@@ -110,8 +110,7 @@ fn collect_stmt_refs(stmts: &[celc_parser::Statement], out: &mut std::collection
         if let celc_parser::Expr::Variable(name) = expr {
             out.insert(name.clone());
         }
-        let mut cloned = expr.clone();
-        celc_parser::ast_walk::children(&mut cloned, &mut |child| walk_expr(child, out));
+        celc_parser::ast_walk::visit_children(expr, &mut |child| walk_expr(child, out));
     }
     for stmt in stmts {
         match stmt {

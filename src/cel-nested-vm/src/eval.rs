@@ -384,9 +384,7 @@ impl Program{
  /// Compile the reachable call graph and verify that its host entry can be invoked.
  /// The prepared machine code is shared by later calls on this program.
  pub fn prepare_jit(&self,entry:&str)->Result<(),Error>{
-  self.jit_entry(entry)?;
-  // Also validate the cooperative image for hosts without native stack bounds.
-  self.prepare_resumable(entry)
+  self.jit_entry(entry).map(|_|())
  }
  fn jit_entry(&self,entry:&str)->Result<Option<&crate::cranelift_jit::CompiledProgram>,Error>{
   use crate::cranelift_jit::CompileFailure;

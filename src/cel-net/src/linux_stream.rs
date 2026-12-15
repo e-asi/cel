@@ -72,6 +72,8 @@ struct ConnectionQueue{
 }
 struct QueueState{
     pending:HashMap<EpollToken,ConnectionQueue>,
+    flushing:HashMap<EpollToken,(usize,usize)>,
+    cancelled_while_flushing:std::collections::HashSet<EpollToken>,
     total:usize,
     messages:usize,
     closed:bool,
@@ -100,7 +102,10 @@ impl EpollWriteQueue{
         }
         Ok(Self{
             state:Mutex::new(QueueState{
-                pending:HashMap::new(),total:0,
+                pending:HashMap::new(),
+                flushing:HashMap::new(),
+                cancelled_while_flushing:std::collections::HashSet::new(),
+                total:0,
                 messages:0,closed:false,
                 eof_tokens:std::collections::HashSet::new(),
             }),
@@ -132,7 +137,8 @@ impl EpollWriteQueue{
             }else{
                 let connection_used=state.pending.get(&token)
                     .map(|queue|queue.remaining)
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    + state.flushing.get(&token).map_or(0,|(b,_)|*b);
                 if connection_used.checked_add(size)
                     .filter(|n|*n<=self.per_connection_budget).is_none(){
                     Err(QueueReject::ConnectionFull)
@@ -165,64 +171,89 @@ impl EpollWriteQueue{
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
                                       "mismatched native socket lease"));
         }
+        let mut queue={
+            let mut state=lock(&self.state);
+            if state.closed{return Err(io::Error::other("write queue closed"));}
+            if state.flushing.contains_key(&token){
+                let remaining=state.pending.get(&token).map_or(0,|q|q.remaining)
+                    + state.flushing.get(&token).map_or(0,|(b,_)|*b);
+                return Ok(FlushReport{written:0,completed:0,blocked:true,remaining});
+            }
+            let queue=state.pending.remove(&token).unwrap_or_default();
+            if queue.items.is_empty(){
+                return Ok(FlushReport{written:0,completed:0,blocked:false,remaining:0});
+            }
+            state.flushing.insert(token,(queue.remaining,queue.items.len()));
+            queue
+        };
+        // Release the global queue mutex while performing nonblocking write syscalls.
+        // Per-token `flushing` prevents overtaking while allowing other tokens to enqueue/flush.
         let mut completed=Vec::new();
         let mut written=0usize;
         let mut blocked=false;
         let mut failure=None;
-        let remaining={
-            let mut state=lock(&self.state);
-            if state.closed{return Err(io::Error::other("write queue closed"));}
-            let queue={ state.eof_tokens.remove(&token); state.pending.remove(&token) }.unwrap_or_default();
-            // Ownership remains in this function while writing. The
-            // queue state mutex prevents competing flushes/enqueues
-            // from overtaking this token's earlier writes.
-            let mut queue=queue;
-            let mut interruptions=0usize;
-            while written<self.turn_budget{
-                let Some(front)=queue.items.front_mut() else{break;};
-                let chunk=(self.turn_budget-written).min(front.remaining());
-                match lease.write_nonblocking(
-                    &front.bytes[front.offset..front.offset+chunk]
-                ){
-                    Ok(0)=>{
-                        failure=Some(io::Error::new(
-                            io::ErrorKind::WriteZero,"native epoll TCP write zero"
-                        ));
-                        break;
-                    }
-                    Ok(size)=>{
-                        front.offset+=size;
-                        written+=size;
-                        state.total-=size;
-                        queue.remaining-=size;
-                        interruptions=0;
-                        if front.remaining()==0{
-                            completed.push(queue.items.pop_front().expect("front"));
-                            state.messages-=1;
-                        }
-                    }
-                    Err(error) if error.kind()==io::ErrorKind::Interrupted=>{
-                        interruptions+=1;
-                        // Bound the time spent under the global queue mutex even
-                        // when signals repeatedly interrupt the same syscall.
-                        if interruptions>=16{blocked=true;break;}
-                    }
-                    Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
-                        blocked=true;break;
-                    }
-                    Err(error)=>{
-                        failure=Some(error);break;
+        let mut interruptions=0usize;
+        while written<self.turn_budget{
+            let Some(front)=queue.items.front_mut() else{break;};
+            let chunk=(self.turn_budget-written).min(front.remaining());
+            match lease.write_nonblocking(
+                &front.bytes[front.offset..front.offset+chunk]
+            ){
+                Ok(0)=>{
+                    failure=Some(io::Error::new(
+                        io::ErrorKind::WriteZero,"native epoll TCP write zero"
+                    ));
+                    break;
+                }
+                Ok(size)=>{
+                    front.offset+=size;
+                    written+=size;
+                    queue.remaining-=size;
+                    interruptions=0;
+                    if front.remaining()==0{
+                        completed.push(queue.items.pop_front().expect("front"));
                     }
                 }
+                Err(error) if error.kind()==io::ErrorKind::Interrupted=>{
+                    interruptions+=1;
+                    if interruptions>=16{blocked=true;break;}
+                }
+                Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
+                    blocked=true;break;
+                }
+                Err(error)=>{
+                    failure=Some(error);break;
+                }
             }
-            let left=queue.remaining;
-            if !queue.items.is_empty(){state.pending.insert(token,queue);}
-            left
-        };
+        }
         let count=completed.len();
+        let mut discarded=None;
+        let remaining={
+            let mut state=lock(&self.state);
+            state.flushing.remove(&token);
+            let cancelled=state.cancelled_while_flushing.remove(&token);
+            if state.closed||cancelled{
+                discarded=Some(queue);
+                state.pending.get(&token).map_or(0,|q|q.remaining)
+            }else{
+                state.total-=written;
+                state.messages-=count;
+                if !queue.items.is_empty(){
+                    if let Some(newer)=state.pending.get_mut(&token){
+                        queue.items.append(&mut newer.items);
+                        newer.items=queue.items;
+                        newer.remaining+=queue.remaining;
+                    }else{
+                        state.pending.insert(token,queue);
+                    }
+                }
+                state.pending.get(&token).map_or(0,|q|q.remaining)
+            }
+        };
         // Native callback/resource destructor work is ALWAYS outside
         // the lock, even when the syscall failed after a partial write.
         drop(completed);
+        drop(discarded);
         if let Some(error)=failure{return Err(error);}
         Ok(FlushReport{written,completed:count,blocked,remaining})
     }
@@ -234,31 +265,54 @@ impl EpollWriteQueue{
     )->io::Result<FlushReport>{
         let lease=reactor.socket(token)?;
         let result=self.flush(token,&lease)?;
-        reactor.rearm(token,result.interest())?;
+        let eof=lock(&self.state).eof_tokens.contains(&token);
+        if !eof{
+            reactor.rearm(token,result.interest())?;
+        }else if result.remaining!=0{
+            reactor.rearm(token,EpollInterest::WRITE)?;
+        }
         Ok(result)
     }
     pub fn pending_bytes(&self,token:EpollToken)->usize{
         let state=lock(&self.state);
         state.pending.get(&token).map_or(0,|q|q.remaining)
+            + state.flushing.get(&token).map_or(0,|(b,_)|*b)
     }
     pub fn stats(&self)->QueueStats{
         let state=lock(&self.state);
+        let mut connections=state.pending.len();
+        for token in state.flushing.keys(){
+            if !state.pending.contains_key(token){connections+=1;}
+        }
         QueueStats{
-            connections:state.pending.len(),pending_bytes:state.total,
+            connections,pending_bytes:state.total,
             pending_messages:state.messages,closed:state.closed,
         }
     }
     /// Explicit cancellation takes the original queued native buffers
     /// out of the map under mutex, then releases their pins afterward.
     pub fn cancel(&self,token:EpollToken)->usize{
-        let detached={
+        let (detached,flushing_msgs)={
             let mut state=lock(&self.state);
+            state.eof_tokens.remove(&token);
             let queue=state.pending.remove(&token).unwrap_or_default();
             state.total-=queue.remaining;
             state.messages-=queue.items.len();
-            queue
+            let mut flushing_msgs=0usize;
+            let flushing_delta=state.flushing.get_mut(&token).map(|entry|{
+                let delta=*entry;
+                *entry=(0,0);
+                delta
+            });
+            if let Some((fb,fm))=flushing_delta{
+                state.cancelled_while_flushing.insert(token);
+                state.total-=fb;
+                state.messages-=fm;
+                flushing_msgs=fm;
+            }
+            (queue,flushing_msgs)
         };
-        let count=detached.items.len();
+        let count=detached.items.len()+flushing_msgs;
         drop(detached);
         count
     }
@@ -268,6 +322,8 @@ impl EpollWriteQueue{
             state.closed=true;
             state.total=0;
             state.messages=0;
+            state.eof_tokens.clear();
+            state.cancelled_while_flushing.clear();
             std::mem::take(&mut state.pending)
         };
         drop(detached);

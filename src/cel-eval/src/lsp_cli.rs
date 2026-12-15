@@ -725,12 +725,17 @@ impl ServerState {
         let Some(sym) = self.symbol_at_params(params) else {
             return json!([]);
         };
+        let mut line_indices: HashMap<String, LineIndex> = HashMap::new();
         let locs: Vec<Value> = self
             .collect_ident_occurrences(&sym)
             .into_iter()
             .filter_map(|(uri, start, end)| {
                 let src = self.documents.get(&uri)?;
-                Some(location_json(&uri, src, start, end))
+                let idx = line_indices.entry(uri.clone()).or_insert_with(|| LineIndex::new(src));
+                Some(json!({
+                    "uri": uri,
+                    "range": idx.span_to_range(src, start, end)
+                }))
             })
             .collect();
         Value::Array(locs)
@@ -749,10 +754,12 @@ impl ServerState {
         let Some(old_name) = self.symbol_at_params(params) else {
             return Value::Null;
         };
+        let mut line_indices: HashMap<String, LineIndex> = HashMap::new();
         let mut changes = serde_json::Map::new();
         for (uri, start, end) in self.collect_ident_occurrences(&old_name) {
             let Some(src) = self.documents.get(&uri) else { continue; };
-            let range = span_to_range(src, start, end);
+            let idx = line_indices.entry(uri.clone()).or_insert_with(|| LineIndex::new(src));
+            let range = idx.span_to_range(src, start, end);
             changes
                 .entry(uri)
                 .or_insert_with(|| Value::Array(Vec::new()))
@@ -830,12 +837,16 @@ impl ServerState {
         uris.sort();
         for uri in uris {
             let src = &self.documents[uri];
+            let line_index = LineIndex::new(src);
             for decl in scan_declarations(src) {
                 if query.is_empty() || decl.name.to_lowercase().contains(&query) {
                     out.push(json!({
                         "name": decl.name,
                         "kind": decl.kind,
-                        "location": location_json(uri, src, decl.start_offset, decl.end_offset)
+                        "location": json!({
+                            "uri": uri,
+                            "range": line_index.span_to_range(src, decl.start_offset, decl.end_offset)
+                        })
                     }));
                 }
             }
@@ -968,7 +979,7 @@ impl ServerState {
         };
         for w in celc_parser::legacy_lint::lint_legacy_syntax(source) {
             diagnostics.push(json!({
-                "range": span_to_range(source, w.span.start, w.span.end),
+                "range": line_index.span_to_range(source, w.span.start, w.span.end),
                 "severity": 2,
                 "code": w.code,
                 "source": "cel-lint",

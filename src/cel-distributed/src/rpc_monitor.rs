@@ -51,11 +51,12 @@ impl MonitorClaim{
  pub fn commit(mut self){{
   let mut latch=lock(&self.slot.latch);latch.consumed=true;latch.claimed=false;latch.event=None;
  }self.committed=true;
-  if let Some(key)=self.remote.take(){if let Some(shared)=self.shared.upgrade(){let mut book=lock(&shared.monitors);if book.remote.get(&key).is_some_and(|remote|remote.slot.as_ref().is_some_and(|slot|Arc::ptr_eq(slot,&self.slot))){book.remote.remove(&key);}}}
+  if let Some(key)=self.remote.take(){if let Some(shared)=self.shared.upgrade(){let mut book=lock(&shared.monitors);if book.remote.get(&key).is_some_and(|remote|remote.slot.as_ref().is_some_and(|slot|Arc::ptr_eq(slot,&self.slot))){book.remote.remove(&key);sync_count(&shared,&book);}}}
   else{cancel(&self.shared,self.reference,&self.slot);}
  }
 }
 impl Drop for MonitorClaim{fn drop(&mut self){if !self.committed{lock(&self.slot.latch).claimed=false;}}}
+#[inline] fn sync_count(shared:&Shared,book:&Book){shared.monitor_entries.store(book.local.len()+book.remote.len(),Ordering::Release);}
 fn notify(wakes:Vec<CompletionWaker>){for wake in wakes{let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||wake()));}}
 fn publish(local:&mut Local,reason:MonitorReason,wakes:&mut Vec<CompletionWaker>){
  if local.terminal||local.cancelled{return;}
@@ -70,7 +71,7 @@ fn cancel(weak:&Weak<Shared>,reference:Reference,slot:&Arc<Slot>){
   let mut book=lock(&shared.monitors);let Some(local)=book.local.get_mut(&reference) else{return};
   if !Arc::ptr_eq(&local.slot,slot){return;}
   let peer=local.peer.name.clone();local.cancelled=true;
-  if local.packet.is_none()||local.remote_done||local.cleanup_done||(!local.sent&&!local.writing){book.local.remove(&reference);}
+  if local.packet.is_none()||local.remote_done||local.cleanup_done||(!local.sent&&!local.writing){book.local.remove(&reference);sync_count(&shared,&book);}
   peer
  };
  if let Some(peer)=shared.peers.get(&peer){let _guard=lock(&peer.state);peer.changed.notify_all();}
@@ -102,7 +103,7 @@ impl Handle{
   let mut wakes=vec![];
   let mut book=lock(&self.shared.monitors);
   if let Some(reason)=state.health.down{publish(&mut local,MonitorReason::Node(reason),&mut wakes);}
-  book.local.insert(reference,local);drop(book);drop(state);peer.changed.notify_all();notify(wakes);
+  book.local.insert(reference,local);sync_count(&self.shared,&book);drop(book);drop(state);peer.changed.notify_all();notify(wakes);
   Ok(Monitor{shared:Arc::downgrade(&self.shared),reference,slot})
  }
  pub fn unpublish_with_reason(&self,name:&str,reason:RemoteExit){
@@ -116,6 +117,7 @@ impl Handle{
   let mut book=lock(&self.shared.monitors);
   for remote in book.remote.values_mut().filter(|remote|remote.packet.route==export.binding.address){remote.down=Some(reason);remote.ack_pending=false;}
   book.remote.retain(|_,remote|!(remote.packet.route==export.binding.address&&remote.ended));
+  sync_count(&self.shared,&book);
   drop(book);drop(exports);for peer in self.shared.peers.values(){let _guard=lock(&peer.state);peer.changed.notify_all();}
  }
  /// Bound the graceful attempt to send already queued DOWN controls. A
@@ -137,7 +139,7 @@ pub(super) fn peer_closed(shared:&Shared,name:&NodeName,session:u64,reason:DownR
  for remote in book.remote.values_mut().filter(|remote|remote.peer==*name&&remote.session==session&&remote.observer.is_some()&&remote.down.is_none()){
   links::publish(remote,MonitorReason::Node(reason),&mut wakes);
  }
- book.remote.retain(|_,remote|!(remote.peer==*name&&remote.session==session&&(remote.observer.is_none()||remote.down.is_some())));drop(book);notify(wakes);
+ book.remote.retain(|_,remote|!(remote.peer==*name&&remote.session==session&&(remote.observer.is_none()||remote.down.is_some())));sync_count(shared,&book);drop(book);notify(wakes);
 }
 fn matches(packet:&Packet,other:&Packet)->bool{
  packet.actor==other.actor&&packet.version==other.version&&packet.directory==other.directory&&packet.route==other.route
@@ -156,7 +158,7 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
     Kind::Unwatch=>old.observer.is_none(),_=>old.observer.is_some(),
    };if !valid{return Err(Error::Protocol);}
   }
-  if matches!(packet.kind,Kind::Unwatch|Kind::Unlink){book.remote.remove(&key);}
+  if matches!(packet.kind,Kind::Unwatch|Kind::Unlink){book.remote.remove(&key);sync_count(shared,&book);}
   else if packet.kind==Kind::LinkExit{
    if let Some(remote)=book.remote.get_mut(&key){links::publish(remote,MonitorReason::Remote(RemoteExit::from_code(packet.body[0]).ok_or(Error::Protocol)?),&mut wakes);}
   }
@@ -172,6 +174,7 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
    let slot=observer.map(|_|Arc::new(Slot{latch:Mutex::new(Latch::default())}));
    let wake=export.and_then(|export|export.wake.clone()).or_else(||lock(&shared.completion_waker).clone());
    book.remote.insert(key,Remote{peer:name.clone(),session,packet,ack_pending:down.is_none(),down,identity:lease.info().peer.clone(),observer,slot,wake,ended:false});
+   sync_count(shared,&book);
   }
  }else{
   let mut book=lock(&shared.monitors);
@@ -220,12 +223,14 @@ fn action(book:&mut Book,name:&NodeName,session:u64)->Option<Action>{
  }None
 }
 pub(super) fn has_work(shared:&Shared,name:&NodeName,session:u64)->bool{
+ if shared.monitor_entries.load(Ordering::Acquire)==0{return false;}
  let book=lock(&shared.monitors);
  book.remote.values().any(|r|r.peer==*name&&r.session==session&&(r.ack_pending||r.down.is_some()))
  ||book.local.values().any(|l|l.peer.name==*name&&l.session==session&&l.packet.is_some()&&!l.writing&&
   ((!l.cancelled&&!l.terminal&&!l.sent)||((l.cancelled||l.terminal)&&!l.remote_done&&!l.cleanup_done&&l.sent)))
 }
 pub(super) fn tick(shared:&Shared,name:&NodeName,lease:&PeerLease)->bool{
+ if shared.monitor_entries.load(Ordering::Acquire)==0{return true;}
  let session=lease.connection_id();let mut wakes=vec![];
  {
   let mut book=lock(&shared.monitors);
@@ -242,9 +247,9 @@ pub(super) fn tick(shared:&Shared,name:&NodeName,lease:&PeerLease)->bool{
   let mut book=lock(&shared.monitors);
   match next{
    Action::Watch(reference,_)=>if let Some(local)=book.local.get_mut(&reference){local.writing=false;local.sent=true;},
-   Action::Unwatch(reference,_)=>if let Some(local)=book.local.get_mut(&reference){local.cleanup_done=true;if local.cancelled{book.local.remove(&reference);}},
+   Action::Unwatch(reference,_)=>if let Some(local)=book.local.get_mut(&reference){local.cleanup_done=true;if local.cancelled{book.local.remove(&reference);sync_count(shared,&book);}},
    Action::Ack(key,_)=>if let Some(remote)=book.remote.get_mut(&key){remote.ack_pending=false;},
-   Action::Down(key,_)=>{book.remote.remove(&key);},
+   Action::Down(key,_)=>{book.remote.remove(&key);sync_count(shared,&book);},
   }
  }true
 }

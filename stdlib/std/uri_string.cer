@@ -215,35 +215,36 @@ compose_query(params: Vec<{String, String}>): String ->
         Err(_) -> ""
     end.
 
+dissect_segment(seg: String): Result<{String, String}, String> ->
+    case str:find(clone(seg), "=") of
+        Some(eq_pos) -> {
+            k = percent_decode(str:slice(clone(seg), 0, eq_pos))?;
+            v = percent_decode(str:slice(seg, eq_pos + 1, str:len(clone(seg))))?;
+            Ok({k, v})
+        };
+        None -> {
+            k = percent_decode(seg)?;
+            Ok({k, ""})
+        }
+    end.
+
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->
     out: Vec<{String, String}> = vec:new(),
     if str:is_empty(clone(query)) -> return Ok(out); end,
-    rest = query,
-    done = false,
-    while not done {
-        seg = case str:find(clone(rest), "&") of
-            Some(pos) -> {
-                head = str:slice(clone(rest), 0, pos);
-                rest = str:slice(rest, pos + 1, str:len(clone(rest)));
-                head
-            };
-            None -> {
-                done = true;
-                clone(rest)
-            }
-        end;
-        case str:find(clone(seg), "=") of
-            Some(eq_pos) -> {
-                k = percent_decode(str:slice(clone(seg), 0, eq_pos))?;
-                v = percent_decode(str:slice(seg, eq_pos + 1, str:len(clone(seg))))?;
-                vec:push(out, {k, v});
-            };
-            None -> {
-                k = percent_decode(seg)?;
-                vec:push(out, {k, ""});
-            }
+    bytes = std::text::encode_utf8(clone(query)),
+    n = len(bytes),
+    seg_start: u64 = 0,
+    i: u64 = 0,
+    while i <= n {
+        is_end = i == n;
+        if not is_end -> is_end = bytes[i] == 38 end
+        if is_end ->
+            pair = dissect_segment(str:slice(clone(query), seg_start, i))?,
+            vec:push(out, pair),
+            seg_start = i + 1
         end
+        i += 1;
     },
     Ok(out).
 
