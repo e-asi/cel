@@ -479,8 +479,13 @@ impl Resolver<'_>{
     return Ok(found.symbol.clone());
    }
   }
+  if name.len()==1&&builtin(&name[0]){return Ok(name[0].clone());}
   if name.is_empty()||name.iter().enumerate().any(|(index,part)|!valid_segment(part)||
-   reserved_linker(part)&&(index+1!=name.len()||celc_parser::constant_name(part).is_none())){
+   reserved_linker(part)&&(index+1!=name.len()||(
+    celc_parser::constant_name(part).is_none()
+    && !celc_parser::is_anonymous_name(part)
+    && !celc_parser::is_default_helper_name(part)
+   ))){
    return fail("empty, invalid or reserved function reference");
   }
   let function=name.last().expect("nonempty function reference");

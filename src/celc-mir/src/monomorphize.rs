@@ -1510,15 +1510,26 @@ fn builtin_inherent_target(receiver:&str,name:&str)->Option<&'static str>{
  if r.starts_with('['){return (name=="len").then_some("len");}
  let ty=concrete(r).ok()?;
  match ty.name.as_str(){
-  "Vec"=>match name{"len"=>Some("len"),"push"=>Some("vec_push"),"pop"=>Some("vec_pop"),_=>None},
-  "Map"=>match name{"len"=>Some("len"),"get"=>Some("map_get"),"put"=>Some("map_put"),"has"=>Some("map_has"),"remove"=>Some("map_remove"),_=>None},
+  "Vec"=>match name{
+   "len"=>Some("len"),"is_empty"=>Some("vec_is_empty"),"capacity"=>Some("vec_capacity"),"clone"=>Some("vec_clone"),
+   "push"=>Some("vec_push"),"pop"=>Some("vec_pop"),"insert"=>Some("vec_insert"),"remove"=>Some("vec_remove"),
+   "reserve"=>Some("vec_reserve"),"clear"=>Some("vec_clear"),"extend"=>Some("vec_extend"),
+   "truncate"=>Some("vec_truncate"),"reverse"=>Some("vec_reverse"),"swap"=>Some("vec_swap"),_=>None,
+  },
+  "Map"=>match name{
+   "len"=>Some("len"),"is_empty"=>Some("map_is_empty"),"get"=>Some("map_get"),"put"=>Some("map_put"),
+   "has"=>Some("map_has"),"remove"=>Some("map_remove"),"clear"=>Some("map_clear"),_=>None,
+  },
   "String"=>match name{
    "len"=>Some("str_len"),"eq"=>Some("str_eq"),"concat"=>Some("str_concat"),"slice"=>Some("str_slice"),"clone"=>Some("str_clone"),
    "push"=>Some("str_push"),"insert"=>Some("str_insert"),"remove_range"=>Some("str_remove_range"),"replace_range"=>Some("str_replace_range"),
    "truncate"=>Some("str_truncate"),"clear"=>Some("str_clear"),"contains"=>Some("str_contains"),"starts_with"=>Some("str_starts_with"),
    "ends_with"=>Some("str_ends_with"),"find"=>Some("str_find"),"is_empty"=>Some("str_is_empty"),_=>None,
   },
-  "Binary"=>match name{"len"=>Some("len"),"push"=>Some("binary_push"),_=>None},
+  "Binary"=>match name{
+   "len"=>Some("len"),"push"=>Some("binary_push"),"concat"=>Some("binary_concat"),
+   "slice"=>Some("binary_slice"),"extend"=>Some("binary_extend"),"clear"=>Some("binary_clear"),_=>None,
+  },
   "Array"|"Slice"=>(name=="len").then_some("len"),
   _=>None,
  }
@@ -1529,13 +1540,16 @@ fn builtin_inherent_return(receiver:&str,name:&str)->Option<String>{
  let ty=concrete(r).ok()?;
  match ty.name.as_str(){
   "Vec"=>match name{
-   "len"=>Some("u64".into()),
+   "len"|"capacity"=>Some("u64".into()),
+   "is_empty"=>Some("bool".into()),
+   "clone"=>Some(r.to_owned()),
    "pop"=>ty.arguments.first().and_then(|t|type_name(t).ok()).map(|t|format!("Option<{t}>")),
+   "remove"=>ty.arguments.first().and_then(|t|type_name(t).ok()),
    _=>None,
   },
   "Map"=>match name{
    "len"=>Some("u64".into()),
-   "has"=>Some("bool".into()),
+   "has"|"is_empty"=>Some("bool".into()),
    "get"|"remove"=>ty.arguments.get(1).and_then(|t|type_name(t).ok()).map(|t|format!("Option<{t}>")),
    _=>None,
   },
@@ -1546,7 +1560,11 @@ fn builtin_inherent_return(receiver:&str,name:&str)->Option<String>{
    "find"=>Some("Option<u64>".into()),
    _=>None,
   },
-  "Binary"=>(name=="len").then(||"u64".into()),
+  "Binary"=>match name{
+   "len"=>Some("u64".into()),
+   "concat"|"slice"=>Some("Binary".into()),
+   _=>None,
+  },
   "Array"|"Slice"=>(name=="len").then(||"u64".into()),
   _=>None,
  }

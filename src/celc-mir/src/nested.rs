@@ -2789,6 +2789,18 @@ impl<'program> Lower<'program>{
   if let Some(loc)=self.stmt_locs.pop_front(){self.current_loc=Some(loc);}
   match statement{
    Statement::Let{name,ty,value}=>{
+    if name=="_" && ty.as_ref().is_none_or(|t|t.name=="void"&&t.arguments.is_empty()){
+     if let Expr::Call{callee,..}=value{
+      if let Expr::Variable(callee_name)=callee.as_ref(){
+       if matches!(callee_name.as_str(),
+         "vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|
+         "map_put"|"map_clear"|"binary_push"|"binary_extend"|"binary_clear"|
+         "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"){
+        return self.statement(&Statement::Expr(value.clone()));
+       }
+      }
+     }
+    }
     if self.locals.contains_key(name){
      return fail("nested native local shadows an existing binding");
     }

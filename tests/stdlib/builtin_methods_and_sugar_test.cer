@@ -1,0 +1,52 @@
+//! 内置类型固有方法（Vec/Map/Binary/String）、短闭包、多子句返回类型继承、
+//! 字符串插值与 `struct ... codec` 端到端回归测试。
+module builtin_methods_and_sugar_test.
+import test;
+
+struct Point codec {
+    x: i64,
+    y: i64
+}
+
+pick(0): i64 -> 100;
+pick(x: i64) -> x + 1.
+
+test_vec_map_binary_inherent_methods(): Result<bool, String> ->
+    xs: Vec<i64> = vec:new(),
+    empty0 = xs.is_empty(),
+    xs.reserve(8),
+    cap = xs.capacity(),
+    xs.push(10),
+    xs.push(30),
+    xs.insert(1, 20),
+    xs.reverse(),
+    removed = xs.remove(0),
+    len_after = xs.len(),
+    xs.clear(),
+    empty1 = xs.is_empty(),
+
+    m: Map<String, i64> = map:new(),
+    m_empty0 = m.is_empty(),
+    m.put("a", 7),
+    has_a = m.has("a"),
+    m.clear(),
+    m_empty1 = m.is_empty(),
+
+    b = <<"hello">>,
+    b2 = b.slice(0, 2),
+    b3 = b2.concat(<<"!">>),
+    b_len = b3.len(),
+
+    ok = empty0 andalso (cap >= 8) andalso (removed == 30) andalso (len_after == 2) andalso empty1
+        andalso m_empty0 andalso has_a andalso m_empty1
+        andalso (b_len == 3),
+    test:assert_true(ok, "vec/map/binary inherent methods").
+
+test_sugar_codec_lambda_interpolation(): Result<bool, String> ->
+    p = Point { x: 1, y: 2 },
+    j = p.to_json(),
+    double = |a: i64| a * 2,
+    v = double(21),
+    k = pick(5),
+    out = "v=${v} k=${k} j=${j}",
+    test:assert_eq_str(out, "v=42 k=6 j={\"x\":1,\"y\":2}", "sugar + codec + interpolation").
