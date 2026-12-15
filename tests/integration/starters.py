@@ -22,9 +22,14 @@ RAW_STD_CALL_RE = re.compile(r"\bstd::[a-zA-Z_]")
 def resolve_cel_bin(explicit: str | None) -> str:
     if explicit:
         return explicit
-    for candidate in ("target/release/cel.exe", "target/release/cel", "target/debug/cel.exe", "target/debug/cel"):
-        if Path(candidate).is_file():
-            return str(Path(candidate).resolve())
+    candidates = [
+        Path(c)
+        for c in ("target/release/cel.exe", "target/release/cel", "target/debug/cel.exe", "target/debug/cel")
+        if Path(c).is_file()
+    ]
+    if candidates:
+        newest = max(candidates, key=lambda p: p.stat().st_mtime)
+        return str(newest.resolve())
     return "cel"
 
 

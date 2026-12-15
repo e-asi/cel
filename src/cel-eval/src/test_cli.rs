@@ -22,6 +22,7 @@ struct TestArgs {
     filter: Option<String>,
     json: bool,
     allow_io: bool,
+    exposed_env: std::collections::HashMap<String, String>,
     timeout_ms: Option<u64>,
     memory_bytes: Option<usize>,
 }
@@ -58,6 +59,7 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
     let mut filter: Option<String> = None;
     let mut json = false;
     let mut allow_io = true;
+    let mut exposed_env = std::collections::HashMap::new();
     let mut timeout_ms = None;
     let mut memory_bytes = None;
     let mut i = 0usize;
@@ -73,6 +75,19 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
             }
             "--no-io" => {
                 allow_io = false;
+                i += 1;
+            }
+            "--allow-env" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or("--allow-env requires an environment variable name")?;
+                if name.is_empty() || name.contains(['=', '\0']) {
+                    return Err("invalid environment variable name".into());
+                }
+                if let Ok(val) = std::env::var(name) {
+                    exposed_env.insert(name.clone(), val);
+                }
                 i += 1;
             }
             "--filter" | "-f" => {
@@ -103,7 +118,7 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--timeout-ms N] [--memory-bytes N] [--json]"
+                    "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--json]"
                         .into(),
                 );
             }
@@ -122,6 +137,7 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
         filter,
         json,
         allow_io,
+        exposed_env,
         timeout_ms,
         memory_bytes,
     })
@@ -314,7 +330,7 @@ fn run_suite(args: TestArgs) -> i32 {
         let handles: Vec<_> = files.chunks(chunk_size).map(|chunk| {
             scope.spawn(|| chunk.iter().map(|file| run_test_file(
                 file, project_modules.as_ref(), &project_macros, args.filter.as_deref(),
-                &base_options, timeout, args.allow_io,
+                &base_options, timeout, args.allow_io, &args.exposed_env,
             )).collect::<Vec<_>>())
         }).collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -395,6 +411,7 @@ fn run_test_file(
     base_options: &Options,
     timeout: Duration,
     allow_io: bool,
+    exposed_env: &std::collections::HashMap<String, String>,
 ) -> (Vec<CaseResult>, usize) {
     let mut results = Vec::new();
     let mut filtered_out = 0usize;
@@ -482,7 +499,10 @@ fn run_test_file(
 
     // Fast path: compile pure synchronous test files ONCE and invoke every test_*
     // entry directly on the shared Program (avoids re-parsing/re-linking stdlib).
-    let shared_sync = if !has_actors && selected.iter().all(|(_, _, is_async)| !*is_async) {
+    let shared_sync = if !has_actors
+        && exposed_env.is_empty()
+        && selected.iter().all(|(_, _, is_async)| !*is_async)
+    {
         let compile_res = if let Some(mods) = project_modules {
             let mut linked = mods.clone();
             let entry_src = if has_main {
@@ -510,8 +530,10 @@ fn run_test_file(
             prepared.run_entry(&fn_name, opts)
         } else {
             let mut runtime = Runtime::default();
-            if allow_io && (is_async || has_actors) {
-                runtime.io = Some(cel_nested_vm::std_io::Config::default());
+            if allow_io && (is_async || has_actors || !exposed_env.is_empty()) {
+                let mut io_cfg = cel_nested_vm::std_io::Config::default();
+                io_cfg.environment = exposed_env.clone();
+                runtime.io = Some(io_cfg);
             }
             if has_main && fn_name != "main" {
                 if let Some(mods) = project_modules {

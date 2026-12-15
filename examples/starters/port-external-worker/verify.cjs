@@ -11,13 +11,26 @@ function getCelBin() {
 
 const cel = getCelBin();
 const entry = path.join(__dirname, "src/worker_pool.cer");
-const out = execFileSync(
-  cel,
-  ["run", entry, "--allow-port", "/bin/cat", "--", "hello-from-port"],
-  { encoding: "utf8" }
-).trim();
+const isWin = process.platform === "win32";
+const celArgs = isWin
+  ? [
+      "run",
+      entry,
+      "--allow-port",
+      process.execPath,
+      "--",
+      "hello-from-port",
+      process.execPath,
+      "-e",
+      "process.stdin.pipe(process.stdout)",
+    ]
+  : ["run", entry, "--allow-port", "/bin/cat", "--", "hello-from-port"];
+const out = execFileSync(cel, celArgs, { encoding: "utf8" }).trim();
 if (!out.includes("hello-from-port")) {
   console.error("FAIL port-external-worker verify:", out);
   process.exit(1);
 }
-console.log("PASS port-external-worker verify: real /bin/cat port subprocess ->", out);
+console.log(
+  `PASS port-external-worker verify: real ${isWin ? "node" : "/bin/cat"} port subprocess ->`,
+  out
+);

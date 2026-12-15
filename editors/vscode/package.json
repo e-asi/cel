@@ -17,9 +17,9 @@
   ],
   "main": "./extension.js",
   "scripts": {
-    "sync-grammar": "cel grammar --textmate > ../shared/cel.tmLanguage.json && cp ../shared/cel.tmLanguage.json ./syntaxes/cel.tmLanguage.json && cp ../shared/language-configuration.json ./syntaxes/language-configuration.json",
+    "sync-grammar": "cel grammar --textmate > ../shared/cel.tmLanguage.json && node -e \"const fs=require('fs');fs.mkdirSync('./syntaxes',{recursive:true});fs.copyFileSync('../shared/cel.tmLanguage.json','./syntaxes/cel.tmLanguage.json');fs.copyFileSync('../shared/language-configuration.json','./syntaxes/language-configuration.json')\"",
     "lint": "node --check ./extension.js",
-    "package": "cp ../shared/cel.tmLanguage.json ./syntaxes/cel.tmLanguage.json && cp ../shared/language-configuration.json ./syntaxes/language-configuration.json && vsce package --no-dependencies"
+    "package": "node -e \"const fs=require('fs');fs.mkdirSync('./syntaxes',{recursive:true});fs.copyFileSync('../shared/cel.tmLanguage.json','./syntaxes/cel.tmLanguage.json');fs.copyFileSync('../shared/language-configuration.json','./syntaxes/language-configuration.json')\" && vsce package --no-dependencies"
   },
   "contributes": {
     "languages": [

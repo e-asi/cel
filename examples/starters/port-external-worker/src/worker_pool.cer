@@ -5,10 +5,9 @@ import binary;
 import os;
 export [main/0, echo_via_port/1, run_pool_recovery_demo/0].
 
-/// 通过 `std/port` 按行分帧与受隔离外部进程交互（需 `--allow-port /bin/cat`）。
-async echo_via_port(line: String): Result<String, String> ->
-    args: Vec<String> = vec:new(),
-    h_res = await port:open_line("/bin/cat", args),
+/// 通过 `std/port` 按行分帧与受隔离外部进程交互（需 `--allow-port <cmd>`）。
+async echo_via_port_cmd(cmd: String, cmd_args: Vec<String>, line: String): Result<String, String> ->
+    h_res = await port:open_line(cmd, cmd_args),
     h = h_res?,
     s_res = await port:send(h, binary:from_utf8(line)),
     _ = s_res?,
@@ -16,6 +15,11 @@ async echo_via_port(line: String): Result<String, String> ->
     reply = r_res?,
     _ = await port:close(h),
     binary:to_utf8(reply).
+
+/// 通过 `std/port` 按行分帧与受隔离外部进程交互（默认 `/bin/cat`，需 `--allow-port /bin/cat`）。
+async echo_via_port(line: String): Result<String, String> ->
+    args: Vec<String> = vec:new(),
+    await echo_via_port_cmd("/bin/cat", args, line).
 
 /// 外部 Worker 崩溃监督池 Actor：子进程异常退出时自动补位，超过重启上限则熔断拒绝。
 actor PortSupervisor {
@@ -51,9 +55,29 @@ async fn run_pool_recovery_demo() -> {i64, i64, bool} {
 
 async main(): Result<String, String> ->
     args = os:args(),
-    if len(args) >= 1 ->
-        res = await echo_via_port(args[0]),
-        res;
+    if len(args) >= 4 ->
+        line = clone(args)[0],
+        cmd = clone(args)[1],
+        a1 = clone(args)[2],
+        a2 = args[3],
+        cmd_args: Vec<String> = vec:new(),
+        vec:push(cmd_args, a1),
+        vec:push(cmd_args, a2),
+        await echo_via_port_cmd(cmd, cmd_args, line);
+    len(args) == 3 ->
+        line = clone(args)[0],
+        cmd = clone(args)[1],
+        a1 = args[2],
+        cmd_args: Vec<String> = vec:new(),
+        vec:push(cmd_args, a1),
+        await echo_via_port_cmd(cmd, cmd_args, line);
+    len(args) == 2 ->
+        line = clone(args)[0],
+        cmd = args[1],
+        cmd_args: Vec<String> = vec:new(),
+        await echo_via_port_cmd(cmd, cmd_args, line);
+    len(args) == 1 ->
+        await echo_via_port(args[0]);
     _ ->
         {active, restarts, tripped} = await run_pool_recovery_demo(),
         Ok("active=${active},restarts=${restarts},tripped=${tripped}")

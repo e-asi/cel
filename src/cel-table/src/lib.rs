@@ -131,18 +131,33 @@ impl<T> std::ops::Deref for StripedReadGuard<'_, T> {
     }
 }
 
+struct ActiveStripedReads {
+    len: usize,
+    slots: [(usize, u32); 8],
+}
+
 thread_local! {
-    static ACTIVE_STRIPED_READS: std::cell::Cell<[(usize, u32); 8]> = const { std::cell::Cell::new([(0, 0); 8]) };
+    static ACTIVE_STRIPED_READS: std::cell::UnsafeCell<ActiveStripedReads> = const {
+        std::cell::UnsafeCell::new(ActiveStripedReads {
+            len: 0,
+            slots: [(0, 0); 8],
+        })
+    };
 }
 
 #[inline(always)]
 fn striped_read_enter_if_reentrant(ptr: usize) -> bool {
     ACTIVE_STRIPED_READS.with(|cell| {
-        let mut slots = cell.get();
-        for entry in &mut slots {
-            if entry.0 == ptr && entry.1 > 0 {
+        // SAFETY: Thread-local, non-reentrant, no user callbacks inside this closure.
+        let state = unsafe { &mut *cell.get() };
+        let len = state.len;
+        if len == 0 {
+            return false;
+        }
+        for i in 0..len {
+            let entry = &mut state.slots[i];
+            if entry.0 == ptr {
                 entry.1 = entry.1.saturating_add(1);
-                cell.set(slots);
                 return true;
             }
         }
@@ -153,20 +168,19 @@ fn striped_read_enter_if_reentrant(ptr: usize) -> bool {
 #[inline(always)]
 fn striped_read_record_enter(ptr: usize) {
     ACTIVE_STRIPED_READS.with(|cell| {
-        let mut slots = cell.get();
-        for entry in &mut slots {
+        // SAFETY: Thread-local, non-reentrant, no user callbacks inside this closure.
+        let state = unsafe { &mut *cell.get() };
+        let len = state.len;
+        for i in 0..len {
+            let entry = &mut state.slots[i];
             if entry.0 == ptr {
                 entry.1 = entry.1.saturating_add(1);
-                cell.set(slots);
                 return;
             }
         }
-        for entry in &mut slots {
-            if entry.0 == 0 {
-                *entry = (ptr, 1);
-                cell.set(slots);
-                return;
-            }
+        if len < state.slots.len() {
+            state.slots[len] = (ptr, 1);
+            state.len = len + 1;
         }
     });
 }
@@ -174,14 +188,22 @@ fn striped_read_record_enter(ptr: usize) {
 #[inline(always)]
 fn striped_read_record_exit(ptr: usize) {
     ACTIVE_STRIPED_READS.with(|cell| {
-        let mut slots = cell.get();
-        for entry in &mut slots {
-            if entry.0 == ptr && entry.1 > 0 {
-                entry.1 -= 1;
-                if entry.1 == 0 {
-                    entry.0 = 0;
+        // SAFETY: Thread-local, non-reentrant, no user callbacks inside this closure.
+        let state = unsafe { &mut *cell.get() };
+        let mut i = state.len;
+        while i > 0 {
+            i -= 1;
+            if state.slots[i].0 == ptr {
+                let next = state.slots[i].1.saturating_sub(1);
+                if next == 0 {
+                    let last = state.len - 1;
+                    if i != last {
+                        state.slots[i] = state.slots[last];
+                    }
+                    state.len = last;
+                } else {
+                    state.slots[i].1 = next;
                 }
-                cell.set(slots);
                 return;
             }
         }
