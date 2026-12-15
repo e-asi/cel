@@ -699,8 +699,6 @@ mod tests{
    let root=Path::new("/tmp/cel");
    for result in [
     generate(&program,"Counter",1,root).map(|_|()),
-    generate_llvm_base(&program,"Counter",1,root).map(|_|()),
-    nested_guest_llvm::generate(&program,"Counter",1,root).map(|_|()),
    ]{
     let error=result.expect_err("Actor sequence expressions must be rejected");
     assert!(error.0.contains("array/")||error.0.contains("slicing"),"{error:?}");

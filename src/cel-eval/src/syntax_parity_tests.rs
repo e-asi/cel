@@ -102,7 +102,7 @@ fn main(): Option<String> ->
 #[test]
 fn multi_clause_late_return_type_and_per_clause_bindings_match_across_backends() {
     let source = r#"
-classify(0) -> 100;
+classify(0) : i64 -> 100;
 classify(a) : i64 -> a + 1.
 
 fn main(): i64 -> classify(0) + classify(41).
@@ -481,8 +481,8 @@ fn mark_b(v: i64) -> i64 { print("B"); return v; }
 fn mark_c(v: i64) -> i64 { print("C"); return v; }
 fn main() -> i64 {
     r1 = configure(1);
-    r2 = configure(2, timeout: 9);
-    r3 = configure(timeout: mark_a(7), port: mark_b(9000), host: mark_c(3));
+    r2 = configure(2, timeout => 9);
+    r3 = configure(timeout => mark_a(7), port => mark_b(9000), host => mark_c(3));
     return r1 + r2 + r3;
 }
 "#;
@@ -682,7 +682,7 @@ fn configure(port: u16, mode: u8) -> u16 { return port; }
 fn main() -> i64 {
     c = Config { port: 42, mode: 1 };
     d = Config { mode: 2, ..c };
-    v = configure(mode: d.mode, port: 8080);
+    v = configure(mode => d.mode, port => 8080);
     return (v as? i64) ?? -1;
 }
 "#;

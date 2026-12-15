@@ -25,7 +25,7 @@ fn event(watch:&mut Watch,service:&Service,current:&mut Prepared)->Result<crate:
  }
 }
 fn exercise(native:bool){
- let workspace=root();let name=if native{"native"}else{"managed"};let relative=PathBuf::from(format!("target/frozen-online-http/{}-{name}",std::process::id()));let directory=workspace.join(&relative);fs::create_dir_all(&directory).unwrap();
+ let workspace=root();let name=if native{"native"}else{"managed"};let relative=PathBuf::from(format!(".tmp-frozen-online-http/{}-{name}",std::process::id()));let directory=workspace.join(&relative);fs::create_dir_all(&directory).unwrap();struct DirGuard(PathBuf);impl Drop for DirGuard{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _dir_guard=DirGuard(workspace.join(".tmp-frozen-online-http"));
  let port=TcpListener::bind("127.0.0.1:0").unwrap();let address=port.local_addr().unwrap();drop(port);
  // The partially received body spans the whole publication and native build.
  // Use the example service's supported 60 s request window for the native cold build.

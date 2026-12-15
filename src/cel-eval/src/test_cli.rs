@@ -667,7 +667,7 @@ add_ten(x: i64): i64 -> x + 10.
 export [compute/1].
 
 compute(n: i64): i64 ->
-    helper_dep:add_ten(?helper_dep:DOUBLE(n)) + ?helper_dep:BASE.
+    helper_dep:add_ten(?helper_dep::DOUBLE(n)) + ?helper_dep::BASE.
 "#,
         )
         .unwrap();
@@ -680,7 +680,7 @@ test_project_and_dep_macros(): bool ->
     // compute(3) = (3*2 + 10) + 5 = 21; ?DOUBLE(21) = 42; lists:sum([1,2,3]) = 6
     v = app_math:compute(3),
     v == 21
-        andalso ?helper_dep:DOUBLE(v) == 42
+        andalso ?helper_dep::DOUBLE(v) == 42
         andalso lists:sum(lists:seq(1, 3)) == 6.
 "#,
         )

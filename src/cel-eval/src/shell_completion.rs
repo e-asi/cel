@@ -406,7 +406,7 @@ mod tests {
             "module common. export [?TWO]. -define(TWO, 2).",
         )
         .unwrap();
-        fs::write(&file, "module app.math; export [twice/1, twice/2]. twice(n:i64):i64 -> n * ?common:TWO. twice(n:i64,m:i64):i64 -> n+m. hidden():i64 -> 0.").unwrap();
+        fs::write(&file, "module app.math; export [twice/1, twice/2]. twice(n:i64):i64 -> n * ?common::TWO. twice(n:i64,m:i64):i64 -> n+m. hidden():i64 -> 0.").unwrap();
         let mut session = session(root.0.clone());
         session.config.code_path.prepend.push(lib);
         assert!(session
