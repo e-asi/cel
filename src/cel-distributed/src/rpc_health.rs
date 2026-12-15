@@ -90,7 +90,7 @@ pub(super) fn received(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:&Pa
  match packet.kind{
   Kind::Ping=>{
    if packet.route!=control(&shared.local){return Err(Error::Protocol);}
-   peer.controls.try_send(Control::Pong{session:lease.connection_id(),reference:packet.reference}).map_err(|_|Error::Full)?;peer.changed.notify_all();Ok(true)
+   if peer.controls.try_send(Control::Pong{session:lease.connection_id(),reference:packet.reference}).is_ok(){peer.changed.notify_all();}Ok(true)
   },
   Kind::Pong=>{
    if packet.route!=control(&shared.local){return Err(Error::Protocol);}

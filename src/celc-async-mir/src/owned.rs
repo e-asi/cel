@@ -99,7 +99,7 @@ pub fn lower_program_external(program:&Program,entry:&str,external:&[&str])->Res
  lower_program_impl(program,entry,external,false)
 }
 fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)->Result<OwnedProgram>{
- let specialized=program.items.iter().any(|item|matches!(item,Item::Function(function) if !function.type_params.is_empty()))
+ let specialized=(program.items.iter().any(|item|matches!(item,Item::Function(function) if !function.type_params.is_empty()))||celc_mir::monomorphize::nominal::needed(program))
   .then(||celc_mir::monomorphize::specialize(program).map_err(|error|Error(error.0))).transpose()?;
  let program=specialized.as_ref().unwrap_or(program);
  let source=program.items.iter().filter_map(|item|match item{Item::Function(function)=>Some((function.name.as_str(),function)),_=>None}).collect::<HashMap<_,_>>();

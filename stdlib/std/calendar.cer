@@ -85,32 +85,36 @@ unix_seconds_to_datetime(secs: i64): {{i64, i64, i64}, {i64, i64, i64}} ->
 datetime_to_unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): i64 ->
     datetime_to_gregorian_seconds(year, month, day, hour, minute, second) - 62167219200.
 
-/// 将十进制数字 0 到 9 转为对应的单字符字符串。
+/// 将十进制数字 0 到 9 转为对应的单字符字符串（对负值先取绝对值防误输出 `"9"`）。
 digit_str(d: i64): String ->
+    n = if d < 0 -> 0 - d; _ -> d end,
     if
-        d == 0 -> "0";
-        d == 1 -> "1";
-        d == 2 -> "2";
-        d == 3 -> "3";
-        d == 4 -> "4";
-        d == 5 -> "5";
-        d == 6 -> "6";
-        d == 7 -> "7";
-        d == 8 -> "8";
+        n == 0 -> "0";
+        n == 1 -> "1";
+        n == 2 -> "2";
+        n == 3 -> "3";
+        n == 4 -> "4";
+        n == 5 -> "5";
+        n == 6 -> "6";
+        n == 7 -> "7";
+        n == 8 -> "8";
         _ -> "9"
     end.
 
-/// 将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。
+/// 将整数的末两位写成两位十进制数，不足两位时在左侧补零。
 pad2(v: i64): String ->
-    str:concat(digit_str((v / 10) % 10), digit_str(v % 10)).
+    a = if v < 0 -> 0 - v; _ -> v end,
+    str:concat(digit_str((a / 10) % 10), digit_str(a % 10)).
 
-/// 将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。
+/// 将整数的末四位写成四位十进制数，不足四位时在左侧补零。
 pad4(v: i64): String ->
-    str:concat(pad2(v / 100), pad2(v % 100)).
+    a = if v < 0 -> 0 - v; _ -> v end,
+    str:concat(pad2(a / 100), pad2(a % 100)).
 
-/// 格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`）。
+/// 格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`，公元前负年份带前导 `-`）。
 rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): String ->
-    date = str:concat(pad4(year), str:concat("-", str:concat(pad2(month), str:concat("-", pad2(day))))),
+    y_str = if year < 0 -> str:concat("-", pad4(0 - year)); _ -> pad4(year) end,
+    date = str:concat(y_str, str:concat("-", str:concat(pad2(month), str:concat("-", pad2(day))))),
     time = str:concat(pad2(hour), str:concat(":", str:concat(pad2(minute), str:concat(":", pad2(second))))),
     str:concat(date, str:concat("T", str:concat(time, "Z"))).
 

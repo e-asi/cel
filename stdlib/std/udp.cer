@@ -1,6 +1,6 @@
 //! 被动 UDP 数据报。端口 0 由系统分配，地址接受 IPv4 和 IPv6 数字文本。
 module udp.
-export [open/2, sockname/1, send/4, recv/3, close/1].
+export [open/2, sockname/1, send/4, recv/2, recv/3, close/1].
 
 /// 在本地地址绑定端口，返回受当前运行域管理的套接字。
 open(port: u64, ip: String): Result<u64, String> -> std::udp::open(port, ip).
@@ -11,6 +11,10 @@ sockname(socket: u64): Result<{String, u64}, String> -> std::udp::local_addr(soc
 /// 发送单个数据报，返回字节数。空 Binary 发送一个空数据报。
 send(socket: u64, ip: String, port: u64, data: Binary): Result<u64, String> ->
     std::udp::send(socket, ip, port, data).
+
+/// 等待一个数据报（无超时），返回发送者地址、端口和内容。limit 为 0 使用运行时上限。
+recv(socket: u64, limit: u64): Result<{String, u64, Binary}, String> ->
+    std::udp::recv(socket, limit).
 
 /// 等待一个数据报，返回发送者地址、端口和内容。limit 为 0 使用运行时上限。
 /// 数据报超过 limit 时丢弃该报并返回 Err。超时单位为毫秒。

@@ -107,14 +107,17 @@ impl Registry {
                     type_name(&self.selected_associated(i, ty, &a.name, active)?)?,
                 );
             }
-            self.finish_inner(
+            if self.finish_inner(
                 &i.type_params,
                 &i.type_bounds,
                 &i.where_clause,
                 &mut b,
                 active,
-            )?;
+            ).is_err() {
+                continue;
+            }
             if found.replace(i).is_some() {
+                active.remove(&key);
                 return fail("ambiguous trait implementation");
             }
         }

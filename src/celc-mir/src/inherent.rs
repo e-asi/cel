@@ -46,8 +46,9 @@ impl Registry {
                 return fail("inherent impl type parameters must occur in its target");
             }
             let self_binding = HashMap::from([("Self".into(), owner_name.clone())]);
+            let mut seen_methods = HashSet::new();
             for method in &declaration.methods {
-                if self.inherent[..index].iter().any(|other| {
+                if !seen_methods.insert(method.name.as_str()) || self.inherent[..index].iter().any(|other| {
                     other.methods.iter().any(|old| old.name == method.name)
                         && overlaps(other, declaration)
                 }) {
@@ -65,16 +66,25 @@ impl Registry {
                 function.output = function.output.as_ref().map(|ty| substitute(ty, &self_binding)).transpose()?;
                 nominal::substitute_body(&mut function.body, &self_binding)?;
                 function.name = method_name(declaration, &method.name)?;
-                function.type_params = declaration.type_params.clone();
-                function.type_bounds = declaration.type_bounds.iter()
+                let mut merged_params = declaration.type_params.clone();
+                let mut merged_bounds: Vec<Option<String>> = declaration.type_bounds.iter()
                     .map(|bound| requirements::substitute_bound(bound.as_deref(), &self_binding))
                     .collect::<Result<_>>()?;
-                function.where_clause = declaration.where_clause.iter().map(|predicate| {
+                for (mp, mb) in method.type_params.iter().zip(method.type_bounds.iter().chain(std::iter::repeat(&None))) {
+                    if !merged_params.contains(mp) {
+                        merged_params.push(mp.clone());
+                        merged_bounds.push(requirements::substitute_bound(mb.as_deref(), &self_binding)?);
+                    }
+                }
+                let merged_where: Vec<celc_parser::WherePredicate> = declaration.where_clause.iter().chain(method.where_clause.iter()).map(|predicate| {
                     Ok(celc_parser::WherePredicate {
                         ty: substitute(&predicate.ty, &self_binding)?,
                         bound: requirements::substitute_bound(Some(&predicate.bound), &self_binding)?.unwrap(),
                     })
                 }).collect::<Result<_>>()?;
+                function.type_params = merged_params;
+                function.type_bounds = merged_bounds;
+                function.where_clause = merged_where;
                 function.public = false;
                 program.items.push(Item::Function(function));
             }

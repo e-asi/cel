@@ -165,7 +165,7 @@ impl Registry {
         if !active.insert(key.clone()) {
             return Ok(());
         }
-        let declaration = self.traits.iter().find(|t| t.name == trait_name).unwrap();
+        let declaration = self.traits.iter().find(|t| t.name == trait_name).ok_or_else(|| Error(format!("unknown trait {trait_name}")))?;
         let mut bindings = HashMap::from([("Self".into(), type_name(ty)?)]);
         for a in &declaration.associated_types {
             bindings.insert(

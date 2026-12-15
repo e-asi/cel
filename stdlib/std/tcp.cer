@@ -1,6 +1,6 @@
 //! TCP 字节流、长度帧及控制 Actor 的主动与被动收包。网络操作在等待期间挂起当前任务。
 module tcp.
-export [Packet, ActivePacket, listen/1, listen_timeout/2, connect/1, connect_timeout/2, accept/1, accept_timeout/2, accept_or_shutdown/1, accept_or_shutdown_timeout/2, recv/2, recv_timeout/3, recv_exact/2, recv_exact_timeout/3, recv_exact_or_shutdown/2, recv_exact_or_shutdown_timeout/3, write/2, write_timeout/3, recv_until/3, recv_until_timeout/4, recv_until_or_shutdown/3, recv_until_or_shutdown_timeout/4, close/1, close_timeout/2, sockname/1, sockname_timeout/2, peername/1, peername_timeout/2, recv_packet/3, recv_packet_timeout/4, recv_packet_or_shutdown/3, recv_packet_or_shutdown_timeout/4, send_packet/3, send_packet_timeout/4, nodelay/1, nodelay_timeout/2, set_nodelay/2, set_nodelay_timeout/3, recv_or_shutdown/2, recv_or_shutdown_timeout/3, active/3, active_once/3, active_n/4, passive/1, write_vectored/2, write_vectored_timeout/3, recv_frames/3, recv_frames_timeout/4, send_frames/2, send_frames_timeout/3].
+export [Packet, ActivePacket, listen/1, listen_timeout/2, connect/1, connect_timeout/2, accept/1, accept_timeout/2, accept_or_shutdown/1, accept_or_shutdown_timeout/2, recv/2, recv_timeout/3, recv_exact/2, recv_exact_timeout/3, recv_exact_or_shutdown/2, recv_exact_or_shutdown_timeout/3, write/2, write_timeout/3, recv_until/3, recv_until_timeout/4, recv_until_or_shutdown/3, recv_until_or_shutdown_timeout/4, close/1, close_timeout/2, sockname/1, sockname_timeout/2, peername/1, peername_timeout/2, recv_packet/3, recv_packet_timeout/4, recv_packet_or_shutdown/3, recv_packet_or_shutdown_timeout/4, send_packet/3, send_packet_timeout/4, nodelay/1, nodelay_timeout/2, set_nodelay/2, set_nodelay_timeout/3, recv_or_shutdown/2, recv_or_shutdown_timeout/3, active/3, active_once/3, active_n/4, passive/1, write_vectored/2, write_vectored_timeout/3, recv_frames/3, recv_frames_timeout/4, send_frames/2, send_frames_timeout/3, exchange/3].
 
 /// 2 字节、4 字节网络字节序长度帧，或以 LF 结尾的行。
 enum Packet { Packet2, Packet4, Line }
@@ -202,3 +202,7 @@ send_frames(socket: u64, messages: Vec<Binary>): Result<u64, String> ->
 /// 批量发送四字节大端长度帧。 等待上限由 timeout_ms 指定。
 send_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64): Result<u64, String> ->
     std::net::tcp_write_frames_timeout(socket, messages, timeout_ms).
+
+/// 单次请求-响应短连接辅助：连接指定地址、发送请求并读取最多 `max_bytes` 字节响应后关闭。
+exchange(address: String, request: Binary, max_bytes: u64): Result<Binary, String> ->
+    std::net::tcp_exchange(address, request, max_bytes).

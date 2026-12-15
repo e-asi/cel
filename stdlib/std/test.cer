@@ -19,13 +19,17 @@ assert_false(cond: bool, msg: String): Result<bool, String> ->
     _ -> Err(format_failure(msg, "expected: false\n  actual:   true"))
     end.
 
-/// 断言两个 `i64` 值相等，失败时返回结构化 diff 与调用栈。
+/// 断言两个 `i64` 值相等，失败时返回结构化 diff 与调用栈（防 `actual - expected` 溢出）。
 assert_eq_i64(actual: i64, expected: i64, msg: String): Result<bool, String> ->
     if actual == expected -> Ok(true);
-    _ -> Err(format_failure(
-        msg,
-        io_lib:format("expected: ~p\n  actual:   ~p\n  diff:     actual - expected = ~p", [expected, actual, actual - expected])
-    ))
+    _ ->
+        same_sign = (actual >= 0 andalso expected >= 0) orelse (actual < 0 andalso expected < 0),
+        detail = if same_sign ->
+            io_lib:format("expected: ~p\n  actual:   ~p\n  diff:     actual - expected = ~p", [expected, actual, actual - expected]);
+        _ ->
+            io_lib:format("expected: ~p\n  actual:   ~p\n  diff:     (cross-sign difference omitted to avoid i64 overflow)", [expected, actual])
+        end,
+        Err(format_failure(msg, detail))
     end.
 
 /// 断言两个 `u64` 值相等，失败时返回结构化 diff 与调用栈。
@@ -90,14 +94,18 @@ assert_err<T, E>(res: Result<T, E>, msg: String): Result<bool, String> ->
     end.
 
 /// 确定性属性测试辅助：基于线性同余生成器在 `[min_val, max_val]` 内生成 `trials` 个 `i64` 样本验证谓词。
-/// 失败时返回包含种子与反例值的结构化 `Err`。
+/// 失败时返回包含种子与反例值的结构化 `Err`（种子预先取模防止乘法溢出，大跨度区间防减法溢出）。
 fn for_all_i64(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64, bool>, msg: String) -> Result<bool, String> {
-    span: i64 = if max_val >= min_val -> (max_val - min_val) + 1; _ -> 1 end;
-    rng: i64 = seed;
+    span: i64 = if max_val < min_val -> 1;
+        min_val < 0 andalso max_val > 9223372036854775806 + min_val -> 2147483647;
+        _ -> (max_val - min_val) + 1
+    end;
+    rng0: i64 = seed % 2147483647;
+    rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end;
     i: i64 = 0;
     while i < trials {
         rng = ((rng * 1103515245) + 12345) % 2147483647;
-        pos: i64 = if rng < 0 -> 0 - rng; _ -> rng end;
+        pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end;
         sample: i64 = min_val + (pos % span);
         if not prop(sample) ->
             return Err(format_failure(

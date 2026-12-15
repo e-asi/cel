@@ -131,10 +131,29 @@ impl<T> std::ops::Deref for StripedReadGuard<'_, T> {
     }
 }
 
+thread_local! {
+    static ACTIVE_STRIPED_READ_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ACTIVE_STRIPED_READ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl<T> Drop for StripedReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
+        let ptr = self.lock as *const StripedRwLock<T> as usize;
+        ACTIVE_STRIPED_READ_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur > 0 {
+                ACTIVE_STRIPED_READ_PTR.with(|p| {
+                    if p.get() == ptr {
+                        d.set(cur - 1);
+                        if cur == 1 {
+                            p.set(0);
+                        }
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -178,18 +197,34 @@ impl<T> StripedRwLock<T> {
     #[inline(always)]
     pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
         let slot = thread_stripe();
+        let self_ptr = self as *const Self as usize;
+        let is_reentrant = ACTIVE_STRIPED_READ_PTR.with(|p| p.get() == self_ptr)
+            && ACTIVE_STRIPED_READ_DEPTH.with(|d| d.get() > 0);
+        if is_reentrant {
+            self.readers[slot].0.fetch_add(1, Ordering::Relaxed);
+            ACTIVE_STRIPED_READ_DEPTH.with(|d| d.set(d.get() + 1));
+            return StripedReadGuard { lock: self, slot };
+        }
         let mut spins = 0u32;
         loop {
             while self.writer.load(Ordering::Acquire) {
                 if spins < 64 {
                     std::hint::spin_loop();
-                    spins += 1;
-                } else {
+                } else if spins < 1024 {
                     std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
+                spins = spins.saturating_add(1);
             }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
             if !self.writer.load(Ordering::SeqCst) {
+                ACTIVE_STRIPED_READ_PTR.with(|p| {
+                    if p.get() == 0 {
+                        p.set(self_ptr);
+                        ACTIVE_STRIPED_READ_DEPTH.with(|d| d.set(1));
+                    }
+                });
                 return StripedReadGuard { lock: self, slot };
             }
             self.readers[slot].0.fetch_sub(1, Ordering::Release);
@@ -221,10 +256,12 @@ impl<T> StripedRwLock<T> {
             while r.0.load(Ordering::SeqCst) != 0 {
                 if spins < 64 {
                     std::hint::spin_loop();
-                    spins += 1;
-                } else {
+                } else if spins < 1024 {
                     std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
+                spins = spins.saturating_add(1);
             }
         }
         StripedWriteGuard { lock: self, _guard: guard }

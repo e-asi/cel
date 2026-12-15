@@ -17,7 +17,8 @@ fn result_value(name:&str,fields:&[Parameter],reply:Option<Expr>)->Expr{
 fn returns(body:&[Statement],name:&str,fields:&[Parameter],reply:&Option<Type>,tail:bool)->Result<Vec<Statement>>{
  let mut output=Vec::new();
  for (index,statement) in body.iter().enumerate(){
-  let statement=if tail&&index+1==body.len()&&reply.is_some(){
+  let is_last=tail&&index+1==body.len();
+  let statement=if is_last&&reply.is_some(){
    if let Statement::Expr(value)=statement{Statement::Return(Some(value.clone()))}else{statement.clone()}
   }else{statement.clone()};
   match statement{
@@ -33,13 +34,16 @@ fn returns(body:&[Statement],name:&str,fields:&[Parameter],reply:&Option<Type>,t
     if value.is_some()!=reply.is_some(){return fail("async Actor return does not match its reply signature");}
     output.push(Statement::Return(Some(result_value(name,fields,value))));
    }
-   Statement::Block(body)=>output.push(Statement::Block(returns(&body,name,fields,reply,false)?)),
-   Statement::If{condition,then_body,else_body}=>output.push(Statement::If{condition,
-    then_body:returns(&then_body,name,fields,reply,false)?,else_body:returns(&else_body,name,fields,reply,false)?}),
+   Statement::Block(inner)=>output.push(Statement::Block(returns(&inner,name,fields,reply,is_last)?)),
+   Statement::If{condition,then_body,else_body}=>{
+    let branch_tail=is_last&&!else_body.is_empty();
+    output.push(Statement::If{condition,
+     then_body:returns(&then_body,name,fields,reply,branch_tail)?,else_body:returns(&else_body,name,fields,reply,branch_tail)?});
+   }
    Statement::While{condition,body}=>output.push(Statement::While{condition,body:returns(&body,name,fields,reply,false)?}),
    Statement::For{name:binding,iterable,body}=>output.push(Statement::For{name:binding,iterable,body:returns(&body,name,fields,reply,false)?}),
    Statement::Match{scrutinee,arms}=>output.push(Statement::Match{scrutinee,arms:arms.into_iter().map(|arm|
-    Ok(MatchArm{pattern:arm.pattern,body:returns(&arm.body,name,fields,reply,false)?})).collect::<Result<_>>()?}),
+    Ok(MatchArm{pattern:arm.pattern,body:returns(&arm.body,name,fields,reply,is_last)?})).collect::<Result<_>>()?}),
    other=>output.push(other),
   }
  }
@@ -99,7 +103,7 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
   let body=if celc_async_mir::control::has_propagation(&body){
   let mut original=Function{name:name.clone(),params:state.iter().cloned().chain(handler.params.iter().cloned()).collect(),output:handler.output.clone(),
    type_params:vec![],type_bounds:vec![],where_clause:vec![],is_async:true,public:false,message_id:None,body};
-  let original_program=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types:program.types.clone(),items:program.items.iter().filter_map(|i|match i{Item::Function(f)=>Some(Item::Function(f.clone())),_=>None}).chain(std::iter::once(Item::Function(original.clone()))).collect(),spans:program.spans.clone()};
+  let original_program=Program{aliases:program.aliases.clone(),traits:program.traits.clone(),impls:program.impls.clone(),module:program.module.clone(),imports:program.imports.clone(),types:program.types.clone(),items:program.items.iter().filter_map(|i|match i{Item::Function(f)=>Some(Item::Function(f.clone())),_=>None}).chain(std::iter::once(Item::Function(original.clone()))).collect(),spans:program.spans.clone()};
   let typed=celc_async_mir::builtins::inject(&original_program).map_err(|e|CodegenError(e.0))?;
   let mut errors=celc_ownership::check(&typed).into_iter().map(|e|e.message).collect::<Vec<_>>();
   errors.extend(celc_effects::check_owned_async_vm(&typed).into_iter().map(|e|e.message));
@@ -125,7 +129,7 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
     file:handler_spans.file,calls:handler_spans.calls,..Default::default()
    });
   }
-  let source=Program{aliases:Vec::new(),traits:Vec::new(),impls:Vec::new(),module:program.module.clone(),imports:program.imports.clone(),types,items,spans};
+  let source=Program{aliases:program.aliases.clone(),traits:program.traits.clone(),impls:program.impls.clone(),module:program.module.clone(),imports:program.imports.clone(),types,items,spans};
   plans.insert(id,(source,name));
  }
  Ok((contract,plans))

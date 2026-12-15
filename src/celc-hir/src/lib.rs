@@ -897,8 +897,12 @@ impl Context<'_>{
     // Nested construction, e.g. Some(5)?, can only infer its sum
     // discriminator from the current function's return family.
     // Ordinary calls still retain their own fully declared type.
-    let enclosing=self.return_ty.clone();
-    let input=self.resolve_expected(operand,Some(&enclosing));
+    let operand_expected=match (&self.return_ty,expected){
+     (Ty::Option(_),Some(exp))=>Some(Ty::Option(Box::new(exp.clone()))),
+     (Ty::Result(_,outer_error),Some(exp))=>Some(Ty::Result(Box::new(exp.clone()),outer_error.clone())),
+     _=>Some(self.return_ty.clone()),
+    };
+    let input=self.resolve_expected(operand,operand_expected.as_ref());
     return match (&self.return_ty,input){
      (Ty::Option(_),Ty::Option(value))=>*value,
      (Ty::Result(_,outer_error),Ty::Result(value,error))=>{

@@ -361,6 +361,13 @@ pub(super) unsafe extern "C" fn destroy(blob: *mut u8) {
             if draining.replace(true) {
                 return;
             }
+            struct DrainGuard<'a>(&'a Cell<bool>);
+            impl Drop for DrainGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _guard = DrainGuard(draining);
             while !head.get().is_null() {
                 let node = head.get();
                 head.set(node.cast::<*mut u8>().read());
@@ -385,7 +392,6 @@ pub(super) unsafe extern "C" fn destroy(blob: *mut u8) {
                 }
                 plan.allocation.put(node.cast::<Prefix>().sub(1).cast());
             }
-            draining.set(false);
         })
     })
 }

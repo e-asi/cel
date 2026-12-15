@@ -206,7 +206,7 @@ impl Lifecycle{
   }
   true
  }
- pub(super) fn clear(&mut self){self.draining.clear();self.monitors.clear();self.monitors_by_target.clear();self.monitors_by_observer.clear();self.links.clear();self.links_by_actor.clear();self.children.clear();self.groups.clear();self.starts.clear();self.pending.clear();self.retiring.clear();self.finished_budgets.clear();self.exit_contexts.clear();self.names.clear();self.traps.clear();}
+ pub(super) fn clear(&mut self){self.draining.clear();self.shutting_down.clear();self.monitors.clear();self.monitors_by_target.clear();self.monitors_by_observer.clear();self.links.clear();self.links_by_actor.clear();self.children.clear();self.groups.clear();self.starts.clear();self.pending.clear();self.retiring.clear();self.finished_budgets.clear();self.exit_contexts.clear();self.names.clear();self.traps.clear();}
  pub(super) fn pending(&self)->usize{self.starts.len()+self.pending.len()+self.retiring.len()+self.finished_budgets.len()}
  pub(super) fn take_start_calls(&mut self)->Vec<Call>{std::mem::take(&mut self.starts).into_values().map(|run|run.call.into_inner().unwrap_or_else(|e|e.into_inner())).collect()}
  pub(super) fn isolates_failure(&self,id:u64)->bool{
@@ -309,12 +309,13 @@ impl Owner{
  }
  pub(crate) fn monitor(&self,observer:u64,target:u64,actor_type:u128)->Result<u64,Fault>{
   let actors=self.read_actors();if !active(self,&actors,observer){return Err(Fault::Cancelled);}
+  let mut life=self.write_life();
   self.mark_actor_lifecycle(observer);
   let event=match self.directory.get(target){
    Some(actor) if actor.actor_type!=actor_type=>return Err(invalid("monitor target Actor type mismatch")),
    Some(actor)=>{actor.mark_lifecycle();actor.exit_reason()},None=>Some(ExitReason::NoProcess),
   };
-  let id=fresh()?;self.write_life().insert_monitor(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
+  let id=fresh()?;life.insert_monitor(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
  }
  pub(crate) fn monitor_target(&self,observer:u64,id:u64,actor_type:u128)->Result<u64,Fault>{
   let life=self.read_life();Ok(owned_monitor_ref(&life,observer,id,actor_type)?.target)
@@ -338,14 +339,14 @@ impl Owner{
  }
  pub(crate) fn link(&self,caller:u64,target:u64,actor_type:u128,remove:bool)->Result<bool,Fault>{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
+  let mut life=self.write_life();
   if self.directory.get(target).is_some_and(|actor|actor.actor_type!=actor_type){return Err(invalid("link target Actor type mismatch"));}
-  if remove{return Ok(self.write_life().remove_link(caller,target));}
+  if remove{return Ok(life.remove_link(caller,target));}
   let Some(target_actor)=self.directory.get(target) else{return Err(invalid("cannot link a stale ActorRef"));};
   self.mark_actor_lifecycle(caller);
   target_actor.mark_lifecycle();
   if target_actor.actor_type!=actor_type||target_actor.is_closed(){return Err(invalid("cannot link a stale ActorRef"));}
   if caller==target{return Ok(false);}
-  let mut life=self.write_life();
   Ok(life.insert_link(caller,target))
  }
  pub(crate) fn exit_actor(&self,target:u64,actor_type:u128,reason:&str,context:Options)->Result<(),Fault>{

@@ -217,7 +217,7 @@ impl Scanner{
   // aliases into the successor. Origins of references that stay
   // strictly local are irrelevant after their scope ends.
   for (name,binding) in state{
-   if !visible.contains(name)||binding.kind!=Kind::Borrow||binding.moved{
+   if !visible.contains(name)||!Self::has_borrow(&binding.kind)||binding.moved{
     continue;
    }
    for root in &binding.borrowed_from{
@@ -445,6 +445,15 @@ impl Scanner{
  /// Detect a temporary or pre-existing borrow passed into a suspended
  /// await call. Earlier checks only noticed already-bound &locals and
  /// missed newly created await send(&local) arguments.
+ fn has_borrow(kind:&Kind)->bool{
+  match kind{
+   Kind::Borrow=>true,
+   Kind::Tuple(items)=>items.iter().any(Self::has_borrow),
+   Kind::Option(inner)=>Self::has_borrow(inner),
+   Kind::Result(ok,err)=>Self::has_borrow(ok)||Self::has_borrow(err),
+   _=>false,
+  }
+ }
  fn contains_borrow(&self,expr:&Expr)->bool{
   match expr{
    Expr::Case{scrutinee,arms}=>self.contains_borrow(scrutinee)||arms.iter().any(|arm|
@@ -682,7 +691,7 @@ impl Scanner{
       Kind::Borrow
      }
      "await"=>{
-      if self.bindings.values().any(|value|value.kind==Kind::Borrow&&!value.moved){
+      if self.bindings.values().any(|value|Self::has_borrow(&value.kind)&&!value.moved){
        self.diagnose("BorrowAcrossSuspend",
         "borrowed references cannot survive an await suspension");
       }
@@ -775,8 +784,8 @@ impl Scanner{
        else{Kind::Result(Box::new(Kind::Owned),Box::new(value))};
      }
      if let Some((_,result))=celc_parser::value_builtins::signature(name){return Self::ty(&result,&self.types);}
-     if readonly{return Kind::Copy;}
      if let Some(kind)=self.returns.get(name){return kind.clone();}
+     if readonly{return Kind::Copy;}
     }
     Kind::Owned
    }
@@ -788,6 +797,7 @@ impl Scanner{
      let reserved=vector_root.as_ref().is_some_and(|name|self.begin_vector_mutation(name));
      let roots=self.borrow_roots(right);
      let rhs=self.expr(right,true);
+     let mut field_reinit=false;
      if let Some(name)=Self::assigned_local(left){
       if self.live_borrow_of(name)||self.reserved_mutations.contains(name){
        self.diagnose("AssignWhileBorrowed",
@@ -807,12 +817,13 @@ impl Scanner{
         }
         existing.moved=false;
         existing.moved_fields.clear();
-        existing.borrowed_from=if rhs==Kind::Borrow{
+        existing.borrowed_from=if Self::has_borrow(&rhs){
          roots
         }else{Vec::new()};
        }
       }
      }else if operator=="="&&field_path(left).is_some(){
+      field_reinit=true;
       let (root,path)=field_path(left).unwrap();
       let root=root.to_owned();
       if self.live_borrow_of(&root){
@@ -844,7 +855,7 @@ impl Scanner{
       self.expr(left,false);
      }
      if let Some(name)=vector_root{
-      self.expr(&Expr::Variable(name.clone()),false);
+      if !field_reinit{self.expr(&Expr::Variable(name.clone()),false);}
       if reserved{self.reserved_mutations.remove(&name);}
      }
      return rhs;
@@ -935,7 +946,7 @@ impl Scanner{
      }
      self.bindings.insert(name.clone(),Binding{
       kind:kind.clone(),moved:false,moved_fields:HashSet::new(),
-      borrowed_from:if kind==Kind::Borrow{roots}else{Vec::new()}
+      borrowed_from:if Self::has_borrow(&kind){roots}else{Vec::new()}
      });
      continue;
     }

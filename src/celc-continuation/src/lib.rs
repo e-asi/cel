@@ -51,6 +51,8 @@ fn has_await(value:&Expr)->bool{
   Expr::Index{base,index}=>has_await(base)||has_await(index),
   Expr::Slice{base,start,end}=>has_await(base)||
    start.iter().chain(end).any(|bound|has_await(bound)),
+  Expr::Typed{expression,..}=>has_await(expression),
+  Expr::Case{scrutinee,arms}=>has_await(scrutinee)||arms.iter().any(|arm|arm.body.iter().any(contains_await)),
   _=>false,
  }
 }
@@ -93,8 +95,13 @@ fn scalar_expr_profile(expr:&Expr)->Result<()>{
   }
   Expr::Variable(name) if name.contains("::")=>
    fail("async continuations do not support qualified enum variants"),
-  Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>
+  Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}|Expr::Typed{expression:operand,..}=>
    scalar_expr_profile(operand),
+  Expr::Case{scrutinee,arms}=>{
+   scalar_expr_profile(scrutinee)?;
+   for arm in arms{scalar_body_profile(&arm.body)?;}
+   Ok(())
+  },
   Expr::Binary{left,right,..}=>{scalar_expr_profile(left)?;scalar_expr_profile(right)},
   Expr::Call{callee,arguments}=>{
    scalar_expr_profile(callee)?;
