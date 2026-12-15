@@ -1,0 +1,61 @@
+// End-to-end test for P1 syntax enhancements E4 (short closures) & E5 (labeled break/continue).
+
+apply1(f: Fn<i64, i64>, x: i64): i64 -> f(x).
+apply2(f: Fn<i64, i64, i64>, a: i64, b: i64): i64 -> f(a, b).
+
+main(): Result<bool, String> ->
+    // E4: short non-capturing closures (inferred types, explicit types, multi-param, block body)
+    assert(apply1(|x| x * 2, 21) == 42),
+    assert(apply1(|x: i64| x + 1, 41) == 42),
+    assert(apply2(|a, b| a + b, 20, 22) == 42),
+    assert(apply1(|x| { y = x * 3; return y + 1; }, 5) == 16),
+
+    // E4 with stdlib lists:map / lists:filter (comprehensions & pipes still work!)
+    xs = vec_from([1, 2, 3, 4]),
+    doubled = lists:map(|x| x * 2, xs),
+    evens = lists:filter(|x: i64| x > 4, doubled),
+    assert(evens.len() == 2),
+    // Verify `||` comprehension syntax has zero regression
+    comp = [x * 10 || x <- [1, 2, 3]],
+    assert(comp.len() == 3),
+
+    // E5: labeled break out of nested `for` loops
+    sum_break: i64 = 0,
+    for outer: i in 1..=5 {
+        for j in 1..=5 {
+            if i == 2 andalso j == 3 -> break outer; end;
+            sum_break += 1
+        }
+    },
+    // i=1 ran 5 times; i=2 ran j=1,2 (2 times) then broke outer => 7
+    assert(sum_break == 7),
+
+    // E5: labeled continue on outer `for` loop
+    sum_cont: i64 = 0,
+    for outer: i in 1..=3 {
+        for j in 1..=3 {
+            if j == 2 -> continue outer; end;
+            sum_cont += i
+        }
+        // skipped whenever j==2 triggers continue outer
+        sum_cont += 100
+    },
+    // Each i=1,2,3 runs j=1 once (1+2+3=6) and skips +100 => 6
+    assert(sum_cont == 6),
+
+    // E5: labeled `while` loop + 3-level nested break
+    w: i64 = 0,
+    hits: i64 = 0,
+    while top: w < 5 {
+        w += 1;
+        for mid in 0..3 {
+            for inner in 0..3 {
+                hits += 1;
+                if w == 2 andalso mid == 1 andalso inner == 1 -> break top; end
+            }
+        }
+    },
+    // w=1: 3*3=9; w=2: mid=0 (3) + mid=1 (inner=0,1 => 2) = 5 => total 14
+    assert(hits == 14),
+
+    Ok(true).

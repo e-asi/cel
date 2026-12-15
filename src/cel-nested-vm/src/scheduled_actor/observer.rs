@@ -35,6 +35,21 @@ pub struct LifecycleSummary {
     pub exits: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SupervisionSnapshot {
+    pub configured: bool,
+    pub strategy: &'static str,
+    pub max_restarts: u64,
+    pub window_ms: u64,
+    pub recent_restarts: u64,
+    pub children: u64,
+    pub running: u64,
+    pub starting: u64,
+    pub backoff: u64,
+    pub failures: u64,
+    pub next_retry_ms: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ActorRelations {
     pub registered_names: Vec<String>,
@@ -237,6 +252,11 @@ impl Handle {
         let mut summary = life.observer_lifecycle_summary();
         summary.exits = summary.exits.saturating_add(owner.direct_exits.load(std::sync::atomic::Ordering::Relaxed));
         Some(summary)
+    }
+    pub fn actor_supervision(&self, id: u64) -> Option<SupervisionSnapshot> {
+        let owner = self.0.upgrade()?;
+        let life = owner.life.try_read().ok()?;
+        Some(life.observer_supervision_info(&owner, id))
     }
     pub fn registered_names(
         &self,

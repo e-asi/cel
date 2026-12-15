@@ -1,0 +1,44 @@
+//! Cel 核心基础转换与运行时辅助模块（对标 Erlang 的 `erlang` 模块）。
+module cel.
+export_all.
+
+/// 将 `atom` 转换为其 UTF-8 字符串名称。
+atom_to_string(a: atom): String ->
+    std::cel::atom_to_string(a).
+
+/// 将字符串转为 `atom`（受全局 atom 表容量上限保护，超限返回 `Err`）。
+/// 处理不可信外部输入时请优先使用 `string_to_existing_atom`。
+string_to_atom(s: String): Result<atom, String> ->
+    std::cel::string_to_atom(s).
+
+/// 仅查找已存在的 `atom`，不会分配新表项；不存在时返回 `Err`。
+string_to_existing_atom(s: String): Result<atom, String> ->
+    std::cel::string_to_existing_atom(s).
+
+/// 返回当前进程全局 atom 表中已登记的 atom 数量。
+atom_count(): u64 ->
+    std::cel::atom_count().
+
+/// 将 `i64` 转为十进制字符串。
+integer_to_string(n: i64): String -> to_string(n).
+
+/// 将 `u64` 转为十进制字符串。
+u64_to_string(n: u64): String -> to_string(n).
+
+/// 将 `f64` 转为字符串。
+float_to_string(x: f64): String -> to_string(x).
+
+/// 将 `bool` 转为 `"true"` 或 `"false"`。
+bool_to_string(b: bool): String -> to_string(b).
+
+/// 将完整整数字符串解析为 `i64`（若存在尾部非数字字符则返回 `Err`）。
+string_to_integer(s: String): Result<i64, String> ->
+    {n, rest} = string:to_integer(s)?,
+    if rest.len() > 0 -> return Err(str_concat("trailing characters in integer: ", rest)); end,
+    Ok(n).
+
+/// 将完整浮点数字符串解析为 `f64`（若存在尾部非数字字符则返回 `Err`）。
+string_to_float(s: String): Result<f64, String> ->
+    {x, rest} = string:to_float(s)?,
+    if rest.len() > 0 -> return Err(str_concat("trailing characters in float: ", rest)); end,
+    Ok(x).

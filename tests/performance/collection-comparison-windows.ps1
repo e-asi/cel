@@ -18,7 +18,7 @@ try {
     $events = cargo build --locked --release -p cel --message-format=json
     if ($LASTEXITCODE -ne 0) { throw 'Release VM build failed' }
     $events = $events | ConvertFrom-Json
-    $crates = @('cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm')
+    $crates = @('cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator')
     $libraryFlags = foreach ($crate in $crates) {
         $files = @($events | Where-Object {
             $_.reason -eq 'compiler-artifact' -and $_.target.name.Replace('-', '_') -eq $crate
@@ -45,10 +45,6 @@ try {
     $sources = Join-Path $PSScriptRoot 'collections'
     rustc --edition=2021 -O -C lto=thin -C codegen-units=1 @dependencyFlags @libraryFlags (Join-Path $sources 'cel_bench.rs') -o $vmBench
     if ($LASTEXITCODE -ne 0) { throw 'VM benchmark build failed' }
-    & $vmBench $nativeIr
-    if ($LASTEXITCODE -ne 0) { throw 'Native benchmark IR generation failed' }
-    & $clang -O2 $nativeIr (Join-Path $sources 'native_bench.c') -o $nativeBench
-    if ($LASTEXITCODE -ne 0) { throw 'Native benchmark build failed' }
     rustc --edition=2021 -O -C lto=thin -C codegen-units=1 (Join-Path $sources 'rust_bench.rs') -o $rustBench
     if ($LASTEXITCODE -ne 0) { throw 'Rust benchmark build failed' }
     & $erlc -o $output (Join-Path $PSScriptRoot 'erlang/collection_compare.erl')

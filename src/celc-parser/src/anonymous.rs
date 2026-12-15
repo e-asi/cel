@@ -59,12 +59,71 @@ impl Parser<'_> {
             self.return_type()?
         };
         let tail = if output.is_some() { BlockTail::Return } else { BlockTail::Discard };
-        let body = if shorthand {
+        let saved_loops = std::mem::take(&mut self.loop_stack);
+        let body_res = if shorthand {
             self.expect("->")?;
-            self.arrow_body("end", tail)?
+            self.arrow_body("end", tail)
         } else {
-            self.block_tail(tail)?
+            self.block_tail(tail)
         };
+        self.loop_stack = saved_loops;
+        let body = body_res?;
+        self.finish_anonymous(captures, values, params, inferred, output, body)
+    }
+
+    /// E4: short non-capturing closure `|x| expr`, `|x: i64| expr`, `|a, b| { ... }`.
+    pub(super) fn short_lambda(&mut self) -> Result<Expr, Diagnostic> {
+        self.expect("|")?;
+        if self.at("|") {
+            return self.fail("short closure requires at least one parameter; use `fn () -> ... end` for zero parameters");
+        }
+        let mut params = Vec::new();
+        let mut inferred = Vec::new();
+        let mut names = HashSet::new();
+        while !self.at("|") {
+            let name = self.binding_name()?;
+            if !names.insert(name.clone()) {
+                return self.fail("duplicate short closure parameter");
+            }
+            let ty = if self.eat(":") {
+                self.ty()?
+            } else {
+                let name = format!("{LAMBDA_INPUT}{}", params.len());
+                inferred.push(name.clone());
+                Type { name, arguments: Vec::new() }
+            };
+            params.push(Parameter { name, ty });
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect("|")?;
+        let output = if self.eat(":") {
+            self.output_type()?
+        } else {
+            inferred.push(LAMBDA_OUTPUT.into());
+            Some(Type { name: LAMBDA_OUTPUT.into(), arguments: Vec::new() })
+        };
+        let saved_loops = std::mem::take(&mut self.loop_stack);
+        let body_res = if self.at("{") {
+            self.block_tail(BlockTail::Return)
+        } else {
+            self.expression(0).map(|e| vec![Statement::Return(Some(e))])
+        };
+        self.loop_stack = saved_loops;
+        let body = body_res?;
+        self.finish_anonymous(Vec::new(), Vec::new(), params, inferred, output, body)
+    }
+
+    fn finish_anonymous(
+        &mut self,
+        mut captures: Vec<Parameter>,
+        mut values: Vec<Expr>,
+        params: Vec<Parameter>,
+        inferred: Vec<String>,
+        output: Option<Type>,
+        body: Vec<Statement>,
+    ) -> Result<Expr, Diagnostic> {
         captures.extend(params);
         fn uses(t: &Type, name: &str) -> bool {
             t.name == name

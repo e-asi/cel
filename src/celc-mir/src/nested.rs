@@ -17,6 +17,11 @@ pub mod session;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Error(pub String);
 pub type Result<T>=std::result::Result<T,Error>;
+/// Classify whether a MIR call operation must be dispatched by the VM host
+/// rather than inlined as a pure codec or print builtin.
+pub fn is_host_call(op:&Op)->bool{
+ matches!(op,Op::Call{name,..}|Op::CallUnit{name,..} if !crate::codecs::is_builtin(name)&&!matches!(name.as_str(),"print"|"print_i64"|"print_u64"|"print_bool"))
+}
 fn fail<T>(msg:impl Into<String>)->Result<T>{Err(Error(msg.into()))}
 fn is_fixed_int_shape(shape:&ValueShape)->bool{
  matches!(shape,ValueShape::I64|ValueShape::U64|ValueShape::Narrow(_)|ValueShape::Wide(_))

@@ -1,0 +1,71 @@
+// End-to-end test for P0 syntax enhancements E1, E2, E3 (语法决议表 §6.2).
+
+// E3: multi-clause omitted return type (subsequent clauses inherit `: i64` from clause 1)
+classify(0: i64): i64 -> 10;
+classify(1: i64) -> 20;
+classify(_: i64) -> 30.
+
+main(): Result<bool, String> ->
+    // E1: Vec inherent methods
+    v: Vec<i64> = vec_new(),
+    v.push(10),
+    v.push(20),
+    assert(v.len() == 2),
+    assert(case v.pop() of Some(x) -> x == 20; None -> false end),
+    assert(v.len() == 1),
+
+    // E1: Map inherent methods
+    m: Map<String, i64> = map_new(),
+    m.put("a", 42),
+    assert(m.has("a")),
+    assert(m.len() == 1),
+    assert(case m.get("a") of Some(x) -> x == 42; None -> false end),
+    assert(case m.remove("a") of Some(x) -> x == 42; None -> false end),
+    assert(m.len() == 0),
+
+    // E1: String inherent methods
+    s: String = "hello",
+    assert(s.len() == 5),
+    assert(s.contains("ell")),
+    assert(s.starts_with("he")),
+    assert(s.ends_with("lo")),
+    assert(not s.is_empty()),
+    assert(str_eq(s.slice(1, 4), "ell")),
+    assert(case s.find("ll") of Some(pos) -> pos == 2; None -> false end),
+    s.push("!"),
+    assert(str_eq(s, "hello!")),
+
+    // E1: Binary inherent methods
+    b: Binary = binary_new(),
+    b.push(7),
+    assert(b.len() == 1),
+
+    // E2: to_string on scalars & String
+    n: i64 = 42,
+    neg: i64 = -7,
+    u: u64 = 99,
+    flag: bool = true,
+    tag: atom = 'ok',
+    ch: char = c'λ',
+    name: String = "cel",
+    assert(str_eq(to_string(n), "42")),
+    assert(str_eq(to_string(neg), "-7")),
+    assert(str_eq(to_string(u), "99")),
+    assert(str_eq(to_string(flag), "true")),
+    assert(str_eq(to_string(tag), "ok")),
+    assert(str_eq(to_string(ch), "λ")),
+    assert(str_eq(to_string(name), "cel")),
+
+    // E2: string interpolation with non-String scalars + non-moving String
+    msg = "n=${n},u=${u},flag=${flag},a=${tag},c=${ch},s=${name}",
+    assert(str_eq(msg, "n=42,u=99,flag=true,a=ok,c=λ,s=cel")),
+    solo = "${name}",
+    assert(str_eq(solo, "cel")),
+    assert(str_eq(name, "cel")),
+
+    // E3: multi-clause omitted return type
+    assert(classify(0) == 10),
+    assert(classify(1) == 20),
+    assert(classify(99) == 30),
+
+    Ok(true).

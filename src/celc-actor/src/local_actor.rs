@@ -18,7 +18,7 @@ const REMOTE_PREFIX:&str="__cel_local_remote_";
 pub const REF_TYPE:&str="__cel_local_correlation_ref";
 pub use celc_parser::runtime_primitives::ActorOperation as Kind;
 use celc_parser::runtime_primitives::actor_operation as operation;
-pub fn is_remote_operation(kind:Kind)->bool{matches!(kind,Kind::NodeInfo|Kind::NodeName|Kind::Nodes|Kind::Remote|Kind::RemoteRequest|Kind::MonitorNode|Kind::NodeDown|Kind::DemonitorNode|Kind::MonitorRemote|Kind::RemoteDown|Kind::DemonitorRemote|Kind::LinkRemote|Kind::UnlinkRemote|Kind::ReceiveRemoteExit|Kind::RemoteSpawn|Kind::RemoteSpawnStart|Kind::RemoteStop|Kind::RemoteGroupJoin|Kind::RemoteGroupLeave|Kind::RemoteGroupMembers)}
+pub fn is_remote_operation(kind:Kind)->bool{matches!(kind,Kind::NodeInfo|Kind::NodeName|Kind::Nodes|Kind::ConnectNode|Kind::DisconnectNode|Kind::Remote|Kind::RemoteRequest|Kind::MonitorNode|Kind::NodeDown|Kind::DemonitorNode|Kind::MonitorRemote|Kind::RemoteDown|Kind::DemonitorRemote|Kind::LinkRemote|Kind::UnlinkRemote|Kind::ReceiveRemoteExit|Kind::RemoteSpawn|Kind::RemoteSpawnStart|Kind::RemoteStop|Kind::RemoteGroupJoin|Kind::RemoteGroupLeave|Kind::RemoteGroupMembers)}
 #[derive(Clone,Debug)]
 pub struct Operation{pub actor:String,pub handler:Option<u32>,pub kind:Kind}
 pub struct Prepared{program:Program,operations:BTreeMap<String,Operation>,actors:Vec<String>,generated_types:std::collections::BTreeSet<String>,code_changes:BTreeMap<String,Vec<celc_parser::UpgradeDecl>>}
@@ -66,9 +66,9 @@ fn remote(actor:&str)->Type{plain(&format!("{REMOTE_PREFIX}{actor}"))}
 fn remote_monitor(actor:&str)->Type{plain(&format!("{REMOTE_MONITOR_PREFIX}{actor}"))}
 
 fn op_name(actor:&str,handler:Option<u32>,kind:Kind)->String{
- format!("{OP_PREFIX}{}_{}_{}",actor,match kind{Kind::LinkRemote=>"link_remote",Kind::UnlinkRemote=>"unlink_remote",Kind::ReceiveRemoteExit=>"receive_remote_exit",Kind::MonitorNode=>"monitor_node",Kind::NodeDown=>"node_down",Kind::DemonitorNode=>"demonitor_node",Kind::MonitorRemote=>"monitor_remote",Kind::RemoteDown=>"remote_down",Kind::DemonitorRemote=>"demonitor_remote",Kind::NodeInfo=>"node_info",Kind::NodeName=>"node_name",Kind::Nodes=>"nodes",Kind::Remote=>"remote",Kind::RemoteRequest=>"remote_request",Kind::SpawnScoped=>"spawn_scoped",Kind::AdoptScoped=>"adopt_scoped",Kind::ReceiveValue=>"task_result",Kind::Spawn=>"spawn",Kind::Send=>"send",Kind::SendAfter=>"send_after",Kind::CancelTimer=>"cancel_timer",Kind::Call=>"call",Kind::SelfRef=>"self",Kind::Stop=>"stop",
+ format!("{OP_PREFIX}{}_{}_{}",actor,match kind{Kind::LinkRemote=>"link_remote",Kind::UnlinkRemote=>"unlink_remote",Kind::ReceiveRemoteExit=>"receive_remote_exit",Kind::MonitorNode=>"monitor_node",Kind::NodeDown=>"node_down",Kind::DemonitorNode=>"demonitor_node",Kind::MonitorRemote=>"monitor_remote",Kind::RemoteDown=>"remote_down",Kind::DemonitorRemote=>"demonitor_remote",Kind::NodeInfo=>"node_info",Kind::NodeName=>"node_name",Kind::Nodes=>"nodes",Kind::ConnectNode=>"connect_node",Kind::DisconnectNode=>"disconnect_node",Kind::Remote=>"remote",Kind::RemoteRequest=>"remote_request",Kind::SpawnScoped=>"spawn_scoped",Kind::AdoptScoped=>"adopt_scoped",Kind::ReceiveValue=>"task_result",Kind::Spawn=>"spawn",Kind::Send=>"send",Kind::SendAfter=>"send_after",Kind::CancelTimer=>"cancel_timer",Kind::Call=>"call",Kind::SelfRef=>"self",Kind::Stop=>"stop",
   Kind::ControllingProcess=>"controlling_process",Kind::Exit=>"exit",Kind::Monitor=>"monitor",Kind::Down=>"down",Kind::Demonitor=>"demonitor",Kind::Link=>"link",Kind::Unlink=>"unlink",
-  Kind::Supervise=>"supervise",Kind::SuperviseStart=>"supervise_start",Kind::SupervisionDrain=>"supervision_drain",Kind::Supervision=>"supervision",Kind::SupervisionBackoff=>"supervision_backoff",Kind::SupervisionInfo=>"supervision_info",Kind::Child=>"child",Kind::ChildStatus=>"child_status",Kind::ChildInfo=>"child_info",Kind::ChildReady=>"child_ready",Kind::TerminateChild=>"terminate_child",Kind::RestartChild=>"restart_child",Kind::Unsupervise=>"unsupervise",Kind::Register=>"register",Kind::Unregister=>"unregister",Kind::Whereis=>"whereis",
+  Kind::Supervise=>"supervise",Kind::SuperviseShutdown=>"supervise_shutdown",Kind::SuperviseStart=>"supervise_start",Kind::SupervisionDrain=>"supervision_drain",Kind::Supervision=>"supervision",Kind::SupervisionBackoff=>"supervision_backoff",Kind::SupervisionInfo=>"supervision_info",Kind::StopChildren=>"stop_children",Kind::Child=>"child",Kind::ChildStatus=>"child_status",Kind::ChildInfo=>"child_info",Kind::ChildReady=>"child_ready",Kind::SetChildShutdown=>"set_child_shutdown",Kind::TerminateChild=>"terminate_child",Kind::RestartChild=>"restart_child",Kind::Unsupervise=>"unsupervise",Kind::Register=>"register",Kind::Unregister=>"unregister",Kind::Whereis=>"whereis",
   Kind::RemoteSpawn=>"remote_spawn",Kind::RemoteSpawnStart=>"remote_spawn_start",Kind::RemoteStop=>"remote_stop",Kind::RemoteGroupJoin=>"remote_group_join",Kind::RemoteGroupLeave=>"remote_group_leave",Kind::RemoteGroupMembers=>"remote_group_members",
   Kind::TrapExit=>"trap_exit",Kind::ReceiveExit=>"receive_exit",Kind::TryRequest=>"try_request",Kind::Request=>"request",Kind::Receive=>"receive",Kind::WaitAny=>"wait_any",Kind::WaitAnyShutdown=>"wait_any_or_shutdown",Kind::CancelRequest=>"cancel_request",Kind::Post=>"post",Kind::MakeRef=>"make_ref",Kind::RefEqual=>"ref_eq"},handler.unwrap_or(0))
 }
@@ -254,6 +254,9 @@ impl Rewrite{
        let (actor,handler,kind,args)=if matches!(selected,Kind::NodeName|Kind::Nodes){
         if !arguments.is_empty(){return fail("node_name and nodes take no arguments");}
         ("node".into(),None,selected,Vec::new())
+       }else if matches!(selected,Kind::ConnectNode|Kind::DisconnectNode){
+        if arguments.len()!=1{return fail("connect_node and disconnect_node take one node name argument");}
+        ("node".into(),None,selected,vec![self.expr_with_env(&arguments[0],env)?])
        }else if matches!(selected,Kind::MonitorNode|Kind::NodeDown|Kind::DemonitorNode){
         if arguments.len()!=if selected==Kind::NodeDown{2}else{1}{return fail("monitor_node/demonitor_node take one argument; node_down takes monitor and timeout");}
         ("node".into(),None,selected,arguments.iter().map(|value|self.expr_with_env(value,env)).collect::<Result<_>>()?)
@@ -326,6 +329,10 @@ impl Rewrite{
         let [Expr::Variable(actor),initial,max,jitter,reset]=arguments.as_slice() else{return fail("supervision_backoff expects Actor, initial/max milliseconds, jitter percent and stable reset milliseconds");};
         if !self.actors.contains_key(actor){return fail("unknown supervision Actor");}
         (actor.clone(),None,selected,vec![self.expr_with_env(initial,env)?,self.expr_with_env(max,env)?,self.expr_with_env(jitter,env)?,self.expr_with_env(reset,env)?])
+       }else if selected==Kind::SetChildShutdown{
+        let [receiver,Expr::Variable(actor),shutdown_ms]=arguments.as_slice() else{return fail("set_child_shutdown expects ChildRef, Actor and shutdown_ms");};
+        if !self.actors.contains_key(actor){return fail("unknown child Actor");}
+        (actor.clone(),None,selected,vec![self.expr_with_env(receiver,env)?,self.expr_with_env(shutdown_ms,env)?])
        }else if selected==Kind::ChildReady{
         let [receiver,Expr::Variable(actor),timeout]=arguments.as_slice() else{return fail("child_ready expects ChildRef, Actor and timeout milliseconds");};
         if !self.actors.contains_key(actor){return fail("unknown child Actor");}
@@ -334,7 +341,19 @@ impl Rewrite{
         let [Expr::Variable(actor)]=arguments.as_slice() else{return fail("spawn/self expects one Actor name");};
         if !self.actors.contains_key(actor){return fail("spawn/self names an unknown Actor");}
         (actor.clone(),None,if name=="spawn"{Kind::Spawn}else if name=="spawn_scoped"{Kind::SpawnScoped}else{Kind::SelfRef},Vec::new())
-       }else if matches!(selected,Kind::Supervise|Kind::Supervision){
+       }else if selected==Kind::Supervise{
+        match arguments.as_slice(){
+         [Expr::Variable(actor),policy,limit,window]=>{
+          if !self.actors.contains_key(actor){return fail("supervise names an unknown Actor");}
+          (actor.clone(),None,Kind::Supervise,vec![self.expr_with_env(policy,env)?,self.expr_with_env(limit,env)?,self.expr_with_env(window,env)?])
+         }
+         [Expr::Variable(actor),policy,limit,window,shutdown_ms]=>{
+          if !self.actors.contains_key(actor){return fail("supervise names an unknown Actor");}
+          (actor.clone(),None,Kind::SuperviseShutdown,vec![self.expr_with_env(policy,env)?,self.expr_with_env(limit,env)?,self.expr_with_env(window,env)?,self.expr_with_env(shutdown_ms,env)?])
+         }
+         _=>return fail("supervise expects Actor, policy String, restart limit, window milliseconds[, shutdown_ms]"),
+        }
+       }else if selected==Kind::Supervision{
         let [Expr::Variable(actor),policy,limit,window]=arguments.as_slice() else{return fail(format!("{name} expects Actor, policy/strategy String, restart limit and window milliseconds"));};
         if !self.actors.contains_key(actor){return fail(format!("{name} names an unknown Actor"));}
         (actor.clone(),None,selected,vec![self.expr_with_env(policy,env)?,self.expr_with_env(limit,env)?,self.expr_with_env(window,env)?])
@@ -342,7 +361,7 @@ impl Rewrite{
         let [Expr::Variable(actor),enabled]=arguments.as_slice() else{return fail("trap_exit expects current Actor type and bool");};
         if !self.actors.contains_key(actor){return fail("trap_exit names an unknown Actor");}
         (actor.clone(),None,selected,vec![self.expr_with_env(enabled,env)?])
-       }else if matches!(selected,Kind::ReceiveExit|Kind::SupervisionInfo|Kind::SupervisionDrain){
+       }else if matches!(selected,Kind::ReceiveExit|Kind::SupervisionInfo|Kind::SupervisionDrain|Kind::StopChildren){
         let [Expr::Variable(actor)]=arguments.as_slice() else{return fail(format!("{name} expects current Actor type"));};
         if !self.actors.contains_key(actor){return fail(format!("{name} names an unknown Actor"));}
         (actor.clone(),None,selected,Vec::new())
@@ -760,6 +779,10 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   let name=op_name("node",None,kind);operations.insert(name.clone(),Operation{actor:"node".into(),handler:None,kind});
   signatures.push(Item::Function(signature(name,Vec::new(),Some(output))));
  }
+ for kind in [Kind::ConnectNode,Kind::DisconnectNode]{
+  let name=op_name("node",None,kind);operations.insert(name.clone(),Operation{actor:"node".into(),handler:None,kind});
+  signatures.push(Item::Function(signature(name,vec![Parameter{name:format!("{PREFIX}name"),ty:plain("String")}],Some(Type{name:"Result".into(),arguments:vec![plain("bool"),plain("String")]}))));
+ }
  result.types.push(TypeDecl::Struct(StructDecl{type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],name:"NodeInfo".into(),public:false,
   fields:[("node","String"),("connected","bool"),("connection_id","u64"),("incarnation","u64"),("reason","String"),("received_ago_ms","u64"),("sent_heartbeats","u64"),("received_heartbeats","u64"),
    ("reconnect_attempts","u64"),("reconnects","u64"),("retry_in_ms","u64"),("retry_error","String"),
@@ -840,14 +863,17 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
    (Kind::Demonitor,vec![monitor(&actor.name)],Some(plain("bool"))),
    (Kind::Link,vec![reference(&actor.name)],None),(Kind::Unlink,vec![reference(&actor.name)],Some(plain("bool"))),
    (Kind::Supervise,vec![plain("String"),plain("u64"),plain("u64")],Some(child(&actor.name))),
+   (Kind::SuperviseShutdown,vec![plain("String"),plain("u64"),plain("u64"),plain("u64")],Some(child(&actor.name))),
    (Kind::Supervision,vec![plain("String"),plain("u64"),plain("u64")],None),
    (Kind::SupervisionBackoff,vec![plain("u64"),plain("u64"),plain("u64"),plain("u64")],None),
    (Kind::SupervisionInfo,Vec::new(),Some(plain("SupervisionInfo"))),
    (Kind::SupervisionDrain,Vec::new(),Some(plain("bool"))),
+   (Kind::StopChildren,Vec::new(),Some(plain("u64"))),
    (Kind::Child,vec![child(&actor.name)],Some(reference(&actor.name))),
    (Kind::ChildStatus,vec![child(&actor.name)],Some(Type{name:"Option".into(),arguments:vec![reference(&actor.name)]})),
    (Kind::ChildInfo,vec![child(&actor.name)],Some(plain("ChildInfo"))),
    (Kind::ChildReady,vec![child(&actor.name),plain("u64")],Some(Type{name:"Result".into(),arguments:vec![Type{name:"Option".into(),arguments:vec![reference(&actor.name)]},plain("String")]})),
+   (Kind::SetChildShutdown,vec![child(&actor.name),plain("u64")],None),
    (Kind::TerminateChild,vec![child(&actor.name)],Some(plain("bool"))),
    (Kind::RestartChild,vec![child(&actor.name)],Some(reference(&actor.name))),
    (Kind::Unsupervise,vec![child(&actor.name)],None),

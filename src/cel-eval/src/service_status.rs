@@ -10,7 +10,7 @@ pub(crate) fn validate(runtime:&Runtime)->Result<()>{
 }
 #[derive(Clone,Copy)]
 pub(crate) struct View<'a>{pub catalog:Option<&'a cel_nested_vm::local_actor::Catalog>,pub image:&'a cel_code_lifetime::CodeImage,pub native:bool}
-impl<'a> From<&'a Prepared> for View<'a>{fn from(prepared:&'a Prepared)->Self{Self{catalog:prepared.catalog.as_deref(),image:&prepared.image,native:prepared.native.is_some()}}}
+impl<'a> From<&'a Prepared> for View<'a>{fn from(prepared:&'a Prepared)->Self{Self{catalog:prepared.catalog.as_deref(),image:&prepared.image,native:false}}}
 pub(crate) fn validate_resident(runtime:&Runtime)->Result<()>{
  if runtime.service_status_interval.is_some_and(|at|at<Duration::from_millis(100)||at>Duration::from_secs(60)){return Err(vec![Diagnostic::new("arguments","E_SERVICE_STATUS","service status interval must be 100..60000 ms")]);}Ok(())
 }

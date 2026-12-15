@@ -472,12 +472,10 @@ dependencies = [
  "cel-table",
  "cel-timer",
  "cel-tls",
- "cel-value-runtime",
  "cel-wire",
  "celc-actor",
  "celc-async-mir",
  "celc-continuation",
- "celc-llvm",
  "celc-mir",
  "celc-parser",
  "corosensei",
@@ -687,21 +685,16 @@ dependencies = [
  "cel-eval",
  "cel-nested-vm",
  "celc-actor",
- "celc-async-llvm",
  "celc-async-mir",
  "celc-compat",
  "celc-continuation",
  "celc-effects",
  "celc-hir",
  "celc-lexer",
- "celc-llvm",
  "celc-mir",
- "celc-native-async",
  "celc-ownership",
- "celc-packager",
  "celc-parser",
  "celc-project",
- "ed25519-dalek",
 ]
 
 [[package]]
@@ -713,21 +706,10 @@ dependencies = [
  "celc-async-mir",
  "celc-effects",
  "celc-hir",
- "celc-llvm",
  "celc-mir",
- "celc-native-async",
  "celc-ownership",
  "celc-parser",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "celc-async-llvm"
-version = "0.0.1"
-dependencies = [
- "celc-async-mir",
- "celc-continuation",
- "celc-parser",
 ]
 
 [[package]]
@@ -779,15 +761,6 @@ name = "celc-lexer"
 version = "0.0.1"
 
 [[package]]
-name = "celc-llvm"
-version = "0.0.1"
-dependencies = [
- "celc-mir",
- "celc-parser",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "celc-mir"
 version = "0.0.1"
 dependencies = [
@@ -807,18 +780,6 @@ dependencies = [
  "unicode-casefold",
  "unicode-normalization",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "celc-native-async"
-version = "0.0.1"
-dependencies = [
- "cel-schema",
- "celc-async-llvm",
- "celc-async-mir",
- "celc-continuation",
- "celc-parser",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -852,7 +813,7 @@ name = "celc-project"
 version = "1.0.0-rc.1"
 dependencies = [
  "celc-async-mir",
- "celc-llvm",
+ "celc-mir",
  "celc-parser",
  "serde_json",
 ]

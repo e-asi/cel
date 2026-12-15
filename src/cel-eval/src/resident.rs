@@ -20,7 +20,7 @@ fn fault(message:impl Into<String>)->cel_nested_vm::eval::Error{cel_nested_vm::e
 pub struct Config{pub options:Options,pub runtime:Runtime,pub request_timeout:Duration,pub attached_node:bool}
 impl Default for Config{fn default()->Self{Self{options:Options::default(),runtime:Runtime::default(),request_timeout:Duration::from_secs(30),attached_node:false}}}
 #[derive(Clone)]
-pub struct Plan{name:String,display_name:String,root:Arc<ActorPlan>,catalog:Arc<Catalog>,image:Arc<CodeImage>,config:Config,native:Option<Arc<cel_nested_vm::native_segments::Registry>>}
+pub struct Plan{name:String,display_name:String,root:Arc<ActorPlan>,catalog:Arc<Catalog>,image:Arc<CodeImage>,config:Config}
 struct Request{handler:u32,arguments:Vec<Value>,result:Option<ValueShape>}
 enum RequestCall{Scalar(LocalCall),Portable(Call)}
 impl RequestCall{
@@ -84,26 +84,12 @@ impl Plan{
   let(mut ast,entry)=celc_mir::monomorphize::nominal::actor_entry(&ast,&entry_symbol).map_err(|e|error("entry","E_ACTOR",e.0))?;let actor=entry.as_str();
   if let Some(previous)=previous{previous.align_member_ids(&mut ast);}
   let local=celc_actor::local_actor::prepare(&ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
-  let compile=if config.runtime.native.is_some(){Catalog::compile_unmanaged}else{Catalog::compile_managed};
-  let catalog=Arc::new(compile(&local,Arc::clone(&image)).and_then(|catalog|catalog.with_member_history(previous))
+  let catalog=Arc::new(Catalog::compile_managed(&local,Arc::clone(&image)).and_then(|catalog|catalog.with_member_history(previous))
    .map_err(|e|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{e:?}"))))?);
   let root=catalog.plans().get(actor).cloned().ok_or_else(||error("entry","E_ACTOR","unknown resident Actor"))?;
   let handlers=root.contract().handlers.iter().map(|handler|handler.id).collect::<Vec<_>>();
   crate::asynchronous::validate_handlers(&root,&handlers,&local,Some(&catalog),config.runtime.io.is_some(),config.runtime.node.is_some()||config.attached_node||config.runtime.io.is_some())?;
-  let(mut root,mut catalog)=(root,catalog);
-  // Signed replacements link into their release directory after compatibility checks.
-  let native=if let Some(native)=config.runtime.native.as_ref().filter(|_|previous.is_none()){
-   let programs=catalog.plans().values().flat_map(|plan|plan.native_programs()).collect();
-   match cel_nested_vm::native_segments::Registry::prepare_negotiated(programs,native,config.runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?{
-    cel_nested_vm::native_segments::PrepareOutcome::Native(registry)=>{
-     let registry=Arc::new(registry);
-     if !config.runtime.check_only{catalog=Arc::new(catalog.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);root=Arc::clone(&catalog.plans()[actor]);}
-     Some(registry)
-    }
-    cel_nested_vm::native_segments::PrepareOutcome::Fallback{..}=>None,
-   }
-  }else{None};
-  Ok(Self{name:actor.into(),display_name,root,catalog,image,config,native})
+  Ok(Self{name:actor.into(),display_name,root,catalog,image,config})
  }
  pub fn actor_name(&self)->&str{&self.display_name}
  pub fn contract(&self)->&celc_actor::nested_contract::ActorTypeContract{self.root.contract()}
@@ -149,7 +135,7 @@ impl Plan{
   if let(Some(status),Some(node))=(&mut status,node_diagnostics){status.attach_node(node);}
   Ok(Session{observer:Some(observer),plan:self,root,service,vm,stopped:false,closed_reason:None,node_attached,pool_mode:false,status,exposed_root:std::sync::atomic::AtomicBool::new(false)})
  }
- fn status_view(&self)->crate::service_status::View<'_>{crate::service_status::View{catalog:Some(&self.catalog),image:&self.image,native:self.native.is_some()}}
+ fn status_view(&self)->crate::service_status::View<'_>{crate::service_status::View{catalog:Some(&self.catalog),image:&self.image,native:false}}
 }
 pub struct Session{observer:Option<crate::observer::Registration>,plan:Plan,root:Arc<ScheduledActor>,service:Service,vm:Vm,stopped:bool,closed_reason:Option<&'static str>,node_attached:bool,pool_mode:bool,status:Option<crate::service_status::Watch>,exposed_root:std::sync::atomic::AtomicBool}
 impl Session{
@@ -207,7 +193,7 @@ impl Session{
   if deadline<=now{return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
   // Only the verified leaf may bypass the request ledger: it cannot
   // print, await, or create descendants. Busy/observable paths stay queued.
-  if self.status.is_none()&&self.plan.native.is_none()
+  if self.status.is_none()
    &&self.plan.config.runtime.service.is_none()
    &&!self.exposed_root.load(Ordering::Relaxed)
    &&self.plan.config.runtime.observer.is_none()&&self.plan.config.runtime.io.is_none(){
@@ -290,7 +276,6 @@ impl Session{
    if self.closed_reason.is_none(){self.closed_reason=Some(if abnormal{"actor_failed"}else{"actor_stopped"});}
 if !self.pool_mode{self.shutdown();}
   }
-  if let Some(native)=&self.plan.native{native.write_usage().map_err(|message|error("native","E_NATIVE_REPORT",message))?;}
   self.poll_diagnostics();Ok(Execution{outcome,result_type:request.result,checked_only:false})
  }
  pub fn shutdown(&mut self){if self.stopped{return;}self.stopped=true;self.observer.take();if self.closed_reason.is_none(){self.closed_reason=Some("shutdown");}self.service.shutdown();self.vm.shutdown();if let Some(status)=&mut self.status{status.events(&self.service,self.plan.status_view());let error=(self.closed_reason==Some("shutdown_timeout")).then_some(cel_nested_vm::eval::Error::ShutdownTimeout);status.emit("service_stopped",&self.service,self.plan.status_view(),error.as_ref());}}

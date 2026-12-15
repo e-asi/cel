@@ -26,8 +26,6 @@ pub mod release_journal;
 #[cfg(test)]
 #[path="service_recovery_tests.rs"] mod service_recovery_tests;
 #[cfg(test)]
-#[path="node_native_tests.rs"] mod node_native_tests;
-#[cfg(test)]
 #[path="select_tests.rs"] mod select_tests;
 #[cfg(test)]
 #[path="suspending_expression_tests.rs"] mod suspending_expression_tests;
@@ -84,19 +82,24 @@ pub enum Mode{Program,Snippet}
 pub struct Location{
  pub start:usize,pub end:usize,pub line:usize,pub column:usize,
 }
+pub use celc_hir::Severity;
+
 #[derive(Clone,Debug)]
 pub struct Diagnostic{
- pub stage:&'static str,pub code:String,pub message:String,pub location:Option<Location>,
+ pub stage:&'static str,pub severity:Severity,pub code:String,pub message:String,pub location:Option<Location>,
 }
 impl Diagnostic{
  pub fn new(stage:&'static str,code:impl Into<String>,message:impl Into<String>)->Self{
-  Self{stage,code:code.into(),message:message.into(),location:None}
+  Self{stage,severity:Severity::Error,code:code.into(),message:message.into(),location:None}
+ }
+ pub fn warning(stage:&'static str,code:impl Into<String>,message:impl Into<String>)->Self{
+  Self{stage,severity:Severity::Warning,code:code.into(),message:message.into(),location:None}
  }
  pub(crate) fn from_hir(error:celc_hir::Diagnostic)->Self{
   let location=error.location.filter(|loc|loc.line>0).map(|loc|Location{
    start:0,end:0,line:loc.line as usize,column:loc.column as usize,
   });
-  Self{stage:"type",code:error.code.into(),message:error.message,location}
+  Self{stage:"type",severity:error.severity,code:error.code.into(),message:error.message,location}
  }
  fn source(stage:&'static str,code:&str,message:String,source:&str,span:Range<usize>)->Self{
   let mut start=span.start.min(source.len());
@@ -105,7 +108,7 @@ impl Diagnostic{
   let prefix=&source[..start];
   let line=prefix.bytes().filter(|&byte|byte==b'\n').count()+1;
   let column=prefix.rsplit('\n').next().unwrap_or("").chars().count()+1;
-  Self{stage,code:code.into(),message,location:Some(Location{start,end,line,column})}
+  Self{stage,severity:Severity::Error,code:code.into(),message,location:Some(Location{start,end,line,column})}
  }
 }
 pub struct Execution{pub outcome:Outcome,pub result_type:Option<ValueShape>,pub checked_only:bool}
@@ -134,10 +137,9 @@ pub struct Runtime{
  /// One-shot managed execution bounds draining after a shutdown request.
  /// Embedded/resident services retain their explicit host lifecycle.
  pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
- pub native:Option<cel_nested_vm::native_segments::Config>,
 }
 pub fn default_schedulers()->usize{std::thread::available_parallelism().map(usize::from).unwrap_or(1)}
-impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:1_048_576,mailbox_capacity:0,schedulers:default_schedulers(),node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false,native:None}}}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:1_048_576,mailbox_capacity:0,schedulers:default_schedulers(),node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false}}}
 /// Trusted long-running entry with explicitly selected control handlers.
 #[derive(Clone,Debug)]
 pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}
@@ -354,7 +356,7 @@ pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runti
  let mut runtime=runtime;runtime.application=Some((pkg.meta.app,pkg.meta.vsn));
  eval_package_modules(std::sync::Arc::new(pkg.modules),&pkg.meta.entry,options,runtime)
 }
-fn check_linked_program(mut ast:Program)->Result<()>{
+pub(crate) fn check_linked_program(mut ast:Program)->Result<()>{
  let has_main=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main"));
  let managed=ast.items.iter().any(|item|matches!(item,Item::Actor(_))||matches!(item,Item::Function(f) if f.is_async))
   ||celc_actor::local_actor::uses_operations(&ast,false);
@@ -381,6 +383,41 @@ fn check_linked_program(mut ast:Program)->Result<()>{
 pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
  check_linked_program(ast).map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
 }
+pub fn explain_jit_source(source:&str,file:&str,runtime:Runtime)->Result<Vec<cel_nested_vm::eval::JitExplanation>>{
+ let ast=parse_checked_program(source,file)?;
+ let (ast,_names)=runtime.code_path.directories(runtime.code_root.as_deref())
+  .and_then(|paths|celc_project::link_code_image(ast,paths))
+  .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ let managed=ast.items.iter().any(|item|matches!(item,Item::Actor(_))||matches!(item,Item::Function(f) if f.is_async))
+  ||celc_actor::local_actor::uses_operations(&ast,false);
+ if managed{
+  asynchronous::check_linked_project(ast.clone())?;
+  let mut report=Vec::new();
+  for item in &ast.items{
+   match item{
+    Item::Function(f)=>{
+     let tier=if f.is_async{"resumable"}else{"native"};
+     let reason=if f.is_async{Some("async function uses managed resumable/actor scheduler".into())}else{None};
+     report.push(cel_nested_vm::eval::JitExplanation{name:f.name.clone(),tier,reason});
+    }
+    Item::Actor(a)=>{
+     for h in &a.handlers{
+      report.push(cel_nested_vm::eval::JitExplanation{
+       name:format!("{}::{}",a.name,h.name),
+       tier:"resumable",
+       reason:Some("actor handler uses managed resumable/actor scheduler".into()),
+      });
+     }
+    }
+   }
+  }
+  return Ok(report);
+ }
+ let ast=prepare(ast,Mode::Program,false)?;
+ let functions=celc_mir::nested::lower(&ast).map_err(|error|vec![Diagnostic::new("lower","E_MIR",error.0)])?;
+ let program=cel_nested_vm::eval::Program::new(functions).map_err(|error|vec![Diagnostic::new("verify",error.code(),error.to_string())])?;
+ Ok(program.explain_jit())
+}
 fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execution>{
  let entry=if mode==Mode::Snippet{SNIPPET_ENTRY}else{"main"};
  dispatch_entry(ast,mode,entry,options,runtime)
@@ -396,7 +433,7 @@ fn dispatch_entry(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runti
  }
  let is_async=ast.items.iter().any(|item|matches!(item,Item::Function(function) if function.name==entry&&function.is_async));
  let configured_runtime=runtime.io.is_some()||runtime.node.is_some();
- if is_async||runtime.observer.is_some()||runtime.native.is_some()||runtime.actor.is_some()||runtime.service.is_some()||celc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}
+ if is_async||runtime.observer.is_some()||runtime.actor.is_some()||runtime.service.is_some()||celc_actor::local_actor::uses_operations(&ast,configured_runtime){return asynchronous::execute(ast,mode,entry,options,runtime);}
  if runtime.node.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","node effects require a managed main or Actor entry")]);}
  let check_only=runtime.check_only;
  let ast=prepare(ast,mode,false)?;execute_ast(&ast,entry,options,check_only)

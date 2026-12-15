@@ -794,11 +794,10 @@ pub(crate) struct DirectPureJit{
 pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
  helper_jits:HashMap<String,Arc<HelperJit>>,
- native:Option<Arc<crate::native_segments::Engine>>,
  local_loop:Option<Arc<local_send::Plan>>,
 }
 impl Executable{
- pub(crate) fn native_enabled(&self)->bool{self.native.is_some()}
+ pub(crate) fn native_enabled(&self)->bool{false}
  pub(crate) fn direct_pure_acyclic_jit(&self,arg_count:usize,has_output:bool)->Option<DirectPureJit>{
   if self.native_enabled(){return None;}
   let hj=self.helper_jits.get(self.program.entry().name())?;
@@ -865,7 +864,7 @@ impl Frame{
  }
  pub fn set_strict_audit(&mut self,strict:bool){self.strict_audit=strict;}
  pub(crate) fn trace_terminal(&mut self){self.trace_terminal=true;}
- pub(crate) fn is_native(&self)->bool{self.executable.as_ref().is_some_and(|exe|exe.native.is_some())}
+ pub(crate) fn is_native(&self)->bool{false}
  pub(crate) fn turn_id(&self)->u64{self.parents.first().map_or(self.invocation,|parent|parent.invocation)}
  pub(crate) fn event_version(&self)->(u64,u32,[u8;32]){(self.code.version,self.code.state_schema,self.code.release_id)}
  pub(crate) fn can_rebind(&self,next:&Executable)->bool{
@@ -922,14 +921,12 @@ impl Executable{
    machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
    if let Some(hj)=helper_jit{helper_jits.insert(name.clone(),hj);}
   }
-  let mut e=Arc::new(Self{program,machines,helper_jits,native:None,local_loop:None});
+  let mut e=Arc::new(Self{program,machines,helper_jits,local_loop:None});
   let fused=local_send::Plan::prepare(&e);
   Arc::get_mut(&mut e).expect("unpublished executable").local_loop=fused;
   Ok(e)
  }
  pub fn program(&self)->&OwnedProgram{&self.program}
- pub(crate) fn program_arc(&self)->Arc<OwnedProgram>{Arc::clone(&self.program)}
- pub(crate) fn with_native(&self,native:Arc<crate::native_segments::Engine>)->Arc<Self>{Arc::new(Self{program:Arc::clone(&self.program),machines:self.machines.clone(),helper_jits:self.helper_jits.clone(),native:Some(native),local_loop:None})}
 }
 fn fresh_invocation()->Result<u64,Error>{
  const BLOCK:u64=256;
@@ -1311,80 +1308,6 @@ impl Frame{
   #[cfg(not(test))] let fused_allowed=true;
   if fused_allowed&&(self.local_loop.is_some()||self.executable.as_ref().is_some_and(|e|e.local_loop.is_some())){
    if let Some(p)=local_send::poll(self,budget,send_host){return p}
-  }
-  if let Some(engine)=self.executable.as_ref().and_then(|exe|exe.native.clone()){
-   self.stats.backend=crate::native_segments::ABI_VERSION;
-   let result=(||{
-    let mut quantum=engine.quantum(budget);
-    while quantum>0{
-     self.check_control()?;let before=self.stats.fuel_used;
-     let machine=self.machine.as_ref().ok_or_else(||Error::Plan("native segment machine missing".into()))?;
-     let function=Arc::clone(&machine.function);let cursor=machine.cursor;
-     let operation=if cursor.entered{function.blocks[cursor.block].operations.get(cursor.next_op)}else{None};
-     let owned_host=cursor.entered&&operation.is_some()&&engine.is_owned_host_op(self.plan.name(),self.segment,machine);
-     let control=!cursor.entered||owned_host||operation.is_none_or(celc_llvm::nested_llvm::checkpoints::host_call);
-     if control{
-      if let Some(nested::Op::CallUnit{name,args})=operation{
-       if celc_async_mir::owned::is_direct_send(name){
-        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
-        use crate::resumable_jit::Host as _;
-        host.direct_send(name,args).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
-        quantum=quantum.saturating_sub(1);
-        continue;
-       }
-       if celc_async_mir::owned::inline_packet4_callee(name)==Some(celc_async_mir::builtins::SLEEP_MS){
-        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
-        use crate::resumable_jit::Host as _;
-        let done=host.direct_sleep_ms(celc_async_mir::builtins::SLEEP_MS,args).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
-        if !done{return Ok(Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket));}
-        quantum=quantum.saturating_sub(1);
-        continue;
-       }
-      }
-      if let Some(nested::Op::Call{dest,name,args})=operation{
-       if name==nested::CODE_APPLY{
-        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
-        use crate::resumable_jit::Host as _;
-        let code=host.code_apply(args,*dest).map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
-        if code==2{return Ok(Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket));}
-        quantum=quantum.saturating_sub(1);
-        continue;
-       }
-       if celc_async_mir::owned::is_direct_call(name)||celc_async_mir::owned::is_direct_request(name)||celc_async_mir::owned::is_direct_receive(name){
-        let mut host=FrameHost{frame:self,error:None,send_host,poll_budget:quantum.min(u64::from(u32::MAX)) as u32};
-        use crate::resumable_jit::Host as _;
-        let done=if celc_async_mir::owned::is_direct_call(name){
-         host.direct_call(name,args,*dest)
-        }else if celc_async_mir::owned::is_direct_request(name){
-         host.direct_request(name,args,*dest)
-        }else{
-         host.direct_receive(name,args,*dest)
-        }.map_err(|e|host.error.unwrap_or(Error::Machine(e)))?;
-        if !done{return Ok(Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket));}
-        quantum=quantum.saturating_sub(1);
-        continue;
-       }
-      }
-      let(work,memory)=self.instruction_budget(operation)?;
-      if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
-      self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);self.charge(work)?;self.stats.steps+=1;engine.control_step();
-      if let Some(completed)=self.machine.as_mut().unwrap().native_control_step(owned_host)?{
-       if !completed.state.is_empty(){return Err(Error::Plan("native ordinary segment returned Actor captures".into()));}
-       return self.complete_segment(completed.reply,None);
-      }
-     }else{
-      let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
-      let depth=self.parents.len()+machine.call_depth()-1;
-      engine.execute(self.plan.name(),self.segment,self.machine.as_mut().unwrap(),&self.options,&mut self.stats,memory,depth,&mut self.output,&mut self.output_used)?;
-     }
-     let machine=self.machine.as_ref().unwrap();self.stats.max_depth=self.stats.max_depth.max(self.parents.len()+machine.call_depth());
-     let memory=machine.managed_memory_bytes()?.checked_add(self.ancestor_bytes()?).ok_or(Error::MemoryExceeded)?;
-     if memory>self.options.max_memory_bytes{return Err(Error::MemoryExceeded);}
-     self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
-     quantum=quantum.saturating_sub(self.stats.fuel_used.saturating_sub(before).max(1));
-    }
-    engine.yielded();Ok(Poll::Yielded)
-   })();return match result{Ok(outcome)=>outcome,Err(error)=>self.fail(error)};
   }
   let map_jit_err=|err:crate::eval::Error|->Error{
    match err{

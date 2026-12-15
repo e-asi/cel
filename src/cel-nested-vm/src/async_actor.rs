@@ -44,11 +44,6 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
 }
 pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>}
 impl Plan{
- pub fn native_programs(&self)->Vec<Arc<OwnedProgram>>{self.handlers.values().map(|exe|exe.program_arc()).collect()}
- pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
-  let handlers=self.handlers.iter().map(|(id,exe)|Ok((*id,exe.with_native(registry.engine(&exe.program_arc())?)))).collect::<Result<_,String>>()?;
-  Ok(Self{name:self.name.clone(),contract:Arc::clone(&self.contract),initial_state:Arc::clone(&self.initial_state),handlers,shell_entry:self.shell_entry,uses_wait_any:self.uses_wait_any,hot_state_eligible:self.hot_state_eligible,retain_scalar_state:self.retain_scalar_state,sync_local_handlers:BTreeSet::new(),inline_host_handlers:BTreeSet::new(),leaves:Vec::new().into_boxed_slice(),pure_jits:Vec::new().into_boxed_slice()})
- }
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
  }

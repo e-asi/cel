@@ -248,6 +248,8 @@ pub(super) fn format(pattern: &str, args: &V, schema: &S, lists: &[String]) -> R
                 let (s, v) = args.next().ok_or("too few format arguments")?;
                 match (op, v) {
                     ('s', V::Text(text)) => out.write(text)?,
+                    ('s', V::Atom(a)) => out.write(a.as_str())?,
+                    ('s', V::Char(c)) => out.character(*c)?,
                     ('B', _) if s.is_integer() => out.value(s, v, max_depth)?,
                     ('p', _) => out.value(s, v, max_depth)?,
                     ('P', _) => {

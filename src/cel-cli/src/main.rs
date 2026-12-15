@@ -19,10 +19,7 @@ fn usage()->String{
   cel node names DISCOVERY_IP:PORT [LIMIT]
   cel node lookup DISCOVERY_IP:PORT NAME@HOST
   cel run FILE.cer|FILE.cpl|FILE.cps [--json]
-  cel build FILE.cer [OUTPUT]
-  cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
   cel emit-mir FILE.cer
-  cel emit-llvm FILE.cer [OUTPUT.ll]
   cel eval CODE [--json]
   cel eval --stdin [--program] [--json]
   cel run-project ROOT_DIR ENTRY_MODULE [--json]
@@ -116,10 +113,10 @@ fn inspect(args:&[String])->Result<(),String>{
 }
 fn go()->Result<(),String>{
  let args:Vec<String>=env::args().skip(1).collect();
- if args.first().is_some_and(|command|matches!(command.as_str(),"build"|"build-project")){
-  return celc::build_cli(&args);
+ if args.first().is_some_and(|command|matches!(command.as_str(),"build"|"build-project"|"emit-llvm")){
+  return Err("LLVM AOT commands (build/build-project/emit-llvm) have been retired; use `cel compile`, `cel pack`, `cel escriptize`, or `cel run`".into());
  }
- if args.first().is_some_and(|command|matches!(command.as_str(),"emit-mir"|"emit-llvm")){
+ if args.first().map(String::as_str)==Some("emit-mir"){
   return celc::emit_cli(&args);
  }
  if args.first().map(String::as_str)==Some("node"){return node_admin(&args);}
@@ -163,10 +160,6 @@ fn main(){
  if args == ["--version"] {
      println!("cel {}", env!("CARGO_PKG_VERSION"));
      return;
- }
- if args.first().map(String::as_str)==Some("build")&&args.get(1).is_some_and(|p|p.ends_with(".cer")){
-  if let Err(e)=celc::build_cli(&args){eprintln!("{e}");process::exit(1);}
-  return;
  }
  if args.first().is_some_and(|command|cel_eval::cli::recognizes(command)){
   process::exit(cel_eval::cli::run(&args));

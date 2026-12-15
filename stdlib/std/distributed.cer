@@ -38,3 +38,23 @@ snapshot(): ClusterSnapshot ->
     peer_list = nodes(),
     count = len(peer_list),
     ClusterSnapshot { local_node, peers: peer_list, peer_count: count }.
+
+/// 主动连接指定远程节点（如 `"beta@127.0.0.1"`）；若已连接则直接返回 `Ok(true)`。
+connect(target: String): Result<bool, String> ->
+    connect_node(target).
+
+/// 主动断开与指定远程节点的连接；若当前未连接返回 `Ok(false)`。
+disconnect(target: String): Result<bool, String> ->
+    disconnect_node(target).
+
+/// 监视指定远程节点的存活状态，返回可用于等待 `nodedown` 的监视句柄（对应内建原语 `monitor_node`）。
+watch(target: String): NodeMonitorRef ->
+    monitor_node(target).
+
+/// 等待被监视节点掉线事件，超时（毫秒）返回 `None`（对应内建原语 `node_down`）。
+await_down(mon: NodeMonitorRef, timeout_ms: u64): Option<NodeDown> ->
+    node_down(mon, timeout_ms).
+
+/// 取消节点监视；若句柄有效返回 `true`（对应内建原语 `demonitor_node`）。
+unwatch(mon: NodeMonitorRef): bool ->
+    demonitor_node(mon).

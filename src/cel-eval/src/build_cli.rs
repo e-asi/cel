@@ -1,18 +1,17 @@
 //! Unified project build & packaging commands for `cel`:
 //! - `cel new <name>`
-//! - `cel compile [DIR] [--json]`       (Way 2: incremental per-module ebin/*.ucm)
-//! - `cel pack [DIR] [--out FILE] [--json]`       (Way 3: single-file .ucp package)
-//! - `cel escriptize [DIR] [--out FILE] [--json]` (Way 4: executable .ucp + launcher)
-//! - `cel build [DIR] [--out FILE] [--json]`      (Way 1: native AOT executable)
+//! - `cel compile [DIR] [--json]`       (incremental per-module cbin/*.ccm)
+//! - `cel check [FILE|DIR] [--explain-jit] [--json]`
+//! - `cel pack [DIR] [--out FILE] [--json]`       (single-file .cpl package)
+//! - `cel escriptize [DIR] [--out FILE] [--json]` (executable .cps + launcher)
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use celc_project::bundle::{check_project_incremental, compile_with_options, pack_project_checked, CompileOptions};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::fetch_deps;
 
 pub fn recognizes(command: &str) -> bool {
-    matches!(command, "new" | "get-deps" | "compile" | "check" | "pack" | "escriptize" | "build")
+    matches!(command, "new" | "get-deps" | "compile" | "check" | "pack" | "escriptize")
 }
 
 pub fn run(command: &str, args: &[String]) -> i32 {
@@ -24,7 +23,6 @@ pub fn run(command: &str, args: &[String]) -> i32 {
         "check" => run_check(args, json),
         "pack" => run_pack(args, false, json),
         "escriptize" => run_pack(args, true, json),
-        "build" => run_build(args, json),
         _ => 1,
     }
 }
@@ -252,10 +250,12 @@ fn run_check(args: &[String], json: bool) -> i32 {
     }
     let mut target: Option<PathBuf> = None;
     let mut force = false;
+    let mut explain_jit = false;
     for arg in args {
         match arg.as_str() {
             "--json" => {}
             "--force" => force = true,
+            "--explain-jit" => explain_jit = true,
             other if other.starts_with('-') => {
                 return fail(&format!("unknown check option: {other}"), json);
             }
@@ -275,8 +275,77 @@ fn run_check(args: &[String], json: bool) -> i32 {
         };
         let rt = crate::Runtime {
             check_only: true,
+            code_root: path.parent().map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() }),
             ..Default::default()
         };
+        if explain_jit {
+            match crate::explain_jit_source(&source, celc_parser::source_file_name(&path), rt) {
+                Ok(entries) => {
+                    if json {
+                        let jit_items: Vec<serde_json::Value> = entries
+                            .iter()
+                            .map(|e| serde_json::json!({
+                                "name": e.name,
+                                "tier": e.tier,
+                                "reason": e.reason,
+                            }))
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "command": "check",
+                                "total": 1,
+                                "checked": 1,
+                                "cached": 0,
+                                "diagnostics": [],
+                                "jit": jit_items,
+                            })
+                        );
+                    } else {
+                        println!("checked `{}` (ok)", path.display());
+                        println!("jit report:");
+                        for e in &entries {
+                            match &e.reason {
+                                Some(reason) => println!("  {}: {} ({})", e.name, e.tier, reason),
+                                None => println!("  {}: {}", e.name, e.tier),
+                            }
+                        }
+                    }
+                    return 0;
+                }
+                Err(diags) => {
+                    if json {
+                        let items: Vec<serde_json::Value> = diags
+                            .iter()
+                            .map(|d| serde_json::json!({
+                                "stage": d.stage,
+                                "severity": d.severity.as_str(),
+                                "code": d.code,
+                                "message": d.message,
+                                "path": path.display().to_string(),
+                            }))
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": false,
+                                "command": "check",
+                                "total": 1,
+                                "checked": 1,
+                                "cached": 0,
+                                "diagnostics": items,
+                            })
+                        );
+                    } else {
+                        for d in &diags {
+                            eprintln!("{}: {}: {}", path.display(), d.code, d.message);
+                        }
+                    }
+                    return 1;
+                }
+            }
+        }
         let res = crate::evaluate_source(
             &source,
             celc_parser::source_file_name(&path),
@@ -302,6 +371,7 @@ fn run_check(args: &[String], json: bool) -> i32 {
                         .map(|d| {
                             serde_json::json!({
                                 "stage": d.stage,
+                                "severity": d.severity.as_str(),
                                 "code": d.code,
                                 "message": d.message,
                                 "path": path.display().to_string(),
@@ -419,66 +489,6 @@ fn run_pack(args: &[String], executable: bool, json: bool) -> i32 {
         }
     }
     0
-}
-
-fn run_build(args: &[String], json: bool) -> i32 {
-    let (dir, out) = match parse_dir_and_out(args) {
-        Ok(v) => v,
-        Err(e) => return fail(&e, json),
-    };
-    let cfg = match ProjectConfig::load(&dir) {
-        Ok(c) => c,
-        Err(e) => return fail(&e, json),
-    };
-    let dist_dir = cfg.root.join(&cfg.dist_dir);
-    if let Err(e) = fs::create_dir_all(&dist_dir) {
-        return fail(&format!("cannot create dist_dir: {e}"), json);
-    }
-    let output = out.unwrap_or_else(|| {
-        let ext = if cfg!(windows) { ".exe" } else { "" };
-        dist_dir.join(format!("{}{ext}", cfg.app))
-    });
-    let project_root = if cfg.config_source.is_some() {
-        cfg.root.clone()
-    } else {
-        cfg.root.join(&cfg.src_dirs[0])
-    };
-    // Invoke `cel build-project` on our own executable so a single `cel`
-    // binary handles all 4 compilation modes without needing a separate compiler CLI.
-    let self_exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from(if cfg!(windows) { "cel.exe" } else { "cel" }));
-
-    let status = Command::new(&self_exe)
-        .arg("build-project")
-        .arg(project_root)
-        .arg(&cfg.entry)
-        .arg(&output)
-        .output();
-    match status {
-        Ok(out_res) if out_res.status.success() => {
-            if json {
-                println!(
-                    "{{\"ok\":true,\"command\":\"build\",\"app\":\"{}\",\"entry\":\"{}\",\"output\":\"{}\"}}",
-                    cfg.app,
-                    cfg.entry,
-                    output.display().to_string().replace('\\', "\\\\")
-                );
-            } else {
-                println!("built native binary `{}` -> {}", cfg.app, output.display());
-            }
-            0
-        }
-        Ok(out_res) => {
-            let err = String::from_utf8_lossy(&out_res.stderr);
-            let msg = if err.trim().is_empty() {
-                String::from_utf8_lossy(&out_res.stdout).trim().to_owned()
-            } else {
-                err.trim().to_owned()
-            };
-            fail(&format!("native build failed: {msg}"), json)
-        }
-        Err(e) => fail(&format!("cannot invoke {}: {e}", self_exe.display()), json),
-    }
 }
 
 pub(super) fn has_package_extension(path: &Path) -> bool {

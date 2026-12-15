@@ -8,7 +8,7 @@ use std::sync::{Arc,Mutex};
 use cel_code_lifetime::CodeImage;
 use cel_schema::Value as WireValue;
 use celc_actor::nested_contract::{ActorTypeContract,decode_typed,encode_typed};
-use celc_actor::nested_guest_llvm::lower_actor_plan;
+use celc_actor::nested_plan::lower_actor_plan;
 use celc_mir::nested::{Function,Signature};
 use celc_mir::sum_layout::Value;
 use celc_parser::Program;
@@ -127,12 +127,11 @@ impl ActorPlan{
  /// returned frame layout/fingerprint belongs to this original image.
  pub fn native_machine(
   &self,handler_id:u32
- )->Result<celc_llvm::nested_resume_llvm::NativeStateMachine,Fault>{
+ )->Result<crate::native::NativeStateMachine,Fault>{
   self.require_native_profile()?;
   let f=self.functions.get(&handler_id)
    .ok_or_else(||invalid("unknown native Actor Handler"))?;
-  celc_llvm::nested_resume_llvm::emit_function(f)
-   .map_err(|e|Fault::InvalidPlan(e.0))
+  crate::native::native_state_machine(f)
  }
  /// Shared parameter admission, reused by cooperative and signed native
  /// stackless execution. Both engines receive the EXACT SAME typed
@@ -912,9 +911,7 @@ mod tests{
   use std::sync::atomic::Ordering;
   let plan=plan();
   let artifact=plan.native_machine(2).unwrap();
-  assert!(artifact.llvm_ir.contains("switch i32 %pc"));
-  assert!(!artifact.llvm_ir.contains("phi")||
-   artifact.llvm_ir.contains("switch i32 %pred"));
+  assert!(artifact.step_count>0);
   assert_eq!(artifact.layout.output_state.len(),2);
   NATIVE_FRAME_SIZE.store(artifact.layout.size,Ordering::Release);
   NATIVE_STATE0.store(artifact.layout.output_state[0].offset,Ordering::Release);

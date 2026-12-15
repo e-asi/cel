@@ -21,8 +21,28 @@ impl DiscoveryRecovery{
 pub struct RegistrationInfo{pub registered:bool,pub generation:Option<u64>,pub attempts:u64,pub recoveries:u64,pub retry_in_ms:u64,pub last_error:Option<&'static str>}
 struct State{registered:bool,generation:Option<u64>,attempts:u64,recoveries:u64,next:Option<Instant>,last_error:Option<&'static str>}
 struct Shared{stop:AtomicBool,state:Mutex<State>,wake:Condvar}
-struct CookieUpdate { cookie: Cookie, applied: SyncSender<()> }
-pub(super) struct Maintenance{shared:Arc<Shared>,thread:Option<JoinHandle<()>>,cookies:SyncSender<CookieUpdate>}
+enum ControlCommand {
+ SetCookie { cookie: Cookie, applied: SyncSender<()> },
+ Connect { peer: NodeName, timeout: Duration, reply: SyncSender<Result<bool, String>> },
+ Disconnect { peer: NodeName, reply: SyncSender<Result<bool, String>> },
+}
+#[derive(Clone)]
+pub struct NodeControl{shared:Arc<Shared>,controls:SyncSender<ControlCommand>}
+impl NodeControl{
+ pub fn connect_peer(&self,peer:&NodeName,timeout:Duration)->Result<bool,String>{
+  let (reply,rx)=mpsc::sync_channel(1);
+  self.controls.send(ControlCommand::Connect{peer:peer.clone(),timeout,reply}).map_err(|_|"node maintenance has stopped")?;
+  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+  rx.recv().map_err(|_|"node maintenance has stopped".to_string())?
+ }
+ pub fn disconnect_peer(&self,peer:&NodeName)->Result<bool,String>{
+  let (reply,rx)=mpsc::sync_channel(1);
+  self.controls.send(ControlCommand::Disconnect{peer:peer.clone(),reply}).map_err(|_|"node maintenance has stopped")?;
+  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+  rx.recv().map_err(|_|"node maintenance has stopped".to_string())?
+ }
+}
+pub(super) struct Maintenance{shared:Arc<Shared>,thread:Option<JoinHandle<()>>,controls:SyncSender<ControlCommand>}
 /// Read-only registration metrics. This does not hold the discovery lease,
 /// manager, maintenance thread or any network operation.
 #[derive(Clone)]
@@ -38,16 +58,28 @@ impl Maintenance{
   let generation=manager.registration().map(|entry|entry.generation);
   let shared=Arc::new(Shared{stop:AtomicBool::new(false),state:Mutex::new(State{registered:generation.is_some(),generation,attempts:0,recoveries:0,next:None,last_error:None}),wake:Condvar::new()});
   let worker=Arc::clone(&shared);
-  let (cookies,updates)=mpsc::sync_channel(1);
+  let (controls,updates)=mpsc::sync_channel(16);
   let reconnect=peer.map(|peer|reconnect::Reconnector::new(peer,accepting,config));
   let thread=thread::Builder::new().name("cel-node-maintenance".into()).spawn(move||run(manager,handle,recovery,worker,reconnect,updates))?;
-  Ok(Self{shared,thread:Some(thread),cookies})
+  Ok(Self{shared,thread:Some(thread),controls})
  }
  pub fn set_cookie(&self,cookie:Cookie)->Result<(),String>{
   let (applied,ack)=mpsc::sync_channel(1);
-  self.cookies.send(CookieUpdate{cookie,applied}).map_err(|_|"node maintenance has stopped")?;
+  self.controls.send(ControlCommand::SetCookie{cookie,applied}).map_err(|_|"node maintenance has stopped")?;
   {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
   ack.recv().map_err(|_|"node maintenance has stopped".into())
+ }
+ pub fn connect_peer(&self,peer:NodeName,timeout:Duration)->Result<bool,String>{
+  let (reply,rx)=mpsc::sync_channel(1);
+  self.controls.send(ControlCommand::Connect{peer,timeout,reply}).map_err(|_|"node maintenance has stopped")?;
+  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+  rx.recv().map_err(|_|"node maintenance has stopped".to_string())?
+ }
+ pub fn disconnect_peer(&self,peer:NodeName)->Result<bool,String>{
+  let (reply,rx)=mpsc::sync_channel(1);
+  self.controls.send(ControlCommand::Disconnect{peer,reply}).map_err(|_|"node maintenance has stopped")?;
+  {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
+  rx.recv().map_err(|_|"node maintenance has stopped".to_string())?
  }
  pub fn info(&self)->RegistrationInfo{
   let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -55,6 +87,7 @@ impl Maintenance{
    retry_in_ms:state.next.map_or(0,|at|at.saturating_duration_since(Instant::now()).as_millis().min(u64::MAX as u128) as u64),last_error:state.last_error}
  }
  pub fn observer(&self)->RegistrationObserver{RegistrationObserver{shared:Arc::clone(&self.shared)}}
+ pub fn control(&self)->NodeControl{NodeControl{shared:Arc::clone(&self.shared),controls:self.controls.clone()}}
  pub fn shutdown(&mut self){
   self.shared.stop.store(true,Ordering::Release);
   {let _guard=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());self.shared.wake.notify_all();}
@@ -62,12 +95,40 @@ impl Maintenance{
  }
 }
 impl Drop for Maintenance{fn drop(&mut self){self.shutdown();}}
-fn run(mut manager:NodeManager,handle:rpc::Handle,recovery:DiscoveryRecovery,shared:Arc<Shared>,mut reconnect:Option<reconnect::Reconnector>,updates:Receiver<CookieUpdate>){
+fn run(mut manager:NodeManager,handle:rpc::Handle,recovery:DiscoveryRecovery,shared:Arc<Shared>,mut reconnect:Option<reconnect::Reconnector>,updates:Receiver<ControlCommand>){
  let mut delay=recovery.initial;
  while !shared.stop.load(Ordering::Acquire){
-  while let Ok(update)=updates.try_recv(){
-   manager.set_cookie(update.cookie);
-   let _=update.applied.send(());
+  while let Ok(command)=updates.try_recv(){
+   match command{
+    ControlCommand::SetCookie{cookie,applied}=>{
+     manager.set_cookie(cookie);
+     let _=applied.send(());
+    }
+    ControlCommand::Disconnect{peer,reply}=>{
+     let closed=handle.disconnect_peer(&peer);
+     if let Some(node)=manager.connected_nodes(true).into_iter().find(|n|n.identity.name==peer){
+      let report=manager.disconnect(&peer,node.connection_id);drop(report);
+     }
+     let _=reply.send(Ok(closed));
+    }
+    ControlCommand::Connect{peer,timeout,reply}=>{
+     let res=(||{
+      if let Some(info)=handle.peer_info(&peer){
+       if info.connected{return Ok(true);}
+      }
+      let deadline=Instant::now()+timeout;
+      let report=manager.establish_before(&peer,false,deadline);
+      for event in report.events{handle.record_connection_failure(event);}
+      let node=report.outcome.map_err(|e|e.to_string())?;
+      let lease=manager.handoff(&peer,node.connection_id).map_err(|e|e.to_string())?;
+      match handle.replace_lease(lease){
+       Ok(())=>Ok(true),
+       Err(e)=>Err(e.to_string()),
+      }
+     })();
+     let _=reply.send(res);
+    }
+   }
   }
   // Endpoint publishes the once-only event. Reap the corresponding manager
   // lifecycle without publishing a second copy of the same NodeDown.

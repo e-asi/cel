@@ -98,14 +98,44 @@ impl std::fmt::Display for Ty{
 }
 pub use celc_parser::comprehension::{ResultDemand, can_discard_comprehension};
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Severity{
+ Error,
+ Warning,
+ Note,
+}
+impl Severity{
+ pub const fn as_str(self)->&'static str{
+  match self{
+   Self::Error=>"error",
+   Self::Warning=>"warning",
+   Self::Note=>"note",
+  }
+ }
+ pub const fn is_error(self)->bool{matches!(self,Self::Error)}
+ pub const fn is_warning(self)->bool{matches!(self,Self::Warning)}
+}
+impl Default for Severity{
+ fn default()->Self{Self::Error}
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{
+ pub severity:Severity,
  pub code:&'static str,
  pub message:String,
  pub location:Option<celc_parser::SourceLoc>,
  pub file:Option<String>,
 }
 impl Diagnostic{
+ pub fn error(code:&'static str,message:impl Into<String>)->Self{
+  Self{severity:Severity::Error,code,message:message.into(),location:None,file:None}
+ }
+ pub fn warning(code:&'static str,message:impl Into<String>)->Self{
+  Self{severity:Severity::Warning,code,message:message.into(),location:None,file:None}
+ }
+ pub const fn is_error(&self)->bool{self.severity.is_error()}
+ pub const fn is_warning(&self)->bool{self.severity.is_warning()}
  pub fn format_location(&self)->Option<String>{
   let loc=self.location.filter(|l|l.line>0)?;
   match self.file.as_deref().filter(|f|!f.is_empty()){
@@ -114,8 +144,11 @@ impl Diagnostic{
   }
  }
 }
+pub fn has_errors(diagnostics:&[Diagnostic])->bool{
+ diagnostics.iter().any(Diagnostic::is_error)
+}
 fn err(code:&'static str,message:impl Into<String>)->Diagnostic{
- Diagnostic{code,message:message.into(),location:None,file:None}
+ Diagnostic::error(code,message)
 }
 fn stamp_diagnostics(
  diagnostics:&mut [Diagnostic],

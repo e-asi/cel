@@ -112,15 +112,12 @@ fn frozen_recovery_upgrade_preserves_live_socket_shared_state_then_restart_uses_
  service.shutdown();vm.shutdown();drop(std::net::TcpListener::bind(address).unwrap());
 }
 
-fn reference_http_recovers_workers(native:bool){
+fn reference_http_recovers_workers(_native:bool){
  use std::io::{Read,Write};
  let source=include_str!("../../../examples/http-service/main.cer");
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
- let compiled=if native{Catalog::compile_unmanaged(&ast,image).unwrap()}else{Catalog::compile(&ast,image).unwrap()};
- let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-http-recovery-native/{}",std::process::id()));
- let registry=if native{let programs=compiled.plans().values().flat_map(|plan|plan.native_programs()).collect();Some(crate::native_segments::Registry::prepare(programs,&crate::native_segments::Config::new(directory.clone()),false).unwrap())}else{None};
- let catalog=Arc::new(if let Some(registry)=&registry{compiled.with_native(registry).unwrap()}else{compiled});
+ let catalog=Arc::new(Catalog::compile(&ast,image).unwrap());
  let policy=ServicePolicy{control_handlers:[(catalog.plans()["Server"].contract().actor_type_id,1),(catalog.plans()["Worker"].contract().actor_type_id,1)].into_iter().collect(),request_timeout:Duration::from_secs(2)};
  let mut vm=Vm::new(1,256).unwrap();let service=Service::attach_local(&vm,Config{max_actors:16,service:Some(policy),..Default::default()},catalog.clone(),16,Some(Default::default())).unwrap();
  let probe=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=probe.local_addr().unwrap().to_string();drop(probe);
@@ -147,14 +144,10 @@ fn reference_http_recovers_workers(native:bool){
  let wire=running.receiver().recv_timeout(Duration::from_secs(3)).unwrap().unwrap();let shape=catalog.plans()["Server"].contract().handlers[0].output.clone().unwrap();
  assert_eq!(celc_actor::nested_contract::decode_typed(&shape,&wire).unwrap(),Value::Ok(Box::new(Value::U64(0))));
  wait(&service,||service.io_stats().unwrap().sockets==0&&service.lifecycle_stats().children==0&&service.wait_stats().registered==0);
- if let Some(registry)=registry{registry.write_usage().unwrap();let usage=std::fs::read_to_string(directory.join("usage.json")).unwrap();assert!(usage.contains("\"fallback\":false"));assert!(!usage.contains("\"executions\":0"));}
  service.shutdown();vm.shutdown();drop(std::net::TcpListener::bind(address).unwrap());
 }
 #[test]
 fn frozen_recovery_reference_http_preserves_record_after_both_worker_exits(){reference_http_recovers_workers(false);}
-#[cfg(all(target_os="windows",target_arch="x86_64"))]
-#[test]
-fn frozen_recovery_reference_http_native_preserves_record_after_both_worker_exits(){reference_http_recovers_workers(true);}
 
 fn grouped_restart(strategy:RestartStrategy){
  let catalog=catalog(1);let kind=catalog.plans()["Resource"].contract().actor_type_id;
@@ -612,5 +605,64 @@ fn ordered_host_markers_preserve_unlinked_prefix_multiple_cuts_and_cancel(){
  assert_eq!(first.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(2));
  assert_eq!(second.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(14));
  assert_eq!(room.try_call(3,vec![]).unwrap().receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(14));
+ service.shutdown();vm.shutdown();
+}
+
+#[test]
+fn child_shutdown_ms_drains_inflight_and_kills_on_timeout(){
+ let source="
+  actor Parent { on Ping()->u64 { return 1; } }
+  actor Worker {
+   on Work(ms:u64)->u64 { std::time::sleep_ms(ms); return 42; }
+  }
+ ";
+ let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+ let catalog=Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(1,[7;32],1,()))).unwrap());
+ let mut vm=Vm::new(2,64).unwrap();
+ let service=Service::attach_local(&vm,Config{max_actors:16,..Default::default()},catalog.clone(),8,Some(Default::default())).unwrap();
+ let parent=service.spawn(catalog.plans()["Parent"].clone(),catalog.image(),8).unwrap();
+ let worker_plan=catalog.plans()["Worker"].clone();
+ let kind=worker_plan.contract().actor_type_id;
+
+ // 1. Graceful drain: in-flight Work(40ms) finishes, new call is rejected, then child closes.
+ let spec1=service.owner.supervise(parent.id(),worker_plan.clone(),catalog.image(),8,RestartPolicy::Temporary,3,5000,Options::default()).unwrap();
+ let child1_id=service.owner.child(parent.id(),spec1,kind).unwrap();
+ let child1=service.owner.directory.get(child1_id).unwrap();
+ let inflight=child1.try_call(1,vec![Value::U64(40)]).unwrap();
+ std::thread::sleep(Duration::from_millis(5));
+ assert!(service.owner.terminate_child(parent.id(),spec1,kind).unwrap());
+ // New requests are immediately rejected while draining.
+ assert!(child1.try_call(1,vec![Value::U64(1)]).is_err());
+ // In-flight handler completes cleanly.
+ assert_eq!(inflight.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(42));
+ wait(&service,||child1.is_closed());
+ assert_eq!(child1.exit_reason(),Some(ExitReason::Shutdown));
+
+ // 2. Timeout brutal kill: Work(5000ms) with shutdown_ms=40ms is force-killed quickly.
+ let spec2=service.owner.supervise(parent.id(),worker_plan.clone(),catalog.image(),8,RestartPolicy::Temporary,3,5000,Options::default()).unwrap();
+ service.owner.set_child_shutdown(parent.id(),spec2,kind,40).unwrap();
+ let child2_id=service.owner.child(parent.id(),spec2,kind).unwrap();
+ let child2=service.owner.directory.get(child2_id).unwrap();
+ let slow=child2.try_call(1,vec![Value::U64(5000)]).unwrap();
+ std::thread::sleep(Duration::from_millis(5));
+ let started=Instant::now();
+ assert!(service.owner.terminate_child(parent.id(),spec2,kind).unwrap());
+ assert!(!child2.is_closed());
+ wait(&service,||{service.owner.reap_stopped();child2.is_closed()});
+ assert!(started.elapsed()<Duration::from_secs(2),"child2 was not force-killed on shutdown_ms timeout");
+ assert_eq!(child2.exit_reason(),Some(ExitReason::Shutdown));
+ assert!(slow.receiver().recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+
+ // 3. Brutal kill (shutdown_ms = 0): closes immediately.
+ let spec3=service.owner.supervise(parent.id(),worker_plan,catalog.image(),8,RestartPolicy::Temporary,3,5000,Options::default()).unwrap();
+ service.owner.set_child_shutdown(parent.id(),spec3,kind,0).unwrap();
+ let child3_id=service.owner.child(parent.id(),spec3,kind).unwrap();
+ let child3=service.owner.directory.get(child3_id).unwrap();
+ let _slow3=child3.try_call(1,vec![Value::U64(5000)]).unwrap();
+ std::thread::sleep(Duration::from_millis(5));
+ assert!(service.owner.terminate_child(parent.id(),spec3,kind).unwrap());
+ assert!(child3.is_closed());
+ assert_eq!(child3.exit_reason(),Some(ExitReason::Shutdown));
+
  service.shutdown();vm.shutdown();
 }

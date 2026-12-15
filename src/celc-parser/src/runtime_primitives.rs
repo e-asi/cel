@@ -214,10 +214,11 @@ pub fn is_non_blocking_primitive(name:&str)->bool{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ActorOperation{NodeInfo,NodeName,Nodes,MonitorNode,NodeDown,DemonitorNode,MonitorRemote,RemoteDown,DemonitorRemote,LinkRemote,UnlinkRemote,ReceiveRemoteExit,RemoteSpawn,RemoteSpawnStart,RemoteStop,RemoteGroupJoin,RemoteGroupLeave,RemoteGroupMembers,Remote,RemoteRequest,Spawn,Send,SendAfter,CancelTimer,Call,Request,TryRequest,Receive,WaitAny,WaitAnyShutdown,CancelRequest,Post,MakeRef,RefEqual,SelfRef,Stop,SpawnScoped,AdoptScoped,ReceiveValue,ControllingProcess,Exit,Monitor,Down,Demonitor,Link,Unlink,Supervise,SuperviseStart,Supervision,SupervisionDrain,SupervisionBackoff,SupervisionInfo,Child,ChildStatus,ChildInfo,ChildReady,TerminateChild,RestartChild,Unsupervise,Register,Unregister,Whereis,TrapExit,ReceiveExit}
+pub enum ActorOperation{NodeInfo,NodeName,Nodes,ConnectNode,DisconnectNode,MonitorNode,NodeDown,DemonitorNode,MonitorRemote,RemoteDown,DemonitorRemote,LinkRemote,UnlinkRemote,ReceiveRemoteExit,RemoteSpawn,RemoteSpawnStart,RemoteStop,RemoteGroupJoin,RemoteGroupLeave,RemoteGroupMembers,Remote,RemoteRequest,Spawn,Send,SendAfter,CancelTimer,Call,Request,TryRequest,Receive,WaitAny,WaitAnyShutdown,CancelRequest,Post,MakeRef,RefEqual,SelfRef,Stop,SpawnScoped,AdoptScoped,ReceiveValue,ControllingProcess,Exit,Monitor,Down,Demonitor,Link,Unlink,Supervise,SuperviseShutdown,SuperviseStart,Supervision,SupervisionDrain,SupervisionBackoff,SupervisionInfo,StopChildren,Child,ChildStatus,ChildInfo,ChildReady,SetChildShutdown,TerminateChild,RestartChild,Unsupervise,Register,Unregister,Whereis,TrapExit,ReceiveExit}
 pub fn actor_operation(name:&str)->Option<ActorOperation>{Some(match name{
  "remote"=>ActorOperation::Remote,"remote_request"=>ActorOperation::RemoteRequest,
  "node_name"=>ActorOperation::NodeName,"nodes"=>ActorOperation::Nodes,"node_info"=>ActorOperation::NodeInfo,
+ "connect_node"=>ActorOperation::ConnectNode,"disconnect_node"=>ActorOperation::DisconnectNode,
  "monitor_node"=>ActorOperation::MonitorNode,"node_down"=>ActorOperation::NodeDown,"demonitor_node"=>ActorOperation::DemonitorNode,
  "monitor_remote"=>ActorOperation::MonitorRemote,"remote_down"=>ActorOperation::RemoteDown,"demonitor_remote"=>ActorOperation::DemonitorRemote,
  "link_remote"=>ActorOperation::LinkRemote,"unlink_remote"=>ActorOperation::UnlinkRemote,"receive_remote_exit"=>ActorOperation::ReceiveRemoteExit,
@@ -227,8 +228,8 @@ pub fn actor_operation(name:&str)->Option<ActorOperation>{Some(match name{
  "wait_any"=>ActorOperation::WaitAny,"wait_any_or_shutdown"=>ActorOperation::WaitAnyShutdown,"cancel_request"=>ActorOperation::CancelRequest,"post"=>ActorOperation::Post,"make_ref"=>ActorOperation::MakeRef,"ref_eq"=>ActorOperation::RefEqual,"self"=>ActorOperation::SelfRef,"stop"=>ActorOperation::Stop,
  "controlling_process"=>ActorOperation::ControllingProcess,"exit"=>ActorOperation::Exit,"monitor"=>ActorOperation::Monitor,"down"=>ActorOperation::Down,"demonitor"=>ActorOperation::Demonitor,
  "link"=>ActorOperation::Link,"unlink"=>ActorOperation::Unlink,"supervise"=>ActorOperation::Supervise,"child"=>ActorOperation::Child,"unsupervise"=>ActorOperation::Unsupervise,
- "supervision_drain"=>ActorOperation::SupervisionDrain,"supervision"=>ActorOperation::Supervision,"supervision_info"=>ActorOperation::SupervisionInfo,
- "supervise_start"=>ActorOperation::SuperviseStart,"supervision_backoff"=>ActorOperation::SupervisionBackoff,"child_info"=>ActorOperation::ChildInfo,"child_ready"=>ActorOperation::ChildReady,
+ "supervision_drain"=>ActorOperation::SupervisionDrain,"supervision"=>ActorOperation::Supervision,"supervision_info"=>ActorOperation::SupervisionInfo,"stop_children"=>ActorOperation::StopChildren,
+ "supervise_start"=>ActorOperation::SuperviseStart,"supervision_backoff"=>ActorOperation::SupervisionBackoff,"child_info"=>ActorOperation::ChildInfo,"child_ready"=>ActorOperation::ChildReady,"set_child_shutdown"=>ActorOperation::SetChildShutdown,
  "child_status"=>ActorOperation::ChildStatus,"terminate_child"=>ActorOperation::TerminateChild,"restart_child"=>ActorOperation::RestartChild,
  "register"=>ActorOperation::Register,"unregister"=>ActorOperation::Unregister,"whereis"=>ActorOperation::Whereis,
  "trap_exit"=>ActorOperation::TrapExit,"receive_exit"=>ActorOperation::ReceiveExit,_=>return None,

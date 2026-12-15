@@ -8,7 +8,6 @@ license.workspace = true
 celc-lexer = { path = "../celc-lexer" }
 celc-parser = { path = "../celc-parser" }
 celc-hir = { path = "../celc-hir" }
-celc-llvm = { path = "../celc-llvm" }
 celc-effects = { path = "../celc-effects" }
 celc-mir = { path = "../celc-mir" }
 celc-project = { path = "../celc-project" }
@@ -16,10 +15,6 @@ celc-ownership = { path = "../celc-ownership" }
 celc-actor = { path = "../celc-actor" }
 celc-compat = { path = "../celc-compat" }
 celc-continuation = { path = "../celc-continuation" }
-celc-native-async = { path = "../celc-native-async" }
 celc-async-mir = { path = "../celc-async-mir" }
-celc-async-llvm = { path = "../celc-async-llvm" }
-celc-packager = { path = "../celc-packager" }
-ed25519-dalek = "2"
 cel-eval = { path = "../cel-eval" }
 cel-nested-vm = { path = "../cel-nested-vm" }

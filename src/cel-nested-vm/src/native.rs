@@ -9,14 +9,90 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex};
+use sha2::{Digest,Sha256};
 use cel_code_lifetime::CodeImage;
 use cel_scheduler::{Runnable,SchedulerHandle};
-use celc_llvm::nested_resume_llvm::{
- FrameLayout,FRAME_MAGIC,FRAME_HEADER_SIZE,
-};
 use celc_mir::nested::{self,Function,Op,Signature};
-use celc_mir::sum_layout::Value;
+use celc_mir::sum_layout::{Value,ValueShape};
 use crate::{Completed,Fault};
+
+pub const FRAME_MAGIC:u64=u64::from_le_bytes(*b"CELS0001");
+pub const FRAME_HEADER_SIZE:usize=96;
+const MAX_NATIVE_STEPS:usize=65_536;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Slot{
+ pub offset:usize,pub kind:ValueShape,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FrameLayout{
+ pub registers:Vec<Slot>,
+ pub output_reply:Option<Slot>,
+ pub output_state:Vec<Slot>,
+ pub size:usize,
+ pub fingerprint:[u8;32],
+}
+#[derive(Clone,Debug)]
+pub struct NativeStateMachine{
+ pub entry_symbol:String,
+ pub layout:FrameLayout,
+ pub entry_pc:u32,
+ pub step_count:usize,
+}
+fn offset_slot(position:&mut usize,kind:&ValueShape)->Result<Slot,Fault>{
+ fn named(shape:&ValueShape)->bool{
+  match shape{
+   ValueShape::Struct{..}|ValueShape::Enum{..}=>true,
+   ValueShape::Text|ValueShape::HeapText|ValueShape::Atom|ValueShape::Char|ValueShape::Wide(_)|ValueShape::Float(_)|ValueShape::Vector(_)|ValueShape::Array(_,_)|ValueShape::Slice(_)|ValueShape::Map(_)|ValueShape::Binary=>true,
+   ValueShape::Option(value)=>named(value),
+   ValueShape::Result(ok,error)=>named(ok)||named(error),
+   _=>false,
+  }
+ }
+ if named(kind){return Err(invalid("native Actor continuation does not support struct/enum frames or array/slice/text frames"));}
+ let size=kind.layout().map_err(|e|invalid(e.0))?.size;
+ let limit=celc_parser::value_limits::max_inline_bytes().map_err(invalid)?;
+ if size>limit{return Err(invalid(format!("recursive native inline type exceeds {limit}-byte codegen limit")));}
+ let offset=*position;
+ *position=position.checked_add(size).ok_or_else(||invalid("stackless frame layout overflow"))?;
+ Ok(Slot{offset,kind:kind.clone()})
+}
+impl FrameLayout{
+ pub fn for_function(f:&Function)->Result<Self,Fault>{
+  if !f.recoverable{
+   return Err(invalid("native resumable profile requires a recoverable Actor function"));
+  }
+  let mut bytes=FRAME_HEADER_SIZE;
+  let mut registers=Vec::new();
+  for kind in &f.kinds{registers.push(offset_slot(&mut bytes,kind)?);}
+  let output_reply=f.signature.result.as_ref()
+   .map(|shape|offset_slot(&mut bytes,shape)).transpose()?;
+  let output_state=f.captures.iter()
+   .map(|shape|offset_slot(&mut bytes,shape))
+   .collect::<Result<Vec<_>,_>>()?;
+  let mut hash=Sha256::new();
+  hash.update(b"cel.native.stackless.frame.v1\0");
+  hash.update(format!("{:?}",f).as_bytes());
+  hash.update((bytes as u64).to_le_bytes());
+  let fingerprint:[u8;32]=hash.finalize().into();
+  Ok(Self{registers,output_reply,output_state,size:bytes,fingerprint})
+ }
+}
+pub fn native_state_machine(f:&Function)->Result<NativeStateMachine,Fault>{
+ let layout=FrameLayout::for_function(f)?;
+ let mut step_count=0usize;
+ for block in &f.blocks{
+  step_count+=1+block.operations.iter().filter(|op|!matches!(op,Op::Phi{..})).count()+1;
+  if step_count>MAX_NATIVE_STEPS{
+   return Err(invalid("native stackless instruction step limit exceeded"));
+  }
+ }
+ Ok(NativeStateMachine{
+  entry_symbol:format!("cel_resume_{}",f.name),
+  layout,
+  entry_pc:1,
+  step_count,
+ })
+}
 
 pub type NativeEntrypoint=unsafe extern "C" fn(*mut u8,*mut u32)->i32;
 const STATUS_OFFSET:usize=16;
@@ -64,7 +140,7 @@ impl NativeFrame{
   if parameters.len()!=function.parameters.len(){
    return Err(Fault::InvalidValue("native frame parameter arity mismatch".into()));
   }
-  let layout=FrameLayout::for_function(function).map_err(|e|invalid(e.0))?;
+  let layout=FrameLayout::for_function(function)?;
   if layout.size<FRAME_HEADER_SIZE{
    return Err(invalid("native resumable frame header too small"));
   }
@@ -110,7 +186,7 @@ impl NativeFrame{
   Ok(())
  }
  fn output(&self)->Result<Completed,Fault>{
-  let decode=|slot:&celc_llvm::nested_resume_llvm::Slot|->Result<Value,Fault>{
+  let decode=|slot:&Slot|->Result<Value,Fault>{
    let size=slot.kind.layout().map_err(|e|invalid(e.0))?.size;
    let bytes=self.bytes.get(slot.offset..slot.offset+size)
     .ok_or_else(||invalid("native output slot bounds"))?;
@@ -301,73 +377,6 @@ mod tests{
  }
  fn image()->Arc<CodeImage>{
   Arc::new(CodeImage::new(1,[9;32],1,()))
- }
- #[cfg(all(windows,target_pointer_width="64"))]
- #[test]
- fn compiled_stackless_blocks_match_single_step_at_every_resume_pc(){
-  use std::{env,fs,path::Path,process::Command};
-  use std::time::{SystemTime,UNIX_EPOCH};
-  let ast=parse(r#"
-   fn step(limit:u64,divisor:u64,a:u64,b:u64)->u64{
-    i:u64=0;
-    while i<limit{
-     next=(a+b)/divisor;
-     a=b;
-     b=next;
-     i+=1;
-    }
-    return a+b;
-   }
-  "#).unwrap();
-  let captures=HashMap::from([("step".into(),vec!["a".into(),"b".into()])]);
-  let function=nested::lower_with_captures(&ast,&captures).unwrap().remove(0);
-  let sigs=HashMap::from([(function.name.clone(),function.signature.clone())]);
-  let native=celc_llvm::nested_resume_llvm::emit_function(&function).unwrap();
-  assert!(native.llvm_ir.contains("%fits"),"fixture must exercise full native blocks");
-  let serial=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-  let directory=Path::new(env!("CARGO_MANIFEST_DIR"))
-   .join(format!("../../target/native-stackless-boundaries/{}-{serial}",std::process::id()));
-  fs::create_dir_all(&directory).unwrap();
-  let source=directory.join("step.ll");
-  let dll=directory.join("step.dll");
-  fs::write(&source,native.llvm_ir).unwrap();
-  let status=Command::new(env::var_os("CEL_CLANG").unwrap_or_else(||"clang".into()))
-   .args(["-O2","-shared"]).arg(&source)
-   .arg(format!("-Wl,/EXPORT:{}",native.entry_symbol)).arg("-o").arg(&dll)
-   .status().unwrap();
-  assert!(status.success());
-  // SAFETY: load only the library just built from this fixture's checked MIR.
-  let library=unsafe{libloading::Library::new(&dll)}.unwrap();
-  let entry=unsafe{library.get::<NativeEntrypoint>(native.entry_symbol.as_bytes())}.unwrap();
-  for (divisor,terminal_status) in [(1,0),(0,2)]{
-   let parameters=[Value::U64(6),Value::U64(divisor),Value::U64(5),Value::U64(13)];
-   let mut frame=NativeFrame::new(image(),&function,&sigs,&parameters).unwrap();
-   let mut states=vec![(1,frame.bytes.clone())];
-   loop{
-    assert!(states.len()<1024,"fixture failed to finish");
-    let mut budget=1;
-    let result=unsafe{entry(frame.bytes.as_mut_ptr(),&mut budget)};
-    assert_eq!(budget,0);
-    states.push((result,frame.bytes.clone()));
-    if result!=1{
-     assert_eq!(result,terminal_status);
-     break;
-    }
-   }
-   let last=states.len()-1;
-   for (start,(_,initial)) in states[..last].iter().enumerate(){
-    for requested in [1,2,5,8,17,64,256]{
-     let mut bytes=initial.clone();
-     let mut budget=requested;
-     let result=unsafe{entry(bytes.as_mut_ptr(),&mut budget)};
-     let end=(start+requested as usize).min(last);
-     let (expected_status,expected_bytes)=&states[end];
-     assert_eq!(result,*expected_status,"start={start} budget={requested}");
-     assert_eq!(budget,requested-(end-start) as u32,"start={start} budget={requested}");
-     assert_eq!(&bytes,expected_bytes,"start={start} budget={requested}");
-    }
-   }
-  }
  }
  // Simulates the native step ABI for host protocol tests only.
  // The actual compiler-generated LLVM step logic is tested separately.

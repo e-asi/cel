@@ -36,10 +36,38 @@ impl State{
    let value=match operation.kind {
     Kind::NodeName => Value::Text("nonode@nohost".into()),
     Kind::Nodes => Value::Vector{capacity:0,elements:Vec::new().into()},
+    Kind::ConnectNode|Kind::DisconnectNode => Value::Err(Box::new(Value::Text("remote node is disabled".into()))),
     _ => return fail(invalid("remote node is disabled"),job),
    };
    result(job.effect,Some(value),job.permit,ready);return Ok(());
   };
+  if matches!(operation.kind,Kind::ConnectNode|Kind::DisconnectNode){
+   let [Value::Text(name)]=job.effect.request().arguments.as_slice() else{return fail(invalid("connect_node/disconnect_node requires a node name String"),job)};
+   let peer=match NodeName::parse(name){
+    Ok(peer)=>peer,
+    Err(err)=>{
+     result(job.effect,Some(Value::Err(Box::new(Value::Text(err.to_string())))),job.permit,ready);
+     return Ok(());
+    }
+   };
+   let outcome=if operation.kind==Kind::ConnectNode{
+    if let Some(control)=&self.node_control{
+     let wait=timeout(&owner.remote_options(job.effect.execution_options())).unwrap_or(Duration::from_secs(5));
+     control.connect_peer(&peer,wait)
+    }else{
+     Err("node control plane is unavailable".into())
+    }
+   }else if let Some(control)=&self.node_control{
+    control.disconnect_peer(&peer)
+   }else{
+    Ok(remote.disconnect_peer(&peer))
+   };
+   let value=match outcome{
+    Ok(ok)=>Value::Ok(Box::new(Value::Bool(ok))),
+    Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+   };
+   result(job.effect,Some(value),job.permit,ready);return Ok(());
+  }
   if operation.kind==Kind::NodeInfo{
    let [Value::Text(name)]=job.effect.request().arguments.as_slice() else{return fail(invalid("node_info requires a node name String"),job)};
    let peer=match NodeName::parse(name){Ok(peer)=>peer,Err(_)=>return fail(invalid("invalid node_info name"),job)};

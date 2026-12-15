@@ -241,6 +241,39 @@ pub fn owned_carrier(name: String) -> TypeDecl {
     })
 }
 
+pub(super) fn codec_functions(kind: &str, name: &str, ty: &Type, types: &[TypeDecl]) -> Result<[Item; 2]> {
+    let shape = crate::sum_layout::ValueShape::parse_with_defs(ty, types).map_err(|error| Error(error.0))?;
+    let codec = crate::heap_codec::codec_name(kind, &shape).map_err(Error)?;
+    let (param_ty, out_ty, placeholder) = match kind {
+        "to_json" => (ty.clone(), typ("String"), Expr::String(String::new())),
+        "from_json" => (
+            typ("String"),
+            Type { name: "Result".into(), arguments: vec![ty.clone(), typ("String")] },
+            Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
+        ),
+        "to_term" => (ty.clone(), typ("Binary"), Expr::BinaryLiteral(Vec::new())),
+        "from_term" => (
+            typ("Binary"),
+            Type { name: "Result".into(), arguments: vec![ty.clone(), typ("String")] },
+            Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
+        ),
+        _ => return fail("unknown codec kind"),
+    };
+    let params = vec![Parameter { name: "value".into(), ty: param_ty }];
+    let function = |name: String, value: Expr| Item::Function(Function {
+        name, type_params: Vec::new(), type_bounds: Vec::new(), where_clause: Vec::new(),
+        is_async: false, public: false, message_id: None,
+        params: params.clone(), output: Some(out_ty.clone()), body: vec![Statement::Return(Some(value))],
+    });
+    Ok([
+        function(codec.clone(), placeholder),
+        function(name.into(), Expr::Call {
+            callee: Box::new(Expr::Variable(codec)),
+            arguments: vec![Expr::Variable("value".into())],
+        }),
+    ])
+}
+
 pub(super) fn match_functions(name: &str, ty: &Type, lists: &[String], types: &[TypeDecl]) -> Result<[Item; 2]> {
     let shape = crate::sum_layout::ValueShape::parse_with_defs(ty, types).map_err(|error| Error(error.0))?;
     let codec = crate::heap_codec::match_name(&shape, lists).map_err(Error)?;

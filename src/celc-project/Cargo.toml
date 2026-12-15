@@ -10,4 +10,4 @@ celc-parser = { path = "../celc-parser" }
 celc-async-mir = { path = "../celc-async-mir" }
 
 [dev-dependencies]
-celc-llvm = { path = "../celc-llvm" }
+celc-mir = { path = "../celc-mir" }

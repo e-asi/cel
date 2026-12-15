@@ -28,18 +28,11 @@ impl Plan{
   catalog.add_signed_schema_aligned(bytes,trusted,&options,&self.config,schema,Some(&self.catalog))?;
   let mut entry=catalog.take(entry).ok_or_else(||error("publish","E_PUBLISH_ENTRY","selected signed entry is missing"))?;
   let handlers=entry.handlers.clone();let key_id=entry.key_id.clone();
-  let mut next=entry.clone().into_plan();
+  let next=entry.clone().into_plan();
   if next.name!=self.name||next.image.version<=self.image.version||next.image.release_id==self.image.release_id{
    return Err(error("publish","E_PUBLISH_VERSION","candidate must be a newer distinct release of the same Actor"));
   }
   let carries_mailbox=self.catalog.check_publication(&next.catalog).map_err(|e|error("publish","E_PUBLISH_COMPATIBILITY",format!("{e:?}")))?;
-  if let Some(config)=&self.config.runtime.native{
-   let mut native=config.clone();native.directory=native.directory.join(format!("release-{}-{}",next.image.version,crate::spawn::release_hex(&next.image.release_id)));
-   let programs=next.catalog.plans().values().flat_map(|plan|plan.native_programs()).collect();
-   let registry=Arc::new(cel_nested_vm::native_segments::Registry::prepare(programs,&native,self.config.runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);
-   if !self.config.runtime.check_only{next.catalog=Arc::new(next.catalog.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);next.root=Arc::clone(&next.catalog.plans()[&next.name]);}
-   next.native=Some(registry);
-  }
   entry.replace_plan(next.clone());
   Ok(PreparedPublication{previous:Arc::clone(&self.image),next,handlers,key_id,entry,carries_mailbox})
  }
@@ -110,11 +103,8 @@ impl Pool{
 mod native_tests{
  use super::*;
  #[test]
- fn signed_native_table_update_preserves_entries_and_handler_ids(){
-  let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-   .join(format!("../../target/native-table-publication/{}",std::process::id()));
-  let mut config=Config::default();
-  config.runtime.native=Some(cel_nested_vm::native_segments::Config::new(directory.clone()));
+ fn signed_table_update_preserves_entries_and_handler_ids(){
+  let config=Config::default();
   let state="state { table: u64 = 0 }";
   let create="Create(): Result<bool,String> -> table=std::table::new(1,16)?, state.table=table, std::table::put(table,<<1>>,<<7>>).";
   let read="Read(): Result<u64,String> -> case std::table::get(state.table,<<1>>)? of Some(bytes) -> Ok(bytes[0]); None -> Err(\"missing\") end.";
@@ -133,23 +123,14 @@ mod native_tests{
    ("src/root.cer".into(),cel_arb::Entry{kind:2,bytes:next.into_bytes()})])};
   let bytes=cel_arb::sign(&bundle,&key,"publisher",2).unwrap();
   let candidate=session.prepare_signed_publication(&bytes,&trusted,"root",1).unwrap();
-  let report=session.publish_signed(candidate).unwrap();
+  let _report=session.publish_signed(candidate).unwrap();
   assert_eq!(session.plan.handlers().into_iter().collect::<std::collections::BTreeMap<_,_>>(),handlers);
   assert_eq!(session.request("Read()").unwrap().outcome.reply,value);
-  let release_directory=directory.join(format!("release-2-{}",crate::spawn::release_hex(&report.release_id)));
-  for path in [directory,release_directory]{
-   let usage:serde_json::Value=serde_json::from_slice(&std::fs::read(path.join("usage.json")).unwrap()).unwrap();
-   assert_eq!(usage["fallback"].as_bool(),Some(false));
-   assert!(usage["executions"].as_u64().unwrap()>0);
-  }
  }
  #[test]
- fn signed_native_code_change_is_atomic_and_preserves_old_ref_replies(){
+ fn signed_code_change_is_atomic_and_preserves_old_ref_replies(){
   use std::collections::BTreeMap;
-  let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-   .join(format!("../../target/native-code-change/{}",std::process::id()));
-  let mut config=Config::default();
-  config.runtime.native=Some(cel_nested_vm::native_segments::Config::new(directory.clone()));
+  let config=Config::default();
   let common=r#"
     Queue(): i64 ->
      r = request(self(Counter), Counter::Total()),
@@ -205,14 +186,11 @@ mod native_tests{
   assert_eq!(call(&mut pool,first,1,vec![Value::I64(1)]),Some(Value::I64(121)));
   assert_eq!(call(&mut pool,first,4,vec![]),Some(Value::I64(20)));
   assert_eq!(call(&mut pool,second,2,vec![]),Some(Value::I64(1)));
-  let usage=std::fs::read_to_string(directory.join(format!("release-2-{}/usage.json",crate::spawn::release_hex(&report.release_id)))).unwrap();
-  assert!(usage.contains("\"fallback\":false")&&!usage.contains("\"executions\":0"));
  }
  #[test]
- fn frozen_native_resident_signed_update_migrates_state_and_keeps_native_execution(){
+ fn frozen_resident_signed_update_migrates_state(){
   use std::collections::BTreeMap;
-  let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-native-resident-update/{}",std::process::id()));
-  let mut config=Config::default();config.runtime.native=Some(cel_nested_vm::native_segments::Config::new(directory.clone()));
+  let config=Config::default();
   let mut session=Plan::compile(include_str!("../../../examples/signed-hot-update/v1.cer"),"Counter",config).unwrap().start().unwrap();let old=Arc::downgrade(&session.plan.image);
   assert_eq!(session.request("Add(5)").unwrap().outcome.reply,Some(Value::I64(5)));
   let key=ed25519_dalek::SigningKey::from_bytes(&[92;32]);let trusted=HashMap::from([("publisher".into(),key.verifying_key())]);
@@ -222,6 +200,6 @@ mod native_tests{
   let bytes=cel_arb::sign(&bundle,&key,"publisher",2).unwrap();let candidate=session.prepare_signed_publication(&bytes,&trusted,"counter",1).unwrap();let report=session.publish_signed(candidate).unwrap();assert_eq!(report.release_counter,2);
   assert_eq!(session.request("Add(1)").unwrap().outcome.reply,Some(Value::I64(106)));assert_eq!(session.request("Label()").unwrap().outcome.reply,Some(Value::Text("kept".into())));
   assert!(old.upgrade().is_none());assert!(session.prepare_signed_publication(&bytes,&trusted,"counter",1).is_err());
-  let usage=std::fs::read_to_string(session.plan.config.runtime.native.as_ref().unwrap().directory.join(format!("release-2-{}/usage.json",crate::spawn::release_hex(&report.release_id)))).unwrap();assert!(usage.contains("\"fallback\":false"));assert!(!usage.contains("\"executions\":0"));session.shutdown();
+  session.shutdown();
  }
 }

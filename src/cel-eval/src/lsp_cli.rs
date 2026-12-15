@@ -215,6 +215,7 @@ impl ServerState {
                                 "triggerCharacters": [":", "."]
                             },
                             "definitionProvider": true,
+                            "hoverProvider": true,
                             "documentSymbolProvider": true
                         },
                         "serverInfo": {
@@ -249,7 +250,7 @@ impl ServerState {
                     .unwrap_or("")
                     .to_string();
                 if !uri.is_empty() {
-                    let diag = build_diagnostics_notification(&uri, &text);
+                    let diag = self.build_diagnostics_notification(&uri, &text);
                     self.documents.insert(uri, text);
                     vec![diag]
                 } else {
@@ -267,7 +268,7 @@ impl ServerState {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 if let (false, Some(new_text)) = (uri.is_empty(), text) {
-                    let diag = build_diagnostics_notification(&uri, &new_text);
+                    let diag = self.build_diagnostics_notification(&uri, &new_text);
                     self.documents.insert(uri, new_text);
                     vec![diag]
                 } else {
@@ -308,6 +309,14 @@ impl ServerState {
                     "jsonrpc": "2.0",
                     "id": id.unwrap_or(Value::Null),
                     "result": loc
+                })]
+            }
+            "textDocument/hover" => {
+                let hover = self.handle_hover(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": hover
                 })]
             }
             "textDocument/documentSymbol" => {
@@ -492,6 +501,78 @@ impl ServerState {
         Value::Null
     }
 
+    fn handle_hover(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let line = params.pointer("/position/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let character = params.pointer("/position/character").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let Some(text) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let offset = position_to_offset(text, line, character);
+        let Some(expr) = qualified_identifier_at(text, offset) else {
+            return Value::Null;
+        };
+        let imports = extract_imports(text);
+        let search_dirs = self.search_dirs_for(uri);
+
+        let found = if let Some((mod_ref, symbol)) = split_qualified_reference(&expr) {
+            let mut hit = None;
+            for cand in self.resolve_module_names(mod_ref, &imports) {
+                if let Some((_, target_src)) = self.find_module_document(&search_dirs, &cand) {
+                    if let Some(decl) = scan_declarations(&target_src).into_iter().find(|d| d.name == symbol) {
+                        hit = Some((target_src, decl));
+                        break;
+                    }
+                }
+                if let Some(std_src) = celc_project::standard_module_source(&cand) {
+                    if let Some(decl) = scan_declarations(std_src).into_iter().find(|d| d.name == symbol) {
+                        hit = Some((std_src.to_string(), decl));
+                        break;
+                    }
+                }
+            }
+            hit
+        } else if let Some(decl) = scan_declarations(text).into_iter().find(|d| d.name == expr) {
+            Some((text.clone(), decl))
+        } else {
+            let mut hit = None;
+            for imp in &imports {
+                if let Some((_, target_src)) = self.find_module_document(&search_dirs, imp) {
+                    if let Some(decl) = scan_declarations(&target_src).into_iter().find(|d| d.name == expr) {
+                        hit = Some((target_src, decl));
+                        break;
+                    }
+                }
+                if let Some(std_src) = celc_project::standard_module_source(imp) {
+                    if let Some(decl) = scan_declarations(std_src).into_iter().find(|d| d.name == expr) {
+                        hit = Some((std_src.to_string(), decl));
+                        break;
+                    }
+                }
+            }
+            hit
+        };
+
+        let Some((target_src, decl)) = found else {
+            return Value::Null;
+        };
+        let sig = extract_signature_line(&target_src, decl.start_offset);
+        let docs = extract_doc_comments(&target_src, decl.start_offset);
+        let markdown = if docs.is_empty() {
+            format!("```cer\n{sig}\n```")
+        } else {
+            format!("```cer\n{sig}\n```\n\n{docs}")
+        };
+        json!({
+            "contents": {
+                "kind": "markdown",
+                "value": markdown
+            }
+        })
+    }
+
     fn handle_document_symbols(&self, params: &Value) -> Value {
         let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
             return json!([]);
@@ -570,36 +651,116 @@ impl ServerState {
         }
         None
     }
-}
-
-fn build_diagnostics_notification(uri: &str, source: &str) -> Value {
-    let path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from("buffer.cer"));
-    let diagnostics: Vec<Value> = match celc_parser::parse_module_file(source, &path) {
-        Ok(_) => Vec::new(),
-        Err(errs) => {
-            let line_index = LineIndex::new(source);
-            errs.into_iter()
+    fn build_diagnostics_notification(&self, uri: &str, source: &str) -> Value {
+        let path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from("buffer.cer"));
+        let line_index = LineIndex::new(source);
+        let diagnostics: Vec<Value> = match celc_parser::parse_module_file(source, &path) {
+            Err(errs) => errs
+                .into_iter()
                 .map(|d| {
                     let start = d.span.start.min(source.len());
                     let end = d.span.end.max(start).min(source.len());
                     json!({
                         "range": line_index.span_to_range(source, start, end),
                         "severity": 1,
+                        "code": "E_PARSE",
                         "source": "cel-lsp",
                         "message": d.message
                     })
                 })
-                .collect()
+                .collect(),
+            Ok(ast) => {
+                let search_dirs = self.search_dirs_for(uri);
+                match celc_project::link_code_image(ast, search_dirs) {
+                    Err(err) => vec![json!({
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                        "severity": 1,
+                        "code": "E_LINK",
+                        "source": "cel-lsp",
+                        "message": err.0
+                    })],
+                    Ok((linked, _)) => match crate::check_linked_program(linked) {
+                        Ok(()) => Vec::new(),
+                        Err(errs) => errs
+                            .into_iter()
+                            .map(|d| {
+                                let range = match &d.location {
+                                    Some(loc) if loc.start < source.len() && loc.end >= loc.start => {
+                                        line_index.span_to_range(source, loc.start, loc.end.min(source.len()))
+                                    }
+                                    Some(loc) if loc.line > 0 => {
+                                        let l = loc.line.saturating_sub(1);
+                                        let c = loc.column.saturating_sub(1);
+                                        json!({
+                                            "start": { "line": l, "character": c },
+                                            "end": { "line": l, "character": c }
+                                        })
+                                    }
+                                    _ => json!({
+                                        "start": { "line": 0, "character": 0 },
+                                        "end": { "line": 0, "character": 0 }
+                                    }),
+                                };
+                                let severity = match d.severity {
+                                    crate::Severity::Error => 1,
+                                    crate::Severity::Warning => 2,
+                                    crate::Severity::Note => 3,
+                                };
+                                json!({
+                                    "range": range,
+                                    "severity": severity,
+                                    "code": d.code,
+                                    "source": "cel-lsp",
+                                    "message": d.message
+                                })
+                            })
+                            .collect(),
+                    },
+                }
+            }
+        };
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": diagnostics
+            }
+        })
+    }
+}
+
+fn extract_signature_line(source: &str, decl_offset: usize) -> String {
+    let clamped = decl_offset.min(source.len());
+    let line_start = source[..clamped].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |i| line_start + i);
+    let raw = source[line_start..line_end].trim();
+    if let Some((head, _)) = raw.split_once("->") {
+        head.trim_end().to_string()
+    } else if let Some((head, _)) = raw.split_once('{') {
+        head.trim_end().to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn extract_doc_comments(source: &str, decl_offset: usize) -> String {
+    let clamped = decl_offset.min(source.len());
+    let line_start = source[..clamped].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &source[..line_start];
+    let mut lines = Vec::new();
+    for line in prefix.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            lines.push(rest.trim_start().to_string());
+        } else {
+            break;
         }
-    };
-    json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/publishDiagnostics",
-        "params": {
-            "uri": uri,
-            "diagnostics": diagnostics
-        }
-    })
+    }
+    lines.reverse();
+    lines.join("\n")
 }
 
 fn location_json(uri: &str, source: &str, start: usize, end: usize) -> Value {
@@ -1273,5 +1434,68 @@ mod tests {
         );
         let decoded = uri_to_path("file:///tmp/proj%231/helper.cer").unwrap();
         assert_eq!(decoded, std::path::PathBuf::from("/tmp/proj#1/helper.cer"));
+    }
+
+    #[test]
+    fn semantic_diagnostics_and_hover_with_docs() {
+        let mut server = ServerState::default();
+        let init = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        }));
+        assert_eq!(init[0]["result"]["capabilities"]["hoverProvider"], json!(true));
+
+        // 1. Semantic type error reported on didOpen (parses fine, fails HIR type check)
+        let bad_uri = "file:///tmp/bad_type.cer";
+        let bad_out = server.handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": bad_uri,
+                    "text": "broken(x: i64): i64 -> \"not_an_int\".\nmain(): i64 -> broken(1).\n"
+                }
+            }
+        }));
+        let bad_diags = bad_out[0]["params"]["diagnostics"].as_array().unwrap();
+        assert!(!bad_diags.is_empty(), "expected semantic type error diagnostic");
+        assert_eq!(bad_diags[0]["severity"], 1);
+        assert_ne!(bad_diags[0]["code"], "E_PARSE");
+
+        // 2. Valid file with /// doc comment + stdlib call produces 0 diagnostics and rich hover
+        let ok_uri = "file:///tmp/ok_hover.cer";
+        let ok_src = "/// Adds two integers together.\nadd(x: i64, y: i64): i64 -> x + y.\nmain(): u64 ->\n    s = supervisor:permanent_child(\"w\"),\n    v = add(1, 2),\n    s.shutdown_ms.\n";
+        let ok_out = server.handle_message(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": ok_uri, "text": ok_src }
+            }
+        }));
+        let ok_diags = ok_out[0]["params"]["diagnostics"].as_array().unwrap();
+        assert!(ok_diags.is_empty(), "expected no diagnostics, got: {ok_diags:?}");
+
+        // Hover on local `add` call at line 4, col 9
+        let local_hover = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": ok_uri },
+                "position": { "line": 4, "character": 9 }
+            }
+        }));
+        let local_md = local_hover[0]["result"]["contents"]["value"].as_str().unwrap();
+        assert!(local_md.contains("add(x: i64, y: i64): i64"), "got: {local_md}");
+        assert!(local_md.contains("Adds two integers together."), "got: {local_md}");
+
+        // Hover on stdlib `supervisor:permanent_child` at line 3, col 22
+        let std_hover = server.handle_message(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": ok_uri },
+                "position": { "line": 3, "character": 22 }
+            }
+        }));
+        let std_md = std_hover[0]["result"]["contents"]["value"].as_str().unwrap();
+        assert!(std_md.contains("permanent_child(id: String): ChildSpec"), "got: {std_md}");
+        assert!(std_md.contains("常驻子进程规格"), "got: {std_md}");
     }
 }

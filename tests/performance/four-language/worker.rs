@@ -146,20 +146,21 @@ fn main() {
             name.as_str(), "binary_match" | "binary_construct" | "binary_append_byte" | "binary_append_chunk"
         ));
         let mut source_text = String::from(include_str!("kernels.cer"));
-        if binary_case && args[0] != "emit-library-llvm" {
+        if binary_case && args[0] != "emit-library-mir" {
             source_text.push_str(include_str!("binary_kernels.cer"));
         } else {
             source_text.push_str(include_str!("scalar_kernels.cer"));
         }
         let source = celc_parser::parse(&source_text).unwrap();
+        let lowered = celc_mir::nested::lower(&source).unwrap();
         if let [command, output] = args.as_slice() {
-            if command == "emit-library-llvm" {
-                let ir = celc_llvm::nested_llvm::emit_library_ir(&source).unwrap();
-                std::fs::write(output, ir).unwrap();
+            if command == "emit-library-mir" {
+                let mir: String = lowered.iter().map(|f| format!("{f:#?}\n")).collect();
+                std::fs::write(output, mir).unwrap();
                 return;
             }
         }
-        let program = Program::new(celc_mir::nested::lower(&source).unwrap()).unwrap();
+        let program = Program::new(lowered).unwrap();
         let name = &args[1];
         let engine = match args[0].as_str() {
             "micro-mir" => Engine::Mir,
@@ -173,22 +174,17 @@ fn main() {
         if matches!(args[0].as_str(), "micro-bytecode" | "micro-bytecode-stack") {
             assert!(program.supports_bytecode(name), "{name} fell back to MIR");
         }
-        let use_jit = parse_env_flag("CEL_JIT", std::env::var_os("CEL_JIT").as_deref());
-        if !use_jit && engine == Engine::CraneliftJit {
+        if engine == Engine::CraneliftJit {
             program.prepare_jit(name).expect("prepare measured JIT entry");
         }
         measure(&args, |n, seed| {
             let options = Options::default();
-            let result = if use_jit {
-                program.run_jit(name, &[Value::U64(n), Value::U64(seed)], options)
-            } else {
-                program.run_with_engine(
-                    name,
-                    &[Value::U64(n), Value::U64(seed)],
-                    options,
-                    engine,
-                )
-            };
+            let result = program.run_with_engine(
+                name,
+                &[Value::U64(n), Value::U64(seed)],
+                options,
+                engine,
+            );
             assert!(
                 result.error.is_none() && result.output.is_empty(),
                 "{name}: {:?}",
@@ -199,7 +195,7 @@ fn main() {
             };
             let actual_backend = result.stats.backend;
             assert!(!actual_backend.is_empty(), "{name} did not report its backend");
-            if !use_jit && engine == Engine::CraneliftJit {
+            if engine == Engine::CraneliftJit {
                 assert_eq!(actual_backend, "cranelift-jit");
             }
             (

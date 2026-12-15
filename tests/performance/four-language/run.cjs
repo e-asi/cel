@@ -106,7 +106,7 @@ function build(output, needsMicro, withNative) {
                 .filter(file => /\.(rlib|rmeta|dll|so|dylib)$/.test(file))
                 .map(file => path.dirname(file))
         );
-        for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm']) {
+        for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator']) {
             const files = artifacts.filter(x => x.target.name.replaceAll('-', '_') === crate)
                 .flatMap(x => x.filenames).filter(file => file.endsWith('.rlib'));
             if (files.length !== 1) throw new Error(`expected one Release library for ${crate}`);
@@ -122,18 +122,7 @@ function build(output, needsMicro, withNative) {
     run('erlc', ['-o', output, path.join(__dirname, 'four_bench.erl')]);
     const workers = { rust, cel, cpp: native, cli };
     if (needsMicro && withNative) {
-        const ir = path.join(output, 'cel-native.ll');
-        workers.cel_native = path.join(output, ex('cel-native-worker'));
-        run(cel, ['emit-library-llvm', ir]);
-        // Heap and value-codec intrinsics resolve through the native value runtime.
-        const emitted = fs.readFileSync(ir, 'utf8');
-        const runtime = ['@cel_heap_codec_v1(', '@cel_value_codec_v1('].some(name => emitted.includes(name))
-            ? valueRuntimeLibrary() : null;
-        if (runtime) workers.nativeValueRuntime = runtime;
-        const link = runtime ? ['-x', 'none', runtime] : [];
-        if (runtime && process.platform === 'win32')
-            link.push('-fms-runtime-lib=dll', '-lkernel32', '-luserenv', '-lbcrypt', '-lntdll', '-ladvapi32', '-lsynchronization');
-        run(cpp, [...cppFlags, '-DCEL_AOT_BENCH', ir, ...link, '-o', workers.cel_native]);
+        throw new Error('LLVM AOT benchmark backend has been retired; run four-language without --with-native');
     }
     return workers;
 }

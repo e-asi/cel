@@ -196,24 +196,6 @@ impl Machine{
   locations.push((crate::service_events::clipped(&self.function.name,512),self.cursor.block,self.cursor.next_op,self.function.file.clone(),loc));
   locations
  }
- /// Only continuation bookkeeping is allowed here. Computational operations
- /// must have a compiled checkpoint; there is no interpreter fallback.
- pub(crate) fn native_control_step(&mut self,owned_host:bool)->Result<Option<Completed>,Fault>{
-  if !self.cursor.entered{self.enter()?;return Ok(None);}
-  let function=Arc::clone(&self.function);let block=&function.blocks[self.cursor.block];
-  match block.operations.get(self.cursor.next_op){
-   Some(Op::Call{dest,name,args}) if celc_llvm::nested_llvm::checkpoints::host_call(&block.operations[self.cursor.next_op])=>{self.begin_call(name,args,Some(*dest))?;Ok(None)},
-   Some(Op::CallUnit{name,args}) if celc_llvm::nested_llvm::checkpoints::host_call(&block.operations[self.cursor.next_op])=>{self.begin_call(name,args,None)?;Ok(None)},
-   Some(_) if owned_host=>self.step_pinned(&function),
-   Some(_)=>Err(invalid("native computation checkpoint missing; fallback disabled")),
-   None=>self.exit(block.exit.as_ref().ok_or_else(||invalid("native block has no terminator"))?),
-  }
- }
- pub(crate) fn native_install(&mut self,registers:&[Reg],values:Vec<Value>,count:usize)->Result<(),Fault>{
-  if registers.len()!=values.len(){return Err(invalid("native checkpoint result count differs"));}
-  for(reg,value)in registers.iter().zip(values){self.write(*reg,value)?;}
-  self.cursor.next_op=self.cursor.next_op.checked_add(count).ok_or_else(||invalid("native cursor overflow"))?;Ok(())
- }
  pub(crate) fn live_register_bytes(&self)->Result<usize,Fault>{
   self.memory.as_ref().map(|memory|memory.live).ok_or_else(||invalid("missing register memory accounting"))
  }

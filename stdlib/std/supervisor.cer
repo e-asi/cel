@@ -1,4 +1,11 @@
-//! OTP 声明式监督树（`Supervisor`）策略与子进程规格模块。
+//! OTP 声明式监督树（`Supervisor`）策略、子进程规格与声明式启动/停机入口。
+//!
+//! 编译器展开的声明式监督入口（与 `gen_server:call` 同机制，保留静态 Actor 类型）：
+//! - `supervisor:configure(SelfActor, flags)`：按 `SupFlags` 配置当前监督器的策略与熔断窗口。
+//! - `supervisor:start_child(ChildActor, spec)`：按 `ChildSpec`（含 `shutdown_ms`）启动单个子进程并返回 `ChildRef<ChildActor>`。
+//! - `supervisor:start(SelfActor, flags, ChildActor, specs)`：先配置 `flags`，再按 `specs` 声明顺序启动全部同类型子进程，返回 `Vec<ChildRef<ChildActor>>`。
+//! - `supervisor:stop(SelfActor)`：进入 drain 状态并按创建逆序优雅停止全部子进程（遵循各自 `shutdown_ms`），返回停止数量 `u64`。
+//! - `supervisor:info(SelfActor)`：返回当前监督器的运行时 `SupervisionInfo` 快照（11 字段：`configured`/`strategy`/`max_restarts`/`window_ms`/`recent_restarts`/`children`/`running`/`starting`/`backoff`/`failures`/`next_retry_ms`）。
 module supervisor.
 export_all.
 
@@ -23,12 +30,13 @@ struct SupFlags {
     max_seconds: u64
 }
 
-/// 子进程声明规格（`ChildSpec`）。
+/// 子进程声明规格（`ChildSpec`）。`shutdown_ms` 默认 5000ms，`0` 表示立即强杀（brutal kill）。
 struct ChildSpec {
     id: String,
     restart: Restart,
     max_restarts: u64,
-    window_ms: u64
+    window_ms: u64,
+    shutdown_ms: u64
 }
 
 /// 将 `Strategy` 枚举转换为运行时 `supervision(...)` 所需的策略名字符串。
@@ -59,9 +67,49 @@ default_flags(): SupFlags ->
 window_ms(sup: SupFlags): u64 ->
     sup.max_seconds * 1000.
 
-/// 构造自定义子进程规格（默认 5 秒窗口内最多重启 3 次）。
+/// 构造自定义子进程规格（默认 5 秒窗口内最多重启 3 次，优雅停机超时 5000ms）。
 child_spec(id: String, restart: Restart): ChildSpec ->
-    ChildSpec { id, restart, max_restarts: 3, window_ms: 5000 }.
+    ChildSpec { id, restart, max_restarts: 3, window_ms: 5000, shutdown_ms: 5000 }.
+
+/// 设置子进程优雅停机超时毫秒数（`0` 表示立即强杀）。
+with_shutdown(spec: ChildSpec, shutdown_ms: u64): ChildSpec ->
+    ChildSpec {
+        id: spec.id,
+        restart: spec.restart,
+        max_restarts: spec.max_restarts,
+        window_ms: spec.window_ms,
+        shutdown_ms
+    }.
+
+/// 设置子进程单点重启熔断阈值（`window_ms` 毫秒内最多重启 `max_restarts` 次）。
+with_intensity(spec: ChildSpec, max_restarts: u64, window_ms: u64): ChildSpec ->
+    ChildSpec {
+        id: spec.id,
+        restart: spec.restart,
+        max_restarts,
+        window_ms,
+        shutdown_ms: spec.shutdown_ms
+    }.
+
+/// 批量构造 `count` 个同规格 Worker 子进程列表（供 `supervisor:start` 使用）。
+worker_pool(prefix: String, count: u64, restart: Restart, max_restarts: u64, window_ms: u64, shutdown_ms: u64): Vec<ChildSpec> ->
+    out: Vec<ChildSpec> = vec_new(),
+    i: u64 = 0,
+    while i < count {
+        spec = ChildSpec {
+            id: io_lib:format("~s~B", [clone(prefix), i]),
+            restart: clone(restart),
+            max_restarts,
+            window_ms,
+            shutdown_ms
+        };
+        vec_push(out, spec);
+        i += 1
+    },
+    out.
+
+/// 立即强杀（brutal kill）对应的 `shutdown_ms` 常量。
+brutal_kill(): u64 -> 0.
 
 /// 构造常驻子进程规格（任何退出均重启）。
 permanent_child(id: String): ChildSpec ->

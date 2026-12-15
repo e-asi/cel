@@ -39,18 +39,15 @@ pub struct Config{
  pub environment:HashMap<String,String>,
  /// Whether this driver may acquire process standard input.
  pub stdin_enabled:bool,
- /// Number of threads for blocking file and DNS operations.
+ /// Number of threads for blocking file and DNS operations (0 = follow runtime worker count).
  pub file_workers:usize,
  /// Maximum single request payload or declared read length in bytes.
  pub max_bytes:usize,
  /// Maximum number of concurrent queued writes per socket behind an active write.
  pub max_queued_writes:usize,
 }
-pub(super) fn default_io_workers()->usize{
- std::thread::available_parallelism().map(usize::from).unwrap_or(2).max(2)
-}
 impl Default for Config{
- fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,file_workers:default_io_workers(),
+ fn default()->Self{Self{root:PathBuf::from("."),environment:HashMap::new(),stdin_enabled:false,file_workers:0,
   max_bytes:sockets::MAX_BYTES,
   max_queued_writes:sockets::DEFAULT_MAX_QUEUED_WRITES}}
 }
@@ -335,8 +332,11 @@ impl Handle{
 pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>}
 impl Driver{
  pub(crate) fn start(mut config:Config,process:crate::process::Context,workers:usize)->io::Result<Self>{
-  if config.file_workers==0||config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES{
+  if config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES{
    return Err(input("invalid standard I/O capacities"));
+  }
+  if config.file_workers==0{
+   config.file_workers=workers.max(1);
   }
   config.root=config.root.canonicalize()?;
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
@@ -386,7 +386,7 @@ impl Driver{
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
 }
 impl Drop for Driver{
- fn drop(&mut self){self.handle.close();for thread in self.threads.drain(..){let _=thread.join();}}
+ fn drop(&mut self){self.handle.close();for thread in self.threads.drain(..){let _=thread.join();}let _=self.handle.shared.stores.close_all();}
 }
 mod filesystem;
 mod store;
@@ -1274,5 +1274,19 @@ mod tcp_partial_write_tests {
    }
   };
   assert_eq!(data, b"ping");
+ }
+
+ #[test]
+ fn file_workers_follows_runtime_workers_when_unset() {
+  let driver = Driver::start(Config::default(), crate::process::Context::default(), 3).unwrap();
+  assert_eq!(driver.handle.shared.config.file_workers, 3);
+  drop(driver);
+  let explicit = Driver::start(
+   Config { file_workers: 5, ..Config::default() },
+   crate::process::Context::default(),
+   3,
+  ).unwrap();
+  assert_eq!(explicit.handle.shared.config.file_workers, 5);
+  drop(explicit);
  }
 }

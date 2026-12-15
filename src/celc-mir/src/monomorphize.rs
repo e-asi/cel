@@ -563,7 +563,16 @@ impl State{
    }
    Expr::Typed{expression,..} if matches!(expression.as_ref(),Expr::Call{callee,..}
     if matches!(callee.as_ref(),Expr::Variable(name) if name==list_patterns::MATCH_EQUAL))=>Some("bool".into()),
-   Expr::Typed{ty,..}=>type_name(ty).ok(),
+   Expr::Typed{ty,expression}=>{
+    if let Expr::Call{callee,..}=expression.as_ref(){
+     if let Expr::Variable(name)=callee.as_ref(){
+      if matches!(name.as_str(),"__cel_codec_from_json"|"__cel_codec_from_term"){
+       return type_name(ty).ok().map(|t|format!("Result<{t},String>"));
+      }
+     }
+    }
+    type_name(ty).ok()
+   }
    Expr::Integer(_)=>Some("i64".into()),
    Expr::UnsignedInteger(_)=>Some("u64".into()),
    Expr::Float(_)=>Some("f64".into()),
@@ -640,10 +649,13 @@ impl State{
    Expr::Call{callee,arguments}=>{
     if self.nominal{if let Expr::Typed{ty,..}=callee.as_ref(){if nominal::parameters(&ty.name,&self.types).is_some(){return type_name(ty).ok();}}}
     if let Some(t)=self.infer(callee,locals).and_then(|t|concrete(&t).ok()).filter(|t|t.name=="Fn"){return t.arguments.last().and_then(|t|type_name(t).ok());}
-    if self.traits.has_inherent(){if let Some((base,name))=field_callee(callee){
+    if let Some((base,name))=field_callee(callee){
      let receiver=self.infer(base,locals)?;
-     return self.traits.inherent_return(&receiver,name);
-    }}
+     if self.traits.has_inherent(){
+      if let Some(ret)=self.traits.inherent_return(&receiver,name){return Some(ret);}
+     }
+     if let Some(ret)=builtin_inherent_return(&receiver,name){return Some(ret);}
+    }
     let (name, explicit_type_args): (&String, &[Type]) = match callee.as_ref() {
      Expr::Variable(name) => (name, &[]),
      Expr::Typed { ty, expression } => match expression.as_ref() {
@@ -652,6 +664,11 @@ impl State{
      },
      _ => return None,
     };
+    if name=="to_string"||name=="__cel_codec_to_json"{return Some("String".into());}
+    if name=="__cel_codec_to_term"{return Some("Binary".into());}
+    if let Some(owner)=name.strip_suffix("::from_json").or_else(||name.strip_suffix("::from_term")){
+     return Some(format!("Result<{owner},String>"));
+    }
     if name==list_patterns::MATCH_EQUAL{return Some("bool".into());}
     if name==celc_parser::FIELD_INDEX_MARKER{return Some("u64".into());}
     if name==list_patterns::MATCH_SHAPE{return self.infer(arguments.first()?,locals);}
@@ -993,7 +1010,6 @@ impl State{
  }
  fn expr(&mut self,expr:&Expr,locals:&HashMap<String,String>,
   expected:Option<&str>)->Result<Expr>{
-  if self.traits.has_inherent(){
    if let Expr::Call{callee,arguments}=expr{
     if let Some((base,name))=field_callee(callee){
      let base=self.expr(base,locals,None)?;
@@ -1002,7 +1018,9 @@ impl State{
      if !callable{
       let Expr::Field{base,..}=field else{unreachable!()};
       if let Some(receiver)=self.infer(&base,locals){
-       if let Some(target)=self.traits.inherent_target(&receiver,name)?{
+       let target=if self.traits.has_inherent(){self.traits.inherent_target(&receiver,name)?}else{None}
+        .or_else(||builtin_inherent_target(&receiver,name).map(str::to_owned));
+       if let Some(target)=target{
         let arguments=std::iter::once(*base).chain(arguments.iter().cloned()).collect();
         return self.expr(&Expr::Call{callee:Box::new(Expr::Variable(target)),arguments},locals,expected);
        }
@@ -1010,7 +1028,6 @@ impl State{
      }
     }
    }
-  }
   if self.nominal{if let Some(e)=self.nominal_expr(expr,locals,expected)?{return Ok(e);}}
   Ok(match expr{
    Expr::Case{scrutinee,arms}=>{
@@ -1488,6 +1505,52 @@ impl State{
 }
 /// Expand reachable generic functions into concrete ordinary functions.
 /// Invoked before HIR and by standalone MIR/LLVM entry points.
+fn builtin_inherent_target(receiver:&str,name:&str)->Option<&'static str>{
+ let r=receiver.trim_start_matches('&');
+ if r.starts_with('['){return (name=="len").then_some("len");}
+ let ty=concrete(r).ok()?;
+ match ty.name.as_str(){
+  "Vec"=>match name{"len"=>Some("len"),"push"=>Some("vec_push"),"pop"=>Some("vec_pop"),_=>None},
+  "Map"=>match name{"len"=>Some("len"),"get"=>Some("map_get"),"put"=>Some("map_put"),"has"=>Some("map_has"),"remove"=>Some("map_remove"),_=>None},
+  "String"=>match name{
+   "len"=>Some("str_len"),"eq"=>Some("str_eq"),"concat"=>Some("str_concat"),"slice"=>Some("str_slice"),"clone"=>Some("str_clone"),
+   "push"=>Some("str_push"),"insert"=>Some("str_insert"),"remove_range"=>Some("str_remove_range"),"replace_range"=>Some("str_replace_range"),
+   "truncate"=>Some("str_truncate"),"clear"=>Some("str_clear"),"contains"=>Some("str_contains"),"starts_with"=>Some("str_starts_with"),
+   "ends_with"=>Some("str_ends_with"),"find"=>Some("str_find"),"is_empty"=>Some("str_is_empty"),_=>None,
+  },
+  "Binary"=>match name{"len"=>Some("len"),"push"=>Some("binary_push"),_=>None},
+  "Array"|"Slice"=>(name=="len").then_some("len"),
+  _=>None,
+ }
+}
+fn builtin_inherent_return(receiver:&str,name:&str)->Option<String>{
+ let r=receiver.trim_start_matches('&');
+ if r.starts_with('['){return (name=="len").then(||"u64".into());}
+ let ty=concrete(r).ok()?;
+ match ty.name.as_str(){
+  "Vec"=>match name{
+   "len"=>Some("u64".into()),
+   "pop"=>ty.arguments.first().and_then(|t|type_name(t).ok()).map(|t|format!("Option<{t}>")),
+   _=>None,
+  },
+  "Map"=>match name{
+   "len"=>Some("u64".into()),
+   "has"=>Some("bool".into()),
+   "get"|"remove"=>ty.arguments.get(1).and_then(|t|type_name(t).ok()).map(|t|format!("Option<{t}>")),
+   _=>None,
+  },
+  "String"=>match name{
+   "len"=>Some("u64".into()),
+   "eq"|"contains"|"starts_with"|"ends_with"|"is_empty"=>Some("bool".into()),
+   "concat"|"slice"|"clone"=>Some("String".into()),
+   "find"=>Some("Option<u64>".into()),
+   _=>None,
+  },
+  "Binary"=>(name=="len").then(||"u64".into()),
+  "Array"|"Slice"=>(name=="len").then(||"u64".into()),
+  _=>None,
+ }
+}
 pub fn specialize(program:&Program)->Result<Program>{
  celc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;
  let result=if nominal::needed(program){nominal::prepare(program)?}else{specialize_inner(program)?};

@@ -33,6 +33,75 @@ level_name(level: u64): String ->
 should_log(min_level: u64, level: u64): bool ->
     level >= min_level.
 
+/// 将级别名字符串（`debug`/`info`/`notice`/`warn`/`warning`/`error`/`off`）解析为数字阈值，未知时默认 `INFO (20)`。
+parse_level(name: String): u64 ->
+    if
+        str_eq(name, "debug") orelse str_eq(name, "DEBUG") -> 10;
+        str_eq(name, "info") orelse str_eq(name, "INFO") -> 20;
+        str_eq(name, "notice") orelse str_eq(name, "NOTICE") -> 30;
+        str_eq(name, "warn") orelse str_eq(name, "WARN") orelse str_eq(name, "warning") orelse str_eq(name, "WARNING") -> 40;
+        str_eq(name, "error") orelse str_eq(name, "ERROR") -> 50;
+        str_eq(name, "off") orelse str_eq(name, "OFF") orelse str_eq(name, "none") -> 100;
+        _ -> 20
+    end.
+
+/// 设置当前运行域的全局默认日志阈值（写入 `persistent_term`，影响不带 `min_level` 的日志入口）。
+set_level(level: u64): Result<bool, String> ->
+    persistent_term:put(<<0,67,69,76,76,79,71,76,86,76>>, binary:from_utf8(to_string(level))).
+
+/// 清除通过 `set_level` 设置的全局日志阈值，恢复读取 `CEL_LOG_LEVEL` 或默认 `INFO (20)`。
+reset_level(): Result<bool, String> ->
+    persistent_term:erase(<<0,67,69,76,76,79,71,76,86,76>>).
+
+/// 返回当前生效的全局最小日志阈值：优先 `set_level` 设定，其次环境变量 `CEL_LOG_LEVEL`，默认 `INFO (20)`。
+global_level(): u64 ->
+    case persistent_term:get(<<0,67,69,76,76,79,71,76,86,76>>) of
+        Ok(Some(raw)) -> begin
+            case binary:to_utf8(raw) of
+                Ok(text) -> begin
+                    if
+                        str_eq(text, "10") -> 10;
+                        str_eq(text, "20") -> 20;
+                        str_eq(text, "30") -> 30;
+                        str_eq(text, "40") -> 40;
+                        str_eq(text, "50") -> 50;
+                        str_eq(text, "100") -> 100;
+                        _ -> parse_level(text)
+                    end
+                end;
+                Err(_) -> 20
+            end
+        end;
+        _ -> begin
+            case os:getenv("CEL_LOG_LEVEL") of
+                Ok(Some(env_val)) -> parse_level(env_val);
+                _ -> 20
+            end
+        end
+    end.
+
+/// 格式化单行结构化 JSON 日志：`{"level":"...","tag":"...","msg":"...","fields":{...}}`。
+format_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String ->
+    fmap: Map<String, Json> = map:new(),
+    n = len(fields),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(fields[i]);
+        map:put(fmap, k, json:str(v));
+        i += 1
+    },
+    obj: Map<String, Json> = map:new(),
+    map:put(obj, "level", json:str(level_name(level))),
+    map:put(obj, "tag", json:str(tag)),
+    map:put(obj, "msg", json:str(msg)),
+    if len(fmap) > 0 -> map:put(obj, "fields", json:object(fmap)) end,
+    json:stringify(json:object(obj)).
+
+/// 按全局阈值输出单行 JSON 日志（若 `level < global_level()` 则静默返回 `false`）。
+log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): bool ->
+    if level < global_level() -> return false; end,
+    result:unwrap_or(emit(level, format_json(level, tag, msg, fields)), false).
+
 /// 格式化单行分级日志：`[LEVEL] [tag] msg`。
 format(level: u64, tag: String, msg: String): String ->
     str:concat("[", str:concat(level_name(level), str:concat("] [", str:concat(tag, str:concat("] ", msg))))).
@@ -70,40 +139,40 @@ warning(min_level: u64, tag: String, msg: String): bool ->
 error(min_level: u64, tag: String, msg: String): bool ->
     log(min_level, 50, tag, msg).
 
-/// 以 debug 级别记录格式化消息，自动追加换行。
+/// 以 debug 级别记录格式化消息，受全局阈值（`set_level` / `CEL_LOG_LEVEL`）过滤，自动追加换行。
 debug<A>(pattern: String, args: A): bool ->
-    log(0, level_debug(), "", io_lib:format(pattern, args)).
+    log(global_level(), level_debug(), "", io_lib:format(pattern, args)).
 
-/// 以 info 级别记录格式化消息，自动追加换行。
+/// 以 info 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 info<A>(pattern: String, args: A): bool ->
-    log(0, level_info(), "", io_lib:format(pattern, args)).
+    log(global_level(), level_info(), "", io_lib:format(pattern, args)).
 
-/// 以 notice 级别记录格式化消息，自动追加换行。
+/// 以 notice 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 notice<A>(pattern: String, args: A): bool ->
-    log(0, level_notice(), "", io_lib:format(pattern, args)).
+    log(global_level(), level_notice(), "", io_lib:format(pattern, args)).
 
-/// 以 warning 级别记录格式化消息，自动追加换行。
+/// 以 warning 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 warning<A>(pattern: String, args: A): bool ->
-    log(0, level_warning(), "", io_lib:format(pattern, args)).
+    log(global_level(), level_warning(), "", io_lib:format(pattern, args)).
 
-/// 以 error 级别记录格式化消息，自动追加换行。
+/// 以 error 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 error<A>(pattern: String, args: A): bool ->
-    log(0, level_error(), "", io_lib:format(pattern, args)).
+    log(global_level(), level_error(), "", io_lib:format(pattern, args)).
 
-/// 记录不带数据参数的 DEBUG 格式串，仍解释 ~~ 和 ~n。
-debug(pattern: String): bool -> log(0, level_debug(), "", io_lib:format(pattern)).
+/// 记录不带数据参数的 DEBUG 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
+debug(pattern: String): bool -> log(global_level(), level_debug(), "", io_lib:format(pattern)).
 
-/// 记录不带数据参数的 INFO 格式串，仍解释 ~~ 和 ~n。
-info(pattern: String): bool -> log(0, level_info(), "", io_lib:format(pattern)).
+/// 记录不带数据参数的 INFO 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
+info(pattern: String): bool -> log(global_level(), level_info(), "", io_lib:format(pattern)).
 
-/// 记录不带数据参数的 NOTICE 格式串，仍解释 ~~ 和 ~n。
-notice(pattern: String): bool -> log(0, level_notice(), "", io_lib:format(pattern)).
+/// 记录不带数据参数的 NOTICE 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
+notice(pattern: String): bool -> log(global_level(), level_notice(), "", io_lib:format(pattern)).
 
-/// 记录不带数据参数的 WARNING 格式串，仍解释 ~~ 和 ~n。
-warning(pattern: String): bool -> log(0, level_warning(), "", io_lib:format(pattern)).
+/// 记录不带数据参数的 WARNING 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
+warning(pattern: String): bool -> log(global_level(), level_warning(), "", io_lib:format(pattern)).
 
-/// 记录不带数据参数的 ERROR 格式串，仍解释 ~~ 和 ~n。
-error(pattern: String): bool -> log(0, level_error(), "", io_lib:format(pattern)).
+/// 记录不带数据参数的 ERROR 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
+error(pattern: String): bool -> log(global_level(), level_error(), "", io_lib:format(pattern)).
 
 /// 替换当前 Actor 的日志元数据，字段以 JSON 对象保存，随 Actor 退出释放。
 set_process_metadata(fields: Json): Result<bool, String> ->

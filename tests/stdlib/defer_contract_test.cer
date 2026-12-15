@@ -1,0 +1,111 @@
+// Comprehensive regression test for #61: defer cleanup contract across all exit paths.
+
+load(counter: u64): u64 ->
+    case std::atomic::load_u64(counter) of Ok(v) -> v; Err(_) -> 0 end.
+
+record(counter: u64, digit: u64) ->
+    cur = load(counter),
+    _ = std::atomic::store_u64(counter, cur * 10 + digit).
+
+// 1. Normal return: return value evaluated before defers; LIFO order (2 then 1).
+normal_lifo(counter: u64): u64 ->
+    defer record(counter, 1),
+    defer record(counter, 2),
+    load(counter) + 100.
+
+// 2. Explicit early return: runs only already-registered defers in LIFO.
+early_return(counter: u64, stop_early: bool): u64 ->
+    defer record(counter, 1),
+    if stop_early ->
+        return 7;
+    end,
+    defer record(counter, 2),
+    9.
+
+// 3. `?` propagation on Result and Option runs active defers in LIFO.
+prop_result(counter: u64, input: Result<u64, String>): Result<u64, String> ->
+    defer record(counter, 1),
+    defer record(counter, 2),
+    v = input?,
+    Ok(v + 1).
+
+prop_option(counter: u64, input: Option<u64>): Option<u64> ->
+    defer record(counter, 3),
+    defer record(counter, 4),
+    v = input?,
+    Some(v + 1).
+
+// 4. Loop continue & break: inner loop defer runs per iteration; outer defer runs at function exit.
+loop_defers(counter: u64): u64 ->
+    defer record(counter, 9),
+    i: u64 = 0,
+    while i < 3 {
+        i += 1;
+        defer record(counter, i);
+        if i == 1 -> continue; end;
+        if i == 2 -> break; end
+    },
+    i.
+
+// 5. Hard runtime fault & cleanup-body fault tested inside isolated Actors.
+actor FaultActor {
+    HardFault(counter: u64): u64 ->
+        defer record(counter, 7),
+        10 / 0.
+
+    CleanupFault(counter: u64): u64 ->
+        defer record(counter, 8),
+        defer begin
+            record(counter, 5);
+            _ = 10 / 0
+        end,
+        1.
+}
+
+main(): Result<bool, String> ->
+    // Case 1: normal return LIFO + return value computed before defers run
+    c1 = std::atomic::new_u64(0)?,
+    r1 = normal_lifo(c1),
+    assert(r1 == 100),
+    assert(load(c1) == 21),
+
+    // Case 2: early return runs only registered defer (1, not 2)
+    c2 = std::atomic::new_u64(0)?,
+    r2 = early_return(c2, true),
+    assert(r2 == 7),
+    assert(load(c2) == 1),
+
+    // Case 3: `?` propagation runs active defers in LIFO
+    c3 = std::atomic::new_u64(0)?,
+    r3 = prop_result(c3, Err("boom")),
+    assert(case r3 of Err(e) -> str_eq(e, "boom"); Ok(_) -> false end),
+    assert(load(c3) == 21),
+
+    c4 = std::atomic::new_u64(0)?,
+    r4 = prop_option(c4, None),
+    assert(case r4 of None -> true; Some(_) -> false end),
+    assert(load(c4) == 43),
+
+    // Case 4: loop continue (records 1) + break (records 2) + outer defer (records 9) => 129
+    c5 = std::atomic::new_u64(0)?,
+    r5 = loop_defers(c5),
+    assert(r5 == 2),
+    assert(load(c5) == 129),
+
+    // Case 5: hard fault (div by zero) aborts immediately; defer does NOT run (counter stays 0)
+    c6 = std::atomic::new_u64(0)?,
+    a1 = spawn(FaultActor),
+    req1 = request(a1, FaultActor::HardFault(c6)),
+    res1 = receive(req1, FaultActor::HardFault, 2000),
+    assert(case res1 of Err(_) -> true; Ok(_) -> false end),
+    assert(load(c6) == 0),
+
+    // Case 6: fault inside inner defer aborts immediately; outer defer (8) does NOT run (only 5 ran)
+    c7 = std::atomic::new_u64(0)?,
+    a2 = spawn(FaultActor),
+    req2 = request(a2, FaultActor::CleanupFault(c7)),
+    res2 = receive(req2, FaultActor::CleanupFault, 2000),
+    assert(case res2 of Err(_) -> true; Ok(_) -> false end),
+    assert(load(c7) == 5),
+
+    Ok(true).

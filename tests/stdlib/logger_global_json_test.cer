@@ -1,0 +1,37 @@
+// End-to-end test for #47: global log level (CEL_LOG_LEVEL / set_level) + JSON line logging.
+
+main(): Result<bool, String> ->
+    // 1. parse_level
+    assert(logger:parse_level("debug") == 10),
+    assert(logger:parse_level("INFO") == 20),
+    assert(logger:parse_level("warn") == 40),
+    assert(logger:parse_level("ERROR") == 50),
+    assert(logger:parse_level("off") == 100),
+
+    // 2. When invoked with --allow-env and CEL_LOG_LEVEL=warn, global_level() == 40:
+    // info is filtered out (false), warning passes (true).
+    assert(logger:global_level() == 40),
+    assert(not logger:info("should be filtered")),
+    assert(logger:warning("warn passes")),
+
+    // 3. Runtime override via set_level(debug)
+    _ = logger:set_level(logger:level_debug())?,
+    assert(logger:global_level() == 10),
+    assert(logger:debug("debug passes now")),
+
+    // 4. Structured JSON line formatting & sink
+    fields: Vec<{String, String}> = vec_new(),
+    fields.push({"req_id", "abc-123"}),
+    line = logger:format_json(logger:level_info(), "http", "served", fields),
+    parsed = json:parse(clone(line))?,
+    assert(option:is_some(json:keys(parsed))),
+    assert(line.contains("\"level\":\"INFO\"")),
+    assert(line.contains("\"tag\":\"http\"")),
+    assert(line.contains("\"msg\":\"served\"")),
+    assert(line.contains("\"req_id\":\"abc-123\"")),
+
+    empty_fields: Vec<{String, String}> = vec_new(),
+    assert(logger:log_json(logger:level_info(), "api", "ok", empty_fields)),
+
+    _ = logger:reset_level()?,
+    Ok(true).

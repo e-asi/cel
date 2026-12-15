@@ -405,6 +405,46 @@ async fn client(socket: TcpStream, context: Arc<ClientContext>) -> NetResult<()>
                     }
                 }
             }
+            "/actors/top" => {
+                if !authorized() {
+                    ("401 Unauthorized", "application/json; charset=utf-8", r#"{"error":"unauthorized"}"#.to_owned())
+                } else {
+                    let now = tokio::time::Instant::now();
+                    let at = {
+                        let mut gate = metrics_gate.lock().unwrap_or_else(|p| p.into_inner());
+                        reserve_sample(&mut gate, now)
+                    };
+                    if at > now {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    if let Some(payload) = render_top_actors_json(handle, names, query_str) {
+                        ("200 OK", "application/json; charset=utf-8", payload.to_string())
+                    } else {
+                        ("503 Service Unavailable", "application/json; charset=utf-8", r#"{"error":"vm unavailable"}"#.to_owned())
+                    }
+                }
+            }
+            path if path.starts_with("/actors/") => {
+                if !authorized() {
+                    ("401 Unauthorized", "application/json; charset=utf-8", r#"{"error":"unauthorized"}"#.to_owned())
+                } else if let Ok(actor_id) = path["/actors/".len()..].parse::<u64>() {
+                    let now = tokio::time::Instant::now();
+                    let at = {
+                        let mut gate = metrics_gate.lock().unwrap_or_else(|p| p.into_inner());
+                        reserve_sample(&mut gate, now)
+                    };
+                    if at > now {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    match render_actor_detail_json(handle, actor_id) {
+                        None => ("503 Service Unavailable", "application/json; charset=utf-8", r#"{"error":"vm unavailable"}"#.to_owned()),
+                        Some(None) => ("404 Not Found", "application/json; charset=utf-8", r#"{"error":"actor not found"}"#.to_owned()),
+                        Some(Some(payload)) => ("200 OK", "application/json; charset=utf-8", payload.to_string()),
+                    }
+                } else {
+                    ("400 Bad Request", "application/json; charset=utf-8", r#"{"error":"invalid actor id"}"#.to_owned())
+                }
+            }
             _ => ("404 Not Found", "text/html; charset=utf-8", "Not found".to_owned()),
         };
         let hdr=format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",body.len());
@@ -579,6 +619,125 @@ fn sample(handle: &Handle, q: &Json, names: &Names) -> Result<Option<Json>, &'st
     data["replyBytes"] = s.waits.reply_bytes.into();
     Ok(Some(data))
 }
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+fn render_top_actors_json(handle: &Handle, names: &Names, query: &str) -> Option<Json> {
+    use cel_nested_vm::scheduled_actor::observer::ActorSort;
+    let sort_str = query_param(query, "sort").unwrap_or("pending");
+    let sort = match sort_str {
+        "mailbox" => ActorSort::Mailbox,
+        "fuel" => ActorSort::Fuel,
+        "memory" => ActorSort::Memory,
+        "id" => ActorSort::Id,
+        _ => ActorSort::Pending,
+    };
+    let desc = match query_param(query, "desc") {
+        Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        _ => sort != ActorSort::Id,
+    };
+    let limit = query_param(query, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, 256);
+    let (actors, truncated) = handle.actors_query(None, limit, sort, desc, None, None, names)?;
+    let items: Vec<Json> = actors
+        .into_iter()
+        .map(|a| {
+            let stats = a.stats.as_ref().filter(|s| !s.jit_unaccounted);
+            let type_name = a
+                .name
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| names.get(&a.actor_type).cloned())
+                .unwrap_or_else(|| format!("{:032x}", a.actor_type));
+            json!({
+                "id": a.id,
+                "registeredName": a.registered_name,
+                "type": type_name,
+                "status": a.status,
+                "pending": a.pending,
+                "mailboxCapacity": a.mailbox.map(|(cap, _)| cap),
+                "mailboxBytes": a.mailbox.map(|(_, bytes)| bytes),
+                "fuelUsed": stats.map(|s| s.fuel_used),
+                "peakMemoryBytes": stats.map(|s| s.peak_memory_bytes),
+                "codeVersion": a.version,
+            })
+        })
+        .collect();
+    Some(json!({
+        "sort": sort_str,
+        "desc": desc,
+        "limit": limit,
+        "truncated": truncated,
+        "actors": items,
+    }))
+}
+
+fn render_actor_detail_json(handle: &Handle, id: u64) -> Option<Option<Json>> {
+    let full = match handle.detail_section(id, None) {
+        Ok(Some(full)) => full,
+        Ok(None) => return None,
+        Err(_) => return Some(None),
+    };
+    let sup = handle.actor_supervision(id);
+    let a = &full.diagnostic;
+    let rel = &full.relations;
+    let stats = (!full.stats.jit_unaccounted).then_some(full.stats);
+    let supervision = sup.map(|s| {
+        json!({
+            "configured": s.configured,
+            "strategy": s.strategy,
+            "maxRestarts": s.max_restarts,
+            "windowMs": s.window_ms,
+            "recentRestarts": s.recent_restarts,
+            "children": s.children,
+            "running": s.running,
+            "starting": s.starting,
+            "backoff": s.backoff,
+            "failures": s.failures,
+            "nextRetryMs": s.next_retry_ms,
+        })
+    });
+    Some(Some(json!({
+        "id": id,
+        "name": full.name.as_ref(),
+        "status": a.status,
+        "handler": a.handler,
+        "turnId": a.turn_id,
+        "pending": a.pending,
+        "mailbox": {
+            "capacity": full.mailbox.0,
+            "bytes": full.mailbox.1,
+        },
+        "fuelUsed": stats.map(|s| s.fuel_used),
+        "peakMemoryBytes": stats.map(|s| s.peak_memory_bytes),
+        "codeVersion": a.code_version,
+        "schemaVersion": a.schema_version,
+        "deadlineMs": a.deadline_ms,
+        "relations": {
+            "registeredNames": rel.registered_names,
+            "supervisor": rel.supervisor,
+            "children": rel.children.iter().map(|(spec, cur, phase)| json!({
+                "specId": spec,
+                "actorId": cur,
+                "phase": phase,
+            })).collect::<Vec<_>>(),
+            "links": rel.links,
+            "monitorsOut": rel.monitors_out.iter().map(|(r, t)| json!([r, t])).collect::<Vec<_>>(),
+            "monitoredBy": rel.monitored_by.iter().map(|(r, o)| json!([r, o])).collect::<Vec<_>>(),
+            "trapExit": rel.trap_exit,
+            "exitSignals": rel.exit_signals,
+        },
+        "supervision": supervision,
+    })))
+}
+
 fn utf8_preview(bytes: &[u8], full_len: usize) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
@@ -833,6 +992,8 @@ struct MailboxSample {
 struct MetricsSnapshot {
     actors_total: usize,
     tables_total: usize,
+    tables_rows_total: usize,
+    tables_bytes_total: usize,
     scheduler_workers: usize,
     scheduler_awake_workers: usize,
     scheduler_injector_depth: usize,
@@ -870,6 +1031,18 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
     let life = handle.lifecycle_summary()?;
     let io = handle.io()?;
     let host = host::sample();
+    let (tables_rows_total, tables_bytes_total) = handle
+        .tables(None, 256)
+        .map(|tables| {
+            let mut rows = 0usize;
+            let mut bytes = 0usize;
+            for t in tables {
+                rows = rows.saturating_add(t.rows);
+                bytes = bytes.saturating_add(t.bytes);
+            }
+            (rows, bytes)
+        })
+        .unwrap_or((0, 0));
     let mailbox = handle
         .actors_query(None, 256, ActorSort::Pending, true, None, None, names)
         .and_then(|(actors, _)| {
@@ -944,6 +1117,8 @@ fn collect_metrics(handle: &Handle, names: &Names) -> Option<MetricsSnapshot> {
     Some(MetricsSnapshot {
         actors_total: summary.actors,
         tables_total: summary.tables,
+        tables_rows_total,
+        tables_bytes_total,
         scheduler_workers: summary.workers,
         scheduler_awake_workers,
         scheduler_injector_depth: injector,
@@ -985,6 +1160,8 @@ fn render_prometheus(m: &MetricsSnapshot) -> String {
     }
     metric!("cel_actors_total", "gauge", "Current live actor count.", m.actors_total);
     metric!("cel_tables_total", "gauge", "Current live ETS and managed table count.", m.tables_total);
+    metric!("cel_tables_rows_total", "gauge", "Total rows across sampled ETS and managed tables.", m.tables_rows_total);
+    metric!("cel_tables_bytes_total", "gauge", "Total logical bytes across sampled ETS and managed tables.", m.tables_bytes_total);
     metric!("cel_mailbox_sample_available", "gauge", "Whether mailbox backlog sampling succeeded (1) or was unavailable (0).", u8::from(m.mailbox.is_some()));
     if let Some(mb) = &m.mailbox {
         metric!("cel_mailbox_actors_sampled", "gauge", "Actors sampled for mailbox backlog metrics.", mb.actors_sampled);
@@ -1039,7 +1216,11 @@ fn render_metrics_json(m: &MetricsSnapshot) -> Json {
     json!({
         "schema_version": 1,
         "actors": { "total": m.actors_total },
-        "tables": { "total": m.tables_total },
+        "tables": {
+            "total": m.tables_total,
+            "rows_total": m.tables_rows_total,
+            "bytes_total": m.tables_bytes_total,
+        },
         "mailbox": mailbox_json,
         "scheduler": {
             "workers": m.scheduler_workers,

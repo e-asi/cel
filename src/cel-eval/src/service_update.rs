@@ -15,7 +15,7 @@ impl Watch{
   Ok(Some(Self{runtime:runtime.clone(),options:options.clone(),config:config.clone(),keys:crate::spawn::trusted_keys(&config.trusted)?,last:None,last_error:None,at:Instant::now(),pending:None}))
  }
  fn prepare(&self,current:&Prepared,bytes:&[u8])->Result<(Prepared,String)>{
-  let mut runtime=self.runtime.clone();runtime.service_update=None;runtime.native=None;runtime.service=None;runtime.service_status_interval=None;
+  let mut runtime=self.runtime.clone();runtime.service_update=None;runtime.service=None;runtime.service_status_interval=None;
   let mut options=self.options.clone();options.deadline=None;
   let config=crate::resident::Config{options,runtime,..Default::default()};
   let mut catalog=crate::spawn::Catalog::empty();
@@ -30,23 +30,13 @@ impl Watch{
   let image=Arc::new(cel_code_lifetime::CodeImage::new(entry.counter,entry.release,schema,()));
   let mut runtime=self.runtime.clone();
   if !entry.io{runtime.io=None;}
-  if let Some(native)=&mut runtime.native{native.directory=native.directory.join(format!("release-{}-{}",entry.counter,crate::spawn::release_hex(&entry.release)));}
-  let native=runtime.native.take();
-  let mut next=crate::asynchronous::prepare_image(ast,crate::Mode::Program,"main",&runtime,image)?;
+  let next=crate::asynchronous::prepare_image(ast,crate::Mode::Program,"main",&runtime,image)?;
   if current.result!=next.result{return Err(error("E_PUBLISH_COMPATIBILITY","service entry result changed"));}
   current.catalog.as_ref().unwrap().check_publication(next.catalog.as_ref().unwrap()).map_err(|e|error("E_PUBLISH_COMPATIBILITY",format!("{e:?}")))?;
   for(kind,handler)in current.service.as_ref().unwrap().control_handlers.iter().copied().chain(std::iter::once((current.plan.contract().actor_type_id,current.handler))){
    let old=current.catalog.as_ref().unwrap().plans().values().find(|plan|plan.contract().actor_type_id==kind).unwrap();
    let new=next.catalog.as_ref().unwrap().plans().values().find(|plan|plan.contract().actor_type_id==kind).unwrap();
    if !old.contract().state.is_empty()||!new.contract().state.is_empty()||old.handler_program(handler)!=new.handler_program(handler){return Err(error("E_PUBLISH_CONTROL","online control executable changed or is stateful; drain/restart that control flow"));}
-  }
-  if let Some(native)=native{
-   let programs=next.catalog.as_ref().unwrap().plans().values().flat_map(|plan|plan.native_programs()).collect();
-   let registry=cel_nested_vm::native_segments::Registry::prepare(programs,&native,self.runtime.check_only).map_err(|message|error("E_NATIVE_COMPILE",message))?;
-   if !self.runtime.check_only{
-    let catalog=Arc::new(next.catalog.as_ref().unwrap().with_native(&registry).map_err(|message|error("E_NATIVE_COMPILE",message))?);
-    next.plan=catalog.plans().values().find(|plan|plan.contract().actor_type_id==next.plan.contract().actor_type_id).unwrap().clone();next.catalog=Some(catalog);
-   }next.native=Some(registry);
   }
   Ok((next,entry.key_id))
  }
@@ -56,7 +46,6 @@ impl Watch{
    match pending.ticket.poll(){
     ReleasePhase::Released=>{
      let pending=self.pending.take().unwrap();
-     if let Some(native)=&current.native{let _=native.write_usage();}
      let report=crate::resident::Publication{release_id:pending.next.image.release_id,release_counter:pending.next.image.version,schema_version:pending.next.image.state_schema,revision:pending.ticket.revisions().first().map_or(0,|(_,revision)|*revision),key_id:pending.key,binding:None,bindings:vec![],actors:pending.ticket.revisions().len()};
      *current=pending.next;return Some(Ok(report));
     },

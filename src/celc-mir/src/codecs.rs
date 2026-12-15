@@ -800,6 +800,16 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    for part in elements{out.extend_from_slice(bytes(part)?);}
    Ok(success(Ok(Value::Bytes(out.into()))))},
   (ValueBuiltin::JsonStringify,[value])=>Ok(Value::Text(raw_json(value)?.to_owned())),
+  (ValueBuiltin::AtomToString,[Value::Atom(atom)])=>Ok(Value::Text(atom.as_str().to_owned())),
+  (ValueBuiltin::StringToAtom,[value])=>{
+   let s=text(value)?;
+   Ok(success(Value::atom(s).map_err(|e|format!("{e:?}"))))
+  }
+  (ValueBuiltin::StringToExistingAtom,[value])=>{
+   let s=text(value)?;
+   Ok(success(crate::atom::AtomId::existing(s).map(Value::Atom).ok_or_else(||format!("atom `{s}` does not exist"))))
+  }
+  (ValueBuiltin::AtomCount,[])=>Ok(Value::U64(crate::atom::atom_count() as u64)),
   (ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith,[data,pattern]) =>
    binary_match(builtin,bytes(data)?,bytes(pattern)?),
   (ValueBuiltin::JsonFloat,[Value::Float(FloatValue::F64(bits))]) => {

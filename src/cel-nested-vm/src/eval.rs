@@ -154,6 +154,12 @@ impl Stats{
 pub struct Outcome{
  pub reply:Option<Value>,pub output:Vec<u8>,pub stats:Stats,pub error:Option<Error>,
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct JitExplanation{
+ pub name:String,
+ pub tier:&'static str,
+ pub reason:Option<String>,
+}
 /// A successful session return carries bindings separately from its ordinary
 /// reply. Errors always discard every candidate binding, while preserving the
 /// invocation's captured output and statistics.
@@ -225,7 +231,6 @@ pub struct Program{
  pin:Arc<CodeImage>,
  bytecode:std::sync::OnceLock<Vec<Option<bytecode::Code>>>,
  cranelift:crate::cranelift_jit::EntryCache,
- llvm_kernel:std::sync::OnceLock<Option<crate::jit::Image>>,
  jit_promotion_threshold:AtomicU64,
  call_counts:Vec<AtomicU64>,
  fuel_counts:Vec<AtomicU64>,
@@ -358,7 +363,6 @@ impl Program{
   let fuel_counts=(0..fn_count).map(|_|AtomicU64::new(0)).collect();
   Ok(Self{functions,function_ids,value_signatures,heap_operations,const_tables,nif_targets,
    pin:Arc::new(CodeImage::new(0,[0;32],0,())),bytecode,cranelift:crate::cranelift_jit::EntryCache::new_with_bridge(fn_count,true),
-   llvm_kernel:std::sync::OnceLock::new(),
    jit_promotion_threshold:AtomicU64::new(initial_jit_promotion_threshold()),
    call_counts,fuel_counts})
  }
@@ -404,6 +408,29 @@ impl Program{
  }
  fn bytecode(&self)->&[Option<bytecode::Code>]{
   self.bytecode.get_or_init(||bytecode::prepare(&self.functions))
+ }
+ pub fn explain_jit(&self)->Vec<JitExplanation>{
+  use crate::cranelift_jit::CompileFailure;
+  self.functions.iter().map(|prepared|{
+   let func=prepared.function.as_ref();
+   let name=func.name.clone();
+   match self.cranelift_program(&name){
+    Ok(_)=>JitExplanation{name,tier:"native",reason:None},
+    Err(CompileFailure::NeedsResumable)=>{
+     let local=crate::cranelift_jit::explain_ineligible(func);
+     let reason=if local=="unknown reason"{
+      "callee requires resumable or MIR".to_string()
+     }else{
+      local
+     };
+     match self.prepare_resumable(&name){
+      Ok(())=>JitExplanation{name,tier:"resumable",reason:Some(reason)},
+      Err(err)=>JitExplanation{name,tier:"mir",reason:Some(format!("{reason}; resumable: {err}"))},
+     }
+    }
+    Err(CompileFailure::Invalid(msg))=>JitExplanation{name,tier:"mir",reason:Some(msg)},
+   }
+  }).collect()
  }
  pub fn supports_cranelift_jit(&self,entry:&str)->bool{
   self.prepare_jit(entry).is_ok()
@@ -453,51 +480,6 @@ impl Program{
    }
   }
   Outcome{reply,output:runner.output,stats:runner.stats,error}
- }
-}
-
-/// The experimental LLVM benchmark kernel only checks control at its boundary.
-/// Tighter limits require the default metered Cranelift backend.
-fn requires_metered_kernel(options:&Options)->bool{
- let relaxed=Options::default();
- options.cancel.is_some()||options.deadline.is_some()
-  ||options.max_depth<relaxed.max_depth
-  ||options.max_memory_bytes<relaxed.max_memory_bytes
-  ||options.max_output_bytes<relaxed.max_output_bytes
-}
-impl Program{
- pub fn run_jit(&self,entry:&str,parameters:&[Value],options:Options)->Outcome{
-  fn empty()->Outcome{Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:None}}
-  if let Err(error)=options.check_control(){return Outcome{error:Some(error),..empty()};}
-  if requires_metered_kernel(&options){
-   return self.run_with_engine(entry,parameters,options,Engine::default());
-  }
-  let [Value::U64(a),Value::U64(b)]=parameters else{
-   return self.run_with_engine(entry,parameters,options,Engine::default());
-  };
-  // A compiled kernel must be a pure scalar function. Aggregate entries
-  // (including every `Owned<T>` carrier, whose u64 is a cell index here but
-  // a `ptrtoint` arena address in native code) would otherwise be called
-  // through the wrong ABI. Rejecting them before loading the image keeps
-  // the two handle namespaces apart without changing codegen.
-  let scalar=self.function_ids.get(entry)
-   .and_then(|&index|self.functions.get(index))
-   .is_some_and(|f|crate::jit::jit_entry_is_scalar_kernel(&f.function.signature));
-  if !scalar{return self.run_with_engine(entry,parameters,options,Engine::default());}
-  let native=crate::jit::image(&self.llvm_kernel,||{
-   let functions=self.functions.iter().map(|f|(*f.function).clone()).collect::<Vec<Function>>();
-   let names=self.function_ids.keys().cloned().collect::<Vec<String>>();
-   (functions,names)
-  });
-  let Some(native)=native.filter(|native|native.has(entry)) else{
-   return self.run_with_engine(entry,parameters,options,Engine::default());
-  };
-  let Some(value)=(unsafe{native.call(entry,*a,*b)}) else{
-   return self.run_with_engine(entry,parameters,options,Engine::default());
-  };
-  if let Err(error)=options.check_control(){return Outcome{error:Some(error),..empty()};}
-  Outcome{reply:Some(Value::U64(value)),output:Vec::new(),
-   stats:Stats{jit_unaccounted:true,backend:"jit",..Stats::default()},error:None}
  }
 }
 
@@ -2302,21 +2284,9 @@ mod session_tests{
  }
 }
 
-/// A whole-function JIT kernel has no inlined reduction counter: the host can
-/// only check cancellation and deadlines on entry and exit. `run_jit` must not
-/// silently accept strict control guarantees it cannot enforce.
 #[cfg(test)]
 mod jit_control_tests{
  use super::*;
- fn program()->Program{
-  let source="fn loop_sum(n: u64, seed: u64) -> u64 {
-   i: u64 = 0; total: u64 = seed;
-   while i < n { total += i; i += 1; }
-   return total;
-  }";
-  let ast=celc_parser::parse(source).unwrap();
-  Program::new(nested::lower(&ast).unwrap()).unwrap()
- }
  #[test]
  fn cranelift_compiles_only_reachable_functions_and_reuses_their_module(){
   let ast=celc_parser::parse("fn leaf(x:u64)->u64{return x+1;}
@@ -2336,72 +2306,6 @@ mod jit_control_tests{
    assert!(!std::ptr::eq(first,other));
   });
  }
- /// A compiled kernel has no accounting. Returning `Stats::default()` on a
- /// successful JIT result publishes "0 fuel, 0 steps, 0 bytes" as if it were a
- /// real measurement; callers cannot distinguish it from a program that
- /// genuinely did nothing. The outcome must carry an explicit marker.
- #[test]
- fn jit_stats_must_not_masquerade_as_real_accounting(){
-  let program=program();
-  let args=[Value::U64(512),Value::U64(7)];
-  let relaxed=Options::default();
-  let jitted=program.run_jit("loop_sum",&args,relaxed.clone());
-  assert_eq!(jitted.error,None,"{jitted:?}");
-  let interpreted=program.run_with_engine("loop_sum",&args,relaxed,Engine::Mir);
-  assert_eq!(interpreted.error,None,"{interpreted:?}");
-  assert_eq!(jitted.reply,interpreted.reply,"the JIT kernel did not run");
-  assert!(interpreted.stats.fuel_used>0,"interpreter accounting disappeared");
-  assert_eq!(jitted.stats.fuel_used,0,"an unaccounted kernel claims real fuel use");
-  assert!(format!("{:?}",jitted.stats).contains("unaccounted"),
-   "JIT stats are indistinguishable from real accounting: {:?}",jitted.stats);
-  assert!(jitted.stats.jit_unaccounted,"a native kernel was reported as accounted");
-  assert!(!interpreted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
-  // The fail-safe must report real accounting after rerouting, not a marker.
-  let strict=Options{cancel:Some(Arc::new(AtomicBool::new(true))),..Options::default()};
-  let rerouted=program.run_jit("loop_sum",&args,strict);
-  assert_eq!(rerouted.error,Some(Error::Cancelled),"{rerouted:?}");
-  assert!(!rerouted.stats.jit_unaccounted,"an interpreter result was marked unaccounted");
- }
- #[test]
- fn llvm_kernel_cache_isolated_between_programs_with_same_export(){
-  let make=|source:&str|Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
-  let first=make("fn same(a:u64,b:u64)->u64{return a+b;}");
-  let second=make("fn same(a:u64,b:u64)->u64{return a*b;}");
-  let args=[Value::U64(6),Value::U64(7)];
-  for (program,expected) in [(&first,13),(&second,42),(&first,13)]{
-   let outcome=program.run_jit("same",&args,Options::default());
-   assert_eq!(outcome.error,None,"{outcome:?}");
-   assert_eq!(outcome.reply,Some(Value::U64(expected)));
-   assert!(outcome.stats.jit_unaccounted,"native kernel was not executed: {outcome:?}");
-   assert_eq!(outcome.stats.fuel_used,0);
-  }
- }
- /// The fail-safe must not accidentally disable the measured JIT path: a
- /// default or explicitly enlarged budget keeps whole-function native code.
- #[test]
- fn strict_controls_fall_back_without_disabling_the_jit_fast_path(){
-  let relaxed=Options::default();
-  assert!(!requires_metered_kernel(&relaxed),"default options lost the JIT fast path");
-  let strict=[
-   Options{cancel:Some(Arc::new(AtomicBool::new(false))),..relaxed.clone()},
-   Options{deadline:Some(Instant::now()+std::time::Duration::from_secs(30)),..relaxed.clone()},
-   Options{max_memory_bytes:relaxed.max_memory_bytes-1,..relaxed.clone()},
-   Options{max_output_bytes:relaxed.max_output_bytes-1,..relaxed.clone()},
-   Options{max_depth:relaxed.max_depth-1,..relaxed.clone()},
-  ];
-  for options in &strict{assert!(requires_metered_kernel(options),"{options:?}");}
-  let program=program();
-  let args=[Value::U64(512),Value::U64(7)];
-  // A not-yet-expired deadline is the subtlest case: entry/exit checks pass,
-  // but a long loop also needs an in-flight deadline check.
-  let options=strict[1].clone();
-  let interpreted=program.run_with_engine("loop_sum",&args,options.clone(),Engine::Mir);
-  let jitted=program.run_jit("loop_sum",&args,options);
-  assert_eq!(jitted.error,interpreted.error);
-  assert_eq!(jitted.reply,interpreted.reply);
-  assert_eq!(jitted.stats.backend,"cranelift-jit");
-  assert!(jitted.stats.fuel_used>0);
- }
 
  #[test]
  fn jit_binary_phi_selects_correct_length_for_different_length_branches(){
@@ -2416,10 +2320,10 @@ mod jit_control_tests{
   }";
   let ast=celc_parser::parse(source).unwrap();
   let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
-  let r_false=program.run_jit("entry",&[Value::Bool(false)],Options::default());
+  let r_false=program.run("entry",&[Value::Bool(false)],Options::default());
   assert_eq!(r_false.error,None,"{r_false:?}");
   assert_eq!(r_false.reply,Some(Value::U64(1)));
-  let r_true=program.run_jit("entry",&[Value::Bool(true)],Options::default());
+  let r_true=program.run("entry",&[Value::Bool(true)],Options::default());
   assert_eq!(r_true.error,None,"{r_true:?}");
   assert_eq!(r_true.reply,Some(Value::U64(2)));
  }
@@ -2437,7 +2341,7 @@ mod jit_control_tests{
   }";
   let ast=celc_parser::parse(source).unwrap();
   let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
-  let res=program.run_jit("entry",&[],Options::default());
+  let res=program.run("entry",&[],Options::default());
   assert_eq!(res.error,None,"{res:?}");
   assert_eq!(res.reply,Some(Value::U64(513)));
  }

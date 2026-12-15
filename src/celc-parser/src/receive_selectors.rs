@@ -47,6 +47,152 @@ pub fn expand_gen_server_call(mut arguments: Vec<Expr>) -> Result<Expr, &'static
     })
 }
 
+/// Expand declarative `supervisor:configure/start_child/start/stop` calls into
+/// typed local Actor supervision operations before module linking completes.
+pub fn expand_supervisor_call(module: &str, op: &str, mut arguments: Vec<Expr>) -> Result<Expr, &'static str> {
+    let sup_call = |name: &str, args| Expr::Call {
+        callee: Box::new(Expr::Field {
+            base: Box::new(Expr::Variable(module.into())),
+            name: name.into(),
+        }),
+        arguments: args,
+    };
+    let call = |name: &str, args| Expr::Call {
+        callee: Box::new(Expr::Variable(name.into())),
+        arguments: args,
+    };
+    let field = |var: &str, name: &str| Expr::Field {
+        base: Box::new(Expr::Variable(var.into())),
+        name: name.into(),
+    };
+    let block = |body: Vec<Statement>| Expr::Case {
+        scrutinee: Box::new(Expr::Boolean(true)),
+        arms: vec![MatchArm { pattern: Pattern::Wildcard, body }],
+    };
+    let supervise_from_var = |child_actor: Expr, spec_var: &str| {
+        call(
+            "supervise",
+            vec![
+                child_actor,
+                sup_call("restart_name", vec![field(spec_var, "restart")]),
+                field(spec_var, "max_restarts"),
+                field(spec_var, "window_ms"),
+                field(spec_var, "shutdown_ms"),
+            ],
+        )
+    };
+    match op {
+        "stop" => {
+            if arguments.len() != 1 {
+                return Err("supervisor:stop expects (SupervisorActor)");
+            }
+            Ok(call("stop_children", arguments))
+        }
+        "info" => {
+            if arguments.len() != 1 {
+                return Err("supervisor:info expects (SupervisorActor)");
+            }
+            Ok(call("supervision_info", arguments))
+        }
+        "configure" => {
+            if arguments.len() != 2 {
+                return Err("supervisor:configure expects (SupervisorActor, SupFlags)");
+            }
+            let flags = arguments.pop().unwrap();
+            let sup_actor = arguments.pop().unwrap();
+            let fvar = "__cel_sup_flags";
+            Ok(block(vec![
+                Statement::Let { name: fvar.into(), ty: None, value: flags },
+                Statement::Expr(call(
+                    "supervision",
+                    vec![
+                        sup_actor,
+                        sup_call("strategy_name", vec![field(fvar, "strategy")]),
+                        field(fvar, "max_restarts"),
+                        sup_call("window_ms", vec![Expr::Variable(fvar.into())]),
+                    ],
+                )),
+            ]))
+        }
+        "start_child" => {
+            if arguments.len() != 2 {
+                return Err("supervisor:start_child expects (ChildActor, ChildSpec)");
+            }
+            let spec = arguments.pop().unwrap();
+            let child_actor = arguments.pop().unwrap();
+            let svar = "__cel_sup_spec";
+            Ok(block(vec![
+                Statement::Let { name: svar.into(), ty: None, value: spec },
+                Statement::Expr(supervise_from_var(child_actor, svar)),
+            ]))
+        }
+        "start" => {
+            if arguments.len() != 4 {
+                return Err("supervisor:start expects (SupervisorActor, SupFlags, ChildActor, specs)");
+            }
+            let specs = arguments.pop().unwrap();
+            let child_actor = arguments.pop().unwrap();
+            let flags = arguments.pop().unwrap();
+            let sup_actor = arguments.pop().unwrap();
+            let Expr::Variable(ref child_name) = child_actor else {
+                return Err("supervisor:start expects a ChildActor type name as 3rd argument");
+            };
+            let fvar = "__cel_sup_flags";
+            let out = "__cel_sup_out";
+            let out_ty = crate::Type {
+                name: "Vec".into(),
+                arguments: vec![crate::Type {
+                    name: "ChildRef".into(),
+                    arguments: vec![crate::Type { name: child_name.clone(), arguments: Vec::new() }],
+                }],
+            };
+            let mut body = vec![
+                Statement::Let { name: fvar.into(), ty: None, value: flags },
+                Statement::Expr(call(
+                    "supervision",
+                    vec![
+                        sup_actor,
+                        sup_call("strategy_name", vec![field(fvar, "strategy")]),
+                        field(fvar, "max_restarts"),
+                        sup_call("window_ms", vec![Expr::Variable(fvar.into())]),
+                    ],
+                )),
+                Statement::Let {
+                    name: out.into(),
+                    ty: Some(out_ty),
+                    value: call("vec_new", vec![]),
+                },
+            ];
+            match specs {
+                Expr::Array(items) => {
+                    for (idx, item) in items.into_iter().enumerate() {
+                        let svar = format!("__cel_sup_spec_{idx}");
+                        body.push(Statement::Let { name: svar.clone(), ty: None, value: item });
+                        body.push(Statement::Expr(call(
+                            "vec_push",
+                            vec![Expr::Variable(out.into()), supervise_from_var(child_actor.clone(), &svar)],
+                        )));
+                    }
+                }
+                other => {
+                    let svar = "__cel_sup_spec";
+                    body.push(Statement::For {
+                        name: svar.into(),
+                        iterable: other,
+                        body: vec![Statement::Expr(call(
+                            "vec_push",
+                            vec![Expr::Variable(out.into()), supervise_from_var(child_actor, svar)],
+                        ))],
+                    });
+                }
+            }
+            body.push(Statement::Expr(Expr::Variable(out.into())));
+            Ok(block(body))
+        }
+        _ => Err("unknown supervisor expansion"),
+    }
+}
+
 type Scope = HashMap<String, Option<Expr>>;
 pub type ReplySelectors = HashMap<String, Expr>;
 

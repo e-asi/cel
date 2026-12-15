@@ -73,6 +73,54 @@ impl State{
   if let Expr::Call{callee,arguments}=e{
    if let Expr::Variable(name)=callee.as_ref(){
     if let Some(value)=self.sequence_pattern_expr(name,arguments,locals,expected)?{return Ok(Some(value));}
+    if matches!(name.as_str(), "__cel_codec_to_json" | "__cel_codec_to_term") {
+     let [arg] = arguments.as_slice() else { return fail("codec encode expects 1 argument"); };
+     let value = self.expr(arg, locals, None)?;
+     let ty = self.infer(&value, locals).and_then(|n| concrete(&n).ok())
+      .ok_or_else(|| Error("codec encode requires a concrete argument type".into()))?;
+     return Ok(Some(Expr::Typed {
+      ty,
+      expression: Box::new(Expr::Call { callee: callee.clone(), arguments: vec![value] }),
+     }));
+    }
+    if let Some((owner, kind)) = name.strip_suffix("::from_json").map(|o| (o, "__cel_codec_from_json"))
+     .or_else(|| name.strip_suffix("::from_term").map(|o| (o, "__cel_codec_from_term")))
+    {
+     let [arg] = arguments.as_slice() else { return fail("codec decode expects 1 argument"); };
+     if self.traits.inherent_target(owner, "to_json")?.is_none() {
+      return fail(format!("type `{owner}` does not derive codec; declare `struct/enum {owner} codec`"));
+     }
+     let expected_arg = if kind == "__cel_codec_from_json" { "String" } else { "Binary" };
+     let value = self.expr(arg, locals, Some(expected_arg))?;
+     return Ok(Some(Expr::Typed {
+      ty: typ(owner),
+      expression: Box::new(Expr::Call {
+       callee: Box::new(Expr::Variable(kind.into())),
+       arguments: vec![value],
+      }),
+     }));
+    }
+    if name == "to_string" {
+     let [arg] = arguments.as_slice() else { return fail("to_string expects 1 argument"); };
+     let value = self.expr(arg, locals, None)?;
+     let ty = self.infer(&value, locals).and_then(|n| concrete(&n).ok())
+      .ok_or_else(|| Error("to_string requires a concrete argument type".into()))?;
+     if ty.arguments.is_empty() && ty.name == "String" {
+      return Ok(Some(Expr::Call { callee: Box::new(Expr::Variable("str_clone".into())), arguments: vec![value] }));
+     }
+     if ty.arguments.is_empty() && matches!(ty.name.as_str(), "i8"|"i16"|"i32"|"i64"|"i128"|"u8"|"u16"|"u32"|"u64"|"u128"|"f32"|"f64"|"bool"|"char"|"atom") {
+      let pat = if matches!(ty.name.as_str(), "char"|"atom") { "~s" } else { "~p" };
+      let arr_ty = Type { name: "Array".into(), arguments: vec![ty, typ("1")] };
+      return Ok(Some(Expr::Typed {
+       ty: arr_ty,
+       expression: Box::new(Expr::Call {
+        callee: Box::new(Expr::Variable("__cel_format_values".into())),
+        arguments: vec![Expr::String(pat.into()), Expr::Array(vec![value])],
+       }),
+      }));
+     }
+     return fail(format!("to_string does not support `{}`; use io_lib:format(\"~p\", [value]) instead", ty.name));
+    }
     if name == "__cel_format_values" {
      let [pattern, values] = arguments.as_slice() else { return fail("format expects a template and arguments"); };
      let values = self.expr(values, locals, None)?;

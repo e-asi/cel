@@ -697,10 +697,82 @@ fn lower_single_op(
         }
         Op::VecInsert { dest, source, index, value } => {
             let elem_layout = ShapeLayout::of(&func.kinds[value.0]).ok_or("unsupported vec elem")?;
+            let n_slots = elem_layout.slots.len();
             let is_signed = i64::from(matches!(func.kinds[index.0], ValueShape::I64));
+            if moved && n_slots >= 1 {
+                let h = regs[source.0][0];
+                let pos = regs[index.0][0];
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_VEC_HEADERS_PTR);
+                let hdr_off = builder.ins().ishl_imm(h, 4);
+                let hdr = builder.ins().iadd(hdrs, hdr_off);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                let cap = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
+                let has_cap = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+                // Unsigned <= also rejects negative i64 indices because len <= u32::MAX < 2^63.
+                let pos_ok = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, pos, len);
+                let can_fast = builder.ins().band(has_cap, pos_ok);
+                let fast_blk = builder.create_block();
+                let shift_blk = builder.create_block();
+                builder.append_block_param(shift_blk, ptr_ty);
+                let store_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+                builder.ins().brif(can_fast, fast_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fast_blk);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let byte_stride = (n_slots as i64) * 8;
+                let (pos_off, len_off) = if (byte_stride as u64).is_power_of_two() {
+                    let shift = (byte_stride as u64).trailing_zeros() as i64;
+                    (builder.ins().ishl_imm(pos, shift), builder.ins().ishl_imm(len, shift))
+                } else {
+                    (builder.ins().imul_imm(pos, byte_stride), builder.ins().imul_imm(len, byte_stride))
+                };
+                let pos_ptr = builder.ins().iadd(data_ptr, pos_off);
+                let end_ptr = builder.ins().iadd(data_ptr, len_off);
+                let need_shift = builder.ins().icmp(IntCC::UnsignedGreaterThan, end_ptr, pos_ptr);
+                builder.ins().brif(need_shift, shift_blk, &[end_ptr.into()], store_blk, &[]);
+
+                builder.switch_to_block(shift_blk);
+                let cur_ptr = builder.block_params(shift_blk)[0];
+                let prev_ptr = builder.ins().iadd_imm(cur_ptr, -byte_stride);
+                for i in 0..n_slots {
+                    let word = builder.ins().load(types::I64, MemFlags::trusted(), prev_ptr, (i as i32) * 8);
+                    builder.ins().store(MemFlags::trusted(), word, cur_ptr, (i as i32) * 8);
+                }
+                let more = builder.ins().icmp(IntCC::UnsignedGreaterThan, prev_ptr, pos_ptr);
+                builder.ins().brif(more, shift_blk, &[prev_ptr.into()], store_blk, &[]);
+
+                builder.switch_to_block(store_blk);
+                for (i, (&val, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {
+                    let packed = pack_slot_to_i64(builder, val, ty);
+                    builder.ins().store(MemFlags::trusted(), packed, pos_ptr, (i as i32) * 8);
+                }
+                let next_len = builder.ins().iadd_imm(len, 1);
+                builder.ins().istore32(MemFlags::trusted(), next_len, hdr, 8);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(slow_blk);
+                let s_flag = builder.ins().iconst(types::I8, is_signed);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                if n_slots == 1 {
+                    let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
+                    helpers.call_vec_insert1(builder, &[ctx_ptr, h, pos, s_flag, packed, m_flag]);
+                } else {
+                    store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &elem_layout.slots);
+                    helpers.call_vec_insert_tmp(builder, &[ctx_ptr, h, pos, s_flag, m_flag]);
+                }
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(done_blk);
+                return Ok(Some((*dest, vec![h])));
+            }
             let s_flag = builder.ins().iconst(types::I8, is_signed);
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
-            let call = if elem_layout.slots.len() == 1 {
+            let call = if n_slots == 1 {
                 let packed = pack_slot_to_i64(builder, regs[value.0][0], elem_layout.slots[0]);
                 helpers.call_vec_insert1(builder,
                     &[ctx_ptr, regs[source.0][0], regs[index.0][0], s_flag, packed, m_flag],

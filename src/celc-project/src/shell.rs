@@ -1096,7 +1096,8 @@ mod tests {
         assert_eq!(snapshot.modules(), vec!["app.api", "app.hidden"]);
         assert!(snapshot.link_shell(&parse("fn call()->i64{return value();}")).is_ok());
         assert!(snapshot.link_shell(&parse("fn call()->i64{return secret();}")).is_err());
-        assert!(snapshot.link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_err());
+        // D8: qualified calls do not require explicit import.
+        assert!(snapshot.link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_ok());
         assert!(source.load(&["app.api", "app.hidden"]).unwrap()
             .link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_ok());
     }

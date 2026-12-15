@@ -1,10 +1,8 @@
 //! Shared synchronous compilation for the compiler and runtime commands.
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use celc_parser::Program;
-
-pub mod native_link;
 
 fn offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
     let mut start = byte_offset.min(source.len());
@@ -99,8 +97,7 @@ pub fn project_program(root: &Path, entry: &str) -> Result<Program, String> {
     check_program(linked)
 }
 
-pub const BUILD_USAGE: &str =
-    "  cel build FILE.cer [OUTPUT]\n  cel build-project ROOT_DIR ENTRY_MODULE OUTPUT\n  cel emit-mir FILE.cer\n  cel emit-llvm FILE.cer [OUTPUT.ll]";
+pub const BUILD_USAGE: &str = "  cel emit-mir FILE.cer";
 
 pub fn synchronous_mir(ast: &Program) -> Result<String, String> {
     let scalar = Program {
@@ -156,46 +153,6 @@ pub fn emit_cli(args: &[String]) -> Result<(), String> {
             print!("{}", synchronous_mir(&ast)?);
             Ok(())
         }
-        [command, input, rest @ ..] if command == "emit-llvm" && rest.len() <= 1 => {
-            let input = Path::new(input);
-            let ast = program(input)?;
-            let ir = celc_llvm::emit_ir(&ast).map_err(|e| e.0)?;
-            if let Some(output) = rest.first() {
-                fs::write(output, ir).map_err(|e| format!("{output}: {e}"))?;
-                println!("emitted {output}");
-            } else {
-                print!("{ir}");
-            }
-            Ok(())
-        }
         _ => Err(format!("Usage:\n{BUILD_USAGE}")),
     }
-}
-
-pub fn build_file(input: &Path, output: &Path) -> Result<(), String> {
-    native_link::build_program(&program(input)?, output)
-}
-
-pub fn build_cli(args: &[String]) -> Result<(), String> {
-    match args {
-        [_, help] if help == "--help" => {
-            println!("Usage:\n{BUILD_USAGE}\nBuild a synchronous native executable with clang.");
-        }
-        [command, input, rest @ ..] if command == "build" && rest.len() <= 1 => {
-            let input = Path::new(input);
-            let output = rest
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.with_extension(if cfg!(windows) { "exe" } else { "out" }));
-            build_file(input, &output)?;
-            println!("compiled {}", output.display());
-        }
-        [command, root, entry, output] if command == "build-project" => {
-            let output = Path::new(output);
-            native_link::build_program(&project_program(Path::new(root), entry)?, output)?;
-            println!("linked {entry} -> {}", output.display());
-        }
-        _ => return Err(format!("Usage:\n{BUILD_USAGE}")),
-    }
-    Ok(())
 }

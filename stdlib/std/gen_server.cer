@@ -4,6 +4,8 @@
 //! `cast(actor, Actor::Message(...))` 投递后返回，`send_request(actor, message)` 返回供 receive 等待的 Ref。
 //! receive_response(ref, timeout_ms) 从原请求推导回复类型，超时保留 Ref 以供再次等待。
 //! 这些入口由编译器根据 Actor 消息的实际类型展开。
+//! 定位说明：`gen_server` 是基于静态类型 `actor` 的调用与返回值约定（无隐式 `terminate/2` 钩子）；
+//! 异步通知/定时器由具名 handler 处理，停机收尾请结合 `defer` 与监督器的 `ChildSpec.shutdown_ms`。
 module gen_server.
 export_all.
 

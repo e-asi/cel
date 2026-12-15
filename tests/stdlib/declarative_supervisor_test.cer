@@ -1,0 +1,119 @@
+actor Worker {
+    state { total: u64 = 0 }
+    Add(v: u64): u64 -> state.total += v, state.total.
+    Read(): u64 -> state.total.
+    Crash(): u64 -> state.total / 0.
+}
+
+actor Audit {
+    state { count: u64 = 0 }
+    Ping(): u64 -> state.count += 1, state.count.
+}
+
+actor PoolSup {
+    state { children: Vec<ChildRef<Worker>> = vec_new() }
+
+    StartAll(): u64 ->
+        flags = supervisor:flags(supervisor::Strategy::OneForAll, 4, 5),
+        state.children = supervisor:start(PoolSup, flags, Worker, [
+            supervisor:with_shutdown(supervisor:permanent_child("w0"), 1000),
+            supervisor:with_shutdown(supervisor:permanent_child("w1"), 500),
+            supervisor:with_shutdown(supervisor:permanent_child("w2"), supervisor:brutal_kill())
+        ]),
+        len(state.children).
+
+    Add(index: u64, v: u64): Result<Option<u64>, String> ->
+        w = child(state.children[index], Worker),
+        r = request(w, Worker::Add(v)),
+        receive(r, Worker::Add, 1000).
+
+    Read(index: u64): Result<Option<u64>, String> ->
+        w = child(state.children[index], Worker),
+        r = request(w, Worker::Read()),
+        receive(r, Worker::Read, 1000).
+
+    Crash(index: u64): bool ->
+        w = child(state.children[index], Worker),
+        mon = monitor(w, Worker),
+        r = request(w, Worker::Crash()),
+        _ = receive(r, Worker::Crash, 1000),
+        case down(mon, Worker) of ActorExit::Failed(msg) -> true; _ -> false end.
+
+    WaitReady(index: u64): Result<Option<ActorRef<Worker>>, String> ->
+        child_ready(state.children[index], Worker, 2000).
+
+    InfoCheck(): bool ->
+        info = supervisor:info(PoolSup),
+        info.configured andalso str_eq(info.strategy, "one_for_all") andalso info.children == 3 andalso info.max_restarts == 4 andalso info.window_ms == 5000.
+
+    StopAll(): u64 ->
+        supervisor:stop(PoolSup).
+}
+
+actor TightSup {
+    state { children: Vec<ChildRef<Worker>> = vec_new() }
+
+    StartTight(): u64 ->
+        flags = supervisor:flags(supervisor::Strategy::OneForOne, 1, 10),
+        specs = supervisor:worker_pool("tight-", 1, supervisor::Restart::Permanent, 5, 10000, 100),
+        state.children = supervisor:start(TightSup, flags, Worker, specs),
+        len(state.children).
+
+    CrashOnce(): bool ->
+        w = child(state.children[0], Worker),
+        mon = monitor(w, Worker),
+        r = request(w, Worker::Crash()),
+        _ = receive(r, Worker::Crash, 1000),
+        case down(mon, Worker) of ActorExit::Failed(msg) -> true; _ -> false end.
+
+    WaitReady(): Result<Option<ActorRef<Worker>>, String> ->
+        child_ready(state.children[0], Worker, 2000).
+}
+
+actor MixedSup {
+    StartMixed(): u64 ->
+        supervisor:configure(MixedSup, supervisor:default_flags()),
+        w = supervisor:start_child(Worker, supervisor:with_shutdown(supervisor:permanent_child("w"), 500)),
+        a = supervisor:start_child(Audit, supervisor:with_intensity(supervisor:transient_child("a"), 2, 5000)),
+        w_ref = child(w, Worker),
+        a_ref = child(a, Audit),
+        v1 = call(w_ref, Worker::Add(7)),
+        v2 = call(a_ref, Audit::Ping()),
+        v1 + v2.
+
+    StopMixed(): u64 ->
+        supervisor:stop(MixedSup).
+}
+
+main(): Result<bool, String> ->
+    // 1. Declarative OneForAll pool + crash restart + reverse-order stop
+    sup = spawn(PoolSup),
+    assert(call(sup, PoolSup::StartAll()) == 3),
+    assert(call(sup, PoolSup::InfoCheck())),
+    assert(option:unwrap_or(call(sup, PoolSup::Add(0, 10))?, 0) == 10),
+    assert(option:unwrap_or(call(sup, PoolSup::Add(1, 20))?, 0) == 20),
+    _ = call(sup, PoolSup::Crash(0)),
+    _ = call(sup, PoolSup::WaitReady(0))?,
+    _ = call(sup, PoolSup::WaitReady(1))?,
+    // Under OneForAll, sibling 1 was also restarted so its state reset to 0.
+    assert(option:unwrap_or(call(sup, PoolSup::Read(1))?, 99) == 0),
+    assert(call(sup, PoolSup::StopAll()) == 3),
+    stop(sup, PoolSup),
+
+    // 2. Intensity escalation: max_restarts=1, 2nd crash escalates and kills TightSup
+    tight = spawn(TightSup),
+    mon_sup = monitor(tight, TightSup),
+    assert(call(tight, TightSup::StartTight()) == 1),
+    _ = call(tight, TightSup::CrashOnce()),
+    _ = call(tight, TightSup::WaitReady())?,
+    send(tight, TightSup::CrashOnce()),
+    sup_exit = down(mon_sup, TightSup),
+    sup_failed = case sup_exit of ActorExit::Failed(msg) -> true; _ -> false end,
+    assert(sup_failed),
+
+    // 3. Heterogeneous tree via configure + start_child + stop
+    mixed = spawn(MixedSup),
+    assert(call(mixed, MixedSup::StartMixed()) == 8),
+    assert(call(mixed, MixedSup::StopMixed()) == 2),
+    stop(mixed, MixedSup),
+    Ok(true).

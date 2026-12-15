@@ -5,6 +5,7 @@
 //! Discovery only maps a name to a distribution address; it does not forward
 //! messages. Remote read-only queries are explicitly enabled for trusted
 //! networks. Registration stays on a loopback control connection.
+use crate::cookie::Cookie;
 use crate::node::{NodeIdentity, NodeName};
 use crate::NodeId;
 use std::collections::BTreeMap;
@@ -27,6 +28,11 @@ const REGISTER: u8 = 1;
 const LOOKUP: u8 = 2;
 const LIST: u8 = 3;
 const RESPONSE: u8 = 0x80;
+const FLAG_AUTH_HMAC: u8 = 0x01;
+const AUTH_NONCE_BYTES: usize = 16;
+const AUTH_TAG_BYTES: usize = 32;
+const AUTH_TRAILER_BYTES: usize = AUTH_NONCE_BYTES + AUTH_TAG_BYTES;
+const AUTH_DOMAIN: &[u8] = b"cel-discovery-v1\0";
 const HEADER_SIZE: usize = 16;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -38,6 +44,7 @@ pub enum Status {
     Busy = 3,
     InvalidRequest = 4,
     Exhausted = 5,
+    Unauthorized = 6,
 }
 
 #[derive(Debug)]
@@ -91,6 +98,9 @@ pub struct DiscoveryConfig {
     /// Accept remote LOOKUP/LIST and advertise non-loopback distribution
     /// endpoints. Remote REGISTER is always rejected.
     pub allow_remote_queries: bool,
+    /// Optional shared secret. When set, every REGISTER/LOOKUP/LIST request
+    /// must carry a valid HMAC-SHA256 tag signed with this cookie.
+    pub cookie: Option<Cookie>,
 }
 impl Default for DiscoveryConfig {
     fn default() -> Self {
@@ -100,6 +110,7 @@ impl Default for DiscoveryConfig {
             max_registrations: 2048,
             io_timeout: DEFAULT_TIMEOUT,
             allow_remote_queries: false,
+            cookie: None,
         }
     }
 }
@@ -244,7 +255,7 @@ impl TestRegistry{
      Ok((stream,_))=>{
       configure(&stream,server.config.io_timeout).unwrap();streams.push(stream.try_clone().unwrap());
       let registry=Arc::clone(&server.registry);let timeout=server.config.io_timeout;
-      workers.push(thread::spawn(move||{let _=serve_connection(stream,registry,timeout,false);}));
+      workers.push(thread::spawn(move||{let _=serve_connection(stream,registry,timeout,false,None);}));
      },
      Err(error) if error.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(2)),
      Err(error)=>panic!("test registry: {error}"),
@@ -314,10 +325,11 @@ impl DiscoveryServer {
             let registry = Arc::clone(&self.registry);
             let io_timeout = self.config.io_timeout;
             let network = self.config.allow_remote_queries;
+            let cookie = self.config.cookie.clone();
             // A failed spawn drops the closure and its permit/stream as well.
             let _ = thread::Builder::new().name("cel-discovery".into()).spawn(move || {
                 let _permit = permit;
-                let _ = serve_connection(stream, registry, io_timeout, network);
+                let _ = serve_connection(stream, registry, io_timeout, network, cookie.as_ref());
             });
         }
     }
@@ -331,8 +343,13 @@ fn configure(stream: &TcpStream, timeout: Duration) -> Result<(), Error> {
 
 fn serve_connection(
     mut stream: TcpStream, registry: Arc<Registry>, io_timeout: Duration, network: bool,
+    cookie: Option<&Cookie>,
 ) -> Result<(), Error> {
-    let (operation, payload) = read_frame(&mut stream)?;
+    let (operation, flags, raw_payload) = read_frame(&mut stream)?;
+    let payload = match verify_request_auth(operation, flags, &raw_payload, cookie) {
+        Ok(body) => body,
+        Err(status) => return respond(&mut stream, operation, Err(status)),
+    };
     match operation {
         REGISTER => {
             if !stream.peer_addr()?.ip().is_loopback() {
@@ -405,6 +422,7 @@ pub struct DiscoveryClient {
     address: SocketAddr,
     timeout: Duration,
     registration: bool,
+    cookie: Option<Cookie>,
 }
 impl DiscoveryClient {
     pub fn new(address: SocketAddr) -> Result<Self, Error> {
@@ -413,18 +431,22 @@ impl DiscoveryClient {
     pub fn with_timeout(address: SocketAddr, io_timeout: Duration) -> Result<Self, Error> {
         loopback_address(address, false)?;
         timeout(io_timeout)?;
-        Ok(Self { address, timeout: io_timeout, registration: true })
+        Ok(Self { address, timeout: io_timeout, registration: true, cookie: None })
     }
     /// Read-only client for a named peer host's registry. Never registers a
     /// node remotely, even if the supplied endpoint happens to be loopback.
     pub fn for_queries(address: SocketAddr, io_timeout: Duration) -> Result<Self, Error> {
         validate_endpoint(address, false, false)?;
         timeout(io_timeout)?;
-        Ok(Self { address, timeout: io_timeout, registration: false })
+        Ok(Self { address, timeout: io_timeout, registration: false, cookie: None })
     }
     pub fn with_io_timeout(&self, io_timeout: Duration) -> Result<Self, Error> {
         timeout(io_timeout)?;
         Ok(Self { timeout: io_timeout, ..self.clone() })
+    }
+    pub fn with_cookie(mut self, cookie: Option<Cookie>) -> Self {
+        self.cookie = cookie;
+        self
     }
     fn connect(&self) -> Result<TcpStream, Error> {
         let stream = TcpStream::connect_timeout(&self.address, self.timeout)?;
@@ -447,7 +469,7 @@ impl DiscoveryClient {
         put_identity(&mut payload, &identity)?;
         put_address(&mut payload, address)?;
         let mut stream = self.connect_before(deadline)?;
-        write_frame_before(&mut stream, REGISTER, &payload, deadline)?;
+        write_request_before(&mut stream, REGISTER, &payload, self.cookie.as_ref(), deadline)?;
         let body = decode_response(read_frame_before(&mut stream, deadline)?, REGISTER)?;
         let mut input = Input::new(&body);
         let generation = input.u64()?;
@@ -468,7 +490,7 @@ impl DiscoveryClient {
         let mut payload = Vec::new();
         put_name(&mut payload, name)?;
         let mut stream = self.connect_before(deadline)?;
-        write_frame_before(&mut stream, LOOKUP, &payload, deadline)?;
+        write_request_before(&mut stream, LOOKUP, &payload, self.cookie.as_ref(), deadline)?;
         let body = match decode_response(read_frame_before(&mut stream, deadline)?, LOOKUP) {
             Ok(body) => body,
             Err(Error::Remote(Status::NotFound)) => return Ok(None),
@@ -489,7 +511,8 @@ impl DiscoveryClient {
             return Err(Error::InvalidConfig("list limit must be in 1..=65535"));
         }
         let mut stream = self.connect()?;
-        write_frame(&mut stream, LIST, &(limit as u16).to_be_bytes())?;
+        let deadline = Instant::now() + stream.write_timeout()?.unwrap_or(DEFAULT_TIMEOUT);
+        write_request_before(&mut stream, LIST, &(limit as u16).to_be_bytes(), self.cookie.as_ref(), deadline)?;
         let body = response(&mut stream, LIST)?;
         let mut input = Input::new(&body);
         let count = usize::from(input.u16()?);
@@ -547,7 +570,7 @@ fn respond(stream: &mut TcpStream, operation: u8, body: Result<Vec<u8>, Status>)
 fn response(stream: &mut TcpStream, expected: u8) -> Result<Vec<u8>, Error> {
     decode_response(read_frame(stream)?, expected)
 }
-fn decode_response((operation, payload): (u8, Vec<u8>), expected: u8) -> Result<Vec<u8>, Error> {
+fn decode_response((operation, _flags, payload): (u8, u8, Vec<u8>), expected: u8) -> Result<Vec<u8>, Error> {
     if operation != (expected | RESPONSE) { return Err(Error::Protocol("response operation mismatch")); }
     let (&status, body) = payload.split_first().ok_or(Error::Protocol("missing response status"))?;
     if status == 0 { return Ok(body.to_vec()); }
@@ -558,36 +581,98 @@ fn decode_response((operation, payload): (u8, Vec<u8>), expected: u8) -> Result<
         3 => Status::Busy,
         4 => Status::InvalidRequest,
         5 => Status::Exhausted,
+        6 => Status::Unauthorized,
         _ => return Err(Error::Protocol("unknown response status")),
     };
     Err(Error::Remote(status))
 }
+fn auth_message(operation: u8, body: &[u8], nonce: &[u8; AUTH_NONCE_BYTES]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(1 + body.len() + AUTH_NONCE_BYTES);
+    msg.push(operation);
+    msg.extend_from_slice(body);
+    msg.extend_from_slice(nonce);
+    msg
+}
+fn verify_request_auth<'a>(
+    operation: u8, flags: u8, payload: &'a [u8], cookie: Option<&Cookie>,
+) -> Result<&'a [u8], Status> {
+    let has_hmac = (flags & FLAG_AUTH_HMAC) != 0;
+    if (flags & !FLAG_AUTH_HMAC) != 0 {
+        return Err(Status::InvalidRequest);
+    }
+    match (cookie, has_hmac) {
+        (Some(cookie), true) => {
+            if payload.len() < AUTH_TRAILER_BYTES {
+                return Err(Status::Unauthorized);
+            }
+            let split = payload.len() - AUTH_TRAILER_BYTES;
+            let body = &payload[..split];
+            let nonce: [u8; AUTH_NONCE_BYTES] = payload[split..split + AUTH_NONCE_BYTES]
+                .try_into().map_err(|_| Status::Unauthorized)?;
+            let tag: [u8; AUTH_TAG_BYTES] = payload[split + AUTH_NONCE_BYTES..]
+                .try_into().map_err(|_| Status::Unauthorized)?;
+            if cookie.matches(AUTH_DOMAIN, &auth_message(operation, body, &nonce), &tag) {
+                Ok(body)
+            } else {
+                Err(Status::Unauthorized)
+            }
+        }
+        (Some(_), false) => Err(Status::Unauthorized),
+        (None, true) => {
+            if payload.len() < AUTH_TRAILER_BYTES {
+                return Err(Status::InvalidRequest);
+            }
+            Ok(&payload[..payload.len() - AUTH_TRAILER_BYTES])
+        }
+        (None, false) => Ok(payload),
+    }
+}
+fn write_request_before(
+    stream: &mut TcpStream, operation: u8, body: &[u8], cookie: Option<&Cookie>, deadline: Instant,
+) -> Result<(), Error> {
+    if let Some(cookie) = cookie {
+        let mut nonce = [0u8; AUTH_NONCE_BYTES];
+        getrandom::fill(&mut nonce).map_err(|_| Error::Protocol("random nonce generation failed"))?;
+        let tag = cookie.sign(AUTH_DOMAIN, &auth_message(operation, body, &nonce));
+        let mut signed = Vec::with_capacity(body.len() + AUTH_TRAILER_BYTES);
+        signed.extend_from_slice(body);
+        signed.extend_from_slice(&nonce);
+        signed.extend_from_slice(&tag);
+        write_frame_with_flags_before(stream, operation, FLAG_AUTH_HMAC, &signed, deadline)
+    } else {
+        write_frame_with_flags_before(stream, operation, 0, body, deadline)
+    }
+}
 fn write_frame(stream: &mut TcpStream, operation: u8, payload: &[u8]) -> Result<(), Error> {
     let deadline = Instant::now() + stream.write_timeout()?.unwrap_or(DEFAULT_TIMEOUT);
-    write_frame_before(stream, operation, payload, deadline)
+    write_frame_with_flags_before(stream, operation, 0, payload, deadline)
 }
-fn write_frame_before(stream: &mut TcpStream, operation: u8, payload: &[u8], deadline: Instant) -> Result<(), Error> {
+fn write_frame_with_flags_before(
+    stream: &mut TcpStream, operation: u8, flags: u8, payload: &[u8], deadline: Instant,
+) -> Result<(), Error> {
     if payload.len() > MAX_FRAME_PAYLOAD { return Err(Error::Protocol("frame limit exceeded")); }
     let mut header = [0u8; HEADER_SIZE];
     header[..8].copy_from_slice(MAGIC);
     header[8..10].copy_from_slice(&VERSION.to_be_bytes());
     header[10] = operation;
+    header[11] = flags;
     header[12..16].copy_from_slice(&(payload.len() as u32).to_be_bytes());
     write_until(stream, &header, deadline)?;
     write_until(stream, payload, deadline)?;
     Ok(())
 }
-fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Error> {
+fn read_frame(stream: &mut TcpStream) -> Result<(u8, u8, Vec<u8>), Error> {
     let deadline = Instant::now() + stream.read_timeout()?.unwrap_or(DEFAULT_TIMEOUT);
     read_frame_before(stream, deadline)
 }
-fn read_frame_before(stream: &mut TcpStream, deadline: Instant) -> Result<(u8, Vec<u8>), Error> {
+fn read_frame_before(stream: &mut TcpStream, deadline: Instant) -> Result<(u8, u8, Vec<u8>), Error> {
     let mut header = [0u8; HEADER_SIZE];
     read_until(stream, &mut header, deadline)?;
     if &header[..8] != MAGIC || u16::from_be_bytes([header[8], header[9]]) != VERSION {
         return Err(Error::Protocol("unsupported magic or version"));
     }
-    if header[11] != 0 { return Err(Error::Protocol("nonzero frame flags")); }
+    let flags = header[11];
+    if (flags & !FLAG_AUTH_HMAC) != 0 { return Err(Error::Protocol("nonzero frame flags")); }
     if !matches!(header[10], REGISTER | LOOKUP | LIST | 0x81 | 0x82 | 0x83) {
         return Err(Error::Protocol("unknown frame operation"));
     }
@@ -604,7 +689,7 @@ fn read_frame_before(stream: &mut TcpStream, deadline: Instant) -> Result<(u8, V
         payload.extend_from_slice(&chunk[..take]);
         remaining_bytes -= take;
     }
-    Ok((header[10], payload))
+    Ok((header[10], flags, payload))
 }
 fn remaining(deadline: Instant) -> Result<Duration, io::Error> {
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -713,5 +798,70 @@ impl<'a> Input<'a> {
         let generation = self.u64()?;
         if generation == 0 { return Err(Error::Protocol("zero lease generation")); }
         Ok(DiscoveryEntry { identity, address, generation })
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_cookie_rejects_unauthenticated_and_wrong_cookie_and_accepts_valid() {
+        let secret = Cookie::new(b"0123456789abcdef-discovery-secret").unwrap();
+        let wrong = Cookie::new(b"fedcba9876543210-wrong-secret-xx").unwrap();
+        let server = DiscoveryServer::bind(DiscoveryConfig {
+            cookie: Some(secret.clone()),
+            io_timeout: Duration::from_secs(2),
+            ..DiscoveryConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || { let _ = server.run(); });
+
+        let id = NodeIdentity::fresh(NodeName::parse("alpha@127.0.0.1").unwrap()).unwrap();
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 45999));
+
+        // 1. Unauthenticated client is rejected on REGISTER, LOOKUP, and LIST.
+        let unauth = DiscoveryClient::with_timeout(addr, Duration::from_secs(2)).unwrap();
+        assert!(matches!(unauth.register(id.clone(), endpoint), Err(Error::Remote(Status::Unauthorized))));
+        assert!(matches!(unauth.lookup(&id.name), Err(Error::Remote(Status::Unauthorized))));
+        assert!(matches!(unauth.list(10), Err(Error::Remote(Status::Unauthorized))));
+
+        // 2. Wrong cookie is rejected.
+        let bad = unauth.clone().with_cookie(Some(wrong));
+        assert!(matches!(bad.register(id.clone(), endpoint), Err(Error::Remote(Status::Unauthorized))));
+        assert!(matches!(bad.lookup(&id.name), Err(Error::Remote(Status::Unauthorized))));
+        assert!(matches!(bad.list(10), Err(Error::Remote(Status::Unauthorized))));
+
+        // 3. Matching cookie succeeds on REGISTER, LOOKUP, and LIST.
+        let good = unauth.with_cookie(Some(secret));
+        let reg = good.register(id.clone(), endpoint).unwrap();
+        let found = good.lookup(&id.name).unwrap().expect("registered node should be found");
+        assert_eq!(found.address, endpoint);
+        let listed = good.list(10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].identity.name, id.name);
+        reg.close().unwrap();
+    }
+
+    #[test]
+    fn unauthenticated_discovery_server_accepts_signed_client_for_compatibility() {
+        let secret = Cookie::new(b"0123456789abcdef-discovery-secret").unwrap();
+        let server = DiscoveryServer::bind(DiscoveryConfig {
+            cookie: None,
+            io_timeout: Duration::from_secs(2),
+            ..DiscoveryConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || { let _ = server.run(); });
+
+        let id = NodeIdentity::fresh(NodeName::parse("beta@127.0.0.1").unwrap()).unwrap();
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 45998));
+        let client = DiscoveryClient::with_timeout(addr, Duration::from_secs(2))
+            .unwrap()
+            .with_cookie(Some(secret));
+        let reg = client.register(id.clone(), endpoint).unwrap();
+        assert!(client.lookup(&id.name).unwrap().is_some());
+        assert_eq!(client.list(10).unwrap().len(), 1);
+        reg.close().unwrap();
     }
 }

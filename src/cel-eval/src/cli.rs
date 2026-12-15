@@ -71,7 +71,6 @@ Options: --memory-bytes N --output-bytes N --max-depth N
   --no-io                   disable file and network I/O (--allow-io is kept for compatibility)
   --check                  compile/verify only, without starting the VM
   --grace-ms N             run/serve-node shutdown grace, 1..600000 (default 5000)
-  --native-segments DIR    opt-in LLVM Owned async/Actor segments (Windows x64)
   -- APP_ARGS...           startup strings for run/run-project/serve/serve-node
   --node NAME --connect PEER | --accept PEER
   --discovery IP:PORT       local registration registry (default 127.0.0.1:45369)
@@ -179,22 +178,6 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
      let service=result.runtime.service.as_mut().ok_or("put --service before service options")?;
      if value=="--control-handler"{service.control_handlers.push(argument.clone());}
      else{let ms=argument.parse::<u64>().map_err(|_|"invalid service request timeout")?;if ms==0{return Err("service request timeout must be positive".into());}service.request_timeout=Duration::from_millis(ms);}
-    },
-    "--native-segments"=>{
-     if result.runtime.native.is_some(){return Err("duplicate --native-segments".into());}index+=1;
-     let directory=args.get(index).ok_or("--native-segments requires an output directory")?;
-     result.runtime.native=Some(cel_nested_vm::native_segments::Config::new(directory.into()));
-    },
-    "--native-segments-mode"=>{
-     index+=1;
-     let mode_arg=args.get(index).ok_or("--native-segments-mode requires strict or preferred")?;
-     let mode=match mode_arg.as_str(){
-      "strict"=>cel_nested_vm::native_segments::Mode::Strict,
-      "preferred"=>cel_nested_vm::native_segments::Mode::Preferred,
-      _=>return Err("--native-segments-mode requires strict or preferred".into()),
-     };
-     let native=result.runtime.native.as_mut().ok_or("put --native-segments before --native-segments-mode")?;
-     native.mode=mode;
     },
     "--grace-ms"=>{
      if grace_set{return Err("duplicate --grace-ms".into());}grace_set=true;index+=1;
@@ -318,7 +301,6 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
  if matches!(result.command.as_str(),"run"|"serve"|"serve-node")&&result.input.first().is_some_and(|f|f!="-"){
   result.runtime.code_root=result.input.first().and_then(|f|Path::new(f).parent()).map(|p|if p.as_os_str().is_empty(){Path::new(".")}else{p}.to_path_buf());
  }
- if result.runtime.native.is_some()&&!matches!(result.command.as_str(),"run"|"run-project"|"eval"|"serve"|"serve-node"){return Err("--native-segments supports run, run-project, eval, serve or serve-node".into());}
  if result.runtime.service.is_some()&&(!matches!(result.command.as_str(),"run"|"run-project")||actor.is_some()){return Err("--service supports run/run-project without --actor".into());}
  if result.command=="serve-node"{crate::service_status::validate_resident(&result.runtime)}else{crate::service_status::validate(&result.runtime)}.map_err(|errors|errors[0].message.clone())?;
  if result.control_stdin&&result.command!="serve-node"{return Err("--control-stdin requires serve-node".into());}
@@ -554,8 +536,11 @@ fn render(result:std::result::Result<Execution,Vec<Diagnostic>>,json:bool)->i32{
    }
   },
   Err(errors)=>for error in errors{
-   if let Some(location)=error.location{eprintln!("{}:{}: {}: {}",location.line,location.column,error.code,error.message);}
-   else{eprintln!("{}: {}",error.code,error.message);}
+   if let Some(location)=error.location{
+    if error.severity.is_error(){eprintln!("{}:{}: {}: {}",location.line,location.column,error.code,error.message);}
+    else{eprintln!("{}:{}: {}: {}: {}",location.line,location.column,error.severity.as_str(),error.code,error.message);}
+   }else if error.severity.is_error(){eprintln!("{}: {}",error.code,error.message);}
+   else{eprintln!("{}: {}: {}",error.severity.as_str(),error.code,error.message);}
   },
  }
  status
@@ -708,7 +693,8 @@ fn result_type_name(shape:Option<&ValueShape>)->String{
  shape.map_or_else(||celc_parser::VOID_TYPE.into(),type_name)
 }
 fn diagnostic(writer:&mut Json,error:&Diagnostic)->std::result::Result<(),()>{
- writer.raw("{\"stage\":")?;writer.string(error.stage)?;writer.raw(",\"code\":")?;
+ writer.raw("{\"stage\":")?;writer.string(error.stage)?;writer.raw(",\"severity\":")?;
+ writer.string(error.severity.as_str())?;writer.raw(",\"code\":")?;
  writer.string(&error.code)?;writer.raw(",\"message\":")?;writer.string(&error.message)?;
  writer.raw(",\"location\":")?;
  if let Some(location)=&error.location{
@@ -754,12 +740,15 @@ fn encode_report(result:&std::result::Result<Execution,Vec<Diagnostic>>)->std::r
   let stats=&execution.outcome.stats;
   // Only the experimental whole-function LLVM benchmark lacks accounting.
   let accounted=if stats.jit_unaccounted{",\"accounted\":false"}else{""};
-  let obs=if std::env::var("CEL_BACKEND_OBSERVABILITY").ok().is_some_and(|v|matches!(v.trim().to_ascii_lowercase().as_str(),"1"|"on"|"true"|"yes")){
+  let suppress_obs=std::env::var("CEL_BACKEND_OBSERVABILITY").ok().is_some_and(|v|matches!(v.trim().to_ascii_lowercase().as_str(),"0"|"off"|"false"|"no"));
+  let obs=if suppress_obs{
+   String::new()
+  }else{
    let backend=if stats.backend.is_empty(){"none"}else{stats.backend};
    let frames=if stats.jit_frames.is_empty(){String::new()}else{format!(",\"jitFrames\":\"{}\"",stats.jit_frames)};
    format!(",\"backend\":\"{backend}\",\"metered\":{}{frames}",!stats.jit_unaccounted)
-  }else{String::new()};
-  writer.raw(&format!("{{\"fuelUsed\":{},\"steps\":{},\"maxDepth\":{},\"peakLogicalMemoryBytes\":{}{accounted}{obs}}}",
+  };
+  writer.raw(&format!("{{\"fuelUsed\":{},\"steps\":{},\"maxDepth\":{},\"peakLogicalMemoryBytes\":{}{obs}{accounted}}}",
    stats.fuel_used,stats.steps,stats.max_depth,stats.peak_memory_bytes))?;
  }else{writer.raw("null")?;}
  writer.raw("}")?;Ok(writer.text)
@@ -769,20 +758,36 @@ fn encode_report(result:&std::result::Result<Execution,Vec<Diagnostic>>)->std::r
 mod stats_report_tests{
  use super::*;
  /// A caller reading the JSON report must be able to tell a real zero-fuel
- /// measurement from a JIT kernel that never accounted anything. The
- /// interpreter report must stay byte-for-byte unchanged.
+ /// measurement from a JIT kernel that never accounted anything, and see the
+ /// execution backend by default without setting an env flag.
  #[test]
  fn unaccounted_jit_stats_are_labelled_in_json(){
   let source="fn main()->u64{return 7;}";
   let plain=encode_report(&crate::evaluate(source,Mode::Program,Options::default())).unwrap();
   let mut jitted=crate::evaluate(source,Mode::Program,Options::default()).unwrap();
-  // Flip only the marker: the interpreter report must otherwise be identical.
+  // Flip only the marker: the rest of the report must stay identical.
   jitted.outcome.stats.jit_unaccounted=true;
   let marked=encode_report(&Ok(jitted)).unwrap();
+  assert!(plain.contains("\"backend\":"),"{plain}");
+  assert!(plain.contains("\"metered\":true"),"{plain}");
   assert!(!plain.contains("accounted"),"{plain}");
   assert!(marked.contains(",\"accounted\":false}"),"{marked}");
-  assert_eq!(marked.replace(",\"accounted\":false",""),plain,
-   "the interpreter report changed");
+  assert!(marked.contains("\"metered\":false"),"{marked}");
+  assert_eq!(
+   marked.replace(",\"accounted\":false","").replace("\"metered\":false","\"metered\":true"),
+   plain,
+   "the interpreter report changed"
+  );
+ }
+
+ #[test]
+ fn json_diagnostics_include_severity(){
+  let err_report=encode_report(&Err(vec![
+   Diagnostic::new("type","E_TYPE","type mismatch"),
+   Diagnostic::warning("syntax","W_DEPRECATED","legacy syntax"),
+  ])).unwrap();
+  assert!(err_report.contains("\"severity\":\"error\""),"{err_report}");
+  assert!(err_report.contains("\"severity\":\"warning\""),"{err_report}");
  }
 }
 

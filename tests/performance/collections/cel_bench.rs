@@ -23,11 +23,6 @@ fn run(program: &Program, name: &str, input: &[Value], expected: &[Value]) -> (u
 
 fn main() {
     let source = celc_parser::parse(include_str!("workload.cer")).unwrap();
-    if let Some(output) = std::env::args_os().nth(1) {
-        let ir = celc_llvm::nested_llvm::emit_library_ir(&source).unwrap();
-        std::fs::write(output, ir).unwrap();
-        return;
-    }
     let program = Program::new(celc_mir::nested::lower(&source).unwrap()).unwrap();
     println!("case,units,median_ns,ns_per_unit,steps_per_unit,fuel,min_ns,max_ns");
     for count in [512, 2048, 8192] {

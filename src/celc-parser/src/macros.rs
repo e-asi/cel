@@ -407,10 +407,15 @@ impl Parser<'_> {
         }
         self.expect("?")?;
         let mut name = self.name()?;
-        let qualified_remote = if self.eat(":") {
+        let qualified_remote = if self.eat("::") {
             let member = self.name()?;
             name = format!("{name}:{member}");
             true
+        } else if self.eat(":") {
+            return Err(span_error(
+                call,
+                "qualified macro calls use `::` (e.g. ?mod::MACRO), not `:`",
+            ));
         } else {
             false
         };

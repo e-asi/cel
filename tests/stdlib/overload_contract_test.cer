@@ -1,0 +1,91 @@
+actor SlowWorker {
+    Slow(ms: u64): u64 ->
+        std::time::sleep_ms(ms),
+        1.
+    Ping(): u64 -> 42.
+}
+
+actor MemWorker {
+    state { value: u64 = 0 }
+    Set(v: u64): u64 -> state.value = v, state.value.
+    Get(): u64 -> state.value.
+    BlowMemory(): u64 ->
+        buf: Vec<u64> = vec_new(),
+        i: u64 = 0,
+        while i < 200000 {
+            vec_push(buf, i);
+            i += 1
+        },
+        len(buf).
+}
+
+actor MemSup {
+    state { children: Vec<ChildRef<MemWorker>> = vec_new() }
+
+    Start(): u64 ->
+        flags = supervisor:flags(supervisor::Strategy::OneForOne, 3, 10),
+        state.children = supervisor:start(MemSup, flags, MemWorker, [
+            supervisor:permanent_child("m0"),
+            supervisor:permanent_child("m1")
+        ]),
+        len(state.children).
+
+    SetChild(idx: u64, v: u64): u64 ->
+        w = child(state.children[idx], MemWorker),
+        call(w, MemWorker::Set(v)).
+
+    GetChild(idx: u64): u64 ->
+        w = child(state.children[idx], MemWorker),
+        call(w, MemWorker::Get()).
+
+    TriggerOom(idx: u64): bool ->
+        w = child(state.children[idx], MemWorker),
+        r = request(w, MemWorker::BlowMemory()),
+        case receive(r, MemWorker::BlowMemory, 2000) of
+            Err(msg) -> true;
+            Ok(_) -> false
+        end.
+
+    WaitChild(idx: u64): Result<Option<ActorRef<MemWorker>>, String> ->
+        child_ready(state.children[idx], MemWorker, 2000).
+
+    StopAll(): u64 ->
+        supervisor:stop(MemSup).
+}
+
+main(): Result<bool, String> ->
+    // 1. Mailbox overload: run with --mailbox-capacity 2.
+    // Saturate SlowWorker with in-flight Slow calls, then verify try_request sheds load with Err.
+    slow = spawn(SlowWorker),
+    r1 = try_request(slow, SlowWorker::Slow(80))?,
+    r2 = try_request(slow, SlowWorker::Slow(80))?,
+    r3 = try_request(slow, SlowWorker::Slow(80)),
+    shed: bool = false,
+    case r3 of
+        Ok(extra) -> begin
+            r4 = try_request(slow, SlowWorker::Slow(80));
+            _ = receive(extra, SlowWorker::Slow, 2000);
+            case r4 of Err(msg) -> shed = true; Ok(e4) -> begin _ = receive(e4, SlowWorker::Slow, 2000); shed = false end end
+        end;
+        Err(msg) -> shed = true
+    end,
+    assert(shed),
+    _ = receive(r1, SlowWorker::Slow, 2000)?,
+    _ = receive(r2, SlowWorker::Slow, 2000)?,
+    // After draining, SlowWorker accepts requests normally again.
+    assert(call(slow, SlowWorker::Ping()) == 42),
+    stop(slow, SlowWorker),
+
+    // 2. Memory limit isolation + turn rollback (run with --memory-bytes 262144).
+    sup = spawn(MemSup),
+    assert(call(sup, MemSup::Start()) == 2),
+    assert(call(sup, MemSup::SetChild(0, 11)) == 11),
+    assert(call(sup, MemSup::SetChild(1, 22)) == 22),
+    assert(call(sup, MemSup::TriggerOom(0))),
+    // Resource budget fault aborts & rolls back only the offending turn:
+    // Child 0 stays alive with its committed state (11), and sibling child 1 still holds 22.
+    assert(call(sup, MemSup::GetChild(0)) == 11),
+    assert(call(sup, MemSup::GetChild(1)) == 22),
+    assert(call(sup, MemSup::StopAll()) == 2),
+    stop(sup, MemSup),
+    Ok(true).

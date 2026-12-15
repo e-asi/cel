@@ -7,6 +7,15 @@ OTP `GenServer` 通用有状态服务契约与辅助模块。
 receive_response(ref, timeout_ms) 从原请求推导回复类型，超时保留 Ref 以供再次等待。
 这些入口由编译器根据 Actor 消息的实际类型展开。
 
+## 定位与生命周期契约
+
+Cel 中的 `gen_server` 是**建立在静态类型 `actor` 之上的调用约定与返回值辅助模块**，而非 Erlang 那种依赖运行时动态回调表（`handle_call/3`、`handle_cast/2`、`terminate/2`）的行为进程：
+
+- **强类型消息分发**：`gen_server:call` / `cast` / `send_request` / `receive_response` 在编译期直接展开为对应 `Actor::Handler(...)` 的强类型请求与接收，不存在未类型化的 `handle_call` / `handle_cast` 兜底分发。
+- **初始化（`init`）**：简单状态直接在 `actor { state { ... } }` 中声明初值；需要带超时门控的异步初始化时，使用 `supervise_start(MyActor::Init(...), ...)`（初始化 handler 返回 `Result<bool, String>`）。
+- **收尾与停机（无隐式 `terminate/2` 钩子）**：Cel 不提供隐式的 `terminate/2` 回调。局部资源清理由 `defer` 负责；需要显式收尾逻辑时，提供具名 `Shutdown` handler，并在监督器侧通过 `ChildSpec.shutdown_ms` 预留优雅 drain 时间，让在途消息自然完成。
+- **异步通知与系统事件（`handle_info` 等价物）**：单向消息（`send` / `gen_server:cast`）和定时消息（`send_after`）统一由 `actor` 中具名的普通 handler 处理；链接退出信号通过 `trap_exit` + `receive_exit` 接收，监视下线事件通过 `monitor` + `down` 接收。
+
 ## 导出类型
 
 ### `enum CallReply<R, S>`

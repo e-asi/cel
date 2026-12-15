@@ -54,6 +54,9 @@ macro_rules! standard_modules {
             }
         }
 
+        pub fn standard_module_source(key: &str) -> Option<&'static str> {
+            standard_module(key)
+        }
         fn standard_module(key: &str) -> Option<&'static str> {
             match key {
                 $(concat!("std.", $name) => Some(include_str!(concat!("../../../stdlib/std/", $name, ".cer"))),)*
@@ -66,7 +69,7 @@ macro_rules! standard_modules {
 
 standard_modules! {
     "application", "atomic", "bag_table", "base64", "bigint", "binary", "cache_table",
-    "calendar", "code", "config", "crypto", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
+    "calendar", "cel", "code", "config", "crypto", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
     "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
     "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "process_dict",
@@ -308,7 +311,7 @@ fn builtin(name:&str)->bool{
  if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"|"std::debug::stacktrace"){return true;}
  if celc_async_mir::shared::operation(name){return true;}
  matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
-  "clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+  "clone"|"len"|"to_string"|"__cel_codec_to_json"|"__cel_codec_to_term"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
   "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
   "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
   "vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|"vec_capacity"|
@@ -320,17 +323,17 @@ fn builtin(name:&str)->bool{
 // Actor type operands are syntax, not ordinary variable arguments. Keep their
 // positions explicit so a local value sharing a type name is never rewritten.
 fn actor_operand(name:&str)->Option<usize>{Some(match name{
- "spawn"|"self"|"supervise"|"supervision"|"supervision_backoff"|"supervision_drain"|"trap_exit"|"receive_exit"|"supervision_info"|
+ "spawn"|"self"|"supervise"|"supervision"|"supervision_backoff"|"supervision_drain"|"stop_children"|"trap_exit"|"receive_exit"|"supervision_info"|
  "whereis"|"remote"|"remote_spawn"|"remote_group_members"|"receive_remote_exit"=>0,
  "stop"|"exit"|"monitor"|"down"|"demonitor"|"link"|"unlink"|"child"|"unsupervise"|
- "child_info"|"child_ready"|"child_status"|"terminate_child"|"restart_child"|
+ "child_info"|"child_ready"|"child_status"|"set_child_shutdown"|"terminate_child"|"restart_child"|
  "register"|"unregister"|"controlling_process"|"remote_down"|"monitor_remote"|"demonitor_remote"|"link_remote"|
  "unlink_remote"|"remote_stop"|"remote_group_join"|"remote_group_leave"=>1,
  _=>return None,
 })}
 fn actor_operation(name:&str)->bool{
  actor_operand(name).is_some()||matches!(name,"try_request"|"wait_any"|"wait_any_or_shutdown"|"cancel_request"|"send"|"send_after"|"cancel_timer"|"call"|"request"|"receive"|"post"|"supervise_start"|
- "remote_request"|"remote_spawn_start"|"node_name"|"nodes"|"node_info"|"monitor_node"|"node_down"|"demonitor_node")
+ "remote_request"|"remote_spawn_start"|"node_name"|"nodes"|"node_info"|"connect_node"|"disconnect_node"|"monitor_node"|"node_down"|"demonitor_node")
 }
 fn encoded_module(module:&str)->String{
  let mut encoded=String::new();
@@ -428,9 +431,6 @@ impl Resolver<'_>{
   }
   let raw_owner=parts[..parts.len()-1].join(".");
   let owner=self.owner(&raw_owner).to_owned();
-  if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
-   return fail(format!("module {} did not import {owner}",self.module.name));
-  }
   let found=self.types_of(&owner).and_then(|table|table.get(short))
    .ok_or_else(||Error(format!("unknown qualified type {name}")))?;
   if owner!=self.module.name&&!found.public{return fail(format!("private type {name}"));}
@@ -500,9 +500,6 @@ impl Resolver<'_>{
   }
   let raw_owner=name[..name.len()-1].join(".");
   let owner=self.owner(&raw_owner).to_owned();
-  if owner!=self.module.name&&!self.module.program.imports.contains(&owner){
-   return fail(format!("module {} did not import {owner}",self.module.name));
-  }
   let found=self.functions_of(&owner).and_then(|table|table.get(function))
    .ok_or_else(||Error(format!("unknown qualified function {owner}.{function}")))?;
   if owner!=self.module.name&&!found.public{return fail(format!("private function {owner}.{function}"));}
@@ -706,6 +703,21 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     let request = celc_parser::expand_gen_server_call(arguments.clone()).map_err(|e| Error(e.into()))?;
     return rewrite_expr(&request, resolver);
    }
+   if name.len()==2 && resolver.owner(&name[0])=="std.supervisor"
+       && matches!(name[1].as_str(),"configure"|"start_child"|"start"|"stop"|"info") {
+    let expanded = celc_parser::expand_supervisor_call(&name[0],&name[1],arguments.clone()).map_err(|e| Error(e.into()))?;
+    return rewrite_expr(&expanded, resolver);
+   }
+   if name.len()>=2 && matches!(name.last().map(String::as_str),Some("from_json"|"from_term")){
+    let type_ref=name[..name.len()-1].join("::");
+    if let Ok(export)=resolver.type_export(&type_ref){
+     let target=format!("{}::{}",export.symbol,name.last().unwrap());
+     return Ok(Expr::Call{
+      callee:Box::new(Expr::Variable(target)),
+      arguments:arguments.iter().map(|e|rewrite_expr(e,resolver)).collect::<Result<Vec<_>>>()?,
+     });
+    }
+   }
    let qualified=name.join("::");
    // The no-argument overload supplies a typed empty vector.
    let format_call = name.len() == 2 && (
@@ -813,7 +825,7 @@ fn rewrite_body(body:&[Statement],resolver:&Resolver<'_>,parameters:&[String])->
 fn rewrite_arms(arms:&[MatchArm],resolver:&Resolver<'_>,parameters:&[String])->Result<Vec<MatchArm>>{
  arms.iter().map(|arm|Ok(MatchArm{
     pattern:match &arm.pattern{
-     Pattern::Variant{name,binding} if name.contains("::")=>Pattern::Variant{
+     Pattern::Variant{name,binding} if name.contains("::") && !name.starts_with("ActorExit::")=>Pattern::Variant{
       name:resolver.constructor(name)?,binding:binding.clone(),
      },
      other=>other.clone(),
@@ -1518,7 +1530,8 @@ mod tests{
    "module app.main; import app.model;
     main(): u64 -> app.model.make(40).get() + app::model::Signal::Ready.get().");
   let program=load(&root,"app.main").unwrap();
-  celc_llvm::emit_ir(&program).unwrap();
+  let spec=celc_mir::monomorphize::specialize(&program).unwrap();
+  celc_mir::nested::lower(&spec).unwrap();
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1570,12 +1583,12 @@ mod tests{
   let error=link_standard_imports(missing).unwrap_err();
   assert!(error.0.contains("app.math")&&error.0.contains("run-project"),"{error:?}");
 
+  // D8: qualified calls work directly without explicit `import std.bigint;`.
   let indirect=celc_parser::parse(r#"
    import std.decimal;
    main(): Result<std::bigint::BigInt, String> -> std.bigint.parse("42").
   "#).unwrap();
-  let error=link_standard_imports(indirect).unwrap_err();
-  assert!(error.0.contains("did not import std.bigint"),"{error:?}");
+  assert!(link_standard_imports(indirect).is_ok());
  }
  #[test]
  fn module_type_declarations_are_linked_with_nominal_names(){
@@ -1614,9 +1627,8 @@ mod tests{
   let project=load(&root,"app.main").unwrap();
   assert_eq!(project.items.len(),2);
   assert!(project.imports.is_empty());
-  let ir=celc_llvm::emit_ir(&project).unwrap();
-  assert!(ir.contains("define i64 @cel___cel_mod_3_app_4_math__twice"));
-  assert!(ir.contains("call i64 @cel___cel_mod_3_app_4_math__twice"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&project).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mod_3_app_4_math__twice"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1628,9 +1640,8 @@ mod tests{
    "module app.main; import app.util; \
     fn main()->i64{ping(8);return 0;}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("define void @cel___cel_mod_3_app_4_util__ping"));
-  assert!(ir.contains("call void @cel___cel_mod_3_app_4_util__ping"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mod_3_app_4_util__ping"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1644,9 +1655,9 @@ mod tests{
    "module app.main; import app.math; import app__math; \
     fn main()->i64{return app.math.f(2)+app__math.f(3);}");
   let linked=load(&root,"app.main").unwrap();
-  let llvm=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(llvm.contains("@cel___cel_mod_3_app_4_math__f"));
-  assert!(llvm.contains("@cel___cel_mod_9_app__math__f"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mod_3_app_4_math__f"));
+  assert!(mir.contains("__cel_mod_9_app__math__f"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1666,13 +1677,8 @@ mod tests{
   write(&root,"app.main",
    "module app.main; import app.util; fn main()->i64{return id(21);}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains(
-   "define i64 @cel___cel_mono___cel_mod_3_app_4_util__id__i64"
-  ));
-  assert!(ir.contains(
-   "call i64 @cel___cel_mono___cel_mod_3_app_4_util__id__i64"
-  ));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mono___cel_mod_3_app_4_util__id__i64"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1681,8 +1687,8 @@ mod tests{
   write(&root,"app.util","module app.util; fn seed()->i64{7} pub fn add(x:i64,y:i64=seed())->i64{x+y}");
   write(&root,"app.main","module app.main; import app.util; fn main()->i64{return add(35);}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("add__cel_default_param_1"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("add__cel_default_param_1"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1691,8 +1697,8 @@ mod tests{
   write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
   write(&root,"app.main","module app.main; import app.util; fn main()->i64{return app.util.choose(x=>42);}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("choose__cel_default_arity_1"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("choose__cel_default_arity_1"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1701,8 +1707,8 @@ mod tests{
   write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
   write(&root,"app.main","module app.main; import app.util; fn main()->i64{return choose(42);}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("choose__cel_default_arity_1"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("choose__cel_default_arity_1"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1729,8 +1735,8 @@ mod tests{
   write(&root,"app.main",
    "module app.main; fn main()->Option<i64>{return Some(7);}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("insertvalue { i8, i64 }"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("Option"));
   write(&root,"app.main",
    "module app.main; fn Some(v:i64)->Option<i64>{return None();} \
     fn main()->Option<i64>{return Some(7);}");
@@ -1752,14 +1758,9 @@ mod tests{
       saved:Result<i64,bool>=relay(incoming); \
       n:i64=saved?;return Ok(n+2);}");
   let project=load(&root,"app.main").unwrap();
-  let llvm=celc_llvm::emit_ir(&project).unwrap();
-  assert!(llvm.contains(
-   "define { i8, i64 } @cel___cel_mod_3_app_3_api__relay({ i8, i64 } %r0)"
-  ));
-  assert!(llvm.contains(
-   "call { i8, i64 } @cel___cel_mod_3_app_3_api__relay({ i8, i64 } %r"
-  ));
-  assert!(llvm.contains("extractvalue { i8, i64 }"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&project).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mod_3_app_3_api__relay"));
+  assert!(mir.contains("Result"));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1772,10 +1773,9 @@ mod tests{
     fn get()->Result<i64,bool>{return Ok(twice(21));} \
     fn main()->Result<i64,bool>{n:i64=get()?;return Ok(twice(n));}");
   let linked=load(&root,"app.main").unwrap();
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("define i64 @cel___cel_mod_3_app_3_api__twice(i64 %r0)"));
-  assert!(ir.contains("call i64 @cel___cel_mod_3_app_3_api__twice"));
-  assert!(ir.contains("define { i8, i64 } @cel_main()"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mod_3_app_3_api__twice"));
+  assert!(mir.contains("\"main\""));
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
@@ -1818,8 +1818,8 @@ main(): i64 ->
     math:twice(p.x + p.y).
 "#).unwrap();
   let linked=load(&root,"main").expect("flat module without import should link");
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("call i64 @cel___cel_mod_4_math__twice"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("__cel_mod_4_math__twice"));
 
   // Calling an unexported function must fail closed.
   fs::write(root.join("main.cer"), r#"
@@ -1829,8 +1829,8 @@ main(): i64 -> math:helper(21).
   let err=load(&root,"main").expect_err("private function call must fail");
   assert!(err.0.contains("private function math.helper"), "unexpected error: {}", err.0);
 
-  // Cross-module exported macro `?common:ADD(a, b)` and `?common:BASE` work,
-  // while unexported `?common:SECRET` is rejected.
+  // Cross-module exported macro `?common::ADD(a, b)` and `?common::BASE` work,
+  // while unexported `?common::SECRET` and legacy `?common:BASE` are rejected.
   fs::write(root.join("common.cer"), r#"
 module common.
 export [?BASE, ?ADD/2].
@@ -1840,18 +1840,25 @@ export [?BASE, ?ADD/2].
 "#).unwrap();
   fs::write(root.join("main.cer"), r#"
 module main.
-main(): i64 -> ?common:ADD(?common:BASE, 32).
+main(): i64 -> ?common::ADD(?common::BASE, 32).
 "#).unwrap();
   let linked=load(&root,"main").expect("exported cross-module macro should expand");
-  let ir=celc_llvm::emit_ir(&linked).unwrap();
-  assert!(ir.contains("define i64 @cel_main()"));
+  let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
+  assert!(mir.contains("\"main\""));
 
   fs::write(root.join("main.cer"), r#"
 module main.
-main(): i64 -> ?common:SECRET.
+main(): i64 -> ?common::SECRET.
 "#).unwrap();
   let err=load(&root,"main").expect_err("unexported remote macro must fail");
   assert!(err.0.contains("undefined macro ?common:SECRET"), "unexpected error: {}", err.0);
+
+  fs::write(root.join("main.cer"), r#"
+module main.
+main(): i64 -> ?common:BASE.
+"#).unwrap();
+  let legacy_err=load(&root,"main").expect_err("legacy single-colon macro must fail");
+  assert!(legacy_err.0.contains("?mod::MACRO"), "unexpected error: {}", legacy_err.0);
 
   // Built-in `std_term` dynamic Term/Any module works without explicit `import`.
   fs::write(root.join("main.cer"), r#"
@@ -1974,6 +1981,7 @@ mod linked_record_default_review_tests{
    ("app.main".to_owned(),"module app.main; import app.model; main(): u64 -> c = app::model::C { y: 3 }, d = app::model::C { y: 5, ..c }, d.x + d.y.".to_owned()),
   ]);
   let program=load_in_memory_native(&modules,"app.main").unwrap();
-  celc_llvm::emit_ir(&program).unwrap();
+  let spec=celc_mir::monomorphize::specialize(&program).unwrap();
+  celc_mir::nested::lower(&spec).unwrap();
  }
 }

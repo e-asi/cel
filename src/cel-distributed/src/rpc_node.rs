@@ -5,7 +5,7 @@ use std::time::{Duration,Instant};
 use crate::{cookie::Cookie,discovery::DiscoveryClient,manager::{NodeManager,ManagerConfig,Error},node::{NodeName,NodeIdentity,NodeEvent},rpc};
 #[path="node_maintenance.rs"]
 mod maintenance;
-pub use maintenance::{DiscoveryRecovery,RegistrationInfo,RegistrationObserver,ReconnectConfig};
+pub use maintenance::{DiscoveryRecovery,NodeControl,RegistrationInfo,RegistrationObserver,ReconnectConfig};
 #[derive(Clone,Debug)]
 pub struct Config{
  pub name:String,pub peer:String,pub accept:bool,pub discovery:SocketAddr,
@@ -69,8 +69,9 @@ impl Config{
  fn start_node(&self,exports:Vec<rpc::ExportSpec>,cookie:Option<Cookie>)->Result<Node,String>{
   let identity=NodeIdentity::fresh(NodeName::parse(&self.name).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
   let peer=(!self.peer.is_empty()).then(||NodeName::parse(&self.peer)).transpose().map_err(|e|e.to_string())?;
-  let mut config=if let Some(cookie)=cookie{
-   ManagerConfig::shared_secret(identity.clone(),cookie,self.listen).map_err(|e|e.to_string())?
+  let (mut config,discovery_cookie)=if let Some(cookie)=cookie{
+   let cfg=ManagerConfig::shared_secret(identity.clone(),cookie.clone(),self.listen).map_err(|e|e.to_string())?;
+   (cfg,Some(cookie))
   }else if let Some(variable)=&self.cookie_env{
    // Do not put credential bytes in errors, Debug values or node events.
    let mut secret=std::env::var(variable).map_err(|_|format!("cookie environment variable {variable} is missing or not UTF-8"))?.into_bytes();
@@ -78,13 +79,14 @@ impl Config{
    for byte in &mut secret{unsafe{std::ptr::write_volatile(byte,0);}}
    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
    let cookie=cookie.map_err(|_|"cookie must contain 16..=512 bytes")?;
-   ManagerConfig::shared_secret(identity.clone(),cookie,self.listen).map_err(|e|e.to_string())?
-  }else{ManagerConfig::local_dev(identity.clone()).map_err(|e|e.to_string())?};
+   let cfg=ManagerConfig::shared_secret(identity.clone(),cookie.clone(),self.listen).map_err(|e|e.to_string())?;
+   (cfg,Some(cookie))
+  }else{(ManagerConfig::local_dev(identity.clone()).map_err(|e|e.to_string())?,None)};
   config.listen=self.listen;config.advertise=self.advertise;
   config.connect_timeout=self.setup_timeout;config.accept_timeout=self.setup_timeout;
   config.transport.read_timeout=self.liveness.timeout+self.liveness.interval;
-  let discovery=DiscoveryClient::with_timeout(self.discovery,self.setup_timeout).map_err(|e|e.to_string())?;
-  let peer_discovery=match self.peer_discovery{Some(address)=>DiscoveryClient::for_queries(address,self.setup_timeout).map_err(|e|e.to_string())?,None=>discovery.clone()};
+  let discovery=DiscoveryClient::with_timeout(self.discovery,self.setup_timeout).map_err(|e|e.to_string())?.with_cookie(discovery_cookie.clone());
+  let peer_discovery=match self.peer_discovery{Some(address)=>DiscoveryClient::for_queries(address,self.setup_timeout).map_err(|e|e.to_string())?.with_cookie(discovery_cookie),None=>discovery.clone()};
   let mut manager=NodeManager::bind_with_peer_discovery(config,discovery,peer_discovery).map_err(|e|e.to_string())?;
   let deadline=Instant::now()+self.setup_timeout;let mut events=Vec::new();
   let mut leases=Vec::new();
@@ -121,6 +123,9 @@ impl Node{
  pub fn registration_observer(&self)->RegistrationObserver{self.maintenance.observer()}
  pub fn advertised_addr(&self)->Option<SocketAddr>{self.maintenance.info().registered.then_some(self.advertised)}
  pub fn set_cookie(&self,cookie:Cookie)->Result<(),String>{self.maintenance.set_cookie(cookie)}
+ pub fn control(&self)->NodeControl{self.maintenance.control()}
+ pub fn connect_peer(&self,peer:&NodeName,timeout:Duration)->Result<bool,String>{self.maintenance.connect_peer(peer.clone(),timeout)}
+ pub fn disconnect_peer(&self,peer:&NodeName)->Result<bool,String>{self.maintenance.disconnect_peer(peer.clone())}
  pub fn shutdown(&mut self){self.endpoint.shutdown();self.maintenance.shutdown();}
 }
 impl Drop for Node{fn drop(&mut self){self.shutdown();}}

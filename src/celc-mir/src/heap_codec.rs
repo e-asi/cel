@@ -14,8 +14,12 @@ const FORMAT: &str = "__cel_heap_wire_format_";
 const MATCH: &str = "__cel_heap_wire_match_";
 const OWNED_PACK: &str = "__cel_owned_pack_";
 const OWNED_UNPACK: &str = "__cel_owned_unpack_";
+const JSON_ENCODE: &str = "__cel_codec_json_enc_";
+const JSON_DECODE: &str = "__cel_codec_json_dec_";
+const TERM_ENCODE: &str = "__cel_codec_term_enc_";
+const TERM_DECODE: &str = "__cel_codec_term_dec_";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation { Format, Pack, Unpack, Match, OwnedPack, OwnedUnpack }
+enum Operation { Format, Pack, Unpack, Match, OwnedPack, OwnedUnpack, JsonEncode, JsonDecode, TermEncode, TermDecode }
 pub const MAX_SCHEMA: usize = celc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES;
 #[inline]
 fn max_schema_bytes() -> usize {
@@ -24,6 +28,18 @@ fn max_schema_bytes() -> usize {
 pub fn is_builtin(name: &str) -> bool {
     name.starts_with(FORMAT) || name.starts_with(PACK) || name.starts_with(UNPACK) || name.starts_with(MATCH)
         || name.starts_with(OWNED_PACK) || name.starts_with(OWNED_UNPACK)
+        || name.starts_with(JSON_ENCODE) || name.starts_with(JSON_DECODE)
+        || name.starts_with(TERM_ENCODE) || name.starts_with(TERM_DECODE)
+}
+pub fn codec_name(kind: &str, shape: &S) -> Result<String, String> {
+    let prefix = match kind {
+        "to_json" => JSON_ENCODE,
+        "from_json" => JSON_DECODE,
+        "to_term" => TERM_ENCODE,
+        "from_term" => TERM_DECODE,
+        _ => return Err("unknown codec kind".into()),
+    };
+    encoded_name(prefix, &encode(shape))
 }
 pub fn is_owned(name: &str) -> bool {
     name.starts_with(OWNED_PACK) || name.starts_with(OWNED_UNPACK)
@@ -206,6 +222,14 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
         (Operation::OwnedPack, s)
     } else if let Some(s) = name.strip_prefix(OWNED_UNPACK) {
         (Operation::OwnedUnpack, s)
+    } else if let Some(s) = name.strip_prefix(JSON_ENCODE) {
+        (Operation::JsonEncode, s)
+    } else if let Some(s) = name.strip_prefix(JSON_DECODE) {
+        (Operation::JsonDecode, s)
+    } else if let Some(s) = name.strip_prefix(TERM_ENCODE) {
+        (Operation::TermEncode, s)
+    } else if let Some(s) = name.strip_prefix(TERM_DECODE) {
+        (Operation::TermDecode, s)
     } else {
         return Err("unknown heap intrinsic".into());
     };
@@ -828,6 +852,12 @@ impl Prepared {
                 (vec![shape.clone()], S::Result(Box::new(S::U64), Box::new(S::HeapText))),
             Operation::OwnedUnpack =>
                 (vec![S::U64], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
+            Operation::JsonEncode => (vec![shape.clone()], S::HeapText),
+            Operation::JsonDecode =>
+                (vec![S::HeapText], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
+            Operation::TermEncode => (vec![shape.clone()], S::Binary),
+            Operation::TermDecode =>
+                (vec![S::Binary], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
         };
         let shared_shape = shared_shape_for(&digest, &shape);
         Ok(Self { operation, shape, shared_shape, digest, wire, lists, signature: Signature { parameters, result: Some(result) } })
@@ -846,6 +876,10 @@ impl Prepared {
             Operation::Format => 5,
             Operation::OwnedPack => 3,
             Operation::OwnedUnpack => 4,
+            Operation::JsonEncode => 6,
+            Operation::JsonDecode => 7,
+            Operation::TermEncode => 8,
+            Operation::TermDecode => 9,
         }
     }
     pub fn shape(&self) -> &S { &self.shape }
@@ -866,6 +900,44 @@ impl Prepared {
     }
 
     pub fn execute(&self, args: &[&V]) -> Result<V, String> {
+        if matches!(self.operation, Operation::JsonEncode | Operation::JsonDecode | Operation::TermEncode | Operation::TermDecode) {
+            let [value] = args else { return Err("codec intrinsic expects one value".into()); };
+            return match self.operation {
+                Operation::JsonEncode => {
+                    let mut nodes = crate::value_wire::max_wire_nodes();
+                    let json = value_to_json(&self.shape, value, 0, &mut nodes)?;
+                    let text = serde_json::to_string(&json).map_err(|e| e.to_string())?;
+                    if text.len() > crate::codecs::max_codec_bytes() {
+                        return Err("encoded JSON exceeds codec byte limit".into());
+                    }
+                    Ok(V::Text(text))
+                }
+                Operation::JsonDecode => {
+                    let V::Text(text) = value else { return Err("from_json expects a String".into()); };
+                    let res = crate::codecs::parse(text).and_then(|json| {
+                        let mut nodes = crate::value_wire::max_wire_nodes();
+                        json_to_value(&self.shape, &json, 0, &mut nodes)
+                    });
+                    Ok(match res {
+                        Ok(v) => V::Ok(Box::new(v)),
+                        Err(e) => V::Err(Box::new(V::Text(e))),
+                    })
+                }
+                Operation::TermEncode => {
+                    let bytes = value_wire::encode_digested(&self.shape, &self.digest, value).map_err(|e| e.0)?;
+                    Ok(V::Bytes(bytes.into()))
+                }
+                Operation::TermDecode => {
+                    let V::Bytes(bytes) = value else { return Err("from_term expects a Binary".into()); };
+                    let res = value_wire::decode_digested(&self.shape, &self.digest, bytes).map_err(|e| e.0);
+                    Ok(match res {
+                        Ok(v) => V::Ok(Box::new(v)),
+                        Err(e) => V::Err(Box::new(V::Text(e))),
+                    })
+                }
+                _ => unreachable!(),
+            };
+        }
         if self.operation == Operation::Format {
             let [V::Text(pattern), args] = args else { return Err("format expects a String template".into()); };
             return crate::format_values::format(pattern, args, &self.shape, &self.lists).map(V::Text);
@@ -923,7 +995,10 @@ impl Prepared {
     /// wire bytes on every link. Wire/JSON/checkpoint boundaries materialize
     /// lazily via `materialize_heap_bytes` into bit-identical bytes.
     pub fn execute_lazy(&self, args: &[&V]) -> Result<V, String> {
-        if self.operation.owned() || matches!(self.operation, Operation::Match | Operation::Format) || self.wire.is_some() {
+        if self.operation.owned()
+            || matches!(self.operation, Operation::Match | Operation::Format | Operation::JsonEncode | Operation::JsonDecode | Operation::TermEncode | Operation::TermDecode)
+            || self.wire.is_some()
+        {
             return self.execute(args);
         }
         let [value] = args else { return Err("heap intrinsic expects one value".into()); };
@@ -1027,6 +1102,214 @@ pub fn prepared(name: &str) -> Result<Arc<Prepared>, String> {
     }
     Ok(built)
 }
+fn value_to_json(shape: &S, v: &V, depth: usize, nodes: &mut usize) -> Result<J, String> {
+    if depth > crate::sum_layout::max_type_depth() || *nodes == 0 {
+        return Err("JSON codec depth or node limit exceeded".into());
+    }
+    *nodes -= 1;
+    match (shape, v) {
+        (S::I64, V::I64(n)) => Ok(J::from(*n)),
+        (S::U64, V::U64(n)) => Ok(J::from(*n)),
+        (S::Narrow(k), V::I64(n)) if k.signed() => Ok(J::from(*n)),
+        (S::Narrow(k), V::U64(n)) if !k.signed() => Ok(J::from(*n)),
+        (S::Float(_), V::Float(f)) => {
+            let n = match f {
+                crate::sum_layout::FloatValue::F32(b) => f64::from(f32::from_bits(*b)),
+                crate::sum_layout::FloatValue::F64(b) => f64::from_bits(*b),
+            };
+            serde_json::Number::from_f64(n).map(J::Number).ok_or_else(|| "cannot encode non-finite float as JSON".into())
+        }
+        (S::Bool, V::Bool(b)) => Ok(J::Bool(*b)),
+        (S::Char, V::Char(c)) => Ok(J::String(c.to_string())),
+        (S::Text | S::HeapText, V::Text(s)) => Ok(J::String(s.clone())),
+        (S::Atom, V::Atom(a)) => Ok(J::String(a.as_str().to_owned())),
+        (S::Binary, V::Bytes(b)) => Ok(J::Array(b.iter().map(|byte| J::from(*byte)).collect())),
+        (S::Option(_), V::None) => Ok(J::Null),
+        (S::Option(inner), V::Some(val)) => value_to_json(inner, val, depth + 1, nodes),
+        (S::Vector(elem), V::Vector { elements, .. }) => {
+            let mut out = Vec::with_capacity(elements.len());
+            for item in elements.as_slice() {
+                out.push(value_to_json(elem, item, depth + 1, nodes)?);
+            }
+            Ok(J::Array(out))
+        }
+        (S::Array(elem, _) | S::Slice(elem), V::Array(items) | V::Slice(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(value_to_json(elem, item, depth + 1, nodes)?);
+            }
+            Ok(J::Array(out))
+        }
+        (S::Map(val_shape), V::Map(entries)) => {
+            let mut obj = serde_json::Map::new();
+            for (k, val) in entries.iter() {
+                let V::Text(key) = k else { return Err("JSON object keys in Map must be String".into()); };
+                obj.insert(key.clone(), value_to_json(val_shape, val, depth + 1, nodes)?);
+            }
+            Ok(J::Object(obj))
+        }
+        (S::Struct { fields, .. }, V::Record(values)) => {
+            if fields.len() != values.len() {
+                return Err("struct field count mismatch during JSON encode".into());
+            }
+            let mut obj = serde_json::Map::with_capacity(fields.len());
+            for ((name, fshape), fval) in fields.iter().zip(values.iter()) {
+                obj.insert(name.clone(), value_to_json(fshape, fval, depth + 1, nodes)?);
+            }
+            Ok(J::Object(obj))
+        }
+        (S::Enum { variants, .. }, V::Variant { tag, payload }) => {
+            let (vname, vshape) = variants.get(*tag as usize).ok_or("invalid enum variant tag")?;
+            match (vshape, payload) {
+                (None, None) => Ok(J::String(vname.clone())),
+                (Some(pshape), Some(pval)) => {
+                    let mut obj = serde_json::Map::with_capacity(1);
+                    obj.insert(vname.clone(), value_to_json(pshape, pval, depth + 1, nodes)?);
+                    Ok(J::Object(obj))
+                }
+                _ => Err("enum payload mismatch during JSON encode".into()),
+            }
+        }
+        _ => Err("unsupported type for JSON codec".into()),
+    }
+}
+
+fn json_to_value(shape: &S, j: &J, depth: usize, nodes: &mut usize) -> Result<V, String> {
+    if depth > crate::sum_layout::max_type_depth() || *nodes == 0 {
+        return Err("JSON codec depth or node limit exceeded".into());
+    }
+    *nodes -= 1;
+    match shape {
+        S::I64 => j.as_i64().map(V::I64).ok_or_else(|| "expected i64 in JSON".into()),
+        S::U64 => j.as_u64().map(V::U64).ok_or_else(|| "expected u64 in JSON".into()),
+        S::Narrow(k) => {
+            let n = if k.signed() {
+                j.as_i64().map(i128::from)
+            } else {
+                j.as_u64().map(i128::from)
+            }
+            .ok_or_else(|| format!("expected {} in JSON", k.name()))?;
+            crate::sum_layout::narrow_literal(*k, n)
+                .ok_or_else(|| format!("integer out of range for {}", k.name()))
+        }
+        S::Float(kind) => {
+            let f = j.as_f64().ok_or("expected number in JSON")?;
+            if !f.is_finite() {
+                return Err("non-finite float in JSON".into());
+            }
+            let fv = match kind {
+                crate::sum_layout::FloatKind::F32 => crate::sum_layout::FloatValue::F32((f as f32).to_bits()),
+                crate::sum_layout::FloatKind::F64 => crate::sum_layout::FloatValue::F64(f.to_bits()),
+            };
+            Ok(V::Float(fv))
+        }
+        S::Bool => j.as_bool().map(V::Bool).ok_or_else(|| "expected bool in JSON".into()),
+        S::Char => {
+            let s = j.as_str().ok_or("expected string for char in JSON")?;
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(V::Char(c)),
+                _ => Err("expected single character string for char in JSON".into()),
+            }
+        }
+        S::Text | S::HeapText => j.as_str().map(|s| V::Text(s.to_owned())).ok_or_else(|| "expected string in JSON".into()),
+        S::Atom => {
+            let s = j.as_str().ok_or("expected string for atom in JSON")?;
+            V::atom(s).map_err(|e| format!("invalid atom: {e:?}"))
+        }
+        S::Binary => {
+            let arr = j.as_array().ok_or("expected byte array for Binary in JSON")?;
+            let mut bytes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let b = item.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("expected byte (0..=255) in Binary JSON")?;
+                bytes.push(b);
+            }
+            Ok(V::bytes(bytes))
+        }
+        S::Option(inner) => {
+            if j.is_null() {
+                Ok(V::None)
+            } else {
+                Ok(V::Some(Box::new(json_to_value(inner, j, depth + 1, nodes)?)))
+            }
+        }
+        S::Vector(elem) => {
+            let arr = j.as_array().ok_or("expected JSON array for Vec")?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(json_to_value(elem, item, depth + 1, nodes)?);
+            }
+            let cap = out.len();
+            Ok(V::Vector { elements: out.into(), capacity: cap })
+        }
+        S::Array(elem, expected_len) => {
+            let arr = j.as_array().ok_or("expected JSON array")?;
+            if arr.len() != *expected_len {
+                return Err(format!("expected JSON array of length {expected_len}, got {}", arr.len()));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(json_to_value(elem, item, depth + 1, nodes)?);
+            }
+            Ok(V::Array(out))
+        }
+        S::Map(val_shape) => {
+            let obj = j.as_object().ok_or("expected JSON object for Map")?;
+            let mut map = crate::ordered_map::OrderedMap::default();
+            for (k, val) in obj {
+                map.put(V::Text(k.clone()), json_to_value(val_shape, val, depth + 1, nodes)?);
+            }
+            Ok(V::Map(map))
+        }
+        S::Struct { name, fields } => {
+            let obj = j.as_object().ok_or_else(|| format!("expected JSON object for struct `{name}`"))?;
+            let mut values = Vec::with_capacity(fields.len());
+            for (fname, fshape) in fields {
+                if let Some(fval) = obj.get(fname) {
+                    values.push(json_to_value(fshape, fval, depth + 1, nodes)?);
+                } else if matches!(fshape, S::Option(_)) {
+                    // Schema evolution adapt: missing Option<T> fields default to None.
+                    values.push(V::None);
+                } else {
+                    return Err(format!("missing required field `{fname}` in struct `{name}`"));
+                }
+            }
+            Ok(V::Record(values))
+        }
+        S::Enum { name, variants } => {
+            if let Some(tag_name) = j.as_str() {
+                for (idx, (vname, vshape)) in variants.iter().enumerate() {
+                    if vname == tag_name {
+                        if vshape.is_some() {
+                            return Err(format!("enum variant `{name}::{vname}` requires a payload"));
+                        }
+                        return Ok(V::Variant { tag: idx as u32, payload: None });
+                    }
+                }
+                return Err(format!("unknown enum variant `{tag_name}` for `{name}`"));
+            }
+            if let Some(obj) = j.as_object() {
+                if obj.len() != 1 {
+                    return Err(format!("expected single-key JSON object for enum `{name}`"));
+                }
+                let (tag_name, payload_json) = obj.iter().next().unwrap();
+                for (idx, (vname, vshape)) in variants.iter().enumerate() {
+                    if vname == tag_name {
+                        let Some(pshape) = vshape else {
+                            return Err(format!("enum variant `{name}::{vname}` takes no payload"));
+                        };
+                        let payload = json_to_value(pshape, payload_json, depth + 1, nodes)?;
+                        return Ok(V::Variant { tag: idx as u32, payload: Some(Box::new(payload)) });
+                    }
+                }
+                return Err(format!("unknown enum variant `{tag_name}` for `{name}`"));
+            }
+            Err(format!("expected string or object for enum `{name}`"))
+        }
+        _ => Err("unsupported type for JSON codec".into()),
+    }
+}
+
 pub fn execute(name: &str, args: &[&V]) -> Result<V, String> {
     Prepared::new(name)?.execute(args)
 }

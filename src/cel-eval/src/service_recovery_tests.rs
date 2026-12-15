@@ -2,9 +2,8 @@ use super::*;
 use std::{net::TcpListener,time::{Duration,Instant}};
 use celc_mir::sum_layout::Value;
 fn address()->String{let socket=TcpListener::bind("127.0.0.1:0").unwrap();socket.local_addr().unwrap().to_string()}
-fn run(source:&str,native:bool,actors:usize,_fuel:u64)->Execution{
- let mut runtime=Runtime{io:Some(Default::default()),max_actors:actors,service:Some(ServiceConfig{control_handlers:vec!["Manager::Run".into()],..Default::default()}),..Default::default()};
- if native{runtime.native=Some(cel_nested_vm::native_segments::Config::new(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-recovery-native/{}",std::process::id()))));}
+fn run(source:&str,_native:bool,actors:usize,_fuel:u64)->Execution{
+ let runtime=Runtime{io:Some(Default::default()),max_actors:actors,service:Some(ServiceConfig{control_handlers:vec!["Manager::Run".into()],..Default::default()}),..Default::default()};
  evaluate_with_runtime(source,Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_secs(20)),..Default::default()},runtime).unwrap()
 }
 fn restart_source(address:&str)->String{format!(r#"

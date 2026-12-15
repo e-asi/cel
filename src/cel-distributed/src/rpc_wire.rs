@@ -147,4 +147,37 @@ mod tests{
   let mut oversized=Packet{kind:Kind::Lookup,reference:Reference::from_parts([1,2,3]).unwrap(),actor:7,version:1,directory:[5;32],handler:0,ttl:1000,route:RemoteActor{owner:crate::NodeId([8;16]),owner_epoch:2,slot:0,generation:1},name:"b".repeat(MAX_NAME_BYTES+1),body:Vec::new()};
   assert!(matches!(encode_reusing(&mut oversized),Err(Error::Protocol)));
  }
+ #[test]
+ fn compat_golden_celact06(){
+  let golden_dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+   .join("../../tests/compat/golden/v1");
+  if std::env::var("CEL_REGEN_GOLDEN").as_deref()==Ok("1"){
+   std::fs::create_dir_all(&golden_dir).unwrap();
+   let packet=Packet{
+    kind:Kind::Ping,
+    reference:Reference::from_parts([11,22,33]).unwrap(),
+    actor:CONTROL_TYPE,
+    version:1,
+    directory:[0;32],
+    handler:0,
+    ttl:0,
+    route:RemoteActor{owner:crate::NodeId([9;16]),owner_epoch:1,slot:0,generation:1},
+    name:String::new(),
+    body:Vec::new(),
+   };
+   let encoded=encode(&packet).unwrap();
+   std::fs::write(golden_dir.join("celact06_ping.bin"),&encoded).unwrap();
+   let mut future=encoded;
+   // version sits at offset: 8 (MAGIC) + 1 (kind) + 24 (reference) + 16 (actor) = 49..53
+   future[49..53].copy_from_slice(&999u32.to_le_bytes());
+   std::fs::write(golden_dir.join("celact06_future_version.bin"),&future).unwrap();
+  }
+  let raw=std::fs::read(golden_dir.join("celact06_ping.bin"))
+   .expect("missing golden celact06_ping.bin; run with CEL_REGEN_GOLDEN=1 to generate");
+  let decoded=decode_owned(raw,0).unwrap();
+  assert_eq!(decoded.kind,Kind::Ping);
+  assert_eq!(decoded.version,1);
+  let future=std::fs::read(golden_dir.join("celact06_future_version.bin")).unwrap();
+  assert!(matches!(decode_owned(future,0),Err(Error::Protocol)));
+ }
 }

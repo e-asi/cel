@@ -46,7 +46,10 @@ pub(super) fn index_views(f: &Function, functions: &HashMap<&str, &Function>) ->
             };
             if !matches!(
                 f.kinds[source.0],
-                ValueShape::Vector(_) | ValueShape::Binary
+                ValueShape::Vector(_)
+                    | ValueShape::Array(_, _)
+                    | ValueShape::Slice(_)
+                    | ValueShape::Binary
             ) {
                 continue;
             }
@@ -88,7 +91,10 @@ pub(super) fn index_views(f: &Function, functions: &HashMap<&str, &Function>) ->
                         | Op::Len { .. }
                         | Op::Binary { .. }
                         | Op::Unary { .. }
+                        | Op::Record { .. }
                         | Op::Field { .. }
+                        | Op::WithField { .. }
+                        | Op::Make { .. }
                         | Op::Test { .. }
                         | Op::Extract { .. }
                         | Op::Equal { .. } => {}

@@ -113,10 +113,6 @@ impl Catalog{
   let member_history=merge_member_history(&plans,&self.member_history,&next.member_history);
   Ok(Self{plans,operations,image:Arc::clone(&next.image),sources,member_history})
  }
- pub fn with_native(&self,registry:&crate::native_segments::Registry)->Result<Self,String>{
-  let plans=self.plans.iter().map(|(name,plan)|Ok((name.clone(),Arc::new(plan.with_native(registry)?)))).collect::<Result<_,String>>()?;
-  Ok(Self{plans,operations:self.operations.clone(),image:Arc::clone(&self.image),sources:self.sources.clone(),member_history:self.member_history.clone()})
- }
  pub fn check_publication(&self,next:&Self)->Result<bool,Fault>{Ok(!self.prepare_publication(next)?.is_empty())}
  fn require_compatible_operations(&self,next:&Self)->Result<(),Fault>{
   for(name,old)in &self.operations{
@@ -718,6 +714,10 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
   if let Err(fault)=owner.validate_actor(job.caller,plan.contract().actor_type_id){return Err((fault,job.effect));}
   return match owner.supervision_info(job.caller){Ok(info)=>{result(job.effect,Some(info),job.permit,ready);Ok(())},Err(fault)=>Err((fault,job.effect))};
  }
+ if operation.kind==Kind::StopChildren{
+  if let Err(fault)=owner.validate_actor(job.caller,plan.contract().actor_type_id){return Err((fault,job.effect));}
+  return match owner.stop_children(job.caller){Ok(count)=>{result(job.effect,Some(Value::U64(count)),job.permit,ready);Ok(())},Err(fault)=>Err((fault,job.effect))};
+ }
  if operation.kind==Kind::Supervision{
   if let Err(fault)=owner.validate_actor(job.caller,plan.contract().actor_type_id){return Err((fault,job.effect));}
   let [Value::Text(strategy),Value::U64(limit),Value::U64(window)]=job.effect.request().arguments.as_slice() else{return Err((invalid("invalid supervision group arguments"),job.effect));};
@@ -756,6 +756,14 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
   let [Value::Text(policy),Value::U64(limit),Value::U64(window)]=job.effect.request().arguments.as_slice() else{return Err((invalid("invalid supervision arguments"),job.effect));};
   let policy=match RestartPolicy::parse(policy){Ok(policy)=>policy,Err(fault)=>return Err((fault,job.effect))};
   return match owner.supervise(job.caller,Arc::clone(plan),catalog.actor_image(&operation.actor),mailbox,policy,*limit,*window,job.effect.execution_options()){
+   Ok(id)=>{result(job.effect,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(id)])),job.permit,ready);Ok(())},
+   Err(fault)=>Err((fault,job.effect)),
+  };
+ }
+ if operation.kind==Kind::SuperviseShutdown{
+  let [Value::Text(policy),Value::U64(limit),Value::U64(window),Value::U64(shutdown_ms)]=job.effect.request().arguments.as_slice() else{return Err((invalid("invalid supervision shutdown arguments"),job.effect));};
+  let policy=match RestartPolicy::parse(policy){Ok(policy)=>policy,Err(fault)=>return Err((fault,job.effect))};
+  return match owner.supervise_with_shutdown(job.caller,Arc::clone(plan),catalog.actor_image(&operation.actor),mailbox,policy,*limit,*window,*shutdown_ms,job.effect.execution_options()){
    Ok(id)=>{result(job.effect,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(id)])),job.permit,ready);Ok(())},
    Err(fault)=>Err((fault,job.effect)),
   };
@@ -825,6 +833,11 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
    let Some(at)=Instant::now().checked_add(Duration::from_millis(timeout)) else{return Err((invalid("child_ready timeout overflow"),job.effect));};
    children.push(ChildWait{caller:job.caller,child:*slot,actor_type,effect:job.effect,permit:job.permit,at,restart:false});return Ok(());
   },
+  Kind::SetChildShutdown=>{
+   let Some(Value::U64(shutdown_ms))=arguments.next() else{return Err((invalid("set_child_shutdown expects shutdown_ms: u64"),job.effect));};
+   if let Err(fault)=owner.set_child_shutdown(job.caller,*slot,actor_type,shutdown_ms){return Err((fault,job.effect));}
+   result(job.effect,None,job.permit,ready);return Ok(());
+  },
   Kind::TerminateChild=>return match owner.terminate_child(job.caller,*slot,actor_type){
    Ok(stopped)=>{result(job.effect,Some(Value::Bool(stopped)),job.permit,ready);Ok(())},Err(fault)=>Err((fault,job.effect)),
   },
@@ -879,6 +892,7 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
   crate::lock(&owner.pg).attach(node.endpoint.handle());
  }
  let mut references=references::State::new(mailbox,node.as_ref().map(|node|handle.bind_node_handle(node.endpoint.handle())));
+ if let Some(node)=node.as_ref(){references.set_node_control(node.control());}
  let mut pending=VecDeque::new();let mut waiting=Vec::new();let mut signals=Vec::new();let mut children=Vec::new();let mut edges=HashMap::new();let mut ready=VecDeque::new();
  const LOCAL_ACTOR_COMMAND_BATCH:usize=64;
  let mut timers=ActorTimers::new();

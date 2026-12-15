@@ -1,0 +1,29 @@
+// End-to-end test for stdlib/std/cel.cer (#62).
+
+main(): Result<bool, String> ->
+    // 1. atom_to_string & string_to_atom & string_to_existing_atom
+    a: atom = 'hello_cel',
+    assert(str_eq(cel:atom_to_string(a), "hello_cel")),
+
+    existing = cel:string_to_existing_atom("hello_cel")?,
+    assert(existing == a),
+
+    missing = cel:string_to_existing_atom("definitely_not_interned_atom_98765"),
+    assert(case missing of Err(_) -> true; Ok(_) -> false end),
+
+    created = cel:string_to_atom("dynamically_created_atom_1")?,
+    assert(str_eq(cel:atom_to_string(created), "dynamically_created_atom_1")),
+    found_now = cel:string_to_existing_atom("dynamically_created_atom_1")?,
+    assert(found_now == created),
+    assert(cel:atom_count() > 0),
+
+    // 2. Numeric & bool conversions
+    assert(str_eq(cel:integer_to_string(-42), "-42")),
+    assert(str_eq(cel:u64_to_string(100), "100")),
+    assert(str_eq(cel:bool_to_string(true), "true")),
+    assert(cel:string_to_integer("-123")? == -123),
+    assert(case cel:string_to_integer("123abc") of Err(_) -> true; Ok(_) -> false end),
+    f = cel:string_to_float("3.5")?,
+    assert(f > 3.4 andalso f < 3.6),
+
+    Ok(true).

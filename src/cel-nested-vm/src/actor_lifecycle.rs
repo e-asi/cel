@@ -43,15 +43,24 @@ struct Group{strategy:RestartStrategy,limit:usize,window:Duration,history:VecDeq
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct LifecycleStats{pub actors:usize,pub monitors:usize,pub links:usize,pub children:usize,pub supervisors:usize,pub starting:usize,pub backoff:usize,pub names:usize,pub exit_signals:usize,pub restarts:u64,pub restart_batches:u64,pub exits:u64}
 struct Monitor{observer:u64,target:u64,actor_type:u128,event:Option<ExitReason>,waiting:bool}
+pub const DEFAULT_CHILD_SHUTDOWN_MS:u64=5_000;
 struct Child{parent:u64,actor_type:u128,current:Option<u64>,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,
- policy:RestartPolicy,limit:usize,window:Duration,history:VecDeque<Instant>,start:Option<StartupSpec>,context:Options,phase:Phase,failures:u64,last_error:String}
+ policy:RestartPolicy,limit:usize,window:Duration,shutdown_ms:u64,history:VecDeque<Instant>,start:Option<StartupSpec>,context:Options,phase:Phase,failures:u64,last_error:String}
 #[derive(Clone)]
 pub(crate) struct ExitSignal{pub serial:u64,pub actor_id:u64,pub reason:ExitReason}
 impl ExitSignal{pub(crate) fn value(&self)->Value{Value::Record(vec![Value::U64(self.actor_id),self.reason.value()])}}
 #[derive(Default)]
 struct Trapping{enabled:bool,waiting:bool,signals:VecDeque<ExitSignal>}
 #[derive(Default)]
-pub(super) struct Lifecycle{draining:BTreeSet<u64>,monitors:BTreeMap<u64,Monitor>,monitors_by_target:BTreeMap<u64,BTreeSet<u64>>,monitors_by_observer:BTreeMap<u64,BTreeSet<u64>>,links:BTreeSet<(u64,u64)>,links_by_actor:BTreeMap<u64,BTreeSet<u64>>,children:BTreeMap<u64,Child>,groups:BTreeMap<u64,Group>,starts:BTreeMap<u64,StartRun>,pending:BTreeMap<u64,RestartBatch>,retiring:BTreeMap<u64,Arc<AtomicBool>>,finished_budgets:Vec<Arc<crate::owned_async::SharedBudget>>,exit_contexts:BTreeMap<u64,Options>,names:BTreeMap<String,(u64,u128)>,traps:BTreeMap<u64,Trapping>,restarts:u64,restart_batches:u64,exits:u64}
+pub(super) struct Lifecycle{draining:BTreeSet<u64>,shutting_down:Vec<(u64,Instant)>,monitors:BTreeMap<u64,Monitor>,monitors_by_target:BTreeMap<u64,BTreeSet<u64>>,monitors_by_observer:BTreeMap<u64,BTreeSet<u64>>,links:BTreeSet<(u64,u64)>,links_by_actor:BTreeMap<u64,BTreeSet<u64>>,children:BTreeMap<u64,Child>,groups:BTreeMap<u64,Group>,starts:BTreeMap<u64,StartRun>,pending:BTreeMap<u64,RestartBatch>,retiring:BTreeMap<u64,Arc<AtomicBool>>,finished_budgets:Vec<Arc<crate::owned_async::SharedBudget>>,exit_contexts:BTreeMap<u64,Options>,names:BTreeMap<String,(u64,u128)>,traps:BTreeMap<u64,Trapping>,restarts:u64,restart_batches:u64,exits:u64}
+fn stop_child_gracefully(life:&mut Lifecycle,actor:&Arc<ScheduledActor>,shutdown_ms:u64){
+ if shutdown_ms==0{
+  actor.stop_with_reason(ExitReason::Shutdown);
+ }else if actor.begin_shutdown(ExitReason::Shutdown){
+  let deadline=Instant::now().checked_add(Duration::from_millis(shutdown_ms)).unwrap_or_else(Instant::now);
+  life.shutting_down.push((actor.id,deadline));
+ }
+}
 impl Lifecycle{
  pub(super) fn observer_children(&self,after:Option<u64>,limit:usize)->Vec<super::observer::ChildInfo>{
   use std::ops::Bound::{Excluded,Unbounded};
@@ -89,6 +98,30 @@ impl Lifecycle{
    if set.contains(&actor){out.entry(actor).or_insert_with(||name.clone());}
   }
   out
+ }
+ pub(super) fn observer_supervision_info(&self,owner:&Owner,parent:u64)->super::observer::SupervisionSnapshot{
+  let now=Instant::now();
+  let group=self.groups.get(&parent);
+  let strategy=group.map_or(RestartStrategy::OneForOne,|g|g.strategy);
+  let children=self.children.values().filter(|c|c.parent==parent).collect::<Vec<_>>();
+  let running=children.iter().filter(|c|c.current.is_some_and(|id|owner.directory.get(id).is_some_and(|a|a.is_ready()))).count();
+  let starting=children.iter().filter(|c|c.phase==Phase::Starting).count();
+  let backoff=children.iter().filter(|c|c.phase==Phase::Backoff).count();
+  let retry=self.pending.get(&parent).map_or(0,|batch|startup::remaining_ms(batch.at));
+  let recent=group.map_or(0,|g|g.history.iter().filter(|at|now.saturating_duration_since(**at)<g.window).count());
+  super::observer::SupervisionSnapshot{
+   configured:group.is_some(),
+   strategy:strategy.name(),
+   max_restarts:group.map_or(0,|g|g.limit as u64),
+   window_ms:group.map_or(0,|g|g.window.as_millis() as u64),
+   recent_restarts:recent as u64,
+   children:children.len() as u64,
+   running:running as u64,
+   starting:starting as u64,
+   backoff:backoff as u64,
+   failures:group.map_or(0,|g|g.failures as u64),
+   next_retry_ms:retry,
+  }
  }
  pub(super) fn observer_actor_relations(&self,id:u64)->super::observer::ActorRelations{
   let mut registered_names=Vec::new();
@@ -321,7 +354,28 @@ impl Owner{
   actor.stop_with_context(ExitReason::failed(reason),Some(context));Ok(())
  }
  pub(crate) fn supervise(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,context:Options)->Result<u64,Fault>{
-  self.supervise_inner(parent,plan,image,capacity,policy,limit,window,context,None)
+  self.supervise_inner_shutdown(parent,plan,image,capacity,policy,limit,window,DEFAULT_CHILD_SHUTDOWN_MS,context,None)
+ }
+ pub(crate) fn supervise_with_shutdown(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,shutdown_ms:u64,context:Options)->Result<u64,Fault>{
+  self.supervise_inner_shutdown(parent,plan,image,capacity,policy,limit,window,shutdown_ms,context,None)
+ }
+ pub(crate) fn stop_children(&self,parent:u64)->Result<u64,Fault>{
+  let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
+  let mut life=self.write_life();
+  self.mark_actor_lifecycle(parent);
+  life.draining.insert(parent);
+  if let Some(batch)=life.pending.remove(&parent){for key in batch.replace{if let Some(child)=life.children.get_mut(&key){child.phase=Phase::Stopped;child.last_error="supervisor is stopping children".into();}}}
+  let owned=life.children.iter().filter(|(_,child)|child.parent==parent).map(|(key,_)|*key).collect::<Vec<_>>();
+  let mut stopped=0u64;
+  for key in owned.into_iter().rev(){
+   if let Some(child)=life.children.remove(&key){
+    stopped+=1;
+    if let Some(actor)=child.current.and_then(|id|self.directory.get(id)).filter(|actor|!actor.is_closed()){
+     stop_child_gracefully(&mut life,&actor,child.shutdown_ms);
+    }
+   }
+  }
+  Ok(stopped)
  }
  pub(crate) fn drain_supervision(&self,parent:u64)->Result<bool,Fault>{
   let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
@@ -334,7 +388,10 @@ impl Owner{
 if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}}
   Ok(changed)
  }
- fn supervise_inner(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,mut context:Options,start:Option<StartupSpec>)->Result<u64,Fault>{
+ fn supervise_inner(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,context:Options,start:Option<StartupSpec>)->Result<u64,Fault>{
+  self.supervise_inner_shutdown(parent,plan,image,capacity,policy,limit,window,DEFAULT_CHILD_SHUTDOWN_MS,context,start)
+ }
+ fn supervise_inner_shutdown(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,shutdown_ms:u64,mut context:Options,start:Option<StartupSpec>)->Result<u64,Fault>{
   validate_intensity(limit,window)?;
   let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
@@ -346,7 +403,7 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   self.mark_actor_lifecycle(parent);
   actor.mark_lifecycle();
   let id=fresh()?;let actor_type=actor.actor_type;let current=Some(actor.id);if !self.publish_actor_bounded(&actor){return Err(invalid("supervised child capacity reached"));}
-  life.children.insert(id,Child{parent,actor_type,current,plan,image,capacity,policy,limit:limit as usize,window:Duration::from_millis(window),history:VecDeque::new(),start,context,
+  life.children.insert(id,Child{parent,actor_type,current,plan,image,capacity,policy,limit:limit as usize,window:Duration::from_millis(window),shutdown_ms,history:VecDeque::new(),start,context,
    phase:if initializing{Phase::Starting}else{Phase::Ready},failures:0,last_error:String::new()});
   if initializing{startup::launch(self,&actors,&mut life,id);}Ok(id)
  }
@@ -364,7 +421,15 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   let current=child.current;let pending=life.pending.get_mut(&parent).is_some_and(|batch|{let old=batch.replace.len();batch.replace.retain(|key|*key!=id);old!=batch.replace.len()});
   if life.pending.get(&parent).is_some_and(|batch|batch.replace.is_empty()){life.pending.remove(&parent);}
   let child=life.children.get_mut(&id).unwrap();child.phase=Phase::Stopped;child.last_error="child administratively stopped".into();
-  if let Some(actor)=current.and_then(|id|self.directory.get(id)).filter(|actor|!actor.is_closed()){actor.stop_with_reason(ExitReason::Shutdown);Ok(true)}else{Ok(pending)}
+  let shutdown_ms=child.shutdown_ms;
+  if let Some(actor)=current.and_then(|id|self.directory.get(id)).filter(|actor|!actor.is_closed()){stop_child_gracefully(&mut life,&actor,shutdown_ms);Ok(true)}else{Ok(pending)}
+ }
+ pub(crate) fn set_child_shutdown(&self,parent:u64,id:u64,actor_type:u128,shutdown_ms:u64)->Result<(),Fault>{
+  let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
+  let mut life=self.write_life();
+  let child=life.children.get_mut(&id).filter(|child|child.parent==parent&&child.actor_type==actor_type).ok_or_else(||invalid("unknown ChildRef or different owner/type"))?;
+  child.shutdown_ms=shutdown_ms;
+  Ok(())
  }
  pub(crate) fn restart_child(&self,parent:u64,id:u64,actor_type:u128,mut context:Options)->Result<u64,Fault>{
   let actors=self.read_actors();if !active(self,&actors,parent){return Err(Fault::Cancelled);}
@@ -387,14 +452,26 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
  }
  pub(crate) fn unsupervise(&self,parent:u64,id:u64,actor_type:u128)->Result<(),Fault>{
   let _actors=self.read_actors();let mut life=self.write_life();let child=life.children.get(&id).filter(|child|child.parent==parent&&child.actor_type==actor_type).ok_or_else(||invalid("unknown ChildRef or different owner/type"))?;
-  let current=child.current;life.children.remove(&id);
+  let current=child.current;let shutdown_ms=child.shutdown_ms;life.children.remove(&id);
   if let Some(batch)=life.pending.get_mut(&parent){batch.replace.retain(|key|*key!=id);}
   if life.pending.get(&parent).is_some_and(|batch|batch.replace.is_empty()){life.pending.remove(&parent);}
-  if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}Ok(())
+  if let Some(actor)=current.and_then(|id|self.directory.get(id)){stop_child_gracefully(&mut life,&actor,shutdown_ms);}Ok(())
  }
  pub(crate) fn reap_stopped(&self){
   let mut retired=Vec::new();let mut reports=Vec::new();let actors=self.read_actors();if actors.closed{return;}
   let mut life=self.write_life();
+  if !life.shutting_down.is_empty(){
+   let now=Instant::now();
+   life.shutting_down.retain(|&(actor_id,deadline)|{
+    let Some(actor)=self.directory.get(actor_id) else{return false;};
+    if actor.is_closed(){return false;}
+    if now>=deadline{
+     actor.stop_with_reason(ExitReason::Shutdown);
+     return false;
+    }
+    true
+   });
+  }
   life.retiring.retain(|_,done|!done.load(Ordering::Acquire));
   startup::poll_starts(self,&mut life,&mut reports);
   let mut seeds=BTreeSet::new();
@@ -510,7 +587,7 @@ fn drain_exits(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,seeds:&mut B
     }else if reason.abnormal(){if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("linked Actor {id}: {reason:?}")));}}
    }
    let owned=life.children.iter().filter(|(_,child)|child.parent==id).map(|(key,_)|*key).collect::<Vec<_>>();
-   for key in owned.into_iter().rev(){seeds.remove(&key);if let Some(child)=life.children.remove(&key){if let Some(actor)=child.current.and_then(|id|owner.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}}}
+   for key in owned.into_iter().rev(){seeds.remove(&key);if let Some(child)=life.children.remove(&key){if let Some(actor)=child.current.and_then(|id|owner.directory.get(id)){stop_child_gracefully(life,&actor,child.shutdown_ms);}}}
    for (key,child) in &mut life.children{if child.current==Some(id){
     child.current=None;if let Some(context)=&context{child.context=startup::exit_context(context.clone(),&child.context);}
     if let ExitReason::Failed(message)=&reason{child.phase=Phase::Failed;child.last_error=message.clone();}

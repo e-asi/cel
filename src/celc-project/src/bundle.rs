@@ -845,4 +845,60 @@ mod ucp_security_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compat_golden_ccm_and_cpl() {
+        let golden_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/compat/golden/v1");
+        let regen = std::env::var("CEL_REGEN_GOLDEN").as_deref() == Ok("1");
+        if regen {
+            fs::create_dir_all(&golden_dir).unwrap();
+            let ccm = encode_ucm("golden_mod", "module golden_mod.\nmain(): i64 -> 42.\n", "{\"format\":\"ccm\"}");
+            fs::write(golden_dir.join("sample.ccm"), &ccm).unwrap();
+
+            let mut future_ccm = ccm[..ccm.len() - 8].to_vec();
+            future_ccm[4..8].copy_from_slice(&999u32.to_le_bytes());
+            let cksum = fnv1a64(&future_ccm);
+            future_ccm.extend_from_slice(&cksum.to_le_bytes());
+            fs::write(golden_dir.join("future_version.ccm"), &future_ccm).unwrap();
+
+            let mut cpl_body = Vec::new();
+            cpl_body.extend_from_slice(CPL_MAGIC);
+            write_u32(&mut cpl_body, FORMAT_VERSION);
+            cpl_body.push(0u8);
+            write_str(&mut cpl_body, "golden_app");
+            write_str(&mut cpl_body, "0.1.0");
+            write_str(&mut cpl_body, "main");
+            write_u32(&mut cpl_body, 1);
+            write_str(&mut cpl_body, "main");
+            write_str(&mut cpl_body, "module main.\nmain(): i64 -> 42.\n");
+            let mut cpl = cpl_body.clone();
+            write_u64(&mut cpl, fnv1a64(&cpl_body));
+            fs::write(golden_dir.join("sample.cpl"), &cpl).unwrap();
+
+            let mut future_cpl_body = cpl_body;
+            future_cpl_body[4..8].copy_from_slice(&999u32.to_le_bytes());
+            let mut future_cpl = future_cpl_body.clone();
+            write_u64(&mut future_cpl, fnv1a64(&future_cpl_body));
+            fs::write(golden_dir.join("future_version.cpl"), &future_cpl).unwrap();
+        }
+
+        let raw_ccm = fs::read(golden_dir.join("sample.ccm"))
+            .expect("missing golden sample.ccm; run with CEL_REGEN_GOLDEN=1 to generate");
+        let (src, info) = decode_ucm(&raw_ccm, "golden_mod").unwrap();
+        assert!(src.contains("42"));
+        assert!(info.is_some());
+
+        let raw_future_ccm = fs::read(golden_dir.join("future_version.ccm")).unwrap();
+        let err = decode_ucm(&raw_future_ccm, "golden_mod").unwrap_err();
+        assert!(err.contains("unsupported .ccm version 999"), "{err}");
+
+        let loaded = load_package(&golden_dir.join("sample.cpl")).unwrap();
+        assert_eq!(loaded.meta.app, "golden_app");
+        assert_eq!(loaded.meta.entry, "main");
+        assert_eq!(loaded.modules.len(), 1);
+
+        let err = load_package(&golden_dir.join("future_version.cpl")).unwrap_err();
+        assert!(err.contains("unsupported .ucp version 999"), "{err}");
+    }
 }

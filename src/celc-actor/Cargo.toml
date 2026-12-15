@@ -10,8 +10,6 @@ cel-schema = { path = "../cel-schema" }
 sha2 = "0.10"
 cel-wire = { path = "../cel-wire" }
 celc-mir = { path = "../celc-mir" }
-celc-llvm = { path = "../celc-llvm" }
-celc-native-async = { path = "../celc-native-async" }
 celc-hir = { path = "../celc-hir" }
 celc-effects = { path = "../celc-effects" }
 celc-ownership = { path = "../celc-ownership" }

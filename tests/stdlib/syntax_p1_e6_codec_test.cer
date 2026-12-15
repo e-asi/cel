@@ -1,0 +1,70 @@
+// End-to-end test for P1 syntax enhancement E6 (`struct/enum ... codec`).
+
+struct Point codec {
+    x: i64,
+    y: i64
+}
+
+enum Role codec {
+    Admin,
+    User(u64)
+}
+
+struct Account codec {
+    name: String,
+    role: Role,
+    tags: Vec<String>,
+    note: Option<String>
+}
+
+main(): Result<bool, String> ->
+    // 1. Struct JSON & term round-trip
+    p = Point { x: 10, y: -25 },
+    p_json = p.to_json(),
+    p2 = Point::from_json(p_json)?,
+    assert(p2.x == 10 andalso p2.y == -25),
+
+    p_term = p2.to_term(),
+    p3 = Point::from_term(p_term)?,
+    assert(p3.x == 10 andalso p3.y == -25),
+
+    // 2. Enum (unit & payload variants) JSON & term round-trip
+    admin = Role::Admin,
+    admin_json = admin.to_json(),
+    admin2 = Role::from_json(admin_json)?,
+    assert(case admin2 of Role::Admin -> true; _ -> false end),
+
+    user = Role::User(42),
+    user_json = user.to_json(),
+    user2 = Role::from_json(user_json)?,
+    assert(case user2 of Role::User(id) -> id == 42; _ -> false end),
+
+    user_term = user2.to_term(),
+    user3 = Role::from_term(user_term)?,
+    assert(case user3 of Role::User(id) -> id == 42; _ -> false end),
+
+    // 3. Nested struct + enum + Vec + Option round-trip
+    tags: Vec<String> = vec_new(),
+    tags.push("vip"),
+    tags.push("beta"),
+    acc = Account { name: "alice", role: Role::User(7), tags, note: Some("hi") },
+    acc_json = acc.to_json(),
+    acc2 = Account::from_json(acc_json)?,
+    assert(str_eq(acc2.name, "alice")),
+    assert(case acc2.role of Role::User(id) -> id == 7; _ -> false end),
+    assert(acc2.tags.len() == 2),
+    assert(case acc2.note of Some(n) -> str_eq(n, "hi"); None -> false end),
+
+    // 4. Schema evolution (adapt): old JSON omits Option `note` and contains extra unknown field
+    old_json = "{\"name\":\"bob\",\"role\":\"Admin\",\"tags\":[\"legacy\"],\"removed_field\":123}",
+    old_acc = Account::from_json(old_json)?,
+    assert(str_eq(old_acc.name, "bob")),
+    assert(case old_acc.role of Role::Admin -> true; _ -> false end),
+    assert(old_acc.tags.len() == 1),
+    assert(case old_acc.note of None -> true; Some(_) -> false end),
+
+    // 5. Invalid JSON returns Err instead of crashing
+    bad = Point::from_json("{\"x\": 1}"),
+    assert(case bad of Err(_) -> true; Ok(_) -> false end),
+
+    Ok(true).

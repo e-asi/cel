@@ -46,7 +46,7 @@ mod constants;
 pub use constants::{constant_name, CONSTANT_PREFIX};
 mod macros;
 pub use macros::{MacroDefinitions, SourceContext, source_file_name, starts_definition};
-pub use receive_selectors::{expand_gen_server_call, ReplySelectors};
+pub use receive_selectors::{expand_gen_server_call, expand_supervisor_call, ReplySelectors};
 /// Type a GenServer reply after the linker has resolved the callee's module.
 pub fn linked_response(reference: Expr, timeout: Expr) -> Expr { receive_selectors::unresolved(0, reference, timeout) }
 pub fn resolve_linked_responses(program: &mut Program) -> Result<(), Vec<Diagnostic>> { receive_selectors::resolve(program,None).map(|_|()) }
@@ -348,17 +348,18 @@ pub fn legacy_arrow_tail(tokens:&[Token])->bool{
  }
  true
 }
+struct LoopFrame{label:Option<String>,flag_var:Option<String>,flag_used:bool,used_outer:Vec<String>}
 struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted:Vec<Function>,type_scope:Vec<(String,Option<String>)>,where_scope:Vec<WherePredicate>,inferred_receives:bool,snippet:bool,
  code_change:bool,constants:std::collections::HashMap<String,Function>,macros:macros::State<'a>,
  aliases:Vec<TypeAlias>,prior_aliases:&'a [TypeAlias],type_lookahead:Option<Vec<(usize,Token)>>,
  current_spans:Option<FunctionSpans>,function_spans:std::collections::HashMap<String,FunctionSpans>,
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
  fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,
- expression_depth:usize,block_depth:usize,
+ expression_depth:usize,block_depth:usize,loop_stack:Vec<LoopFrame>,codec_impls:Vec<ImplDecl>,
  defer_cloned_nodes:usize,pattern_cloned_nodes:usize,repeat_nodes:usize,repeat_bytes:usize}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,defer_cloned_nodes:0,pattern_cloned_nodes:0,repeat_nodes:0,repeat_bytes:0}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,loop_stack:vec![],codec_impls:vec![],defer_cloned_nodes:0,pattern_cloned_nodes:0,repeat_nodes:0,repeat_bytes:0}
  }
  fn source_loc(&self,offset:usize)->Option<SourceLoc>{
   if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -423,10 +424,38 @@ impl Parser<'_>{
   }
   Ok(name)
  }
+ fn push_codec_impl(&mut self,name:&str,type_params:&[String])->Result<(),Diagnostic>{
+  if !type_params.is_empty(){
+   return self.fail("codec currently requires a concrete struct or enum (no generic type parameters)");
+  }
+  let self_ty=Type{name:name.to_owned(),arguments:Vec::new()};
+  let mk=|method:&str,builtin:&str,ret:&str|Function{
+   name:method.into(),type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
+   is_async:false,public:true,message_id:None,
+   params:vec![Parameter{name:"self".into(),ty:self_ty.clone()}],
+   output:Some(Type{name:ret.into(),arguments:Vec::new()}),
+   body:vec![Statement::Return(Some(Expr::Call{
+    callee:Box::new(Expr::Variable(builtin.into())),
+    arguments:vec![Expr::Variable("self".into())],
+   }))],
+  };
+  self.codec_impls.push(ImplDecl{
+   trait_name:String::new(),for_type:self_ty.clone(),
+   type_params:Vec::new(),type_bounds:Vec::new(),where_clause:Vec::new(),
+   associated_types:Vec::new(),
+   methods:vec![
+    mk("to_json","__cel_codec_to_json","String"),
+    mk("to_term","__cel_codec_to_term","Binary"),
+   ],
+  });
+  Ok(())
+ }
  fn struct_decl(&mut self,public:bool)->Result<StructDecl,Diagnostic>{
   let name=self.declared_type_name()?;
   let (type_params,mut type_bounds)=self.generic_params()?;
   let where_clause=self.where_clause(&type_params,&mut type_bounds)?;
+  let has_codec=self.eat("codec");
+  if has_codec{self.push_codec_impl(&name,&type_params)?;}
   self.expect("{")?;
   let mut fields=Vec::new();let mut defaults=Vec::new();let mut seen=HashSet::new();
   while !self.at("}")&&!self.eof(){
@@ -455,6 +484,8 @@ impl Parser<'_>{
   let name=self.declared_type_name()?;
   let (type_params,mut type_bounds)=self.generic_params()?;
   let where_clause=self.where_clause(&type_params,&mut type_bounds)?;
+  let has_codec=self.eat("codec");
+  if has_codec{self.push_codec_impl(&name,&type_params)?;}
   self.expect("{")?;
   let mut variants=Vec::new();let mut seen=HashSet::new();
   while !self.at("}")&&!self.eof(){
@@ -685,7 +716,13 @@ impl Parser<'_>{
   let previous_spans=self.current_spans.replace(FunctionSpans{
    file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
   });
-  let body=if arrow_body{self.expect("->").and_then(|()|self.arrow_body(".",tail))}else{self.block_tail(tail)};
+  let body=if arrow_body{
+   self.expect("->").and_then(|()|self.arrow_body(".",tail))
+  }else if self.at("begin"){
+   self.fail("fn function bodies use `{ ... }`, not `begin ... end`; use arrow syntax `f(...) -> ... .` or `fn f(...) { ... }`")
+  }else{
+   self.block_tail(tail)
+  };
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
   self.type_scope=previous;self.where_scope=previous_where;let body=body?;
@@ -837,6 +874,8 @@ impl Parser<'_>{
       if prev!=&out{
        return self.fail("clause return type does not match earlier clause");
       }
+     }else if !clauses.is_empty(){
+      return self.fail("clause return type does not match earlier clause");
      }else{
       output=Some(out);
      }
@@ -861,8 +900,8 @@ impl Parser<'_>{
       body.push(Statement::Return(value));
      }else if self.at("while")||self.at("for")||self.at("begin"){
       body.push(self.statement()?);
-     }else if self.eat("break"){body.push(Statement::Break);}
-     else if self.eat("continue"){body.push(Statement::Continue);}
+     }else if self.eat("break"){body.push(self.parse_loop_jump(true,false)?);}
+     else if self.eat("continue"){body.push(self.parse_loop_jump(false,false)?);}
      else if self.at("if"){
       let conditional=self.conditional()?;
       if conditional.has_value(){body.push(Statement::Expr(self.expression_tail(conditional.into_value().unwrap(),0,false)?));}
@@ -1140,8 +1179,8 @@ impl Parser<'_>{
     });
    }else if self.at("while")||self.at("for")||self.at("begin"){
     body.push(self.statement()?);
-   }else if self.eat("break"){body.push(Statement::Break);}
-   else if self.eat("continue"){body.push(Statement::Continue);}
+   }else if self.eat("break"){body.push(self.parse_loop_jump(true,false)?);}
+   else if self.eat("continue"){body.push(self.parse_loop_jump(false,false)?);}
    else{
     let branch=self.at("case")||self.at("if")||starts_receive_block(&self.tokens[self.pos..]);
     let statement=if self.at("if"){
@@ -1692,10 +1731,16 @@ impl Parser<'_>{
    return Ok(conditional.into_statement());
   }
   if self.eat("while"){
-   let condition=self.expression_context(0,true)?;let body=self.block()?;
-   return Ok(Statement::While{condition,body});
+   let label=self.eat_loop_label(false)?;
+   let condition=self.expression_context(0,true)?;
+   self.push_loop_frame(label)?;
+   let body=self.block();
+   let frame=self.loop_stack.pop().unwrap();
+   let body=body?;
+   return Ok(self.wrap_loop_frame(Statement::While{condition,body},frame));
   }
   if self.eat("for"){
+   let label=self.eat_loop_label(true)?;
    let name=self.binding_name()?;
    self.expect("in")?;
    let (start,moved_tmp)=self.parse_traversal_iterable(true)?;
@@ -1704,28 +1749,124 @@ impl Parser<'_>{
     if let Some(inclusive)=inclusive{
      let end=self.expression_context(0,true)?;
      let step=if self.eat("by"){Some(self.expression_context(0,true)?)}else{None};
-     let body=self.block()?;
-     return Ok(if let Some(step)=step{
+     self.push_loop_frame(label)?;
+     let body=self.block();
+     let frame=self.loop_stack.pop().unwrap();
+     let body=body?;
+     let loop_stmt=if let Some(step)=step{
       self.desugar_stepped_range_for(name,start,end,step,inclusive,body)
-     }else{self.desugar_range_for(name,start,end,inclusive,body)});
+     }else{self.desugar_range_for(name,start,end,inclusive,body)};
+     return Ok(self.wrap_loop_frame(loop_stmt,frame));
     }
    }
-   let body=self.block()?;
-   if let Some(tmp)=moved_tmp{
-    return Ok(Statement::Block(vec![
+   self.push_loop_frame(label)?;
+   let body=self.block();
+   let frame=self.loop_stack.pop().unwrap();
+   let body=body?;
+   let loop_stmt=if let Some(tmp)=moved_tmp{
+    Statement::Block(vec![
      Statement::Let{name:tmp.clone(),ty:None,value:start},
      Statement::For{name,iterable:Expr::Variable(tmp),body},
-    ]));
-   }
-   return Ok(Statement::For{name,iterable:start,body});
+    ])
+   }else{Statement::For{name,iterable:start,body}};
+   return Ok(self.wrap_loop_frame(loop_stmt,frame));
   }
   if self.starts_defer_statement(){return self.parse_defer_statement();}
-  if self.eat("break"){self.expect(";")?;return Ok(Statement::Break);}
-  if self.eat("continue"){self.expect(";")?;return Ok(Statement::Continue);}
+  if self.eat("break"){return self.parse_loop_jump(true,true);}
+  if self.eat("continue"){return self.parse_loop_jump(false,true);}
   if self.at("{")&&!self.starts_tuple_statement()||self.at("begin"){return Ok(Statement::Block(self.block()?));}
   let expression=self.expression(0)?;
   if !self.eat(";")&&!self.at("}")&&!self.at("end"){return self.fail("expected semicolon");}
   Ok(Statement::Expr(expression))
+ }
+ fn eat_loop_label(&mut self,is_for:bool)->Result<Option<String>,Diagnostic>{
+  let Some(Token{kind:Kind::Ident(name),..})=self.tokens.get(self.pos) else{return Ok(None);};
+  let Some(Token{kind:Kind::Symbol(":"),span:colon_span})=self.tokens.get(self.pos+1) else{return Ok(None);};
+  if !is_for{
+   // Distinguish `while mod:func()` (tight colon before a call) from `while outer: cond`.
+   let tight_call=matches!(
+    (self.tokens.get(self.pos+2),self.tokens.get(self.pos+3)),
+    (Some(Token{kind:Kind::Ident(_),span:next_span}),Some(Token{kind:Kind::Symbol("("),..}))
+     if colon_span.end==next_span.start
+   );
+   if tight_call{return Ok(None);}
+  }
+  let label=name.clone();
+  self.pos+=2;
+  Ok(Some(label))
+ }
+ fn push_loop_frame(&mut self,label:Option<String>)->Result<(),Diagnostic>{
+  if let Some(ref lbl)=label{
+   if self.loop_stack.iter().any(|f|f.label.as_deref()==Some(lbl.as_str())){
+    return self.fail(format!("duplicate active loop label `{lbl}`"));
+   }
+  }
+  let flag_var=label.as_ref().map(|_|{let id=self.next_sugar_id();format!("__cel_lbl_{id}")});
+  self.loop_stack.push(LoopFrame{label,flag_var,flag_used:false,used_outer:Vec::new()});
+  Ok(())
+ }
+ fn parse_loop_jump(&mut self,is_break:bool,require_semi:bool)->Result<Statement,Diagnostic>{
+  let label=if let Kind::Ident(name)=&self.current().kind{
+   let lbl=name.clone();self.advance();Some(lbl)
+  }else{None};
+  if require_semi{self.expect(";")?;}
+  let Some(lbl)=label else{
+   return Ok(if is_break{Statement::Break}else{Statement::Continue});
+  };
+  let Some(idx)=self.loop_stack.iter().rposition(|f|f.label.as_deref()==Some(lbl.as_str())) else{
+   return self.fail(format!("unknown loop label `{lbl}`"));
+  };
+  if idx+1==self.loop_stack.len(){
+   return Ok(if is_break{Statement::Break}else{Statement::Continue});
+  }
+  let flag=self.loop_stack[idx].flag_var.clone().expect("labeled loop has flag_var");
+  self.loop_stack[idx].flag_used=true;
+  for frame in &mut self.loop_stack[idx+1..]{
+   if !frame.used_outer.contains(&flag){frame.used_outer.push(flag.clone());}
+  }
+  Ok(Statement::Block(vec![
+   Statement::Expr(Expr::Binary{
+    operator:"=".into(),
+    left:Box::new(Expr::Variable(flag)),
+    right:Box::new(Expr::Integer(if is_break{1}else{2})),
+   }),
+   Statement::Break,
+  ]))
+ }
+ fn wrap_loop_frame(&self,loop_stmt:Statement,frame:LoopFrame)->Statement{
+  let mut stmts=Vec::new();
+  if frame.flag_used{
+   stmts.push(Statement::Let{
+    name:frame.flag_var.expect("labeled loop has flag_var"),
+    ty:Some(Type{name:"i64".into(),arguments:Vec::new()}),
+    value:Expr::Integer(0),
+   });
+  }
+  stmts.push(loop_stmt);
+  let parent_flag=self.loop_stack.last().and_then(|f|f.flag_var.as_deref());
+  for outer_flag in frame.used_outer{
+   if parent_flag==Some(outer_flag.as_str()){
+    stmts.push(Statement::If{
+     condition:Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(outer_flag.clone())),right:Box::new(Expr::Integer(1))},
+     then_body:vec![Statement::Break],
+     else_body:vec![Statement::If{
+      condition:Expr::Binary{operator:"==".into(),left:Box::new(Expr::Variable(outer_flag.clone())),right:Box::new(Expr::Integer(2))},
+      then_body:vec![
+       Statement::Expr(Expr::Binary{operator:"=".into(),left:Box::new(Expr::Variable(outer_flag)),right:Box::new(Expr::Integer(0))}),
+       Statement::Continue,
+      ],
+      else_body:Vec::new(),
+     }],
+    });
+   }else{
+    stmts.push(Statement::If{
+     condition:Expr::Binary{operator:"!=".into(),left:Box::new(Expr::Variable(outer_flag)),right:Box::new(Expr::Integer(0))},
+     then_body:vec![Statement::Break],
+     else_body:Vec::new(),
+    });
+   }
+  }
+  if stmts.len()==1{stmts.pop().unwrap()}else{Statement::Block(stmts)}
  }
  fn qualifiers(&mut self,close:&str)->Result<Vec<Qualifier>,Diagnostic>{
   let mut qualifiers=Vec::new();
@@ -1948,6 +2089,7 @@ impl Parser<'_>{
    let arguments=self.call_arguments()?;
    Expr::Call{callee:Box::new(Expr::Variable("select".into())),arguments}
   }else if self.eat("fn"){self.anonymous()?
+  }else if self.at("|"){self.short_lambda()?
   }else if self.eat("await"){
    Expr::Unary{operator:"await".into(),operand:Box::new(self.expression_context(25,followed_by_block)?)}
   }else if self.eat("&"){
@@ -2115,17 +2257,22 @@ if !self.eat(","){break;}}
       matches!(m.kind,Kind::Ident(_))&&colon.span.end==m.span.start
        &&matches!(self.tokens.get(self.pos+3).map(|t|&t.kind),Some(Kind::Symbol("(")))));
    let explicit_named=matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("=>")));
-   let is_named=matches!(self.current().kind,Kind::Ident(_))
-    &&(explicit_named||matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":")))&&!is_adjacent_mod_call);
+   let legacy_colon_named=matches!(self.current().kind,Kind::Ident(_))
+    &&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol(":")))
+    &&!is_adjacent_mod_call;
+   if legacy_colon_named{
+    return self.fail("named arguments use `=>` (e.g. f(name => value)), not `:`");
+   }
+   let is_named=matches!(self.current().kind,Kind::Ident(_))&&explicit_named;
    if is_named{
     let start=self.current().span.start;
     let param_name=self.name()?;
-    self.expect(if explicit_named{"=>"}else{":"})?;
+    self.expect("=>")?;
     let val=self.expression(0)?;
     let end=self.tokens[self.pos.saturating_sub(1)].span.end;
     arguments.push(Expr::Call{
      callee:Box::new(Expr::Variable(lc_sugar_ext::NAMED_ARG_MARKER.into())),
-     arguments:vec![Expr::String(param_name),val,Expr::UnsignedInteger(start as u64),Expr::UnsignedInteger(end as u64),Expr::Boolean(explicit_named)],
+     arguments:vec![Expr::String(param_name),val,Expr::UnsignedInteger(start as u64),Expr::UnsignedInteger(end as u64),Expr::Boolean(true)],
     });
    }else{
     arguments.push(self.expression(0)?);
@@ -2410,6 +2557,7 @@ if !self.eat(","){break;}}
     }
    }
   }
+  impls.extend(std::mem::take(&mut self.codec_impls));
   self.apply_exports(&export_spec,&mut items,&mut types);
   for function in std::mem::take(&mut self.lifted){
    if item_names.insert(function.name.clone()){items.push(Item::Function(function));}
@@ -2588,10 +2736,10 @@ mod tests{
 
  #[test]
  fn case_tail_returns_and_non_tail_case_joins() {
-  let program = parse("pick(n:i64)->i64 begin
+  let program = parse("fn pick(n:i64)->i64 {
    case n of 0 -> print_i64(n); _ -> print_i64(1) end
    case n of 0 -> 42; _ -> begin doubled=n*2; doubled end end
-  end").unwrap();
+  }").unwrap();
   let Item::Function(function) = &program.items[0] else { panic!("expected function") };
   let Statement::Match { arms, .. } = &function.body[0] else { panic!("expected case") };
   assert!(matches!(arms[0].body.last(), Some(Statement::Expr(_))));

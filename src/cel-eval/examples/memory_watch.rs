@@ -199,9 +199,6 @@ fn main() {
                 let [live,small,large,blocks,allocated,released]=COUNTERS.snapshot();
                 let collections=COLLECTIONS.load(Ordering::Relaxed);
                 let windows=WINDOWS_COLLECTIONS.load(Ordering::Relaxed);
-                #[cfg(feature="native-memory-audit")]
-                let native=cel_nested_vm::native_segments::allocation_audit_json();
-                #[cfg(not(feature="native-memory-audit"))]
                 let native="null";
                 #[cfg(all(windows,target_pointer_width="64"))]
                 let heap=if inspect_heap{windows_heap::snapshot_json()}else{"null".into()};
@@ -211,8 +208,6 @@ fn main() {
             }
         }).expect("start memory observer");
     let code=cel_eval::cli::run(&args);
-    #[cfg(feature="native-memory-audit")]
-    eprintln!("{{\"event\":\"native_allocation_stopped\",\"native\":{}}}",cel_nested_vm::native_segments::allocation_audit_json());
     std::process::exit(code);
 }
 

@@ -931,6 +931,22 @@ impl ScheduledActor{
   let mut state=lock(&self.state);if state.closed{return;}state.stopping=true;state.exit=Some(Box::new(ExitReason::Normal));state.core.seal();state.deferred_host=None;
   if state.core.pending()==0{self.close_locked(&mut state);}
  }
+ /// Reject new incoming messages, let any in-flight turn finish, and close
+ /// immediately if idle. Returns `true` if the Actor is still draining.
+ pub(crate) fn begin_shutdown(&self,reason:ExitReason)->bool{
+  let mut state=lock(&self.state);
+  if state.closed{return false;}
+  state.stopping=true;
+  state.exit=Some(Box::new(reason));
+  state.core.seal();
+  state.deferred_host=None;
+  if state.core.pending()==0{
+   self.close_locked(&mut state);
+   false
+  }else{
+   true
+  }
+ }
  fn cancel_request(&self,budget:&Arc<crate::owned_async::SharedBudget>){
   let mut state=lock(&self.state);
   if state.core.cancel_budget(budget){self.retire_wait(&mut state);}

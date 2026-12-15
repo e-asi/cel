@@ -516,6 +516,16 @@ impl Handle{
   state.reconnects=state.reconnects.saturating_add(1);state.retry_at=None;state.retry_error=None;state.batch_until=None;state.initial_credit_sent=false;
   lock(&self.shared.events).push(event);peer.changed.notify_all();Ok(())
  }
+ pub fn disconnect_peer(&self,name:&NodeName)->bool{
+  let Some(peer)=self.shared.peers.get(name) else{return false;};
+  let session={
+   let state=lock(&peer.state);
+   if state.health.down.is_some()||!state.lease.is_open(){return false;}
+   state.lease.connection_id()
+  };
+  health::close_peer(&self.shared,name,session,DownReason::ExplicitDisconnect);
+  true
+ }
  pub fn note_retry(&self,name:&NodeName,at:Option<Instant>,error:Option<&'static str>,attempted:bool){
   if let Some(peer)=self.shared.peers.get(name){let mut state=lock(&peer.state);state.retry_at=at;state.retry_error=error;if attempted{state.attempts=state.attempts.saturating_add(1);}}
  }

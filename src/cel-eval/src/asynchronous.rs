@@ -15,7 +15,7 @@ use crate::{Diagnostic,Execution,Mode,Options,Outcome,Runtime,Result};
 const ENTRY_ACTOR:&str="__cel_dynamic_entry";
 fn error(stage:&'static str,code:&str,message:impl Into<String>)->Vec<Diagnostic>{vec![Diagnostic::new(stage,code,message)]}
 pub(super) fn empty_outcome()->Outcome{Outcome{reply:None,output:Vec::new(),stats:Default::default(),error:None}}
-pub(crate) struct Prepared{pub(crate) plan:Arc<Plan>,pub(crate) handler:u32,pub(crate) arguments:Vec<Value>,pub(crate) result:Option<ValueShape>,pub(crate) catalog:Option<Arc<cel_nested_vm::local_actor::Catalog>>,pub(crate) image:Arc<CodeImage>,pub(crate) native:Option<cel_nested_vm::native_segments::Registry>,pub(crate) service:Option<cel_nested_vm::scheduled_actor::ServicePolicy>}
+pub(crate) struct Prepared{pub(crate) plan:Arc<Plan>,pub(crate) handler:u32,pub(crate) arguments:Vec<Value>,pub(crate) result:Option<ValueShape>,pub(crate) catalog:Option<Arc<cel_nested_vm::local_actor::Catalog>>,pub(crate) image:Arc<CodeImage>,pub(crate) service:Option<cel_nested_vm::scheduled_actor::ServicePolicy>}
 fn prepare(ast:Program,mode:Mode,entry:&str,runtime:&Runtime)->Result<Prepared>{
  if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
  prepare_image(ast,mode,entry,runtime,Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,())))
@@ -62,8 +62,7 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
   ast.items.push(entry_actor(ENTRY_ACTOR,function));
   (ENTRY_ACTOR.into(),"Execute".into())
  };
- // Native images and builds use the externally resumable segment layout.
- let managed=!build&&runtime.native.is_none()&&runtime.service_update.is_none();
+ let managed=!build&&runtime.service_update.is_none();
  let compile_plan=if managed{Plan::compile_managed}else{Plan::compile};
  let plan=Arc::new(compile_plan(&ast,&actor_name,image.state_schema).map_err(|fault|error("lower","E_ASYNC_MIR",celc_actor::local_actor::display_error(&format!("{fault:?}"))))?);
  let signature=plan.contract().handlers.iter().find(|handler|handler.name==handler_name)
@@ -96,18 +95,7 @@ fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,ima
   }
   Ok(cel_nested_vm::scheduled_actor::ServicePolicy{control_handlers,request_timeout:service.request_timeout})
  }).transpose()?;
- let mut plan=plan;let mut catalog=catalog;
- let native=if let Some(config)=&runtime.native{
-  let mut programs=plan.native_programs();if let Some(catalog)=&catalog{for plan in catalog.plans().values(){programs.extend(plan.native_programs());}}
-  match cel_nested_vm::native_segments::Registry::prepare_negotiated(programs,config,runtime.check_only).map_err(|message|error("native","E_NATIVE_COMPILE",message))?{
-   cel_nested_vm::native_segments::PrepareOutcome::Native(registry)=>{
-    if !runtime.check_only{plan=Arc::new(plan.with_native(&registry).map_err(|message|error("native","E_NATIVE_COMPILE",message))?);catalog=catalog.map(|catalog|catalog.with_native(&registry).map(Arc::new)).transpose().map_err(|message|error("native","E_NATIVE_COMPILE",message))?;}
-    Some(registry)
-   }
-   cel_nested_vm::native_segments::PrepareOutcome::Fallback{..}=>None,
-  }
- }else{None};
- Ok((Prepared{plan,handler,arguments:values,result,catalog,image,native,service},ast))
+ Ok((Prepared{plan,handler,arguments:values,result,catalog,image,service},ast))
 }
 fn entry_actor(name:&str,mut function:Function)->Item{
  function.is_async=true;
@@ -126,7 +114,7 @@ pub(super) fn prepare_shell(local:&celc_actor::local_actor::Prepared,mut program
  let catalog=Arc::new(cel_nested_vm::local_actor::Catalog::compile_shell(local,Arc::clone(&image))
   .map_err(|fault|error("lower","E_ACTOR_CATALOG",celc_actor::local_actor::display_error(&format!("{fault:?}"))))?);
  validate_handlers(&plan,&[handler],local,Some(&catalog),allow_io,allow_node)?;
- Ok(Prepared{plan,handler,arguments:Vec::new(),result,catalog:Some(catalog),image,native:None,service:None})
+ Ok(Prepared{plan,handler,arguments:Vec::new(),result,catalog:Some(catalog),image,service:None})
 }
 pub(crate) fn validate_handlers(plan:&Arc<Plan>,handlers:&[u32],local:&celc_actor::local_actor::Prepared,catalog:Option<&cel_nested_vm::local_actor::Catalog>,allow_io:bool,allow_node:bool)->Result<()>{
  let mut queue=handlers.iter().map(|handler|(Arc::clone(plan),*handler)).collect::<Vec<_>>();let mut checked=HashSet::new();
@@ -288,6 +276,5 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  vm.shutdown();
  if let Some(status)=&mut status{status.events(&service,(&prepared).into());}
  if let Some(status)=&mut status{status.emit("service_stopped",&service,(&prepared).into(),outcome.error.as_ref());}
- if let Some(native)=prepared.native{native.write_usage().map_err(|message|error("native","E_NATIVE_REPORT",message))?;}
  Ok(Execution{outcome,result_type:prepared.result,checked_only:false})
 }

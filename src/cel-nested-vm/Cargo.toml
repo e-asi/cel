@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 actor-profile = []
-native-memory-audit = ["cel-value-runtime/native-memory-audit"]
+native-memory-audit = []
 
 [dependencies]
 glob = "0.3"
@@ -34,7 +34,6 @@ cel-scheduler = { path = "../cel-scheduler" }
 cel-runtime = { path = "../cel-runtime" }
 cel-loader = { path = "../cel-loader" }
 celc-actor = { path = "../celc-actor" }
-celc-llvm = { path = "../celc-llvm" }
 cel-schema = { path = "../cel-schema" }
 cel-mailbox = { path = "../cel-mailbox" }
 cel-io = { path = "../cel-io" }
@@ -49,7 +48,6 @@ cel-distributed = { path = "../cel-distributed" }
 sha2 = "0.10"
 libloading = "=0.8.9"
 indexmap = "2"
-cel-value-runtime = { path = "../cel-value-runtime" }
 cranelift-codegen = "0.116"
 cranelift-frontend = "0.116"
 cranelift-jit = "0.116"

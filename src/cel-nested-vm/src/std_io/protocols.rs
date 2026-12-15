@@ -268,6 +268,7 @@ const RETIRE_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) struct Driver {
     table: Resources,
     slots: sockets::SocketSlots,
+    workers: usize,
     pending: Vec<Pending>,
     next_retire_sweep: Instant,
 }
@@ -276,6 +277,7 @@ impl Driver {
         Self {
             table: Arc::new(ProtocolTable::for_workers(workers)),
             slots,
+            workers: workers.max(1),
             pending: vec![],
             next_retire_sweep: Instant::now() + RETIRE_SWEEP_INTERVAL,
         }
@@ -334,7 +336,7 @@ impl Driver {
         if !job.effect.begin_submission() {
             return;
         }
-        let runtime = match shared_protocol_runtime() {
+        let runtime = match shared_protocol_runtime(self.workers) {
             Ok(runtime) => runtime,
             Err(e) => {
                 if let Some(reply) = complete(job, Err(e)) {
@@ -513,12 +515,13 @@ impl Drop for Driver {
     }
 }
 
-fn shared_protocol_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+fn shared_protocol_runtime(workers: usize) -> Result<&'static tokio::runtime::Runtime, String> {
     static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();
+    let threads = workers.max(1);
     match RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(default_io_workers())
+            .worker_threads(threads)
             .enable_all()
             .thread_name("cel-protocol")
             .build()

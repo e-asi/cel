@@ -35,7 +35,6 @@ fn exercise(native:bool){
  let update=crate::spawn::Options{bundles:vec![bundle.clone()],trusted:vec![("publisher".into(),keyfile)],allow:["http".into()].into_iter().collect(),..Default::default()};
  let mut runtime=Runtime{io:Some(cel_nested_vm::std_io::Config{root:workspace.clone(),..Default::default()}),service:Some(crate::ServiceConfig{control_handlers:vec!["Server::Run".into(),"Worker::Run".into()],request_timeout:Duration::from_secs(2)}),service_update:Some(update),..Default::default()};
  runtime.process=cel_nested_vm::process::Context::new(vec![relative.join("service.conf").to_string_lossy().replace('\\',"/")],Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
- if native{runtime.native=Some(cel_nested_vm::native_segments::Config::new(directory.join("native")));}
  let source=include_str!("../../../examples/http-service/main.cer");
  let ast=celc_parser::parse(source).unwrap();let mut current=crate::asynchronous::prepare_image(ast,crate::Mode::Program,"main",&runtime,Arc::new(cel_code_lifetime::CodeImage::new(1,[0;32],1,()))).unwrap();let old_pin=Arc::downgrade(&current.image);
  let mut vm=cel_runtime::Vm::new(1,256).unwrap();let service=Service::attach_local(&vm,Config{process:runtime.process.clone(),service:current.service.clone(),max_actors:64,frame:owned_async::Options{shared:Some(Arc::new(owned_async::SharedBudget::service_control(1024*1024))),..Default::default()},..Default::default()},current.catalog.as_ref().unwrap().clone(),64,runtime.io.clone()).unwrap();
@@ -50,10 +49,7 @@ fn exercise(native:bool){
  let until=Instant::now()+Duration::from_secs(2);while old_pin.upgrade().is_some(){assert!(Instant::now()<until,"old service code stayed pinned");std::thread::sleep(Duration::from_millis(1));}
  if native{for entry in fs::read_dir(directory.join("native")).unwrap(){let p=entry.unwrap().path();if p.extension()==Some(std::ffi::OsStr::new("dll")){fs::remove_file(p).expect("old native module stayed loaded");}}}
  assert!(request(&address,"POST","/shutdown","").contains("shutting down"));assert!(running.receiver().recv_timeout(Duration::from_secs(3)).unwrap().is_ok());
- if let Some(native)=&current.native{native.write_usage().unwrap();}
  service.shutdown();vm.shutdown();drop(TcpListener::bind(&address).unwrap());
  fs::write(directory.join("summary.json"),format!("{{\"backend\":\"{name}\",\"signatureRejected\":true,\"changedControlRejected\":true,\"partialBodyPreserved\":true,\"recordMigrated\":true,\"newBusinessCode\":true,\"oldCodeReleased\":true,\"portReleased\":true,\"benchmarks\":false,\"fullTests\":false}}\n")).unwrap();
 }
 #[test]fn frozen_online_http_managed_signed_update_preserves_state_and_waits(){exercise(false);}
-#[cfg(all(target_os="windows",target_arch="x86_64"))]
-#[test]fn frozen_online_http_native_signed_update_preserves_state_and_unloads_old_code(){exercise(true);}

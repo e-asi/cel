@@ -526,6 +526,10 @@ async fn crash_dump_view_and_export_action() {
 
     let mut vm = Vm::new(2, 64).unwrap();
     let service = Service::attach(&vm, Config::default()).unwrap();
+    let ast = celc_parser::parse("actor Counter{state{count:u64=1;}on Inc(n:u64)->u64{state.count+=n;return state.count;}}").unwrap();
+    let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let _actor = service.spawn(plan, image, 0).unwrap();
     let server = listen(
         SocketAddr::from(([127, 0, 0, 1], 0)),
         service.observer(),
@@ -574,6 +578,10 @@ async fn crash_dump_view_and_export_action() {
 async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
     let mut vm = Vm::new(2, 64).unwrap();
     let service = Service::attach(&vm, Config::default()).unwrap();
+    let ast = celc_parser::parse("actor Counter{state{count:u64=1;}on Inc(n:u64)->u64{state.count+=n;return state.count;}}").unwrap();
+    let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
+    let _actor = service.spawn(plan, image, 0).unwrap();
     let server = listen(
         SocketAddr::from(([127, 0, 0, 1], 0)),
         service.observer(),
@@ -605,6 +613,8 @@ async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
     assert!(prom.contains("text/plain; version=0.0.4"));
     for needle in [
         "cel_actors_total ",
+        "cel_tables_rows_total ",
+        "cel_tables_bytes_total ",
         "cel_mailbox_pending_messages_total ",
         "cel_mailbox_pending_max ",
         "cel_scheduler_workers 2",
@@ -632,6 +642,42 @@ async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
     assert!(v["io"]["inflight"].is_u64());
     assert_eq!(v["io"]["sockets"], 0);
     assert_eq!(v["mailbox"]["sampled"], true);
+
+    // 4. Unauthenticated /actors/top and /actors/1 must fail with 401
+    let unauth_top = fetch(format!("GET /actors/top HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+    assert!(unauth_top.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "got: {unauth_top}");
+    let unauth_detail = fetch(format!("GET /actors/1 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+    assert!(unauth_detail.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "got: {unauth_detail}");
+
+    // 5. Authenticated /actors/top returns sorted actors JSON
+    let top_resp = fetch(format!(
+        "GET /actors/top?sort=mailbox&limit=5&token={token} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(top_resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {top_resp}");
+    let top_v: Json = serde_json::from_str(top_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(top_v["sort"], "mailbox");
+    assert_eq!(top_v["limit"], 5);
+    assert!(top_v["actors"].as_array().is_some_and(|arr| !arr.is_empty()));
+    let first_id = top_v["actors"][0]["id"].as_u64().unwrap();
+
+    // 6. Authenticated /actors/<id> returns detail + relations + supervision snapshot
+    let detail_resp = fetch(format!(
+        "GET /actors/{first_id} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(detail_resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {detail_resp}");
+    let detail_v: Json = serde_json::from_str(detail_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(detail_v["id"], first_id);
+    assert!(detail_v["relations"].is_object());
+    assert!(detail_v["supervision"]["strategy"].is_string());
+
+    // 7. Unknown actor returns 404
+    let missing_resp = fetch(format!(
+        "GET /actors/999999999?token={token} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(missing_resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "got: {missing_resp}");
 
     drop(server);
     service.shutdown();

@@ -22,6 +22,12 @@ impl Stores {
     pub(super) fn close(&self, id: u64) -> bool {
         lock(&self.entries).remove(&id).is_some()
     }
+    pub(super) fn close_all(&self) -> usize {
+        let mut entries = lock(&self.entries);
+        let count = entries.len();
+        entries.clear();
+        count
+    }
     fn open(&self, shared: &Shared, name: &str, log: bool, keypos: u64) -> Result<Value, Error> {
         // Reserve admission before creating or modifying a file. Open is rare
         // and serialized so concurrent callers cannot both take the final slot.

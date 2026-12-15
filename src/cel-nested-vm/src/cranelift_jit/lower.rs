@@ -6726,6 +6726,64 @@ pub(super) fn compile_function(
             }
         }
     }
+    let has_vec_param = func.parameters.iter().any(|r| {
+        matches!(
+            func.kinds[r.0],
+            ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
+        )
+    });
+    let readonly_vecs = has_vec_param
+        && func.blocks.iter().all(|b| {
+            b.operations.iter().all(|op| match op {
+                Op::VecNew { .. }
+                | Op::VecFrom { .. }
+                | Op::VecPush { .. }
+                | Op::VecPop { .. }
+                | Op::VecClone { .. }
+                | Op::VecClear { .. }
+                | Op::VecReverse { .. }
+                | Op::VecExtend { .. }
+                | Op::VecReserve { .. }
+                | Op::VecTruncate { .. }
+                | Op::VecSwap { .. }
+                | Op::VecInsert { .. }
+                | Op::VecRemove { .. }
+                | Op::WithIndex { .. }
+                | Op::Array { .. }
+                | Op::Slice { .. }
+                | Op::CallUnit { .. } => false,
+                Op::Const { dest, .. } => !matches!(
+                    func.kinds[dest.0],
+                    ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
+                ),
+                Op::Clone { dest, .. } => {
+                    func.kinds[dest.0].is_copy_value() || elided_clones.contains(dest)
+                }
+                Op::Index { dest, .. } => {
+                    func.kinds[dest.0].is_copy_value() || elided_clones.contains(dest)
+                }
+                Op::Call { name, .. } => functions.get(name.as_str()).is_some_and(|callee| {
+                    inline_leaf_cost(callee, functions).is_some()
+                        && leaf_is_alloc_free(callee, functions)
+                }),
+                _ => true,
+            })
+        });
+    let mut entry_vec_hdrs: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
+    if readonly_vecs {
+        let pty = builder.func.dfg.value_type(ctx_ptr);
+        for &param_reg in &func.parameters {
+            if matches!(
+                func.kinds[param_reg.0],
+                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
+            ) {
+                let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[param_reg.0][0], super::OFF_VEC_HEADERS_PTR);
+                let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                let l = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                entry_vec_hdrs.insert(param_reg, (p, l));
+            }
+        }
+    }
     builder.ins().jump(mir_blocks[0], &[]);
 
     // Shared fault epilogue (depth is passed by register, so no restore store needed).
@@ -9159,6 +9217,7 @@ pub(super) fn compile_function(
                                 .map(|sv| (builder.use_var(sv.5), builder.use_var(sv.6)));
                             let hoisted_view = ephemeral_bin_slices.get(source).copied()
                                 .or_else(|| entry_bin_hdrs.get(source).copied())
+                                .or_else(|| entry_vec_hdrs.get(source).copied())
                                 .or(sv_view)
                                 .or_else(|| views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0]))))
                                 .or_else(|| {

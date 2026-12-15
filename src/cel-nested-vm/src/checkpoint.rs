@@ -12,11 +12,8 @@ use sha2::{Digest,Sha256};
 use cel_code_lifetime::CodeImage;
 use celc_mir::nested::{self,Function,Op,Signature};
 use celc_mir::sum_layout::Value;
-use celc_llvm::nested_resume_llvm::{
- self,FRAME_MAGIC,FRAME_HEADER_SIZE,
-};
 use crate::{Cursor,Fault,Machine};
-use crate::native::{NativeFrame,NativeEntrypoint,NativeTask};
+use crate::native::{self as nested_resume_llvm,FRAME_MAGIC,FRAME_HEADER_SIZE,NativeFrame,NativeEntrypoint,NativeTask};
 
 const MIR_MAGIC:&[u8;8]=b"CELMC001";
 const MIR_OWNED_MAGIC:&[u8;8]=b"CELMC002";
@@ -342,8 +339,7 @@ impl NativeFrame{
  )->Result<Self,Fault>{
   nested::verify(function,signatures).map_err(|e|invalid(e.0))?;
   let body=open(NATIVE_MAGIC,packet)?;
-  let emitted=nested_resume_llvm::emit_function(function)
-   .map_err(|e|invalid(e.0))?;
+  let emitted=nested_resume_llvm::native_state_machine(function)?;
   let layout=emitted.layout;
   if body.len()!=layout.size||
      body.len()<FRAME_HEADER_SIZE{

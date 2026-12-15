@@ -95,7 +95,7 @@ function buildWorker(outExe) {
         '-C', 'target-cpu=native',
         '--cfg', 'cel_vm',
     ];
-    for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator', 'celc_llvm']) {
+    for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator']) {
         const files = artifacts
             .filter(x => x.target.name.replaceAll('-', '_') === crate)
             .flatMap(x => x.filenames)
@@ -583,11 +583,11 @@ function evaluateCaseSamples({
 }
 
 function emitIrDigest(exe, outDir, label) {
-    const irFile = path.join(outDir, `ir-${label}.ll`);
-    runCmd(exe, ['emit-library-llvm', irFile], { env: cleanEnv() });
+    const irFile = path.join(outDir, `mir-${label}.txt`);
+    runCmd(exe, ['emit-library-mir', irFile], { env: cleanEnv() });
     const text = fs.readFileSync(irFile, 'utf8');
     const lines = text.split(/\r?\n/);
-    const functions = lines.filter(l => l.startsWith('define ')).length;
+    const functions = lines.filter(l => l.includes('Function {')).length;
     return {
         file: irFile,
         sha256: sha256Text(text),

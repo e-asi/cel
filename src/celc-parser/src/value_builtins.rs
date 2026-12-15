@@ -147,6 +147,10 @@ value_builtins! {
  HashFinal => "std::crypto::hash_final",
  IolistSize => "std::term::iolist_size",
  IolistBytes => "std::term::iolist_to_binary",
+ AtomToString => "std::cel::atom_to_string",
+ StringToAtom => "std::cel::string_to_atom",
+ StringToExistingAtom => "std::cel::string_to_existing_atom",
+ AtomCount => "std::cel::atom_count",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -229,6 +233,9 @@ impl ValueBuiltin{
   Self::JsonAsString=>(vec![ty("Json")],option("String")),
   Self::JsonAsI64=>(vec![ty("Json")],option("i64")),
   Self::JsonAsU64=>(vec![ty("Json")],option("u64")),
+  Self::AtomToString=>(vec![ty("atom")],ty("String")),
+  Self::StringToAtom | Self::StringToExistingAtom=>(vec![ty("String")],result(ty("atom"))),
+  Self::AtomCount=>(vec![],ty("u64")),
   Self::JsonAsBool=>(vec![ty("Json")],option("bool")),
   Self::JsonIsNull=>(vec![ty("Json")],ty("bool")),
   Self::JsonLen=>(vec![ty("Json")],option("u64")),

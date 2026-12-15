@@ -233,7 +233,11 @@ impl Parser<'_> {
                 }
                 i = end + 1;
                 let expr = self.parse_interpolated_expr(expr_src, offset)?;
-                Self::push_interpolation_part(&mut parts,expr,&span)?;
+                let wrapped = Expr::Call {
+                    callee: Box::new(Expr::Variable("to_string".into())),
+                    arguments: vec![expr],
+                };
+                Self::push_interpolation_part(&mut parts,wrapped,&span)?;
                 continue;
             }
             let ch = inner[i..].chars().next().unwrap();
@@ -252,14 +256,8 @@ impl Parser<'_> {
         let concat=|left,right|Expr::Call{
             callee:Box::new(Expr::Variable("str_concat".into())),arguments:vec![left,right],
         };
-        // A one-expression interpolation must still be String-typed;
-        // it must not silently become a numeric value or move its input.
         if parts.len()==1 {
-            let first = parts.into_iter().next().unwrap();
-            if !matches!(&first,Expr::String(_)){
-                return Ok(concat(Expr::String(String::new()),first));
-            }
-            return Ok(first);
+            return Ok(parts.into_iter().next().unwrap());
         }
         // Balanced pairwise reduction keeps AST depth O(log N) while preserving left-to-right order.
         let mut level = parts;
@@ -361,7 +359,7 @@ mod sugar_tests {
         let p=parse(r#"f(x: String): String -> "${x}"."#).unwrap();
         let Item::Function(f)=&p.items[0]else{panic!("expected function")};
         assert!(matches!(f.body.as_slice(),[Statement::Return(Some(Expr::Call{callee,..}))]
-            if matches!(callee.as_ref(),Expr::Variable(name) if name=="str_concat")));
+            if matches!(callee.as_ref(),Expr::Variable(name) if name=="to_string")));
         let ok_source=format!("f(x: String): String -> \"{}\".","${x}".repeat(129));
         assert!(parse(&ok_source).is_ok());
         let large_source=format!("f(x: String): String -> \"{}\".","${x}".repeat(512));

@@ -113,18 +113,3 @@ fn frozen_service_failed_request_releases_shared_roots_and_successful_reply_reta
  let mut config=runtime();config.max_actors=8;config.service.as_mut().unwrap().request_timeout=Duration::from_millis(25);
  let result=evaluate_with_runtime(source,Mode::Program,options(),config).unwrap();assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))));
 }
-
-#[cfg(all(target_os="windows",target_arch="x86_64"))]
-#[test]
-fn frozen_service_native_requests_keep_isolation_and_never_fallback(){
- for (name,source,expected) in [("repeated",REPEATED,Value::U64(40)),("isolation",ISOLATION,Value::Bool(true))]{
-  let directory=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-service-budget-native/{}-{name}",std::process::id()));
-  let mut config=runtime();
-  if name=="isolation"{config.service.as_mut().unwrap().request_timeout=Duration::from_millis(80);}
-  config.native=Some(cel_nested_vm::native_segments::Config::new(directory.clone()));
-  let result=evaluate_with_runtime(source,Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_secs(90)),..options()},config).unwrap();
-  assert_eq!(result.outcome.error,None,"{name}: {:?}",result.outcome);assert_eq!(result.outcome.reply,Some(expected));
-  let usage=std::fs::read_to_string(directory.join("usage.json")).unwrap();
-  assert!(usage.contains("\"fallback\":false"));assert!(!usage.contains("\"executions\":0"));
- }
-}
