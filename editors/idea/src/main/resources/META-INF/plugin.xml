@@ -1,0 +1,27 @@
+<idea-plugin>
+    <id>dev.cel.idea</id>
+    <name>Cel Language Support</name>
+    <vendor email="maintainers@cel-lang.dev" url="https://github.com/e-asi/ucell">Cel Language</vendor>
+    <description><![CDATA[
+        Syntax highlighting (TextMate bundle synced with celc-lexer) and Language Server Protocol
+        integration via LSP4IJ for Cel (.cer / .cel) projects, plus Run/Check/Test actions.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>org.jetbrains.plugins.textmate</depends>
+    <depends>com.redhat.devtools.lsp4ij</depends>
+
+    <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
+        <server id="celLanguageServer"
+                name="Cel Language Server"
+                factoryClass="dev.cel.idea.CelLanguageServerFactory">
+            <description><![CDATA[
+                Runs <code>cel lsp --root $PROJECT_DIR$</code> over stdio for real-time diagnostics,
+                completion, definition, hover, references, rename, signatureHelp, and formatting.
+            ]]></description>
+        </server>
+        <fileNamePatternMapping patterns="*.cer;*.cel"
+                                serverId="celLanguageServer"
+                                languageId="cel"/>
+    </extensions>
+</idea-plugin>

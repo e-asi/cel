@@ -1,15 +1,26 @@
 {
   "name": "cel-lang",
   "displayName": "Cel Language Support",
-  "description": "Syntax highlighting and Language Server (cel lsp) support for Cel (.cer / .cel)",
-  "version": "0.1.0",
+  "description": "Syntax highlighting, Language Server (cel lsp), and CLI commands (Run/Check/Test/Fmt) for Cel (.cer / .cel)",
+  "version": "1.0.0-rc.1",
   "publisher": "cel-lang",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": ["Programming Languages"],
-  "activationEvents": ["onLanguage:cel"],
+  "activationEvents": [
+    "onLanguage:cel",
+    "onCommand:cel.run",
+    "onCommand:cel.check",
+    "onCommand:cel.test",
+    "onCommand:cel.fmt"
+  ],
   "main": "./extension.js",
+  "scripts": {
+    "sync-grammar": "cel grammar --textmate > ../shared/cel.tmLanguage.json",
+    "lint": "node --check ./extension.js",
+    "package": "vsce package --no-dependencies"
+  },
   "contributes": {
     "languages": [
       {
@@ -26,19 +37,42 @@
         "path": "../shared/cel.tmLanguage.json"
       }
     ],
+    "commands": [
+      {
+        "command": "cel.run",
+        "title": "Cel: Run Current File"
+      },
+      {
+        "command": "cel.check",
+        "title": "Cel: Check Project / File"
+      },
+      {
+        "command": "cel.test",
+        "title": "Cel: Run Tests"
+      },
+      {
+        "command": "cel.fmt",
+        "title": "Cel: Format Current File"
+      }
+    ],
     "configuration": {
       "title": "Cel",
       "properties": {
         "cel.lsp.path": {
           "type": "string",
           "default": "cel",
-          "description": "Path to the `cel` executable used to launch `cel lsp`."
+          "description": "Path to the `cel` executable used for `cel lsp` and CLI commands."
         },
         "cel.lsp.extraArgs": {
           "type": "array",
           "items": { "type": "string" },
           "default": [],
           "description": "Additional arguments passed to `cel lsp`."
+        },
+        "cel.backendObservability": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set CEL_BACKEND_OBSERVABILITY=1 when running Cel CLI commands and display the active execution backend in the status bar."
         }
       }
     }

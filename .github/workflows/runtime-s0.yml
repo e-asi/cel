@@ -67,6 +67,7 @@ jobs:
         run: |
           cargo build -p cel --locked
           python3 tests/integration/starters.py --cel target/debug/cel --check-grammar
+          python3 tests/integration/lsp_smoke.py --cel target/debug/cel
 
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
