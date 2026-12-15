@@ -1010,6 +1010,10 @@ impl State{
  }
  fn expr(&mut self,expr:&Expr,locals:&HashMap<String,String>,
   expected:Option<&str>)->Result<Expr>{
+  self.expr_inner(expr,locals,expected,false)
+ }
+ fn expr_inner(&mut self,expr:&Expr,locals:&HashMap<String,String>,
+  expected:Option<&str>,first_arg_rewritten:bool)->Result<Expr>{
    if let Expr::Call{callee,arguments}=expr{
     if let Some((base,name))=field_callee(callee){
      let base=self.expr(base,locals,None)?;
@@ -1022,7 +1026,7 @@ impl State{
         .or_else(||builtin_inherent_target(&receiver,name).map(str::to_owned));
        if let Some(target)=target{
         let arguments=std::iter::once(*base).chain(arguments.iter().cloned()).collect();
-        return self.expr(&Expr::Call{callee:Box::new(Expr::Variable(target)),arguments},locals,expected);
+        return self.expr_inner(&Expr::Call{callee:Box::new(Expr::Variable(target)),arguments},locals,expected,true);
        }
       }
      }
@@ -1342,7 +1346,11 @@ impl State{
        parameters.get(index).and_then(|p|type_name(p).ok())
       )
      };
-     args.push(self.expr(arg,locals,arg_expected.as_deref())?);
+     if index==0&&first_arg_rewritten{
+      args.push(arg.clone());
+     }else{
+      args.push(self.expr(arg,locals,arg_expected.as_deref())?);
+     }
     }
     let rewritten_callee=match callee.as_ref(){
      Expr::Variable(name) if template.is_some()=>

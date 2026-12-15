@@ -209,6 +209,7 @@ pub struct CacheTable {
     evictions: CachePadded<AtomicU64>,
     expirations: CachePadded<AtomicU64>,
     sweep_cursor: CachePadded<std::sync::atomic::AtomicUsize>,
+    reclaiming: CachePadded<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for CacheTable {
@@ -274,6 +275,7 @@ impl CacheTable {
                         evictions: CachePadded(AtomicU64::new(0)),
                         expirations: CachePadded(AtomicU64::new(0)),
                         sweep_cursor: CachePadded(std::sync::atomic::AtomicUsize::new(0)),
+                        reclaiming: CachePadded(std::sync::atomic::AtomicBool::new(false)),
                     };
                 }
             }
@@ -305,6 +307,7 @@ impl CacheTable {
             evictions: CachePadded(AtomicU64::new(0)),
             expirations: CachePadded(AtomicU64::new(0)),
             sweep_cursor: CachePadded(std::sync::atomic::AtomicUsize::new(0)),
+            reclaiming: CachePadded(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -336,6 +339,22 @@ impl CacheTable {
     }
 
     fn reclaim_leases(&self) {
+        if self
+            .reclaiming
+            .0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+            return;
+        }
+        struct ResetReclaim<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ResetReclaim<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetReclaim(&self.reclaiming.0);
         for slot in self.shards.iter() {
             let mut guard = slot.0.lock.write().unwrap_or_else(|e| e.into_inner());
             self.row_quota.flush(&mut guard.row_lease);

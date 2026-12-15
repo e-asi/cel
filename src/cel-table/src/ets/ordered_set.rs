@@ -66,17 +66,35 @@ impl Partition {
     }
 }
 
+#[repr(align(64))]
+struct PaddedAtomicU64(AtomicU64);
+
+impl PaddedAtomicU64 {
+    #[inline(always)]
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+
+impl std::ops::Deref for PaddedAtomicU64 {
+    type Target = AtomicU64;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 pub struct EtsOrderedSet {
     table_id: u64,
-    mutation_epoch: AtomicU64,
     schema: Arc<RowSchema>,
     root: Arc<Partition>,
     has_split: AtomicBool,
     partitions: StripedRwLock<Vec<Arc<Partition>>>,
-    next_version: AtomicU64,
-    total_len: AtomicU64,
-    total_approx_bytes: AtomicU64,
     fix_count: AtomicU32,
+    mutation_epoch: PaddedAtomicU64,
+    next_version: PaddedAtomicU64,
+    total_len: PaddedAtomicU64,
+    total_approx_bytes: PaddedAtomicU64,
 }
 
 impl EtsOrderedSet {
@@ -84,15 +102,15 @@ impl EtsOrderedSet {
         let root = Arc::new(Partition::new(None, None, Vec::new()));
         Self {
             table_id: NEXT_ETS_ORDERED_ID.fetch_add(1, AtomicOrdering::Relaxed),
-            mutation_epoch: AtomicU64::new(0),
             schema,
             partitions: StripedRwLock::new(vec![Arc::clone(&root)]),
             root,
             has_split: AtomicBool::new(false),
-            next_version: AtomicU64::new(1),
-            total_len: AtomicU64::new(0),
-            total_approx_bytes: AtomicU64::new(0),
             fix_count: AtomicU32::new(0),
+            mutation_epoch: PaddedAtomicU64::new(0),
+            next_version: PaddedAtomicU64::new(1),
+            total_len: PaddedAtomicU64::new(0),
+            total_approx_bytes: PaddedAtomicU64::new(0),
         }
     }
 

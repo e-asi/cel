@@ -848,15 +848,22 @@ impl<M: Send + 'static> ActorRef<M> {
         if state.messages.len() >= self.mailbox.capacity {
             return Err(SendError::Full(message));
         }
-        if !state.scheduled {
-            // The worker cannot acquire this mailbox before the sender
-            // publishes the payload: both use this mutex.
-            if !self.scheduler.enqueue(Arc::clone(&self.runner)) {
-                return Err(SendError::RuntimeStopped(message));
-            }
+        let need_schedule = !state.scheduled;
+        if need_schedule {
             state.scheduled = true;
         }
+        let idx = state.messages.len();
         state.messages.push_back(message);
+        drop(state);
+        if need_schedule && !self.scheduler.enqueue(Arc::clone(&self.runner)) {
+            let mut state = lock(&self.mailbox.state);
+            state.scheduled = false;
+            if idx < state.messages.len() {
+                if let Some(msg) = state.messages.remove(idx) {
+                    return Err(SendError::RuntimeStopped(msg));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -882,13 +889,22 @@ impl<M: Send + 'static> ActorRef<M> {
         if messages.len()>self.mailbox.capacity.saturating_sub(state.messages.len()){
             return Err(SendBatchError::Full(messages));
         }
-        if !state.scheduled{
-            if !self.scheduler.enqueue(Arc::clone(&self.runner)){
-                return Err(SendBatchError::RuntimeStopped(messages));
-            }
-            state.scheduled=true;
+        let need_schedule = !state.scheduled;
+        if need_schedule {
+            state.scheduled = true;
         }
+        let start_len = state.messages.len();
+        let count = messages.len();
         state.messages.extend(messages);
+        drop(state);
+        if need_schedule && !self.scheduler.enqueue(Arc::clone(&self.runner)) {
+            let mut state = lock(&self.mailbox.state);
+            state.scheduled = false;
+            if start_len + count <= state.messages.len() {
+                let returned: Vec<M> = state.messages.drain(start_len..start_len + count).collect();
+                return Err(SendBatchError::RuntimeStopped(returned));
+            }
+        }
         Ok(())
     }
 }

@@ -78,7 +78,7 @@ fn expression_as(&mut self,value:&Expr,expected:Option<&Type>)->Result<(Vec<Stat
                 let(mut body,left)=self.place(left)?;let hint=self.hints.ty(&left,None);
                 // Index checks and compound reads happen before RHS effects,
                 // just as in ordinary MIR assignment lowering.
-                let previous=if operator!="="||!matches!(bare(&left),Expr::Variable(_)){Some(self.save(&mut body,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![left.clone()]})?)}else{None};
+                let previous=if operator!="="||place_has_index(&left){Some(self.save(&mut body,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![left.clone()]})?)}else{None};
                 let(mut prelude,right)=self.expression_as(right,hint.as_ref())?;body.append(&mut prelude);
                 let right=self.save_typed(&mut body,right,hint.as_ref())?;
                 let right=if operator!="="{let previous=previous.unwrap();
@@ -98,7 +98,7 @@ fn expression_as(&mut self,value:&Expr,expected:Option<&Type>)->Result<(Vec<Stat
             if places::mutator(name){
                 let Some((receiver,arguments))=arguments.split_first() else{return fail("async mutation receiver is missing");};
                 places::validate(receiver,arguments)?;let(mut body,receiver)=self.place(receiver)?;
-                if !matches!(bare(&receiver),Expr::Variable(_)){self.save(&mut body,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![receiver.clone()]})?;}
+                if place_has_index(&receiver){self.save(&mut body,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![receiver.clone()]})?;}
                 // A local mutation target is a stable lexical slot, not a
                 // copied collection. Do not mutate an invisible snapshot.
                 let hints=self.hints.arguments(name,expected,std::iter::once(receiver.clone()).chain(arguments.iter().cloned()).collect::<Vec<_>>().as_slice());
@@ -254,4 +254,13 @@ mod tests {
         let ast=celc_parser::parse(&source).unwrap();
         crate::owned::lower_program(&ast,"entry").unwrap();
     }
+}
+
+fn place_has_index(expr:&Expr)->bool{
+ match expr{
+  Expr::Index{..}=>true,
+  Expr::Field{base,..}=>place_has_index(base),
+  Expr::Group(inner)|Expr::Typed{expression:inner,..}=>place_has_index(inner),
+  _=>false,
+ }
 }

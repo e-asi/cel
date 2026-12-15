@@ -163,7 +163,7 @@ impl Expansion<'_>{
    Expr::Binary{operator,left,right}=>{
     if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%="){
      places::validate(left,std::slice::from_ref(right.as_ref()))?;let(mut actions,left)=self.place(left)?;let hint=self.hints.ty(&left,None);
-     let previous=if operator!="="||!matches!(bare(&left),Expr::Variable(_)){Some(self.save(&mut actions,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![left.clone()]},hint.as_ref())?)}else{None};
+     let previous=if operator!="="||place_has_index(&left){Some(self.save(&mut actions,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![left.clone()]},hint.as_ref())?)}else{None};
      let(mut next,right)=self.expression(right,hint.as_ref())?;actions.append(&mut next);let right=self.save(&mut actions,right,hint.as_ref())?;
      let right=if operator!="="{Expr::Binary{operator:operator.trim_end_matches('=').into(),left:Box::new(previous.unwrap()),right:Box::new(right)}}else{right};
      return Ok((actions,Expr::Binary{operator:"=".into(),left:Box::new(left),right:Box::new(right)}));
@@ -174,7 +174,7 @@ impl Expansion<'_>{
    Expr::Call{callee,arguments}=>{
     let Expr::Variable(name)=bare(callee)else{return fail("? expressions require named calls");};let hints=self.hints.arguments(name,expected,arguments);let(mut actions,mut values)=(vec![],vec![]);
     for(index,arg)in arguments.iter().enumerate(){let hint=hints.get(index).and_then(Option::as_ref);
-     if index==0&&places::mutator(name){places::validate(arg,&arguments[1..])?;let(mut next,place)=self.place(arg)?;actions.append(&mut next);if !matches!(bare(&place),Expr::Variable(_)){self.save(&mut actions,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![place.clone()]},hint)?;}values.push(place);continue;}
+     if index==0&&places::mutator(name){places::validate(arg,&arguments[1..])?;let(mut next,place)=self.place(arg)?;actions.append(&mut next);if place_has_index(&place){self.save(&mut actions,Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![place.clone()]},hint)?;}values.push(place);continue;}
      let(mut next,value)=self.expression(arg,hint)?;actions.append(&mut next);values.push(self.save(&mut actions,value,hint)?);
     }
     Ok((actions,Expr::Call{callee:callee.clone(),arguments:values}))
@@ -260,4 +260,13 @@ pub(super) fn expand(program:&ast::Program,function:&ast::Function)->Result<ast:
  if function.params.iter().any(|p|p.name.starts_with(TRY_PREFIX))||reserved(&function.body){return fail("? compiler identifiers are reserved");}
  let mut function=function.clone();if function.output.is_some(){if let Some(Statement::Expr(value))=function.body.last(){*function.body.last_mut().unwrap()=Statement::Return(Some(value.clone()));}}
  let mut expansion=Expansion{hints:Hints::new(program,&function),ordinal:0,questions:0};function.body=expansion.body(&function.body)?;Ok(function)
+}
+
+fn place_has_index(expr:&Expr)->bool{
+ match expr{
+  Expr::Index{..}=>true,
+  Expr::Field{base,..}=>place_has_index(base),
+  Expr::Group(inner)|Expr::Typed{expression:inner,..}=>place_has_index(inner),
+  _=>false,
+ }
 }

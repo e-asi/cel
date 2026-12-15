@@ -101,9 +101,11 @@ struct Shared{
  observer_queues:OnceLock<Vec<Stealer<Job>>>,
  observer_clocks:OnceLock<Vec<observer_clock::Clock>>,
  // 256-bit bitmask of non-empty external shards (race-free Dekker double-check).
- external_nonempty:[AtomicU64;4],
+ external_nonempty:CachePadded<[AtomicU64;4]>,
  // Rotating cursor for unpreferred idle wakeups so worker 0 is not always targeted.
- wake_cursor:AtomicUsize,
+ wake_cursor:CachePadded<AtomicUsize>,
+ // Exact upper-bound count of parked/parking workers (incremented before idle bit set).
+ parked_count:CachePadded<AtomicUsize>,
  // One bit per worker between its last ready-queue check and parking.
  idle:CachePadded<Vec<AtomicUsize>>,
 }
@@ -117,7 +119,7 @@ impl Shared{
   // Dekker fence: prevent StoreLoad reordering of `injector.push` past the
   // bitmask check so a concurrent `clear_external_if_empty` cannot lose a bit.
   std::sync::atomic::fence(Ordering::SeqCst);
-  let word=&self.external_nonempty[shard_idx>>6];
+  let word=&self.external_nonempty.0[shard_idx>>6];
   let bit=1u64<<(shard_idx&63);
   if (word.load(Ordering::SeqCst)&bit)==0{
    word.fetch_or(bit,Ordering::SeqCst);
@@ -125,7 +127,7 @@ impl Shared{
  }
  #[inline]
  fn clear_external_if_empty(&self,shard_idx:usize){
-  let word=&self.external_nonempty[shard_idx>>6];
+  let word=&self.external_nonempty.0[shard_idx>>6];
   let bit=1u64<<(shard_idx&63);
   if (word.load(Ordering::Relaxed)&bit)!=0{
    word.fetch_and(!bit,Ordering::SeqCst);
@@ -136,14 +138,16 @@ impl Shared{
  }
  #[inline]
  fn has_external_work(&self)->bool{
-  self.external_nonempty.iter().any(|w|w.load(Ordering::SeqCst)!=0)
+  self.external_nonempty.0.iter().any(|w|w.load(Ordering::SeqCst)!=0)
  }
  fn wake_idle(&self)->bool{
+  if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
   let n=self.threads.get().map_or(1,|t|t.len().max(1));
-  let start=self.wake_cursor.fetch_add(1,Ordering::Relaxed)%n;
+  let start=self.wake_cursor.0.fetch_add(1,Ordering::Relaxed)%n;
   self.wake_idle_preferred(start)
  }
  fn wake_idle_preferred(&self,preferred:usize)->bool{
+  if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
   let Some(threads)=self.threads.get() else{return false};
   let bits_per_word=usize::BITS as usize;
   // Fast path: wake the worker owning `preferred` first for cache affinity.
@@ -154,7 +158,7 @@ impl Shared{
    let mut bits=word.load(Ordering::SeqCst);
    while (bits&mask)!=0{
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{threads[preferred].unpark();return true;}
+     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[preferred].unpark();return true;}
      Err(now)=>bits=now,
     }
    }
@@ -170,7 +174,7 @@ impl Shared{
     let bit=bits.trailing_zeros() as usize;
     let mask=1usize<<bit;
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{threads[group*bits_per_word+bit].unpark();return true;}
+     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[group*bits_per_word+bit].unpark();return true;}
      Err(now)=>bits=now,
     }
    }
@@ -243,6 +247,28 @@ impl SchedulerHandle{
  /// On rejection the caller retains every runnable and can retry the notification.
  pub fn enqueue_batch(&self, jobs: &mut Vec<Arc<dyn Runnable>>) -> bool {
   if jobs.is_empty() { return true; }
+  let shared_id = Arc::as_ptr(&self.shared) as usize;
+  let local_ptr = ACTIVE_WORKER
+   .try_with(|cell| cell.get().and_then(|(id, ptr)| (id == shared_id).then_some(ptr)))
+   .ok()
+   .flatten();
+  if let Some(ptr) = local_ptr {
+   if self.shared.is_stopped() { return false; }
+   let count = jobs.len();
+   for job in jobs.drain(..) {
+    // SAFETY: `ptr` is valid for the duration of `task.run` on this worker thread.
+    unsafe { (*ptr).push(job); }
+   }
+   let workers = self.shared.threads.get().map_or(0, |t| t.len());
+   if workers > 1 {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let wake = workers.min(count);
+    for _ in 0..wake {
+     if !self.shared.wake_idle() { break; }
+    }
+   }
+   return true;
+  }
   if self.shared.stopped.load(Ordering::Relaxed) { return false; }
   let shard_idx = external_shard_index(self.shared.ext_mask);
   let shard = &self.shared.external[shard_idx];
@@ -286,8 +312,9 @@ impl Scheduler{
    ext_mask:ext_shards-1,
    stopped:AtomicBool::new(false),
    threads:OnceLock::new(),observer_clocks:OnceLock::new(),observer_queues:OnceLock::new(),
-   external_nonempty:[AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0)],
-   wake_cursor:AtomicUsize::new(0),
+   external_nonempty:CachePadded([AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0)]),
+   wake_cursor:CachePadded(AtomicUsize::new(0)),
+   parked_count:CachePadded(AtomicUsize::new(0)),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
   });
   let mut locals=Vec::with_capacity(worker_count);
@@ -369,17 +396,22 @@ fn try_steal_outcome(
  // external injector. Keep local FIFO throughput, but bound consecutive local slices.
  let ext_len=shared.external.len();
  let home_ext=current&shared.ext_mask;
- if poll_external && shared.has_external_work(){
-  for offset in 0..ext_len{
-   let shard_idx=(home_ext+offset)&shared.ext_mask;
-   if (shared.external_nonempty[shard_idx>>6].load(Ordering::SeqCst)&(1u64<<(shard_idx&63)))==0{
-    continue;
+ if poll_external{
+  let start_word=(home_ext>>6)&3;
+  for w_off in 0..4{
+   let w=(start_word+w_off)&3;
+   let mut bits=shared.external_nonempty.0[w].load(Ordering::SeqCst);
+   while bits!=0{
+    let tz=bits.trailing_zeros() as usize;
+    bits&=bits-1;
+    let shard_idx=(w<<6)|tz;
+    if shard_idx>=ext_len{break;}
+    for _ in 0..3{match shared.external[shard_idx].injector.steal_batch_and_pop(local){
+     Steal::Success(task)=>return StealOutcome::Job(task),
+     Steal::Retry=>continue,
+     Steal::Empty=>{shared.clear_external_if_empty(shard_idx);break;}
+    }}
    }
-   for _ in 0..3{match shared.external[shard_idx].injector.steal_batch_and_pop(local){
-    Steal::Success(task)=>return StealOutcome::Job(task),
-    Steal::Retry=>continue,
-    Steal::Empty=>{shared.clear_external_if_empty(shard_idx);break;}
-   }}
   }
  }
  // When every worker has a continuously runnable task, waiting until the
@@ -395,16 +427,21 @@ fn try_steal_outcome(
  let mut last_contested=false;
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
-  if shared.has_external_work(){
-   for offset in 0..ext_len{
-    let shard_idx=(home_ext+round+offset)&shared.ext_mask;
-    if (shared.external_nonempty[shard_idx>>6].load(Ordering::SeqCst)&(1u64<<(shard_idx&63)))==0{
-     continue;
-    }
-    match shared.external[shard_idx].injector.steal_batch_and_pop(local){
-     Steal::Success(task)=>return StealOutcome::Job(task),
-     Steal::Retry=>contested=true,
-     Steal::Empty=>shared.clear_external_if_empty(shard_idx),
+  {
+   let start_word=((home_ext+round)>>6)&3;
+   for w_off in 0..4{
+    let w=(start_word+w_off)&3;
+    let mut bits=shared.external_nonempty.0[w].load(Ordering::SeqCst);
+    while bits!=0{
+     let tz=bits.trailing_zeros() as usize;
+     bits&=bits-1;
+     let shard_idx=(w<<6)|tz;
+     if shard_idx>=ext_len{break;}
+     match shared.external[shard_idx].injector.steal_batch_and_pop(local){
+      Steal::Success(task)=>return StealOutcome::Job(task),
+      Steal::Retry=>contested=true,
+      Steal::Empty=>shared.clear_external_if_empty(shard_idx),
+     }
     }
    }
   }
@@ -464,13 +501,14 @@ fn worker_loop(
     }
     ran_last=false;
    }
+   shared.parked_count.0.fetch_add(1,Ordering::SeqCst);
    idle.fetch_or(bit,Ordering::SeqCst);
    // A producer may have published work before it saw our idle bit.
    // Recheck after registering. An unpark during this check leaves a token.
    let next=match try_steal_outcome(index,&local,&peers,&shared,true,None){
     StealOutcome::Job(job)=>Some(job),
     StealOutcome::Contested=>{
-     if (idle.load(Ordering::Relaxed)&bit)!=0{idle.fetch_and(!bit,Ordering::SeqCst);}
+     if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
      thread::yield_now();
      return None;
     }
@@ -479,7 +517,7 @@ fn worker_loop(
      None
     }
    };
-   if (idle.load(Ordering::Relaxed)&bit)!=0{idle.fetch_and(!bit,Ordering::SeqCst);}
+   if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
    next
   });
   if let Some(task)=task{
