@@ -247,7 +247,7 @@ impl IocpWriter{
             return Err((io::Error::other("IOCP transport stopped"),stream));
         }
         if state.sockets.len()>=self.max_sockets{
-            return Err((io::Error::other("IOCP socket capacity exhausted"),stream));
+            return Err((io::Error::new(io::ErrorKind::WouldBlock,"IOCP socket capacity exhausted"),stream));
         }
         let id=SocketId(state.next_socket);
         let next=match state.next_socket.checked_add(1){

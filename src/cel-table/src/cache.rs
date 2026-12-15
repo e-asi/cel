@@ -338,15 +338,26 @@ impl CacheTable {
         self.hash_and_shard(key).1
     }
 
-    fn reclaim_leases(&self) {
+    fn reclaim_leases(&self) -> bool {
         if self
             .reclaiming
             .0
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
-            std::thread::yield_now();
-            return;
+            // Wait with bounded backoff for the in-progress reclaim to finish
+            // flushing leases before the caller retries quota acquisition.
+            for spin in 0..256u32 {
+                if !self.reclaiming.0.load(Ordering::Acquire) {
+                    return true;
+                }
+                if spin < 32 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            return !self.reclaiming.0.load(Ordering::Acquire);
         }
         struct ResetReclaim<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for ResetReclaim<'_> {
@@ -360,6 +371,7 @@ impl CacheTable {
             self.row_quota.flush(&mut guard.row_lease);
             self.byte_quota.flush(&mut guard.byte_lease);
         }
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -654,8 +666,9 @@ impl CacheTable {
             drop(guard);
             dropped.clear();
             if need_reclaim {
-                self.reclaim_leases();
-                reclaimed = true;
+                if self.reclaim_leases() {
+                    reclaimed = true;
+                }
                 continue;
             }
             // Release the target lock before taking another shard. The target

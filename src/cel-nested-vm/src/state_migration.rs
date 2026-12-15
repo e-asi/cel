@@ -152,7 +152,7 @@ impl Migration {
             return Err(invalid("Actor state migration cannot observe runtime state or call an unknown host operation"));
         }
         let program = eval::Program::new(functions).map_err(|error| invalid(error.to_string()))?;
-        program.prepare_jit(ENTRY).map_err(|error| invalid(error.to_string()))?;
+        program.prepare_all(ENTRY).map_err(|error| invalid(error.to_string()))?;
         Ok(Self::Explicit(program))
     }
 

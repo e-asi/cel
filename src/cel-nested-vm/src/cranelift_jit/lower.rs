@@ -4069,7 +4069,7 @@ fn find_elided_clones(
         }
     }
 
-    let readonly_cache = std::cell::RefCell::new(std::collections::HashMap::<(String, usize), bool>::new());
+    let readonly_cache = std::cell::RefCell::new(std::collections::HashMap::<(usize, usize), bool>::new());
     let op_is_readonly_on = |op: &Op, set: &std::collections::HashSet<Reg>| -> bool {
         match op {
             Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => true,
@@ -4087,15 +4087,16 @@ fn find_elided_clones(
                 {
                     true
                 } else if let Some(callee) = functions.get(name.as_str()) {
+                    let callee_key = (*callee as *const Function) as usize;
                     args.iter().enumerate().all(|(idx, a)| {
                         if !set.contains(a) {
                             return true;
                         }
-                        if let Some(&cached) = readonly_cache.borrow().get(&(name.clone(), idx)) {
+                        if let Some(&cached) = readonly_cache.borrow().get(&(callee_key, idx)) {
                             return cached;
                         }
                         let ro = is_readonly_param(callee, idx);
-                        readonly_cache.borrow_mut().insert((name.clone(), idx), ro);
+                        readonly_cache.borrow_mut().insert((callee_key, idx), ro);
                         ro
                     })
                 } else {

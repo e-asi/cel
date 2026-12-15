@@ -215,35 +215,64 @@ compose_query(params: Vec<{String, String}>): String ->
         Err(_) -> ""
     end.
 
-dissect_segment(seg: String): Result<{String, String}, String> ->
-    case str:find(clone(seg), "=") of
-        Some(eq_pos) -> {
-            k = percent_decode(str:slice(clone(seg), 0, eq_pos))?;
-            v = percent_decode(str:slice(seg, eq_pos + 1, str:len(clone(seg))))?;
-            Ok({k, v})
-        };
-        None -> {
-            k = percent_decode(seg)?;
-            Ok({k, ""})
-        }
-    end.
+percent_decode_binary(bytes: Binary): Result<String, String> ->
+    n = len(bytes),
+    out = binary:new(),
+    i: u64 = 0,
+    while i < n {
+        b = bytes[i];
+        if b == 37 -> begin
+            if i + 2 >= n -> return Err("truncated percent escape"); end
+            h1 = from_hex_byte(bytes[i + 1]);
+            h2 = from_hex_byte(bytes[i + 2]);
+            case h1 of
+                Some(v1) ->
+                    case h2 of
+                        Some(v2) -> {
+                            binary:push(out, v1 * 16 + v2);
+                            i += 3;
+                        };
+                        None -> { return Err("invalid percent escape"); }
+                    end;
+                None -> { return Err("invalid percent escape"); }
+            end
+        end; _ -> begin
+            binary:push(out, b);
+            i += 1;
+        end end
+    },
+    std::text::decode_utf8(out).
 
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->
     out: Vec<{String, String}> = vec:new(),
     if str:is_empty(clone(query)) -> return Ok(out); end,
-    bytes = std::text::encode_utf8(clone(query)),
+    bytes = std::text::encode_utf8(query),
     n = len(bytes),
-    seg_start: u64 = 0,
+    kbuf = binary:new(),
+    vbuf = binary:new(),
+    in_val = false,
     i: u64 = 0,
     while i <= n {
         is_end = i == n;
         if not is_end -> is_end = bytes[i] == 38 end
-        if is_end ->
-            pair = dissect_segment(str:slice(clone(query), seg_start, i))?,
-            vec:push(out, pair),
-            seg_start = i + 1
-        end
+        if is_end -> begin
+            k = percent_decode_binary(kbuf)?;
+            v = if in_val -> percent_decode_binary(vbuf)?; _ -> "" end;
+            vec:push(out, {k, v});
+            kbuf = binary:new();
+            vbuf = binary:new();
+            in_val = false;
+        end; _ -> begin
+            b = bytes[i];
+            if not in_val andalso b == 61 ->
+                in_val = true
+            ; in_val ->
+                binary:push(vbuf, b)
+            ; _ ->
+                binary:push(kbuf, b)
+            end
+        end end
         i += 1;
     },
     Ok(out).

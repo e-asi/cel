@@ -837,15 +837,16 @@ impl ServerState {
         uris.sort();
         for uri in uris {
             let src = &self.documents[uri];
-            let line_index = LineIndex::new(src);
+            let mut line_index: Option<LineIndex> = None;
             for decl in scan_declarations(src) {
                 if query.is_empty() || decl.name.to_lowercase().contains(&query) {
+                    let idx = line_index.get_or_insert_with(|| LineIndex::new(src));
                     out.push(json!({
                         "name": decl.name,
                         "kind": decl.kind,
                         "location": json!({
                             "uri": uri,
-                            "range": line_index.span_to_range(src, decl.start_offset, decl.end_offset)
+                            "range": idx.span_to_range(src, decl.start_offset, decl.end_offset)
                         })
                     }));
                 }

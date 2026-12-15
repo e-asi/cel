@@ -22,7 +22,7 @@ RAW_STD_CALL_RE = re.compile(r"\bstd::[a-zA-Z_]")
 def resolve_cel_bin(explicit: str | None) -> str:
     if explicit:
         return explicit
-    for candidate in ("target/release/cel", "target/debug/cel"):
+    for candidate in ("target/release/cel.exe", "target/release/cel", "target/debug/cel.exe", "target/debug/cel"):
         if Path(candidate).is_file():
             return str(Path(candidate).resolve())
     return "cel"
@@ -100,13 +100,14 @@ def main() -> int:
         print(f"PASS starter {starter.name}: check=ok, test={passed} ({data.get('durationMs', 0)} ms), {ver_line}")
 
     if args.check_grammar:
-        tm_path = Path("editors/shared/cel.tmLanguage.json")
         proc = subprocess.run([cel, "grammar", "--textmate"], capture_output=True, text=True)
-        if proc.returncode != 0 or not tm_path.is_file() or tm_path.read_text(encoding="utf-8") != proc.stdout:
-            print("FAIL: editors/shared/cel.tmLanguage.json is out of sync with `cel grammar --textmate`", file=sys.stderr)
+        tm_paths = (Path("editors/shared/cel.tmLanguage.json"), Path("editors/vscode/syntaxes/cel.tmLanguage.json"))
+        bad = [str(p) for p in tm_paths if not p.is_file() or p.read_text(encoding="utf-8") != proc.stdout]
+        if proc.returncode != 0 or bad:
+            print(f"FAIL: {', '.join(bad) or 'cel grammar'} is out of sync with `cel grammar --textmate`", file=sys.stderr)
             failures += 1
         else:
-            print("PASS grammar sync: editors/shared/cel.tmLanguage.json matches celc-lexer")
+            print("PASS grammar sync: editors/shared and editors/vscode/syntaxes match celc-lexer")
 
     print(f"SUMMARY: {len(starters) - failures}/{len(starters)} starters passed all 4 gates")
     return 0 if failures == 0 else 1

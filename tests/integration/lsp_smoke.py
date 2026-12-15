@@ -24,7 +24,7 @@ from pathlib import Path
 def resolve_cel_bin(explicit: str | None) -> str:
     if explicit:
         return explicit
-    for candidate in ("target/release/cel", "target/debug/cel"):
+    for candidate in ("target/release/cel.exe", "target/release/cel", "target/debug/cel.exe", "target/debug/cel"):
         if Path(candidate).is_file():
             return str(Path(candidate).resolve())
     return "cel"

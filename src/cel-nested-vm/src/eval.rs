@@ -386,6 +386,12 @@ impl Program{
  pub fn prepare_jit(&self,entry:&str)->Result<(),Error>{
   self.jit_entry(entry).map(|_|())
  }
+ /// Eagerly validate both the native JIT image and the cooperative/resumable
+ /// fallback image (used by `cel check` and state migration preflight).
+ pub fn prepare_all(&self,entry:&str)->Result<(),Error>{
+  self.jit_entry(entry)?;
+  self.prepare_resumable(entry)
+ }
  fn jit_entry(&self,entry:&str)->Result<Option<&crate::cranelift_jit::CompiledProgram>,Error>{
   use crate::cranelift_jit::CompileFailure;
   match self.cranelift_program(entry){

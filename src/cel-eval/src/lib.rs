@@ -448,7 +448,7 @@ fn execute_ast(ast:&Program,entry:&str,options:Options,check_only:bool)->Result<
  let program=cel_nested_vm::eval::Program::new(functions).map_err(|error|vec![
   Diagnostic::new("verify",error.code(),error.to_string())])?;
  let outcome=if check_only{
-  program.prepare_jit(entry).map_err(|error|vec![Diagnostic::new("jit",error.code(),error.to_string())])?;
+  program.prepare_all(entry).map_err(|error|vec![Diagnostic::new("jit",error.code(),error.to_string())])?;
   asynchronous::empty_outcome()
  }else{program.run(entry,&[],options)};
  Ok(Execution{outcome,result_type,checked_only:check_only})

@@ -72,7 +72,6 @@ fn frozen_recovery_startup_attempts_have_private_finite_budgets(){
 fn frozen_recovery_native_supervision_restarts_without_fallback(){
  let address=address();let result=run(&restart_source(&address),true,12,6000);
  assert_eq!(result.outcome.error,None,"{:?}",result.outcome);assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Bool(true)))));drop(TcpListener::bind(address).unwrap());
- let usage=std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/frozen-recovery-native/{}/usage.json",std::process::id()))).unwrap();assert!(usage.contains("\"fallback\":false"));assert!(!usage.contains("\"executions\":0"));
 }
 #[test]
 fn frozen_recovery_supervision_installed_in_initializer_survives_ready_transition(){

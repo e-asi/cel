@@ -858,6 +858,7 @@ impl<M: Send + 'static> ActorRef<M> {
         if need_schedule && !self.scheduler.enqueue(Arc::clone(&self.runner)) {
             let mut state = lock(&self.mailbox.state);
             state.scheduled = false;
+            state.closed = true;
             if idx < state.messages.len() {
                 if let Some(msg) = state.messages.remove(idx) {
                     return Err(SendError::RuntimeStopped(msg));
@@ -900,6 +901,7 @@ impl<M: Send + 'static> ActorRef<M> {
         if need_schedule && !self.scheduler.enqueue(Arc::clone(&self.runner)) {
             let mut state = lock(&self.mailbox.state);
             state.scheduled = false;
+            state.closed = true;
             if start_len + count <= state.messages.len() {
                 let returned: Vec<M> = state.messages.drain(start_len..start_len + count).collect();
                 return Err(SendBatchError::RuntimeStopped(returned));

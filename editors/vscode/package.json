@@ -17,9 +17,9 @@
   ],
   "main": "./extension.js",
   "scripts": {
-    "sync-grammar": "cel grammar --textmate > ../shared/cel.tmLanguage.json",
+    "sync-grammar": "cel grammar --textmate > ../shared/cel.tmLanguage.json && cp ../shared/cel.tmLanguage.json ./syntaxes/cel.tmLanguage.json && cp ../shared/language-configuration.json ./syntaxes/language-configuration.json",
     "lint": "node --check ./extension.js",
-    "package": "vsce package --no-dependencies"
+    "package": "cp ../shared/cel.tmLanguage.json ./syntaxes/cel.tmLanguage.json && cp ../shared/language-configuration.json ./syntaxes/language-configuration.json && vsce package --no-dependencies"
   },
   "contributes": {
     "languages": [
@@ -27,14 +27,14 @@
         "id": "cel",
         "aliases": ["Cel", "cel", "cer"],
         "extensions": [".cer", ".cel"],
-        "configuration": "../shared/language-configuration.json"
+        "configuration": "./syntaxes/language-configuration.json"
       }
     ],
     "grammars": [
       {
         "language": "cel",
         "scopeName": "source.cel",
-        "path": "../shared/cel.tmLanguage.json"
+        "path": "./syntaxes/cel.tmLanguage.json"
       }
     ],
     "commands": [

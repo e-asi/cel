@@ -132,8 +132,60 @@ impl<T> std::ops::Deref for StripedReadGuard<'_, T> {
 }
 
 thread_local! {
-    static ACTIVE_STRIPED_READ_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static ACTIVE_STRIPED_READ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ACTIVE_STRIPED_READS: std::cell::Cell<[(usize, u32); 8]> = const { std::cell::Cell::new([(0, 0); 8]) };
+}
+
+#[inline(always)]
+fn striped_read_enter_if_reentrant(ptr: usize) -> bool {
+    ACTIVE_STRIPED_READS.with(|cell| {
+        let mut slots = cell.get();
+        for entry in &mut slots {
+            if entry.0 == ptr && entry.1 > 0 {
+                entry.1 = entry.1.saturating_add(1);
+                cell.set(slots);
+                return true;
+            }
+        }
+        false
+    })
+}
+
+#[inline(always)]
+fn striped_read_record_enter(ptr: usize) {
+    ACTIVE_STRIPED_READS.with(|cell| {
+        let mut slots = cell.get();
+        for entry in &mut slots {
+            if entry.0 == ptr {
+                entry.1 = entry.1.saturating_add(1);
+                cell.set(slots);
+                return;
+            }
+        }
+        for entry in &mut slots {
+            if entry.0 == 0 {
+                *entry = (ptr, 1);
+                cell.set(slots);
+                return;
+            }
+        }
+    });
+}
+
+#[inline(always)]
+fn striped_read_record_exit(ptr: usize) {
+    ACTIVE_STRIPED_READS.with(|cell| {
+        let mut slots = cell.get();
+        for entry in &mut slots {
+            if entry.0 == ptr && entry.1 > 0 {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    entry.0 = 0;
+                }
+                cell.set(slots);
+                return;
+            }
+        }
+    });
 }
 
 impl<T> Drop for StripedReadGuard<'_, T> {
@@ -141,19 +193,7 @@ impl<T> Drop for StripedReadGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
         let ptr = self.lock as *const StripedRwLock<T> as usize;
-        ACTIVE_STRIPED_READ_DEPTH.with(|d| {
-            let cur = d.get();
-            if cur > 0 {
-                ACTIVE_STRIPED_READ_PTR.with(|p| {
-                    if p.get() == ptr {
-                        d.set(cur - 1);
-                        if cur == 1 {
-                            p.set(0);
-                        }
-                    }
-                });
-            }
-        });
+        striped_read_record_exit(ptr);
     }
 }
 
@@ -198,11 +238,8 @@ impl<T> StripedRwLock<T> {
     pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
         let slot = thread_stripe();
         let self_ptr = self as *const Self as usize;
-        let is_reentrant = ACTIVE_STRIPED_READ_PTR.with(|p| p.get() == self_ptr)
-            && ACTIVE_STRIPED_READ_DEPTH.with(|d| d.get() > 0);
-        if is_reentrant {
+        if striped_read_enter_if_reentrant(self_ptr) {
             self.readers[slot].0.fetch_add(1, Ordering::Relaxed);
-            ACTIVE_STRIPED_READ_DEPTH.with(|d| d.set(d.get() + 1));
             return StripedReadGuard { lock: self, slot };
         }
         let mut spins = 0u32;
@@ -219,12 +256,7 @@ impl<T> StripedRwLock<T> {
             }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
             if !self.writer.load(Ordering::SeqCst) {
-                ACTIVE_STRIPED_READ_PTR.with(|p| {
-                    if p.get() == 0 {
-                        p.set(self_ptr);
-                        ACTIVE_STRIPED_READ_DEPTH.with(|d| d.set(1));
-                    }
-                });
+                striped_read_record_enter(self_ptr);
                 return StripedReadGuard { lock: self, slot };
             }
             self.readers[slot].0.fetch_sub(1, Ordering::Release);

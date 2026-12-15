@@ -80,8 +80,7 @@ global_level(): u64 ->
         end
     end.
 
-/// 格式化单行结构化 JSON 日志：`{"level":"...","tag":"...","msg":"...","fields":{...}}`。
-format_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String ->
+build_json_obj(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): Map<String, Json> ->
     fmap: Map<String, Json> = map:new(),
     n = len(fields),
     i: u64 = 0,
@@ -95,24 +94,16 @@ format_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>)
     map:put(obj, "tag", json:str(tag)),
     map:put(obj, "msg", json:str(msg)),
     if len(fmap) > 0 -> map:put(obj, "fields", json:object(fmap)) end,
-    json:stringify(json:object(obj)).
+    obj.
+
+/// 格式化单行结构化 JSON 日志：`{"level":"...","tag":"...","msg":"...","fields":{...}}`。
+format_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String ->
+    json:stringify(json:object(build_json_obj(level, tag, msg, fields))).
 
 /// 按全局阈值输出单行 JSON 日志（若 `level < global_level()` 则静默返回 `false`）。
 log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): bool ->
     if level < global_level() -> return false; end,
-    fmap: Map<String, Json> = map:new(),
-    n = len(fields),
-    i: u64 = 0,
-    while i < n {
-        {k, v} = clone(fields[i]);
-        map:put(fmap, k, json:str(v));
-        i += 1
-    },
-    obj: Map<String, Json> = map:new(),
-    map:put(obj, "level", json:str(level_name(level))),
-    map:put(obj, "tag", json:str(tag)),
-    map:put(obj, "msg", json:str(msg)),
-    if len(fmap) > 0 -> map:put(obj, "fields", json:object(fmap)) end,
+    obj = build_json_obj(level, tag, msg, fields),
     case get_process_metadata() of
         Ok(meta) -> { if (json:size(clone(meta)) ?? 0) > 0 -> begin map:put(obj, "meta", meta); end end };
         Err(_) -> {}
