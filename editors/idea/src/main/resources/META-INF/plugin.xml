@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>dev.cel.idea</id>
     <name>Cel Language Support</name>
-    <vendor email="maintainers@cel-lang.dev" url="https://github.com/e-asi/ucell">Cel Language</vendor>
+    <vendor email="maintainers@cel-lang.dev" url="https://github.com/e-asi/cel">Cel Language</vendor>
     <description><![CDATA[
         Syntax highlighting (TextMate bundle synced with celc-lexer) and Language Server Protocol
         integration via LSP4IJ for Cel (.cer / .cel) projects, plus Run/Check/Test actions.

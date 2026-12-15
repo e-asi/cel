@@ -56,7 +56,7 @@ const sources = {
 const keys = new Map(Object.entries(sources).map(([key, filename]) => [filename, key]));
 const sectionLinks = [];
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-const repository = 'https://github.com/e-asi/ucell';
+const repository = 'https://github.com/e-asi/cel';
 const repoLink = (filename, kind = 'blob') => repository + '/' + kind + '/' + revision + '/' +
   filename.split('/').map(encodeURIComponent).join('/');
 

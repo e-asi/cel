@@ -34,7 +34,7 @@
   const apiHelpRequests = new Map<string, Promise<Record<string,ApiHelp>>>();
   let navigationVersion = 0;
 
-  const repo = "https://github.com/e-asi/ucell";
+  const repo = "https://github.com/e-asi/cel";
   const shell = document.getElementById("site-shell")!;
   const page = document.getElementById("page")!;
   const header = document.getElementById("site-header")!;
@@ -667,7 +667,7 @@ main(): i64 ->
     const title = t("快速开始","Get started");
     const steps = [
       ["run",t("运行第一个函数","Run your first function"),para("打开示例并运行。把延迟从 250 改成 300，返回值会从 1250 变成 1300。","Open the example and run it. Change the delay from 250 to 300 to change the result from 1250 to 1300.")+codeCard("deadline")],
-      ["build",t("在本机构建工具链","Build the local toolchain"),para("先准备 Rust 和系统链接器。Windows 使用 MSVC 工具链。执行下列命令后，可在 target/debug 找到 cel 可执行文件。","Install Rust and a system linker. On Windows, use the MSVC toolchain. These commands build the cel executable in target/debug.")+cmd("git clone --branch opt/actor-runtime-performance-20261129 https://github.com/e-asi/ucell.git\ncd ucell\ncargo build --locked -p cel -p cel-noded")],
+      ["build",t("在本机构建工具链","Build the local toolchain"),para("先准备 Rust 和系统链接器。Windows 使用 MSVC 工具链。执行下列命令后，可在 target/debug 找到 cel 可执行文件。","Install Rust and a system linker. On Windows, use the MSVC toolchain. These commands build the cel executable in target/debug.")+cmd("git clone https://github.com/e-asi/cel.git\ncd cel\ncargo build --locked -p cel -p cel-noded")],
       ["project",t("创建一个工程","Create a project"),para("把 target/debug 加入 PATH，或使用 cel 的完整路径。执行以下命令会创建工程、检查源码并运行入口模块。","Add target/debug to PATH or use the full path to cel. These commands create a project, check its source, and run its entry module.")+cmd("cel --version\ncel new my_app\ncel check my_app\ncel run-project my_app main --json")]
     ];
     page.innerHTML = `<div class="site-wrap sub-wrap">${crumbs(title)}${pageHead(title,t("从浏览器里的第一个函数，到可以在本机检查和运行的 Cel 项目。","Go from your first function in the browser to a Cel project you can check and run locally."))}
