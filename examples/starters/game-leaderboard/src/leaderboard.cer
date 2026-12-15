@@ -1,21 +1,71 @@
-//! 游戏实时排行榜模板：基于 `std/zset_table`（O(log N) 增删改与 Top-N 区间查询）。
+//! 游戏实时排行榜模板：`std/zset_table`（O(log N) 实时榜）+ `std/cache_table`（Top-N 热点缓存）+ `std/dets`（磁盘快照落盘）。
 module leaderboard.
 import zset_table;
-export [main/0, run_leaderboard_demo/0].
+import cache_table;
+import dets;
+import term;
+import binary;
+import time;
+import os;
+export [main/0, run_leaderboard_demo/0, run_snapshot_and_bench/1].
 
 /// 写入玩家分数、增量更新并查询冠军排名与 Top-3 数量，返回 `{alice_rank, top_count}`。
 run_leaderboard_demo(): Result<{u64, u64}, String> ->
     tbl = zset_table:new(10000, 4194304)?,
+    cache = cache_table:new(128, 65536)?,
     _a = zset_table:zadd(tbl, <<"alice">>, 1200.0)?,
     _b = zset_table:zadd(tbl, <<"bob">>, 1500.0)?,
     _c = zset_table:zadd(tbl, <<"carol">>, 980.0)?,
     _inc = zset_table:zincrby(tbl, <<"alice">>, 450.0)?,
     top3 = zset_table:zrevrange(tbl, 0, 2)?,
+    _ = cache_table:put_ex(cache, <<"top1">>, <<"alice:1650">>, 5000)?,
+    cached = cache_table:get(cache, <<"top1">>) ?,
     rank_opt = zset_table:zrevrank(tbl, <<"alice">>) ?,
-    _closed = zset_table:close(tbl)?,
-    case rank_opt of
-        Some(rank) -> Ok({rank, len(top3)});
-        None -> Err("alice_missing")
+    _ = cache_table:close(cache)?,
+    _ = zset_table:close(tbl)?,
+    case {rank_opt, cached} of
+        {Some(rank), Some(_)} -> Ok({rank, len(top3)});
+        _ -> Err("leaderboard_or_cache_missing")
     end.
 
-main(): Result<{u64, u64}, String> -> run_leaderboard_demo().
+/// 批量写入 200 名玩家、测 Top-10 查询、将 Top-1 快照写入 `dets` 并重新读回校验。
+run_snapshot_and_bench(snapshot_file: String): Result<String, String> ->
+    tbl = zset_table:new(2048, 2097152)?,
+    t0 = time:monotonic_ms(),
+    i: u64 = 0,
+    while i < 200 {
+        key = binary:from_utf8("p_${i}");
+        score: f64 = if i == 199 -> 9999.0; _ -> 100.0 end;
+        _ = zset_table:zadd(tbl, key, score)?;
+        i += 1;
+    },
+    top10 = zset_table:zrevrange(tbl, 0, 9)?,
+    elapsed_ms = time:monotonic_ms() - t0,
+    top10_len = len(top10),
+    _ = zset_table:close(tbl)?,
+
+    // 将冠军快照写入 dets 磁盘表并 sync/重开校验
+    dt = dets:open_file(clone(snapshot_file), 1)?,
+    row0 = term:empty_tuple(),
+    row1 = term:tuple_push(row0, term:bin(<<"top1">>))?,
+    row = term:tuple_push(row1, term:bin(<<"p_199:9999">>))?,
+    _ = dets:insert(clone(dt), row)?,
+    _ = dets:sync(clone(dt))?,
+    _ = dets:close(dt)?,
+
+    dt2 = dets:open_file(snapshot_file, 1)?,
+    loaded = dets:lookup(clone(dt2), term:bin(<<"top1">>))?,
+    _ = dets:close(dt2)?,
+    case loaded of
+        Some(_) -> Ok("players=200,top10=${top10_len},elapsed_ms=${elapsed_ms},snapshot=ok");
+        None -> Err("dets_snapshot_missing")
+    end.
+
+main(): Result<String, String> ->
+    args = os:args(),
+    if len(args) >= 1 ->
+        run_snapshot_and_bench(args[0]);
+    _ ->
+        {rank, top_n} = run_leaderboard_demo()?,
+        Ok("rank=${rank},top=${top_n}")
+    end.

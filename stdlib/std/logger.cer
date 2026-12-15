@@ -248,7 +248,7 @@ fn is_valid_hex_id(value: String, expected_len: u64) -> bool {
     all_zero: bool = true;
     i: u64 = 0;
     while i < expected_len {
-        b = binary:at(clone(bytes), i);
+        b = bytes[i];
         is_hex = (b >= 48 andalso b <= 57) orelse (b >= 97 andalso b <= 102) orelse (b >= 65 andalso b <= 70);
         if not is_hex -> return false; end;
         all_zero = if b != 48 -> false; _ -> all_zero end;
@@ -281,8 +281,8 @@ traceparent_parse(header: String): Result<{String, String, bool}, String> ->
     if not is_valid_hex_id(clone(trace_id), 32) -> return Err("invalid trace_id"); end,
     if not is_valid_hex_id(clone(span_id), 16) -> return Err("invalid span_id"); end,
     f_bytes = binary:from_utf8(clone(flags)),
-    b0 = binary:at(clone(f_bytes), 0),
-    b1 = binary:at(f_bytes, 1),
+    b0 = f_bytes[0],
+    b1 = f_bytes[1],
     ok0 = (b0 >= 48 andalso b0 <= 57) orelse (b0 >= 97 andalso b0 <= 102) orelse (b0 >= 65 andalso b0 <= 70),
     ok1 = (b1 >= 48 andalso b1 <= 57) orelse (b1 >= 97 andalso b1 <= 102) orelse (b1 >= 65 andalso b1 <= 70),
     if not ok0 orelse not ok1 -> return Err("invalid traceparent flags"); end,

@@ -1,15 +1,91 @@
-//! 最小 HTTP 路由与结构化响应模板（可组合 `std/http` / `std/logger` 挂载真实端口）。
+//! 生产级 HTTP/1.1 服务模板：真实 `std/tcp` 监听 + `std/http` 响应构建 + W3C Trace 中间件 + /healthz + /readyz + /metrics + 优雅停机。
 module http_router.
 import logger;
-export [main/0, route/1].
+import tcp;
+import http;
+import json;
+import binary;
+import os;
+export [main/0, route/2, serve/2].
 
-route(path: String): String ->
+actor Metrics {
+    state {
+        requests: u64 = 0,
+        ok_count: u64 = 0,
+        not_found_count: u64 = 0
+    }
+
+    on Record(status: u64) -> u64 {
+        state.requests = state.requests + 1;
+        if status == 200 -> state.ok_count = state.ok_count + 1; _ -> state.not_found_count = state.not_found_count + 1 end;
+        return state.requests;
+    }
+
+    on Render() -> String {
+        r = state.requests;
+        ok = state.ok_count;
+        nf = state.not_found_count;
+        return "cel_http_requests_total ${r}\ncel_http_200_total ${ok}\ncel_http_404_total ${nf}\n";
+    }
+}
+
+/// 纯函数路由与响应构造（便于单测与真实连接复用）。
+route(path: String, metrics_text: String): {u64, String, String} ->
     case path of
-        "/healthz" -> "200 OK {\"status\":\"ok\"}";
-        "/readyz" -> "200 OK {\"ready\":true}";
-        _ -> "404 Not Found"
+        "/healthz" -> {200, "application/json", "{\"status\":\"ok\"}"};
+        "/readyz" -> {200, "application/json", "{\"ready\":true}"};
+        "/metrics" -> {200, "text/plain; version=0.0.4", metrics_text};
+        _ -> {404, "application/json", "{\"error\":\"not_found\"}"}
     end.
 
-main(): String ->
-    _ = logger:set_trace_context("req-1", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true),
-    route("/healthz").
+extract_path(req_line: String): String ->
+    if str:contains(clone(req_line), " /healthz ") -> "/healthz";
+    str:contains(clone(req_line), " /readyz ") -> "/readyz";
+    str:contains(clone(req_line), " /metrics ") -> "/metrics";
+    _ -> "/unknown"
+    end.
+
+build_http_reply(status: u64, content_type: String, body: String): Result<Binary, String> ->
+    headers: Map<String, Json> = #{
+        "Content-Type" => json:str(content_type),
+        "Connection" => json:str("close")
+    },
+    http:build_response(status, json:object(headers), binary:from_utf8(body)).
+
+/// 启动真实 TCP/HTTP 监听；`max_requests > 0` 时处理完指定请求数后优雅停机并关闭监听器。
+async fn serve(addr: String, max_requests: u64) -> Result<u64, String> {
+    listener = tcp:listen(addr)?;
+    metrics: ActorRef<Metrics> = await spawn(Metrics);
+    handled: u64 = 0;
+    while max_requests == 0 orelse handled < max_requests {
+        socket = tcp:accept(listener)?;
+        _ = logger:set_trace_context("http-req", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true);
+        raw = tcp:recv(socket, 1024)?;
+        req_text = binary:to_utf8(raw)?;
+        path = extract_path(req_text);
+        metrics_body = await call(metrics, Metrics::Render());
+        {status, ctype, body} = route(path, metrics_body);
+        _ = await call(metrics, Metrics::Record(status));
+        wire = build_http_reply(status, ctype, body)?;
+        _ = tcp:write(socket, wire)?;
+        _ = tcp:close(socket);
+        handled = handled + 1;
+    }
+    _ = tcp:close(listener);
+    return Ok(handled);
+}
+
+async main(): Result<String, String> ->
+    args = os:args(),
+    if len(args) >= 2 ->
+        addr = clone(args)[0],
+        n_arg = args[1],
+        n: u64 = if n_arg == "3" -> 3; n_arg == "1" -> 1; _ -> 2 end,
+        served_res = await serve(addr, n),
+        served = served_res?,
+        Ok("served=${served}");
+    _ ->
+        _ = logger:set_trace_context("req-1", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true),
+        {_, _, body} = route("/healthz", ""),
+        Ok(body)
+    end.

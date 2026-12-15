@@ -1,6 +1,7 @@
-//! 最小 CLI 工具模板（展示自动导入的 `cel` 基础函数与纯计算逻辑）。
+//! 生产级 CLI 运维工具模板：命令行参数解析、`os:getenv` 环境读取、`--json` 结构化输出与错误码处理。
 module cli_tool.
-export [main/0, summarize/1, count_items/1].
+import os;
+export [main/0, summarize/1, count_items/1, format_output/3].
 
 summarize(xs: Vec<i64>): i64 ->
     lists:sum(xs).
@@ -8,5 +9,17 @@ summarize(xs: Vec<i64>): i64 ->
 count_items(xs: Vec<i64>): u64 ->
     length(xs).
 
-main(): i64 ->
-    summarize(lists:seq(1, 3)).
+format_output(env_name: String, total: i64, as_json: bool): String ->
+    if as_json -> "{\"env\":\"${env_name}\",\"total\":${total},\"ok\":true}";
+    _ -> "env=${env_name} total=${total}"
+    end.
+
+main(): Result<String, String> ->
+    args = os:args(),
+    env_name = os:getenv("CEL_ENV", "dev")?,
+    as_json = if len(args) >= 1 -> clone(args)[0] == "--json"; _ -> false end,
+    if len(args) >= 1 andalso clone(args)[0] == "--fail" ->
+        return Err("forced_cli_error");
+    end,
+    total = summarize(lists:seq(1, 3)),
+    Ok(format_output(env_name, total, as_json)).

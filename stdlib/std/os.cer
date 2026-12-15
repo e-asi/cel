@@ -1,6 +1,6 @@
-//! 宿主环境。CLI 通过可重复的 --allow-env NAME 选择程序可见的环境变量。
+//! 宿主环境。CLI 通过可重复的 --allow-env NAME 选择程序可见的环境变量；`args/0` 返回 `--` 之后传入的命令行参数。
 module os.
-export [getenv/1, getenv/2].
+export [getenv/1, getenv/2, args/0].
 
 /// 读取启动时的环境快照。未提供的键返回 None。
 getenv(name: String): Result<Option<String>, String> -> std::os::getenv(name).
@@ -9,3 +9,6 @@ getenv(name: String): Result<Option<String>, String> -> std::os::getenv(name).
 getenv(name: String, fallback: String): Result<String, String> ->
     value = getenv(name)?,
     Ok(value ?? fallback).
+
+/// 返回启动时传递给程序的命令行参数列表（`--` 之后的参数）。
+args(): Vec<String> -> std::env::args().

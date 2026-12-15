@@ -1,17 +1,25 @@
-//! 游戏房间服模板：一房间一 Actor 故障隔离模型，单房间重置/异常不影响其他房间状态。
+//! 游戏房间服模板：基于 `std/supervisor`（OneForOne + Permanent）的一房间一 Actor 监督树隔离 + 断线重连令牌恢复。
 module room_server.
-export [main/0, run_isolated_rooms/0].
+import supervisor;
+import os;
+export [main/0, run_isolated_rooms/0, run_supervised_crash_recovery/0].
 
 actor GameRoom {
     state {
         players: i64 = 0,
         tick: i64 = 0,
-        score: i64 = 0
+        score: i64 = 0,
+        reconnect_token: String = "tok-init"
     }
 
-    on Join() -> i64 {
+    on Join(token: String) -> i64 {
         state.players = state.players + 1;
+        state.reconnect_token = token;
         return state.players;
+    }
+
+    on Reconnect(token: String) -> bool {
+        return state.reconnect_token == token;
     }
 
     on Step(points: i64) -> i64 {
@@ -20,8 +28,41 @@ actor GameRoom {
         return state.score;
     }
 
+    on Crash() -> i64 {
+        // 触发房间进程除零崩溃，验证 OneForOne 监督隔离
+        z = 0;
+        return 1 / z;
+    }
+
     on Snapshot() -> {i64, i64, i64} {
         return {state.players, state.tick, state.score};
+    }
+}
+
+actor RoomSupervisor {
+    on StartAndVerify() -> Result<{i64, u64, bool}, String> {
+        supervisor:configure(RoomSupervisor, supervisor:flags(supervisor::Strategy::OneForOne, 5, 10));
+        spec_a = supervisor:with_shutdown(supervisor:permanent_child("room-a"), 2000);
+        spec_b = supervisor:with_shutdown(supervisor:permanent_child("room-b"), 2000);
+        child_a = supervisor:start_child(GameRoom, spec_a);
+        child_b = supervisor:start_child(GameRoom, spec_b);
+        ref_a = child(child_a, GameRoom);
+        ref_b = child(child_b, GameRoom);
+
+        _ = await call(ref_a, GameRoom::Join("tok-a"));
+        _ = await call(ref_a, GameRoom::Step(150));
+        _ = await call(ref_b, GameRoom::Join("tok-b"));
+        _ = await call(ref_b, GameRoom::Step(25));
+
+        // 触发 room-b 崩溃；验证 room-a 的状态和重连令牌完全不受影响
+        crash_ref = try_request(ref_b, GameRoom::Crash())?;
+        _ = receive(crash_ref, GameRoom::Crash, 500);
+
+        reconn_ok = await call(ref_a, GameRoom::Reconnect("tok-a"));
+        {_, _, score_a} = await call(ref_a, GameRoom::Snapshot());
+        info = supervisor:info(RoomSupervisor);
+        _ = supervisor:stop(RoomSupervisor);
+        return Ok({score_a, info.children, reconn_ok});
     }
 }
 
@@ -30,12 +71,12 @@ async fn run_isolated_rooms() -> {i64, i64} {
     room_a: ActorRef<GameRoom> = await spawn(GameRoom);
     room_b: ActorRef<GameRoom> = await spawn(GameRoom);
 
-    _ = await call(room_a, GameRoom::Join());
-    _ = await call(room_a, GameRoom::Join());
+    _ = await call(room_a, GameRoom::Join("tok-a"));
+    _ = await call(room_a, GameRoom::Join("tok-a2"));
     _ = await call(room_a, GameRoom::Step(100));
     _ = await call(room_a, GameRoom::Step(50));
 
-    _ = await call(room_b, GameRoom::Join());
+    _ = await call(room_b, GameRoom::Join("tok-b"));
     _ = await call(room_b, GameRoom::Step(25));
 
     {_, _, score_a} = await call(room_a, GameRoom::Snapshot());
@@ -43,4 +84,21 @@ async fn run_isolated_rooms() -> {i64, i64} {
     return {score_a, score_b};
 }
 
-async fn main() -> {i64, i64} { return await run_isolated_rooms(); }
+async fn run_supervised_crash_recovery() -> Result<String, String> {
+    sup: ActorRef<RoomSupervisor> = await spawn(RoomSupervisor);
+    res = await call(sup, RoomSupervisor::StartAndVerify());
+    case res of
+        Ok({score_a, _, reconn_ok}) -> return Ok("room_a_score=${score_a},reconnect=${reconn_ok}");
+        Err(e) -> return Err(e);
+    end;
+}
+
+async main(): Result<String, String> ->
+    args = os:args(),
+    if len(args) >= 1 ->
+        r = await run_supervised_crash_recovery(),
+        r;
+    _ ->
+        {sa, sb} = await run_isolated_rooms(),
+        Ok("room_a=${sa},room_b=${sb}")
+    end.

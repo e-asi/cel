@@ -1,6 +1,10 @@
-//! WebSocket 实时聊天网关模板：房间广播中心 Actor + 慢消费者背压丢弃保护（可与 `std/ws` 与 `std/pg` 组合）。
+//! WebSocket 实时聊天网关模板：真实 `std/ws` 监听与连接 + `std/pg` 房间成员管理 + 慢消费者背压丢弃保护。
 module chat_hub.
-export [main/0, run_broadcast_demo/0].
+import ws;
+import pg;
+import binary;
+import os;
+export [main/0, run_broadcast_demo/0, run_ws_loopback/0].
 
 /// 单个连接会话 Actor：维护有界发送队列上限，超出时丢弃而非无限膨胀内存。
 actor ClientSession {
@@ -34,7 +38,40 @@ actor ClientSession {
     }
 }
 
-/// 模拟两个客户端（一个正常消费，一个慢消费者背压保护），返回 `{fast_delivered, slow_dropped}`。
+/// 真实 `std/ws` 回环服务端 Actor：接收一个 WebSocket 连接并将收到的消息广播回写。
+actor WsRoomServer {
+    on ServeOnce(listener: u64) -> Result<String, String> {
+        _ = pg:start('chat_rooms')?;
+        {_, _, self_actor} = pg:self_pid()?;
+        _ = pg:join('chat_rooms', "lobby", self_actor)?;
+        members = pg:get_members('chat_rooms', "lobby")?;
+        session = ws:accept_timeout(listener, 5000)?;
+        frames = ws:recv_timeout(session, 5000)?;
+        msg = binary:to_utf8(frames[1])?;
+        _ = ws:send_message(session, 1, binary:from_utf8(str:concat("room[lobby]:", msg)))?;
+        _ = ws:close(session);
+        _ = pg:leave('chat_rooms', "lobby", self_actor);
+        m_count = len(members);
+        return Ok("members=${m_count}");
+    }
+}
+
+/// 真实 WebSocket 客户端 + 服务端 + `std/pg` 房间成员端到端验证。
+async fn run_ws_loopback() -> Result<String, String> {
+    listener = ws:listen("127.0.0.1:0", "", "")?;
+    addr = ws:local_addr(listener)?;
+    srv: ActorRef<WsRoomServer> = await spawn(WsRoomServer);
+    _ = try_request(srv, WsRoomServer::ServeOnce(listener))?;
+    client = ws:connect_timeout(clone(addr), str:concat("ws://", str:concat(addr, "/chat")), "", 5000)?;
+    _ = ws:send_message(client, 1, <<"hello-room">>)?;
+    frames = ws:recv_timeout(client, 5000)?;
+    reply = binary:to_utf8(frames[1])?;
+    _ = ws:close(client);
+    _ = ws:close(listener);
+    return Ok(reply);
+}
+
+/// 模拟两个客户端（正常消费 vs 慢消费者背压保护），返回 `{fast_delivered, slow_dropped}`。
 async fn run_broadcast_demo() -> {i64, i64} {
     fast: ActorRef<ClientSession> = await spawn(ClientSession);
     slow: ActorRef<ClientSession> = await spawn(ClientSession);
@@ -55,4 +92,12 @@ async fn run_broadcast_demo() -> {i64, i64} {
     return {fast_del, slow_drop};
 }
 
-async fn main() -> {i64, i64} { return await run_broadcast_demo(); }
+async main(): Result<String, String> ->
+    args = os:args(),
+    if len(args) >= 1 ->
+        res = await run_ws_loopback(),
+        res;
+    _ ->
+        {fast_del, slow_drop} = await run_broadcast_demo(),
+        Ok("fast=${fast_del},slow_dropped=${slow_drop}")
+    end.
