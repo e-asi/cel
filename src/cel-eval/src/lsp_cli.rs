@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 
 const USAGE: &str = "Usage: cel lsp [--root DIR]\n\nStarts the Cel (.cer) Language Server over stdio (JSON-RPC 2.0).";
 
-const KEYWORDS: &[&str] = &[
-    "module", "import", "export", "export_all", "struct", "enum", "actor", "trait", "impl",
-    "fn", "async", "on", "case", "of", "if", "else", "while", "for", "return", "begin", "end",
-    "spawn", "send", "await", "fn_ref", "true", "false", "Ok", "Err", "Some", "None",
-];
+fn all_keywords() -> impl Iterator<Item = &'static str> {
+    celc_lexer::LEXER_KEYWORDS
+        .iter()
+        .chain(celc_lexer::CONTEXTUAL_KEYWORDS.iter())
+        .copied()
+}
 
 #[derive(Clone, Debug)]
 struct DeclInfo {
@@ -445,7 +446,7 @@ impl ServerState {
                 }));
             }
         }
-        for kw in KEYWORDS {
+        for kw in all_keywords() {
             if kw.starts_with(ident_prefix) && seen.insert((*kw).to_string()) {
                 items.push(json!({
                     "label": kw,
@@ -998,7 +999,7 @@ fn scan_declarations(source: &str) -> Vec<DeclInfo> {
             if name_len > 0 {
                 let name = &trimmed[..name_len];
                 let after = trimmed[name_len..].trim_start();
-                if after.starts_with('(') && !KEYWORDS.contains(&name) {
+                if after.starts_with('(') && !all_keywords().any(|k| k == name) {
                     out.push(DeclInfo {
                         name: name.to_string(),
                         kind: 12,

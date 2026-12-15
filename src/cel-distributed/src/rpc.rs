@@ -297,6 +297,7 @@ pub enum IncomingKind{Call,Spawn{entry:String,release:[u8;32],initializer:Option
 pub struct SpawnCall{pub entry:String,pub release:[u8;32],pub actor:u128,pub version:u32,pub directory:[u8;32],pub initializer:Option<(u32,Vec<u8>)>}
 pub struct Incoming{pub operation:IncomingKind,pub peer:NodeName,pub connection_id:u64,pub reference:Reference,pub binding:Binding,pub handler:u32,pub payload:Vec<u8>,pub deadline:Instant,shared:Arc<Shared>,session_live:Arc<AtomicBool>,packet:Packet,_bytes:Bytes,_credit:ReceiveCredit,queued_at:crate::perf::Marker}
 impl Incoming{
+ pub fn trace(&self)->Option<&crate::trace::RequestContext>{self.packet.trace.as_ref()}
  /// Recheck after business-queue handoff; an export may have changed schema
  /// since this packet was admitted by the receive thread.
  pub fn export_current(&self)->bool{
@@ -548,7 +549,7 @@ if exports.contains_key(name){return Err(Error::Full);}
  pub fn lookup(&self,peer:&NodeName,name:&str,actor:u128,version:u32,directory:[u8;32],timeout:Duration)->Result<Pending,Error>{
   let target=self.shared.peers.get(peer).ok_or(Error::PeerMissing)?;let lease=Arc::clone(&lock(&target.state).lease);
   let reference=Reference::fresh().map_err(|_|Error::Limit)?;
-  self.submit(peer,lease.connection_id(),Packet{kind:Kind::Lookup,reference,actor,version,directory,handler:0,ttl:milliseconds(timeout)?,route:control(&lease.info().peer),name:name.into(),body:vec![]},timeout)
+  self.submit(peer,lease.connection_id(),Packet{kind:Kind::Lookup,reference,actor,version,directory,handler:0,ttl:milliseconds(timeout)?,route:control(&lease.info().peer),name:name.into(),body:vec![],trace:None},timeout)
  }
  pub fn request(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration)->Result<Pending,Error>{
   self.request_with_reply_limit(binding,reference,handler,payload,timeout,MAX_BODY)
@@ -556,15 +557,18 @@ if exports.contains_key(name){return Err(Error::Full);}
  /// Reserve space for a bounded reply. An oversized reply fails this request
  /// with `Error::Limit` before it can enter the completion buffer.
  pub fn request_with_reply_limit(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration,reply_limit:usize)->Result<Pending,Error>{
-  self.submit_with_reply_limit(&binding.peer,binding.connection_id,Packet{kind:Kind::Call,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload},timeout,reply_limit)
+  self.submit_with_reply_limit(&binding.peer,binding.connection_id,Packet{kind:Kind::Call,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload,trace:None},timeout,reply_limit)
+ }
+ pub fn request_with_trace(&self,binding:&Binding,reference:Reference,handler:u32,payload:Vec<u8>,timeout:Duration,trace:crate::trace::RequestContext)->Result<Pending,Error>{
+  self.submit_with_reply_limit(&binding.peer,binding.connection_id,Packet{kind:Kind::Call,reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:payload,trace:Some(trace)},timeout,MAX_BODY)
  }
  pub fn spawn_remote(&self,peer:&NodeName,call:SpawnCall,timeout:Duration)->Result<Pending,Error>{
   let target=self.shared.peers.get(peer).ok_or(Error::PeerMissing)?;let lease=Arc::clone(&lock(&target.state).lease);
   let mut body=call.release.to_vec();let handler=if let Some((id,args))=call.initializer{body.extend_from_slice(&args);id}else{0};
-  self.submit(peer,lease.connection_id(),Packet{kind:Kind::Spawn,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor:call.actor,version:call.version,directory:call.directory,handler,ttl:milliseconds(timeout)?,route:control(&lease.info().peer),name:call.entry,body},timeout)
+  self.submit(peer,lease.connection_id(),Packet{kind:Kind::Spawn,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor:call.actor,version:call.version,directory:call.directory,handler,ttl:milliseconds(timeout)?,route:control(&lease.info().peer),name:call.entry,body,trace:None},timeout)
  }
  pub fn stop_remote(&self,binding:&Binding,timeout:Duration)->Result<Pending,Error>{
-  self.submit(&binding.peer,binding.connection_id,Packet{kind:Kind::Stop,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler:0,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:vec![]},timeout)
+  self.submit(&binding.peer,binding.connection_id,Packet{kind:Kind::Stop,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler:0,ttl:milliseconds(timeout)?,route:binding.address,name:String::new(),body:vec![],trace:None},timeout)
  }
  fn submit(&self,peer:&NodeName,session:u64,packet:Packet,timeout:Duration)->Result<Pending,Error>{
   self.submit_with_reply_limit(peer,session,packet,timeout,MAX_BODY)

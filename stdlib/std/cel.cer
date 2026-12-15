@@ -1,4 +1,5 @@
 //! Cel 核心基础转换与运行时辅助模块（对标 Erlang 的 `erlang` 模块）。
+//! 导出函数支持在项目中免前缀直接调用（本地同名定义自动遮蔽，亦可用 `cel:fun(...)` 显式调用）。
 module cel.
 export_all.
 
@@ -42,3 +43,61 @@ string_to_float(s: String): Result<f64, String> ->
     {x, rest} = string:to_float(s)?,
     if rest.len() > 0 -> return Err(str_concat("trailing characters in float: ", rest)); end,
     Ok(x).
+
+/// 返回两个 `i64` 中的较大值。
+max(a: i64, b: i64): i64 -> math:max(a, b).
+
+/// 返回两个 `i64` 中的较小值。
+min(a: i64, b: i64): i64 -> math:min(a, b).
+
+/// 返回 `i64` 的绝对值。
+abs(n: i64): i64 -> math:abs(n).
+
+/// 返回链表 `List<T>` 的首元素；空表返回 `Err("empty list")`。
+hd<T>(xs: List<T>): Result<T, String> ->
+    case xs of
+        [h | _] -> Ok(h);
+        [] -> Err("empty list")
+    end.
+
+/// 返回链表 `List<T>` 除去首元素后的尾链表；空表返回 `Err("empty list")`。
+tl<T>(xs: List<T>): Result<List<T>, String> ->
+    case xs of
+        [_ | t] -> Ok(t);
+        [] -> Err("empty list")
+    end.
+
+/// 返回链表 `List<T>` 的元素个数。
+length<T>(xs: List<T>): u64 -> length_acc(xs, 0).
+
+length_acc<T>(xs: List<T>, acc: u64): u64 ->
+    case xs of
+        [] -> acc;
+        [_ | t] -> length_acc(t, acc + 1)
+    end.
+
+/// 反转链表 `List<T>`。
+reverse<T>(xs: List<T>): List<T> -> reverse_acc(xs, []).
+
+reverse_acc<T>(xs: List<T>, acc: List<T>): List<T> ->
+    case xs of
+        [] -> acc;
+        [h | t] -> reverse_acc(t, [h | acc])
+    end.
+
+/// 拼接两个链表 `List<T>`。
+append<T>(a: List<T>, b: List<T>): List<T> ->
+    append_rev(reverse(a), b).
+
+append_rev<T>(rev_a: List<T>, acc: List<T>): List<T> ->
+    case rev_a of
+        [] -> acc;
+        [h | t] -> append_rev(t, [h | acc])
+    end.
+
+/// 判断元素是否存在于链表 `List<T>` 中。
+member<T>(item: T, xs: List<T>): bool ->
+    case xs of
+        [] -> false;
+        [h | t] -> if h == item -> true; _ -> member(item, t) end
+    end.

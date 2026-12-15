@@ -240,3 +240,64 @@ emit(level: u64, line: String): Result<bool,String> ->
         if result:is_err(outcome) -> delivered = false end
     },
     Ok(delivered).
+
+/// 校验字符串是否为指定长度的十六进制串且不全为 0。
+is_valid_hex_id(value: String, expected_len: u64): bool ->
+    if str:len(clone(value)) != expected_len -> return false; end,
+    bytes = binary:from_utf8(value),
+    all_zero = true,
+    i: u64 = 0,
+    while i < expected_len {
+        b = binary:at(clone(bytes), i);
+        is_hex = (b >= 48 andalso b <= 57) orelse (b >= 97 andalso b <= 102) orelse (b >= 65 andalso b <= 70);
+        if !is_hex -> return false; end;
+        if b != 48 -> all_zero = false; end;
+        i += 1;
+    },
+    !all_zero.
+
+/// 构造 W3C `traceparent` 头（`00-<32hex>-<16hex>-<01|00>`）。
+traceparent_format(trace_id: String, span_id: String, sampled: bool): Result<String, String> ->
+    if !is_valid_hex_id(clone(trace_id), 32) -> return Err("invalid trace_id (expected 32 non-zero hex chars)"); end,
+    if !is_valid_hex_id(clone(span_id), 16) -> return Err("invalid span_id (expected 16 non-zero hex chars)"); end,
+    flags = if sampled -> "01"; _ -> "00" end,
+    Ok(str:concat("00-", str:concat(string:lowercase(trace_id), str:concat("-", str:concat(string:lowercase(span_id), str:concat("-", flags)))))).
+
+/// 解析 W3C `traceparent` 头，返回 `{trace_id, parent_span, sampled}`。
+traceparent_parse(header: String): Result<{String, String, bool}, String> ->
+    trimmed = string:trim(header),
+    if str:len(clone(trimmed)) != 55 -> return Err("invalid traceparent length"); end,
+    version = str:slice(clone(trimmed), 0, 2),
+    sep1 = str:slice(clone(trimmed), 2, 3),
+    trace_id = str:slice(clone(trimmed), 3, 35),
+    sep2 = str:slice(clone(trimmed), 35, 36),
+    span_id = str:slice(clone(trimmed), 36, 52),
+    sep3 = str:slice(clone(trimmed), 52, 53),
+    flags = str:slice(trimmed, 53, 55),
+    if version != "00" orelse sep1 != "-" orelse sep2 != "-" orelse sep3 != "-" ->
+        return Err("invalid traceparent syntax or version");
+    end,
+    if !is_valid_hex_id(clone(trace_id), 32) -> return Err("invalid trace_id"); end,
+    if !is_valid_hex_id(clone(span_id), 16) -> return Err("invalid span_id"); end,
+    f_bytes = binary:from_utf8(clone(flags)),
+    b0 = binary:at(clone(f_bytes), 0),
+    b1 = binary:at(f_bytes, 1),
+    ok0 = (b0 >= 48 andalso b0 <= 57) orelse (b0 >= 97 andalso b0 <= 102) orelse (b0 >= 65 andalso b0 <= 70),
+    ok1 = (b1 >= 48 andalso b1 <= 57) orelse (b1 >= 97 andalso b1 <= 102) orelse (b1 >= 65 andalso b1 <= 70),
+    if !ok0 orelse !ok1 -> return Err("invalid traceparent flags"); end,
+    low_nibble = if b1 >= 48 andalso b1 <= 57 -> b1 - 48;
+                    b1 >= 97 andalso b1 <= 102 -> b1 - 87;
+                    _ -> b1 - 55 end,
+    sampled = (low_nibble % 2) == 1,
+    Ok({string:lowercase(trace_id), string:lowercase(span_id), sampled}).
+
+/// 将跨节点请求关联上下文写入当前 Actor 日志元数据，后续 `emit` 自动携带。
+set_trace_context(req_id: String, trace_id: String, parent_span: String, sampled: bool): Result<bool, String> ->
+    tp = traceparent_format(clone(trace_id), clone(parent_span), sampled)?,
+    fields: Map<String, Json> = map:new(),
+    fields = map:insert(fields, "req_id", json:string(req_id)),
+    fields = map:insert(fields, "trace_id", json:string(string:lowercase(trace_id))),
+    fields = map:insert(fields, "parent_span", json:string(string:lowercase(parent_span))),
+    fields = map:insert(fields, "sampled", json:bool(sampled)),
+    fields = map:insert(fields, "traceparent", json:string(tp)),
+    set_process_metadata(json:object(fields)).

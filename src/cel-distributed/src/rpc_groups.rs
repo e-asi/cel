@@ -35,12 +35,12 @@ impl Handle{
  pub fn remote_group_change(&self,binding:&Binding,name:&str,join:bool,timeout:Duration)->Result<Pending,Error>{
   if !self.binding_live(binding){return Err(Error::StaleBinding);}
   self.submit(&binding.peer,binding.connection_id,Packet{kind:if join{Kind::GroupJoin}else{Kind::GroupLeave},reference:Reference::fresh().map_err(|_|Error::Limit)?,
-   actor:binding.actor_type,version:binding.version,directory:binding.directory,handler:0,ttl:milliseconds(timeout)?,route:binding.address,name:name.into(),body:vec![]},timeout)
+   actor:binding.actor_type,version:binding.version,directory:binding.directory,handler:0,ttl:milliseconds(timeout)?,route:binding.address,name:name.into(),body:vec![],trace:None},timeout)
  }
  pub fn remote_group_members(&self,peer:&NodeName,name:&str,actor:u128,version:u32,directory:[u8;32],timeout:Duration)->Result<Pending,Error>{
   let target=self.shared.peers.get(peer).ok_or(Error::PeerMissing)?;let lease=Arc::clone(&lock(&target.state).lease);
   self.submit(peer,lease.connection_id(),Packet{kind:Kind::GroupQuery,reference:Reference::fresh().map_err(|_|Error::Limit)?,actor,version,directory,handler:0,ttl:milliseconds(timeout)?,
-   route:control(&lease.info().peer),name:name.into(),body:vec![]},timeout)
+   route:control(&lease.info().peer),name:name.into(),body:vec![],trace:None},timeout)
  }
 }
 pub(super) fn receive(shared:&Arc<Shared>,name:&NodeName,session:u64,packet:Packet,credit:ReceiveCredit)->Result<(),Error>{

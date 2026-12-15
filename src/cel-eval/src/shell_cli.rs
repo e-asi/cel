@@ -9,7 +9,8 @@ use celc_lexer::{Kind, Token, tokenize};
 use celc_mir::value_wire::{ListReader, ListTail};
 use celc_parser::list_patterns::LINKED_LIST;
 
-const HELP: &str = "help()., bindings()., definitions()., drop(\"name\")., reset()., quit().\n\
+const HELP: &str = "help()./h()., bindings()., definitions()., drop(\"name\")., reset()., quit()./q().\n\
+pwd()., ls()., cd(\"dir\")., memory()., l(\"mod\"). (Erlang-style aliases; auto-loads user_default.cer if present).\n\
 load(\"app.math\"). checks and loads a module from --module-root (default: .).\n\
 A qualified module call searches -pa directories, the module root, -pz directories and CEL_CODE_PATH (or UCELL_CODE_PATH).\n\
 observer:start(). opens the VM Observer on 127.0.0.1:8080. Use observer:start(Port). to select a port. observer:stop(). closes it.\n\
@@ -44,11 +45,11 @@ fn command<'a>(tokens: &'a [Token], session: &Session) -> Option<(&'a str, Optio
     let result = match body {
         [Token { kind: Kind::Ident(name), .. }, Token { kind: Kind::Symbol("("), .. },
             Token { kind: Kind::Symbol(")"), .. }]
-            if name == "abort" || (terminated && matches!(name.as_str(), "help" | "bindings" | "definitions" | "modules" | "reload" | "reset" | "quit" | "node" | "nodes" | "setcookie" | "set_cookie")) =>
+            if name == "abort" || (terminated && matches!(name.as_str(), "help" | "h" | "bindings" | "definitions" | "modules" | "reload" | "reset" | "quit" | "q" | "node" | "nodes" | "setcookie" | "set_cookie" | "pwd" | "ls" | "memory")) =>
             Some((name.as_str(), None)),
         [Token { kind: Kind::Ident(name), .. }, Token { kind: Kind::Symbol("("), .. },
             Token { kind: Kind::String(argument), .. }, Token { kind: Kind::Symbol(")"), .. }]
-            if terminated && matches!(name.as_str(), "load" | "drop" | "setcookie" | "set_cookie") => Some((name.as_str(), Some(argument.as_str()))),
+            if terminated && matches!(name.as_str(), "load" | "l" | "drop" | "setcookie" | "set_cookie" | "cd") => Some((name.as_str(), Some(argument.as_str()))),
         _ => None,
     };
     result.filter(|(name, _)| explicit || !session.has_user_name(name))
@@ -871,8 +872,8 @@ pub(super) fn run(parsed: Arguments) -> i32 {
         if operation.is_some() { sequence = sequence.saturating_add(1); }
         match operation {
             Some(("abort", _)) => { if !event("aborted", "multiline submission discarded", parsed.json) { return 1; } continue; }
-            Some(("quit", _)) => return if (!parsed.json || event("closed", "quit", true)) && !(session.check_only() && failed) { 0 } else { 1 },
-            Some(("help", _)) => { if !event("help", HELP, parsed.json) { return 1; } continue; }
+            Some(("quit" | "q", _)) => return if (!parsed.json || event("closed", "quit", true)) && !(session.check_only() && failed) { 0 } else { 1 },
+            Some(("help" | "h", _)) => { if !event("help", HELP, parsed.json) { return 1; } continue; }
             Some(("bindings" | "definitions", _)) => { if !metadata(&session, operation == Some(("definitions", None)), parsed.json) { return 1; } continue; }
             Some(("modules", _)) => { if !module_metadata(&session, parsed.json) { return 1; } continue; }
             Some(("reset", _)) => {
@@ -883,6 +884,42 @@ pub(super) fn run(parsed: Arguments) -> i32 {
             Some(("drop", Some(name))) => {
                 let removed = session.drop_binding(name);
                 if !event(if removed { "dropped" } else { "missing" }, name, parsed.json) { return 1; }
+                continue;
+            }
+            Some(("pwd", _)) => {
+                match std::env::current_dir() {
+                    Ok(dir) => { if !event("pwd", &dir.display().to_string(), parsed.json) { return 1; } }
+                    Err(err) => { if !response(next, Err(vec![Diagnostic::new("shell", "E_PWD", err.to_string())]), parsed.json, None) { return 1; } }
+                }
+                continue;
+            }
+            Some(("ls", _)) => {
+                match std::fs::read_dir(".") {
+                    Ok(rd) => {
+                        let mut entries: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| {
+                            let mut name = e.file_name().to_string_lossy().into_owned();
+                            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { name.push('/'); }
+                            name
+                        }).collect();
+                        entries.sort();
+                        if !event("ls", &entries.join("\n"), parsed.json) { return 1; }
+                    }
+                    Err(err) => { if !response(next, Err(vec![Diagnostic::new("shell", "E_LS", err.to_string())]), parsed.json, None) { return 1; } }
+                }
+                continue;
+            }
+            Some(("cd", Some(dir))) => {
+                match std::env::set_current_dir(dir).and_then(|_| std::env::current_dir()) {
+                    Ok(cur) => { if !event("cd", &cur.display().to_string(), parsed.json) { return 1; } }
+                    Err(err) => { if !response(next, Err(vec![Diagnostic::new("shell", "E_CD", err.to_string())]), parsed.json, None) { return 1; } }
+                }
+                continue;
+            }
+            Some(("memory", _)) => {
+                let rss = std::fs::read_to_string("/proc/self/status").ok()
+                    .and_then(|txt| txt.lines().find(|l| l.starts_with("VmRSS:")).map(|l| l.trim().to_owned()))
+                    .unwrap_or_else(|| "VmRSS: unavailable".to_owned());
+                if !event("memory", &rss, parsed.json) { return 1; }
                 continue;
             }
             Some(("dump", target)) => {
@@ -906,8 +943,8 @@ pub(super) fn run(parsed: Arguments) -> i32 {
         let id = next; next = after;
         let mut raw_shape = None;
         let result = match operation {
-            Some(("load", Some(name))) if module_name(name) => session.load_module(name),
-            Some(("load", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: load(\"app.math\") with one dotted module name")]),
+            Some(("load" | "l", Some(name))) if module_name(name) => session.load_module(name),
+            Some(("load" | "l", _)) => Err(vec![Diagnostic::new("protocol", "E_PROTOCOL", "usage: load(\"app.math\") with one dotted module name")]),
             Some(("reload", _)) => session.reload_modules(),
             Some(("node", _)) => Ok(shell_value(ValueShape::HeapText,
                 Value::Text(node_name.unwrap_or("nonode@nohost").to_owned()), session.check_only())),

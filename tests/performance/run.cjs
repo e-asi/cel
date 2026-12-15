@@ -14,7 +14,7 @@ const { values: options } = parseArgs({ options: {
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, containers, tables, timers, handlers, shell, patterns };
+const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns };
 if (options.help) {
     console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--with-native] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
@@ -160,6 +160,12 @@ function network() {
         for (const module of ['compare_erlang', 'compare_gen_server'])
             run(`counter-${module}-remote`, 'python3', [script('erlang-dist.py'), module, beam, ...timed]);
     }
+}
+
+
+function distributed() {
+    buildExamples('distributed-build', ['cel-distributed'], ['rpc_bench']);
+    run('rpc-cel', example('rpc_bench'), timed);
 }
 
 function containers() {

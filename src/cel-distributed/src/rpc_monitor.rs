@@ -95,7 +95,7 @@ impl Handle{
   let reference=Reference::fresh().map_err(|_|Error::Limit)?;
   let slot=Arc::new(Slot{latch:Mutex::new(Latch::default())});let wake=self.callback();
   let packet=binding.map(|binding|Packet{kind:if observer.is_some(){Kind::Link}else{Kind::Watch},reference,actor:binding.actor_type,version:binding.version,directory:binding.directory,handler:0,ttl:timeout.as_millis() as u32,route:binding.address,name:String::new(),
-   body:observer.map_or_else(Vec::new,|actor|[actor.slot.to_le_bytes(),actor.generation.to_le_bytes()].concat())});
+   body:observer.map_or_else(Vec::new,|actor|[actor.slot.to_le_bytes(),actor.generation.to_le_bytes()].concat()),trace:None});
   if let Some(packet)=&packet{wire::valid(packet)?;}
   let mut local=Local{peer:state.lease.info().peer.clone(),session:state.lease.connection_id(),deadline:packet.as_ref().map(|_|Instant::now()+timeout),
    packet,slot:Arc::clone(&slot),wake,sent:false,writing:false,acknowledged:binding.is_none(),cancelled:false,terminal:false,remote_done:false,cleanup_done:false,exit:None};

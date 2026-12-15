@@ -127,6 +127,7 @@ struct References<'a> {
     seen: HashSet<String>,
     modules: Vec<String>,
     shell: bool,
+    auto_cel: bool,
 }
 
 impl References<'_> {
@@ -161,7 +162,7 @@ pub(super) fn discover(program: &Program, shell: bool) -> Vec<String> {
     for t in &program.traits {
         locals.insert(t.name.as_str());
     }
-    let mut record = References { locals, modules: Vec::new(), seen: HashSet::new(), shell };
+    let mut record = References { locals, modules: Vec::new(), seen: HashSet::new(), shell, auto_cel: false };
     for decl in &program.types {
         match decl {
             TypeDecl::Struct(s) => {
@@ -278,6 +279,11 @@ fn scan_expr(expr: &Expr, record: &mut References<'_>) {
             }
         }
         Expr::Call { callee, arguments } => {
+            if let Expr::Variable(name) = callee.as_ref() {
+                if !name.contains(':') && !record.locals.contains(name.as_str()) && is_auto_cel_func(name) {
+                    record.auto_cel = true;
+                }
+            }
             // A dotted callee contains nested Field nodes. Resolve its entire
             // module prefix, including bundled libraries with canonical names.
             if record.shell {
@@ -349,4 +355,41 @@ fn declared_module_header(source: &str) -> Option<&str> {
         break;
     }
     None
+}
+
+const AUTO_CEL_FUNCS: &[&str] = &[
+    "hd", "tl", "length", "reverse", "append", "member",
+    "max", "min", "abs",
+    "atom_to_string", "string_to_atom", "string_to_existing_atom", "atom_count",
+    "integer_to_string", "u64_to_string", "float_to_string", "bool_to_string",
+    "string_to_integer", "string_to_float",
+];
+
+fn is_auto_cel_func(name: &str) -> bool {
+    AUTO_CEL_FUNCS.contains(&name)
+}
+
+pub(super) fn references_auto_cel(program: &Program) -> bool {
+    let mut locals: HashSet<&str> = HashSet::new();
+    for item in &program.items {
+        match item {
+            Item::Function(f) => { locals.insert(f.name.as_str()); }
+            Item::Actor(a) => { locals.insert(a.name.as_str()); }
+        }
+    }
+    let mut record = References { locals, modules: Vec::new(), seen: HashSet::new(), shell: false, auto_cel: false };
+    for imp in &program.impls {
+        for m in &imp.methods { scan_function(m, &mut record); }
+    }
+    for item in &program.items {
+        match item {
+            Item::Function(f) => scan_function(f, &mut record),
+            Item::Actor(a) => {
+                for h in &a.handlers {
+                    for s in &h.body { scan_stmt(s, &mut record); }
+                }
+            }
+        }
+    }
+    record.auto_cel
 }

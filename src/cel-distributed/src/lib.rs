@@ -13,6 +13,7 @@ pub mod rpc;
 pub mod release;
 pub mod rpc_node;
 pub mod perf;
+pub mod trace;
 /// Native Actor message transport. Historical `rpc` names remain compatible
 /// Rust API aliases; the wire has no external RPC framework or Message wrapper.
 pub use rpc as actor_tcp;

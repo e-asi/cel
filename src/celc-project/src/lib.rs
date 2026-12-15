@@ -283,6 +283,9 @@ impl<'a> Loader<'a>{
    if dependency==module{return fail("module cannot import itself");}
    self.visit(dependency)?;
   }
+  if module != "std.cel" && discovery::references_auto_cel(&parsed) && self.module_exists("std.cel")? {
+   self.visit("std.cel")?;
+  }
   self.visiting.remove(module);
   let mut module_info_attached=false;
   if valid_module(module) {
@@ -495,6 +498,11 @@ impl Resolver<'_>{
     }
    }
    if let Some(symbol)=matched{return Ok(symbol);}
+   if self.module.name != "std.cel" {
+    if let Some(candidate)=self.functions_of("std.cel").and_then(|table|table.get(function)).filter(|c|c.public){
+     return Ok(candidate.symbol.clone());
+    }
+   }
    if let Some(owner)=private{return fail(format!("private function {owner}.{function} is not importable"));}
    return fail(format!("unresolved function {function} in module {}",self.module.name));
   }
@@ -557,6 +565,11 @@ impl Resolver<'_>{
     }
    }
    if let Some(symbol)=found{return Ok(symbol);}
+   if self.module.name != "std.cel" {
+    if let Some(export)=lookup("std.cel",false)?.filter(|e|e.public){
+     return Ok(export.symbol.clone());
+    }
+   }
   }else{
    let raw=name[..name.len()-1].join(".");
    let owner=self.owner(&raw);

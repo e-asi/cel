@@ -56,7 +56,7 @@ pub(super) fn close_peer(shared:&Shared,name:&NodeName,session:u64,reason:DownRe
  peer.changed.notify_all();
 }
 pub(super) fn control_message(shared:&Shared,lease:&PeerLease,kind:Kind,reference:Reference,body:Vec<u8>)->Result<Message,Error>{
- let packet=Packet{kind,reference,actor:wire::CONTROL_TYPE,version:1,directory:[0;32],handler:0,ttl:0,route:control(&lease.info().peer),name:String::new(),body};
+ let packet=Packet{kind,reference,actor:wire::CONTROL_TYPE,version:1,directory:[0;32],handler:0,ttl:0,route:control(&lease.info().peer),name:String::new(),body,trace:None};
  let payload=wire::encode(&packet)?;
  Ok(Message{origin:shared.local.id,destination:packet.route,type_id:packet.actor,wire_version:1,request_id:u128::from(reference.parts()[2]),flags:0,payload})
 }

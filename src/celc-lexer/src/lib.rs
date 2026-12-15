@@ -7,6 +7,22 @@ pub const MAX_SOURCE_BYTES:usize=128*1024*1024;
 pub const MAX_SOURCE_TOKENS:usize=64_000_000;
 const MAX_LEX_ERRORS:usize=64;
 
+/// Canonical lexer-reserved keywords recognized as `Kind::Keyword`.
+/// Single source of truth shared by `cel lsp` and editor TextMate grammar generation.
+pub const LEXER_KEYWORDS: &[&str] = &[
+    "begin", "end", "case", "of", "when", "if", "else", "select", "const",
+    "andalso", "orelse", "not", "band", "bnot", "bor", "bxor", "bsl", "bsr",
+];
+
+/// Contextual keywords recognized by the parser/language grammar (used by LSP & editors).
+pub const CONTEXTUAL_KEYWORDS: &[&str] = &[
+    "module", "import", "export", "export_all", "struct", "enum", "actor",
+    "trait", "impl", "fn", "async", "on", "while", "for", "in", "break",
+    "continue", "return", "defer", "maybe", "move", "by", "where", "codec",
+    "spawn", "send", "await", "receive", "fn_ref", "true", "false",
+    "Ok", "Err", "Some", "None",
+];
+
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Kind {
     Ident(String),
