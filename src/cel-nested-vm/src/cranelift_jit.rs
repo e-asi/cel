@@ -1081,6 +1081,7 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
 pub(super) const BINARY_PAIR_PLAN_ID: u32 = u32::MAX - 1;
 pub(super) const BINARY_SINGLE_PLAN_ID: u32 = u32::MAX - 2;
 pub(super) const BINARY_F64_PAIR_PLAN_ID: u32 = u32::MAX - 3;
+pub(super) const TEXT_SINGLE_PLAN_ID: u32 = u32::MAX - 4;
 pub(super) const RUNTIME_PLAN_TAG: u32 = 1u32 << 31;
 
 pub(super) fn register_runtime_clone_plan(ctx: &mut JitContext, shape: &ValueShape) -> u32 {
@@ -1129,6 +1130,14 @@ pub(super) fn deep_clone_by_id(ctx: &mut JitContext, shape_id: u32, slots: &mut 
         slots[0] = h0;
         return true;
     }
+    if shape_id == TEXT_SINGLE_PLAN_ID {
+        let h0 = text::jit_text_clone(ctx as *mut JitContext, slots[0]);
+        if ctx.fault != FAULT_NONE {
+            return false;
+        }
+        slots[0] = h0;
+        return true;
+    }
     if (shape_id & RUNTIME_PLAN_TAG) != 0 {
         let idx = (shape_id & !RUNTIME_PLAN_TAG) as usize;
         let Some(plan) = ctx.runtime_clone_plans.get(idx).cloned() else {
@@ -1169,6 +1178,16 @@ pub(super) fn deep_clone_slice_by_id(
     if shape_id == BINARY_SINGLE_PLAN_ID || shape_id == BINARY_F64_PAIR_PLAN_ID {
         for element in data.chunks_exact_mut(elem_slots) {
             let h0 = binary::jit_binary_clone(ctx as *mut JitContext, element[0]);
+            if ctx.fault != FAULT_NONE {
+                return false;
+            }
+            element[0] = h0;
+        }
+        return true;
+    }
+    if shape_id == TEXT_SINGLE_PLAN_ID {
+        for element in data.chunks_exact_mut(elem_slots) {
+            let h0 = text::jit_text_clone(ctx as *mut JitContext, element[0]);
             if ctx.fault != FAULT_NONE {
                 return false;
             }

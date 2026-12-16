@@ -222,7 +222,9 @@ impl SchedulerHandle{
    // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
    // and `Worker::push` is called exclusively by the owning worker thread.
    unsafe{(*ptr).push(job);}
-   if self.shared.threads.get().is_some_and(|threads|threads.len()>1){
+   if self.shared.threads.get().is_some_and(|threads|threads.len()>1)
+    && unsafe{(*ptr).len()>1}
+   {
     std::sync::atomic::fence(Ordering::SeqCst);
     self.shared.wake_idle();
    }

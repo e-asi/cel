@@ -350,6 +350,85 @@ pub fn json_as_str_raw(raw:&str)->Option<std::borrow::Cow<'_,str>>{
   None
  }
 }
+pub fn json_keys_raw(raw:&str)->Option<Vec<String>>{
+ let bytes=raw.as_bytes();
+ let mut i=0usize;
+ while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+ if bytes.get(i)!=Some(&b'{'){return None;}
+ i+=1;
+ while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+ if bytes.get(i)==Some(&b'}'){return Some(Vec::new());}
+ let mut keys=Vec::with_capacity(8);
+ loop{
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  let k_start=i;
+  let (k_end,has_esc)=skip_json_string(bytes,i)?;
+  i=k_end;
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  if bytes.get(i)!=Some(&b':'){return None;}
+  i+=1;
+  i=skip_json_value(bytes,i)?;
+  if !has_esc{
+   keys.push(raw[k_start+1..k_end-1].to_owned());
+  }else{
+   keys.push(serde_json::from_str::<String>(&raw[k_start..k_end]).ok()?);
+  }
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  match bytes.get(i){
+   Some(b',')=>{i+=1;}
+   Some(b'}')=>{break;}
+   _=>return None,
+  }
+ }
+ keys.sort_unstable();
+ Some(keys)
+}
+pub fn json_len_raw(raw:&str)->Option<u64>{
+ let bytes=raw.as_bytes();
+ let mut i=0usize;
+ while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+ match bytes.get(i){
+  Some(b'{')=>{
+   i+=1;
+   while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+   if bytes.get(i)==Some(&b'}'){return Some(0);}
+   let mut count=0u64;
+   loop{
+    while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+    let (k_end,_)=skip_json_string(bytes,i)?;
+    i=k_end;
+    while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+    if bytes.get(i)!=Some(&b':'){return None;}
+    i+=1;
+    i=skip_json_value(bytes,i)?;
+    count+=1;
+    while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+    match bytes.get(i){
+     Some(b',')=>{i+=1;}
+     Some(b'}')=>{return Some(count);}
+     _=>return None,
+    }
+   }
+  }
+  Some(b'[')=>{
+   i+=1;
+   while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+   if bytes.get(i)==Some(&b']'){return Some(0);}
+   let mut count=0u64;
+   loop{
+    i=skip_json_value(bytes,i)?;
+    count+=1;
+    while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+    match bytes.get(i){
+     Some(b',')=>{i+=1;}
+     Some(b']')=>{return Some(count);}
+     _=>return None,
+    }
+   }
+  }
+  _=>None,
+ }
+}
 fn text(value:&Value)->Result<&str>{if let Value::Text(text)=value{if text.len()>max_codec_bytes(){return Err("text exceeds codec byte limit".into());}Ok(text)}else{Err("expected String".into())}}
 fn bytes(value:&Value)->Result<&[u8]>{if let Value::Bytes(bytes)=value{if bytes.len()>max_codec_bytes(){return Err("binary exceeds codec byte limit".into());}Ok(bytes)}else{Err("expected Binary".into())}}
 fn success(value:Result<Value>)->Value{match value{Ok(value)=>Value::Ok(Box::new(value)),Err(error)=>Value::Err(Box::new(Value::Text(error)))}}
@@ -819,11 +898,10 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::JsonAsF64,[value]) => Ok(some(document(value)?.as_f64().filter(|x|x.is_finite())
    .map(|x|Value::Float(FloatValue::F64(x.to_bits()))))),
   (ValueBuiltin::JsonKeys,[value]) => {
-   let parsed=document(value)?;
-   Ok(some(parsed.as_object().map(|obj|{
-    let mut keys:Vec<_>=obj.keys().collect();
-    keys.sort_unstable();
-    Value::Vector{capacity:keys.len(),elements:keys.into_iter().map(|key|Value::Text(key.clone())).collect()}
+   let raw=raw_json(value)?;
+   Ok(some(json_keys_raw(raw).map(|keys|{
+    let cap=keys.len();
+    Value::Vector{capacity:cap,elements:keys.into_iter().map(Value::Text).collect()}
    })))
   }
   (ValueBuiltin::JsonNull,[])=>json(Json::Null),
@@ -840,7 +918,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::JsonAsU64,[value])=>Ok(some(json_as_u64_raw(raw_json(value)?).map(Value::U64))),
   (ValueBuiltin::JsonAsBool,[value])=>Ok(some(json_as_bool_raw(raw_json(value)?).map(Value::Bool))),
   (ValueBuiltin::JsonIsNull,[value])=>Ok(Value::Bool(json_is_null_raw(raw_json(value)?))),
-  (ValueBuiltin::JsonLen,[value])=>{let value=document(value)?;Ok(some(match value{Json::Array(values)=>Some(Value::U64(values.len() as u64)),Json::Object(values)=>Some(Value::U64(values.len() as u64)),_=>None}))},
+  (ValueBuiltin::JsonLen,[value])=>{let raw=raw_json(value)?;Ok(some(json_len_raw(raw).map(Value::U64)))},
   (ValueBuiltin::ConfigParse,[value])=>Ok(success(parse_config(text(value)?).and_then(json))),
   (ValueBuiltin::ConfigMerge,[base,overlay])=>{let base=document(base)?;let overlay=document(overlay)?;Ok(success(merge_config(&base,&overlay,0).and_then(json)))},
   (ValueBuiltin::ConfigGet,[value,path])=>{let value=document(value)?;let found=config_get(&value,text(path)?).cloned();Ok(some(found.map(json).transpose()?))},
@@ -915,6 +993,19 @@ mod tests{
   }
   let keys=execute_builtin(JsonKeys,&[&json(serde_json::json!({"z":1,"a":0})).unwrap()]).unwrap();
   assert_eq!(keys,some(Some(Value::Vector{elements:vec![Value::Text("a".into()),Value::Text("z".into())].into(),capacity:2})));
+  assert_eq!(json_keys_raw("{}"), Some(vec![]));
+  assert_eq!(json_keys_raw("[1,2]"), None);
+  assert_eq!(json_keys_raw("42"), None);
+  assert_eq!(
+   json_keys_raw(r#"{"b": [1, {"x": 2}], "a\n1": "hi", "a": true}"#),
+   Some(vec!["a".into(), "a
+1".into(), "b".into()])
+  );
+  assert_eq!(json_len_raw("{}"), Some(0));
+  assert_eq!(json_len_raw("[]"), Some(0));
+  assert_eq!(json_len_raw(r#"{"a":[1,2],"b":{"c":3}}"#), Some(2));
+  assert_eq!(json_len_raw(r#"[1, "x,y", {"k": [1,2]}]"#), Some(3));
+  assert_eq!(json_len_raw("true"), None);
   for body in [vec![],vec![255,0],vec![1;65536]] {
    let wire=crate::http::encode_chunked(&body).unwrap();
    assert_eq!(crate::http::decode_chunked(&wire,65536).unwrap(),body);

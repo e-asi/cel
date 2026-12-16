@@ -576,6 +576,79 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
+        ValueBuiltin::JsonKeys => {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if len > celc_mir::codecs::max_codec_bytes() {
+                ctx.codec_error = Some("JSON exceeds codec byte budget".into());
+                return FAULT_CODEC as u8;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+                return status;
+            }
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
+            match celc_mir::codecs::json_keys_raw(raw) {
+                Some(keys) => {
+                    let count = keys.len();
+                    let mut total_bytes = count.saturating_mul(size_of::<u64>());
+                    for k in &keys {
+                        total_bytes = total_bytes.saturating_add(k.capacity());
+                    }
+                    if total_bytes > 0 && !super::map::check_mem(ctx, total_bytes) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let mut data = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
+                    for k in keys {
+                        let id = ctx.texts.len() as u64;
+                        ctx.texts.push(k);
+                        data.push(id);
+                    }
+                    let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                    let vec_id = super::vec::push_vec(
+                        ctx,
+                        super::vec::JitVec {
+                            elem_slots: 1,
+                            elem_shape_id: super::TEXT_SINGLE_PLAN_ID,
+                            max_len,
+                            capacity: count,
+                            data: super::vec::VecStorage::Owned(data),
+                        },
+                    );
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = vec_id;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonLen => {
+            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if len > celc_mir::codecs::max_codec_bytes() {
+                ctx.codec_error = Some("JSON exceeds codec byte budget".into());
+                return FAULT_CODEC as u8;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+                return status;
+            }
+            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
+            match celc_mir::codecs::json_len_raw(raw) {
+                Some(n) => {
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = n;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
         _ => {}
     }
 

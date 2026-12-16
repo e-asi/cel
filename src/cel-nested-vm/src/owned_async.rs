@@ -1492,6 +1492,16 @@ impl Frame{
        if let Err(err)=self.check_control(){return self.fail(err);}
        let machine=self.machine.as_ref().unwrap();
        let param_count=self.plan.segments()[self.segment].function.parameters.len();
+       let mut skip_acyclic_marshal=false;
+       if meta.acyclic&&param_count>0{
+        let mut param_bytes=0usize;
+        for i in 0..param_count{
+         if let Ok(b)=machine.register_bytes(nested::Reg(i)){
+          param_bytes=param_bytes.saturating_add(b);
+          if param_bytes>2048{skip_acyclic_marshal=true;break;}
+         }
+        }
+       }
        let base_depth=self.parents.len();
        let max_mem=self.options.max_memory_bytes;
        let base_mem=self.ancestor_bytes().ok();
@@ -1499,7 +1509,8 @@ impl Frame{
         self.options.max_depth.checked_sub(base_depth).filter(|&d|d>0),
         base_mem,
        ) {
-        if let Some(avail_mem)=max_mem.checked_sub(base_mem).filter(|&m|m>0) {
+        if !skip_acyclic_marshal&&max_mem.checked_sub(base_mem).is_some_and(|m|m>0) {
+         let avail_mem=max_mem-base_mem;
          let mut params=Vec::with_capacity(param_count);
          let mut params_ok=true;
          for i in 0..param_count{

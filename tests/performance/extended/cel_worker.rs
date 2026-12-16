@@ -38,10 +38,9 @@ actor RingNode {
         next: Option<ActorRef<RingNode>> = None;
         latch: Option<ActorRef<RingLatch>> = None;
     }
-    on Wire(n: ActorRef<RingNode>, l: ActorRef<RingLatch>) -> u64 {
+    on Wire(n: ActorRef<RingNode>, l: ActorRef<RingLatch>) {
         state.next = Some(n);
         state.latch = Some(l);
-        return 1;
     }
     on Token(hops: u64) {
         if hops == 0 -> begin
@@ -56,34 +55,37 @@ actor RingNode {
             end
         end end
     }
+    on Shutdown(rem: u64) {
+        if rem > 1 -> begin
+            case state.next of
+                Some(n) -> begin send(n, RingNode::Shutdown(rem - 1)); end;
+                None -> begin end
+            end
+        end end
+        stop(self(RingNode), RingNode);
+    }
 }
 
 actor RingRunner {
     state {}
     on Run(num_actors: u64, hops: u64) -> u64 {
         latch = spawn(RingLatch);
-        nodes: Vec<ActorRef<RingNode>> = vec_with_capacity(num_actors);
-        i: u64 = 0;
+        first = spawn(RingNode);
+        prev = first;
+        i: u64 = 1;
         while i < num_actors {
-            vec_push(nodes, spawn(RingNode));
+            cur = spawn(RingNode);
+            send(prev, RingNode::Wire(cur, latch));
+            prev = cur;
             i += 1;
         }
-        j: u64 = 0;
-        while j < num_actors {
-            nxt = (j + 1) % num_actors;
-            _ = call(nodes[j], RingNode::Wire(nodes[nxt], latch));
-            j += 1;
-        }
-        send(nodes[0], RingNode::Token(hops));
+        send(prev, RingNode::Wire(first, latch));
+        send(first, RingNode::Token(hops));
         while call(latch, RingLatch::Check()) == 0 {
             std::time::sleep_ms(1);
         }
         res = call(latch, RingLatch::Val());
-        k: u64 = 0;
-        while k < num_actors {
-            stop(nodes[k], RingNode);
-            k += 1;
-        }
+        send(first, RingNode::Shutdown(num_actors));
         stop(latch, RingLatch);
         return res;
     }
@@ -243,7 +245,7 @@ fn run_actor_benchmarks(workers: usize, quick: bool, reps: usize) {
     let service = Service::attach_local(
         &vm,
         Config {
-            max_actors: 4096,
+            max_actors: 16384,
             frame: FrameOptions::default(),
             ..Default::default()
         },

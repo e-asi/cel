@@ -350,13 +350,23 @@ impl Actor{
   self.plan.hot_state_eligible
  }
  /// Explicit publication barrier for snapshots, migrations and close.
- pub(crate) fn flush_hot_state(&mut self){self.finish_hot_state(false);}
- /// Keep validated typed state through consecutive runnable slices. Count the
- /// logical revisions here and materialize the last state at a publication barrier.
- pub(crate) fn finish_hot_state(&mut self,runnable:bool){
-  if let Some(buffers)=self.spare_buffers.take(){(*buffers).recycle();}
-  self.cached_burst=None;
+ pub(crate) fn flush_hot_state(&mut self){self.finish_hot_state_inner(false,true);}
+ /// Keep validated typed state through consecutive runnable slices (and clean
+ /// read-only idle transitions) plus reusable burst frames until a publication barrier.
+ pub(crate) fn finish_hot_state(&mut self,runnable:bool){self.finish_hot_state_inner(runnable,false);}
+ fn finish_hot_state_inner(&mut self,runnable:bool,barrier:bool){
+  let keep_caches=!barrier&&self.current.is_none()&&self.queued_upgrade.is_none()&&!self.closed&&!self.admission_closed;
+  if !keep_caches{
+   if let Some(buffers)=self.spare_buffers.take(){(*buffers).recycle();}
+   self.cached_burst=None;
+  }
   let Some(mut hot)=self.hot_state.take() else{return;};
+  let clean_idle=!barrier&&!runnable&&!hot.dirty&&hot.deferred_revisions==0&&self.plan.hot_state_eligible&&keep_caches;
+  if clean_idle{
+   hot.previous=None;
+   self.hot_state=Some(hot);
+   return;
+  }
   let retain=runnable&&self.plan.hot_state_eligible&&self.current.is_none()
    &&self.queued_upgrade.is_none()&&!self.closed&&!self.admission_closed;
   if retain&&hot.revision.checked_add(hot.deferred_revisions).is_some_and(|revision|revision<u64::MAX-1)
