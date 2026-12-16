@@ -14,33 +14,53 @@ const MAX_CACHED_NODE_BYTES: usize = 4096;
 
 // Retired storage has no live T. There is exactly one owner of each
 // allocation, either a pool or the allocator caller.
-struct CachedNode {
-    ptr: *mut u8,
-    layout: Layout,
-}
-
 struct NodePool {
-    entries: Vec<CachedNode>,
+    buckets: Vec<(Layout, Vec<*mut u8>)>,
+    total: usize,
 }
 impl NodePool {
     #[inline]
     fn take(&mut self, layout: Layout) -> Option<*mut u8> {
-        if self.entries.last().is_some_and(|node| node.layout == layout) {
-            return self.entries.pop().map(|node| node.ptr);
+        for (b_layout, ptrs) in &mut self.buckets {
+            if *b_layout == layout {
+                if let Some(p) = ptrs.pop() {
+                    self.total -= 1;
+                    return Some(p);
+                }
+                return None;
+            }
         }
-        self.entries.iter().rposition(|node| node.layout == layout)
-            .map(|i| self.entries.swap_remove(i).ptr)
+        None
+    }
+    #[inline]
+    fn push(&mut self, ptr: *mut u8, layout: Layout) -> bool {
+        if self.total >= NODE_POOL_CAP {
+            return false;
+        }
+        for (b_layout, ptrs) in &mut self.buckets {
+            if *b_layout == layout {
+                ptrs.push(ptr);
+                self.total += 1;
+                return true;
+            }
+        }
+        self.buckets.push((layout, vec![ptr]));
+        self.total += 1;
+        true
     }
 }
 impl Drop for NodePool {
     fn drop(&mut self) {
-        for node in self.entries.drain(..) {
-            unsafe { dealloc(node.ptr, node.layout) };
+        for (layout, mut ptrs) in self.buckets.drain(..) {
+            for ptr in ptrs.drain(..) {
+                unsafe { dealloc(ptr, layout) };
+            }
         }
+        self.total = 0;
     }
 }
 thread_local! {
-    static NODE_POOL: RefCell<NodePool> = const { RefCell::new(NodePool { entries: Vec::new() }) };
+    static NODE_POOL: RefCell<NodePool> = const { RefCell::new(NodePool { buckets: Vec::new(), total: 0 }) };
 }
 
 #[inline]
@@ -89,11 +109,7 @@ unsafe fn free_data_node<T>(ptr: *mut DataNode<T>) {
 fn cache_raw_node(ptr: *mut u8, layout: Layout) {
     let recycled = layout.size() <= MAX_CACHED_NODE_BYTES &&
         NODE_POOL.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.entries.len() < NODE_POOL_CAP {
-                pool.entries.push(CachedNode { ptr, layout });
-                true
-            } else { false }
+            pool.borrow_mut().push(ptr, layout)
         }).unwrap_or(false);
     if !recycled { unsafe { dealloc(ptr, layout) }; }
 }
@@ -148,9 +164,7 @@ impl Recycle {
             let mut node = unsafe { (*first).next.load(Ordering::Relaxed) };
             while !node.is_null() {
                 let next = unsafe { (*node).next.load(Ordering::Relaxed) };
-                if pool.entries.len() < NODE_POOL_CAP {
-                    pool.entries.push(CachedNode { ptr: node.cast(), layout });
-                } else {
+                if !pool.push(node.cast(), layout) {
                     unsafe { dealloc(node.cast(), layout) };
                 }
                 node = next;

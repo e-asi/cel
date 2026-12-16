@@ -574,10 +574,15 @@ impl FlatRecycle {
     }
 }
 
-impl Drop for FlatRecycle {
-    fn drop(&mut self) {
+impl FlatRecycle {
+    /// Atomically drain all published recycle chains back to the allocator.
+    /// Thread-safe while the owning actor is alive and idle.
+    pub(crate) fn drain(&self) {
         use std::sync::atomic::Ordering;
         for slot in &self.slots.0 {
+            if slot.load(Ordering::Relaxed).is_null() {
+                continue;
+            }
             let raw = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
             if !raw.is_null() {
                 let mut cur = Some(unsafe { Box::from_raw(raw) });
@@ -586,6 +591,12 @@ impl Drop for FlatRecycle {
                 }
             }
         }
+    }
+}
+
+impl Drop for FlatRecycle {
+    fn drop(&mut self) {
+        self.drain();
     }
 }
 
@@ -630,12 +641,19 @@ impl FlatPendingReturn {
     }
 }
 
-impl Drop for FlatPendingReturn {
-    fn drop(&mut self) {
+impl FlatPendingReturn {
+    pub(crate) fn drain(&mut self) {
         let mut cur = self.head.take();
+        self.len = 0;
         while let Some(mut node) = cur.take() {
             cur = node.next_free.take();
         }
+    }
+}
+
+impl Drop for FlatPendingReturn {
+    fn drop(&mut self) {
+        self.drain();
     }
 }
 

@@ -540,6 +540,13 @@ impl Service{
  pub fn take_events(&self)->crate::service_events::Batch{self.owner.events.drain()}
  /// Complete exit propagation/restarts before an embedding's idle boundary.
  pub fn maintain(&self){self.owner.reap_stopped();}
+ /// Reclaim idle per-Actor caches across live idle Actors in bounded chunks.
+ pub fn reclaim_idle_caches(&self,after:Option<u64>,limit:usize)->Option<u64>{
+  let page=self.owner.directory.snapshot_page(after,limit);
+  let last=page.last().map(|(id,_)|*id);
+  for (_,actor) in page{actor.reclaim_idle_caches();}
+  last
+ }
  pub fn wait_stats(&self)->WaitStats{self.owner.waits.stats()}
  pub fn io_stats(&self)->Option<crate::std_io::Stats>{lock(&self.owner.io).as_ref().map(|io|io.handle().stats())}
  pub fn pending(&self)->usize{self.maintain();self.owner.pending()}
@@ -633,38 +640,54 @@ impl DirectRefEntry{
   }
  }
 }
+const DIRECT_REF_MAX_BYTES:usize=64*1024*1024;
 #[derive(Default)]
 struct DirectRefBox{
  entries:HashMap<cel_mailbox::Reference,DirectRefEntry>,
  reply_bytes:usize,
 }
 impl DirectRefBox{
- fn store_reply(&mut self,reference:&cel_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant,_inline_bytes:usize)->bool{
+ fn store_reply(&mut self,reference:&cel_mailbox::Reference,res:Result<Option<Value>,Fault>,arrived:Instant,inline_bytes:usize)->bool{
   let Some(entry)=self.entries.get_mut(reference) else{return false;};
   let bytes=direct_reply_bytes(&res);
   let base=self.reply_bytes.saturating_sub(entry.reply_bytes);
+  if base.saturating_add(inline_bytes).saturating_add(bytes)>DIRECT_REF_MAX_BYTES{
+   self.reply_bytes=base;
+   entry.reply_bytes=0;
+   entry.result=Some((Err(Fault::MemoryExceeded),arrived));
+   return entry.waiting;
+  }
   self.reply_bytes=base.saturating_add(bytes);
   entry.reply_bytes=bytes;
   entry.result=Some((res,arrived));
   entry.waiting
  }
  fn insert_completed(&mut self,old:CompletedDirectRef){
-  self.reply_bytes=self.reply_bytes.saturating_add(old.reply_bytes);
-  let prev=self.entries.insert(old.reference,DirectRefEntry{
+  let prev_bytes=self.entries.get(&old.reference).map_or(0,|e|e.reply_bytes);
+  let base=self.reply_bytes.saturating_sub(prev_bytes);
+  let (result,reply_bytes)=if base.saturating_add(old.reply_bytes)>DIRECT_REF_MAX_BYTES{
+   (Err(Fault::MemoryExceeded),0)
+  }else{
+   (old.result,old.reply_bytes)
+  };
+  self.reply_bytes=base.saturating_add(reply_bytes);
+  self.entries.insert(old.reference,DirectRefEntry{
    actor_type:old.actor_type,handler:old.handler,
-   result:Some((old.result,old.arrived.unwrap_or_else(Instant::now))),reply_bytes:old.reply_bytes,waiting:false,
+   result:Some((result,old.arrived.unwrap_or_else(Instant::now))),reply_bytes,waiting:false,
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
-  if let Some(prev)=prev{self.reply_bytes=self.reply_bytes.saturating_sub(prev.reply_bytes);}
  }
  fn remove_entry(&mut self,reference:&cel_mailbox::Reference)->Option<DirectRefEntry>{
   let entry=self.entries.remove(reference)?;
   self.reply_bytes=self.reply_bytes.saturating_sub(entry.reply_bytes);
+  if self.entries.is_empty()&&self.entries.capacity()>64{self.entries.shrink_to(16);}
   Some(entry)
  }
  fn drain_all(&mut self)->Vec<DirectRefEntry>{
   self.reply_bytes=0;
-  self.entries.drain().map(|(_,entry)|entry).collect()
+  let out=self.entries.drain().map(|(_,entry)|entry).collect();
+  if self.entries.capacity()>64{self.entries.shrink_to(0);}
+  out
  }
 }
 struct DirectReceiveWait{
@@ -1344,6 +1367,8 @@ impl ScheduledActor{
   state.process_dict=None;
   state.cached_table=None;
   state.op_cache=None;
+  state.flat_pending.drain();
+  self.flat_recycle.drain();
   // Retire published messages immediately, including their reservations.
   // A producer already inside push may still publish during close; the
   // inbox destructor retires that remaining prefix when its last owner drops.
@@ -1503,6 +1528,18 @@ impl ScheduledActor{
   }else{false}
  }
  pub fn shutdown(&self){self.close_locked(&mut lock(&self.state));}
+ /// Reclaim per-Actor recycle caches (FlatRecycle, MpscInbox::Recycle, spare_buffers,
+ /// cached_burst, cached_table) when the Actor is truly idle without blocking busy workers.
+ pub(crate) fn reclaim_idle_caches(&self){
+  let Ok(mut state)=self.state.try_lock() else{return;};
+  if state.closed||state.scheduled||state.core.pending()>0||state.wait.is_some()||state.direct_receive.is_some(){return;}
+  if !unsafe{self.direct_inbox.is_empty_consumer()}{return;}
+  state.cached_table=None;
+  state.flat_pending.drain();
+  self.flat_recycle.drain();
+  unsafe{self.direct_inbox.release_retired_consumer();}
+  state.core.release_idle_caches();
+ }
  pub fn replace_shell_entry(&self,plan:Arc<Plan>,image:Arc<CodeImage>)->Result<(),Fault>{
   let _gate=self.env.gate.admit(false)?;
   let mut state=self.lock_and_fold_directs();
@@ -3162,6 +3199,9 @@ impl ScheduledActor{
   state.core.finish_hot_state(again);
   if self.close_failed_turn(state){return (false,true);}
   if !again{
+   // Release table handle pin when transitioning to idle so closed tables are
+   // reclaimed promptly; in-burst table ops still hit InlineSendCtx::cached_table.
+   state.cached_table=None;
    state.scheduled=false;
    self.scheduled_atomic.swap(false,Ordering::SeqCst);
    // Double-check against a concurrent producer whose RMW published a
@@ -3511,6 +3551,16 @@ mod direct_ref_budget_and_slot_tests{
   assert_eq!(drained.len(),2);
   assert!(rbox.entries.is_empty());
   assert_eq!(rbox.reply_bytes,0);
+  // Exceeding the 64 MiB backpressure cap stores MemoryExceeded with 0 bytes and wakes waiter.
+  let r_big=cel_mailbox::Reference::fresh().unwrap();
+  rbox.entries.insert(r_big,DirectRefEntry{
+   actor_type:1,handler:0,result:None,reply_bytes:0,waiting:true,
+   cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
+  });
+  let huge=Value::Bytes(vec![0u8;DIRECT_REF_MAX_BYTES+1].into());
+  assert!(rbox.store_reply(&r_big,Ok(Some(huge)),Instant::now(),0));
+  assert_eq!(rbox.reply_bytes,0);
+  assert!(matches!(rbox.entries.get(&r_big).unwrap().result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));
  }
 
  #[test]

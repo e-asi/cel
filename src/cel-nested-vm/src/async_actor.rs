@@ -316,7 +316,7 @@ pub struct Actor{
  output_report:Option<crate::local_actor::Handle>,
  unreported_stats:Option<Box<crate::eval::Stats>>,
  plan:Arc<Plan>,image:Arc<CodeImage>,store:ActorStore,capacity:usize,mailbox_quota:Option<Arc<MailboxQuota>>,
- queue:VecDeque<Queued>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
+ queue:VecDeque<Option<Queued>>,queue_head_seq:u64,live_queued:usize,cancel_index:Option<Box<CancelIndex>>,queued_bytes:usize,current:Option<Box<Active>>,closed:bool,
  options:Arc<owned_async::Options>,
  last_stats:crate::eval::Stats,
  admission_closed:bool,
@@ -326,6 +326,11 @@ pub struct Actor{
  hot_state:Option<Box<HotState>>,
  spare_buffers:Option<Box<crate::RegisterBuffers>>,
  cached_burst:Option<Box<FastBurst>>,
+}
+#[derive(Default)]
+struct CancelIndex{
+ by_flag:std::collections::HashMap<usize,Vec<u64>>,
+ by_budget:std::collections::HashMap<usize,Vec<u64>>,
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 pub(crate) fn fault(error:&owned_async::Error)->Fault{
@@ -355,7 +360,7 @@ impl Actor{
  }
  pub(crate) fn new_shared(plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,options:Arc<owned_async::Options>)->Result<Self,Fault>{
   let store=ActorStore::new_async_shared(&plan.contract,Arc::clone(&image),Arc::clone(&plan.initial_state))?;
-  Ok(Self{events:None,output_report:None,unreported_stats:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
+  Ok(Self{events:None,output_report:None,unreported_stats:None,plan,image,store,capacity,mailbox_quota:(capacity>0).then(||Arc::new(MailboxQuota::new(capacity))),queue:VecDeque::new(),queue_head_seq:0,live_queued:0,cancel_index:None,queued_bytes:0,current:None,closed:false,options,last_stats:Default::default(),admission_closed:false,last_failure:None,last_options:None,queued_upgrade:None,hot_state:None,spare_buffers:None,cached_burst:None})
  }
  /// Any Actor state without `Owned<T>` boundary carriers can stay in native
  /// `Value` form inside `hot_state` across a `drive_locked` burst, avoiding
@@ -541,7 +546,7 @@ impl Actor{
  pub(crate) fn observer_name(&self)->Arc<str>{self.plan.name.clone()}
  pub(crate) fn observer_mailbox(&self)->(usize,usize){(self.capacity,self.queued_bytes)}
  pub(crate) fn observer_queue_named(&self,limit:usize)->Vec<(u32,Option<String>,usize)>{
-  self.queue.iter().take(limit).map(|q|(
+  self.queue.iter().flatten().take(limit).map(|q|(
    q.call.handler_id,
    self.plan.signature(q.call.handler_id).map(|h|h.name.clone()),
    q.bytes,
@@ -658,7 +663,72 @@ impl Actor{
   }
   state_fields.iter().take(limit).map(|f|(f.name.clone(),"(busy)".into())).collect()
  }
- pub fn pending(&self)->usize{self.queue.len()+usize::from(self.current.is_some())}
+ pub fn pending(&self)->usize{self.live_queued+usize::from(self.current.is_some())}
+ fn push_queued(&mut self,queued:Queued){
+  let seq=self.queue_head_seq.wrapping_add(self.queue.len() as u64);
+  let flag_key=queued.options.cancel.as_ref().map(|f|Arc::as_ptr(f) as usize);
+  let budget_key=queued.options.shared.as_ref().map(|b|Arc::as_ptr(b) as usize);
+  if flag_key.is_some()||budget_key.is_some(){
+   let idx=self.cancel_index.get_or_insert_with(||Box::new(CancelIndex::default()));
+   if let Some(k)=flag_key{idx.by_flag.entry(k).or_default().push(seq);}
+   if let Some(k)=budget_key{idx.by_budget.entry(k).or_default().push(seq);}
+  }
+  self.queued_bytes+=queued.bytes;
+  self.live_queued+=1;
+  if self.queue.capacity()==0{self.queue.reserve_exact(1);}
+  self.queue.push_back(Some(queued));
+ }
+ fn trim_queue_front(&mut self){
+  while matches!(self.queue.front(),Some(None)){
+   self.queue.pop_front();
+   self.queue_head_seq=self.queue_head_seq.wrapping_add(1);
+  }
+  if self.live_queued==0{
+   self.queue.clear();
+   if let Some(idx)=self.cancel_index.as_mut(){
+    idx.by_flag.clear();
+    idx.by_budget.clear();
+   }
+  }
+  if self.queue.capacity()>64&&self.queue.len().saturating_mul(4)<=self.queue.capacity(){
+   self.queue.shrink_to(self.queue.len().max(16));
+  }
+ }
+ fn pop_queued(&mut self)->Option<Queued>{
+  while let Some(slot)=self.queue.pop_front(){
+   self.queue_head_seq=self.queue_head_seq.wrapping_add(1);
+   if let Some(queued)=slot{
+    self.live_queued-=1;
+    self.queued_bytes-=queued.bytes;
+    if self.live_queued==0{
+     self.queue.clear();
+     if let Some(idx)=self.cancel_index.as_mut(){
+      idx.by_flag.clear();
+      idx.by_budget.clear();
+     }
+     if self.queue.capacity()>64{self.queue.shrink_to(16);}
+    }
+    return Some(queued);
+   }
+  }
+  None
+ }
+ fn clear_queue(&mut self){
+  self.queue.clear();
+  self.live_queued=0;
+  self.queued_bytes=0;
+  self.cancel_index=None;
+  if self.queue.capacity()>64{self.queue.shrink_to(16);}
+ }
+ pub(crate) fn release_idle_caches(&mut self){
+  if let Some(buffers)=self.spare_buffers.take(){(*buffers).recycle();}
+  self.cached_burst=None;
+  if self.live_queued==0{
+   self.queue.clear();
+   if self.queue.capacity()>16{self.queue.shrink_to_fit();}
+   self.cancel_index=None;
+  }
+ }
  pub(crate) fn mailbox_quota(&self)->Option<Arc<MailboxQuota>>{self.mailbox_quota.clone()}
  pub(crate) fn attach_active_mailbox(&mut self,mut reservation:Option<MailboxReservation>){
   if let Some(slot)=reservation.as_mut(){slot.start();}
@@ -681,28 +751,39 @@ impl Actor{
   if let Some(last)=self.last_options.as_deref_mut(){last.clone_from(options);}
   else{self.last_options=Some(Box::new(options.clone()));}
  }
- pub(crate) fn seal(&mut self){self.admission_closed=true;self.discard_pending_upgrade();self.queue.clear();self.queued_bytes=0;}
+ pub(crate) fn seal(&mut self){self.admission_closed=true;self.discard_pending_upgrade();self.clear_queue();}
  pub(crate) fn cancel_budget(&mut self,budget:&Arc<owned_async::SharedBudget>)->bool{
-  let mut keep=VecDeque::new();
-  while let Some(queued)=self.queue.pop_front(){
-   if queued.options.shared.as_ref().is_some_and(|current|Arc::ptr_eq(current,budget)){
-    self.queued_bytes-=queued.bytes;let _=queued.call.reply.send(Err(Fault::Cancelled));
-   }else{keep.push_back(queued);}
+  let key=Arc::as_ptr(budget) as usize;
+  if let Some(seqs)=self.cancel_index.as_mut().and_then(|idx|idx.by_budget.remove(&key)){
+   for seq in seqs{
+    let off=seq.wrapping_sub(self.queue_head_seq) as usize;
+    if let Some(slot)=self.queue.get_mut(off){
+     if slot.as_ref().is_some_and(|q|q.options.shared.as_ref().is_some_and(|c|Arc::ptr_eq(c,budget))){
+      let queued=slot.take().unwrap();
+      self.live_queued-=1;
+      self.queued_bytes-=queued.bytes;
+      let _=queued.call.reply.send(Err(Fault::Cancelled));
+     }
+    }
+   }
+   self.trim_queue_front();
   }
-  self.queue=keep;
   if self.current.as_ref().is_some_and(|active|active.frame.uses_budget(budget)){self.cancel_current()}else{false}
  }
  // Only called when a target received a direct cancellation signal (or
  // admission needs to reclaim cancelled mailbox entries). No scans on the
  // ordinary request path. Keep FIFO order and release each reservation.
  fn purge_cancelled_queued(&mut self){
-  for _ in 0..self.queue.len(){
-   let queued=self.queue.pop_front().unwrap();
-   if queued.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){
+  if self.live_queued==0{return;}
+  for slot in self.queue.iter_mut(){
+   if slot.as_ref().is_some_and(|q|q.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire))){
+    let queued=slot.take().unwrap();
+    self.live_queued-=1;
     self.queued_bytes-=queued.bytes;
     queued.call.reply.send_error(Fault::Cancelled);
-   }else{self.queue.push_back(queued);}
+   }
   }
+  self.trim_queue_front();
  }
  pub(crate) fn cancel_marked_requests(&mut self)->bool{
   self.purge_cancelled_queued();
@@ -711,13 +792,21 @@ impl Actor{
   }else{false}
  }
  pub(crate) fn cancel_flag(&mut self,flag:&Arc<AtomicBool>)->bool{
-  let mut keep=VecDeque::new();
-  while let Some(queued)=self.queue.pop_front(){
-   if queued.options.cancel.as_ref().is_some_and(|candidate|Arc::ptr_eq(candidate,flag)){
-    self.queued_bytes-=queued.bytes;let _=queued.call.reply.send(Err(Fault::Cancelled));
-   }else{keep.push_back(queued);}
+  let key=Arc::as_ptr(flag) as usize;
+  if let Some(seqs)=self.cancel_index.as_mut().and_then(|idx|idx.by_flag.remove(&key)){
+   for seq in seqs{
+    let off=seq.wrapping_sub(self.queue_head_seq) as usize;
+    if let Some(slot)=self.queue.get_mut(off){
+     if slot.as_ref().is_some_and(|q|q.options.cancel.as_ref().is_some_and(|c|Arc::ptr_eq(c,flag))){
+      let queued=slot.take().unwrap();
+      self.live_queued-=1;
+      self.queued_bytes-=queued.bytes;
+      let _=queued.call.reply.send(Err(Fault::Cancelled));
+     }
+    }
+   }
+   self.trim_queue_front();
   }
-  self.queue=keep;
   if self.current.as_ref().is_some_and(|active|active.frame.uses_cancel_flag(flag)){
    self.cancel_current()
   }else{false}
@@ -770,9 +859,7 @@ impl Actor{
   if let Some(timing)=crate::perf::request::enqueued(){
    if let Some(report)=&queued.report{crate::lock(report).timing=Some(timing);}
   }
-  self.queued_bytes+=queued.bytes;
-  if self.queue.capacity()==0{self.queue.reserve_exact(1);}
-  self.queue.push_back(queued);
+  self.push_queued(queued);
  }
  /// Zero-copy local Actor-to-Actor call: validates arguments without wire
  /// encoding and delivers `Option<Value>` directly on completion.
@@ -800,8 +887,8 @@ impl Actor{
   };
   let (sender,receiver)=mpsc::channel();
   let report=Arc::new(Mutex::new(CallReport::default()));
-  self.queue.push_back(Queued{call:VmActorCall::local(handler,arguments,sender),direct_args:None,bytes,options,report:Some(Arc::clone(&report)),reservation});
-  self.queued_bytes+=bytes;Ok(LocalInvocation{receiver,report})
+  self.push_queued(Queued{call:VmActorCall::local(handler,arguments,sender),direct_args:None,bytes,options,report:Some(Arc::clone(&report)),reservation});
+  Ok(LocalInvocation{receiver,report})
  }
  /// Zero-copy local Actor-to-Actor call with direct completion callback (no
  /// `mpsc::channel`, no `CallReport`, no `local_actor::Driver` thread hop).
@@ -842,8 +929,8 @@ impl Actor{
   let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
    Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
   };
-  self.queue.push_back(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),direct_args:None,bytes,options,report:None,reservation});
-  self.queued_bytes+=bytes;Ok(())
+  self.push_queued(Queued{call:VmActorCall::local_callback(handler,arguments,on_done),direct_args:None,bytes,options,report:None,reservation});
+  Ok(())
  }
  /// Enqueue a fire-and-forget direct local send without allocating a reply
  /// channel or CallReport. Used by the lock-free MPSC inbox drain path.
@@ -854,8 +941,7 @@ impl Actor{
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
   let options=match options{Some(opts)=>opts,None=>self.options.as_ref().clone()};
   let bytes=0;
-  self.queue.push_back(Queued{call:VmActorCall::fire_and_forget(handler,Vec::new()),direct_args:Some(arguments),bytes,options,report:None,reservation});
-  self.queued_bytes+=bytes;
+  self.push_queued(Queued{call:VmActorCall::fire_and_forget(handler,Vec::new()),direct_args:Some(arguments),bytes,options,report:None,reservation});
   Ok(())
  }
  pub(crate) fn try_inline_scalar_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
@@ -937,7 +1023,7 @@ impl Actor{
   }
  }
  pub(crate) fn can_fast_direct(&self)->bool{
-  self.queue.is_empty()&&self.can_reuse_direct_frame()
+  self.live_queued==0&&self.can_reuse_direct_frame()
  }
  fn can_reuse_direct_frame(&self)->bool{
   !self.closed&&!self.admission_closed&&self.current.is_none()
@@ -1525,7 +1611,7 @@ impl Actor{
   if self.closed{return Poll::Idle;}
   self.apply_pending_upgrade();
   if self.current.is_none(){
-   let Some(mut queued)=self.queue.pop_front() else{return Poll::Idle;};
+   let Some(mut queued)=self.pop_queued() else{return Poll::Idle;};
    #[cfg(feature="actor-profile")]
    let timing={
     let mut timing=queued.report.as_ref().and_then(|report|crate::lock(report).timing.take());
@@ -1535,7 +1621,6 @@ impl Actor{
     }
     timing
    };
-   self.queued_bytes-=queued.bytes;
    self.last_stats=Default::default();
    self.remember_options(&queued.options);
    let mut reservation=queued.reservation;
@@ -1947,7 +2032,7 @@ impl Actor{
   self.cached_burst=None;
   self.hot_state=None;
   self.last_options=None;
-  self.discard_pending_upgrade();self.cancel_current();self.flush_unreported_stats();self.queue.clear();self.queued_bytes=0;
+  self.discard_pending_upgrade();self.cancel_current();self.flush_unreported_stats();self.clear_queue();
  }
 }
 impl Drop for Actor{fn drop(&mut self){self.shutdown();}}

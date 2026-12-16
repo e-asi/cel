@@ -24,7 +24,7 @@ impl Actor{
  }
  pub(crate) fn prepare_replacement(&self,next:Arc<Plan>,image:Arc<CodeImage>,carry_mailbox:bool,
   migration:Option<(&crate::state_migration::Migration,&mut crate::eval::Options)>)->Result<Replacement,Fault>{
-  if self.current.is_some()||(!carry_mailbox&&!self.queue.is_empty())||self.queued_upgrade.is_some(){
+  if self.current.is_some()||(!carry_mailbox&&self.live_queued>0)||self.queued_upgrade.is_some(){
    return Err(invalid("group upgrade requires an idle Actor at a Handler boundary"));
   }
   if let Some((migration,budget))=migration{
@@ -34,7 +34,7 @@ impl Actor{
   let(store,bytes,revision)=self.store.fork_upgrade(&self.plan.contract,&next.contract,Arc::clone(&image))?;
   Ok(Replacement{plan:next,image,store,bytes,revision,resume:false})
  }
- pub(crate) fn parked_control(&self)->bool{self.plan.contract.state.is_empty()&&self.queue.is_empty()&&self.current.as_ref().is_some_and(|active|active.frame.parked()&&active.frame.execution_options().shared.is_some_and(|budget|budget.is_control()))}
+ pub(crate) fn parked_control(&self)->bool{self.plan.contract.state.is_empty()&&self.live_queued==0&&self.current.as_ref().is_some_and(|active|active.frame.parked()&&active.frame.execution_options().shared.is_some_and(|budget|budget.is_control()))}
  pub(crate) fn prepare_parked_replacement(&self,next:Arc<Plan>,image:Arc<CodeImage>)->Result<Replacement,Fault>{
   if !self.parked_control()||!next.contract.state.is_empty()||self.queued_upgrade.is_some(){return Err(invalid("online control replacement requires a stateless control turn"));}
   let active=self.current.as_ref().unwrap();let executable=next.handlers.get(&active.call.handler_id).ok_or_else(||invalid("control handler missing"))?;
