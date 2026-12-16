@@ -1295,14 +1295,9 @@ main(): i64 ->
     }
     function scheduleEnhancements() {
         const run = () => {
-            let editorOpen = false;
-            try {
-                const saved = JSON.parse(localStorage.getItem("cel.website.editor.v1") || "null");
-                editorOpen = saved?.open === true;
-            }
-            catch { }
-            if (editorOpen)
-                void ensureEditor().catch(() => { });
+            // Keep the editor entry handle visible on the first visit; editor.js is
+            // still deferred until after load so it stays off the critical path.
+            void ensureEditor().catch(() => { });
             void ensureBrand().catch(() => { });
         };
         const whenIdle = () => { setTimeout(run, 0); };
