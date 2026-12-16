@@ -982,8 +982,19 @@ pub(super) extern "C" fn jit_binary_clone(ctx: *mut JitContext, handle: u64) -> 
             push_pinned_slice(ctx, ptr, len).unwrap_or(0)
         }
         Some(CowBinary::Shared { .. }) => {
-            let (ptr, len) = pin_shared_binary(ctx, idx);
-            push_pinned_slice(ctx, ptr, len).unwrap_or(0)
+            // W2-03: sync inline push length and disarm fast_cap BEFORE reading `end`,
+            // then clone Shared view without permanently pinning the underlying buffer,
+            // so persistent tail-appends stay O(1) amortized.
+            invalidate_binary_cap(ctx, idx);
+            let view = match &ctx.binaries[idx] {
+                CowBinary::Shared { data, start, end } => CowBinary::Shared {
+                    data: data.clone(),
+                    start: *start,
+                    end: *end,
+                },
+                _ => unreachable!(),
+            };
+            push_view(ctx, view).unwrap_or(0)
         }
         Some(CowBinary::Inline { .. } | CowBinary::External { .. } | CowBinary::ArcSlice { .. }) => {
             let view = ctx.binaries[idx].clone();
@@ -1092,7 +1103,17 @@ unsafe fn append_bytes_persistent_raw(
             return push_view(ctx, CowBinary::Shared { data: data_rc, start, end: new_end }).unwrap_or(0);
         }
     }
-    let alloc_cap = total.max(32);
+    let avail_budget = if ctx.max_memory_bytes == usize::MAX {
+        usize::MAX
+    } else {
+        ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes)
+    };
+    let alloc_cap = total
+        .max(len.saturating_mul(2))
+        .max(32)
+        .min(max_heap_bytes())
+        .min(avail_budget)
+        .max(total);
     let Some(mut owned) = try_alloc_vec(ctx, alloc_cap) else {
         return 0;
     };

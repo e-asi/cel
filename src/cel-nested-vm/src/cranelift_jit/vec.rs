@@ -309,7 +309,19 @@ fn ensure_owned(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bool {
         ctx.fault = FAULT_MEMORY;
         return false;
     };
-    let Some(mut owned) = try_alloc_words(ctx, target_words) else {
+    let alloc_words = if extra_words > 0 {
+        let max_words = ctx.vecs[idx].max_len.saturating_mul(ctx.vecs[idx].elem_slots);
+        let doubled = cur_len.saturating_mul(2).max(target_words).min(max_words);
+        let budget_words = if ctx.max_memory_bytes == usize::MAX {
+            doubled
+        } else {
+            ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) / std::mem::size_of::<u64>()
+        };
+        doubled.min(budget_words).max(target_words)
+    } else {
+        target_words
+    };
+    let Some(mut owned) = try_alloc_words(ctx, alloc_words) else {
         return false;
     };
     owned.extend_from_slice(ctx.vecs[idx].data.as_slice());
@@ -505,13 +517,59 @@ pub(super) extern "C" fn jit_vec_new(
 
 pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    sync_vec_len(ctx, handle as usize);
+    let idx = handle as usize;
+    sync_vec_len(ctx, idx);
     let Some((words, elem_slots, elem_shape_id, max_len, capacity)) =
-        ctx.vecs.get(handle as usize).map(|v| (v.data.len(), v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
+        ctx.vecs.get(idx).map(|v| (v.data.len(), v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    // W2-02: O(1) CoW Rc share for larger vectors (> 16 words); keep small vectors inline-owned.
+    if words > 16 {
+        if !check_mem(ctx, SLICE_VIEW_OVERHEAD_BYTES) {
+            return 0;
+        }
+        let shared_storage = match &ctx.vecs[idx].data {
+            VecStorage::Shared { buf, start, end } => VecStorage::Shared {
+                buf: Rc::clone(buf),
+                start: *start,
+                end: *end,
+            },
+            VecStorage::Owned(_) => {
+                let taken = std::mem::replace(
+                    &mut ctx.vecs[idx].data,
+                    VecStorage::Owned(ArenaVec::new_in(Arena)),
+                );
+                let owned = match taken {
+                    VecStorage::Owned(v) => v,
+                    VecStorage::Shared { .. } => unreachable!(),
+                };
+                let rc = Rc::new(owned);
+                ctx.vecs[idx].data = VecStorage::Shared {
+                    buf: Rc::clone(&rc),
+                    start: 0,
+                    end: words,
+                };
+                sync_vec_header(ctx, idx);
+                VecStorage::Shared {
+                    buf: rc,
+                    start: 0,
+                    end: words,
+                }
+            }
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots,
+                elem_shape_id,
+                max_len,
+                capacity,
+                data: shared_storage,
+            },
+        );
+    }
     let data = if words == 0 {
         ArenaVec::new_in(Arena)
     } else {
@@ -520,7 +578,7 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
-                ctx.vecs[handle as usize].data.as_ptr(),
+                ctx.vecs[idx].data.as_ptr(),
                 buf.as_mut_ptr(),
                 words,
             );

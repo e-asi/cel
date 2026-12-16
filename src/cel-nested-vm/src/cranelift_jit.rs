@@ -3016,6 +3016,9 @@ impl CompiledProgram {
             }
             if !ctx.map_strings.is_empty() {
                 ctx.map_strings.clear();
+                if ctx.map_strings.capacity() > 64 {
+                    ctx.map_strings.shrink_to(16);
+                }
                 ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
             }
             if ctx.vecs.len() > 1 {

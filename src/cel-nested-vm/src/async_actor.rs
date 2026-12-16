@@ -940,7 +940,7 @@ impl Actor{
    .ok_or_else(||invalid("unknown async Handler"))?;
   if signature.arguments.len()!=arguments.len(){return Err(invalid("async Handler argument count differs"));}
   let options=match options{Some(opts)=>opts,None=>self.options.as_ref().clone()};
-  let bytes=0;
+  let bytes=reservation.as_ref().map_or(0,|r|r.bytes);
   self.push_queued(Queued{call:VmActorCall::fire_and_forget(handler,Vec::new()),direct_args:Some(arguments),bytes,options,report:None,reservation});
   Ok(())
  }

@@ -55,10 +55,18 @@ impl TextSlot {
                     TextSlot::Owned(s) => *self = TextSlot::Owned(s),
                 }
             } else {
-                let target_cap = rc.len().saturating_add(extra_cap);
-                if target_cap > max_extra_budget {
+                let needed_cap = rc.len().saturating_add(extra_cap);
+                if needed_cap > max_extra_budget {
                     return Err(FAULT_MEMORY);
                 }
+                let target_cap = if extra_cap > 0 {
+                    rc.len()
+                        .saturating_mul(2)
+                        .max(needed_cap)
+                        .min(max_extra_budget)
+                } else {
+                    needed_cap
+                };
                 let mut cloned = String::new();
                 if target_cap > 0 && cloned.try_reserve(target_cap).is_err() {
                     return Err(FAULT_MEMORY);
@@ -445,7 +453,13 @@ pub(super) extern "C" fn jit_text_concat(
     if !precheck_mem(ctx, total) {
         return 0;
     }
-    let Some(mut out) = try_alloc_string(ctx, total) else { return 0; };
+    let avail = available_mem_budget(ctx);
+    let alloc_cap = total
+        .max(l_len.saturating_mul(2))
+        .min(limit)
+        .min(avail)
+        .max(total);
+    let Some(mut out) = try_alloc_string(ctx, alloc_cap) else { return 0; };
     if let Some(l) = resolve_str(ctx, left) {
         out.push_str(l);
     }
