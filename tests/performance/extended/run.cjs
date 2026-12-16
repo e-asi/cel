@@ -11,7 +11,7 @@ const { values: opts } = parseArgs({
         quick: { type: 'boolean' },
         output: { type: 'string' },
         workers: { type: 'string' },
-        'cel-bin': { type: 'string' },
+        'cel-worker': { type: 'string' },
     },
 });
 const quick = Boolean(opts.quick);
@@ -42,6 +42,11 @@ function parseJsonLines(text) {
         .map(l => JSON.parse(l));
 }
 
+function fmtRatio(a, b) {
+    if (!a || !b || b <= 0) return '-';
+    return `${(a / b).toFixed(2)}x`;
+}
+
 function main() {
     const results = [];
 
@@ -63,50 +68,50 @@ function main() {
         results.push(...parseJsonLines(erlOut.stdout));
     }
 
-    // 3. Cel CLI cold-start + end-to-end extended_kernels.cer run (if cel release binary exists or buildable)
+    // 3. Cel Release per-kernel harness (`cel-eval --example extended_bench`)
     const targetDir = process.env.CARGO_TARGET_DIR || path.join(root, 'target');
-    const celBin = opts['cel-bin'] ? path.resolve(opts['cel-bin']) : path.join(targetDir, 'release', process.platform === 'win32' ? 'cel.exe' : 'cel');
-    if (!fs.existsSync(celBin)) {
-        exec('cargo', ['build', '--locked', '--release', '-p', 'cel']);
+    const celWorker = opts['cel-worker']
+        ? path.resolve(opts['cel-worker'])
+        : path.join(targetDir, 'release', 'examples', process.platform === 'win32' ? 'extended_bench.exe' : 'extended_bench');
+    if (!fs.existsSync(celWorker)) {
+        exec('cargo', ['build', '--locked', '--release', '-p', 'cel-eval', '--example', 'extended_bench']);
     }
-    const celTimes = [];
-    let celOutput = '';
-    for (let i = 0; i < reps; i++) {
-        const r = exec(celBin, ['run', path.join(__dirname, 'extended_kernels.cer')]);
-        celTimes.push(r.elapsedMs);
-        celOutput = r.stdout.trim();
-    }
-    celTimes.sort((a, b) => a - b);
-    results.push({
-        lang: 'cel',
-        kernel: 'extended_all_cold_plus_run',
-        n: quick ? 1 : 1,
-        median_ms: Number(celTimes[Math.floor(celTimes.length / 2)].toFixed(4)),
-        checksum: celOutput,
-    });
+    const celOut = exec(celWorker, [reps, ...(quick ? ['--quick'] : [])]);
+    results.push(...parseJsonLines(celOut.stdout));
 
-    // Verify checksum parity across Rust and Erlang on shared kernels
+    // Verify exact checksum parity across Rust, Erlang, and Cel on all shared kernels
     const byKernel = new Map();
     for (const r of results) {
         if (!byKernel.has(r.kernel)) byKernel.set(r.kernel, {});
         byKernel.get(r.kernel)[r.lang] = r;
     }
     for (const [kernel, langs] of byKernel) {
-        if (langs.rust && langs.erlang && langs.rust.checksum !== langs.erlang.checksum) {
-            throw new Error(`Checksum mismatch on ${kernel}: rust=${langs.rust.checksum} erlang=${langs.erlang.checksum}`);
+        const pairs = [
+            ['rust', 'erlang'],
+            ['rust', 'cel'],
+            ['erlang', 'cel'],
+        ];
+        for (const [a, b] of pairs) {
+            if (langs[a] && langs[b] && langs[a].checksum !== langs[b].checksum) {
+                throw new Error(
+                    `Checksum mismatch on ${kernel}: ${a}=${langs[a].checksum} ${b}=${langs[b].checksum}`
+                );
+            }
         }
     }
 
     fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify({ quick, workers, results }, null, 2) + '\n');
     console.log('\n=== Extended Cross-Language Benchmark Summary ===');
-    console.log('| Kernel | N | Rust (ms) | Erlang (ms) | Cel (ms) |');
-    console.log('| --- | ---: | ---: | ---: | ---: |');
+    console.log('| Kernel | N | Rust (ms) | Erlang (ms) | Cel (ms) | Cel/Rust | Cel/Erlang |');
+    console.log('| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
     for (const [kernel, langs] of byKernel) {
         const n = langs.rust?.n ?? langs.erlang?.n ?? langs.cel?.n ?? '-';
         const r = langs.rust ? langs.rust.median_ms.toFixed(3) : '-';
         const e = langs.erlang ? langs.erlang.median_ms.toFixed(3) : '-';
         const c = langs.cel ? langs.cel.median_ms.toFixed(3) : '-';
-        console.log(`| ${kernel} | ${n} | ${r} | ${e} | ${c} |`);
+        const cr = fmtRatio(langs.cel?.median_ms, langs.rust?.median_ms);
+        const ce = fmtRatio(langs.cel?.median_ms, langs.erlang?.median_ms);
+        console.log(`| ${kernel} | ${n} | ${r} | ${e} | ${c} | ${cr} | ${ce} |`);
     }
 }
 

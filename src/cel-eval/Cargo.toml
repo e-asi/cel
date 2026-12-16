@@ -111,3 +111,7 @@ path = "../../tests/performance/actor_overload_timer_bench.rs"
 [[example]]
 name = "service_soak_upgrade_observer_bench"
 path = "../../tests/performance/service_soak_upgrade_observer_bench.rs"
+
+[[example]]
+name = "extended_bench"
+path = "../../tests/performance/extended/cel_worker.rs"

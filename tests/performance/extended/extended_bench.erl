@@ -1,5 +1,5 @@
 -module(extended_bench).
--export([main/1]).
+-export([main/0, main/1]).
 
 mix(Total, Value) -> (Total * 33 + Value) rem 1000000007.
 
@@ -183,6 +183,8 @@ bench(Name, N, Reps, Fun) ->
     {_, Checksum} = hd(Times),
     io:format("{\"lang\":\"erlang\",\"kernel\":\"~s\",\"n\":~p,\"median_ms\":~.4f,\"checksum\":~p}~n",
               [Name, N, Med, Checksum]).
+
+main() -> main([]).
 
 main(Args) ->
     Quick = lists:member(quick, Args) orelse lists:member("quick", Args),
