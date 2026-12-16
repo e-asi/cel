@@ -972,11 +972,11 @@ impl Actor{
   };
   Some(Invocation::completed(wire,report))
  }
- pub(crate) fn take_cached_burst(&mut self)->Option<FastBurst>{
-  self.cached_burst.take().map(|b|*b)
+ pub(crate) fn take_cached_burst(&mut self)->Option<Box<FastBurst>>{
+  self.cached_burst.take()
  }
- pub(crate) fn put_cached_burst(&mut self,burst:Option<FastBurst>){
-  if let Some(b)=burst{self.cached_burst=Some(Box::new(b));}
+ pub(crate) fn put_cached_burst(&mut self,burst:Option<Box<FastBurst>>){
+  if burst.is_some(){self.cached_burst=burst;}
  }
  pub(crate) fn try_inline_local_sync_wire_reply(
   &mut self,handler:u32,args:&[Value],opts:&owned_async::Options,budget:u32,
@@ -1247,6 +1247,10 @@ impl Actor{
   Ok((used,leftover))
  }
  #[inline]
+ pub(crate) fn has_send_leaf_hot(&self,handler_id:u32)->bool{
+  self.hot_state.is_some()&&(self.plan.leaf(handler_id).is_some()||self.plan.send_leaf(handler_id).is_some())
+ }
+ #[inline]
  pub(crate) fn try_run_direct_leaf_u64(
   &mut self,
   handler_id:u32,
@@ -1346,7 +1350,7 @@ impl Actor{
   options:Option<&owned_async::Options>,
   budget:u32,
   send_host:Option<&dyn owned_async::DirectSendHost>,
-  burst:&mut Option<FastBurst>,
+  burst:&mut Option<Box<FastBurst>>,
  )->Result<Poll,owned_async::DirectArgs>{
   if options.and_then(|opts|opts.shared.as_ref()).is_some_and(|budget|budget.is_scoped_work()){
    return Err(args);
@@ -1417,7 +1421,7 @@ impl Actor{
     Arc::clone(&self.image),Arc::clone(plan),params,frame_opts,buffers
    ) else{return Err(args);};
    frame.set_reusable(true);
-   *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false,sync_local_ready:false,sync_local_needs_host:false,arg_shapes:Box::new([])});
+   *burst=Some(Box::new(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false,sync_local_ready:false,sync_local_needs_host:false,arg_shapes:Box::new([])}));
   }
   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(handler_id));}
   if let Some(h)=send_host{h.set_turn_scope(Some(burst.as_ref().unwrap().frame.task_lifetime()));}
@@ -1607,7 +1611,7 @@ impl Actor{
  pub(crate) fn poll_with_send(&mut self,budget:u32,send_host:Option<&dyn owned_async::DirectSendHost>)->Poll{
   self.poll_with_send_burst(budget,send_host,&mut None)
  }
- pub(crate) fn poll_with_send_burst(&mut self,budget:u32,send_host:Option<&dyn owned_async::DirectSendHost>,burst:&mut Option<FastBurst>)->Poll{
+ pub(crate) fn poll_with_send_burst(&mut self,budget:u32,send_host:Option<&dyn owned_async::DirectSendHost>,burst:&mut Option<Box<FastBurst>>)->Poll{
   if self.closed{return Poll::Idle;}
   self.apply_pending_upgrade();
   if self.current.is_none(){

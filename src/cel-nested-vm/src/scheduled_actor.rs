@@ -1275,7 +1275,8 @@ impl ScheduledActor{
   self.try_send_direct_flat_open(handler,payload)
  }
  #[inline]
- fn try_send_direct_flat_open(&self,handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
+ fn try_push_direct_flat_open(&self,handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   if self.mailbox_quota.is_some(){return Ok(Some(payload));}
   let _gate=self.env.gate.admit(true)?;
   self.direct_inbox.push(Ingress::SendFlat{handler,payload}).map_err(|(err,_)|match err{
@@ -1283,6 +1284,11 @@ impl ScheduledActor{
    crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
   })?;
   self.env.trace.record(self.id,"send",Some(handler));
+  Ok(None)
+ }
+ #[inline]
+ fn try_send_direct_flat_open(&self,handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
+  if let Some(payload)=self.try_push_direct_flat_open(handler,payload)?{return Ok(Some(payload));}
   self.schedule_inbox();
   Ok(None)
  }
@@ -2187,8 +2193,25 @@ struct InlineRecvCache{
  handler:u32,
  unwrap:bool,
 }
+struct InlineRouteCaches{
+ cache:InlineSendCache,
+ call_cache:InlineSendCache,
+ req_cache:InlineSendCache,
+ recv_cache:InlineRecvCache,
+}
+impl InlineRouteCaches{
+ fn empty()->Self{
+  Self{
+   cache:InlineSendCache::empty(),
+   call_cache:InlineSendCache::empty(),
+   req_cache:InlineSendCache::empty(),
+   recv_cache:InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false},
+  }
+ }
+}
 struct InlineSendCtx<'a>{
  actor:&'a ScheduledActor,
+ borrowed_owner:Option<&'a Arc<Owner>>,
  owner:std::cell::OnceCell<Option<Arc<Owner>>>,
  local:Option<&'a crate::local_actor::Handle>,
  io:Option<&'a crate::std_io::Handle>,
@@ -2200,16 +2223,91 @@ struct InlineSendCtx<'a>{
  process_dict:std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>,
  cached_table:std::cell::RefCell<Option<crate::concurrent::TableSlot>>,
  created_resources:std::cell::Cell<bool>,
- op_cache:std::cell::RefCell<InlineOpCache>,
- cache:std::cell::RefCell<InlineSendCache>,
- call_cache:std::cell::RefCell<InlineSendCache>,
- req_cache:std::cell::RefCell<InlineSendCache>,
- recv_cache:std::cell::RefCell<InlineRecvCache>,
+ op_cache:std::cell::RefCell<Option<Box<InlineOpCache>>>,
+ route_caches:std::cell::RefCell<Option<Box<InlineRouteCaches>>>,
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
  pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
-  staged:std::cell::RefCell<StagedDirectBatch>,
-  allow_handoff:bool,
-  handoff_target:std::cell::RefCell<Option<Arc<ScheduledActor>>>,
+ staged:std::cell::RefCell<StagedDirectBatch>,
+ allow_handoff:bool,
+ handoff_target:std::cell::RefCell<Option<PendingHandoff>>,
+}
+struct PendingHandoff{
+ target:Arc<ScheduledActor>,
+ direct_u64:Option<(u32,u64)>,
+}
+impl PendingHandoff{
+ #[inline]
+ fn enqueue_or_drop(self){
+  let PendingHandoff{target,direct_u64}=self;
+  if let Some((handler,value))=direct_u64{
+   if !target.closed_atomic.load(Ordering::Acquire){
+    if target.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok(){
+     target.env.trace.record(target.id,"send",Some(handler));
+    }
+   }
+  }
+  if !target.env.scheduler.enqueue(Arc::clone(&target) as Arc<dyn Runnable>){
+   target.scheduled_atomic.store(false,Ordering::Release);
+  }
+ }
+}
+struct FastLeafSendHost<'a>{
+ actor:&'a ScheduledActor,
+ owner:&'a Arc<Owner>,
+ local:&'a crate::local_actor::Handle,
+ op_cache:std::cell::RefCell<&'a mut Option<Box<InlineOpCache>>>,
+ allow_handoff:bool,
+ handoff:std::cell::RefCell<Option<PendingHandoff>>,
+}
+impl Drop for FastLeafSendHost<'_>{
+ fn drop(&mut self){
+  if let Some(prev)=self.handoff.borrow_mut().take(){prev.enqueue_or_drop();}
+ }
+}
+impl crate::owned_async::DirectSendHost for FastLeafSendHost<'_>{
+ #[inline]
+ fn send_inline_scalars(&self,callee:&str,domain:u64,slot:u64,scalars:crate::owned_async::InlineScalars,options:&Options)->Result<bool,Fault>{
+  if domain!=self.owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if !options.same_detached_limits(&self.owner.config.frame){return Ok(false);}
+  let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(self.local,callee)?;
+  self.owner.directory.with_slot(slot,|actor|{
+   let Some(target)=actor.filter(|actor|actor.actor_type==target_type) else{
+    return Err(invalid("stale ActorRef or Actor type mismatch"));
+   };
+   if self.allow_handoff&&target.id!=self.actor.id&&Arc::ptr_eq(&self.actor.env.gate,&target.env.gate)&&target.mailbox_quota.is_none(){
+    if target.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+    if let Some(value)=scalars.single_u64(){
+     if let Some(claimed)=target.try_claim_schedule(){
+      if let Some(prev)=self.handoff.borrow_mut().replace(PendingHandoff{target:claimed,direct_u64:Some((handler,value))}){
+       prev.enqueue_or_drop();
+      }
+      return Ok(true);
+     }
+    }
+    if target.try_push_direct_scalars_open(handler,scalars)?{
+     if let Some(claimed)=target.try_claim_schedule(){
+      if let Some(prev)=self.handoff.borrow_mut().replace(PendingHandoff{target:claimed,direct_u64:None}){
+       prev.enqueue_or_drop();
+      }
+     }
+     return Ok(true);
+    }
+    return Ok(false);
+   }
+   target.try_send_direct_scalars(handler,scalars)
+  })
+ }
+ fn send_inline(&self,callee:&str,domain:u64,slot:u64,arguments:crate::owned_async::DirectArgs,options:&Options)->Result<(),Fault>{
+  if domain!=self.owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  let opts=if options.same_detached_limits(&self.owner.config.frame){None}else{let mut copy=options.clone();copy.cancel=None;Some(copy)};
+  let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(self.local,callee)?;
+  self.owner.directory.with_slot(slot,|actor|{
+   let Some(target)=actor.filter(|actor|actor.actor_type==target_type) else{
+    return Err(invalid("stale ActorRef or Actor type mismatch"));
+   };
+   target.try_send_direct(handler,arguments,opts)
+  })
+ }
 }
 const STAGED_DIRECT_BATCH:usize=64;
 struct StagedDirectBatch{
@@ -2227,6 +2325,7 @@ impl<'a> InlineSendCtx<'a>{
  fn new(actor:&'a ScheduledActor,uses_wait_any:bool,scope:Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,last_direct_ref:Option<Box<CompletedDirectRef>>,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,op_cache:Option<Box<InlineOpCache>>)->Self{
   Self{
    actor,
+   borrowed_owner:None,
    owner:std::cell::OnceCell::new(),
    local:actor.env.local.get(),
    io:actor.env.io.as_ref(),
@@ -2236,11 +2335,8 @@ impl<'a> InlineSendCtx<'a>{
    process_dict:std::cell::RefCell::new(process_dict),
    cached_table:std::cell::RefCell::new(cached_table),
    created_resources:std::cell::Cell::new(false),
-   op_cache:std::cell::RefCell::new(op_cache.map_or_else(InlineOpCache::empty,|c|*c)),
-   cache:std::cell::RefCell::new(InlineSendCache::empty()),
-   call_cache:std::cell::RefCell::new(InlineSendCache::empty()),
-   req_cache:std::cell::RefCell::new(InlineSendCache::empty()),
-   recv_cache:std::cell::RefCell::new(InlineRecvCache{callee:SmallCalleeKey::empty(),target_type:0,handler:0,unwrap:false}),
+   op_cache:std::cell::RefCell::new(op_cache),
+   route_caches:std::cell::RefCell::new(None),
    direct_tcp:std::cell::RefCell::new(None),
    pending_inline_call:std::cell::Cell::new(None),
    staged:std::cell::RefCell::new(StagedDirectBatch::new()),
@@ -2249,28 +2345,25 @@ impl<'a> InlineSendCtx<'a>{
   }
  }
  #[inline]
- fn with_handoff(mut self,allow:bool)->Self{self.allow_handoff=allow;self}
+ fn with_handoff(mut self,allow:bool,owner:Option<&'a Arc<Owner>>)->Self{self.allow_handoff=allow;self.borrowed_owner=owner;self}
  #[inline]
- fn record_handoff(&self,target:Arc<ScheduledActor>){
+ fn record_handoff(&self,target:Arc<ScheduledActor>,direct_u64:Option<(u32,u64)>){
   let mut slot=self.handoff_target.borrow_mut();
-  if let Some(prev)=slot.replace(target){
-   if !prev.env.scheduler.enqueue(Arc::clone(&prev) as Arc<dyn Runnable>){
-    prev.scheduled_atomic.store(false,Ordering::Release);
-   }
+  if let Some(prev)=slot.replace(PendingHandoff{target,direct_u64}){
+   prev.enqueue_or_drop();
   }
  }
  #[inline]
  fn flush_handoff(&self){
   if let Some(prev)=self.handoff_target.borrow_mut().take(){
-   if !prev.env.scheduler.enqueue(Arc::clone(&prev) as Arc<dyn Runnable>){
-    prev.scheduled_atomic.store(false,Ordering::Release);
-   }
+   prev.enqueue_or_drop();
   }
  }
  #[inline]
- fn take_handoff(&self)->Option<Arc<ScheduledActor>>{self.handoff_target.borrow_mut().take()}
+ fn take_handoff(&self)->Option<PendingHandoff>{self.handoff_target.borrow_mut().take()}
  #[inline]
  fn owner(&self)->Option<&Arc<Owner>>{
+  if let Some(owner)=self.borrowed_owner{return Some(owner);}
   self.owner.get_or_init(||self.actor.owner.upgrade()).as_ref()
  }
  fn lookup_direct_tcp(&self,handle:u64)->Option<Arc<cel_net::sockets::DirectTcp>>{
@@ -2286,10 +2379,9 @@ impl<'a> InlineSendCtx<'a>{
  fn take_process_dict(&self)->Option<Box<crate::process_dict::Dictionary>>{self.process_dict.borrow_mut().take()}
  fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
  fn take_cached_table(&self)->Option<crate::concurrent::TableSlot>{self.cached_table.borrow_mut().take()}
+ #[inline]
  fn take_op_cache(&self)->Option<Box<InlineOpCache>>{
-  let mut guard=self.op_cache.borrow_mut();
-  if guard.target_type==0{return None;}
-  Some(Box::new(std::mem::replace(&mut *guard,InlineOpCache::empty())))
+  self.op_cache.borrow_mut().take()
  }
  fn request_inline_payload(&self,callee:&str,receiver:&Value,payload:LocalRequestPayload<'_>,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
   self.flush_staged()?;
@@ -2305,7 +2397,8 @@ impl<'a> InlineSendCtx<'a>{
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
   let (target_type,handler,target)={
-   let mut cache=self.req_cache.borrow_mut();
+   let mut rc=self.route_caches.borrow_mut();
+   let cache=&mut rc.get_or_insert_with(||Box::new(InlineRouteCaches::empty())).req_cache;
    if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
     if let Some(target)=cache.target.take(){
      if !target.closed_atomic.load(Ordering::Acquire){
@@ -2340,7 +2433,7 @@ impl<'a> InlineSendCtx<'a>{
   let reference=match cel_mailbox::Reference::fresh(){
    Ok(r)=>r,
    Err(e)=>{
-    self.req_cache.borrow_mut().target=Some(target);
+    if let Some(rc)=self.route_caches.borrow_mut().as_mut(){rc.req_cache.target=Some(target);}
     return Err(invalid(format!("request Ref: {e:?}")));
    }
   };
@@ -2363,7 +2456,7 @@ impl<'a> InlineSendCtx<'a>{
    });
    (call_opts,cb)
   });
-  self.req_cache.borrow_mut().target=Some(target);
+  if let Some(rc)=self.route_caches.borrow_mut().as_mut(){rc.req_cache.target=Some(target);}
   match outcome{
    Ok(LocalRequestResult::Completed(res))=>{
     let mut slot_ref=self.last_direct_ref.borrow_mut();
@@ -2564,7 +2657,8 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){return Ok(None);}
   let (handler,target)={
-   let mut cache=self.cache.borrow_mut();
+   let mut rc=self.route_caches.borrow_mut();
+   let cache=&mut rc.get_or_insert_with(||Box::new(InlineRouteCaches::empty())).cache;
    if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
     if let Some(target)=cache.target.as_ref(){
      if !target.closed_atomic.load(Ordering::Acquire){
@@ -2615,7 +2709,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){
    return Ok(false);
   }
-  let (target_type,handler)=self.op_cache.borrow_mut().resolve(local,callee)?;
+  let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(local,callee)?;
   {
    let staged=self.staged.borrow();
    if let Some(cur)=staged.target.as_ref(){
@@ -2638,9 +2732,18 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     return Err(invalid("stale ActorRef or Actor type mismatch"));
    };
    if self.allow_handoff&&target.id!=self.actor.id&&Arc::ptr_eq(&self.actor.env.gate,&target.env.gate){
+    if target.mailbox_quota.is_none()&&!target.closed_atomic.load(Ordering::Acquire){
+     if let Some(value)=scalars.single_u64(){
+      let _gate=target.env.gate.admit(true)?;
+      if let Some(claimed)=target.try_claim_schedule(){
+       self.record_handoff(claimed,Some((handler,value)));
+       return Ok(true);
+      }
+     }
+    }
     if target.try_push_direct_scalars_open(handler,scalars)?{
      if let Some(claimed)=target.try_claim_schedule(){
-      self.record_handoff(claimed);
+      self.record_handoff(claimed,None);
      }
      Ok(true)
     }else{Ok(false)}
@@ -2656,7 +2759,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if owner.config.service.is_some()||!options.same_detached_limits(&owner.config.frame){
    return Ok(Some(payload));
   }
-  let (target_type,handler)=self.op_cache.borrow_mut().resolve(local,callee)?;
+  let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(local,callee)?;
   {
    let staged=self.staged.borrow();
    if let Some(cur)=staged.target.as_ref(){
@@ -2673,7 +2776,13 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    let Some(target)=actor.filter(|actor|actor.actor_type==target_type) else{
     return Err(invalid("stale ActorRef or Actor type mismatch"));
    };
-   target.try_send_direct_flat(handler,payload)
+   if self.allow_handoff&&target.id!=self.actor.id&&Arc::ptr_eq(&self.actor.env.gate,&target.env.gate){
+    if let Some(payload)=target.try_push_direct_flat_open(handler,payload)?{return Ok(Some(payload));}
+    if let Some(claimed)=target.try_claim_schedule(){self.record_handoff(claimed,None);}
+    Ok(None)
+   }else{
+    target.try_send_direct_flat(handler,payload)
+   }
   })
  }
  fn take_recycled_flat(&self,domain:u64,slot:u64)->Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>{
@@ -2693,7 +2802,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    copy.cancel=None;
    Some(copy)
   };
-  let (target_type,handler)=self.op_cache.borrow_mut().resolve(local,callee)?;
+  let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(local,callee)?;
   owner.directory.with_slot(slot,|actor|{
    let Some(target)=actor.filter(|actor|actor.actor_type==target_type) else{
     return Err(invalid("stale ActorRef or Actor type mismatch"));
@@ -2703,7 +2812,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     let _gate=target.env.gate.admit(true)?;
     target.publish_admitted_unchecked(handler,arguments,opts)?;
     if let Some(claimed)=target.try_claim_schedule(){
-     self.record_handoff(claimed);
+     self.record_handoff(claimed,None);
     }
     Ok(())
    }else{
@@ -2726,7 +2835,8 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    return Ok(InlineOpOutcome::Suspend);
   }
   let (target_type,handler,unwrap)={
-   let mut cache=self.recv_cache.borrow_mut();
+   let mut rc=self.route_caches.borrow_mut();
+   let cache=&mut rc.get_or_insert_with(||Box::new(InlineRouteCaches::empty())).recv_cache;
    if cache.target_type!=0&&cache.callee.matches(callee){
     (cache.target_type,cache.handler,cache.unwrap)
    }else{
@@ -2817,7 +2927,8 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
   if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
   let (target_type,handler,target)={
-   let mut cache=self.call_cache.borrow_mut();
+   let mut rc=self.route_caches.borrow_mut();
+   let cache=&mut rc.get_or_insert_with(||Box::new(InlineRouteCaches::empty())).call_cache;
    if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
     if let Some(target)=cache.target.as_ref(){
      if !target.closed_atomic.load(Ordering::Acquire){
@@ -2995,14 +3106,73 @@ impl ScheduledActor{
   unsafe{self.direct_inbox.has_ready_consumer()}
  }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
-  let (again,notify,_)=self.drive_with_turn_limit_handoff(state,budget,512,false);
+  let (again,notify,_)=self.drive_with_turn_limit_handoff(state,budget,512,false,None);
   (again,notify)
  }
  fn drive_with_turn_limit(&self,state:&mut State,budget:usize,max_turns:usize)->(bool,bool){
-  let (again,notify,_)=self.drive_with_turn_limit_handoff(state,budget,max_turns,false);
+  let (again,notify,_)=self.drive_with_turn_limit_handoff(state,budget,max_turns,false,None);
   (again,notify)
  }
- fn drive_with_turn_limit_handoff(&self,state:&mut State,budget:usize,max_turns:usize,allow_handoff:bool)->(bool,bool,Option<Arc<ScheduledActor>>){
+ fn try_drive_direct_u64_handoff(
+  &self,
+  state:&mut State,
+  handler:u32,
+  value:u64,
+  budget:usize,
+  allow_handoff:bool,
+  cached_owner:Option<&Arc<Owner>>,
+ )->Result<(bool,Option<PendingHandoff>),()>{
+  if state.closed{
+   state.scheduled=false;
+   self.scheduled_atomic.store(false,Ordering::Release);
+   return Ok((false,None));
+  }
+  let Some(owner)=cached_owner else{return Err(());};
+  let Some(local)=self.env.local.get() else{return Err(());};
+  if self.env.trace.is_enabled()
+   ||owner.config.service.is_some()
+   ||state.stopping
+   ||state.wait.is_some()
+   ||state.direct_receive.is_some()
+   ||self.cancel_pending.load(Ordering::Acquire)
+   ||self.env.gate.pauses_shell_type(self.actor_type)
+   ||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)
+   ||!state.core.can_fast_direct()
+   ||!unsafe{self.direct_inbox.is_empty_consumer()}
+   ||!state.core.has_send_leaf_hot(handler)
+  {
+   return Err(());
+  }
+  let mut leaf_reported=false;
+  let (ran,handoff)={
+   let host=FastLeafSendHost{
+    actor:self,
+    owner,
+    local,
+    op_cache:std::cell::RefCell::new(&mut state.op_cache),
+    allow_handoff,
+    handoff:std::cell::RefCell::new(None),
+   };
+   let ok=state.core.try_run_direct_leaf_u64(handler,value,budget as u32,Some(&host),&mut leaf_reported).is_some();
+   let next=host.handoff.borrow_mut().take();
+   (ok,next)
+  };
+  if !ran{
+   if let Some(next)=handoff{next.enqueue_or_drop();}
+   return Err(());
+  }
+  state.core.finish_hot_state(false);
+  state.scheduled=false;
+  self.scheduled_atomic.swap(false,Ordering::SeqCst);
+  if (!unsafe{self.direct_inbox.is_empty_consumer()}||self.cancel_pending.load(Ordering::Acquire))
+   &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok()
+  {
+   state.scheduled=true;
+   return Ok((true,handoff));
+  }
+  Ok((false,handoff))
+ }
+ fn drive_with_turn_limit_handoff(&self,state:&mut State,budget:usize,max_turns:usize,allow_handoff:bool,cached_owner:Option<&Arc<Owner>>)->(bool,bool,Option<PendingHandoff>){
   if state.closed{state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false,None);}
   // A suspended Handler cannot observe its cancel flag by polling itself.
   // Retire marked queued calls and the matching active turn on its own
@@ -3030,9 +3200,9 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true,None);}
   let slice=budget as u32;
-  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.op_cache.take()).with_handoff(allow_handoff));
+  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.op_cache.take()).with_handoff(allow_handoff,cached_owner));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
-  let mut burst:Option<crate::async_actor::FastBurst>=state.core.take_cached_burst();
+  let mut burst:Option<Box<crate::async_actor::FastBurst>>=state.core.take_cached_burst();
   let mut notify_local=false;
   let mut popped_direct=0usize;
   // Bound the aggregate work of a burst, not just each individual Handler.
@@ -3302,29 +3472,93 @@ impl ScheduledActor{
 }
 impl Runnable for ScheduledActor{
  fn run(&self,budget:usize)->bool{
-  const MAX_TAIL_HANDOFF_HOPS:usize=6;
+  const MAX_TAIL_HANDOFF_HOPS_IDLE:usize=128;
+  const MAX_TAIL_HANDOFF_HOPS_BUSY:usize=8;
+  let cached_owner=self.owner.upgrade();
   let mut current:Option<Arc<ScheduledActor>>=None;
+  let mut pending_u64:Option<(u32,u64)>=None;
   let mut hops=0usize;
+  let mut fast_gate=None;
   loop{
    let actor:&ScheduledActor=match current.as_ref(){
     Some(a)=>a,
     None=>self,
    };
-   actor.env.trace.record(actor.id,"schedule",None);
-   let allow_handoff=hops<MAX_TAIL_HANDOFF_HOPS
+   let max_hops=if actor.env.scheduler.has_ready_backlog(){MAX_TAIL_HANDOFF_HOPS_BUSY}else{MAX_TAIL_HANDOFF_HOPS_IDLE};
+   let allow_handoff=hops<max_hops
     &&!actor.env.scheduler.is_stopped()
     &&!actor.env.gate.pause.load(Ordering::Acquire);
+   if let Some((handler,value))=pending_u64.take(){
+    if fast_gate.is_none(){fast_gate=self.env.gate.try_fast_ticket();}
+    if fast_gate.is_some(){
+     let fast_res=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+      let mut state=lock(&actor.state);
+      match actor.try_drive_direct_u64_handoff(&mut state,handler,value,budget,allow_handoff,cached_owner.as_ref()){
+       Ok((again,next_handoff))=>(again,false,next_handoff),
+       Err(())=>{
+        if !state.closed{
+         if actor.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok(){
+          actor.env.trace.record(actor.id,"send",Some(handler));
+         }
+        }
+        actor.env.trace.record(actor.id,"schedule",None);
+        actor.drive_with_turn_limit_handoff(&mut state,budget,512,allow_handoff,cached_owner.as_ref())
+       }
+      }
+     }));
+     match fast_res{
+      Ok((again,notify_local,next_handoff))=>{
+       if notify_local{actor.wake_local();}
+       if again{
+        if let Some(next)=next_handoff{next.enqueue_or_drop();}
+        if let Some(cur)=current{
+         if !cur.env.scheduler.enqueue(Arc::clone(&cur) as Arc<dyn Runnable>){
+          cur.scheduled_atomic.store(false,Ordering::Release);
+         }
+         return false;
+        }
+        return true;
+       }
+       if let Some(next)=next_handoff{
+        let max_hops=if next.target.env.scheduler.has_ready_backlog(){MAX_TAIL_HANDOFF_HOPS_BUSY}else{MAX_TAIL_HANDOFF_HOPS_IDLE};
+        if hops<max_hops
+         &&!next.target.env.scheduler.is_stopped()
+         &&!next.target.env.gate.pause.load(Ordering::Acquire)
+        {
+         current=Some(next.target);
+         pending_u64=next.direct_u64;
+         hops+=1;
+         continue;
+        }
+        next.enqueue_or_drop();
+       }
+       return false;
+      }
+      Err(payload)=>{
+       {
+        let mut state=lock(&actor.state);
+        state.scheduled=false;
+        actor.scheduled_atomic.store(false,Ordering::SeqCst);
+        actor.close_locked(&mut state);
+       }
+       actor.wake_local();
+       std::panic::resume_unwind(payload);
+      }
+     }
+    }else if !actor.closed_atomic.load(Ordering::Acquire){
+     if actor.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok(){
+      actor.env.trace.record(actor.id,"send",Some(handler));
+     }
+    }
+   }
+   actor.env.trace.record(actor.id,"schedule",None);
    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-    actor.drive_with_turn_limit_handoff(&mut lock(&actor.state),budget,512,allow_handoff)
+    actor.drive_with_turn_limit_handoff(&mut lock(&actor.state),budget,512,allow_handoff,cached_owner.as_ref())
    })){
     Ok((again,notify_local,next_handoff))=>{
      if notify_local{actor.wake_local();}
      if again{
-      if let Some(next)=next_handoff{
-       if !next.env.scheduler.enqueue(Arc::clone(&next) as Arc<dyn Runnable>){
-        next.scheduled_atomic.store(false,Ordering::Release);
-       }
-      }
+      if let Some(next)=next_handoff{next.enqueue_or_drop();}
       if let Some(cur)=current{
        if !cur.env.scheduler.enqueue(Arc::clone(&cur) as Arc<dyn Runnable>){
         cur.scheduled_atomic.store(false,Ordering::Release);
@@ -3334,17 +3568,17 @@ impl Runnable for ScheduledActor{
       return true;
      }
      if let Some(next)=next_handoff{
-      if hops<MAX_TAIL_HANDOFF_HOPS
-       &&!next.env.scheduler.is_stopped()
-       &&!next.env.gate.pause.load(Ordering::Acquire)
+      let max_hops=if next.target.env.scheduler.has_ready_backlog(){MAX_TAIL_HANDOFF_HOPS_BUSY}else{MAX_TAIL_HANDOFF_HOPS_IDLE};
+      if hops<max_hops
+       &&!next.target.env.scheduler.is_stopped()
+       &&!next.target.env.gate.pause.load(Ordering::Acquire)
       {
-       current=Some(next);
+       current=Some(next.target);
+       pending_u64=next.direct_u64;
        hops+=1;
        continue;
       }
-      if !next.env.scheduler.enqueue(Arc::clone(&next) as Arc<dyn Runnable>){
-       next.scheduled_atomic.store(false,Ordering::Release);
-      }
+      next.enqueue_or_drop();
      }
      return false;
     }
