@@ -1,8 +1,15 @@
 //! Segmented Actor directory. IDs remain opaque monotonic identities; pages
 //! do not change wire representation or allow an old ID to name a new Actor.
 //! Sparse pages allocate only occupied entries. Dense pages use direct slots.
+use arc_swap::ArcSwapOption;
 use std::collections::HashMap;
-use std::sync::{Arc,RwLock,atomic::{AtomicUsize,Ordering}};
+use std::sync::{Arc,OnceLock,RwLock,atomic::{AtomicUsize,Ordering}};
+
+const FAST_PAGE_SHIFT:usize=10;
+const FAST_PAGE_SIZE:usize=1<<FAST_PAGE_SHIFT;
+const FAST_PAGE_MASK:usize=FAST_PAGE_SIZE-1;
+const FAST_PAGES:usize=256;
+const FAST_SLOTS:u64=(FAST_PAGES*FAST_PAGE_SIZE) as u64;
 
 const DEFAULT_SHARDS:usize=64;
 const PAGE_SLOTS:usize=64;
@@ -97,7 +104,13 @@ fn shards_for_workers(workers:usize)->usize{
     if workers<=1{1}else{workers.saturating_mul(4).next_power_of_two().clamp(16,256)}
 }
 
-pub(super) struct Directory<T>{shards:Box<[Shard<T>]>,shard_mask:usize,shard_shift:u32,count:AtomicUsize}
+pub(super) struct Directory<T>{
+    shards:Box<[Shard<T>]>,
+    shard_mask:usize,
+    shard_shift:u32,
+    count:AtomicUsize,
+    fast_pages:Box<[OnceLock<Box<[ArcSwapOption<T>]>>]>,
+}
 impl<T> Default for Directory<T>{
     fn default()->Self{Self::with_shards(DEFAULT_SHARDS)}
 }
@@ -106,7 +119,30 @@ impl<T> Directory<T>{
     fn with_shards(count:usize)->Self{
         let shard_count=count.max(1).next_power_of_two();
         let shards=(0..shard_count).map(|_|Shard{pages:RwLock::new(HashMap::new())}).collect::<Vec<_>>().into_boxed_slice();
-        Self{shards,shard_mask:shard_count-1,shard_shift:shard_count.trailing_zeros(),count:AtomicUsize::new(0)}
+        let fast_pages=(0..FAST_PAGES).map(|_|OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
+        Self{shards,shard_mask:shard_count-1,shard_shift:shard_count.trailing_zeros(),count:AtomicUsize::new(0),fast_pages}
+    }
+    #[inline]
+    fn fast_slot(&self,id:u64)->Option<&ArcSwapOption<T>>{
+        if id>=FAST_SLOTS{return None;}
+        let idx=id as usize;
+        let page=self.fast_pages[idx>>FAST_PAGE_SHIFT].get()?;
+        Some(&page[idx&FAST_PAGE_MASK])
+    }
+    #[inline]
+    fn fast_insert(&self,id:u64,actor:&Arc<T>){
+        if id>=FAST_SLOTS{return;}
+        let idx=id as usize;
+        let page=self.fast_pages[idx>>FAST_PAGE_SHIFT].get_or_init(||
+            (0..FAST_PAGE_SIZE).map(|_|ArcSwapOption::empty()).collect::<Vec<_>>().into_boxed_slice()
+        );
+        page[idx&FAST_PAGE_MASK].store(Some(Arc::clone(actor)));
+    }
+    #[inline]
+    fn fast_remove(&self,id:u64){
+        if let Some(slot)=self.fast_slot(id){
+            slot.store(None);
+        }
     }
     #[inline]
     fn address(&self,id:u64)->(usize,u64,u8){
@@ -126,6 +162,7 @@ impl<T> Directory<T>{
             return false;
         }
         use std::collections::hash_map::Entry;
+        self.fast_insert(id,&actor);
         let (shard,page,slot)=self.address(id);
         let old={
             let mut pages=self.shards[shard].pages.write().unwrap_or_else(|e|e.into_inner());
@@ -140,6 +177,7 @@ impl<T> Directory<T>{
     }
     pub(super) fn insert(&self,id:u64,actor:Arc<T>){
         use std::collections::hash_map::Entry;
+        self.fast_insert(id,&actor);
         let (shard,page,slot)=self.address(id);
         let old={
             let mut pages=self.shards[shard].pages.write().unwrap_or_else(|e|e.into_inner());
@@ -152,18 +190,39 @@ impl<T> Directory<T>{
         drop(old);
     }
     #[inline]
+    pub(crate) fn with_slot<R>(&self,id:u64,f:impl FnOnce(Option<&T>)->R)->R{
+        if id<FAST_SLOTS{
+            if let Some(slot)=self.fast_slot(id){
+                let guard=slot.load();
+                return f(guard.as_deref());
+            }
+            return f(None);
+        }
+        let target=self.get(id);
+        f(target.as_deref())
+    }
+    #[inline]
     pub(crate) fn get(&self,id:u64)->Option<Arc<T>>{
+        if id<FAST_SLOTS{
+            let slot=self.fast_slot(id)?;
+            let guard=slot.load();
+            return guard.as_ref().map(Arc::clone);
+        }
         let (shard,page,slot)=self.address(id);
         let pages=self.shards[shard].pages.read().unwrap_or_else(|e|e.into_inner());
         pages.get(&page)?.get(slot).cloned()
     }
     #[inline]
     pub(super) fn contains_key(&self,id:u64)->bool{
+        if id<FAST_SLOTS{
+            return self.fast_slot(id).is_some_and(|slot|slot.load().is_some());
+        }
         let (shard,page,slot)=self.address(id);
         let pages=self.shards[shard].pages.read().unwrap_or_else(|e|e.into_inner());
         pages.get(&page).is_some_and(|p|p.get(slot).is_some())
     }
     pub(super) fn remove_returning(&self,id:u64)->Option<Arc<T>>{
+        self.fast_remove(id);
         let (shard,page,slot)=self.address(id);
         let removed={
             let mut pages=self.shards[shard].pages.write().unwrap_or_else(|e|e.into_inner());
@@ -192,6 +251,11 @@ impl<T> Directory<T>{
                     Page::Sparse(entries)=>all.extend(entries.into_iter().map(|(_,v)|v)),
                     Page::Dense{slots,..}=>all.extend(slots.into_iter().flatten()),
                 }
+            }
+        }
+        for page in self.fast_pages.iter(){
+            if let Some(slots)=page.get(){
+                for slot in slots.iter(){slot.store(None);}
             }
         }
         self.count.store(0,Ordering::Release);
