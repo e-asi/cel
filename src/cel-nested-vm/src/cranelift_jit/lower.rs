@@ -2342,6 +2342,9 @@ fn guard_stack(builder: &mut FunctionBuilder, params: &[ClifVal], trampoline: Fu
 }
 
 fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, block_cost: u64, safepoint: MeteredImport, fault_block: Block) {
+    if block_cost == 0 {
+        return;
+    }
     let new_slice = safepoint.counter.subtract(builder, block_cost);
     let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
     let sp_block = builder.create_block();
@@ -2606,7 +2609,15 @@ fn inline_binary_constructor_leaf(f: &Function) -> bool {
     let mut bin_lens: HashMap<Reg, usize> = HashMap::new();
     for op in &blk.operations {
         match op {
-            Op::Const { .. } | Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. } => {}
+            Op::Const { dest, value } => {
+                if let celc_mir::sum_layout::Value::Bytes(bytes) = value {
+                    if bytes.len() > 8 {
+                        return false;
+                    }
+                    bin_lens.insert(*dest, bytes.len());
+                }
+            }
+            Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. } => {}
             Op::Clone { dest, source } => {
                 if f.kinds[source.0] == ValueShape::Binary {
                     let Some(&n) = bin_lens.get(source) else { return false };
@@ -3156,6 +3167,299 @@ fn try_emit_branchless_scalar_leaf(
     Ok(Some(vec![res]))
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_unrolled_packed_binary_loop(
+    builder: &mut FunctionBuilder,
+    leaf: &Function,
+    args: &[Reg],
+    values: &mut [Vec<ClifVal>],
+    constants: &mut [Option<u64>],
+    leaf_safe_ops: &std::collections::HashSet<Reg>,
+    caller_packed_bins: &HashMap<Reg, (ClifVal, usize)>,
+    functions: &HashMap<&str, &Function>,
+    caller_depth: ClifVal,
+    ctx: ClifVal,
+    fault: Block,
+    helpers: &mut RuntimeHelperRefs<'_>,
+    texts: &mut Vec<String>,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
+    shapes: &mut Vec<ValueShape>,
+) -> Result<Option<Vec<ClifVal>>, String> {
+    if leaf.blocks.len() != 4 || !inline_binary_loop_leaf(leaf, functions) {
+        return Ok(None);
+    }
+    let (b0, b1, b2, b3) = (&leaf.blocks[0], &leaf.blocks[1], &leaf.blocks[2], &leaf.blocks[3]);
+    let Some(Exit::Jump(t0)) = b0.exit else { return Ok(None); };
+    let Some(Exit::Branch { condition, yes, no }) = b1.exit else { return Ok(None); };
+    let Some(Exit::Jump(t2)) = b2.exit else { return Ok(None); };
+    let Some(Exit::Return(ret_reg)) = b3.exit else { return Ok(None); };
+    if t0.0 != 1 || yes.0 != 2 || no.0 != 3 || t2.0 != 1 || !b3.operations.is_empty() {
+        return Ok(None);
+    }
+    // Find packed binary parameter.
+    let mut packed_param: Option<(Reg, ClifVal, usize)> = None;
+    for (&param, &arg) in leaf.parameters.iter().zip(args) {
+        if leaf.kinds[param.0] == ValueShape::Binary {
+            let Some(&(packed, byte_len)) = caller_packed_bins.get(&arg) else {
+                return Ok(None);
+            };
+            if packed_param.is_some() || !(1..=8).contains(&byte_len) {
+                return Ok(None);
+            }
+            packed_param = Some((param, packed, byte_len));
+        }
+    }
+    let Some((bin_param, packed_val, byte_len)) = packed_param else {
+        return Ok(None);
+    };
+
+    // Inspect B1 phis: collect (dest, init_from_b0, next_from_b2).
+    let mut phis: Vec<(Reg, Reg, Reg)> = Vec::new();
+    let mut bin_regs: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    bin_regs.insert(bin_param);
+    let mut len_regs: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    let mut b0_consts: HashMap<Reg, u64> = HashMap::new();
+    for op in &b0.operations {
+        match op {
+            Op::Const { dest, value: celc_mir::sum_layout::Value::U64(v) } => {
+                b0_consts.insert(*dest, *v);
+            }
+            Op::Len { dest, source } if bin_regs.contains(source) => {
+                len_regs.insert(*dest);
+            }
+            _ => {}
+        }
+    }
+    for op in &b1.operations {
+        if let Op::Phi { dest, sources } = op {
+            let mut from0 = None;
+            let mut from2 = None;
+            for &(pred, s) in sources {
+                if pred.0 == 0 { from0 = Some(s); }
+                else if pred.0 == 2 { from2 = Some(s); }
+                else { return Ok(None); }
+            }
+            let (Some(s0), Some(s2)) = (from0, from2) else { return Ok(None); };
+            if leaf.kinds[dest.0] == ValueShape::Binary {
+                if s0 == bin_param && s2 == *dest {
+                    bin_regs.insert(*dest);
+                } else {
+                    return Ok(None);
+                }
+            }
+            phis.push((*dest, s0, s2));
+        }
+    }
+    // Verify B1 exit condition is `idx_phi < len(bin)` where idx starts at 0 and increments by 1 in B2.
+    let mut idx_phi: Option<Reg> = None;
+    for op in &b1.operations {
+        match op {
+            Op::Phi { .. } => {}
+            Op::Len { dest, source } if bin_regs.contains(source) => {
+                len_regs.insert(*dest);
+            }
+            Op::Binary { dest, op: celc_mir::nested::Binary::Less, left, right } if *dest == condition => {
+                if len_regs.contains(right) {
+                    idx_phi = Some(*left);
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    let Some(idx_reg) = idx_phi else { return Ok(None); };
+    let Some(&(_, idx_init, idx_next)) = phis.iter().find(|&&(d, _, _)| d == idx_reg) else {
+        return Ok(None);
+    };
+    if b0_consts.get(&idx_init) != Some(&0) {
+        return Ok(None);
+    }
+    // Verify B2 increments idx_reg by constant 1 and only calls single-block inline_scalar_leaf.
+    let mut b2_consts: HashMap<Reg, u64> = HashMap::new();
+    let mut idx_step_ok = false;
+    let mut sub_calls: Vec<&Function> = Vec::new();
+    for op in &b2.operations {
+        match op {
+            Op::Const { dest, value: celc_mir::sum_layout::Value::U64(v) } => {
+                b2_consts.insert(*dest, *v);
+            }
+            Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right } if *dest == idx_next => {
+                if (*left == idx_reg && b2_consts.get(right) == Some(&1))
+                    || (*right == idx_reg && b2_consts.get(left) == Some(&1))
+                {
+                    idx_step_ok = true;
+                }
+            }
+            Op::Call { name, .. } => {
+                let Some(callee) = functions.get(name.as_str()) else { return Ok(None); };
+                if callee.blocks.len() != 1 || !inline_scalar_leaf(callee) {
+                    return Ok(None);
+                }
+                sub_calls.push(callee);
+            }
+            _ => {}
+        }
+    }
+    if !idx_step_ok {
+        return Ok(None);
+    }
+
+    // Compute exact total fuel: entry + byte_len * (header + sum(sub_call entry costs)).
+    let schedule = crate::jit_fuel::Schedule::new(leaf, crate::jit_fuel::ordinary(leaf));
+    let mut per_iter_cost = schedule.costs[1];
+    let mut max_sub_bytes = 0usize;
+    for &callee in &sub_calls {
+        let sub_sched = crate::jit_fuel::Schedule::new(callee, crate::jit_fuel::ordinary(callee));
+        per_iter_cost = per_iter_cost.saturating_add(sub_sched.costs[0]);
+        max_sub_bytes = max_sub_bytes.max(super::logical_frame_bytes(callee));
+    }
+    let total_cost = schedule.costs[0].saturating_add(per_iter_cost.saturating_mul(byte_len as u64));
+    charge_block(builder, ctx, total_cost, helpers.safepoint, fault);
+
+    // Admit sub-call frame once before the unrolled iterations.
+    if !sub_calls.is_empty() {
+        let sub_depth = builder.ins().iadd_imm(caller_depth, -1);
+        let underflow = builder.ins().icmp_imm(IntCC::SignedLessThan, sub_depth, 0);
+        super::ops::trap_if(builder, underflow, fault, super::FAULT_DEPTH);
+        let live = builder.ins().load(types::I64, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
+        let limit = builder.ins().load(types::I64, MemFlags::trusted(), ctx, super::OFF_MEMORY_LIMIT);
+        let combined = super::logical_frame_bytes(leaf).saturating_add(max_sub_bytes);
+        let total = builder.ins().iadd_imm(live, combined as i64);
+        let oom = builder.ins().icmp(IntCC::UnsignedGreaterThan, total, limit);
+        super::ops::trap_if(builder, oom, fault, super::FAULT_MEMORY);
+        record_memory_peak(builder, ctx, total);
+    }
+
+    // Emit B0.
+    for op in &b0.operations {
+        match op {
+            Op::Len { dest, source } if bin_regs.contains(source) => {
+                values[dest.0] = vec![builder.ins().iconst(types::I64, byte_len as i64)];
+                constants[dest.0] = Some(byte_len as u64);
+            }
+            _ => {
+                if let Op::Const { dest, value } = op {
+                    constants[dest.0] = match value {
+                        celc_mir::sum_layout::Value::U64(n) => Some(*n),
+                        celc_mir::sum_layout::Value::I64(n) => Some(*n as u64),
+                        _ => None,
+                    };
+                }
+                lower_op(builder, leaf, op, values, constants, ctx, fault, helpers, false, texts, const_bytes, shapes, Default::default())?;
+            }
+        }
+    }
+
+    // Initialize B1 phis from B0.
+    for &(dest, s0, _) in &phis {
+        if !bin_regs.contains(&dest) {
+            values[dest.0] = values[s0.0].clone();
+            constants[dest.0] = constants[s0.0];
+        }
+    }
+
+    // Unroll B2 for iter in 0..byte_len.
+    for iter in 0..byte_len {
+        values[idx_reg.0] = vec![builder.ins().iconst(types::I64, iter as i64)];
+        constants[idx_reg.0] = Some(iter as u64);
+        for op in &b2.operations {
+            match op {
+                Op::Index { dest, source, index } if bin_regs.contains(source) && *index == idx_reg => {
+                    let shifted = if iter == 0 {
+                        packed_val
+                    } else {
+                        builder.ins().ushr_imm(packed_val, (iter * 8) as i64)
+                    };
+                    let byte_val = builder.ins().band_imm(shifted, 0xff);
+                    values[dest.0] = vec![byte_val];
+                    constants[dest.0] = None;
+                }
+                Op::Call { dest, name, args: call_args } => {
+                    let callee = functions[name.as_str()];
+                    let mut sub_vals: Vec<Vec<ClifVal>> = vec![Vec::new(); callee.kinds.len()];
+                    let mut sub_consts: Vec<Option<u64>> = vec![None; callee.kinds.len()];
+                    for (&p, &a) in callee.parameters.iter().zip(call_args) {
+                        sub_vals[p.0] = values[a.0].clone();
+                        sub_consts[p.0] = constants[a.0];
+                    }
+                    let sub_safe = super::branches::checked_u64_range_ops_with_args(callee, None, None, None).0;
+                    let sub_blk = &callee.blocks[0];
+                    for sop in &sub_blk.operations {
+                        if let Op::Const { dest: sd, value } = sop {
+                            sub_consts[sd.0] = match value {
+                                celc_mir::sum_layout::Value::U64(n) => Some(*n),
+                                celc_mir::sum_layout::Value::I64(n) => Some(*n as u64),
+                                _ => None,
+                            };
+                        } else if let Op::Clone { dest: sd, source: ss } = sop {
+                            sub_consts[sd.0] = sub_consts[ss.0];
+                        }
+                        if let Op::Binary { dest: sd, op: bop, left, right } = sop {
+                            if sub_safe.contains(sd) {
+                                let a = sub_vals[left.0][0];
+                                let b = sub_vals[right.0][0];
+                                let v = match bop {
+                                    celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
+                                    celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
+                                    celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                                    celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
+                                        super::ops::lower_unchecked_u64_div_rem(builder, *bop, a, b, sub_consts[right.0])
+                                    }
+                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left) => builder.ins().ishl(a, b),
+                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Right) => builder.ins().ushr(a, b),
+                                    _ => unreachable!(),
+                                };
+                                sub_vals[sd.0] = vec![v];
+                                continue;
+                            }
+                        }
+                        lower_op(builder, callee, sop, &mut sub_vals, &sub_consts, ctx, fault, helpers, false, texts, const_bytes, shapes, Default::default())?;
+                    }
+                    let Some(Exit::Return(sret)) = sub_blk.exit else { unreachable!() };
+                    values[dest.0] = sub_vals[sret.0].clone();
+                    constants[dest.0] = None;
+                }
+                Op::Binary { dest, .. } if *dest == idx_next => {
+                    // Induction variable increment is handled by compile-time unroll index.
+                }
+                Op::Binary { dest, op: bin_op, left, right } if leaf_safe_ops.contains(dest) => {
+                    let a = values[left.0][0];
+                    let b = values[right.0][0];
+                    let v = match bin_op {
+                        celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
+                        celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
+                        celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                        celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
+                            super::ops::lower_unchecked_u64_div_rem(builder, *bin_op, a, b, constants[right.0])
+                        }
+                        celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left) => builder.ins().ishl(a, b),
+                        celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Right) => builder.ins().ushr(a, b),
+                        _ => unreachable!(),
+                    };
+                    values[dest.0] = vec![v];
+                }
+                _ => {
+                    lower_op(builder, leaf, op, values, constants, ctx, fault, helpers, false, texts, const_bytes, shapes, Default::default())?;
+                }
+            }
+        }
+        // Update loop-carried phis from B2 back-edge.
+        let updates: Vec<(Reg, Vec<ClifVal>)> = phis
+            .iter()
+            .filter(|&&(d, _, _)| d != idx_reg && !bin_regs.contains(&d))
+            .map(|&(d, _, s2)| (d, values[s2.0].clone()))
+            .collect();
+        for (d, vals) in updates {
+            values[d.0] = vals;
+            constants[d.0] = None;
+        }
+    }
+
+    Ok(Some(values[ret_reg.0].clone()))
+}
+
 fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg],
     caller_regs: &[Vec<ClifVal>], caller_constants: &[Option<u64>],
     caller_ranges: &super::branches::U64RangeInfo,
@@ -3207,6 +3511,13 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
         let mut bin_bytes: HashMap<Reg, Vec<ClifVal>> = HashMap::new();
         for op in &blk.operations {
             match op {
+                Op::Const { dest, value: celc_mir::sum_layout::Value::Bytes(bytes) } => {
+                    let vals = bytes
+                        .iter()
+                        .map(|&b| builder.ins().iconst(types::I64, i64::from(b)))
+                        .collect();
+                    bin_bytes.insert(*dest, vals);
+                }
                 Op::BinaryNew { dest } => {
                     bin_bytes.insert(*dest, Vec::new());
                 }
@@ -3287,6 +3598,12 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
         let h = builder.inst_results(call)[0];
         super::ops::check_ctx_fault(builder, ctx, fault);
         return Ok(vec![h]);
+    }
+    if let Some(res) = try_emit_unrolled_packed_binary_loop(
+        builder, leaf, args, &mut values, &mut constants, &leaf_safe_ops, caller_packed_bins, functions,
+        caller_depth, ctx, fault, helpers, texts, const_bytes, shapes,
+    )? {
+        return Ok(res);
     }
     let done = builder.create_block();
     let result = ShapeLayout::of(leaf.signature.result.as_ref().unwrap()).ok_or("unsupported inline result")?;
@@ -6880,10 +7197,535 @@ pub(super) fn compile_function(
     // Identify loop headers with a Jump back-edge so we can hoist the safepoint
     // call into a dominating outer header (depth 1) and keep the inner loop
     // (depth 2) completely call-free for register allocation.
+    #[derive(Clone)]
+    enum ScalarBodyStep {
+        Op(usize, usize), // (block_idx, op_idx)
+        Select2 {
+            cond: Reg,
+            yes_ops: Vec<(usize, usize)>,
+            no_ops: Vec<(usize, usize)>,
+            join_phis: Vec<(Reg, Reg, Reg)>, // (dest, yes_reg, no_reg)
+        },
+    }
+    struct AffineRecurrence {
+        phi_reg: Reg,
+        dest_reg: Reg,
+        a: u64,
+        c: u64,
+        mask: u64,
+    }
+    struct UnrolledScalarLoop {
+        iv_phi_idx: usize,
+        limit: Reg,
+        iter_cost: u64,
+        steps: Vec<ScalarBodyStep>,
+        latch_phi_sources: Vec<Reg>,
+        affine_recs: Vec<AffineRecurrence>,
+    }
+    fn is_unroll_scalar_op(
+        func: &Function,
+        op: &Op,
+        safe_ops: &std::collections::HashSet<Reg>,
+    ) -> bool {
+        match op {
+            Op::Const { dest, value } => matches!(
+                (&func.kinds[dest.0], value),
+                (ValueShape::U64, celc_mir::sum_layout::Value::U64(_))
+                    | (ValueShape::Bool, celc_mir::sum_layout::Value::Bool(_))
+            ),
+            Op::Clone { dest, source } => matches!(
+                (&func.kinds[dest.0], &func.kinds[source.0]),
+                (ValueShape::U64, ValueShape::U64) | (ValueShape::Bool, ValueShape::Bool)
+            ),
+            Op::Unary { dest, op: uop, value } => matches!(
+                (&func.kinds[dest.0], &func.kinds[value.0], uop),
+                (ValueShape::Bool, ValueShape::Bool, celc_mir::nested::Unary::Not)
+                    | (ValueShape::U64, ValueShape::U64, celc_mir::nested::Unary::BitNot)
+            ),
+            Op::Equal { dest, left, right } => {
+                func.kinds[dest.0] == ValueShape::Bool
+                    && matches!(
+                        (&func.kinds[left.0], &func.kinds[right.0]),
+                        (ValueShape::U64, ValueShape::U64) | (ValueShape::Bool, ValueShape::Bool)
+                    )
+            }
+            Op::Binary { dest, op: bop, left, right } => {
+                if func.kinds[left.0] != ValueShape::U64 || func.kinds[right.0] != ValueShape::U64 {
+                    return false;
+                }
+                match bop {
+                    celc_mir::nested::Binary::Less
+                    | celc_mir::nested::Binary::LessEqual
+                    | celc_mir::nested::Binary::Greater
+                    | celc_mir::nested::Binary::GreaterEqual
+                    | celc_mir::nested::Binary::NotEqual => func.kinds[dest.0] == ValueShape::Bool,
+                    celc_mir::nested::Binary::Bits(
+                        celc_parser::bitwise::Bitwise::And
+                        | celc_parser::bitwise::Bitwise::Or
+                        | celc_parser::bitwise::Bitwise::Xor,
+                    ) => func.kinds[dest.0] == ValueShape::U64,
+                    celc_mir::nested::Binary::Add
+                    | celc_mir::nested::Binary::Subtract
+                    | celc_mir::nested::Binary::Multiply
+                    | celc_mir::nested::Binary::Divide
+                    | celc_mir::nested::Binary::Remainder
+                    | celc_mir::nested::Binary::Bits(
+                        celc_parser::bitwise::Bitwise::Left | celc_parser::bitwise::Bitwise::Right,
+                    ) => func.kinds[dest.0] == ValueShape::U64 && safe_ops.contains(dest),
+                }
+            }
+            _ => false,
+        }
+    }
+    fn analyze_unroll_scalar_loop(
+        func: &Function,
+        h: usize,
+        max_rpo: usize,
+        loop_set: &std::collections::HashSet<usize>,
+        rpo_pos: &[usize],
+        def_rpo: &[usize],
+        all_preds: &[Vec<usize>],
+        block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
+        costs: &[u64],
+        safe_ops: &std::collections::HashSet<Reg>,
+        invariants: &[Reg],
+    ) -> Option<UnrolledScalarLoop> {
+        let h_pos = rpo_pos[h];
+        let phis = &block_phis[h];
+        if phis.is_empty() || phis.len() > 8 {
+            return None;
+        }
+        if !phis
+            .iter()
+            .all(|(d, _)| matches!(func.kinds[d.0], ValueShape::U64 | ValueShape::Bool))
+        {
+            return None;
+        }
+        // Header must have exactly 1 non-Phi op: iv < limit, and branch to body vs exit.
+        let mut h_non_phi = func.blocks[h]
+            .operations
+            .iter()
+            .filter(|op| !matches!(op, Op::Phi { .. }));
+        let Op::Binary {
+            dest: cond_reg,
+            op: celc_mir::nested::Binary::Less,
+            left: iv_phi,
+            right: limit,
+        } = h_non_phi.next()?
+        else {
+            return None;
+        };
+        if h_non_phi.next().is_some() {
+            return None;
+        }
+        if func.kinds[iv_phi.0] != ValueShape::U64 || func.kinds[limit.0] != ValueShape::U64 {
+            return None;
+        }
+        let iv_phi_idx = phis.iter().position(|(d, _)| d == iv_phi)?;
+        if def_rpo[limit.0] >= h_pos || !invariants.contains(limit) {
+            return None;
+        }
+        let Some(Exit::Branch { condition, yes: body_start, no: exit_blk }) = func.blocks[h].exit
+        else {
+            return None;
+        };
+        if condition != *cond_reg {
+            return None;
+        }
+        if rpo_pos[body_start.0] <= h_pos || rpo_pos[body_start.0] > max_rpo {
+            return None;
+        }
+        if loop_set.contains(&exit_blk.0) {
+            return None;
+        }
+        // Require a single back-edge predator for header h.
+        let back_preds: Vec<usize> = all_preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| rpo_pos[p] >= h_pos && rpo_pos[p] <= max_rpo)
+            .collect();
+        if back_preds.len() != 1 {
+            return None;
+        }
+        let latch = back_preds[0];
+        let mut steps = Vec::new();
+        let mut total_ops = 0usize;
+        let mut iter_cost = costs[h];
+        let mut cur = body_start.0;
+        let mut visited_count = 0usize;
+        let mut bool_consts: HashMap<Reg, bool> = HashMap::new();
+        let mut bool_eq_true: HashMap<Reg, Reg> = HashMap::new();
+        loop {
+            visited_count += 1;
+            if visited_count > 12 {
+                return None;
+            }
+            let blk = &func.blocks[cur];
+            iter_cost = iter_cost.checked_add(costs[cur])?;
+            for (oi, op) in blk.operations.iter().enumerate() {
+                if matches!(op, Op::Phi { .. }) {
+                    continue;
+                }
+                if !is_unroll_scalar_op(func, op, safe_ops) {
+                    return None;
+                }
+                match op {
+                    Op::Const { dest, value: celc_mir::sum_layout::Value::Bool(bv) } => {
+                        bool_consts.insert(*dest, *bv);
+                    }
+                    Op::Equal { dest, left, right } if func.kinds[left.0] == ValueShape::Bool => {
+                        if bool_consts.get(right) == Some(&true) {
+                            bool_eq_true.insert(*dest, *left);
+                        } else if bool_consts.get(left) == Some(&true) {
+                            bool_eq_true.insert(*dest, *right);
+                        }
+                    }
+                    _ => {}
+                }
+                steps.push(ScalarBodyStep::Op(cur, oi));
+                total_ops += 1;
+                if total_ops > 32 {
+                    return None;
+                }
+            }
+            if cur == latch {
+                if blk.exit != Some(Exit::Jump(MirBlock(h))) {
+                    return None;
+                }
+                break;
+            }
+            match blk.exit {
+                Some(Exit::Jump(next)) => {
+                    if rpo_pos[next.0] <= rpo_pos[cur]
+                        || rpo_pos[next.0] > max_rpo
+                        || all_preds[next.0].len() != 1
+                    {
+                        return None;
+                    }
+                    cur = next.0;
+                }
+                Some(Exit::Branch { condition: bcond, yes, no }) => {
+                    if func.kinds[bcond.0] != ValueShape::Bool {
+                        return None;
+                    }
+                    let y = yes.0;
+                    let n = no.0;
+                    if all_preds[y].len() != 1 || all_preds[n].len() != 1 {
+                        return None;
+                    }
+                    let Some(Exit::Jump(y_join)) = func.blocks[y].exit else {
+                        return None;
+                    };
+                    let join = y_join.0;
+                    if rpo_pos[join] <= rpo_pos[cur] || rpo_pos[join] > max_rpo {
+                        return None;
+                    }
+                    let mut yes_ops = Vec::new();
+                    for (oi, op) in func.blocks[y].operations.iter().enumerate() {
+                        if !is_unroll_scalar_op(func, op, safe_ops) {
+                            return None;
+                        }
+                        yes_ops.push((y, oi));
+                    }
+                    // Case A: simple 2-arm diamond (n jumps directly to join)
+                    // Case B: bool match diamond (n checks bcond == false -> false_arm jumps to join, else Trap)
+                    let (no_arm_blk, no_ops, no_arm_cost) =
+                        if func.blocks[n].exit == Some(Exit::Jump(MirBlock(join))) {
+                            let mut nops = Vec::new();
+                            for (oi, op) in func.blocks[n].operations.iter().enumerate() {
+                                if !is_unroll_scalar_op(func, op, safe_ops) {
+                                    return None;
+                                }
+                                nops.push((n, oi));
+                            }
+                            (n, nops, costs[n])
+                        } else if let Some(Exit::Branch {
+                            condition: eq_c,
+                            yes: f_arm,
+                            no: trap_b,
+                        }) = func.blocks[n].exit
+                        {
+                            if func.blocks[trap_b.0].exit != Some(Exit::Trap)
+                                || !func.blocks[trap_b.0].operations.is_empty()
+                                || all_preds[f_arm.0].len() != 1
+                                || func.blocks[f_arm.0].exit != Some(Exit::Jump(MirBlock(join)))
+                            {
+                                return None;
+                            }
+                            // Verify n only checks bcond == false
+                            let n_ops_slice = &func.blocks[n].operations;
+                            if n_ops_slice.len() != 2 {
+                                return None;
+                            }
+                            let Op::Const {
+                                dest: f_const,
+                                value: celc_mir::sum_layout::Value::Bool(false),
+                            } = n_ops_slice[0]
+                            else {
+                                return None;
+                            };
+                            let Op::Equal { dest: eq_d, left, right } = n_ops_slice[1] else {
+                                return None;
+                            };
+                            let subj = bool_eq_true.get(&bcond).copied().unwrap_or(bcond);
+                            if eq_d != eq_c
+                                || !(((left == bcond || left == subj) && right == f_const)
+                                    || ((right == bcond || right == subj) && left == f_const))
+                            {
+                                return None;
+                            }
+                            let mut nops = Vec::new();
+                            for (oi, op) in func.blocks[f_arm.0].operations.iter().enumerate() {
+                                if !is_unroll_scalar_op(func, op, safe_ops) {
+                                    return None;
+                                }
+                                nops.push((f_arm.0, oi));
+                            }
+                            (f_arm.0, nops, costs[n].checked_add(costs[f_arm.0])?)
+                        } else {
+                            return None;
+                        };
+                    if costs[y] != no_arm_cost {
+                        return None;
+                    }
+                    if all_preds[join].len() != 2
+                        || !all_preds[join].contains(&y)
+                        || !all_preds[join].contains(&no_arm_blk)
+                    {
+                        return None;
+                    }
+                    total_ops += yes_ops.len() + no_ops.len();
+                    if total_ops > 32 {
+                        return None;
+                    }
+                    iter_cost = iter_cost.checked_add(costs[y])?;
+                    let mut join_phis = Vec::new();
+                    for (pd, srcs) in &block_phis[join] {
+                        if !matches!(func.kinds[pd.0], ValueShape::U64 | ValueShape::Bool) {
+                            return None;
+                        }
+                        let yr = srcs.iter().find(|(b, _)| b.0 == y)?.1;
+                        let nr = srcs.iter().find(|(b, _)| b.0 == no_arm_blk)?.1;
+                        join_phis.push((*pd, yr, nr));
+                    }
+                    steps.push(ScalarBodyStep::Select2 {
+                        cond: bcond,
+                        yes_ops,
+                        no_ops,
+                        join_phis,
+                    });
+                    cur = join;
+                }
+                _ => return None,
+            }
+        }
+        if iter_cost == 0 {
+            return None;
+        }
+        // Extract latch sources for each header Phi and verify iv advances by +1.
+        let mut latch_phi_sources = Vec::with_capacity(phis.len());
+        for (_, srcs) in phis {
+            let sr = srcs.iter().find(|(b, _)| b.0 == latch)?.1;
+            latch_phi_sources.push(sr);
+        }
+        let iv_next = latch_phi_sources[iv_phi_idx];
+        let mut iv_step_ok = false;
+        let mut local_consts: HashMap<Reg, u64> = HashMap::new();
+        for step in &steps {
+            if let ScalarBodyStep::Op(bi, oi) = *step {
+                match &func.blocks[bi].operations[oi] {
+                    Op::Const { dest, value: celc_mir::sum_layout::Value::U64(v) } => {
+                        local_consts.insert(*dest, *v);
+                    }
+                    Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right }
+                        if *dest == iv_next =>
+                    {
+                        if (*left == *iv_phi && local_consts.get(right) == Some(&1))
+                            || (*right == *iv_phi && local_consts.get(left) == Some(&1))
+                        {
+                            iv_step_ok = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !iv_step_ok {
+            return None;
+        }
+        // Detect affine mod-2^k recurrences: dest = ((phi * a + c) & mask) where mask = 2^k - 1
+        let mut mul_map: HashMap<Reg, (Reg, u64)> = HashMap::new();
+        let mut add_map: HashMap<Reg, (Reg, u64)> = HashMap::new();
+        let mut and_map: HashMap<Reg, (Reg, u64)> = HashMap::new();
+        for step in &steps {
+            if let ScalarBodyStep::Op(bi, oi) = *step {
+                match &func.blocks[bi].operations[oi] {
+                    Op::Binary { dest, op: celc_mir::nested::Binary::Multiply, left, right } => {
+                        if let Some(&a) = local_consts.get(right) { mul_map.insert(*dest, (*left, a)); }
+                        else if let Some(&a) = local_consts.get(left) { mul_map.insert(*dest, (*right, a)); }
+                    }
+                    Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right } => {
+                        if let Some(&c) = local_consts.get(right) { add_map.insert(*dest, (*left, c)); }
+                        else if let Some(&c) = local_consts.get(left) { add_map.insert(*dest, (*right, c)); }
+                    }
+                    Op::Binary { dest, op: celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::And), left, right } => {
+                        if let Some(&m) = local_consts.get(right) { and_map.insert(*dest, (*left, m)); }
+                        else if let Some(&m) = local_consts.get(left) { and_map.insert(*dest, (*right, m)); }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut affine_recs = Vec::new();
+        for (pi, (phi_reg, _)) in phis.iter().enumerate() {
+            let src_reg = latch_phi_sources[pi];
+            if let Some(&(add_reg, mask)) = and_map.get(&src_reg) {
+                if mask > 0 && (mask & (mask.wrapping_add(1))) == 0 {
+                    if let Some(&(mul_reg, c)) = add_map.get(&add_reg) {
+                        if let Some(&(base, a)) = mul_map.get(&mul_reg) {
+                            if base == *phi_reg {
+                                affine_recs.push(AffineRecurrence {
+                                    phi_reg: *phi_reg,
+                                    dest_reg: src_reg,
+                                    a,
+                                    c,
+                                    mask,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(UnrolledScalarLoop {
+            iv_phi_idx,
+            limit: *limit,
+            iter_cost,
+            steps,
+            latch_phi_sources,
+            affine_recs,
+        })
+    }
+    fn emit_unroll_scalar_op(
+        builder: &mut FunctionBuilder,
+        func: &Function,
+        op: &Op,
+        vals: &mut HashMap<Reg, ClifVal>,
+        consts: &mut HashMap<Reg, u64>,
+        u64_ranges: &super::branches::U64RangeInfo,
+    ) {
+        match op {
+            Op::Const { dest, value } => match value {
+                celc_mir::sum_layout::Value::U64(n) => {
+                    vals.insert(*dest, builder.ins().iconst(types::I64, *n as i64));
+                    consts.insert(*dest, *n);
+                }
+                celc_mir::sum_layout::Value::Bool(b) => {
+                    vals.insert(*dest, builder.ins().iconst(types::I8, i64::from(*b)));
+                }
+                _ => unreachable!(),
+            },
+            Op::Clone { dest, source } => {
+                vals.insert(*dest, vals[source]);
+                if let Some(&c) = consts.get(source) {
+                    consts.insert(*dest, c);
+                }
+            }
+            Op::Unary { dest, op: uop, value } => {
+                let v = vals[value];
+                let out = match uop {
+                    celc_mir::nested::Unary::Not => builder.ins().bxor_imm(v, 1),
+                    celc_mir::nested::Unary::BitNot => builder.ins().bnot(v),
+                    _ => unreachable!(),
+                };
+                vals.insert(*dest, out);
+            }
+            Op::Equal { dest, left, right } => {
+                let out = builder.ins().icmp(IntCC::Equal, vals[left], vals[right]);
+                vals.insert(*dest, out);
+            }
+            Op::Binary { dest, op: bop, left, right } => {
+                let a = vals[left];
+                let b = vals[right];
+                let out = match bop {
+                    celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
+                    celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
+                    celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                    celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
+                        let fits_u32 = u64_ranges
+                            .regs
+                            .get(left.0)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|(_, hi)| hi <= u64::from(u32::MAX))
+                            && u64_ranges
+                                .regs
+                                .get(right.0)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|(_, hi)| hi <= u64::from(u32::MAX));
+                        if fits_u32 && consts.get(right).is_none() {
+                            let a32 = builder.ins().ireduce(types::I32, a);
+                            let b32 = builder.ins().ireduce(types::I32, b);
+                            let r32 = if *bop == celc_mir::nested::Binary::Divide {
+                                builder.ins().udiv(a32, b32)
+                            } else {
+                                builder.ins().urem(a32, b32)
+                            };
+                            builder.ins().uextend(types::I64, r32)
+                        } else {
+                            super::ops::lower_unchecked_u64_div_rem(
+                                builder,
+                                *bop,
+                                a,
+                                b,
+                                consts.get(right).copied(),
+                            )
+                        }
+                    }
+                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::And) => {
+                        builder.ins().band(a, b)
+                    }
+                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Or) => {
+                        builder.ins().bor(a, b)
+                    }
+                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Xor) => {
+                        builder.ins().bxor(a, b)
+                    }
+                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left) => {
+                        builder.ins().ishl(a, b)
+                    }
+                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Right) => {
+                        builder.ins().ushr(a, b)
+                    }
+                    celc_mir::nested::Binary::Less => {
+                        builder.ins().icmp(IntCC::UnsignedLessThan, a, b)
+                    }
+                    celc_mir::nested::Binary::LessEqual => {
+                        builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, b)
+                    }
+                    celc_mir::nested::Binary::Greater => {
+                        builder.ins().icmp(IntCC::UnsignedGreaterThan, a, b)
+                    }
+                    celc_mir::nested::Binary::GreaterEqual => {
+                        builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b)
+                    }
+                    celc_mir::nested::Binary::NotEqual => {
+                        builder.ins().icmp(IntCC::NotEqual, a, b)
+                    }
+                };
+                vals.insert(*dest, out);
+            }
+            _ => unreachable!(),
+        }
+        let _ = func;
+    }
     struct SplitLoopInfo {
         outer_header: Block,
         inner_header: Block,
-        max_rpo: usize,
+        unroll_check: Option<Block>,
+        unroll_plan: Option<UnrolledScalarLoop>,
+        loop_set: std::collections::HashSet<usize>,
         invariants: Vec<Reg>,
     }
     let mut def_rpo: Vec<usize> = vec![usize::MAX; func.kinds.len()];
@@ -6934,21 +7776,46 @@ pub(super) fn compile_function(
     }
     for (&t, &max_rpo) in &max_back_rpo {
         let t_pos = rpo_pos[t];
-        // Check if [t_pos..=max_rpo] is a clean single-entry, call-free innermost loop
+        // Compute exact natural loop blocks for header `t` (backward BFS from back-edges stopping at `t`)
+        // so shared post-loop exit blocks that happen to sit between t_pos and max_rpo in RPO
+        // do not falsely disqualify clean innermost loops (e.g. versioned fast loops).
+        let mut loop_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        loop_set.insert(t);
+        let mut bfs: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for &pr in &all_preds[t] {
+            if rpo_pos[pr] != usize::MAX && rpo_pos[pr] >= t_pos && rpo_pos[pr] <= max_rpo {
+                if loop_set.insert(pr) {
+                    bfs.push_back(pr);
+                }
+            }
+        }
+        while let Some(b) = bfs.pop_front() {
+            for &pr in &all_preds[b] {
+                if loop_set.insert(pr) {
+                    bfs.push_back(pr);
+                }
+            }
+        }
+        let mut loop_blocks: Vec<usize> = loop_set.iter().copied().collect();
+        loop_blocks.sort_unstable_by_key(|&b| rpo_pos[b]);
+        // Check if `loop_blocks` is a clean single-entry, call-free innermost loop
         // so we can promote loop-invariant scalar regs (I64/U64/Float/Bool) through
         // outer_header/sp_block/inner_header and eliminate all stack spills in the loop.
         let mut clean_inner = true;
         let mut used_invs: Vec<Reg> = Vec::new();
         let mut seen_inv: std::collections::HashSet<Reg> = std::collections::HashSet::new();
-        for &bi in &rpo[t_pos..=max_rpo] {
+        for &bi in &loop_blocks {
+            if rpo_pos[bi] < t_pos || rpo_pos[bi] > max_rpo {
+                clean_inner = false;
+                break;
+            }
             if bi != t && max_back_rpo.contains_key(&bi) {
                 clean_inner = false;
                 break;
             }
             if bi != t {
                 for &pr in &all_preds[bi] {
-                    let pp = rpo_pos[pr];
-                    if pp < t_pos || pp > max_rpo {
+                    if !loop_set.contains(&pr) {
                         clean_inner = false;
                         break;
                     }
@@ -7002,16 +7869,58 @@ pub(super) fn compile_function(
                 builder.append_block_param(inner_header, ty);
             }
         }
-        split_loops.insert(t, SplitLoopInfo { outer_header, inner_header, max_rpo, invariants });
+        let unroll_plan = if clean_inner && !invariants.is_empty() {
+            analyze_unroll_scalar_loop(
+                func,
+                t,
+                max_rpo,
+                &loop_set,
+                &rpo_pos,
+                &def_rpo,
+                &all_preds,
+                &block_phis,
+                &costs,
+                &safe_midpoint_ops,
+                &invariants,
+            )
+        } else {
+            None
+        };
+        let unroll_check = unroll_plan.as_ref().map(|_| {
+            let uc = builder.create_block();
+            for (dest, _) in &block_phis[t] {
+                let layout = ShapeLayout::of(&func.kinds[dest.0]).unwrap();
+                for ty in layout.slots {
+                    builder.append_block_param(uc, ty);
+                }
+            }
+            for &inv in &invariants {
+                let layout = ShapeLayout::of(&func.kinds[inv.0]).unwrap();
+                for ty in layout.slots {
+                    builder.append_block_param(uc, ty);
+                }
+            }
+            uc
+        });
+        if crate::jit_fuel::diag_enabled() {
+            eprintln!("[unroll] fn={} h={} clean_inner={} invs={} unrolled={}", func.name, t, clean_inner, invariants.len(), unroll_plan.is_some());
+        }
+        split_loops.insert(
+            t,
+            SplitLoopInfo { outer_header, inner_header, unroll_check, unroll_plan, loop_set, invariants },
+        );
     }
-    let mut saved_inv_regs: Option<(usize, Vec<(Reg, Vec<ClifVal>)>)> = None;
+    let mut saved_inv_regs: Option<(std::collections::HashSet<usize>, Vec<(Reg, Vec<ClifVal>, Vec<ClifVal>)>)> = None;
     for b_idx in rpo {
-        if let Some((end_rpo, saved)) = saved_inv_regs.as_ref() {
-            if rpo_pos[b_idx] > *end_rpo {
-                for (r, orig) in saved {
+        if let Some((ref lset, ref saved)) = saved_inv_regs {
+            if lset.contains(&b_idx) {
+                for (r, _, promoted) in saved {
+                    regs[r.0] = promoted.clone();
+                }
+            } else {
+                for (r, orig, _) in saved {
                     regs[r.0] = orig.clone();
                 }
-                saved_inv_regs = None;
             }
         }
         if selected[b_idx] { continue; }
@@ -7020,14 +7929,153 @@ pub(super) fn compile_function(
         let body_block = if let Some(info) = split_loops.get(&b_idx) {
             let outer_header = info.outer_header;
             let inner_header = info.inner_header;
-            // Entry edge (mir_blocks[b_idx]) deducts one iteration of fuel and enters outer_header.
+            // Entry edge (mir_blocks[b_idx]) enters unroll_check (if unrolled) or deducts fuel and enters outer_header.
             builder.switch_to_block(cb);
             let mut entry_params: Vec<ClifVal> = builder.block_params(cb).to_vec();
             for &inv in &info.invariants {
                 entry_params.extend_from_slice(&regs[inv.0]);
             }
-            let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
-            builder.ins().jump(outer_header, &entry_params);
+            if let (Some(uc), Some(plan)) = (info.unroll_check, info.unroll_plan.as_ref()) {
+                builder.ins().jump(uc, &entry_params);
+
+                let unroll_body = builder.create_block();
+                let tail_entry = builder.create_block();
+                let param_tys: Vec<cranelift_codegen::ir::Type> = builder
+                    .block_params(uc)
+                    .iter()
+                    .map(|&v| builder.func.dfg.value_type(v))
+                    .collect();
+                for &ty in &param_tys {
+                    builder.append_block_param(unroll_body, ty);
+                    builder.append_block_param(tail_entry, ty);
+                }
+                let n_phis = block_phis[b_idx].len();
+                let lim_inv_idx = info.invariants.iter().position(|&r| r == plan.limit).unwrap();
+
+                // unroll_check: enter 4x fast loop if iv < limit && limit - iv >= 4 && fuel >= 4 * iter_cost
+                builder.switch_to_block(uc);
+                let uc_params: Vec<ClifVal> = builder.block_params(uc).to_vec();
+                let uc_iv = uc_params[plan.iv_phi_idx];
+                let uc_lim = uc_params[n_phis + lim_inv_idx];
+                let cond_lt = builder.ins().icmp(IntCC::UnsignedLessThan, uc_iv, uc_lim);
+                let rem = builder.ins().isub(uc_lim, uc_iv);
+                let enough_rem = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rem, 4);
+                let cur_fuel = helpers.safepoint.counter.get(&mut builder);
+                let batch_cost = 4 * plan.iter_cost;
+                let enough_fuel = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, cur_fuel, batch_cost as i64);
+                let ok1 = builder.ins().band(cond_lt, enough_rem);
+                let ok = builder.ins().band(ok1, enough_fuel);
+                builder.ins().brif(ok, unroll_body, &uc_params, tail_entry, &uc_params);
+
+                // unroll_body: deduct 4 * iter_cost once, run 4 trap-free scalar iterations
+                builder.switch_to_block(unroll_body);
+                let ub_params: Vec<ClifVal> = builder.block_params(unroll_body).to_vec();
+                let new_fuel = helpers.safepoint.counter.subtract(&mut builder, batch_cost);
+                let mut vals: HashMap<Reg, ClifVal> = HashMap::new();
+                let mut consts: HashMap<Reg, u64> = HashMap::new();
+                for (pi, (dest, _)) in block_phis[b_idx].iter().enumerate() {
+                    vals.insert(*dest, ub_params[pi]);
+                }
+                for (ii, &inv) in info.invariants.iter().enumerate() {
+                    vals.insert(inv, ub_params[n_phis + ii]);
+                    if let Some(c) = const_ints[inv.0] {
+                        consts.insert(inv, c);
+                    }
+                }
+                let mut precomp_affine: HashMap<(usize, Reg), ClifVal> = HashMap::new();
+                for rec in &plan.affine_recs {
+                    let p0 = vals[&rec.phi_reg];
+                    let mut cur_a = 1u64;
+                    let mut cur_c = 0u64;
+                    for k in 0..4usize {
+                        cur_a = cur_a.wrapping_mul(rec.a) & rec.mask;
+                        cur_c = cur_c.wrapping_mul(rec.a).wrapping_add(rec.c) & rec.mask;
+                        let prod = builder.ins().imul_imm(p0, cur_a as i64);
+                        let sum = builder.ins().iadd_imm(prod, cur_c as i64);
+                        let masked = builder.ins().band_imm(sum, rec.mask as i64);
+                        precomp_affine.insert((k, rec.dest_reg), masked);
+                    }
+                }
+                for iter_idx in 0..4usize {
+                    for step in &plan.steps {
+                        match step {
+                            ScalarBodyStep::Op(bi, oi) => {
+                                let op = &func.blocks[*bi].operations[*oi];
+                                if let Some(d) = celc_mir::nested::defined_register_iter(op).next() {
+                                    if let Some(&pv) = precomp_affine.get(&(iter_idx, d)) {
+                                        vals.insert(d, pv);
+                                        continue;
+                                    }
+                                }
+                                emit_unroll_scalar_op(
+                                    &mut builder,
+                                    func,
+                                    op,
+                                    &mut vals,
+                                    &mut consts,
+                                    &u64_ranges,
+                                );
+                            }
+                            ScalarBodyStep::Select2 { cond, yes_ops, no_ops, join_phis } => {
+                                let cv = vals[cond];
+                                for &(bi, oi) in yes_ops {
+                                    emit_unroll_scalar_op(
+                                        &mut builder,
+                                        func,
+                                        &func.blocks[bi].operations[oi],
+                                        &mut vals,
+                                        &mut consts,
+                                        &u64_ranges,
+                                    );
+                                }
+                                for &(bi, oi) in no_ops {
+                                    emit_unroll_scalar_op(
+                                        &mut builder,
+                                        func,
+                                        &func.blocks[bi].operations[oi],
+                                        &mut vals,
+                                        &mut consts,
+                                        &u64_ranges,
+                                    );
+                                }
+                                for &(pd, yr, nr) in join_phis {
+                                    let sel = builder.ins().select(cv, vals[&yr], vals[&nr]);
+                                    vals.insert(pd, sel);
+                                }
+                            }
+                        }
+                    }
+                    let next_phis: Vec<ClifVal> = plan
+                        .latch_phi_sources
+                        .iter()
+                        .map(|r| vals[r])
+                        .collect();
+                    for ((dest, _), nv) in block_phis[b_idx].iter().zip(next_phis) {
+                        vals.insert(*dest, nv);
+                    }
+                }
+                let mut next_params: Vec<ClifVal> = Vec::with_capacity(ub_params.len());
+                for (dest, _) in &block_phis[b_idx] {
+                    next_params.push(vals[dest]);
+                }
+                next_params.extend_from_slice(&ub_params[n_phis..]);
+                let ub_iv_next = next_params[plan.iv_phi_idx];
+                let ub_lim = ub_params[n_phis + lim_inv_idx];
+                let rem_next = builder.ins().isub(ub_lim, ub_iv_next);
+                let enough_rem_next = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rem_next, 4);
+                let enough_fuel_next = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, new_fuel, batch_cost as i64);
+                let keep_going = builder.ins().band(enough_rem_next, enough_fuel_next);
+                builder.ins().brif(keep_going, unroll_body, &next_params, tail_entry, &next_params);
+
+                // tail_entry: deduct 1x header cost and enter exact 1x outer_header
+                builder.switch_to_block(tail_entry);
+                let tail_params: Vec<ClifVal> = builder.block_params(tail_entry).to_vec();
+                let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
+                builder.ins().jump(outer_header, &tail_params);
+            } else {
+                let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
+                builder.ins().jump(outer_header, &entry_params);
+            }
 
             // outer_header (loop depth 1) dominates inner_header (loop depth 2) and holds the
             // cold safepoint call so the inner loop has zero clobbering calls.
@@ -7082,21 +8130,36 @@ pub(super) fn compile_function(
         // Bind Phi results from this block's parameters.
         let cb_params: Vec<ClifVal> = builder.block_params(body_block).to_vec();
         let mut phi_cursor = 0usize;
-        for (dest, _) in &block_phis[b_idx] {
+        for (dest, sources) in &block_phis[b_idx] {
             let n = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported phi shape")?.slots.len();
             regs[dest.0] = cb_params[phi_cursor..phi_cursor + n].to_vec();
             phi_cursor += n;
+            if func.kinds[dest.0] == ValueShape::Binary && !entry_bin_hdrs.contains_key(dest) {
+                let mut non_self = sources.iter().filter(|(_, r)| r != dest);
+                if let (Some((_, first)), None) = (non_self.next(), non_self.next()) {
+                    if let Some(&pair) = entry_bin_hdrs.get(first) {
+                        entry_bin_hdrs.insert(*dest, pair);
+                    }
+                }
+            }
         }
         if let Some(info) = split_loops.get(&b_idx) {
             if !info.invariants.is_empty() {
+                // Restore any previous loop's invariants before recording orig for this loop.
+                if let Some((_, ref prev)) = saved_inv_regs {
+                    for (r, orig, _) in prev {
+                        regs[r.0] = orig.clone();
+                    }
+                }
                 let mut saved = Vec::with_capacity(info.invariants.len());
                 for &inv in &info.invariants {
                     let n = ShapeLayout::of(&func.kinds[inv.0]).ok_or("unsupported inv shape")?.slots.len();
-                    saved.push((inv, regs[inv.0].clone()));
-                    regs[inv.0] = cb_params[phi_cursor..phi_cursor + n].to_vec();
+                    let promoted = cb_params[phi_cursor..phi_cursor + n].to_vec();
+                    saved.push((inv, regs[inv.0].clone(), promoted.clone()));
+                    regs[inv.0] = promoted;
                     phi_cursor += n;
                 }
-                saved_inv_regs = Some((info.max_rpo, saved));
+                saved_inv_regs = Some((info.loop_set.clone(), saved));
             }
         }
 
@@ -7456,7 +8519,21 @@ pub(super) fn compile_function(
                         celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
                         celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
                         celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
-                            super::ops::lower_unchecked_u64_div_rem(&mut builder, *op, a, b, const_ints[right.0])
+                            let fits_u32 = const_ints[right.0].is_none()
+                                && u64_ranges.regs.get(left.0).copied().flatten().is_some_and(|(_, hi)| hi <= u64::from(u32::MAX))
+                                && u64_ranges.regs.get(right.0).copied().flatten().is_some_and(|(_, hi)| hi <= u64::from(u32::MAX));
+                            if fits_u32 {
+                                let a32 = builder.ins().ireduce(types::I32, a);
+                                let b32 = builder.ins().ireduce(types::I32, b);
+                                let r32 = if *op == celc_mir::nested::Binary::Divide {
+                                    builder.ins().udiv(a32, b32)
+                                } else {
+                                    builder.ins().urem(a32, b32)
+                                };
+                                builder.ins().uextend(types::I64, r32)
+                            } else {
+                                super::ops::lower_unchecked_u64_div_rem(&mut builder, *op, a, b, const_ints[right.0])
+                            }
                         }
                         celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left) => builder.ins().ishl(a, b),
                         celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Right) => builder.ins().ushr(a, b),
@@ -9653,9 +10730,13 @@ pub(super) fn compile_function(
                         for &inv in &info.invariants {
                             args.extend_from_slice(&regs[inv.0]);
                         }
-                        let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[target.0]);
-                        let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
-                        builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
+                        if let Some(uc) = info.unroll_check {
+                            builder.ins().jump(uc, &args);
+                        } else {
+                            let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[target.0]);
+                            let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
+                            builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
+                        }
                     } else {
                         builder.ins().jump(mir_blocks[target.0], &args);
                     }
