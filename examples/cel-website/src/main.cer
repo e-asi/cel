@@ -113,7 +113,7 @@ build_alt_svc(address: String): String ->
     string:concat("h3=\":", string:concat(effective, "\"; ma=86400")).
 
 run_http1_only(address: String, runner_url: String): Result<u64, String> ->
-    cache = table:new(512, 67108864)?,
+    cache = table:new(2048, 67108864)?,
     listener = tcp:listen(address)?,
     workers: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 64)],
     for worker in clone(workers) {
@@ -134,7 +134,7 @@ open_extra_http(http_address: String): Result<Option<u64>, String> ->
     end.
 
 run_modern_https(address: String, http_address: String, runner_url: String, tls_cert: String, tls_key: String): Result<u64, String> ->
-    cache = table:new(512, 67108864)?,
+    cache = table:new(2048, 67108864)?,
     alt_svc = build_alt_svc(clone(address)),
     h2_listener = http2:listen(clone(address), clone(tls_cert), clone(tls_key))?,
     h3_listener = http3:listen(address, tls_cert, tls_key)?,

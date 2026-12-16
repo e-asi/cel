@@ -10,7 +10,7 @@
         running: { color: "#5eabff", core: "#eef6ff", zh: "蓝色 · 运行", en: "Blue · running" },
         done: { color: "#76f763", core: "#f4ffe0", zh: "绿色 · 完成", en: "Green · complete" }
     };
-    // Coordinates calibrated to the 512x512 cel-signal.png in 0..100 space.
+    // Coordinates for the 0..100 signal layout.
     const die = { x: 49.5, y: 69.0 };
     const hub = { x: 50.0, y: 33.0 };
     const orange = { x: 18.5, y: 19.0 };
@@ -226,7 +226,6 @@
         ctx.restore();
     }
     class CelSignal extends HTMLElement {
-        img = document.createElement("img");
         canvas = document.createElement("canvas");
         ctx = this.canvas.getContext("2d");
         frame = 0;
@@ -235,6 +234,7 @@
         visible = true;
         burstStart = null;
         ambientOrigin = performance.now();
+        lastDraw = 0;
         connectedCallback() {
             this.link = this.closest("a");
             if (this.link) {
@@ -242,14 +242,10 @@
                 const legend = Object.values(states).map(state => state[lang]).join(lang === "zh" ? "，" : ", ");
                 this.link.setAttribute("aria-description", legend);
             }
-            this.img.className = "cel-signal-art";
-            this.img.src = "/cel-signal.png";
-            this.img.alt = "";
-            this.img.decoding = "async";
             this.canvas.className = "cel-signal-fx";
-            const dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+            const dpr = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
             this.canvas.width = this.canvas.height = Math.round(96 * dpr);
-            this.replaceChildren(this.img, this.canvas);
+            this.replaceChildren(this.canvas);
             if (!this.ctx)
                 return;
             const target = this.link ?? this;
@@ -335,6 +331,12 @@
                     this.burstStart = null;
                 }
             }
+            // Ambient motion is decorative: 30 fps keeps it smooth while halving paint work.
+            if (this.burstStart === null && now - this.lastDraw < 30) {
+                this.frame = requestAnimationFrame(this.tick);
+                return;
+            }
+            this.lastDraw = now;
             const ambientSec = (now - this.ambientOrigin) / 1000;
             drawFx(ctx, burstProgress, ambientSec);
             if (!reducedMotion.matches || this.burstStart !== null) {

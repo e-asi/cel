@@ -399,7 +399,7 @@ main(): i64 ->
     function href(route = "", locale = lang) { return `#/${locale}/${route}`; }
     const arrow = '<span class="arrow" aria-hidden="true">→</span>';
     function brand() {
-        return `<a class="site-brand" href="${href()}" aria-label="${t("Cel 首页", "Cel home")}"><cel-signal aria-hidden="true"></cel-signal><span class="brand-word" aria-hidden="true"><img src="/cel-wordmark.png" alt="" decoding="async"></span></a>`;
+        return `<a class="site-brand" href="${href()}" aria-label="${t("Cel 首页", "Cel home")}"><cel-signal aria-hidden="true"></cel-signal><span class="brand-word" aria-hidden="true">Cel</span></a>`;
     }
     function code(source) {
         const tokens = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|\|\||\|>|<-|:=|=>|\?=|\?{1,2}|\.\.=?|<<|>>|<=|>=|\b(?:actor|case|of|end|state|module|export|import|struct|enum|if|else|when|while|for|in|maybe|fn_ref|return|defer|receive|after|andalso|orelse|true|false|main|[iu](?:8|16|32|64)|f(?:32|64)|String|bool|atom|void|Map|List|Vec|Result|Option|Binary|Term|Ref|Fn|[0-9]+)\b)/g;
@@ -706,12 +706,35 @@ main(): i64 ->
         const results = page.querySelector("#docs-matches");
         const browse = page.querySelector(".docs-browse");
         const status = page.querySelector(".docs-finder output");
-        const catalog = window.CelReading.flatMap(entry => entry.sources.map(source => ({
-            key: source.key, label: source.label[lang], route: `docs/read/${source.key}`, section: pair(collections[entry.group].title),
-            keywords: entry.title[lang] + " " + entry.summary[lang]
-        }))).concat(topics.map(([id, zh, en]) => ({
-            key: "", label: t(zh, en), route: `docs/${id}`, section: t("语言速查", "Language reference"), keywords: ""
-        })));
+        let catalogCache = null;
+        function catalog() {
+            if (catalogCache)
+                return catalogCache;
+            const sources = (window.CelReading ?? []).flatMap(entry => entry.sources.map(source => ({
+                key: source.key, label: source.label[lang], route: `docs/read/${source.key}`, section: pair(collections[entry.group].title),
+                keywords: entry.title[lang] + " " + entry.summary[lang]
+            })));
+            catalogCache = sources.concat(topics.map(([id, zh, en]) => ({
+                key: "", label: t(zh, en), route: `docs/${id}`, section: t("语言速查", "Language reference"), keywords: ""
+            })));
+            return catalogCache;
+        }
+        let readingRequested = false;
+        let indexPending = false;
+        function ensureArticleIndex() {
+            if (articleIndexes.has(lang) || indexPending)
+                return;
+            indexPending = true;
+            const language = lang;
+            fetch(`/articles/${language}/index.json`).then(async (response) => {
+                if (!response.ok)
+                    return;
+                articleIndexes.set(language, await response.json());
+                if (input.isConnected)
+                    filter();
+            }).catch(() => { })
+                .finally(() => { indexPending = false; });
+        }
         function filter() {
             const value = input.value.trim();
             browse.hidden = Boolean(value);
@@ -721,10 +744,24 @@ main(): i64 ->
                 results.replaceChildren();
                 return;
             }
+            if (!window.CelReading) {
+                status.textContent = t("正在加载文档索引…", "Loading document index…");
+                results.replaceChildren();
+                if (!readingRequested) {
+                    readingRequested = true;
+                    void ensureReading().then(() => { if (input.isConnected)
+                        filter(); }).catch(() => {
+                        if (input.isConnected)
+                            status.textContent = t("文档索引加载失败，请刷新重试。", "Failed to load the document index. Please refresh.");
+                    });
+                }
+                return;
+            }
+            ensureArticleIndex();
             const words = value.toLowerCase().split(/\s+/);
             const contains = (text) => words.every(word => text.toLowerCase().includes(word));
             const index = articleIndexes.get(lang);
-            const matches = catalog.flatMap(item => {
+            const matches = catalog().flatMap(item => {
                 const meta = index?.[item.key];
                 if (contains(item.label) || (meta && contains(meta.title)))
                     return [{ ...item, rank: 0 }];
@@ -740,15 +777,9 @@ main(): i64 ->
         }
         input.value = new URLSearchParams(path.split("?")[1]).get("find") || "";
         filter();
-        const language = lang;
-        if (!articleIndexes.has(language)) {
-            fetch(`/articles/${language}/index.json`).then(async (response) => {
-                if (!response.ok)
-                    return;
-                articleIndexes.set(language, await response.json());
-                if (input.isConnected)
-                    filter();
-            }).catch(() => { });
+        if (!window.CelReading) {
+            setTimeout(() => { if (!window.CelReading)
+                void ensureReading().catch(() => { }); }, 0);
         }
         input.addEventListener("input", () => {
             const value = input.value.trim();
@@ -1029,11 +1060,16 @@ main(): i64 ->
                 return;
             const local = example.execution === "local";
             const titles = { zh: key + (local ? " · 本机运行" : ""), en: key + (local ? " · Local run" : "") };
-            window.CelEditor.open(example.source, {
+            const options = {
                 id: `api-${moduleName}-${key}`, title: titles[lang], titles,
                 filename: `${key.replace(/[^a-z0-9_]+/gi, "_")}.cer`, mode: "program", environment: example.execution,
                 note: example.note, previousDefault: example.previousDefault
-            });
+            };
+            const open = () => window.CelEditor?.open(example.source, options);
+            if (window.CelEditor)
+                open();
+            else
+                void ensureEditor().then(open).catch(() => { });
         }
         results.addEventListener("click", event => {
             if (event.target instanceof Element && event.target.closest(".api-open"))
@@ -1191,6 +1227,7 @@ main(): i64 ->
             pending = new Promise((resolve, reject) => {
                 const script = document.createElement("script");
                 script.src = src;
+                script.async = false;
                 script.onload = () => resolve();
                 script.onerror = () => {
                     scriptLoads.delete(src);
@@ -1226,9 +1263,55 @@ main(): i64 ->
     }
     async function ensureReading() {
         if (!window.CelReading) {
-            await loadScript("performance-reading.js");
-            await loadScript("reading.js");
+            await Promise.all([loadScript("performance-reading.js"), loadScript("reading.js")]);
         }
+    }
+    let editorLoading = null;
+    let brandLoading = null;
+    let enhancementsScheduled = false;
+    function ensureEditor() {
+        if (window.CelEditor)
+            return Promise.resolve();
+        if (!editorLoading) {
+            editorLoading = loadScript("editor.js").then(() => {
+                window.CelEditor?.setLanguage(lang);
+            }).catch(error => {
+                editorLoading = null;
+                throw error;
+            });
+        }
+        return editorLoading;
+    }
+    function ensureBrand() {
+        if (customElements.get("cel-signal"))
+            return Promise.resolve();
+        if (!brandLoading) {
+            brandLoading = loadScript("brand.js").catch(error => {
+                brandLoading = null;
+                throw error;
+            });
+        }
+        return brandLoading;
+    }
+    function scheduleEnhancements() {
+        const run = () => {
+            let editorOpen = false;
+            try {
+                const saved = JSON.parse(localStorage.getItem("cel.website.editor.v1") || "null");
+                editorOpen = saved?.open === true;
+            }
+            catch { }
+            if (editorOpen)
+                void ensureEditor().catch(() => { });
+            if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+                void ensureBrand().catch(() => { });
+            }
+        };
+        const whenIdle = () => { setTimeout(run, 0); };
+        if (document.readyState === "complete")
+            whenIdle();
+        else
+            window.addEventListener("load", whenIdle, { once: true });
     }
     function updateTitle(section) {
         const title = page.querySelector("h1")?.textContent?.trim();
@@ -1300,12 +1383,8 @@ main(): i64 ->
             missing();
         else if (section === "start" && !part)
             start(new URLSearchParams(query).get("step"));
-        else if (section === "docs" && !part) {
-            if (window.CelReading)
-                docsHub();
-            else
-                runLazy(version, section, ensureReading, () => docsHub());
-        }
+        else if (section === "docs" && !part)
+            docsHub();
         else if (section === "docs" && (part === "guides" || part === "design" || part === "performance")) {
             if (window.CelReading)
                 curated(part);
@@ -1326,7 +1405,12 @@ main(): i64 ->
             missing();
         updateTitle(section);
         document.querySelector('meta[name="description"]').content = t("Cel 编程语言的学习指南、语言参考、标准库与在线代码编辑器。", "The Cel language guide, documentation, standard library, and online code editor.");
-        window.CelEditor?.setLanguage(lang);
+        if (window.CelEditor)
+            window.CelEditor.setLanguage(lang);
+        if (!enhancementsScheduled) {
+            enhancementsScheduled = true;
+            scheduleEnhancements();
+        }
         if (mounted) {
             page.focus({ preventScroll: true });
             window.scrollTo(0, 0);
@@ -1354,8 +1438,13 @@ main(): i64 ->
         const trigger = event.target.closest("[data-sample]");
         if (trigger) {
             const id = trigger.dataset.sample || "", sample = samples[id];
-            if (sample)
-                window.CelEditor?.open(sample.source, { id: `site-${id}`, title: pair(sample.title), titles: { zh: sample.title[0], en: sample.title[1] }, filename: sample.file, mode: "program" });
+            if (sample) {
+                const open = () => window.CelEditor?.open(sample.source, { id: `site-${id}`, title: pair(sample.title), titles: { zh: sample.title[0], en: sample.title[1] }, filename: sample.file, mode: "program" });
+                if (window.CelEditor)
+                    open();
+                else
+                    void ensureEditor().then(open).catch(() => { });
+            }
         }
         const copy = event.target.closest("[data-copy-command]");
         if (copy)
@@ -1371,6 +1460,14 @@ main(): i64 ->
             page.scrollIntoView();
         }
     });
+    const warmEditor = (event) => {
+        if (!(event.target instanceof Element) || window.CelEditor)
+            return;
+        if (event.target.closest("[data-sample]"))
+            void ensureEditor().catch(() => { });
+    };
+    shell.addEventListener("pointerover", warmEditor, { passive: true });
+    shell.addEventListener("focusin", warmEditor);
     document.addEventListener("click", event => {
         if (!(event.target instanceof Element) || !header.firstElementChild?.classList.contains("menu-open"))
             return;

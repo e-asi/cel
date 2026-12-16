@@ -21,6 +21,7 @@
   --sans: "Inter","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
 *, *::before, *::after { box-sizing: border-box; }
+html { scrollbar-gutter: stable; }
 body {
   margin: 0;
   color: var(--ink);
@@ -70,8 +71,7 @@ button, a, input, select, textarea, summary { touch-action: manipulation; }
   pointer-events: none;
   background:
     linear-gradient(0deg, var(--paper), #100b1966 30%, transparent 72%),
-    linear-gradient(90deg, var(--paper), #100b19c2 36%, #29133638 78%),
-    url("/start-lightpaths.jpg") right 68% / cover no-repeat;
+    linear-gradient(90deg, var(--paper), #100b19c2 36%, #29133638 78%);
 }
 #page:focus { outline: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -83,7 +83,6 @@ button, a, input, select, textarea, summary { touch-action: manipulation; }
 .site-brand { text-decoration: none; display: inline-flex; gap: 9px; align-items: center; color: var(--ink); flex: none; }
 .site-brand cel-signal { position: relative; display: block; flex: none; width: 48px; height: 48px; animation: cel-signal-float 4.6s ease-in-out infinite; transition: transform .16s ease; }
 .site-brand:active cel-signal { transform: scale(.94); }
-.site-brand cel-signal:empty { background: url("/cel-signal.png") center / contain no-repeat; }
 .site-brand cel-signal .cel-signal-art { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; user-select: none; }
 .site-brand cel-signal .cel-signal-fx { position: absolute; inset: 0; display: block; width: 100%; height: 100%; pointer-events: none; }
 @keyframes cel-signal-float {
@@ -91,27 +90,34 @@ button, a, input, select, textarea, summary { touch-action: manipulation; }
   50% { transform: translateY(-1px); }
 }
 .brand-word {
+  --word-h: 40px;
   position: relative;
   display: inline-flex;
   align-items: center;
-  height: 40px;
+  height: var(--word-h);
+  font-family: Georgia, "Times New Roman", "Noto Serif", "Songti SC", serif;
+  font-size: calc(var(--word-h) * 1.07);
+  font-weight: 700;
+  letter-spacing: -0.025em;
   line-height: 1;
+  background: linear-gradient(165deg, #c74997 0%, #b33483 48%, #932a70 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  user-select: none;
+  pointer-events: none;
   filter:
     drop-shadow(0 0 8px rgba(212, 68, 178, 0.36))
     drop-shadow(0 0 18px rgba(154, 44, 168, 0.2));
   transition: filter .25s ease;
 }
-.brand-word img {
-  display: block;
-  height: 100%;
-  width: auto;
-  user-select: none;
-  pointer-events: none;
-}
 .brand-word::after {
-  content: "";
+  content: "Cel";
   position: absolute;
   inset: 0;
+  display: flex;
+  align-items: center;
   pointer-events: none;
   background: linear-gradient(
     112deg,
@@ -123,10 +129,11 @@ button, a, input, select, textarea, summary { touch-action: manipulation; }
   );
   background-size: 260% 100%;
   background-position: 140% 0;
-  mix-blend-mode: screen;
-  -webkit-mask: url("/cel-wordmark.png") center / contain no-repeat;
-  mask: url("/cel-wordmark.png") center / contain no-repeat;
-  animation: cel-word-sheen 7.5s ease-in-out infinite;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: cel-word-sheen 7.5s ease-in-out 1;
 }
 .site-brand:hover .brand-word,
 .site-brand:focus-visible .brand-word {
@@ -156,8 +163,7 @@ button, a, input, select, textarea, summary { touch-action: manipulation; }
   pointer-events: none;
   background:
     linear-gradient(0deg, var(--paper), #100b1980 17%, transparent 48%),
-    linear-gradient(90deg, var(--paper) 0%, #100b19b8 28%, #100b1900 66%),
-    url("/actor-lightpaths.jpg") right center / cover no-repeat;
+    linear-gradient(90deg, var(--paper) 0%, #100b19b8 28%, #100b1900 66%);
 }
 .hero { display: grid; grid-template-columns: .94fr 1.06fr; align-items: center; gap: clamp(24px, 4.5vw, 75px); }
 .hero-copy { min-width: 0; padding-block: 12px; }
@@ -436,7 +442,7 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
 }
 .site-footer { border-top: 1px solid var(--line); }
 .foot-inner { display: flex; min-height: 90px; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-block: 20px; }
-.foot-inner .brand-word { height: 26px; }
+.foot-inner .brand-word { --word-h: 26px; }
 .foot-inner cel-signal { width: 34px; height: 34px; }
 .foot-links { display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }.foot-links a { text-underline-offset: 3px; }
 @media(max-width: 960px) {
@@ -448,7 +454,7 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
   .site-home::before { height: 620px; background-position: center, center, 68% center; }
   .site-bar { min-height: 65px; gap: 12px; }
   .site-bar cel-signal { width: 42px; height: 42px; }
-  .site-bar .brand-word { height: 34px; }
+  .site-bar .brand-word { --word-h: 34px; }
   .main-nav {
     display: none; position: absolute; inset: 100% 0 auto; min-height: 0;
     padding: 12px 18px; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px;

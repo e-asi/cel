@@ -23,7 +23,7 @@
     done:         { color: "#76f763", core: "#f4ffe0", zh: "绿色 · 完成", en: "Green · complete" }
   } as const;
 
-  // Coordinates calibrated to the 512x512 cel-signal.png in 0..100 space.
+  // Coordinates for the 0..100 signal layout.
   const die: Point    = { x: 49.5, y: 69.0 };
   const hub: Point    = { x: 50.0, y: 33.0 };
   const orange: Point = { x: 18.5, y: 19.0 };
@@ -272,7 +272,6 @@
   }
 
   class CelSignal extends HTMLElement {
-    private readonly img = document.createElement("img");
     private readonly canvas = document.createElement("canvas");
     private readonly ctx = this.canvas.getContext("2d");
     private frame = 0;
@@ -281,6 +280,7 @@
     private visible = true;
     private burstStart: number | null = null;
     private ambientOrigin = performance.now();
+    private lastDraw = 0;
 
     connectedCallback() {
       this.link = this.closest("a");
@@ -290,16 +290,11 @@
         this.link.setAttribute("aria-description", legend);
       }
 
-      this.img.className = "cel-signal-art";
-      this.img.src = "/cel-signal.png";
-      this.img.alt = "";
-      this.img.decoding = "async";
-
       this.canvas.className = "cel-signal-fx";
-      const dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+      const dpr = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
       this.canvas.width = this.canvas.height = Math.round(96 * dpr);
 
-      this.replaceChildren(this.img, this.canvas);
+      this.replaceChildren(this.canvas);
 
       if (!this.ctx) return;
 
@@ -391,6 +386,12 @@
           this.burstStart = null;
         }
       }
+      // Ambient motion is decorative: 30 fps keeps it smooth while halving paint work.
+      if (this.burstStart === null && now - this.lastDraw < 30) {
+        this.frame = requestAnimationFrame(this.tick);
+        return;
+      }
+      this.lastDraw = now;
       const ambientSec = (now - this.ambientOrigin) / 1000;
       drawFx(ctx, burstProgress, ambientSec);
       if (!reducedMotion.matches || this.burstStart !== null) {
