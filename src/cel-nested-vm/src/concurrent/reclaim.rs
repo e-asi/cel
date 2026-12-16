@@ -1,8 +1,8 @@
 //! One lazily started destructor thread per Actor group. Each queued or
 //! running table holds an existing resource slot and both of its group
 //! reservations. The sender never waits for a queue slot on an Actor worker.
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use cel_table::bag::BagTable;
 use cel_table::cache::CacheTable;
@@ -168,19 +168,28 @@ pub(super) enum ReclaimWork {
 
 pub(super) const INLINE_DETACHED_ENTRIES: usize = INLINE_BUCKETS;
 
+struct ReclaimQueue {
+    items: std::collections::VecDeque<ReclaimWork>,
+    closed: bool,
+}
+
 #[derive(Default)]
 enum Worker {
     #[default]
     Dormant,
-    Running(mpsc::Sender<ReclaimWork>, JoinHandle<()>),
+    Running(Arc<(Mutex<ReclaimQueue>, std::sync::Condvar)>, Vec<JoinHandle<()>>),
     Finished,
 }
+
+/// W3-01: Multi-worker background reclaimer without the single-slot `detached_busy` bottleneck.
+const RECLAIM_WORKERS: usize = 2;
+const MAX_QUEUED_DETACHED: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Reclaimer {
     worker: Mutex<Worker>,
     pending_tables: Arc<AtomicUsize>,
-    detached_busy: Arc<AtomicBool>,
+    queued_detached: Arc<AtomicUsize>,
 }
 
 impl Reclaimer {
@@ -200,54 +209,80 @@ impl Reclaimer {
             Worker::Finished => return Err("shared table service closed".into()),
             Worker::Dormant => {}
         }
-        let (send, receive) = mpsc::channel::<ReclaimWork>();
-        let pending = Arc::clone(&self.pending_tables);
-        let busy = Arc::clone(&self.detached_busy);
-        let thread = thread::Builder::new()
-            .name("cel-table-reclaim".into())
-            .spawn(move || {
-                for work in receive {
-                    match work {
-                        ReclaimWork::Tables(tables) => {
-                            let (count, limits) = tables.destroy();
-                            pending.fetch_sub(count, Ordering::Relaxed);
-                            release(count, limits);
-                        }
-                        ReclaimWork::Detached(payloads) => {
-                            drop(payloads);
-                            busy.store(false, Ordering::Release);
+        let shared = Arc::new((
+            Mutex::new(ReclaimQueue {
+                items: std::collections::VecDeque::new(),
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let release = Arc::new(Mutex::new(release));
+        let worker_count = std::thread::available_parallelism()
+            .map_or(RECLAIM_WORKERS, |n| (n.get() / 4).clamp(RECLAIM_WORKERS, 4));
+        let mut threads = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let shared_w = Arc::clone(&shared);
+            let pending = Arc::clone(&self.pending_tables);
+            let queued_det = Arc::clone(&self.queued_detached);
+            let rel = Arc::clone(&release);
+            let thread = thread::Builder::new()
+                .name(format!("cel-table-reclaim-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let work = {
+                            let mut q = shared_w.0.lock().unwrap_or_else(|p| p.into_inner());
+                            loop {
+                                if let Some(item) = q.items.pop_front() {
+                                    break Some(item);
+                                }
+                                if q.closed {
+                                    break None;
+                                }
+                                q = shared_w.1.wait(q).unwrap_or_else(|p| p.into_inner());
+                            }
+                        };
+                        let Some(work) = work else { break };
+                        match work {
+                            ReclaimWork::Tables(tables) => {
+                                let (count, limits) = tables.destroy();
+                                pending.fetch_sub(count, Ordering::Relaxed);
+                                (rel.lock().unwrap_or_else(|p| p.into_inner()))(count, limits);
+                            }
+                            ReclaimWork::Detached(payloads) => {
+                                drop(payloads);
+                                queued_det.fetch_sub(1, Ordering::Release);
+                            }
                         }
                     }
-                }
-            })
-            .map_err(|e| format!("shared table reclamation thread: {e}"))?;
-        *worker = Worker::Running(send, thread);
+                })
+                .map_err(|e| format!("shared table reclamation thread: {e}"))?;
+            threads.push(thread);
+        }
+        *worker = Worker::Running(shared, threads);
         Ok(())
     }
 
     pub(super) fn submit(&self, tables: Tables) -> Result<(), Tables> {
         let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
         match &*worker {
-            Worker::Running(send, _) => {
+            Worker::Running(shared, _) => {
                 let count = tables.table_count();
                 self.pending_tables.fetch_add(count, Ordering::Relaxed);
-                match send.send(ReclaimWork::Tables(tables)) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        self.pending_tables.fetch_sub(count, Ordering::Relaxed);
-                        match e.0 {
-                            ReclaimWork::Tables(t) => Err(t),
-                            ReclaimWork::Detached(_) => unreachable!(),
-                        }
-                    }
+                let mut q = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                if q.closed {
+                    self.pending_tables.fetch_sub(count, Ordering::Relaxed);
+                    return Err(tables);
                 }
+                q.items.push_back(ReclaimWork::Tables(tables));
+                shared.1.notify_one();
+                Ok(())
             }
             Worker::Dormant | Worker::Finished => Err(tables),
         }
     }
 
-    /// Offload detached bulk storage (`clear_detached`) to the background destructor thread (`AUD-05`).
-    /// Falls back to synchronous drop if the worker is dormant or shutting down.
+    /// Offload detached bulk storage (`clear_detached`) to the background destructor pool (W3-01).
+    /// Falls back to synchronous drop only if the pool is dormant, shutting down, or saturated.
     pub(super) fn submit_detached(&self, payloads: Vec<Box<dyn std::any::Any + Send>>) {
         if payloads.is_empty() {
             return;
@@ -255,12 +290,19 @@ impl Reclaimer {
         let fallback = {
             let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
             match &*worker {
-                Worker::Running(send, _) if self.detached_busy.compare_exchange(
-                    false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() => {
-                    send.send(ReclaimWork::Detached(payloads)).err().map(|e| {
-                        self.detached_busy.store(false, Ordering::Release);
-                        e.0
-                    })
+                Worker::Running(shared, _)
+                    if self.queued_detached.load(Ordering::Relaxed) < MAX_QUEUED_DETACHED =>
+                {
+                    self.queued_detached.fetch_add(1, Ordering::Relaxed);
+                    let mut q = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                    if q.closed {
+                        self.queued_detached.fetch_sub(1, Ordering::Release);
+                        Some(ReclaimWork::Detached(payloads))
+                    } else {
+                        q.items.push_back(ReclaimWork::Detached(payloads));
+                        shared.1.notify_one();
+                        None
+                    }
                 }
                 _ => Some(ReclaimWork::Detached(payloads)),
             }
@@ -273,9 +315,15 @@ impl Reclaimer {
             let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::replace(&mut *worker, Worker::Finished)
         };
-        if let Worker::Running(send, thread) = previous {
-            drop(send);
-            let _ = thread.join();
+        if let Worker::Running(shared, threads) = previous {
+            {
+                let mut q = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                q.closed = true;
+            }
+            shared.1.notify_all();
+            for thread in threads {
+                let _ = thread.join();
+            }
         }
     }
 }

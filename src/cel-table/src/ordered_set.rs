@@ -153,8 +153,10 @@ impl OrderedSetTable {
     }
     #[inline(always)]
     fn bump_epoch(&self) {
-        if self.walk_cache_used.load(Ordering::Acquire) {
-            self.mutation_epoch.fetch_add(1, Ordering::Release);
+        if self.walk_cache_used.load(Ordering::Acquire)
+            && self.walk_cache_used.swap(false, Ordering::SeqCst)
+        {
+            self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
     pub fn limits(&self) -> (usize, usize) {
@@ -535,7 +537,8 @@ impl OrderedSetTable {
                 let mut pt = write(&dead.state.0);
                 self.row_quota.flush(&mut pt.row_lease);
                 self.byte_quota.flush(&mut pt.byte_lease);
-                if idx.len() <= 256 && idx.capacity() > 1024 {
+                let cap = idx.capacity();
+                if cap > 1024 && idx.len() <= cap / 4 {
                     idx.shrink_to_fit();
                 }
             }
@@ -1292,7 +1295,8 @@ impl OrderedSetTable {
                 self.row_quota.flush(&mut pt.row_lease);
                 self.byte_quota.flush(&mut pt.byte_lease);
             }
-            if idx.len() <= 256 && idx.capacity() > 1024 {
+            let cap = idx.capacity();
+            if cap > 1024 && idx.len() <= cap / 4 {
                 idx.shrink_to_fit();
             }
         }

@@ -50,10 +50,69 @@ const DEFAULT_LOOKUP_MAX_ITEMS: usize = 65_536;
 // Single-value keys stay inline without heap allocation; small multi-value
 // buckets and duplicate bags keep a flat vector; large unique bags promote to
 // one dense index for membership, pagination, and constant-time removal.
+/// W3-05e: Ordered duplicate-bag storage with value -> position index so `lookup_page`
+/// keeps exact offset pagination while `contains` / `remove_matching` stay O(1) / O(k).
+struct DupIndexedBag {
+    items: Vec<SmallBytes>,
+    positions: std::collections::HashMap<SmallBytes, Vec<u32>, FastBuildHasher>,
+}
+
+impl DupIndexedBag {
+    fn from_list(items: Vec<SmallBytes>, hasher: FastBuildHasher) -> Self {
+        let mut positions: std::collections::HashMap<SmallBytes, Vec<u32>, FastBuildHasher> =
+            std::collections::HashMap::with_capacity_and_hasher(items.len(), hasher);
+        for (idx, item) in items.iter().enumerate() {
+            positions.entry(item.clone()).or_default().push(idx as u32);
+        }
+        Self { items, positions }
+    }
+
+    #[inline]
+    fn push(&mut self, value: SmallBytes) {
+        let idx = self.items.len() as u32;
+        self.positions.entry(value.clone()).or_default().push(idx);
+        self.items.push(value);
+    }
+
+    #[inline]
+    fn contains(&self, value: &[u8]) -> bool {
+        self.positions.contains_key(value)
+    }
+
+    fn remove_matching(&mut self, value: &[u8], evicted: &mut Vec<SmallBytes>) {
+        let Some(mut pos_list) = self.positions.remove(value) else {
+            return;
+        };
+        // Remove from largest index down to smallest so earlier indices stay valid.
+        pos_list.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in pos_list {
+            let last_idx = (self.items.len() - 1) as u32;
+            let removed = self.items.swap_remove(idx as usize);
+            evicted.push(removed);
+            if idx < last_idx {
+                // Fix up the moved tail element's recorded position in `positions`.
+                let moved_val = &self.items[idx as usize];
+                if let Some(moved_positions) = self.positions.get_mut(moved_val.as_slice()) {
+                    if let Some(slot) = moved_positions.iter_mut().find(|p| **p == last_idx) {
+                        *slot = idx;
+                    }
+                }
+            }
+        }
+        if self.items.capacity() >= 8192 && self.items.len() <= self.items.capacity() / 4 {
+            self.items.shrink_to_fit();
+        }
+        if self.positions.capacity() >= 8192 && self.positions.len() <= self.positions.capacity() / 4 {
+            self.positions.shrink_to_fit();
+        }
+    }
+}
+
 enum BagItems {
     One(SmallBytes),
     List(Vec<SmallBytes>),
     Indexed(Box<IndexSet<SmallBytes, FastBuildHasher>>),
+    DupIndexed(Box<DupIndexedBag>),
 }
 
 impl BagItems {
@@ -63,6 +122,7 @@ impl BagItems {
             Self::One(_) => 1,
             Self::List(v) => v.len(),
             Self::Indexed(set) => set.len(),
+            Self::DupIndexed(dup) => dup.items.len(),
         }
     }
 
@@ -75,6 +135,7 @@ impl BagItems {
             }
             Self::List(v) => &v[index],
             Self::Indexed(set) => &set[index],
+            Self::DupIndexed(dup) => &dup.items[index],
         }
     }
 }
@@ -101,6 +162,7 @@ impl BagBucket {
             BagItems::One(v) => v.eq_slice(value),
             BagItems::List(items) => items.iter().any(|v| v.eq_slice(value)),
             BagItems::Indexed(set) => set.contains(value),
+            BagItems::DupIndexed(dup) => dup.contains(value),
         }
     }
 
@@ -133,9 +195,19 @@ impl BagBucket {
                 set.insert(value);
                 self.items = BagItems::Indexed(Box::new(set));
             }
+            BagItems::List(items)
+                if allow_duplicates && items.len() >= DEDUP_PROMOTE_THRESHOLD =>
+            {
+                let mut taken = std::mem::take(items);
+                taken.push(value);
+                self.items = BagItems::DupIndexed(Box::new(DupIndexedBag::from_list(taken, hasher)));
+            }
             BagItems::List(items) => items.push(value),
             BagItems::Indexed(set) => {
                 set.insert(value);
+            }
+            BagItems::DupIndexed(dup) => {
+                dup.push(value);
             }
         }
     }
@@ -177,8 +249,14 @@ impl BagBucket {
                         i += 1;
                     }
                 }
-                if items.capacity() >= 8192 && items.len() <= items.capacity() / 8 {
+                if items.capacity() >= 8192 && items.len() <= items.capacity() / 4 {
                     items.shrink_to_fit();
+                }
+            }
+            BagItems::DupIndexed(dup) => {
+                dup.remove_matching(value, evicted);
+                if dup.items.len() < DEDUP_PROMOTE_THRESHOLD / 2 {
+                    self.items = BagItems::List(std::mem::take(&mut dup.items));
                 }
             }
         }
@@ -217,7 +295,8 @@ impl BagShard {
     fn removed(&mut self, count: usize, bytes: usize, hasher: FastBuildHasher) {
         self.objects -= count;
         self.bytes -= bytes;
-        if self.buckets.len() <= 256 && self.buckets.capacity() >= 8192 {
+        let cap = self.buckets.capacity();
+        if cap >= 8192 && self.buckets.len() <= cap / 4 {
             self.buckets
                 .shrink_to_fit(|entry| hasher.hash_bytes(entry.key.as_slice()));
         }
@@ -578,6 +657,7 @@ impl BagTable {
             BagItems::One(v) => vec![v.clone()],
             BagItems::List(items) => items.clone(),
             BagItems::Indexed(set) => set.iter().cloned().collect(),
+            BagItems::DupIndexed(dup) => dup.items.clone(),
         };
         Ok(out)
     }
@@ -615,6 +695,11 @@ impl BagTable {
             }
             BagItems::Indexed(set) => {
                 for v in set.iter() {
+                    f(v).map_err(Err)?;
+                }
+            }
+            BagItems::DupIndexed(dup) => {
+                for v in &dup.items {
                     f(v).map_err(Err)?;
                 }
             }

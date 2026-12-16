@@ -91,6 +91,7 @@ pub struct EtsOrderedSet {
     has_split: AtomicBool,
     partitions: StripedRwLock<Vec<Arc<Partition>>>,
     fix_count: AtomicU32,
+    walk_cached: AtomicBool,
     mutation_epoch: PaddedAtomicU64,
     next_version: PaddedAtomicU64,
     total_len: PaddedAtomicU64,
@@ -107,6 +108,7 @@ impl EtsOrderedSet {
             root,
             has_split: AtomicBool::new(false),
             fix_count: AtomicU32::new(0),
+            walk_cached: AtomicBool::new(false),
             mutation_epoch: PaddedAtomicU64::new(0),
             next_version: PaddedAtomicU64::new(1),
             total_len: PaddedAtomicU64::new(0),
@@ -119,9 +121,20 @@ impl EtsOrderedSet {
         &self.schema
     }
 
+    /// W3-02: Only bump global `mutation_epoch` when a thread-local walk cache has been populated,
+    /// avoiding unconditional cross-core cache-line bouncing on concurrent writes.
+    #[inline(always)]
+    fn bump_mutation_epoch(&self) {
+        if self.walk_cached.load(AtomicOrdering::Acquire)
+            && self.walk_cached.swap(false, AtomicOrdering::SeqCst)
+        {
+            self.mutation_epoch.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
     #[inline(always)]
     fn alloc_version(&self) -> u64 {
-        self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+        self.bump_mutation_epoch();
         loop {
             let v = self.next_version.fetch_add(1, AtomicOrdering::Relaxed);
             if v != 0 {
@@ -276,6 +289,37 @@ impl EtsOrderedSet {
         self.has_split.store(true, AtomicOrdering::Release);
         drop(guard);
         drop(dir);
+    }
+
+    /// W3-02: Reclaim empty non-root partitions after deletions so range scans do not
+    /// traverse thousands of empty shells after bulk delete workloads.
+    fn try_remove_empty_partition(&self, target: &Arc<Partition>) {
+        if target.min_row.is_none() || self.fix_count.load(AtomicOrdering::Acquire) > 0 {
+            return;
+        }
+        let mut dir = self.partitions.write();
+        let Some(pos) = dir.iter().position(|p| Arc::ptr_eq(p, target)) else {
+            return;
+        };
+        if pos == 0 {
+            return;
+        }
+        let prev = Arc::clone(&dir[pos - 1]);
+        let mut prev_guard = prev.data.write().unwrap_or_else(|p| p.into_inner());
+        let mut target_guard = target.data.write().unwrap_or_else(|p| p.into_inner());
+        if target_guard.detached || !target_guard.entries.is_empty() {
+            return;
+        }
+        prev_guard.upper_bound = target_guard.upper_bound.take();
+        target_guard.detached = true;
+        drop(target_guard);
+        drop(prev_guard);
+        dir.remove(pos);
+        if dir.len() == 1 {
+            self.has_split.store(false, AtomicOrdering::Release);
+        }
+        drop(dir);
+        self.bump_mutation_epoch();
     }
 
     /// Insert or replace a complete row (`ets:insert/2`).
@@ -612,15 +656,26 @@ impl EtsOrderedSet {
         if self.schema.validate_key_ref(key).is_err() {
             return None;
         }
-        self.with_part_write_ref(key, |_, entries| {
-            let idx = self.bsearch_ref(entries, key).ok()?;
+        let (out, empty_part) = self.with_part_write_ref(key, |part, entries| {
+            let Ok(idx) = self.bsearch_ref(entries, key) else {
+                return (None, None);
+            };
             let removed = entries.remove(idx);
             let old_bytes = removed.row.approx_bytes() as u64;
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            let empty_part = if entries.is_empty() && part.min_row.is_some() {
+                Some(Arc::clone(part))
+            } else {
+                None
+            };
+            self.bump_mutation_epoch();
             self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
             self.sub_bytes(old_bytes);
-            Some(removed.row.to_payload())
-        })
+            (Some(removed.row.to_payload()), empty_part)
+        });
+        if let Some(part) = empty_part {
+            self.try_remove_empty_partition(&part);
+        }
+        out
     }
 
     pub fn delete(&self, key: KeyRef<'_>) -> bool {
@@ -628,20 +683,29 @@ impl EtsOrderedSet {
     }
 
     pub fn delete_object(&self, row: &RowPayload) -> bool {
-        self.with_part_write_row(row, |_, entries| {
+        let (removed_ok, empty_part) = self.with_part_write_row(row, |part, entries| {
             let Ok(idx) = self.bsearch_row(entries, row) else {
-                return false;
+                return (false, None);
             };
             if !entries[idx].row.row_eq_payload(&self.schema, row) {
-                return false;
+                return (false, None);
             }
             let removed = entries.remove(idx);
             let old_bytes = removed.row.approx_bytes() as u64;
-            self.mutation_epoch.fetch_add(1, AtomicOrdering::Release);
+            let empty_part = if entries.is_empty() && part.min_row.is_some() {
+                Some(Arc::clone(part))
+            } else {
+                None
+            };
+            self.bump_mutation_epoch();
             self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
             self.sub_bytes(old_bytes);
-            true
-        })
+            (true, empty_part)
+        });
+        if let Some(part) = empty_part {
+            self.try_remove_empty_partition(&part);
+        }
+        removed_ok
     }
 
     pub fn delete_all_objects(&self) -> usize {
@@ -763,6 +827,8 @@ impl EtsOrderedSet {
             return hit;
         }
 
+        self.walk_cached.store(true, AtomicOrdering::SeqCst);
+        let epoch = self.mutation_epoch.load(AtomicOrdering::SeqCst);
         let dir = self.partitions.read();
         let start = find_partition_idx_ref(&dir, &self.schema, key);
         for (offset, part) in dir[start..].iter().enumerate() {

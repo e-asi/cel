@@ -59,7 +59,10 @@ pub(super) fn create(module: &str, op: &str, args: &[Value]) -> Result<ManagedTa
         ),
         _ => return Err("invalid table constructor or non-positive capacity".into()),
     };
-    let shards = (rows / 256).clamp(1, 32);
+    let max_shards = std::thread::available_parallelism()
+        .map_or(32, |n| (n.get().saturating_mul(4)).clamp(32, 128))
+        .next_power_of_two();
+    let shards = (rows / 256).clamp(1, max_shards);
     Ok(match module {
         "table" => ManagedTable::Set(SnapshotTable::new(shards, rows, bytes)),
         "ordered_set_table" => ManagedTable::OrderedSet(OrderedSetTable::new(rows, bytes)),

@@ -115,7 +115,7 @@ pub struct EtsSet {
     fix_count: AtomicU32,
     /// Lazily populated single-shard snapshot cache for O(1) cursor positioning in `select_page`.
     /// Never touched by `lookup` / `insert` / `delete` / `update_element` hot paths.
-    page_cache: std::sync::Mutex<Option<CachedShardPage>>,
+    page_cache: std::sync::Mutex<Vec<CachedShardPage>>,
 }
 
 impl EtsSet {
@@ -142,7 +142,7 @@ impl EtsSet {
             hasher,
             seed,
             fix_count: AtomicU32::new(0),
-            page_cache: std::sync::Mutex::new(None),
+            page_cache: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -945,33 +945,34 @@ impl EtsSet {
             // Try O(1) indexed lookup from cached shard snapshot if epoch matches.
             {
                 let mut cache_guard = self.page_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = cache_guard.as_ref() {
-                    if cached.shard_idx == s_idx && cached.epoch == epoch {
-                        let total = cached.entries.len();
-                        for (rel_idx, maybe_row) in cached.entries[skip..].iter().enumerate() {
-                            let entry_idx = skip + rel_idx;
-                            if let Some(row) = maybe_row {
-                                if filter.matches(schema, row) {
-                                    out.push(row.clone());
-                                    if out.len() >= limit {
-                                        let next_cursor = if entry_idx + 1 < total {
-                                            Some(((s_idx as u64) << 32) | ((entry_idx + 1) as u64))
+                if let Some(cpos) = cache_guard
+                    .iter()
+                    .position(|c| c.shard_idx == s_idx && c.epoch == epoch)
+                {
+                    let total = cache_guard[cpos].entries.len();
+                    for (rel_idx, maybe_row) in cache_guard[cpos].entries[skip..].iter().enumerate() {
+                        let entry_idx = skip + rel_idx;
+                        if let Some(row) = maybe_row {
+                            if filter.matches(schema, row) {
+                                out.push(row.clone());
+                                if out.len() >= limit {
+                                    let next_cursor = if entry_idx + 1 < total {
+                                        Some(((s_idx as u64) << 32) | ((entry_idx + 1) as u64))
+                                    } else {
+                                        cache_guard.swap_remove(cpos);
+                                        if s_idx + 1 < shard_count {
+                                            Some(((s_idx + 1) as u64) << 32)
                                         } else {
-                                            *cache_guard = None;
-                                            if s_idx + 1 < shard_count {
-                                                Some(((s_idx + 1) as u64) << 32)
-                                            } else {
-                                                None
-                                            }
-                                        };
-                                        return super::SelectPage { rows: out, continuation: next_cursor };
-                                    }
+                                            None
+                                        }
+                                    };
+                                    return super::SelectPage { rows: out, continuation: next_cursor };
                                 }
                             }
                         }
-                        *cache_guard = None;
-                        continue;
                     }
+                    cache_guard.swap_remove(cpos);
+                    continue;
                 }
             }
 
@@ -994,7 +995,12 @@ impl EtsSet {
                         if out.len() >= limit {
                             let next_cursor = if entry_idx + 1 < total {
                                 let mut cache_guard = self.page_cache.lock().unwrap_or_else(|e| e.into_inner());
-                                *cache_guard = Some(CachedShardPage {
+                                if let Some(pos) = cache_guard.iter().position(|c| c.shard_idx == s_idx) {
+                                    cache_guard.swap_remove(pos);
+                                } else if cache_guard.len() >= 4 {
+                                    cache_guard.remove(0);
+                                }
+                                cache_guard.push(CachedShardPage {
                                     shard_idx: s_idx,
                                     epoch,
                                     entries,

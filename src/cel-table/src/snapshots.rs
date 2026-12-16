@@ -175,7 +175,8 @@ impl DenseShardMap {
     }
 
     fn shrink_if_sparse(&mut self, hasher: FastBuildHasher) {
-        if self.rows.len() <= 256 && self.capacity() >= 8192 {
+        let cap = self.capacity();
+        if cap >= 8192 && self.rows.len() <= cap / 4 {
             self.rows.shrink_to_fit();
             let rows = &self.rows;
             self.index.shrink_to(rows.len(), |&i| hasher.hash_bytes(rows[i as usize].0.as_slice()));
@@ -213,6 +214,7 @@ pub struct SnapshotTable {
     max_bytes: usize,
     revisions: Vec<Revision>,
     hot_cache: Vec<HotKeyCache>,
+    reclaiming: std::sync::atomic::AtomicBool,
 }
 
 // A version is compared only for its own key. Keep independent writers
@@ -230,8 +232,10 @@ fn pack_hot_key(key: &[u8]) -> u64 {
 
 /// Cache-line-aligned wait-free seqlock caching the most recently written short key (<= 8 bytes)
 /// per shard for lock-free `get_len` and `get_u64` point lookups under heavy reader/writer contention.
+const HOT_KEY_SLOTS: usize = 4;
+
 #[repr(align(64))]
-struct HotKeyCache {
+struct HotKeySlot {
     /// 0 = empty; odd = writer updating; even > 0 = stable.
     seq: AtomicU64,
     key_hash: AtomicU64,
@@ -242,7 +246,7 @@ struct HotKeyCache {
     val_u64_le: AtomicU64,
 }
 
-impl HotKeyCache {
+impl HotKeySlot {
     fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
@@ -253,7 +257,6 @@ impl HotKeyCache {
         }
     }
 
-    /// Publish an updated/inserted short key. Caller MUST hold the shard's write lock.
     #[inline(always)]
     fn publish(&self, hash: u64, key_len: usize, key_word: u64, val: &[u8]) {
         debug_assert!(key_len <= 8);
@@ -286,19 +289,17 @@ impl HotKeyCache {
         self.seq.store(next_odd.wrapping_add(1), Ordering::Release);
     }
 
-    /// Invalidate if the cached entry matches `hash`. Caller MUST hold the shard's write lock.
     #[inline(always)]
     fn invalidate_if_hash(&self, hash: u64) {
         let cur_seq = self.seq.load(Ordering::Relaxed);
         if cur_seq == 0 || self.key_hash.load(Ordering::Relaxed) != hash {
             return;
         }
-        self.invalidate_all();
+        self.invalidate_slot();
     }
 
-    /// Unconditionally invalidate the cached entry. Caller MUST hold the shard's write lock.
     #[inline(always)]
-    fn invalidate_all(&self) {
+    fn invalidate_slot(&self) {
         let cur_seq = self.seq.load(Ordering::Relaxed);
         if cur_seq == 0 {
             return;
@@ -310,23 +311,14 @@ impl HotKeyCache {
         self.seq.store(next_odd.wrapping_add(1), Ordering::Release);
     }
 
-    /// Reset exclusively during table pool recycling (`Drop`).
     #[inline(always)]
     fn reset_mut(&mut self) {
         *self.seq.get_mut() = 0;
         *self.meta.get_mut() = 0xFF;
     }
 
-    /// Wait-free read of `(val_len, val_u64_le)` on cache hit; `None` on miss or concurrent write.
-    /// NOTE: Only guarantees `(len, 8-byte integer payload)` for `get_len`/`get_u64` (same-length
-    /// non-8-byte overwrites skip publishing) and MUST NOT be used for raw `get()`. Readers do not
-    /// acquire the shard lock, so a concurrent reader may briefly observe the prior value during
-    /// the `map write -> publish -> unlock` window (same-thread reads are always linearizable).
     #[inline(always)]
     fn try_get(&self, hash: u64, key: &[u8]) -> Option<(usize, u64)> {
-        if key.len() > 8 {
-            return None;
-        }
         let s1 = self.seq.load(Ordering::Acquire);
         if s1 == 0 || (s1 & 1) != 0 {
             return None;
@@ -346,6 +338,61 @@ impl HotKeyCache {
         } else {
             None
         }
+    }
+}
+
+/// W3-06: 4-slot direct-mapped seqlock cache per shard (indexed by upper hash bits).
+struct HotKeyCache {
+    slots: [HotKeySlot; HOT_KEY_SLOTS],
+}
+
+impl HotKeyCache {
+    fn new() -> Self {
+        Self {
+            slots: [
+                HotKeySlot::new(),
+                HotKeySlot::new(),
+                HotKeySlot::new(),
+                HotKeySlot::new(),
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn slot_index(hash: u64) -> usize {
+        ((hash >> 32) as usize) & (HOT_KEY_SLOTS - 1)
+    }
+
+    #[inline(always)]
+    fn publish(&self, hash: u64, key_len: usize, key_word: u64, val: &[u8]) {
+        self.slots[Self::slot_index(hash)].publish(hash, key_len, key_word, val);
+    }
+
+    #[inline(always)]
+    fn invalidate_if_hash(&self, hash: u64) {
+        self.slots[Self::slot_index(hash)].invalidate_if_hash(hash);
+    }
+
+    #[inline(always)]
+    fn invalidate_all(&self) {
+        for slot in &self.slots {
+            slot.invalidate_slot();
+        }
+    }
+
+    #[inline(always)]
+    fn reset_mut(&mut self) {
+        for slot in &mut self.slots {
+            slot.reset_mut();
+        }
+    }
+
+    #[inline(always)]
+    fn try_get(&self, hash: u64, key: &[u8]) -> Option<(usize, u64)> {
+        if key.len() > 8 {
+            return None;
+        }
+        self.slots[Self::slot_index(hash)].try_get(hash, key)
     }
 }
 
@@ -372,6 +419,7 @@ impl SnapshotTable {
                     max_bytes,
                     revisions: pooled.revisions,
                     hot_cache: pooled.hot_cache,
+                    reclaiming: std::sync::atomic::AtomicBool::new(false),
                 };
             }
         }
@@ -388,6 +436,7 @@ impl SnapshotTable {
             max_bytes,
             revisions: (0..shards).map(|_| Revision(AtomicU64::new(0))).collect(),
             hot_cache: (0..shards).map(|_| HotKeyCache::new()).collect(),
+            reclaiming: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -505,11 +554,31 @@ impl SnapshotTable {
             .sum()
     }
 
+    /// W3-03: Single-flight lease reclamation to prevent stop-the-world write-lock storms.
     fn reclaim_leases(&self) {
+        if self
+            .reclaiming
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+            return;
+        }
+        struct ResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard(&self.reclaiming);
         for shard in &self.shards {
             let mut guard = shard.write();
-            self.row_quota.flush(&mut guard.row_lease);
-            self.byte_quota.flush(&mut guard.byte_lease);
+            if guard.row_lease.credit > 0 {
+                self.row_quota.flush(&mut guard.row_lease);
+            }
+            if guard.byte_lease.credit > 0 {
+                self.byte_quota.flush(&mut guard.byte_lease);
+            }
         }
     }
 

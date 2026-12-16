@@ -965,7 +965,8 @@ impl ZSetTable {
             let root = guard.root;
             guard.root = TreapNode::take_idx(&mut guard.nodes, root, idx);
             let freed_member = guard.free_node(idx);
-            if guard.scores.len() <= 256 && guard.scores.capacity() >= 8192 {
+            let cap = guard.scores.capacity();
+            if cap >= 8192 && guard.scores.len() <= cap / 4 {
                 let ZSetInner { scores, nodes, .. } = &mut *guard;
                 scores.shrink_to_fit(|&i| hasher.hash_bytes(nodes[i as usize].member.as_slice()));
             }

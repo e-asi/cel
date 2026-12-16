@@ -113,7 +113,8 @@ impl CacheShard {
             .expect("live cache index");
         let bytes = key.len() + entry.value.len();
         self.payload_bytes -= bytes;
-        if self.entries.capacity() >= 8192 && self.entries.len() <= 256 {
+        let cap = self.entries.capacity();
+        if cap >= 8192 && self.entries.len() <= cap / 4 {
             self.entries.shrink_to_fit();
         }
         (bytes, entry)
@@ -130,7 +131,8 @@ impl CacheShard {
         let (k, entry) = occ.swap_remove_entry();
         let bytes = k.len() + entry.value.len();
         self.payload_bytes -= bytes;
-        if self.entries.capacity() >= 8192 && self.entries.len() <= 256 {
+        let cap = self.entries.capacity();
+        if cap >= 8192 && self.entries.len() <= cap / 4 {
             self.entries.shrink_to_fit();
         }
         Some((bytes, entry.value))
@@ -189,9 +191,10 @@ struct PooledCacheShards {
     hasher: FastBuildHasher,
 }
 
-fn cache_shard_pool() -> &'static Mutex<Vec<PooledCacheShards>> {
-    static POOL: OnceLock<Mutex<Vec<PooledCacheShards>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::new()))
+/// W3-05b: O(1) bucketed shard pool indexed by `shard_count.trailing_zeros()`.
+fn cache_shard_pool() -> &'static Mutex<[Vec<PooledCacheShards>; 9]> {
+    static POOL: OnceLock<Mutex<[Vec<PooledCacheShards>; 9]>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(std::array::from_fn(|_| Vec::new())))
 }
 
 pub struct CacheTable {
@@ -218,10 +221,14 @@ impl Drop for CacheTable {
         if count == 0 || count > MAX_POOLED_SHARDS {
             return;
         }
+        let bucket_idx = count.trailing_zeros() as usize;
+        if !count.is_power_of_two() || bucket_idx >= 9 {
+            return;
+        }
         let Ok(mut pool) = cache_shard_pool().try_lock() else {
             return;
         };
-        if pool.len() >= MAX_POOL_ENTRIES {
+        if pool[bucket_idx].len() >= MAX_POOL_ENTRIES {
             return;
         }
         for (i, slot) in self.shards.iter_mut().enumerate() {
@@ -244,7 +251,7 @@ impl Drop for CacheTable {
         }
         let empty: Box<[CachePadded<ShardSlot>]> = Box::new([]);
         let shards = std::mem::replace(&mut self.shards, empty);
-        pool.push(PooledCacheShards {
+        pool[bucket_idx].push(PooledCacheShards {
             shards,
             hasher: self.hasher,
         });
@@ -256,10 +263,10 @@ impl CacheTable {
         let shard_count = shards.max(1).next_power_of_two();
         let max_entries = max_entries.max(1);
         let max_bytes = max_bytes.max(1);
-        if shard_count <= MAX_POOLED_SHARDS {
+        let bucket_idx = shard_count.trailing_zeros() as usize;
+        if shard_count <= MAX_POOLED_SHARDS && bucket_idx < 9 {
             if let Ok(mut pool) = cache_shard_pool().try_lock() {
-                if let Some(pos) = pool.iter().position(|p| p.shards.len() == shard_count) {
-                    let pooled = pool.swap_remove(pos);
+                if let Some(pooled) = pool[bucket_idx].pop() {
                     return Self {
                         shards: pooled.shards,
                         shard_mask: shard_count - 1,
@@ -559,7 +566,7 @@ impl CacheTable {
         }
         let (hash, idx) = self.hash_and_shard(key);
         let slot = &self.shards[idx].0;
-        let mut remaining = 256usize;
+        let mut remaining = 4096usize;
         let mut dropped = Vec::new();
         let mut reclaimed = false;
         for attempt in 0..5 {
@@ -958,10 +965,11 @@ mod tests {
         for victim in victims {
             cache.put(&victim, b"y").unwrap();
         }
-        assert_eq!(cache.put(&key, &vec![7; 3600]), Err(Error::ByteLimit));
-        assert_eq!(cache.get(&key).unwrap().as_ref(), b"x");
-        assert_eq!(cache.stats().evictions, 256);
-        assert_eq!(cache.used_bytes(), cache.len() * 9);
+        // W3-05f: 400 small entries now evict cleanly without false ByteLimit at 256.
+        assert_eq!(cache.put(&key, &vec![7; 3600]), Ok(true));
+        assert_eq!(cache.get(&key).unwrap().as_ref(), vec![7; 3600].as_slice());
+        assert_eq!(cache.stats().evictions, 400);
+        assert_eq!(cache.used_bytes(), 3608);
     }
 
     #[test]
