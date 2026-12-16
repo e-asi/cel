@@ -265,6 +265,7 @@ pub(crate) struct FastBurst{
  has_output:bool,
  reported_backend:bool,
  sync_local_ready:bool,
+ sync_local_needs_host:bool,
  arg_shapes:Box<[celc_mir::sum_layout::ValueShape]>,
 }
 #[allow(clippy::large_enum_variant)]
@@ -1267,7 +1268,7 @@ impl Actor{
     Arc::clone(&self.image),Arc::clone(plan),params,frame_opts,buffers
    ) else{return Err(args);};
    frame.set_reusable(true);
-   *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false,sync_local_ready:false,arg_shapes:Box::new([])});
+   *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false,sync_local_ready:false,sync_local_needs_host:false,arg_shapes:Box::new([])});
   }
   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(handler_id));}
   if let Some(h)=send_host{h.set_turn_scope(Some(burst.as_ref().unwrap().frame.task_lifetime()));}
@@ -1631,7 +1632,7 @@ impl Actor{
     return Ok(SyncLocalOutcome::Fallback);
    }
    let fast_hit=self.hot_state.is_some()
-    &&self.cached_burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.sync_local_ready&&b.frame.code_image_is(&self.image));
+    &&self.cached_burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.sync_local_ready&&(!b.sync_local_needs_host||send_host.is_some())&&b.frame.code_image_is(&self.image));
    if fast_hit{
     let b=self.cached_burst.as_mut().unwrap();
     if b.arg_shapes.len()!=arguments.len(){
@@ -1738,6 +1739,7 @@ impl Actor{
     if let Some((_,shapes))=arg_shapes_opt{
      b.arg_shapes=shapes;
      b.sync_local_ready=true;
+     b.sync_local_needs_host=!self.plan.sync_local_handlers.contains(&handler_id);
     }
     if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
     if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
@@ -1768,7 +1770,8 @@ impl Actor{
     if let Some(step)=frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
      direct_step=Some(step);
     }
-    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false,sync_local_ready:true,arg_shapes:shapes}));
+    let sync_local_needs_host=!self.plan.sync_local_handlers.contains(&handler_id);
+    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false,sync_local_ready:true,sync_local_needs_host,arg_shapes:shapes}));
    }
    let was_direct=direct_step.is_some();
    let step=if let Some(step)=direct_step{

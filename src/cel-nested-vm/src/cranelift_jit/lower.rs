@@ -3273,14 +3273,28 @@ fn try_emit_unrolled_packed_binary_loop(
     let Some(&(_, idx_init, idx_next)) = phis.iter().find(|&&(d, _, _)| d == idx_reg) else {
         return Ok(None);
     };
-    if b0_consts.get(&idx_init) != Some(&0) || ret_reg == idx_reg || ret_reg == idx_next {
+    if b0_consts.get(&idx_init) != Some(&0)
+        || ret_reg == idx_reg
+        || ret_reg == idx_next
+        || bin_regs.contains(&ret_reg)
+    {
         return Ok(None);
+    }
+    for op in &b0.operations {
+        let allowed_len = matches!(op, Op::Len { source, .. } if bin_regs.contains(source));
+        if !allowed_len && celc_mir::nested::operand_iter(op).any(|r| bin_regs.contains(&r)) {
+            return Ok(None);
+        }
     }
     // Verify B2 increments idx_reg by constant 1 and only calls single-block inline_scalar_leaf.
     let mut b2_consts: HashMap<Reg, u64> = HashMap::new();
     let mut idx_step_ok = false;
     let mut sub_calls: Vec<&Function> = Vec::new();
     for op in &b2.operations {
+        let allowed_idx = matches!(op, Op::Index { source, index, .. } if bin_regs.contains(source) && *index == idx_reg);
+        if !allowed_idx && celc_mir::nested::operand_iter(op).any(|r| bin_regs.contains(&r)) {
+            return Ok(None);
+        }
         match op {
             Op::Const { dest, value: celc_mir::sum_layout::Value::U64(v) } => {
                 b2_consts.insert(*dest, *v);
@@ -7458,15 +7472,30 @@ pub(super) fn compile_function(
                                 && args.iter().all(|a| func.kinds[a.0] == ValueShape::U64)
                                 && matches!(leaf.blocks[0].exit, Some(Exit::Return(ret)) if leaf.kinds[ret.0] == ValueShape::U64)
                             {
+                                let mut used_small_guard = false;
+                                let mut call_deps: Vec<Reg> = Vec::new();
                                 let arg_ranges: Vec<Option<(u64, u64)>> = args
                                     .iter()
                                     .map(|a| {
-                                        u64_ranges
-                                            .regs
-                                            .get(a.0)
-                                            .copied()
-                                            .flatten()
-                                            .or_else(|| max_u128.get(a).and_then(|&m| u64::try_from(m).ok().map(|hi| (0, hi))))
+                                        if let Some(r) = u64_ranges.regs.get(a.0).copied().flatten() {
+                                            Some(r)
+                                        } else if let Some(&m) = max_u128.get(a) {
+                                            if let Ok(hi) = u64::try_from(m) {
+                                                used_small_guard = true;
+                                                if let Some(deps) = guard_deps.get(a) {
+                                                    for &d in deps {
+                                                        if !call_deps.contains(&d) {
+                                                            call_deps.push(d);
+                                                        }
+                                                    }
+                                                }
+                                                Some((0, hi))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     })
                                     .collect();
                                 let (leaf_safe, leaf_rng) = super::branches::checked_u64_range_ops_with_args(
@@ -7500,9 +7529,20 @@ pub(super) fn compile_function(
                                     if !inline_leaves.contains(name) {
                                         inline_leaves.push(name.clone());
                                     }
+                                    if used_small_guard {
+                                        need_limit_small_guard = true;
+                                        for &d in &call_deps {
+                                            if !small_u64_guards.contains(&d) {
+                                                small_u64_guards.push(d);
+                                            }
+                                        }
+                                    }
                                     if let Some(Exit::Return(ret)) = leaf.blocks[0].exit {
                                         if let Some((_, hi)) = leaf_rng.regs.get(ret.0).copied().flatten() {
                                             max_u128.insert(*dest, hi as u128);
+                                            if !call_deps.is_empty() {
+                                                guard_deps.insert(*dest, call_deps);
+                                            }
                                         }
                                     }
                                     steps.push(ScalarBodyStep::InlineScalarCall {
@@ -7836,7 +7876,7 @@ pub(super) fn compile_function(
                             let join = y_join.0;
                             let mut yops = Vec::new();
                             for (oi, op) in func.blocks[y].operations.iter().enumerate() {
-                                if !is_unroll_scalar_op(func, op, safe_ops) {
+                                if !is_spec_safe(op) {
                                     return None;
                                 }
                                 yops.push((y, oi));
@@ -7847,7 +7887,7 @@ pub(super) fn compile_function(
                                 if func.blocks[n].exit == Some(Exit::Jump(MirBlock(join))) {
                                     let mut nops = Vec::new();
                                     for (oi, op) in func.blocks[n].operations.iter().enumerate() {
-                                        if !is_unroll_scalar_op(func, op, safe_ops) {
+                                        if !is_spec_safe(op) {
                                             return None;
                                         }
                                         nops.push((n, oi));
@@ -7894,7 +7934,7 @@ pub(super) fn compile_function(
                                     let mut nops = Vec::new();
                                     for (oi, op) in func.blocks[f_arm.0].operations.iter().enumerate()
                                     {
-                                        if !is_unroll_scalar_op(func, op, safe_ops) {
+                                        if !is_spec_safe(op) {
                                             return None;
                                         }
                                         nops.push((f_arm.0, oi));
@@ -8154,15 +8194,25 @@ pub(super) fn compile_function(
                     if push_count > 2 {
                         return None;
                     }
-                    let u8_ok = u64_ranges
+                    let static_u8_ok = u64_ranges
                         .regs
                         .get(value.0)
                         .copied()
                         .flatten()
-                        .is_some_and(|(_, hi)| hi <= 255)
-                        || max_u128.get(value).is_some_and(|&m| m <= 255);
-                    if !u8_ok {
-                        bytes_proven_u8 = false;
+                        .is_some_and(|(_, hi)| hi <= 255);
+                    if !static_u8_ok {
+                        if max_u128.get(value).is_some_and(|&m| m <= 255) {
+                            need_limit_small_guard = true;
+                            if let Some(deps) = guard_deps.get(value) {
+                                for &d in deps {
+                                    if !small_u64_guards.contains(&d) {
+                                        small_u64_guards.push(d);
+                                    }
+                                }
+                            }
+                        } else {
+                            bytes_proven_u8 = false;
+                        }
                     }
                     cur_bin = *dest;
                     steps.push((cur, oi, Some(*value)));
@@ -8244,7 +8294,12 @@ pub(super) fn compile_function(
                             }
                             celc_mir::nested::Binary::Divide => {
                                 if let (Some(&lm), Some(&k)) = (max_u128.get(left), u64_consts_local.get(right)) {
-                                    if k > 0 { max_u128.insert(*dest, lm / (k as u128)); }
+                                    if k > 0 {
+                                        max_u128.insert(*dest, lm / (k as u128));
+                                        if let Some(deps) = guard_deps.get(left).cloned() {
+                                            guard_deps.insert(*dest, deps);
+                                        }
+                                    }
                                 }
                             }
                             celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::And) => {
@@ -9382,11 +9437,19 @@ pub(super) fn compile_function(
                 let budget_steps = builder.ins().select(use_pos, pos0, avail);
                 let stop_pos = builder.ins().isub(pos0, budget_steps);
                 let pty = builder.func.dfg.value_type(ctx_ptr);
-                let hdrs = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
-                let vh = regs[splan.vec_reg.0][0];
-                let hoff = builder.ins().ishl_imm(vh, 4);
-                let hdr = builder.ins().iadd(hdrs, hoff);
-                let data_ptr = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                let data_ptr = if let Some((_, _, _, _, _, sv_ptr, _, _, _)) = local_scratch_vec
+                    .iter()
+                    .chain(extra_cached_vecs.iter())
+                    .find(|sv| sv.8.contains(&splan.vec_reg))
+                {
+                    builder.use_var(*sv_ptr)
+                } else {
+                    let hdrs = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                    let vh = regs[splan.vec_reg.0][0];
+                    let hoff = builder.ins().ishl_imm(vh, 4);
+                    let hdr = builder.ins().iadd(hdrs, hoff);
+                    builder.ins().load(pty, MemFlags::trusted(), hdr, 0)
+                };
                 let key_val = if let Some(inv_idx) = info.invariants.iter().position(|&r| r == splan.key_reg) {
                     uc_params[1 + inv_idx]
                 } else {
@@ -12171,6 +12234,7 @@ pub(super) fn compile_function(
                         (&func.blocks[yes.0].exit, &func.blocks[no.0].exit)
                     {
                         if j1 == j2
+                            && !split_loops.contains_key(&j1.0)
                             && predecessors[yes.0] == 1
                             && predecessors[no.0] == 1
                             && !needs_safepoint[yes.0]
@@ -12196,6 +12260,7 @@ pub(super) fn compile_function(
                                     && r2 == l2
                                     && s1.len() == s2.len()
                                     && s1.len() <= 8
+                                    && func.kinds[src1.0] == ValueShape::HeapText
                                     && func.kinds[d1.0] == ValueShape::HeapText
                                     && func.kinds[d2.0] == ValueShape::HeapText
                                     && func.kinds[phi_dest.0] == ValueShape::HeapText

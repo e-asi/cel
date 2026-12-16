@@ -4188,3 +4188,65 @@ fn unrolled_loop_cloned_invariant_overflow_and_vec_capacity_validation() {
     assert!(matches!(mir_bad.error, Some(Error::InvalidValue(_))), "expected MIR InvalidValue, got {:?}", mir_bad.error);
     assert_eq!(jit_bad.error, mir_bad.error, "JIT must reject primitive Vec with capacity < len");
 }
+
+#[test]
+fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
+    let program = build_program(r#"
+        fn guarded_div_loop(n: u64, d: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                q: u64 = if d != 0 -> (i + 10) / d; _ -> 0 end;
+                acc = (acc + (q band 255)) band 65535;
+                i += 1;
+            }
+            return acc;
+        }
+
+        fn double_u64(x: u64) -> u64 {
+            return x + x;
+        }
+
+        fn inline_call_inv_overflow(n: u64, inv: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                z = double_u64(inv);
+                acc = (acc + (z band 255)) band 65535;
+                i += 1;
+            }
+            return acc;
+        }
+
+        fn push_div_inv(n: u64, inv: u64) -> Binary {
+            buf: Binary = <<>>;
+            i: u64 = 0;
+            while i < n {
+                b = inv / 100000;
+                binary_push(buf, b);
+                i += 1;
+            }
+            return buf;
+        }
+    "#);
+
+    // #1: Select2 must not speculatively execute guarded division when d == 0.
+    assert_matches_mir(&program, "guarded_div_loop", &[Value::U64(16), Value::U64(3)]);
+    assert_matches_mir(&program, "guarded_div_loop", &[Value::U64(16), Value::U64(0)]);
+
+    // #2: InlineScalarCall using SMALL_GUARD range proof must still trap when inv >= 2^24 overflows.
+    assert_matches_mir(&program, "inline_call_inv_overflow", &[Value::U64(16), Value::U64(7)]);
+    let huge = 1u64 << 63;
+    let mir_ovf = program.run_with_engine("inline_call_inv_overflow", &[Value::U64(16), Value::U64(huge)], Options::default(), Engine::Mir);
+    let jit_ovf = program.run_with_engine("inline_call_inv_overflow", &[Value::U64(16), Value::U64(huge)], Options::default(), Engine::CraneliftJit);
+    assert!(mir_ovf.error.is_some(), "expected MIR overflow fault in inline_call_inv_overflow");
+    assert_eq!(jit_ovf.error, mir_ovf.error, "JIT must preserve overflow trap in InlineScalarCall");
+
+    // #3: BinaryPushLoop bytes_proven_u8 via Divide must still trap when inv / 100000 > 255.
+    assert_matches_mir(&program, "push_div_inv", &[Value::U64(16), Value::U64(500_000)]);
+    let big_inv = 1u64 << 40;
+    let mir_oob = program.run_with_engine("push_div_inv", &[Value::U64(16), Value::U64(big_inv)], Options::default(), Engine::Mir);
+    let jit_oob = program.run_with_engine("push_div_inv", &[Value::U64(16), Value::U64(big_inv)], Options::default(), Engine::CraneliftJit);
+    assert!(mir_oob.error.is_some(), "expected MIR byte range fault in push_div_inv");
+    assert!(matches!(jit_oob.error, Some(Error::InvalidValue(_))), "JIT must preserve u8 range trap in BinaryPushLoop, got {:?}", jit_oob.error);
+}
