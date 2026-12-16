@@ -2102,11 +2102,41 @@ pub(super) fn lower_unchecked_u64_div_rem(
             builder.ins().isub(lhs, prod)
         };
     }
-    if op == Binary::Divide {
+    // Fast path: when both operands fit in u32, 32-bit udiv/urem is 2-3x faster on x86-64.
+    let both = builder.ins().bor(lhs, rhs);
+    let hi = builder.ins().ushr_imm(both, 32);
+    let fits_u32 = builder.ins().icmp_imm(IntCC::Equal, hi, 0);
+    let fast32 = builder.create_block();
+    let slow64 = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    builder.set_cold_block(slow64);
+    builder.ins().brif(fits_u32, fast32, &[], slow64, &[]);
+
+    builder.switch_to_block(fast32);
+    builder.seal_block(fast32);
+    let lhs32 = builder.ins().ireduce(types::I32, lhs);
+    let rhs32 = builder.ins().ireduce(types::I32, rhs);
+    let res32 = if op == Binary::Divide {
+        builder.ins().udiv(lhs32, rhs32)
+    } else {
+        builder.ins().urem(lhs32, rhs32)
+    };
+    let res32_ext = builder.ins().uextend(types::I64, res32);
+    builder.ins().jump(done, &[res32_ext]);
+
+    builder.switch_to_block(slow64);
+    builder.seal_block(slow64);
+    let res64 = if op == Binary::Divide {
         builder.ins().udiv(lhs, rhs)
     } else {
         builder.ins().urem(lhs, rhs)
-    }
+    };
+    builder.ins().jump(done, &[res64]);
+
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    builder.block_params(done)[0]
 }
 
 /// Computes the multiplicative inverse of an odd `u64` modulo `2^64`.
@@ -2241,11 +2271,7 @@ pub(crate) fn lower_int_binary(
                 }
                 let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
                 trap_if(builder, is_zero, fault_block, FAULT_ARITHMETIC);
-                if op == Binary::Divide {
-                    Ok(builder.ins().udiv(lhs, rhs))
-                } else {
-                    Ok(builder.ins().urem(lhs, rhs))
-                }
+                Ok(lower_unchecked_u64_div_rem(builder, op, lhs, rhs, None))
             } else {
                 if let Some(bits) = rhs_const {
                     let d = bits as i64;

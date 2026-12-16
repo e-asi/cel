@@ -7201,7 +7201,9 @@ pub(super) fn compile_function(
     enum ScalarBodyStep {
         Op(usize, usize), // (block_idx, op_idx)
         Select2 {
+            pre_ops: Vec<(usize, usize)>,
             cond: Reg,
+            cond2: Option<(Reg, bool)>, // Some((c2, true)) => cond & c2; Some((c2, false)) => cond | c2
             yes_ops: Vec<(usize, usize)>,
             no_ops: Vec<(usize, usize)>,
             join_phis: Vec<(Reg, Reg, Reg)>, // (dest, yes_reg, no_reg)
@@ -7410,106 +7412,247 @@ pub(super) fn compile_function(
                     }
                     let y = yes.0;
                     let n = no.0;
-                    if all_preds[y].len() != 1 || all_preds[n].len() != 1 {
-                        return None;
-                    }
-                    let Some(Exit::Jump(y_join)) = func.blocks[y].exit else {
-                        return None;
+                    let is_spec_safe = |op: &Op| {
+                        is_unroll_scalar_op(func, op, safe_ops)
+                            && !matches!(
+                                op,
+                                Op::Binary {
+                                    op: celc_mir::nested::Binary::Divide
+                                        | celc_mir::nested::Binary::Remainder,
+                                    ..
+                                }
+                            )
                     };
-                    let join = y_join.0;
-                    if rpo_pos[join] <= rpo_pos[cur] || rpo_pos[join] > max_rpo {
-                        return None;
-                    }
-                    let mut yes_ops = Vec::new();
-                    for (oi, op) in func.blocks[y].operations.iter().enumerate() {
-                        if !is_unroll_scalar_op(func, op, safe_ops) {
-                            return None;
+                    // Helper: follow an optional single-pred empty zero-cost Jump block
+                    let resolve_branch_blk = |b: usize| -> usize {
+                        if let Some(Exit::Jump(nxt)) = func.blocks[b].exit {
+                            let nb = nxt.0;
+                            if all_preds[nb].len() == 1
+                                && costs[nb] == 0
+                                && func.blocks[nb].operations.is_empty()
+                            {
+                                return nb;
+                            }
                         }
-                        yes_ops.push((y, oi));
-                    }
-                    // Case A: simple 2-arm diamond (n jumps directly to join)
-                    // Case B: bool match diamond (n checks bcond == false -> false_arm jumps to join, else Trap)
-                    let (no_arm_blk, no_ops, no_arm_cost) =
-                        if func.blocks[n].exit == Some(Exit::Jump(MirBlock(join))) {
+                        b
+                    };
+                    let y_br = resolve_branch_blk(y);
+                    let n_br = resolve_branch_blk(n);
+                    // Check 2-level short-circuit diamonds produced by simplify_cfg:
+                    //   SC-AND: cur --(c1)--> (y, n), y [-> y_br] --(c2)--> (t_arm, n), t_arm -> join, n -> join
+                    //   SC-OR:  cur --(c1)--> (y, n), n [-> n_br] --(c2)--> (y, f_arm), y -> join, f_arm -> join
+                    let (pre_ops, cond2, join, yes_arm_blk, no_arm_blk, yes_ops, no_ops, arm_cost) =
+                        if all_preds[y].len() == 1
+                            && costs[y] == 0
+                            && all_preds[n].len() == 2
+                            && all_preds[n].contains(&cur)
+                            && all_preds[n].contains(&y_br)
+                            && matches!(
+                                func.blocks[y_br].exit,
+                                Some(Exit::Branch { condition: c2, no: f_arm, .. })
+                                    if f_arm.0 == n && func.kinds[c2.0] == ValueShape::Bool
+                            )
+                        {
+                            let Some(Exit::Branch { condition: c2, yes: t_arm, .. }) =
+                                func.blocks[y_br].exit
+                            else {
+                                unreachable!()
+                            };
+                            let ta = t_arm.0;
+                            if all_preds[ta].len() != 1 {
+                                return None;
+                            }
+                            let Some(Exit::Jump(ta_join)) = func.blocks[ta].exit else {
+                                return None;
+                            };
+                            let join = ta_join.0;
+                            if func.blocks[n].exit != Some(Exit::Jump(MirBlock(join)))
+                                || costs[ta] != costs[n]
+                            {
+                                return None;
+                            }
+                            let mut pops = Vec::new();
+                            for (oi, op) in func.blocks[y].operations.iter().enumerate() {
+                                if !is_spec_safe(op) {
+                                    return None;
+                                }
+                                pops.push((y, oi));
+                            }
+                            let mut yops = Vec::new();
+                            for (oi, op) in func.blocks[ta].operations.iter().enumerate() {
+                                if !is_spec_safe(op) {
+                                    return None;
+                                }
+                                yops.push((ta, oi));
+                            }
                             let mut nops = Vec::new();
                             for (oi, op) in func.blocks[n].operations.iter().enumerate() {
-                                if !is_unroll_scalar_op(func, op, safe_ops) {
+                                if !is_spec_safe(op) {
                                     return None;
                                 }
                                 nops.push((n, oi));
                             }
-                            (n, nops, costs[n])
-                        } else if let Some(Exit::Branch {
-                            condition: eq_c,
-                            yes: f_arm,
-                            no: trap_b,
-                        }) = func.blocks[n].exit
+                            (pops, Some((c2, true)), join, ta, n, yops, nops, costs[n])
+                        } else if all_preds[n].len() == 1
+                            && costs[n] == 0
+                            && all_preds[y].len() == 2
+                            && all_preds[y].contains(&cur)
+                            && all_preds[y].contains(&n_br)
+                            && matches!(
+                                func.blocks[n_br].exit,
+                                Some(Exit::Branch { condition: c2, yes: t_arm, .. })
+                                    if t_arm.0 == y && func.kinds[c2.0] == ValueShape::Bool
+                            )
                         {
-                            if func.blocks[trap_b.0].exit != Some(Exit::Trap)
-                                || !func.blocks[trap_b.0].operations.is_empty()
-                                || all_preds[f_arm.0].len() != 1
-                                || func.blocks[f_arm.0].exit != Some(Exit::Jump(MirBlock(join)))
-                            {
-                                return None;
-                            }
-                            // Verify n only checks bcond == false
-                            let n_ops_slice = &func.blocks[n].operations;
-                            if n_ops_slice.len() != 2 {
-                                return None;
-                            }
-                            let Op::Const {
-                                dest: f_const,
-                                value: celc_mir::sum_layout::Value::Bool(false),
-                            } = n_ops_slice[0]
+                            let Some(Exit::Branch { condition: c2, no: f_arm, .. }) =
+                                func.blocks[n_br].exit
                             else {
+                                unreachable!()
+                            };
+                            let fa = f_arm.0;
+                            if all_preds[fa].len() != 1 {
+                                return None;
+                            }
+                            let Some(Exit::Jump(y_join)) = func.blocks[y].exit else {
                                 return None;
                             };
-                            let Op::Equal { dest: eq_d, left, right } = n_ops_slice[1] else {
-                                return None;
-                            };
-                            let subj = bool_eq_true.get(&bcond).copied().unwrap_or(bcond);
-                            if eq_d != eq_c
-                                || !(((left == bcond || left == subj) && right == f_const)
-                                    || ((right == bcond || right == subj) && left == f_const))
+                            let join = y_join.0;
+                            if func.blocks[fa].exit != Some(Exit::Jump(MirBlock(join)))
+                                || costs[y] != costs[fa]
                             {
                                 return None;
+                            }
+                            let mut pops = Vec::new();
+                            for (oi, op) in func.blocks[n].operations.iter().enumerate() {
+                                if !is_spec_safe(op) {
+                                    return None;
+                                }
+                                pops.push((n, oi));
+                            }
+                            let mut yops = Vec::new();
+                            for (oi, op) in func.blocks[y].operations.iter().enumerate() {
+                                if !is_spec_safe(op) {
+                                    return None;
+                                }
+                                yops.push((y, oi));
                             }
                             let mut nops = Vec::new();
-                            for (oi, op) in func.blocks[f_arm.0].operations.iter().enumerate() {
+                            for (oi, op) in func.blocks[fa].operations.iter().enumerate() {
+                                if !is_spec_safe(op) {
+                                    return None;
+                                }
+                                nops.push((fa, oi));
+                            }
+                            (pops, Some((c2, false)), join, y, fa, yops, nops, costs[y])
+                        } else {
+                            if all_preds[y].len() != 1 || all_preds[n].len() != 1 {
+                                return None;
+                            }
+                            let Some(Exit::Jump(y_join)) = func.blocks[y].exit else {
+                                return None;
+                            };
+                            let join = y_join.0;
+                            let mut yops = Vec::new();
+                            for (oi, op) in func.blocks[y].operations.iter().enumerate() {
                                 if !is_unroll_scalar_op(func, op, safe_ops) {
                                     return None;
                                 }
-                                nops.push((f_arm.0, oi));
+                                yops.push((y, oi));
                             }
-                            (f_arm.0, nops, costs[n].checked_add(costs[f_arm.0])?)
-                        } else {
-                            return None;
+                            // Case A: simple 2-arm diamond (n jumps directly to join)
+                            // Case B: bool match diamond (n checks bcond == false -> false_arm jumps to join, else Trap)
+                            let (no_arm_blk, nops, no_arm_cost) =
+                                if func.blocks[n].exit == Some(Exit::Jump(MirBlock(join))) {
+                                    let mut nops = Vec::new();
+                                    for (oi, op) in func.blocks[n].operations.iter().enumerate() {
+                                        if !is_unroll_scalar_op(func, op, safe_ops) {
+                                            return None;
+                                        }
+                                        nops.push((n, oi));
+                                    }
+                                    (n, nops, costs[n])
+                                } else if let Some(Exit::Branch {
+                                    condition: eq_c,
+                                    yes: f_arm,
+                                    no: trap_b,
+                                }) = func.blocks[n].exit
+                                {
+                                    if func.blocks[trap_b.0].exit != Some(Exit::Trap)
+                                        || !func.blocks[trap_b.0].operations.is_empty()
+                                        || all_preds[f_arm.0].len() != 1
+                                        || func.blocks[f_arm.0].exit
+                                            != Some(Exit::Jump(MirBlock(join)))
+                                    {
+                                        return None;
+                                    }
+                                    // Verify n only checks bcond == false
+                                    let n_ops_slice = &func.blocks[n].operations;
+                                    if n_ops_slice.len() != 2 {
+                                        return None;
+                                    }
+                                    let Op::Const {
+                                        dest: f_const,
+                                        value: celc_mir::sum_layout::Value::Bool(false),
+                                    } = n_ops_slice[0]
+                                    else {
+                                        return None;
+                                    };
+                                    let Op::Equal { dest: eq_d, left, right } = n_ops_slice[1]
+                                    else {
+                                        return None;
+                                    };
+                                    let subj = bool_eq_true.get(&bcond).copied().unwrap_or(bcond);
+                                    if eq_d != eq_c
+                                        || !(((left == bcond || left == subj) && right == f_const)
+                                            || ((right == bcond || right == subj)
+                                                && left == f_const))
+                                    {
+                                        return None;
+                                    }
+                                    let mut nops = Vec::new();
+                                    for (oi, op) in func.blocks[f_arm.0].operations.iter().enumerate()
+                                    {
+                                        if !is_unroll_scalar_op(func, op, safe_ops) {
+                                            return None;
+                                        }
+                                        nops.push((f_arm.0, oi));
+                                    }
+                                    (f_arm.0, nops, costs[n].checked_add(costs[f_arm.0])?)
+                                } else {
+                                    return None;
+                                };
+                            if costs[y] != no_arm_cost {
+                                return None;
+                            }
+                            (Vec::new(), None, join, y, no_arm_blk, yops, nops, costs[y])
                         };
-                    if costs[y] != no_arm_cost {
+                    if rpo_pos[join] <= rpo_pos[cur] || rpo_pos[join] > max_rpo {
                         return None;
                     }
                     if all_preds[join].len() != 2
-                        || !all_preds[join].contains(&y)
+                        || !all_preds[join].contains(&yes_arm_blk)
                         || !all_preds[join].contains(&no_arm_blk)
                     {
                         return None;
                     }
-                    total_ops += yes_ops.len() + no_ops.len();
-                    if total_ops > 32 {
+                    total_ops += pre_ops.len() + yes_ops.len() + no_ops.len();
+                    if total_ops > 36 {
                         return None;
                     }
-                    iter_cost = iter_cost.checked_add(costs[y])?;
+                    iter_cost = iter_cost.checked_add(arm_cost)?;
                     let mut join_phis = Vec::new();
                     for (pd, srcs) in &block_phis[join] {
                         if !matches!(func.kinds[pd.0], ValueShape::U64 | ValueShape::Bool) {
                             return None;
                         }
-                        let yr = srcs.iter().find(|(b, _)| b.0 == y)?.1;
+                        let yr = srcs.iter().find(|(b, _)| b.0 == yes_arm_blk)?.1;
                         let nr = srcs.iter().find(|(b, _)| b.0 == no_arm_blk)?.1;
                         join_phis.push((*pd, yr, nr));
                     }
                     steps.push(ScalarBodyStep::Select2 {
+                        pre_ops,
                         cond: bcond,
+                        cond2,
                         yes_ops,
                         no_ops,
                         join_phis,
@@ -7720,11 +7863,17 @@ pub(super) fn compile_function(
         }
         let _ = func;
     }
+    struct BackwardScanLoop {
+        vec_reg: Reg,
+        key_reg: Reg,
+        cmp_cc: IntCC,
+    }
     struct SplitLoopInfo {
         outer_header: Block,
         inner_header: Block,
         unroll_check: Option<Block>,
         unroll_plan: Option<UnrolledScalarLoop>,
+        scan_plan: Option<BackwardScanLoop>,
         loop_set: std::collections::HashSet<usize>,
         invariants: Vec<Reg>,
     }
@@ -7886,7 +8035,156 @@ pub(super) fn compile_function(
         } else {
             None
         };
-        let unroll_check = unroll_plan.as_ref().map(|_| {
+        // Recognize backward Vec<u64> scan loops:
+        //   pos = len(vec); while pos > 0 andalso vec[pos - 1] <cmp> key { pos -= 1; }
+        let scan_plan = if unroll_plan.is_none()
+            && clean_inner
+            && block_phis[t].len() == 1
+            && costs[t] == 1
+            && func.kinds[block_phis[t][0].0 .0] == ValueShape::U64
+        {
+            (|| -> Option<BackwardScanLoop> {
+                let (pos_phi, phi_srcs) = &block_phis[t][0];
+                if phi_srcs.len() != 2 {
+                    return None;
+                }
+                let (entry_blk, pos_init) = phi_srcs
+                    .iter()
+                    .copied()
+                    .find(|(b, _)| !loop_set.contains(&b.0))?;
+                let (latch_blk, pos_next) = phi_srcs
+                    .iter()
+                    .copied()
+                    .find(|(b, _)| loop_set.contains(&b.0))?;
+                let h_ops: Vec<&Op> = func.blocks[t]
+                    .operations
+                    .iter()
+                    .filter(|o| !matches!(o, Op::Phi { .. }))
+                    .collect();
+                if h_ops.len() != 2 {
+                    return None;
+                }
+                let Op::Const { dest: z_reg, value: celc_mir::sum_layout::Value::U64(0) } = h_ops[0] else {
+                    return None;
+                };
+                let Op::Binary { dest: hc_reg, op: celc_mir::nested::Binary::Greater, left: hl, right: hr } = h_ops[1] else {
+                    return None;
+                };
+                if *hl != *pos_phi || *hr != *z_reg {
+                    return None;
+                }
+                let Some(Exit::Branch { condition: hcond, yes: b_body, no: b_exit }) = func.blocks[t].exit else {
+                    return None;
+                };
+                if hcond != *hc_reg || loop_set.contains(&b_exit.0) {
+                    return None;
+                }
+                let bi = b_body.0;
+                if all_preds[bi].len() != 1 || costs[bi] != 0 {
+                    return None;
+                }
+                let bops = &func.blocks[bi].operations;
+                if bops.len() != 4 {
+                    return None;
+                }
+                let Op::Const { dest: o1, value: celc_mir::sum_layout::Value::U64(1) } = bops[0] else {
+                    return None;
+                };
+                let Op::Binary { dest: idx_r, op: celc_mir::nested::Binary::Subtract, left: sl, right: sr } = bops[1] else {
+                    return None;
+                };
+                if sl != *pos_phi || sr != o1 {
+                    return None;
+                }
+                let Op::Index { dest: val_r, source: vec_reg, index: ir } = bops[2] else {
+                    return None;
+                };
+                if ir != idx_r
+                    || def_rpo[vec_reg.0] >= rpo_pos[t]
+                    || func.kinds[vec_reg.0] != ValueShape::Vector(Box::new(ValueShape::U64))
+                {
+                    return None;
+                }
+                let mut len_ok = false;
+                for op in &func.blocks[entry_blk.0].operations {
+                    if let Op::Len { dest: ld, source: ls } = op {
+                        if *ld == pos_init && *ls == vec_reg {
+                            len_ok = true;
+                        }
+                    } else if len_ok && !matches!(op, Op::Const { .. }) {
+                        len_ok = false;
+                    }
+                }
+                if !len_ok {
+                    return None;
+                }
+                let Op::Binary { dest: cmp_r, op: cmp_op, left: cl, right: cr } = bops[3] else {
+                    return None;
+                };
+                let (key_reg, cmp_cc) = if cl == val_r && def_rpo[cr.0] < rpo_pos[t] && func.kinds[cr.0] == ValueShape::U64 {
+                    let cc = match cmp_op {
+                        celc_mir::nested::Binary::Greater => IntCC::UnsignedGreaterThan,
+                        celc_mir::nested::Binary::GreaterEqual => IntCC::UnsignedGreaterThanOrEqual,
+                        celc_mir::nested::Binary::Less => IntCC::UnsignedLessThan,
+                        celc_mir::nested::Binary::LessEqual => IntCC::UnsignedLessThanOrEqual,
+                        _ => return None,
+                    };
+                    (cr, cc)
+                } else if cr == val_r && def_rpo[cl.0] < rpo_pos[t] && func.kinds[cl.0] == ValueShape::U64 {
+                    let cc = match cmp_op {
+                        celc_mir::nested::Binary::Greater => IntCC::UnsignedLessThan,
+                        celc_mir::nested::Binary::GreaterEqual => IntCC::UnsignedLessThanOrEqual,
+                        celc_mir::nested::Binary::Less => IntCC::UnsignedGreaterThan,
+                        celc_mir::nested::Binary::LessEqual => IntCC::UnsignedGreaterThanOrEqual,
+                        _ => return None,
+                    };
+                    (cl, cc)
+                } else {
+                    return None;
+                };
+                let br_blk = match func.blocks[bi].exit {
+                    Some(Exit::Jump(nxt))
+                        if all_preds[nxt.0].len() == 1
+                            && costs[nxt.0] == 0
+                            && func.blocks[nxt.0].operations.is_empty() =>
+                    {
+                        nxt.0
+                    }
+                    _ => bi,
+                };
+                let Some(Exit::Branch { condition: bc, yes: by, no: bn }) = func.blocks[br_blk].exit else {
+                    return None;
+                };
+                if bc != cmp_r || by != latch_blk || bn != b_exit {
+                    return None;
+                }
+                let li = latch_blk.0;
+                if all_preds[li].len() != 1 || costs[li] != 0 || func.blocks[li].exit != Some(Exit::Jump(MirBlock(t))) {
+                    return None;
+                }
+                let lops = &func.blocks[li].operations;
+                if lops.len() != 2 {
+                    return None;
+                }
+                let Op::Const { dest: lo1, value: celc_mir::sum_layout::Value::U64(1) } = lops[0] else {
+                    return None;
+                };
+                let Op::Binary { dest: ld, op: celc_mir::nested::Binary::Subtract, left: ll, right: lr } = lops[1] else {
+                    return None;
+                };
+                if ld != pos_next || ll != *pos_phi || lr != lo1 {
+                    return None;
+                }
+                Some(BackwardScanLoop {
+                    vec_reg,
+                    key_reg,
+                    cmp_cc,
+                })
+            })()
+        } else {
+            None
+        };
+        let unroll_check = if unroll_plan.is_some() || scan_plan.is_some() {
             let uc = builder.create_block();
             for (dest, _) in &block_phis[t] {
                 let layout = ShapeLayout::of(&func.kinds[dest.0]).unwrap();
@@ -7900,14 +8198,16 @@ pub(super) fn compile_function(
                     builder.append_block_param(uc, ty);
                 }
             }
-            uc
-        });
+            Some(uc)
+        } else {
+            None
+        };
         if crate::jit_fuel::diag_enabled() {
-            eprintln!("[unroll] fn={} h={} clean_inner={} invs={} unrolled={}", func.name, t, clean_inner, invariants.len(), unroll_plan.is_some());
+            eprintln!("[unroll] fn={} h={} clean_inner={} invs={} unrolled={} scan={}", func.name, t, clean_inner, invariants.len(), unroll_plan.is_some(), scan_plan.is_some());
         }
         split_loops.insert(
             t,
-            SplitLoopInfo { outer_header, inner_header, unroll_check, unroll_plan, loop_set, invariants },
+            SplitLoopInfo { outer_header, inner_header, unroll_check, unroll_plan, scan_plan, loop_set, invariants },
         );
     }
     let mut saved_inv_regs: Option<(std::collections::HashSet<usize>, Vec<(Reg, Vec<ClifVal>, Vec<ClifVal>)>)> = None;
@@ -8016,8 +8316,22 @@ pub(super) fn compile_function(
                                     &u64_ranges,
                                 );
                             }
-                            ScalarBodyStep::Select2 { cond, yes_ops, no_ops, join_phis } => {
-                                let cv = vals[cond];
+                            ScalarBodyStep::Select2 { pre_ops, cond, cond2, yes_ops, no_ops, join_phis } => {
+                                for &(bi, oi) in pre_ops {
+                                    emit_unroll_scalar_op(
+                                        &mut builder,
+                                        func,
+                                        &func.blocks[bi].operations[oi],
+                                        &mut vals,
+                                        &mut consts,
+                                        &u64_ranges,
+                                    );
+                                }
+                                let cv = match cond2 {
+                                    None => vals[cond],
+                                    Some((c2, true)) => builder.ins().band(vals[cond], vals[c2]),
+                                    Some((c2, false)) => builder.ins().bor(vals[cond], vals[c2]),
+                                };
                                 for &(bi, oi) in yes_ops {
                                     emit_unroll_scalar_op(
                                         &mut builder,
@@ -8039,7 +8353,20 @@ pub(super) fn compile_function(
                                     );
                                 }
                                 for &(pd, yr, nr) in join_phis {
-                                    let sel = builder.ins().select(cv, vals[&yr], vals[&nr]);
+                                    let sel = if func.kinds[pd.0] == ValueShape::U64
+                                        && consts.get(&yr) == Some(&1)
+                                        && consts.get(&nr) == Some(&0)
+                                    {
+                                        builder.ins().uextend(types::I64, cv)
+                                    } else if func.kinds[pd.0] == ValueShape::U64
+                                        && consts.get(&yr) == Some(&0)
+                                        && consts.get(&nr) == Some(&1)
+                                    {
+                                        let inv = builder.ins().bxor_imm(cv, 1);
+                                        builder.ins().uextend(types::I64, inv)
+                                    } else {
+                                        builder.ins().select(cv, vals[&yr], vals[&nr])
+                                    };
                                     vals.insert(pd, sel);
                                 }
                             }
@@ -8069,6 +8396,83 @@ pub(super) fn compile_function(
 
                 // tail_entry: deduct 1x header cost and enter exact 1x outer_header
                 builder.switch_to_block(tail_entry);
+                let tail_params: Vec<ClifVal> = builder.block_params(tail_entry).to_vec();
+                let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
+                builder.ins().jump(outer_header, &tail_params);
+            } else if let (Some(uc), Some(splan)) = (info.unroll_check, info.scan_plan.as_ref()) {
+                builder.ins().jump(uc, &entry_params);
+
+                let scan_enter = builder.create_block();
+                let scan_loop = builder.create_block();
+                let scan_step = builder.create_block();
+                let scan_finish = builder.create_block();
+                let tail_entry = builder.create_block();
+                let param_tys: Vec<cranelift_codegen::ir::Type> = builder
+                    .block_params(uc)
+                    .iter()
+                    .map(|&v| builder.func.dfg.value_type(v))
+                    .collect();
+                for &ty in &param_tys {
+                    builder.append_block_param(tail_entry, ty);
+                }
+                builder.append_block_param(scan_loop, types::I64);
+                builder.append_block_param(scan_finish, types::I64);
+
+                builder.switch_to_block(uc);
+                let uc_params: Vec<ClifVal> = builder.block_params(uc).to_vec();
+                let pos0 = uc_params[0];
+                let cur_fuel = helpers.safepoint.counter.get(&mut builder);
+                let has_pos = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, pos0, 0);
+                let has_fuel = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, cur_fuel, 2);
+                let can_scan = builder.ins().band(has_pos, has_fuel);
+                builder.ins().brif(can_scan, scan_enter, &[], tail_entry, &uc_params);
+
+                builder.switch_to_block(scan_enter);
+                builder.seal_block(scan_enter);
+                let avail = builder.ins().iadd_imm(cur_fuel, -1);
+                let use_pos = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, pos0, avail);
+                let budget_steps = builder.ins().select(use_pos, pos0, avail);
+                let stop_pos = builder.ins().isub(pos0, budget_steps);
+                let pty = builder.func.dfg.value_type(ctx_ptr);
+                let hdrs = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                let vh = regs[splan.vec_reg.0][0];
+                let hoff = builder.ins().ishl_imm(vh, 4);
+                let hdr = builder.ins().iadd(hdrs, hoff);
+                let data_ptr = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                let key_val = if let Some(inv_idx) = info.invariants.iter().position(|&r| r == splan.key_reg) {
+                    uc_params[1 + inv_idx]
+                } else {
+                    regs[splan.key_reg.0][0]
+                };
+                builder.ins().jump(scan_loop, &[pos0]);
+
+                builder.switch_to_block(scan_loop);
+                let p_cur = builder.block_params(scan_loop)[0];
+                let p1 = builder.ins().iadd_imm(p_cur, -1);
+                let off = builder.ins().ishl_imm(p1, 3);
+                let addr = builder.ins().iadd(data_ptr, off);
+                let elem = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+                let keep_going = builder.ins().icmp(splan.cmp_cc, elem, key_val);
+                builder.ins().brif(keep_going, scan_step, &[], scan_finish, &[p_cur]);
+
+                builder.switch_to_block(scan_step);
+                builder.seal_block(scan_step);
+                let more = builder.ins().icmp(IntCC::NotEqual, p1, stop_pos);
+                builder.ins().brif(more, scan_loop, &[p1], scan_finish, &[p1]);
+                builder.seal_block(scan_loop);
+
+                builder.switch_to_block(scan_finish);
+                builder.seal_block(scan_finish);
+                let final_p = builder.block_params(scan_finish)[0];
+                let steps_done = builder.ins().isub(pos0, final_p);
+                let rem_after = builder.ins().isub(cur_fuel, steps_done);
+                helpers.safepoint.counter.set(&mut builder, rem_after);
+                let mut finish_params = uc_params.clone();
+                finish_params[0] = final_p;
+                builder.ins().jump(tail_entry, &finish_params);
+
+                builder.switch_to_block(tail_entry);
+                builder.seal_block(tail_entry);
                 let tail_params: Vec<ClifVal> = builder.block_params(tail_entry).to_vec();
                 let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
                 builder.ins().jump(outer_header, &tail_params);
@@ -10812,6 +11216,99 @@ pub(super) fn compile_function(
                     _ => false,
                 };
                 if !join_needs_copy && !threaded_targets[yes.0] && !threaded_targets[no.0] {
+                    // Branchless fusion for 2-arm constant-word TextConcat diamonds:
+                    //   if cond { text = str_concat(text, lit1) } else { text = str_concat(text, lit2) }
+                    // when |lit1| == |lit2| <= 8 and both concats move the same HeapText source.
+                    if let (Some(Exit::Jump(j1)), Some(Exit::Jump(j2))) =
+                        (&func.blocks[yes.0].exit, &func.blocks[no.0].exit)
+                    {
+                        if j1 == j2
+                            && predecessors[yes.0] == 1
+                            && predecessors[no.0] == 1
+                            && !needs_safepoint[yes.0]
+                            && !needs_safepoint[no.0]
+                            && block_phis[j1.0].len() == 1
+                            && func.blocks[yes.0].operations.len() == 2
+                            && func.blocks[no.0].operations.len() == 2
+                        {
+                            if let (
+                                [Op::Const { dest: l1, value: celc_mir::sum_layout::Value::Text(s1) }, Op::TextConcat { dest: d1, left: src1, right: r1 }],
+                                [Op::Const { dest: l2, value: celc_mir::sum_layout::Value::Text(s2) }, Op::TextConcat { dest: d2, left: src2, right: r2 }],
+                            ) = (
+                                func.blocks[yes.0].operations.as_slice(),
+                                func.blocks[no.0].operations.as_slice(),
+                            ) {
+                                let (phi_dest, phi_srcs) = &block_phis[j1.0][0];
+                                let moved1 = vector_plan.as_ref().is_some_and(|p| p.moves_update_source(yes.0, 1));
+                                let moved2 = vector_plan.as_ref().is_some_and(|p| p.moves_update_source(no.0, 1));
+                                if moved1
+                                    && moved2
+                                    && src1 == src2
+                                    && r1 == l1
+                                    && r2 == l2
+                                    && s1.len() == s2.len()
+                                    && s1.len() <= 8
+                                    && func.kinds[d1.0] == ValueShape::HeapText
+                                    && func.kinds[d2.0] == ValueShape::HeapText
+                                    && func.kinds[phi_dest.0] == ValueShape::HeapText
+                                    && phi_srcs.len() == 2
+                                    && phi_srcs.iter().any(|&(b, r)| b == *yes && r == *d1)
+                                    && phi_srcs.iter().any(|&(b, r)| b == *no && r == *d2)
+                                {
+                                    selected[yes.0] = true;
+                                    selected[no.0] = true;
+                                    let mut b1 = [0u8; 8];
+                                    let mut b2 = [0u8; 8];
+                                    b1[..s1.len()].copy_from_slice(s1.as_bytes());
+                                    b2[..s2.len()].copy_from_slice(s2.as_bytes());
+                                    let w1 = builder.ins().iconst(types::I64, i64::from_le_bytes(b1));
+                                    let w2 = builder.ins().iconst(types::I64, i64::from_le_bytes(b2));
+                                    let word = builder.ins().select(cond, w1, w2);
+                                    let left_val = regs[src1.0][0];
+
+                                    let fast_handle = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_TEXT_FAST_HANDLE);
+                                    let is_fast_handle = builder.ins().icmp(IntCC::Equal, left_val, fast_handle);
+                                    let fast_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_TEXT_FAST_LEN);
+                                    let fast_cap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_TEXT_FAST_CAP);
+                                    let end_word = builder.ins().iadd_imm(fast_len, 8);
+                                    let has_room = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_word, fast_cap);
+                                    let can_fast = builder.ins().band(is_fast_handle, has_room);
+
+                                    let fast_blk = builder.create_block();
+                                    let slow_blk = builder.create_block();
+                                    let join_blk = builder.create_block();
+                                    builder.append_block_param(join_blk, types::I64);
+                                    builder.set_cold_block(slow_blk);
+
+                                    builder.ins().brif(can_fast, fast_blk, &[], slow_blk, &[]);
+
+                                    builder.switch_to_block(fast_blk);
+                                    builder.seal_block(fast_blk);
+                                    let pty = builder.func.dfg.value_type(ctx_ptr);
+                                    let base_ptr = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_TEXT_FAST_PTR);
+                                    let write_ptr = builder.ins().iadd(base_ptr, fast_len);
+                                    builder.ins().store(MemFlags::new().with_notrap(), word, write_ptr, 0);
+                                    let new_len = builder.ins().iadd_imm(fast_len, s1.len() as i64);
+                                    builder.ins().store(MemFlags::trusted(), new_len, ctx_ptr, super::OFF_TEXT_FAST_LEN);
+                                    builder.ins().jump(join_blk, &[left_val]);
+
+                                    builder.switch_to_block(slow_blk);
+                                    builder.seal_block(slow_blk);
+                                    let len_val = builder.ins().iconst(types::I8, s1.len() as i64);
+                                    let call = helpers.call_text_append_word(&mut builder, &[ctx_ptr, left_val, word, len_val]);
+                                    let slow_res = builder.inst_results(call)[0];
+                                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                                    builder.ins().jump(join_blk, &[slow_res]);
+
+                                    builder.switch_to_block(join_blk);
+                                    builder.seal_block(join_blk);
+                                    let res = builder.block_params(join_blk)[0];
+                                    builder.ins().jump(mir_blocks[j1.0], &[res]);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if let Some((join, mut args)) = super::branches::select_increment(func, *yes, *no, &predecessors,
                         &needs_safepoint, &block_phis, &safe_midpoint_ops, &mut builder, cond, &mut regs, fault_block) {
                         selected[yes.0] = true;
