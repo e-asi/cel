@@ -3394,7 +3394,22 @@ impl CompiledProgram {
         {
             // Invalid host values need the same diagnostics as interpreted entry calls.
             // Internal VM callers (charge_entry_copy == false) already validated arguments.
-            if charge_entry_copy {
+            let defer_prim_vec_validate = matches!(
+                (vec_meta, shape, val),
+                (
+                    Some(_),
+                    ValueShape::Vector(elem),
+                    Value::Vector { .. }
+                ) if matches!(
+                    elem.as_ref(),
+                    ValueShape::U64
+                        | ValueShape::I64
+                        | ValueShape::Bool
+                        | ValueShape::Char
+                        | ValueShape::Float(FloatKind::F64 | FloatKind::F32)
+                )
+            );
+            if charge_entry_copy && !defer_prim_vec_validate {
                 if let Err(error) = shape.validate_value(val) {
                     return entry_error(Error::InvalidValue(error.0));
                 }
@@ -3479,6 +3494,11 @@ impl CompiledProgram {
                 return entry_error(Error::MemoryExceeded);
             }
             if encoded_arg.is_none() {
+                if charge_entry_copy && defer_prim_vec_validate {
+                    if let Err(error) = shape.validate_value(val) {
+                        return entry_error(Error::InvalidValue(error.0));
+                    }
+                }
                 return entry_error(Error::InvalidValue("unsupported host argument representation".into()));
             }
         }
