@@ -210,8 +210,8 @@ impl ActorEnv{
 }
 mod pg;
 pub(crate) struct Owner{
- pub(crate) pg:Mutex<pg::Groups>,
- pg_active:AtomicBool,
+ pub(crate) pg:pg::Groups,
+ names:lifecycle::NameRegistry,
  env:Arc<ActorEnv>,
  concurrent:Arc<crate::concurrent::Registry>,
  events:Arc<crate::service_events::Journal>,
@@ -241,7 +241,7 @@ impl Owner{
  fn close(&self){
   let (actors,starts)={
    let mut actors=self.write_actors();if actors.closed{return;}actors.closed=true;self.closed_atomic.store(true,Ordering::Release);
-   let mut life=self.write_life();let starts=life.take_start_calls();life.clear();
+   let mut life=self.write_life();let starts=life.take_start_calls();life.clear();self.names.clear();
    lock(&self.scoped).clear();(self.directory.clear_returning(),starts)
   };
   for actor in &actors{actor.shutdown();}
@@ -274,6 +274,7 @@ impl Owner{
  pub(crate) fn shutdown_requested(&self)->bool{self.config.process.requested()}
  pub(crate) fn io_handle(&self)->Option<crate::std_io::Handle>{lock(&self.io).as_ref().map(|driver|driver.handle())}
  pub(crate) fn actor_live(&self,id:u64)->bool{!self.closed_atomic.load(Ordering::Acquire)&&self.directory.get(id).is_some_and(|actor|!actor.is_closed())}
+ pub(super) fn live_actor_for_pg(&self,id:u64)->Option<Arc<ScheduledActor>>{if self.closed_atomic.load(Ordering::SeqCst){return None;}self.directory.get(id).filter(|actor|!actor.is_closed_seqcst())}
  pub(crate) fn spawn_scoped(&self,parent:u64,scope:Weak<AtomicBool>,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize)->Result<Arc<ScheduledActor>,Error>{
   if !scope.upgrade().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Closed);}
   let actor=self.spawn_managed(plan,image,capacity,false,true)?;
@@ -381,7 +382,7 @@ impl Owner{
   let mailbox_quota=core.mailbox_quota();
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),has_pg:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
    state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,op_cache:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -493,7 +494,7 @@ impl Service{
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate),misc_next:AtomicU64::new(1)});
-  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:Mutex::default(),pg_active:AtomicBool::new(false),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
+  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:pg::Groups::default(),names:lifecycle::NameRegistry::default(),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),direct_exits:AtomicU64::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
@@ -776,6 +777,7 @@ pub struct ScheduledActor{
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
  has_lifecycle:AtomicBool,
+ has_pg:AtomicBool,
  used_io:AtomicBool,
  suspended:AtomicBool,
  traced:AtomicBool,
@@ -926,7 +928,10 @@ impl ScheduledActor{
  }
  /// Admission closes before teardown. A live query never waits for execution.
  pub fn is_closed(&self)->bool{self.closed_atomic.load(Ordering::SeqCst)}
+ #[inline] pub(super) fn is_closed_seqcst(&self)->bool{self.closed_atomic.load(Ordering::SeqCst)}
  pub(crate) fn mark_lifecycle(&self){self.has_lifecycle.store(true,Ordering::SeqCst);}
+ #[inline] pub(super) fn mark_pg(&self){self.has_pg.store(true,Ordering::SeqCst);}
+ #[inline] pub(super) fn has_pg(&self)->bool{self.has_pg.load(Ordering::SeqCst)}
  pub(crate) fn mark_used_io(&self){self.used_io.store(true,Ordering::SeqCst);}
  pub(super) fn suspend_actor(&self)->bool{!self.suspended.swap(true,Ordering::AcqRel)}
  pub(super) fn resume_actor(&self)->bool{
@@ -1367,14 +1372,17 @@ impl ScheduledActor{
   target_state.exit=Some(Box::new(reason));
   target_state.exit_context=context.map(Box::new);
   // Store-Load SeqCst Dekker barrier with monitor/link/register/pg/io:
-  // publish closed_atomic=true before reading has_lifecycle/pg_active/used_io.
+  // publish closed_atomic=true before reading has_lifecycle/has_pg/used_io.
   self.closed_atomic.store(true,Ordering::SeqCst);
+  let used_pg=self.has_pg.load(Ordering::SeqCst);
   let can_reap_direct=!self.has_lifecycle.load(Ordering::SeqCst)
-   &&!owner.pg_active.load(Ordering::SeqCst)
    &&!self.used_io.load(Ordering::SeqCst);
   self.close_locked_inner(&mut target_state,!can_reap_direct);
   drop(target_state);
   if can_reap_direct{
+   // Retire pg memberships AFTER releasing target_state (never hold actor.state
+   // while locking pg shards) and BEFORE removing from directory.
+   if used_pg{owner.pg.retire(self.id);}
    let actors_guard=owner.read_actors();
    if !actors_guard.closed{
     let retired=owner.directory.remove_returning(self.id);
@@ -1560,8 +1568,7 @@ impl ScheduledActor{
    let scope=state.core.current_lifetime().ok_or(Fault::Cancelled)?;
    let action=if module=="pg" {
     self.owner.upgrade().ok_or_else(||"VM stopped".to_owned()).and_then(|owner|{
-     if matches!(op,"join"|"monitor"|"monitor_scope"){owner.pg_active.store(true,Ordering::Release);}
-     lock(&owner.pg).run(&owner,self.id,op,&request.arguments)
+     owner.pg.run(&owner,self.id,op,&request.arguments)
     }).map(crate::concurrent::Action::Reply)
    }else if module=="sys" {
     self.inspect_actor(state,op,&request.arguments).map(crate::concurrent::Action::Reply)

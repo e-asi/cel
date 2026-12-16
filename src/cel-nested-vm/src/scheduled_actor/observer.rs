@@ -188,7 +188,7 @@ impl Handle {
                 let Ok(life) = o.life.try_read() else {
                     return Ok(None);
                 };
-                life.observer_actor_relations(id)
+                life.observer_actor_relations(&o.names, id)
             } else {
                 ActorRelations::default()
             };
@@ -239,7 +239,7 @@ impl Handle {
     ) -> Option<((usize, usize, usize, u64, u64), Vec<ChildInfo>)> {
         let owner = self.0.upgrade()?;
         let life = owner.life.try_read().ok()?;
-        let (groups, children, names, restarts, exits) = life.observer_counts();
+        let (groups, children, names, restarts, exits) = life.observer_counts(owner.names.len());
         let exits = exits.saturating_add(owner.direct_exits.load(std::sync::atomic::Ordering::Relaxed));
         Some((
             (groups, children, names, restarts, exits),
@@ -249,7 +249,7 @@ impl Handle {
     pub fn lifecycle_summary(&self) -> Option<LifecycleSummary> {
         let owner = self.0.upgrade()?;
         let life = owner.life.try_read().ok()?;
-        let mut summary = life.observer_lifecycle_summary();
+        let mut summary = life.observer_lifecycle_summary(owner.names.len());
         summary.exits = summary.exits.saturating_add(owner.direct_exits.load(std::sync::atomic::Ordering::Relaxed));
         Some(summary)
     }
@@ -264,8 +264,7 @@ impl Handle {
         limit: usize,
     ) -> Option<Vec<(String, u64, u128)>> {
         let owner = self.0.upgrade()?;
-        let life = owner.life.try_read().ok()?;
-        Some(life.observer_registered_names(after, limit.min(65)))
+        Some(owner.names.observer_registered_names(after, limit.min(65)))
     }
     pub fn worker_cpu_micros(&self, start: usize, limit: usize) -> Option<Vec<Option<u64>>> {
         Some(self.0.upgrade()?.scheduler.worker_cpu_micros(start, limit))
@@ -360,7 +359,6 @@ impl Handle {
         let owner = self.0.upgrade()?;
         let (page, mut reg_names) = {
             let _actors_guard = owner.actors.try_read().ok()?;
-            let life = owner.life.try_read().ok()?;
             let page: Vec<_> = owner
                 .directory
                 .snapshot_page(after, limit.min(65))
@@ -368,7 +366,7 @@ impl Handle {
                 .map(|(_, a)| a)
                 .collect();
             let ids: Vec<u64> = page.iter().map(|a| a.id).collect();
-            let names = life.observer_names_for_actors(&ids);
+            let names = owner.names.observer_names_for_actors(&ids);
             (page, names)
         };
         Some(
@@ -399,17 +397,15 @@ impl Handle {
         let owner = self.0.upgrade()?;
         let (actors, mut reg_names, truncated) = {
             let _actors_guard = owner.actors.try_read().ok()?;
-            let life = owner.life.try_read().ok()?;
             let truncated = owner.directory.len() > MAX_SCAN;
             let actors: Vec<_> = owner
                 .directory
-                .snapshot_entries_sorted()
+                .snapshot_page(None, MAX_SCAN)
                 .into_iter()
-                .take(MAX_SCAN)
                 .map(|(_, a)| a)
                 .collect();
             let ids: Vec<u64> = actors.iter().map(|a| a.id).collect();
-            let names = life.observer_names_for_actors(&ids);
+            let names = owner.names.observer_names_for_actors(&ids);
             (actors, names, truncated)
         };
         let needle = filter.map(|f| f.to_ascii_lowercase());

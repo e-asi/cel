@@ -1,7 +1,7 @@
 //! Startup turns and delayed restart admission. All callbacks execute on the
 //! existing scheduler; maintenance only polls receipts and monotonic deadlines.
 use super::*;
-use std::sync::mpsc::{TryRecvError};
+use std::sync::mpsc::TryRecvError;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Phase{Starting,Ready,Backoff,Stopped,Failed}
@@ -51,7 +51,7 @@ impl Owner{
   let config=Backoff{initial,max,jitter,reset:Duration::from_millis(reset)};
   let old=life.groups.get(&parent).ok_or_else(||invalid("configure supervision before its backoff"))?.backoff;
   if let Some(old)=old{return if old==config{Ok(())}else{Err(invalid("backoff is fixed for the parent lifetime"))};}
-  if life.children.values().any(|child|child.parent==parent){return Err(invalid("configure backoff before adding children"));}
+  if life.has_children_for(parent){return Err(invalid("configure backoff before adding children"));}
   life.groups.get_mut(&parent).unwrap().backoff=Some(config);Ok(())
  }
  pub(crate) fn supervise_start(&self,parent:u64,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,policy:RestartPolicy,limit:u64,window:u64,handler:u32,arguments:Vec<Value>,timeout:u64,context:Options)->Result<u64,Fault>{
@@ -79,15 +79,19 @@ impl Owner{
   for id in ids{if let Some(actor)=self.directory.get(id){actor.stop_with_reason(ExitReason::Shutdown);}}
   if budget.is_scoped_work(){
    let keys=life.children.iter().filter(|(_,child)|matches(&child.context)).map(|(key,_)|*key).collect::<Vec<_>>();
-   for key in keys{if let Some(child)=life.children.remove(&key){if let Some(actor)=child.current.and_then(|id|self.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}}}
-   let live=life.children.keys().copied().collect::<BTreeSet<_>>();
+   for key in keys{if let Some(child)=life.remove_child(key){if let Some(actor)=child.current.and_then(|id|self.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}}}
+   let live=life.children.keys().copied().collect::<HashSet<_>>();
    for batch in life.pending.values_mut(){batch.replace.retain(|key|live.contains(key));}
    life.pending.retain(|_,batch|!batch.replace.is_empty());
   }
  }
 }
 pub(super) fn launch(owner:&Owner,_actors:&ActorsState,life:&mut Lifecycle,key:u64){
- if !life.retiring.is_empty(){return;}
+ if !life.retiring.is_empty(){
+  life.deferred_starts.insert(key);
+  return;
+ }
+ life.deferred_starts.remove(&key);
  let child=&life.children[&key];let Some(start)=&child.start else{return;};let id=child.current.unwrap();let context=child.context.clone();
  let deadline=context.deadline.map_or(Instant::now()+start.timeout,|at|at.min(Instant::now()+start.timeout));
  let mut options=context.clone();options.cancel=None;options.deadline=Some(deadline);
@@ -166,8 +170,18 @@ pub(super) fn process_due(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,r
   if let Some(error)=failure{retired.extend(staged.into_iter().map(|(_,actor)|actor));fail_parent(owner,parent,error);continue;}
   if !active(owner,actors,parent){retired.extend(staged.into_iter().map(|(_,actor)|actor));continue;}
   let now=Instant::now();let count=staged.len();let mut initializing=Vec::new();
-  for (key,actor) in staged{let child=life.children.get_mut(&key).unwrap();child.current=Some(actor.id);child.history.push_back(now);child.context=exit_context(batch.context.clone(),&child.context);child.context.cancel=None;
-   child.phase=if child.start.is_some(){initializing.push(key);Phase::Starting}else{Phase::Ready};actor.mark_lifecycle();owner.publish_actor(&actor);}
+  for (key,actor) in staged{
+   life.set_child_current(key,Some(actor.id));
+   let has_start={
+    let child=life.children.get_mut(&key).unwrap();
+    child.history.push_back(now);child.context=exit_context(batch.context.clone(),&child.context);child.context.cancel=None;
+    let has_start=child.start.is_some();
+    child.phase=if has_start{Phase::Starting}else{Phase::Ready};
+    has_start
+   };
+   if has_start{initializing.push(key);life.deferred_starts.insert(key);}
+   actor.mark_lifecycle();owner.publish_actor(&actor);
+  }
   if let Some(group)=life.groups.get_mut(&parent){group.history.extend(std::iter::repeat_n(now,count));}
   life.restarts=life.restarts.saturating_add(count as u64);life.restart_batches=life.restart_batches.saturating_add(1);
   for key in initializing{launch(owner,actors,life,key);}
@@ -175,7 +189,12 @@ pub(super) fn process_due(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,r
 }
 pub(super) fn update_stability(life:&mut Lifecycle){
  for (parent,group) in &mut life.groups{
-  let settled=!life.pending.contains_key(parent)&&!life.children.values().any(|child|child.parent==*parent&&(matches!(child.phase,Phase::Starting|Phase::Backoff)||child.phase==Phase::Failed&&child.policy!=RestartPolicy::Temporary));
+  let has_unsettled=life.children_by_parent.get(parent).is_some_and(|keys|{
+   keys.iter().any(|key|life.children.get(key).is_some_and(|child|{
+    matches!(child.phase,Phase::Starting|Phase::Backoff)||child.phase==Phase::Failed&&child.policy!=RestartPolicy::Temporary
+   }))
+  });
+  let settled=!life.pending.contains_key(parent)&&!has_unsettled;
   if settled{if group.stable_since.is_none(){group.stable_since=Some(Instant::now());}}else{group.stable_since=None;}
  }
 }
