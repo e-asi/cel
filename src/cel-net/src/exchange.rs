@@ -1,6 +1,6 @@
 //! Bounded raw TCP request/EOF-response reactor. Numeric addresses only:
 //! DNS never blocks this poll owner. No guest callbacks or native pointers.
-use std::collections::{HashMap,HashSet,VecDeque};
+use std::collections::{BTreeSet,HashMap,HashSet,VecDeque};
 use std::io::{self,Read,Write};
 use std::net::{SocketAddr,Shutdown};
 use std::sync::Arc;
@@ -29,6 +29,7 @@ pub struct Reactor{
 pub(crate) struct Exchanges{
  capacity:Option<usize>,next:usize,
  active:HashMap<Token,Pending>,ids:HashMap<u64,Token>,dirty:VecDeque<Token>,queued:HashSet<Token>,
+ deadlines:BTreeSet<(Instant,usize)>,connecting:HashSet<Token>,
 }
 impl Reactor{
  pub fn new(capacity:usize)->io::Result<Self>{
@@ -59,10 +60,10 @@ impl Reactor{
 impl Exchanges{
  pub(crate) fn new(capacity:usize)->io::Result<Self>{
   if capacity==0{return Err(io::Error::new(io::ErrorKind::InvalidInput,"TCP exchange capacity must be positive"));}
-  Ok(Self{capacity:Some(capacity),next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new()})
+  Ok(Self{capacity:Some(capacity),next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new(),deadlines:BTreeSet::new(),connecting:HashSet::new()})
  }
  pub(crate) fn unbounded()->Self{
-  Self{capacity:None,next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new()}
+  Self{capacity:None,next:1,active:HashMap::new(),ids:HashMap::new(),dirty:VecDeque::new(),queued:HashSet::new(),deadlines:BTreeSet::new(),connecting:HashSet::new()}
  }
  pub(crate) fn submit(&mut self,registry:&Registry,id:u64,address:SocketAddr,request:Vec<u8>,limit:usize,deadline:Instant)->io::Result<()>{
   if self.capacity.is_some_and(|cap|self.active.len()>=cap){return Err(io::Error::new(io::ErrorKind::WouldBlock,"TCP exchange capacity reached"));}
@@ -74,6 +75,8 @@ impl Exchanges{
   let mut stream=TcpStream::connect(address)?;stream.set_nodelay(true)?;
   registry.register(&mut stream,token,Interest::READABLE.add(Interest::WRITABLE))?;
   self.ids.insert(id,token);
+  self.deadlines.insert((deadline,token.0));
+  self.connecting.insert(token);
   self.active.insert(token,Pending{stream,id,request,offset:0,response:Vec::new(),limit,deadline,phase:Phase::Connecting});
   self.queue(token);
   Ok(())
@@ -81,6 +84,8 @@ impl Exchanges{
  fn queue(&mut self,token:Token){if self.active.contains_key(&token)&&self.queued.insert(token){self.dirty.push_back(token);}}
  fn remove(&mut self,registry:&Registry,token:Token)->Option<Pending>{
   let mut pending=self.active.remove(&token)?;self.ids.remove(&pending.id);
+  self.deadlines.remove(&(pending.deadline,token.0));
+  self.connecting.remove(&token);
   if self.queued.remove(&token){self.dirty.retain(|&queued|queued!=token);}
   let _=registry.deregister(&mut pending.stream);Some(pending)
  }
@@ -90,11 +95,10 @@ impl Exchanges{
  pub(crate) fn active_count(&self)->usize{self.active.len()}
  pub(crate) fn wait_timeout(&self,now:Instant,timeout:Duration)->Duration{
   if !self.dirty.is_empty(){return Duration::ZERO;}
-  self.active.values().fold(timeout,|timeout,pending|{
-   // Windows can report connect readiness before registration.
-   let wait=if cfg!(windows)&&matches!(pending.phase,Phase::Connecting){timeout.min(Duration::from_millis(2))}else{timeout};
-   wait.min(pending.deadline.saturating_duration_since(now))
-  })
+  let mut wait=timeout;
+  if cfg!(windows)&&!self.connecting.is_empty(){wait=wait.min(Duration::from_millis(2));}
+  if let Some(&(at,_))=self.deadlines.first(){wait=wait.min(at.saturating_duration_since(now));}
+  wait
  }
  pub(crate) fn drive(&mut self,registry:&Registry,events:&Events,completed:&mut Vec<Completion>){
   if self.active.is_empty(){self.dirty.clear();return;}
@@ -103,12 +107,15 @@ impl Exchanges{
    if token.0&1!=0{self.queue(token);}
   }
   let now=Instant::now();
-  let expired=self.active.iter().filter(|(_,pending)|pending.deadline<=now).map(|(token,_)|*token).collect::<Vec<_>>();
+  let mut expired=Vec::new();
+  while let Some(&(at,raw))=self.deadlines.first(){
+   if at<=now{self.deadlines.pop_first();expired.push(Token(raw));}else{break;}
+  }
   for token in expired{if let Some(pending)=self.remove(registry,token){completed.push(Completion{id:pending.id,
    result:Err(io::Error::new(io::ErrorKind::TimedOut,"TCP exchange deadline elapsed"))});}}
   #[cfg(windows)]
-  for (&token,pending) in &self.active{
-   if matches!(pending.phase,Phase::Connecting)&&self.queued.insert(token){self.dirty.push_back(token);}
+  for &token in &self.connecting{
+   if self.queued.insert(token){self.dirty.push_back(token);}
   }
   // Keep a truncated turn on the dirty queue; edge-triggered readiness may
   // not fire again while bytes remain available in the socket buffer.
@@ -116,7 +123,10 @@ impl Exchanges{
   for _ in 0..turns{
    let Some(token)=self.dirty.pop_front() else{break;};self.queued.remove(&token);
    let Some(pending)=self.active.get_mut(&token) else{continue;};
-   match service(pending,registry,token){
+   let was_connecting=matches!(pending.phase,Phase::Connecting);
+   let outcome=service(pending,registry,token);
+   if was_connecting&&!matches!(pending.phase,Phase::Connecting){self.connecting.remove(&token);}
+   match outcome{
     Ok(Progress::Blocked)=>{},Ok(Progress::More)=>self.queue(token),
     outcome=>{
      let result=match outcome{Ok(Progress::Complete)=>Ok(()),Err(error)=>Err(error),_=>unreachable!()};

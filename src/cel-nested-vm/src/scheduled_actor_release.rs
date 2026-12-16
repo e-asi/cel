@@ -157,6 +157,13 @@ impl CatalogUpgrade{
   match self.prepare(false){Ok(prepared)=>Ok(prepared.is_some()),Err(fault)=>{self.fail(fault.clone());Err(fault)}}
  }
  fn prepare(&self,freeze:bool)->Result<Option<Vec<PreparedGroup>>,Fault>{
+  // W4-06d: pre-index target plans off-lock so the global upgrade barrier
+  // performs O(1) lookups per actor instead of O(actors * plans) scans.
+  let plan_maps:Vec<std::collections::HashMap<u128,Arc<Plan>>>=if freeze{
+   self.targets.iter().map(|target|{
+    target.next.plans().values().map(|plan|(plan.contract().actor_type_id,Arc::clone(plan))).collect()
+   }).collect()
+  }else{Vec::new()};
   let mut gates=self.targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.as_ref()!=Some(&(self.id,ReleasePhase::Draining))){return Err(invalid("publication drain fence changed"));}
   if self.targets.iter().any(|target|target.service.owner.gate.has_inflight()){return Ok(None);}
@@ -202,12 +209,12 @@ impl CatalogUpgrade{
   let Ok(children)=children else{return Ok(None);};
   if !freeze{return Ok(Some(vec![]));} // A drain probe does not execute migration callbacks.
   let mut prepared=vec![];let mut bytes=0usize;
-  for((((target,actors),guards),migrations),children)in self.targets.iter().zip(&actors).zip(&guards).zip(&self.migrations).zip(children){
+  for(((((target,actors),guards),migrations),children),plan_map)in self.targets.iter().zip(&actors).zip(&guards).zip(&self.migrations).zip(children).zip(&plan_maps){
    let mut states=vec![];let mut revisions=vec![];
    let mut budget=crate::eval::Options{max_depth:target.service.owner.config.frame.max_depth,
     max_memory_bytes:target.service.owner.config.frame.max_memory_bytes,max_output_bytes:0,deadline:Some(self.deadline),..Default::default()};
    for(actor,state)in actors.iter().zip(guards){
-    let plan=target.next.plans().values().find(|plan|plan.contract().actor_type_id==actor.actor_type).ok_or_else(||invalid("queued catalog lacks a member type"))?;
+    let plan=plan_map.get(&actor.actor_type).ok_or_else(||invalid("queued catalog lacks a member type"))?;
     let replacement=if state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
      if migrations.contains_key(&actor.actor_type){return Err(invalid("code_change requires the control Handler to finish"));}
      state.core.prepare_parked_replacement(Arc::clone(plan),target.next.image())
@@ -257,7 +264,7 @@ impl CatalogUpgrade{
   let mut catalogs=local.iter().map(|local|local.catalog_lock()).collect::<Vec<_>>();
   for(index,((owner,group),target))in owners_actors.iter().zip(&self.prepared).zip(&self.targets).enumerate(){
    let online=target.service.owner.config.service.is_some();
-   if owner.closed||owners_life[index].pending()!=0||target.service.io_stats().is_some_and(|stats|if online{stats.business_inflight!=0}else{stats.inflight!=0})||target.service.owner.directory.snapshot_entries_sorted().into_iter().map(|(id,_)|id).ne(group.actors.iter().map(|actor|actor.id))||if online{!local[index].publication_idle()}else{!local[index].quiescent()}||!Arc::ptr_eq(&catalogs[index],&target.expected){return Err(invalid("prepared VM membership/catalog changed"));}
+   if owner.closed||owners_life[index].pending()!=0||target.service.io_stats().is_some_and(|stats|if online{stats.business_inflight!=0}else{stats.inflight!=0})||(target.service.owner.directory.len()!=group.actors.len()||group.actors.iter().any(|actor|!target.service.owner.directory.get(actor.id).is_some_and(|cur|Arc::ptr_eq(&cur,actor))))||if online{!local[index].publication_idle()}else{!local[index].quiescent()}||!Arc::ptr_eq(&catalogs[index],&target.expected){return Err(invalid("prepared VM membership/catalog changed"));}
    for((state,revision),waiting)in guards[index].iter().zip(&group.revisions).zip(&group.waits){if !settled(state,online,!self.migrations[index].is_empty())||state.wait.as_ref().map(|slot|(slot.ticket,slot.await_ticket))!=*waiting||state.core.snapshot().0!=*revision{return Err(invalid("prepared Actor changed"));}}
   }
   let mut pins=self.targets.iter().zip(&guards).map(|(target,states)|{

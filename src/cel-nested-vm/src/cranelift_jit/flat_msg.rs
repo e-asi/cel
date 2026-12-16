@@ -24,7 +24,8 @@ use super::{decode_value, is_heap_carrier, slot_count, JitContext};
 use crate::owned_async::DirectArgs;
 
 pub(crate) const FLAT_MAX_WORDS: usize = 24;
-pub(crate) const FLAT_MAX_TEXTS: usize = 4;
+pub(crate) const FLAT_OVERFLOW_MAX_WORDS: usize = 4096;
+pub(crate) const FLAT_MAX_TEXTS: usize = 8;
 
 /// Inline-first immutable UTF-8 string (24 bytes, zero heap alloc for `<= 23` bytes).
 pub(crate) enum FlatText {
@@ -451,7 +452,7 @@ impl FlatMsgDesc {
             }
             cursor = cursor.checked_add(u16::try_from(w).ok()?)?;
         }
-        if cursor == 0 || (cursor as usize) > FLAT_MAX_WORDS {
+        if cursor == 0 || (cursor as usize) > FLAT_OVERFLOW_MAX_WORDS {
             return None;
         }
         let walk = match walks.len() {
@@ -491,6 +492,7 @@ pub(crate) struct FlatJitPayload {
     pub(crate) words_len: u16,
     pub(crate) texts_len: u8,
     pub(crate) words: [u64; FLAT_MAX_WORDS],
+    pub(crate) words_overflow: Option<Vec<u64>>,
     pub(crate) texts: [FlatText; FLAT_MAX_TEXTS],
 }
 
@@ -659,6 +661,29 @@ impl Drop for FlatPendingReturn {
 
 impl FlatJitPayload {
     #[inline]
+    pub(crate) fn words_slice(&self) -> &[u64] {
+        let len = self.words_len as usize;
+        if len <= FLAT_MAX_WORDS {
+            &self.words[..len]
+        } else if let Some(ov) = self.words_overflow.as_deref() {
+            &ov[..len]
+        } else {
+            &self.words[..0]
+        }
+    }
+
+    #[inline]
+    fn prepare_words_mut(&mut self, len: usize) -> &mut [u64] {
+        if len <= FLAT_MAX_WORDS {
+            &mut self.words[..len]
+        } else {
+            let ov = self.words_overflow.get_or_insert_with(|| Vec::with_capacity(len));
+            ov.resize(len, 0);
+            &mut ov[..len]
+        }
+    }
+
+    #[inline]
     fn clear_for_reuse(&mut self) {
         let tlen = (self.texts_len as usize).min(FLAT_MAX_TEXTS);
         for text in &mut self.texts[..tlen] {
@@ -666,6 +691,14 @@ impl FlatJitPayload {
                 *text = FlatText::EMPTY;
             }
         }
+        if let Some(ov) = self.words_overflow.as_mut() {
+            if ov.capacity() > 512 {
+                self.words_overflow = None;
+            } else {
+                ov.clear();
+            }
+        }
+        self.words_len = 0;
         self.texts_len = 0;
         self.next_free = None;
     }
@@ -699,12 +732,8 @@ impl FlatJitPayload {
                 words_len: 0,
                 texts_len: 0,
                 words: [0u64; FLAT_MAX_WORDS],
-                texts: [
-                    FlatText::EMPTY,
-                    FlatText::EMPTY,
-                    FlatText::EMPTY,
-                    FlatText::EMPTY,
-                ],
+                words_overflow: None,
+                texts: [const { FlatText::EMPTY }; FLAT_MAX_TEXTS],
                 next_free: None,
             })
         }
@@ -742,16 +771,26 @@ impl FlatJitPayload {
     ) -> Option<Box<Self>> {
         match &desc.kind {
             FlatDescKind::Slots { total_slots, walk } => {
-                let mut boxed = Self::take_pooled_with(desc, refill);
-                let mut cursor = 0usize;
-                for (_, range) in payload_args {
-                    let src = &ctx.arg_slots[range.clone()];
-                    boxed.words[cursor..cursor + src.len()].copy_from_slice(src);
-                    cursor += src.len();
+                let total = *total_slots as usize;
+                if total > FLAT_OVERFLOW_MAX_WORDS {
+                    return None;
                 }
-                debug_assert_eq!(cursor, *total_slots as usize);
+                let mut boxed = Self::take_pooled_with(desc, refill);
                 let mut texts_len = 0u8;
-                if walk.extract_texts(ctx, &mut boxed.words[..cursor], 0, &mut boxed.texts, &mut texts_len).is_none() {
+                let ok = {
+                    let dst = boxed.prepare_words_mut(total);
+                    let mut cursor = 0usize;
+                    for (_, range) in payload_args {
+                        let src = &ctx.arg_slots[range.clone()];
+                        dst[cursor..cursor + src.len()].copy_from_slice(src);
+                        cursor += src.len();
+                    }
+                    debug_assert_eq!(cursor, total);
+                    let texts = &mut boxed.texts;
+                    let words = if total <= FLAT_MAX_WORDS { &mut boxed.words[..total] } else { &mut boxed.words_overflow.as_mut().unwrap()[..total] };
+                    walk.extract_texts(ctx, words, 0, texts, &mut texts_len).is_some()
+                };
+                if !ok {
                     boxed.texts_len = texts_len;
                     boxed.recycle();
                     return None;
@@ -768,22 +807,18 @@ impl FlatJitPayload {
                 let vlen = ctx.vec_headers.get(handle).map_or(v.len(), |h| h.len as usize);
                 let es = *elem_slots as usize;
                 let total_words = vlen.checked_mul(es)?;
-                if total_words > FLAT_MAX_WORDS {
+                if total_words > FLAT_OVERFLOW_MAX_WORDS {
                     return None;
                 }
                 let mut boxed = Self::take_pooled_with(desc, refill);
                 let src = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), total_words) };
-                boxed.words[..total_words].copy_from_slice(src);
+                boxed.prepare_words_mut(total_words).copy_from_slice(src);
                 let mut texts_len = 0u8;
                 if !matches!(walk, FlatShapeWalk::NoTexts) {
+                    let words = if total_words <= FLAT_MAX_WORDS { &mut boxed.words[..total_words] } else { &mut boxed.words_overflow.as_mut().unwrap()[..total_words] };
+                    let texts = &mut boxed.texts;
                     for i in 0..vlen {
-                        if walk.extract_texts(
-                            ctx,
-                            &mut boxed.words[..total_words],
-                            i * es,
-                            &mut boxed.texts,
-                            &mut texts_len,
-                        ).is_none() {
+                        if walk.extract_texts(ctx, words, i * es, texts, &mut texts_len).is_none() {
                             boxed.texts_len = texts_len;
                             boxed.recycle();
                             return None;
@@ -810,57 +845,54 @@ impl FlatJitPayload {
                 let vs = *val_slots as usize;
                 let stride = 1 + vs;
                 let total_words = mlen.checked_mul(stride)?;
-                if total_words > FLAT_MAX_WORDS {
+                if total_words > FLAT_OVERFLOW_MAX_WORDS {
                     return None;
                 }
                 let mut boxed = Self::take_pooled_with(desc, refill);
+                let _ = boxed.prepare_words_mut(total_words);
                 let mut texts_len = 0u8;
-                if vs == 2 && entries.is_flat1x2() {
-                    let mut cursor = 0usize;
-                    for e in &entries.flat1x2[..mlen] {
-                        boxed.words[cursor] = e[0];
-                        boxed.words[cursor + 1] = e[1];
-                        boxed.words[cursor + 2] = e[2];
-                        if !matches!(walk, FlatShapeWalk::NoTexts)
-                            && walk.extract_texts(
-                                ctx,
-                                &mut boxed.words[..total_words],
-                                cursor + 1,
-                                &mut boxed.texts,
-                                &mut texts_len,
-                            ).is_none()
-                        {
-                            boxed.texts_len = texts_len;
-                            boxed.recycle();
-                            return None;
+                let ok = {
+                    let words = if total_words <= FLAT_MAX_WORDS { &mut boxed.words[..total_words] } else { &mut boxed.words_overflow.as_mut().unwrap()[..total_words] };
+                    let texts = &mut boxed.texts;
+                    let mut good = true;
+                    if vs == 2 && entries.is_flat1x2() {
+                        let mut cursor = 0usize;
+                        for e in &entries.flat1x2[..mlen] {
+                            words[cursor] = e[0];
+                            words[cursor + 1] = e[1];
+                            words[cursor + 2] = e[2];
+                            if !matches!(walk, FlatShapeWalk::NoTexts)
+                                && walk.extract_texts(ctx, words, cursor + 1, texts, &mut texts_len).is_none()
+                            {
+                                good = false;
+                                break;
+                            }
+                            cursor += 3;
                         }
-                        cursor += 3;
+                    } else {
+                        let mut cursor = 0usize;
+                        for (k, v) in entries.iter() {
+                            if k.len() != 1 || v.len() != vs {
+                                good = false;
+                                break;
+                            }
+                            words[cursor] = k[0];
+                            words[cursor + 1..cursor + stride].copy_from_slice(v);
+                            if !matches!(walk, FlatShapeWalk::NoTexts)
+                                && walk.extract_texts(ctx, words, cursor + 1, texts, &mut texts_len).is_none()
+                            {
+                                good = false;
+                                break;
+                            }
+                            cursor += stride;
+                        }
                     }
-                } else {
-                    let mut cursor = 0usize;
-                    for (k, v) in entries.iter() {
-                        if k.len() != 1 || v.len() != vs {
-                            boxed.texts_len = texts_len;
-                            boxed.recycle();
-                            return None;
-                        }
-                        boxed.words[cursor] = k[0];
-                        boxed.words[cursor + 1..cursor + stride].copy_from_slice(v);
-                        if !matches!(walk, FlatShapeWalk::NoTexts)
-                            && walk.extract_texts(
-                                ctx,
-                                &mut boxed.words[..total_words],
-                                cursor + 1,
-                                &mut boxed.texts,
-                                &mut texts_len,
-                            ).is_none()
-                        {
-                            boxed.texts_len = texts_len;
-                            boxed.recycle();
-                            return None;
-                        }
-                        cursor += stride;
-                    }
+                    good
+                };
+                if !ok {
+                    boxed.texts_len = texts_len;
+                    boxed.recycle();
+                    return None;
                 }
                 boxed.kind = FlatKind::Map {
                     val_slots: *val_slots,
@@ -875,7 +907,7 @@ impl FlatJitPayload {
 
     /// Lazily reconstruct `DirectArgs` (`Value` tree) on fallback paths.
     pub(crate) fn into_direct_args(self) -> DirectArgs {
-        let words = &self.words[..self.words_len as usize];
+        let words = self.words_slice();
         let texts = &self.texts[..self.texts_len as usize];
         match self.kind {
             FlatKind::Slots => {
@@ -1094,6 +1126,40 @@ mod tests {
         let reused = FlatJitPayload::take_pooled(&desc);
         assert_eq!(reused.texts_len, 0);
         assert!(matches!(reused.texts[0], FlatText::Inline { len: 0, .. }));
+        reused.recycle();
+    }
+
+    #[test]
+    fn flat_payload_overflow_buffer_and_recycle() {
+        let vec_shape = ValueShape::Vector(Box::new(ValueShape::U64));
+        let vdesc = FlatMsgDesc::compile(&[(vec_shape, 0..1)]).expect("vec u64 desc");
+        let mut p = FlatJitPayload::take_pooled(&vdesc);
+        let n = 64usize; // > FLAT_MAX_WORDS (24), uses overflow buffer
+        p.kind = FlatKind::Vec { elem_slots: 1, len: n as u32, capacity: n as u32 };
+        p.words_len = n as u16;
+        {
+            let dst = p.prepare_words_mut(n);
+            for i in 0..n {
+                dst[i] = (i as u64) * 3 + 1;
+            }
+        }
+        assert!(p.words_overflow.is_some());
+        assert_eq!(p.words_slice().len(), n);
+        let DirectArgs::One(Value::Vector { elements, capacity }) = (*p).into_direct_args() else {
+            panic!("expected Vector");
+        };
+        assert_eq!(capacity, n);
+        assert_eq!(elements.len(), n);
+        assert_eq!(elements[0], Value::U64(1));
+        assert_eq!(elements[63], Value::U64(190));
+
+        // Verify oversized overflow buffer (>512 words) is dropped on recycle.
+        let mut big = FlatJitPayload::take_pooled(&vdesc);
+        let _ = big.prepare_words_mut(1024);
+        assert!(big.words_overflow.is_some());
+        big.recycle();
+        let reused = FlatJitPayload::take_pooled(&vdesc);
+        assert!(reused.words_overflow.is_none());
         reused.recycle();
     }
 }

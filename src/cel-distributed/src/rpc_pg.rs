@@ -9,15 +9,44 @@ use std::ops::Bound::{Excluded, Unbounded};
 const DIRECTORY: [u8; 32] = *b"cel.pg.membership.directory.v001";
 const TYPE: u128 = u128::from_be_bytes(*b"cel.pg.directory");
 const PAGE: usize = 24;
-const JOURNAL: usize = 4096;
+const PG_SHARDS: usize = 16;
+const JOURNAL_PER_SHARD: usize = 512;
 const REPLY_LIMIT: usize = MAX_BODY;
 type Key = (String, u64);
 type Rows = BTreeMap<Key, u64>;
 
+fn shard_index(scope: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in scope.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) & (PG_SHARDS - 1)
+}
+
 #[derive(Default)]
-pub(super) struct Source {
+struct Shard {
     scopes: BTreeMap<String, Published>,
     history_order: VecDeque<String>,
+}
+
+pub(super) struct Source {
+    shards: [Mutex<Shard>; PG_SHARDS],
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(Shard::default())),
+        }
+    }
+}
+
+impl Source {
+    #[inline]
+    fn shard(&self, scope: &str) -> MutexGuard<'_, Shard> {
+        lock(&self.shards[shard_index(scope)])
+    }
 }
 #[derive(Default)]
 struct Published {
@@ -81,9 +110,9 @@ impl Handle {
         if count == 0 {
             return;
         }
-        let mut source = lock(&self.shared.pg);
-        // Bound retained change records across all scopes on this node.
-        if source.history_order.len() == JOURNAL {
+        let mut source = self.shared.pg.shard(scope);
+        // Bound retained change records per scope shard on this node.
+        if source.history_order.len() == JOURNAL_PER_SHARD {
             if let Some(oldest) = source.history_order.pop_front() {
                 if let Some(old) = source.scopes.get_mut(&oldest) {
                     old.history.pop_front();
@@ -143,7 +172,7 @@ pub(super) fn answer(shared: &Shared, bytes: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let q: Query = serde_json::from_slice(bytes).map_err(|_| Error::Protocol)?;
     let empty = Published::default();
-    let source = lock(&shared.pg);
+    let source = shared.pg.shard(&q.scope);
     let scope = source.scopes.get(&q.scope).unwrap_or(&empty);
     let revision = scope.revision;
     let reply = match q.cursor {

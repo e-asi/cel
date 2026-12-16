@@ -2768,7 +2768,7 @@ impl CompiledProgram {
             ctx.borrowed_texts_len = tlen;
             ctx.heap_bytes = base_heap_bytes;
 
-            let pwords = &current.words[..current.words_len as usize];
+            let pwords = current.words_slice();
             let load_ok = match current.kind {
                 flat_msg::FlatKind::Slots => {
                     if state_slots + pwords.len() <= ctx.arg_slots.len() {

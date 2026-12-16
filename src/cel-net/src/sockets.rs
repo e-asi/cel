@@ -1,7 +1,7 @@
 //! VM-scoped persistent sockets, owned by one nonblocking poll thread.
 //! Handles are never reused; a cancelled/partial stream operation closes its
 //! stream, so a caller cannot unknowingly repeat consumed bytes or writes.
-use std::{collections::{HashMap,HashSet,VecDeque},io::{self,Read,Write},net::SocketAddr,sync::{Arc,Mutex,MutexGuard,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
+use std::{collections::{BTreeSet,HashMap,HashSet,VecDeque},io::{self,Read,Write},net::SocketAddr,sync::{Arc,Mutex,MutexGuard,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
 use mio::{Poll,Events,Interest,Token,Waker,net::{TcpListener,TcpStream}};
 use cel_tls::{ServerConfig,TlsStream};
 use crate::exchange::{self,Exchanges,WakeHandle};
@@ -236,14 +236,16 @@ pub struct DirectTcp{
  owner_actor_id:AtomicU64,
  direct_enabled:AtomicBool,
  closed:AtomicBool,
+ reactor_closed_flag:Arc<AtomicBool>,
  inner:Mutex<DirectTcpState>,
 }
 impl DirectTcp{
- fn new(stream:TcpStream,direct_enabled:bool)->Arc<Self>{
+ fn new(stream:TcpStream,direct_enabled:bool,reactor_closed_flag:Arc<AtomicBool>)->Arc<Self>{
   Arc::new(Self{
    owner_actor_id:AtomicU64::new(0),
    direct_enabled:AtomicBool::new(direct_enabled),
    closed:AtomicBool::new(false),
+   reactor_closed_flag,
    inner:Mutex::new(DirectTcpState{
     stream:Some(stream),
     buffer:StreamBuf::default(),
@@ -257,6 +259,7 @@ impl DirectTcp{
  }
  fn poison_and_close_write(&self){
   self.closed.store(true,Ordering::Release);
+  self.reactor_closed_flag.store(true,Ordering::Release);
   self.direct_enabled.store(false,Ordering::Release);
   let mut state=lock_direct(&self.inner);
   state.partial_write_pending=false;
@@ -531,13 +534,13 @@ impl SocketSlots {
 }
 impl Drop for SocketSlot{fn drop(&mut self){self.0.used.fetch_sub(1,Ordering::AcqRel);}}
 struct Resource{_slot:SocketSlot,token:Token,socket:Socket,tls:Option<Arc<ServerConfig>>,handshake:Option<Instant>,accepts:VecDeque<Pending>,read:Option<Pending>,write:Option<Pending>,write_queue:VecDeque<Pending>,buffer:StreamBuf}
-impl Resource{fn pending(&self)->impl Iterator<Item=&Pending>{self.accepts.iter().chain(self.read.iter()).chain(self.write.iter()).chain(self.write_queue.iter())}}
 /// Owns persistent TCP/TLS resources, operation deadlines and their Mio poll loop.
 ///
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
 pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
+ direct_closed_flag:Arc<AtomicBool>,handshakes:BTreeSet<(Instant,u64)>,deadlines:BTreeSet<(Instant,u64)>,op_deadlines:HashMap<u64,Instant>,connecting:HashSet<u64>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
  /// Create a reactor with the given socket and in-flight capacities.
@@ -545,12 +548,14 @@ impl Reactor{
   if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
   Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],accepted:vec![],
+   direct_closed_flag:Arc::new(AtomicBool::new(false)),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
  /// Create a reactor without artificial socket or in-flight operation caps.
  pub fn unbounded()->io::Result<Self>{
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
   Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],accepted:vec![],
+   direct_closed_flag:Arc::new(AtomicBool::new(false)),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::unbounded(),exchange_completions:vec![]})
  }
  /// Configure the per-socket queued write backpressure limit (0 disables queueing).
@@ -640,9 +645,12 @@ impl Reactor{
    Socket::Tls(session)=>{let _=session.tcp().set_nodelay(true);self.poll.registry().register(session.tcp(),token,Interest::READABLE.add(Interest::WRITABLE))?;},
   }
   let handshake=matches!(socket,Socket::Tls(_)).then(||Instant::now()+self.handshake);
+  if let Some(at)=handshake{self.handshakes.insert((at,handle));}
   self.tokens.insert(token,handle);self.resources.insert(handle,Resource{_slot:slot,token,socket,tls,handshake,accepts:VecDeque::new(),read:None,write:None,write_queue:VecDeque::new(),buffer:StreamBuf::default()});Ok(handle)
  }
- fn done(&mut self,id:u64,result:io::Result<Value>){self.active_reads.remove(&id);self.ids.remove(&id);self.completed.push(Completion{id,result});}
+ fn track_deadline(&mut self,id:u64,deadline:Option<Instant>){if let Some(at)=deadline{self.op_deadlines.insert(id,at);self.deadlines.insert((at,id));}}
+ fn untrack_deadline(&mut self,id:u64){if let Some(at)=self.op_deadlines.remove(&id){self.deadlines.remove(&(at,id));}}
+ fn done(&mut self,id:u64,result:io::Result<Value>){self.untrack_deadline(id);self.active_reads.remove(&id);self.ids.remove(&id);self.completed.push(Completion{id,result});}
  fn queue(&mut self,handle:u64){if self.resources.contains_key(&handle)&&self.queued.insert(handle){self.dirty.push_back(handle);}}
  /// Read one live socket on its owning I/O thread.
  pub fn observer_socket(&self,id:u64)->Option<SocketInfo>{
@@ -721,7 +729,7 @@ impl Reactor{
       let session=cel_tls::connect(&config,&server_name,TcpStream::connect(address)?).map_err(io::Error::other)?;
       (self.insert(Socket::Tls(Box::new(session)),None)?,Work::Connect)
      },
-     Request::Connect(address)=>{let handle=self.insert(Socket::Stream(DirectTcp::new(TcpStream::connect(address)?,false)),None)?;(handle,Work::Connect)},
+     Request::Connect(address)=>{let handle=self.insert(Socket::Stream(DirectTcp::new(TcpStream::connect(address)?,false,Arc::clone(&self.direct_closed_flag))),None)?;(handle,Work::Connect)},
      Request::Accept(handle)=>(handle,Work::Accept),
      Request::ReadFrames(handle,limit,count)=>{
       if limit==0||limit>MAX_BYTES||!(1..=MAX_FRAMES).contains(&count){return Err(invalid("invalid Packet4 read batch limits"));}
@@ -793,10 +801,11 @@ impl Reactor{
        parts
       };
       resource.write=Some(Pending{id,deadline,work:Work::Write{bytes,offset,reported}});
-      self.ids.insert(id,handle);if active{self.active_reads.insert(id);}self.queue(handle);
+      self.ids.insert(id,handle);self.track_deadline(id,deadline);if active{self.active_reads.insert(id);}self.queue(handle);
       return Ok(());
      },_=>unreachable!(),
     };
+    let is_connect=matches!(work,Work::Connect);
     let resource=self.resources.get_mut(&handle).ok_or_else(||invalid("unknown or stale socket handle"))?;
     let pending=Pending{id,deadline,work};
     match(&resource.socket,&pending.work){
@@ -845,7 +854,8 @@ impl Reactor{
      (Socket::Tls(_),Work::Read{..})if resource.read.is_none()&&!resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))=>resource.read=Some(pending),
      _=>return Err(invalid("wrong socket kind or operation direction already busy")),
     }
-    self.ids.insert(id,handle);if active{self.active_reads.insert(id);}self.queue(handle);
+    if is_connect{self.connecting.insert(handle);}
+    self.ids.insert(id,handle);self.track_deadline(id,deadline);if active{self.active_reads.insert(id);}self.queue(handle);
    },
   }Ok(())
  }
@@ -879,7 +889,7 @@ impl Reactor{
     }
    }
   }
-  self.ids.remove(&id);self.active_reads.remove(&id);
+  self.untrack_deadline(id);self.ids.remove(&id);self.active_reads.remove(&id);
   true
  }
  /// Verify a socket is a connected stream with no outstanding read.
@@ -889,7 +899,8 @@ impl Reactor{
  }
  /// Remove a resource and fail its pending operations. Returns false for a stale handle.
  pub fn close(&mut self,handle:u64)->bool{
-  let Some(mut resource)=self.resources.remove(&handle)else{return false};self.tokens.remove(&resource.token);self.queued.remove(&handle);
+  let Some(mut resource)=self.resources.remove(&handle)else{return false};self.tokens.remove(&resource.token);self.queued.remove(&handle);self.connecting.remove(&handle);
+  if let Some(at)=resource.handshake.take(){self.handshakes.remove(&(at,handle));}
   Self::close_socket(self.poll.registry(),&mut resource.socket);
   for pending in resource.accepts.into_iter().chain(resource.read).chain(resource.write).chain(resource.write_queue){self.done(pending.id,Err(closed()));}true
  }
@@ -924,6 +935,7 @@ impl Reactor{
    self.accepted.remove(index);
    return true;
   }
+  self.untrack_deadline(id);
   let Some(handle)=self.ids.remove(&id)else{return false;};self.active_reads.remove(&id);
   let Some(mut resource)=self.resources.remove(&handle)else{return false;};
   let mut removed=false;let mut stream=false;
@@ -944,17 +956,22 @@ impl Reactor{
   let now=Instant::now();
   // Retire stalled handshakes before anything else so a half-open connection
   // cannot hold a slot, an fd or a peer's patience indefinitely.
-  let stalled=self.resources.iter().filter(|(_,resource)|{
-   resource.handshake.is_some_and(|at|at<=now)
-    || matches!(&resource.socket, Socket::Stream(direct) if direct.closed.load(Ordering::Acquire))
-  }).map(|(handle,_)|*handle).collect::<Vec<_>>();
-  for handle in stalled{self.close(handle);}
-  let expired=self.resources.values().flat_map(Resource::pending).filter(|pending|pending.deadline.is_some_and(|at|at<=now)).map(|pending|pending.id).collect::<Vec<_>>();
-  for id in expired{if self.cancel(id){self.done(id,Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed")));}}
-  let connecting=self.resources.values().any(|resource|resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect)));
-  let until=self.resources.values().flat_map(Resource::pending).filter_map(|pending|pending.deadline)
-   .chain(self.resources.values().filter_map(|resource|resource.handshake))
-   .map(|at|at.saturating_duration_since(now)).min().unwrap_or(timeout);
+  while let Some(&(at,handle))=self.handshakes.first(){
+   if at<=now{self.handshakes.pop_first();self.close(handle);}else{break;}
+  }
+  if self.direct_closed_flag.load(Ordering::Acquire)&&self.direct_closed_flag.swap(false,Ordering::AcqRel){
+   let closed_handles=self.resources.iter().filter(|(_,resource)|{
+    matches!(&resource.socket, Socket::Stream(direct) if direct.closed.load(Ordering::Acquire))
+   }).map(|(handle,_)|*handle).collect::<Vec<_>>();
+   for handle in closed_handles{self.close(handle);}
+  }
+  while let Some(&(at,id))=self.deadlines.first(){
+   if at<=now{self.deadlines.pop_first();if self.cancel(id){self.done(id,Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed")));}}else{break;}
+  }
+  let connecting=!self.connecting.is_empty();
+  let mut until=timeout;
+  if let Some(&(at,_))=self.deadlines.first(){until=until.min(at.saturating_duration_since(now));}
+  if let Some(&(at,_))=self.handshakes.first(){until=until.min(at.saturating_duration_since(now));}
   let until=if connecting{until.min(CONNECT_RETRY)}else{until};
   let skip_poll=self.completed.is_empty()&&self.accepted.is_empty()&&!self.dirty.is_empty()&&!connecting&&self.exchanges.active_count()==0&&self.dirty_streak<16;
   if skip_poll{
@@ -969,7 +986,7 @@ impl Reactor{
   // A connect that has not reported yet is retried on the next turn; blocking
   // on an edge that may never arrive would strand the caller.
   if connecting{
-   let pending=self.resources.iter().filter(|(_,resource)|resource.write.as_ref().is_some_and(|pending|matches!(pending.work,Work::Connect))).map(|(handle,_)|*handle).collect::<Vec<_>>();
+   let pending:Vec<u64>=self.connecting.iter().copied().collect();
    for handle in pending{self.queue(handle);}
   }
   for _ in 0..self.dirty.len().min(128){let Some(handle)=self.dirty.pop_front()else{break};self.queued.remove(&handle);self.service(handle);}
@@ -1016,6 +1033,7 @@ impl Reactor{
      match listener.accept(){
       Ok((socket,_))=>{
        if self.defer_accept{
+        self.untrack_deadline(pending.id);
         self.active_reads.remove(&pending.id);
         self.ids.remove(&pending.id);
         self.accepted.push((pending.id,AcceptedStream{stream:socket,tls:tls.clone()}));
@@ -1038,9 +1056,9 @@ impl Reactor{
       else if let Some(stream)=state.stream.as_mut(){connect_progress(stream)}
       else{Err(closed())};
       match progress{
-       Ok(Progress::Complete(_))=>{direct.direct_enabled.store(true,Ordering::Release);self.done(pending.id,Ok(Value::Handle(handle)));},
+       Ok(Progress::Complete(_))=>{self.connecting.remove(&handle);direct.direct_enabled.store(true,Ordering::Release);self.done(pending.id,Ok(Value::Handle(handle)));},
        Ok(progress)=>{again|=matches!(progress,Progress::More);resource.write=Some(pending);},
-       Err(error)=>{self.done(pending.id,Err(error));fatal=true;},
+       Err(error)=>{self.connecting.remove(&handle);self.done(pending.id,Err(error));fatal=true;},
       }
      }
     }
@@ -1084,9 +1102,9 @@ impl Reactor{
        }
       };
       match progress{
-       Ok(Progress::Complete(_))=>self.done(pending.id,Ok(Value::Handle(handle))),
+       Ok(Progress::Complete(_))=>{self.connecting.remove(&handle);self.done(pending.id,Ok(Value::Handle(handle)));},
        Ok(progress)=>{again|=matches!(progress,Progress::More);resource.write=Some(pending);},
-       Err(error)=>{self.done(pending.id,Err(error));fatal=true;},
+       Err(error)=>{self.connecting.remove(&handle);self.done(pending.id,Err(error));fatal=true;},
       }
      }
     }
@@ -1113,7 +1131,7 @@ impl Reactor{
   }
   // Once the handshake finished the window no longer applies: an idle
   // connection is the caller's business, not ours.
-  if handshake_done{resource.handshake=None;}
+  if handshake_done{if let Some(at)=resource.handshake.take(){self.handshakes.remove(&(at,handle));}}
   self.resources.insert(handle,resource);
   if fatal{self.close(handle);}else if again{self.queue(handle);}
  }
@@ -1127,7 +1145,7 @@ fn connect_progress(stream:&mut TcpStream)->io::Result<Progress>{
 fn accept_socket(reactor:&mut Reactor,socket:TcpStream,tls:Option<&Arc<ServerConfig>>)->io::Result<Value>{
  match tls{
   Some(config)=>cel_tls::accept(config,socket).map_err(io::Error::other).and_then(|session|reactor.insert(Socket::Tls(Box::new(session)),None)).map(Value::Handle),
-  None=>reactor.insert(Socket::Stream(DirectTcp::new(socket,true)),None).map(Value::Handle),
+  None=>reactor.insert(Socket::Stream(DirectTcp::new(socket,true,Arc::clone(&reactor.direct_closed_flag))),None).map(Value::Handle),
  }
 }
 fn service_io_fast<I:Read+Write>(done:&mut [Option<(u64,io::Result<Value>)>;2],write_slot:&mut Option<Pending>,read_slot:&mut Option<Pending>,buffer:&mut StreamBuf,io:&mut I)->(bool,bool){
