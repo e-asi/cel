@@ -244,6 +244,20 @@ impl ActorStore{
   Ok(Self{state:Mutex::new(StoredActor{type_id:contract.actor_type_id,schema_version:contract.version,
    directory_hash:contract.directory_hash,revision:0,state:initial,active_image:Some(image)})})
  }
+ /// Advance the logical revision when hot state values did not change, avoiding WireValue re-encoding.
+ pub(crate) fn commit_async_revision_unchanged(
+  &self,contract:&ActorTypeContract,image:&CodeImage,
+  revision:u64,revisions:u64,original:&Arc<WireValue>,
+ )->Result<u64,Fault>{
+  let mut guard=self.state.lock().unwrap_or_else(|error|error.into_inner());
+  Self::check_guard(&guard,contract)?;Self::check_image(&guard,image)?;
+  if guard.revision!=revision||(!Arc::ptr_eq(&guard.state,original)&&guard.state.as_ref()!=original.as_ref()){
+   return Err(invalid("async Actor state/revision changed while waiting"));
+  }
+  let next_revision=revision.checked_add(revisions).ok_or_else(||invalid("async Actor revision exhausted"))?;
+  guard.revision=next_revision;
+  Ok(next_revision)
+ }
  /// Publish batched hot state and advance the logical revision by each completed batch.
  pub(crate) fn commit_async_state_only(
   &self,contract:&ActorTypeContract,image:&CodeImage,

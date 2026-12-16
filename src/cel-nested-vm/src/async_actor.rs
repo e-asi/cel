@@ -42,7 +42,7 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,send_leaves:Box<[Option<local_leaf::DirectSendLeaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>}
 impl Plan{
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -102,11 +102,15 @@ impl Plan{
    f.shape,celc_mir::sum_layout::ValueShape::I64|celc_mir::sum_layout::ValueShape::U64|celc_mir::sum_layout::ValueShape::Bool
   ));
   let leaves:Box<[Option<local_leaf::Leaf>]>=contract.handlers.iter().map(|h|handlers.get(&h.id).and_then(|exe|local_leaf::Leaf::prepare(exe,h,&contract))).collect();
-  let pure_jits:Box<[Option<owned_async::DirectPureJit>]>=contract.handlers.iter().enumerate().map(|(idx,h)|{
+  let send_leaves:Box<[Option<local_leaf::DirectSendLeaf>]>=contract.handlers.iter().enumerate().map(|(idx,h)|{
    if leaves[idx].is_some(){return None;}
+   handlers.get(&h.id).and_then(|exe|local_leaf::DirectSendLeaf::prepare(exe,h,&contract))
+  }).collect();
+  let pure_jits:Box<[Option<owned_async::DirectPureJit>]>=contract.handlers.iter().enumerate().map(|(idx,h)|{
+   if leaves[idx].is_some()||send_leaves[idx].is_some(){return None;}
    handlers.get(&h.id).and_then(|exe|exe.direct_pure_acyclic_jit(h.arguments.len(),h.output.is_some()))
   }).collect();
-  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,pure_jits})
+  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,send_leaves,pure_jits})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  #[inline]
@@ -118,6 +122,10 @@ impl Plan{
  #[inline]
  fn leaf(&self,id:u32)->Option<&local_leaf::Leaf>{
   self.handler_index(id).and_then(|index|self.leaves.get(index)?.as_ref())
+ }
+ #[inline]
+ fn send_leaf(&self,id:u32)->Option<&local_leaf::DirectSendLeaf>{
+  self.handler_index(id).and_then(|index|self.send_leaves.get(index)?.as_ref())
  }
  #[inline]
  fn pure_jit(&self,id:u32)->Option<&owned_async::DirectPureJit>{
@@ -283,17 +291,23 @@ struct HotState{
  values:Vec<Value>,
  previous:Option<Vec<Value>>,
  dirty:bool,
+ state_modified:bool,
 }
 impl HotState{
  fn new(revision:u64,original:Arc<WireValue>,values:Vec<Value>,dirty:bool)->Self{
-  Self{revision,deferred_revisions:0,original:Some(original),values,previous:None,dirty}
+  Self{revision,deferred_revisions:0,original:Some(original),values,previous:None,dirty,state_modified:dirty}
  }
  fn update(&mut self,values:Vec<Value>){
+  if !self.state_modified&&self.values==values{
+   self.dirty=true;
+   return;
+  }
   let previous=std::mem::replace(&mut self.values,values);
   // Preserve the last validated boundary until this slice's candidate is
   // checked. Moving the vector avoids cloning state fields or payloads.
   if self.deferred_revisions!=0&&!self.dirty{self.previous=Some(previous);}
   self.dirty=true;
+  self.state_modified=true;
  }
 }
 pub struct Actor{
@@ -366,6 +380,29 @@ impl Actor{
    hot.previous=None;
    self.hot_state=Some(hot);
    return;
+  }
+  if !barrier&&!runnable&&!hot.state_modified&&self.plan.hot_state_eligible&&keep_caches{
+   let revisions=hot.deferred_revisions+u64::from(hot.dirty);
+   if revisions!=0{
+    let original=hot.original.as_ref().expect("hot state original");
+    match self.store.commit_async_revision_unchanged(&self.plan.contract,&self.image,hot.revision,revisions,original){
+     Ok(next_revision)=>{
+      hot.revision=next_revision;
+      hot.deferred_revisions=0;
+      hot.dirty=false;
+      hot.previous=None;
+      self.hot_state=Some(hot);
+      return;
+     }
+     Err(error)=>{
+      self.last_failure=Some(Box::new(error.clone()));
+      if let Some(active)=self.current.as_mut().filter(|active|active.original.is_none()){
+       active.failure=Some(error);
+      }
+      return;
+     }
+    }
+   }
   }
   let retain=runnable&&self.plan.hot_state_eligible&&self.current.is_none()
    &&self.queued_upgrade.is_none()&&!self.closed&&!self.admission_closed;
@@ -987,7 +1024,7 @@ impl Actor{
    )?;
    if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
    if outcome.reply.is_none(){
-    hot.dirty=true;
+    hot.dirty=true;hot.state_modified=true;
     if self.plan.retain_scalar_state{
      self.validate_scalar_hot_values(&self.hot_state.as_ref().unwrap().values).ok()?;
     }
@@ -1093,7 +1130,7 @@ impl Actor{
    let done=pj.compiled.run_direct_flat_batch(
     &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),256,next_payload,recycle_payload,
    )?;
-   hot.dirty=true;
+   hot.dirty=true;hot.state_modified=true;
    if done.0>1{
     hot.deferred_revisions=hot.deferred_revisions.saturating_add(u64::from(done.0-1));
    }
@@ -1129,9 +1166,13 @@ impl Actor{
   handler_id:u32,
   arg:u64,
   budget:u32,
+  send_host:Option<&dyn owned_async::DirectSendHost>,
   reported_backend:&mut bool,
  )->Option<u64>{
-  let leaf=self.plan.leaf(handler_id)?;
+  let leaf=self.plan.leaf(handler_id);
+  let send_leaf=if leaf.is_none(){self.plan.send_leaf(handler_id)}else{None};
+  if leaf.is_none()&&send_leaf.is_none(){return None;}
+  if send_leaf.is_some()&&send_host.is_none(){return None;}
   if self.hot_state.is_none(){
    let signature=self.plan.signature(handler_id)?;
    if signature.arguments.len()!=1{return None;}
@@ -1144,7 +1185,11 @@ impl Actor{
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
-  let stats=leaf.run_u64(&self.image,self.hot_state.as_mut().unwrap(),arg,budget,self.options.as_ref())?;
+  let stats=if let Some(leaf)=leaf{
+   leaf.run_u64(&self.image,self.hot_state.as_mut().unwrap(),arg,budget,self.options.as_ref())?
+  }else{
+   send_leaf.unwrap().run_u64(self.hot_state.as_mut().unwrap(),arg,budget,self.options.as_ref(),send_host.unwrap())?
+  };
   self.last_stats=stats;
   if *reported_backend{
    if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
@@ -1167,9 +1212,13 @@ impl Actor{
   handler_id:u32,
   scalars:owned_async::InlineScalars,
   budget:u32,
+  send_host:Option<&dyn owned_async::DirectSendHost>,
   reported_backend:&mut bool,
  )->Option<u64>{
-  let leaf=self.plan.leaf(handler_id)?;
+  let leaf=self.plan.leaf(handler_id);
+  let send_leaf=if leaf.is_none(){self.plan.send_leaf(handler_id)}else{None};
+  if leaf.is_none()&&send_leaf.is_none(){return None;}
+  if send_leaf.is_some()&&send_host.is_none(){return None;}
   if self.hot_state.is_none(){
    let signature=self.plan.signature(handler_id)?;
    let expected_args=if scalars.is_record(){1}else{scalars.len()};
@@ -1183,7 +1232,11 @@ impl Actor{
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
-  let stats=leaf.run_scalars(self.hot_state.as_mut().unwrap(),scalars,budget,self.options.as_ref())?;
+  let stats=if let Some(leaf)=leaf{
+   leaf.run_scalars(self.hot_state.as_mut().unwrap(),scalars,budget,self.options.as_ref())?
+  }else{
+   send_leaf.unwrap().run_scalars(self.hot_state.as_mut().unwrap(),scalars,budget,self.options.as_ref(),send_host.unwrap())?
+  };
   self.last_stats=stats;
   if *reported_backend{
    if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
@@ -1511,7 +1564,7 @@ impl Actor{
      let handler_id=queued.call.handler_id;
      let args=queued.direct_args.as_ref().map_or(queued.call.arguments.as_slice(),|a|a.as_slice());
      let outcome=if let Some(hot)=self.hot_state.as_mut(){
-      leaf.eval(&self.image,&mut hot.values,args,budget,&queued.options).inspect(|_res|{hot.dirty=true;})
+      leaf.eval(&self.image,&mut hot.values,args,budget,&queued.options).inspect(|_res|{hot.dirty=true;hot.state_modified=true;})
      }else{
       self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|
        leaf.eval(&self.image,state,args,budget,&queued.options))
@@ -1678,7 +1731,7 @@ impl Actor{
          self.last_stats=stats;
          self.record_unreported_stats();
          let hot=self.hot_state.as_deref_mut().unwrap();
-         hot.dirty=true;
+         hot.dirty=true;hot.state_modified=true;
          return Ok(SyncLocalOutcome::Completed(Ok(ret)));
         }
         owned_async::Poll::Failed(error)=>{
@@ -1801,7 +1854,7 @@ impl Actor{
        if has_output&&state_len==0&&values.len()==1{
         if let Some(hot)=self.hot_state.as_deref_mut(){
          if hot.deferred_revisions!=0&&!hot.dirty{hot.previous=Some(Vec::new());}
-         hot.dirty=true;
+         hot.dirty=true;hot.state_modified=true;
         }
         return Ok(SyncLocalOutcome::Completed(Ok(values.into_iter().next())));
        }
@@ -1822,7 +1875,7 @@ impl Actor{
           }else{
            hot.values[0]=st;
           }
-          hot.dirty=true;
+          hot.dirty=true;hot.state_modified=true;
           return Ok(SyncLocalOutcome::Completed(Ok(ret)));
          }
         }

@@ -5,7 +5,7 @@ use super::*;
 use celc_async_mir::owned::SegmentExit;
 use celc_mir::{
     nested::{Binary, Exit, Function, Op, Unary},
-    sum_layout::ValueShape,
+    sum_layout::{SumVariant, ValueShape},
 };
 
 const MAX_REGISTERS: usize = 32;
@@ -19,14 +19,14 @@ fn acyclic(edges: impl Iterator<Item = [Option<usize>; 2]>) -> bool {
             edges
                 .into_iter()
                 .flatten()
-                .fold(0u16, |mask, target| mask | (1 << target))
+                .fold(0u32, |mask, target| mask | (1u32 << target))
         })
         .collect();
-    let mut finished = 0u16;
+    let mut finished = 0u32;
     for _ in &pending {
         let ready = pending.iter().enumerate().fold(0, |ready, (index, edges)| {
             if edges & !finished == 0 {
-                ready | (1 << index)
+                ready | (1u32 << index)
             } else {
                 ready
             }
@@ -477,6 +477,7 @@ impl Leaf {
         }
         let (_, stats) = self.eval(image, &mut hot.values, args, budget, options)?;
         hot.dirty = true;
+        hot.state_modified = true;
         Some(stats)
     }
 
@@ -498,11 +499,14 @@ impl Leaf {
             }
             update.apply_u64(&mut hot.values, arg)?;
             hot.dirty = true;
+            hot.state_modified = true;
+        hot.state_modified = true;
             return Some(*stats);
         }
         let args = [Value::U64(arg)];
         let (_, stats) = self.eval(image, &mut hot.values, &args, budget, options)?;
         hot.dirty = true;
+        hot.state_modified = true;
         Some(stats)
     }
 
@@ -525,6 +529,9 @@ impl Leaf {
                 }
                 update.apply_u64(&mut hot.values, arg)?;
                 hot.dirty = true;
+                hot.state_modified = true;
+            hot.state_modified = true;
+        hot.state_modified = true;
                 Some(*stats)
             }
             Code::StraightLine(code) => {
@@ -536,6 +543,9 @@ impl Leaf {
                     *slot = register.kind.value(regs[register.index]);
                 }
                 hot.dirty = true;
+                hot.state_modified = true;
+            hot.state_modified = true;
+        hot.state_modified = true;
                 Some(code.stats)
             }
             Code::ControlFlow(_) => None,
@@ -890,6 +900,739 @@ mod tests {
             expected[field] = Value::U64(result);
             assert_eq!(hot.values, expected);
             assert!(hot.dirty);
+        }
+    }
+}
+
+
+const MAX_SEND_REGS: usize = 48;
+const MAX_SEND_BLOCKS: usize = 32;
+const MAX_SEND_OPS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    ActorRef,
+    OptionActorRef,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendStateSlot {
+    Scalar(Kind, usize),
+    Ref(RefKind, usize),
+}
+
+#[derive(Clone, Copy)]
+enum SendRegClass {
+    Scalar(Kind),
+    Ref(RefKind),
+    ReturnRecord,
+}
+
+fn is_actor_ref_shape(shape: &ValueShape) -> bool {
+    matches!(
+        shape,
+        ValueShape::Struct { fields, .. }
+            if fields.len() == 2
+                && matches!(fields[0].1, ValueShape::U64)
+                && matches!(fields[1].1, ValueShape::U64)
+    )
+}
+
+fn ref_kind_of(shape: &ValueShape) -> Option<RefKind> {
+    if is_actor_ref_shape(shape) {
+        Some(RefKind::ActorRef)
+    } else if let ValueShape::Option(inner) = shape {
+        is_actor_ref_shape(inner).then_some(RefKind::OptionActorRef)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn extract_actor_ref_val(value: &Value) -> Option<(u64, u64)> {
+    let Value::Record(fields) = value else {
+        return None;
+    };
+    let [Value::U64(domain), Value::U64(slot)] = fields.as_slice() else {
+        return None;
+    };
+    Some((*domain, *slot))
+}
+
+#[inline]
+fn load_ref_state(kind: RefKind, value: &Value) -> Option<Option<(u64, u64)>> {
+    match kind {
+        RefKind::ActorRef => extract_actor_ref_val(value).map(Some),
+        RefKind::OptionActorRef => match value {
+            Value::None => Some(None),
+            Value::Some(inner) => extract_actor_ref_val(inner).map(Some),
+            _ => None,
+        },
+    }
+}
+
+#[inline]
+fn kind_inline_tag(kind: Kind) -> u32 {
+    match kind {
+        Kind::Unsigned => owned_async::InlineScalars::TAG_U64,
+        Kind::Signed => owned_async::InlineScalars::TAG_I64,
+        Kind::Bool => owned_async::InlineScalars::TAG_BOOL,
+    }
+}
+
+enum SendStep {
+    Const(usize, u64),
+    Copy(usize, usize),
+    CopyRef(usize, usize),
+    Add(usize, usize, usize),
+    Sub(usize, usize, usize),
+    Binary(usize, Kind, Binary, usize, usize),
+    Equal(usize, usize, usize),
+    Neg(usize, usize),
+    Not(usize, usize),
+    BitNot(usize, usize),
+    TestSome(usize, usize),
+    TestNone(usize, usize),
+    ExtractSome(usize, usize),
+    Phi(usize, Box<[(usize, usize)]>),
+    PhiRef(usize, Box<[(usize, usize)]>),
+    DirectSend {
+        callee: Box<str>,
+        target: usize,
+        arg_regs: [usize; 4],
+        arg_meta: u32,
+        arg_len: u8,
+    },
+}
+
+enum SendExit {
+    Jump(usize),
+    Branch { cond: usize, yes: usize, no: usize },
+    Return(Box<[(usize, Kind, usize)]>),
+    Trap,
+}
+
+struct SendBlock {
+    steps: Box<[SendStep]>,
+    exit: SendExit,
+}
+
+/// Bounded acyclic fire-and-forget handler that reads scalar and pass-through
+/// `ActorRef`/`Option<ActorRef>` state and may emit scalar `DirectSend` calls
+/// without allocating a VM `Frame`, cloning `ActorRef` state, or building a
+/// return `Value::Record`.
+pub(super) struct DirectSendLeaf {
+    state_slots: Box<[SendStateSlot]>,
+    arg_regs: Box<[Register]>,
+    blocks: Box<[SendBlock]>,
+    min_fuel: u64,
+}
+
+impl DirectSendLeaf {
+    pub(super) fn prepare(
+        executable: &Arc<owned_async::Executable>,
+        handler: &HandlerContract,
+        contract: &ActorTypeContract,
+    ) -> Option<Self> {
+        if handler.output.is_some()
+            || executable.native_enabled()
+            || handler.arguments.is_empty()
+            || handler.arguments.len() > 4
+        {
+            return None;
+        }
+        let segments = executable.program().entry().segments();
+        let [segment] = segments else {
+            return None;
+        };
+        if !matches!(segment.exit, SegmentExit::Complete) {
+            return None;
+        }
+        let f = &segment.function;
+        let state_len = contract.state.len();
+        if f.parameters.len() != state_len + handler.arguments.len()
+            || f.kinds.len() > MAX_SEND_REGS
+            || f.blocks.len() > MAX_SEND_BLOCKS
+        {
+            return None;
+        }
+        let total_ops: usize = f.blocks.iter().map(|b| b.operations.len()).sum();
+        if total_ops > MAX_SEND_OPS {
+            return None;
+        }
+        if !acyclic(f.blocks.iter().map(|b| match &b.exit {
+            Some(Exit::Jump(t)) => [Some(t.0), None],
+            Some(Exit::Branch { yes, no, .. }) => [Some(yes.0), Some(no.0)],
+            _ => [None, None],
+        })) {
+            return None;
+        }
+
+        // Identify state slots (scalar or ActorRef / Option<ActorRef>).
+        let mut state_slots = Vec::with_capacity(state_len);
+        for (i, field) in contract.state.iter().enumerate() {
+            let reg = f.parameters[i].0;
+            if let Some(kind) = Kind::from_shape(&field.shape) {
+                state_slots.push(SendStateSlot::Scalar(kind, reg));
+            } else if let Some(rk) = ref_kind_of(&field.shape) {
+                state_slots.push(SendStateSlot::Ref(rk, reg));
+            } else {
+                return None;
+            }
+        }
+        // Arguments must all be scalars.
+        let mut arg_regs = Vec::with_capacity(handler.arguments.len());
+        for (j, arg) in handler.arguments.iter().enumerate() {
+            let kind = Kind::from_shape(&arg.shape)?;
+            arg_regs.push(Register {
+                index: f.parameters[state_len + j].0,
+                kind,
+            });
+        }
+
+        // Collect return-record registers so only those may have composite state-tuple shapes.
+        let mut ret_records = std::collections::HashMap::<usize, &[celc_mir::nested::Reg]>::new();
+        for b in &f.blocks {
+            if let Some(Exit::Return(ret_reg)) = b.exit {
+                let mut found = false;
+                for op in &b.operations {
+                    if let Op::Record { dest, fields } = op {
+                        if *dest == ret_reg {
+                            ret_records.insert(dest.0, fields.as_slice());
+                            found = true;
+                        }
+                    }
+                }
+                if !found {
+                    return None;
+                }
+            }
+        }
+        if ret_records.is_empty() {
+            return None;
+        }
+
+        // Classify every register.
+        let mut classes = Vec::with_capacity(f.kinds.len());
+        for (idx, shape) in f.kinds.iter().enumerate() {
+            if ret_records.contains_key(&idx) {
+                classes.push(SendRegClass::ReturnRecord);
+            } else if let Some(kind) = Kind::from_shape(shape) {
+                classes.push(SendRegClass::Scalar(kind));
+            } else if let Some(rk) = ref_kind_of(shape) {
+                classes.push(SendRegClass::Ref(rk));
+            } else {
+                return None;
+            }
+        }
+
+        // Track pass-through provenance for Ref state fields (in topological/iterative pass).
+        let mut ref_origin = [None::<usize>; MAX_SEND_REGS];
+        for (i, slot) in state_slots.iter().enumerate() {
+            if let SendStateSlot::Ref(_, reg) = *slot {
+                ref_origin[reg] = Some(i);
+            }
+        }
+        for _ in 0..f.blocks.len().max(1) {
+            let mut changed = false;
+            for b in &f.blocks {
+                for op in &b.operations {
+                    match op {
+                        Op::Clone { dest, source } => {
+                            if let Some(orig) = ref_origin[source.0] {
+                                if ref_origin[dest.0] != Some(orig) {
+                                    ref_origin[dest.0] = Some(orig);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Op::Phi { dest, sources } => {
+                            if matches!(classes[dest.0], SendRegClass::Ref(_)) {
+                                let first = sources.first().and_then(|(_, r)| ref_origin[r.0]);
+                                if let Some(orig) = first {
+                                    if sources.iter().all(|(_, r)| ref_origin[r.0] == Some(orig))
+                                        && ref_origin[dest.0] != Some(orig)
+                                    {
+                                        ref_origin[dest.0] = Some(orig);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Verify no faulting op can execute after any DirectSend (so fallback is atomic).
+        let mut block_has_send = vec![false; f.blocks.len()];
+        let mut block_has_fault_op = vec![false; f.blocks.len()];
+        let is_faulting = |op: &Op| -> bool {
+            matches!(
+                op,
+                Op::Binary {
+                    op: Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide | Binary::Remainder,
+                    ..
+                } | Op::Unary { op: Unary::Neg, .. }
+                    | Op::Extract { .. }
+            )
+        };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let mut seen_send = false;
+            for op in &b.operations {
+                if is_faulting(op) {
+                    if seen_send {
+                        return None;
+                    }
+                    block_has_fault_op[bi] = true;
+                }
+                if matches!(op, Op::CallUnit { name, .. } if celc_async_mir::owned::is_direct_send(name)) {
+                    seen_send = true;
+                    block_has_send[bi] = true;
+                }
+            }
+        }
+        // Propagate "after send" across CFG edges; reject if any reachable successor has a faulting op or another send.
+        let mut after_send = vec![false; f.blocks.len()];
+        for _ in 0..f.blocks.len() {
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if block_has_send[bi] || after_send[bi] {
+                    let targets = match &b.exit {
+                        Some(Exit::Jump(t)) => [Some(t.0), None],
+                        Some(Exit::Branch { yes, no, .. }) => [Some(yes.0), Some(no.0)],
+                        _ => [None, None],
+                    };
+                    for t in targets.into_iter().flatten() {
+                        if block_has_fault_op[t] || block_has_send[t] {
+                            return None;
+                        }
+                        after_send[t] = true;
+                    }
+                }
+            }
+        }
+
+        let mut compiled_blocks = Vec::with_capacity(f.blocks.len());
+        let mut saw_any_send = false;
+        for b in &f.blocks {
+            let mut steps = Vec::with_capacity(b.operations.len());
+            for op in &b.operations {
+                match op {
+                    Op::Record { dest, .. } if ret_records.contains_key(&dest.0) => {}
+                    Op::Const { dest, value } => {
+                        let SendRegClass::Scalar(kind) = classes[dest.0] else {
+                            return None;
+                        };
+                        let bits = kind.bits(value)?;
+                        steps.push(SendStep::Const(dest.0, bits));
+                    }
+                    Op::Clone { dest, source } => match (classes[dest.0], classes[source.0]) {
+                        (SendRegClass::Scalar(_), SendRegClass::Scalar(_)) => {
+                            steps.push(SendStep::Copy(dest.0, source.0));
+                        }
+                        (SendRegClass::Ref(_), SendRegClass::Ref(_)) => {
+                            steps.push(SendStep::CopyRef(dest.0, source.0));
+                        }
+                        _ => return None,
+                    },
+                    Op::Binary { dest, op, left, right } => {
+                        let SendRegClass::Scalar(kind) = classes[left.0] else {
+                            return None;
+                        };
+                        let SendRegClass::Scalar(_) = classes[dest.0] else {
+                            return None;
+                        };
+                        match (kind, op) {
+                            (Kind::Unsigned, Binary::Add) => steps.push(SendStep::Add(dest.0, left.0, right.0)),
+                            (Kind::Unsigned, Binary::Subtract) => steps.push(SendStep::Sub(dest.0, left.0, right.0)),
+                            _ => steps.push(SendStep::Binary(dest.0, kind, *op, left.0, right.0)),
+                        }
+                    }
+                    Op::Equal { dest, left, right } => {
+                        let (SendRegClass::Scalar(_), SendRegClass::Scalar(_), SendRegClass::Scalar(_)) =
+                            (classes[dest.0], classes[left.0], classes[right.0])
+                        else {
+                            return None;
+                        };
+                        steps.push(SendStep::Equal(dest.0, left.0, right.0));
+                    }
+                    Op::Unary { dest, op, value } => {
+                        let (SendRegClass::Scalar(_), SendRegClass::Scalar(_)) =
+                            (classes[dest.0], classes[value.0])
+                        else {
+                            return None;
+                        };
+                        match op {
+                            Unary::Neg => steps.push(SendStep::Neg(dest.0, value.0)),
+                            Unary::Not => steps.push(SendStep::Not(dest.0, value.0)),
+                            Unary::BitNot => steps.push(SendStep::BitNot(dest.0, value.0)),
+                            Unary::IntCast => return None,
+                        }
+                    }
+                    Op::Test { dest, source, variant } => {
+                        let (SendRegClass::Scalar(Kind::Bool), SendRegClass::Ref(RefKind::OptionActorRef)) =
+                            (classes[dest.0], classes[source.0])
+                        else {
+                            return None;
+                        };
+                        match variant {
+                            SumVariant::Some => steps.push(SendStep::TestSome(dest.0, source.0)),
+                            SumVariant::None => steps.push(SendStep::TestNone(dest.0, source.0)),
+                            _ => return None,
+                        }
+                    }
+                    Op::Extract { dest, source, variant: SumVariant::Some } => {
+                        let (SendRegClass::Ref(RefKind::ActorRef), SendRegClass::Ref(RefKind::OptionActorRef)) =
+                            (classes[dest.0], classes[source.0])
+                        else {
+                            return None;
+                        };
+                        steps.push(SendStep::ExtractSome(dest.0, source.0));
+                    }
+                    Op::Phi { dest, sources } => {
+                        let pairs: Box<[(usize, usize)]> =
+                            sources.iter().map(|(blk, reg)| (blk.0, reg.0)).collect();
+                        match classes[dest.0] {
+                            SendRegClass::Scalar(_) => steps.push(SendStep::Phi(dest.0, pairs)),
+                            SendRegClass::Ref(_) => steps.push(SendStep::PhiRef(dest.0, pairs)),
+                            SendRegClass::ReturnRecord => return None,
+                        }
+                    }
+                    Op::CallUnit { name, args } if celc_async_mir::owned::is_direct_send(name) => {
+                        if args.len() < 2 || args.len() > 5 {
+                            return None;
+                        }
+                        if !matches!(classes[args[0].0], SendRegClass::Ref(RefKind::ActorRef)) {
+                            return None;
+                        }
+                        let payload = &args[1..];
+                        let mut arg_regs = [0usize; 4];
+                        let mut arg_meta = payload.len() as u32;
+                        for (k, r) in payload.iter().enumerate() {
+                            let SendRegClass::Scalar(kind) = classes[r.0] else {
+                                return None;
+                            };
+                            arg_regs[k] = r.0;
+                            arg_meta |= kind_inline_tag(kind) << (4 + k * 2);
+                        }
+                        saw_any_send = true;
+                        steps.push(SendStep::DirectSend {
+                            callee: name.as_str().into(),
+                            target: args[0].0,
+                            arg_regs,
+                            arg_meta,
+                            arg_len: payload.len() as u8,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+            let exit = match &b.exit {
+                Some(Exit::Jump(t)) => SendExit::Jump(t.0),
+                Some(Exit::Branch { condition, yes, no }) => {
+                    if !matches!(classes[condition.0], SendRegClass::Scalar(Kind::Bool)) {
+                        return None;
+                    }
+                    SendExit::Branch {
+                        cond: condition.0,
+                        yes: yes.0,
+                        no: no.0,
+                    }
+                }
+                Some(Exit::Return(ret_reg)) => {
+                    let fields = ret_records.get(&ret_reg.0)?;
+                    if fields.len() != state_len {
+                        return None;
+                    }
+                    let mut out_scalars = Vec::new();
+                    for (i, slot) in state_slots.iter().enumerate() {
+                        let out_reg = fields[i].0;
+                        match *slot {
+                            SendStateSlot::Scalar(kind, _) => {
+                                if !matches!(classes[out_reg], SendRegClass::Scalar(_)) {
+                                    return None;
+                                }
+                                out_scalars.push((i, kind, out_reg));
+                            }
+                            SendStateSlot::Ref(_, _) => {
+                                if ref_origin[out_reg] != Some(i) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    SendExit::Return(out_scalars.into_boxed_slice())
+                }
+                Some(Exit::Trap) => SendExit::Trap,
+                _ => return None,
+            };
+            compiled_blocks.push(SendBlock {
+                steps: steps.into_boxed_slice(),
+                exit,
+            });
+        }
+        if !saw_any_send {
+            return None;
+        }
+        Some(Self {
+            state_slots: state_slots.into_boxed_slice(),
+            arg_regs: arg_regs.into_boxed_slice(),
+            blocks: compiled_blocks.into_boxed_slice(),
+            min_fuel: (total_ops as u64) + 2,
+        })
+    }
+
+    #[inline]
+    pub(super) fn run_u64(
+        &self,
+        hot: &mut HotState,
+        arg: u64,
+        budget: u32,
+        options: &owned_async::Options,
+        send_host: &dyn owned_async::DirectSendHost,
+    ) -> Option<crate::eval::Stats> {
+        if self.arg_regs.len() != 1
+            || self.arg_regs[0].kind != Kind::Unsigned
+            || options.cancel.is_some()
+            || options.deadline.is_some()
+            || options.shared.is_some()
+            || u64::from(budget) < self.min_fuel
+        {
+            return None;
+        }
+        let mut regs = [0u64; MAX_SEND_REGS];
+        regs[self.arg_regs[0].index] = arg;
+        self.exec(hot, &mut regs, budget, options, send_host)
+    }
+
+    #[inline]
+    pub(super) fn run_scalars(
+        &self,
+        hot: &mut HotState,
+        scalars: owned_async::InlineScalars,
+        budget: u32,
+        options: &owned_async::Options,
+        send_host: &dyn owned_async::DirectSendHost,
+    ) -> Option<crate::eval::Stats> {
+        if scalars.is_record()
+            || scalars.len() != self.arg_regs.len()
+            || options.cancel.is_some()
+            || options.deadline.is_some()
+            || options.shared.is_some()
+            || u64::from(budget) < self.min_fuel
+        {
+            return None;
+        }
+        let mut regs = [0u64; MAX_SEND_REGS];
+        for (i, reg) in self.arg_regs.iter().enumerate() {
+            if !reg.kind.matches_tag(scalars.tag_at(i)) {
+                return None;
+            }
+            regs[reg.index] = scalars.values[i];
+        }
+        self.exec(hot, &mut regs, budget, options, send_host)
+    }
+
+    #[inline]
+    fn exec(
+        &self,
+        hot: &mut HotState,
+        regs: &mut [u64; MAX_SEND_REGS],
+        budget: u32,
+        options: &owned_async::Options,
+        send_host: &dyn owned_async::DirectSendHost,
+    ) -> Option<crate::eval::Stats> {
+        if hot.values.len() != self.state_slots.len() {
+            return None;
+        }
+        let mut refs = [None::<(u64, u64)>; MAX_SEND_REGS];
+        for (i, slot) in self.state_slots.iter().enumerate() {
+            match *slot {
+                SendStateSlot::Scalar(kind, reg) => {
+                    regs[reg] = kind.bits(&hot.values[i])?;
+                }
+                SendStateSlot::Ref(rk, reg) => {
+                    refs[reg] = load_ref_state(rk, &hot.values[i])?;
+                }
+            }
+        }
+        let mut block = 0usize;
+        let mut prev = usize::MAX;
+        let mut fuel = 1u64;
+        loop {
+            let b = &self.blocks[block];
+            for step in &b.steps {
+                fuel += 1;
+                match step {
+                    SendStep::Const(d, v) => regs[*d] = *v,
+                    SendStep::Copy(d, s) => regs[*d] = regs[*s],
+                    SendStep::CopyRef(d, s) => refs[*d] = refs[*s],
+                    SendStep::Add(d, l, r) => regs[*d] = regs[*l].checked_add(regs[*r])?,
+                    SendStep::Sub(d, l, r) => regs[*d] = regs[*l].checked_sub(regs[*r])?,
+                    SendStep::Binary(d, kind, op, l, r) => {
+                        let (a, b) = (regs[*l], regs[*r]);
+                        regs[*d] = match *kind {
+                            Kind::Signed => crate::checked_integer_binary!(*op, a as i64, b as i64, |n| n as u64, u64::from)?,
+                            Kind::Unsigned => crate::checked_integer_binary!(*op, a, b, |n| n, u64::from)?,
+                            Kind::Bool if *op == Binary::NotEqual => u64::from(a != b),
+                            Kind::Bool => return None,
+                        };
+                    }
+                    SendStep::Equal(d, l, r) => regs[*d] = u64::from(regs[*l] == regs[*r]),
+                    SendStep::Neg(d, v) => regs[*d] = (regs[*v] as i64).checked_neg()? as u64,
+                    SendStep::Not(d, v) => regs[*d] = u64::from(regs[*v] == 0),
+                    SendStep::BitNot(d, v) => regs[*d] = !regs[*v],
+                    SendStep::TestSome(d, s) => regs[*d] = u64::from(refs[*s].is_some()),
+                    SendStep::TestNone(d, s) => regs[*d] = u64::from(refs[*s].is_none()),
+                    SendStep::ExtractSome(d, s) => {
+                        let r = refs[*s]?;
+                        refs[*d] = Some(r);
+                    }
+                    SendStep::Phi(d, sources) => {
+                        let (_, src) = sources.iter().find(|(blk, _)| *blk == prev)?;
+                        regs[*d] = regs[*src];
+                    }
+                    SendStep::PhiRef(d, sources) => {
+                        let (_, src) = sources.iter().find(|(blk, _)| *blk == prev)?;
+                        refs[*d] = refs[*src];
+                    }
+                    SendStep::DirectSend { callee, target, arg_regs, arg_meta, arg_len } => {
+                        let (domain, slot) = refs[*target]?;
+                        let mut values = [0u64; 4];
+                        let n = usize::from(*arg_len);
+                        for k in 0..n {
+                            values[k] = regs[arg_regs[k]];
+                        }
+                        let scalars = owned_async::InlineScalars {
+                            meta: *arg_meta,
+                            values,
+                        };
+                        match send_host.send_inline_scalars(callee, domain, slot, scalars, options) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                send_host
+                                    .send_inline(callee, domain, slot, scalars.into_direct_args(), options)
+                                    .ok()?;
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                }
+            }
+            if fuel > u64::from(budget) {
+                // Only safe to bail if we didn't send, which is guaranteed by budget >= MAX_SEND_OPS
+                // check below; if budget was tiny, bail before send above.
+                return None;
+            }
+            match &b.exit {
+                SendExit::Jump(t) => {
+                    prev = block;
+                    block = *t;
+                }
+                SendExit::Branch { cond, yes, no } => {
+                    prev = block;
+                    block = if regs[*cond] != 0 { *yes } else { *no };
+                }
+                SendExit::Trap => return None,
+                SendExit::Return(out_scalars) => {
+                    let mut modified = false;
+                    for &(field_idx, kind, out_reg) in out_scalars.iter() {
+                        let new_bits = regs[out_reg];
+                        if kind.bits(&hot.values[field_idx]) != Some(new_bits) {
+                            hot.values[field_idx] = kind.value(new_bits);
+                            modified = true;
+                        }
+                    }
+                    hot.dirty = true;
+                    if modified {
+                        hot.state_modified = true;
+                    }
+                    return Some(crate::eval::Stats {
+                        fuel_used: fuel,
+                        max_depth: 1,
+                        backend: "actor-send-leaf",
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_send_leaf_tests {
+    use super::*;
+
+    #[test]
+    fn direct_send_leaf_matches_ring_and_mesh_handlers() {
+        let src = r#"
+actor RingLatch {
+    state { done: u64 = 0; }
+    on Mark(v: u64) { state.done = 1; }
+}
+actor RingNode {
+    state {
+        next: Option<ActorRef<RingNode>> = None;
+        latch: Option<ActorRef<RingLatch>> = None;
+    }
+    on Token(hops: u64) {
+        if hops == 0 -> begin
+            case state.latch of
+                Some(l) -> begin send(l, RingLatch::Mark(0)); end;
+                None -> begin end
+            end
+        end; _ -> begin
+            case state.next of
+                Some(n) -> begin send(n, RingNode::Token(hops - 1)); end;
+                None -> begin end
+            end
+        end end
+    }
+}
+actor MeshLatch {
+    state { sum: u64 = 0; }
+    on Done(v: u64) { state.sum += v; }
+}
+actor MeshNode {
+    state {
+        sum: u64 = 0;
+        count: u64 = 0;
+        expected: u64 = 0;
+        latch: Option<ActorRef<MeshLatch>> = None;
+    }
+    on Msg(v: u64) {
+        state.sum += v;
+        state.count += 1;
+        if state.count == state.expected -> begin
+            case state.latch of
+                Some(l) -> begin send(l, MeshLatch::Done(state.sum)); end;
+                None -> begin end
+            end
+        end end
+    }
+}
+"#;
+        let program = celc_parser::parse(src).expect("parse");
+        let prepared = celc_actor::local_actor::prepare(&program).expect("prepare");
+        let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+        let catalog = crate::local_actor::Catalog::compile(&prepared, image).expect("compile catalog");
+        let ring_plan = &catalog.plans()["RingNode"];
+        let token_id = ring_plan.contract().handlers.iter().find(|h| h.name == "Token").unwrap().id;
+        if ring_plan.send_leaf(token_id).is_none() {
+            let exe = ring_plan.handlers.get(&token_id).unwrap();
+            let segs = exe.program().entry().segments();
+            panic!("RingNode::Token did NOT match DirectSendLeaf! segs={} kinds={:?} blocks={:?}", segs.len(), &segs[0].function.kinds, &segs[0].function.blocks);
+        }
+        let mesh_plan = &catalog.plans()["MeshNode"];
+        let msg_id = mesh_plan.contract().handlers.iter().find(|h| h.name == "Msg").unwrap().id;
+        if mesh_plan.send_leaf(msg_id).is_none() {
+            let exe = mesh_plan.handlers.get(&msg_id).unwrap();
+            let segs = exe.program().entry().segments();
+            panic!("MeshNode::Msg did NOT match DirectSendLeaf! segs={} kinds={:?} blocks={:?}", segs.len(), &segs[0].function.kinds, &segs[0].function.blocks);
         }
     }
 }
