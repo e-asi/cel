@@ -164,8 +164,8 @@ test_lc07_optional_chain_and_checked_cast(): bool ->
 
 test_lc08_named_and_default_params(): bool ->
     r1 = configure_conn(1),
-    r2 = configure_conn(2, timeout: 9),
-    r3 = configure_conn(timeout: 7, port: 9000, host: 3),
+    r2 = configure_conn(2, timeout => 9),
+    r3 = configure_conn(timeout => 7, port => 9000, host => 3),
     r1 == 180805 andalso r2 == 280809 andalso r3 == 390007.
 
 test_lc14_defer_and_lc13_call_error(): bool ->
