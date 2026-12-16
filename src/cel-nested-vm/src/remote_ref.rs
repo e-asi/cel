@@ -163,6 +163,7 @@ impl State{
    Err((fault,effect,_))=>{effect.fail(fault);drop(receipt);},
   }
   // Dispatch starts only after the Ref result was committed to the VM.
+  self.request_starts.insert((job.caller,selected),Arc::clone(&start));
   self.requests.push(Request{caller:job.caller,reference:selected,actor:contract.actor_type_id,handler,
    work:Work::Remote{binding,plan:Arc::clone(plan),payload:Some(payload),pending:None,options},_permit:job.permit,bytes:Some(bytes),start});Ok(())
  }

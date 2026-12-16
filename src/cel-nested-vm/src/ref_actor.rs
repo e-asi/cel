@@ -103,7 +103,7 @@ struct Request { caller:u64,reference:Reference,actor:u128,handler:u32,work:Work
 impl Drop for Request{fn drop(&mut self){if let Work::Local(Some(call))=&self.work{call.cancel();}}}
 struct Receive { caller:u64,reference:Reference,actor:u128,handler:u32,at:Option<Instant>,effect:Effect,permit:Permit,unwrap:bool }
 struct Select{caller:u64,keys:Vec<Reference>,at:Option<Instant>,shutdown:bool,effect:Effect,permit:Permit}
-pub(super) struct State { scoped:HashMap<(u64,Reference),Weak<AtomicBool>>,selects:Vec<Select>,capacity:usize,inboxes:HashMap<u64,Inbox>,requests:Vec<Request>,receives:Vec<Receive>,bytes:Arc<AtomicUsize>,remote:Option<rpc::Handle>,node_control:Option<cel_distributed::rpc_node::NodeControl>,imports:BTreeMap<u64,rpc::Binding>,next_import:u64,lookups:Vec<remote::Lookup>,control_ops:Vec<remote::PendingControl>,watches:watch::State,links:links::State }
+pub(super) struct State { scoped:HashMap<(u64,Reference),Weak<AtomicBool>>,selects:Vec<Select>,capacity:usize,inboxes:HashMap<u64,Inbox>,requests:Vec<Request>,request_starts:HashMap<(u64,Reference),Arc<AtomicU8>>,receives:Vec<Receive>,bytes:Arc<AtomicUsize>,remote:Option<rpc::Handle>,node_control:Option<cel_distributed::rpc_node::NodeControl>,imports:BTreeMap<u64,rpc::Binding>,next_import:u64,lookups:Vec<remote::Lookup>,control_ops:Vec<remote::PendingControl>,watches:watch::State,links:links::State }
 fn reference(value:&Value)->Result<Reference,Fault>{
  let Value::Record(parts)=value else{return Err(invalid("Ref carrier is missing"));};
  let [Value::U64(a),Value::U64(b),Value::U64(serial)]=parts.as_slice() else{return Err(invalid("invalid Ref carrier"));};
@@ -112,7 +112,7 @@ fn reference(value:&Value)->Result<Reference,Fault>{
 fn value(reference:Reference)->Value{Value::Record(reference.parts().into_iter().map(Value::U64).collect())}
 fn ok(payload:Value)->Value{Value::Ok(Box::new(Value::Some(Box::new(payload))))}
 impl State{
- pub(super) fn new(capacity:usize,remote:Option<rpc::Handle>)->Self{Self{scoped:HashMap::new(),selects:Vec::new(),capacity,inboxes:HashMap::new(),requests:vec![],receives:vec![],bytes:Arc::new(AtomicUsize::new(0)),remote,node_control:None,imports:BTreeMap::new(),next_import:1,lookups:vec![],control_ops:vec![],watches:watch::State::default(),links:links::State::default()}}
+ pub(super) fn new(capacity:usize,remote:Option<rpc::Handle>)->Self{Self{scoped:HashMap::new(),selects:Vec::new(),capacity,inboxes:HashMap::new(),requests:vec![],request_starts:HashMap::new(),receives:vec![],bytes:Arc::new(AtomicUsize::new(0)),remote,node_control:None,imports:BTreeMap::new(),next_import:1,lookups:vec![],control_ops:vec![],watches:watch::State::default(),links:links::State::default()}}
  pub(super) fn set_node_control(&mut self,control:cel_distributed::rpc_node::NodeControl){self.node_control=Some(control);}
  pub(super) fn has_waiters(&self)->bool{!self.receives.is_empty()||!self.selects.is_empty()}
  pub(super) fn attach_node(&mut self,node:rpc::Handle,root:Option<Arc<crate::scheduled_actor::ScheduledActor>>)->Result<(),Fault>{
@@ -161,7 +161,7 @@ impl State{
   if operation.kind==Kind::CancelRequest{
    let selected=match reference(&job.effect.request().arguments[0]){Ok(key)=>key,Err(fault)=>return fail(fault,job)};
    self.scoped.remove(&(job.caller,selected));let mut changed=false;
-   for request in self.requests.iter().filter(|request|request.caller==job.caller&&request.reference==selected){changed|=request.start.swap(2,Ordering::AcqRel)!=2;}
+   if let Some(start)=self.request_starts.get(&(job.caller,selected)){changed|=start.swap(2,Ordering::AcqRel)!=2;}
    if let Some(inbox)=self.inboxes.get(&job.caller){while let Ok(Some(claim))=inbox.queue.try_claim(selected){drop(claim.commit());changed=true;}}
    result(job.effect,Some(Value::Bool(changed)),job.permit,ready);return Ok(());
   }
@@ -212,13 +212,14 @@ impl State{
    Ok(reply)=>ready.push_back(Ready{reply:Some(reply),_permit:job.permit.clone(),receipt:None,reference:None,start:Some(receipt),watch:None,link_exit:None}),
    Err((fault,effect,_))=>{effect.fail(fault);drop(receipt);},
   }
+  self.request_starts.insert((job.caller,selected),Arc::clone(&start));
   self.requests.push(Request{caller:job.caller,reference:selected,actor,handler,work:Work::Local(Some(call)),_permit:job.permit,bytes:Some(bytes),start});
   Ok(())
  }
  pub(super) fn sweep(&mut self,owner:&Owner,handle:&Handle,ready:&mut VecDeque<Ready>){
   let ended=self.scoped.iter().filter(|(_,scope)|scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(key,_)|*key).collect::<Vec<_>>();
   for(caller,key)in ended{
-   self.scoped.remove(&(caller,key));for request in self.requests.iter().filter(|request|request.caller==caller&&request.reference==key){request.start.store(2,Ordering::Release);}
+   self.scoped.remove(&(caller,key));if let Some(start)=self.request_starts.get(&(caller,key)){start.store(2,Ordering::Release);}
    if let Some(inbox)=self.inboxes.get(&caller){while let Ok(Some(claim))=inbox.queue.try_claim(key){drop(claim.commit());}}
   }
   self.sweep_lookups(owner,ready);
@@ -229,6 +230,7 @@ impl State{
    let remote_failure=match &request.work{Work::Remote{options,..}=>options.shared.as_ref().and_then(|budget|budget.failure()).or_else(||options.deadline.filter(|at|Instant::now()>=*at).map(|_|Fault::DeadlineExceeded)),_=>None};
    if !owner.actor_live(request.caller)||request.start.load(Ordering::Acquire)==2{
     if let Work::Local(call)=&mut request.work{if let Some(call)=call.take(){call.cancel();handle.collect(call.report());}}
+    self.request_starts.remove(&(request.caller,request.reference));
     if let Some(inbox)=self.inboxes.get_mut(&request.caller){inbox.pending-=1;}continue;
    }
    if request.start.load(Ordering::Acquire)==0{keep.push(request);continue;}
@@ -243,6 +245,7 @@ impl State{
      Some(value)=>value,None=>{keep.push(request);continue;},
     },
    };
+   self.request_starts.remove(&(request.caller,request.reference));
    let mut bytes=request.bytes.take().unwrap();
    let payload=match payload{Ok(value)=>ok(value),Err(fault)=>err_payload(format!("{fault:?}"))};
    let payload=match crate::eval::logical_value_bytes(&payload){

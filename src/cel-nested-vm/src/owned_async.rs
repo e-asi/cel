@@ -52,9 +52,22 @@ impl OutputBudget{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum BudgetKind{Finite,Control,Request,Startup}
 #[derive(Debug)]
-pub struct SharedBudget{output:Arc<AtomicUsize>,kind:BudgetKind,failed:AtomicBool,failure:std::sync::Mutex<Option<Fault>>}
+pub struct SharedBudget{output:Arc<AtomicUsize>,kind:BudgetKind,failed:AtomicBool,failure:std::sync::Mutex<Option<Fault>>,participants:std::sync::Mutex<Vec<u64>>}
 impl SharedBudget{
- pub fn new(output:usize)->Self{Self{output:Arc::new(AtomicUsize::new(output)),kind:BudgetKind::Finite,failed:AtomicBool::new(false),failure:std::sync::Mutex::new(None)}}
+ pub fn new(output:usize)->Self{Self{output:Arc::new(AtomicUsize::new(output)),kind:BudgetKind::Finite,failed:AtomicBool::new(false),failure:std::sync::Mutex::new(None),participants:std::sync::Mutex::new(Vec::new())}}
+ pub(crate) fn note_actor(&self,id:u64){
+  let mut list=crate::lock(&self.participants);
+  if list.len()<=32{
+   if !list.contains(&id){list.push(id);}
+  }else{
+   list.push(id);
+  }
+ }
+ pub(crate) fn take_actors(&self)->Vec<u64>{
+  let mut list=std::mem::take(&mut *crate::lock(&self.participants));
+  if list.len()>1{list.sort_unstable();list.dedup();}
+  list
+ }
  pub fn service_control(output:usize)->Self{Self{kind:BudgetKind::Control,..Self::new(output)}}
  pub(crate) fn fork_service(&self,control:bool)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:if control{BudgetKind::Control}else{BudgetKind::Request},..Self::new(0)})}
  pub(crate) fn fork_startup(&self)->Arc<Self>{Arc::new(Self{output:Arc::clone(&self.output),kind:BudgetKind::Startup,..Self::new(0)})}

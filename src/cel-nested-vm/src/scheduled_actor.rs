@@ -281,16 +281,24 @@ impl Owner{
   lock(&self.scoped).insert(actor.id,(parent,scope));Ok(actor)
  }
  pub(crate) fn scoped_source(&self,parent:u64,scope:&Weak<AtomicBool>,child:u64,kind:u128)->Result<Arc<ScheduledActor>,Fault>{
-  let _actors=self.read_actors();
   let scoped=lock(&self.scoped);
   if !scoped.get(&child).is_some_and(|(owner,current)|*owner==parent&&Weak::ptr_eq(current,scope)){return Err(invalid("task does not belong to the current invocation"));}
   drop(scoped);
   self.directory.get(child).filter(|actor|actor.actor_type==kind&&!actor.is_closed()).ok_or(Fault::Cancelled)
  }
  pub(crate) fn reap_scoped(&self){
-  let _actors=self.read_actors();let mut scoped=lock(&self.scoped);
-  let retired=scoped.iter().filter(|(&id,(parent,scope))|!self.directory.contains_key(id)||!self.directory.contains_key(*parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(id,_)|*id).collect::<Vec<_>>();
-  for id in retired{scoped.remove(&id);if let Some(actor)=self.directory.get(id){actor.stop_with_reason(ExitReason::Shutdown);}}
+  let to_stop={
+   let mut scoped=lock(&self.scoped);
+   if scoped.is_empty(){return;}
+   let retired=scoped.iter().filter(|(&id,(parent,scope))|!self.directory.contains_key(id)||!self.directory.contains_key(*parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(id,_)|*id).collect::<Vec<_>>();
+   let mut actors=Vec::with_capacity(retired.len());
+   for id in retired{
+    scoped.remove(&id);
+    if let Some(actor)=self.directory.get(id){actors.push(actor);}
+   }
+   actors
+  };
+  for actor in to_stop{actor.stop_with_reason(ExitReason::Shutdown);}
  }
  pub(crate) fn admit(&self,id:u64,actor_type:u128,handler:u32,arguments:Vec<Value>,options:Options)->Result<Call,Fault>{
   self.admit_message(id,actor_type,handler,arguments,options,true,false).map_err(|rejected|rejected.fault)
@@ -604,8 +612,9 @@ impl Owner{
  pub(crate) fn cancel_request(&self,budget:&Arc<crate::owned_async::SharedBudget>){
   budget.fail(Fault::Cancelled);
   self.cancel_lifecycle_request(budget);
-  let actors=self.directory.snapshot_values();
-  for actor in actors{actor.cancel_request(budget);}
+  for id in budget.take_actors(){
+   if let Some(actor)=self.directory.get(id){actor.cancel_request(budget);}
+  }
  }
 }
 impl Service{
@@ -1171,6 +1180,7 @@ impl ScheduledActor{
   if !state.ready{return Err(Rejected{fault:invalid("Actor initialization has not completed"),arguments});}
   let run_inline=inline>0&&!state.scheduled&&state.wait.is_none()&&state.core.pending()==0;
   let cancel=Arc::new(AtomicBool::new(false));options.cancel=Some(Arc::clone(&cancel));
+  if let Some(budget)=&options.shared{budget.note_actor(self.id);}
   let invocation=state.core.try_call_local(handler,arguments,options.clone())?;
   if inline>0{self.env.trace.record(self.id,"admit",Some(handler));}
   self.schedule_admitted(state,inline,run_inline,512);
@@ -1180,6 +1190,7 @@ impl ScheduledActor{
   self.admit_unguarded_then(handler,arguments,options,startup,inline,false,||{})
  }
  fn admit_unguarded_then(&self,handler:u32,arguments:Vec<Value>,options:&mut Options,startup:bool,inline:u32,leaf_only:bool,admitted:impl FnOnce())->Result<Call,Rejected>{
+  if let Some(budget)=&options.shared{budget.note_actor(self.id);}
   let mut state=self.lock_and_fold_directs();
   if state.closed||state.stopping||options.cancel.is_some(){
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("use the scheduled call cancellation handle")},arguments});
@@ -1237,6 +1248,14 @@ impl ScheduledActor{
  }
  #[inline]
  fn try_send_direct_scalars_open(&self,handler:u32,scalars:crate::owned_async::InlineScalars)->Result<bool,Fault>{
+  if self.try_push_direct_scalars_open(handler,scalars)?{
+   self.schedule_inbox();
+   Ok(true)
+  }else{Ok(false)}
+ }
+ #[inline]
+ fn try_push_direct_scalars_open(&self,handler:u32,scalars:crate::owned_async::InlineScalars)->Result<bool,Fault>{
+  if self.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
   if self.mailbox_quota.is_some(){return Ok(false);}
   let _gate=self.env.gate.admit(true)?;
   let ingress=if let Some(value)=scalars.single_u64(){
@@ -1249,7 +1268,6 @@ impl ScheduledActor{
    crate::mpsc_inbox::PushError::Full=>invalid("Actor mailbox backpressure limit reached"),
   })?;
   self.env.trace.record(self.id,"send",Some(handler));
-  self.schedule_inbox();
   Ok(true)
  }
  fn try_send_direct_flat(&self,handler:u32,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
@@ -1285,6 +1303,7 @@ impl ScheduledActor{
  }
  #[inline]
  fn publish_admitted_unchecked(&self,handler:u32,arguments:crate::owned_async::DirectArgs,options:Option<Options>)->Result<(),Fault>{
+  if let Some(budget)=options.as_ref().and_then(|o|o.shared.as_ref()){budget.note_actor(self.id);}
   let reservation=self.mailbox_quota.as_ref().map(|q|q.reserve_values(arguments.as_slice())).transpose()?;
   let ingress=match (&arguments,&options,&reservation){
    (crate::owned_async::DirectArgs::One(Value::U64(value)),None,None)=>Ingress::SendU64{handler,value:*value},
@@ -1313,6 +1332,15 @@ impl ScheduledActor{
    &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
    state.scheduled=true;true
   }else{false}
+ }
+ #[inline]
+ fn try_claim_schedule(&self)->Option<Arc<ScheduledActor>>{
+  if self.closed_atomic.load(Ordering::Acquire){return None;}
+  if !self.scheduled_atomic.load(Ordering::SeqCst)&&!self.scheduled_atomic.swap(true,Ordering::AcqRel){
+   if let Some(actor)=self.this.upgrade(){return Some(actor);}
+   self.scheduled_atomic.store(false,Ordering::Release);
+  }
+  None
  }
  fn schedule_inbox(&self){
   // Inbox publication exchanges its head before this load. If we observe
@@ -2180,6 +2208,8 @@ struct InlineSendCtx<'a>{
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
  pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
   staged:std::cell::RefCell<StagedDirectBatch>,
+  allow_handoff:bool,
+  handoff_target:std::cell::RefCell<Option<Arc<ScheduledActor>>>,
 }
 const STAGED_DIRECT_BATCH:usize=64;
 struct StagedDirectBatch{
@@ -2190,7 +2220,7 @@ impl StagedDirectBatch{
  fn new()->Self{Self{target:None,items:Vec::new()}}
 }
 impl Drop for InlineSendCtx<'_>{
- fn drop(&mut self){let _=self.flush_staged();}
+ fn drop(&mut self){let _=self.flush_staged();self.flush_handoff();}
 }
 static EMPTY_SCOPE:std::sync::Weak<std::sync::atomic::AtomicBool>=std::sync::Weak::new();
 impl<'a> InlineSendCtx<'a>{
@@ -2214,8 +2244,31 @@ impl<'a> InlineSendCtx<'a>{
    direct_tcp:std::cell::RefCell::new(None),
    pending_inline_call:std::cell::Cell::new(None),
    staged:std::cell::RefCell::new(StagedDirectBatch::new()),
+   allow_handoff:false,
+   handoff_target:std::cell::RefCell::new(None),
   }
  }
+ #[inline]
+ fn with_handoff(mut self,allow:bool)->Self{self.allow_handoff=allow;self}
+ #[inline]
+ fn record_handoff(&self,target:Arc<ScheduledActor>){
+  let mut slot=self.handoff_target.borrow_mut();
+  if let Some(prev)=slot.replace(target){
+   if !prev.env.scheduler.enqueue(Arc::clone(&prev) as Arc<dyn Runnable>){
+    prev.scheduled_atomic.store(false,Ordering::Release);
+   }
+  }
+ }
+ #[inline]
+ fn flush_handoff(&self){
+  if let Some(prev)=self.handoff_target.borrow_mut().take(){
+   if !prev.env.scheduler.enqueue(Arc::clone(&prev) as Arc<dyn Runnable>){
+    prev.scheduled_atomic.store(false,Ordering::Release);
+   }
+  }
+ }
+ #[inline]
+ fn take_handoff(&self)->Option<Arc<ScheduledActor>>{self.handoff_target.borrow_mut().take()}
  #[inline]
  fn owner(&self)->Option<&Arc<Owner>>{
   self.owner.get_or_init(||self.actor.owner.upgrade()).as_ref()
@@ -2584,7 +2637,16 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    let Some(target)=actor.filter(|actor|actor.actor_type==target_type) else{
     return Err(invalid("stale ActorRef or Actor type mismatch"));
    };
-   target.try_send_direct_scalars(handler,scalars)
+   if self.allow_handoff&&target.id!=self.actor.id&&Arc::ptr_eq(&self.actor.env.gate,&target.env.gate){
+    if target.try_push_direct_scalars_open(handler,scalars)?{
+     if let Some(claimed)=target.try_claim_schedule(){
+      self.record_handoff(claimed);
+     }
+     Ok(true)
+    }else{Ok(false)}
+   }else{
+    target.try_send_direct_scalars(handler,scalars)
+   }
   })
  }
  fn send_inline_flat(&self,callee:&str,domain:u64,slot:u64,payload:Box<crate::cranelift_jit::flat_msg::FlatJitPayload>,options:&Options)->Result<Option<Box<crate::cranelift_jit::flat_msg::FlatJitPayload>>,Fault>{
@@ -2636,7 +2698,17 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    let Some(target)=actor.filter(|actor|actor.actor_type==target_type) else{
     return Err(invalid("stale ActorRef or Actor type mismatch"));
    };
-   target.try_send_direct(handler,arguments,opts)
+   if self.allow_handoff&&target.id!=self.actor.id&&Arc::ptr_eq(&self.actor.env.gate,&target.env.gate){
+    if target.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+    let _gate=target.env.gate.admit(true)?;
+    target.publish_admitted_unchecked(handler,arguments,opts)?;
+    if let Some(claimed)=target.try_claim_schedule(){
+     self.record_handoff(claimed);
+    }
+    Ok(())
+   }else{
+    target.try_send_direct(handler,arguments,opts)
+   }
   })
  }
  fn request_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
@@ -2923,21 +2995,26 @@ impl ScheduledActor{
   unsafe{self.direct_inbox.has_ready_consumer()}
  }
  fn drive_locked(&self,state:&mut State,budget:usize)->(bool,bool){
-  self.drive_with_turn_limit(state,budget,512)
+  let (again,notify,_)=self.drive_with_turn_limit_handoff(state,budget,512,false);
+  (again,notify)
  }
  fn drive_with_turn_limit(&self,state:&mut State,budget:usize,max_turns:usize)->(bool,bool){
-  if state.closed{state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false);}
+  let (again,notify,_)=self.drive_with_turn_limit_handoff(state,budget,max_turns,false);
+  (again,notify)
+ }
+ fn drive_with_turn_limit_handoff(&self,state:&mut State,budget:usize,max_turns:usize,allow_handoff:bool)->(bool,bool,Option<Arc<ScheduledActor>>){
+  if state.closed{state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false,None);}
   // A suspended Handler cannot observe its cancel flag by polling itself.
   // Retire marked queued calls and the matching active turn on its own
   // worker, before consulting either wait registry or direct reply slots.
   if self.cancel_pending.load(Ordering::Acquire)&&self.cancel_pending.swap(false,Ordering::AcqRel){
    if state.core.cancel_marked_requests(){self.retire_wait(state);}
-   if state.stopping&&state.core.pending()==0{self.close_locked(state);return (false,true);}
+   if state.stopping&&state.core.pending()==0{self.close_locked(state);return (false,true,None);}
   }
   if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
   if self.env.gate.pause.load(Ordering::Acquire)&&state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
    state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);
-   return (self.rearm_cancel(state),false);
+   return (self.rearm_cancel(state),false,None);
   }
   if !self.consume(state){
    state.scheduled=false;
@@ -2947,13 +3024,13 @@ impl ScheduledActor{
    let direct_ready=state.direct_receive.as_ref().is_some_and(|w|
     self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if (direct_ready||self.cancel_pending.load(Ordering::Acquire))&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-    state.scheduled=true;return (true,false);
+    state.scheduled=true;return (true,false,None);
    }
-   return (false,false);
+   return (false,false,None);
   }
-  if self.close_failed_turn(state){return (false,true);}
+  if self.close_failed_turn(state){return (false,true,None);}
   let slice=budget as u32;
-  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.op_cache.take()));
+  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.op_cache.take()).with_handoff(allow_handoff));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<crate::async_actor::FastBurst>=state.core.take_cached_burst();
   let mut notify_local=false;
@@ -2985,7 +3062,7 @@ impl ScheduledActor{
       unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}
      }
      drop(burst);state.core.flush_hot_state();
-     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local);
+     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local,None);
     }
    }
    let fast_direct=leaf_streak>0||state.core.can_fast_direct();
@@ -3132,7 +3209,7 @@ impl ScheduledActor{
      let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
      unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}
     }
-    return (false,true);
+    return (false,true,None);
    }
    state.core.apply_pending_upgrade();
    match polled{
@@ -3149,7 +3226,7 @@ impl ScheduledActor{
       burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
       if let Err(fault)=registration{
        state.core.abort_current(fault);
-       if self.close_failed_turn(state){return (false,true);}
+       if self.close_failed_turn(state){return (false,true,None);}
       }else if state.wait.is_none()&&state.direct_receive.is_none(){
        // Synchronous fast-path effect (std_table / std_atomic / direct send / direct request)
        // resumed immediately without parking — continue executing in this slice!
@@ -3166,7 +3243,7 @@ impl ScheduledActor{
        state.process_dict=ctx.take_process_dict();
       }
       drop(burst);state.core.flush_hot_state();
-      return (true,notify_local);
+      return (true,notify_local,None);
      }
      break;
     }
@@ -3175,7 +3252,7 @@ impl ScheduledActor{
       if ctx.created_resources.get(){state.owns_resources=true;}
       let _=ctx.take_process_dict();
      }
-     self.close_locked(state);return (false,true);
+     self.close_locked(state);return (false,true,None);
     },
     Poll::Finished{..}=>{
      if state.wait.is_some()||state.direct_receive.is_some(){break;}
@@ -3197,7 +3274,8 @@ impl ScheduledActor{
   if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!inbox_empty);
   state.core.finish_hot_state(again);
-  if self.close_failed_turn(state){return (false,true);}
+  if self.close_failed_turn(state){return (false,true,None);}
+  let mut handoff=None;
   if !again{
    // Release table handle pin when transitioning to idle so closed tables are
    // reclaimed promptly; in-burst table ops still hit InlineSendCtx::cached_table.
@@ -3210,31 +3288,76 @@ impl ScheduledActor{
    if ((state.wait.is_none()&&state.direct_receive.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready||self.cancel_pending.load(Ordering::Acquire))
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;
-    return (true,notify_local);
+    return (true,notify_local,None);
+   }
+   if allow_handoff{
+    if let Some(ctx)=&send_ctx{
+     let _=ctx.flush_staged();
+     handoff=ctx.take_handoff();
+    }
    }
   }
-  (again,notify_local)
+  (again,notify_local,handoff)
  }
 }
 impl Runnable for ScheduledActor{
  fn run(&self,budget:usize)->bool{
-  self.env.trace.record(self.id,"schedule",None);
-  match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-   self.drive_locked(&mut lock(&self.state),budget)
-  })){
-   Ok((again,notify_local))=>{
-    if notify_local{self.wake_local();}
-    again
-   }
-   Err(payload)=>{
-    {
-     let mut state=lock(&self.state);
-     state.scheduled=false;
-     self.scheduled_atomic.store(false,Ordering::SeqCst);
-     self.close_locked(&mut state);
+  const MAX_TAIL_HANDOFF_HOPS:usize=6;
+  let mut current:Option<Arc<ScheduledActor>>=None;
+  let mut hops=0usize;
+  loop{
+   let actor:&ScheduledActor=match current.as_ref(){
+    Some(a)=>a,
+    None=>self,
+   };
+   actor.env.trace.record(actor.id,"schedule",None);
+   let allow_handoff=hops<MAX_TAIL_HANDOFF_HOPS
+    &&!actor.env.scheduler.is_stopped()
+    &&!actor.env.gate.pause.load(Ordering::Acquire);
+   match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+    actor.drive_with_turn_limit_handoff(&mut lock(&actor.state),budget,512,allow_handoff)
+   })){
+    Ok((again,notify_local,next_handoff))=>{
+     if notify_local{actor.wake_local();}
+     if again{
+      if let Some(next)=next_handoff{
+       if !next.env.scheduler.enqueue(Arc::clone(&next) as Arc<dyn Runnable>){
+        next.scheduled_atomic.store(false,Ordering::Release);
+       }
+      }
+      if let Some(cur)=current{
+       if !cur.env.scheduler.enqueue(Arc::clone(&cur) as Arc<dyn Runnable>){
+        cur.scheduled_atomic.store(false,Ordering::Release);
+       }
+       return false;
+      }
+      return true;
+     }
+     if let Some(next)=next_handoff{
+      if hops<MAX_TAIL_HANDOFF_HOPS
+       &&!next.env.scheduler.is_stopped()
+       &&!next.env.gate.pause.load(Ordering::Acquire)
+      {
+       current=Some(next);
+       hops+=1;
+       continue;
+      }
+      if !next.env.scheduler.enqueue(Arc::clone(&next) as Arc<dyn Runnable>){
+       next.scheduled_atomic.store(false,Ordering::Release);
+      }
+     }
+     return false;
     }
-    self.wake_local();
-    std::panic::resume_unwind(payload);
+    Err(payload)=>{
+     {
+      let mut state=lock(&actor.state);
+      state.scheduled=false;
+      actor.scheduled_atomic.store(false,Ordering::SeqCst);
+      actor.close_locked(&mut state);
+     }
+     actor.wake_local();
+     std::panic::resume_unwind(payload);
+    }
    }
   }
  }

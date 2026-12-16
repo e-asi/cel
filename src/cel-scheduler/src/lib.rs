@@ -138,7 +138,7 @@ impl Shared{
  }
  #[inline]
  fn has_external_work(&self)->bool{
-  self.external_nonempty.0.iter().any(|w|w.load(Ordering::SeqCst)!=0)
+  self.external_nonempty.0.iter().any(|w|w.load(Ordering::Acquire)!=0)
  }
  fn wake_idle(&self)->bool{
   if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
@@ -383,26 +383,27 @@ impl Drop for Scheduler{fn drop(&mut self){self.shutdown();}}
 enum StealOutcome{Job(Job),Empty,Contested}
 fn try_steal(
  current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
- poll_external:bool,donor:Option<usize>,
+ poll_external:bool,donor:Option<usize>,probe_seed:&mut usize,
 )->Option<Job>{
- match try_steal_outcome(current,local,peers,shared,poll_external,donor){
+ match try_steal_outcome(current,local,peers,shared,poll_external,donor,false,probe_seed){
   StealOutcome::Job(job)=>Some(job),
   StealOutcome::Empty|StealOutcome::Contested=>None,
  }
 }
 fn try_steal_outcome(
  current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
- poll_external:bool,donor:Option<usize>,
+ poll_external:bool,donor:Option<usize>,full_scan:bool,probe_seed:&mut usize,
 )->StealOutcome{
  // A continuously yielding local job must not hide new admissions in the
  // external injector. Keep local FIFO throughput, but bound consecutive local slices.
  let ext_len=shared.external.len();
  let home_ext=current&shared.ext_mask;
+ let ext_ord=if full_scan{Ordering::SeqCst}else{Ordering::Acquire};
  if poll_external{
   let start_word=(home_ext>>6)&3;
   for w_off in 0..4{
    let w=(start_word+w_off)&3;
-   let mut bits=shared.external_nonempty.0[w].load(Ordering::SeqCst);
+   let mut bits=shared.external_nonempty.0[w].load(ext_ord);
    while bits!=0{
     let tz=bits.trailing_zeros() as usize;
     bits&=bits-1;
@@ -426,6 +427,13 @@ fn try_steal_outcome(
  }
  if let Some(task)=local.pop(){return StealOutcome::Job(task);}
  const MAX_RETRY_ROUNDS:usize=3;
+ const BOUNDED_PEER_PROBES:usize=16;
+ let peer_count=peers.len();
+ let max_probes=if full_scan||peer_count<=BOUNDED_PEER_PROBES+1{
+  peer_count.saturating_sub(1)
+ }else{
+  BOUNDED_PEER_PROBES
+ };
  let mut last_contested=false;
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
@@ -433,7 +441,7 @@ fn try_steal_outcome(
    let start_word=((home_ext+round)>>6)&3;
    for w_off in 0..4{
     let w=(start_word+w_off)&3;
-    let mut bits=shared.external_nonempty.0[w].load(Ordering::SeqCst);
+    let mut bits=shared.external_nonempty.0[w].load(ext_ord);
     while bits!=0{
      let tz=bits.trailing_zeros() as usize;
      bits&=bits-1;
@@ -447,16 +455,20 @@ fn try_steal_outcome(
     }
    }
   }
-  // Start after the current worker and rotate the peer priority on a
-  // contested retry. An unrelated contended peer must not mask ready
-  // tasks in later stealers.
-  for offset in 1..peers.len(){
-   let index=(current+round+offset)%peers.len();
-   if index==current{continue;}
-   match peers[index].steal_batch_and_pop(local){
-    Steal::Success(task)=>return StealOutcome::Job(task),
-    Steal::Retry=>contested=true,
-    Steal::Empty=>{},
+  if max_probes>0{
+   // Rotate start position via a fast xorshift/LCG seed so high-core hosts
+   // probe a bounded subset of peers without O(W^2) cache-line thrashing,
+   // while `full_scan=true` before parking checks every peer.
+   *probe_seed=probe_seed.wrapping_mul(6364136223846793005usize).wrapping_add(1442695040888963407usize);
+   let base=if full_scan{current+round}else{*probe_seed%peer_count};
+   for offset in 1..=max_probes{
+    let index=(base+offset)%peer_count;
+    if index==current{continue;}
+    match peers[index].steal_batch_and_pop(local){
+     Steal::Success(task)=>return StealOutcome::Job(task),
+     Steal::Retry=>contested=true,
+     Steal::Empty=>{},
+    }
    }
   }
   last_contested=contested;
@@ -473,6 +485,7 @@ fn worker_loop(
  let mut ran_last=false;
  let mut replied_to_host=false;
  let mut peer=index;
+ let mut probe_seed=index.wrapping_mul(2654435761usize)^0x9e3779b9usize;
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
  let home_ext=index&shared.ext_mask;
@@ -484,7 +497,7 @@ fn worker_loop(
    peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}
    Some(peer)
   }else{None};
-  let task=try_steal(index,&local,&peers,&shared,poll_external,donor).or_else(||{
+  let task=try_steal(index,&local,&peers,&shared,poll_external,donor,&mut probe_seed).or_else(||{
    if ran_last{
     // A woken host caller on the same CPU cannot run concurrently with
     // this spin. Keep a short window for work arriving from peers.
@@ -494,7 +507,7 @@ fn worker_loop(
      let mut spins=0u32;
      let mut pause_iters=1u32;
      while !shared.is_stopped(){
-      if let Some(t)=try_steal(index,&local,&peers,&shared,true,None){return Some(t);}
+      if let Some(t)=try_steal(index,&local,&peers,&shared,true,None,&mut probe_seed){return Some(t);}
       for _ in 0..pause_iters{std::hint::spin_loop();}
       pause_iters=(pause_iters<<1).min(32);
       spins=spins.wrapping_add(1);
@@ -507,7 +520,7 @@ fn worker_loop(
    idle.fetch_or(bit,Ordering::SeqCst);
    // A producer may have published work before it saw our idle bit.
    // Recheck after registering. An unpark during this check leaves a token.
-   let next=match try_steal_outcome(index,&local,&peers,&shared,true,None){
+   let next=match try_steal_outcome(index,&local,&peers,&shared,true,None,true,&mut probe_seed){
     StealOutcome::Job(job)=>Some(job),
     StealOutcome::Contested=>{
      if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
@@ -596,9 +609,9 @@ mod tests{
   let theirs=Arc::new(AtomicUsize::new(0));
   local.push(Arc::new(Counter(mine.clone())));
   for _ in 0..2{remote.push(Arc::new(Counter(theirs.clone())));}
-  try_steal(0,&local,&peers,shared,false,Some(1)).unwrap().run(1);
+  try_steal(0,&local,&peers,shared,false,Some(1),&mut 1usize).unwrap().run(1);
   assert_eq!((local.len(),remote.len()),(1,1));
-  try_steal(0,&local,&peers,shared,false,Some(1)).unwrap().run(1);
+  try_steal(0,&local,&peers,shared,false,Some(1),&mut 1usize).unwrap().run(1);
   assert_eq!((mine.load(Ordering::Relaxed),theirs.load(Ordering::Relaxed)),(1,1));
  }
  impl Runnable for Counter{

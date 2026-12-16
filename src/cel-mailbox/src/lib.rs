@@ -145,7 +145,14 @@ impl<M,K> NodeSlab<M,K>{
  fn remove(&mut self,idx:usize)->Option<Node<M,K>>{
   let node=self.slots.get_mut(idx)?.take()?;
   self.live-=1;
-  self.free.push(idx);
+  if self.live==0{
+   self.slots.clear();
+   self.free.clear();
+   if self.slots.capacity()>64{self.slots.shrink_to(16);}
+   if self.free.capacity()>64{self.free.shrink_to(16);}
+  }else{
+   self.free.push(idx);
+  }
   Some(node)
  }
  fn try_reserve(&mut self,additional:usize)->Result<(),std::collections::TryReserveError>{
@@ -267,6 +274,9 @@ impl<M,K:Copy+Eq+Hash+Ord> Queue<M,K>{
    let list=occ.get_mut();
    if list.len<=1{
     occ.remove();
+    if self.by_tag.is_empty()&&self.by_tag.capacity()>64{
+     self.by_tag.shrink_to(16);
+    }
    }else{
     if list.first==Some(slot){list.first=node.tag_next;}
     if list.last==Some(slot){list.last=node.tag_previous;}
