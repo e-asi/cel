@@ -1215,3 +1215,6 @@ mod tests{
   ).is_err());
  }
 }
+
+#[cfg(test)]
+mod boundary_tests;

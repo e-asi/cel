@@ -14,7 +14,7 @@ const { values: options } = parseArgs({ options: {
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns };
+const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns, extended };
 if (options.help) {
     console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
@@ -244,6 +244,12 @@ function patterns() {
     buildExamples('pattern-build', ['cel-eval'], ['pattern_dispatch_bench']);
     run('pattern-matching', process.execPath, [script('pattern-matching/run.cjs'),
         '--worker', example('pattern_dispatch_bench'), '--output', stamp('pattern-matching'),
+        ...(quick ? ['--quick'] : [])]);
+}
+
+function extended() {
+    run('extended', process.execPath, [script('extended/run.cjs'),
+        '--output', stamp('extended'), '--workers', workers,
         ...(quick ? ['--quick'] : [])]);
 }
 

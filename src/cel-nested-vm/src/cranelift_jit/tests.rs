@@ -4250,3 +4250,110 @@ fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
     assert!(mir_oob.error.is_some(), "expected MIR byte range fault in push_div_inv");
     assert!(matches!(jit_oob.error, Some(Error::InvalidValue(_))), "JIT must preserve u8 range trap in BinaryPushLoop, got {:?}", jit_oob.error);
 }
+
+#[test]
+fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
+    let program = build_program(r#"
+        fn mix_leaf(a: u64, b: u64) -> u64 {
+            return ((a * 3 + b) band 65535) bxor (a bsr 1);
+        }
+
+        fn unroll_select2_and_call(n: u64, inv: u64, d: u64, mask: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 17;
+            while i < n {
+                c = clone(inv);
+                t = mix_leaf(c, i);
+                v: u64 = if (i band mask) == 0 andalso d != 0 -> (t + i) / d; _ -> t + 1 end;
+                w: u64 = if (i band 1) == 0 orelse (v band 3) == 0 -> v + 5; _ -> v band 1023 end;
+                acc = ((acc * 5 + w) band 1048575);
+                i += 1;
+            }
+            return acc;
+        }
+
+        fn unroll_binary_push_and_read(n: u64, seed: u64) -> u64 {
+            buf: Binary = <<>>;
+            i: u64 = 0;
+            while i < n {
+                b = ((i * 7 + seed) band 255);
+                binary_push(buf, b);
+                i += 1;
+            }
+            j: u64 = 0;
+            total: u64 = 0;
+            while j < len(buf) {
+                total = (total + buf[j] * (j + 1)) band 1048575;
+                j += 1;
+            }
+            return total;
+        }
+
+        fn backward_scan_vec(xs: Vec<u64>, key: u64) -> u64 {
+            pos: u64 = len(xs);
+            while pos > 0 andalso xs[pos - 1] > key {
+                pos -= 1;
+            }
+            return pos;
+        }
+
+        fn branchless_text_concat(n: u64, mask: u64) -> String {
+            out: String = "";
+            i: u64 = 0;
+            while i < n {
+                out = if (i band mask) == 0 -> str_concat(out, "abcd"); _ -> str_concat(out, "WXYZ") end;
+                i += 1;
+            }
+            return out;
+        }
+    "#);
+
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    // 40 randomized combinations covering tail lengths (0..3), exact multiples of 4, large loops,
+    // d == 0 vs d > 0, and inv < 2^24 vs inv >= 2^24.
+    for case in 0..40usize {
+        let n = match case % 8 {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            3 => 4,
+            4 => 7,
+            5 => 8,
+            6 => 17,
+            _ => 35,
+        };
+        let inv = if case % 5 == 0 { (1u64 << 25) + (next() & 0xffff) } else { next() & 0xfff };
+        let d = if case % 4 == 0 { 0 } else { (next() % 13) + 1 };
+        let mask = [1u64, 3, 7, 15][case % 4];
+
+        assert_matches_mir(
+            &program,
+            "unroll_select2_and_call",
+            &[Value::U64(n), Value::U64(inv), Value::U64(d), Value::U64(mask)],
+        );
+        assert_matches_mir(
+            &program,
+            "unroll_binary_push_and_read",
+            &[Value::U64(n), Value::U64(inv)],
+        );
+        assert_matches_mir(
+            &program,
+            "branchless_text_concat",
+            &[Value::U64(n), Value::U64(mask)],
+        );
+
+        // BackwardScanLoop across empty, sorted, reverse, and random Vec<u64>.
+        let vlen = (next() % 24) as usize;
+        let elems: Vec<Value> = (0..vlen).map(|k| Value::U64((k as u64) * 3 + (next() % 5))).collect();
+        let vec_val = Value::Vector { elements: elems.into(), capacity: vlen };
+        let key = Value::U64(next() % 64);
+        assert_matches_mir(&program, "backward_scan_vec", &[vec_val, key]);
+    }
+}

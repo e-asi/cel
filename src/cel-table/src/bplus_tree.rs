@@ -1343,4 +1343,89 @@ mod tests {
         let exp: Vec<u64> = (0..n as u64).collect();
         assert_eq!(got, exp);
     }
+
+    #[test]
+    fn bplus_tree_random_differential_matches_btreemap() {
+        use std::collections::BTreeMap;
+        let mut tree = BPlusTree::new();
+        let mut oracle: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for step in 0..4000u64 {
+            let op = next_u64() % 100;
+            // Mix short (1-8 byte inline) and longer (16-24 byte heap) keys.
+            let k_id = next_u64() % 320;
+            let key: Vec<u8> = if k_id % 3 == 0 {
+                format!("long-key-prefix-{k_id:06}").into_bytes()
+            } else {
+                (k_id as u32).to_be_bytes().to_vec()
+            };
+
+            if op < 55 {
+                let row = Row {
+                    version: step,
+                    bytes: SmallBytes::from_slice(&step.to_le_bytes()),
+                };
+                match tree.entry(&key) {
+                    Entry::Occupied(mut occ) => *occ.get_mut() = row,
+                    Entry::Vacant(vac) => vac.insert(SmallBytes::from_slice(&key), row),
+                }
+                oracle.insert(key, step);
+            } else if op < 85 {
+                let got = tree.remove_entry(&key).map(|(_, r)| r.version);
+                let exp = oracle.remove(&key);
+                assert_eq!(got, exp, "remove mismatch at step {step}");
+            } else if op < 95 {
+                let got = tree.get(&key).map(|r| r.version);
+                let exp = oracle.get(&key).copied();
+                assert_eq!(got, exp, "get mismatch at step {step}");
+            } else {
+                // Range remove on a random sub-interval
+                let a = (next_u64() % 320) as u32;
+                let b = a + (next_u64() % 25) as u32;
+                let lo = a.to_be_bytes().to_vec();
+                let hi = b.to_be_bytes().to_vec();
+                let (removed, _) = tree.remove_range(&lo, &hi);
+                let exp_keys: Vec<Vec<u8>> = oracle
+                    .range(lo.clone()..=hi.clone())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut exp_removed = Vec::with_capacity(exp_keys.len());
+                for ek in exp_keys {
+                    let v = oracle.remove(&ek).unwrap();
+                    exp_removed.push((ek, v));
+                }
+                let got_removed: Vec<(Vec<u8>, u64)> = removed
+                    .into_iter()
+                    .map(|(k, r)| (k.as_slice().to_vec(), r.version))
+                    .collect();
+                assert_eq!(got_removed, exp_removed, "remove_range mismatch at step {step}");
+            }
+
+            assert_eq!(tree.len(), oracle.len(), "len mismatch at step {step}");
+            if step % 250 == 0 {
+                let got_all: Vec<(Vec<u8>, u64)> = tree
+                    .iter()
+                    .map(|(k, r)| (k.as_slice().to_vec(), r.version))
+                    .collect();
+                let exp_all: Vec<(Vec<u8>, u64)> =
+                    oracle.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                assert_eq!(got_all, exp_all, "full iter mismatch at step {step}");
+                assert_eq!(
+                    tree.first_key_value().map(|(k, r)| (k.as_slice().to_vec(), r.version)),
+                    oracle.first_key_value().map(|(k, &v)| (k.clone(), v)),
+                );
+                assert_eq!(
+                    tree.last_key_value().map(|(k, r)| (k.as_slice().to_vec(), r.version)),
+                    oracle.last_key_value().map(|(k, &v)| (k.clone(), v)),
+                );
+            }
+        }
+    }
 }
