@@ -1,20 +1,20 @@
 # cel
 
-cel 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`），兼具 **Erlang 风格简洁语法 / 模块工程 / OTP 并发容错** 与 **静态类型检查 / Tier 1 内嵌 Cranelift JIT / LLVM 原生 AOT**。
+cel 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`），兼具 **Erlang 风格简洁语法 / 模块工程 / OTP 并发容错** 与 **静态类型检查 / Tier 1 内嵌 Cranelift JIT**。
 
 对外提供统一主可执行文件 **`cel`**，用于源码执行、项目依赖、打包发布、签名热更新、API 文档生成与交互式 Shell。`cel-noded` 提供分布式节点发现，`celc` 还提供底层调试入口。当前工作区版本为 **1.0.0-rc.1**。[文档总入口](docs/README.md) · [命令行参考](docs/guide/cli.md)
 
 ## 核心特性
 
 - **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、**多子句函数头模式匹配**（配置表自动 O(1) `ConstTable` 查表 / 动态分支 O(log₂ N) 二分树）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、**字节对齐二进制段语法**（`<<Magic:16/big, Len:16/big, Body:Len/binary, Rest/binary>>`、`CowBinary` 零拷贝切片与 Appendable Binary 原地追加）、**表达式级块** `( a = o + 1, a + 2 )`、3×3 跨容器推导式、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
-- **VM 默认使用 Cranelift JIT**。从首次调用起，普通函数、Actor 计算段和 Shell 提交都执行机器码。MIR 与字节码解释器供显式对照测试，`cel build` 可生成 LLVM 原生 AOT 可执行文件；网络层支持 `std::net::tcp_write_vectored` 零拷贝向量写（`writev`/`WSASend`）。[执行器契约](docs/architecture/执行器共同约束与后端契约.md)
-- **统一工程与内置工具**。支持 `cel.config`、Git／路径依赖和 `cel.lock`。工具链提供测试、源码格式化、API 文档生成、增量模块 `.ccm`、便携包 `.cpl`、脚本包 `.cps`、原生 AOT 与签名发布包 `.cpr`。[构建和部署](docs/deployment/README.md)
+- **VM 默认使用 Cranelift JIT**。从首次调用起，普通函数、Actor 计算段和 Shell 提交都执行机器码；MIR 与字节码解释器供显式对照测试。网络层支持 `std::net::tcp_write_vectored` 零拷贝向量写（`writev`/`WSASend`）。[执行器契约](docs/architecture/执行器共同约束与后端契约.md)
+- **统一工程与内置工具**。支持 `cel.config`、Git／路径依赖和 `cel.lock`。工具链提供测试、源码格式化、API 文档生成、增量模块 `.ccm`、便携包 `.cpl`、脚本包 `.cps` 与签名发布包 `.cpr`。[构建和部署](docs/deployment/README.md)
 - **Rust NIF 原生扩展（`cel-nif`）**：在 `cel.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。
 - **64 个内置标准库模块（841 个导出函数，含 OTP 抽象层与 Erlang 高频模块）**：涵盖 `lists`/`maps`/`proplists`/`sets`/`ordsets`/`queue`/`filename`/`calendar`/`uri_string`/`zlib`/`zip`/`base64`/`crypto`（含 AEAD/PBKDF2）/`re`/`timer`/`rand`/`logger`/`pg`/`std_term` 以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，支持短名与 `std_*` 别名免 `import` 直调，配套 `cel doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
 
 ## 快速开始
 
-Windows 下使用 Rust 和 MSVC 构建。直接运行 `.cer`、打包 `.cpl` / `.cps` 和使用 Shell 由 VM + 内嵌 Cranelift JIT 执行；生成原生可执行文件（`cel build`）时还需要 `clang` 和平台链接器。
+Windows 下使用 Rust 和 MSVC 构建。直接运行 `.cer`、编译 `.ccm`、打包 `.cpl` / `.cps` 和使用 Shell 均由 VM + 内嵌 Cranelift JIT 执行，无需 `clang`。
 
 ```powershell
 cargo build --locked -p cel -p cel-noded
@@ -22,18 +22,17 @@ cargo build --locked -p cel -p cel-noded
 .\target\debug\cel.exe shell
 ```
 
-### 项目工作流与 4 种编译模式
+### 项目工作流与 3 种编译 / 打包模式
 
 ```powershell
 # 1. 创建新项目 & 拉取依赖（cel.config / uMakefile）
 .\target\debug\cel.exe new my_app
 .\target\debug\cel.exe get-deps my_app
 
-# 2. 四种编译 / 打包模式
-.\target\debug\cel.exe build my_app                 # 方式 1：原生 AOT 可执行文件
-.\target\debug\cel.exe compile my_app               # 方式 2：VM 增量模块产物（cbin/*.ccm）
-.\target\debug\cel.exe pack my_app                  # 方式 3：跨平台单文件模块包（dist/*.cpl）
-.\target\debug\cel.exe escriptize my_app            # 方式 4：可直接运行的单文件包（dist/*.cps）
+# 2. 三种编译 / 打包模式
+.\target\debug\cel.exe compile my_app               # 方式 1：VM 增量模块产物（cbin/*.ccm）
+.\target\debug\cel.exe pack my_app                  # 方式 2：跨平台单文件模块包（dist/*.cpl）
+.\target\debug\cel.exe escriptize my_app            # 方式 3：可直接运行的单文件包（dist/*.cps）
 
 # 3. 测试、运行、热更新与 API 文档生成
 .\target\debug\cel.exe test tests/stdlib            # 并行运行 .cer 单元测试（支持 --filter / --allow-io / --json）
