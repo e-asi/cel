@@ -4145,3 +4145,46 @@ fn vec_slice_head_tail_and_cow_isolation_match_mir() {
     assert_eq!(jit.reply, Some(Value::U64(50_005_000)));
     eprintln!("[bench] sum_10k_head_tail (10,000 [h|t] steps): {elapsed_ms:.2} ms");
 }
+
+#[test]
+fn unrolled_loop_cloned_invariant_overflow_and_vec_capacity_validation() {
+    let program = build_program(r#"
+        fn cloned_inv_overflow(n: u64, inv: u64) -> u64 {
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                x = clone(inv);
+                z = x + x;
+                acc = (acc + (z band 255)) band 65535;
+                i += 1;
+            }
+            return acc;
+        }
+
+        fn sum_vec(xs: Vec<u64>) -> u64 {
+            total: u64 = 0;
+            for x in xs {
+                total = (total + (x band 255)) band 65535;
+            }
+            return total;
+        }
+    "#);
+
+    // #1: Small invariant runs fast and matches MIR; large invariant (>= 2^24, 2^63) MUST trap overflow!
+    assert_matches_mir(&program, "cloned_inv_overflow", &[Value::U64(16), Value::U64(7)]);
+    let huge = 1u64 << 63;
+    let mir_ovf = program.run_with_engine("cloned_inv_overflow", &[Value::U64(16), Value::U64(huge)], Options::default(), Engine::Mir);
+    let jit_ovf = program.run_with_engine("cloned_inv_overflow", &[Value::U64(16), Value::U64(huge)], Options::default(), Engine::CraneliftJit);
+    assert!(mir_ovf.error.is_some(), "expected MIR overflow fault");
+    assert_eq!(jit_ovf.error, mir_ovf.error, "JIT must preserve overflow trap for cloned invariant >= 2^24");
+
+    // #2: Primitive Vec with illegal capacity < len must be rejected with InvalidValue (matching MIR)
+    let bad_vec = Value::Vector {
+        elements: vec![Value::U64(1), Value::U64(2), Value::U64(3)].into(),
+        capacity: 1,
+    };
+    let mir_bad = program.run_with_engine("sum_vec", std::slice::from_ref(&bad_vec), Options::default(), Engine::Mir);
+    let jit_bad = program.run_with_engine("sum_vec", std::slice::from_ref(&bad_vec), Options::default(), Engine::CraneliftJit);
+    assert!(matches!(mir_bad.error, Some(Error::InvalidValue(_))), "expected MIR InvalidValue, got {:?}", mir_bad.error);
+    assert_eq!(jit_bad.error, mir_bad.error, "JIT must reject primitive Vec with capacity < len");
+}

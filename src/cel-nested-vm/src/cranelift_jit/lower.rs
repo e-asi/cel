@@ -3273,7 +3273,7 @@ fn try_emit_unrolled_packed_binary_loop(
     let Some(&(_, idx_init, idx_next)) = phis.iter().find(|&&(d, _, _)| d == idx_reg) else {
         return Ok(None);
     };
-    if b0_consts.get(&idx_init) != Some(&0) {
+    if b0_consts.get(&idx_init) != Some(&0) || ret_reg == idx_reg || ret_reg == idx_next {
         return Ok(None);
     }
     // Verify B2 increments idx_reg by constant 1 and only calls single-block inline_scalar_leaf.
@@ -7389,11 +7389,13 @@ pub(super) fn compile_function(
         let mut iv_affine: HashMap<Reg, (u64, u64)> = HashMap::new();
         iv_affine.insert(*iv_phi, (1, 0));
         let mut max_u128: HashMap<Reg, u128> = HashMap::new();
+        let mut guard_deps: HashMap<Reg, Vec<Reg>> = HashMap::new();
         const SMALL_GUARD: u128 = 1u128 << 24;
         max_u128.insert(*iv_phi, SMALL_GUARD);
         for &inv in invariants {
             if func.kinds[inv.0] == ValueShape::U64 {
                 max_u128.insert(inv, SMALL_GUARD);
+                guard_deps.insert(inv, vec![inv]);
             }
         }
         let mut indexed_sources: Vec<(Reg, bool)> = Vec::new();
@@ -7544,10 +7546,21 @@ pub(super) fn compile_function(
                                     if b <= u64::MAX as u128 {
                                         op_ok = true;
                                         need_limit_small_guard = true;
+                                        let mut merged_deps: Vec<Reg> = Vec::new();
                                         for &r in &[left, right] {
-                                            if invariants.contains(r) && !small_u64_guards.contains(r) {
-                                                small_u64_guards.push(*r);
+                                            if let Some(deps) = guard_deps.get(r) {
+                                                for &d in deps {
+                                                    if !small_u64_guards.contains(&d) {
+                                                        small_u64_guards.push(d);
+                                                    }
+                                                    if !merged_deps.contains(&d) {
+                                                        merged_deps.push(d);
+                                                    }
+                                                }
                                             }
+                                        }
+                                        if !merged_deps.is_empty() {
+                                            guard_deps.insert(*dest, merged_deps);
                                         }
                                         max_u128.insert(*dest, b);
                                     }
@@ -7577,6 +7590,9 @@ pub(super) fn compile_function(
                         if let Some(&m) = max_u128.get(source) {
                             max_u128.insert(*dest, m);
                         }
+                        if let Some(deps) = guard_deps.get(source).cloned() {
+                            guard_deps.insert(*dest, deps);
+                        }
                     }
                     Op::Binary { dest, op: bop, left, right } => {
                         match bop {
@@ -7592,7 +7608,14 @@ pub(super) fn compile_function(
                                 }
                                 if let (Some(&lm), Some(&rm)) = (max_u128.get(left), max_u128.get(right)) {
                                     if let Some(m) = lm.checked_mul(rm) {
-                                        if m <= u64::MAX as u128 { max_u128.insert(*dest, m); }
+                                        if m <= u64::MAX as u128 {
+                                            max_u128.insert(*dest, m);
+                                            let mut deps = guard_deps.get(left).cloned().unwrap_or_default();
+                                            if let Some(rdeps) = guard_deps.get(right) {
+                                                for &d in rdeps { if !deps.contains(&d) { deps.push(d); } }
+                                            }
+                                            if !deps.is_empty() { guard_deps.insert(*dest, deps); }
+                                        }
                                     }
                                 }
                             }
@@ -7608,7 +7631,14 @@ pub(super) fn compile_function(
                                 }
                                 if let (Some(&lm), Some(&rm)) = (max_u128.get(left), max_u128.get(right)) {
                                     if let Some(m) = lm.checked_add(rm) {
-                                        if m <= u64::MAX as u128 { max_u128.insert(*dest, m); }
+                                        if m <= u64::MAX as u128 {
+                                            max_u128.insert(*dest, m);
+                                            let mut deps = guard_deps.get(left).cloned().unwrap_or_default();
+                                            if let Some(rdeps) = guard_deps.get(right) {
+                                                for &d in rdeps { if !deps.contains(&d) { deps.push(d); } }
+                                            }
+                                            if !deps.is_empty() { guard_deps.insert(*dest, deps); }
+                                        }
                                     }
                                 }
                             }
@@ -8091,11 +8121,13 @@ pub(super) fn compile_function(
         let mut visited_count = 0usize;
         let mut u64_consts_local: HashMap<Reg, u64> = HashMap::new();
         let mut max_u128: HashMap<Reg, u128> = HashMap::new();
+        let mut guard_deps: HashMap<Reg, Vec<Reg>> = HashMap::new();
         const SMALL_GUARD: u128 = 1u128 << 24;
         max_u128.insert(*iv_phi, SMALL_GUARD);
         for &inv in invariants {
             if func.kinds[inv.0] == ValueShape::U64 {
                 max_u128.insert(inv, SMALL_GUARD);
+                guard_deps.insert(inv, vec![inv]);
             }
         }
         let mut small_u64_guards: Vec<Reg> = Vec::new();
@@ -8161,10 +8193,21 @@ pub(super) fn compile_function(
                                     if b <= u64::MAX as u128 {
                                         op_ok = true;
                                         need_limit_small_guard = true;
+                                        let mut merged_deps: Vec<Reg> = Vec::new();
                                         for &r in &[left, right] {
-                                            if invariants.contains(r) && !small_u64_guards.contains(r) {
-                                                small_u64_guards.push(*r);
+                                            if let Some(deps) = guard_deps.get(r) {
+                                                for &d in deps {
+                                                    if !small_u64_guards.contains(&d) {
+                                                        small_u64_guards.push(d);
+                                                    }
+                                                    if !merged_deps.contains(&d) {
+                                                        merged_deps.push(d);
+                                                    }
+                                                }
                                             }
+                                        }
+                                        if !merged_deps.is_empty() {
+                                            guard_deps.insert(*dest, merged_deps);
                                         }
                                         max_u128.insert(*dest, b);
                                     }
@@ -8187,6 +8230,9 @@ pub(super) fn compile_function(
                         }
                         if let Some(&m) = max_u128.get(source) {
                             max_u128.insert(*dest, m);
+                        }
+                        if let Some(deps) = guard_deps.get(source).cloned() {
+                            guard_deps.insert(*dest, deps);
                         }
                     }
                     Op::Binary { dest, op: bop, left, right } => {
@@ -8211,14 +8257,28 @@ pub(super) fn compile_function(
                             celc_mir::nested::Binary::Add => {
                                 if let (Some(&lm), Some(&rm)) = (max_u128.get(left), max_u128.get(right)) {
                                     if let Some(m) = lm.checked_add(rm) {
-                                        if m <= u64::MAX as u128 { max_u128.insert(*dest, m); }
+                                        if m <= u64::MAX as u128 {
+                                            max_u128.insert(*dest, m);
+                                            let mut deps = guard_deps.get(left).cloned().unwrap_or_default();
+                                            if let Some(rdeps) = guard_deps.get(right) {
+                                                for &d in rdeps { if !deps.contains(&d) { deps.push(d); } }
+                                            }
+                                            if !deps.is_empty() { guard_deps.insert(*dest, deps); }
+                                        }
                                     }
                                 }
                             }
                             celc_mir::nested::Binary::Multiply => {
                                 if let (Some(&lm), Some(&rm)) = (max_u128.get(left), max_u128.get(right)) {
                                     if let Some(m) = lm.checked_mul(rm) {
-                                        if m <= u64::MAX as u128 { max_u128.insert(*dest, m); }
+                                        if m <= u64::MAX as u128 {
+                                            max_u128.insert(*dest, m);
+                                            let mut deps = guard_deps.get(left).cloned().unwrap_or_default();
+                                            if let Some(rdeps) = guard_deps.get(right) {
+                                                for &d in rdeps { if !deps.contains(&d) { deps.push(d); } }
+                                            }
+                                            if !deps.is_empty() { guard_deps.insert(*dest, deps); }
+                                        }
                                     }
                                 }
                             }

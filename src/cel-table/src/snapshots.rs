@@ -2,7 +2,6 @@
 use super::{ChunkedQuota, ShardLease, ShardLive, BYTE_LEASE_CHUNK, ROW_LEASE_CHUNK};
 use crate::fast_hash::FastBuildHasher;
 use crate::small_bytes::SmallBytes;
-use hashbrown::hash_table::Entry as TableEntry;
 use hashbrown::HashTable;
 use std::borrow::Cow;
 use std::sync::{
@@ -84,8 +83,108 @@ pub enum Error {
     Overflow,
 }
 
+/// Dense `Vec` storage paired with a compact 4-byte `hashbrown::HashTable<u32>` index:
+/// preserves O(1) point lookups/mutations, O(1) slice-based pagination (`slice_from`),
+/// and stable iteration order across table growth/rehash (swap-remove on delete).
+struct DenseShardMap {
+    rows: Vec<(SmallBytes, Row)>,
+    index: HashTable<u32>,
+}
+
+impl DenseShardMap {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            index: HashTable::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.rows.capacity().max(self.index.capacity())
+    }
+
+    #[inline]
+    fn get(&self, hash: u64, key: &[u8]) -> Option<&(SmallBytes, Row)> {
+        let &idx = self.index.find(hash, |&i| self.rows[i as usize].0.eq_slice(key))?;
+        Some(&self.rows[idx as usize])
+    }
+
+    #[inline]
+    fn get_mut(&mut self, hash: u64, key: &[u8]) -> Option<&mut (SmallBytes, Row)> {
+        let &idx = self.index.find(hash, |&i| self.rows[i as usize].0.eq_slice(key))?;
+        Some(&mut self.rows[idx as usize])
+    }
+
+    #[inline]
+    fn slice_from(&self, offset: usize) -> &[(SmallBytes, Row)] {
+        self.rows.get(offset..).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn insert_new(&mut self, hash: u64, key: SmallBytes, row: Row, hasher: FastBuildHasher) {
+        let idx = self.rows.len() as u32;
+        self.rows.push((key, row));
+        let rows = &self.rows;
+        self.index.insert_unique(hash, idx, |&i| hasher.hash_bytes(rows[i as usize].0.as_slice()));
+    }
+
+    #[inline]
+    fn remove(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        version: Option<u64>,
+        hasher: FastBuildHasher,
+    ) -> Option<(SmallBytes, Row)> {
+        let rows = &self.rows;
+        let Ok(slot) = self.index.find_entry(hash, |&i| rows[i as usize].0.eq_slice(key)) else {
+            return None;
+        };
+        let idx = *slot.get() as usize;
+        if version.is_some_and(|v| self.rows[idx].1.version != v) {
+            return None;
+        }
+        slot.remove();
+        let removed = self.rows.swap_remove(idx);
+        let swapped_from = self.rows.len();
+        if idx < swapped_from {
+            let moved_hash = hasher.hash_bytes(self.rows[idx].0.as_slice());
+            let moved_from_u32 = swapped_from as u32;
+            if let Some(entry_idx) = self.index.find_mut(moved_hash, |&i| i == moved_from_u32) {
+                *entry_idx = idx as u32;
+            }
+        }
+        Some(removed)
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.index.clear();
+    }
+
+    fn shrink_to_empty(&mut self, hasher: FastBuildHasher) {
+        self.rows.shrink_to_fit();
+        let rows = &self.rows;
+        self.index.shrink_to(0, |&i| hasher.hash_bytes(rows[i as usize].0.as_slice()));
+    }
+
+    fn shrink_if_sparse(&mut self, hasher: FastBuildHasher) {
+        if self.rows.len() <= 256 && self.capacity() >= 8192 {
+            self.rows.shrink_to_fit();
+            let rows = &self.rows;
+            self.index.shrink_to(rows.len(), |&i| hasher.hash_bytes(rows[i as usize].0.as_slice()));
+        }
+    }
+}
+
 struct SnapshotShard {
-    entries: HashTable<(SmallBytes, Row)>,
+    entries: DenseShardMap,
     payload_bytes: usize,
     row_lease: ShardLease,
     byte_lease: ShardLease,
@@ -94,7 +193,7 @@ struct SnapshotShard {
 impl SnapshotShard {
     fn new(_hasher: FastBuildHasher) -> Self {
         Self {
-            entries: HashTable::new(),
+            entries: DenseShardMap::new(),
             payload_bytes: 0,
             row_lease: ShardLease::default(),
             byte_lease: ShardLease::default(),
@@ -342,7 +441,7 @@ impl SnapshotTable {
         let shard = self.shard_hash.shard_from_hash(hash, self.shards.len());
         self.shards[shard].read()
             .entries
-            .find(hash, |(k, _)| k.eq_slice(key))
+            .get(hash, key)
             .map(|(_, row)| row.clone())
     }
 
@@ -356,7 +455,7 @@ impl SnapshotTable {
         }
         self.shards[shard].read()
             .entries
-            .find(hash, |(k, _)| k.eq_slice(key))
+            .get(hash, key)
             .map(|(_, row)| row.bytes.len())
     }
 
@@ -376,7 +475,7 @@ impl SnapshotTable {
         }
         self.shards[shard].read()
             .entries
-            .find(hash, |(k, _)| k.eq_slice(key))
+            .get(hash, key)
             .map(|(_, row)| {
                 let bytes = row.bytes.as_slice();
                 let val = if bytes.len() == 8 {
@@ -452,16 +551,10 @@ impl SnapshotTable {
             // Every shard uses the same FastBuildHasher seed as shard selection.
             let key_slice = owned_key.as_deref().unwrap();
             let hasher = self.shard_hash;
-            let entry = entries.entry(
-                hash,
-                |(k, _)| k.eq_slice(key_slice),
-                |(k, _)| hasher.hash_bytes(k.as_slice()),
-            );
             let mut retry = false;
             let mut deferred_err = None;
-            let (version, retired) = match entry {
-                TableEntry::Occupied(mut slot) => {
-                    let row = &mut slot.get_mut().1;
+            let (version, retired) = match entries.get_mut(hash, key_slice) {
+                Some((_, row)) => {
                     match condition {
                         Condition::Absent => return Ok(false),
                         Condition::Version(n) if row.version != n => return Ok(false),
@@ -496,7 +589,7 @@ impl SnapshotTable {
                         (version, retired)
                     }
                 }
-                TableEntry::Vacant(slot) => {
+                None => {
                     if matches!(condition, Condition::Version(_)) {
                         return Ok(false);
                     }
@@ -518,13 +611,15 @@ impl SnapshotTable {
                         deferred_err = Some(Error::ByteLimit);
                         (0, None)
                     } else {
-                        slot.insert((
+                        entries.insert_new(
+                            hash,
                             SmallBytes::from_cow(owned_key.take().unwrap()),
                             Row {
                                 version,
                                 bytes: SmallBytes::from_slice(bytes),
                             },
-                        ));
+                            hasher,
+                        );
                         *payload_bytes += added;
                         (version, None)
                     }
@@ -563,16 +658,12 @@ impl SnapshotTable {
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         let removed = {
             let mut shard = self.shards[shard_idx].write();
-            let Ok(slot) = shard
+            let Some((owned_key, row)) = shard
                 .entries
-                .find_entry(hash, |(k, _)| k.eq_slice(key))
+                .remove(hash, key, version, self.shard_hash)
             else {
                 return false;
             };
-            if version.is_some_and(|v| slot.get().1.version != v) {
-                return false;
-            }
-            let ((owned_key, row), _) = slot.remove();
             let bytes = owned_key.len() + row.bytes.len();
             shard.payload_bytes -= bytes;
             let live_rows = shard.entries.len();
@@ -592,10 +683,7 @@ impl SnapshotTable {
                 .bytes
                 .store(live_bytes, Ordering::Release);
             self.hot_cache[shard_idx].invalidate_if_hash(hash);
-            if entries.len() <= 256 && entries.capacity() >= 8192 {
-                let hasher = self.shard_hash;
-                entries.shrink_to(entries.len(), |(k, _)| hasher.hash_bytes(k.as_slice()));
-            }
+            entries.shrink_if_sparse(self.shard_hash);
             (owned_key, row)
         };
         drop(removed);
@@ -661,7 +749,7 @@ impl SnapshotTable {
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
             if offset < total_in_shard {
-                for (key, row) in shard.entries.iter().skip(offset).take(limit - out.len()) {
+                for (key, row) in shard.entries.slice_from(offset).iter().take(limit - out.len()) {
                     let entry_bytes = key.len() + row.bytes.len();
                     if entry_bytes > remaining {
                         if out.is_empty() {
@@ -719,7 +807,7 @@ impl SnapshotTable {
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
             if offset < total_in_shard {
-                for (key, row) in shard.entries.iter().skip(offset).take(limit - out.len()) {
+                for (key, row) in shard.entries.slice_from(offset).iter().take(limit - out.len()) {
                     let entry_bytes = key.len() + row.bytes.len();
                     if entry_bytes > remaining {
                         if out.is_empty() {
@@ -778,7 +866,7 @@ impl SnapshotTable {
             let total_in_shard = shard.entries.len();
             let mut consumed = 0usize;
             if offset < total_in_shard {
-                for (key, row) in shard.entries.iter().skip(offset).take(limit - count) {
+                for (key, row) in shard.entries.slice_from(offset).iter().take(limit - count) {
                     let entry_bytes = key.len() + row.bytes.len();
                     if entry_bytes > remaining {
                         if count == 0 {
@@ -818,7 +906,7 @@ impl SnapshotTable {
         while shard_id < count {
             if shard_id == stop { return Some((Some(shard_id), rows)); }
             let shard = self.shards[shard_id as usize].0.try_read().ok()?;
-            for (key, row) in shard.entries.iter().skip(offset) {
+            for (key, row) in shard.entries.slice_from(offset).iter() {
                 if rows.len() == limit {
                     return Some((Some((offset as u64).checked_mul(count)?.checked_add(shard_id)?), rows));
                 }
@@ -836,13 +924,9 @@ impl SnapshotTable {
         let hash = self.shard_hash.hash_bytes(key);
         let shard_idx = self.shard_hash.shard_from_hash(hash, self.shards.len());
         let mut shard = self.shards[shard_idx].write();
-        let Ok(mut entry) = shard
-            .entries
-            .find_entry(hash, |(k, _)| k.eq_slice(key))
-        else {
+        let Some((_, slot)) = shard.entries.get_mut(hash, key) else {
             return Err(Error::InvalidCounter);
         };
-        let slot = &mut entry.get_mut().1;
         let next = slot.counter()?.checked_add(delta).ok_or(Error::Overflow)?;
         slot.version = self.next_version(shard_idx)?;
         self.revisions[shard_idx]
@@ -900,8 +984,7 @@ impl Drop for SnapshotTable {
             let guard = shard.get_mut();
             guard.entries.clear();
             if guard.entries.capacity() > MAX_RETAINED_SHARD_CAP {
-                let hasher = self.shard_hash;
-                guard.entries.shrink_to(0, |(k, _)| hasher.hash_bytes(k.as_slice()));
+                guard.entries.shrink_to_empty(self.shard_hash);
             }
             guard.payload_bytes = 0;
             guard.row_lease = ShardLease::default();

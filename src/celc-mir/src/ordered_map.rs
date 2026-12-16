@@ -571,6 +571,7 @@ impl DeltaNode {
         let mut count = 0usize;
         let mut cur: Option<&DeltaNode> = Some(self);
         while let Some(d) = cur {
+            debug_assert!(count < DELTA_CAP);
             chain[count] = Some(d);
             count += 1;
             cur = d.prev.as_deref();

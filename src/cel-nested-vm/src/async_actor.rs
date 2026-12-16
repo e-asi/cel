@@ -1642,9 +1642,11 @@ impl Actor{
      match (shape,value){
       (ValueShape::U64,Value::U64(_))
       |(ValueShape::I64,Value::I64(_))
-      |(ValueShape::Bool,Value::Bool(_))
-      |(ValueShape::Binary,Value::Bytes(_))
-      |(ValueShape::Text,Value::Text(_))=>{}
+      |(ValueShape::Bool,Value::Bool(_))=>{}
+      (ValueShape::Binary,Value::Bytes(b))
+       if b.len()<=celc_mir::sum_layout::max_heap_bytes()=>{}
+      (ValueShape::Text,Value::Text(s))
+       if s.len()<=celc_mir::sum_layout::max_heap_bytes()=>{}
       _=>validate_local_value(shape,value)?,
      }
     }

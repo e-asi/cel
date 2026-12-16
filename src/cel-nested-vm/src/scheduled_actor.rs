@@ -742,7 +742,7 @@ impl LocalRequestPayload<'_>{
  fn restore(&mut self,values:Vec<Value>){
   match self{
    Self::Inline(args)=>**args=crate::owned_async::DirectArgs::from_vec(values),
-   Self::BorrowedOne(_)=>{}
+   Self::BorrowedOne(_)=>{ /* take() cloned the borrowed value; nothing was drained */ }
    Self::Effect(args)=>args.extend(values),
   }
  }

@@ -3397,9 +3397,9 @@ impl CompiledProgram {
             let defer_prim_vec_validate = matches!(
                 (vec_meta, shape, val),
                 (
-                    Some(_),
+                    Some(vm),
                     ValueShape::Vector(elem),
-                    Value::Vector { .. }
+                    Value::Vector { elements, capacity }
                 ) if matches!(
                     elem.as_ref(),
                     ValueShape::U64
@@ -3407,7 +3407,12 @@ impl CompiledProgram {
                         | ValueShape::Bool
                         | ValueShape::Char
                         | ValueShape::Float(FloatKind::F64 | FloatKind::F32)
-                )
+                ) && elements.len() <= *capacity
+                    && *capacity <= celc_mir::sum_layout::max_container_items()
+                    && vm.max_len.is_none_or(|max_len| *capacity <= max_len)
+                    && (*capacity)
+                        .checked_mul(size_of::<Value>())
+                        .is_some_and(|bytes| bytes <= celc_mir::sum_layout::max_heap_bytes())
             );
             if charge_entry_copy && !defer_prim_vec_validate {
                 if let Err(error) = shape.validate_value(val) {
@@ -3653,6 +3658,7 @@ impl CompiledProgram {
                     });
                 }
             }
+            return None;
         }
         let reply = match &info.result_shape {
             Some(shape) => {
