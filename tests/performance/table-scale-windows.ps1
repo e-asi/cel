@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param(
     [string]$Binary,
     [string]$ResultsRoot = "target/table-scale",

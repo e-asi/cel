@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param(
     [string]$Binary,
     [ValidateRange(1, 50)][int]$Trials = 3,

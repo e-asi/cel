@@ -16,9 +16,12 @@ const { values: options } = parseArgs({ options: {
 } });
 const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns };
 if (options.help) {
-    console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--with-native] [--output DIR]');
+    console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
     process.exit(0);
+}
+if (options['with-native']) {
+    throw Error('LLVM AOT benchmark backend has been retired; run without --with-native');
 }
 const requested = options.suite ?? ['language'];
 for (const suite of requested) {
@@ -114,7 +117,7 @@ function psLiteral(value) {
 function language() {
     const dir = stamp('four-language');
     run('four-language', process.execPath, [script('four-language/run.cjs'), '--output', dir,
-        ...(quick ? ['--quick'] : []), ...(options['with-native'] ? ['--with-native'] : [])]);
+        ...(quick ? ['--quick'] : [])]);
     run('vm-engines', process.execPath, [script('four-language/vm-engines.cjs'), dir]);
 }
 
@@ -221,8 +224,6 @@ function handlers() {
     buildExamples('vm-control-build', ['cel-eval'], ['vm_control_bench', 'feature_opt_bench']);
     run('vm-control', example('vm_control_bench'), []);
     run('feature-opt', example('feature_opt_bench'), []);
-    pwsh('hosted-stackless', 'hosted/run-windows.ps1', ['-SkipSync', '-SchedulerBudgets', quick ? 4096 : 16,
-        '-Items', quick ? 512 : 8192, '-Calls', quick ? 100 : 1024, '-OutputDirectory', stamp('hosted')]);
     run('handler-build', process.execPath, [script('handler-jit/build.mjs'), '--out', stamp('handler-bin')]);
     run('handler-jit', process.execPath, [script('handler-jit/run.mjs'), '--bin', stamp('handler-bin'),
         '--out', stamp('handler-jit'), ...(quick ? ['--quick'] : [])]);

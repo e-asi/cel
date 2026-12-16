@@ -8,11 +8,11 @@
 
 ```sh
 node tests/performance/run.cjs --quick
-node tests/performance/run.cjs --suite language --with-native
+node tests/performance/run.cjs --suite language
 node tests/performance/run.cjs --suite actors --suite network
 node tests/performance/run.cjs --suite containers --suite tables --suite timers
 node tests/performance/run.cjs --suite patterns
-node tests/performance/run.cjs --suite all --with-native --output target/performance-full
+node tests/performance/run.cjs --suite all --output target/performance-full
 ```
 
 可选套件为 `language`、`actors`、`network`、`containers`、`tables`、`timers`、`handlers`、`shell` 和 `patterns`。Linux x86-64 可运行全部统一入口，需要 Node.js 22、Rust、Clang、Erlang/OTP 29、Python 3 和 PowerShell 7。只跑四语言矩阵时可直接使用相应入口，无需 PowerShell 或 Python。热点邮箱和私有 Erlang 分布节点由统一入口在 Linux 上启动。百万定时器跨运行时对照可在 Linux 和 Windows 上运行。仓库的 Windows 专项脚本仍可单独运行。
@@ -156,7 +156,7 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 ```powershell
 node tests/performance/four-language/run.cjs
 node tests/performance/four-language/run.cjs --quick
-node tests/performance/four-language/run.cjs --with-native
+node tests/performance/four-language/run.cjs
 node tests/performance/four-language/run.cjs --list
 node tests/performance/four-language/run.cjs --group operators --group branches --group binary
 node tests/performance/four-language/run.cjs --case indexed_update --case map_updates --seed 83
@@ -259,7 +259,6 @@ cel 有两条测量路径。普通 Typed MIR VM 使用发行版分配器，计�
 ```powershell
 pwsh -File tests/performance/collection-comparison-windows.ps1 `
     -BeforeExecutable target/previous/cel-bench.exe `
-    -BeforeNativeExecutable target/previous/cel-native-bench.exe
 ```
 
 ## 百万 Actor 并发调度与 Erlang OTP 对照（P0 / P1 / P2）

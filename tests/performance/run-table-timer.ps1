@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param(
     [ValidateSet('All', 'Tables', 'Timers', 'Compare')][string]$Suite = 'All',
     [switch]$Full,
@@ -15,7 +15,7 @@ $oldTmp = $env:TMP
 $oldTemp = $env:TEMP
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
-    $target = [IO.Path]::GetFullPath('target', (Get-Location).Path)
+    $target = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path 'target'))
     $scratch = New-Item -ItemType Directory -Path (Join-Path $target 'tmp') -Force
     $env:TMP = $env:TEMP = $scratch.FullName
     $examples = Join-Path $target 'release/examples'

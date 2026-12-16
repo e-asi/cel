@@ -186,7 +186,7 @@ try {
     $raw = "$run/samples.jsonl"
     Write-Host "Results: $run"
     $nativeTables = if ($OrderedAndActorSet) { 'ordered' } else { 'set','ordered','bag','duplicate','typed','cache-plain','cache','zset' }
-    $nativeCounts = if (!$ActorSetOnly) { $Counts }
+    $nativeCounts = if (!$ActorSetOnly) { @($Counts) } else { @() }
     $managedTables = if ($ActorSetOnly -or $OrderedAndActorSet) { 'set' } else { 'set','ordered','bag','duplicate','cache-plain','zset' }
     for ($trial = 1; $trial -le $Trials; $trial++) {
         $order = $trial

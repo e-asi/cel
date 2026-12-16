@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param(
     [ValidateRange(1, [long]::MaxValue)][long]$Count = 100000,
     [ValidateRange(1, 64)][int[]]$Actors = @(1,8),
@@ -32,7 +32,7 @@ try {
                     throw "Incomplete benchmark for $variant, trial $trial, actors $workers"
                 }
                 foreach ($s in $stages) {
-                    if ($s.rows -ne $Count -or $s.actors -ne $workers -or ![double]::IsFinite($s.mops) -or $s.mops -le 0) {throw 'Invalid measurement'}
+                    if ($s.rows -ne $Count -or $s.actors -ne $workers -or ([double]::IsNaN([double]$s.mops) -or [double]::IsInfinity([double]$s.mops)) -or $s.mops -le 0) {throw 'Invalid measurement'}
                     if ($s.phase -eq 'Ping' -and ($s.p50_us -le 0 -or $s.p99_us -lt $s.p50_us)) {throw 'Invalid latency sample'}
                     [ordered]@{trial=$trial;variant=$variant;phase=$s.phase;batch=$s.batch;rows=$s.rows;actors=$s.actors;mops=$s.mops;p50_us=$s.p50_us;p99_us=$s.p99_us} |
                         ConvertTo-Json -Compress | Add-Content -LiteralPath "$run/samples.jsonl"

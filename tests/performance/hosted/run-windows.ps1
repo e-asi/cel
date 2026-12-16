@@ -8,6 +8,7 @@ param(
     [switch]$SkipSync
 )
 $ErrorActionPreference = 'Stop'
+throw 'Hosted LLVM stackless/sync actor benchmarks (actor-stackless-llvm-build / actor-arb-sign) have been retired along with the LLVM AOT backend. Use tests/performance/handler-jit/run.mjs for Cranelift JIT resumable Actor handler benchmarks.'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 Push-Location $root
 try {

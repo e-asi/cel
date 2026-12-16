@@ -11,7 +11,7 @@ pub(super) fn layer(mode: &str) {
     let src = std::fs::read_to_string("tests/performance/hosted/worker.cer").unwrap();
     let ast = celc_parser::parse(&src).unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Worker", 1).unwrap());
-    let exe = Executable::prepare(plan.native_programs().pop().unwrap()).unwrap();
+    let exe = Executable::prepare(Arc::new(plan.handler_program(1).unwrap().clone())).unwrap();
     let image = Arc::new(cel_code_lifetime::CodeImage::new(1, [0; 32], 1, ()));
     let handler = plan.handler_plan(1).unwrap();
     assert_eq!(handler.segments().len(), 1);

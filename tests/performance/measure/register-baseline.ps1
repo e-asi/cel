@@ -46,7 +46,7 @@ try {
     $cel = $artifacts[0].executable
     $sha = (Get-FileHash -LiteralPath $cel).Hash
     $otp = erl +S "${Schedulers}:$Schedulers" -noshell -eval 'io:format("~s",[erlang:system_info(system_version)]),halt().'
-    $cpu = if ($IsWindows) {
+    $cpu = if ($IsWindows -or $env:OS -eq 'Windows_NT') {
         (Get-ItemPropertyValue 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' ProcessorNameString).Trim()
     } elseif ($IsLinux) {
         $model = Select-String '^(model name|Hardware)\s*:' /proc/cpuinfo | Select-Object -First 1
