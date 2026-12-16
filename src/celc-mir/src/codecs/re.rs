@@ -11,8 +11,8 @@ use crate::sum_layout::Value;
 type Result<T> = std::result::Result<T, String>;
 
 const MAX_PATTERN_BYTES: usize = 4096;
-const TLS_CACHE_CAP: usize = 16;
-const GLOBAL_CACHE_CAP: usize = 64;
+const TLS_CACHE_CAP: usize = 64;
+const GLOBAL_CACHE_CAP: usize = 512;
 
 thread_local! {
     static TLS_CACHE: RefCell<VecDeque<(String, regex::Regex)>> = const { RefCell::new(VecDeque::new()) };
@@ -24,8 +24,18 @@ fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result
     }
     let mut f = Some(f);
     let tls_res = TLS_CACHE.with(|cell| {
-        let cache = cell.borrow();
-        cache.iter().find(|(p, _)| p == pattern).map(|(_, r)| (f.take().unwrap())(r))
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(p, _)| p == pattern) {
+            let res = (f.take().unwrap())(&cache[pos].1);
+            if pos + 1 < cache.len() {
+                if let Some(entry) = cache.remove(pos) {
+                    cache.push_back(entry);
+                }
+            }
+            Some(res)
+        } else {
+            None
+        }
     });
     if let Some(res) = tls_res {
         return Ok(res);

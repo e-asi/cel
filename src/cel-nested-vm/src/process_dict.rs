@@ -192,6 +192,10 @@ impl Dictionary {
             .ok()?;
         let ((_, value), _) = occ.remove();
         self.bytes -= key.len() + value.len();
+        if self.entries.capacity() >= 1024 && self.entries.len() <= self.entries.capacity() / 4 {
+            let hasher = self.hasher;
+            self.entries.shrink_to(self.entries.len(), |(k, _)| hasher.hash_bytes(k.as_slice()));
+        }
         Some(value)
     }
 
@@ -201,6 +205,10 @@ impl Dictionary {
         if let Ok(occ) = self.entries.find_entry(hash, |(k, _)| k.eq_slice(key)) {
             let ((_, value), _) = occ.remove();
             self.bytes -= key.len() + value.len();
+            if self.entries.capacity() >= 1024 && self.entries.len() <= self.entries.capacity() / 4 {
+                let hasher = self.hasher;
+                self.entries.shrink_to(self.entries.len(), |(k, _)| hasher.hash_bytes(k.as_slice()));
+            }
         }
     }
 }

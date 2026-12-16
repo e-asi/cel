@@ -6,7 +6,7 @@ use std::ops::{Index, IndexMut};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::time::Instant;
 
-const LEVELS: usize = 4;
+const LEVELS: usize = 6;
 const SLOTS: usize = 64;
 const NONE: u32 = u32::MAX;
 const OVERFLOW_BUCKET: u16 = (LEVELS * SLOTS) as u16;
@@ -191,6 +191,10 @@ impl<T> HierarchicalWheel<T> {
             Self::encode_bucket(2, ((tick >> 12) & 63) as usize)
         } else if (diff >> 24) == 0 {
             Self::encode_bucket(3, ((tick >> 18) & 63) as usize)
+        } else if (diff >> 30) == 0 {
+            Self::encode_bucket(4, ((tick >> 24) & 63) as usize)
+        } else if (diff >> 36) == 0 {
+            Self::encode_bucket(5, ((tick >> 30) & 63) as usize)
         } else {
             OVERFLOW_BUCKET
         }
@@ -761,7 +765,7 @@ impl<T> HierarchicalWheel<T> {
     where
         T: Copy,
     {
-        if self.nodes.capacity() < 65_536 || self.len > 1024 || self.len == 0 {
+        if self.nodes.capacity() < 65_536 || self.len > self.nodes.capacity() / 4 || self.len == 0 {
             return;
         }
         let Some(generation) = self.highest_generation.checked_add(1) else {

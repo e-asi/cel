@@ -31,7 +31,7 @@ use wire::{Packet,Kind};
 pub const MAX_BODY:usize=wire::MAX_BODY;
 const BYTE_BUDGET:usize=64*1024*1024;
 const DEFAULT_CALL_RESERVE:usize=4*1024;
-const CAPACITY:usize=4096;
+const CAPACITY:usize=65536;
 // Reserve a bounded ingress slot for each advertised request frame.
 // The independent 64MiB payload budget is unchanged.
 fn incoming_capacity(config:&CreditConfig,peers:usize)->usize{(config.frames as usize).saturating_mul(peers).max(1)}
@@ -381,7 +381,7 @@ impl Endpoint{
   local.validate().map_err(|_|Error::Protocol)?;
   // Stable peer shards preserve per-connection order; share the original
   // endpoint-wide buffer budgets instead of multiplying memory by shard count.
-  let owners=leases.len().div_ceil(2).clamp(1,4).min(thread::available_parallelism().map_or(1,usize::from));
+  let owners=leases.len().div_ceil(2).clamp(1,16).min(thread::available_parallelism().map_or(1,usize::from));
   let first=crate::transport::reactor::Reactor::new().map_err(|_|Error::Thread)?;
   let first_handle=first.handle();let mut reactors=vec![first];
   for _ in 1..owners{reactors.push(crate::transport::reactor::Reactor::new_shared(&first_handle).map_err(|_|Error::Thread)?);}

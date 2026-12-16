@@ -308,10 +308,8 @@ impl Handle{
    0
   }else if let Some(handle)=socket_handle{
    shard_for_handle(&self.shared,handle)
-  }else if is_socket||callee==builtins::TCP_EXCHANGE||callee==builtins::OS_GETENV{
-   self.shared.next_shard.fetch_add(1,Ordering::Relaxed)%self.shared.shards.len()
   }else{
-   0
+   self.shared.next_shard.fetch_add(1,Ordering::Relaxed)%self.shared.shards.len()
   };
   let unbounded_accept=effect.unbounded_service_accept();
   let job=Job{effect,permit,socket_handle,target,deadline,unbounded_accept};

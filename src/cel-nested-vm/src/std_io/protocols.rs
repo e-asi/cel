@@ -114,6 +114,7 @@ struct Entry {
     owner: Option<Arc<SocketOwner>>,
     payload: Payload,
     parent: Option<u64>,
+    children: Vec<u64>,
     closed: tokio::sync::watch::Sender<bool>,
 }
 /// Resources created by this operation stay provisional until publication.
@@ -151,6 +152,7 @@ impl Context {
             owner: self.owner.clone(),
             payload: Arc::new(value),
             parent: self.parent,
+            children: Vec::new(),
             closed: tokio::sync::watch::channel(false).0,
         };
         let id = loop {
@@ -167,18 +169,34 @@ impl Context {
                 break candidate;
             }
         };
-        if self.parent.is_some_and(|pid| !self.table.contains_key(pid)) {
-            let mut map = self
-                .table
-                .shard(id)
-                .entries
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(removed) = map.remove(&id) {
-                removed.closed.send_replace(true);
-                self.table.count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(pid) = self.parent {
+            let attached = {
+                let mut pmap = self
+                    .table
+                    .shard(pid)
+                    .entries
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(parent_entry) = pmap.get_mut(&pid) {
+                    parent_entry.children.push(id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !attached {
+                let mut map = self
+                    .table
+                    .shard(id)
+                    .entries
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(removed) = map.remove(&id) {
+                    removed.closed.send_replace(true);
+                    self.table.count.fetch_sub(1, Ordering::Relaxed);
+                }
+                return Err("parent session closed".into());
             }
-            return Err("parent session closed".into());
         }
         self.created.push(id);
         Ok(Value::U64(id))
@@ -195,7 +213,7 @@ impl Context {
             .ok_or_else(|| "unknown protocol handle or incorrect handle kind".into())
     }
     fn close(&self, id: u64) -> Result<bool, String> {
-        {
+        let children = {
             let mut map = self
                 .table
                 .shard(id)
@@ -211,23 +229,22 @@ impl Context {
             if let Some(removed) = map.remove(&id) {
                 removed.closed.send_replace(true);
                 self.table.count.fetch_sub(1, Ordering::Relaxed);
+                removed.children
+            } else {
+                Vec::new()
             }
-        }
-        // Close any child streams whose parent is `id`.
-        for shard in &self.table.shards {
-            let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
-            let before = map.len();
-            map.retain(|_, e| {
-                if e.parent == Some(id) {
-                    e.closed.send_replace(true);
-                    false
-                } else {
-                    true
-                }
-            });
-            let removed = before - map.len();
-            if removed != 0 {
-                self.table.count.fetch_sub(removed, Ordering::Relaxed);
+        };
+        // W4-02: Close only tracked child streams in O(deg) instead of write-locking all shards.
+        for child_id in children {
+            let mut map = self
+                .table
+                .shard(child_id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(removed) = map.remove(&child_id) {
+                removed.closed.send_replace(true);
+                self.table.count.fetch_sub(1, Ordering::Relaxed);
             }
         }
         Ok(true)

@@ -727,7 +727,7 @@ impl Reactor {
                     }
                     let token = Token(self.next);
                     let result = (|| {
-                        if self.active.len() >= 16 {
+                        if self.active.len() >= 4096 {
                             return Err(TransportError::Backpressure(Backpressure::Allocation));
                         }
                         self.next = self

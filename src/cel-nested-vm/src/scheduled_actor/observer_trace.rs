@@ -7,7 +7,7 @@ use std::{
     },
     time::Instant,
 };
-const CAPACITY: usize = 512;
+const CAPACITY: usize = 4096;
 #[derive(Clone, Copy)]
 pub struct TraceEvent {
     pub seq: u64,
