@@ -76,7 +76,7 @@ function main() {
     if (!fs.existsSync(celWorker)) {
         exec('cargo', ['build', '--locked', '--release', '-p', 'cel-eval', '--example', 'extended_bench']);
     }
-    const celOut = exec(celWorker, [reps, ...(quick ? ['--quick'] : [])]);
+    const celOut = exec(celWorker, [reps, '--workers', workers, ...(quick ? ['--quick'] : [])]);
     results.push(...parseJsonLines(celOut.stdout));
 
     // Verify exact checksum parity across Rust, Erlang, and Cel on all shared kernels

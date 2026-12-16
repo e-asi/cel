@@ -125,6 +125,20 @@ codecs_re_match(N, Seed) ->
         lists:seq(1, N)
     ).
 
+
+codecs_json_parse(N, Seed) ->
+    Payload = <<"{\"service\":\"cel-gateway\",\"ok\":true,\"status\":200,\"tags\":[\"actor\",\"jit\",\"ets\"],\"metrics\":{\"p50\":12,\"p99\":48,\"qps\":125000}}">>,
+    lists:foldl(
+        fun(_, Total) ->
+            Doc = json:decode(Payload),
+            Ks = maps:keys(Doc),
+            Hit = case is_list(Ks) of true -> 1; false -> 0 end,
+            mix(Total, Hit)
+        end,
+        Seed rem 1000000007,
+        lists:seq(1, N)
+    ).
+
 %% Actor Ring: NumActors processes passing a token Hops times
 actor_ring(NumActors, Hops) ->
     Self = self(),
@@ -201,6 +215,7 @@ main(Args) ->
     bench("codecs_zlib_roundtrip", ZlibN, Reps, fun() -> codecs_zlib_roundtrip(ZlibN, 7) end),
     bench("codecs_crypto_sha256", CrypN, Reps, fun() -> codecs_crypto_sha256(CrypN, 7) end),
     bench("codecs_re_match", ReN, Reps, fun() -> codecs_re_match(ReN, 7) end),
+    bench("codecs_json_parse", ReN, Reps, fun() -> codecs_json_parse(ReN, 7) end),
     bench("actor_ring_1000", RingHops, Reps, fun() -> actor_ring(1000, RingHops) end),
     bench("actor_mesh_32", 32 * 32 * MeshRounds, Reps, fun() -> actor_mesh(32, MeshRounds) end),
     halt(0).
