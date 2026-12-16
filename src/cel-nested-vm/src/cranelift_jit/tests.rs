@@ -4357,3 +4357,47 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
         assert_matches_mir(&program, "backward_scan_vec", &[vec_val, key]);
     }
 }
+
+#[test]
+fn unrolled_f64_affine_vec_loop_matches_mir_and_traps() {
+    let program = build_program(r#"
+        fn dot_affine(a: Vec<f64>, b: Vec<f64>, n: u64, row: u64, col: u64) -> f64 {
+            sum: f64 = 0.0;
+            k: u64 = 0;
+            while k < n {
+                sum = sum + a[row * n + k] * b[k * n + col];
+                k += 1;
+            }
+            return sum;
+        }
+    "#);
+
+    let vals_a: Vec<Value> = (0..64)
+        .map(|i| Value::Float(celc_mir::sum_layout::FloatValue::F64(((i as f64) * 0.25 + 0.5).to_bits())))
+        .collect();
+    let vals_b: Vec<Value> = (0..64)
+        .map(|i| Value::Float(celc_mir::sum_layout::FloatValue::F64(((i as f64) * 0.125 - 1.0).to_bits())))
+        .collect();
+    let va = Value::Vector { elements: vals_a.into(), capacity: 64 };
+    let vb = Value::Vector { elements: vals_b.into(), capacity: 64 };
+
+    // Normal in-bounds unrolled path (n = 8, 2x 4-wide unroll iterations)
+    assert_matches_mir(&program, "dot_affine", &[va.clone(), vb.clone(), Value::U64(8), Value::U64(3), Value::U64(5)]);
+    // Non-multiple-of-4 tail path (n = 7)
+    assert_matches_mir(&program, "dot_affine", &[va.clone(), vb.clone(), Value::U64(7), Value::U64(2), Value::U64(1)]);
+    // Zero iterations (n = 0)
+    assert_matches_mir(&program, "dot_affine", &[va.clone(), vb.clone(), Value::U64(0), Value::U64(0), Value::U64(0)]);
+
+    // Out-of-bounds index must fall back to tail and trap identically to MIR.
+    let mir_oob = program.run_with_engine("dot_affine", &[va.clone(), vb.clone(), Value::U64(8), Value::U64(8), Value::U64(0)], Options::default(), Engine::Mir);
+    let jit_oob = program.run_with_engine("dot_affine", &[va.clone(), vb.clone(), Value::U64(8), Value::U64(8), Value::U64(0)], Options::default(), Engine::CraneliftJit);
+    assert!(mir_oob.error.is_some(), "expected MIR out-of-bounds fault");
+    assert!(matches!(jit_oob.error, Some(Error::InvalidValue(_))), "JIT must preserve OOB trap in unrolled f64 loop, got {:?}", jit_oob.error);
+
+    // Invariant >= 2^24 causing row * n overflow must fall back and trap Arithmetic identically to MIR.
+    let huge = 1u64 << 62;
+    let mir_ovf = program.run_with_engine("dot_affine", &[va.clone(), vb.clone(), Value::U64(8), Value::U64(huge), Value::U64(0)], Options::default(), Engine::Mir);
+    let jit_ovf = program.run_with_engine("dot_affine", &[va, vb, Value::U64(8), Value::U64(huge), Value::U64(0)], Options::default(), Engine::CraneliftJit);
+    assert!(mir_ovf.error.is_some(), "expected MIR overflow fault");
+    assert_eq!(jit_ovf.error, mir_ovf.error, "JIT must preserve Arithmetic overflow trap in unrolled f64 loop");
+}

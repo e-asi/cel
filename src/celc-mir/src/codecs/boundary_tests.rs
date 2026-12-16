@@ -133,3 +133,40 @@ fn crypto_vectors_and_tamper_rejection() {
     let dk = crypto::pbkdf2_hmac("sha256", b"pw", b"salt", 10, 32).expect("pbkdf2");
     assert_eq!(dk.len(), 32);
 }
+
+#[test]
+fn zlib_fast_tables_rle_overlap_stored_and_crc32_vectors() {
+    // IEEE 802.3 standard CRC-32 check value for "123456789".
+    assert_eq!(zlib::crc32(b"123456789"), 0xCBF4_3926);
+    assert_eq!(zlib::crc32(b""), 0);
+
+    // 1. dist == 1 RLE run (exercises dist == 1 fast path in inflate)
+    let rle = vec![b'A'; 4096];
+    assert_eq!(zlib::zlib_uncompress(&zlib::zlib_compress(&rle).unwrap()).unwrap(), rle);
+
+    // 2. dist < length overlapping copy (period 3 and period 7)
+    let mut overlap = Vec::with_capacity(6000);
+    for i in 0..6000usize {
+        overlap.push(b"abc1234"[i % 7]);
+    }
+    assert_eq!(zlib::zlib_uncompress(&zlib::zlib_compress(&overlap).unwrap()).unwrap(), overlap);
+
+    // 3. Long distance (> 20000 bytes) to exercise high distance codes in encode_distance
+    let mut long_dist = Vec::with_capacity(35000);
+    let mut st = 0x1234_5678_9ABC_DEF0u64;
+    for _ in 0..24000 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        long_dist.push((st >> 32) as u8);
+    }
+    let anchor = long_dist[0..64].to_vec();
+    long_dist.extend_from_slice(&anchor);
+    assert_eq!(zlib::zlib_uncompress(&zlib::zlib_compress(&long_dist).unwrap()).unwrap(), long_dist);
+
+    // 4. Incompressible random payload (exercises stored-block fallback in deflate_raw_into)
+    let mut rand_buf = Vec::with_capacity(512);
+    for _ in 0..512 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rand_buf.push((st >> 24) as u8);
+    }
+    assert_eq!(zlib::gzip_compress(&rand_buf).and_then(|g| zlib::gunzip_decompress(&g)).unwrap(), rand_buf);
+}

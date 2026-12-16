@@ -3,20 +3,53 @@
 //!
 //! All decompression enforces `max_codec_bytes()` strictly during decoding to prevent
 //! zip-bomb memory exhaustion.
+use std::sync::OnceLock;
 use super::max_codec_bytes;
 
 type Result<T> = std::result::Result<T, String>;
 
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    const POLY: u32 = 0xEDB8_8320;
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (POLY & mask);
+            k += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = tables[0][i];
+        let mut t = 1usize;
+        while t < 4 {
+            c = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
+            tables[t][i] = c;
+            t += 1;
+        }
+        i += 1;
+    }
+    tables
+};
+
 /// IEEE 802.3 CRC-32 checksum (used by gzip and ZIP).
 pub fn crc32(data: &[u8]) -> u32 {
-    const POLY: u32 = 0xEDB8_8320;
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (POLY & mask);
-        }
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        crc ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(crc >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -27,7 +60,14 @@ pub fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
     for chunk in data.chunks(5552) {
-        for &byte in chunk {
+        let mut pairs = chunk.chunks_exact(4);
+        for p in &mut pairs {
+            a += u32::from(p[0]); b += a;
+            a += u32::from(p[1]); b += a;
+            a += u32::from(p[2]); b += a;
+            a += u32::from(p[3]); b += a;
+        }
+        for &byte in pairs.remainder() {
             a += u32::from(byte);
             b += a;
         }
@@ -41,22 +81,75 @@ pub fn adler32(data: &[u8]) -> u32 {
 // DEFLATE Encoder (RFC 1951): LZ77 + Fixed Huffman, with stored fallback
 // ---------------------------------------------------------------------------
 
-struct BitWriter {
-    out: Vec<u8>,
+const fn rev_bits(value: u32, count: u32) -> u16 {
+    (value.reverse_bits() >> (32 - count)) as u16
+}
+
+/// Pre-reversed fixed Huffman (code, bit_len) table for literal/length symbols 0..=287.
+const FIXED_LITLEN: [(u16, u8); 288] = {
+    let mut t = [(0u16, 0u8); 288];
+    let mut s = 0usize;
+    while s <= 143 {
+        t[s] = (rev_bits(0x30 + s as u32, 8), 8);
+        s += 1;
+    }
+    while s <= 255 {
+        t[s] = (rev_bits(0x190 + (s - 144) as u32, 9), 9);
+        s += 1;
+    }
+    while s <= 279 {
+        t[s] = (rev_bits((s - 256) as u32, 7), 7);
+        s += 1;
+    }
+    while s <= 287 {
+        t[s] = (rev_bits(0xC0 + (s - 280) as u32, 8), 8);
+        s += 1;
+    }
+    t
+};
+
+/// Pre-reversed 5-bit fixed Huffman distance codes 0..=31.
+const REV5: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        t[i] = rev_bits(i as u32, 5) as u8;
+        i += 1;
+    }
+    t
+};
+
+struct BitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    max_out: usize,
     bit_buf: u64,
     bit_len: u32,
 }
 
-impl BitWriter {
-    fn new(cap: usize) -> Self {
-        Self { out: Vec::with_capacity(cap), bit_buf: 0, bit_len: 0 }
+impl<'a> BitWriter<'a> {
+    fn new(out: &'a mut Vec<u8>, max_out: usize) -> Self {
+        Self { out, max_out, bit_buf: 0, bit_len: 0 }
     }
 
+    #[inline(always)]
     fn write_bits(&mut self, value: u32, count: u32) -> Result<()> {
         self.bit_buf |= u64::from(value) << self.bit_len;
         self.bit_len += count;
+        if self.bit_len >= 32 {
+            if self.out.len() + 4 > self.max_out {
+                return self.flush_bytes_checked();
+            }
+            self.out.extend_from_slice(&(self.bit_buf as u32).to_le_bytes());
+            self.bit_buf >>= 32;
+            self.bit_len -= 32;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn flush_bytes_checked(&mut self) -> Result<()> {
         while self.bit_len >= 8 {
-            if self.out.len() >= max_codec_bytes() {
+            if self.out.len() >= self.max_out {
                 return Err("compressed output exceeds codec byte limit".into());
             }
             self.out.push((self.bit_buf & 0xFF) as u8);
@@ -66,34 +159,28 @@ impl BitWriter {
         Ok(())
     }
 
-    fn write_bits_msb(&mut self, value: u32, count: u32) -> Result<()> {
-        let mut rev = 0u32;
-        for i in 0..count {
-            if (value >> i) & 1 != 0 {
-                rev |= 1 << (count - 1 - i);
-            }
-        }
-        self.write_bits(rev, count)
+    #[inline(always)]
+    fn write_fixed_litlen(&mut self, sym: usize) -> Result<()> {
+        let (code, bits) = FIXED_LITLEN[sym];
+        self.write_bits(u32::from(code), u32::from(bits))
     }
 
-    fn finish(mut self) -> Result<Vec<u8>> {
+    fn finish(mut self) -> Result<()> {
+        while self.bit_len >= 8 {
+            if self.out.len() >= self.max_out {
+                return Err("compressed output exceeds codec byte limit".into());
+            }
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_len -= 8;
+        }
         if self.bit_len > 0 {
-            if self.out.len() >= max_codec_bytes() {
+            if self.out.len() >= self.max_out {
                 return Err("compressed output exceeds codec byte limit".into());
             }
             self.out.push((self.bit_buf & 0xFF) as u8);
         }
-        Ok(self.out)
-    }
-}
-
-fn write_fixed_litlen(w: &mut BitWriter, sym: u16) -> Result<()> {
-    match sym {
-        0..=143 => w.write_bits_msb(0x30 + u32::from(sym), 8),
-        144..=255 => w.write_bits_msb(0x190 + u32::from(sym - 144), 9),
-        256..=279 => w.write_bits_msb(u32::from(sym - 256), 7),
-        280..=287 => w.write_bits_msb(0xC0 + u32::from(sym - 280), 8),
-        _ => Err("invalid deflate symbol".into()),
+        Ok(())
     }
 }
 
@@ -113,37 +200,69 @@ const DIST_EXTRA: [u8; 30] = [
     13, 13,
 ];
 
-fn encode_length(len: usize) -> (u16, u8, u32) {
-    if len == 258 {
-        return (285, 0, 0);
-    }
-    let l = len as u16;
-    for i in (0..28).rev() {
-        if l >= LEN_BASE[i] {
-            return (257 + i as u16, LEN_EXTRA[i], u32::from(l - LEN_BASE[i]));
+/// O(1) lookup table for match length 3..=258 -> (symbol, extra_bits, extra_val).
+const LEN_ENCODE_TABLE: [(u16, u8, u8); 259] = {
+    let mut t = [(257u16, 0u8, 0u8); 259];
+    let mut l = 3usize;
+    while l <= 257 {
+        let mut i = 27usize;
+        loop {
+            if l as u16 >= LEN_BASE[i] {
+                t[l] = (257 + i as u16, LEN_EXTRA[i], (l as u16 - LEN_BASE[i]) as u8);
+                break;
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
         }
+        l += 1;
     }
-    (257, 0, 0)
+    t[258] = (285, 0, 0);
+    t
+};
+
+#[inline(always)]
+fn encode_distance(dist: usize) -> (usize, u8, u32) {
+    let d = (dist - 1) as u32;
+    let sym = if d < 4 {
+        d as usize
+    } else {
+        let msb = 31 - d.leading_zeros();
+        ((msb << 1) + ((d >> (msb - 1)) & 1)) as usize
+    };
+    (sym, DIST_EXTRA[sym], dist as u32 - u32::from(DIST_BASE[sym]))
 }
 
-fn encode_distance(dist: usize) -> (u16, u8, u32) {
-    let d = dist as u16;
-    for i in (0..30).rev() {
-        if d >= DIST_BASE[i] {
-            return (i as u16, DIST_EXTRA[i], u32::from(d - DIST_BASE[i]));
+#[inline(always)]
+fn match_len(data: &[u8], p: usize, pos: usize, max_len: usize) -> usize {
+    let mut mlen = 0usize;
+    while mlen + 8 <= max_len {
+        let a = u64::from_ne_bytes(data[p + mlen..p + mlen + 8].try_into().unwrap());
+        let b = u64::from_ne_bytes(data[pos + mlen..pos + mlen + 8].try_into().unwrap());
+        let diff = a ^ b;
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            let eq = (diff.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let eq = (diff.leading_zeros() >> 3) as usize;
+            return mlen + eq;
         }
+        mlen += 8;
     }
-    (0, 0, 0)
+    while mlen < max_len && data[p + mlen] == data[pos + mlen] {
+        mlen += 1;
+    }
+    mlen
 }
 
-fn deflate_stored(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() + (data.len() / 65535 + 1) * 5);
+fn deflate_stored_into(data: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<()> {
     let mut pos = 0usize;
     loop {
         let remaining = data.len() - pos;
         let chunk_len = remaining.min(65535);
         let is_final = pos + chunk_len == data.len();
-        if out.len() + 5 + chunk_len > max_codec_bytes() {
+        if out.len() + 5 + chunk_len > max_out {
             return Err("compressed output exceeds codec byte limit".into());
         }
         out.push(if is_final { 1 } else { 0 });
@@ -156,28 +275,23 @@ fn deflate_stored(data: &[u8]) -> Result<Vec<u8>> {
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// Raw DEFLATE compression (RFC 1951).
-pub fn deflate_raw(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > max_codec_bytes() {
-        return Err("binary exceeds codec byte limit".into());
-    }
+fn deflate_raw_into(data: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<()> {
+    let prefix_len = out.len();
     if data.is_empty() {
-        let mut w = BitWriter::new(4);
-        w.write_bits(1, 1)?; // BFINAL = 1
-        w.write_bits(1, 2)?; // BTYPE = 01 (fixed Huffman)
-        write_fixed_litlen(&mut w, 256)?;
+        let mut w = BitWriter::new(out, max_out);
+        w.write_bits(0b011, 3)?; // BFINAL = 1, BTYPE = 01 (fixed Huffman)
+        w.write_fixed_litlen(256)?;
         return w.finish();
     }
 
     const HASH_BITS: usize = 12;
     const HASH_SIZE: usize = 1 << HASH_BITS;
     let mut head = [u32::MAX; HASH_SIZE];
-    let mut w = BitWriter::new(data.len() / 2 + 16);
-    w.write_bits(1, 1)?; // BFINAL = 1
-    w.write_bits(1, 2)?; // BTYPE = 01 (fixed Huffman)
+    let mut w = BitWriter::new(out, max_out);
+    w.write_bits(0b011, 3)?; // BFINAL = 1, BTYPE = 01 (fixed Huffman)
 
     let hash3 = |p: usize| -> usize {
         let v = (u32::from(data[p]) << 16)
@@ -186,11 +300,12 @@ pub fn deflate_raw(data: &[u8]) -> Result<Vec<u8>> {
         ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - HASH_BITS)) as usize
     };
 
+    let len = data.len();
     let mut pos = 0usize;
-    while pos < data.len() {
+    while pos < len {
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
-        if pos + 3 <= data.len() {
+        if pos + 3 <= len {
             let h = hash3(pos);
             let prev = head[h];
             head[h] = pos as u32;
@@ -198,11 +313,8 @@ pub fn deflate_raw(data: &[u8]) -> Result<Vec<u8>> {
                 let p = prev as usize;
                 let dist = pos - p;
                 if dist > 0 && dist <= 32768 {
-                    let max_len = (data.len() - pos).min(258);
-                    let mut mlen = 0usize;
-                    while mlen < max_len && data[p + mlen] == data[pos + mlen] {
-                        mlen += 1;
-                    }
+                    let max_len = (len - pos).min(258);
+                    let mlen = match_len(data, p, pos, max_len);
                     if mlen >= 3 {
                         best_len = mlen;
                         best_dist = dist;
@@ -211,35 +323,48 @@ pub fn deflate_raw(data: &[u8]) -> Result<Vec<u8>> {
             }
         }
         if best_len >= 3 {
-            let (lsym, lextra_bits, lextra_val) = encode_length(best_len);
-            write_fixed_litlen(&mut w, lsym)?;
+            let (lsym, lextra_bits, lextra_val) = LEN_ENCODE_TABLE[best_len];
+            w.write_fixed_litlen(lsym as usize)?;
             if lextra_bits > 0 {
-                w.write_bits(lextra_val, u32::from(lextra_bits))?;
+                w.write_bits(u32::from(lextra_val), u32::from(lextra_bits))?;
             }
             let (dsym, dextra_bits, dextra_val) = encode_distance(best_dist);
-            w.write_bits_msb(u32::from(dsym), 5)?;
+            w.write_bits(u32::from(REV5[dsym]), 5)?;
             if dextra_bits > 0 {
                 w.write_bits(dextra_val, u32::from(dextra_bits))?;
             }
-            for step in 1..best_len {
-                if pos + step + 3 <= data.len() {
+            // Insert head entries for short matches; for long runs cap hash insertions.
+            let insert_end = best_len.min(16);
+            for step in 1..insert_end {
+                if pos + step + 3 <= len {
                     let h = hash3(pos + step);
                     head[h] = (pos + step) as u32;
                 }
             }
             pos += best_len;
         } else {
-            write_fixed_litlen(&mut w, u16::from(data[pos]))?;
+            w.write_fixed_litlen(usize::from(data[pos]))?;
             pos += 1;
         }
     }
-    write_fixed_litlen(&mut w, 256)?;
-    let compressed = w.finish()?;
-    if compressed.len() > data.len() + 5 {
-        deflate_stored(data)
-    } else {
-        Ok(compressed)
+    w.write_fixed_litlen(256)?;
+    w.finish()?;
+    if out.len() - prefix_len > len + 5 {
+        out.truncate(prefix_len);
+        deflate_stored_into(data, out, max_out)?;
     }
+    Ok(())
+}
+
+/// Raw DEFLATE compression (RFC 1951).
+pub fn deflate_raw(data: &[u8]) -> Result<Vec<u8>> {
+    let max_out = max_codec_bytes();
+    if data.len() > max_out {
+        return Err("binary exceeds codec byte limit".into());
+    }
+    let mut out = Vec::with_capacity(data.len() / 2 + 16);
+    deflate_raw_into(data, &mut out, max_out)?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +383,33 @@ impl<'a> BitReader<'a> {
         Self { data, pos: 0, bit_buf: 0, bit_len: 0 }
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.bit_len <= 32 && self.pos + 4 <= self.data.len() {
+            let word = u32::from_le_bytes([
+                self.data[self.pos],
+                self.data[self.pos + 1],
+                self.data[self.pos + 2],
+                self.data[self.pos + 3],
+            ]);
+            self.bit_buf |= u64::from(word) << self.bit_len;
+            self.pos += 4;
+            self.bit_len += 32;
+        } else {
+            while self.bit_len <= 56 && self.pos < self.data.len() {
+                self.bit_buf |= u64::from(self.data[self.pos]) << self.bit_len;
+                self.pos += 1;
+                self.bit_len += 8;
+            }
+        }
+    }
+
+    #[inline(always)]
     fn ensure(&mut self, bits: u32) -> Result<()> {
+        if self.bit_len >= bits {
+            return Ok(());
+        }
+        self.refill();
         while self.bit_len < bits {
             if self.pos >= self.data.len() {
                 return Err("unexpected end of deflate stream".into());
@@ -270,6 +421,7 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, bits: u32) -> Result<u32> {
         if bits == 0 {
             return Ok(0);
@@ -309,7 +461,12 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const FAST_BITS: u32 = 9;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+const FAST_MASK: u64 = (FAST_SIZE as u64) - 1;
+
 struct HuffmanTree {
+    fast: [u32; FAST_SIZE],
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -331,18 +488,57 @@ impl HuffmanTree {
             offsets[bits] = total;
             total = total.checked_add(counts[bits]).ok_or("huffman table overflow")?;
         }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + u32::from(counts[bits - 1])) << 1;
+            next_code[bits] = code;
+        }
+        let mut fast = [0u32; FAST_SIZE];
         let mut symbols = vec![0u16; total as usize];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
-                let idx = offsets[len as usize] as usize;
+                let l = len as usize;
+                let idx = offsets[l] as usize;
                 symbols[idx] = sym as u16;
-                offsets[len as usize] += 1;
+                offsets[l] += 1;
+
+                let c = next_code[l];
+                next_code[l] += 1;
+                if u32::from(len) <= FAST_BITS {
+                    let rev = (c.reverse_bits() >> (32 - u32::from(len))) as usize;
+                    let step = 1usize << len;
+                    let entry = ((sym as u32) << 8) | u32::from(len);
+                    let mut p = rev;
+                    while p < FAST_SIZE {
+                        fast[p] = entry;
+                        p += step;
+                    }
+                }
             }
         }
-        Ok(Self { counts, symbols })
+        Ok(Self { fast, counts, symbols })
     }
 
+    #[inline(always)]
     fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16> {
+        if reader.bit_len < 15 {
+            reader.refill();
+        }
+        if reader.bit_len > 0 {
+            let entry = self.fast[(reader.bit_buf & FAST_MASK) as usize];
+            let bits = entry & 0xFF;
+            if bits != 0 && bits <= reader.bit_len {
+                reader.bit_buf >>= bits;
+                reader.bit_len -= bits;
+                return Ok((entry >> 8) as u16);
+            }
+        }
+        self.decode_slow(reader)
+    }
+
+    #[cold]
+    fn decode_slow(&self, reader: &mut BitReader<'_>) -> Result<u16> {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -361,14 +557,20 @@ impl HuffmanTree {
     }
 }
 
-fn fixed_trees() -> Result<(HuffmanTree, HuffmanTree)> {
-    let mut lit_lengths = [0u8; 288];
-    for b in &mut lit_lengths[0..144] { *b = 8; }
-    for b in &mut lit_lengths[144..256] { *b = 9; }
-    for b in &mut lit_lengths[256..280] { *b = 7; }
-    for b in &mut lit_lengths[280..288] { *b = 8; }
-    let dist_lengths = [5u8; 32];
-    Ok((HuffmanTree::from_lengths(&lit_lengths)?, HuffmanTree::from_lengths(&dist_lengths)?))
+fn fixed_trees() -> &'static (HuffmanTree, HuffmanTree) {
+    static FIXED: OnceLock<(HuffmanTree, HuffmanTree)> = OnceLock::new();
+    FIXED.get_or_init(|| {
+        let mut lit_lengths = [0u8; 288];
+        for b in &mut lit_lengths[0..144] { *b = 8; }
+        for b in &mut lit_lengths[144..256] { *b = 9; }
+        for b in &mut lit_lengths[256..280] { *b = 7; }
+        for b in &mut lit_lengths[280..288] { *b = 8; }
+        let dist_lengths = [5u8; 32];
+        (
+            HuffmanTree::from_lengths(&lit_lengths).expect("fixed litlen tree"),
+            HuffmanTree::from_lengths(&dist_lengths).expect("fixed dist tree"),
+        )
+    })
 }
 
 fn dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, HuffmanTree)> {
@@ -421,9 +623,68 @@ fn dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, HuffmanTree
     ))
 }
 
+fn inflate_huffman_block(
+    reader: &mut BitReader<'_>,
+    lit_tree: &HuffmanTree,
+    dist_tree: &HuffmanTree,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<()> {
+    loop {
+        let sym = lit_tree.decode(reader)?;
+        match sym {
+            0..=255 => {
+                if out.len() >= max_out {
+                    return Err("decompressed output exceeds codec byte limit".into());
+                }
+                out.push(sym as u8);
+            }
+            256 => break,
+            257..=285 => {
+                let idx = (sym - 257) as usize;
+                let extra = u32::from(LEN_EXTRA[idx]);
+                let length = usize::from(LEN_BASE[idx])
+                    + if extra > 0 { reader.read_bits(extra)? as usize } else { 0 };
+                let dsym = dist_tree.decode(reader)? as usize;
+                if dsym >= DIST_BASE.len() {
+                    return Err("invalid deflate distance symbol".into());
+                }
+                let dextra = u32::from(DIST_EXTRA[dsym]);
+                let dist = usize::from(DIST_BASE[dsym])
+                    + if dextra > 0 { reader.read_bits(dextra)? as usize } else { 0 };
+                if dist == 0 || dist > out.len() {
+                    return Err("invalid deflate back-reference distance".into());
+                }
+                if out.len() + length > max_out {
+                    return Err("decompressed output exceeds codec byte limit".into());
+                }
+                let start = out.len() - dist;
+                if dist >= length {
+                    out.extend_from_within(start..start + length);
+                } else if dist == 1 {
+                    let b = out[start];
+                    out.resize(out.len() + length, b);
+                } else {
+                    out.reserve(length);
+                    let mut rem = length;
+                    let mut cur = start;
+                    while rem > 0 {
+                        let copy_n = rem.min(out.len() - cur);
+                        out.extend_from_within(cur..cur + copy_n);
+                        cur += copy_n;
+                        rem -= copy_n;
+                    }
+                }
+            }
+            _ => return Err("invalid deflate literal/length symbol".into()),
+        }
+    }
+    Ok(())
+}
+
 fn inflate_with_consumed(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize)> {
     let mut reader = BitReader::new(data);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(max_out).min(65536));
     loop {
         let bfinal = reader.read_bits(1)?;
         let btype = reader.read_bits(2)?;
@@ -441,47 +702,13 @@ fn inflate_with_consumed(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize)
                 }
                 out.extend_from_slice(block);
             }
-            1 | 2 => {
-                let (lit_tree, dist_tree) = if btype == 1 {
-                    fixed_trees()?
-                } else {
-                    dynamic_trees(&mut reader)?
-                };
-                loop {
-                    let sym = lit_tree.decode(&mut reader)?;
-                    match sym {
-                        0..=255 => {
-                            if out.len() >= max_out {
-                                return Err("decompressed output exceeds codec byte limit".into());
-                            }
-                            out.push(sym as u8);
-                        }
-                        256 => break,
-                        257..=285 => {
-                            let idx = (sym - 257) as usize;
-                            let length = usize::from(LEN_BASE[idx])
-                                + reader.read_bits(u32::from(LEN_EXTRA[idx]))? as usize;
-                            let dsym = dist_tree.decode(&mut reader)? as usize;
-                            if dsym >= DIST_BASE.len() {
-                                return Err("invalid deflate distance symbol".into());
-                            }
-                            let dist = usize::from(DIST_BASE[dsym])
-                                + reader.read_bits(u32::from(DIST_EXTRA[dsym]))? as usize;
-                            if dist == 0 || dist > out.len() {
-                                return Err("invalid deflate back-reference distance".into());
-                            }
-                            if out.len() + length > max_out {
-                                return Err("decompressed output exceeds codec byte limit".into());
-                            }
-                            let start = out.len() - dist;
-                            for i in 0..length {
-                                let b = out[start + (i % dist)];
-                                out.push(b);
-                            }
-                        }
-                        _ => return Err("invalid deflate literal/length symbol".into()),
-                    }
-                }
+            1 => {
+                let (lit_tree, dist_tree) = fixed_trees();
+                inflate_huffman_block(&mut reader, lit_tree, dist_tree, &mut out, max_out)?;
+            }
+            2 => {
+                let (lit_tree, dist_tree) = dynamic_trees(&mut reader)?;
+                inflate_huffman_block(&mut reader, &lit_tree, &dist_tree, &mut out, max_out)?;
             }
             _ => return Err("invalid deflate block type".into()),
         }
@@ -504,17 +731,17 @@ pub fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
 
 /// RFC 1950 zlib compress (CMF/FLG header + DEFLATE + Adler-32 trailer).
 pub fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > max_codec_bytes() {
+    let max_out = max_codec_bytes();
+    if data.len() > max_out {
         return Err("binary exceeds codec byte limit".into());
     }
-    let deflated = deflate_raw(data)?;
-    if deflated.len() + 6 > max_codec_bytes() {
-        return Err("compressed output exceeds codec byte limit".into());
-    }
-    let mut out = Vec::with_capacity(deflated.len() + 6);
+    let mut out = Vec::with_capacity(data.len() / 2 + 22);
     out.push(0x78); // CM=8 (deflate), CINFO=7 (32K window)
     out.push(0x9C); // FCHECK makes (0x78*256 + 0x9C) % 31 == 0
-    out.extend_from_slice(&deflated);
+    deflate_raw_into(data, &mut out, max_out.saturating_sub(4))?;
+    if out.len() + 4 > max_out {
+        return Err("compressed output exceeds codec byte limit".into());
+    }
     out.extend_from_slice(&adler32(data).to_be_bytes());
     Ok(out)
 }
@@ -554,16 +781,16 @@ pub fn zlib_uncompress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// RFC 1952 gzip compress.
 pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() > max_codec_bytes() {
+    let max_out = max_codec_bytes();
+    if data.len() > max_out {
         return Err("binary exceeds codec byte limit".into());
     }
-    let deflated = deflate_raw(data)?;
-    if deflated.len() + 18 > max_codec_bytes() {
+    let mut out = Vec::with_capacity(data.len() / 2 + 34);
+    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
+    deflate_raw_into(data, &mut out, max_out.saturating_sub(8))?;
+    if out.len() + 8 > max_out {
         return Err("compressed output exceeds codec byte limit".into());
     }
-    let mut out = Vec::with_capacity(deflated.len() + 18);
-    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
-    out.extend_from_slice(&deflated);
     out.extend_from_slice(&crc32(data).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     Ok(out)

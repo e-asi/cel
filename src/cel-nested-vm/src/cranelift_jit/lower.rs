@@ -7211,13 +7211,30 @@ pub(super) fn compile_function(
     // Identify loop headers with a Jump back-edge so we can hoist the safepoint
     // call into a dominating outer header (depth 1) and keep the inner loop
     // (depth 2) completely call-free for register allocation.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UnrollIndexKind {
+        BinaryByte,
+        VecU64,
+        VecF64,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PreheaderU64 {
+        Const(u64),
+        Inv(Reg),
+        InvMul(Reg, Reg),
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct IvAffine {
+        stride: PreheaderU64,
+        base: PreheaderU64,
+    }
     #[derive(Clone)]
     enum ScalarBodyStep {
         Op(usize, usize), // (block_idx, op_idx)
         IndexRead {
             dest: Reg,
             source: Reg,
-            is_vec: bool,
+            kind: UnrollIndexKind,
             index: Reg,
         },
         InlineScalarCall {
@@ -7249,7 +7266,7 @@ pub(super) fn compile_function(
         latch_phi_sources: Vec<Reg>,
         affine_recs: Vec<AffineRecurrence>,
         indexed_sources: Vec<(Reg, bool)>,
-        indexed_checks: Vec<(Reg, bool, u64, u64)>,
+        indexed_checks: Vec<(Reg, IvAffine)>,
         small_u64_guards: Vec<Reg>,
         inline_leaves: Vec<String>,
     }
@@ -7274,24 +7291,64 @@ pub(super) fn compile_function(
                 (&func.kinds[dest.0], value),
                 (ValueShape::U64, celc_mir::sum_layout::Value::U64(_))
                     | (ValueShape::Bool, celc_mir::sum_layout::Value::Bool(_))
+                    | (
+                        ValueShape::Float(celc_mir::sum_layout::FloatKind::F64),
+                        celc_mir::sum_layout::Value::Float(celc_mir::sum_layout::FloatValue::F64(_))
+                    )
             ),
             Op::Clone { dest, source } => matches!(
                 (&func.kinds[dest.0], &func.kinds[source.0]),
-                (ValueShape::U64, ValueShape::U64) | (ValueShape::Bool, ValueShape::Bool)
+                (ValueShape::U64, ValueShape::U64)
+                    | (ValueShape::Bool, ValueShape::Bool)
+                    | (
+                        ValueShape::Float(celc_mir::sum_layout::FloatKind::F64),
+                        ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+                    )
             ),
             Op::Unary { dest, op: uop, value } => matches!(
                 (&func.kinds[dest.0], &func.kinds[value.0], uop),
                 (ValueShape::Bool, ValueShape::Bool, celc_mir::nested::Unary::Not)
                     | (ValueShape::U64, ValueShape::U64, celc_mir::nested::Unary::BitNot)
+                    | (
+                        ValueShape::Float(celc_mir::sum_layout::FloatKind::F64),
+                        ValueShape::Float(celc_mir::sum_layout::FloatKind::F64),
+                        celc_mir::nested::Unary::Neg
+                    )
             ),
             Op::Equal { dest, left, right } => {
                 func.kinds[dest.0] == ValueShape::Bool
                     && matches!(
                         (&func.kinds[left.0], &func.kinds[right.0]),
-                        (ValueShape::U64, ValueShape::U64) | (ValueShape::Bool, ValueShape::Bool)
+                        (ValueShape::U64, ValueShape::U64)
+                            | (ValueShape::Bool, ValueShape::Bool)
+                            | (
+                                ValueShape::Float(celc_mir::sum_layout::FloatKind::F64),
+                                ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+                            )
                     )
             }
             Op::Binary { dest, op: bop, left, right } => {
+                if func.kinds[left.0] == ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+                    && func.kinds[right.0] == ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+                {
+                    return match bop {
+                        celc_mir::nested::Binary::Add
+                        | celc_mir::nested::Binary::Subtract
+                        | celc_mir::nested::Binary::Multiply
+                        | celc_mir::nested::Binary::Divide => {
+                            func.kinds[dest.0]
+                                == ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+                        }
+                        celc_mir::nested::Binary::Less
+                        | celc_mir::nested::Binary::LessEqual
+                        | celc_mir::nested::Binary::Greater
+                        | celc_mir::nested::Binary::GreaterEqual
+                        | celc_mir::nested::Binary::NotEqual => {
+                            func.kinds[dest.0] == ValueShape::Bool
+                        }
+                        _ => false,
+                    };
+                }
                 if func.kinds[left.0] != ValueShape::U64 || func.kinds[right.0] != ValueShape::U64 {
                     return false;
                 }
@@ -7339,10 +7396,14 @@ pub(super) fn compile_function(
         if phis.is_empty() || phis.len() > 8 {
             return None;
         }
-        if !phis
-            .iter()
-            .all(|(d, _)| matches!(func.kinds[d.0], ValueShape::U64 | ValueShape::Bool))
-        {
+        if !phis.iter().all(|(d, _)| {
+            matches!(
+                func.kinds[d.0],
+                ValueShape::U64
+                    | ValueShape::Bool
+                    | ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+            )
+        }) {
             return None;
         }
         // Header must have exactly 1 non-Phi op: iv < limit, and branch to body vs exit.
@@ -7400,8 +7461,12 @@ pub(super) fn compile_function(
         let mut bool_consts: HashMap<Reg, bool> = HashMap::new();
         let mut bool_eq_true: HashMap<Reg, Reg> = HashMap::new();
         let mut u64_consts_local: HashMap<Reg, u64> = HashMap::new();
-        let mut iv_affine: HashMap<Reg, (u64, u64)> = HashMap::new();
-        iv_affine.insert(*iv_phi, (1, 0));
+        let mut iv_affine: HashMap<Reg, IvAffine> = HashMap::new();
+        iv_affine.insert(
+            *iv_phi,
+            IvAffine { stride: PreheaderU64::Const(1), base: PreheaderU64::Const(0) },
+        );
+        let mut inv_u64: HashMap<Reg, PreheaderU64> = HashMap::new();
         let mut max_u128: HashMap<Reg, u128> = HashMap::new();
         let mut guard_deps: HashMap<Reg, Vec<Reg>> = HashMap::new();
         const SMALL_GUARD: u128 = 1u128 << 24;
@@ -7410,10 +7475,11 @@ pub(super) fn compile_function(
             if func.kinds[inv.0] == ValueShape::U64 {
                 max_u128.insert(inv, SMALL_GUARD);
                 guard_deps.insert(inv, vec![inv]);
+                inv_u64.insert(inv, PreheaderU64::Inv(inv));
             }
         }
         let mut indexed_sources: Vec<(Reg, bool)> = Vec::new();
-        let mut indexed_checks: Vec<(Reg, bool, u64, u64)> = Vec::new();
+        let mut indexed_checks: Vec<(Reg, IvAffine)> = Vec::new();
         let mut small_u64_guards: Vec<Reg> = Vec::new();
         let mut inline_leaves: Vec<String> = Vec::new();
         let mut need_limit_small_guard = false;
@@ -7429,31 +7495,64 @@ pub(super) fn compile_function(
                     continue;
                 }
                 if let Op::Index { dest, source, index } = op {
-                    let is_vec = match &func.kinds[source.0] {
-                        ValueShape::Binary => false,
-                        ValueShape::Vector(inner) if **inner == ValueShape::U64 => true,
+                    let kind = match (&func.kinds[source.0], &func.kinds[dest.0]) {
+                        (ValueShape::Binary, ValueShape::U64) => UnrollIndexKind::BinaryByte,
+                        (ValueShape::Vector(inner), ValueShape::U64)
+                            if **inner == ValueShape::U64 =>
+                        {
+                            UnrollIndexKind::VecU64
+                        }
+                        (
+                            ValueShape::Vector(inner),
+                            ValueShape::Float(celc_mir::sum_layout::FloatKind::F64),
+                        ) if **inner
+                            == ValueShape::Float(celc_mir::sum_layout::FloatKind::F64) =>
+                        {
+                            UnrollIndexKind::VecF64
+                        }
                         _ => return None,
                     };
-                    if func.kinds[dest.0] != ValueShape::U64 || def_rpo[source.0] >= h_pos {
+                    if def_rpo[source.0] >= h_pos {
                         return None;
                     }
-                    let Some(&(a, b)) = iv_affine.get(index) else {
+                    let Some(&af) = iv_affine.get(index) else {
                         return None;
                     };
+                    let is_vec = kind != UnrollIndexKind::BinaryByte;
                     if !indexed_sources.contains(&(*source, is_vec)) {
                         indexed_sources.push((*source, is_vec));
                     }
-                    let chk = (*source, is_vec, a, b);
+                    let chk = (*source, af);
                     if !indexed_checks.contains(&chk) {
                         indexed_checks.push(chk);
                     }
-                    if !is_vec {
+                    for term in [af.stride, af.base] {
+                        match term {
+                            PreheaderU64::Const(_) => {}
+                            PreheaderU64::Inv(r) => {
+                                need_limit_small_guard = true;
+                                if !small_u64_guards.contains(&r) {
+                                    small_u64_guards.push(r);
+                                }
+                            }
+                            PreheaderU64::InvMul(r1, r2) => {
+                                need_limit_small_guard = true;
+                                if !small_u64_guards.contains(&r1) {
+                                    small_u64_guards.push(r1);
+                                }
+                                if !small_u64_guards.contains(&r2) {
+                                    small_u64_guards.push(r2);
+                                }
+                            }
+                        }
+                    }
+                    if kind == UnrollIndexKind::BinaryByte {
                         max_u128.insert(*dest, 255);
                     }
                     steps.push(ScalarBodyStep::IndexRead {
                         dest: *dest,
                         source: *source,
-                        is_vec,
+                        kind,
                         index: *index,
                     });
                     total_ops += 1;
@@ -7627,6 +7726,9 @@ pub(super) fn compile_function(
                         if let Some(&af) = iv_affine.get(source) {
                             iv_affine.insert(*dest, af);
                         }
+                        if let Some(&iu) = inv_u64.get(source) {
+                            inv_u64.insert(*dest, iu);
+                        }
                         if let Some(&m) = max_u128.get(source) {
                             max_u128.insert(*dest, m);
                         }
@@ -7637,14 +7739,28 @@ pub(super) fn compile_function(
                     Op::Binary { dest, op: bop, left, right } => {
                         match bop {
                             celc_mir::nested::Binary::Multiply => {
-                                if let (Some(&(a, b)), Some(&k)) = (iv_affine.get(left), u64_consts_local.get(right)) {
-                                    if k >= 1 && a.saturating_mul(k) <= 8 && b.saturating_mul(k) <= 8 {
-                                        iv_affine.insert(*dest, (a * k, b * k));
+                                if let (Some(&af), Some(&k)) = (iv_affine.get(left), u64_consts_local.get(right)) {
+                                    if let (PreheaderU64::Const(a), PreheaderU64::Const(b)) = (af.stride, af.base) {
+                                        if k >= 1 && a.saturating_mul(k) <= 8 && b.saturating_mul(k) <= 8 {
+                                            iv_affine.insert(*dest, IvAffine { stride: PreheaderU64::Const(a * k), base: PreheaderU64::Const(b * k) });
+                                        }
                                     }
-                                } else if let (Some(&k), Some(&(a, b))) = (u64_consts_local.get(left), iv_affine.get(right)) {
-                                    if k >= 1 && a.saturating_mul(k) <= 8 && b.saturating_mul(k) <= 8 {
-                                        iv_affine.insert(*dest, (a * k, b * k));
+                                } else if let (Some(&k), Some(&af)) = (u64_consts_local.get(left), iv_affine.get(right)) {
+                                    if let (PreheaderU64::Const(a), PreheaderU64::Const(b)) = (af.stride, af.base) {
+                                        if k >= 1 && a.saturating_mul(k) <= 8 && b.saturating_mul(k) <= 8 {
+                                            iv_affine.insert(*dest, IvAffine { stride: PreheaderU64::Const(a * k), base: PreheaderU64::Const(b * k) });
+                                        }
                                     }
+                                } else if let (Some(&af), Some(&PreheaderU64::Inv(inv_r))) = (iv_affine.get(left), inv_u64.get(right)) {
+                                    if af.stride == PreheaderU64::Const(1) && af.base == PreheaderU64::Const(0) {
+                                        iv_affine.insert(*dest, IvAffine { stride: PreheaderU64::Inv(inv_r), base: PreheaderU64::Const(0) });
+                                    }
+                                } else if let (Some(&PreheaderU64::Inv(inv_r)), Some(&af)) = (inv_u64.get(left), iv_affine.get(right)) {
+                                    if af.stride == PreheaderU64::Const(1) && af.base == PreheaderU64::Const(0) {
+                                        iv_affine.insert(*dest, IvAffine { stride: PreheaderU64::Inv(inv_r), base: PreheaderU64::Const(0) });
+                                    }
+                                } else if let (Some(&PreheaderU64::Inv(r1)), Some(&PreheaderU64::Inv(r2))) = (inv_u64.get(left), inv_u64.get(right)) {
+                                    inv_u64.insert(*dest, PreheaderU64::InvMul(r1, r2));
                                 }
                                 if let (Some(&lm), Some(&rm)) = (max_u128.get(left), max_u128.get(right)) {
                                     if let Some(m) = lm.checked_mul(rm) {
@@ -7660,13 +7776,25 @@ pub(super) fn compile_function(
                                 }
                             }
                             celc_mir::nested::Binary::Add => {
-                                if let (Some(&(a, b)), Some(&k)) = (iv_affine.get(left), u64_consts_local.get(right)) {
-                                    if b.saturating_add(k) <= 8 {
-                                        iv_affine.insert(*dest, (a, b + k));
+                                if let (Some(&af), Some(&k)) = (iv_affine.get(left), u64_consts_local.get(right)) {
+                                    if let PreheaderU64::Const(b) = af.base {
+                                        if b.saturating_add(k) <= 8 {
+                                            iv_affine.insert(*dest, IvAffine { stride: af.stride, base: PreheaderU64::Const(b + k) });
+                                        }
                                     }
-                                } else if let (Some(&k), Some(&(a, b))) = (u64_consts_local.get(left), iv_affine.get(right)) {
-                                    if b.saturating_add(k) <= 8 {
-                                        iv_affine.insert(*dest, (a, b + k));
+                                } else if let (Some(&k), Some(&af)) = (u64_consts_local.get(left), iv_affine.get(right)) {
+                                    if let PreheaderU64::Const(b) = af.base {
+                                        if b.saturating_add(k) <= 8 {
+                                            iv_affine.insert(*dest, IvAffine { stride: af.stride, base: PreheaderU64::Const(b + k) });
+                                        }
+                                    }
+                                } else if let (Some(&af), Some(&base_inv)) = (iv_affine.get(left), inv_u64.get(right)) {
+                                    if af.base == PreheaderU64::Const(0) {
+                                        iv_affine.insert(*dest, IvAffine { stride: af.stride, base: base_inv });
+                                    }
+                                } else if let (Some(&base_inv), Some(&af)) = (inv_u64.get(left), iv_affine.get(right)) {
+                                    if af.base == PreheaderU64::Const(0) {
+                                        iv_affine.insert(*dest, IvAffine { stride: af.stride, base: base_inv });
                                     }
                                 }
                                 if let (Some(&lm), Some(&rm)) = (max_u128.get(left), max_u128.get(right)) {
@@ -7964,7 +8092,12 @@ pub(super) fn compile_function(
                     iter_cost = iter_cost.checked_add(arm_cost)?;
                     let mut join_phis = Vec::new();
                     for (pd, srcs) in &block_phis[join] {
-                        if !matches!(func.kinds[pd.0], ValueShape::U64 | ValueShape::Bool) {
+                        if !matches!(
+                            func.kinds[pd.0],
+                            ValueShape::U64
+                                | ValueShape::Bool
+                                | ValueShape::Float(celc_mir::sum_layout::FloatKind::F64)
+                        ) {
                             return None;
                         }
                         let yr = srcs.iter().find(|(b, _)| b.0 == yes_arm_blk)?.1;
@@ -8421,6 +8554,9 @@ pub(super) fn compile_function(
                 celc_mir::sum_layout::Value::Bool(b) => {
                     vals.insert(*dest, builder.ins().iconst(types::I8, i64::from(*b)));
                 }
+                celc_mir::sum_layout::Value::Float(celc_mir::sum_layout::FloatValue::F64(bits)) => {
+                    vals.insert(*dest, builder.ins().f64const(f64::from_bits(*bits)));
+                }
                 _ => unreachable!(),
             },
             Op::Clone { dest, source } => {
@@ -8434,17 +8570,62 @@ pub(super) fn compile_function(
                 let out = match uop {
                     celc_mir::nested::Unary::Not => builder.ins().bxor_imm(v, 1),
                     celc_mir::nested::Unary::BitNot => builder.ins().bnot(v),
+                    celc_mir::nested::Unary::Neg => builder.ins().fneg(v),
                     _ => unreachable!(),
                 };
                 vals.insert(*dest, out);
             }
             Op::Equal { dest, left, right } => {
-                let out = builder.ins().icmp(IntCC::Equal, vals[left], vals[right]);
+                let out = if matches!(func.kinds[left.0], ValueShape::Float(_)) {
+                    builder.ins().fcmp(
+                        cranelift_codegen::ir::condcodes::FloatCC::Equal,
+                        vals[left],
+                        vals[right],
+                    )
+                } else {
+                    builder.ins().icmp(IntCC::Equal, vals[left], vals[right])
+                };
                 vals.insert(*dest, out);
             }
             Op::Binary { dest, op: bop, left, right } => {
                 let a = vals[left];
                 let b = vals[right];
+                if matches!(func.kinds[left.0], ValueShape::Float(_)) {
+                    let out = match bop {
+                        celc_mir::nested::Binary::Add => builder.ins().fadd(a, b),
+                        celc_mir::nested::Binary::Subtract => builder.ins().fsub(a, b),
+                        celc_mir::nested::Binary::Multiply => builder.ins().fmul(a, b),
+                        celc_mir::nested::Binary::Divide => builder.ins().fdiv(a, b),
+                        celc_mir::nested::Binary::Less => builder.ins().fcmp(
+                            cranelift_codegen::ir::condcodes::FloatCC::LessThan,
+                            a,
+                            b,
+                        ),
+                        celc_mir::nested::Binary::LessEqual => builder.ins().fcmp(
+                            cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual,
+                            a,
+                            b,
+                        ),
+                        celc_mir::nested::Binary::Greater => builder.ins().fcmp(
+                            cranelift_codegen::ir::condcodes::FloatCC::GreaterThan,
+                            a,
+                            b,
+                        ),
+                        celc_mir::nested::Binary::GreaterEqual => builder.ins().fcmp(
+                            cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual,
+                            a,
+                            b,
+                        ),
+                        celc_mir::nested::Binary::NotEqual => builder.ins().fcmp(
+                            cranelift_codegen::ir::condcodes::FloatCC::NotEqual,
+                            a,
+                            b,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    vals.insert(*dest, out);
+                    return;
+                }
                 let out = match bop {
                     celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
                     celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
@@ -8987,17 +9168,35 @@ pub(super) fn compile_function(
                     let lim_safe = builder.ins().icmp_imm(IntCC::UnsignedLessThan, uc_lim, 1i64 << 50);
                     ok = builder.ins().band(ok, lim_safe);
                     let lim_m1 = builder.ins().iadd_imm(uc_lim, -1);
-                    for &(src_reg, _, a, b) in &plan.indexed_checks {
+                    let get_uc_u64 = |r: Reg| -> ClifVal {
+                        if let Some(ii) = info.invariants.iter().position(|&inv| inv == r) {
+                            uc_params[n_phis + ii]
+                        } else {
+                            regs[r.0][0]
+                        }
+                    };
+                    for &(src_reg, af) in &plan.indexed_checks {
                         let sl = indexed_lens[&src_reg];
-                        let scaled = if a == 1 {
-                            lim_m1
-                        } else {
-                            builder.ins().imul_imm(lim_m1, a as i64)
+                        let scaled = match af.stride {
+                            PreheaderU64::Const(1) => lim_m1,
+                            PreheaderU64::Const(a) => builder.ins().imul_imm(lim_m1, a as i64),
+                            PreheaderU64::Inv(r) => {
+                                let sv = get_uc_u64(r);
+                                builder.ins().imul(lim_m1, sv)
+                            }
+                            PreheaderU64::InvMul(r1, r2) => {
+                                let p = builder.ins().imul(get_uc_u64(r1), get_uc_u64(r2));
+                                builder.ins().imul(lim_m1, p)
+                            }
                         };
-                        let max_idx = if b == 0 {
-                            scaled
-                        } else {
-                            builder.ins().iadd_imm(scaled, b as i64)
+                        let max_idx = match af.base {
+                            PreheaderU64::Const(0) => scaled,
+                            PreheaderU64::Const(b) => builder.ins().iadd_imm(scaled, b as i64),
+                            PreheaderU64::Inv(r) => builder.ins().iadd(scaled, get_uc_u64(r)),
+                            PreheaderU64::InvMul(r1, r2) => {
+                                let bv = builder.ins().imul(get_uc_u64(r1), get_uc_u64(r2));
+                                builder.ins().iadd(scaled, bv)
+                            }
                         };
                         let ib = builder.ins().icmp(IntCC::UnsignedLessThan, max_idx, sl);
                         ok = builder.ins().band(ok, ib);
@@ -9051,16 +9250,24 @@ pub(super) fn compile_function(
                 for iter_idx in 0..4usize {
                     for step in &plan.steps {
                         match step {
-                            ScalarBodyStep::IndexRead { dest, source, is_vec, index } => {
+                            ScalarBodyStep::IndexRead { dest, source, kind, index } => {
                                 let dp = indexed_ptrs[source];
                                 let iv_v = vals[index];
-                                let v = if *is_vec {
-                                    let off = builder.ins().ishl_imm(iv_v, 3);
-                                    let addr = builder.ins().iadd(dp, off);
-                                    builder.ins().load(types::I64, MemFlags::trusted(), addr, 0)
-                                } else {
-                                    let addr = builder.ins().iadd(dp, iv_v);
-                                    builder.ins().uload8(types::I64, MemFlags::trusted(), addr, 0)
+                                let v = match kind {
+                                    UnrollIndexKind::VecU64 => {
+                                        let off = builder.ins().ishl_imm(iv_v, 3);
+                                        let addr = builder.ins().iadd(dp, off);
+                                        builder.ins().load(types::I64, MemFlags::trusted(), addr, 0)
+                                    }
+                                    UnrollIndexKind::VecF64 => {
+                                        let off = builder.ins().ishl_imm(iv_v, 3);
+                                        let addr = builder.ins().iadd(dp, off);
+                                        builder.ins().load(types::F64, MemFlags::trusted(), addr, 0)
+                                    }
+                                    UnrollIndexKind::BinaryByte => {
+                                        let addr = builder.ins().iadd(dp, iv_v);
+                                        builder.ins().uload8(types::I64, MemFlags::trusted(), addr, 0)
+                                    }
                                 };
                                 vals.insert(*dest, v);
                             }
