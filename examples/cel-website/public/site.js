@@ -1303,9 +1303,7 @@ main(): i64 ->
             catch { }
             if (editorOpen)
                 void ensureEditor().catch(() => { });
-            if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-                void ensureBrand().catch(() => { });
-            }
+            void ensureBrand().catch(() => { });
         };
         const whenIdle = () => { setTimeout(run, 0); };
         if (document.readyState === "complete")

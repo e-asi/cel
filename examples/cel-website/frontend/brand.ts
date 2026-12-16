@@ -11,7 +11,6 @@
     offset: number;
   };
 
-  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   let introduced = false;
 
   const states = {
@@ -23,7 +22,7 @@
     done:         { color: "#76f763", core: "#f4ffe0", zh: "绿色 · 完成", en: "Green · complete" }
   } as const;
 
-  // Coordinates for the 0..100 signal layout.
+  // Coordinates calibrated to the square cel-signal.webp art in 0..100 space.
   const die: Point    = { x: 49.5, y: 69.0 };
   const hub: Point    = { x: 50.0, y: 33.0 };
   const orange: Point = { x: 18.5, y: 19.0 };
@@ -272,6 +271,7 @@
   }
 
   class CelSignal extends HTMLElement {
+    private readonly img = document.createElement("img");
     private readonly canvas = document.createElement("canvas");
     private readonly ctx = this.canvas.getContext("2d");
     private frame = 0;
@@ -290,11 +290,16 @@
         this.link.setAttribute("aria-description", legend);
       }
 
+      this.img.className = "cel-signal-art";
+      this.img.src = "/cel-signal.webp";
+      this.img.alt = "";
+      this.img.decoding = "async";
+
       this.canvas.className = "cel-signal-fx";
       const dpr = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
       this.canvas.width = this.canvas.height = Math.round(96 * dpr);
 
-      this.replaceChildren(this.canvas);
+      this.replaceChildren(this.img, this.canvas);
 
       if (!this.ctx) return;
 
@@ -302,7 +307,6 @@
       target.addEventListener("pointerenter", this.triggerBurst);
       target.addEventListener("pointerdown", this.restartBurst);
       target.addEventListener("focus", this.triggerBurst);
-      reducedMotion.addEventListener("change", this.onPolicyChange);
       document.addEventListener("visibilitychange", this.onPolicyChange);
 
       if ("IntersectionObserver" in window) {
@@ -328,7 +332,6 @@
       target.removeEventListener("pointerenter", this.triggerBurst);
       target.removeEventListener("pointerdown", this.restartBurst);
       target.removeEventListener("focus", this.triggerBurst);
-      reducedMotion.removeEventListener("change", this.onPolicyChange);
       document.removeEventListener("visibilitychange", this.onPolicyChange);
     }
 
@@ -344,7 +347,7 @@
     };
 
     private triggerBurst = () => {
-      if (!this.ctx || reducedMotion.matches) return;
+      if (!this.ctx) return;
       if (this.burstStart !== null) return;
       this.burstStart = performance.now();
       this.syncLoop();
@@ -360,11 +363,6 @@
 
     private syncLoop() {
       if (!this.ctx) return;
-      if (reducedMotion.matches && this.burstStart === null) {
-        this.stopLoop();
-        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-        return;
-      }
       if (document.hidden || !this.visible) {
         this.stopLoop();
         return;
@@ -394,9 +392,7 @@
       this.lastDraw = now;
       const ambientSec = (now - this.ambientOrigin) / 1000;
       drawFx(ctx, burstProgress, ambientSec);
-      if (!reducedMotion.matches || this.burstStart !== null) {
-        this.frame = requestAnimationFrame(this.tick);
-      }
+      this.frame = requestAnimationFrame(this.tick);
     };
   }
 

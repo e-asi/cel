@@ -1,6 +1,5 @@
 "use strict";
 (() => {
-    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     let introduced = false;
     const states = {
         broadcasting: { color: "#d694ff", core: "#ffffff", zh: "紫色 · 广播", en: "Violet · broadcasting" },
@@ -10,7 +9,7 @@
         running: { color: "#5eabff", core: "#eef6ff", zh: "蓝色 · 运行", en: "Blue · running" },
         done: { color: "#76f763", core: "#f4ffe0", zh: "绿色 · 完成", en: "Green · complete" }
     };
-    // Coordinates for the 0..100 signal layout.
+    // Coordinates calibrated to the square cel-signal.webp art in 0..100 space.
     const die = { x: 49.5, y: 69.0 };
     const hub = { x: 50.0, y: 33.0 };
     const orange = { x: 18.5, y: 19.0 };
@@ -226,6 +225,7 @@
         ctx.restore();
     }
     class CelSignal extends HTMLElement {
+        img = document.createElement("img");
         canvas = document.createElement("canvas");
         ctx = this.canvas.getContext("2d");
         frame = 0;
@@ -242,17 +242,20 @@
                 const legend = Object.values(states).map(state => state[lang]).join(lang === "zh" ? "，" : ", ");
                 this.link.setAttribute("aria-description", legend);
             }
+            this.img.className = "cel-signal-art";
+            this.img.src = "/cel-signal.webp";
+            this.img.alt = "";
+            this.img.decoding = "async";
             this.canvas.className = "cel-signal-fx";
             const dpr = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
             this.canvas.width = this.canvas.height = Math.round(96 * dpr);
-            this.replaceChildren(this.canvas);
+            this.replaceChildren(this.img, this.canvas);
             if (!this.ctx)
                 return;
             const target = this.link ?? this;
             target.addEventListener("pointerenter", this.triggerBurst);
             target.addEventListener("pointerdown", this.restartBurst);
             target.addEventListener("focus", this.triggerBurst);
-            reducedMotion.addEventListener("change", this.onPolicyChange);
             document.addEventListener("visibilitychange", this.onPolicyChange);
             if ("IntersectionObserver" in window) {
                 this.observer = new IntersectionObserver(entries => {
@@ -275,7 +278,6 @@
             target.removeEventListener("pointerenter", this.triggerBurst);
             target.removeEventListener("pointerdown", this.restartBurst);
             target.removeEventListener("focus", this.triggerBurst);
-            reducedMotion.removeEventListener("change", this.onPolicyChange);
             document.removeEventListener("visibilitychange", this.onPolicyChange);
         }
         stopLoop() {
@@ -288,7 +290,7 @@
             this.syncLoop();
         };
         triggerBurst = () => {
-            if (!this.ctx || reducedMotion.matches)
+            if (!this.ctx)
                 return;
             if (this.burstStart !== null)
                 return;
@@ -306,11 +308,6 @@
         syncLoop() {
             if (!this.ctx)
                 return;
-            if (reducedMotion.matches && this.burstStart === null) {
-                this.stopLoop();
-                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-                return;
-            }
             if (document.hidden || !this.visible) {
                 this.stopLoop();
                 return;
@@ -339,9 +336,7 @@
             this.lastDraw = now;
             const ambientSec = (now - this.ambientOrigin) / 1000;
             drawFx(ctx, burstProgress, ambientSec);
-            if (!reducedMotion.matches || this.burstStart !== null) {
-                this.frame = requestAnimationFrame(this.tick);
-            }
+            this.frame = requestAnimationFrame(this.tick);
         };
     }
     customElements.define("cel-signal", CelSignal);

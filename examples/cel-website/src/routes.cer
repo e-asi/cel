@@ -27,6 +27,9 @@ find_asset(target: String): Option<{String, String}> ->
     case target of
         "/" | "/index.html" -> Some({"index.html", "text/html; charset=utf-8"});
         "/site.css" -> Some({"site.css", "text/css; charset=utf-8"});
+        "/cel-signal.webp" -> Some({"cel-signal.webp", "image/webp"});
+        "/actor-lightpaths.webp" -> Some({"actor-lightpaths.webp", "image/webp"});
+        "/start-lightpaths.webp" -> Some({"start-lightpaths.webp", "image/webp"});
         "/guide.css" -> Some({"guide.css", "text/css; charset=utf-8"});
         "/editor.css" -> Some({"editor.css", "text/css; charset=utf-8"});
         "/site.js" -> Some({"site.js", "text/javascript; charset=utf-8"});
