@@ -168,3 +168,30 @@ The restored direct-delivery path reused a frame with the message's options. Cac
 ### Remaining gaps in the archived comparison
 
 The archived report includes observations from multiple stages. The earlier 18 µs round trip describes the driver-mediated path that the later direct path improved. Scheduled sends and local request/reply still have measurable overhead relative to BEAM in these fixtures. Use a new matched-width run to establish current gaps, including clock, allocation, queueing, and wakeup costs.
+
+## Extended cross-language suite (December 16, 2026)
+
+Reproduce from the repository root:
+
+```bash
+cargo build --release -p cel-eval --example extended_bench
+node tests/performance/extended/run.cjs
+```
+
+Full-run medians (Linux x86-64, Release build, Erlang/OTP 29, 4 workers) after the Wave 1–4 runtime/JIT/table scalability overhaul and direct-register u64 tail-handoff optimization:
+
+| Kernel | N | Rust (ms) | Erlang/OTP 29 (ms) | Cel (ms) | Cel/Rust | Cel/Erlang |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp_matmul_hash` | 48 | 0.081 | 1.579 | 0.075 | 0.92x | 0.05x |
+| `resp_parser` | 10000 | 0.462 | 3.345 | 0.514 | 1.11x | 0.15x |
+| `large_map_cow_iter` | 8192 | 0.478 | 6.593 | 1.914 | 4.01x | 0.29x |
+| `large_binary_chunk_concat` | 32768 | 0.442 | 4.445 | 0.520 | 1.18x | 0.12x |
+| `codecs_zlib_roundtrip` | 200 | - | 1.655 | 0.561 | - | 0.34x |
+| `codecs_crypto_sha256` | 2000 | - | 2.938 | 1.524 | - | 0.52x |
+| `codecs_re_match` | 2000 | - | 6.401 | 1.507 | - | 0.24x |
+| `codecs_json_parse` | 2000 | - | 1.591 | 1.091 | - | 0.69x |
+| `actor_ring_1000` | 200000 | - | 78.964 | 56.300 | - | 0.71x |
+| `actor_mesh_32` | 512000 | - | 128.629 | 104.429 | - | 0.81x |
+| `cel_compile_all` | 8 | - | - | 7.390 | - | - |
+
+All 10 cross-language kernels beat Erlang/OTP 29 (0.05x–0.81x Erlang), including both concurrent actor benchmarks (`actor_ring_1000` and `actor_mesh_32`).
