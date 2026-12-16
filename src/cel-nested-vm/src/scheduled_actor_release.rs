@@ -125,7 +125,7 @@ impl CatalogUpgrade{
   targets.sort_by_key(|target|target.service.owner.domain);
   if targets.windows(2).any(|pair|pair[0].service.owner.domain==pair[1].service.owner.domain){return Err(invalid("duplicate VM publication target"));}
   let migrations=targets.iter().map(|target|target.expected.prepare_publication(&target.next)).collect::<Result<Vec<_>,_>>()?;
-  let id=fresh()?;
+  let id=fresh_publication_id()?;
   let mut gates=targets.iter().map(|target|lock(&target.service.owner.gate.state)).collect::<Vec<_>>();
   if gates.iter().any(|gate|gate.is_some()){return Err(invalid("a VM publication is already queued"));}
   for target in &targets{if target.service.owner.read_actors().closed{return Err(Fault::Cancelled);}}

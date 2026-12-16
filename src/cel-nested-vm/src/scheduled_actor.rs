@@ -29,24 +29,11 @@ pub use crate::async_actor::{Upgrade,UpgradeStatus};
 
 fn lock<T>(mutex:&Mutex<T>)->MutexGuard<'_,T>{mutex.lock().unwrap_or_else(|p|p.into_inner())}
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
-fn fresh()->Result<u64,Fault>{
- const BLOCK:u64=256;
- static NEXT:AtomicU64=AtomicU64::new(1);
- thread_local!{
-  static CACHE:std::cell::Cell<(u64,u64)>=const{std::cell::Cell::new((0,0))};
- }
- let reserve=|amount:u64|->Result<(u64,u64),Fault>{
-  let start=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
-   if n==u64::MAX{None}else{Some(n.saturating_add(amount))}
-  }).map_err(|_|invalid("scheduled await identity exhausted"))?;
-  Ok((start,start.saturating_add(amount)))
- };
- CACHE.try_with(|cache|{
-  let (mut start,mut end)=cache.get();
-  if start==end{(start,end)=reserve(BLOCK)?;}
-  cache.set((start+1,end));
-  Ok(start)
- }).unwrap_or_else(|_|reserve(1).map(|(start,_)|start))
+fn fresh_publication_id()->Result<u64,Fault>{
+ static PUBLICATION_NEXT:AtomicU64=AtomicU64::new(1);
+ PUBLICATION_NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
+  (n<u64::MAX).then_some(n+1)
+ }).map_err(|_|invalid("publication identity exhausted"))
 }
 #[derive(Clone,Debug)]
 pub struct Config{
@@ -211,6 +198,15 @@ struct ActorEnv{
  process:crate::process::Context,
  local:std::sync::OnceLock<crate::local_actor::Handle>,
  gate:Arc<release::Gate>,
+ misc_next:AtomicU64,
+}
+impl ActorEnv{
+ #[inline]
+ pub(super) fn fresh_misc_id(&self)->Result<u64,Fault>{
+  self.misc_next.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|{
+   (n<u64::MAX).then_some(n+1)
+  }).map_err(|_|invalid("scheduled await identity exhausted"))
+ }
 }
 mod pg;
 pub(crate) struct Owner{
@@ -361,11 +357,13 @@ impl Owner{
  }
  pub(crate) fn publish_actor_bounded(&self,actor:&Arc<ScheduledActor>)->bool{
   if !self.directory.try_insert_bounded(actor.id,Arc::clone(actor),self.config.max_actors){return false;}
+  actor.published_to_directory.store(true,Ordering::Release);
   self.env.trace.record(actor.id,"create",None);
   true
  }
  pub(crate) fn publish_actor(&self,actor:&Arc<ScheduledActor>){
   self.directory.insert(actor.id,Arc::clone(actor));
+  actor.published_to_directory.store(true,Ordering::Release);
   self.env.trace.record(actor.id,"create",None);
  }
  pub(crate) fn build_actor(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -378,12 +376,12 @@ impl Owner{
    None=>Arc::clone(&self.defaults),
   };
   let mut core=Actor::new_shared(plan,image,capacity,defaults).map_err(Error::Actor)?;
-  let id=fresh().map_err(Error::Actor)?;
+  let id=self.directory.alloc_id().ok_or_else(||Error::Actor(invalid("scheduled actor identity exhausted")))?;
   core.track_events(id,Arc::clone(&self.events));
   let mailbox_quota=core.mailbox_quota();
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
    state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,op_cache:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -494,7 +492,7 @@ impl Service{
   let gate=Arc::new(release::Gate::for_workers(timer_workers));
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
-  let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate)});
+  let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate),misc_next:AtomicU64::new(1)});
   let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:Mutex::default(),pg_active:AtomicBool::new(false),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),direct_exits:AtomicU64::new(0),closed_atomic:AtomicBool::new(false),gate});
   let weak=Arc::downgrade(&owner);
@@ -781,6 +779,7 @@ pub struct ScheduledActor{
  used_io:AtomicBool,
  suspended:AtomicBool,
  traced:AtomicBool,
+ published_to_directory:AtomicBool,
  state:CachePadded<Mutex<State>>,
  pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
@@ -1104,7 +1103,7 @@ impl ScheduledActor{
     }
    }
   }
-  let key=if pending{match fresh(){Ok(id)=>Some(id),Err(fault)=>return Err(Rejected{fault,arguments})}}else{None};
+  let key=if pending{match self.env.fresh_misc_id(){Ok(id)=>Some(id),Err(fault)=>return Err(Rejected{fault,arguments})}}else{None};
   let cancel=Arc::new(AtomicBool::new(false));
   let mut call_options=options.clone();
   call_options.cancel=Some(Arc::clone(&cancel));
@@ -1534,7 +1533,7 @@ impl ScheduledActor{
    let now=Instant::now();
    let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("call timeout overflow"))?;
    let at=state.core.current_deadline().map_or(timeout,|d|d.min(timeout));
-   let id=match fresh(){
+   let id=match self.env.fresh_misc_id(){
     Ok(id)=>id,
     Err(fault)=>{
      if let Some(refs)=self.direct_refs.get(){if let Some(entry)=lock(refs).remove_entry(&reference){entry.cancel();}}
@@ -1723,7 +1722,7 @@ impl ScheduledActor{
            let now=Instant::now();
            let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("call timeout overflow"))?;
            let at=state.core.current_deadline().map_or(timeout,|d|d.min(timeout));
-           let id=fresh()?;
+           let id=self.env.fresh_misc_id()?;
            let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
            let image=state.core.code_image();
            let timer=Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct call timer: {e:?}")))?);
@@ -1861,7 +1860,7 @@ impl ScheduledActor{
         drop(guard);
         let timer_res:Result<Option<WaitTicket>,Fault>=if milliseconds<86_400_000{
          (||->Result<Option<WaitTicket>,Fault>{
-          let id=fresh()?;
+          let id=self.env.fresh_misc_id()?;
           let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready:false});
           let image=state.core.code_image();
           Ok(Some(self.env.waits.register_timer_for(self as *const Self as u64,id,image,runnable,at,state.core.current_deadline()).map_err(|e|invalid(format!("direct receive timer: {e:?}")))?))
@@ -1907,7 +1906,7 @@ impl ScheduledActor{
     return Ok(());
    }
   }
-  let id=fresh()?;let now=Instant::now();let image=state.core.code_image();
+  let id=self.env.fresh_misc_id()?;let now=Instant::now();let image=state.core.code_image();
   let operation=celc_async_mir::builtins::timeout_base(&request.callee).unwrap_or(&request.callee);
   let run_ready=matches!(operation,celc_async_mir::builtins::TCP_READ_FRAMES|celc_async_mir::builtins::TCP_WRITE_FRAMES|celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE);
   let runnable:Arc<dyn Runnable>=Arc::new(WakeActor{actor:self.this.clone(),ticket:request.ticket,run_ready});
@@ -3193,7 +3192,16 @@ impl Runnable for ScheduledActor{
   }
  }
 }
-impl Drop for ScheduledActor{fn drop(&mut self){self.close_locked(&mut lock(&self.state));}}
+impl Drop for ScheduledActor{
+ fn drop(&mut self){
+  self.close_locked(&mut lock(&self.state));
+  if !self.published_to_directory.load(Ordering::Acquire){
+   if let Some(owner)=self.owner.upgrade(){
+    owner.directory.retire_unused(self.id);
+   }
+  }
+ }
+}
 
 /// One host-owned effect intent; request data is borrowed to keep the
 /// completion shape and correlation immutable across external execution.

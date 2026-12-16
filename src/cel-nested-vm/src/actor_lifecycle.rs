@@ -315,7 +315,7 @@ impl Owner{
    Some(actor) if actor.actor_type!=actor_type=>return Err(invalid("monitor target Actor type mismatch")),
    Some(actor)=>{actor.mark_lifecycle();actor.exit_reason()},None=>Some(ExitReason::NoProcess),
   };
-  let id=fresh()?;life.insert_monitor(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
+  let id=self.env.fresh_misc_id()?;life.insert_monitor(id,Monitor{observer,target,actor_type,event,waiting:false});Ok(id)
  }
  pub(crate) fn monitor_target(&self,observer:u64,id:u64,actor_type:u128)->Result<u64,Fault>{
   let life=self.read_life();Ok(owned_monitor_ref(&life,observer,id,actor_type)?.target)
@@ -403,7 +403,7 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   let initializing=start.is_some();if initializing{actor.gate_startup();}
   self.mark_actor_lifecycle(parent);
   actor.mark_lifecycle();
-  let id=fresh()?;let actor_type=actor.actor_type;let current=Some(actor.id);if !self.publish_actor_bounded(&actor){return Err(invalid("supervised child capacity reached"));}
+  let id=self.env.fresh_misc_id()?;let actor_type=actor.actor_type;let current=Some(actor.id);if !self.publish_actor_bounded(&actor){return Err(invalid("supervised child capacity reached"));}
   life.children.insert(id,Child{parent,actor_type,current,plan,image,capacity,policy,limit:limit as usize,window:Duration::from_millis(window),shutdown_ms,history:VecDeque::new(),start,context,
    phase:if initializing{Phase::Starting}else{Phase::Ready},failures:0,last_error:String::new()});
   if initializing{startup::launch(self,&actors,&mut life,id);}Ok(id)
@@ -584,7 +584,7 @@ fn drain_exits(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,seeds:&mut B
     }
     if !active(owner,actors,peer){continue;}
     if life.traps.get(&peer).is_some_and(|trap|trap.enabled){
-     match fresh(){Ok(serial)=>life.traps.get_mut(&peer).unwrap().signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()}),Err(error)=>{if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("{error:?}")));}} }
+     match owner.env.fresh_misc_id(){Ok(serial)=>life.traps.get_mut(&peer).unwrap().signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()}),Err(error)=>{if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("{error:?}")));}} }
     }else if reason.abnormal(){if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("linked Actor {id}: {reason:?}")));}}
    }
    let owned=life.children.iter().filter(|(_,child)|child.parent==id).map(|(key,_)|*key).collect::<Vec<_>>();
