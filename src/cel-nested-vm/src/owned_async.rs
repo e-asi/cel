@@ -307,6 +307,10 @@ pub(crate) trait DirectSendHost{
  fn request_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
+ fn request_inline_one(&self,callee:&str,receiver:&Value,arg:&Value,options:&Options)->Result<InlineOpOutcome,Fault>{
+  let mut payload=DirectArgs::One(arg.clone());
+  self.request_inline(callee,receiver,&mut payload,options)
+ }
  fn receive_inline(&self,_callee:&str,_reference:&Value,_timeout:&Value,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
@@ -1080,6 +1084,73 @@ impl Frame{
    },
   );
   let outcome=outcome?;
+  if let Some(err)=outcome.error{
+   if side_effectful{
+    self.stats=crate::eval::Stats{
+     fuel_used:outcome.stats.fuel_used.max(1),
+     steps:outcome.stats.fuel_used,
+     max_depth:outcome.stats.max_depth.max(1),
+     peak_memory_bytes:outcome.stats.peak_memory_bytes,
+     backend:"cranelift-jit",
+     jit_frames:"native-stack",
+     ..Default::default()
+    };
+    let mapped=match err{
+     crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+     crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+     crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+     crate::eval::Error::Cancelled=>Error::Cancelled,
+     crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+     crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+     crate::eval::Error::Runtime(fault)=>Error::Machine(fault),
+     crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+     crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+    };
+    return Some(Poll::Failed(mapped));
+   }
+   return None;
+  }
+  if !outcome.output.is_empty(){return None;}
+  self.stats=crate::eval::Stats{
+   fuel_used:outcome.stats.fuel_used.max(1),
+   steps:outcome.stats.fuel_used,
+   max_depth:outcome.stats.max_depth.max(1),
+   peak_memory_bytes:outcome.stats.peak_memory_bytes,
+   backend:"cranelift-jit",
+   jit_frames:"native-stack",
+   ..Default::default()
+  };
+  Some(Poll::Complete(outcome.reply))
+ }
+ pub(crate) fn try_run_pure_acyclic_jit_direct_in_place(&mut self,state:&mut [Value],args:&[Value],options:&Options,budget:u32,send_host:Option<&dyn DirectSendHost>)->Option<Poll>{
+  #[cfg(test)]
+  if self.generic_jit_only{return None;}
+  if self.strict_audit||self.trace_terminal||budget<64||state.len()>8{return None;}
+  if !self.parents.is_empty()||self.plan.segments().len()!=1||!matches!(self.plan.segments()[0].exit,SegmentExit::Complete){return None;}
+  if control(options).is_err(){return None;}
+  if self.direct_jit.is_none(){
+   let resolved=self.executable.as_ref()
+    .and_then(|exe|exe.helper_jits.get(self.plan.name()))
+    .and_then(|hj|hj.compiled_segment_arc(0))
+    .filter(|(meta,_)|matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded)&&!meta.has_print)
+    .map(|(meta,c)|(meta.kind,c));
+   self.direct_jit=Some(resolved);
+  }
+  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
+  let side_effectful=*seg_kind==HelperKind::TablePointBounded;
+  let needs_host=matches!(seg_kind,HelperKind::TablePointReadOnly|HelperKind::TablePointBounded);
+  if needs_host&&send_host.is_none(){return None;}
+  let seg_name=self.plan.segments()[0].function.name.as_str();
+  let jit_opts=crate::eval::Options{
+   max_depth:options.max_depth,
+   max_memory_bytes:options.max_memory_bytes,
+   max_output_bytes:options.max_output_bytes,
+   cancel:None,
+   deadline:options.deadline,
+  };
+  let host_arg=if needs_host{send_host}else{None};
+  let quantum_limit=(!side_effectful).then_some(u64::from(budget));
+  let outcome=compiled.run_direct_sync_reply(seg_name,state,args,&jit_opts,host_arg,quantum_limit)?;
   if let Some(err)=outcome.error{
    if side_effectful{
     self.stats=crate::eval::Stats{
@@ -2286,15 +2357,28 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    };
    let machine=self.frame.machine.as_ref().expect("active async segment");
    let receiver=machine.read_ref(receiver_reg)?;
-   let mut payload=DirectArgs::read_from(machine,payload_regs)?;
-   match host.request_inline(name,receiver,&mut payload,&self.frame.options)?{
-    InlineOpOutcome::Done(reply)=>{
-     let machine=self.machine();
-     if let Some(val)=reply{machine.write(dest,val)?;}
-     machine.cursor.next_op+=1;
-     return Ok(true);
+   if let [arg_reg]=payload_regs{
+    let arg=machine.read_ref(*arg_reg)?;
+    match host.request_inline_one(name,receiver,arg,&self.frame.options)?{
+     InlineOpOutcome::Done(reply)=>{
+      let machine=self.machine();
+      if let Some(val)=reply{machine.write(dest,val)?;}
+      machine.cursor.next_op+=1;
+      return Ok(true);
+     }
+     InlineOpOutcome::Suspend=>vec![receiver.clone(),arg.clone()],
     }
-    InlineOpOutcome::Suspend=>payload.into_request(receiver.clone())
+   }else{
+    let mut payload=DirectArgs::read_from(machine,payload_regs)?;
+    match host.request_inline(name,receiver,&mut payload,&self.frame.options)?{
+     InlineOpOutcome::Done(reply)=>{
+      let machine=self.machine();
+      if let Some(val)=reply{machine.write(dest,val)?;}
+      machine.cursor.next_op+=1;
+      return Ok(true);
+     }
+     InlineOpOutcome::Suspend=>payload.into_request(receiver.clone())
+    }
    }
   }else{
    let machine=self.frame.machine.as_ref().expect("active async segment");

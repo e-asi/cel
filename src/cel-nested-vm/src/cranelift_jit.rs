@@ -1715,6 +1715,7 @@ struct VecParamMeta {
 enum EntryParams<'a> {
     ReadOnly(&'a [Value]),
     InPlaceState(&'a mut [Value]),
+    InPlaceStateWithReply(&'a mut [Value]),
 }
 
 impl EntryParams<'_> {
@@ -1722,12 +1723,12 @@ impl EntryParams<'_> {
     fn as_slice(&self) -> &[Value] {
         match self {
             Self::ReadOnly(s) => s,
-            Self::InPlaceState(s) => s,
+            Self::InPlaceState(s) | Self::InPlaceStateWithReply(s) => s,
         }
     }
     #[inline]
     fn is_in_place(&self) -> bool {
-        matches!(self, Self::InPlaceState(_))
+        matches!(self, Self::InPlaceState(_) | Self::InPlaceStateWithReply(_))
     }
 }
 
@@ -2447,6 +2448,30 @@ impl CompiledProgram {
             args,
             options,
             None,
+            None,
+            false,
+            quantum_limit,
+            None,
+            available_stack,
+        )
+    }
+
+    pub(crate) fn run_direct_sync_reply(
+        &self,
+        entry: &str,
+        state: &mut [Value],
+        args: &[Value],
+        options: &Options,
+        table_point_host: Option<&dyn crate::owned_async::DirectSendHost>,
+        quantum_limit: Option<u64>,
+    ) -> Option<Outcome> {
+        let available_stack = stacker::remaining_stack()?;
+        self.run_with_hosts_inner(
+            entry,
+            EntryParams::InPlaceStateWithReply(state),
+            args,
+            options,
+            table_point_host,
             None,
             false,
             quantum_limit,
@@ -3379,6 +3404,7 @@ impl CompiledProgram {
                 && match val {
                     Value::I64(_) | Value::U64(_) | Value::Bool(_) | Value::Char(_) | Value::Atom(_) | Value::Float(_) | Value::None => true,
                     Value::Text(s) => s.len() <= 4096,
+                    Value::Bytes(b) => b.len() <= 512 * 1024,
                     Value::Record(fs) => fs.len() <= 16,
                     Value::Vector { elements, .. } => elements.len() <= 32,
                     Value::Map(m) => m.len() <= 32,
@@ -3560,6 +3586,47 @@ impl CompiledProgram {
                     }
                     return Some(Outcome {
                         reply: None,
+                        output,
+                        stats,
+                        error: None,
+                    });
+                }
+            }
+        }
+        if let EntryParams::InPlaceStateWithReply(state_mut) = &mut parameters {
+            if let Some(shape @ ValueShape::Struct { fields, .. }) = &info.result_shape {
+                if !is_heap_carrier(shape)
+                    && fields.len() == state_mut.len() + 1
+                    && state_mut.len() <= 8
+                {
+                    let Some((reply_val, mut cursor)) =
+                        decode_entry_value(&ctx, &fields[0].1, &ctx.ret_slots[..])
+                    else {
+                        return Some(Outcome {
+                            reply: None,
+                            output,
+                            stats,
+                            error: Some(Error::InvalidValue("invalid JIT result at host boundary".into())),
+                        });
+                    };
+                    let mut decoded: [Option<Value>; 8] = Default::default();
+                    for (i, (_, fs)) in fields[1..].iter().enumerate() {
+                        let Some((v, used)) = decode_entry_value(&ctx, fs, &ctx.ret_slots[cursor..]) else {
+                            return Some(Outcome {
+                                reply: None,
+                                output,
+                                stats,
+                                error: Some(Error::InvalidValue("invalid JIT result at host boundary".into())),
+                            });
+                        };
+                        cursor += used;
+                        decoded[i] = Some(v);
+                    }
+                    for (dst, src) in state_mut.iter_mut().zip(decoded.iter_mut()) {
+                        *dst = src.take().unwrap();
+                    }
+                    return Some(Outcome {
+                        reply: Some(reply_val),
                         output,
                         stats,
                         error: None,

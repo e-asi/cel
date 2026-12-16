@@ -264,6 +264,8 @@ pub(crate) struct FastBurst{
  arguments:usize,
  has_output:bool,
  reported_backend:bool,
+ sync_local_ready:bool,
+ arg_shapes:Box<[celc_mir::sum_layout::ValueShape]>,
 }
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SyncLocalOutcome{
@@ -1265,7 +1267,7 @@ impl Actor{
     Arc::clone(&self.image),Arc::clone(plan),params,frame_opts,buffers
    ) else{return Err(args);};
    frame.set_reusable(true);
-   *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false});
+   *burst=Some(FastBurst{handler_id,frame,custom_options,arguments,has_output,reported_backend:false,sync_local_ready:false,arg_shapes:Box::new([])});
   }
   if let Some((id,j))=&self.events{j.trace.record(*id,"receive",Some(handler_id));}
   if let Some(h)=send_host{h.set_turn_scope(Some(burst.as_ref().unwrap().frame.task_lifetime()));}
@@ -1624,32 +1626,92 @@ impl Actor{
    if options.deadline.is_some_and(|d|std::time::Instant::now()>=d){
     return Err(Fault::DeadlineExceeded);
    }
-   let eligible=self.plan.sync_local_handlers.contains(&handler_id)
-    ||(send_host.is_some()&&self.is_inline_host_eligible(handler_id));
    if !self.can_fast_direct()
-    ||!eligible
     ||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
     return Ok(SyncLocalOutcome::Fallback);
    }
-   let signature=self.plan.signature(handler_id)
-    .ok_or_else(||invalid("unknown async Handler"))?;
-   if signature.arguments.len()!=arguments.len(){
-    return Err(invalid("async Handler argument count differs"));
+   let fast_hit=self.hot_state.is_some()
+    &&self.cached_burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.sync_local_ready&&b.frame.code_image_is(&self.image));
+   if fast_hit{
+    let b=self.cached_burst.as_mut().unwrap();
+    if b.arg_shapes.len()!=arguments.len(){
+     return Err(invalid("async Handler argument count differs"));
+    }
+    for (value,shape) in arguments.iter().zip(b.arg_shapes.iter()){
+     use celc_mir::sum_layout::ValueShape;
+     match (shape,value){
+      (ValueShape::U64,Value::U64(_))
+      |(ValueShape::I64,Value::I64(_))
+      |(ValueShape::Bool,Value::Bool(_))
+      |(ValueShape::Binary,Value::Bytes(_))
+      |(ValueShape::Text,Value::Text(_))=>{}
+      _=>validate_local_value(shape,value)?,
+     }
+    }
+    if let Some(q)=self.mailbox_quota.as_ref(){q.check_sync_admit(arguments)?;}
+    let has_output=b.has_output;
+    let state_len=self.plan.contract.state.len();
+    if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
+    if has_output&&(1..=8).contains(&state_len){
+     let hot=self.hot_state.as_deref_mut().unwrap();
+     if hot.values.len()==state_len{
+      if hot.deferred_revisions!=0&&!hot.dirty{
+       hot.previous=Some(hot.values.clone());
+      }
+      if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct_in_place(&mut hot.values,arguments,options,budget,send_host){
+       match step{
+        owned_async::Poll::Complete(ret)=>{
+         let stats=b.frame.statistics();
+         self.last_stats=stats;
+         self.record_unreported_stats();
+         let hot=self.hot_state.as_deref_mut().unwrap();
+         hot.dirty=true;
+         return Ok(SyncLocalOutcome::Completed(Ok(ret)));
+        }
+        owned_async::Poll::Failed(error)=>{
+         let stats=b.frame.statistics();
+         self.last_stats=stats;
+         self.record_unreported_stats();
+         let fault=fault(&error);
+         self.last_failure=Some(Box::new(fault.clone()));
+         return Ok(SyncLocalOutcome::Completed(Err(fault)));
+        }
+        owned_async::Poll::Yielded|owned_async::Poll::Awaiting(_)=>{}
+       }
+      }
+     }
+    }
    }
-   for (value,field) in arguments.iter().zip(&signature.arguments){
-    if celc_mir::owned_boundary::contains_carrier(&field.shape){
+   let eligible=fast_hit
+    ||self.plan.sync_local_handlers.contains(&handler_id)
+    ||(send_host.is_some()&&self.is_inline_host_eligible(handler_id));
+   if !eligible{
+    return Ok(SyncLocalOutcome::Fallback);
+   }
+   let (has_output,arg_shapes_opt)=if fast_hit{
+    (self.cached_burst.as_ref().unwrap().has_output,None)
+   }else{
+    let signature=self.plan.signature(handler_id)
+     .ok_or_else(||invalid("unknown async Handler"))?;
+    if signature.arguments.len()!=arguments.len(){
+     return Err(invalid("async Handler argument count differs"));
+    }
+    for (value,field) in arguments.iter().zip(&signature.arguments){
+     if celc_mir::owned_boundary::contains_carrier(&field.shape){
+      return Ok(SyncLocalOutcome::Fallback);
+     }
+     validate_local_value(&field.shape,value)?;
+    }
+    let Some(plan)=self.plan.handlers.get(&handler_id) else{
+     return Ok(SyncLocalOutcome::Fallback);
+    };
+    if !owned_async::Frame::is_single_segment_complete(plan){
      return Ok(SyncLocalOutcome::Fallback);
     }
-    validate_local_value(&field.shape,value)?;
-   }
-   let Some(plan)=self.plan.handlers.get(&handler_id) else{
-    return Ok(SyncLocalOutcome::Fallback);
+    if let Some(q)=self.mailbox_quota.as_ref(){q.check_sync_admit(arguments)?;}
+    let shapes:Box<[celc_mir::sum_layout::ValueShape]>=signature.arguments.iter().map(|f|f.shape.clone()).collect();
+    (signature.output.is_some(),Some((Arc::clone(plan),shapes)))
    };
-   if !owned_async::Frame::is_single_segment_complete(plan){
-    return Ok(SyncLocalOutcome::Fallback);
-   }
-   if let Some(q)=self.mailbox_quota.as_ref(){q.check_sync_admit(arguments)?;}
-   let has_output=signature.output.is_some();
    let state_len=self.plan.contract.state.len();
    if self.hot_state.is_none(){
     let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{
@@ -1671,6 +1733,10 @@ impl Actor{
    if reuse_hit{
     let hot=self.hot_state.as_ref().unwrap();
     let b=self.cached_burst.as_mut().unwrap();
+    if let Some((_,shapes))=arg_shapes_opt{
+     b.arg_shapes=shapes;
+     b.sync_local_ready=true;
+    }
     if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
     if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
      direct_step=Some(step);
@@ -1684,13 +1750,14 @@ impl Actor{
      }
     }
    }else{
+    let (plan,shapes)=arg_shapes_opt.unwrap();
     let hot=self.hot_state.as_ref().unwrap();
     let mut params=Vec::with_capacity(hot.values.len()+arguments.len());
     params.extend(hot.values.iter().cloned());
     params.extend(arguments.iter().cloned());
     let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
     let Ok(mut frame)=owned_async::Frame::with_executable_owned_reusing(
-     Arc::clone(&self.image),Arc::clone(plan),params,options.clone(),buffers
+     Arc::clone(&self.image),plan,params,options.clone(),buffers
     ) else{
      return Ok(SyncLocalOutcome::Fallback);
     };
@@ -1699,7 +1766,7 @@ impl Actor{
     if let Some(step)=frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){
      direct_step=Some(step);
     }
-    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false}));
+    self.cached_burst=Some(Box::new(FastBurst{handler_id,frame,custom_options:false,arguments:arguments.len(),has_output,reported_backend:false,sync_local_ready:true,arg_shapes:shapes}));
    }
    let was_direct=direct_step.is_some();
    let step=if let Some(step)=direct_step{

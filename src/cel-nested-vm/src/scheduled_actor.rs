@@ -721,21 +721,28 @@ enum LocalRequestResult{
 // target, and materialize a Vec only when queueing a callback.
 enum LocalRequestPayload<'a>{
  Inline(&'a mut crate::owned_async::DirectArgs),
+ BorrowedOne(&'a Value),
  Effect(&'a mut Vec<Value>),
 }
 impl LocalRequestPayload<'_>{
  fn values(&self)->&[Value]{
-  match self{Self::Inline(args)=>args.as_slice(),Self::Effect(args)=>&args[1..]}
+  match self{
+   Self::Inline(args)=>args.as_slice(),
+   Self::BorrowedOne(v)=>std::slice::from_ref(*v),
+   Self::Effect(args)=>&args[1..],
+  }
  }
  fn take(&mut self)->Vec<Value>{
   match self{
    Self::Inline(args)=>std::mem::replace(*args,crate::owned_async::DirectArgs::Empty).into_vec(),
+   Self::BorrowedOne(v)=>vec![(*v).clone()],
    Self::Effect(args)=>args.drain(1..).collect(),
   }
  }
  fn restore(&mut self,values:Vec<Value>){
   match self{
    Self::Inline(args)=>**args=crate::owned_async::DirectArgs::from_vec(values),
+   Self::BorrowedOne(_)=>{}
    Self::Effect(args)=>args.extend(values),
   }
  }
@@ -2153,6 +2160,112 @@ impl<'a> InlineSendCtx<'a>{
  fn take_process_dict(&self)->Option<Box<crate::process_dict::Dictionary>>{self.process_dict.borrow_mut().take()}
  fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
  fn take_cached_table(&self)->Option<crate::concurrent::TableSlot>{self.cached_table.borrow_mut().take()}
+ fn request_inline_payload(&self,callee:&str,receiver:&Value,payload:LocalRequestPayload<'_>,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  self.flush_staged()?;
+  use crate::owned_async::InlineOpOutcome;
+  let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
+  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
+  if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
+   return Ok(InlineOpOutcome::Suspend);
+  }
+  let Value::Record(receiver)=receiver else{return Err(invalid("request needs ActorRef"));};
+  let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid request ActorRef"));};
+  let (domain,slot)=(*domain,*slot);
+  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
+  if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
+  let (target_type,handler,target)={
+   let mut cache=self.req_cache.borrow_mut();
+   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
+    if let Some(target)=cache.target.take(){
+     if !target.closed_atomic.load(Ordering::Acquire){
+      (cache.target_type,cache.handler,target)
+     }else{
+      let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
+       return Err(invalid("stale ActorRef or Actor type mismatch"));
+      };
+      (cache.target_type,cache.handler,target)
+     }
+    }else{
+     let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
+      return Err(invalid("stale ActorRef or Actor type mismatch"));
+     };
+     (cache.target_type,cache.handler,target)
+    }
+   }else{
+    let (tt,h)=if cache.target_type!=0&&cache.callee.matches(callee){
+     (cache.target_type,cache.handler)
+    }else{
+     let Some(resolved)=local.resolve_direct_request(callee) else{return Ok(InlineOpOutcome::Suspend);};
+     cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
+     resolved
+    };
+    let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==tt) else{
+     return Err(invalid("stale ActorRef or Actor type mismatch"));
+    };
+    cache.slot=slot;
+    (tt,h,target)
+   }
+  };
+  let reference=match cel_mailbox::Reference::fresh(){
+   Ok(r)=>r,
+   Err(e)=>{
+    self.req_cache.borrow_mut().target=Some(target);
+    return Err(invalid(format!("request Ref: {e:?}")));
+   }
+  };
+  let mut inserted_ref=false;
+  let outcome=target.try_admit_or_run_local_request(handler,payload,options,||{
+   let refs=self.actor.direct_refs_box();
+   let cancel=Arc::new(AtomicBool::new(false));
+   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,reply_bytes:0,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
+   inserted_ref=true;
+   let mut call_opts=options.clone();
+   call_opts.cancel=Some(cancel);
+   let caller_weak=self.actor.this.clone();
+   let refs_cb=Arc::clone(&refs);
+   let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
+    let inline_bytes=caller_weak.upgrade().map_or(0,|c|c.last_direct_ref_bytes.load(Ordering::Acquire));
+    let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now(),inline_bytes);
+    if wake{
+     if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
+    }
+   });
+   (call_opts,cb)
+  });
+  self.req_cache.borrow_mut().target=Some(target);
+  match outcome{
+   Ok(LocalRequestResult::Completed(res))=>{
+    let mut slot_ref=self.last_direct_ref.borrow_mut();
+    if let Some(old)=slot_ref.take(){
+     let refs=self.actor.direct_refs_box();
+     let mut guard=lock(&refs);
+     guard.insert_completed(old);
+    }
+    let reply_bytes=direct_reply_bytes(&res);
+    if self.actor.direct_refs.get().is_some(){
+     self.actor.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
+    }
+    *slot_ref=Some(CompletedDirectRef{
+     reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:None,
+    });
+    let [ra,rb,rc]=reference.parts();
+    let ref_val=Value::Record(vec![Value::U64(ra),Value::U64(rb),Value::U64(rc)]);
+    Ok(InlineOpOutcome::Done(Some(ref_val)))
+   }
+   Ok(LocalRequestResult::Queued)=>{
+    let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
+    Ok(InlineOpOutcome::Done(Some(ref_val)))
+   }
+   Ok(LocalRequestResult::BusyFallback)=>{
+    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).remove_entry(&reference);}}
+    Ok(InlineOpOutcome::Suspend)
+   }
+   Err(fault)=>{
+    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).remove_entry(&reference);}}
+    Err(fault)
+   }
+  }
+ }
  #[inline]
  fn flush_staged(&self)->Result<(),Fault>{
   let mut staged=self.staged.borrow_mut();
@@ -2481,106 +2594,10 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   res
  }
  fn request_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
-  self.flush_staged()?;
-  use crate::owned_async::InlineOpOutcome;
-  let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};
-  let Some(owner)=self.owner() else{return Err(Fault::Cancelled);};
-  if owner.config.service.is_some()||self.uses_wait_any||options.shared.as_ref().is_some_and(|b|b.is_scoped_work()){
-   return Ok(InlineOpOutcome::Suspend);
-  }
-  let Value::Record(receiver)=receiver else{return Err(invalid("request needs ActorRef"));};
-  let [Value::U64(domain),Value::U64(slot)]=receiver.as_slice() else{return Err(invalid("invalid request ActorRef"));};
-  let (domain,slot)=(*domain,*slot);
-  if domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different VM"));}
-  if slot==self.actor.id{return Ok(InlineOpOutcome::Suspend);}
-  let (target_type,handler,target)={
-   let mut cache=self.req_cache.borrow_mut();
-   if cache.target_type!=0&&cache.callee.matches(callee)&&cache.slot==slot{
-    if let Some(target)=cache.target.as_ref(){
-     if !target.closed_atomic.load(Ordering::Acquire){
-      (cache.target_type,cache.handler,Arc::clone(target))
-     }else{
-      let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
-       return Err(invalid("stale ActorRef or Actor type mismatch"));
-      };
-      cache.target=Some(Arc::clone(&target));
-      (cache.target_type,cache.handler,target)
-     }
-    }else{
-     let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==cache.target_type) else{
-      return Err(invalid("stale ActorRef or Actor type mismatch"));
-     };
-     cache.target=Some(Arc::clone(&target));
-     (cache.target_type,cache.handler,target)
-    }
-   }else{
-    let (tt,h)=if cache.target_type!=0&&cache.callee.matches(callee){
-     (cache.target_type,cache.handler)
-    }else{
-     let Some(resolved)=local.resolve_direct_request(callee) else{return Ok(InlineOpOutcome::Suspend);};
-     cache.callee.set(callee);cache.target_type=resolved.0;cache.handler=resolved.1;
-     resolved
-    };
-    let Some(target)=owner.directory.get(slot).filter(|a|a.actor_type==tt) else{
-     return Err(invalid("stale ActorRef or Actor type mismatch"));
-    };
-    cache.slot=slot;
-    cache.target=Some(Arc::clone(&target));
-    (tt,h,target)
-   }
-  };
-  let reference=cel_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
-  let mut inserted_ref=false;
-  let outcome=target.try_admit_or_run_local_request(handler,LocalRequestPayload::Inline(args),options,||{
-   let refs=self.actor.direct_refs_box();
-   let cancel=Arc::new(AtomicBool::new(false));
-   lock(&refs).entries.insert(reference,DirectRefEntry{actor_type:target_type,handler,result:None,reply_bytes:0,waiting:false,cancel:Arc::clone(&cancel),target:Arc::downgrade(&target)});
-   inserted_ref=true;
-   let mut call_opts=options.clone();
-   call_opts.cancel=Some(cancel);
-   let caller_weak=self.actor.this.clone();
-   let refs_cb=Arc::clone(&refs);
-   let cb:Box<dyn FnOnce(Result<Option<Value>,Fault>)+Send>=Box::new(move |res|{
-    let inline_bytes=caller_weak.upgrade().map_or(0,|c|c.last_direct_ref_bytes.load(Ordering::Acquire));
-    let wake=lock(&refs_cb).store_reply(&reference,res,Instant::now(),inline_bytes);
-    if wake{
-     if let Some(caller)=caller_weak.upgrade(){caller.schedule_atomic();}
-    }
-   });
-   (call_opts,cb)
-  });
-  match outcome{
-   Ok(LocalRequestResult::Completed(res))=>{
-    let mut slot_ref=self.last_direct_ref.borrow_mut();
-    if let Some(old)=slot_ref.take(){
-     let refs=self.actor.direct_refs_box();
-     let mut guard=lock(&refs);
-     guard.insert_completed(old);
-    }
-    let reply_bytes=direct_reply_bytes(&res);
-    if self.actor.direct_refs.get().is_some(){
-     self.actor.last_direct_ref_bytes.store(reply_bytes,Ordering::Release);
-    }
-    *slot_ref=Some(CompletedDirectRef{
-     reference,actor_type:target_type,handler,result:res,reply_bytes,arrived:None,
-    });
-    let [ra,rb,rc]=reference.parts();
-    let ref_val=Value::Record(vec![Value::U64(ra),Value::U64(rb),Value::U64(rc)]);
-    Ok(InlineOpOutcome::Done(Some(ref_val)))
-   }
-   Ok(LocalRequestResult::Queued)=>{
-    let ref_val=Value::Record(reference.parts().into_iter().map(Value::U64).collect());
-    Ok(InlineOpOutcome::Done(Some(ref_val)))
-   }
-   Ok(LocalRequestResult::BusyFallback)=>{
-    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).remove_entry(&reference);}}
-    Ok(InlineOpOutcome::Suspend)
-   }
-   Err(fault)=>{
-    if inserted_ref{if let Some(refs)=self.actor.direct_refs.get(){lock(refs).remove_entry(&reference);}}
-    Err(fault)
-   }
-  }
+  self.request_inline_payload(callee,receiver,LocalRequestPayload::Inline(args),options)
+ }
+ fn request_inline_one(&self,callee:&str,receiver:&Value,arg:&Value,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  self.request_inline_payload(callee,receiver,LocalRequestPayload::BorrowedOne(arg),options)
  }
  fn receive_inline(&self,callee:&str,reference:&Value,timeout:&Value,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
   self.flush_staged()?;

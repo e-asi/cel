@@ -329,8 +329,8 @@ impl<T> StripedRwLock<T> {
 }
 
 
-pub(crate) const ROW_LEASE_CHUNK: usize = 64;
-pub(crate) const BYTE_LEASE_CHUNK: usize = 64 * 1024;
+pub(crate) const ROW_LEASE_CHUNK: usize = 512;
+pub(crate) const BYTE_LEASE_CHUNK: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NeedsReclaim;
