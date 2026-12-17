@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
 use std::thread;
-use std::time::Duration;
 
 #[path = "binary_kernels.rs"]
 mod binary_kernels;
@@ -336,40 +333,7 @@ pub fn kernel(name: &str) -> fn(u64, u64) -> u64 {
 pub fn process_case(name: &str) -> u64 {
     match name {
         "startup" => 42,
-        "startup_medium" => 42,
-        "startup_large" => 42,
-        "file_pipeline" => {
-            let mut output = Vec::new();
-            for index in 0..4 {
-                output.extend(fs::read(format!("input-{index}.bin")).unwrap());
-                output.extend([index, 255]);
-            }
-            fs::write("output.bin", &output).unwrap();
-            output.len() as u64
-        }
-        "worker_fanout" => {
-            let workers: Vec<_> = (37..41)
-                .map(|seed| thread::spawn(move || integer_branch(4096, seed)))
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .fold(0, mix)
-        }
         _ => panic!("unknown process case {name}"),
     }
 }
 
-pub fn tcp_echo(port: &str, payload_str: &str) -> u64 {
-    let payload = payload_str.as_bytes();
-    let mut socket = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    socket.write_all(payload).unwrap();
-    socket.shutdown(Shutdown::Write).unwrap();
-    let mut reply = Vec::new();
-    socket.take(1025).read_to_end(&mut reply).unwrap();
-    assert_eq!(reply, payload);
-    reply.iter().fold(0u64, |acc, &b| mix(acc, b as u64))
-}

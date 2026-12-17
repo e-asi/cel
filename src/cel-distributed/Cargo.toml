@@ -22,3 +22,7 @@ cel-mailbox = { path = "../cel-mailbox" }
 
 [dev-dependencies]
 cel-allocator = { path = "../cel-allocator" }
+
+[[example]]
+name = "cel_dist_rpc_bench"
+path = "../../tests/performance/cel-self/cel_dist_rpc_bench.rs"

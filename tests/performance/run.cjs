@@ -14,7 +14,7 @@ const { values: options } = parseArgs({ options: {
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns, extended, scale };
+const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns, extended, scale, 'tcp-steady': tcpSteady, 'cel-self': celSelf };
 if (options.help) {
     console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
@@ -252,14 +252,28 @@ function scale() {
     const args = ['--workers', workers, ...(quick ? ['--quick'] : [])];
     const out = run('scale-bench', example('scale_bench'), args);
     fs.copyFileSync(out, stamp('scale.jsonl'));
-    const goExe = process.env.GO || 'go';
-    const goProbe = spawnSync(goExe, ['version'], { stdio: 'ignore', windowsHide: true });
-    if (!goProbe.error && goProbe.status === 0) {
-        const goBin = stamp('scale_bench_go' + suffix);
-        run('scale-go-build', goExe, ['build', '-C', script('scale'), '-o', goBin, '.']);
-        const goOut = run('scale-bench-go', goBin, args);
-        fs.copyFileSync(goOut, stamp('scale-go.jsonl'));
-    }
+}
+
+
+function celSelf() {
+    buildExamples('cel-self-eval-build', ['cel-eval'], ['cel_frontend_bench', 'cel_file_io_bench', 'cel_http_qps_bench']);
+    buildExamples('cel-self-dist-build', ['cel-distributed'], ['cel_dist_rpc_bench']);
+    const args = quick ? ['--quick'] : [];
+    const workerArgs = ['--workers', workers, ...args];
+    const outs = [
+        run('cel-frontend', example('cel_frontend_bench'), args),
+        run('cel-file-io', example('cel_file_io_bench'), workerArgs),
+        run('cel-http-qps', example('cel_http_qps_bench'), workerArgs),
+        run('cel-dist-rpc', example('cel_dist_rpc_bench'), args),
+    ];
+    const merged = outs.map(f => fs.readFileSync(f, 'utf8').trim()).filter(Boolean).join('\n') + '\n';
+    fs.writeFileSync(stamp('cel-self.jsonl'), merged);
+}
+
+function tcpSteady() {
+    run('tcp-steady', process.execPath, [script('tcp-steady/run.cjs'),
+        '--output', stamp('tcp-steady'), '--workers', workers,
+        ...(quick ? ['--quick'] : [])]);
 }
 
 function extended() {

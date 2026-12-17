@@ -123,3 +123,15 @@ path = "../../tests/performance/tcp-steady/tcp_steady_cel.rs"
 [[example]]
 name = "scale_bench"
 path = "../../tests/performance/scale/scale_bench.rs"
+
+[[example]]
+name = "cel_frontend_bench"
+path = "../../tests/performance/cel-self/cel_frontend_bench.rs"
+
+[[example]]
+name = "cel_file_io_bench"
+path = "../../tests/performance/cel-self/cel_file_io_bench.rs"
+
+[[example]]
+name = "cel_http_qps_bench"
+path = "../../tests/performance/cel-self/cel_http_qps_bench.rs"

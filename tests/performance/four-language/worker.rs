@@ -132,8 +132,6 @@ fn main() {
         if args[0] == "micro" {
             let kernel = rust_kernels::kernel(&args[1]);
             measure(&args, |n, seed| (kernel(n, seed), 0, 0, None));
-        } else if args[0] == "tcp_echo" {
-            println!("{}", rust_kernels::tcp_echo(&args[1], &args[2]));
         } else {
             println!("{}", rust_kernels::process_case(&args[0]));
         }

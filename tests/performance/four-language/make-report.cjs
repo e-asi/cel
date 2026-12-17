@@ -23,7 +23,8 @@ const jitDir = option(['--jit', '--after'], 'jit-observability-final');
 const resolveDir = d => path.isAbsolute(d) ? d : path.join(target, d);
 const interpPath = path.join(resolveDir(interpDir), 'comparison.csv');
 const jitPath = path.join(resolveDir(jitDir), 'comparison.csv');
-const outPath = path.join(__dirname, 'report.html');
+const outArg = option(['--out'], null);
+const outPath = outArg ? path.resolve(outArg) : path.join(__dirname, 'report.html');
 
 function readCsv(file) {
     const text = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/);
@@ -58,16 +59,18 @@ const rows = keys.map(key => {
     const ir = interpMap.get(key) || null;
     const jr = jitMap.get(key) || null;
     const base = ir || jr;
-    const interpBackend = ir ? (ir.cel_backend || (base.profile === 'process' ? 'cli-interpreter' : 'interpreter')) : null;
+    const isProcess = base.profile !== 'kernel';
+    const interpBackend = ir ? (ir.cel_backend || (isProcess ? 'cli-interpreter' : 'interpreter')) : null;
     const interpMetered = ir ? (ir.cel_metered || 'yes') : null;
-    const jitBackend = jr ? (jr.cel_backend || (base.profile === 'process' ? 'cli-interpreter' : 'jit')) : null;
-    const jitMetered = jr ? (jr.cel_metered || (base.profile === 'process' ? 'yes' : 'no')) : null;
+    const jitBackend = jr ? (jr.cel_backend || (isProcess ? 'cli-interpreter' : 'jit')) : null;
+    const jitMetered = jr ? (jr.cel_metered || (isProcess ? 'yes' : 'no')) : null;
     const aotUs = num(ir?.cel_native_us) ?? num(jr?.cel_native_us);
     return {
         c: base.case,
         s: Number(base.size),
         u: base.unit,
         p: base.profile,
+        cmp: base.comparability || null,
         vals: {
             interp: num(ir?.cel_us),
             jit: base.profile === 'kernel' ? num(jr?.cel_us) : null,
@@ -194,7 +197,7 @@ var COLS=[
 if(DATA.hasGo){var subEl=document.getElementById('sub');if(subEl)subEl.innerHTML='显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ / Go 对照（单位 µs，越低越好）';}
 var state={tier:'large',sort:'case'};
 function fmt(v){if(v==null)return '—';if(v>=1000)return Math.round(v).toLocaleString('en-US');if(v>=10)return v.toFixed(1);return v.toFixed(2);}
-function eligible(r){if(state.tier==='all')return true;if(r.p==='process')return true;var want=state.tier==='small'?0:state.tier==='mid'?1:2;return r.t===want;}
+function eligible(r){if(state.tier==='all')return true;if(r.p!=='kernel')return true;var want=state.tier==='small'?0:state.tier==='mid'?1:2;return r.t===want;}
 function ratio(r){var v=r.vals.interp,e=r.vals.erlang;return (v!=null&&e!=null&&e>0)?v/e:null;}
 
 function renderCards(){
@@ -264,7 +267,7 @@ function renderGrid(){
   }).join('');
   var q=ratio(r),cls=q==null?'':(q<=1?'ok':'over');
   var qt=q==null?'—':(q>=10?q.toFixed(1):q.toFixed(2))+'×';
-  return '<tr><td class="name">'+r.c+'<span class="tag">'+r.p+'</span></td><td class="size">'+fmt(r.s)+'<span class="unit">'+r.u+'</span></td>'+cells+'<td class="ratio '+cls+'">'+qt+'</td><td class="meta">'+backendBadges(r)+'</td></tr>';
+  return '<tr><td class="name">'+r.c+'<span class="tag">'+r.p+'</span>'+(r.cmp?'<span class="tag">'+r.cmp+'</span>':'')+'</td><td class="size">'+fmt(r.s)+'<span class="unit">'+r.u+'</span></td>'+cells+'<td class="ratio '+cls+'">'+qt+'</td><td class="meta">'+backendBadges(r)+'</td></tr>';
  }).join('');
  document.getElementById('grid').innerHTML=head+'<tbody>'+body+'</tbody>';
 }

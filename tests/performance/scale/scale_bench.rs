@@ -191,7 +191,7 @@ fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
         rss,
         Some(slope),
         None,
-        None,
+        Some("cel-only cumulative spawn/stop/maintain directory wave probe"),
     );
 }
 

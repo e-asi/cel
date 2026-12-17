@@ -198,44 +198,13 @@ micro(Case, N, Seed, Batch, Warmup, Samples) ->
         io:format("~B,~B,~B,0,0~n", [Trial, Elapsed, Digest])
     end, lists:seq(0, Warmup + Samples - 1)).
 
-process_case("startup") -> 42;
-process_case("startup_medium") -> 42;
-process_case("startup_large") -> 42;
-process_case("file_pipeline") ->
-    Output = iolist_to_binary([begin
-        {ok, Input} = file:read_file("input-" ++ integer_to_list(I) ++ ".bin"),
-        [Input, <<I, 255>>]
-    end || I <- lists:seq(0, 3)]),
-    ok = file:write_file("output.bin", Output),
-    byte_size(Output);
-process_case("worker_fanout") ->
-    Parent = self(),
-    References = [begin
-        Ref = make_ref(),
-        spawn_link(fun() -> Parent ! {Ref, integer_branch(4096, Seed)} end),
-        Ref
-    end || Seed <- lists:seq(37, 40)],
-    lists:foldl(fun(Ref, Total) ->
-        receive {Ref, Sum} -> mix(Total, Sum) after 5000 -> error(worker_timeout) end
-    end, 0, References).
-
-mix_bin(<<>>, Total) -> Total;
-mix_bin(<<B, Rest/binary>>, Total) -> mix_bin(Rest, mix(Total, B)).
-
-tcp_echo(Port, Payload) ->
-    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 5000),
-    ok = gen_tcp:send(Socket, Payload),
-    ok = gen_tcp:shutdown(Socket, write),
-    {ok, Payload} = gen_tcp:recv(Socket, byte_size(Payload), 5000),
-    {error, closed} = gen_tcp:recv(Socket, 0, 5000),
-    mix_bin(Payload, 0).
+process_case("startup") -> 42.
 
 main() ->
     try
         case init:get_plain_arguments() of
             ["micro", Case, N, Seed, Batch, Warmup, Samples] ->
                 micro(Case, list_to_integer(N), list_to_integer(Seed), list_to_integer(Batch), list_to_integer(Warmup), list_to_integer(Samples));
-            ["tcp_echo", Port, Payload] -> io:format("~B~n", [tcp_echo(list_to_integer(Port), list_to_binary(Payload))]);
             [Case] -> io:format("~B~n", [process_case(Case)])
         end,
         halt(0)

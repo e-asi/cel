@@ -6,6 +6,7 @@ const { spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SUITE_DIR = __dirname;
+const DEFAULT_TIMEOUT_MS = 180_000;
 
 function parseArgs(argv) {
     let quick = false;
@@ -26,6 +27,8 @@ function exec(cmd, args, opts = {}) {
         env: opts.env || process.env,
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
+        timeout: opts.timeout ?? DEFAULT_TIMEOUT_MS,
+        windowsHide: true,
     });
     if (res.error || res.status !== 0) {
         throw new Error(`${cmd} ${args.join(' ')} failed: ${res.error?.message ?? res.stderr ?? res.status}`);
@@ -42,24 +45,25 @@ function main() {
     fs.mkdirSync(cfg.output, { recursive: true });
     const flag = cfg.quick ? ['--quick'] : [];
     const results = [];
+    const suffix = process.platform === 'win32' ? '.exe' : '';
 
     // 1. Rust
-    const rustBin = path.join(cfg.output, 'tcp_steady_rust');
+    const rustBin = path.join(cfg.output, 'tcp_steady_rust' + suffix);
     exec('rustc', ['-C', 'opt-level=3', path.join(SUITE_DIR, 'tcp_steady_rust.rs'), '-o', rustBin]);
     results.push(...parseJsonLines(exec(rustBin, flag)));
 
     // 2. Erlang
     exec('erlc', ['-o', cfg.output, path.join(SUITE_DIR, 'tcp_steady_erl.erl')]);
     const erlArgs = ['-noshell', '+S', `${cfg.workers}:${cfg.workers}`, '-pa', cfg.output, '-s', 'tcp_steady_erl', 'main'];
-    if (cfg.quick) erlArgs.push('--quick');
+    if (cfg.quick) erlArgs.push('-extra', '--quick');
     results.push(...parseJsonLines(exec('erl', erlArgs)));
 
     // 3. Go
     const goBin = process.env.GO || 'go';
-    const goCheck = spawnSync(goBin, ['version'], { encoding: 'utf8' });
+    const goCheck = spawnSync(goBin, ['version'], { encoding: 'utf8', windowsHide: true });
     const hasGo = !goCheck.error && goCheck.status === 0;
     if (hasGo) {
-        const goOut = path.join(cfg.output, 'tcp_steady_go');
+        const goOut = path.join(cfg.output, 'tcp_steady_go' + suffix);
         exec(goBin, ['build', '-trimpath', '-o', goOut, path.join(SUITE_DIR, 'tcp_steady_go.go')]);
         results.push(...parseJsonLines(exec(goOut, flag, {
             env: { ...process.env, GOMAXPROCS: String(cfg.workers) },
@@ -70,11 +74,11 @@ function main() {
 
     // 4. Cel
     const cargoTargetDir = process.env.CARGO_TARGET_DIR || path.join(ROOT, 'target');
-    exec('cargo', ['build', '--release', '-p', 'cel-eval', '--example', 'tcp_steady_bench']);
-    const celBin = path.join(cargoTargetDir, 'release', 'examples', 'tcp_steady_bench');
+    exec('cargo', ['build', '--locked', '--release', '-p', 'cel-eval', '--example', 'tcp_steady_bench'], { timeout: 600_000 });
+    const celBin = path.join(cargoTargetDir, 'release', 'examples', 'tcp_steady_bench' + suffix);
     results.push(...parseJsonLines(exec(celBin, ['--workers', String(cfg.workers), ...flag])));
 
-    // Verify checksum parity
+    // Verify checksum parity and non-zero content digest
     const byKernel = new Map();
     for (const r of results) {
         if (!byKernel.has(r.kernel)) byKernel.set(r.kernel, {});
@@ -82,6 +86,9 @@ function main() {
     }
     for (const [kernel, langs] of byKernel.entries()) {
         const ref = langs.rust || langs.go || langs.erlang;
+        if (!ref || !ref.checksum) {
+            throw new Error(`Invalid zero/missing checksum on ${kernel}`);
+        }
         for (const [lang, rec] of Object.entries(langs)) {
             if (rec.checksum !== ref.checksum) {
                 throw new Error(`Checksum mismatch on ${kernel}: ${lang}=${rec.checksum} vs ${ref.lang}=${ref.checksum}`);

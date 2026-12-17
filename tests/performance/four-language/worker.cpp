@@ -255,81 +255,7 @@ static Word error_path(Word n, Word seed) {
 
 static Word process_case(std::string_view name) {
     if (name == "startup") return 42;
-    if (name == "startup_medium") return 42;
-    if (name == "startup_large") return 42;
-    if (name == "file_pipeline") {
-        std::vector<char> output;
-        for (int i = 0; i < 4; ++i) {
-            std::ifstream file("input-" + std::to_string(i) + ".bin", std::ios::binary | std::ios::ate);
-            const auto length = file.tellg();
-            if (length < 0) throw std::runtime_error("input length failed");
-            const auto start = output.size();
-            output.resize(start + static_cast<std::size_t>(length));
-            file.seekg(0);
-            if (!file.read(output.data() + start, length)) throw std::runtime_error("input read failed");
-            output.push_back(static_cast<char>(i));
-            output.push_back(static_cast<char>(255));
-        }
-        std::ofstream file("output.bin", std::ios::binary);
-        file.write(output.data(), output.size());
-        file.close();
-        if (!file) throw std::runtime_error("output write failed");
-        return output.size();
-    }
-    if (name == "worker_fanout") {
-        std::vector<std::future<Word>> workers;
-        for (Word seed = 37; seed < 41; ++seed)
-            workers.push_back(std::async(std::launch::async, [seed] { return integer_branch(4096, seed); }));
-        Word total = 0;
-        for (auto &worker : workers) total = mix(total, worker.get());
-        return total;
-    }
     throw std::runtime_error("unknown process case");
-}
-
-static Word tcp_echo(const char *port, std::string_view payload) {
-#ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa)) throw std::runtime_error("Winsock initialization failed");
-    constexpr auto invalid = INVALID_SOCKET;
-    constexpr int write_end = SD_SEND;
-#else
-    constexpr auto invalid = -1;
-    constexpr int write_end = SHUT_WR;
-#endif
-    const auto socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (socket == invalid) throw std::runtime_error("socket failed");
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(static_cast<std::uint16_t>(std::stoul(port)));
-    if (connect(socket, reinterpret_cast<sockaddr *>(&address), sizeof(address))) throw std::runtime_error("connect failed");
-    std::size_t sent = 0;
-    while (sent < payload.size()) {
-        const auto count = send(socket, payload.data() + sent, static_cast<int>(payload.size() - sent), 0);
-        if (count <= 0) throw std::runtime_error("send failed");
-        sent += count;
-    }
-    if (shutdown(socket, write_end)) throw std::runtime_error("shutdown failed");
-    std::string reply;
-    char buffer[64];
-    for (;;) {
-        const auto count = recv(socket, buffer, sizeof(buffer), 0);
-        if (count < 0) throw std::runtime_error("receive failed");
-        if (count == 0) break;
-        reply.append(buffer, count);
-        if (reply.size() > payload.size()) throw std::runtime_error("echo too long");
-    }
-#ifdef _WIN32
-    closesocket(socket);
-    WSACleanup();
-#else
-    close(socket);
-#endif
-    if (reply != payload) throw std::runtime_error("incorrect echo");
-    Word digest = 0;
-    for (unsigned char c : reply) digest = mix(digest, c);
-    return digest;
 }
 
 static Word owned_recursion(Word n, Word seed) { return list_recursion(n, seed); }
@@ -355,10 +281,6 @@ SCALAR_KERNELS(DECLARE)
 #endif
 
 int main(int argc, char **argv) {
-    if (argc == 4 && std::string_view(argv[1]) == "tcp_echo") {
-        std::cout << tcp_echo(argv[2], argv[3]) << '\n';
-        return 0;
-    }
     if (argc == 2) {
         std::cout << process_case(argv[1]) << '\n';
         return 0;

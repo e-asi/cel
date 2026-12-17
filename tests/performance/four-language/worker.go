@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
-	"net"
 	"os"
 	"strconv"
-	"sync"
 	"time"
 )
 
@@ -900,72 +897,11 @@ func mustU64(s string) uint64 {
 
 func runProcessCase(name string) uint64 {
 	switch name {
-	case "startup", "startup_medium", "startup_large":
+	case "startup":
 		return 42
-	case "file_pipeline":
-		var out []byte
-		for idx := byte(0); idx < 4; idx++ {
-			b, err := os.ReadFile(fmt.Sprintf("input-%d.bin", idx))
-			if err != nil {
-				panic(err)
-			}
-			out = append(out, b...)
-			out = append(out, idx, 255)
-		}
-		if err := os.WriteFile("output.bin", out, 0o644); err != nil {
-			panic(err)
-		}
-		return uint64(len(out))
-	case "worker_fanout":
-		var results [4]uint64
-		var wg sync.WaitGroup
-		wg.Add(4)
-		for idx := 0; idx < 4; idx++ {
-			seed := uint64(37 + idx)
-			go func(i int, s uint64) {
-				defer wg.Done()
-				results[i] = integerBranch(4096, s)
-			}(idx, seed)
-		}
-		wg.Wait()
-		var total uint64
-		for _, r := range results {
-			total = mix(total, r)
-		}
-		return total
 	default:
 		panic("unknown process case: " + name)
 	}
-}
-
-func runTCPEcho(port, payloadStr string) uint64 {
-	payload := []byte(payloadStr)
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 5*time.Second)
-	if err != nil {
-		panic(err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write(payload); err != nil {
-		panic(err)
-	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		if err := tc.CloseWrite(); err != nil {
-			panic(err)
-		}
-	}
-	reply, err := io.ReadAll(io.LimitReader(conn, 1025))
-	if err != nil {
-		panic(err)
-	}
-	if !bytes.Equal(reply, payload) {
-		panic("tcp echo mismatch")
-	}
-	var digest uint64
-	for _, b := range reply {
-		digest = mix(digest, uint64(b))
-	}
-	return digest
 }
 
 func main() {
@@ -1001,8 +937,6 @@ func main() {
 			}
 			fmt.Printf("%d,%d,%d,0,0\n", trial, elapsed, digest)
 		}
-	case "tcp_echo":
-		fmt.Println(runTCPEcho(args[1], args[2]))
 	default:
 		fmt.Println(runProcessCase(args[0]))
 	}

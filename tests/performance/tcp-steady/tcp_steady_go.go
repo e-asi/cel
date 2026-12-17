@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +14,15 @@ import (
 )
 
 var payload = []byte("cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n")
+
+func verifyAndDigest(buf []byte) uint64 {
+	if !bytes.Equal(buf, payload) {
+		panic("echo payload mismatch")
+	}
+	head := uint64(binary.LittleEndian.Uint32(buf[0:4]))
+	tail := uint64(binary.LittleEndian.Uint32(buf[60:64]))
+	return head + tail
+}
 
 func startEchoServer(expectedConns int) (string, *sync.WaitGroup) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -78,6 +89,7 @@ func benchRTT(iters, reps int) {
 		if _, err := io.ReadFull(conn, buf[:]); err != nil {
 			panic(err)
 		}
+		_ = verifyAndDigest(buf[:])
 	}
 
 	samples := make([]float64, 0, reps)
@@ -92,7 +104,7 @@ func benchRTT(iters, reps int) {
 			if _, err := io.ReadFull(conn, buf[:]); err != nil {
 				panic(err)
 			}
-			total += uint64(len(buf))
+			total += verifyAndDigest(buf[:])
 		}
 		samples = append(samples, float64(time.Since(t0).Nanoseconds())/1e6)
 		checksum = total
@@ -134,7 +146,7 @@ func benchConcurrent(conns, itersPerConn, reps int) {
 					if _, err := io.ReadFull(conn, buf[:]); err != nil {
 						panic(err)
 					}
-					local += uint64(len(buf))
+					local += verifyAndDigest(buf[:])
 				}
 				total.Add(local)
 			}(clients[i])

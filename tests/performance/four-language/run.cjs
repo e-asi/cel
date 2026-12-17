@@ -5,8 +5,7 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { Worker } = require('node:worker_threads');
-const { micro, processCases, fileFixture, makeEchoPayload, echoDigest, mix } = require('./workloads.cjs');
+const { micro, processCases, mix } = require('./workloads.cjs');
 
 const root = path.resolve(__dirname, '../../..');
 const baseLanguages = ['rust', 'erlang', 'cel', 'cpp'];
@@ -161,16 +160,6 @@ function ordered(offset, backends = baseLanguages) {
     return backends.map((_, i) => backends[(i + offset) % backends.length]);
 }
 
-function echoServer(payload) {
-    const state = new Int32Array(new SharedArrayBuffer(4));
-    const worker = new Worker(path.join(__dirname, 'echo_server.cjs'), { workerData: { ready: state.buffer, payload } });
-    Atomics.wait(state, 0, 0, 5000);
-    const port = Atomics.load(state, 0);
-    if (port > 0) return { worker, port };
-    worker.terminate();
-    throw new Error('loopback echo server did not start');
-}
-
 function csv(file, rows) {
     const keys = Object.keys(rows[0]);
     const quote = value => `"${String(value ?? '').replaceAll('"', '""')}"`;
@@ -307,56 +296,33 @@ function main() {
         }
     }
 
-    const fixture = fileFixture();
-    const ioDir = path.join(config.output, 'files');
-    const outputFile = path.join(ioDir, 'output.bin');
-    if (processes.some(workload => workload.name === 'file_pipeline')) {
-        fs.mkdirSync(ioDir);
-        fixture.inputs.forEach((bytes, index) => fs.writeFileSync(path.join(ioDir, `input-${index}.bin`), bytes));
-    }
-    const seededEchoPayload = makeEchoPayload(config.seed);
-    const seededEchoBytes = Buffer.from(seededEchoPayload, 'utf8');
-    const seededEchoExpected = echoDigest(seededEchoBytes);
-    const echo = processes.some(workload => workload.name === 'tcp_echo') ? echoServer(seededEchoPayload) : null;
-    try {
-        for (const workload of processes) {
-            const files = workload.name === 'file_pipeline';
-            const network = workload.name === 'tcp_echo';
-            const expectedDigest = network ? seededEchoExpected : workload.expected;
-            const workloadSize = network ? seededEchoBytes.length : workload.size;
-            const profile = workload.profile ?? 'process_cold_start';
-            for (let sample = 0; sample < config.warmup + config.samples; sample++) {
-                for (const language of ordered(offset++, activeLanguages)) {
-                    if (files && fs.existsSync(outputFile)) fs.unlinkSync(outputFile);
-                    let result, digest, fuel = null, peak = null;
-                    if (language === 'cel') {
-                        const args = ['run', path.join(__dirname, `${workload.name}.cer`), '--json', '--timeout-ms', '15000'];
-                        if (files) args.push('--allow-io', '--io-root', ioDir);
-                        if (network) args.push('--allow-io', '--actor', 'Client', '--handler', 'Run', '--arg', JSON.stringify(`127.0.0.1:${echo.port}`), '--arg', JSON.stringify(seededEchoPayload));
-                        result = run(workers.cli, args);
-                        const reply = JSON.parse(result.stdout);
-                        if (!reply.ok || reply.stdout) throw new Error(`cel ${workload.name}: ${result.stdout}`);
-                        const value = reply.result?.value;
-                        const payload = value?.variant === 'Ok' ? value.value : value;
-                        if (typeof payload !== 'string' || !/^\d+$/.test(payload)) throw new Error(`invalid cel result: ${result.stdout}`);
-                        digest = Number(payload);
-                        fuel = reply.stats?.fuelUsed ?? null;
-                        peak = reply.stats?.peakLogicalMemoryBytes ?? null;
-                    } else {
-                        const args = network ? [workload.name, echo.port, seededEchoPayload] : [workload.name];
-                        result = invoke(language, args, workers, config.output, files ? ioDir : root, workload.name === 'worker_fanout' || network);
-                        if (!/^\d+$/.test(result.stdout)) throw new Error(`invalid ${language} result: ${result.stdout}`);
-                        digest = Number(result.stdout);
-                    }
-                    if (digest !== expectedDigest) throw new Error(`${language}/${workload.name}: expected ${expectedDigest}, got ${digest}`);
-                    if (files && !fs.readFileSync(outputFile).equals(fixture.output)) throw new Error(`${language} produced an incorrect file`);
-                    add(profile, workload, workloadSize, language, sample, 1, result.ns, digest, fuel, peak);
+    for (const workload of processes) {
+        const profile = workload.profile ?? 'process_cold_start';
+        for (let sample = 0; sample < config.warmup + config.samples; sample++) {
+            for (const language of ordered(offset++, activeLanguages)) {
+                let result, digest, fuel = null, peak = null;
+                if (language === 'cel') {
+                    const args = ['run', path.join(__dirname, `${workload.name}.cer`), '--json', '--timeout-ms', '15000'];
+                    result = run(workers.cli, args);
+                    const reply = JSON.parse(result.stdout);
+                    if (!reply.ok || reply.stdout) throw new Error(`cel ${workload.name}: ${result.stdout}`);
+                    const value = reply.result?.value;
+                    const payload = value?.variant === 'Ok' ? value.value : value;
+                    if (typeof payload !== 'string' || !/^\d+$/.test(payload)) throw new Error(`invalid cel result: ${result.stdout}`);
+                    digest = Number(payload);
+                    fuel = reply.stats?.fuelUsed ?? null;
+                    peak = reply.stats?.peakLogicalMemoryBytes ?? null;
+                } else {
+                    const args = [workload.name];
+                    result = invoke(language, args, workers, config.output, root, false);
+                    if (!/^\d+$/.test(result.stdout)) throw new Error(`invalid ${language} result: ${result.stdout}`);
+                    digest = Number(result.stdout);
                 }
+                if (digest !== workload.expected) throw new Error(`${language}/${workload.name}: expected ${workload.expected}, got ${digest}`);
+                add(profile, workload, workload.size, language, sample, 1, result.ns, digest, fuel, peak);
             }
-            console.log(`Verified ${workload.name} in all ${activeLanguages.length} languages`);
         }
-    } finally {
-        echo?.worker.terminate();
+        console.log(`Verified ${workload.name} in all ${activeLanguages.length} languages`);
     }
 
     csv(path.join(config.output, 'samples.csv'), rows);
@@ -394,7 +360,6 @@ function main() {
         source_sha256: Object.fromEntries(sources.map(name => [name, sha(fs.readFileSync(path.join(__dirname, name)))])),
         executable_sha256: Object.fromEntries(Object.entries(executables).filter(([, file]) => fs.existsSync(file)).map(([name, file]) => [name, sha(fs.readFileSync(file))])),
         native_value_runtime: nativeValueRuntime ? { path: nativeValueRuntime, sha256: sha(fs.readFileSync(nativeValueRuntime)) } : null,
-        expected_pipeline_sha256: sha(fixture.output),
     };
     fs.writeFileSync(path.join(config.output, 'environment.json'), JSON.stringify(metadata, null, 2) + '\n');
     console.log(`Saved ${rows.length} verified samples to ${config.output}`);

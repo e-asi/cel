@@ -68,22 +68,13 @@ actor EchoServer {
     }
 }
 
-actor DoneLatch {
-    state { done: u64 = 0; sum: u64 = 0; }
-    on Reset() -> u64 {
-        state.done = 0;
-        state.sum = 0;
-        return 1;
-    }
-    on Done(v: u64) {
-        state.sum += v;
-        state.done += 1;
-    }
-    on Count() -> u64 {
-        return state.done;
-    }
-    on Sum() -> u64 {
-        return state.sum;
+actor ServerLauncher {
+    state {}
+    async on Start(expected_conns: u64) -> Result<String, String> {
+        srv = spawn(EchoServer);
+        addr = (call(srv, EchoServer::Listen()))?;
+        send(srv, EchoServer::AcceptN(expected_conns));
+        return Ok(addr);
     }
 }
 
@@ -95,139 +86,29 @@ actor ClientConn {
         state.sock = sock;
         return Ok(1);
     }
-    async on Ping(iters: u64) -> Result<u64, String> {
+    async on Ping(iters: u64) -> Result<i64, String> {
         payload = <<"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n">>;
-        total: u64 = 0;
+        total: i64 = 0;
         i: u64 = 0;
         while i < iters {
             _ = (await std::net::tcp_write(state.sock, clone(payload)))?;
-            got: u64 = 0;
-            while got < 64 {
-                chunk = (await std::net::tcp_read(state.sock, 64 - got))?;
+            buf = (await std::net::tcp_read(state.sock, 64))?;
+            if len(buf) == 0 -> begin return Err("unexpected eof"); end end
+            while len(buf) < 64 {
+                chunk = (await std::net::tcp_read(state.sock, 64 - len(buf)))?;
                 if len(chunk) == 0 -> begin return Err("unexpected eof"); end end
-                got += len(chunk);
+                buf = (std::binary::concat(buf, chunk))?;
             }
-            total += got;
+            if std::binary::starts_with(clone(buf), clone(payload)) == false -> begin return Err("echo payload mismatch"); end end
+            head = std::binary::read_i64(clone(buf), 0, 32, true);
+            tail = std::binary::read_i64(buf, 60, 32, true);
+            total += head + tail;
             i += 1;
         }
         return Ok(total);
     }
-    async on PingAsync(iters: u64, latch: ActorRef<DoneLatch>) {
-        payload = <<"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n">>;
-        total: u64 = 0;
-        i: u64 = 0;
-        while i < iters {
-            case await std::net::tcp_write(state.sock, clone(payload)) of
-                Ok(_) -> begin end;
-                Err(_) -> begin send(latch, DoneLatch::Done(0)); return; end
-            end
-            got: u64 = 0;
-            while got < 64 {
-                case await std::net::tcp_read(state.sock, 64 - got) of
-                    Ok(chunk) -> begin
-                        if len(chunk) == 0 -> begin send(latch, DoneLatch::Done(0)); return; end end
-                        got += len(chunk);
-                    end;
-                    Err(_) -> begin send(latch, DoneLatch::Done(0)); return; end
-                end
-            }
-            total += got;
-            i += 1;
-        }
-        send(latch, DoneLatch::Done(total));
-    }
     async on Close() -> u64 {
         _ = await std::net::tcp_close(state.sock);
-        return 1;
-    }
-}
-
-actor BenchDriver {
-    state {
-        rtt_client: Option<ActorRef<ClientConn>> = None;
-        conc_clients: Vec<ActorRef<ClientConn>> = vec_new();
-        latch: Option<ActorRef<DoneLatch>> = None;
-    }
-    async on SetupRtt() -> Result<u64, String> {
-        srv = spawn(EchoServer);
-        addr = (call(srv, EchoServer::Listen()))?;
-        send(srv, EchoServer::AcceptN(1));
-        cli = spawn(ClientConn);
-        _ = (call(cli, ClientConn::Connect(addr)))?;
-        _ = (call(cli, ClientConn::Ping(1000)))?;
-        state.rtt_client = Some(cli);
-        return Ok(1);
-    }
-    async on RunRtt(iters: u64) -> Result<u64, String> {
-        case state.rtt_client of
-            Some(cli) -> begin return call(cli, ClientConn::Ping(iters)); end;
-            None -> begin return Err("not initialized"); end
-        end
-    }
-    async on CloseRtt() -> u64 {
-        case state.rtt_client of
-            Some(cli) -> begin
-                _ = call(cli, ClientConn::Close());
-                stop(cli, ClientConn);
-            end;
-            None -> begin end
-        end
-        state.rtt_client = None;
-        return 1;
-    }
-    async on SetupConc(conns: u64, warmup_iters: u64) -> Result<u64, String> {
-        srv = spawn(EchoServer);
-        addr = (call(srv, EchoServer::Listen()))?;
-        send(srv, EchoServer::AcceptN(conns));
-        latch = spawn(DoneLatch);
-        clients: Vec<ActorRef<ClientConn>> = vec_new();
-        i: u64 = 0;
-        while i < conns {
-            cli = spawn(ClientConn);
-            _ = (call(cli, ClientConn::Connect(clone(addr))))?;
-            vec_push(clients, cli);
-            i += 1;
-        }
-        state.conc_clients = clients;
-        state.latch = Some(latch);
-        // Warmup
-        _ = call(latch, DoneLatch::Reset());
-        j: u64 = 0;
-        while j < conns {
-            send(state.conc_clients[j], ClientConn::PingAsync(warmup_iters, latch));
-            j += 1;
-        }
-        while call(latch, DoneLatch::Count()) < conns {
-            await std::time::sleep_ms(1);
-        }
-        return Ok(1);
-    }
-    async on RunConc(conns: u64, iters_per_conn: u64) -> Result<u64, String> {
-        case state.latch of
-            Some(latch) -> begin
-                _ = call(latch, DoneLatch::Reset());
-                j: u64 = 0;
-                while j < conns {
-                    send(state.conc_clients[j], ClientConn::PingAsync(iters_per_conn, latch));
-                    j += 1;
-                }
-                while call(latch, DoneLatch::Count()) < conns {
-                    await std::time::sleep_ms(1);
-                }
-                return Ok(call(latch, DoneLatch::Sum()));
-            end;
-            None -> begin return Err("not initialized"); end
-        end
-    }
-    async on CloseConc() -> u64 {
-        n = len(state.conc_clients);
-        i: u64 = 0;
-        while i < n {
-            _ = call(state.conc_clients[i], ClientConn::Close());
-            stop(state.conc_clients[i], ClientConn);
-            i += 1;
-        }
-        state.conc_clients = vec_new();
         return 1;
     }
 }
@@ -242,9 +123,17 @@ fn unwrap_ok_u64(v: Value) -> u64 {
     match v {
         Value::Ok(inner) => match *inner {
             Value::U64(n) => n,
+            Value::I64(n) => n as u64,
             other => panic!("expected Ok(U64), got {other:?}"),
         },
         other => panic!("expected Ok(U64), got {other:?}"),
+    }
+}
+
+fn unwrap_ok_value(v: Value) -> Value {
+    match v {
+        Value::Ok(inner) => *inner,
+        other => panic!("expected Ok(...), got {other:?}"),
     }
 }
 
@@ -258,7 +147,7 @@ fn main() {
         .unwrap_or(4);
     let reps: usize = if quick { 3 } else { 5 };
     let rtt_iters: u64 = if quick { 5_000 } else { 20_000 };
-    let conc_conns: u64 = 64;
+    let conc_conns: usize = 64;
     let conc_iters: u64 = if quick { 250 } else { 1_000 };
 
     let parsed = celc_parser::parse(TCP_BENCH_SOURCE).expect("parse tcp bench");
@@ -280,64 +169,129 @@ fn main() {
     )
     .expect("service");
 
-    let plan = catalog.plans()["BenchDriver"].clone();
-    let handlers = plan.contract().handlers.clone();
-    let driver = service.spawn(plan, Arc::clone(&image), 0).expect("spawn BenchDriver");
+    let launcher_plan = catalog.plans()["ServerLauncher"].clone();
+    let launcher_handlers = launcher_plan.contract().handlers.clone();
+    let launcher = service
+        .spawn(launcher_plan, Arc::clone(&image), 0)
+        .expect("spawn ServerLauncher");
 
-    let call_handler = |name: &str, args: Vec<Value>| -> Value {
+    let client_plan = catalog.plans()["ClientConn"].clone();
+    let client_handlers = client_plan.contract().handlers.clone();
+    let find = |handlers: &[celc_actor::nested_contract::HandlerContract], name: &str| {
         let h = handlers
             .iter()
             .find(|h| h.name == name)
             .unwrap_or_else(|| panic!("handler {name} not found"));
-        let out_shape = h.output.clone().expect("handler output shape");
-        let call = driver.try_call(h.id, args).expect("try_call");
+        (h.id, h.output.clone().expect("handler output shape"))
+    };
+    let (start_id, start_shape) = find(&launcher_handlers, "Start");
+    let (connect_id, connect_shape) = find(&client_handlers, "Connect");
+    let (ping_id, ping_shape) = find(&client_handlers, "Ping");
+    let (close_id, close_shape) = find(&client_handlers, "Close");
+
+    let call_launcher = |args: Vec<Value>| -> Value {
+        let call = launcher.try_call(start_id, args).expect("try_call Start");
         let wire = call
             .receiver()
             .recv_timeout(Duration::from_secs(60))
             .expect("recv timeout")
             .expect("call failed");
-        celc_actor::nested_contract::decode_typed(&out_shape, &wire).expect("decode")
+        celc_actor::nested_contract::decode_typed(&start_shape, &wire).expect("decode")
     };
 
     // 1. tcp_rtt_1conn
-    assert_eq!(unwrap_ok_u64(call_handler("SetupRtt", vec![])), 1);
+    let rtt_addr = unwrap_ok_value(call_launcher(vec![Value::U64(1)]));
+    let rtt_client = service
+        .spawn(client_plan.clone(), Arc::clone(&image), 0)
+        .expect("spawn rtt ClientConn");
+    macro_rules! call_client {
+        ($cli:expr, $hid:expr, $shape:expr, $args:expr $(,)?) => {{
+            let call = ($cli).try_call($hid, $args).expect("try_call");
+            let wire = call
+                .receiver()
+                .recv_timeout(Duration::from_secs(60))
+                .expect("recv timeout")
+                .expect("call failed");
+            celc_actor::nested_contract::decode_typed($shape, &wire).expect("decode")
+        }};
+    }
+
+    assert_eq!(
+        unwrap_ok_u64(call_client!(&rtt_client, connect_id, &connect_shape, vec![rtt_addr])),
+        1
+    );
+    // Warmup
+    let _ = unwrap_ok_u64(call_client!(
+        &rtt_client,
+        ping_id,
+        &ping_shape,
+        vec![Value::U64(1000)],
+    ));
 
     let mut rtt_samples = Vec::with_capacity(reps);
     let mut rtt_checksum = 0u64;
     for _ in 0..reps {
         let t0 = Instant::now();
-        let res = call_handler("RunRtt", vec![Value::U64(rtt_iters)]);
+        let res = call_client!(&rtt_client, ping_id, &ping_shape, vec![Value::U64(rtt_iters)]);
         rtt_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         rtt_checksum = unwrap_ok_u64(res);
     }
-    let _ = call_handler("CloseRtt", vec![]);
+    let _ = call_client!(&rtt_client, close_id, &close_shape, vec![]);
     println!(
         "{{\"lang\":\"cel\",\"kernel\":\"tcp_rtt_1conn\",\"n\":{rtt_iters},\"median_ms\":{:.4},\"checksum\":{rtt_checksum}}}",
         median(rtt_samples)
     );
 
-    // 2. tcp_conc_64conn
-    assert_eq!(
-        unwrap_ok_u64(call_handler(
-            "SetupConc",
-            vec![Value::U64(conc_conns), Value::U64(conc_iters)]
-        )),
-        1
-    );
+    // 2. tcp_conc_64conn (direct concurrent actor calls, zero sleep_ms polling)
+    let conc_addr = unwrap_ok_value(call_launcher(vec![Value::U64(conc_conns as u64)]));
+    let mut clients = Vec::with_capacity(conc_conns);
+    for _ in 0..conc_conns {
+        let cli = service
+            .spawn(client_plan.clone(), Arc::clone(&image), 0)
+            .expect("spawn conc ClientConn");
+        assert_eq!(
+            unwrap_ok_u64(call_client!(&cli, connect_id, &connect_shape, vec![conc_addr.clone()])),
+            1
+        );
+        clients.push(cli);
+    }
+
+    let run_conc_round = |iters: u64| -> (f64, u64) {
+        let t0 = Instant::now();
+        let mut pending = Vec::with_capacity(clients.len());
+        for cli in &clients {
+            pending.push(
+                cli.try_call(ping_id, vec![Value::U64(iters)])
+                    .expect("try_call Ping"),
+            );
+        }
+        let mut total = 0u64;
+        for call in pending {
+            let wire = call
+                .receiver()
+                .recv_timeout(Duration::from_secs(60))
+                .expect("recv timeout")
+                .expect("call failed");
+            let val = celc_actor::nested_contract::decode_typed(&ping_shape, &wire).expect("decode");
+            total += unwrap_ok_u64(val);
+        }
+        (t0.elapsed().as_secs_f64() * 1000.0, total)
+    };
+
+    // Warmup
+    let _ = run_conc_round(conc_iters);
 
     let mut conc_samples = Vec::with_capacity(reps);
     let mut conc_checksum = 0u64;
     for _ in 0..reps {
-        let t0 = Instant::now();
-        let res = call_handler(
-            "RunConc",
-            vec![Value::U64(conc_conns), Value::U64(conc_iters)],
-        );
-        conc_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
-        conc_checksum = unwrap_ok_u64(res);
+        let (ms, sum) = run_conc_round(conc_iters);
+        conc_samples.push(ms);
+        conc_checksum = sum;
     }
-    let _ = call_handler("CloseConc", vec![]);
-    let total_reqs = conc_conns * conc_iters;
+    for cli in &clients {
+        let _ = call_client!(cli, close_id, &close_shape, vec![]);
+    }
+    let total_reqs = (conc_conns as u64) * conc_iters;
     println!(
         "{{\"lang\":\"cel\",\"kernel\":\"tcp_conc_64conn\",\"n\":{total_reqs},\"median_ms\":{:.4},\"checksum\":{conc_checksum}}}",
         median(conc_samples)

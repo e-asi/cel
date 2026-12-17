@@ -7,6 +7,14 @@ use std::time::Instant;
 
 const PAYLOAD: &[u8; 64] = b"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n";
 
+#[inline]
+fn verify_and_digest(buf: &[u8; 64]) -> u64 {
+    assert_eq!(buf, PAYLOAD, "echo payload mismatch");
+    let head = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
+    let tail = i32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as u64;
+    head + tail
+}
+
 fn spawn_echo_server(expected_conns: usize) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("local_addr").to_string();
@@ -52,6 +60,7 @@ fn bench_rtt(iters: usize, reps: usize) {
     for _ in 0..1000 {
         stream.write_all(PAYLOAD).expect("write");
         stream.read_exact(&mut buf).expect("read");
+        let _ = verify_and_digest(&buf);
     }
 
     let mut samples = Vec::with_capacity(reps);
@@ -62,7 +71,7 @@ fn bench_rtt(iters: usize, reps: usize) {
         for _ in 0..iters {
             stream.write_all(PAYLOAD).expect("write");
             stream.read_exact(&mut buf).expect("read");
-            total += buf.len() as u64;
+            total += verify_and_digest(&buf);
         }
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         checksum = total;
@@ -102,7 +111,7 @@ fn bench_concurrent(conns: usize, iters_per_conn: usize, reps: usize) {
                 for _ in 0..iters_per_conn {
                     s.write_all(PAYLOAD).expect("write");
                     s.read_exact(&mut buf).expect("read");
-                    total += buf.len() as u64;
+                    total += verify_and_digest(&buf);
                 }
                 last_total = total;
                 eb.wait();

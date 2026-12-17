@@ -15,7 +15,7 @@ node tests/performance/run.cjs --suite patterns
 node tests/performance/run.cjs --suite all --output target/performance-full
 ```
 
-可选套件为 `language`、`actors`、`network`、`containers`、`tables`、`timers`、`handlers`、`shell` 和 `patterns`。Linux x86-64 可运行全部统一入口，需要 Node.js 22、Rust、Clang、Erlang/OTP 29、Python 3 和 PowerShell 7。只跑四语言矩阵时可直接使用相应入口，无需 PowerShell 或 Python。热点邮箱和私有 Erlang 分布节点由统一入口在 Linux 上启动。百万定时器跨运行时对照可在 Linux 和 Windows 上运行。仓库的 Windows 专项脚本仍可单独运行。
+可选套件为 `language`、`actors`、`network`、`distributed`、`containers`、`tables`、`timers`、`handlers`、`shell`、`patterns`、`extended`、`scale`、`tcp-steady` 和 `cel-self`。Linux x86-64 可运行全部统一入口，需要 Node.js 22、Rust、Clang、Erlang/OTP 29、Python 3 和 PowerShell 7。只跑四语言矩阵时可直接使用相应入口，无需 PowerShell 或 Python。热点邮箱和私有 Erlang 分布节点由统一入口在 Linux 上启动。百万定时器跨运行时对照可在 Linux 和 Windows 上运行。仓库的 Windows 专项脚本仍可单独运行。
 
 ## 模式匹配与函数分派
 
@@ -134,8 +134,10 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 | 场景 | 入口 |
 | --- | --- |
-| Rust、Erlang、cel、C++、Go 五语言基础与端到端对照 | `node tests/performance/four-language/run.cjs` |
-| 规模退化验收套件（目录累计 spawn、mass exit pg A/B、idle RSS、OrderedMap CoW 斜率、Cache 字节淘汰、WalkCache、DuplicateBag、正则 LRU；含 Go 参照） | `node tests/performance/run.cjs --suite scale --quick` |
+| Rust、Erlang、cel、C++、Go 五语言进程内微基准与 `startup` 冷启动对照 | `node tests/performance/four-language/run.cjs` |
+| 跨语言稳态 TCP Echo 吞吐/RTT 对照（Rust / Go / Erlang / Cel，单连接 RTT + 64 并发连接，逐帧内容校验） | `node tests/performance/run.cjs --suite tcp-steady --quick` |
+| Cel 自身子系统 QPS 与分阶段编译基准（前端 parse/prepare/compile、稳态 `std::fs`、HTTP/1.1 keep-alive/短连接、2 节点分布式 RPC） | `node tests/performance/run.cjs --suite cel-self --quick` |
+| Cel 规模退化验收套件（目录累计 spawn、mass exit pg A/B、idle RSS、OrderedMap CoW 斜率、Cache 字节淘汰、WalkCache、DuplicateBag、正则 LRU、时间轮） | `node tests/performance/run.cjs --suite scale --quick` |
 | 普通 VM 启用取消和截止时间时的吞吐量与实际取消延迟 | `cargo run --release --locked -p cel-eval --example vm_control_bench` |
 | 常驻 Actor 中的 VM、签名原生和 Erlang 延迟 | `pwsh -File tests/performance/hosted/run-windows.ps1` |
 | 单节点和节点间 Actor 请求、TCP、延迟与吞吐 | `pwsh -File tests/performance/node-performance-windows.ps1` |
@@ -152,7 +154,7 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 ## 五语言基准（含 Go 参照）
 
-入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，micro 与单进程探针固定 `GOMAXPROCS=1`，`worker_fanout`/`tcp_echo` 固定 `GOMAXPROCS=4` 与 Erlang `+S 4:4` 对齐，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
+入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，固定 `GOMAXPROCS=1`，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
 
 ```powershell
 node tests/performance/four-language/run.cjs
@@ -161,7 +163,6 @@ node tests/performance/four-language/run.cjs
 node tests/performance/four-language/run.cjs --list
 node tests/performance/four-language/run.cjs --group operators --group branches --group binary
 node tests/performance/four-language/run.cjs --case indexed_update --case map_updates --seed 83
-node tests/performance/four-language/run.cjs --case tcp_echo --samples 100 --output target/four-language-tcp
 node tests/performance/four-language/run.cjs --baseline target/four-language-previous
 ```
 
@@ -177,11 +178,7 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 | 进程内 | `recursion`、`alloc_churn` | 朴素递归的调用总数（浅深度），以及分批创建、遍历、丢弃记录对象的分配压力 |
 | 进程内 | `list_recursion`、`bitmix` | 递归堆类型的构建与求和，32 位混合运算加字节缓冲扫描 |
 | 进程内 | `ok_path`、`error_path` | 同一校验函数在全成功与半数失败下的成本差，两侧计算量相同 |
-| 进程冷启动（非稳态运行） | `startup` | 启动新进程、返回 42、退出（含进程创建与退出开销，不代表稳态运行性能） |
-| 仅 Cel 前端探针（不可跨语言比） | `startup_medium`、`startup_large` | Cel 解析/检查不同体量 `.cer`（含 trait/generic 与 7 个 std 模块）；Rust/C++/Erlang/Go 侧仅为 `return 42` 空操作，仅观察 Cel 前端编译成本 |
-| 进程冷启动（非稳态运行） | `file_pipeline` | 启动新进程读取四块确定性输入，按序添加标记、拼接并写文件，驱动逐字节核对输出 |
-| 进程冷启动（非稳态运行） | `worker_fanout` | 启动新进程并发跑 4 个工作者计算并按顺序汇总校验 |
-| 进程冷启动（非稳态运行） | `tcp_echo` | 启动新进程完成单次 seed 派生载荷回显并返回字节内容摘要（含冷启动与前端编译；稳态 TCP RTT/并发吞吐见 `tests/performance/tcp-steady/`） |
+| 进程冷启动（非稳态运行） | `startup` | 启动新进程、返回 42、退出（含进程创建与退出开销，不代表稳态运行性能；稳态前端/文件 I/O/TCP 分别见 `cel-self` 与 `tcp-steady`） |
 
 进程内场景使用同一组规模、起始种子和每轮调用数。计时包含场景内的数据构建、计算和结果摘要，并由驱动用参考算法校验每一轮摘要。各语言使用自己的容器，例如 Rust/C++ 的动态数组和哈希表、Erlang 的 `array` 与 `maps`、cel 的 `Vec` 与 `Map`，所以集合结果同时反映实现和容器。端到端场景计时包含进程创建、运行和退出，重复使用同一份文件，TCP 服务在计时前启动。
 
@@ -191,7 +188,7 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 
 默认每个进程内场景三档规模，每档预热 2 轮、测量 7 轮、每轮 16 次调用。`--quick` 跑各场景的最小档，预热 1 轮、测量 3 轮。`--case` 和 `--group` 可重复传入，选择结果取并集。`--batch`、`--warmup`、`--samples` 和 `--seed` 可覆盖相应参数。端到端场景每轮启动一次进程。至少 20 轮输出 p95，至少 100 轮输出 p99，均针对测量轮次。
 
-结果保存在 `target/four-language-*`。`comparison.csv` 按场景并排给出四种实现的中位数，`samples.csv` 保留每轮原始计时和校验值，`summary.csv` 汇总范围、每单位开销及 cel 的燃料和逻辑内存峰值，`environment.json` 记录工具、机器、种子及文件哈希。[四种实现与驱动](four-language/)
+结果保存在 `target/four-language-*`。`comparison.csv` 按场景并排给出五种实现（Rust / Erlang / cel / C++ / Go）的中位数，`samples.csv` 保留每轮原始计时和校验值，`summary.csv` 汇总范围、每单位开销及 cel 的燃料和逻辑内存峰值，`environment.json` 记录工具、机器、种子及文件哈希。[多语言实现与驱动](four-language/)
 
 `--with-native` 给支持原生后端的进程内场景增加 `cel_native_us`。它把同一个 `.cer` 内核库用 LLVM 和 `-O3` 编译，再与 C++ 共用计时驱动和同一批种子。该列测量的是编译完成后的原生函数调用。端到端场景继续按原来的 CLI 与进程口径测量。内核库用到 `Heap` 等原生原语时，驱动构建并链接 Release 值运行库。可用 `CEL_VALUE_RUNTIME_LIBRARY` 显式指定旧库，复现历史配置。`environment.json` 保存实际链接的静态库路径及哈希。`list_recursion` 的运行时间包含 Heap 载荷的编解码，比较历史结果时需核对运行库的构建配置。
 
@@ -201,9 +198,9 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 
 `--baseline DIR` 读取上一轮目录里的 `comparison.csv`，写出 `comparison-delta.csv`，并打印变化超过 5% 的格子，用于确认一次优化的收益没有被其他场景的退化抵消。
 
-四种实现的编译参数对齐：Rust 用 `-C target-cpu=native`，C++ 与 cel 原生路径共用 `-march=native`，都关闭浮点收缩（`-ffp-contract=off`）。
+编译参数对齐：Rust 用 `-C target-cpu=native`，C++ 与 cel 原生路径共用 `-march=native`，都关闭浮点收缩（`-ffp-contract=off`）；Go 使用 `go build -trimpath`。
 
-`startup`、`startup_medium`、`startup_large` 三档的返回值都是 42。后两档分别增加约 150 行带 trait、泛型和 `impl` 的源码，以及七个标准库模块的依赖闭包。Rust、C++ 和 Erlang 侧只做进程启动，因此这一组衡量的是"启动到能返回结果"的总成本，其中包含 cel 的前端编译时间，不宜按算法成本解读。
+`startup` 返回 42，衡量"启动新进程到返回结果退出"的冷启动总成本（含 cel CLI 进程启动与最小脚本解析，不宜按稳态计算性能解读）；更细粒度的前端 `parse / prepare / compile` 分阶段耗时见 `--suite cel-self` 中的 `cel_frontend_bench`。
 
 已知限制：峰值内存目前只采集 cel 的 VM 逻辑字节（`vm_peak_logical_bytes`），尚未采集各语言的 RSS 峰值；进程内场景不覆盖消息传递成本，Actor 的请求延迟与吞吐见常驻 Actor 基准。内核源码里逻辑运算符写 `andalso` / `orelse`，位运算写 `band` / `bor` / `bxor` / `bsl` / `bsr` / `bnot`。
 

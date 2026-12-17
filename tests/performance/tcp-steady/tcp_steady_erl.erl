@@ -4,6 +4,15 @@
 payload() ->
     <<"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n">>.
 
+verify_and_digest(Data, Payload) ->
+    case Data =:= Payload of
+        true ->
+            <<Head:32/little-unsigned-integer, _:56/binary, Tail:32/little-unsigned-integer>> = Data,
+            Head + Tail;
+        false ->
+            error(echo_payload_mismatch)
+    end.
+
 echo_loop(Sock) ->
     case gen_tcp:recv(Sock, 0) of
         {ok, Data} ->
@@ -38,7 +47,8 @@ ping_loop(_Sock, _Payload, 0, Acc) ->
 ping_loop(Sock, Payload, N, Acc) ->
     ok = gen_tcp:send(Sock, Payload),
     {ok, Data} = gen_tcp:recv(Sock, 64),
-    ping_loop(Sock, Payload, N - 1, Acc + byte_size(Data)).
+    D = verify_and_digest(Data, Payload),
+    ping_loop(Sock, Payload, N - 1, Acc + D).
 
 median(List) ->
     Sorted = lists:sort(List),
@@ -53,7 +63,7 @@ bench_rtt(Iters, Reps) ->
         T0 = erlang:monotonic_time(nanosecond),
         Sum = ping_loop(Sock, P, Iters, 0),
         T1 = erlang:monotonic_time(nanosecond),
-        {[ (T1 - T0) / 1.0e6 | Acc], Sum}
+        {[(T1 - T0) / 1.0e6 | Acc], Sum}
     end, {[], 0}, lists:seq(1, Reps)),
     gen_tcp:close(Sock),
     Med = median(Samples),
@@ -90,10 +100,11 @@ bench_conc(Conns, ItersPerConn, Reps) ->
     Med = median(Samples),
     io:format("{\"lang\":\"erlang\",\"kernel\":\"tcp_conc_64conn\",\"n\":~p,\"median_ms\":~.4f,\"checksum\":~p}~n", [Conns * ItersPerConn, Med, Checksum]).
 
-main() -> main([]).
+main() ->
+    main(init:get_plain_arguments()).
 
 main(Args) ->
-    Quick = lists:member("--quick", Args),
+    Quick = lists:member("--quick", Args) orelse lists:member(quick, Args),
     {Reps, RttIters, ConcIters} = case Quick of
         true -> {3, 5000, 250};
         false -> {5, 20000, 1000}
