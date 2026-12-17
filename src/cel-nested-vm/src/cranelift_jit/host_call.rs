@@ -404,6 +404,43 @@ pub(super) struct Call {
 // NIF argument and reply shapes are determined independently at each call site.
 pub(super) type Calls = Vec<Call>;
 
+/// Derive exact pool requirements for an interned host call from its target kind
+/// and typed argument/result shapes (never blindly setting all 4 pools).
+pub(super) fn scan_call_pools(
+    call: &Call,
+    bin: &mut bool,
+    vec: &mut bool,
+    map: &mut bool,
+    heap: &mut bool,
+) {
+    match &call.target {
+        Target::NativeFramePush(_) | Target::NativeFramePop | Target::FlatConstTable(_) => {}
+        Target::ConstTable(_) | Target::DirectSend { .. } | Target::TablePoint { .. } => {
+            for (shape, _) in &call.arguments {
+                super::scan_shape_pools(shape, bin, vec, map, heap);
+            }
+            if let Some(res) = &call.result {
+                super::scan_shape_pools(res, bin, vec, map, heap);
+            }
+        }
+        Target::Pattern(_) => {
+            *heap = true;
+            for (shape, _) in &call.arguments {
+                super::scan_shape_pools(shape, bin, vec, map, heap);
+            }
+            if let Some(res) = &call.result {
+                super::scan_shape_pools(res, bin, vec, map, heap);
+            }
+        }
+        Target::Nif { .. } | Target::ResumableBridge { .. } => {
+            *bin = true;
+            *vec = true;
+            *map = true;
+            *heap = true;
+        }
+    }
+}
+
 pub(super) fn recognizes(name: &str) -> bool {
     crate::nif::parse_nif_callee(name).is_some()
         || celc_async_mir::owned::table_point_callee(name).is_some()

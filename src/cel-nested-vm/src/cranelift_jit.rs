@@ -1760,6 +1760,10 @@ struct EntryInfo {
     result_shape: Option<ValueShape>,
     frame_bytes: usize,
     native_stack: stack::StackPlan,
+    uses_binaries: bool,
+    uses_vecs: bool,
+    uses_maps: bool,
+    uses_heap_cells: bool,
 }
 
 // Trampolines never escape their module. Request explicit cleanup even on a
@@ -1789,10 +1793,6 @@ pub(crate) struct CompiledProgram {
     host_heap_ops: host_heap::Operations,
     host_calls: host_call::Calls,
     carrier_abi: bool,
-    uses_binaries: bool,
-    uses_vecs: bool,
-    uses_maps: bool,
-    uses_heap_cells: bool,
 }
 
 fn scan_shape_pools(shape: &ValueShape, bin: &mut bool, vec: &mut bool, map: &mut bool, heap: &mut bool) {
@@ -2236,11 +2236,13 @@ impl CompiledProgram {
                 _ => false,
             }));
         let mut frame_sizes = HashMap::new();
+        let mut fn_host_call_ranges: HashMap<&str, std::ops::Range<usize>> = HashMap::with_capacity(names.len());
         let mut host_calls = host_call::Calls::default();
         let mut host_heap_ops = host_heap::Operations::default();
         for &name in &names {
             let func = by_name[name];
             let id = internal_ids[name];
+            let hc_start = host_calls.len();
             let needs_trampoline = name == root.name.as_str()
                 || edges.get(name).is_some_and(|e| !e.is_empty());
             let tramp_id = if needs_trampoline {
@@ -2268,6 +2270,7 @@ impl CompiledProgram {
                 &mut host_calls,
                 guarded_safe_map.get(name),
             )?;
+            fn_host_call_ranges.insert(name, hc_start..host_calls.len());
             frame_sizes.insert(name, frame_bytes);
             // Both ABIs use one slot per carrier, but only the host ABI retains
             // VM values. Publish each entry from its matching specialization.
@@ -2283,14 +2286,58 @@ impl CompiledProgram {
             .map_err(|e| format!("finalize cranelift module: {e}"))?;
 
         let mut stack_plans = stack::StackPlan::for_entries(&edges, &frame_sizes);
+        // Derive exact per-function pool usage from MIR shapes + actual lowered host_calls.
+        let mut fn_pools: HashMap<&str, (bool, bool, bool, bool)> = HashMap::with_capacity(by_name.len());
+        for (&fname, &f) in &by_name {
+            let (mut b, mut v, mut m, mut h) = (false, false, false, carrier_abi);
+            for s in &f.kinds {
+                scan_shape_pools(s, &mut b, &mut v, &mut m, &mut h);
+            }
+            for s in &f.signature.parameters {
+                scan_shape_pools(s, &mut b, &mut v, &mut m, &mut h);
+            }
+            if let Some(s) = &f.signature.result {
+                scan_shape_pools(s, &mut b, &mut v, &mut m, &mut h);
+            }
+            if let Some(range) = fn_host_call_ranges.get(fname) {
+                for call in &host_calls[range.clone()] {
+                    host_call::scan_call_pools(call, &mut b, &mut v, &mut m, &mut h);
+                }
+            }
+            fn_pools.insert(fname, (b, v, m, h));
+        }
         let mut entries = HashMap::with_capacity(trampoline_ids.len());
         for (name, tramp_id, func) in trampoline_ids {
             let code_ptr = module.get_finalized_function(tramp_id);
             let trampoline: EntryTrampoline = unsafe { std::mem::transmute(code_ptr) };
             let frame_bytes = logical_frame_bytes(func);
+            // Compute transitive pool usage across all functions reachable from this entry.
+            let (mut e_bin, mut e_vec, mut e_map, mut e_heap) = (false, false, false, carrier_abi);
+            let mut visited = std::collections::HashSet::new();
+            let mut stack_dfs = vec![name.as_str()];
+            while let Some(cur) = stack_dfs.pop() {
+                if !visited.insert(cur) { continue; }
+                if let Some(&(b, v, m, h)) = fn_pools.get(cur) {
+                    e_bin |= b;
+                    e_vec |= v;
+                    e_map |= m;
+                    e_heap |= h;
+                }
+                if let Some(callees) = edges.get(cur) {
+                    for callee in callees {
+                        if !visited.contains(callee.as_str()) {
+                            stack_dfs.push(callee.as_str());
+                        }
+                    }
+                }
+            }
             entries.insert(
                 name,
                 EntryInfo {
+                    uses_binaries: e_bin,
+                    uses_vecs: e_vec,
+                    uses_maps: e_map,
+                    uses_heap_cells: e_heap,
                     trampoline,
                     param_host_maps: func.signature.parameters.iter().map(|shape| {
                         if let ValueShape::Map(_) = shape {
@@ -2337,24 +2384,7 @@ impl CompiledProgram {
             );
         }
 
-        let has_host_calls = !host_calls.is_empty();
-        let mut uses_binaries = has_host_calls;
-        let mut uses_vecs = has_host_calls;
-        let mut uses_maps = has_host_calls;
-        let mut uses_heap_cells = carrier_abi || has_host_calls;
-        if !(uses_binaries && uses_vecs && uses_maps && uses_heap_cells) {
-            for func in by_name.values() {
-                for s in &func.kinds {
-                    scan_shape_pools(s, &mut uses_binaries, &mut uses_vecs, &mut uses_maps, &mut uses_heap_cells);
-                }
-                for s in &func.signature.parameters {
-                    scan_shape_pools(s, &mut uses_binaries, &mut uses_vecs, &mut uses_maps, &mut uses_heap_cells);
-                }
-                if let Some(s) = &func.signature.result {
-                    scan_shape_pools(s, &mut uses_binaries, &mut uses_vecs, &mut uses_maps, &mut uses_heap_cells);
-                }
-            }
-        }
+
         let single_entry = if entries.len() == 1 {
             entries.drain().next()
         } else {
@@ -2364,10 +2394,7 @@ impl CompiledProgram {
             _module: memory,
             scratch: slots::ScratchLayout::for_functions(by_name.values().copied())?,
             carrier_abi,
-            uses_binaries,
-            uses_vecs,
-            uses_maps,
-            uses_heap_cells,
+
             host_heap_ops,
             host_calls,
             single_entry,
@@ -2565,17 +2592,17 @@ impl CompiledProgram {
         let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
         let q_limit = quantum_limit.unwrap_or(u64::MAX);
         let initial_slice = q_limit.min(FUEL_SLICE as u64) as i64;
-        let (init_binaries, init_binary_headers, init_binary_caps) = if self.uses_binaries {
+        let (init_binaries, init_binary_headers, init_binary_caps) = if info.uses_binaries {
             binary::take_pooled_buffers()
         } else {
             (binary::BinaryPool::new(), Vec::new(), Vec::new())
         };
-        let (pooled_vecs, pooled_vec_hdrs, pooled_spare_vec) = if self.uses_vecs {
+        let (pooled_vecs, pooled_vec_hdrs, pooled_spare_vec) = if info.uses_vecs {
             vec::take_pooled_vecs()
         } else {
             (Vec::new(), Vec::new(), None)
         };
-        let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if self.uses_maps {
+        let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if info.uses_maps {
             map::take_pooled_maps()
         } else {
             (Vec::new(), Vec::new(), None)
@@ -2596,7 +2623,7 @@ impl CompiledProgram {
         } else {
             std::ptr::null()
         };
-        let mut init_heap_cells = if self.uses_heap_cells {
+        let mut init_heap_cells = if info.uses_heap_cells {
             heap_cells::Cells::new()
         } else {
             heap_cells::Cells::empty()
@@ -2748,8 +2775,8 @@ impl CompiledProgram {
         ctx.arg_slots[..state_slots].copy_from_slice(&encoded);
         let base_heap_bytes = ctx.heap_bytes;
         let can_batch = max_batch > 1
-            && !self.uses_heap_cells
-            && !self.uses_binaries
+            && !info.uses_heap_cells
+            && !info.uses_binaries
             && info.param_shapes[..state_len]
                 .iter()
                 .zip(res_fields.iter())
@@ -2975,8 +3002,10 @@ impl CompiledProgram {
 
             let status = info.native_stack.run(&mut ctx, info.trampoline, available_stack);
             ctx.sync_text_fast();
-            if self.uses_heap_cells {
+            if info.uses_heap_cells {
                 ctx.sync_pure_heap_bytes();
+            } else {
+                debug_assert_eq!(ctx.heap_cells_len, 0, "entry marked !uses_heap_cells allocated heap cells");
             }
             ctx.heap_bytes += info.frame_bytes;
 
@@ -3228,17 +3257,17 @@ impl CompiledProgram {
         let [arg_slots, ret_slots, vec_tmp, map_key_tmp] = self.scratch.split(storage);
         let q_limit = quantum_limit.unwrap_or(u64::MAX);
         let initial_slice = q_limit.min(FUEL_SLICE as u64) as i64;
-        let (init_binaries, init_binary_headers, init_binary_caps) = if self.uses_binaries {
+        let (init_binaries, init_binary_headers, init_binary_caps) = if info.uses_binaries {
             binary::take_pooled_buffers()
         } else {
             (binary::BinaryPool::new(), Vec::new(), Vec::new())
         };
-        let (pooled_vecs, pooled_vec_hdrs, pooled_spare_vec) = if self.uses_vecs {
+        let (pooled_vecs, pooled_vec_hdrs, pooled_spare_vec) = if info.uses_vecs {
             vec::take_pooled_vecs()
         } else {
             (Vec::new(), Vec::new(), None)
         };
-        let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if self.uses_maps {
+        let (pooled_maps, pooled_map_hdrs, pooled_multi_map) = if info.uses_maps {
             map::take_pooled_maps()
         } else {
             (Vec::new(), Vec::new(), None)
@@ -3262,7 +3291,7 @@ impl CompiledProgram {
         } else {
             std::ptr::null()
         };
-        let mut init_heap_cells = if self.uses_heap_cells {
+        let mut init_heap_cells = if info.uses_heap_cells {
             heap_cells::Cells::new()
         } else {
             heap_cells::Cells::empty()
