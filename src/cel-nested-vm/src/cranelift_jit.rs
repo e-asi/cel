@@ -3680,6 +3680,27 @@ impl CompiledProgram {
                     });
                 }
             }
+            if state_mut.is_empty() {
+                let reply = match &info.result_shape {
+                    Some(shape) => match decode_entry_value(&ctx, shape, &ctx.ret_slots) {
+                        Some((Value::Record(mut fields), _)) if fields.len() == 1 => fields.pop(),
+                        Some((value, _)) => Some(value),
+                        None => return Some(Outcome {
+                            reply: None,
+                            output,
+                            stats,
+                            error: Some(Error::InvalidValue("invalid JIT result at host boundary".into())),
+                        }),
+                    },
+                    None => None,
+                };
+                return Some(Outcome {
+                    reply,
+                    output,
+                    stats,
+                    error: None,
+                });
+            }
             return None;
         }
         let reply = match &info.result_shape {

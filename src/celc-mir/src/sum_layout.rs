@@ -1012,9 +1012,9 @@ impl ValueShape{
     if entries.has_unique_keys(){
      let limit = max_heap_bytes();
      let fast_ok = match (key_shape, value_shape) {
-      (Self::HeapText, Self::U64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::U64(_) | Value::Owned(_)) if t.len() <= limit)),
-      (Self::HeapText, Self::I64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::I64(_)) if t.len() <= limit)),
-      (Self::HeapText, Self::Bool) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::Bool(_)) if t.len() <= limit)),
+      (Self::Text | Self::HeapText, Self::U64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::U64(_) | Value::Owned(_)) if t.len() <= limit)),
+      (Self::Text | Self::HeapText, Self::I64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::I64(_)) if t.len() <= limit)),
+      (Self::Text | Self::HeapText, Self::Bool) => entries.iter().all(|(k, v)| matches!((k, v), (Value::Text(t), Value::Bool(_)) if t.len() <= limit)),
       (Self::U64, Self::U64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::U64(_), Value::U64(_) | Value::Owned(_)))),
       (Self::I64, Self::I64) => entries.iter().all(|(k, v)| matches!((k, v), (Value::I64(_), Value::I64(_)))),
       _ => false,

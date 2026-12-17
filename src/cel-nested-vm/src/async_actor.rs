@@ -1807,10 +1807,10 @@ impl Actor{
     let has_output=b.has_output;
     let state_len=self.plan.contract.state.len();
     if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
-    if has_output&&(1..=8).contains(&state_len){
+    if has_output&&state_len<=8{
      let hot=self.hot_state.as_deref_mut().unwrap();
      if hot.values.len()==state_len{
-      if hot.deferred_revisions!=0&&!hot.dirty{
+      if state_len>0&&hot.deferred_revisions!=0&&!hot.dirty{
        hot.previous=Some(hot.values.clone());
       }
       if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct_in_place(&mut hot.values,arguments,options,budget,send_host){
@@ -1819,8 +1819,10 @@ impl Actor{
          let stats=b.frame.statistics();
          self.last_stats=stats;
          self.record_unreported_stats();
-         let hot=self.hot_state.as_deref_mut().unwrap();
-         hot.dirty=true;hot.state_modified=true;
+         if state_len>0{
+          let hot=self.hot_state.as_deref_mut().unwrap();
+          hot.dirty=true;hot.state_modified=true;
+         }
          return Ok(SyncLocalOutcome::Completed(Ok(ret)));
         }
         owned_async::Poll::Failed(error)=>{

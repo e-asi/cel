@@ -92,6 +92,7 @@ pub(super) struct ScalarTable {
     pub table: OrderedTable<u64, u64>,
     pub flat: [[u64; 2]; 8],
     pub flat_len: u64,
+    pub cow_detaches: u8,
 }
 
 impl PartialEq for ScalarTable {
@@ -107,6 +108,7 @@ impl Clone for ScalarTable {
             table: self.table.clone(),
             flat: self.flat,
             flat_len: self.flat_len,
+            cow_detaches: self.cow_detaches,
         }
     }
 }
@@ -132,6 +134,7 @@ impl ScalarTable {
             table: OrderedTable::new(),
             flat: [[0; 2]; 8],
             flat_len: 0,
+            cow_detaches: 0,
         }
     }
 
@@ -1313,6 +1316,7 @@ impl PersistentScalarTable {
             },
             flat: self.flat,
             flat_len: self.flat_len,
+            cow_detaches: 0,
         }
     }
 
@@ -1330,6 +1334,7 @@ impl PersistentScalarTable {
             },
             flat: self.flat,
             flat_len: self.flat_len,
+            cow_detaches: 0,
         }
     }
 
@@ -1890,7 +1895,12 @@ fn ensure_writable(ctx: &mut JitContext, idx: usize, moved: u8) -> Option<usize>
             return None;
         };
         if !map.is_unique() {
-            let detached = budgeted_clone(ctx, idx)?;
+            let mut detached = budgeted_clone(ctx, idx)?;
+            if let JitMap::Scalar { entries, .. } = &mut detached {
+                if let Some(st) = Arc::get_mut(entries) {
+                    st.cow_detaches = st.cow_detaches.saturating_add(1);
+                }
+            }
             ctx.maps[idx] = detached;
             ctx.sync_map_header(idx);
         }
@@ -1939,7 +1949,14 @@ fn promote_scalar_to_persistent(ctx: &mut JitContext, idx: usize) {
 pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let idx = handle as usize;
-    promote_scalar_to_persistent(ctx, idx);
+    let should_eager_promote = matches!(
+        ctx.maps.get(idx),
+        Some(JitMap::Scalar { val_shape_id: u32::MAX, entries, .. })
+            if entries.table.entries.len() > RADIX_SIZE && entries.cow_detaches >= 1
+    );
+    if should_eager_promote {
+        promote_scalar_to_persistent(ctx, idx);
+    }
     let Some(cloned) = ctx.maps.get(idx).map(JitMap::shallow_clone) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -2075,16 +2092,19 @@ pub(super) extern "C" fn jit_map_put1(
                     return 0;
                 }
             }
+            let was_flat = entries.flat_len <= 8;
             entries.insert(key, val);
-            entries.upsert_flat(key, val);
+            if was_flat {
+                entries.upsert_flat(key, val);
+                ctx.sync_map_header(target_idx);
+            }
+            return target_idx as u64;
         }
         JitMap::ScalarPersistent { .. } | JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
     }
-    ctx.sync_map_header(target_idx);
-    target_idx as u64
 }
 
 pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u64) -> u8 {
