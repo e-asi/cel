@@ -172,7 +172,7 @@ footer p{margin:4px 0}
 <body>
 <div class="wrap">
 <h1>cel 多语言与分后端性能对比</h1>
-<p class="sub">显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ / Go 对照（单位 µs，越低越好）</p>
+<p class="sub" id="sub">显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ 对照（单位 µs，越低越好）</p>
 <div class="cards" id="cards"></div>
 <section>
  <div class="sechead"><h2>分后端明细表</h2><span class="hint">单列标明实际执行后端、是否命中/回退及 fuel 计量状态</span></div>
@@ -191,6 +191,7 @@ var COLS=[
  {k:'erlang',n:'Erlang',c:'#D4537E'},
  {k:'cpp',n:'C++',c:'#378ADD'}
 ].concat(DATA.hasGo?[{k:'go',n:'Go',c:'#00ADD8'}]:[]);
+if(DATA.hasGo){var subEl=document.getElementById('sub');if(subEl)subEl.innerHTML='显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ / Go 对照（单位 µs，越低越好）';}
 var state={tier:'large',sort:'case'};
 function fmt(v){if(v==null)return '—';if(v>=1000)return Math.round(v).toLocaleString('en-US');if(v>=10)return v.toFixed(1);return v.toFixed(2);}
 function eligible(r){if(state.tier==='all')return true;if(r.p==='process')return true;var want=state.tier==='small'?0:state.tier==='mid'?1:2;return r.t===want;}

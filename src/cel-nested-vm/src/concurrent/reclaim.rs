@@ -327,3 +327,58 @@ impl Reclaimer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn reclaimer_multi_worker_clear_and_detached_drain() {
+        let reclaimer = Reclaimer::default();
+        let released_tables = Arc::new(AtomicUsize::new(0));
+        let released_rows = Arc::new(AtomicUsize::new(0));
+        let released_bytes = Arc::new(AtomicUsize::new(0));
+        let rt = Arc::clone(&released_tables);
+        let rr = Arc::clone(&released_rows);
+        let rb = Arc::clone(&released_bytes);
+
+        reclaimer
+            .prepare(move |count, (rows, bytes)| {
+                rt.fetch_add(count, Ordering::Relaxed);
+                rr.fetch_add(rows as usize, Ordering::Relaxed);
+                rb.fetch_add(bytes as usize, Ordering::Relaxed);
+            })
+            .unwrap();
+
+        // Submit 16 tables + 32 detached payloads concurrently to the multi-worker pool.
+        for _ in 0..16 {
+            let tbl = ManagedTable::Set(SnapshotTable::new(1, 16, 1024));
+            assert!(reclaimer.submit(Tables::One(Box::new(tbl))).is_ok());
+        }
+        let dropped_detached = Arc::new(AtomicUsize::new(0));
+        for _ in 0..32 {
+            let payload: Box<dyn std::any::Any + Send> = Box::new(DropCounter(Arc::clone(&dropped_detached)));
+            reclaimer.submit_detached(vec![payload]);
+        }
+
+        // finish() drains all queued work and joins every worker thread.
+        reclaimer.finish();
+        assert_eq!(reclaimer.pending_tables(), 0);
+        assert_eq!(reclaimer.queued_detached.load(Ordering::Acquire), 0);
+        assert_eq!(released_tables.load(Ordering::Acquire), 16);
+        assert_eq!(released_rows.load(Ordering::Acquire), 16 * 16);
+        assert_eq!(released_bytes.load(Ordering::Acquire), 16 * 1024);
+        assert_eq!(dropped_detached.load(Ordering::Acquire), 32);
+
+        // Submitting after finish() returns Err cleanly without leaking or panicking.
+        let late = ManagedTable::Set(SnapshotTable::new(1, 8, 256));
+        assert!(reclaimer.submit(Tables::One(Box::new(late))).is_err());
+    }
+}

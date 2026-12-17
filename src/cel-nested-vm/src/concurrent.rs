@@ -744,10 +744,11 @@ impl Registry {
         self.slots.drain_all();
         self.reclaimer.finish();
     }
+    /// Returns a consistent table page across all shards, or `None` if any shard is
+    /// currently write-locked after retries (avoiding silently omitted rows during pagination).
     pub(crate) fn observer_tables(&self, after:Option<u64>, limit:usize) -> Option<(usize,Vec<crate::scheduled_actor::observer::TableInfo>)> {
         use std::ops::Bound::{Excluded,Unbounded};
         let mut total = 0usize;
-        let mut sampled_shards = 0usize;
         let mut candidates: Vec<(u64, u64, Option<String>)> = Vec::new();
         for shard in self.entry_shards.iter() {
             let mut guard = None;
@@ -762,17 +763,13 @@ impl Registry {
                     std::thread::yield_now();
                 }
             }
-            let Some(state) = guard else { continue; };
-            sampled_shards += 1;
+            let state = guard?;
             total += state.table_ids.len();
             for &id in state.table_ids.range((after.map_or(Unbounded, Excluded), Unbounded)).take(limit) {
                 if let Some(&(owner, _)) = state.entries.get(&id) {
                     candidates.push((id, owner, state.by_id_name.get(&id).cloned()));
                 }
             }
-        }
-        if sampled_shards == 0 {
-            return None;
         }
         candidates.sort_unstable_by_key(|(id, _, _)| *id);
         candidates.truncate(limit);
@@ -2747,5 +2744,25 @@ mod reclaim_tests {
         hammer.join().unwrap();
         let _ = pool.execute(1, &weak, "atomic", "close", &mut [Value::U64(active_id)], &mut owns);
         pool.finish();
+    }
+
+    #[test]
+    fn observer_tables_returns_none_when_any_shard_is_write_locked() {
+        let pool = Registry::default();
+        let _t1 = small_table(&pool, 1);
+        let _t2 = small_table(&pool, 2);
+        let (total, rows) = pool.observer_tables(None, 16).expect("unlocked snapshot should succeed");
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 2);
+
+        // Hold a write lock on a single shard: observer_tables must return None rather than
+        // silently omitting rows from that shard.
+        let _write_guard = pool.entry_shards[0].write().unwrap();
+        assert!(pool.observer_tables(None, 16).is_none());
+        drop(_write_guard);
+
+        let (total_after, rows_after) = pool.observer_tables(None, 16).expect("should succeed after unlock");
+        assert_eq!(total_after, 2);
+        assert_eq!(rows_after.len(), 2);
     }
 }

@@ -1928,4 +1928,73 @@ mod slice_cow_tests {
         assert_eq!(slice1.data.as_slice(), &[20, 30, 40, 50, 60, 70]);
         assert_eq!(slice2.data.as_slice(), &[30, 40, 50, 60]);
     }
+
+    #[test]
+    fn vec_storage_shared_clone_write_detach_preserves_original_and_reuses_capacity() {
+        let mut buf = ArenaVec::new_in(Arena);
+        buf.extend_from_slice(&(0u64..32).collect::<Vec<_>>());
+        let rc = Rc::new(buf);
+        let orig = JitVec {
+            elem_slots: 1,
+            elem_shape_id: u32::MAX,
+            max_len: 128,
+            capacity: 32,
+            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 0, end: 32 },
+        };
+        let mut cloned = JitVec {
+            elem_slots: 1,
+            elem_shape_id: u32::MAX,
+            max_len: 128,
+            capacity: 32,
+            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 0, end: 32 },
+        };
+        assert_eq!(Rc::strong_count(&rc), 3);
+        assert!(cloned.data.as_owned_mut().is_none());
+
+        // Detach clone into an owned buffer and mutate it; original must remain untouched.
+        let mut detached = ArenaVec::new_in(Arena);
+        detached.reserve(64);
+        detached.extend_from_slice(cloned.data.as_slice());
+        detached[5] = 9999;
+        detached.push(32);
+        cloned.data = VecStorage::Owned(detached);
+        cloned.capacity = 64;
+
+        assert_eq!(orig.data.as_slice()[5], 5);
+        assert_eq!(orig.data.len(), 32);
+        assert_eq!(cloned.data.as_slice()[5], 9999);
+        assert_eq!(cloned.data.len(), 33);
+        assert!(cloned.data.owned_capacity() >= 64);
+        assert!(fast_cap(&cloned) >= 33);
+        assert_eq!(fast_cap(&orig), 0);
+    }
+
+    #[test]
+    fn vec_pool_recycle_reuses_owned_buffer_capacity_cleanly() {
+        let mut vecs = Vec::new();
+        let mut headers = Vec::new();
+        let mut recycled: Option<ArenaVec<u64>> = None;
+
+        let mut buf = ArenaVec::new_in(Arena);
+        buf.reserve_exact(64);
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+        vecs.push(JitVec {
+            elem_slots: 1,
+            elem_shape_id: u32::MAX,
+            max_len: 256,
+            capacity: 64,
+            data: VecStorage::Owned(buf),
+        });
+        headers.push(JitVecHeader { ptr: ptr_before, len: 4, fast_cap: 64 });
+
+        recycle_vecs(&mut vecs, &mut headers, &mut recycled);
+        let (reused_vecs, reused_headers, reused_spare) = take_pooled_vecs();
+        assert!(reused_vecs.is_empty());
+        assert!(reused_headers.is_empty());
+        let spare = reused_spare.expect("expected recycled ArenaVec buffer");
+        assert!(spare.is_empty(), "recycled buffer must be cleared");
+        assert!(spare.capacity() >= cap_before);
+    }
 }

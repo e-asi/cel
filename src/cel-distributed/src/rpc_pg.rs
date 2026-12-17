@@ -114,13 +114,12 @@ pub(super) fn is_directory(packet: &Packet, node: &NodeIdentity) -> bool {
         && packet.handler == 1
         && packet.route == address(node)
 }
-impl Handle {
-    /// The scheduler calls this only after committing a local join or leave.
-    pub fn pg_publish(&self, scope: &str, group: &str, pid: u64, join: bool, count: u64) {
+impl Source {
+    pub(crate) fn publish(&self, scope: &str, group: &str, pid: u64, join: bool, count: u64) {
         if count == 0 {
             return;
         }
-        let mut source = self.shared.pg.shard(scope);
+        let mut source = self.shard(scope);
         // Bound retained change records per scope shard on this node.
         if source.history_order.len() == JOURNAL_PER_SHARD {
             if let Some(oldest) = source.history_order.pop_front() {
@@ -151,6 +150,64 @@ impl Handle {
         });
         source.history_order.push_back(scope.to_owned());
     }
+
+    pub(crate) fn answer_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        if bytes.len() > 8192 {
+            return Err(Error::Limit);
+        }
+        let q: Query = serde_json::from_slice(bytes).map_err(|_| Error::Protocol)?;
+        let empty = Published::default();
+        let source = self.shard(&q.scope);
+        let scope = source.scopes.get(&q.scope).unwrap_or(&empty);
+        let revision = scope.revision;
+        let reply = match q.cursor {
+            Cursor::Since(seq) if seq <= revision && revision - seq <= scope.history.len() as u64 => {
+                let skip = scope.history.len() - (revision - seq) as usize;
+                let changes: Vec<_> = scope
+                    .history
+                    .iter()
+                    .skip(skip)
+                    .take(PAGE)
+                    .cloned()
+                    .collect();
+                Reply::Changes {
+                    revision: seq + changes.len() as u64,
+                    changes,
+                }
+            }
+            cursor => {
+                let after = match cursor {
+                    Cursor::Snapshot(at, key) if at == revision => Some(key),
+                    _ => None,
+                };
+                let reset = after.is_none();
+                let mut iter = scope
+                    .rows
+                    .range((after.map_or(Unbounded, Excluded), Unbounded));
+                let rows = iter
+                    .by_ref()
+                    .take(PAGE)
+                    .map(|(key, n)| (key.clone(), *n))
+                    .collect();
+                let more = iter.next().is_some();
+                Reply::Snapshot {
+                    revision,
+                    rows,
+                    more,
+                    reset,
+                }
+            }
+        };
+        drop(source);
+        serde_json::to_vec(&reply).map_err(|_| Error::Protocol)
+    }
+}
+
+impl Handle {
+    /// The scheduler calls this only after committing a local join or leave.
+    pub fn pg_publish(&self, scope: &str, group: &str, pid: u64, join: bool, count: u64) {
+        self.shared.pg.publish(scope, group, pid, join, count);
+    }
     fn pg_page(&self, peer: &PeerInfo, scope: &str, cursor: Cursor) -> Result<Pending, Error> {
         let binding = Binding {
             peer: peer.peer.name.clone(),
@@ -177,54 +234,7 @@ impl Handle {
 }
 
 pub(super) fn answer(shared: &Shared, bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    if bytes.len() > 8192 {
-        return Err(Error::Limit);
-    }
-    let q: Query = serde_json::from_slice(bytes).map_err(|_| Error::Protocol)?;
-    let empty = Published::default();
-    let source = shared.pg.shard(&q.scope);
-    let scope = source.scopes.get(&q.scope).unwrap_or(&empty);
-    let revision = scope.revision;
-    let reply = match q.cursor {
-        Cursor::Since(seq) if seq <= revision && revision - seq <= scope.history.len() as u64 => {
-            let skip = scope.history.len() - (revision - seq) as usize;
-            let changes: Vec<_> = scope
-                .history
-                .iter()
-                .skip(skip)
-                .take(PAGE)
-                .cloned()
-                .collect();
-            Reply::Changes {
-                revision: seq + changes.len() as u64,
-                changes,
-            }
-        }
-        cursor => {
-            let after = match cursor {
-                Cursor::Snapshot(at, key) if at == revision => Some(key),
-                _ => None,
-            };
-            let reset = after.is_none();
-            let mut iter = scope
-                .rows
-                .range((after.map_or(Unbounded, Excluded), Unbounded));
-            let rows = iter
-                .by_ref()
-                .take(PAGE)
-                .map(|(key, n)| (key.clone(), *n))
-                .collect();
-            let more = iter.next().is_some();
-            Reply::Snapshot {
-                revision,
-                rows,
-                more,
-                reset,
-            }
-        }
-    };
-    drop(source);
-    serde_json::to_vec(&reply).map_err(|_| Error::Protocol)
+    shared.pg.answer_bytes(bytes)
 }
 
 /// A change reported to the local runtime, including the owning node instance.
@@ -461,72 +471,93 @@ mod tests {
         let source = Source::default();
         let scope = "alpha_scope";
         let total = PAGE * 2 + 17;
-        // Populate > 2 pages of rows directly in the sharded source.
-        {
-            let mut shard = source.shard(scope);
-            let pub_scope = shard.scopes.entry(scope.to_owned()).or_default();
-            for i in 0..total {
-                let key = (format!("g{:03}", i / 4), i as u64);
-                pub_scope.rows.insert(key.clone(), 1);
-                pub_scope.revision += 1;
-                pub_scope.history.push_back(Change {
-                    group: key.0,
-                    pid: key.1,
-                    join: true,
-                    count: 1,
-                });
-            }
+        for i in 0..total {
+            source.publish(scope, &format!("g{:03}", i / 4), i as u64, true, 1);
         }
 
-        // Paginate full snapshot across multiple pages -> exact total, zero duplicates.
-        let mut cursor = Cursor::Initial;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut snap_rev;
+        let node = NodeName::parse("peer@127.0.0.1").unwrap();
+        let mut replica = Replica {
+            connection: 1,
+            incarnation: 7,
+            rows: Rows::new(),
+            snapshot: Rows::new(),
+            total: 0,
+            snapshot_total: 0,
+            cursor: Cursor::Initial,
+            pending: None,
+            next: Instant::now(),
+        };
+
+        // 1. Multi-page full snapshot through real Source::answer_bytes + Replica::accept.
+        let mut pages = 0usize;
+        let mut events = Vec::new();
         loop {
-            let shard = source.shard(scope);
-            let sc = shard.scopes.get(scope).unwrap();
-            let rev = sc.revision;
-            let after = match &cursor {
-                Cursor::Snapshot(at, key) if *at == rev => Some(key.clone()),
-                _ => None,
-            };
-            let mut iter = sc.rows.range((after.map_or(Unbounded, Excluded), Unbounded));
-            let rows: Vec<(Key, u64)> = iter.by_ref().take(PAGE).map(|(k, n)| (k.clone(), *n)).collect();
-            let more = iter.next().is_some();
-            snap_rev = rev;
-            let last_key = rows.last().map(|(k, _)| k.clone());
-            for (k, n) in rows {
-                assert_eq!(n, 1);
-                assert!(seen.insert(k), "duplicate row across snapshot pages");
-            }
+            let req = serde_json::to_vec(&Query {
+                scope: scope.to_owned(),
+                cursor: replica.cursor.clone(),
+            })
+            .unwrap();
+            let raw = source.answer_bytes(&req).unwrap();
+            let reply: Reply = serde_json::from_slice(&raw).unwrap();
+            pages += 1;
+            let more = replica.accept(&node, reply, &mut events).unwrap();
             if !more {
                 break;
             }
-            cursor = Cursor::Snapshot(rev, last_key.unwrap());
+            assert!(matches!(replica.cursor, Cursor::Snapshot(_, _)));
         }
-        assert_eq!(seen.len(), total);
-        assert_eq!(snap_rev, total as u64);
+        assert_eq!(pages, 3);
+        assert_eq!(replica.rows.len(), total);
+        assert_eq!(events.len(), total);
+        assert!(events.iter().all(|e| e.join && e.count == 1));
+        assert!(matches!(replica.cursor, Cursor::Since(rev) if rev == total as u64));
 
-        // Append 3 incremental changes and verify Cursor::Since replays only the 3 new deltas.
-        {
-            let mut shard = source.shard(scope);
-            let pub_scope = shard.scopes.get_mut(scope).unwrap();
-            for j in 0..3u64 {
-                pub_scope.revision += 1;
-                pub_scope.history.push_back(Change {
-                    group: "delta".into(),
-                    pid: 9000 + j,
-                    join: true,
-                    count: 1,
-                });
-            }
+        // 2. Publish 3 joins + 1 leave -> Cursor::Since replays only the 4 incremental deltas.
+        for j in 0..3u64 {
+            source.publish(scope, "delta", 9000 + j, true, 1);
         }
-        let shard = source.shard(scope);
-        let sc = shard.scopes.get(scope).unwrap();
-        let skip = sc.history.len() - (sc.revision - snap_rev) as usize;
-        let deltas: Vec<_> = sc.history.iter().skip(skip).take(PAGE).cloned().collect();
-        assert_eq!(deltas.len(), 3);
-        assert_eq!(deltas[0].pid, 9000);
-        assert_eq!(deltas[2].pid, 9002);
+        source.publish(scope, "g000", 0, false, 1);
+
+        let mut delta_events = Vec::new();
+        let req = serde_json::to_vec(&Query {
+            scope: scope.to_owned(),
+            cursor: replica.cursor.clone(),
+        })
+        .unwrap();
+        let raw = source.answer_bytes(&req).unwrap();
+        let reply: Reply = serde_json::from_slice(&raw).unwrap();
+        assert!(matches!(reply, Reply::Changes { .. }));
+        let more = replica.accept(&node, reply, &mut delta_events).unwrap();
+        assert!(!more);
+        assert_eq!(delta_events.len(), 4);
+        assert_eq!(delta_events.iter().filter(|e| e.join).count(), 3);
+        assert_eq!(delta_events.iter().filter(|e| !e.join).count(), 1);
+        assert_eq!(replica.rows.len(), total + 2);
+        assert!(matches!(replica.cursor, Cursor::Since(rev) if rev == (total + 4) as u64));
+
+        // 3. Protocol error branches: mismatched revision in Reply::Changes & empty more=true snapshot.
+        let bad_changes = Reply::Changes {
+            revision: (total + 99) as u64,
+            changes: vec![Change {
+                group: "bad".into(),
+                pid: 1,
+                join: true,
+                count: 1,
+            }],
+        };
+        assert!(matches!(
+            replica.accept(&node, bad_changes, &mut delta_events),
+            Err(Error::Protocol)
+        ));
+        let bad_snap = Reply::Snapshot {
+            revision: 1,
+            rows: vec![],
+            more: true,
+            reset: true,
+        };
+        assert!(matches!(
+            replica.accept(&node, bad_snap, &mut delta_events),
+            Err(Error::Protocol)
+        ));
     }
 }

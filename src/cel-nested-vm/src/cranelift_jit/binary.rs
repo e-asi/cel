@@ -1694,3 +1694,84 @@ pub(super) fn recycle_buffers(
 }
 
 const _: fn() = || { fn assert_send<T: Send>() {} assert_send::<CowBinary>(); };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cow_binary_clone_slice_and_64kib_append_isolation() {
+        // Inline <= 23B binary stays inline and independent on clone.
+        let small = CowBinary::from_slice(b"hello-inline-23!");
+        assert!(matches!(small, CowBinary::Inline { .. }));
+        let small_clone = small.clone();
+        assert_eq!(small.as_slice(), small_clone.as_slice());
+
+        // >= 64 KiB heap binary: clone shares Arc<SharedInner> in O(1).
+        let payload: Vec<u8> = (0..65_536usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+        let big = CowBinary::from_vec(payload.clone());
+        let big_clone = big.clone();
+        let big_slice = big.slice_view(1024, 65_536 - 1024).unwrap();
+        assert_eq!(big.len(), 65_536);
+        assert_eq!(big_clone.as_slice(), payload.as_slice());
+        assert_eq!(big_slice.as_slice(), &payload[1024..65_536 - 1024]);
+
+        // Simulate CoW append on big_clone (detaching because strong_count > 1):
+        let mut detached = big_clone.to_vec();
+        detached.extend_from_slice(b"__appended_64k_suffix__");
+        let mutated = CowBinary::from_vec(detached);
+
+        // Original 64 KiB binary and its sub-slice must remain bit-for-bit intact.
+        assert_eq!(big.len(), 65_536);
+        assert_eq!(big.as_slice(), payload.as_slice());
+        assert_eq!(big_slice.as_slice(), &payload[1024..65_536 - 1024]);
+        assert_eq!(mutated.len(), 65_536 + 23);
+        assert_eq!(&mutated.as_slice()[..65_536], payload.as_slice());
+        assert_eq!(&mutated.as_slice()[65_536..], b"__appended_64k_suffix__");
+
+        // External and ArcSlice zero-copy round-trips preserve exact bytes.
+        let ext = CowBinary::from_shared(&celc_mir::sum_layout::SharedBytes::from_vec(payload.clone()));
+        assert!(matches!(ext, CowBinary::External { .. }));
+        assert_eq!(ext.to_shared_bytes().as_slice(), payload.as_slice());
+    }
+
+    #[test]
+    fn binary_pool_segmented_stable_addresses_and_truncate_differential() {
+        let mut pool = BinaryPool::new();
+        let mut oracle: Vec<Vec<u8>> = Vec::new();
+        for i in 0..2500usize {
+            let bytes = format!("b{i:04}").into_bytes();
+            pool.push(CowBinary::from_slice(&bytes));
+            oracle.push(bytes);
+        }
+        // Record pointer to slot 0 (inline) before growing across another chunk boundary.
+        let ptr0_before = pool.get(0).unwrap().as_slice().as_ptr();
+        for i in 2500..3500usize {
+            let bytes = format!("b{i:04}").into_bytes();
+            pool.push(CowBinary::from_slice(&bytes));
+            oracle.push(bytes);
+        }
+        let ptr0_after = pool.get(0).unwrap().as_slice().as_ptr();
+        assert_eq!(ptr0_before, ptr0_after, "segmented BinaryPool must never relocate inline slots");
+        assert_eq!(pool.len(), oracle.len());
+        for (i, exp) in oracle.iter().enumerate() {
+            assert_eq!(pool[i].as_slice(), exp.as_slice());
+        }
+
+        // Truncate across chunk boundary and re-push.
+        pool.truncate(900);
+        oracle.truncate(900);
+        assert_eq!(pool.len(), 900);
+        for i in 0..300usize {
+            let bytes = vec![(i & 0xFF) as u8; 40];
+            pool.push(CowBinary::from_vec(bytes.clone()));
+            oracle.push(bytes);
+        }
+        assert_eq!(pool.len(), oracle.len());
+        for (i, exp) in oracle.iter().enumerate() {
+            assert_eq!(pool[i].as_slice(), exp.as_slice());
+        }
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+    }
+}

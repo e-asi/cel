@@ -137,7 +137,7 @@ function build(output, needsMicro, withNative, withGo) {
     const workers = { rust, cel, cpp: native, cli };
     if (withGo) {
         const goBin = path.join(output, ex('go-worker'));
-        run(goExe, ['build', '-trimpath', '-o', goBin, path.join(__dirname, 'worker.go')]);
+        run(goExe, ['build', '-trimpath', '-o', goBin, 'worker.go'], __dirname, 600_000);
         workers.go = goBin;
     }
     if (needsMicro && withNative) {
@@ -375,15 +375,15 @@ function main() {
         console.log(`Compared ${delta.length} rows against ${config.baseline} (${moved.length} moved >=5%)`);
     }
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|go|hrl|inc|rs)$/.test(name));
+    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|go|hrl|inc|mod|rs)$/.test(name));
     const { nativeValueRuntime, ...executables } = workers;
     const metadata = {
         timestamp_utc: new Date().toISOString(), host: { os: os.version(), arch: os.arch(), cpu: os.cpus()[0]?.model, logical_cpus: os.cpus().length },
-        config, versions: {
+        config: { ...config, go_available: goAvailable, require_go: Boolean(config.requireGo) }, versions: {
             node: process.version, rust: run('rustc', ['--version']).stdout,
             cxx: run(cpp, ['--version']).stdout.split(/\r?\n/)[0],
             erlang: run('erl', ['-noshell', '+S', '1:1', '-eval', 'io:format("OTP ~s / ERTS ~s / ~p~n", [erlang:system_info(otp_release),erlang:system_info(version),erlang:system_info(emu_flavor)]),halt().']).stdout,
-            ...(goAvailable ? { go: run(goExe, ['version']).stdout } : {}),
+            go: goAvailable ? run(goExe, ['version']).stdout : null,
         },
         source_sha256: Object.fromEntries(sources.map(name => [name, sha(fs.readFileSync(path.join(__dirname, name)))])),
         executable_sha256: Object.fromEntries(Object.entries(executables).filter(([, file]) => fs.existsSync(file)).map(([name, file]) => [name, sha(fs.readFileSync(file))])),

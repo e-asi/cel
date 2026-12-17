@@ -215,6 +215,10 @@ pub struct SnapshotTable {
     revisions: Vec<Revision>,
     hot_cache: Vec<HotKeyCache>,
     reclaiming: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    reclaim_runs: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    reclaim_skipped: std::sync::atomic::AtomicUsize,
 }
 
 // A version is compared only for its own key. Keep independent writers
@@ -419,7 +423,11 @@ impl SnapshotTable {
                     max_bytes,
                     revisions: pooled.revisions,
                     hot_cache: pooled.hot_cache,
-                    reclaiming: std::sync::atomic::AtomicBool::new(false),
+                            reclaiming: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(test)]
+                    reclaim_runs: std::sync::atomic::AtomicUsize::new(0),
+                    #[cfg(test)]
+                    reclaim_skipped: std::sync::atomic::AtomicUsize::new(0),
                 };
             }
         }
@@ -437,6 +445,10 @@ impl SnapshotTable {
             revisions: (0..shards).map(|_| Revision(AtomicU64::new(0))).collect(),
             hot_cache: (0..shards).map(|_| HotKeyCache::new()).collect(),
             reclaiming: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            reclaim_runs: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            reclaim_skipped: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -561,9 +573,13 @@ impl SnapshotTable {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
+            #[cfg(test)]
+            self.reclaim_skipped.fetch_add(1, Ordering::Relaxed);
             std::thread::yield_now();
             return;
         }
+        #[cfg(test)]
+        self.reclaim_runs.fetch_add(1, Ordering::Release);
         struct ResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for ResetGuard<'_> {
             fn drop(&mut self) {
@@ -1267,8 +1283,34 @@ mod tests {
     #[test]
     fn snapshot_table_single_flight_reclaim_under_concurrent_writers() {
         use std::sync::Arc;
-        // Tight row & byte limits across 16 shards force concurrent reclaim_leases calls.
+        // Part 1: Deterministic single-flight verification across 8 concurrent threads.
         let table = Arc::new(SnapshotTable::new(16, 256, 256 * 64));
+        let shard0_guard = table.shards[0].write();
+        let t_owner = {
+            let tbl = Arc::clone(&table);
+            std::thread::spawn(move || tbl.reclaim_leases())
+        };
+        while table.reclaim_runs.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        // Thread 1 now holds the single-flight flag while paused on shard 0.
+        // 7 concurrent callers must all hit the single-flight fast-exit without blocking.
+        let waiters: Vec<_> = (0..7)
+            .map(|_| {
+                let tbl = Arc::clone(&table);
+                std::thread::spawn(move || tbl.reclaim_leases())
+            })
+            .collect();
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert_eq!(table.reclaim_runs.load(Ordering::Acquire), 1);
+        assert_eq!(table.reclaim_skipped.load(Ordering::Acquire), 7);
+        drop(shard0_guard);
+        t_owner.join().unwrap();
+        assert_eq!(table.reclaim_runs.load(Ordering::Acquire), 1);
+
+        // Part 2: Concurrent writers under tight row & byte limits preserve data & counters.
         let mut handles = Vec::new();
         for t in 0..8usize {
             let tbl = Arc::clone(&table);

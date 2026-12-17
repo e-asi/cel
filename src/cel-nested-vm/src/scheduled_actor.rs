@@ -507,6 +507,8 @@ pub struct Service{owner:Arc<Owner>}
 pub mod observer;
 pub mod code;
 impl Service{
+ #[cfg(test)] pub(crate) fn test_owner(&self)->&Arc<Owner>{&self.owner}
+ #[cfg(test)] pub(crate) fn test_local_handle(&self)->crate::local_actor::Handle{lock(&self.owner.local).as_ref().unwrap().handle()}
  pub(crate) fn domain(&self)->u64{self.owner.domain()}
  pub fn attach(vm:&Vm,config:Config)->Result<Self,Error>{
   Self::attach_inner(vm,config,None)
@@ -4066,21 +4068,22 @@ mod concurrent_request_tests {
   };
   box_.entries.insert(r1,make_entry());
   box_.entries.insert(r2,make_entry());
-  // Store a 40 MiB reply into r1 -> fits under 64 MiB DIRECT_REF_MAX_BYTES.
-  let big1=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;40*1024*1024]));
+  // Store a 33 MiB reply into r1 -> fits under 64 MiB DIRECT_REF_MAX_BYTES.
+  const CHUNK:usize=33*1024*1024;
+  let big1=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;CHUNK]));
   assert!(box_.store_reply(&r1,Ok(Some(big1)),Instant::now(),0));
-  assert!(box_.reply_bytes>=40*1024*1024);
-  // Second 40 MiB reply into r2 exceeds 64 MiB -> must store Fault::MemoryExceeded and charge 0.
-  let big2=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;40*1024*1024]));
+  assert!(box_.reply_bytes>=CHUNK);
+  // Second 33 MiB reply into r2 (66 MiB total) exceeds 64 MiB -> Fault::MemoryExceeded & 0 bytes.
+  let big2=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;CHUNK]));
   assert!(box_.store_reply(&r2,Ok(Some(big2)),Instant::now(),0));
   assert!(matches!(box_.entries.get(&r2).and_then(|e|e.result.as_ref()),Some((Err(Fault::MemoryExceeded),_))));
   assert_eq!(box_.entries.get(&r2).unwrap().reply_bytes,0);
-  // Removing r1 releases its quota so r2 can now hold a 40 MiB reply.
+  // Removing r1 releases its quota so r2 can now hold a 33 MiB reply.
   assert!(box_.remove_entry(&r1).is_some());
   assert_eq!(box_.reply_bytes,0);
-  let big3=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;40*1024*1024]));
+  let big3=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;CHUNK]));
   assert!(box_.store_reply(&r2,Ok(Some(big3)),Instant::now(),0));
-  assert!(box_.reply_bytes>=40*1024*1024);
+  assert!(box_.reply_bytes>=CHUNK);
   // drain_all clears entries and resets reply_bytes to 0.
   let drained=box_.drain_all();
   assert_eq!(drained.len(),1);
@@ -4090,58 +4093,64 @@ mod concurrent_request_tests {
 
  #[test]
  fn scoped_registry_tracks_parents_and_reap_cursor_wraps_cleanly(){
-  let mut reg=ScopedRegistry::default();
-  let live=Arc::new(AtomicBool::new(true));
-  let dead=Arc::new(AtomicBool::new(false));
-  // Insert 300 scoped children across 3 parents (> 2 * SCOPED_REAP_BUDGET = 256).
-  for child in 1..=300u64{
-   let parent=1000+(child%3);
-   let flag=if child%5==0{Arc::downgrade(&dead)}else{Arc::downgrade(&live)};
-   reg.insert(child,parent,flag);
+  let source = "actor Worker { state { n:u64=0; } on Ping()->u64 { return state.n; } }";
+  let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+  let image = Arc::new(CodeImage::new(1,[2;32],1,()));
+  let catalog = Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
+  let plan = Arc::clone(&catalog.plans()["Worker"]);
+  let mut vm = Vm::new(2,16).unwrap();
+  let service = Service::attach_local(&vm,Config::default(),Arc::clone(&catalog),0,None).unwrap();
+
+  let parent1 = service.spawn(Arc::clone(&plan),Arc::clone(&image),8).unwrap();
+  let parent2 = service.spawn(Arc::clone(&plan),Arc::clone(&image),8).unwrap();
+  let live_scope = Arc::new(AtomicBool::new(true));
+  let dead_scope = Arc::new(AtomicBool::new(true));
+
+  // Spawn 40 scoped children under parent1 and 160 under parent2 (> SCOPED_REAP_BUDGET = 128).
+  let mut p1_children = Vec::new();
+  for _ in 0..40 {
+   p1_children.push(service.owner.spawn_scoped(parent1.id,Arc::downgrade(&live_scope),Arc::clone(&plan),Arc::clone(&image),4).unwrap());
   }
-  assert_eq!(reg.len(),300);
-  // Retiring parent 1000 removes all its 100 children in O(children).
-  let taken=reg.take_parent_children(1000);
-  assert_eq!(taken.len(),100);
-  assert_eq!(reg.len(),200);
-  for c in &taken{assert!(reg.get(c).is_none());}
-  // Single child removal cleans up by_parent entry too.
-  reg.remove_child(1);
-  assert_eq!(reg.len(),199);
-  assert!(reg.get(&1).is_none());
-  // Simulate bounded cursor sweep across remaining entries until wraparound.
-  let mut swept_dead=0usize;
-  for _ in 0..4{
-   let start=reg.scan_cursor;
-   let mut scanned=0usize;
-   let mut last_id=0u64;
-   let mut reached_end=true;
-   let mut retired=Vec::new();
-   for (&id,(_p,scope)) in reg.entries.range((std::ops::Bound::Excluded(start),std::ops::Bound::Unbounded)){
-    last_id=id;
-    scanned+=1;
-    if scope.upgrade().is_none_or(|f|!f.load(Ordering::Acquire)){retired.push(id);}
-    if scanned>=SCOPED_REAP_BUDGET{reached_end=false;break;}
+  let mut p2_live = Vec::new();
+  let mut p2_dead = Vec::new();
+  for i in 0..160 {
+   if i % 5 == 0 {
+    p2_dead.push(service.owner.spawn_scoped(parent2.id,Arc::downgrade(&dead_scope),Arc::clone(&plan),Arc::clone(&image),4).unwrap());
+   } else {
+    p2_live.push(service.owner.spawn_scoped(parent2.id,Arc::downgrade(&live_scope),Arc::clone(&plan),Arc::clone(&image),4).unwrap());
    }
-   if reached_end&&start!=0&&scanned<SCOPED_REAP_BUDGET{
-    let rem=SCOPED_REAP_BUDGET-scanned;
-    let mut wrap=0usize;
-    for (&id,(_p,scope)) in reg.entries.range(..=start){
-     last_id=id;
-     wrap+=1;
-     if scope.upgrade().is_none_or(|f|!f.load(Ordering::Acquire)){retired.push(id);}
-     if wrap>=rem{reached_end=false;break;}
-    }
-   }
-   reg.scan_cursor=if reached_end{0}else{last_id};
-   swept_dead+=retired.len();
-   for id in retired{reg.remove_child(id);}
   }
-  // 200 remaining children from parents 1001 & 1002 had 40 multiples of 5.
-  assert_eq!(swept_dead,40);
-  assert_eq!(reg.len(),159);
-  reg.clear();
-  assert!(reg.is_empty());
-  assert_eq!(reg.scan_cursor,0);
+  assert_eq!(service.owner.scoped_count.load(Ordering::Acquire), 200);
+
+  // 1. Real retire_scoped_for_exited removes & stops all parent1 children immediately.
+  service.owner.retire_scoped_for_exited(&[Arc::clone(&parent1)]);
+  assert_eq!(service.owner.scoped_count.load(Ordering::Acquire), 160);
+  for c in &p1_children {
+   assert!(c.is_closed(), "child of exited parent1 must be closed");
+  }
+  assert!(p2_live.iter().all(|c| !c.is_closed()));
+
+  // 2. Flip dead_scope to false and invoke real reap_scoped() across multiple passes.
+  dead_scope.store(false, Ordering::Release);
+  service.owner.reap_scoped();
+  // First pass is bounded by SCOPED_REAP_BUDGET (128) out of 160 -> cursor must advance non-zero.
+  let first_cursor = lock(&service.owner.scoped).scan_cursor;
+  assert_ne!(first_cursor, 0, "first bounded reap_scoped pass should advance cursor");
+  assert!(service.owner.scoped_count.load(Ordering::Acquire) > p2_live.len());
+
+  // Second pass finishes the tail and wraps around past the beginning, reaping all remaining dead children.
+  service.owner.reap_scoped();
+  let second_cursor = lock(&service.owner.scoped).scan_cursor;
+  assert!(second_cursor < first_cursor, "second reap_scoped pass should wrap cursor (first={first_cursor}, second={second_cursor})");
+  assert_eq!(service.owner.scoped_count.load(Ordering::Acquire), p2_live.len());
+  for c in &p2_dead {
+   assert!(c.is_closed(), "dead-scope child must be closed by reap_scoped");
+  }
+  for c in &p2_live {
+   assert!(!c.is_closed(), "live-scope child must not be closed by reap_scoped");
+  }
+
+  service.shutdown();
+  vm.shutdown();
  }
 }

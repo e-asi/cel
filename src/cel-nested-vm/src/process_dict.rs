@@ -358,4 +358,48 @@ mod tests {
             Value::Some(Box::new(Value::bytes(v2)))
         );
     }
+
+    #[test]
+    fn process_dict_shrinks_after_burst_erase() {
+        let mut dict: Option<Box<Dictionary>> = None;
+        for i in 0u64..2000 {
+            let k = i.to_be_bytes();
+            let v = (i * 3 + 7).to_be_bytes();
+            assert_eq!(put_raw(&mut dict, &k, &v).unwrap(), None);
+        }
+        let peak_cap = dict.as_ref().unwrap().entries.capacity();
+        assert!(peak_cap >= 1024, "expected capacity >= 1024, got {peak_cap}");
+        assert_eq!(size_raw(&dict), 2000);
+
+        // Erase 1000 via erase_raw and 950 via erase_raw_discard, keeping 50 entries.
+        for i in 0u64..1000 {
+            let k = i.to_be_bytes();
+            let expected = (i * 3 + 7).to_be_bytes();
+            let removed = erase_raw(&mut dict, &k).unwrap().expect("key must exist");
+            assert_eq!(removed.as_slice(), &expected);
+        }
+        for i in 1000u64..1950 {
+            erase_raw_discard(&mut dict, &i.to_be_bytes());
+        }
+
+        let d = dict.as_ref().unwrap();
+        assert_eq!(d.entries.len(), 50);
+        assert!(
+            d.entries.capacity() < peak_cap,
+            "dictionary must shrink after burst erase: peak={peak_cap}, after={}",
+            d.entries.capacity()
+        );
+        assert_eq!(d.bytes, 50 * (8 + 8));
+
+        // Verify all 50 survivors are intact and erased keys are absent.
+        for i in 0u64..1950 {
+            assert!(get_raw(&dict, &i.to_be_bytes()).unwrap().is_none());
+        }
+        for i in 1950u64..2000 {
+            let expected = (i * 3 + 7).to_be_bytes();
+            let got = get_raw(&dict, &i.to_be_bytes()).unwrap().expect("survivor missing");
+            assert_eq!(got.as_slice(), &expected);
+        }
+    }
+
 }

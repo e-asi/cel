@@ -817,4 +817,81 @@ mod tests {
         assert_ne!(arena[h3].as_ptr(), orig_ptr);
     }
 
+    #[test]
+    fn text_arena_randomized_multi_alias_make_mut_and_concat_differential() {
+        let mut arena = TextArena::new();
+        let mut oracle: Vec<String> = Vec::new();
+        for seed in ["alpha", "beta_1234", "gamma_中文", ""] {
+            arena.push(seed.to_string());
+            oracle.push(seed.to_string());
+        }
+        let mut rng: u64 = 0x9e3779b97f4a7c15;
+        for step in 0..250u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let op = (rng >> 60) % 4;
+            let idx = ((rng >> 32) as usize) % oracle.len();
+            match op {
+                0 => {
+                    let cloned = arena.clone_slot(idx).unwrap() as usize;
+                    let exp = oracle[idx].clone();
+                    oracle.push(exp);
+                    assert_eq!(cloned, oracle.len() - 1);
+                }
+                1 => {
+                    let suffix = format!("_{}", step % 17);
+                    let (dst, _) = arena.make_mut_checked(idx, suffix.len(), usize::MAX).unwrap();
+                    dst.push_str(&suffix);
+                    oracle[idx].push_str(&suffix);
+                }
+                2 => {
+                    let rhs = ((rng >> 16) as usize) % oracle.len();
+                    if idx != rhs {
+                        let (dst, suf, _) = arena.make_mut_and_str_checked(idx, rhs, usize::MAX).unwrap();
+                        let suf_owned = suf.to_string();
+                        dst.push_str(&suf_owned);
+                        let exp_suf = oracle[rhs].clone();
+                        oracle[idx].push_str(&exp_suf);
+                    }
+                }
+                _ => {
+                    let fresh = format!("s{step}");
+                    arena.push(fresh.clone());
+                    oracle.push(fresh);
+                }
+            }
+            // Cap size to keep test fast while exercising heavy aliasing.
+            if oracle.len() > 64 {
+                break;
+            }
+        }
+        assert_eq!(arena.len(), oracle.len());
+        for (i, exp) in oracle.iter().enumerate() {
+            assert_eq!(arena[i], *exp, "slot {i} diverged from oracle");
+        }
+    }
+
+    #[test]
+    fn text_arena_64kib_utf8_clone_detach_and_unique_reclaim() {
+        let mut arena = TextArena::new();
+        let unit = "你好Cel🦀!";
+        let big = unit.repeat(65_536 / unit.len() + 1);
+        assert!(big.len() >= 65_536);
+        arena.push(big.clone());
+        let orig_ptr = arena[0].as_ptr();
+        let alias = arena.clone_slot(0).unwrap() as usize;
+        assert_eq!(arena[alias].as_ptr(), orig_ptr);
+        assert!(arena.get_mut_unique(0).is_none());
+
+        let (dst, cow_extra) = arena.make_mut_checked(alias, 16, usize::MAX).unwrap();
+        assert!(cow_extra >= big.len());
+        dst.push_str("_tail");
+        assert_eq!(arena[0], big);
+        assert_eq!(arena[alias].len(), big.len() + 5);
+        assert!(arena[alias].ends_with("_tail"));
+        // Slot 0 is now unique again after alias detached.
+        let (dst0, cow0) = arena.make_mut_checked(0, 0, usize::MAX).unwrap();
+        assert_eq!(cow0, 0);
+        assert_eq!(dst0.as_ptr(), orig_ptr);
+    }
+
 }

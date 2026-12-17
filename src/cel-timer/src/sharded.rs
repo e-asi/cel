@@ -603,4 +603,42 @@ mod tests {
             "second callback in same expired batch must not run after shutdown()"
         );
     }
+
+    #[test]
+    fn sharded_timer_quota_steal_fairness() {
+        let mut service = ShardedTimerService::start(4, 32);
+        let delay = Duration::from_secs(60);
+
+        // Saturate total capacity (32) on shard 0, then cancel 24 so shard 0 hoards leased_free.
+        let mut s0_ids = Vec::new();
+        for _ in 0..32 {
+            s0_ids.push(service.schedule_on(0, delay, || {}).unwrap());
+        }
+        assert!(matches!(service.schedule_on(1, delay, || {}), Err(TimerError::Full)));
+        for id in s0_ids.drain(..24) {
+            assert!(service.cancel(id));
+        }
+        assert_eq!(service.pending(), 8);
+
+        // Shards 1, 2, 3 each schedule 8 timers (24 total) and must fairly steal shard 0's unused lease.
+        let mut stolen = Vec::new();
+        for shard in 1..=3 {
+            for _ in 0..8 {
+                let id = service
+                    .schedule_on(shard, delay, || {})
+                    .expect("other shards must steal unused leased capacity fairly");
+                assert_eq!(id.worker as usize, shard);
+                stolen.push(id);
+            }
+        }
+        assert_eq!(service.pending(), 32);
+        // 33rd timer must still respect global capacity.
+        assert!(matches!(service.schedule_on(2, delay, || {}), Err(TimerError::Full)));
+
+        for id in s0_ids.into_iter().chain(stolen) {
+            assert!(service.cancel(id));
+        }
+        assert_eq!(service.pending(), 0);
+        service.shutdown();
+    }
 }

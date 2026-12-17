@@ -57,6 +57,9 @@ impl Trace {
     pub(crate) fn is_enabled(&self) -> bool {
         self.readers.load(Ordering::Relaxed) != 0
     }
+    /// Records a trace event without blocking Actor workers. Under high contention or ring
+    /// wraparound, events may be dropped and counted in `self.lost`, which is exposed to
+    /// readers via `TraceSession::page` / `TraceSession::page_filtered`.
     #[inline]
     pub(crate) fn record(&self, actor: u64, event: &'static str, handler: Option<u32>) {
         if self.readers.load(Ordering::Relaxed) == 0 {

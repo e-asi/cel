@@ -2377,4 +2377,64 @@ mod cancel_index_tests {
         assert!(idx.by_budget.len() <= 16, "by_budget leaked: {}", idx.by_budget.len());
         assert_eq!(idx.by_budget.values().map(VecDeque::len).sum::<usize>(), 16);
     }
+
+    #[test]
+    fn cancel_index_real_queue_e2e_by_flag_and_budget() {
+        let prog = celc_parser::parse("actor A{state{n:u64=0;}on Inc(x:u64)->u64{state.n+=x;return state.n;}}").unwrap();
+        let p = Arc::new(Plan::compile(&prog, "A", 1).unwrap());
+        let handler_id = p.contract().handlers[0].id;
+        let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+        let mut actor = Actor::new(p, image, 8, owned_async::Options::default()).unwrap();
+
+        // Enqueue 4 calls without stepping so all stay queued in actor's real mailbox & CancelIndex.
+        let flag_a = Arc::new(AtomicBool::new(false));
+        let budget_b = Arc::new(owned_async::SharedBudget::new(100_000));
+        let flag_keep = Arc::new(AtomicBool::new(false));
+
+        let rx_first = actor.try_call_with_options(handler_id, vec![Value::U64(1)], owned_async::Options::default()).unwrap();
+        let rx_flag_a = actor
+            .try_call_with_options(
+                handler_id,
+                vec![Value::U64(2)],
+                owned_async::Options { cancel: Some(Arc::clone(&flag_a)), ..Default::default() },
+            )
+            .unwrap();
+        let rx_budget_b = actor
+            .try_call_with_options(
+                handler_id,
+                vec![Value::U64(3)],
+                owned_async::Options { shared: Some(Arc::clone(&budget_b)), ..Default::default() },
+            )
+            .unwrap();
+        let rx_keep = actor
+            .try_call_with_options(
+                handler_id,
+                vec![Value::U64(4)],
+                owned_async::Options { cancel: Some(Arc::clone(&flag_keep)), ..Default::default() },
+            )
+            .unwrap();
+
+        assert_eq!(actor.live_queued, 4);
+
+        // Cancel by flag_a -> only rx_flag_a gets Cancelled, index entry removed.
+        actor.cancel_flag(&flag_a);
+        assert!(matches!(rx_flag_a.try_recv(), Ok(Err(Fault::Cancelled))));
+        assert_eq!(actor.live_queued, 3);
+        assert!(rx_first.try_recv().is_err());
+        assert!(rx_budget_b.try_recv().is_err());
+        assert!(rx_keep.try_recv().is_err());
+
+        // Cancel by budget_b -> only rx_budget_b gets Cancelled, index entry removed.
+        actor.cancel_budget(&budget_b);
+        assert!(matches!(rx_budget_b.try_recv(), Ok(Err(Fault::Cancelled))));
+        assert_eq!(actor.live_queued, 2);
+        assert!(rx_first.try_recv().is_err());
+        assert!(rx_keep.try_recv().is_err());
+
+        // Remaining index entries correspond only to flag_keep (1 entry).
+        let idx = actor.cancel_index.as_ref().unwrap();
+        assert_eq!(idx.by_flag.len(), 1);
+        assert!(idx.by_budget.is_empty());
+    }
+
 }

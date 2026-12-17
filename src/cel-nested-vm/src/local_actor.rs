@@ -1011,3 +1011,72 @@ fn run(owner:Weak<Owner>,mailbox:usize,handle:Handle,receiver:mpsc::Receiver<Com
  ready.clear();drop(references);
  if let Some(node)=&node{let _=node.endpoint.handle().flush_monitor_events(Duration::from_millis(250));}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_catalog(src: &str, version: u32, previous: Option<&Catalog>) -> Catalog {
+        let mut program = celc_parser::parse(src).expect("parse program");
+        if let Some(prev) = previous {
+            prev.align_member_ids(&mut program);
+        }
+        let prepared = celc_actor::local_actor::prepare(&program).expect("prepare local actor");
+        let mut release = [0u8; 32];
+        release[..4].copy_from_slice(&version.to_le_bytes());
+        let image = Arc::new(CodeImage::new(u64::from(version), release, version, ()));
+        Catalog::compile_aligned(&prepared, image, previous).expect("compile catalog")
+    }
+
+    #[test]
+    fn catalog_upgrade_prebuild_validates_compatibility_and_refreshes_routes() {
+        let v1_src = r#"
+actor Counter {
+    state { count: u64 = 0; }
+    on Bump(delta: u64) -> u64 {
+        state.count += delta;
+        return state.count;
+    }
+}
+"#;
+        let v2_additive_src = r#"
+actor Counter {
+    state { count: u64 = 0; tag: u64 = 1; }
+    on Bump(delta: u64) -> u64 {
+        state.count += delta;
+        return state.count;
+    }
+    on Reset() -> u64 {
+        state.count = 0;
+        return 0;
+    }
+}
+"#;
+        let v2_removed_actor_src = r#"
+actor Other {
+    state { x: u64 = 0; }
+    on Ping() -> u64 { return 1; }
+}
+"#;
+
+        let c1 = compile_catalog(v1_src, 1, None);
+        let c2 = compile_catalog(v2_additive_src, 2, Some(&c1));
+        let c_bad = compile_catalog(v2_removed_actor_src, 2, Some(&c1));
+
+        // Additive upgrade passes both require_additive and check_publication.
+        c1.require_additive(&c2).expect("additive upgrade should be accepted");
+        assert!(!c1.check_publication(&c2).expect("publication check"));
+
+        // Removing an existing actor fails both require_additive and prepare_publication.
+        assert!(c1.require_additive(&c_bad).is_err());
+        assert!(c1.prepare_publication(&c_bad).is_err());
+
+        // Prebuilt route tables pick up newly added operations on upgrade.
+        let sends_v1 = build_direct_sends(&c1);
+        let sends_v2 = build_direct_sends(&c2);
+        assert!(sends_v2.len() >= sends_v1.len());
+        let refs_v1 = build_direct_refs(&c1);
+        let refs_v2 = build_direct_refs(&c2);
+        assert!(refs_v2.calls.len() > refs_v1.calls.len() || refs_v2.requests.len() >= refs_v1.requests.len());
+    }
+}

@@ -253,3 +253,196 @@ pub(super) fn tick(shared:&Shared,name:&NodeName,lease:&PeerLease)->bool{
   }
  }true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeId;
+
+    fn test_packet(kind: Kind, reference: Reference, route: RemoteActor) -> Packet {
+        Packet {
+            kind,
+            reference,
+            actor: 7,
+            version: 1,
+            directory: [1u8; 32],
+            handler: 0,
+            ttl: 1000,
+            route,
+            name: String::new(),
+            body: Vec::new(),
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn rpc_monitor_high_peer_tick_priority_and_cleanup() {
+        let mut book = Book::default();
+        let target_name = NodeName::parse("peer-target@localhost").unwrap();
+        let target_session = 42u64;
+        let route = RemoteActor { slot: 1, generation: 1, owner: NodeId([9u8; 16]), owner_epoch: 1 };
+
+        // Populate 64 background peers to verify action() isolates per-peer/session work cleanly.
+        for i in 0..64u16 {
+            let name = NodeName::parse(&format!("peer-{i}@localhost")).unwrap();
+            let r_rem = Reference::fresh().unwrap();
+            book.remote.insert(
+                (name.clone(), 1, r_rem),
+                Remote {
+                    peer: name.clone(),
+                    session: 1,
+                    packet: test_packet(Kind::Watch, r_rem, route),
+                    ack_pending: true,
+                    down: None,
+                    identity: NodeIdentity { name: name.clone(), id: NodeId((u128::from(i) + 100).to_le_bytes()), incarnation: 1 },
+                    observer: None,
+                    slot: None,
+                    wake: None,
+                    ended: false,
+                },
+            );
+            let r_loc = Reference::fresh().unwrap();
+            book.local.insert(
+                r_loc,
+                Local {
+                    peer: NodeIdentity { name, id: NodeId((u128::from(i) + 100).to_le_bytes()), incarnation: 1 },
+                    session: 1,
+                    packet: Some(test_packet(Kind::Watch, r_loc, route)),
+                    slot: Arc::new(Slot { latch: Mutex::new(Latch::default()) }),
+                    wake: None,
+                    deadline: None,
+                    sent: false,
+                    writing: false,
+                    acknowledged: false,
+                    cancelled: false,
+                    terminal: false,
+                    remote_done: false,
+                    cleanup_done: false,
+                    exit: None,
+                },
+            );
+        }
+
+        // Add all 4 action classes for `target_name` on `target_session`:
+        // 1) Remote Down, 2) Local Unwatch, 3) Remote Ack, 4) Local Watch.
+        let ref_down = Reference::fresh().unwrap();
+        let ref_ack = Reference::fresh().unwrap();
+        let ref_unwatch = Reference::fresh().unwrap();
+        let ref_watch = Reference::fresh().unwrap();
+        let target_id = NodeIdentity { name: target_name.clone(), id: NodeId(999u128.to_le_bytes()), incarnation: 1 };
+
+        book.remote.insert(
+            (target_name.clone(), target_session, ref_down),
+            Remote {
+                peer: target_name.clone(),
+                session: target_session,
+                packet: test_packet(Kind::Watch, ref_down, route),
+                ack_pending: false,
+                down: Some(RemoteExit::Failed),
+                identity: target_id.clone(),
+                observer: None,
+                slot: None,
+                wake: None,
+                ended: false,
+            },
+        );
+        book.remote.insert(
+            (target_name.clone(), target_session, ref_ack),
+            Remote {
+                peer: target_name.clone(),
+                session: target_session,
+                packet: test_packet(Kind::Watch, ref_ack, route),
+                ack_pending: true,
+                down: None,
+                identity: target_id.clone(),
+                observer: None,
+                slot: None,
+                wake: None,
+                ended: false,
+            },
+        );
+        book.local.insert(
+            ref_unwatch,
+            Local {
+                peer: target_id.clone(),
+                session: target_session,
+                packet: Some(test_packet(Kind::Watch, ref_unwatch, route)),
+                slot: Arc::new(Slot { latch: Mutex::new(Latch::default()) }),
+                wake: None,
+                deadline: None,
+                sent: true,
+                writing: false,
+                acknowledged: true,
+                cancelled: true,
+                terminal: false,
+                remote_done: false,
+                cleanup_done: false,
+                exit: None,
+            },
+        );
+        book.local.insert(
+            ref_watch,
+            Local {
+                peer: target_id,
+                session: target_session,
+                packet: Some(test_packet(Kind::Watch, ref_watch, route)),
+                slot: Arc::new(Slot { latch: Mutex::new(Latch::default()) }),
+                wake: None,
+                deadline: None,
+                sent: false,
+                writing: false,
+                acknowledged: false,
+                cancelled: false,
+                terminal: false,
+                remote_done: false,
+                cleanup_done: false,
+                exit: None,
+            },
+        );
+
+        // Priority 1: Down
+        match action(&mut book, &target_name, target_session) {
+            Some(Action::Down(key, pkt)) => {
+                assert_eq!(key.2, ref_down);
+                assert_eq!(pkt.kind, Kind::Down);
+                assert_eq!(pkt.body, vec![RemoteExit::Failed as u8]);
+                book.remote.remove(&key);
+            }
+            other => panic!("expected Down first, got {}", other.is_some()),
+        }
+        // Priority 2: Unwatch cleanup
+        match action(&mut book, &target_name, target_session) {
+            Some(Action::Unwatch(r, pkt)) => {
+                assert_eq!(r, ref_unwatch);
+                assert_eq!(pkt.kind, Kind::Unwatch);
+                book.local.remove(&r);
+            }
+            other => panic!("expected Unwatch second, got {}", other.is_some()),
+        }
+        // Priority 3: Ack
+        match action(&mut book, &target_name, target_session) {
+            Some(Action::Ack(key, pkt)) => {
+                assert_eq!(key.2, ref_ack);
+                assert_eq!(pkt.kind, Kind::Watched);
+                book.remote.get_mut(&key).unwrap().ack_pending = false;
+            }
+            other => panic!("expected Ack third, got {}", other.is_some()),
+        }
+        // Priority 4: Watch (sets writing=true)
+        match action(&mut book, &target_name, target_session) {
+            Some(Action::Watch(r, pkt)) => {
+                assert_eq!(r, ref_watch);
+                assert_eq!(pkt.kind, Kind::Watch);
+                let l = book.local.get_mut(&r).unwrap();
+                assert!(l.writing);
+                l.writing = false;
+                l.sent = true;
+            }
+            other => panic!("expected Watch fourth, got {}", other.is_some()),
+        }
+        // Exhausted for target_peer; all 64 background peers remain untouched.
+        assert!(action(&mut book, &target_name, target_session).is_none());
+        assert_eq!(book.local.len(), 64 + 1);
+        assert_eq!(book.remote.len(), 64 + 1);
+    }
+}

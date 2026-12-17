@@ -1280,3 +1280,325 @@ fn mixed_async_handler_with_await_preserves_ownership_and_results() {
     assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(52)))));
     session.shutdown();
 }
+
+// ===========================================================================
+// 七、S1 补强：for Map 移动/借用、嵌套 Option/Result 部分移动、Heap<T> 生命周期、
+//    Owned<Vec/Map> 跨 Actor + Wire 编解码、多线程精确 delta
+// ===========================================================================
+
+#[test]
+fn ownership_for_loop_move_and_borrow_on_map() {
+    // 消费 Map 的 for 循环后继续使用 Map 必须报 UseAfterMove
+    assert_ownership_error(
+        r#"
+        fn main() -> u64 {
+            m: Map<String, i64> = map:new();
+            map:put(m, "a", 1);
+            total: u64 = 0;
+            for entry in move m {
+                total += 1;
+            }
+            return len(m);
+        }
+        "#,
+        "UseAfterMove",
+    );
+    // 借用 &m 的 for 循环后仍可继续移动 Map
+    assert_ownership_clean(
+        r#"
+        fn consume(x: Map<String, i64>) -> u64 { return len(x); }
+        fn main() -> u64 {
+            m: Map<String, i64> = map:new();
+            map:put(m, "a", 1);
+            total: u64 = 0;
+            for entry in &m {
+                total += 1;
+            }
+            return total + consume(m);
+        }
+        "#,
+    );
+}
+
+#[test]
+fn ownership_nested_option_and_result_partial_move() {
+    // 移出结构体中的 Option<String> 字段后，整值使用被拒，但兄弟字段仍可用
+    assert_ownership_error(
+        r#"
+        struct Envelope { header: Option<String>, body: String }
+        fn take_opt(x: Option<String>) {}
+        fn take_env(e: Envelope) {}
+        fn main() {
+            e = Envelope { header: Some("h"), body: "b" };
+            take_opt(e.header);
+            take_env(e);
+        }
+        "#,
+        "UseAfterMove",
+    );
+    assert_ownership_clean(
+        r#"
+        struct Envelope { header: Option<String>, body: String }
+        fn take_opt(x: Option<String>) {}
+        fn take_str(s: String) {}
+        fn main() {
+            e = Envelope { header: Some("h"), body: "b" };
+            take_opt(e.header);
+            take_str(e.body);
+        }
+        "#,
+    );
+    // Result<String, String> 移出后再使用原值被拒
+    assert_ownership_error(
+        r#"
+        fn consume(r: Result<String, String>) {}
+        fn main() {
+            r: Result<String, String> = Ok("ok");
+            consume(r);
+            consume(r);
+        }
+        "#,
+        "UseAfterMove",
+    );
+}
+
+#[test]
+fn heap_cells_reclaim_on_error_trap_and_actor_crash() {
+    let _slab = slab_guard();
+    let programs = [
+        // 1. 递归惰性 Heap<Chain> 在早返回 Err 路径自动回收
+        r#"
+        enum Chain { End, Link(ChainNode) }
+        struct ChainNode { value: u64, next: Heap<Chain> }
+        fn main() -> Result<u64, String> {
+            tail: Heap<Chain> = heap_new(Chain::End)?;
+            n1: Heap<Chain> = heap_new(Chain::Link(ChainNode { value: 11, next: tail }))?;
+            n2: Heap<Chain> = heap_new(Chain::Link(ChainNode { value: 22, next: n1 }))?;
+            return Err("early_heap_err");
+        }
+        "#,
+        // 2. 递归惰性 Heap<Chain> 在除零 trap 路径自动回收
+        r#"
+        enum Chain { End, Link(ChainNode) }
+        struct ChainNode { value: u64, next: Heap<Chain> }
+        fn main() -> Result<u64, String> {
+            tail: Heap<Chain> = heap_new(Chain::End)?;
+            n1: Heap<Chain> = heap_new(Chain::Link(ChainNode { value: 5, next: tail }))?;
+            c: Chain = heap_unbox(n1)?;
+            return Ok(10 / 0);
+        }
+        "#,
+    ];
+    for source in programs {
+        let before = heap_codec::owned_stats();
+        let outcome = run_both_engines(source);
+        assert!(
+            outcome.error.is_some() || matches!(outcome.reply, Some(V::Err(_))),
+            "expected failure path\n{source}"
+        );
+        let after = heap_codec::owned_stats();
+        assert_eq!(
+            after.lazy_live, before.lazy_live,
+            "Heap<T> error/trap path leaked cells: before={before:?}, after={after:?}\n{source}"
+        );
+        assert_eq!(
+            after.lazy_live,
+            before.lazy_live,
+            "exact Heap<T> delta mismatch on failure path\n{source}"
+        );
+        assert!(after.lazy_reclaimed > before.lazy_reclaimed, "expected lazy_reclaimed to grow: before={before:?}, after={after:?}");
+    }
+
+    // 3. Actor 持 Heap<u64> 状态后崩溃（除零），重启/停止后单元全回收
+    let crash_source = r#"
+        enum Chain { End, Link(ChainNode) }
+        struct ChainNode { value: u64, next: Heap<Chain> }
+        actor Fragile {
+            state { boxed: Option<Heap<Chain>> = None; }
+            on Arm(v: u64) -> Result<u64, String> {
+                tail: Heap<Chain> = heap_new(Chain::End)?;
+                state.boxed = Some(heap_new(Chain::Link(ChainNode { value: v, next: tail }))?);
+                return Ok(v);
+            }
+            on Boom() -> Result<u64, String> {
+                tmp: Heap<Chain> = heap_new(Chain::End)?;
+                return Ok(100 / 0);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(crash_source, "Fragile", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    assert_eq!(
+        session.request("Arm(123)").unwrap().outcome.reply,
+        Some(V::Ok(Box::new(V::U64(123))))
+    );
+    let boom = session.request("Boom()").unwrap().outcome;
+    assert!(boom.error.is_some(), "expected divide-by-zero crash");
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.lazy_live, before.lazy_live,
+        "crashed actor leaked Heap<T> cells: before={before:?}, after={after:?}"
+    );
+    assert!(after.lazy_reclaimed >= before.lazy_reclaimed + 2, "expected crashed actor lazy_reclaimed >= +2: before={before:?}, after={after:?}");
+}
+
+#[test]
+fn heap_containing_owned_cross_actor_transfer_reclaims_all_cells() {
+    let _slab = slab_guard();
+    let source = r#"
+        struct Cargo { cell: Owned<u64>, tag: u64 }
+        actor Consumer {
+            on Unpack(pkg: Heap<Cargo>) -> Result<u64, String> {
+                c: Cargo = heap_unbox(pkg)?;
+                v: u64 = own_unbox(c.cell)?;
+                return Ok(v + c.tag);
+            }
+        }
+        actor Root {
+            on Run() -> Result<u64, String> {
+                worker = spawn(Consumer);
+                inner: Owned<u64> = own_new(400)?;
+                pkg: Heap<Cargo> = heap_new(Cargo { cell: inner, tag: 23 })?;
+                res: u64 = call(worker, Consumer::Unpack(pkg))?;
+                stop(worker, Consumer);
+                return Ok(res);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Run()").unwrap().outcome;
+    assert_eq!(outcome.error, None, "heap+owned cross-actor failed: {:?}", outcome.error);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(423)))));
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "Heap<Cargo{{Owned}}> leaked cells: before={before:?}, after={after:?}"
+    );
+    assert!(after.reclaimed >= before.reclaimed + 2);
+}
+
+#[test]
+fn cross_actor_owned_vec_and_map_transfer_and_wire_rejects_corrupt_bytes() {
+    let _slab = slab_guard();
+    let source = r#"
+        actor Receiver {
+            on Process(ov: Owned<Vec<u64>>, om: Owned<Map<String, i64>>) -> Result<u64, String> {
+                v: Vec<u64> = own_unbox(ov)?;
+                m: Map<String, i64> = own_unbox(om)?;
+                sum: u64 = v[0] + v[1] + v[2];
+                return Ok(sum + len(m));
+            }
+        }
+        actor Sender {
+            on Run() -> Result<u64, String> {
+                r = spawn(Receiver);
+                v: Vec<u64> = vec_new();
+                vec_push(v, 10);
+                vec_push(v, 20);
+                vec_push(v, 30);
+                m: Map<String, i64> = map:new();
+                map:put(m, "k1", 1);
+                map:put(m, "k2", 2);
+                ov: Owned<Vec<u64>> = own_new(v)?;
+                om: Owned<Map<String, i64>> = own_new(m)?;
+                res: u64 = call(r, Receiver::Process(ov, om))?;
+                stop(r, Receiver);
+                return Ok(res);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(source, "Sender", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Run()").unwrap().outcome;
+    assert_eq!(outcome.error, None, "Owned<Vec/Map> transfer failed: {:?}", outcome.error);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(62)))));
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(after.live, before.live);
+    assert!(after.reclaimed >= before.reclaimed + 2);
+
+    // value_wire::encode / decode round-trip on Vec<u64> & rejection of raw/truncated bytes.
+    use celc_mir::sum_layout::ValueShape as S;
+    let vec_shape = S::Vector(Box::new(S::U64));
+    let val = V::Vector {
+        elements: SharedVec::from(vec![V::U64(1), V::U64(2), V::U64(3)]),
+        capacity: 3,
+    };
+    let encoded = celc_mir::value_wire::encode(&vec_shape, &val).unwrap();
+    let decoded = celc_mir::value_wire::decode(&vec_shape, &encoded).unwrap();
+    assert_eq!(decoded, val);
+    // Raw legacy 8-byte handle or truncated bytes must be rejected cleanly by value_wire::decode.
+    assert!(celc_mir::value_wire::decode(&vec_shape, &42u64.to_le_bytes()).is_err());
+    assert!(celc_mir::value_wire::decode(&vec_shape, &encoded[..encoded.len() / 2]).is_err());
+}
+
+#[test]
+fn concurrent_multithread_owned_alloc_reclaim_exact_delta() {
+    let _slab = slab_guard();
+    let source = r#"
+        fn main() -> Result<u64, String> {
+            total: u64 = 0;
+            i: u64 = 0;
+            while i < 16 {
+                c: Owned<u64> = own_new(i + 1)?;
+                d: Owned<u64> = clone(c);
+                total += own_unbox(c)? + own_unbox(d)?;
+                i += 1;
+            }
+            return Ok(total);
+        }
+    "#;
+    let ast = celc_parser::parse(source).unwrap();
+    let ast = celc_async_mir::callables::prepare_synchronous(&ast).unwrap();
+    let program = std::sync::Arc::new(
+        cel_nested_vm::eval::Program::new(celc_mir::nested::lower(&ast).unwrap()).unwrap(),
+    );
+
+    let before = heap_codec::owned_stats();
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let prog = std::sync::Arc::clone(&program);
+            std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let out = prog.run_with_engine(
+                        "main",
+                        &[],
+                        Options::default(),
+                        cel_nested_vm::eval::Engine::Mir,
+                    );
+                    assert_eq!(out.error, None);
+                    assert_eq!(out.reply, Some(V::Ok(Box::new(V::U64(272)))));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "multithread owned alloc/reclaim leaked cells: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after.allocated - before.allocated,
+        after.reclaimed - before.reclaimed,
+        "multithread exact allocated/reclaimed delta mismatch: before={before:?}, after={after:?}"
+    );
+    assert!(after.reclaimed >= before.reclaimed + 4 * 8 * 16);
+}

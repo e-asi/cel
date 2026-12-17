@@ -1,13 +1,13 @@
 package main
 
 import (
+	"container/heap"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"os"
 	"regexp"
 	"runtime"
-	"container/heap"
 	"sort"
 	"strconv"
 	"strings"
@@ -566,7 +566,6 @@ func benchRegexShardedLRUConcurrency(quick bool, workers int) {
 	emitJSONL("regex_sharded_lru_concurrency", workers, uint64(workers*distinctPatterns*rounds), elapsedMs,
 		percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil)
 }
-
 
 type timerItem struct {
 	deadline time.Time

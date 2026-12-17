@@ -2829,6 +2829,117 @@ mod table_tests {
         assert!(a == b);
         assert!(b == a);
     }
+
+    #[test]
+    fn persistent_scalar_table_randomized_clone_put_remove_iter_reverse_differential() {
+        use super::{PersistentScalarTable, ScalarTable};
+
+        // Naive insertion-ordered oracle: Vec<(u64, u64)>.
+        fn oracle_put(o: &mut Vec<(u64, u64)>, k: u64, v: u64) {
+            if let Some(slot) = o.iter_mut().find(|(ek, _)| *ek == k) {
+                slot.1 = v;
+            } else {
+                o.push((k, v));
+            }
+        }
+        fn oracle_remove(o: &mut Vec<(u64, u64)>, k: u64) -> Option<u64> {
+            o.iter().position(|(ek, _)| *ek == k).map(|i| o.remove(i).1)
+        }
+        fn assert_matches_oracle(t: &PersistentScalarTable, o: &[(u64, u64)]) {
+            assert_eq!(t.len(), o.len());
+            let fwd: Vec<(u64, u64)> = t.entries.iter().copied().collect();
+            assert_eq!(fwd, o);
+            // Reverse index lookup matches oracle in reverse order.
+            for rev_i in 0..o.len() {
+                let idx = o.len() - 1 - rev_i;
+                assert_eq!(t.at(idx).unwrap().0, &o[idx]);
+                assert_eq!(t.get(&o[idx].0), Some(&o[idx].1));
+            }
+        }
+
+        let mut st = ScalarTable::new();
+        let mut oracle: Vec<(u64, u64)> = Vec::new();
+        for k in 0u64..48 {
+            st.table.insert(k, k * 3 + 1);
+            oracle.push((k, k * 3 + 1));
+        }
+        let mut live = PersistentScalarTable::from_scalar_table(st);
+        let mut snapshots: Vec<(PersistentScalarTable, Vec<(u64, u64)>)> = Vec::new();
+        let mut rng: u64 = 0x517cc1b727220a95;
+        for step in 0..400u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let op = (rng >> 60) % 10;
+            let k = (rng >> 32) % 96;
+            let v = step.wrapping_mul(17).wrapping_add(k);
+            if op < 5 {
+                if let Some(pos) = live.index.get(&k) {
+                    assert!(live.entries.set_value(pos, v));
+                } else {
+                    live.insert_new(k, v);
+                }
+                oracle_put(&mut oracle, k, v);
+            } else if op < 8 {
+                let got = live.remove(&k).map(|(v, _)| v);
+                let exp = oracle_remove(&mut oracle, k);
+                assert_eq!(got, exp);
+            } else if snapshots.len() < 12 {
+                snapshots.push((live.clone(), oracle.clone()));
+            }
+            if step % 25 == 0 {
+                assert_matches_oracle(&live, &oracle);
+            }
+        }
+        assert_matches_oracle(&live, &oracle);
+        for (snap, snap_oracle) in &snapshots {
+            assert_matches_oracle(snap, snap_oracle);
+        }
+    }
+
+    #[test]
+    fn multi_table_shared_clone_isolation_and_reverse_order() {
+        use super::{MultiTable, SmallSlots};
+        use std::sync::Arc;
+
+        let mut base = Arc::new(MultiTable::new_flat1x2());
+        let mut oracle: Vec<(u64, [u64; 2])> = Vec::new();
+        let mut heap_bytes = 0usize;
+        for i in 0u64..6 {
+            let mt = Arc::make_mut(&mut base);
+            mt.flat1x2[i as usize] = [10 + i, i * 2, i * 3];
+            mt.flat1x2_len = (i + 1) as u8;
+            oracle.push((10 + i, [i * 2, i * 3]));
+        }
+        let snapshot = Arc::clone(&base);
+        let snap_oracle = oracle.clone();
+
+        // Mutate clone across spill boundary + remove + re-insert; snapshot must stay untouched.
+        let mt = Arc::make_mut(&mut base);
+        assert!(mt.spill_to_table(&mut heap_bytes, 128 * 1024));
+        for i in 6u64..20 {
+            assert!(mt.table.reserve_slots(mt.table.len() + 1, 4, &mut heap_bytes, 128 * 1024));
+            mt.table.push_new_unchecked(SmallSlots::from_slice(&[10 + i]), SmallSlots::from_slice(&[i * 2, i * 3]));
+            oracle.push((10 + i, [i * 2, i * 3]));
+        }
+        for k in [11u64, 15, 22] {
+            let (removed, _) = mt.remove(&[k]).unwrap();
+            let idx = oracle.iter().position(|(ek, _)| *ek == k).unwrap();
+            let (_, exp) = oracle.remove(idx);
+            assert_eq!(removed.as_slice(), &exp);
+        }
+        // Check reverse order on mutated clone and intact snapshot.
+        assert_eq!(base.len(), oracle.len());
+        for rev in 0..oracle.len() {
+            let idx = oracle.len() - 1 - rev;
+            let (k, v) = base.at(idx).unwrap().0;
+            assert_eq!(k, &[oracle[idx].0]);
+            assert_eq!(v, &oracle[idx].1);
+        }
+        assert_eq!(snapshot.len(), snap_oracle.len());
+        for (idx, (ek, ev)) in snap_oracle.iter().enumerate() {
+            assert_eq!(snapshot.get_1x2(*ek), Some(*ev));
+            assert_eq!(snapshot.at(idx).unwrap().0, (&[*ek][..], &ev[..]));
+        }
+    }
 }
 
 const MAX_POOLED_MAPS: usize = 64;

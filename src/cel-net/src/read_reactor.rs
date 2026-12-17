@@ -1115,4 +1115,54 @@ mod tests{
   reactor.shutdown();
   assert!(matches!(handle.close(1),Err(ReadError::Closed)));
  }
+
+ #[test]
+ fn read_reactor_pending_backpressure_and_closing_deadline_cleanup(){
+  use std::sync::atomic::{AtomicBool,Ordering};
+  let runtime=Runtime::new(2,8).unwrap();
+  let (tx,rx)=mpsc::sync_channel(32);
+  let hold=Arc::new(AtomicBool::new(true));
+  let hold_actor=Arc::clone(&hold);
+  // Mailbox capacity 1 forces pending_ids backpressure while actor blocks on Accepted.
+  let actor=runtime.spawn(1,move|event:ReadEvent,_|{
+   if matches!(event,ReadEvent::Accepted{..}){
+    while hold_actor.load(Ordering::Acquire){
+     std::thread::sleep(Duration::from_millis(2));
+    }
+   }
+   let _=tx.send(event);
+   ActorDecision::Continue
+  }).unwrap();
+  let mut reactor=TcpReadReactor::bind("127.0.0.1:0",actor,4,8,8).unwrap();
+  let handle=reactor.handle();
+
+  // Client 1 sends data + FIN while actor is blocked -> exercises pending_ids + closing_deadlines.
+  let mut c1=StdStream::connect(reactor.local_addr()).unwrap();
+  c1.write_all(b"backpressure-fin").unwrap();
+  c1.shutdown(std::net::Shutdown::Write).unwrap();
+  std::thread::sleep(Duration::from_millis(40));
+  hold.store(false,Ordering::Release);
+
+  let id1=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+   ReadEvent::Accepted{connection,..}=>connection,
+   other=>panic!("expected Accepted, got {other:?}"),
+  };
+  let mut got=Vec::new();
+  let mut saw_closed=false;
+  while !saw_closed{
+   match rx.recv_timeout(Duration::from_secs(2)).unwrap(){
+    ReadEvent::Data{connection,bytes} if connection==id1=>got.extend(bytes),
+    ReadEvent::Closed{connection,os_error:None} if connection==id1=>saw_closed=true,
+    other=>panic!("unexpected event: {other:?}"),
+   }
+  }
+  assert_eq!(got,b"backpressure-fin");
+
+  // Wait past HALF_CLOSE_DRAIN_GRACE so closing_deadlines reaps the half-closed session.
+  std::thread::sleep(HALF_CLOSE_DRAIN_GRACE+Duration::from_millis(200));
+  let receipt=handle.send(id1,b"too-late".to_vec()).unwrap();
+  assert_eq!(receipt.wait(Duration::from_secs(2)).unwrap(),Err(WriteFailure::Closed));
+  reactor.shutdown();
+ }
+
 }

@@ -1451,3 +1451,56 @@ fn read_frames<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_frame
 }
 #[cfg(test)]
 #[path="sockets_tests.rs"] mod tests;
+
+#[cfg(test)]
+mod btreeset_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn sockets_btreeset_deadlines_timeout_and_cancel_cleanup() {
+        let mut reactor = Reactor::new(16, 32).unwrap();
+        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let far = Instant::now() + Duration::from_secs(30);
+        reactor.submit(1, Request::Listen(listen_addr), far).unwrap();
+        let done = reactor.poll(Duration::from_millis(10)).unwrap();
+        assert_eq!(done.len(), 1);
+        let Value::Handle(listener) = done[0].result.as_ref().unwrap() else {
+            panic!("expected listener handle");
+        };
+        let listener = *listener;
+
+        let short_dl = Instant::now() + Duration::from_millis(20);
+        reactor.submit(2, Request::Accept(listener), short_dl).unwrap();
+        assert_eq!(reactor.deadlines.len(), 1);
+        assert_eq!(reactor.op_deadlines.len(), 1);
+
+        let mut timed_out = false;
+        let stop_at = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < stop_at {
+            for c in reactor.poll(Duration::from_millis(10)).unwrap() {
+                if c.id == 2 {
+                    assert_eq!(c.result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    timed_out = true;
+                }
+            }
+            if timed_out {
+                break;
+            }
+        }
+        assert!(timed_out, "expected Accept deadline to expire");
+        assert!(reactor.deadlines.is_empty(), "expired deadline must be removed from BTreeSet");
+        assert!(reactor.op_deadlines.is_empty(), "expired deadline must be removed from op_deadlines");
+
+        let long_dl = Instant::now() + Duration::from_secs(30);
+        reactor.submit(3, Request::Accept(listener), long_dl).unwrap();
+        assert_eq!(reactor.deadlines.len(), 1);
+        assert_eq!(reactor.op_deadlines.len(), 1);
+        assert!(reactor.cancel(3));
+        assert!(reactor.deadlines.is_empty(), "cancelled op must be removed from BTreeSet");
+        assert!(reactor.op_deadlines.is_empty(), "cancelled op must be removed from op_deadlines");
+
+        reactor.submit(4, Request::Close(listener), far).unwrap();
+        let _ = reactor.poll(Duration::from_millis(10)).unwrap();
+        assert_eq!(reactor.resources(), 0);
+    }
+}

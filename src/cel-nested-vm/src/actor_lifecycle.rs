@@ -1009,4 +1009,144 @@ mod name_registry_tests {
   assert_eq!(reg.len(), 190);
   assert!(reg.observer_names_for_actor(5, 16).is_empty());
  }
+
+ #[test]
+ fn name_registry_duplicate_exit_and_reregister() {
+  let reg = NameRegistry::default();
+  assert!(reg.insert("primary", 10, 1));
+  assert!(!reg.insert("primary", 20, 1), "duplicate name must be rejected");
+  assert_eq!(reg.get("primary"), Some((10, 1)));
+
+  // First retire removes actor 10's name; second retire is a safe no-op (no underflow).
+  reg.retire_actor(10);
+  assert_eq!(reg.len(), 0);
+  assert_eq!(reg.get("primary"), None);
+  reg.retire_actor(10);
+  assert_eq!(reg.len(), 0);
+
+  // New actor 20 can immediately re-register the name; stale retire of 10 must NOT evict 20.
+  assert!(reg.insert("primary", 20, 2));
+  assert_eq!(reg.len(), 1);
+  reg.retire_actor(10);
+  assert_eq!(reg.len(), 1);
+  assert_eq!(reg.get("primary"), Some((20, 2)));
+ }
+
+ #[test]
+ fn idle_reclaim_runs_from_maintain_and_advances_cursor() {
+  let source = "actor IdleWorker { state { n: u64 = 0; } on Ping() -> u64 { return state.n; } }";
+  let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+  let catalog = Arc::new(crate::local_actor::Catalog::compile(&ast, Arc::new(CodeImage::new(1, [0; 32], 1, ()))).unwrap());
+  let vm = Vm::new(2, 128).unwrap();
+  let service = Service::attach_local(&vm, Config { max_actors: 128, ..Default::default() }, catalog.clone(), 8, None).unwrap();
+  let plan = catalog.plans()["IdleWorker"].clone();
+
+  let mut actors = Vec::new();
+  for _ in 0..80 {
+   actors.push(service.spawn(plan.clone(), catalog.image(), 8).unwrap());
+  }
+
+  // Tick 0 (& 15 == 0) scans first page of 64 actors -> cursor advances to 64th actor.
+  service.owner.reap_stopped();
+  let cursor_after_first = service.owner.idle_reclaim_cursor.load(Ordering::Relaxed);
+  assert!(cursor_after_first > 0, "expected cursor to advance after first 64-actor page");
+
+  // Ticks 1..15 are skipped (low-frequency cadence), cursor must stay unchanged.
+  for _ in 1..16 {
+   service.owner.reap_stopped();
+  }
+  assert_eq!(service.owner.idle_reclaim_cursor.load(Ordering::Relaxed), cursor_after_first);
+
+  // Tick 16 scans remaining 16 actors -> cursor advances past first page.
+  service.owner.reap_stopped();
+  let cursor_after_second = service.owner.idle_reclaim_cursor.load(Ordering::Relaxed);
+  assert!(cursor_after_second > cursor_after_first, "expected second page to advance cursor");
+
+  // Advance 16 more ticks -> tick 32 sees empty tail page and wraps cursor back to 0.
+  for _ in 0..16 {
+   service.owner.reap_stopped();
+  }
+  assert_eq!(service.owner.idle_reclaim_cursor.load(Ordering::Relaxed), 0, "cursor must wrap to 0 after tail");
+
+  drop(actors);
+ }
+
+ #[test]
+ fn mass_exit_cleans_reverse_indices_and_retires_pg() {
+  let source = "actor PoolWorker { state { id: u64 = 0; } on Ping() -> u64 { return state.id; } }";
+  let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+  let catalog = Arc::new(crate::local_actor::Catalog::compile(&ast, Arc::new(CodeImage::new(1, [0; 32], 1, ()))).unwrap());
+  let vm = Vm::new(2, 64).unwrap();
+  let service = Service::attach_local(&vm, Config { max_actors: 64, ..Default::default() }, catalog.clone(), 8, None).unwrap();
+  let plan = catalog.plans()["PoolWorker"].clone();
+  let actor_type = plan.contract().actor_type_id;
+
+  let observer = service.spawn(plan.clone(), catalog.image(), 8).unwrap();
+  let owner = &service.owner;
+  owner.pg.run(owner, observer.id(), "start", &[Value::Atom("mass_scope".into())]).unwrap();
+
+  let mut workers = Vec::new();
+  let mut monitor_ids = Vec::new();
+  for i in 0..20usize {
+   let w = service.spawn(plan.clone(), catalog.image(), 8).unwrap();
+   assert!(owner.names.insert(&format!("worker_{i}"), w.id(), actor_type));
+   owner
+    .pg
+    .run(
+     owner,
+     w.id(),
+     "join",
+     &[
+      Value::Atom("mass_scope".into()),
+      Value::Text("pool".into()),
+      Value::Vector { capacity: 1, elements: vec![Value::U64(w.id())].into() },
+     ],
+    )
+    .unwrap();
+   w.mark_pg();
+   let mon = owner.monitor(observer.id(), w.id(), actor_type).unwrap();
+   monitor_ids.push(mon);
+   assert!(owner.link(observer.id(), w.id(), actor_type, false).unwrap());
+   workers.push(w);
+  }
+
+  assert_eq!(owner.names.len(), 20);
+  // Stop all 20 workers and drain exits through real `reap_stopped` -> `drain_exits`.
+  for w in &workers {
+   w.stop_with_reason(ExitReason::Normal);
+  }
+  owner.reap_stopped();
+
+  // 1) All registered names retired.
+  assert_eq!(owner.names.len(), 0);
+
+  // 2) All pg memberships retired off-lock before DOWN delivery.
+  let members = owner
+   .pg
+   .run(owner, observer.id(), "local_members", &[Value::Atom("mass_scope".into()), Value::Text("pool".into())])
+   .unwrap();
+  match members {
+   Value::Vector { elements, .. } => assert!(elements.is_empty(), "pg members leaked: {elements:?}"),
+   other => panic!("unexpected pg response: {other:?}"),
+  }
+
+  // 3) All links and reverse link indices cleaned; all 20 monitors received Normal DOWN.
+  let life = owner.read_life();
+  assert!(life.links.is_empty(), "links leaked: {}", life.links.len());
+  assert!(life.links_by_actor.is_empty(), "links_by_actor leaked: {}", life.links_by_actor.len());
+  for mon_id in &monitor_ids {
+   let mon = life.monitors.get(mon_id).expect("monitor entry must exist for observer");
+   assert_eq!(mon.event, Some(ExitReason::Normal));
+  }
+  drop(life);
+
+  // Observer exits too -> observer's monitors & reverse target indices are completely purged.
+  observer.stop_with_reason(ExitReason::Normal);
+  owner.reap_stopped();
+  let life = owner.read_life();
+  assert!(life.monitors.is_empty(), "monitors leaked: {}", life.monitors.len());
+  assert!(life.monitors_by_observer.is_empty(), "monitors_by_observer leaked");
+  assert!(life.monitors_by_target.is_empty(), "monitors_by_target leaked");
+ }
+
 }

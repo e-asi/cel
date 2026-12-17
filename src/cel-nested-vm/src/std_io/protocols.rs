@@ -643,16 +643,65 @@ mod tests {
 
     #[test]
     fn protocol_table_sharded_distribution_and_clear_semantics() {
-        let table = ProtocolTable::for_workers(8);
+        let table = Arc::new(ProtocolTable::for_workers(8));
         assert!(table.shards.len().is_power_of_two());
         assert_eq!(table.len(), 0);
-        assert!(!table.contains_key(42));
-        // Verify distinct handle IDs spread across multiple shards.
-        let mut shard_ptrs = std::collections::HashSet::new();
-        for id in 0..256u64 {
-            shard_ptrs.insert(table.shard(id) as *const ProtocolShard as usize);
+        let slots = sockets::SocketSlots::new(128);
+
+        let mut parent_ctx = Context {
+            table: Arc::clone(&table),
+            module: "http2",
+            owner: None,
+            parent: None,
+            slots: slots.clone(),
+            bytes: 4096,
+            created: vec![],
+            owner_only: false,
+        };
+        let Value::U64(parent_id) = parent_ctx.insert(0u64).unwrap() else { panic!("parent handle"); };
+        let mut unrelated_ids = Vec::new();
+        for i in 0..4u64 {
+            let Value::U64(uid) = parent_ctx.insert(1000 + i).unwrap() else { panic!("unrelated handle"); };
+            unrelated_ids.push(uid);
         }
-        assert!(shard_ptrs.len() >= table.shards.len().min(8));
+        parent_ctx.publish();
+
+        // Register 32 child streams under parent_id spread across multiple shards.
+        let mut child_ctx = Context {
+            table: Arc::clone(&table),
+            module: "http2",
+            owner: None,
+            parent: Some(parent_id),
+            slots: slots.clone(),
+            bytes: 4096,
+            created: vec![],
+            owner_only: false,
+        };
+        let mut child_ids = Vec::new();
+        let mut child_shards = std::collections::HashSet::new();
+        for i in 0..32u64 {
+            let Value::U64(cid) = child_ctx.insert(i).unwrap() else { panic!("child handle"); };
+            child_shards.insert(table.shard(cid) as *const ProtocolShard as usize);
+            child_ids.push(cid);
+        }
+        child_ctx.publish();
+        assert!(child_shards.len() >= 2, "child streams should span multiple shards");
+        assert_eq!(table.len(), 1 + unrelated_ids.len() + child_ids.len());
+
+        // Real Context::close(parent_id) removes parent + all 32 children across shards in O(deg),
+        // leaving unrelated handles intact.
+        assert_eq!(parent_ctx.close(parent_id).unwrap(), true);
+        assert!(!table.contains_key(parent_id));
+        for &cid in &child_ids {
+            assert!(!table.contains_key(cid), "child stream {cid} should be closed with parent");
+        }
+        for &uid in &unrelated_ids {
+            assert!(table.contains_key(uid), "unrelated handle {uid} must remain open");
+        }
+        assert_eq!(table.len(), unrelated_ids.len());
+        // Closing an already-closed parent is a no-op returning false.
+        assert_eq!(parent_ctx.close(parent_id).unwrap(), false);
+
         table.clear();
         assert_eq!(table.len(), 0);
     }

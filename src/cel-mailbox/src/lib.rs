@@ -1214,4 +1214,26 @@ mod tests{
   assert_eq!(q.recv_any(Duration::ZERO),Err(RecvError::Closed));
   assert_eq!(q.recv_tag(7,Duration::ZERO),Err(RecvError::Closed));
  }
+
+ #[test]
+ fn tagged_mailbox_slab_shrinks_after_burst() {
+  let q: TaggedMailbox<u64, u64> = TaggedMailbox::new(1024);
+  for i in 0..512u64 {
+   assert!(q.try_send(i % 64, i).is_ok());
+  }
+  assert_eq!(q.len(), 512);
+  for i in 0..512u64 {
+   assert_eq!(q.try_recv_any().unwrap(), Some((i % 64, i)));
+  }
+  assert_eq!(q.len(), 0);
+  {
+   let inner = q.state.lock().unwrap();
+   assert!(inner.nodes.slots.capacity() <= 64, "slots did not shrink: {}", inner.nodes.slots.capacity());
+   assert!(inner.nodes.free.capacity() <= 64, "free list did not shrink: {}", inner.nodes.free.capacity());
+   assert!(inner.by_tag.capacity() <= 64, "by_tag did not shrink: {}", inner.by_tag.capacity());
+  }
+  assert!(q.try_send(7, 777).is_ok());
+  assert_eq!(q.try_recv_tag(7).unwrap(), Some(777));
+  assert_eq!(q.len(), 0);
+ }
 }

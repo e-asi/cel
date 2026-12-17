@@ -1240,3 +1240,57 @@ fn find_partition_idx_row(dir: &[Arc<Partition>], schema: &RowSchema, row: &RowP
             .is_some_and(|min| min.key_cmp_row(schema, row) != Ordering::Greater)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ets::row::{ColType, ScalarKind};
+
+    #[test]
+    fn ets_ordered_set_detaches_empty_partitions_and_bumps_epoch() {
+        let schema = Arc::new(RowSchema::new(
+            &[ColType::Fixed(ScalarKind::U64), ColType::Fixed(ScalarKind::U64)],
+            0,
+        ));
+        let set = EtsOrderedSet::new(Arc::clone(&schema));
+        // Insert 600 rows (> 2 * PARTITION_MAX = 512) to trigger multi-partition splits.
+        for k in 0u64..600 {
+            let row = RowPayload::build(&schema, &[k, k * 10], &[]).unwrap();
+            assert!(set.insert(row));
+        }
+        assert!(set.has_split.load(AtomicOrdering::Acquire), "expected partition split");
+        assert!(set.partitions.read().len() > 1);
+        assert_eq!(set.len(), 600);
+
+        // Populate thread-local walk cache via first() + next().
+        let first = set.first().unwrap();
+        assert_eq!(first.fixed_at(0), 0);
+        let second = set.next(KeyRef::U64(0)).unwrap();
+        assert_eq!(second.fixed_at(0), 1);
+        let epoch_before = set.mutation_epoch.load(AtomicOrdering::Acquire);
+
+        // delete_all_objects detaches non-root partitions, bumps epoch, and resets len/bytes.
+        let removed = set.delete_all_objects();
+        assert_eq!(removed, 600);
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.approx_bytes(), 0);
+        assert!(!set.has_split.load(AtomicOrdering::Acquire));
+        assert_eq!(set.partitions.read().len(), 1);
+        assert!(set.mutation_epoch.load(AtomicOrdering::Acquire) > epoch_before);
+        assert!(set.first().is_none());
+
+        // Re-inserting after clear works cleanly without stale partitions or cached entries.
+        for k in [50u64, 10, 30] {
+            let row = RowPayload::build(&schema, &[k, k + 1], &[]).unwrap();
+            assert!(set.insert(row));
+        }
+        assert_eq!(set.len(), 3);
+        let f = set.first().unwrap();
+        assert_eq!(f.fixed_at(0), 10);
+        let n1 = set.next(KeyRef::U64(10)).unwrap();
+        assert_eq!(n1.fixed_at(0), 30);
+        let n2 = set.next(KeyRef::U64(30)).unwrap();
+        assert_eq!(n2.fixed_at(0), 50);
+        assert!(set.next(KeyRef::U64(50)).is_none());
+    }
+}

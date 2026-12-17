@@ -845,4 +845,117 @@ mod tests {
         assert!(chain_fn.blocks[0].operations.is_empty());
         assert_eq!(chain_fn.blocks[0].exit, Some(Exit::Return(Reg(0))));
     }
+
+    #[test]
+    fn clone_elision_ab_switch_reduces_clones_and_preserves_semantics() {
+        let vec_shape = ValueShape::Vector(Box::new(ValueShape::I64));
+        let map_shape = ValueShape::Map(Box::new(ValueShape::I64));
+
+        // Build two functions:
+        // - f_elidable: has 1 elidable VecClone, 1 elidable TextClone, 1 elidable generic Clone,
+        //   and 1 live VecClone (source Reg(0) is still read after the clone).
+        // - f_live_only: has 1 live TextClone that MUST be preserved.
+        let baseline = vec![
+            Function {
+                name: "f_mixed".into(),
+                signature: Signature {
+                    parameters: vec![vec_shape.clone(), ValueShape::Text, map_shape.clone()],
+                    result: Some(ValueShape::U64),
+                },
+                parameters: vec![Reg(0), Reg(1), Reg(2)],
+                kinds: vec![
+                    vec_shape.clone(), // 0: live vec param
+                    ValueShape::Text,  // 1: dead-after-clone text param
+                    map_shape.clone(), // 2: dead-after-clone map param
+                    vec_shape.clone(), // 3: live clone of 0
+                    vec_shape.clone(), // 4: last-use clone of 3
+                    ValueShape::Text,  // 5: last-use clone of 1
+                    map_shape.clone(), // 6: last-use clone of 2
+                    ValueShape::U64,   // 7
+                    ValueShape::U64,   // 8
+                    ValueShape::U64,   // 9
+                    ValueShape::U64,   // 10
+                    ValueShape::U64,   // 11
+                    ValueShape::U64,   // 12
+                ],
+                blocks: vec![BasicBlock {
+                    operations: vec![
+                        Op::VecClone { dest: Reg(3), source: Reg(0) },
+                        Op::VecClone { dest: Reg(4), source: Reg(3) },
+                        Op::TextClone { dest: Reg(5), source: Reg(1) },
+                        Op::Clone { dest: Reg(6), source: Reg(2) },
+                        Op::Len { dest: Reg(7), source: Reg(0) },
+                        Op::Len { dest: Reg(8), source: Reg(4) },
+                        Op::Len { dest: Reg(9), source: Reg(5) },
+                        Op::Len { dest: Reg(10), source: Reg(6) },
+                        Op::Binary { dest: Reg(11), op: nested::Binary::Add, left: Reg(7), right: Reg(8) },
+                        Op::Binary { dest: Reg(12), op: nested::Binary::Add, left: Reg(9), right: Reg(10) },
+                    ],
+                    exit: Some(Exit::Return(Reg(12))),
+                }],
+                captures: vec![],
+                recoverable: false,
+                file: None,
+                locations: vec![],
+                const_tables: Vec::new(),
+            },
+            Function {
+                name: "f_live_only".into(),
+                signature: Signature {
+                    parameters: vec![ValueShape::Text],
+                    result: Some(ValueShape::U64),
+                },
+                parameters: vec![Reg(0)],
+                kinds: vec![ValueShape::Text, ValueShape::Text, ValueShape::U64, ValueShape::U64, ValueShape::U64],
+                blocks: vec![BasicBlock {
+                    operations: vec![
+                        Op::TextClone { dest: Reg(1), source: Reg(0) },
+                        Op::Len { dest: Reg(2), source: Reg(0) },
+                        Op::Len { dest: Reg(3), source: Reg(1) },
+                        Op::Binary { dest: Reg(4), op: nested::Binary::Add, left: Reg(2), right: Reg(3) },
+                    ],
+                    exit: Some(Exit::Return(Reg(4))),
+                }],
+                captures: vec![],
+                recoverable: false,
+                file: None,
+                locations: vec![],
+                const_tables: Vec::new(),
+            },
+        ];
+
+        let count_clones = |fns: &[Function]| -> usize {
+            fns.iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.operations.iter())
+                .filter(|op| matches!(op, Op::VecClone { .. } | Op::TextClone { .. } | Op::Clone { .. }))
+                .count()
+        };
+
+        // A: Clone elision OFF (unelided baseline)
+        let before_clones = count_clones(&baseline);
+        assert_eq!(before_clones, 5);
+
+        // B: Clone elision ON via real public entrypoint `elide_redundant_clones`
+        let mut optimized = baseline.clone();
+        let stats = elide_redundant_clones(&mut optimized);
+        let after_clones = count_clones(&optimized);
+
+        if clone_elision_enabled() {
+            assert_eq!(stats.vec_clones_elided, 1);
+            assert_eq!(stats.text_clones_elided, 1);
+            assert_eq!(stats.clones_elided, 1);
+            assert_eq!(stats.total(), 3);
+            assert_eq!(after_clones, before_clones - 3);
+            // Both live clones must survive (1 in f_mixed, 1 in f_live_only).
+            assert_eq!(after_clones, 2);
+            // Second pass must be strictly idempotent.
+            let stats_second = elide_redundant_clones(&mut optimized);
+            assert_eq!(stats_second.total(), 0);
+        } else {
+            assert_eq!(stats.total(), 0);
+            assert_eq!(after_clones, before_clones);
+        }
+    }
+
 }

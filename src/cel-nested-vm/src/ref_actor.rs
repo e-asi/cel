@@ -363,4 +363,44 @@ mod tests{
   assert_eq!(state.bytes.load(Ordering::Acquire),0);
   assert_eq!(state.inboxes[&9].bytes.load(Ordering::Acquire),0);
  }
+
+ #[test]
+ fn ref_actor_sweep_cleans_dead_refs_and_preserves_live(){
+  let source="actor Echo{state{n:u64=0;}on Ping()->u64{return state.n;}}";
+  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+  let catalog=Arc::new(crate::local_actor::Catalog::compile(&ast,Arc::new(CodeImage::new(1,[0;32],1,()))).unwrap());
+  let vm=cel_runtime::Vm::new(1,16).unwrap();
+  let service=crate::scheduled_actor::Service::attach_local(&vm,crate::scheduled_actor::Config::default(),catalog.clone(),8,None).unwrap();
+  let plan=catalog.plans()["Echo"].clone();
+
+  let live_actor=service.spawn(plan.clone(),catalog.image(),8).unwrap();
+  let dead_actor=service.spawn(plan,catalog.image(),8).unwrap();
+  let live_id=live_actor.id();
+  let dead_id=dead_actor.id();
+
+  // Stop dead_actor and reap it so owner.actor_live(dead_id) == false.
+  dead_actor.stop_with_reason(crate::scheduled_actor::ExitReason::Normal);
+  service.test_owner().reap_stopped();
+  assert!(service.test_owner().actor_live(live_id));
+  assert!(!service.test_owner().actor_live(dead_id));
+
+  let mut state=State::new(16,None);
+  let live_bytes=state.reserve(live_id,256).unwrap();
+  let dead_bytes=state.reserve(dead_id,512).unwrap();
+  let r_live=Reference::fresh().unwrap();
+  let r_dead=Reference::fresh().unwrap();
+  state.inboxes.get_mut(&live_id).unwrap().queue.try_send(r_live,Message{actor:1,handler:0,value:ok(Value::U64(7)),arrived:Instant::now(),_bytes:live_bytes}).ok().unwrap();
+  state.inboxes.get_mut(&dead_id).unwrap().queue.try_send(r_dead,Message{actor:1,handler:0,value:ok(Value::U64(9)),arrived:Instant::now(),_bytes:dead_bytes}).ok().unwrap();
+  assert_eq!(state.bytes.load(Ordering::Acquire),768);
+
+  let handle=service.test_local_handle();
+  let mut ready=VecDeque::new();
+  state.sweep(service.test_owner(),&handle,&mut ready);
+
+  assert!(state.inboxes.contains_key(&live_id),"live actor inbox must be preserved");
+  assert!(!state.inboxes.contains_key(&dead_id),"dead actor inbox must be swept");
+  assert_eq!(state.bytes.load(Ordering::Acquire),256,"dead actor inbox bytes must be reclaimed");
+  assert_eq!(state.inboxes[&live_id].queue.len(),1);
+ }
+
 }
