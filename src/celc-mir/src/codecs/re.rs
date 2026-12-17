@@ -5,13 +5,14 @@
 //! thread-local + dynamically-sharded O(1) compiled-program cache.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
 use crate::sum_layout::Value;
 
 type Result<T> = std::result::Result<T, String>;
 
 const MAX_PATTERN_BYTES: usize = 4096;
-const TLS_CACHE_CAP: usize = 128;
+const TLS_CACHE_CAP: usize = 256;
 const GLOBAL_TOTAL_CAP: usize = 2048;
 const GLOBAL_TOTAL_BYTE_BUDGET: usize = 16 * 1024 * 1024; // 16 MiB total across all shards
 const MIN_SHARDS: usize = 16;
@@ -23,7 +24,7 @@ struct CacheEntry {
     key: String,
     regex: regex::Regex,
     cost: usize,
-    referenced: bool,
+    referenced: AtomicBool,
 }
 
 /// Bounded O(1)-lookup Clock (second-chance) cache.
@@ -50,15 +51,17 @@ impl ClockCache {
     }
 
     #[inline]
-    fn get_with<R>(&mut self, pattern: &str, f: impl FnOnce(&regex::Regex) -> R) -> Option<R> {
+    fn get_with<R>(&self, pattern: &str, f: impl FnOnce(&regex::Regex) -> R) -> Option<R> {
         let idx = *self.index.get(pattern)?;
-        let entry = &mut self.entries[idx];
-        entry.referenced = true;
+        let entry = &self.entries[idx];
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
         Some(f(&entry.regex))
     }
 
     #[inline]
-    fn get_cloned(&mut self, pattern: &str) -> Option<regex::Regex> {
+    fn get_cloned(&self, pattern: &str) -> Option<regex::Regex> {
         self.get_with(pattern, |re| re.clone())
     }
 
@@ -76,8 +79,7 @@ impl ClockCache {
             if self.hand >= self.entries.len() {
                 self.hand = 0;
             }
-            if self.entries[self.hand].referenced {
-                self.entries[self.hand].referenced = false;
+            if self.entries[self.hand].referenced.swap(false, Ordering::Relaxed) {
                 self.hand += 1;
                 continue;
             }
@@ -100,7 +102,7 @@ impl ClockCache {
 
     fn insert(&mut self, pattern: &str, regex: regex::Regex, cost: usize) {
         if let Some(&idx) = self.index.get(pattern) {
-            self.entries[idx].referenced = true;
+            self.entries[idx].referenced.store(true, Ordering::Relaxed);
             return;
         }
         while self.needs_eviction(cost) {
@@ -113,14 +115,14 @@ impl ClockCache {
             key,
             regex,
             cost,
-            referenced: true,
+            referenced: AtomicBool::new(true),
         });
         self.used_bytes = self.used_bytes.saturating_add(cost);
     }
 }
 
 struct GlobalCache {
-    shards: Box<[Mutex<ClockCache>]>,
+    shards: Box<[RwLock<ClockCache>]>,
     mask: usize,
 }
 
@@ -131,7 +133,7 @@ impl GlobalCache {
         let shard_cap = (GLOBAL_TOTAL_CAP / num_shards).max(MIN_SHARD_CAP);
         let shard_bytes = (GLOBAL_TOTAL_BYTE_BUDGET / num_shards).max(MIN_SHARD_BYTE_BUDGET);
         let shards = (0..num_shards)
-            .map(|_| Mutex::new(ClockCache::new(shard_cap, shard_bytes)))
+            .map(|_| RwLock::new(ClockCache::new(shard_cap, shard_bytes)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -141,7 +143,7 @@ impl GlobalCache {
     }
 
     #[inline]
-    fn shard_for(&self, pattern: &str) -> &Mutex<ClockCache> {
+    fn shard_for(&self, pattern: &str) -> &RwLock<ClockCache> {
         let mut h: u64 = 0xcbf29ce484222325;
         for &b in pattern.as_bytes() {
             h ^= b as u64;
@@ -172,7 +174,7 @@ fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result
     }
     let mut f = Some(f);
     let tls_res = TLS_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let cache = cell.borrow();
         cache.get_with(pattern, |re| (f.take().unwrap())(re))
     });
     if let Some(res) = tls_res {
@@ -181,7 +183,7 @@ fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result
 
     let shard = global_cache().shard_for(pattern);
     let global_hit = {
-        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
         guard.get_cloned(pattern)
     };
     let compiled = if let Some(re) = global_hit {
@@ -195,7 +197,7 @@ fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result
             .build()
             .map_err(|e| e.to_string())?;
         let cost = approx_regex_bytes(pattern);
-        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(pattern, built.clone(), cost);
         built
     };

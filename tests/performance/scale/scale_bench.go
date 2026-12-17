@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -460,27 +461,73 @@ func benchRegexShardedLRUConcurrency(quick bool, workers int) {
 			subj: fmt.Sprintf("req_%d_12345", i),
 		}
 	}
-	type shard struct {
-		mu sync.RWMutex
-		m  map[string]*regexp.Regexp
+	const (
+		totalCap  = 2048
+		numShards = 16
+		shardCap  = totalCap / numShards
+	)
+	type reEntry struct {
+		key string
+		re  *regexp.Regexp
+		ref atomic.Bool
 	}
-	var shards [16]shard
+	type shard struct {
+		mu   sync.RWMutex
+		m    map[string]int
+		list []reEntry
+		hand int
+	}
+	var shards [numShards]shard
 	for i := range shards {
-		shards[i].m = make(map[string]*regexp.Regexp, 128)
+		shards[i].m = make(map[string]int, shardCap)
+		shards[i].list = make([]reEntry, 0, shardCap)
 	}
 	getOrCompile := func(pat string) *regexp.Regexp {
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(pat))
-		s := &shards[h.Sum32()&15]
+		s := &shards[h.Sum32()&(numShards-1)]
 		s.mu.RLock()
-		re, ok := s.m[pat]
-		s.mu.RUnlock()
-		if ok {
+		if idx, ok := s.m[pat]; ok {
+			e := &s.list[idx]
+			if !e.ref.Load() {
+				e.ref.Store(true)
+			}
+			re := e.re
+			s.mu.RUnlock()
 			return re
 		}
+		s.mu.RUnlock()
 		compiled := regexp.MustCompile(pat)
 		s.mu.Lock()
-		s.m[pat] = compiled
+		if idx, ok := s.m[pat]; ok {
+			s.list[idx].ref.Store(true)
+			re := s.list[idx].re
+			s.mu.Unlock()
+			return re
+		}
+		for len(s.list) >= shardCap {
+			if s.hand >= len(s.list) {
+				s.hand = 0
+			}
+			if s.list[s.hand].ref.Swap(false) {
+				s.hand++
+				continue
+			}
+			evicted := s.hand
+			last := len(s.list) - 1
+			delete(s.m, s.list[evicted].key)
+			if evicted < last {
+				moved := &s.list[last]
+				s.list[evicted].key = moved.key
+				s.list[evicted].re = moved.re
+				s.list[evicted].ref.Store(moved.ref.Load())
+				s.m[moved.key] = evicted
+			}
+			s.list = s.list[:last]
+		}
+		s.m[pat] = len(s.list)
+		s.list = append(s.list, reEntry{key: pat, re: compiled})
+		s.list[len(s.list)-1].ref.Store(true)
 		s.mu.Unlock()
 		return compiled
 	}
@@ -497,7 +544,8 @@ func benchRegexShardedLRUConcurrency(quick bool, workers int) {
 					p := patterns[(i+tid*97+r*13)%distinctPatterns]
 					t0 := time.Now()
 					re := getOrCompile(p.pat)
-					if !re.MatchString(p.subj) {
+					loc := re.FindStringIndex(p.subj)
+					if len(loc) != 2 {
 						panic("regex mismatch")
 					}
 					if i%8 == 0 {
