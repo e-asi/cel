@@ -92,8 +92,8 @@ fn emit_jsonl(
 }
 
 fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
-    let waves: usize = if quick { 6 } else { 30 };
-    let per_wave: usize = if quick { 5_000 } else { 10_000 };
+    let waves: usize = if quick { 27 } else { 35 };
+    let per_wave: usize = 10_000;
     let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64)->u64{state.v=x;return state.v;}}").unwrap();
     let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
@@ -146,25 +146,58 @@ fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
     );
 }
 
-fn bench_actor_mass_exit_reap(quick: bool, workers: usize) {
-    let count: usize = if quick { 4_000 } else { 20_000 };
-    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
-    let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
+fn run_mass_exit_case(label: &str, count: usize, workers: usize, with_pg: bool) {
+    let src = if with_pg {
+        "actor Leaf{state{v:u64=0;}on Join(id:u64)->Result<bool,String>{pids:Vec<u64>=vec_new();vec_push(pids,id);_ = std::pg::start('bench')?;return std::pg::join('bench',\"grp\",pids);}}"
+    } else {
+        "actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}"
+    };
+    let mut parsed = celc_parser::parse(src).unwrap();
     let image = Arc::new(CodeImage::new(1, [2; 32], 1, ()));
-
     let vm = Vm::new(workers, 4096).unwrap();
-    let service = Service::attach(
-        &vm,
-        Config {
-            max_actors: count + 64,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut ids = Vec::with_capacity(count);
+    let (service, plan) = if with_pg {
+        celc_actor::local_actor::infer_suspension(&mut parsed).unwrap();
+        let prepared = celc_actor::local_actor::prepare(&parsed).unwrap();
+        let catalog = Arc::new(
+            cel_nested_vm::local_actor::Catalog::compile_managed(&prepared, image.clone()).unwrap(),
+        );
+        let plan = catalog.plans().get("Leaf").unwrap().clone();
+        let service = Service::attach_local(
+            &vm,
+            Config {
+                max_actors: count + 64,
+                ..Default::default()
+            },
+            catalog,
+            64,
+            None,
+        )
+        .unwrap();
+        (service, plan)
+    } else {
+        let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
+        let service = Service::attach(
+            &vm,
+            Config {
+                max_actors: count + 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (service, plan)
+    };
+    let mut actors = Vec::with_capacity(count);
     for _ in 0..count {
-        ids.push(service.spawn(plan.clone(), image.clone(), 0).unwrap().id());
+        actors.push(service.spawn(plan.clone(), image.clone(), 0).unwrap());
     }
+    if with_pg {
+        // Have 1 actor join a pg group so owner.pg is active (A/B vs 0 pg users).
+        let call = actors[0].try_call(1, vec![Value::U64(actors[0].id())]).unwrap();
+        let reply = call.receiver().recv().unwrap().unwrap();
+        assert!(!format!("{reply:?}").contains("Err"), "pg::join failed: {reply:?}");
+    }
+    let ids: Vec<u64> = actors.iter().map(|a| a.id()).collect();
+    drop(actors);
 
     let mut samples = Vec::with_capacity(count / 64 + 1);
     let start = Instant::now();
@@ -183,7 +216,7 @@ fn bench_actor_mass_exit_reap(quick: bool, workers: usize) {
     drop(vm);
 
     emit_jsonl(
-        "actor_mass_exit_reap",
+        label,
         workers,
         count as u64,
         elapsed_ms,
@@ -195,9 +228,16 @@ fn bench_actor_mass_exit_reap(quick: bool, workers: usize) {
     );
 }
 
+fn bench_actor_mass_exit_reap(quick: bool, workers: usize) {
+    let count: usize = if quick { 4_000 } else { 20_000 };
+    run_mass_exit_case("actor_mass_exit_reap_no_pg", count, workers, false);
+    run_mass_exit_case("actor_mass_exit_reap_with_pg", count, workers, true);
+}
+
 fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
-    let count: usize = if quick { 1_000 } else { 8_000 };
-    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64)->u64{state.v=x;return state.v;}}").unwrap();
+    let count: usize = if quick { 512 } else { 4_000 };
+    let msgs_per_actor: usize = 64;
+    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64,s:String)->u64{state.v=x;return state.v;}}").unwrap();
     let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [3; 32], 1, ()));
 
@@ -213,7 +253,22 @@ fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
 
     let mut actors = Vec::with_capacity(count);
     for _ in 0..count {
-        actors.push(service.spawn(plan.clone(), image.clone(), 0).unwrap());
+        actors.push(service.spawn(plan.clone(), image.clone(), 256).unwrap());
+    }
+    // Pump >=64 cross-thread burst messages with payloads into each actor so inbox/flat caches warm up.
+    let payload_text = "x".repeat(512);
+    for actor in &actors {
+        let mut pending = Vec::with_capacity(msgs_per_actor);
+        for m in 0..msgs_per_actor {
+            pending.push(
+                actor
+                    .try_call(1, vec![Value::U64(m as u64), Value::Text(payload_text.clone())])
+                    .unwrap(),
+            );
+        }
+        for call in pending {
+            let _ = call.receiver().recv().unwrap();
+        }
     }
     let rss_before = read_rss_bytes().max(1);
     let start = Instant::now();
@@ -264,7 +319,7 @@ fn bench_container_ordered_map_cow_slope(quick: bool) {
     } else {
         &[2_048, 4_096, 8_192, 16_384]
     };
-    let inserts_per_size: usize = 32;
+    let inserts_per_size: usize = 40; // crosses DELTA_CAP=32 to capture materialize inflection in p99
     let mut per_size_ns = Vec::with_capacity(sizes.len());
     let mut all_samples = Vec::new();
     let total_start = Instant::now();

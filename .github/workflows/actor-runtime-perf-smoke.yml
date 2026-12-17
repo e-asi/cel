@@ -78,6 +78,7 @@ jobs:
           cargo test --locked -p cel-nested-vm --lib observer_trace_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/observer-trace.log
           cargo test --locked -p celc-mir --lib shared_large_map_new_key_put_ -- --test-threads=1 |& tee target/actor-perf-smoke/ordered-map-cow.log
           cargo test --locked -p celc-mir --lib regex_sharded_lru_ -- --test-threads=1 |& tee target/actor-perf-smoke/regex-lru.log
+          cargo test --locked -p celc-mir --lib value_wire_fast_path_ -- --test-threads=1 |& tee target/actor-perf-smoke/value-wire-fast.log
           cargo test --locked -p cel-table --lib duplicate_bag_index_survives_ -- --test-threads=1 |& tee target/actor-perf-smoke/duplicate-bag.log
           cargo test --locked -p cel-table --lib cache_table_evicts_by_bytes_ -- --test-threads=1 |& tee target/actor-perf-smoke/cache-bytes.log
           cargo test --locked -p cel-table --lib ordered_set_multi_slot_walk_cache_ -- --test-threads=1 |& tee target/actor-perf-smoke/ordered-set-walk.log

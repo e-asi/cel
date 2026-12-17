@@ -3007,6 +3007,15 @@ impl CompiledProgram {
             } else {
                 debug_assert_eq!(ctx.heap_cells_len, 0, "entry marked !uses_heap_cells allocated heap cells");
             }
+            if !info.uses_binaries {
+                debug_assert_eq!(ctx.binaries.len(), 0, "entry marked !uses_binaries allocated binaries");
+            }
+            if !info.uses_vecs {
+                debug_assert!(ctx.vecs.is_empty(), "entry marked !uses_vecs allocated vecs");
+            }
+            if !info.uses_maps {
+                debug_assert!(ctx.maps.is_empty(), "entry marked !uses_maps allocated maps");
+            }
             ctx.heap_bytes += info.frame_bytes;
 
             if status != 0 || ctx.fault != FAULT_NONE || !ctx.output.is_empty() {

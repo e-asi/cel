@@ -747,14 +747,32 @@ impl Registry {
     pub(crate) fn observer_tables(&self, after:Option<u64>, limit:usize) -> Option<(usize,Vec<crate::scheduled_actor::observer::TableInfo>)> {
         use std::ops::Bound::{Excluded,Unbounded};
         let mut total = 0usize;
+        let mut sampled_shards = 0usize;
         let mut candidates: Vec<(u64, u64, Option<String>)> = Vec::new();
         for shard in self.entry_shards.iter() {
-            let state = shard.try_read().ok()?;
+            let mut guard = None;
+            for attempt in 0..3 {
+                if let Ok(g) = shard.try_read() {
+                    guard = Some(g);
+                    break;
+                }
+                if attempt == 0 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            let Some(state) = guard else { continue; };
+            sampled_shards += 1;
             total += state.table_ids.len();
             for &id in state.table_ids.range((after.map_or(Unbounded, Excluded), Unbounded)).take(limit) {
-                let owner = state.entries.get(&id)?.0;
-                candidates.push((id, owner, state.by_id_name.get(&id).cloned()));
+                if let Some(&(owner, _)) = state.entries.get(&id) {
+                    candidates.push((id, owner, state.by_id_name.get(&id).cloned()));
+                }
             }
+        }
+        if sampled_shards == 0 {
+            return None;
         }
         candidates.sort_unstable_by_key(|(id, _, _)| *id);
         candidates.truncate(limit);

@@ -122,8 +122,22 @@ impl TraceSession {
     ) -> Option<(Vec<TraceEvent>, u64)> {
         let cap = limit.min(65);
         let mut rows: Vec<TraceEvent> = Vec::with_capacity(cap.saturating_mul(2));
+        let mut sampled_shards = 0usize;
         for shard in &self.0.shards {
-            let ring = shard.0.try_lock().ok()?;
+            let mut guard = None;
+            for attempt in 0..3 {
+                if let Ok(g) = shard.0.try_lock() {
+                    guard = Some(g);
+                    break;
+                }
+                if attempt == 0 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            let Some(ring) = guard else { continue; };
+            sampled_shards += 1;
             rows.extend(
                 ring.rows
                     .iter()
@@ -137,6 +151,7 @@ impl TraceSession {
                     .copied(),
             );
         }
+        if sampled_shards == 0 { return None; }
         rows.sort_unstable_by(|a, b| b.seq.cmp(&a.seq));
         rows.truncate(cap);
         Some((rows, self.0.lost.load(Ordering::Relaxed)))

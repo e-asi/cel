@@ -58,9 +58,9 @@ func emitJSONL(scenario string, workers int, ops uint64, elapsedMs float64, p50N
 }
 
 func benchActorDirectoryCumulativeSpawn(quick bool, workers int) {
-	waves, perWave := 30, 10_000
+	waves, perWave := 35, 10_000
 	if quick {
-		waves, perWave = 6, 5_000
+		waves, perWave = 27, 10_000
 	}
 	type shard struct {
 		mu sync.Mutex
@@ -145,7 +145,7 @@ func benchActorMassExitReap(quick bool, workers int) {
 	wg.Wait()
 	elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-	emitJSONL("actor_mass_exit_reap", workers, uint64(count), elapsedMs,
+	emitJSONL("actor_mass_exit_reap_no_pg", workers, uint64(count), elapsedMs,
 		percentileNs(samples, 50, 100), percentileNs(samples, 99, 100), readRSSBytes(), nil, nil)
 }
 
@@ -187,7 +187,7 @@ func benchContainerOrderedMapCowSlope(quick bool) {
 	if quick {
 		sizes = []int{2048, 4096, 8192}
 	}
-	const insertsPerSize = 32
+	const insertsPerSize = 40
 	perSizeNs := make([]uint64, 0, len(sizes))
 	allSamples := make([]uint64, 0, len(sizes)*insertsPerSize)
 	totalStart := time.Now()

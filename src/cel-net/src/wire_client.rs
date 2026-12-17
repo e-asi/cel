@@ -633,9 +633,27 @@ impl ClientConn{
 }
 
 fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShard>){
+ use std::cmp::Reverse;
+ use std::collections::BinaryHeap;
  let mut events=Events::with_capacity(256);
  let mut clients=HashMap::<u64,ClientConn>::new();
  let mut active=HashSet::<u64>::new();
+ let mut virtual_ready_set=HashSet::<u64>::new();
+ let mut deadlines=BinaryHeap::<Reverse<(Instant,u64)>>::new();
+ let mut scheduled_deadline=HashMap::<u64,Instant>::new();
+ let refresh_schedule=|id:u64,conn:&ClientConn,now:Instant,vset:&mut HashSet<u64>,heap:&mut BinaryHeap<Reverse<(Instant,u64)>>,sched:&mut HashMap<u64,Instant>|{
+  if conn.virtual_ready{vset.insert(id);}else{vset.remove(&id);}
+  match conn.next_delay(now){
+   Some(delay)=>{
+    let at=now+delay;
+    if sched.get(&id).copied()!=Some(at){
+     sched.insert(id,at);
+     heap.push(Reverse((at,id)));
+    }
+   }
+   None=>{sched.remove(&id);}
+  }
+ };
  loop{
   shard.wake_pending.store(false,Ordering::Release);
   while let Ok(cmd)=control_rx.try_recv(){
@@ -654,6 +672,8 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
     }
     ControlCmd::Remove(id,ack)=>{
      active.remove(&id);
+     virtual_ready_set.remove(&id);
+     scheduled_deadline.remove(&id);
      if let Some(conn)=clients.remove(&id){
       conn.teardown(&poll);
      }
@@ -671,35 +691,60 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
    }
   }
   let now=Instant::now();
-  for (&id,conn) in &clients{
-   if conn.virtual_ready||conn.next_delay(now).is_some_and(|d|d.is_zero()){
+  for id in virtual_ready_set.drain(){
+   if clients.contains_key(&id){
     active.insert(id);
    }
   }
+  while let Some(&Reverse((at,id)))=deadlines.peek(){
+   if scheduled_deadline.get(&id).copied()!=Some(at)||!clients.contains_key(&id){
+    deadlines.pop();
+    continue;
+   }
+   if at<=now{
+    deadlines.pop();
+    scheduled_deadline.remove(&id);
+    active.insert(id);
+   }else{
+    break;
+   }
+  }
   let mut dead=Vec::new();
-  for id in std::mem::take(&mut active){
-   if let Some(conn)=clients.get_mut(&id){
-    if !conn.step(&poll,Token(id as usize)){
-     dead.push(id);
+  let stepped=std::mem::take(&mut active);
+  for id in &stepped{
+   if let Some(conn)=clients.get_mut(id){
+    if !conn.step(&poll,Token(*id as usize)){
+     dead.push(*id);
     }
    }
   }
   for id in dead{
+   virtual_ready_set.remove(&id);
+   scheduled_deadline.remove(&id);
    if let Some(conn)=clients.remove(&id){
     conn.teardown(&poll);
    }
   }
   let now=Instant::now();
-  let mut timeout:Option<Duration>=None;
-  for conn in clients.values(){
-   if let Some(delay)=conn.next_delay(now){
-    timeout=Some(match timeout{
-     Some(cur)=>cur.min(delay),
-     None=>delay,
-    });
-    if delay.is_zero(){break;}
+  for id in stepped{
+   if let Some(conn)=clients.get(&id){
+    refresh_schedule(id,conn,now,&mut virtual_ready_set,&mut deadlines,&mut scheduled_deadline);
    }
   }
+  let timeout=if !virtual_ready_set.is_empty(){
+   Some(Duration::ZERO)
+  }else{
+   let mut next_timeout:Option<Duration>=None;
+   while let Some(&Reverse((at,id)))=deadlines.peek(){
+    if scheduled_deadline.get(&id).copied()!=Some(at)||!clients.contains_key(&id){
+     deadlines.pop();
+     continue;
+    }
+    next_timeout=Some(at.saturating_duration_since(now));
+    break;
+   }
+   next_timeout
+  };
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,

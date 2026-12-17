@@ -32,7 +32,8 @@ jobs:
             --example shell_session_bench \
             --example ets_random_concurrency_bench \
             --example actor_overload_timer_bench \
-            --example service_soak_upgrade_observer_bench
+            --example service_soak_upgrade_observer_bench \
+            --example scale_bench
       - name: Restore previous nightly performance baseline
         uses: actions/cache/restore@v4
         with:
@@ -50,15 +51,16 @@ jobs:
           target/release/examples/ets_random_concurrency_bench | tee target/perf-nightly/ets-random-concurrency.jsonl
           target/release/examples/actor_overload_timer_bench | tee target/perf-nightly/actor-overload-timer.jsonl
           target/release/examples/service_soak_upgrade_observer_bench | tee target/perf-nightly/service-soak-upgrade.jsonl
+          target/release/examples/scale_bench --workers 4 | tee target/perf-nightly/scale.jsonl
           node -e "
             const fs = require('node:fs');
             const { writeCompareArtifacts } = require('./tests/performance/metrics-bridge.cjs');
-            const manifest = { selected: ['shell', 'ets', 'actors', 'service'], options: { quick: false }, runs: [], failed: [] };
+            const manifest = { selected: ['shell', 'ets', 'actors', 'service', 'scale'], options: { quick: false }, runs: [], failed: [] };
             writeCompareArtifacts('target/perf-nightly', manifest, { updateLatest: true });
             const metrics = JSON.parse(fs.readFileSync('target/perf-nightly/metrics.json', 'utf8'));
             const keys = Object.keys(metrics);
             const suites = new Set(Object.values(metrics).map(m => m && m.suite));
-            const required = ['shell', 'ets', 'actors', 'service'];
+            const required = ['shell', 'ets', 'actors', 'service', 'scale'];
             const missing = required.filter(s => !suites.has(s));
             if (keys.length === 0 || missing.length > 0 || manifest.failed.length > 0) {
               console.error('perf-nightly validation failed:', { metricCount: keys.length, missingSuites: missing, failed: manifest.failed });

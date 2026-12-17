@@ -1168,4 +1168,77 @@ mod wide_portable_descriptor_tests {
   forged.extend_from_slice(&1_000_000u32.to_le_bytes());
   assert!(decode(&vec_shape,&forged).is_err());
  }
+
+ #[test]
+ fn value_wire_fast_path_matches_generic_encoder_byte_for_byte() {
+  fn encode_generic(shape: &ValueShape, value: &Value) -> Vec<u8> {
+   let desc = descriptor(shape).unwrap();
+   let digest = descriptor_digest(desc.as_bytes());
+   let mut out = Output::new(max_wire_bytes());
+   out.put(MAGIC2).unwrap();
+   out.number(0).unwrap();
+   out.put(&digest).unwrap();
+   let payload = out.bytes.len();
+   write_value(shape, value, &mut out, &mut Budget::new(max_wire_nodes()), 0).unwrap();
+   let length = u32::try_from(out.bytes.len() - payload).unwrap();
+   out.bytes[8..12].copy_from_slice(&length.to_le_bytes());
+   out.bytes
+  }
+  let cases: Vec<(ValueShape, Vec<Value>)> = vec![
+   (ValueShape::Binary, vec![Value::Bytes(vec![].into()), Value::Bytes(vec![1, 2, 3, 255].into())]),
+   (ValueShape::HeapText, vec![Value::Text(String::new()), Value::Text("hello-cel-wire".into())]),
+   (ValueShape::Text, vec![Value::Text(String::new()), Value::Text("inline-240".into())]),
+   (
+    ValueShape::Result(Box::new(ValueShape::U64), Box::new(ValueShape::HeapText)),
+    vec![Value::Ok(Box::new(Value::U64(0))), Value::Ok(Box::new(Value::U64(u64::MAX))), Value::Err(Box::new(Value::Text("boom".into())))],
+   ),
+   (
+    ValueShape::Result(Box::new(ValueShape::I64), Box::new(ValueShape::HeapText)),
+    vec![Value::Ok(Box::new(Value::I64(-42))), Value::Err(Box::new(Value::Text("err-i64".into())))],
+   ),
+   (
+    ValueShape::Result(Box::new(ValueShape::Bool), Box::new(ValueShape::HeapText)),
+    vec![Value::Ok(Box::new(Value::Bool(true))), Value::Ok(Box::new(Value::Bool(false))), Value::Err(Box::new(Value::Text("err-bool".into())))],
+   ),
+   (
+    ValueShape::Result(Box::new(ValueShape::U64), Box::new(ValueShape::Text)),
+    vec![Value::Ok(Box::new(Value::U64(12345))), Value::Err(Box::new(Value::Text("short".into())))],
+   ),
+   (
+    ValueShape::Result(Box::new(ValueShape::I64), Box::new(ValueShape::Text)),
+    vec![Value::Ok(Box::new(Value::I64(i64::MIN))), Value::Err(Box::new(Value::Text("short-i64".into())))],
+   ),
+   (
+    ValueShape::Option(Box::new(ValueShape::U64)),
+    vec![Value::None, Value::Some(Box::new(Value::U64(999)))],
+   ),
+   (
+    ValueShape::Option(Box::new(ValueShape::I64)),
+    vec![Value::None, Value::Some(Box::new(Value::I64(-999)))],
+   ),
+   (
+    ValueShape::Option(Box::new(ValueShape::Bool)),
+    vec![Value::None, Value::Some(Box::new(Value::Bool(true))), Value::Some(Box::new(Value::Bool(false)))],
+   ),
+   (
+    ValueShape::Option(Box::new(ValueShape::Binary)),
+    vec![Value::None, Value::Some(Box::new(Value::Bytes(vec![9, 8, 7].into())))],
+   ),
+   (
+    ValueShape::Option(Box::new(ValueShape::HeapText)),
+    vec![Value::None, Value::Some(Box::new(Value::Text("opt-str".into())))],
+   ),
+  ];
+  for (shape, values) in cases {
+   let fast_d = fast_static_digest(&shape).expect("expected fast_static_digest hit");
+   let slow_d = descriptor_digest(descriptor(&shape).unwrap().as_bytes());
+   assert_eq!(fast_d, slow_d, "static digest mismatch for {shape:?}");
+   for val in values {
+    let fast_bytes = encode(&shape, &val).unwrap();
+    let generic_bytes = encode_generic(&shape, &val);
+    assert_eq!(fast_bytes, generic_bytes, "fast wire bytes differ for {shape:?} / {val:?}");
+    assert_eq!(decode(&shape, &fast_bytes).unwrap(), val, "roundtrip mismatch for {shape:?}");
+   }
+  }
+ }
 }
