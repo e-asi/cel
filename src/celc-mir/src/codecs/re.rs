@@ -12,7 +12,30 @@ type Result<T> = std::result::Result<T, String>;
 
 const MAX_PATTERN_BYTES: usize = 4096;
 const TLS_CACHE_CAP: usize = 64;
-const GLOBAL_CACHE_CAP: usize = 512;
+const GLOBAL_SHARDS: usize = 16;
+const GLOBAL_SHARD_CAP: usize = 32;
+const GLOBAL_SHARD_BYTE_BUDGET: usize = 1024 * 1024; // 16 MiB across 16 shards
+
+#[derive(Default)]
+struct GlobalShard {
+    entries: VecDeque<(String, regex::Regex, usize)>,
+    used_bytes: usize,
+}
+
+#[inline]
+fn pattern_shard(pattern: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in pattern.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) & (GLOBAL_SHARDS - 1)
+}
+
+#[inline]
+fn approx_regex_bytes(pattern: &str) -> usize {
+    pattern.len().saturating_mul(8).saturating_add(4096)
+}
 
 thread_local! {
     static TLS_CACHE: RefCell<VecDeque<(String, regex::Regex)>> = const { RefCell::new(VecDeque::new()) };
@@ -41,27 +64,47 @@ fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result
         return Ok(res);
     }
 
-    static GLOBAL_CACHE: OnceLock<Mutex<VecDeque<(String, regex::Regex)>>> = OnceLock::new();
-    let global = GLOBAL_CACHE.get_or_init(Mutex::default);
+    static GLOBAL_CACHE: OnceLock<Vec<Mutex<GlobalShard>>> = OnceLock::new();
+    let shards = GLOBAL_CACHE.get_or_init(|| {
+        (0..GLOBAL_SHARDS).map(|_| Mutex::new(GlobalShard::default())).collect()
+    });
+    let shard = &shards[pattern_shard(pattern)];
     let global_hit = {
-        let guard = global.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().find(|(p, _)| p == pattern).map(|(_, r)| r.clone())
+        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.entries.iter().position(|(p, _, _)| p == pattern) {
+            let re = guard.entries[pos].1.clone();
+            if pos + 1 < guard.entries.len() {
+                if let Some(entry) = guard.entries.remove(pos) {
+                    guard.entries.push_back(entry);
+                }
+            }
+            Some(re)
+        } else {
+            None
+        }
     };
     let compiled = if let Some(re) = global_hit {
         re
     } else {
+        // Compile completely off-lock so slow regex builds never stall other workers.
         let built = regex::RegexBuilder::new(pattern)
             .size_limit(256 * 1024)
             .dfa_size_limit(64 * 1024)
             .nest_limit(64)
             .build()
             .map_err(|e| e.to_string())?;
-        let mut entries = global.lock().unwrap_or_else(|e| e.into_inner());
-        if !entries.iter().any(|(p, _)| p == pattern) {
-            if entries.len() >= GLOBAL_CACHE_CAP {
-                entries.pop_front();
+        let cost = approx_regex_bytes(pattern);
+        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.entries.iter().any(|(p, _, _)| p == pattern) {
+            while guard.entries.len() >= GLOBAL_SHARD_CAP
+                || (!guard.entries.is_empty() && guard.used_bytes.saturating_add(cost) > GLOBAL_SHARD_BYTE_BUDGET)
+            {
+                if let Some((_, _, old_cost)) = guard.entries.pop_front() {
+                    guard.used_bytes = guard.used_bytes.saturating_sub(old_cost);
+                }
             }
-            entries.push_back((pattern.into(), built.clone()));
+            guard.used_bytes = guard.used_bytes.saturating_add(cost);
+            guard.entries.push_back((pattern.into(), built.clone(), cost));
         }
         built
     };

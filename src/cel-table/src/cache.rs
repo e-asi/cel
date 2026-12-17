@@ -566,7 +566,7 @@ impl CacheTable {
         }
         let (hash, idx) = self.hash_and_shard(key);
         let slot = &self.shards[idx].0;
-        let mut remaining = 4096usize;
+        let mut remaining = (entry_bytes / 16).max(4096).min(self.max_entries.max(4096));
         let mut dropped = Vec::new();
         let mut reclaimed = false;
         for attempt in 0..5 {

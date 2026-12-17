@@ -97,6 +97,8 @@ static NEXT_ORDERED_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 const WALK_PREFETCH: usize = 64;
 const WALK_MAX_CACHED_ROW_BYTES: usize = 256;
 
+const WALK_CACHE_SLOTS: usize = 4;
+
 struct WalkCache {
     table_id: u64,
     epoch: u64,
@@ -115,9 +117,50 @@ impl WalkCache {
     }
 }
 
+struct WalkCacheSet {
+    slots: [WalkCache; WALK_CACHE_SLOTS],
+    next_evict: usize,
+}
+
+impl WalkCacheSet {
+    const fn new() -> Self {
+        Self {
+            slots: [const { WalkCache::new() }; WALK_CACHE_SLOTS],
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    fn find_hit(&mut self, table_id: u64, epoch: u64, key: &[u8]) -> Option<&mut WalkCache> {
+        for slot in &mut self.slots {
+            if slot.table_id == table_id
+                && slot.epoch == epoch
+                && slot.pos + 1 < slot.entries.len()
+                && slot.entries[slot.pos].0.eq_slice(key)
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn slot_for(&mut self, table_id: u64) -> &mut WalkCache {
+        if let Some(i) = self.slots.iter().position(|s| s.table_id == table_id) {
+            return &mut self.slots[i];
+        }
+        if let Some(i) = self.slots.iter().position(|s| s.table_id == 0) {
+            return &mut self.slots[i];
+        }
+        let i = self.next_evict;
+        self.next_evict = (i + 1) % WALK_CACHE_SLOTS;
+        &mut self.slots[i]
+    }
+}
+
 thread_local! {
-    static NEXT_WALK_CACHE: std::cell::RefCell<WalkCache> = const { std::cell::RefCell::new(WalkCache::new()) };
-    static PREV_WALK_CACHE: std::cell::RefCell<WalkCache> = const { std::cell::RefCell::new(WalkCache::new()) };
+    static NEXT_WALK_CACHE: std::cell::RefCell<WalkCacheSet> = const { std::cell::RefCell::new(WalkCacheSet::new()) };
+    static PREV_WALK_CACHE: std::cell::RefCell<WalkCacheSet> = const { std::cell::RefCell::new(WalkCacheSet::new()) };
 }
 
 pub struct OrderedSetTable {
@@ -618,12 +661,8 @@ impl OrderedSetTable {
     pub fn next_small_u64(&self, key: &[u8], little: bool) -> Option<(SmallBytes, usize, u64)> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
         let hit = NEXT_WALK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.table_id == self.table_id
-                && cache.epoch == epoch
-                && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.eq_slice(key)
-            {
+            let mut set = cell.borrow_mut();
+            if let Some(cache) = set.find_hit(self.table_id, epoch, key) {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
                 let (len, val) = Self::decode_u64_len(v.bytes.as_slice(), little);
@@ -643,12 +682,8 @@ impl OrderedSetTable {
     pub fn next_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
         let hit = NEXT_WALK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.table_id == self.table_id
-                && cache.epoch == epoch
-                && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.eq_slice(key)
-            {
+            let mut set = cell.borrow_mut();
+            if let Some(cache) = set.find_hit(self.table_id, epoch, key) {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
                 Some((k.clone(), v.bytes.clone()))
@@ -672,7 +707,8 @@ impl OrderedSetTable {
             let result = (first.0.clone(), first.1.bytes.clone());
             if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
                 NEXT_WALK_CACHE.with(|cell| {
-                    let mut cache = cell.borrow_mut();
+                    let mut set = cell.borrow_mut();
+                    let cache = set.slot_for(self.table_id);
                     cache.table_id = self.table_id;
                     cache.epoch = epoch;
                     cache.pos = 0;
@@ -722,12 +758,8 @@ impl OrderedSetTable {
     pub fn prev_small_u64(&self, key: &[u8], little: bool) -> Option<(SmallBytes, usize, u64)> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
         let hit = PREV_WALK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.table_id == self.table_id
-                && cache.epoch == epoch
-                && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.eq_slice(key)
-            {
+            let mut set = cell.borrow_mut();
+            if let Some(cache) = set.find_hit(self.table_id, epoch, key) {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
                 let (len, val) = Self::decode_u64_len(v.bytes.as_slice(), little);
@@ -748,12 +780,8 @@ impl OrderedSetTable {
     pub fn prev_small(&self, key: &[u8]) -> Option<(SmallBytes, SmallBytes)> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
         let hit = PREV_WALK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.table_id == self.table_id
-                && cache.epoch == epoch
-                && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.eq_slice(key)
-            {
+            let mut set = cell.borrow_mut();
+            if let Some(cache) = set.find_hit(self.table_id, epoch, key) {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
                 Some((k.clone(), v.bytes.clone()))
@@ -777,7 +805,8 @@ impl OrderedSetTable {
             let result = (first.0.clone(), first.1.bytes.clone());
             if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
                 PREV_WALK_CACHE.with(|cell| {
-                    let mut cache = cell.borrow_mut();
+                    let mut set = cell.borrow_mut();
+                    let cache = set.slot_for(self.table_id);
                     cache.table_id = self.table_id;
                     cache.epoch = epoch;
                     cache.pos = 0;
@@ -866,12 +895,8 @@ impl OrderedSetTable {
     pub fn next(&self, key: &[u8]) -> Option<KeyedRow> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
         let hit = NEXT_WALK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.table_id == self.table_id
-                && cache.epoch == epoch
-                && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.eq_slice(key)
-            {
+            let mut set = cell.borrow_mut();
+            if let Some(cache) = set.find_hit(self.table_id, epoch, key) {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
                 Some((k.to_boxed(), v.clone()))
@@ -895,7 +920,8 @@ impl OrderedSetTable {
             let result = (first.0.to_boxed(), first.1.clone());
             if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
                 NEXT_WALK_CACHE.with(|cell| {
-                    let mut cache = cell.borrow_mut();
+                    let mut set = cell.borrow_mut();
+                    let cache = set.slot_for(self.table_id);
                     cache.table_id = self.table_id;
                     cache.epoch = epoch;
                     cache.pos = 0;
@@ -933,12 +959,8 @@ impl OrderedSetTable {
     pub fn prev(&self, key: &[u8]) -> Option<KeyedRow> {
         let epoch = self.mutation_epoch.load(Ordering::Acquire);
         let hit = PREV_WALK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.table_id == self.table_id
-                && cache.epoch == epoch
-                && cache.pos + 1 < cache.entries.len()
-                && cache.entries[cache.pos].0.eq_slice(key)
-            {
+            let mut set = cell.borrow_mut();
+            if let Some(cache) = set.find_hit(self.table_id, epoch, key) {
                 cache.pos += 1;
                 let (ref k, ref v) = cache.entries[cache.pos];
                 Some((k.to_boxed(), v.clone()))
@@ -962,7 +984,8 @@ impl OrderedSetTable {
             let result = (first.0.to_boxed(), first.1.clone());
             if first.0.len() + first.1.bytes.len() <= WALK_MAX_CACHED_ROW_BYTES {
                 PREV_WALK_CACHE.with(|cell| {
-                    let mut cache = cell.borrow_mut();
+                    let mut set = cell.borrow_mut();
+                    let cache = set.slot_for(self.table_id);
                     cache.table_id = self.table_id;
                     cache.epoch = epoch;
                     cache.pos = 0;

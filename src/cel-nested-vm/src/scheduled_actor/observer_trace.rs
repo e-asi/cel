@@ -1,4 +1,4 @@
-//! Observer readers share a bounded ring; Actor workers never wait for readers.
+//! Observer readers share core-scaled sharded bounded rings; Actor workers never wait for readers.
 use std::{
     collections::VecDeque,
     sync::{
@@ -8,6 +8,9 @@ use std::{
     time::Instant,
 };
 const CAPACITY: usize = 4096;
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 #[derive(Clone, Copy)]
 pub struct TraceEvent {
     pub seq: u64,
@@ -18,21 +21,33 @@ pub struct TraceEvent {
 }
 #[derive(Default)]
 struct Ring {
-    next: u64,
     rows: VecDeque<TraceEvent>,
 }
 pub(crate) struct Trace {
     readers: AtomicUsize,
     lost: AtomicU64,
-    ring: Mutex<Ring>,
+    next_seq: AtomicU64,
+    per_shard_cap: usize,
+    shards: Vec<CachePadded<Mutex<Ring>>>,
     origin: Instant,
 }
 impl Default for Trace {
     fn default() -> Self {
+        let count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .next_power_of_two()
+            .clamp(4, 16);
+        let per_shard_cap = CAPACITY / count;
+        let shards = (0..count)
+            .map(|_| CachePadded(Mutex::new(Ring::default())))
+            .collect();
         Self {
             readers: 0.into(),
             lost: 0.into(),
-            ring: Default::default(),
+            next_seq: 0.into(),
+            per_shard_cap,
+            shards,
             origin: Instant::now(),
         }
     }
@@ -47,19 +62,27 @@ impl Trace {
         if self.readers.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let Ok(mut ring) = self.ring.try_lock() else {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-            return;
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mask = self.shards.len() - 1;
+        let primary = (seq as usize) & mask;
+        let guard = match self.shards[primary].0.try_lock() {
+            Ok(g) => g,
+            Err(_) => match self.shards[(primary + 1) & mask].0.try_lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    self.lost.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            },
         };
+        let mut ring = guard;
         if self.readers.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if ring.rows.len() == CAPACITY {
+        if ring.rows.len() == self.per_shard_cap {
             ring.rows.pop_front();
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
-        ring.next += 1;
-        let seq = ring.next;
         ring.rows.push_back(TraceEvent {
             seq,
             micros: self.origin.elapsed().as_micros() as u64,
@@ -69,10 +92,12 @@ impl Trace {
         });
     }
     pub(super) fn subscribe(self: &Arc<Self>) -> TraceSession {
-        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        if self.readers.fetch_add(1, Ordering::Relaxed) == 0 {
-            ring.rows.clear();
-            ring.rows.reserve(CAPACITY);
+        if self.readers.fetch_add(1, Ordering::AcqRel) == 0 {
+            for shard in &self.shards {
+                let mut ring = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+                ring.rows.clear();
+                ring.rows.reserve(self.per_shard_cap);
+            }
             self.lost.store(0, Ordering::Relaxed);
         }
         TraceSession(self.clone())
@@ -95,26 +120,32 @@ impl TraceSession {
         event: Option<&str>,
         limit: usize,
     ) -> Option<(Vec<TraceEvent>, u64)> {
-        let ring = self.0.ring.try_lock().ok()?;
-        let rows = ring
-            .rows
-            .iter()
-            .rev()
-            .filter(|e| {
-                before.is_none_or(|n| e.seq < n)
-                    && actor.is_none_or(|id| e.actor == id)
-                    && event.is_none_or(|ev| e.event == ev)
-            })
-            .take(limit.min(65))
-            .copied()
-            .collect();
+        let cap = limit.min(65);
+        let mut rows: Vec<TraceEvent> = Vec::with_capacity(cap.saturating_mul(2));
+        for shard in &self.0.shards {
+            let ring = shard.0.try_lock().ok()?;
+            rows.extend(
+                ring.rows
+                    .iter()
+                    .rev()
+                    .filter(|e| {
+                        before.is_none_or(|n| e.seq < n)
+                            && actor.is_none_or(|id| e.actor == id)
+                            && event.is_none_or(|ev| e.event == ev)
+                    })
+                    .take(cap)
+                    .copied(),
+            );
+        }
+        rows.sort_unstable_by(|a, b| b.seq.cmp(&a.seq));
+        rows.truncate(cap);
         Some((rows, self.0.lost.load(Ordering::Relaxed)))
     }
 }
 
 impl Drop for TraceSession {
     fn drop(&mut self) {
-        self.0.readers.fetch_sub(1, Ordering::Relaxed);
+        self.0.readers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 #[cfg(test)]

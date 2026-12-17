@@ -86,33 +86,59 @@ pub(super) fn data_progress(written:usize,partial:bool,control_count:usize)->(us
  let complete=written.saturating_sub(control_count);(complete,complete+usize::from(partial&&written>=control_count))
 }
 fn control_ref()->Result<Reference,Error>{Reference::fresh().map_err(|_|Error::Limit)}
-pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Write>,controls:Receiver<health::Control>){
- let peer=&shared.peers[&name];let mut jobs:[VecDeque<Write>;2]=[VecDeque::new(),VecDeque::new()];let mut pending_control=None;let mut reply_burst=0usize;
- let mut receipt=crate::transport::receipt::Receipt::new();let mut initial_credit_session=0u64;
- let mut next_expiry:Option<Instant>=None;
- while !shared.closed.load(Ordering::Acquire){
-  // An inbound-only peer has no local Pending entries to expire.
-  if peer.active.load(Ordering::Acquire)!=0&&next_expiry.is_none_or(|at|Instant::now()>=at){
-   expire(&shared,&name);
-   next_expiry=None;
+struct PeerWriter{
+ name:NodeName,
+ receiver:Receiver<Write>,
+ controls:Receiver<health::Control>,
+ jobs:[VecDeque<Write>;2],
+ pending_control:Option<health::Control>,
+ reply_burst:usize,
+ receipt:crate::transport::receipt::Receipt,
+ initial_credit_session:u64,
+ next_expiry:Option<Instant>,
+}
+enum StepOutcome{MadeProgress,Idle(Instant)}
+impl PeerWriter{
+ fn new(name:NodeName,receiver:Receiver<Write>,controls:Receiver<health::Control>)->Self{
+  Self{
+   name,receiver,controls,
+   jobs:[VecDeque::new(),VecDeque::new()],
+   pending_control:None,reply_burst:0,
+   receipt:crate::transport::receipt::Receipt::new(),
+   initial_credit_session:0,next_expiry:None,
   }
-  // Separate FIFO lanes preserve call order while replies can bypass a
-  // request whose independent window is exhausted. No batching linger.
-  for _ in 0..CAPACITY+64{match receiver.try_recv(){Ok(job)=>{if job.reference.is_some(){next_expiry=None;}jobs[usize::from(job.reference.is_none())].push_back(job);},Err(_)=>break}}
+ }
+ fn step(&mut self,shared:&Arc<Shared>)->StepOutcome{
+  let peer=&shared.peers[&self.name];
+  if peer.active.load(Ordering::Acquire)!=0&&self.next_expiry.is_none_or(|at|Instant::now()>=at){
+   expire(shared,&self.name);
+   self.next_expiry=None;
+  }
+  for _ in 0..CAPACITY+64{
+   match self.receiver.try_recv(){
+    Ok(job)=>{
+     if job.reference.is_some(){self.next_expiry=None;}
+     self.jobs[usize::from(job.reference.is_none())].push_back(job);
+    }
+    Err(_)=>break,
+   }
+  }
   let(lease,live)={let state=lock(&peer.state);(Arc::clone(&state.lease),state.health.down.is_none()&&state.lease.is_open())};
   let session=lease.connection_id();
-  for lane in &mut jobs{
+  for lane in &mut self.jobs{
    while lane.front().is_some_and(|job|job.session!=session||job.alive.as_ref().is_some_and(|alive|!alive.load(Ordering::Acquire))){
-    failed_write(&shared,&name,lane.pop_front().unwrap(),Error::NotSent);
+    failed_write(shared,&self.name,lane.pop_front().unwrap(),Error::NotSent);
    }
   }
   if !live{
-   health::close_peer(&shared,&name,session,DownReason::TransportLost);
-   for lane in &mut jobs{for job in lane.drain(..){failed_write(&shared,&name,job,Error::NotSent);}}
-   let state=lock(&peer.state);
+   health::close_peer(shared,&self.name,session,DownReason::TransportLost);
+   for lane in &mut self.jobs{for job in lane.drain(..){failed_write(shared,&self.name,job,Error::NotSent);}}
+   let mut state=lock(&peer.state);
    if state.lease.connection_id()==session&&state.health.down.is_some()&&!shared.closed.load(Ordering::Acquire){
-    drop(peer.changed.wait_timeout(state,Duration::from_millis(100)).unwrap_or_else(|e|e.into_inner()));
-   }continue;
+    state.writer_parked=true;
+    return StepOutcome::Idle(Instant::now()+Duration::from_millis(100));
+   }
+   return StepOutcome::MadeProgress;
   }
   let grants=(||{
    let mut state=lock(&peer.state);
@@ -123,95 +149,127 @@ pub(super) fn writer_loop(shared:Arc<Shared>,name:NodeName,receiver:Receiver<Wri
   })();
   let grant_message=match grants{
    Ok(Some((request,response)))=>{
-    let reference=match control_ref(){Ok(value)=>value,Err(_)=>{health::close_peer(&shared,&name,session,DownReason::ProtocolError);continue;}};
+    let reference=match control_ref(){Ok(value)=>value,Err(_)=>{health::close_peer(shared,&self.name,session,DownReason::ProtocolError);return StepOutcome::MadeProgress;}};
     let mut body=Vec::with_capacity(32);for part in [request.frames,request.bytes,response.frames,response.bytes]{body.extend_from_slice(&part.to_le_bytes());}
-    match health::control_message(&shared,&lease,Kind::Credit,reference,body){
-     Ok(message)=>Some(message),Err(_)=>{health::close_peer(&shared,&name,session,DownReason::ProtocolError);continue;}
+    match health::control_message(shared,&lease,Kind::Credit,reference,body){
+     Ok(message)=>Some(message),Err(_)=>{health::close_peer(shared,&self.name,session,DownReason::ProtocolError);return StepOutcome::MadeProgress;}
     }
    },
-   Err(_)=>{health::close_peer(&shared,&name,session,DownReason::ProtocolError);continue;},_=>None,
+   Err(_)=>{health::close_peer(shared,&self.name,session,DownReason::ProtocolError);return StepOutcome::MadeProgress;},
+   _=>None,
   };
-  if !health::tick(&shared,&name,&lease){continue;}
-  if !monitor::tick(&shared,&name,&lease){continue;}
+  if !health::tick(shared,&self.name,&lease){return StepOutcome::MadeProgress;}
+  if !monitor::tick(shared,&self.name,&lease){return StepOutcome::MadeProgress;}
   for _ in 0..4{
-   let command=pending_control.take().or_else(||controls.try_recv().ok());let Some(health::Control::Pong{session:id,reference})=command else{break};
-   if id!=session&&lock(&peer.state).lease.connection_id()==id{pending_control=Some(health::Control::Pong{session:id,reference});break;}
-   if id==session&&!health::send_control(&shared,&name,&lease,Kind::Pong,reference,vec![]){break;}
+   let command=self.pending_control.take().or_else(||self.controls.try_recv().ok());
+   let Some(health::Control::Pong{session:id,reference})=command else{break};
+   if id!=session&&lock(&peer.state).lease.connection_id()==id{self.pending_control=Some(health::Control::Pong{session:id,reference});break;}
+   if id==session&&!health::send_control(shared,&self.name,&lease,Kind::Pong,reference,vec![]){break;}
   }
-  // Credit remains a bypass control frame, but can share the same socket
-  // submission and receipt with immediately available data. Never linger.
   let control_count=usize::from(grant_message.is_some());
   let mut batch=Vec::new();let mut total=grant_message.as_ref().map_or(0,|message|message.payload.len()+crate::transport::FRAME_OVERHEAD);
-  if jobs.iter().any(|lane|!lane.is_empty()){
+  if self.jobs.iter().any(|lane|!lane.is_empty()){
    let mut cancelled=Vec::new();
    let mut state=lock(&peer.state);
    while state.lease.connection_id()==session&&state.health.down.is_none()
     &&batch.len()<shared.batch.messages.min(crate::transport::MAX_BATCH_MESSAGES-control_count){
-    for lane in &mut jobs{
+    for lane in &mut self.jobs{
      while lane.front().is_some_and(|job|job.alive.as_ref().is_some_and(|alive|!alive.load(Ordering::Acquire))){
       cancelled.push(lane.pop_front().unwrap());
      }
     }
-    let order=if reply_burst>=4{[0,1]}else{[1,0]};
-    let selected=order.into_iter().find(|index|jobs[*index].front().is_some_and(|job|{
+    let order=if self.reply_burst>=4{[0,1]}else{[1,0]};
+    let selected=order.into_iter().find(|index|self.jobs[*index].front().is_some_and(|job|{
      let credit=if *index==1{&state.responses}else{&state.credit};let available=credit.available();
      available.frames>0&&available.bytes>=job.message.payload.len() as u64
     }));
     let Some(index)=selected else{break};
-    let job=jobs[index].front().unwrap();let size=job.message.payload.len()+crate::transport::FRAME_OVERHEAD;
+    let job=self.jobs[index].front().unwrap();let size=job.message.payload.len()+crate::transport::FRAME_OVERHEAD;
     if !batch.is_empty()&&total+size>shared.batch.bytes{break;}
     let credit=if index==1{&mut state.responses}else{&mut state.credit};
     match credit.take_tx(1,job.message.payload.len() as u64){
-     Ok(true)=>{reply_burst=if index==1{(reply_burst+1).min(4)}else{0};total+=size;batch.push(jobs[index].pop_front().unwrap());},
+     Ok(true)=>{self.reply_burst=if index==1{(self.reply_burst+1).min(4)}else{0};total+=size;batch.push(self.jobs[index].pop_front().unwrap());},
      _=>break,
     }
    }
    drop(state);
-   // Cancellation can release credits or wake a caller that submits again.
-   for job in cancelled{failed_write(&shared,&name,job,Error::NotSent);}
+   for job in cancelled{failed_write(shared,&self.name,job,Error::NotSent);}
   }
   if !batch.is_empty()||grant_message.is_some(){
    for job in &batch{job.queued_at.record(crate::perf::Stage::ProducerQueue);}
    let mut reserved=[(0u64,0u64);2];
    for job in &batch{let lane=usize::from(job.reference.is_none());reserved[lane].0+=1;reserved[lane].1+=job.message.payload.len() as u64;}
-   // Only the correlation/receipt stays in the producer. Payload allocations
-   // move to the socket owner instead of being copied into encoded frames.
    let messages=grant_message.into_iter().chain(batch.iter_mut().map(|job|{
     let payload=std::mem::take(&mut job.message.payload);Message{payload,..job.message.clone()}
    })).collect::<Vec<_>>();
-   let result=lease.send_batch_reusing(messages,&mut receipt);
+   let result=lease.send_batch_reusing(messages,&mut self.receipt);
    let ok=result.is_ok();
-   complete_batch(&shared,&name,&lease,batch,control_count,reserved,result);
-   if control_count!=0&&ok&&initial_credit_session!=session{
+   complete_batch(shared,&self.name,&lease,batch,control_count,reserved,result);
+   if control_count!=0&&ok&&self.initial_credit_session!=session{
     let mut state=lock(&peer.state);
-    if state.lease.connection_id()==session{state.initial_credit_sent=true;initial_credit_session=session;}
+    if state.lease.connection_id()==session{state.initial_credit_sent=true;self.initial_credit_session=session;}
    }
-   continue;
+   return StepOutcome::MadeProgress;
   }
-  let next=if peer.active.load(Ordering::Acquire)==0{next_expiry=None;None}else{
-   let earliest=shared.waiting.min_deadline_for_peer(&name);
-   next_expiry=earliest;
+  let next=if peer.active.load(Ordering::Acquire)==0{self.next_expiry=None;None}else{
+   let earliest=shared.waiting.min_deadline_for_peer(&self.name);
+   self.next_expiry=earliest;
    earliest
   };
   let mut state=lock(&peer.state);
-  if shared.closed.load(Ordering::Acquire)||state.lease.connection_id()!=session||state.health.down.is_some()||state.credit.needs_announce()||state.responses.needs_announce()||monitor::has_work(&shared,&name,session){continue;}
-  if let Ok(job)=receiver.try_recv(){jobs[usize::from(job.reference.is_none())].push_back(job);continue;}
-  if pending_control.is_none(){if let Ok(command)=controls.try_recv(){pending_control=Some(command);continue;}}
-  if [0,1].into_iter().any(|index|jobs[index].front().is_some_and(|job|{
+  if shared.closed.load(Ordering::Acquire)||state.lease.connection_id()!=session||state.health.down.is_some()||state.credit.needs_announce()||state.responses.needs_announce()||monitor::has_work(shared,&self.name,session){
+   return StepOutcome::MadeProgress;
+  }
+  if let Ok(job)=self.receiver.try_recv(){self.jobs[usize::from(job.reference.is_none())].push_back(job);return StepOutcome::MadeProgress;}
+  if self.pending_control.is_none(){if let Ok(command)=self.controls.try_recv(){self.pending_control=Some(command);return StepOutcome::MadeProgress;}}
+  if [0,1].into_iter().any(|index|self.jobs[index].front().is_some_and(|job|{
    let credit=if index==1{&state.responses}else{&state.credit};let available=credit.available();
    job.session!=session||job.alive.as_ref().is_some_and(|a|!a.load(Ordering::Acquire))||(available.frames>0&&available.bytes>=job.message.payload.len() as u64)
-  })){continue;}
+  })){return StepOutcome::MadeProgress;}
   let mut at=Instant::now()+Duration::from_millis(100);
   if state.health.pending.is_none(){at=at.min(state.health.next_ping);}
   at=at.min(state.health.last_rx+shared.liveness.timeout);
   if let Some((_,sent))=state.health.pending{at=at.min(sent+shared.liveness.timeout);}
   if let Some(next)=next{at=at.min(next);}
   state.writer_parked=true;
-  let(mut state,_)=peer.changed.wait_timeout(state,at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))).unwrap_or_else(|e|e.into_inner());
-  state.writer_parked=false;
+  StepOutcome::Idle(at)
  }
- for lane in jobs{for job in lane{failed_write(&shared,&name,job,Error::NotSent);}}
- for job in receiver.try_iter(){failed_write(&shared,&name,job,Error::NotSent);}
+ fn drain_on_close(self,shared:&Shared){
+  for lane in self.jobs{for job in lane{failed_write(shared,&self.name,job,Error::NotSent);}}
+  for job in self.receiver.try_iter(){failed_write(shared,&self.name,job,Error::NotSent);}
+ }
+}
+pub(super) fn writer_shard_loop(
+ shared:Arc<Shared>,
+ group:Vec<(NodeName,Receiver<Write>,Receiver<health::Control>)>,
+ wake:Arc<WriterShardWake>,
+){
+ let mut writers:Vec<PeerWriter>=group.into_iter().map(|(n,r,c)|PeerWriter::new(n,r,c)).collect();
+ while !shared.closed.load(Ordering::Acquire){
+  let epoch=wake.epoch.load(Ordering::Acquire);
+  let mut any_progress=false;
+  let mut earliest:Option<Instant>=None;
+  for pw in &mut writers{
+   match pw.step(&shared){
+    StepOutcome::MadeProgress=>{any_progress=true;}
+    StepOutcome::Idle(at)=>{
+     earliest=Some(match earliest{Some(cur)=>cur.min(at),None=>at});
+    }
+   }
+  }
+  if any_progress||shared.closed.load(Ordering::Acquire){continue;}
+  {
+   let guard=lock(&wake.mu);
+   if wake.epoch.load(Ordering::Acquire)==epoch&&!shared.closed.load(Ordering::Acquire){
+    let wait=earliest.map_or(Duration::from_millis(100),|at|at.saturating_duration_since(Instant::now())).max(Duration::from_millis(1));
+    let _=wake.cv.wait_timeout(guard,wait).unwrap_or_else(|e|e.into_inner());
+   }
+  }
+  for pw in &writers{
+   lock(&shared.peers[&pw.name].state).writer_parked=false;
+  }
+ }
+ for pw in writers{pw.drain_on_close(&shared);}
 }
 pub(super) fn poll_once(shared:&Arc<Shared>,reactor:&mut crate::transport::reactor::Reactor,timeout:Duration)->bool{
  poll_result(shared,reactor.poll_dispatch(timeout,|event|dispatch(shared,event)))
