@@ -40,38 +40,94 @@ struct Node<T> {
     payload: Option<T>,
 }
 
-// Keep live nodes in place when the slab grows. Handles and bucket links
-// still use a single dense index.
+struct SlabChunk<T> {
+    nodes: Vec<Node<T>>,
+    live: u16,
+}
+
+// Keep live nodes in place when the slab grows or reclaims empty chunks.
+// Handles and bucket links still use a single dense index.
 struct NodeSlab<T> {
-    chunks: Vec<Vec<Node<T>>>,
-    len: usize,
+    chunks: Vec<SlabChunk<T>>,
+    reclaimed_chunks: Vec<u32>,
+    append_chunk: Option<usize>,
+    allocated_chunks: usize,
+    empty_allocated_chunks: usize,
 }
 
 impl<T> NodeSlab<T> {
     fn new() -> Self {
-        Self { chunks: Vec::new(), len: 0 }
+        Self {
+            chunks: Vec::new(),
+            reclaimed_chunks: Vec::new(),
+            append_chunk: None,
+            allocated_chunks: 0,
+            empty_allocated_chunks: 0,
+        }
     }
 
-    fn len(&self) -> usize {
-        self.len
-    }
-
+    #[inline(always)]
     fn capacity(&self) -> usize {
-        self.chunks.len() * NODES_PER_CHUNK
+        self.allocated_chunks * NODES_PER_CHUNK
     }
 
     #[inline(always)]
     fn get(&self, index: usize) -> Option<&Node<T>> {
-        self.chunks.get(index / NODES_PER_CHUNK)?.get(index % NODES_PER_CHUNK)
+        self.chunks.get(index / NODES_PER_CHUNK)?.nodes.get(index % NODES_PER_CHUNK)
     }
 
     #[inline(always)]
-    fn push(&mut self, node: Node<T>) {
-        if self.len.is_multiple_of(NODES_PER_CHUNK) {
-            self.chunks.push(Vec::with_capacity(NODES_PER_CHUNK));
+    fn push_live(&mut self, node: Node<T>) -> u32 {
+        let ci = match self.append_chunk {
+            Some(ci) if self.chunks[ci].nodes.len() < NODES_PER_CHUNK => ci,
+            _ => {
+                let ci = if let Some(reclaimed) = self.reclaimed_chunks.pop() {
+                    let ci = reclaimed as usize;
+                    self.chunks[ci].nodes.reserve_exact(NODES_PER_CHUNK);
+                    ci
+                } else {
+                    let ci = self.chunks.len();
+                    self.chunks.push(SlabChunk {
+                        nodes: Vec::with_capacity(NODES_PER_CHUNK),
+                        live: 0,
+                    });
+                    ci
+                };
+                self.allocated_chunks += 1;
+                self.append_chunk = Some(ci);
+                ci
+            }
+        };
+        let chunk = &mut self.chunks[ci];
+        let offset = chunk.nodes.len();
+        let was_empty_allocated = offset > 0 && chunk.live == 0;
+        chunk.nodes.push(node);
+        chunk.live += 1;
+        if was_empty_allocated {
+            self.empty_allocated_chunks -= 1;
         }
-        self.chunks.last_mut().unwrap().push(node);
-        self.len += 1;
+        if chunk.nodes.len() == NODES_PER_CHUNK {
+            self.append_chunk = None;
+        }
+        u32::try_from(ci * NODES_PER_CHUNK + offset).expect("timer slab index overflow")
+    }
+
+    #[inline(always)]
+    fn mark_live(&mut self, index: usize) {
+        let chunk = &mut self.chunks[index / NODES_PER_CHUNK];
+        if chunk.live == 0 {
+            self.empty_allocated_chunks -= 1;
+        }
+        chunk.live += 1;
+    }
+
+    #[inline(always)]
+    fn mark_free(&mut self, index: usize) {
+        let chunk = &mut self.chunks[index / NODES_PER_CHUNK];
+        chunk.live -= 1;
+        if chunk.live == 0 {
+            self.empty_allocated_chunks += 1;
+        }
     }
 }
 
@@ -80,14 +136,14 @@ impl<T> Index<usize> for NodeSlab<T> {
 
     #[inline(always)]
     fn index(&self, index: usize) -> &Self::Output {
-        &self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
+        &self.chunks[index / NODES_PER_CHUNK].nodes[index % NODES_PER_CHUNK]
     }
 }
 
 impl<T> IndexMut<usize> for NodeSlab<T> {
     #[inline(always)]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.chunks[index / NODES_PER_CHUNK][index % NODES_PER_CHUNK]
+        &mut self.chunks[index / NODES_PER_CHUNK].nodes[index % NODES_PER_CHUNK]
     }
 }
 
@@ -394,14 +450,18 @@ impl<T> HierarchicalWheel<T> {
         if *earliest == id {
             *earliest = NONE;
         }
-        let node = &mut self.nodes[id as usize];
-        let generation = node.generation.checked_add(1).unwrap_or(1);
-        node.generation = generation;
+        let (payload, generation) = {
+            let node = &mut self.nodes[id as usize];
+            let generation = node.generation.checked_add(1).unwrap_or(1);
+            node.generation = generation;
+            node.next = self.free;
+            (node.payload.take().unwrap(), generation)
+        };
         self.highest_generation = self.highest_generation.max(generation);
-        node.next = self.free;
         self.free = id;
+        self.nodes.mark_free(id as usize);
         self.len -= 1;
-        node.payload.take().unwrap()
+        payload
     }
 
     fn release_idle_storage(&mut self) {
@@ -417,7 +477,54 @@ impl<T> HierarchicalWheel<T> {
                 self.free = NONE;
                 self.order = 0;
             }
+            return;
         }
+        // Reclaim completely empty slab chunks even while long-lived timers stay resident,
+        // preserving every live TimerHandle without moving any live node.
+        if self.nodes.empty_allocated_chunks >= 8
+            && self.nodes.capacity() >= 4096
+            && self.len * 4 <= self.nodes.capacity()
+        {
+            self.reclaim_empty_chunks();
+        }
+    }
+
+    fn reclaim_empty_chunks(&mut self) {
+        let Some(generation) = self.highest_generation.checked_add(1) else {
+            return;
+        };
+        // Strip free-list entries belonging to empty chunks before freeing their backing Vecs.
+        let mut new_free = NONE;
+        let mut cur = self.free;
+        while cur != NONE {
+            let next = self.nodes[cur as usize].next;
+            let ci = (cur as usize) / NODES_PER_CHUNK;
+            if self.nodes.chunks[ci].live > 0 {
+                self.nodes[cur as usize].next = new_free;
+                new_free = cur;
+            }
+            cur = next;
+        }
+        self.free = new_free;
+
+        for (ci, chunk) in self.nodes.chunks.iter_mut().enumerate() {
+            if chunk.live == 0 && !chunk.nodes.is_empty() {
+                chunk.nodes = Vec::new();
+                self.nodes.allocated_chunks -= 1;
+                self.nodes.empty_allocated_chunks -= 1;
+                if self.nodes.append_chunk == Some(ci) {
+                    self.nodes.append_chunk = None;
+                }
+                self.nodes.reclaimed_chunks.push(ci as u32);
+            }
+        }
+        while self.nodes.chunks.last().is_some_and(|c| c.nodes.is_empty()) {
+            self.nodes.chunks.pop();
+        }
+        let len = self.nodes.chunks.len();
+        self.nodes.reclaimed_chunks.retain(|&ci| (ci as usize) < len);
+        self.first_generation = generation;
+        self.highest_generation = generation;
     }
 
     #[inline]
@@ -440,10 +547,8 @@ impl<T> HierarchicalWheel<T> {
         let bucket = Self::bucket_for(self.current_tick, tick);
         let tail = self.bucket_tail(bucket);
         let (id, generation) = if self.free == NONE {
-            let id = u32::try_from(self.nodes.len()).expect("timer slab index overflow");
-            assert_ne!(id, NONE, "timer slab exhausted");
             let generation = self.first_generation;
-            self.nodes.push(Node {
+            let id = self.nodes.push_live(Node {
                 at,
                 order,
                 generation,
@@ -452,18 +557,23 @@ impl<T> HierarchicalWheel<T> {
                 bucket,
                 payload: Some(payload),
             });
+            assert_ne!(id, NONE, "timer slab exhausted");
             (id, generation)
         } else {
             let id = self.free;
-            let node = &mut self.nodes[id as usize];
-            self.free = node.next;
-            let generation = node.generation;
-            node.at = at;
-            node.order = order;
-            node.prev = tail;
-            node.next = NONE;
-            node.bucket = bucket;
-            node.payload = Some(payload);
+            let generation = {
+                let node = &mut self.nodes[id as usize];
+                self.free = node.next;
+                let generation = node.generation;
+                node.at = at;
+                node.order = order;
+                node.prev = tail;
+                node.next = NONE;
+                node.bucket = bucket;
+                node.payload = Some(payload);
+                generation
+            };
+            self.nodes.mark_live(id as usize);
             (id, generation)
         };
         self.append_to_bucket(id, bucket, tail, (at, order));
@@ -765,7 +875,7 @@ impl<T> HierarchicalWheel<T> {
     where
         T: Copy,
     {
-        if self.nodes.capacity() < 65_536 || self.len > self.nodes.capacity() / 4 || self.len == 0 {
+        if self.nodes.capacity() < 16_384 || self.len > self.nodes.capacity() / 4 || self.len == 0 {
             return;
         }
         let Some(generation) = self.highest_generation.checked_add(1) else {
@@ -961,5 +1071,70 @@ mod tests {
             "node slab failed to shrink after burst: peak={peak_cap}, now={}",
             w.nodes.capacity()
         );
+    }
+
+    #[test]
+    fn wheel_reclaims_empty_chunks_while_long_horizon_timer_stays_live() {
+        let mut w = HierarchicalWheel::new();
+        let origin = Instant::now();
+        // Pin one 72h timer in chunk 0.
+        let h_head = w.insert(origin + Duration::from_secs(72 * 3600), 999_001u64);
+        // Burst 20,000 short timers across ~79 chunks.
+        let mut burst_handles = Vec::with_capacity(20_000);
+        for i in 0..20_000u64 {
+            burst_handles.push(w.insert(origin + Duration::from_millis(10 + (i % 500)), i));
+        }
+        // Pin another 72h timer at the tail chunk so trailing pop alone cannot reclaim middle chunks.
+        let h_tail = w.insert(origin + Duration::from_secs(72 * 3600), 999_002u64);
+        let peak_cap = w.slab_capacity();
+        assert!(peak_cap >= 20_000);
+
+        // Drain all 20,000 short timers while both 72h timers stay resident (wheel is NOT empty!).
+        let mut out = Vec::new();
+        let mut fired = 0usize;
+        let drain_at = origin + Duration::from_secs(10);
+        while let Some(due) = w.next_due() {
+            if due > drain_at {
+                break;
+            }
+            out.clear();
+            fired += w.expire_due(drain_at, 1024, &mut out);
+        }
+        assert_eq!(fired, 20_000);
+        assert_eq!(w.len(), 2);
+        // Only the 2 chunks holding h_head and h_tail should remain allocated (<= 512 slots).
+        assert!(
+            w.slab_capacity() <= 512,
+            "sparse middle chunks were not reclaimed while live timers remained: peak={peak_cap}, now={}",
+            w.slab_capacity()
+        );
+        // All stale handles from the reclaimed chunks must safely return None.
+        for &h in burst_handles.iter().step_by(37) {
+            assert_eq!(w.remove(h), None);
+        }
+
+        // Re-burst 10,000 new timers (reusing reclaimed middle chunk slots) and verify
+        // generation monotonicity prevents stale handles from cancelling new timers.
+        let mut new_handles = Vec::with_capacity(10_000);
+        for i in 0..10_000u64 {
+            new_handles.push(w.insert(origin + Duration::from_secs(60 + (i % 60)), 500_000 + i));
+        }
+        for &h in burst_handles.iter().step_by(37) {
+            assert_eq!(w.remove(h), None);
+        }
+        assert_eq!(w.len(), 10_002);
+
+        // Both original 72h handles must still be intact and removable/expirable.
+        assert_eq!(w.remove(h_head), Some(999_001));
+        assert_eq!(w.remove(h_tail), Some(999_002));
+        assert_eq!(w.len(), 10_000);
+        // Clean up the remaining 10,000 timers.
+        let mut drained2 = 0usize;
+        while !w.is_empty() {
+            out.clear();
+            drained2 += w.expire_due(origin + Duration::from_secs(200), 1024, &mut out);
+        }
+        assert_eq!(drained2, 10_000);
+        assert_eq!(w.slab_capacity(), 0);
     }
 }

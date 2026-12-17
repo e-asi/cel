@@ -91,6 +91,7 @@ jobs:
           cargo test --locked -p cel-nested-vm --lib scoped_registry_tracks_ -- --test-threads=1 |& tee target/actor-perf-smoke/scoped-registry.log
           cargo test --locked -p cel-nested-vm --lib protocol_table_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/protocol-table.log
           cargo test --locked -p cel-timer --lib wheel_six_levels_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-6level.log
+          cargo test --locked -p cel-timer --lib wheel_reclaims_empty_chunks_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-sparse-reclaim.log
           cargo test --locked -p cel-distributed --lib rpc_pg_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/rpc-pg-sharded.log
           cargo test --locked -p cel-net --lib deadline_heap_compacts_ -- --test-threads=1 |& tee target/actor-perf-smoke/wire-client-heap.log
           cargo test --locked -p cel-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
