@@ -54,6 +54,25 @@ fn admit_metadata(name:&str,shape:Option<&ValueShape>,bytes:&mut usize)->Result<
 }
 /// A carrier that cannot be interpreted as a different shape merely
 /// because its native inline bytes have the same length.
+/// Precompute the portable wire digest for a validated heap-containing Actor
+/// shape without `Owned<T>` carriers. Returns `None` for non-heap or carrier
+/// shapes (which use scalar/tagged/freezing paths).
+pub fn precompute_portable_digest(shape:&ValueShape)->Option<[u8;16]>{
+ require_actor_shape(shape).ok()?;
+ if !shape.contains_heap()||owned_boundary::contains_carrier(shape){return None;}
+ let desc=value_wire::descriptor(shape).ok()?;
+ if owned_boundary::descriptor_has_carrier(&desc){return None;}
+ Some(value_wire::descriptor_digest(desc.as_bytes()))
+}
+/// Fast-path `encode_typed` using a precomputed portable wire digest.
+#[inline]
+pub fn encode_typed_with_digest(shape:&ValueShape,digest:Option<&[u8;16]>,value:&InlineValue)->Result<WireValue>{
+ if let Some(d)=digest{
+  return value_wire::encode_digested(shape,d,value).map(WireValue::Bytes)
+   .map_err(|e|error(format!("Actor portable encoding: {}",e.0)));
+ }
+ encode_typed(shape,value)
+}
 pub fn encode_typed(shape:&ValueShape,value:&InlineValue)->Result<WireValue>{
  require_actor_shape(shape)?;
  // An `Owned<T>` carrier contains no heap value, but its u64 is a

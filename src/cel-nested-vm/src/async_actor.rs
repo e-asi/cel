@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::time::Instant;
 use cel_code_lifetime::CodeImage;
 use cel_schema::Value as WireValue;
-use celc_actor::nested_contract::{ActorTypeContract,HandlerContract,decode_typed,encode_typed};
+use celc_actor::nested_contract::{ActorTypeContract,HandlerContract,decode_typed,encode_typed,encode_typed_with_digest,precompute_portable_digest};
 use celc_async_mir::owned::{OwnedPlan,OwnedProgram};
 use celc_mir::sum_layout::{Value,ValueShape};
 use crate::{Completed,Fault,actor::ActorStore,owned_async};
@@ -42,7 +42,7 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,send_leaves:Box<[Option<local_leaf::DirectSendLeaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,send_leaves:Box<[Option<local_leaf::DirectSendLeaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>,output_wire_digests:Box<[Option<[u8;16]>]>}
 impl Plan{
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
@@ -110,7 +110,8 @@ impl Plan{
    if leaves[idx].is_some()||send_leaves[idx].is_some(){return None;}
    handlers.get(&h.id).and_then(|exe|exe.direct_pure_acyclic_jit(h.arguments.len(),h.output.is_some()))
   }).collect();
-  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,send_leaves,pure_jits})
+  let output_wire_digests:Box<[Option<[u8;16]>]>=contract.handlers.iter().map(|h|h.output.as_ref().and_then(precompute_portable_digest)).collect();
+  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,send_leaves,pure_jits,output_wire_digests})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  #[inline]
@@ -130,6 +131,10 @@ impl Plan{
  #[inline]
  fn pure_jit(&self,id:u32)->Option<&owned_async::DirectPureJit>{
   self.handler_index(id).and_then(|index|self.pure_jits.get(index)?.as_ref())
+ }
+ #[inline]
+ fn output_wire_digest(&self,id:u32)->Option<&[u8;16]>{
+  self.handler_index(id).and_then(|index|self.output_wire_digests.get(index)?.as_ref())
  }
  pub(crate) fn require_shell_compatible(&self,next:&Self)->Result<(),Fault>{
   if self.contract.directory_hash!=next.contract.directory_hash
@@ -1008,7 +1013,7 @@ impl Actor{
   ->Option<Invocation>{
   let out_shape=self.plan.signature(handler)?.output.clone()?;
   let (val,stats)=self.try_inline_scalar_reply(handler,args,opts)?;
-  let wire=encode_typed(&out_shape,&val).ok()?;
+  let wire=encode_typed_with_digest(&out_shape,self.plan.output_wire_digest(handler),&val).ok()?;
   self.record_unreported_stats();
   let report=CallReport{
    stats,
@@ -1035,7 +1040,7 @@ impl Actor{
    SyncLocalOutcome::Completed(Ok(reply_opt))=>{
     let out_shape=self.plan.signature(handler).and_then(|s|s.output.as_ref());
     let wire=match (out_shape,reply_opt){
-     (Some(shape),Some(val))=>match encode_typed(shape,&val){
+     (Some(shape),Some(val))=>match encode_typed_with_digest(shape,self.plan.output_wire_digest(handler),&val){
       Ok(w)=>w,
       Err(e)=>return Ok(Some((Invocation::failed(invalid(e.0),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None}),true,false))),
      },

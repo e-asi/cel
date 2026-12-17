@@ -88,8 +88,8 @@ pub(super) fn data_progress(written:usize,partial:bool,control_count:usize)->(us
 fn control_ref()->Result<Reference,Error>{Reference::fresh().map_err(|_|Error::Limit)}
 struct PeerWriter{
  name:NodeName,
- receiver:Receiver<Write>,
  controls:Receiver<health::Control>,
+ drain_buf:VecDeque<Write>,
  jobs:[VecDeque<Write>;2],
  pending_control:Option<health::Control>,
  reply_burst:usize,
@@ -99,9 +99,10 @@ struct PeerWriter{
 }
 enum StepOutcome{MadeProgress,Idle(Instant)}
 impl PeerWriter{
- fn new(name:NodeName,receiver:Receiver<Write>,controls:Receiver<health::Control>)->Self{
+ fn new(name:NodeName,controls:Receiver<health::Control>)->Self{
   Self{
-   name,receiver,controls,
+   name,controls,
+   drain_buf:VecDeque::with_capacity(64),
    jobs:[VecDeque::new(),VecDeque::new()],
    pending_control:None,reply_burst:0,
    receipt:crate::transport::receipt::Receipt::new(),
@@ -114,16 +115,17 @@ impl PeerWriter{
    expire(shared,&self.name);
    self.next_expiry=None;
   }
-  for _ in 0..CAPACITY+64{
-   match self.receiver.try_recv(){
-    Ok(job)=>{
-     if job.reference.is_some(){self.next_expiry=None;}
-     self.jobs[usize::from(job.reference.is_none())].push_back(job);
-    }
-    Err(_)=>break,
+  let(lease,live)={
+   let mut state=lock(&peer.state);
+   if !state.write_queue.is_empty(){
+    std::mem::swap(&mut self.drain_buf,&mut state.write_queue);
    }
+   (Arc::clone(&state.lease),state.health.down.is_none()&&state.lease.is_open())
+  };
+  for job in self.drain_buf.drain(..){
+   if job.reference.is_some(){self.next_expiry=None;}
+   self.jobs[usize::from(job.reference.is_none())].push_back(job);
   }
-  let(lease,live)={let state=lock(&peer.state);(Arc::clone(&state.lease),state.health.down.is_none()&&state.lease.is_open())};
   let session=lease.connection_id();
   for lane in &mut self.jobs{
    while lane.front().is_some_and(|job|job.session!=session||job.alive.as_ref().is_some_and(|alive|!alive.load(Ordering::Acquire))){
@@ -220,7 +222,15 @@ impl PeerWriter{
   if shared.closed.load(Ordering::Acquire)||state.lease.connection_id()!=session||state.health.down.is_some()||state.credit.needs_announce()||state.responses.needs_announce()||monitor::has_work(shared,&self.name,session){
    return StepOutcome::MadeProgress;
   }
-  if let Ok(job)=self.receiver.try_recv(){self.jobs[usize::from(job.reference.is_none())].push_back(job);return StepOutcome::MadeProgress;}
+  if !state.write_queue.is_empty(){
+   std::mem::swap(&mut self.drain_buf,&mut state.write_queue);
+   drop(state);
+   for job in self.drain_buf.drain(..){
+    if job.reference.is_some(){self.next_expiry=None;}
+    self.jobs[usize::from(job.reference.is_none())].push_back(job);
+   }
+   return StepOutcome::MadeProgress;
+  }
   if self.pending_control.is_none(){if let Ok(command)=self.controls.try_recv(){self.pending_control=Some(command);return StepOutcome::MadeProgress;}}
   if [0,1].into_iter().any(|index|self.jobs[index].front().is_some_and(|job|{
    let credit=if index==1{&state.responses}else{&state.credit};let available=credit.available();
@@ -236,15 +246,18 @@ impl PeerWriter{
  }
  fn drain_on_close(self,shared:&Shared){
   for lane in self.jobs{for job in lane{failed_write(shared,&self.name,job,Error::NotSent);}}
-  for job in self.receiver.try_iter(){failed_write(shared,&self.name,job,Error::NotSent);}
+  let remaining=if let Some(peer)=shared.peers.get(&self.name){
+   std::mem::take(&mut lock(&peer.state).write_queue)
+  }else{VecDeque::new()};
+  for job in remaining{failed_write(shared,&self.name,job,Error::NotSent);}
  }
 }
 pub(super) fn writer_shard_loop(
  shared:Arc<Shared>,
- group:Vec<(NodeName,Receiver<Write>,Receiver<health::Control>)>,
+ group:Vec<(NodeName,Receiver<health::Control>)>,
  wake:Arc<WriterShardWake>,
 ){
- let mut writers:Vec<PeerWriter>=group.into_iter().map(|(n,r,c)|PeerWriter::new(n,r,c)).collect();
+ let mut writers:Vec<PeerWriter>=group.into_iter().map(|(n,c)|PeerWriter::new(n,c)).collect();
  while !shared.closed.load(Ordering::Acquire){
   let epoch=wake.epoch.load(Ordering::Acquire);
   let mut any_progress=false;
@@ -261,8 +274,10 @@ pub(super) fn writer_shard_loop(
   {
    let guard=lock(&wake.mu);
    if wake.epoch.load(Ordering::Acquire)==epoch&&!shared.closed.load(Ordering::Acquire){
-    let wait=earliest.map_or(Duration::from_millis(100),|at|at.saturating_duration_since(Instant::now())).max(Duration::from_millis(1));
-    let _=wake.cv.wait_timeout(guard,wait).unwrap_or_else(|e|e.into_inner());
+    let wait=earliest.map_or(Duration::from_millis(100),|at|at.saturating_duration_since(Instant::now()));
+    if !wait.is_zero(){
+     let _=wake.cv.wait_timeout(guard,wait).unwrap_or_else(|e|e.into_inner());
+    }
    }
   }
   for pw in &writers{

@@ -76,7 +76,7 @@ struct Waiting{peer:NodeName,session:u64,packet:Packet,at:Instant,alive:Arc<comp
 struct QueueSlot{used:Arc<AtomicUsize>}
 impl Drop for QueueSlot{fn drop(&mut self){self.used.fetch_sub(1,Ordering::AcqRel);}}
 struct Write{session:u64,reference:Option<Reference>,message:Message,alive:Option<Arc<completion::Cell<Completion>>>,ack:Option<completion::Sender<Result<(),Error>>>,_bytes:Bytes,_slot:Option<QueueSlot>,_order:QueueSlot,_credit:Option<ReceiveCredit>,queued_at:crate::perf::Marker}
-struct PeerState{lease:Arc<PeerLease>,health:health::Health,credit:credit::Credit,responses:credit::Credit,down_published:bool,attempts:u64,reconnects:u64,retry_at:Option<Instant>,retry_error:Option<&'static str>,batch_until:Option<Instant>,writer_parked:bool,initial_credit_sent:bool}
+struct PeerState{lease:Arc<PeerLease>,health:health::Health,credit:credit::Credit,responses:credit::Credit,down_published:bool,attempts:u64,reconnects:u64,retry_at:Option<Instant>,retry_error:Option<&'static str>,batch_until:Option<Instant>,writer_parked:bool,initial_credit_sent:bool,write_queue:VecDeque<Write>}
 struct WriterShardWake{mu:Mutex<()>,cv:Condvar,epoch:AtomicU64}
 impl WriterShardWake{
  fn new()->Self{Self{mu:Mutex::new(()),cv:Condvar::new(),epoch:AtomicU64::new(0)}}
@@ -88,7 +88,7 @@ impl WriterWake{
  #[inline] fn notify_all(&self){self.0.notify();}
  #[inline] fn notify_one(&self){self.0.notify();}
 }
-struct Peer{state:Mutex<PeerState>,changed:WriterWake,sender:SyncSender<Write>,controls:SyncSender<health::Control>,queued:Arc<AtomicUsize>,writes:Arc<AtomicUsize>,active:Arc<AtomicUsize>,reactor:usize,ingress:usize}
+struct Peer{state:Mutex<PeerState>,changed:WriterWake,controls:SyncSender<health::Control>,queued:Arc<AtomicUsize>,writes:Arc<AtomicUsize>,active:Arc<AtomicUsize>,reactor:usize,ingress:usize}
 struct Export{binding:Binding,handlers:BTreeSet<u32>,owner:Option<u64>,wake:Option<CompletionWaker>}
 pub struct ExportSpec{pub name:String,pub actor_type:u128,pub version:u32,pub directory:[u8;32],pub handlers:BTreeSet<u32>}
 struct EventLog{queue:VecDeque<NodeEvent>,dropped:u64}
@@ -403,16 +403,16 @@ impl Endpoint{
    inbox::channel(incoming_capacity(&credit,peers))
   }).unzip();
   let writer_wakes:Vec<Arc<WriterShardWake>>=(0..owners).map(|_|Arc::new(WriterShardWake::new())).collect();
-  let mut writer_groups:Vec<Vec<(NodeName,Receiver<Write>,Receiver<health::Control>)>>=(0..owners).map(|_|Vec::new()).collect();
+  let mut writer_groups:Vec<Vec<(NodeName,Receiver<health::Control>)>>=(0..owners).map(|_|Vec::new()).collect();
   let mut peers=BTreeMap::new();let mut journal=EventLog{queue:VecDeque::new(),dropped:0};
   for (index,lease) in leases.into_iter().enumerate(){
    validate_lease(&local,&liveness,&lease)?;let name=lease.info().peer.name.clone();if peers.contains_key(&name){return Err(Error::Protocol);}
    lease.enable_actor_stream().map_err(|_|Error::Protocol)?;
    let reactor=index%owners;lease.adopt_reactor(&reactor_handles[reactor]).map_err(|_|Error::Protocol)?;
-   journal.push(up_event(&lease));let (sender,writer)=mpsc::sync_channel(CAPACITY+64);let (controls,control_reader)=mpsc::sync_channel(8);
+   journal.push(up_event(&lease));let (controls,control_reader)=mpsc::sync_channel(8);
    let ingress=if sharded{reactor}else{0};
-   peers.insert(name.clone(),Peer{state:Mutex::new(PeerState{lease:Arc::new(lease),health:health::Health::new(liveness.interval),credit:credit::Credit::new(&credit),responses:credit::Credit::new(&credit),down_published:false,attempts:0,reconnects:0,retry_at:None,retry_error:None,batch_until:None,writer_parked:false,initial_credit_sent:false}),changed:WriterWake(Arc::clone(&writer_wakes[reactor])),sender,controls,queued:Arc::new(AtomicUsize::new(0)),writes:Arc::new(AtomicUsize::new(0)),active:Arc::new(AtomicUsize::new(0)),reactor,ingress});
-   writer_groups[reactor].push((name,writer,control_reader));
+   peers.insert(name.clone(),Peer{state:Mutex::new(PeerState{lease:Arc::new(lease),health:health::Health::new(liveness.interval),credit:credit::Credit::new(&credit),responses:credit::Credit::new(&credit),down_published:false,attempts:0,reconnects:0,retry_at:None,retry_error:None,batch_until:None,writer_parked:false,initial_credit_sent:false,write_queue:VecDeque::with_capacity(64)}),changed:WriterWake(Arc::clone(&writer_wakes[reactor])),controls,queued:Arc::new(AtomicUsize::new(0)),writes:Arc::new(AtomicUsize::new(0)),active:Arc::new(AtomicUsize::new(0)),reactor,ingress});
+   writer_groups[reactor].push((name,control_reader));
   }
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
@@ -667,16 +667,15 @@ if state.lease.connection_id()!=session{return Err(Error::StaleBinding);}
  if pipelined{state.batch_until=Some(Instant::now()+Duration::from_millis(2));}
  let batch_mode=state.batch_until.is_some_and(|until|Instant::now()<until);
  let job=if peer.writes.load(Ordering::Acquire)==1&&!batch_mode{match io::try_direct(shared,name,&mut state,job){Ok(done)=>{shared.direct.fetch_add(1,Ordering::Relaxed);drop(state);if let Some(done)=done{done.complete();}return Ok(());},Err(job)=>job}}else{job};
- let result=peer.sender.try_send(job);
- if result.is_ok(){
-  shared.queued.fetch_add(1,Ordering::Relaxed);
-  // The producer checks this same queue under the peer lock before
-  // parking. One notification covers all submissions before it wakes.
-  if state.writer_parked{state.writer_parked=false;peer.changed.notify_one();}
- }
+ state.write_queue.push_back(job);
+ shared.queued.fetch_add(1,Ordering::Relaxed);
+ // The producer checks this same queue under the peer lock before
+ // parking. One notification covers all submissions before it wakes.
+ let wake_writer=state.writer_parked;
+ if wake_writer{state.writer_parked=false;}
  drop(state);
- // Dropping a rejected reply releases custody and may lock peer.state.
- result.map_err(|error|{let(error,mut job)=match error{TrySendError::Full(job)=>(Error::Full,job),TrySendError::Disconnected(job)=>(Error::Closed,job)};*payload=std::mem::take(&mut job.message.payload);error})
+ if wake_writer{peer.changed.notify_one();}
+ Ok(())
 }
 fn finish(waiting:Waiting,result:Result<Answer,Error>,credit:Option<CreditCustody>){
  // Retire the outstanding-call count before waking its caller; a serial

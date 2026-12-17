@@ -245,7 +245,61 @@ fn write_sequence(child:&ValueShape,values:&[Value],out:&mut impl ValueOutput,bu
 /// holding a self-describing portable value tree. Ordinary values take the
 /// unchanged path and pay only one substring check on a string we already
 /// had to build.
+const fn const_descriptor_digest(descriptor:&[u8])->[u8;16]{
+ let mut a=0xcbf29ce484222325u64;let mut b=0x84222325cbf29ce4u64;
+ let mut i=0;
+ while i<descriptor.len(){
+  let byte=descriptor[i] as u64;
+  a=(a^byte).wrapping_mul(0x100000001b3);
+  b=(b^byte).wrapping_mul(0x100000001b3);
+  i+=1;
+ }
+ let ab=a.to_le_bytes();let bb=b.to_le_bytes();
+ [ab[0],ab[1],ab[2],ab[3],ab[4],ab[5],ab[6],ab[7],bb[0],bb[1],bb[2],bb[3],bb[4],bb[5],bb[6],bb[7]]
+}
+#[inline]
+fn fast_static_digest(shape:&ValueShape)->Option<[u8;16]>{
+ if max_descriptor_bytes()<64{return None;}
+ const D_BIN:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Binary");
+ const D_STR:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:String");
+ const D_TXT:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:InlineString240");
+ const D_RES_U64_STR:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Result<u64,String>");
+ const D_RES_I64_STR:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Result<i64,String>");
+ const D_RES_BOOL_STR:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Result<bool,String>");
+ const D_RES_U64_TXT:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Result<u64,InlineString240>");
+ const D_RES_I64_TXT:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Result<i64,InlineString240>");
+ const D_OPT_U64:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Option<u64>");
+ const D_OPT_I64:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Option<i64>");
+ const D_OPT_BOOL:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Option<bool>");
+ const D_OPT_BIN:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Option<Binary>");
+ const D_OPT_STR:[u8;16]=const_descriptor_digest(b"CEL-VALUE-TYPE-v1:Option<String>");
+ match shape{
+  ValueShape::Binary=>Some(D_BIN),
+  ValueShape::HeapText=>Some(D_STR),
+  ValueShape::Text=>Some(D_TXT),
+  ValueShape::Result(ok,err)=>match (ok.as_ref(),err.as_ref()){
+   (ValueShape::U64,ValueShape::HeapText)=>Some(D_RES_U64_STR),
+   (ValueShape::I64,ValueShape::HeapText)=>Some(D_RES_I64_STR),
+   (ValueShape::Bool,ValueShape::HeapText)=>Some(D_RES_BOOL_STR),
+   (ValueShape::U64,ValueShape::Text)=>Some(D_RES_U64_TXT),
+   (ValueShape::I64,ValueShape::Text)=>Some(D_RES_I64_TXT),
+   _=>None,
+  },
+  ValueShape::Option(inner)=>match inner.as_ref(){
+   ValueShape::U64=>Some(D_OPT_U64),
+   ValueShape::I64=>Some(D_OPT_I64),
+   ValueShape::Bool=>Some(D_OPT_BOOL),
+   ValueShape::Binary=>Some(D_OPT_BIN),
+   ValueShape::HeapText=>Some(D_OPT_STR),
+   _=>None,
+  },
+  _=>None,
+ }
+}
 pub fn encode(shape:&ValueShape,value:&Value)->Result<Vec<u8>>{
+ if let Some(digest)=fast_static_digest(shape){
+  return encode_digested(shape,&digest,value);
+ }
  let descriptor=descriptor(shape)?;
  if owned_boundary::descriptor_has_carrier(&descriptor){
   let (wire_shape,wire_value)=owned_boundary::freeze(shape,value).map_err(Error)?;
@@ -272,6 +326,117 @@ pub fn descriptor_digest(descriptor:&[u8])->[u8;16]{
  digest
 }
 pub fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<Vec<u8>>{
+ // Fast-path common portable shapes with exact single-allocation encoding.
+ match (shape,value){
+  (ValueShape::Result(ok,_),Value::Ok(inner))=>{
+   match (ok.as_ref(),inner.as_ref()){
+    (ValueShape::U64,Value::U64(n))=>{
+     let mut out=Vec::with_capacity(37);
+     out.extend_from_slice(MAGIC2);
+     out.extend_from_slice(&9u32.to_le_bytes());
+     out.extend_from_slice(digest);
+     out.push(0);
+     out.extend_from_slice(&n.to_le_bytes());
+     return Ok(out);
+    }
+    (ValueShape::I64,Value::I64(n))=>{
+     let mut out=Vec::with_capacity(37);
+     out.extend_from_slice(MAGIC2);
+     out.extend_from_slice(&9u32.to_le_bytes());
+     out.extend_from_slice(digest);
+     out.push(0);
+     out.extend_from_slice(&n.to_le_bytes());
+     return Ok(out);
+    }
+    (ValueShape::Bool,Value::Bool(b))=>{
+     let mut out=Vec::with_capacity(30);
+     out.extend_from_slice(MAGIC2);
+     out.extend_from_slice(&2u32.to_le_bytes());
+     out.extend_from_slice(digest);
+     out.push(0);
+     out.push(u8::from(*b));
+     return Ok(out);
+    }
+    _=>{}
+   }
+  }
+  (ValueShape::Option(_),Value::None)=>{
+   let mut out=Vec::with_capacity(29);
+   out.extend_from_slice(MAGIC2);
+   out.extend_from_slice(&1u32.to_le_bytes());
+   out.extend_from_slice(digest);
+   out.push(0);
+   return Ok(out);
+  }
+  (ValueShape::Option(inner_shape),Value::Some(inner))=>{
+   match (inner_shape.as_ref(),inner.as_ref()){
+    (ValueShape::U64,Value::U64(n))=>{
+     let mut out=Vec::with_capacity(37);
+     out.extend_from_slice(MAGIC2);
+     out.extend_from_slice(&9u32.to_le_bytes());
+     out.extend_from_slice(digest);
+     out.push(1);
+     out.extend_from_slice(&n.to_le_bytes());
+     return Ok(out);
+    }
+    (ValueShape::I64,Value::I64(n))=>{
+     let mut out=Vec::with_capacity(37);
+     out.extend_from_slice(MAGIC2);
+     out.extend_from_slice(&9u32.to_le_bytes());
+     out.extend_from_slice(digest);
+     out.push(1);
+     out.extend_from_slice(&n.to_le_bytes());
+     return Ok(out);
+    }
+    (ValueShape::Bool,Value::Bool(b))=>{
+     let mut out=Vec::with_capacity(30);
+     out.extend_from_slice(MAGIC2);
+     out.extend_from_slice(&2u32.to_le_bytes());
+     out.extend_from_slice(digest);
+     out.push(1);
+     out.push(u8::from(*b));
+     return Ok(out);
+    }
+    _=>{}
+   }
+  }
+  (ValueShape::Binary,Value::Bytes(bytes))=>{
+   if bytes.len()<=max_heap_bytes(){
+    if let Some(total)=bytes.len().checked_add(32){
+     if total<=max_wire_bytes(){
+      if let (Ok(payload_len),Ok(blen))=(u32::try_from(bytes.len()+4),u32::try_from(bytes.len())){
+       let mut out=Vec::with_capacity(total);
+       out.extend_from_slice(MAGIC2);
+       out.extend_from_slice(&payload_len.to_le_bytes());
+       out.extend_from_slice(digest);
+       out.extend_from_slice(&blen.to_le_bytes());
+       out.extend_from_slice(bytes);
+       return Ok(out);
+      }
+     }
+    }
+   }
+  }
+  (ValueShape::Text|ValueShape::HeapText,Value::Text(text))=>{
+   let limit=if *shape==ValueShape::Text{MAX_TEXT_BYTES}else{max_heap_bytes()};
+   if text.len()<=limit{
+    if let Some(total)=text.len().checked_add(32){
+     if total<=max_wire_bytes(){
+      if let (Ok(payload_len),Ok(tlen))=(u32::try_from(text.len()+4),u32::try_from(text.len())){
+       let mut out=Vec::with_capacity(total);
+       out.extend_from_slice(MAGIC2);
+       out.extend_from_slice(&payload_len.to_le_bytes());
+       out.extend_from_slice(digest);
+       out.extend_from_slice(&tlen.to_le_bytes());
+       out.extend_from_slice(text.as_bytes());
+       return Ok(out);
+      }
+     }
+    }
+   }
+  }
+  _=>{}
+ }
  let mut out=Output::new(max_wire_bytes());
  out.put(MAGIC2)?;out.number(0)?;out.put(digest)?;
  let payload=out.bytes.len();
@@ -495,6 +660,9 @@ fn payload_input<'a>(expected:&[u8;16],bytes:&'a [u8])->Result<Input<'a>>{
 /// memory is restored: a decoded Vec starts with capacity equal to its length.
 /// Frozen carriers are thawed into fresh local handles on this side.
 pub fn decode(shape:&ValueShape,bytes:&[u8])->Result<Value>{
+ if let Some(digest)=fast_static_digest(shape){
+  return decode_digested(shape,&digest,bytes);
+ }
  let descriptor=descriptor(shape)?;
  if owned_boundary::descriptor_has_carrier(&descriptor){
   if legacy_encoding(&descriptor,bytes){
