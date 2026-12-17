@@ -408,3 +408,45 @@ pub(super) extern "C" fn jit_heap_rewind(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_len_preserves_general_inline_owned_meta_and_rezeroes_pure_prefix() {
+        let mut cells = Cells::empty();
+        cells.inline_data.reserve_exact(16);
+        cells.meta.reserve_exact(16);
+
+        // Simulate a pooled context whose spare capacity contains stale META_INLINE_OWNED (1)
+        // bytes from a prior invocation, then cleared (`len == 0`).
+        unsafe {
+            std::ptr::write_bytes(cells.meta.as_mut_ptr(), META_INLINE_OWNED, 16);
+            // Pretend JIT initialized 4 pure-prefix slots (0..4) without writing meta,
+            // and 2 general inline slots (4..6) with slot 4 = META_INLINE_OWNED, slot 5 = META_INLINE_HEAP.
+            cells.meta.as_mut_ptr().add(4).write(META_INLINE_OWNED);
+            cells.meta.as_mut_ptr().add(5).write(META_INLINE_HEAP);
+        }
+        cells.sync_len(6, 4);
+        assert_eq!(cells.inline_data.len(), 6);
+        assert_eq!(cells.meta.len(), 6);
+        assert_eq!(&cells.meta[..4], &[META_INLINE_HEAP; 4]);
+        assert_eq!(cells.meta[4], META_INLINE_OWNED);
+        assert_eq!(cells.meta[5], META_INLINE_HEAP);
+    }
+
+    #[test]
+    fn sync_len_does_not_overwrite_owned_meta_when_pure_prefix_is_zero() {
+        let mut cells = Cells::empty();
+        cells.inline_data.reserve_exact(8);
+        cells.meta.reserve_exact(8);
+        unsafe {
+            cells.meta.as_mut_ptr().add(0).write(META_INLINE_OWNED);
+            cells.meta.as_mut_ptr().add(1).write(META_INLINE_OWNED);
+            cells.meta.as_mut_ptr().add(2).write(META_INLINE_HEAP);
+        }
+        cells.sync_len(3, 0);
+        assert_eq!(&cells.meta[..3], &[META_INLINE_OWNED, META_INLINE_OWNED, META_INLINE_HEAP]);
+    }
+}

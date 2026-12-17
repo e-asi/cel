@@ -1018,18 +1018,21 @@ impl Overlay {
     }
 
     fn from_delta(base_entries: u32, head: &DeltaNode) -> Self {
-        let mut chain: [Option<&DeltaNode>; DELTA_CAP] = [None; DELTA_CAP];
+        let mut stack_chain: [Option<&DeltaNode>; DELTA_CAP] = [None; DELTA_CAP];
+        let mut overflow_chain: Vec<&DeltaNode> = Vec::new();
         let mut count = 0usize;
         let mut cur: Option<&DeltaNode> = Some(head);
         while let Some(d) = cur {
-            debug_assert!(count < DELTA_CAP);
-            chain[count] = Some(d);
+            if count < DELTA_CAP {
+                stack_chain[count] = Some(d);
+            } else {
+                overflow_chain.push(d);
+            }
             count += 1;
             cur = d.prev.as_deref();
         }
         let mut ov = Self::new();
-        for d in chain[..count].iter().rev() {
-            let d = d.unwrap();
+        let mut apply = |d: &DeltaNode| {
             if d.pos < base_entries {
                 ov.put_overwrite(d.pos, Some(d.entry.clone()));
             } else {
@@ -1042,6 +1045,13 @@ impl Overlay {
                     ov.insert_added_index(d.key_hash, added_idx as u32);
                 }
             }
+        };
+        for d in overflow_chain.iter().rev() {
+            apply(d);
+        }
+        let stack_len = count.min(DELTA_CAP);
+        for d in stack_chain[..stack_len].iter().rev() {
+            apply(d.unwrap());
         }
         ov
     }
@@ -3182,5 +3192,76 @@ mod tests {
         assert_eq!(base.get_text("b_10"), Some(&Value::U64(10)));
         assert_eq!(snap_before.len(), snap_expected.len());
         assert!(snap_before.iter().eq(snap_expected.iter()));
+    }
+
+    #[test]
+    fn persistent_overlay_base_with_holes_and_randomized_differential() {
+        let mut base = OrderedMap::default();
+        let mut expected: Vec<(Value, Value)> = Vec::new();
+        for i in 0..300u64 {
+            let k = Value::Text(format!("k_{i}").into());
+            let v = Value::U64(i);
+            base.put(k.clone(), v.clone());
+            expected.push((k, v));
+        }
+        for i in (0..300u64).step_by(3) {
+            let k = Value::Text(format!("k_{i}").into());
+            assert_eq!(base.remove(&k), Some(Value::U64(i)));
+            expected.retain(|(ek, _)| ek != &k);
+        }
+        let base_snap = base.clone();
+        let base_expected = expected.clone();
+        let mut cur = base.clone();
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_rand = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut snapshots: Vec<(OrderedMap, Vec<(Value, Value)>)> = Vec::new();
+        for step in 0..2_500usize {
+            let r = next_rand() % 100;
+            let key_id = next_rand() % 450;
+            let k = Value::Text(format!("k_{key_id}").into());
+            if r < 60 {
+                let v = Value::U64(10_000 + step as u64);
+                let old = cur.put_returning_old(k.clone(), v.clone());
+                let exp_old = if let Some(pos) = expected.iter().position(|(ek, _)| ek == &k) {
+                    let prev = expected[pos].1.clone();
+                    expected[pos].1 = v;
+                    Some(prev)
+                } else {
+                    expected.push((k, v));
+                    None
+                };
+                assert_eq!(old, exp_old);
+            } else {
+                let removed = cur.remove(&k);
+                let exp_rem = expected
+                    .iter()
+                    .position(|(ek, _)| ek == &k)
+                    .map(|pos| expected.remove(pos).1);
+                assert_eq!(removed, exp_rem);
+            }
+            assert_eq!(cur.len(), expected.len());
+            if step % 200 == 0 {
+                assert!(cur.iter().eq(expected.iter()));
+                for (ord, (ek, ev)) in expected.iter().enumerate() {
+                    if ord % 13 == 0 {
+                        assert_eq!(cur.at(ord), Some(&(ek.clone(), ev.clone())));
+                        assert_eq!(cur.get(ek), Some(ev));
+                    }
+                }
+                if snapshots.len() < 8 {
+                    snapshots.push((cur.clone(), expected.clone()));
+                }
+            }
+        }
+        assert!(base_snap.iter().eq(base_expected.iter()));
+        for (snap, exp) in snapshots {
+            assert_eq!(snap.len(), exp.len());
+            assert!(snap.iter().eq(exp.iter()));
+        }
     }
 }

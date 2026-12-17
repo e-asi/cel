@@ -13,9 +13,15 @@ const baseLanguages = ['rust', 'erlang', 'cel', 'cpp'];
 const ex = name => name + (process.platform === 'win32' ? '.exe' : '');
 const cpp = process.env.CXX || 'clang++';
 const goExe = process.env.GO || 'go';
+let warnedMissingGo = false;
 function hasGo() {
     const probe = spawnSync(goExe, ['version'], { encoding: 'utf8', windowsHide: true });
-    return !probe.error && probe.status === 0;
+    const ok = !probe.error && probe.status === 0;
+    if (!ok && !warnedMissingGo) {
+        warnedMissingGo = true;
+        console.warn(`[WARN] Go toolchain not found (${goExe}); skipping Go fifth-language benchmark.`);
+    }
+    return ok;
 }
 
 function run(executable, args, cwd = root, timeout = 180_000, extraEnv = null) {
@@ -131,7 +137,7 @@ function build(output, needsMicro, withNative, withGo) {
     const workers = { rust, cel, cpp: native, cli };
     if (withGo) {
         const goBin = path.join(output, ex('go-worker'));
-        run(goExe, ['build', '-o', goBin, path.join(__dirname, 'worker.go')]);
+        run(goExe, ['build', '-trimpath', '-o', goBin, path.join(__dirname, 'worker.go')]);
         workers.go = goBin;
     }
     if (needsMicro && withNative) {

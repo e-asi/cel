@@ -88,6 +88,7 @@ jobs:
           cargo test --locked -p cel-table --lib zset_concurrent_add_remove_ -- --test-threads=1 |& tee target/actor-perf-smoke/zset-concurrent.log
           cargo test --locked -p cel-table --lib ets_set_select_page_dual_ -- --test-threads=1 |& tee target/actor-perf-smoke/ets-dual-select.log
           cargo test --locked -p cel-nested-vm --lib direct_ref_box_ -- --test-threads=1 |& tee target/actor-perf-smoke/direct-ref-box.log
+          cargo test --locked -p cel-nested-vm --lib cranelift_jit::heap_cells:: -- --test-threads=1 |& tee target/actor-perf-smoke/jit-heap-cells.log
           cargo test --locked -p cel-nested-vm --lib scoped_registry_tracks_ -- --test-threads=1 |& tee target/actor-perf-smoke/scoped-registry.log
           cargo test --locked -p cel-nested-vm --lib protocol_table_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/protocol-table.log
           cargo test --locked -p cel-timer --lib wheel_six_levels_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-6level.log

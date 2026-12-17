@@ -467,21 +467,22 @@ fn runtime_binary_clone_slices_and_large_append_do_not_alias() {
             assert(len(copy) == 5 andalso copy[4] == 50);
             assert(len(sub) == 3 andalso sub[0] == 20 andalso sub[2] == 99);
 
-            // 64 KiB 大 Binary clone 后双向分块追加隔离
+            // 64 KiB 大 Binary clone 后双向分块追加隔离（16384 * 4 = 65536 bytes）
             big = <<>>;
             i: u64 = 0;
-            while i < 1024 {
+            while i < 16384 {
                 binary:push(big, 65);
                 binary:push(big, 66);
                 binary:push(big, 67);
                 binary:push(big, 68);
                 i += 1;
             }
+            assert(len(big) == 65536);
             big_copy = clone(big);
             binary:push(big, 1);
             binary:push(big_copy, 2);
-            assert(len(big) == 4097 andalso big[4096] == 1);
-            assert(len(big_copy) == 4097 andalso big_copy[4096] == 2);
+            assert(len(big) == 65537 andalso big[65536] == 1);
+            assert(len(big_copy) == 65537 andalso big_copy[65536] == 2);
             return Ok(1);
         }
         "#,
