@@ -16,19 +16,17 @@ import (
 )
 
 func readRSSBytes() uint64 {
-	data, err := os.ReadFile("/proc/self/statm")
-	if err != nil {
-		return 0
+	if data, err := os.ReadFile("/proc/self/statm"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 2 {
+			if pages, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				return pages * uint64(os.Getpagesize())
+			}
+		}
 	}
-	fields := strings.Fields(string(data))
-	if len(fields) < 2 {
-		return 0
-	}
-	pages, err := strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
-		return 0
-	}
-	return pages * uint64(os.Getpagesize())
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.Sys
 }
 
 func percentileNs(sorted []uint64, num, den int) uint64 {
@@ -148,6 +146,49 @@ func benchActorMassExitReap(quick bool, workers int) {
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 	emitJSONL("actor_mass_exit_reap_no_pg", workers, uint64(count), elapsedMs,
 		percentileNs(samples, 50, 100), percentileNs(samples, 99, 100), readRSSBytes(), nil, nil)
+
+	// With process-group (pg) registration & O(groups_joined) retire on exit.
+	const pgGroups = 64
+	var pgMu sync.Mutex
+	groups := make([]map[int]struct{}, pgGroups)
+	for g := 0; g < pgGroups; g++ {
+		groups[g] = make(map[int]struct{}, count/pgGroups+1)
+	}
+	memberGroup := make([]int, count)
+	stopsPG := make([]chan struct{}, count)
+	var wgPG sync.WaitGroup
+	wgPG.Add(count)
+	for i := 0; i < count; i++ {
+		g := i % pgGroups
+		memberGroup[i] = g
+		groups[g][i] = struct{}{}
+		ch := make(chan struct{})
+		stopsPG[i] = ch
+		go func(id int, c chan struct{}) {
+			defer func() {
+				pgMu.Lock()
+				delete(groups[memberGroup[id]], id)
+				pgMu.Unlock()
+				wgPG.Done()
+			}()
+			<-c
+		}(i, ch)
+	}
+	samplesPG := make([]uint64, 0, count/64+1)
+	startPG := time.Now()
+	for i := 0; i < count; i += 64 {
+		end := min(i+64, count)
+		cStart := time.Now()
+		for j := i; j < end; j++ {
+			close(stopsPG[j])
+		}
+		samplesPG = append(samplesPG, uint64(time.Since(cStart).Nanoseconds())/uint64(end-i))
+	}
+	wgPG.Wait()
+	elapsedPGMs := float64(time.Since(startPG).Nanoseconds()) / 1e6
+	sort.Slice(samplesPG, func(i, j int) bool { return samplesPG[i] < samplesPG[j] })
+	emitJSONL("actor_mass_exit_reap_with_pg", workers, uint64(count), elapsedPGMs,
+		percentileNs(samplesPG, 50, 100), percentileNs(samplesPG, 99, 100), readRSSBytes(), nil, nil)
 }
 
 func benchActorIdleReclaimRSS(quick bool, workers int) {
