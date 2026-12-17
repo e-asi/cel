@@ -350,6 +350,7 @@ function main() {
     csv(path.join(config.output, 'samples.csv'), rows);
     const summary = summarize(rows);
     csv(path.join(config.output, 'summary.csv'), summary);
+    fs.writeFileSync(path.join(config.output, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
     const comparison = pivot(summary, Boolean(workers.cel_native), goAvailable);
     csv(path.join(config.output, 'comparison.csv'), comparison);
     if (config.baseline) {

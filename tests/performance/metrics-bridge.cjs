@@ -69,7 +69,7 @@ function collectMetrics(outputDir, manifest = {}) {
             const base = entry.replace(/\.(jsonl|ndjson|stdout)$/, '');
             for (const row of parseJsonLines(fullPath)) {
                 const suite = row.suite || base.split('-')[0] || 'other';
-                const caseName = row.case || row.name || row.benchmark || row.mode;
+                const caseName = row.case || row.scenario || row.name || row.benchmark || row.mode;
                 if (!caseName) continue;
                 if (row.ok === false || row.verified === false || (typeof row.errors === 'number' && row.errors > 0)) {
                     if (Array.isArray(manifest.failed)) {
@@ -77,19 +77,23 @@ function collectMetrics(outputDir, manifest = {}) {
                     }
                     continue;
                 }
+                const backendPrefix = row.scenario && row.backend ? `${row.backend}/` : '';
+                const labelPrefix = row.scenario && row.backend ? `${row.backend}:` : '';
                 for (const [field, unit] of [
                     ['ops_per_sec', 'ops/s'],
                     ['msgs_per_sec', 'msgs/s'],
                     ['rps', 'req/s'],
+                    ['mops', 'Mops/s'],
+                    ['rss_reclaim_ratio', 'ratio'],
                 ]) {
                     if (typeof row[field] === 'number' && Number.isFinite(row[field])) {
-                        const key = `${suite}/${caseName}/${field}`;
+                        const key = `${suite}/${backendPrefix}${caseName}/${field}`;
                         metrics[key] = {
                             value: row[field],
                             unit,
                             higher_is_better: true,
                             suite,
-                            label: `${caseName} (${unit})`,
+                            label: `${labelPrefix}${caseName} (${unit})`,
                             backend: row.backend || null,
                         };
                     }
@@ -98,23 +102,28 @@ function collectMetrics(outputDir, manifest = {}) {
                     ['p50_us', 'us'],
                     ['p95_us', 'us'],
                     ['p99_us', 'us'],
+                    ['p50_ns', 'ns'],
+                    ['p99_ns', 'ns'],
                     ['rpc_p99_us', 'us'],
                     ['timer_jitter_p99_us', 'us'],
                     ['median_us', 'us'],
                     ['first_us', 'us'],
                     ['cold_us', 'us'],
                     ['reload_us', 'us'],
+                    ['elapsed_ms', 'ms'],
                     ['drain_ms', 'ms'],
+                    ['rss_bytes', 'bytes'],
+                    ['slope_ratio', 'ratio'],
                     ['error_rate', 'ratio'],
                 ]) {
                     if (typeof row[field] === 'number' && Number.isFinite(row[field])) {
-                        const key = `${suite}/${caseName}/${field}`;
+                        const key = `${suite}/${backendPrefix}${caseName}/${field}`;
                         metrics[key] = {
                             value: row[field],
                             unit,
                             higher_is_better: false,
                             suite,
-                            label: `${caseName} (${field})`,
+                            label: `${labelPrefix}${caseName} (${field})`,
                             backend: row.backend || null,
                         };
                     }

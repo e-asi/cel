@@ -20,8 +20,9 @@ function option(flags, fallback) {
 }
 const interpDir = option(['--interp', '--before'], 'roadmap-interpreter-2026-11-23-before');
 const jitDir = option(['--jit', '--after'], 'jit-observability-final');
-const interpPath = path.join(target, interpDir, 'comparison.csv');
-const jitPath = path.join(target, jitDir, 'comparison.csv');
+const resolveDir = d => path.isAbsolute(d) ? d : path.join(target, d);
+const interpPath = path.join(resolveDir(interpDir), 'comparison.csv');
+const jitPath = path.join(resolveDir(jitDir), 'comparison.csv');
 const outPath = path.join(__dirname, 'report.html');
 
 function readCsv(file) {
@@ -33,7 +34,7 @@ function readCsv(file) {
     });
 }
 function countTimedSamples(dir) {
-    const file = path.join(target, dir, 'samples.csv');
+    const file = path.join(resolveDir(dir), 'samples.csv');
     if (!fs.existsSync(file)) return null;
     const rows = readCsv(file);
     return {
@@ -74,6 +75,7 @@ const rows = keys.map(key => {
             rust: num(ir?.rust_us) ?? num(jr?.rust_us),
             erlang: num(ir?.erlang_us) ?? num(jr?.erlang_us),
             cpp: num(ir?.cpp_us) ?? num(jr?.cpp_us),
+            go: num(ir?.go_us) ?? num(jr?.go_us),
         },
         meta: {
             interp_backend: interpBackend,
@@ -106,7 +108,8 @@ const data = {
         interp: interpSamples,
         jit: jitSamples,
     },
-    columns: 6
+    hasGo: rows.some(r => r.vals.go != null),
+    columns: rows.some(r => r.vals.go != null) ? 7 : 6
 };
 
 const template = `<!doctype html>
@@ -114,7 +117,7 @@ const template = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>cel 四语言与分后端性能对比</title>
+<title>cel 多语言与分后端性能对比</title>
 <style>
 :root{--bg:#ffffff;--fg:#1c1c1e;--muted:#6b6b70;--line:rgba(0,0,0,.10);--surface:#f6f6f4;--card:#ffffff;--good:#0F6E56;--bad:#A32D2D;--accent:#534AB7;--warn:#9A6700}
 @media (prefers-color-scheme:dark){:root{--bg:#17171b;--fg:#e9e9e6;--muted:#a2a29c;--line:rgba(255,255,255,.13);--surface:#222228;--card:#1d1d23;--good:#5DCAA5;--bad:#F09595;--accent:#AFA9EC;--warn:#E3B341}}
@@ -168,8 +171,8 @@ footer p{margin:4px 0}
 </head>
 <body>
 <div class="wrap">
-<h1>cel 四语言与分后端性能对比</h1>
-<p class="sub">显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ 对照（单位 µs，越低越好）</p>
+<h1>cel 多语言与分后端性能对比</h1>
+<p class="sub">显式分列 <code>cel 解释器（已计量）</code>、<code>cel JIT 原型（未计量）</code>、<code>cel AOT（本机码）</code>，与 Rust / Erlang / C++ / Go 对照（单位 µs，越低越好）</p>
 <div class="cards" id="cards"></div>
 <section>
  <div class="sechead"><h2>分后端明细表</h2><span class="hint">单列标明实际执行后端、是否命中/回退及 fuel 计量状态</span></div>
@@ -187,7 +190,7 @@ var COLS=[
  {k:'rust',n:'Rust',c:'#D85A30'},
  {k:'erlang',n:'Erlang',c:'#D4537E'},
  {k:'cpp',n:'C++',c:'#378ADD'}
-];
+].concat(DATA.hasGo?[{k:'go',n:'Go',c:'#00ADD8'}]:[]);
 var state={tier:'large',sort:'case'};
 function fmt(v){if(v==null)return '—';if(v>=1000)return Math.round(v).toLocaleString('en-US');if(v>=10)return v.toFixed(1);return v.toFixed(2);}
 function eligible(r){if(state.tier==='all')return true;if(r.p==='process')return true;var want=state.tier==='small'?0:state.tier==='mid'?1:2;return r.t===want;}
@@ -202,7 +205,7 @@ function renderCards(){
   '<div class="card"><div class="k">解释器数据样本</div><div class="v">'+(is?is.timed.toLocaleString('en-US'):'—')+'</div><div class="n">计时样本（总 '+(is?is.total.toLocaleString('en-US'):'—')+'），来源 '+DATA.source.interp+'</div></div>',
   '<div class="card"><div class="k">JIT 原型数据样本</div><div class="v">'+(js?js.timed.toLocaleString('en-US'):'—')+'</div><div class="n">计时样本（总 '+(js?js.total.toLocaleString('en-US'):'—')+'），来源 '+DATA.source.jit+'</div></div>',
   '<div class="card"><div class="k">大档解释器 / Erlang 中位比</div><div class="v">'+(medRatio!=null?medRatio.toFixed(1)+'×':'—')+'</div><div class="n">严格关闭 JIT，含逐操作 fuel 计量</div></div>',
-  '<div class="card"><div class="k">后端分列</div><div class="v">3 + 3</div><div class="n">解释器 / JIT / AOT 独立列 + 计量状态</div></div>'
+  '<div class="card"><div class="k">后端分列</div><div class="v">3 + '+(DATA.hasGo?4:3)+'</div><div class="n">解释器 / JIT / AOT 独立列 + '+(DATA.hasGo?'Rust/Erlang/C++/Go':'Rust/Erlang/C++')+'</div></div>'
  ].join('');
  document.getElementById('cards').innerHTML=html;
 }
