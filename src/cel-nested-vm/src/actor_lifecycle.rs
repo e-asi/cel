@@ -696,7 +696,7 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   startup::poll_starts(self,&mut life,&mut reports);
   let mut seeds=BTreeSet::new();
   loop{
-   drain_exits(self,&actors,&mut life,&mut seeds,&mut retired);
+   life=drain_exits(self,&actors,life,&mut seeds,&mut retired);
    seeds.retain(|key|life.children.contains_key(key));
    let Some(first)=seeds.first().copied() else{break;};let parent=life.children[&first].parent;
    let mut triggers=seeds.iter().filter(|key|life.children[key].parent==parent).copied().collect::<BTreeSet<_>>();
@@ -722,7 +722,7 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
    // Seal every old sibling in reverse creation order. No replacement is
    // published until old turns and all owned subtrees have been retired.
    for key in affected.iter().rev(){if let Some(actor)=life.children[key].current.and_then(|id|self.directory.get(id)){actor.stop_with_reason(ExitReason::Shutdown);}}
-   drain_exits(self,&actors,&mut life,&mut seeds,&mut retired);
+   life=drain_exits(self,&actors,life,&mut seeds,&mut retired);
    for key in &affected{seeds.remove(key);}
    if !active(self,&actors,parent){continue;}
    let at=previous.map_or_else(||startup::retry_at(&mut life,parent),|batch|batch.at);
@@ -747,6 +747,20 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   drop(life);drop(actors);drop(retired);
   for budget in finished_budgets{self.cancel_request(&budget);}
   if let Some((Some(handle),_credit))=delivery{for report in reports{handle.collect(report);}}
+  self.maybe_reclaim_idle_caches();
+ }
+ /// Low-frequency bounded-page idle cache reclamation driven automatically by
+ /// `reap_stopped`/`maintain`. Advances one 64-Actor page every 16 ticks and
+ /// wraps around to cover newly idle Actors without holding `life` or `actors`.
+ fn maybe_reclaim_idle_caches(&self){
+  let tick=self.idle_reclaim_ticks.fetch_add(1,Ordering::Relaxed);
+  if tick&15!=0{return;}
+  let cur=self.idle_reclaim_cursor.load(Ordering::Relaxed);
+  let after=(cur!=0).then_some(cur);
+  let page=self.directory.snapshot_page(after,64);
+  let next=page.last().map_or(0,|(id,_)|*id);
+  for (_,actor) in page{actor.reclaim_idle_caches();}
+  self.idle_reclaim_cursor.store(next,Ordering::Relaxed);
  }
  pub(super) fn collect_start_reports(&self,reports:Vec<crate::async_actor::CallReport>){
   let handle=lock(&self.local).as_ref().map(|driver|driver.handle());if let Some(handle)=handle{for report in reports{handle.collect(report);}}
@@ -782,7 +796,11 @@ fn retirement_size(life:&Lifecycle,affected:&[u64])->usize{
  }
  ids.len()
 }
-fn drain_exits(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,seeds:&mut BTreeSet<u64>,retired:&mut Vec<Arc<ScheduledActor>>){
+// Lock hierarchy: `owner.pg` shard locks NEVER nest with `write_life`.
+// When any exiting Actor joined/watched a pg scope, we release `write_life`,
+// run `owner.pg.retire(id)` off-lock, and re-acquire `write_life` BEFORE
+// publishing DOWN/EXIT events so external observers always see pg retired first.
+fn drain_exits<'a>(owner:&'a Owner,actors:&ActorsState,mut life:std::sync::RwLockWriteGuard<'a,Lifecycle>,seeds:&mut BTreeSet<u64>,retired:&mut Vec<Arc<ScheduledActor>>)->std::sync::RwLockWriteGuard<'a,Lifecycle>{
  loop{
   let mut ids=std::mem::take(&mut *lock(&owner.exits));
   if ids.is_empty(){break;}
@@ -792,11 +810,16 @@ fn drain_exits(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,seeds:&mut B
   let stopped=ids.into_iter().filter_map(|id|owner.directory.get(id)
    .and_then(|actor|actor.exit_reason().map(|reason|(id,reason,actor.exit_context(),actor.has_pg())))).collect::<Vec<_>>();
   if stopped.is_empty(){continue;}
-  for (id,reason,context,used_pg) in stopped{
+  let pg_ids:Vec<u64>=stopped.iter().filter(|(_,_,_,used_pg)|*used_pg).map(|(id,_,_,_)|*id).collect();
+  if !pg_ids.is_empty(){
+   drop(life);
+   for id in pg_ids{owner.pg.retire(id);}
+   life=owner.write_life();
+  }
+  for (id,reason,context,_used_pg) in stopped{
    let context=life.exit_contexts.remove(&id).or(context);
-   // Release registered names and pg memberships BEFORE DOWN/EXIT delivery.
+   // Registered names are released BEFORE DOWN/EXIT delivery (pg already retired off-lock above).
    owner.names.retire_actor(id);
-   if used_pg{owner.pg.retire(id);}
    if let Some(actor)=owner.directory.remove_returning(id){retired.push(actor);if let Some(io)=owner.io_handle(){life.retiring.insert(id,io.retire_actor(id));}}life.exits=life.exits.saturating_add(1);life.draining.remove(&id);
    life.traps.remove(&id);life.groups.remove(&id);life.pending.remove(&id);
    if let Some(obs_ids)=life.monitors_by_observer.remove(&id){
@@ -829,19 +852,22 @@ fn drain_exits(owner:&Owner,actors:&ActorsState,life:&mut Lifecycle,seeds:&mut B
     }else if reason.abnormal(){if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("linked Actor {id}: {reason:?}")));}}
    }
    let owned:Vec<u64>=life.children_by_parent.get(&id).into_iter().flat_map(|s|s.iter().copied()).collect();
-   for key in owned.into_iter().rev(){seeds.remove(&key);if let Some(child)=life.remove_child(key){if let Some(actor)=child.current.and_then(|id|owner.directory.get(id)){stop_child_gracefully(life,&actor,child.shutdown_ms);}}}
+   for key in owned.into_iter().rev(){seeds.remove(&key);if let Some(child)=life.remove_child(key){if let Some(actor)=child.current.and_then(|id|owner.directory.get(id)){stop_child_gracefully(&mut life,&actor,child.shutdown_ms);}}}
    if let Some(key)=life.child_by_current.remove(&id){
+    let mut restart_parent=None;
     if let Some(child)=life.children.get_mut(&key){
      child.current=None;
      if let Some(context)=&context{child.context=startup::exit_context(context.clone(),&child.context);}
      if let ExitReason::Failed(message)=&reason{child.phase=Phase::Failed;child.last_error=message.clone();}
      else if child.phase!=Phase::Failed{child.phase=Phase::Stopped;}
      if child.phase==Phase::Failed{child.failures=child.failures.saturating_add(1);}
-     if child.policy.restarts(&reason)&&!life.draining.contains(&child.parent){seeds.insert(key);}
+     if child.policy.restarts(&reason){restart_parent=Some(child.parent);}
     }
+    if let Some(parent)=restart_parent{if !life.draining.contains(&parent){seeds.insert(key);}}
    }
   }
  }
+ life
 }
 fn validate_name(name:&str)->Result<(),Fault>{
  if name.is_empty()||name.chars().any(char::is_control){Err(invalid("Actor name must be non-empty UTF-8 without control characters"))}else{Ok(())}

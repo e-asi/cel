@@ -329,8 +329,21 @@ pub struct Actor{
 }
 #[derive(Default)]
 struct CancelIndex{
- by_flag:std::collections::HashMap<usize,Vec<u64>>,
- by_budget:std::collections::HashMap<usize,Vec<u64>>,
+ by_flag:std::collections::HashMap<usize,VecDeque<u64>>,
+ by_budget:std::collections::HashMap<usize,VecDeque<u64>>,
+}
+impl CancelIndex{
+ #[inline]
+ fn remove_seq(map:&mut std::collections::HashMap<usize,VecDeque<u64>>,key:usize,seq:u64){
+  if let Some(seqs)=map.get_mut(&key){
+   if seqs.front()==Some(&seq){
+    seqs.pop_front();
+   }else if let Some(pos)=seqs.iter().position(|&x|x==seq){
+    seqs.remove(pos);
+   }
+   if seqs.is_empty(){map.remove(&key);}
+  }
+ }
 }
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidValue(message.into())}
 pub(crate) fn fault(error:&owned_async::Error)->Fault{
@@ -670,13 +683,23 @@ impl Actor{
   let budget_key=queued.options.shared.as_ref().map(|b|Arc::as_ptr(b) as usize);
   if flag_key.is_some()||budget_key.is_some(){
    let idx=self.cancel_index.get_or_insert_with(||Box::new(CancelIndex::default()));
-   if let Some(k)=flag_key{idx.by_flag.entry(k).or_default().push(seq);}
-   if let Some(k)=budget_key{idx.by_budget.entry(k).or_default().push(seq);}
+   if let Some(k)=flag_key{idx.by_flag.entry(k).or_default().push_back(seq);}
+   if let Some(k)=budget_key{idx.by_budget.entry(k).or_default().push_back(seq);}
   }
   self.queued_bytes+=queued.bytes;
   self.live_queued+=1;
   if self.queue.capacity()==0{self.queue.reserve_exact(1);}
   self.queue.push_back(Some(queued));
+ }
+ fn unindex_queued(&mut self,queued:&Queued,seq:u64){
+  if let Some(idx)=self.cancel_index.as_mut(){
+   if let Some(f)=queued.options.cancel.as_ref(){
+    CancelIndex::remove_seq(&mut idx.by_flag,Arc::as_ptr(f) as usize,seq);
+   }
+   if let Some(b)=queued.options.shared.as_ref(){
+    CancelIndex::remove_seq(&mut idx.by_budget,Arc::as_ptr(b) as usize,seq);
+   }
+  }
  }
  fn trim_queue_front(&mut self){
   while matches!(self.queue.front(),Some(None)){
@@ -696,6 +719,7 @@ impl Actor{
  }
  fn pop_queued(&mut self)->Option<Queued>{
   while let Some(slot)=self.queue.pop_front(){
+   let seq=self.queue_head_seq;
    self.queue_head_seq=self.queue_head_seq.wrapping_add(1);
    if let Some(queued)=slot{
     self.live_queued-=1;
@@ -707,6 +731,8 @@ impl Actor{
       idx.by_budget.clear();
      }
      if self.queue.capacity()>64{self.queue.shrink_to(16);}
+    }else{
+     self.unindex_queued(&queued,seq);
     }
     return Some(queued);
    }
@@ -762,6 +788,11 @@ impl Actor{
       let queued=slot.take().unwrap();
       self.live_queued-=1;
       self.queued_bytes-=queued.bytes;
+      if let Some(f)=queued.options.cancel.as_ref(){
+       if let Some(idx)=self.cancel_index.as_mut(){
+        CancelIndex::remove_seq(&mut idx.by_flag,Arc::as_ptr(f) as usize,seq);
+       }
+      }
       let _=queued.call.reply.send(Err(Fault::Cancelled));
      }
     }
@@ -775,11 +806,21 @@ impl Actor{
  // ordinary request path. Keep FIFO order and release each reservation.
  fn purge_cancelled_queued(&mut self){
   if self.live_queued==0{return;}
-  for slot in self.queue.iter_mut(){
+  let head=self.queue_head_seq;
+  for (off,slot) in self.queue.iter_mut().enumerate(){
    if slot.as_ref().is_some_and(|q|q.options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire))){
     let queued=slot.take().unwrap();
     self.live_queued-=1;
     self.queued_bytes-=queued.bytes;
+    let seq=head.wrapping_add(off as u64);
+    if let Some(idx)=self.cancel_index.as_mut(){
+     if let Some(f)=queued.options.cancel.as_ref(){
+      CancelIndex::remove_seq(&mut idx.by_flag,Arc::as_ptr(f) as usize,seq);
+     }
+     if let Some(b)=queued.options.shared.as_ref(){
+      CancelIndex::remove_seq(&mut idx.by_budget,Arc::as_ptr(b) as usize,seq);
+     }
+    }
     queued.call.reply.send_error(Fault::Cancelled);
    }
   }
@@ -801,6 +842,11 @@ impl Actor{
       let queued=slot.take().unwrap();
       self.live_queued-=1;
       self.queued_bytes-=queued.bytes;
+      if let Some(b)=queued.options.shared.as_ref(){
+       if let Some(idx)=self.cancel_index.as_mut(){
+        CancelIndex::remove_seq(&mut idx.by_budget,Arc::as_ptr(b) as usize,seq);
+       }
+      }
       let _=queued.call.reply.send(Err(Fault::Cancelled));
      }
     }
@@ -2252,4 +2298,43 @@ fn stateless_actor_sync_inline_matches_queued_snapshot_revision(){
  inline.flush_hot_state();
  let (inline_rev,_)=inline.snapshot();
  assert_eq!(inline_rev,queued_rev,"stateless sync inline path must advance snapshot revision identically to queued path");
+}
+
+#[cfg(test)]
+mod cancel_index_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cancel_index_stays_bounded_on_steady_nonempty_queue() {
+        let mut idx = CancelIndex::default();
+        let mut queue: VecDeque<Option<(u64, Arc<AtomicBool>)>> = VecDeque::new();
+        let mut head_seq: u64 = 0;
+
+        // Pre-fill steady queue depth 16 with distinct cancel flags.
+        for _ in 0..16 {
+            let seq = head_seq.wrapping_add(queue.len() as u64);
+            let flag = Arc::new(AtomicBool::new(false));
+            idx.by_flag.entry(Arc::as_ptr(&flag) as usize).or_default().push_back(seq);
+            queue.push_back(Some((seq, flag)));
+        }
+
+        // Rotate 100,000 calls with distinct cancel flags while never letting the queue become empty.
+        for _ in 0..100_000 {
+            let seq = head_seq.wrapping_add(queue.len() as u64);
+            let flag = Arc::new(AtomicBool::new(false));
+            idx.by_flag.entry(Arc::as_ptr(&flag) as usize).or_default().push_back(seq);
+            queue.push_back(Some((seq, flag)));
+
+            let popped_seq = head_seq;
+            head_seq = head_seq.wrapping_add(1);
+            let (_, old_flag) = queue.pop_front().unwrap().unwrap();
+            CancelIndex::remove_seq(&mut idx.by_flag, Arc::as_ptr(&old_flag) as usize, popped_seq);
+        }
+
+        assert_eq!(queue.len(), 16);
+        assert!(idx.by_flag.len() <= 16, "by_flag leaked: {}", idx.by_flag.len());
+        let total_seqs: usize = idx.by_flag.values().map(VecDeque::len).sum();
+        assert_eq!(total_seqs, 16);
+    }
 }

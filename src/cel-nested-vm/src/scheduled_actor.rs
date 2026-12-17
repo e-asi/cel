@@ -224,6 +224,7 @@ pub(crate) struct Owner{
  timer:Mutex<Option<TimerDriver>>,config:Config,defaults:Arc<Options>,
  io:Mutex<Option<crate::std_io::Driver>>,
  local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,direct_exits:AtomicU64,closed_atomic:AtomicBool,gate:Arc<release::Gate>,
+ idle_reclaim_cursor:AtomicU64,idle_reclaim_ticks:AtomicU64,
 }
 impl Owner{
  #[inline]
@@ -503,7 +504,7 @@ impl Service{
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate),misc_next:AtomicU64::new(1)});
   let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:pg::Groups::default(),names:lifecycle::NameRegistry::default(),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
-   scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),direct_exits:AtomicU64::new(0),closed_atomic:AtomicBool::new(false),gate});
+   scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),direct_exits:AtomicU64::new(0),closed_atomic:AtomicBool::new(false),gate,idle_reclaim_cursor:AtomicU64::new(0),idle_reclaim_ticks:AtomicU64::new(0)});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;
   Ok(Self{owner})

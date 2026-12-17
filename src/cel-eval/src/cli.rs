@@ -42,7 +42,6 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   cel compile [DIR] [-o DIR] [--debug-info] [--deterministic] [--force] [-v] [--json]
   cel pack [DIR] [--out FILE.cpl] [--json]   single-file VM library package (.cpl)
   cel escriptize [DIR] [--out FILE.cps] [--json] executable script package (.cps)
-  cel build [DIR] [--out FILE] [--json]      native AOT executable
   cel release [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   cel upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   cel doc [DIR] [--out OUT_DIR] [--json]     generate Markdown API docs from //! & /// comments

@@ -182,10 +182,15 @@ fn gather_write<W:Write>(writer:&mut W,buffers:&[&[u8]],mut before:impl FnMut(&m
  while index<buffers.len(){
   if offset==buffers[index].len(){index+=1;offset=0;continue;}
   before(writer,done)?;
-  let mut slices=Vec::with_capacity(buffers.len()-index);
-  slices.push(io::IoSlice::new(&buffers[index][offset..]));
-  slices.extend(buffers[index+1..].iter().map(|bytes|io::IoSlice::new(bytes)));
-  let count=match writer.write_vectored(&slices){
+  let mut slices=[io::IoSlice::new(&[]);64];
+  slices[0]=io::IoSlice::new(&buffers[index][offset..]);
+  let mut slice_count=1usize;
+  for bytes in &buffers[index+1..]{
+   if slice_count==slices.len(){break;}
+   slices[slice_count]=io::IoSlice::new(bytes);
+   slice_count+=1;
+  }
+  let count=match writer.write_vectored(&slices[..slice_count]){
    Ok(0)=>return Err(TransportError::Disconnected{operation:Operation::Send,transferred:done}),
    Ok(count)=>count,Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
    Err(error)=>return Err(io_error(error,Operation::Send,done)),

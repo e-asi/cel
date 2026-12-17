@@ -1,12 +1,12 @@
 //! Process groups with per-scope sharded locking, multiset O(1) membership,
 //! per-scope watch event logs, and node-fenced remote membership.
 //!
-//! Lock hierarchy (strictly acyclic):
+//! Lock hierarchy (strictly acyclic; never nested with `write_life`):
 //!   [optional actor.state] -> scopes (RwLock, brief) -> ScopeState (Mutex)
-//!                          -> actor_shards[id % 64] (Mutex)
-//!                          -> watch_index[watch_id % 64] (Mutex)
+//!                          -> actor_shards[id & shard_mask] (CachePadded<Mutex>)
+//!                          -> watch_index[watch_id & shard_mask] (CachePadded<Mutex>)
 //!                          -> node (RwLock, brief)
-//! `retire(id)` extracts the actor's scopes & watches from `actor_shards[id % 64]`,
+//! `retire(id)` extracts the actor's scopes & watches from `actor_shards[id & shard_mask]`,
 //! drops the actor shard lock, and then locks ONLY the specific scopes that actor
 //! belonged to or watched.
 use super::{CachePadded, adaptive_shards, lock, Owner, Value};
