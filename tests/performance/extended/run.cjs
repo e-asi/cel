@@ -68,7 +68,19 @@ function main() {
         results.push(...parseJsonLines(erlOut.stdout));
     }
 
-    // 3. Cel Release per-kernel harness (`cel-eval --example extended_bench`)
+    // 3. Go reference (pinned to GOMAXPROCS=workers, optional when go is absent)
+    const goExe = process.env.GO || 'go';
+    const hasGo = spawnSync(goExe, ['version'], { stdio: 'ignore' }).status === 0;
+    if (hasGo) {
+        const goBin = path.join(outDir, process.platform === 'win32' ? 'extended_bench_go.exe' : 'extended_bench_go');
+        exec(goExe, ['build', '-trimpath', '-o', goBin, path.join(__dirname, 'extended_bench.go')]);
+        const goOut = exec(goBin, [reps, ...(quick ? ['--quick'] : [])], { GOMAXPROCS: String(workers) });
+        results.push(...parseJsonLines(goOut.stdout));
+    } else {
+        console.error('WARN: go toolchain not found; skipping Go extended kernels');
+    }
+
+    // 4. Cel Release per-kernel harness (`cel-eval --example extended_bench`)
     const targetDir = process.env.CARGO_TARGET_DIR || path.join(root, 'target');
     const celWorker = opts['cel-worker']
         ? path.resolve(opts['cel-worker'])
@@ -79,7 +91,7 @@ function main() {
     const celOut = exec(celWorker, [reps, '--workers', workers, ...(quick ? ['--quick'] : [])]);
     results.push(...parseJsonLines(celOut.stdout));
 
-    // Verify exact checksum parity across Rust, Erlang, and Cel on all shared kernels
+    // Verify exact checksum parity across Rust, Erlang, Go, and Cel on all shared kernels
     const byKernel = new Map();
     for (const r of results) {
         if (!byKernel.has(r.kernel)) byKernel.set(r.kernel, {});
@@ -88,8 +100,11 @@ function main() {
     for (const [kernel, langs] of byKernel) {
         const pairs = [
             ['rust', 'erlang'],
+            ['rust', 'go'],
             ['rust', 'cel'],
+            ['erlang', 'go'],
             ['erlang', 'cel'],
+            ['go', 'cel'],
         ];
         for (const [a, b] of pairs) {
             if (langs[a] && langs[b] && langs[a].checksum !== langs[b].checksum) {
@@ -100,18 +115,34 @@ function main() {
         }
     }
 
-    fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify({ quick, workers, results }, null, 2) + '\n');
+    fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify({ quick, workers, hasGo, results }, null, 2) + '\n');
     console.log('\n=== Extended Cross-Language Benchmark Summary ===');
-    console.log('| Kernel | N | Rust (ms) | Erlang (ms) | Cel (ms) | Cel/Rust | Cel/Erlang |');
-    console.log('| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
-    for (const [kernel, langs] of byKernel) {
-        const n = langs.rust?.n ?? langs.erlang?.n ?? langs.cel?.n ?? '-';
-        const r = langs.rust ? langs.rust.median_ms.toFixed(3) : '-';
-        const e = langs.erlang ? langs.erlang.median_ms.toFixed(3) : '-';
-        const c = langs.cel ? langs.cel.median_ms.toFixed(3) : '-';
-        const cr = fmtRatio(langs.cel?.median_ms, langs.rust?.median_ms);
-        const ce = fmtRatio(langs.cel?.median_ms, langs.erlang?.median_ms);
-        console.log(`| ${kernel} | ${n} | ${r} | ${e} | ${c} | ${cr} | ${ce} |`);
+    if (hasGo) {
+        console.log('| Kernel | N | Rust (ms) | Erlang (ms) | Go (ms) | Cel (ms) | Cel/Rust | Cel/Erlang | Cel/Go |');
+        console.log('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+        for (const [kernel, langs] of byKernel) {
+            const n = langs.rust?.n ?? langs.erlang?.n ?? langs.go?.n ?? langs.cel?.n ?? '-';
+            const r = langs.rust ? langs.rust.median_ms.toFixed(3) : '-';
+            const e = langs.erlang ? langs.erlang.median_ms.toFixed(3) : '-';
+            const g = langs.go ? langs.go.median_ms.toFixed(3) : '-';
+            const c = langs.cel ? langs.cel.median_ms.toFixed(3) : '-';
+            const cr = fmtRatio(langs.cel?.median_ms, langs.rust?.median_ms);
+            const ce = fmtRatio(langs.cel?.median_ms, langs.erlang?.median_ms);
+            const cg = fmtRatio(langs.cel?.median_ms, langs.go?.median_ms);
+            console.log(`| ${kernel} | ${n} | ${r} | ${e} | ${g} | ${c} | ${cr} | ${ce} | ${cg} |`);
+        }
+    } else {
+        console.log('| Kernel | N | Rust (ms) | Erlang (ms) | Cel (ms) | Cel/Rust | Cel/Erlang |');
+        console.log('| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
+        for (const [kernel, langs] of byKernel) {
+            const n = langs.rust?.n ?? langs.erlang?.n ?? langs.cel?.n ?? '-';
+            const r = langs.rust ? langs.rust.median_ms.toFixed(3) : '-';
+            const e = langs.erlang ? langs.erlang.median_ms.toFixed(3) : '-';
+            const c = langs.cel ? langs.cel.median_ms.toFixed(3) : '-';
+            const cr = fmtRatio(langs.cel?.median_ms, langs.rust?.median_ms);
+            const ce = fmtRatio(langs.cel?.median_ms, langs.erlang?.median_ms);
+            console.log(`| ${kernel} | ${n} | ${r} | ${e} | ${c} | ${cr} | ${ce} |`);
+        }
     }
 }
 
