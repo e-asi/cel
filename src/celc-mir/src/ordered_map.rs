@@ -665,27 +665,368 @@ impl DeltaNode {
         inner
     }
 
-    fn materialize_with(
-        &self,
-        base: &OrderedMapInner,
-        position: usize,
-        key: Value,
-        value: Value,
-    ) -> OrderedMapInner {
-        let mut inner = self.materialize(base);
-        if position < base.entries.len() {
-            *inner.entries.get_mut(position).unwrap() = Some((key, value));
-        } else {
-            let (pos, slot, _) = inner.probe(&key);
-            inner.put_probed(key, value, pos, slot);
-        }
-        inner
-    }
+
 }
 
 #[inline]
 fn hash_value_key(key: &Value) -> u64 {
     map_key(key).map(hash_map_key).unwrap_or(0)
+}
+
+/// Persistent 16-way HAMT mapping `base_pos: u32 -> Entry` for base overwrites
+/// inside `MapRepr::Overlay`. Uses 4-bit nibbles of `pos` (collision-free over `u32`).
+#[derive(Clone)]
+enum PosChild {
+    Leaf { pos: u32, entry: Entry },
+    Branch(Arc<PosBranch>),
+}
+
+#[derive(Clone)]
+struct PosBranch {
+    bitmap: u16,
+    children: Vec<PosChild>,
+}
+
+impl PosBranch {
+    #[inline]
+    fn bit_pos(key: u32, shift: u32) -> u16 {
+        1u16 << ((key >> shift) & 0xF)
+    }
+
+    #[inline]
+    fn dense_index(&self, bit: u16) -> usize {
+        (self.bitmap & (bit - 1)).count_ones() as usize
+    }
+
+    fn get(&self, pos: u32, shift: u32) -> Option<&Entry> {
+        let bit = Self::bit_pos(pos, shift);
+        if (self.bitmap & bit) == 0 {
+            return None;
+        }
+        match &self.children[self.dense_index(bit)] {
+            PosChild::Leaf { pos: p, entry } => (*p == pos).then_some(entry),
+            PosChild::Branch(branch) => branch.get(pos, shift + 4),
+        }
+    }
+
+    fn insert(node: &mut Arc<PosBranch>, pos: u32, entry: Entry, shift: u32) -> Option<Entry> {
+        let branch = Arc::make_mut(node);
+        let bit = Self::bit_pos(pos, shift);
+        let idx = branch.dense_index(bit);
+        if (branch.bitmap & bit) == 0 {
+            branch.bitmap |= bit;
+            branch.children.insert(idx, PosChild::Leaf { pos, entry });
+            return None;
+        }
+        match &mut branch.children[idx] {
+            PosChild::Leaf { pos: existing_pos, entry: existing_entry } => {
+                if *existing_pos == pos {
+                    return Some(std::mem::replace(existing_entry, entry));
+                }
+                let old_pos = *existing_pos;
+                let old_entry = existing_entry.clone();
+                let mut child = Arc::new(PosBranch {
+                    bitmap: 0,
+                    children: Vec::with_capacity(2),
+                });
+                Self::insert(&mut child, old_pos, old_entry, shift + 4);
+                Self::insert(&mut child, pos, entry, shift + 4);
+                branch.children[idx] = PosChild::Branch(child);
+                None
+            }
+            PosChild::Branch(child) => Self::insert(child, pos, entry, shift + 4),
+        }
+    }
+
+    fn for_each(&self, f: &mut impl FnMut(u32, &Entry)) {
+        for child in &self.children {
+            match child {
+                PosChild::Leaf { pos, entry } => f(*pos, entry),
+                PosChild::Branch(branch) => branch.for_each(f),
+            }
+        }
+    }
+
+    fn storage_bytes(&self) -> usize {
+        std::mem::size_of::<PosBranch>()
+            + self.children.capacity() * std::mem::size_of::<PosChild>()
+            + self
+                .children
+                .iter()
+                .map(|c| match c {
+                    PosChild::Leaf { .. } => 0,
+                    PosChild::Branch(b) => b.storage_bytes(),
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Persistent 16-way HAMT mapping `key_hash: u64 -> added_idx: u32` for newly added
+/// keys inside `MapRepr::Overlay`, with collision-bucket support.
+#[derive(Clone)]
+enum HashLeaf {
+    Single { hash: u64, idx: u32 },
+    Collision { hash: u64, indices: Vec<u32> },
+}
+
+#[derive(Clone)]
+enum HashChild {
+    Leaf(HashLeaf),
+    Branch(Arc<HashBranch>),
+}
+
+#[derive(Clone)]
+struct HashBranch {
+    bitmap: u16,
+    children: Vec<HashChild>,
+}
+
+impl HashBranch {
+    #[inline]
+    fn bit_pos(hash: u64, shift: u32) -> u16 {
+        1u16 << (((hash >> shift) & 0xF) as u32)
+    }
+
+    #[inline]
+    fn dense_index(&self, bit: u16) -> usize {
+        (self.bitmap & (bit - 1)).count_ones() as usize
+    }
+
+    fn get<'a>(
+        &self,
+        hash: u64,
+        shift: u32,
+        entries: &'a EntryTree,
+        mut matches_key: impl FnMut(&Value) -> bool,
+    ) -> Option<(u32, &'a Entry)> {
+        let mut cur = self;
+        let mut s = shift;
+        loop {
+            let bit = Self::bit_pos(hash, s);
+            if (cur.bitmap & bit) == 0 {
+                return None;
+            }
+            match &cur.children[cur.dense_index(bit)] {
+                HashChild::Leaf(HashLeaf::Single { hash: h, idx }) => {
+                    if *h != hash {
+                        return None;
+                    }
+                    let entry = entries.get(*idx as usize)?.as_ref()?;
+                    return matches_key(&entry.0).then_some((*idx, entry));
+                }
+                HashChild::Leaf(HashLeaf::Collision { hash: h, indices }) => {
+                    if *h != hash {
+                        return None;
+                    }
+                    for &idx in indices {
+                        if let Some(Some(entry)) = entries.get(idx as usize) {
+                            if matches_key(&entry.0) {
+                                return Some((idx, entry));
+                            }
+                        }
+                    }
+                    return None;
+                }
+                HashChild::Branch(branch) => {
+                    cur = branch;
+                    s += 4;
+                }
+            }
+        }
+    }
+
+    fn insert(node: &mut Arc<HashBranch>, hash: u64, idx: u32, shift: u32) {
+        let branch = Arc::make_mut(node);
+        let bit = Self::bit_pos(hash, shift);
+        let dense = branch.dense_index(bit);
+        if (branch.bitmap & bit) == 0 {
+            branch.bitmap |= bit;
+            branch
+                .children
+                .insert(dense, HashChild::Leaf(HashLeaf::Single { hash, idx }));
+            return;
+        }
+        match &mut branch.children[dense] {
+            HashChild::Leaf(leaf) => match leaf {
+                HashLeaf::Single { hash: h2, idx: idx2 } if *h2 == hash => {
+                    let prev = *idx2;
+                    *leaf = HashLeaf::Collision {
+                        hash,
+                        indices: vec![prev, idx],
+                    };
+                }
+                HashLeaf::Collision { hash: h2, indices } if *h2 == hash => {
+                    indices.push(idx);
+                }
+                other => {
+                    let existing = other.clone();
+                    let mut child = Arc::new(HashBranch {
+                        bitmap: 0,
+                        children: Vec::with_capacity(2),
+                    });
+                    match existing {
+                        HashLeaf::Single { hash: h2, idx: idx2 } => {
+                            Self::insert(&mut child, h2, idx2, shift + 4);
+                        }
+                        HashLeaf::Collision { hash: h2, indices } => {
+                            for idx2 in indices {
+                                Self::insert(&mut child, h2, idx2, shift + 4);
+                            }
+                        }
+                    }
+                    Self::insert(&mut child, hash, idx, shift + 4);
+                    branch.children[dense] = HashChild::Branch(child);
+                }
+            },
+            HashChild::Branch(child) => Self::insert(child, hash, idx, shift + 4),
+        }
+    }
+
+    fn storage_bytes(&self) -> usize {
+        std::mem::size_of::<HashBranch>()
+            + self.children.capacity() * std::mem::size_of::<HashChild>()
+            + self
+                .children
+                .iter()
+                .map(|c| match c {
+                    HashChild::Leaf(HashLeaf::Single { .. }) => 0,
+                    HashChild::Leaf(HashLeaf::Collision { indices, .. }) => {
+                        indices.capacity() * std::mem::size_of::<u32>()
+                    }
+                    HashChild::Branch(b) => b.storage_bytes(),
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Persistent O(log N) overlay promoted from `DeltaNode` when a shared `Large` map
+/// exceeds `DELTA_CAP` edits. Never clones `base`'s flat hash index on insert/overwrite.
+#[derive(Clone)]
+struct Overlay {
+    overwrites: Option<Arc<PosBranch>>,
+    added_entries: EntryTree,
+    added_index: Option<Arc<HashBranch>>,
+}
+
+impl Overlay {
+    fn new() -> Self {
+        Self {
+            overwrites: None,
+            added_entries: EntryTree::default(),
+            added_index: None,
+        }
+    }
+
+    fn from_delta(base_entries: u32, head: &DeltaNode) -> Self {
+        let mut chain: [Option<&DeltaNode>; DELTA_CAP] = [None; DELTA_CAP];
+        let mut count = 0usize;
+        let mut cur: Option<&DeltaNode> = Some(head);
+        while let Some(d) = cur {
+            debug_assert!(count < DELTA_CAP);
+            chain[count] = Some(d);
+            count += 1;
+            cur = d.prev.as_deref();
+        }
+        let mut ov = Self::new();
+        for d in chain[..count].iter().rev() {
+            let d = d.unwrap();
+            if d.pos < base_entries {
+                ov.put_overwrite(d.pos, d.entry.clone());
+            } else {
+                let added_idx = (d.pos - base_entries) as usize;
+                if added_idx < ov.added_entries.len() {
+                    *ov.added_entries.get_mut(added_idx).unwrap() = Some(d.entry.clone());
+                } else {
+                    debug_assert_eq!(added_idx, ov.added_entries.len());
+                    ov.added_entries.push(Some(d.entry.clone()));
+                    ov.insert_added_index(d.key_hash, added_idx as u32);
+                }
+            }
+        }
+        ov
+    }
+
+    #[inline]
+    fn get_overwrite(&self, pos: u32) -> Option<&Entry> {
+        self.overwrites.as_deref()?.get(pos, 0)
+    }
+
+    #[inline]
+    fn entry_at<'a>(&'a self, base: &'a OrderedMapInner, position: usize) -> Option<&'a Entry> {
+        if let Some(entry) = self.get_overwrite(position as u32) {
+            return Some(entry);
+        }
+        base.entry_at(position)
+    }
+
+    #[inline]
+    fn put_overwrite(&mut self, pos: u32, entry: Entry) -> Option<Entry> {
+        let root = self.overwrites.get_or_insert_with(|| {
+            Arc::new(PosBranch {
+                bitmap: 0,
+                children: Vec::with_capacity(4),
+            })
+        });
+        PosBranch::insert(root, pos, entry, 0)
+    }
+
+    #[inline]
+    fn insert_added_index(&mut self, hash: u64, idx: u32) {
+        let root = self.added_index.get_or_insert_with(|| {
+            Arc::new(HashBranch {
+                bitmap: 0,
+                children: Vec::with_capacity(4),
+            })
+        });
+        HashBranch::insert(root, hash, idx, 0);
+    }
+
+    #[inline]
+    fn push_added(&mut self, key: Value, value: Value) {
+        let h = hash_value_key(&key);
+        let idx = self.added_entries.len() as u32;
+        self.added_entries.push(Some((key, value)));
+        self.insert_added_index(h, idx);
+    }
+
+    #[inline]
+    fn find_added(&self, key: &Value) -> Option<(u32, &Entry)> {
+        let root = self.added_index.as_deref()?;
+        let h = hash_value_key(key);
+        root.get(h, 0, &self.added_entries, |k| k == key)
+    }
+
+    #[inline]
+    fn find_added_text(&self, key: &str) -> Option<(u32, &Entry)> {
+        let root = self.added_index.as_deref()?;
+        let h = hash_map_key(crate::sum_layout::MapKey::Text(key));
+        root.get(h, 0, &self.added_entries, |k| matches!(k, Value::Text(t) if t == key))
+    }
+
+    fn storage_bytes(&self) -> usize {
+        std::mem::size_of::<Overlay>()
+            + self.overwrites.as_deref().map_or(0, PosBranch::storage_bytes)
+            + self.added_entries.storage_bytes()
+            + self.added_index.as_deref().map_or(0, HashBranch::storage_bytes)
+    }
+
+    fn materialize(&self, base: &OrderedMapInner) -> OrderedMapInner {
+        let mut inner = base.clone();
+        if let Some(overwrites) = self.overwrites.as_deref() {
+            overwrites.for_each(&mut |pos, entry| {
+                *inner.entries.get_mut(pos as usize).unwrap() = Some(entry.clone());
+            });
+        }
+        if !self.added_entries.is_empty() {
+            let mut added = Vec::with_capacity(self.added_entries.len());
+            self.added_entries.root.collect_some(&mut added);
+            for (k, v) in added {
+                let (position, slot, _) = inner.probe(&k);
+                inner.put_probed(k, v, position, slot);
+            }
+        }
+        inner
+    }
 }
 
 #[derive(Clone)]
@@ -695,6 +1036,10 @@ enum MapRepr {
     Delta {
         base: Arc<OrderedMapInner>,
         head: Arc<DeltaNode>,
+    },
+    Overlay {
+        base: Arc<OrderedMapInner>,
+        overlay: Arc<Overlay>,
     },
 }
 
@@ -727,7 +1072,7 @@ impl OrderedMap {
     fn inner_ref(&self) -> Option<&OrderedMapInner> {
         match self.repr.as_ref()? {
             MapRepr::Large(arc) => Some(arc),
-            MapRepr::Delta { base, .. } => Some(base),
+            MapRepr::Delta { base, .. } | MapRepr::Overlay { base, .. } => Some(base),
             MapRepr::Small(_) => None,
         }
     }
@@ -740,6 +1085,7 @@ impl OrderedMap {
             Some(MapRepr::Small(arc)) => Arc::strong_count(arc) == 1,
             Some(MapRepr::Large(arc)) => Arc::strong_count(arc) == 1,
             Some(MapRepr::Delta { head, .. }) => Arc::strong_count(head) == 1,
+            Some(MapRepr::Overlay { overlay, .. }) => Arc::strong_count(overlay) == 1,
         }
     }
 
@@ -749,7 +1095,7 @@ impl OrderedMap {
             None => true,
             Some(MapRepr::Small(small)) => small.unique_keys,
             Some(MapRepr::Large(inner)) => inner.unique_keys,
-            Some(MapRepr::Delta { base, .. }) => base.unique_keys,
+            Some(MapRepr::Delta { base, .. } | MapRepr::Overlay { base, .. }) => base.unique_keys,
         }
     }
 
@@ -760,6 +1106,7 @@ impl OrderedMap {
             Some(MapRepr::Small(small)) => small.len as usize,
             Some(MapRepr::Large(inner)) => inner.len(),
             Some(MapRepr::Delta { base, head }) => base.len() + head.added as usize,
+            Some(MapRepr::Overlay { base, overlay }) => base.len() + overlay.added_entries.len(),
         }
     }
 
@@ -777,6 +1124,9 @@ impl OrderedMap {
             Some(MapRepr::Delta { base, head }) => {
                 base.storage_bytes() + head.depth as usize * std::mem::size_of::<DeltaNode>()
             }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                base.storage_bytes() + overlay.storage_bytes()
+            }
         }
     }
 
@@ -785,9 +1135,16 @@ impl OrderedMap {
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        if let Some(MapRepr::Delta { base, head }) = &self.repr {
-            let inner = head.materialize(base);
-            self.repr = Some(MapRepr::Large(Arc::new(inner)));
+        match &self.repr {
+            Some(MapRepr::Delta { base, head }) => {
+                let inner = head.materialize(base);
+                self.repr = Some(MapRepr::Large(Arc::new(inner)));
+            }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                let inner = overlay.materialize(base);
+                self.repr = Some(MapRepr::Large(Arc::new(inner)));
+            }
+            _ => {}
         }
         let mut out = Vec::new();
         match self.repr.as_mut() {
@@ -807,7 +1164,7 @@ impl OrderedMap {
                 out.reserve(inner.entries.len());
                 inner.entries.root.collect_values_mut(&mut out);
             }
-            Some(MapRepr::Delta { .. }) => unreachable!(),
+            Some(MapRepr::Delta { .. } | MapRepr::Overlay { .. }) => unreachable!(),
         }
         out.into_iter()
     }
@@ -841,6 +1198,17 @@ impl OrderedMap {
                     }
                 }
             }
+            MapRepr::Overlay { base, overlay } => {
+                if ordinal < base.len() {
+                    let pos = match &base.index {
+                        Some(index) if index.len != base.entries.len() => index.position(ordinal),
+                        _ => ordinal,
+                    };
+                    overlay.entry_at(base, pos)
+                } else {
+                    overlay.added_entries.get(ordinal - base.len())?.as_ref()
+                }
+            }
         }
     }
 
@@ -861,6 +1229,13 @@ impl OrderedMap {
                 } else {
                     head.find_added(key, base.entries.len() as u32)
                         .map(|(_, entry)| &entry.1)
+                }
+            }
+            MapRepr::Overlay { base, overlay } => {
+                if let Some(position) = base.probe(key).0 {
+                    Some(&overlay.entry_at(base, position).unwrap().1)
+                } else {
+                    overlay.find_added(key).map(|(_, entry)| &entry.1)
                 }
             }
         }
@@ -884,6 +1259,13 @@ impl OrderedMap {
                 } else {
                     head.find_added_text(key, base.entries.len() as u32)
                         .map(|(_, entry)| &entry.1)
+                }
+            }
+            MapRepr::Overlay { base, overlay } => {
+                if let Some(position) = base.probe_text(key) {
+                    Some(&overlay.entry_at(base, position).unwrap().1)
+                } else {
+                    overlay.find_added_text(key).map(|(_, entry)| &entry.1)
                 }
             }
         }
@@ -911,6 +1293,16 @@ impl OrderedMap {
                 if let Some(position) = position {
                     (Some(&head.entry_at(base, position).unwrap().1), probes)
                 } else if let Some((_, entry)) = head.find_added(key, base.entries.len() as u32) {
+                    (Some(&entry.1), probes + 1)
+                } else {
+                    (None, probes)
+                }
+            }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                let (position, _, probes) = base.probe(key);
+                if let Some(position) = position {
+                    (Some(&overlay.entry_at(base, position).unwrap().1), probes)
+                } else if let Some((_, entry)) = overlay.find_added(key) {
                     (Some(&entry.1), probes + 1)
                 } else {
                     (None, probes)
@@ -982,9 +1374,30 @@ impl OrderedMap {
                     (None, None)
                 };
                 let rebuild = match (&inner.index, inserting, position) {
-                    (Some(index), true, None) => (inner.entries.len() + head.added as usize) * 2 >= index.slots.len(),
-                    (None, true, None) => inner.entries.len() + head.added as usize >= SMALL_MAP_LIMIT,
                     (Some(index), false, Some(_)) => (index.len + head.added as usize).saturating_sub(1) * 2 <= inner.entries.len() + head.added as usize,
+                    _ => false,
+                };
+                UpdateWork {
+                    value,
+                    position,
+                    slot,
+                    probes,
+                    rebuild,
+                    allocates: true,
+                }
+            }
+            MapRepr::Overlay { base, overlay } => {
+                let inner = base;
+                let (base_pos, slot, probes) = inner.probe(key);
+                let (position, value) = if let Some(pos) = base_pos {
+                    (Some(pos), Some(&overlay.entry_at(base, pos).unwrap().1))
+                } else if let Some((idx, entry)) = overlay.find_added(key) {
+                    (Some(base.entries.len() + idx as usize), Some(&entry.1))
+                } else {
+                    (None, None)
+                };
+                let rebuild = match (&inner.index, inserting, position) {
+                    (Some(index), false, Some(_)) => (index.len + overlay.added_entries.len()).saturating_sub(1) * 2 <= inner.entries.len() + overlay.added_entries.len(),
                     _ => false,
                 };
                 UpdateWork {
@@ -1009,7 +1422,7 @@ impl OrderedMap {
                     inner.entries.len().ilog2() as usize + 1
                 }
             }
-            Some(MapRepr::Delta { base, .. }) => {
+            Some(MapRepr::Delta { base, .. } | MapRepr::Overlay { base, .. }) => {
                 if base.len() == base.entries.len() {
                     1
                 } else {
@@ -1077,8 +1490,19 @@ impl OrderedMap {
                             }),
                         });
                     } else {
-                        let inner = head.materialize_with(base, pos_u32 as usize, key, value);
-                        self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                        let mut ov = Overlay::from_delta(base_entries, head);
+                        if pos_u32 < base_entries {
+                            ov.put_overwrite(pos_u32, (key, value));
+                        } else {
+                            *ov.added_entries
+                                .get_mut((pos_u32 - base_entries) as usize)
+                                .unwrap() = Some((key, value));
+                        }
+                        let base = Arc::clone(base);
+                        self.repr = Some(MapRepr::Overlay {
+                            base,
+                            overlay: Arc::new(ov),
+                        });
                     }
                     return;
                 }
@@ -1107,10 +1531,25 @@ impl OrderedMap {
                     });
                     return;
                 }
-                let mut inner = head.materialize(base);
-                let (p, sl, _) = inner.probe(&key);
-                inner.put_probed(key, value, p, sl);
-                self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                let mut ov = Overlay::from_delta(base_entries, head);
+                ov.push_added(key, value);
+                let base = Arc::clone(base);
+                self.repr = Some(MapRepr::Overlay {
+                    base,
+                    overlay: Arc::new(ov),
+                });
+                return;
+            }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                let base_pos = base.probe(&key).0;
+                let ov = Arc::make_mut(overlay);
+                if let Some(pos) = base_pos {
+                    ov.put_overwrite(pos as u32, (key, value));
+                } else if let Some((idx, _)) = ov.find_added(&key) {
+                    *ov.added_entries.get_mut(idx as usize).unwrap() = Some((key, value));
+                } else {
+                    ov.push_added(key, value);
+                }
                 return;
             }
             _ => {}
@@ -1202,8 +1641,19 @@ impl OrderedMap {
                             }),
                         });
                     } else {
-                        let inner = head.materialize_with(base, pos_u32 as usize, key, value);
-                        self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                        let mut ov = Overlay::from_delta(base_entries, head);
+                        if pos_u32 < base_entries {
+                            ov.put_overwrite(pos_u32, (key, value));
+                        } else {
+                            *ov.added_entries
+                                .get_mut((pos_u32 - base_entries) as usize)
+                                .unwrap() = Some((key, value));
+                        }
+                        let base = Arc::clone(base);
+                        self.repr = Some(MapRepr::Overlay {
+                            base,
+                            overlay: Arc::new(ov),
+                        });
                     }
                     return Some(old);
                 }
@@ -1232,11 +1682,29 @@ impl OrderedMap {
                     });
                     return None;
                 }
-                let mut inner = head.materialize(base);
-                let (p, sl, _) = inner.probe(&key);
-                let res = inner.put_probed_returning_old(key, value, p, sl);
-                self.repr = Some(MapRepr::Large(Arc::new(inner)));
-                res
+                let mut ov = Overlay::from_delta(base_entries, head);
+                ov.push_added(key, value);
+                let base = Arc::clone(base);
+                self.repr = Some(MapRepr::Overlay {
+                    base,
+                    overlay: Arc::new(ov),
+                });
+                None
+            }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                if let Some(pos) = base.probe(&key).0 {
+                    let old = overlay.entry_at(base, pos).unwrap().1.clone();
+                    let ov = Arc::make_mut(overlay);
+                    ov.put_overwrite(pos as u32, (key, value));
+                    return Some(old);
+                }
+                let ov = Arc::make_mut(overlay);
+                if let Some((idx, _)) = ov.find_added(&key) {
+                    let slot = ov.added_entries.get_mut(idx as usize).unwrap().as_mut().unwrap();
+                    return Some(std::mem::replace(&mut slot.1, value));
+                }
+                ov.push_added(key, value);
+                None
             }
         }
     }
@@ -1320,8 +1788,19 @@ impl OrderedMap {
                             }),
                         });
                     } else {
-                        let inner = head.materialize_with(base, pos, key, value);
-                        self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                        let mut ov = Overlay::from_delta(base_entries, head);
+                        if pos_u32 < base_entries {
+                            ov.put_overwrite(pos_u32, (key, value));
+                        } else {
+                            *ov.added_entries
+                                .get_mut((pos_u32 - base_entries) as usize)
+                                .unwrap() = Some((key, value));
+                        }
+                        let base = Arc::clone(base);
+                        self.repr = Some(MapRepr::Overlay {
+                            base,
+                            overlay: Arc::new(ov),
+                        });
                     }
                 } else if (head.depth as usize) < DELTA_CAP {
                     let pos_u32 = base_entries + head.added as u32;
@@ -1347,10 +1826,26 @@ impl OrderedMap {
                         }),
                     });
                 } else {
-                    let mut inner = head.materialize(base);
-                    let (p, sl, _) = inner.probe(&key);
-                    inner.put_probed(key, value, p, sl);
-                    self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                    let mut ov = Overlay::from_delta(base_entries, head);
+                    ov.push_added(key, value);
+                    let base = Arc::clone(base);
+                    self.repr = Some(MapRepr::Overlay {
+                        base,
+                        overlay: Arc::new(ov),
+                    });
+                }
+            }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                let base_entries = base.entries.len();
+                let ov = Arc::make_mut(overlay);
+                if let Some(pos) = position {
+                    if pos < base_entries {
+                        ov.put_overwrite(pos as u32, (key, value));
+                    } else {
+                        *ov.added_entries.get_mut(pos - base_entries).unwrap() = Some((key, value));
+                    }
+                } else {
+                    ov.push_added(key, value);
                 }
             }
         }
@@ -1383,6 +1878,21 @@ impl OrderedMap {
                 self.repr = Some(MapRepr::Large(Arc::new(inner)));
                 removed
             }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                let (position, slot, _) = base.probe(key);
+                if position.is_none() && overlay.find_added(key).is_none() {
+                    return None;
+                }
+                let mut inner = overlay.materialize(base);
+                let removed = if overlay.added_entries.is_empty() {
+                    inner.remove_probed(position, slot)
+                } else {
+                    let (p, sl, _) = inner.probe(key);
+                    inner.remove_probed(p, sl)
+                };
+                self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                removed
+            }
         }
     }
 
@@ -1403,6 +1913,29 @@ impl OrderedMap {
                         head.entry_at(base, pos).unwrap().0.clone()
                     } else {
                         head.find_delta(pos as u32).unwrap().0.clone()
+                    };
+                    let (p, sl, _) = inner.probe(&target_key);
+                    inner.remove_probed(p, sl)
+                };
+                self.repr = Some(MapRepr::Large(Arc::new(inner)));
+                removed
+            }
+            Some(MapRepr::Overlay { base, overlay }) => {
+                let mut inner = overlay.materialize(base);
+                let removed = if overlay.added_entries.is_empty() {
+                    inner.remove_probed(Some(pos), slot)
+                } else {
+                    let target_key = if pos < base.entries.len() {
+                        overlay.entry_at(base, pos).unwrap().0.clone()
+                    } else {
+                        overlay
+                            .added_entries
+                            .get(pos - base.entries.len())
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .0
+                            .clone()
                     };
                     let (p, sl, _) = inner.probe(&target_key);
                     inner.remove_probed(p, sl)
@@ -1766,6 +2299,10 @@ impl PartialEq for OrderedMap {
             (Some(MapRepr::Small(a)), Some(MapRepr::Small(b))) if Arc::ptr_eq(a, b) => true,
             (Some(MapRepr::Large(a)), Some(MapRepr::Large(b))) if Arc::ptr_eq(a, b) => true,
             (Some(MapRepr::Delta { head: a, .. }), Some(MapRepr::Delta { head: b, .. })) if Arc::ptr_eq(a, b) => true,
+            (
+                Some(MapRepr::Overlay { base: ba, overlay: oa }),
+                Some(MapRepr::Overlay { base: bb, overlay: ob }),
+            ) if Arc::ptr_eq(ba, bb) && Arc::ptr_eq(oa, ob) => true,
             _ => self.len() == other.len() && self.iter().eq(other.iter()),
         }
     }
@@ -1779,14 +2316,25 @@ impl std::fmt::Debug for OrderedMap {
     }
 }
 
+enum IterOverlay<'a> {
+    None,
+    Delta {
+        head: &'a DeltaNode,
+        added_end: u32,
+    },
+    Overlay {
+        overwrites: Option<&'a PosBranch>,
+        added_root: Option<&'a EntryNode>,
+    },
+}
+
 pub struct MapIter<'a> {
     stack: [(&'a [Option<EntryNode>], usize); 12],
     depth: u8,
     leaf: &'a [Option<Entry>],
     leaf_idx: usize,
     pos: u32,
-    added_end: u32,
-    delta: Option<&'a DeltaNode>,
+    overlay: IterOverlay<'a>,
 }
 
 impl<'a> MapIter<'a> {
@@ -1798,13 +2346,12 @@ impl<'a> MapIter<'a> {
             leaf: &[],
             leaf_idx: 0,
             pos: 0,
-            added_end: 0,
-            delta: None,
+            overlay: IterOverlay::None,
         }
     }
 
     #[inline]
-    fn from_root(mut node: &'a EntryNode, delta: Option<&'a DeltaNode>, added_end: u32) -> Self {
+    fn from_root(mut node: &'a EntryNode, overlay: IterOverlay<'a>) -> Self {
         let mut stack: [(&'a [Option<EntryNode>], usize); 12] = [(&[], 0); 12];
         let mut depth = 0u8;
         loop {
@@ -1816,8 +2363,7 @@ impl<'a> MapIter<'a> {
                         leaf: leaf.as_slice(),
                         leaf_idx: 0,
                         pos: 0,
-                        added_end,
-                        delta,
+                        overlay,
                     };
                 }
                 EntryNode::Branch(branch) => {
@@ -1845,9 +2391,19 @@ impl<'a> Iterator for MapIter<'a> {
                 let cur_pos = self.pos;
                 self.leaf_idx += 1;
                 self.pos += 1;
-                if let Some(delta) = self.delta {
-                    if let Some(entry) = delta.find_delta(cur_pos) {
-                        return Some(entry);
+                match &self.overlay {
+                    IterOverlay::None => {}
+                    IterOverlay::Delta { head, .. } => {
+                        if let Some(entry) = head.find_delta(cur_pos) {
+                            return Some(entry);
+                        }
+                    }
+                    IterOverlay::Overlay { overwrites, .. } => {
+                        if let Some(ov) = overwrites {
+                            if let Some(entry) = ov.get(cur_pos, 0) {
+                                return Some(entry);
+                            }
+                        }
                     }
                 }
                 if let Some(entry) = item.as_ref() {
@@ -1856,12 +2412,27 @@ impl<'a> Iterator for MapIter<'a> {
             }
             let next_node = loop {
                 if self.depth == 0 {
-                    if self.pos < self.added_end {
-                        let p = self.pos;
-                        self.pos += 1;
-                        return self.delta.and_then(|d| d.find_delta(p));
+                    match &mut self.overlay {
+                        IterOverlay::Delta { head, added_end } => {
+                            if self.pos < *added_end {
+                                let p = self.pos;
+                                self.pos += 1;
+                                return head.find_delta(p);
+                            }
+                            return None;
+                        }
+                        IterOverlay::Overlay {
+                            overwrites,
+                            added_root,
+                        } => {
+                            if let Some(root) = added_root.take() {
+                                *overwrites = None;
+                                break root;
+                            }
+                            return None;
+                        }
+                        IterOverlay::None => return None,
                     }
-                    return None;
                 }
                 let top = (self.depth - 1) as usize;
                 let (children, idx) = &mut self.stack[top];
@@ -1909,15 +2480,28 @@ impl<'a> IntoIterator for &'a OrderedMap {
                 leaf: small.as_slice(),
                 leaf_idx: 0,
                 pos: 0,
-                added_end: 0,
-                delta: None,
+                overlay: IterOverlay::None,
             },
             Some(MapRepr::Large(inner)) if !inner.entries.is_empty() => {
-                MapIter::from_root(&inner.entries.root, None, 0)
+                MapIter::from_root(&inner.entries.root, IterOverlay::None)
             }
             Some(MapRepr::Delta { base, head }) if !base.entries.is_empty() => {
                 let added_end = base.entries.len() as u32 + head.added as u32;
-                MapIter::from_root(&base.entries.root, Some(head), added_end)
+                MapIter::from_root(
+                    &base.entries.root,
+                    IterOverlay::Delta { head, added_end },
+                )
+            }
+            Some(MapRepr::Overlay { base, overlay }) if !base.entries.is_empty() => {
+                let added_root = (!overlay.added_entries.is_empty())
+                    .then_some(&overlay.added_entries.root);
+                MapIter::from_root(
+                    &base.entries.root,
+                    IterOverlay::Overlay {
+                        overwrites: overlay.overwrites.as_deref(),
+                        added_root,
+                    },
+                )
             }
             _ => MapIter::empty(),
         }
@@ -2101,5 +2685,188 @@ mod tests {
         assert_eq!(forked.remove(&Value::U64(515)), Some(Value::U64(999_999)));
         expected.remove(515);
         assert!(forked.iter().eq(expected.iter()));
+    }
+
+    #[test]
+    fn persistent_overlay_scales_past_delta_cap_without_cloning_base() {
+        let mut base = OrderedMap::default();
+        let mut expected = Vec::new();
+        for i in 0..1024u64 {
+            let k = Value::Text(format!("k{i}"));
+            let v = Value::U64(i);
+            base.put(k.clone(), v.clone());
+            expected.push((k, v));
+        }
+        let base_ptr = base.inner_ref().unwrap() as *const OrderedMapInner;
+        let mut forked = base.clone();
+        let mut snapshots: Vec<(OrderedMap, Vec<Entry>)> = Vec::new();
+
+        // Cross DELTA_CAP (32) cleanly up to 200 new keys + base/added overwrites.
+        for i in 0..200u64 {
+            let k = Value::Text(format!("new_{i}"));
+            let v = Value::U64(10_000 + i);
+            forked.put(k.clone(), v.clone());
+            expected.push((k, v));
+            assert_eq!(
+                forked.inner_ref().unwrap() as *const OrderedMapInner,
+                base_ptr,
+                "overlay must not clone base at insert {i}"
+            );
+            if i == 31 || i == 32 || i == 64 || i == 150 {
+                // Overwrite a base key and an already-added key.
+                let bk = Value::Text(format!("k{}", i * 3));
+                let bv = Value::U64(900_000 + i);
+                assert_eq!(
+                    forked.put_returning_old(bk.clone(), bv.clone()),
+                    Some(expected[(i * 3) as usize].1.clone())
+                );
+                expected[(i * 3) as usize].1 = bv;
+
+                let ak = Value::Text(format!("new_{}", i / 2));
+                let av = Value::U64(800_000 + i);
+                let old_pos = 1024 + (i / 2) as usize;
+                assert_eq!(
+                    forked.put_returning_old(ak.clone(), av.clone()),
+                    Some(expected[old_pos].1.clone())
+                );
+                expected[old_pos].1 = av;
+
+                snapshots.push((forked.clone(), expected.clone()));
+            }
+        }
+        assert!(matches!(forked.repr, Some(MapRepr::Overlay { .. })));
+        snapshots.push((forked.clone(), expected.clone()));
+
+        // Verify base is untouched and every snapshot (including forked Overlays) is exact.
+        assert_eq!(base.len(), 1024);
+        assert_eq!(base.get_text("new_0"), None);
+        assert_eq!(base.get_text("k96"), Some(&Value::U64(96)));
+
+        for (snap, exp) in &snapshots {
+            assert_eq!(snap.len(), exp.len());
+            assert!(snap.iter().eq(exp.iter()));
+            for (ord, (k, v)) in exp.iter().enumerate() {
+                assert_eq!(snap.at(ord), Some(&(k.clone(), v.clone())));
+                assert_eq!(snap.get(k), Some(v));
+                if let Value::Text(t) = k {
+                    assert_eq!(snap.get_text(t), Some(v));
+                }
+            }
+            let dense: OrderedMap = exp.iter().cloned().collect();
+            assert_eq!(snap, &dense);
+        }
+
+        // Remove both a base key and an overlay-added key while keeping snapshot isolated.
+        let snap_before_remove = forked.clone();
+        assert_eq!(
+            forked.remove(&Value::Text("new_100".into())),
+            Some(Value::U64(10_100))
+        );
+        assert_eq!(
+            forked.remove(&Value::Text("k96".into())),
+            Some(Value::U64(900_032))
+        );
+        assert_eq!(forked.len(), expected.len() - 2);
+        assert_eq!(snap_before_remove.len(), expected.len());
+        assert_eq!(snap_before_remove.get_text("new_100"), Some(&Value::U64(10_100)));
+        assert_eq!(snap_before_remove.get_text("k96"), Some(&Value::U64(900_032)));
+    }
+
+    #[test]
+    fn hash_hamt_handles_identical_hash_collisions() {
+        let mut entries = EntryTree::default();
+        entries.push(Some((Value::U64(1), Value::U64(10))));
+        entries.push(Some((Value::U64(2), Value::U64(20))));
+        entries.push(Some((Value::U64(3), Value::U64(30))));
+        let mut root = Arc::new(HashBranch {
+            bitmap: 0,
+            children: Vec::new(),
+        });
+        HashBranch::insert(&mut root, 0xdead_beef_cafe_babe, 0, 0);
+        HashBranch::insert(&mut root, 0xdead_beef_cafe_babe, 1, 0);
+        HashBranch::insert(&mut root, 0xdead_beef_cafe_0000, 2, 0);
+        assert_eq!(
+            root.get(0xdead_beef_cafe_babe, 0, &entries, |k| *k == Value::U64(1))
+                .map(|(i, _)| i),
+            Some(0)
+        );
+        assert_eq!(
+            root.get(0xdead_beef_cafe_babe, 0, &entries, |k| *k == Value::U64(2))
+                .map(|(i, _)| i),
+            Some(1)
+        );
+        assert_eq!(
+            root.get(0xdead_beef_cafe_0000, 0, &entries, |k| *k == Value::U64(3))
+                .map(|(i, _)| i),
+            Some(2)
+        );
+        assert!(root
+            .get(0xdead_beef_cafe_babe, 0, &entries, |k| *k == Value::U64(99))
+            .is_none());
+    }
+
+    #[test]
+    fn persistent_overlay_large_scale_mixed_workload() {
+        let mut base = OrderedMap::default();
+        let mut expected: Vec<Entry> = Vec::with_capacity(2600);
+        for i in 0..2000u64 {
+            let k = Value::Text(format!("k{i}"));
+            let v = Value::U64(i);
+            base.put(k.clone(), v.clone());
+            expected.push((k, v));
+        }
+        let base_ptr = base.inner_ref().unwrap() as *const OrderedMapInner;
+        let mut cur = base.clone();
+
+        // 500 new inserts + 200 interleaved overwrites (base & added) -> stays in Overlay, never clones base.
+        for i in 0..500u64 {
+            let k = Value::Text(format!("new_{i}"));
+            let v = Value::U64(100_000 + i);
+            cur.put(k.clone(), v.clone());
+            expected.push((k, v));
+            if i % 5 == 0 {
+                let bi = (i * 3) as usize;
+                let bk = Value::Text(format!("k{bi}"));
+                let bv = Value::U64(500_000 + i);
+                cur.put(bk, bv.clone());
+                expected[bi].1 = bv;
+            }
+            if i > 10 && i % 5 == 2 {
+                let ai = (i / 2) as usize;
+                let ak = Value::Text(format!("new_{ai}"));
+                let av = Value::U64(700_000 + i);
+                cur.put(ak, av.clone());
+                expected[2000 + ai].1 = av;
+            }
+            assert_eq!(cur.inner_ref().unwrap() as *const OrderedMapInner, base_ptr);
+        }
+        assert!(matches!(cur.repr, Some(MapRepr::Overlay { .. })));
+
+        // Snapshot before removes must stay completely isolated.
+        let snap_overlay = cur.clone();
+        let snap_expected = expected.clone();
+
+        // Remove 50 base keys + 50 added keys.
+        for i in 0..50u64 {
+            let bk = Value::Text(format!("k{}", i * 17));
+            let pos = expected.iter().position(|(k, _)| k == &bk).unwrap();
+            assert_eq!(cur.remove(&bk), Some(expected.remove(pos).1));
+
+            let ak = Value::Text(format!("new_{}", i * 7));
+            let pos = expected.iter().position(|(k, _)| k == &ak).unwrap();
+            assert_eq!(cur.remove(&ak), Some(expected.remove(pos).1));
+        }
+
+        assert_eq!(cur.len(), expected.len());
+        assert!(cur.iter().eq(expected.iter()));
+        for (ord, (k, v)) in expected.iter().enumerate() {
+            assert_eq!(cur.at(ord), Some(&(k.clone(), v.clone())));
+            assert_eq!(cur.get(k), Some(v));
+        }
+
+        // Verify both base and retained Overlay snapshot are untouched.
+        assert_eq!(base.len(), 2000);
+        assert_eq!(snap_overlay.len(), snap_expected.len());
+        assert!(snap_overlay.iter().eq(snap_expected.iter()));
     }
 }
