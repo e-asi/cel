@@ -4054,4 +4054,94 @@ mod concurrent_request_tests {
   service.shutdown();
   vm.shutdown();
  }
+
+ #[test]
+ fn direct_ref_box_enforces_quota_releases_on_remove_and_drain_all(){
+  let mut box_=DirectRefBox::default();
+  let r1=cel_mailbox::Reference::from_parts([1,1,1]).unwrap();
+  let r2=cel_mailbox::Reference::from_parts([1,1,2]).unwrap();
+  let make_entry=||DirectRefEntry{
+   actor_type:1,handler:0,result:None,reply_bytes:0,waiting:true,
+   cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
+  };
+  box_.entries.insert(r1,make_entry());
+  box_.entries.insert(r2,make_entry());
+  // Store a 40 MiB reply into r1 -> fits under 64 MiB DIRECT_REF_MAX_BYTES.
+  let big1=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;40*1024*1024]));
+  assert!(box_.store_reply(&r1,Ok(Some(big1)),Instant::now(),0));
+  assert!(box_.reply_bytes>=40*1024*1024);
+  // Second 40 MiB reply into r2 exceeds 64 MiB -> must store Fault::MemoryExceeded and charge 0.
+  let big2=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;40*1024*1024]));
+  assert!(box_.store_reply(&r2,Ok(Some(big2)),Instant::now(),0));
+  assert!(matches!(box_.entries.get(&r2).and_then(|e|e.result.as_ref()),Some((Err(Fault::MemoryExceeded),_))));
+  assert_eq!(box_.entries.get(&r2).unwrap().reply_bytes,0);
+  // Removing r1 releases its quota so r2 can now hold a 40 MiB reply.
+  assert!(box_.remove_entry(&r1).is_some());
+  assert_eq!(box_.reply_bytes,0);
+  let big3=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;40*1024*1024]));
+  assert!(box_.store_reply(&r2,Ok(Some(big3)),Instant::now(),0));
+  assert!(box_.reply_bytes>=40*1024*1024);
+  // drain_all clears entries and resets reply_bytes to 0.
+  let drained=box_.drain_all();
+  assert_eq!(drained.len(),1);
+  assert_eq!(box_.reply_bytes,0);
+  assert!(box_.entries.is_empty());
+ }
+
+ #[test]
+ fn scoped_registry_tracks_parents_and_reap_cursor_wraps_cleanly(){
+  let mut reg=ScopedRegistry::default();
+  let live=Arc::new(AtomicBool::new(true));
+  let dead=Arc::new(AtomicBool::new(false));
+  // Insert 300 scoped children across 3 parents (> 2 * SCOPED_REAP_BUDGET = 256).
+  for child in 1..=300u64{
+   let parent=1000+(child%3);
+   let flag=if child%5==0{Arc::downgrade(&dead)}else{Arc::downgrade(&live)};
+   reg.insert(child,parent,flag);
+  }
+  assert_eq!(reg.len(),300);
+  // Retiring parent 1000 removes all its 100 children in O(children).
+  let taken=reg.take_parent_children(1000);
+  assert_eq!(taken.len(),100);
+  assert_eq!(reg.len(),200);
+  for c in &taken{assert!(reg.get(c).is_none());}
+  // Single child removal cleans up by_parent entry too.
+  reg.remove_child(1);
+  assert_eq!(reg.len(),199);
+  assert!(reg.get(&1).is_none());
+  // Simulate bounded cursor sweep across remaining entries until wraparound.
+  let mut swept_dead=0usize;
+  for _ in 0..4{
+   let start=reg.scan_cursor;
+   let mut scanned=0usize;
+   let mut last_id=0u64;
+   let mut reached_end=true;
+   let mut retired=Vec::new();
+   for (&id,(_p,scope)) in reg.entries.range((std::ops::Bound::Excluded(start),std::ops::Bound::Unbounded)){
+    last_id=id;
+    scanned+=1;
+    if scope.upgrade().is_none_or(|f|!f.load(Ordering::Acquire)){retired.push(id);}
+    if scanned>=SCOPED_REAP_BUDGET{reached_end=false;break;}
+   }
+   if reached_end&&start!=0&&scanned<SCOPED_REAP_BUDGET{
+    let rem=SCOPED_REAP_BUDGET-scanned;
+    let mut wrap=0usize;
+    for (&id,(_p,scope)) in reg.entries.range(..=start){
+     last_id=id;
+     wrap+=1;
+     if scope.upgrade().is_none_or(|f|!f.load(Ordering::Acquire)){retired.push(id);}
+     if wrap>=rem{reached_end=false;break;}
+    }
+   }
+   reg.scan_cursor=if reached_end{0}else{last_id};
+   swept_dead+=retired.len();
+   for id in retired{reg.remove_child(id);}
+  }
+  // 200 remaining children from parents 1001 & 1002 had 40 multiples of 5.
+  assert_eq!(swept_dead,40);
+  assert_eq!(reg.len(),159);
+  reg.clear();
+  assert!(reg.is_empty());
+  assert_eq!(reg.scan_cursor,0);
+ }
 }

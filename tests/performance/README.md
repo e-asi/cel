@@ -134,7 +134,8 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 | 场景 | 入口 |
 | --- | --- |
-| Rust、Erlang、cel、C++ 四语言基础与端到端对照 | `node tests/performance/four-language/run.cjs` |
+| Rust、Erlang、cel、C++、Go 五语言基础与端到端对照 | `node tests/performance/four-language/run.cjs` |
+| 规模退化验收套件（目录累计 spawn、mass exit pg A/B、idle RSS、OrderedMap CoW 斜率、Cache 字节淘汰、WalkCache、DuplicateBag、正则 LRU；含 Go 参照） | `node tests/performance/run.cjs --suite scale --quick` |
 | 普通 VM 启用取消和截止时间时的吞吐量与实际取消延迟 | `cargo run --release --locked -p cel-eval --example vm_control_bench` |
 | 常驻 Actor 中的 VM、签名原生和 Erlang 延迟 | `pwsh -File tests/performance/hosted/run-windows.ps1` |
 | 单节点和节点间 Actor 请求、TCP、延迟与吞吐 | `pwsh -File tests/performance/node-performance-windows.ps1` |
@@ -149,9 +150,9 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 跑分程序位于 [cel-eval 的 Actor 基准](../../src/cel-eval/examples/actor_bench.rs)、[cel-distributed 的网络基准](../../src/cel-distributed/examples/)和 [Erlang 对照源码](erlang/)。脚本支持调整预热、测量时长和重复次数。比较时保持这些设置和工作负载一致，并保留脚本输出的版本、协议配置和原始数据。历史样本保存在 [measure/history](measure/history/)。
 
-## 四语言基准
+## 五语言基准（含 Go 参照）
 
-入口构建 Rust、Erlang、cel 和 C++ 的实现，并依次运行，避免四种运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
+入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，micro 固定 `GOMAXPROCS=1`，`worker_fanout`/`tcp_echo` 使用默认并发，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
 
 ```powershell
 node tests/performance/four-language/run.cjs

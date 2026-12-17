@@ -1231,4 +1231,66 @@ mod tests {
         }
         assert_eq!(seen.len(), 8_000);
     }
+
+    #[test]
+    fn hot_key_cache_four_slot_direct_mapped_isolation_and_invalidation() {
+        let cache = HotKeyCache::new();
+        // Construct 4 distinct hashes mapping to slots 0, 1, 2, 3 via (hash >> 32) & 3.
+        let entries: [(u64, &[u8], &[u8]); 4] = [
+            ((0u64 << 32) | 0x11, b"k0", b"value_00"),
+            ((1u64 << 32) | 0x22, b"k1", b"value_01"),
+            ((2u64 << 32) | 0x33, b"k2", b"value_02"),
+            ((3u64 << 32) | 0x44, b"k3", b"value_03"),
+        ];
+        for &(h, k, v) in &entries {
+            cache.publish(h, k.len(), pack_hot_key(k), v);
+        }
+        // All 4 slots must coexist without evicting one another.
+        for &(h, k, v) in &entries {
+            let hit = cache.try_get(h, k).expect("expected hot key cache hit");
+            assert_eq!(hit.0, v.len());
+            assert_eq!(&hit.1.to_le_bytes()[..v.len()], v);
+        }
+        // Invalidating slot 1 must not disturb slots 0, 2, 3.
+        cache.invalidate_if_hash(entries[1].0);
+        assert!(cache.try_get(entries[1].0, entries[1].1).is_none());
+        assert!(cache.try_get(entries[0].0, entries[0].1).is_some());
+        assert!(cache.try_get(entries[2].0, entries[2].1).is_some());
+        assert!(cache.try_get(entries[3].0, entries[3].1).is_some());
+        // invalidate_all clears every slot.
+        cache.invalidate_all();
+        for &(h, k, _) in &entries {
+            assert!(cache.try_get(h, k).is_none());
+        }
+    }
+
+    #[test]
+    fn snapshot_table_single_flight_reclaim_under_concurrent_writers() {
+        use std::sync::Arc;
+        // Tight row & byte limits across 16 shards force concurrent reclaim_leases calls.
+        let table = Arc::new(SnapshotTable::new(16, 256, 256 * 64));
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let tbl = Arc::clone(&table);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..128usize {
+                    let key = format!("t{t}_k{i}").into_bytes().into_boxed_slice();
+                    let val = vec![(t as u8).wrapping_add(i as u8); 48].into_boxed_slice();
+                    let _ = tbl.put(key.clone(), val, Condition::Any);
+                    if i % 3 == 0 {
+                        let _ = tbl.remove(&key, None);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(table.len() <= 256, "len exceeded max_entries: {}", table.len());
+        assert!(table.used_bytes() <= 256 * 64, "used_bytes exceeded max_bytes: {}", table.used_bytes());
+        // Clearing must return both counters to exact 0 without underflow.
+        table.clear();
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.used_bytes(), 0);
+    }
 }

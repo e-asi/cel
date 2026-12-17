@@ -9,12 +9,13 @@
 //!   6. `table_ordered_set_4slot_walk`     — `OrderedSetTable` 4-table interleaved `WalkCacheSet`
 //!   7. `table_duplicate_bag_hot_delete`   — `BagTable` (`DuplicateBag`) hot-key indexed `delete_object`
 //!   8. `regex_sharded_lru_concurrency`    — 16-shard regex LRU with >512 concurrent patterns
+//!   9. `timer_wheel_long_horizon_and_shrink` — 6-level `HierarchicalWheel` 24h/72h + burst drain
 //!
 //! Emits one JSONL record per scenario to stdout.
 use std::{
     borrow::Cow,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use cel_code_lifetime::CodeImage;
@@ -552,6 +553,58 @@ fn bench_regex_sharded_lru_concurrency(quick: bool, workers: usize) {
     );
 }
 
+
+fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
+    let burst = if quick { 20_000usize } else { 100_000usize };
+    let mut wheel = cel_timer::wheel::HierarchicalWheel::new();
+    let origin = Instant::now();
+
+    let start = Instant::now();
+    let mut latencies = Vec::with_capacity(burst / 8 + 16);
+    for i in 0..burst {
+        let delay = match i % 100 {
+            0 => Duration::from_secs(72 * 3600),
+            1 => Duration::from_secs(24 * 3600),
+            2 => Duration::from_secs(6 * 3600),
+            _ => Duration::from_millis(10 + (i as u64 % 2_000)),
+        };
+        let t0 = Instant::now();
+        let _ = wheel.insert(origin + delay, i as u64);
+        if i % 8 == 0 {
+            latencies.push(t0.elapsed().as_nanos() as u64);
+        }
+    }
+    let rss_peak = read_rss_bytes();
+    let mut out = Vec::with_capacity(1024);
+    let mut fired = 0usize;
+    let horizon = origin + Duration::from_secs(73 * 3600);
+    while !wheel.is_empty() {
+        out.clear();
+        fired += wheel.expire_due(horizon, 1024, &mut out);
+    }
+    assert_eq!(fired, burst);
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+    let rss_after = read_rss_bytes();
+    let reclaim_ratio = if rss_peak > 0 {
+        Some(rss_after as f64 / rss_peak as f64)
+    } else {
+        None
+    };
+    latencies.sort_unstable();
+
+    emit_jsonl(
+        "timer_wheel_long_horizon_and_shrink",
+        1,
+        (burst * 2) as u64,
+        elapsed_ms,
+        percentile_ns(&latencies, 50, 100),
+        percentile_ns(&latencies, 99, 100),
+        rss_after,
+        None,
+        reclaim_ratio,
+    );
+}
+
 fn main() {
     let mut quick = false;
     let mut workers = 4usize;
@@ -574,4 +627,5 @@ fn main() {
     bench_container_ordered_map_cow_slope(quick);
     bench_table_scale_ext(quick, workers);
     bench_regex_sharded_lru_concurrency(quick, workers);
+    bench_timer_wheel_long_horizon_and_shrink(quick);
 }

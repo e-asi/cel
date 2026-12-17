@@ -656,4 +656,193 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn elides_last_use_text_clone_and_generic_clone() {
+        let mut st = CloneElisionStats::default();
+        let mut text_fn = Function {
+            name: "elide_text_clone".into(),
+            signature: Signature {
+                parameters: vec![ValueShape::Text],
+                result: Some(ValueShape::Text),
+            },
+            parameters: vec![Reg(0)],
+            kinds: vec![ValueShape::Text, ValueShape::Text],
+            blocks: vec![BasicBlock {
+                operations: vec![Op::TextClone {
+                    dest: Reg(1),
+                    source: Reg(0),
+                }],
+                exit: Some(Exit::Return(Reg(1))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+        elide_function(&mut text_fn, &mut st);
+        assert_eq!(st.text_clones_elided, 1);
+        assert!(text_fn.blocks[0].operations.is_empty());
+        assert_eq!(text_fn.blocks[0].exit, Some(Exit::Return(Reg(0))));
+
+        let map_shape = ValueShape::Map(Box::new(ValueShape::I64));
+        let mut map_fn = Function {
+            name: "elide_generic_clone".into(),
+            signature: Signature {
+                parameters: vec![map_shape.clone()],
+                result: Some(map_shape.clone()),
+            },
+            parameters: vec![Reg(0)],
+            kinds: vec![map_shape.clone(), map_shape],
+            blocks: vec![BasicBlock {
+                operations: vec![Op::Clone {
+                    dest: Reg(1),
+                    source: Reg(0),
+                }],
+                exit: Some(Exit::Return(Reg(1))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+        elide_function(&mut map_fn, &mut st);
+        assert_eq!(st.clones_elided, 1);
+        assert!(map_fn.blocks[0].operations.is_empty());
+        assert_eq!(map_fn.blocks[0].exit, Some(Exit::Return(Reg(0))));
+    }
+
+    #[test]
+    fn preserves_clone_when_source_is_loop_live_in() {
+        // Block 0 -> Block 1 (loop): clones Reg(0) into Reg(1), then branches back to Block 1.
+        // Because Reg(0) is live across the loop back-edge, VecClone MUST NOT be elided.
+        let vec_shape = ValueShape::Vector(Box::new(ValueShape::U64));
+        let mut loop_fn = Function {
+            name: "loop_live_clone".into(),
+            signature: Signature {
+                parameters: vec![vec_shape.clone(), ValueShape::Bool],
+                result: Some(ValueShape::U64),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![vec_shape.clone(), ValueShape::Bool, vec_shape, ValueShape::U64],
+            blocks: vec![
+                BasicBlock {
+                    operations: vec![],
+                    exit: Some(Exit::Jump(nested::Block(1))),
+                },
+                BasicBlock {
+                    operations: vec![
+                        Op::VecClone {
+                            dest: Reg(2),
+                            source: Reg(0),
+                        },
+                        Op::Len {
+                            dest: Reg(3),
+                            source: Reg(2),
+                        },
+                    ],
+                    exit: Some(Exit::Branch {
+                        condition: Reg(1),
+                        yes: nested::Block(1),
+                        no: nested::Block(2),
+                    }),
+                },
+                BasicBlock {
+                    operations: vec![],
+                    exit: Some(Exit::Return(Reg(3))),
+                },
+            ],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+        let mut st = CloneElisionStats::default();
+        elide_function(&mut loop_fn, &mut st);
+        assert_eq!(st.total(), 0, "loop live-in source must prevent clone elision");
+    }
+
+    #[test]
+    fn preserves_clone_when_source_used_in_phi_edge() {
+        // Block 0 clones Reg(0) into Reg(2), branches to Block 1 (uses Reg(2)) or Block 2 (passes Reg(0) into Phi).
+        let vec_shape = ValueShape::Vector(Box::new(ValueShape::U64));
+        let mut phi_fn = Function {
+            name: "phi_live_clone".into(),
+            signature: Signature {
+                parameters: vec![vec_shape.clone(), ValueShape::Bool],
+                result: Some(vec_shape.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![vec_shape.clone(), ValueShape::Bool, vec_shape.clone(), vec_shape],
+            blocks: vec![
+                BasicBlock {
+                    operations: vec![Op::VecClone {
+                        dest: Reg(2),
+                        source: Reg(0),
+                    }],
+                    exit: Some(Exit::Branch {
+                        condition: Reg(1),
+                        yes: nested::Block(1),
+                        no: nested::Block(2),
+                    }),
+                },
+                BasicBlock {
+                    operations: vec![],
+                    exit: Some(Exit::Jump(nested::Block(3))),
+                },
+                BasicBlock {
+                    operations: vec![],
+                    exit: Some(Exit::Jump(nested::Block(3))),
+                },
+                BasicBlock {
+                    operations: vec![Op::Phi {
+                        dest: Reg(3),
+                        sources: vec![(nested::Block(1), Reg(2)), (nested::Block(2), Reg(0))],
+                    }],
+                    exit: Some(Exit::Return(Reg(3))),
+                },
+            ],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+        let mut st = CloneElisionStats::default();
+        elide_function(&mut phi_fn, &mut st);
+        assert_eq!(st.total(), 0, "Phi incoming edge using source must preserve clone");
+    }
+
+    #[test]
+    fn elides_chained_last_use_clones_in_single_pass() {
+        let mut chain_fn = Function {
+            name: "chained_clone".into(),
+            signature: Signature {
+                parameters: vec![ValueShape::Text],
+                result: Some(ValueShape::Text),
+            },
+            parameters: vec![Reg(0)],
+            kinds: vec![ValueShape::Text, ValueShape::Text, ValueShape::Text],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::TextClone { dest: Reg(1), source: Reg(0) },
+                    Op::TextClone { dest: Reg(2), source: Reg(1) },
+                ],
+                exit: Some(Exit::Return(Reg(2))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+        let mut st = CloneElisionStats::default();
+        elide_function(&mut chain_fn, &mut st);
+        assert_eq!(st.text_clones_elided, 2);
+        assert!(chain_fn.blocks[0].operations.is_empty());
+        assert_eq!(chain_fn.blocks[0].exit, Some(Exit::Return(Reg(0))));
+    }
 }

@@ -741,3 +741,56 @@ fn set_select_page_single_shard_linear_pagination_and_mutation_invalidation() {
         assert_eq!(row.fixed_at(1), k * 10 + 7, "stale cached row returned after update_element");
     }
 }
+
+#[test]
+fn ets_set_select_page_dual_concurrent_readers_do_not_interfere() {
+    let schema = Arc::new(RowSchema::new(
+        &[
+            ColType::Fixed(ScalarKind::U64),
+            ColType::Fixed(ScalarKind::U64),
+        ],
+        0,
+    ));
+    let set = EtsSet::with_shards(schema, 8);
+    let total = 300u64;
+    for k in 0..total {
+        assert!(set.insert(RowPayload::InlineFixed([k, k * 3, 0, 0])));
+    }
+    set.safe_fixtable(true);
+    let mut c1 = 0u64;
+    let mut c2 = 0u64;
+    let mut seen1 = std::collections::HashSet::new();
+    let mut seen2 = std::collections::HashSet::new();
+    let mut done1 = false;
+    let mut done2 = false;
+    // Interleave two independent cursors with different page sizes.
+    while !done1 || !done2 {
+        if !done1 {
+            let p1 = set.select_page(&RowFilter::True, 7, c1);
+            for r in p1.rows {
+                let k = r.fixed_at(0);
+                assert_eq!(r.fixed_at(1), k * 3);
+                assert!(seen1.insert(k), "reader 1 saw duplicate key {k}");
+            }
+            match p1.continuation {
+                Some(next) => c1 = next,
+                None => done1 = true,
+            }
+        }
+        if !done2 {
+            let p2 = set.select_page(&RowFilter::True, 13, c2);
+            for r in p2.rows {
+                let k = r.fixed_at(0);
+                assert_eq!(r.fixed_at(1), k * 3);
+                assert!(seen2.insert(k), "reader 2 saw duplicate key {k}");
+            }
+            match p2.continuation {
+                Some(next) => c2 = next,
+                None => done2 = true,
+            }
+        }
+    }
+    set.safe_fixtable(false);
+    assert_eq!(seen1.len(), total as usize);
+    assert_eq!(seen2.len(), total as usize);
+}

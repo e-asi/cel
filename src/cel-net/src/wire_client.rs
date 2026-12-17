@@ -632,6 +632,23 @@ impl ClientConn{
  }
 }
 
+fn schedule_deadline_entry(
+ id:u64,
+ at:Instant,
+ heap:&mut std::collections::BinaryHeap<std::cmp::Reverse<(Instant,u64)>>,
+ sched:&mut HashMap<u64,Instant>,
+){
+ if sched.get(&id).copied()!=Some(at){
+  sched.insert(id,at);
+  heap.push(std::cmp::Reverse((at,id)));
+  let limit=sched.len().saturating_mul(4).max(256);
+  if heap.len()>limit{
+   heap.clear();
+   heap.extend(sched.iter().map(|(&cid,&deadline)|std::cmp::Reverse((deadline,cid))));
+  }
+ }
+}
+
 fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShard>){
  use std::cmp::Reverse;
  use std::collections::BinaryHeap;
@@ -646,10 +663,7 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
   match conn.next_delay(now){
    Some(delay)=>{
     let at=now+delay;
-    if sched.get(&id).copied()!=Some(at){
-     sched.insert(id,at);
-     heap.push(Reverse((at,id)));
-    }
+    schedule_deadline_entry(id,at,heap,sched);
    }
    None=>{sched.remove(&id);}
   }
@@ -1093,5 +1107,22 @@ mod tests{
    "192.0.2.1:1",ClientLimits::default()
   );
   assert!(matches!(result,Err(ref e) if e.kind()==io::ErrorKind::PermissionDenied));
+ }
+ #[test]
+ fn deadline_heap_compacts_stale_entries_under_mixed_deadlines(){
+  use std::cmp::Reverse;
+  use std::collections::BinaryHeap;
+  let mut heap=BinaryHeap::<Reverse<(Instant,u64)>>::new();
+  let mut sched=HashMap::<u64,Instant>::new();
+  let t0=Instant::now();
+  // Connection 1 holds a short valid deadline at the top of the min-heap.
+  schedule_deadline_entry(1,t0+Duration::from_secs(1),&mut heap,&mut sched);
+  // Connection 2 repeatedly refreshes a longer deadline behind connection 1.
+  for i in 0..10_000u64{
+   schedule_deadline_entry(2,t0+Duration::from_secs(30)+Duration::from_micros(i),&mut heap,&mut sched);
+  }
+  assert_eq!(sched.len(),2);
+  assert!(heap.len()<=256,"stale heap entries must stay bounded, got {}",heap.len());
+  assert_eq!(heap.peek().copied(),Some(Reverse((t0+Duration::from_secs(1),1))));
  }
 }

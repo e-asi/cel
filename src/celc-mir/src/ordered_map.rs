@@ -3088,4 +3088,99 @@ mod tests {
         assert_eq!(snap_overlay.len(), snap_expected.len());
         assert!(snap_overlay.iter().eq(snap_expected.iter()));
     }
+
+    #[test]
+    fn persistent_overlay_tombstone_compaction_and_reinsert_remove_cycles() {
+        let mut base = OrderedMap::default();
+        let mut expected = Vec::with_capacity(6000);
+        for i in 0..6000u64 {
+            let k = Value::Text(format!("b_{i}").into());
+            let v = Value::U64(i);
+            base.put(k.clone(), v.clone());
+            expected.push((k, v));
+        }
+        let base_ptr = base.inner_ref().unwrap() as *const OrderedMapInner;
+        let mut cur = base.clone();
+        // Promote to Overlay via > DELTA_CAP new keys.
+        for i in 0..200u64 {
+            let k = Value::Text(format!("a_{i}").into());
+            let v = Value::U64(100_000 + i);
+            cur.put(k.clone(), v.clone());
+            expected.push((k, v));
+        }
+        assert!(matches!(cur.repr, Some(MapRepr::Overlay { .. })));
+        let snap_before = cur.clone();
+        let snap_expected = expected.clone();
+
+        // Exercise remove_probed on both base and added keys + double-remove returning None.
+        let k_base = Value::Text("b_10".into());
+        let (pos, slot) = {
+            let w = cur.update_work(&k_base, false);
+            (w.position, w.slot)
+        };
+        assert_eq!(cur.remove_probed(pos, slot), Some(Value::U64(10)));
+        assert_eq!(cur.remove_probed(pos, slot), None);
+        assert_eq!(cur.remove(&k_base), None);
+        expected.retain(|(k, _)| k != &k_base);
+
+        let k_added = Value::Text("a_10".into());
+        let (pos_a, slot_a) = {
+            let wa = cur.update_work(&k_added, false);
+            (wa.position, wa.slot)
+        };
+        assert_eq!(cur.remove_probed(pos_a, slot_a), Some(Value::U64(100_010)));
+        assert_eq!(cur.remove(&k_added), None);
+        expected.retain(|(k, _)| k != &k_added);
+
+        // Re-insert tombstoned base key, verify it appends at end, then remove it again from added_entries.
+        assert_eq!(cur.put_returning_old(k_base.clone(), Value::U64(777)), None);
+        expected.push((k_base.clone(), Value::U64(777)));
+        assert_eq!(cur.get_text("b_10"), Some(&Value::U64(777)));
+        assert_eq!(cur.at(expected.len() - 1), Some(&(k_base.clone(), Value::U64(777))));
+        assert_eq!(cur.remove(&k_base), Some(Value::U64(777)));
+        expected.pop();
+        assert_eq!(cur.get(&k_base), None);
+
+        // PartialEq between tombstoned Overlay and fresh dense Large map must hold.
+        let mut dense = OrderedMap::default();
+        for (k, v) in &expected {
+            dense.put(k.clone(), v.clone());
+        }
+        assert!(matches!(cur.repr, Some(MapRepr::Overlay { .. })));
+        assert_eq!(cur, dense);
+        assert_eq!(cur.inner_ref().unwrap() as *const OrderedMapInner, base_ptr);
+
+        // Delete enough keys to cross should_compact (>= 4096 dead & dead*2 >= base+added = 6200).
+        for i in 0..4200u64 {
+            let k = Value::Text(format!("b_{i}").into());
+            let removed = cur.remove(&k);
+            if i == 10 {
+                assert_eq!(removed, None);
+            } else {
+                assert_eq!(removed, Some(Value::U64(i)));
+            }
+        }
+        expected.retain(|(k, _)| match k {
+            Value::Text(t) => t
+                .strip_prefix("b_")
+                .and_then(|n| n.parse::<u64>().ok())
+                .map_or(true, |n| n >= 4200),
+            _ => true,
+        });
+        // Compaction must have materialized back into MapRepr::Large.
+        assert!(matches!(cur.repr, Some(MapRepr::Large(_))));
+        assert_eq!(cur.len(), expected.len());
+        assert!(cur.iter().eq(expected.iter()));
+        for (ord, (k, v)) in expected.iter().enumerate() {
+            if ord % 17 == 0 {
+                assert_eq!(cur.at(ord), Some(&(k.clone(), v.clone())));
+                assert_eq!(cur.get(k), Some(v));
+            }
+        }
+        // Base and pre-compaction Overlay snapshot must be completely untouched.
+        assert_eq!(base.len(), 6000);
+        assert_eq!(base.get_text("b_10"), Some(&Value::U64(10)));
+        assert_eq!(snap_before.len(), snap_expected.len());
+        assert!(snap_before.iter().eq(snap_expected.iter()));
+    }
 }

@@ -1,0 +1,1281 @@
+//! 内置所有权专项测试（S0-01 + S1-01~05）：
+//! 编译期移动/部分移动/借用/跨挂起、运行时值语义、写时复制（CoW）与白盒零复制、
+//! Actor 大消息/已停目标/状态快照/崩溃释放、Owned/Heap 精确回收与容量复用、
+//! 以及多 Worker / 并发 / 双后端（Cranelift JIT vs MIR）一致性混合场景。
+//!
+//! 约定：
+//! - 每个 `#[test]` 是一个独立的语义契约，失败时输出源码便于定位；
+//! - 涉及 `heap_codec::owned_stats()` 的测试进程级串行（`SLAB` 互斥，且建议 `--test-threads=1`）；
+//! - 能双后端运行的同步程序同时对比 Cranelift JIT 与 MIR 解释器结果。
+
+use std::sync::Mutex;
+
+use cel_eval::{evaluate, Mode, Options, Outcome};
+use celc_mir::heap_codec;
+use celc_mir::ordered_map::OrderedMap;
+use celc_mir::sum_layout::{SharedBytes, SharedVec, Value as V};
+
+static SLAB: Mutex<()> = Mutex::new(());
+
+fn slab_guard() -> std::sync::MutexGuard<'static, ()> {
+    SLAB.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn run(source: &str) -> Outcome {
+    let execution = evaluate(source, Mode::Program, Options::default())
+        .unwrap_or_else(|errors| panic!("compile failed: {errors:?}\n{source}"));
+    assert_eq!(
+        execution.outcome.error, None,
+        "runtime error: {:?}\n{source}",
+        execution.outcome.error
+    );
+    execution.outcome
+}
+
+fn reply_of(source: &str) -> V {
+    run(source)
+        .reply
+        .unwrap_or_else(|| panic!("program returned no reply\n{source}"))
+}
+
+fn assert_ok_u64(source: &str, expected: u64) {
+    assert_eq!(
+        reply_of(source),
+        V::Ok(Box::new(V::U64(expected))),
+        "unexpected reply\n{source}"
+    );
+}
+
+fn ownership_codes(source: &str) -> Vec<&'static str> {
+    let ast = celc_parser::parse(source)
+        .unwrap_or_else(|error| panic!("parse failed: {error:?}\n{source}"));
+    celc_ownership::check(&ast)
+        .into_iter()
+        .map(|diagnostic| diagnostic.code)
+        .collect()
+}
+
+fn assert_ownership_error(source: &str, expected: &str) {
+    let codes = ownership_codes(source);
+    assert!(
+        codes.contains(&expected),
+        "expected ownership diagnostic {expected}, got {codes:?}\n{source}"
+    );
+}
+
+fn assert_ownership_clean(source: &str) {
+    let codes = ownership_codes(source);
+    assert!(
+        codes.is_empty(),
+        "unexpected ownership diagnostics {codes:?}\n{source}"
+    );
+}
+
+/// 与 `owned_slab.rs` 相同的双后端驱动：先让 JIT 与 MIR 跑同一程序并断言结果一致，
+/// 返回 MIR 结果（MIR 走进程级 Owned 单元表，便于统计回收）。
+fn run_both_engines(source: &str) -> Outcome {
+    let ast = celc_parser::parse(source).unwrap();
+    let ast = celc_async_mir::callables::prepare_synchronous(&ast).unwrap();
+    let program =
+        cel_nested_vm::eval::Program::new(celc_mir::nested::lower(&ast).unwrap()).unwrap();
+    let jit = program.run("main", &[], Options::default());
+    let reference = program.run_with_engine(
+        "main",
+        &[],
+        Options::default(),
+        cel_nested_vm::eval::Engine::Mir,
+    );
+    assert_eq!(
+        jit.reply, reference.reply,
+        "JIT and MIR disagreed on the reply\n{source}"
+    );
+    assert_eq!(
+        jit.error, reference.error,
+        "JIT and MIR disagreed on the error\n{source}"
+    );
+    reference
+}
+
+// ===========================================================================
+// 一、编译期所有权 / 借用检查（移动、部分移动、借用冲突、跨挂起、容器）
+// ===========================================================================
+
+#[test]
+fn ownership_rejects_double_move_and_use_after_move() {
+    for source in [
+        r#"fn consume(value: String) {}
+           fn main() { value: String = "v"; consume(value); print(value); }"#,
+        r#"fn main() { value: String = "v"; first = value; second = value; }"#,
+        r#"fn main() { values: Vec<i64> = vec_from([1, 2]); first = values; second = values; }"#,
+        r#"fn main() { m: Map<String, i64> = map:new(); first = m; second = m; }"#,
+        r#"fn main() -> Result<u64, String> {
+             h: Owned<Vec<u64>> = own_new(vec_new())?;
+             a = own_unbox(h)?;
+             b = own_unbox(h)?;
+             return Ok(len(a) + len(b));
+           }"#,
+        r#"fn main() -> Result<u64, String> {
+             h: Owned<Map<String, i64>> = own_new(map:new())?;
+             a = own_unbox(h)?;
+             b = own_unbox(h)?;
+             return Ok(0);
+           }"#,
+    ] {
+        assert_ownership_error(source, "UseAfterMove");
+    }
+}
+
+#[test]
+fn ownership_tracks_loop_backedges_and_branch_reinitialization() {
+    assert_ownership_error(
+        r#"fn consume(value: String) {}
+           fn main() {
+             value: String = "hello";
+             i: i64 = 0;
+             while i < 4 { consume(value); i += 1; }
+           }"#,
+        "UseAfterMove",
+    );
+    assert_ownership_clean(
+        r#"fn consume(value: String) {}
+           fn main(flag: bool) {
+             value: String = "old";
+             consume(value);
+             if flag -> begin value = "yes"; end; _ -> begin value = "no"; end end
+             consume(value);
+           }"#,
+    );
+    // 只有部分分支重新初始化时仍视为可能已移动。
+    assert_ownership_error(
+        r#"fn consume(value: String) {}
+           fn main(flag: bool) {
+             value: String = "old";
+             consume(value);
+             if flag -> begin value = "new"; end end
+             consume(value);
+           }"#,
+        "UseAfterMove",
+    );
+}
+
+#[test]
+fn ownership_for_loop_move_vs_borrow_on_vec() {
+    assert_ownership_error(
+        r#"fn main() {
+             values: Vec<i64> = vec_from([1, 2, 3]);
+             for x in move values { print(x); }
+             print(values);
+           }"#,
+        "UseAfterMove",
+    );
+    assert_ownership_clean(
+        r#"fn consume(values: Vec<i64>) {}
+           fn main() {
+             values: Vec<i64> = vec_from([1, 2, 3]);
+             for x in &values { print(x); }
+             consume(values);
+           }"#,
+    );
+}
+
+#[test]
+fn ownership_rejects_partial_move_then_whole_use_but_allows_sibling_field() {
+    assert_ownership_clean(
+        r#"fn consume(value: String) {}
+           struct Pair { left: String, right: String }
+           fn main() {
+             pair: Pair = Pair { left: "l", right: "r" };
+             consume(pair.left);
+             consume(pair.right);
+           }"#,
+    );
+    assert_ownership_error(
+        r#"fn consume(value: String) {}
+           struct Pair { left: String, right: String }
+           fn main() {
+             pair: Pair = Pair { left: "l", right: "r" };
+             consume(pair.left);
+             consume(pair);
+           }"#,
+        "UseAfterMove",
+    );
+    assert_ownership_error(
+        r#"fn consume(value: String) {}
+           struct Inner { text: String }
+           struct Outer { inner: Inner, other: String }
+           fn main() {
+             outer: Outer = Outer { inner: Inner { text: "x" }, other: "y" };
+             consume(outer.inner.text);
+             consume(outer.inner);
+           }"#,
+        "UseAfterMove",
+    );
+    // 移动内层字段后兄弟字段仍可用。
+    assert_ownership_clean(
+        r#"fn consume(value: String) {}
+           struct Inner { text: String, tail: String }
+           struct Outer { inner: Inner, other: String }
+           fn main() {
+             outer: Outer = Outer {
+               inner: Inner { text: "x", tail: "z" },
+               other: "y",
+             };
+             consume(outer.inner.text);
+             consume(outer.inner.tail);
+             consume(outer.other);
+           }"#,
+    );
+}
+
+#[test]
+fn ownership_rejects_move_or_replace_while_borrowed() {
+    for source in [
+        r#"fn main() { value: String = "hello"; r = &value; taken = value; }"#,
+        r#"fn main() { value: String = "hello"; r = &value; value = "other"; }"#,
+        r#"fn main() { value: String = "hello"; r = &value; value += "other"; }"#,
+        r#"fn main() { values: Vec<i64> = vec_from([1, 2]); r = &values[0]; values[0] = 3; }"#,
+
+    ] {
+        let codes = ownership_codes(source);
+        assert!(
+            codes.iter().any(|code| {
+                matches!(*code, "MoveWhileBorrowed" | "AssignWhileBorrowed")
+            }),
+            "expected borrow conflict, got {codes:?}\n{source}"
+        );
+    }
+    assert_ownership_error(
+        r#"fn main() { values: Vec<i64> = vec_from([1, 2, 3]); r = &values[..]; taken = values; }"#,
+        "BorrowTemporary",
+    );
+}
+
+#[test]
+fn ownership_rejects_dangling_borrow_and_borrow_into_suspend() {
+    assert_ownership_error(
+        r#"fn main() {
+             source: String = "outer";
+             r = &source;
+             { temporary: String = "short"; r = &temporary; }
+             consume(r);
+           }"#,
+        "EscapingLocalBorrow",
+    );
+    assert_ownership_error(
+        r#"async fn f() {
+             text: String = "x";
+             await write([&text]);
+           }"#,
+        "BorrowIntoAwait",
+    );
+    assert_ownership_error(
+        r#"async fn f() {
+             values: Vec<i64> = vec_from([1, 2, 3]);
+             await write([&values[..]]);
+           }"#,
+        "BorrowIntoAwait",
+    );
+    assert_ownership_error(
+        r#"async fn f() { await write([state.count]); }"#,
+        "ActorStateAcrossSuspend",
+    );
+}
+
+#[test]
+fn ownership_allows_readonly_builtins_and_clone_then_moves() {
+    assert_ownership_clean(
+        r#"fn main() {
+             text: String = "hello";
+             print(text);
+             n = len(text);
+             kind = str_len(text);
+             clipped = str_slice(text, 1, 3);
+             same = str_eq(text, "hello");
+             consume(text);
+           }"#,
+    );
+    assert_ownership_clean(
+        r#"fn main() {
+             values: Vec<i64> = vec_from([1, 2, 3]);
+             copy = clone(values);
+             first = values;
+             second = copy;
+           }"#,
+    );
+}
+
+#[test]
+fn ownership_marks_moved_value_rejected_by_public_evaluate_entry() {
+    let source = r#"
+        fn consume(value: String) {}
+        fn main() -> u64 {
+            text: String = "x";
+            consume(text);
+            return len(text);
+        }
+    "#;
+    let errors = match evaluate(source, Mode::Program, Options::default()) {
+        Err(errors) => errors,
+        Ok(_) => panic!("use-after-move must be rejected before running"),
+    };
+    assert!(
+        errors.iter().any(|diagnostic| {
+            diagnostic.stage == "ownership" || diagnostic.code == "UseAfterMove"
+        }),
+        "unexpected diagnostics: {errors:?}"
+    );
+}
+
+// ===========================================================================
+// 二、运行时值语义与写时复制（clone 独立、切片视图、大对象、嵌套容器隔离）
+// ===========================================================================
+
+#[test]
+fn runtime_clone_of_vec_and_map_is_independent_under_mutation() {
+    assert_ok_u64(
+        r#"
+        fn main() -> Result<u64, String> {
+            original: Vec<u64> = vec_new();
+            vec_push(original, 1);
+            vec_push(original, 2);
+            copy: Vec<u64> = clone(original);
+            vec_push(copy, 3);
+            vec_push(original, 4);
+            assert(len(original) == 3);
+            assert(len(copy) == 3);
+            assert(original[0] == 1 andalso original[2] == 4);
+            assert(copy[0] == 1 andalso copy[2] == 3);
+
+            m0: Map<String, i64> = map:new();
+            m1 = maps:put("a", 1, m0);
+            m2 = maps:put("b", 2, clone(m1));
+            m3 = maps:remove("a", clone(m2));
+            m4 = maps:put("b", 200, clone(m2));
+            assert(maps:size(clone(m1)) == 1);
+            assert(maps:get("b", clone(m2), 0) == 2);
+            assert(maps:get("a", clone(m3), 99) == 99);
+            assert(maps:get("b", clone(m4), 0) == 200);
+            assert(maps:get("b", clone(m2), 0) == 2);
+            return Ok(1);
+        }
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn runtime_clone_of_nested_struct_and_map_detaches_all_fields() {
+    assert_ok_u64(
+        r#"
+        struct Packet { label: String, items: Vec<u64>, meta: Map<String, i64> }
+        fn main() -> Result<u64, String> {
+            items: Vec<u64> = vec_new();
+            vec_push(items, 7);
+            meta: Map<String, i64> = maps:put("v", 1, map:new());
+            original = Packet { label: "first", items: items, meta: meta };
+            copy = clone(original);
+            vec_push(copy.items, 8);
+            copy.meta = maps:put("v", 99, copy.meta);
+            assert(len(original.items) == 1);
+            assert(len(copy.items) == 2);
+            assert(maps:get("v", clone(original.meta), 0) == 1);
+            assert(maps:get("v", clone(copy.meta), 0) == 99);
+            assert(str_eq(original.label, "first"));
+            assert(str_eq(copy.label, "first"));
+            return Ok(1);
+        }
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn runtime_string_clone_concat_and_slice_are_isolated() {
+    assert_ok_u64(
+        r#"
+        fn main() -> Result<u64, String> {
+            base: String = "cel-runtime";
+            copy: String = clone(base);
+            joined = str_concat(copy, "-v2");
+            sub = str_slice(base, 0, 3);
+            assert(str_eq(base, "cel-runtime"));
+            assert(str_eq(joined, "cel-runtime-v2"));
+            assert(str_eq(sub, "cel"));
+            moved: String = base;
+            assert(str_eq(moved, "cel-runtime"));
+            return Ok(1);
+        }
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn runtime_vec_slice_view_is_isolated_from_both_sides() {
+    let outcome = run(
+        r#"
+        fn main() -> Result<u64, String> {
+            v: Vec<u64> = vec_new();
+            vec_push(v, 10);
+            vec_push(v, 20);
+            vec_push(v, 30);
+            vec_push(v, 40);
+            window = v[1..3];
+            assert(len(window) == 2);
+            vec_push(v, 50);
+            assert(len(v) == 5 andalso v[4] == 50);
+            assert(len(window) == 2 andalso window[0] == 20 andalso window[1] == 30);
+            vec_push(window, 99);
+            assert(len(window) == 3 andalso window[2] == 99);
+            assert(len(v) == 5 andalso v[1] == 20 andalso v[2] == 30);
+            return Ok(1);
+        }
+        "#,
+    );
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(1)))));
+    assert_eq!(
+        run_both_engines(
+            r#"
+            fn main() -> Result<u64, String> {
+                v: Vec<u64> = vec_new();
+                vec_push(v, 10);
+                vec_push(v, 20);
+                vec_push(v, 30);
+                window = v[1..3];
+                vec_push(v, 40);
+                vec_push(window, 99);
+                return Ok(len(v) * 100 + len(window));
+            }
+            "#,
+        )
+        .reply,
+        Some(V::Ok(Box::new(V::U64(403))))
+    );
+}
+
+#[test]
+fn runtime_binary_clone_slices_and_large_append_do_not_alias() {
+    assert_ok_u64(
+        r#"
+        fn main() -> Result<u64, String> {
+            orig = <<10, 20, 30, 40>>;
+            copy = clone(orig);
+            binary:push(copy, 50);
+            sub = binary_slice(clone(orig), 1, 3);
+            binary:push(sub, 99);
+            assert(len(orig) == 4 andalso orig[3] == 40);
+            assert(len(copy) == 5 andalso copy[4] == 50);
+            assert(len(sub) == 3 andalso sub[0] == 20 andalso sub[2] == 99);
+
+            // 64 KiB 大 Binary clone 后双向分块追加隔离
+            big = <<>>;
+            i: u64 = 0;
+            while i < 1024 {
+                binary:push(big, 65);
+                binary:push(big, 66);
+                binary:push(big, 67);
+                binary:push(big, 68);
+                i += 1;
+            }
+            big_copy = clone(big);
+            binary:push(big, 1);
+            binary:push(big_copy, 2);
+            assert(len(big) == 4097 andalso big[4096] == 1);
+            assert(len(big_copy) == 4097 andalso big_copy[4096] == 2);
+            return Ok(1);
+        }
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn runtime_readonly_borrows_of_strings_and_vecs_do_not_move() {
+    assert_ok_u64(
+        r#"
+        fn main() -> Result<u64, String> {
+            text: String = "hello";
+            a = len(text);
+            b = str_len(text);
+            piece = str_slice(text, 1, 4);
+            same = str_eq(text, "hello");
+            moved: String = text;
+            assert(a == 5 andalso b == 5 andalso str_eq(piece, "ell") andalso same andalso str_eq(moved, "hello"));
+
+            xs: Vec<u64> = vec_new();
+            vec_push(xs, 1);
+            vec_push(xs, 2);
+            n = len(xs);
+            m = len(xs);
+            vec_push(xs, 3);
+            assert(n == 2 andalso m == 2 andalso len(xs) == 3);
+            return Ok(1);
+        }
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn owned_snapshot_of_vec_and_map_remains_readable_after_original_unbox() {
+    assert_ok_u64(
+        r#"
+        fn main() -> Result<u64, String> {
+            v: Vec<u64> = vec_new();
+            vec_push(v, 7);
+            handle: Owned<Vec<u64>> = own_new(v)?;
+            copy: Owned<Vec<u64>> = clone(handle);
+            first: Vec<u64> = own_unbox(handle)?;
+            vec_push(first, 8);
+            second: Vec<u64> = own_unbox(copy)?;
+            assert(len(first) == 2 andalso len(second) == 1);
+            assert(second[0] == 7);
+
+            m: Map<String, i64> = maps:put("k", 42, map:new());
+            mh: Owned<Map<String, i64>> = own_new(m)?;
+            mc: Owned<Map<String, i64>> = clone(mh);
+            m1: Map<String, i64> = own_unbox(mh)?;
+            m1 = maps:put("k", 99, m1);
+            m2: Map<String, i64> = own_unbox(mc)?;
+            assert(maps:get("k", clone(m1), 0) == 99);
+            assert(maps:get("k", clone(m2), 0) == 42);
+            return Ok(1);
+        }
+        "#,
+        1,
+    );
+}
+
+#[test]
+fn owned_nested_chain_unboxes_independently() {
+    assert_ok_u64(
+        r#"
+        fn main() -> Result<u64, String> {
+            inner: Owned<u64> = own_new(123)?;
+            outer: Owned<Owned<u64>> = own_new(inner)?;
+            snap: Owned<Owned<u64>> = clone(outer);
+            a: Owned<u64> = own_unbox(outer)?;
+            b: Owned<u64> = own_unbox(snap)?;
+            va = own_unbox(a)?;
+            vb = own_unbox(b)?;
+            assert(va == 123 andalso vb == 123);
+            return Ok(va + vb);
+        }
+        "#,
+        246,
+    );
+}
+
+#[test]
+fn owned_handle_cannot_be_reused_after_unbox_move() {
+    let source = r#"
+        fn main() -> Result<u64, String> {
+            handle: Owned<u64> = own_new(7)?;
+            first = own_unbox(handle)?;
+            second = own_unbox(handle)?;
+            return Ok(first + second);
+        }
+    "#;
+    assert_ownership_error(source, "UseAfterMove");
+}
+
+// ===========================================================================
+// 三、消息传递：移动、大消息、已停 Actor、克隆快照、状态隔离、崩溃释放
+// ===========================================================================
+
+#[test]
+fn actor_message_move_keeps_sender_clone_independent() {
+    let source = r#"
+        actor Echo {
+            on Mutate(items: Vec<u64>) -> Result<u64, String> {
+                vec_push(items, 99);
+                return Ok(len(items));
+            }
+        }
+        actor Root {
+            on Start() -> Result<u64, String> {
+                w = spawn(Echo);
+                payload: Vec<u64> = vec_new();
+                vec_push(payload, 1);
+                vec_push(payload, 2);
+                snapshot: Vec<u64> = clone(payload);
+                n = call(w, Echo::Mutate(payload))?;
+                vec_push(snapshot, 7);
+                stop(w, Echo);
+                assert(n == 3);
+                assert(len(snapshot) == 3 andalso snapshot[2] == 7);
+                return Ok(n * 100 + len(snapshot));
+            }
+        }
+    "#;
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Start()").unwrap().outcome;
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(303)))));
+    session.shutdown();
+}
+
+#[test]
+fn actor_large_message_crossing_flat_msg_limits_preserves_fidelity_and_isolation() {
+    // 构造远超 flat_msg 24 words / 4 texts 阈值的复合消息（含 40 个元素 Vec + 6 个 Text + Binary）
+    let source = r#"
+        struct Envelope {
+            t1: String, t2: String, t3: String, t4: String, t5: String, t6: String,
+            nums: Vec<u64>,
+            raw: Binary,
+        }
+        actor Consumer {
+            on Inspect(env: Envelope) -> Result<u64, String> {
+                vec_push(env.nums, 999);
+                binary:push(env.raw, 255);
+                assert(str_eq(env.t1, "alpha") andalso str_eq(env.t6, "zeta"));
+                return Ok(len(env.nums) * 100 + len(env.raw));
+            }
+        }
+        actor Root {
+            on Start() -> Result<u64, String> {
+                c = spawn(Consumer);
+                nums: Vec<u64> = vec_new();
+                i: u64 = 0;
+                while i < 40 {
+                    vec_push(nums, i);
+                    i += 1;
+                }
+                env = Envelope {
+                    t1: "alpha", t2: "beta", t3: "gamma", t4: "delta", t5: "epsilon", t6: "zeta",
+                    nums: nums,
+                    raw: <<1, 2, 3, 4, 5, 6, 7, 8>>,
+                };
+                snap = clone(env);
+                res = call(c, Consumer::Inspect(env))?;
+                stop(c, Consumer);
+                assert(res == 4109);
+                assert(len(snap.nums) == 40 andalso len(snap.raw) == 8);
+                assert(str_eq(snap.t6, "zeta"));
+                return Ok(res);
+            }
+        }
+    "#;
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Start()").unwrap().outcome;
+    assert_eq!(outcome.error, None, "large msg failed: {:?}", outcome.error);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(4109)))));
+    session.shutdown();
+}
+
+#[test]
+fn actor_send_to_stopped_actor_preserves_sender_clone_and_reclaims_owned() {
+    let _slab = slab_guard();
+    let source = r#"
+        actor Sink {
+            on Take(items: Vec<u64>, cell: Owned<u64>) -> Result<u64, String> {
+                return Ok(len(items) + own_unbox(cell)?);
+            }
+        }
+        actor Root {
+            on Start() -> Result<u64, String> {
+                w = spawn(Sink);
+                stop(w, Sink);
+                payload: Vec<u64> = vec_new();
+                vec_push(payload, 11);
+                vec_push(payload, 22);
+                snap = clone(payload);
+                cell: Owned<u64> = own_new(77)?;
+                send(w, Sink::Take(payload, cell));
+                assert(len(snap) == 2 andalso snap[0] == 11 andalso snap[1] == 22);
+                return Ok(len(snap));
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Start()").unwrap().outcome;
+    // 向已停 Actor 发送触发契约错误（stale ActorRef），同时发送端持有的 Owned 必须无泄漏回收。
+    assert!(
+        outcome.error.is_some() || matches!(outcome.reply, Some(V::Err(_))),
+        "expected stale ActorRef error, got {:?}",
+        outcome
+    );
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "sending Owned to stopped actor leaked cell: before={before:?}, after={after:?}"
+    );
+}
+
+#[test]
+fn actor_state_snapshot_reply_is_independent_after_caller_mutation() {
+    let source = r#"
+        actor Store {
+            state { items: Vec<u64> = vec_new(); }
+            on Seed() -> bool {
+                vec_push(state.items, 1);
+                vec_push(state.items, 2);
+                return true;
+            }
+            on Snapshot() -> Vec<u64> {
+                return clone(state.items);
+            }
+            on Append(x: u64) -> Result<Vec<u64>, String> {
+                vec_push(state.items, x);
+                return Ok(clone(state.items));
+            }
+        }
+        actor Root {
+            on Start() -> Result<u64, String> {
+                w = spawn(Store);
+                assert(call(w, Store::Seed()));
+                first: Vec<u64> = call(w, Store::Snapshot());
+                vec_push(first, 999);
+                assert(len(first) == 3);
+                second: Vec<u64> = call(w, Store::Append(5))?;
+                assert(len(second) == 3 andalso second[2] == 5);
+                third: Vec<u64> = call(w, Store::Snapshot());
+                assert(len(third) == 3 andalso third[2] == 5);
+                stop(w, Store);
+                return Ok(1);
+            }
+        }
+    "#;
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Start()").unwrap().outcome;
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(1)))));
+    session.shutdown();
+}
+
+#[test]
+fn actor_message_rejects_reusing_a_moved_payload() {
+    let source = r#"
+        actor Sink { on Take(items: Vec<u64>) -> bool { return len(items) > 0; } }
+        fn main() -> bool {
+            w = spawn(Sink);
+            payload: Vec<u64> = vec_from([1, 2]);
+            a = send(w, Sink::Take(payload));
+            b = send(w, Sink::Take(payload));
+            stop(w, Sink);
+            return a andalso b;
+        }
+    "#;
+    assert_ownership_error(source, "UseAfterMove");
+}
+
+#[test]
+fn actor_crash_releases_state_owned_handles_without_leaking() {
+    let _slab = slab_guard();
+    let source = r#"
+        actor Holder {
+            state { saved: Option<Owned<u64>> = None; }
+            on Put(v: u64) -> Result<u64, String> {
+                state.saved = Some(own_new(v)?);
+                return Ok(v);
+            }
+            on Boom() -> Result<u64, String> {
+                assert(false);
+                return Ok(0);
+            }
+        }
+        actor Root {
+            on Start() -> Result<u64, String> {
+                w = spawn(Holder);
+                a = call(w, Holder::Put(1))?;
+                b = call(w, Holder::Put(2))?;
+                assert(a == 1 andalso b == 2);
+                c = call(w, Holder::Boom());
+                assert(case c of Err(_) -> true; _ -> false end);
+                stop(w, Holder);
+                return Ok(1);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Start()").unwrap().outcome;
+    assert!(
+        outcome.error.is_some() || matches!(outcome.reply, Some(V::Err(_))),
+        "expected propagated trap, got {:?}",
+        outcome.reply
+    );
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "actor crash leaked Owned cells: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.reclaimed >= before.reclaimed + 2,
+        "expected both stored cells to be reclaimed: before={before:?}, after={after:?}"
+    );
+}
+
+// ===========================================================================
+// 四、Owned / Heap 槽位回收（精确 delta、容量复用、错误/中断路径）
+// ===========================================================================
+
+#[test]
+fn owned_clone_unbox_loop_reclaims_every_cell_and_reuses_capacity() {
+    let _slab = slab_guard();
+    let source = r#"
+        fn round(value: u64) -> Result<u64, String> {
+            handle: Owned<u64> = own_new(value)?;
+            copy: Owned<u64> = clone(handle);
+            a = own_unbox(handle)?;
+            b = own_unbox(copy)?;
+            return Ok(a + b);
+        }
+        fn main() -> Result<u64, String> {
+            total: u64 = 0;
+            i: u64 = 0;
+            while i < 200 {
+                total += round(i)?;
+                i += 1;
+            }
+            return Ok(total);
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let outcome = run_both_engines(source);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(39800)))));
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "Owned cells leaked after loop: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after.allocated - before.allocated,
+        after.reclaimed - before.reclaimed,
+        "exact allocated/reclaimed delta mismatch: before={before:?}, after={after:?}"
+    );
+    assert!(after.reclaimed >= before.reclaimed + 200);
+    assert!(
+        after.capacity <= before.capacity + 64,
+        "slab capacity grew instead of reusing slots: before={before:?}, after={after:?}"
+    );
+}
+
+#[test]
+fn owned_cells_reclaim_on_error_trap_and_early_return_paths() {
+    let _slab = slab_guard();
+    let programs = [
+        r#"
+        fn main() -> Result<u64, String> {
+            a: Owned<u64> = own_new(11)?;
+            b: Owned<u64> = own_new(22)?;
+            copy: Owned<u64> = clone(a);
+            assert(false);
+            return Ok(own_unbox(a)? + own_unbox(b)? + own_unbox(copy)?);
+        }
+        "#,
+        r#"
+        fn fail() -> Result<u64, String> {
+            a: Owned<u64> = own_new(11)?;
+            copy: Owned<u64> = clone(a);
+            if 1 == 0 -> begin return Ok(own_unbox(a)?); end end
+            return Err("boom");
+        }
+        fn main() -> Result<u64, String> {
+            outer: Owned<u64> = own_new(7)?;
+            r = fail();
+            assert(case r of Err(_) -> true; _ -> false end);
+            return Err("stop");
+        }
+        "#,
+        r#"
+        fn main() -> Result<u64, String> {
+            cell: Owned<u64> = own_new(5)?;
+            return Ok(10 / (own_unbox(cell)? - 5));
+        }
+        "#,
+    ];
+    for source in programs {
+        let before = heap_codec::owned_stats();
+        let outcome = run_both_engines(source);
+        assert!(
+            outcome.error.is_some() || matches!(outcome.reply, Some(V::Err(_))),
+            "expected failure path\n{source}"
+        );
+        let after = heap_codec::owned_stats();
+        assert_eq!(
+            after.live, before.live,
+            "error/trap path leaked cells\n{source}\nbefore={before:?}, after={after:?}"
+        );
+        assert_eq!(
+            after.allocated - before.allocated,
+            after.reclaimed - before.reclaimed,
+            "exact delta mismatch on failure path\n{source}"
+        );
+        assert!(after.reclaimed > before.reclaimed, "nothing reclaimed\n{source}");
+    }
+}
+
+#[test]
+fn owned_cells_across_actor_await_and_state_replacement_reclaim() {
+    let _slab = slab_guard();
+    let source = r#"
+        actor Holder {
+            state { saved: Option<Owned<u64>> = None; }
+            on Slow(v: u64) -> Result<u64, String> {
+                cell: Owned<u64> = own_new(v)?;
+                copy: Owned<u64> = clone(cell);
+                std::time::sleep_ms(5);
+                a = own_unbox(cell)?;
+                b = own_unbox(copy)?;
+                return Ok(a + b);
+            }
+            on Hold(v: u64) -> Result<u64, String> {
+                state.saved = Some(own_new(v)?);
+                std::time::sleep_ms(1);
+                return Ok(v);
+            }
+            on Clear() -> bool { state.saved = None; return true; }
+            on Expire() -> Result<u64, String> {
+                temp: Owned<u64> = own_new(99)?;
+                std::time::sleep_ms(1000);
+                return own_unbox(temp);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(
+        source,
+        "Holder",
+        cel_eval::resident::Config {
+            request_timeout: std::time::Duration::from_millis(80),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .start()
+    .unwrap();
+    let slow = session.request("Slow(21)").unwrap().outcome;
+    assert_eq!(slow.error, None);
+    assert_eq!(slow.reply, Some(V::Ok(Box::new(V::U64(42)))));
+    for v in 1..=20u64 {
+        let r = session.request(&format!("Hold({v})")).unwrap().outcome;
+        assert_eq!(r.error, None);
+    }
+    let expired = session.request("Expire()").unwrap().outcome;
+    assert!(
+        expired.error.is_some() || matches!(expired.reply, Some(V::Err(_))),
+        "expected deadline/error for suspended handler: {:?}",
+        expired.error
+    );
+    assert_eq!(
+        session.request("Clear()").unwrap().outcome.reply,
+        Some(V::Bool(true))
+    );
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "resident actor leaked Owned cells: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.reclaimed >= before.reclaimed + 2 + 20 + 1,
+        "expected all actor Owned cells reclaimed: before={before:?}, after={after:?}"
+    );
+}
+
+// ===========================================================================
+// 五、共享存储（SharedVec / SharedBytes / OrderedMap）白盒零隐式复制断言
+// ===========================================================================
+
+#[test]
+fn shared_vec_clone_shares_backing_and_detaches_on_write() {
+    let mut original = SharedVec::with_capacity(8);
+    original.push(V::U64(1));
+    original.push(V::U64(2));
+    let mut snapshot = original.clone();
+    assert!(!original.is_unique());
+    assert!(!snapshot.is_unique());
+    assert_eq!(original.as_slice().as_ptr(), snapshot.as_slice().as_ptr());
+    assert_eq!(original, snapshot);
+    snapshot.push(V::U64(3));
+    assert_eq!(snapshot.len(), 3);
+    assert_eq!(original.len(), 2);
+    assert!(original.is_unique());
+    assert!(snapshot.is_unique());
+    let pointer = original.as_slice().as_ptr();
+    original.push(V::U64(4));
+    assert_eq!(original.as_slice().as_ptr(), pointer);
+}
+
+#[test]
+fn shared_bytes_clone_shares_backing_and_detaches_on_write() {
+    let mut original = SharedBytes::from_vec(vec![1u8, 2, 3, 4]);
+    let snapshot = original.clone();
+    assert!(std::sync::Arc::ptr_eq(original.as_arc(), snapshot.as_arc()));
+    assert_eq!(original.as_slice(), snapshot.as_slice());
+    original.push(5);
+    assert_eq!(original.as_slice(), &[1, 2, 3, 4, 5]);
+    assert_eq!(snapshot.as_slice(), &[1, 2, 3, 4]);
+    assert!(!std::sync::Arc::ptr_eq(original.as_arc(), snapshot.as_arc()));
+}
+
+#[test]
+fn ordered_map_whitebox_clone_and_persistent_overlay_do_not_duplicate_base() {
+    let mut base = OrderedMap::default();
+    for i in 0..512i64 {
+        base.put(V::Text(format!("k{i}").into()), V::I64(i));
+    }
+    assert!(base.is_unique());
+    let base_bytes = base.storage_bytes();
+
+    let mut derived = base.clone();
+    assert!(!base.is_unique());
+    assert!(!derived.is_unique());
+    // 只读 clone 不应复制底层表存储
+    assert_eq!(derived.storage_bytes(), base_bytes);
+
+    // 跨过 DELTA_CAP=32 持续插入新键 + 墓碑删除，base 快照保持完全独立且无整表克隆
+    for i in 0..64i64 {
+        derived.put(V::Text(format!("new_{i}").into()), V::I64(1000 + i));
+    }
+    for i in 0..16i64 {
+        let removed = derived.remove(&V::Text(format!("k{i}").into()));
+        assert_eq!(removed, Some(V::I64(i)));
+    }
+    assert_eq!(base.len(), 512);
+    assert_eq!(derived.len(), 512 + 64 - 16);
+    assert_eq!(base.get(&V::Text("k0".into())), Some(&V::I64(0)));
+    assert_eq!(derived.get(&V::Text("k0".into())), None);
+    assert_eq!(derived.get(&V::Text("new_63".into())), Some(&V::I64(1063)));
+    // base 仍被 derived 的持久化 Overlay 共享引用（未触发整表克隆分离）
+    assert!(!base.is_unique());
+}
+
+// ===========================================================================
+// 六、混合场景：Actor 管道、多 Worker、并发调用、双后端一致、异步 Handler
+// ===========================================================================
+
+#[test]
+fn mixed_actor_pipeline_keeps_snapshots_independent_and_reclaims_cells() {
+    let _slab = slab_guard();
+    let source = r#"
+        actor Sink {
+            state { received: Vec<u64> = vec_new(); held: Option<Owned<u64>> = None; }
+            on Submit(items: Vec<u64>, cell: Owned<u64>) -> Result<u64, String> {
+                i: u64 = 0;
+                while i < len(items) {
+                    vec_push(state.received, items[i]);
+                    i += 1;
+                }
+                state.held = Some(cell);
+                return Ok(len(state.received));
+            }
+            on Drain() -> Result<Vec<u64>, String> {
+                vec_push(state.received, 100);
+                return Ok(clone(state.received));
+            }
+            on ReplaceCell(v: u64) -> Result<u64, String> {
+                state.held = Some(own_new(v)?);
+                return Ok(v);
+            }
+        }
+        actor Root {
+            on Run() -> Result<u64, String> {
+                sink = spawn(Sink);
+                payload: Vec<u64> = vec_new();
+                vec_push(payload, 1);
+                vec_push(payload, 2);
+                snapshot: Vec<u64> = clone(payload);
+                cell: Owned<u64> = own_new(40)?;
+                n1 = call(sink, Sink::Submit(payload, cell))?;
+                vec_push(snapshot, 3);
+                cell2: Owned<u64> = own_new(50)?;
+                n2 = call(sink, Sink::Submit(clone(snapshot), cell2))?;
+                assert(n1 == 2 andalso n2 == 5);
+                first: Vec<u64> = call(sink, Sink::Drain())?;
+                vec_push(first, 999);
+                assert(len(first) == 7 andalso first[5] == 100);
+                second: Vec<u64> = call(sink, Sink::Drain())?;
+                assert(len(second) == 7 andalso second[6] == 100);
+                assert(call(sink, Sink::ReplaceCell(60))? == 60);
+                stop(sink, Sink);
+                return Ok(n1 * 1000 + n2);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Run()").unwrap().outcome;
+    assert_eq!(outcome.error, None, "mixed pipeline failed: {:?}", outcome.error);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(2005)))));
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "mixed actor pipeline leaked Owned cells: before={before:?}, after={after:?}"
+    );
+    assert!(after.reclaimed >= before.reclaimed + 3);
+}
+
+#[test]
+fn mixed_many_worker_lifecycles_do_not_leak_or_alias_payloads() {
+    let _slab = slab_guard();
+    let source = r#"
+        actor Worker {
+            state { data: Vec<u64> = vec_new(); cell: Option<Owned<u64>> = None; }
+            on Put(items: Vec<u64>, cell: Owned<u64>) -> Result<u64, String> {
+                state.data = items;
+                state.cell = Some(cell);
+                return Ok(len(state.data));
+            }
+            on Total() -> Result<u64, String> {
+                total: u64 = 0;
+                i: u64 = 0;
+                while i < len(state.data) {
+                    total += state.data[i];
+                    i += 1;
+                }
+                return Ok(total);
+            }
+        }
+        actor Root {
+            on Fanout() -> Result<u64, String> {
+                base: Vec<u64> = vec_new();
+                vec_push(base, 3);
+                vec_push(base, 4);
+                total: u64 = 0;
+                i: u64 = 0;
+                while i < 16 {
+                    w = spawn(Worker);
+                    cell: Owned<u64> = own_new(i)?;
+                    n = call(w, Worker::Put(clone(base), cell))?;
+                    s = call(w, Worker::Total())?;
+                    assert(n == 2 andalso s == 7);
+                    stop(w, Worker);
+                    total += s;
+                    i += 1;
+                }
+                vec_push(base, 99);
+                assert(len(base) == 3 andalso base[2] == 99);
+                return Ok(total);
+            }
+        }
+    "#;
+    let before = heap_codec::owned_stats();
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Fanout()").unwrap().outcome;
+    assert_eq!(outcome.error, None, "fanout failed: {:?}", outcome.error);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(16 * 7)))));
+    session.shutdown();
+    drop(session);
+    let after = heap_codec::owned_stats();
+    assert_eq!(
+        after.live, before.live,
+        "worker fanout leaked Owned cells: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.reclaimed >= before.reclaimed + 16,
+        "expected 16 worker cells reclaimed: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.capacity <= before.capacity + 32,
+        "worker fanout grew Owned slab instead of reusing: before={before:?}, after={after:?}"
+    );
+}
+
+#[test]
+fn mixed_jit_and_mir_agree_on_ownership_semantics() {
+    let source = r#"
+        struct Boxed { label: String, values: Vec<u64> }
+        fn transform(input: Vec<u64>) -> Result<Vec<u64>, String> {
+            snapshot: Vec<u64> = clone(input);
+            vec_push(snapshot, 100);
+            vec_push(input, 200);
+            assert(len(input) == 3 andalso len(snapshot) == 3);
+            assert(input[2] == 200 andalso snapshot[2] == 100);
+            return Ok(snapshot);
+        }
+        fn main() -> Result<u64, String> {
+            original: Vec<u64> = vec_new();
+            vec_push(original, 1);
+            vec_push(original, 2);
+            out: Vec<u64> = transform(original)?;
+            assert(len(out) == 3 andalso out[2] == 100);
+            boxed = Boxed { label: "b", values: out };
+            copy = clone(boxed);
+            vec_push(copy.values, 7);
+            assert(len(boxed.values) == 3 andalso len(copy.values) == 4);
+            assert(str_eq(boxed.label, "b") andalso str_eq(copy.label, "b"));
+            return Ok(len(boxed.values) * 10 + len(copy.values));
+        }
+    "#;
+    let outcome = run_both_engines(source);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(34)))));
+}
+
+#[test]
+fn mixed_async_handler_with_await_preserves_ownership_and_results() {
+    let source = r#"
+        actor AsyncSink {
+            state { stored: Vec<u64> = vec_new(); }
+            on Work(data: Vec<u64>) -> Result<u64, String> {
+                copy: Vec<u64> = clone(data);
+                std::time::sleep_ms(5);
+                i: u64 = 0;
+                while i < len(copy) {
+                    vec_push(state.stored, copy[i]);
+                    i += 1;
+                }
+                vec_push(data, 77);
+                assert(len(data) == 3 andalso len(copy) == 2);
+                assert(len(state.stored) == 2);
+                return Ok(len(state.stored) + len(data));
+            }
+            on Count() -> Result<u64, String> {
+                return Ok(len(state.stored));
+            }
+        }
+        actor Root {
+            on Run() -> Result<u64, String> {
+                w = spawn(AsyncSink);
+                v: Vec<u64> = vec_new();
+                vec_push(v, 8);
+                vec_push(v, 9);
+                n = call(w, AsyncSink::Work(v))?;
+                c = call(w, AsyncSink::Count())?;
+                stop(w, AsyncSink);
+                assert(n == 5 andalso c == 2);
+                return Ok(n * 10 + c);
+            }
+        }
+    "#;
+    let mut session = cel_eval::resident::Plan::compile(source, "Root", Default::default())
+        .unwrap()
+        .start()
+        .unwrap();
+    let outcome = session.request("Run()").unwrap().outcome;
+    assert_eq!(outcome.error, None, "async handler failed: {:?}", outcome.error);
+    assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(52)))));
+    session.shutdown();
+}

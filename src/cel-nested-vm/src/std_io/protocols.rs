@@ -636,3 +636,24 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
     }
     Ok(size)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_table_sharded_distribution_and_clear_semantics() {
+        let table = ProtocolTable::for_workers(8);
+        assert!(table.shards.len().is_power_of_two());
+        assert_eq!(table.len(), 0);
+        assert!(!table.contains_key(42));
+        // Verify distinct handle IDs spread across multiple shards.
+        let mut shard_ptrs = std::collections::HashSet::new();
+        for id in 0..256u64 {
+            shard_ptrs.insert(table.shard(id) as *const ProtocolShard as usize);
+        }
+        assert!(shard_ptrs.len() >= table.shards.len().min(8));
+        table.clear();
+        assert_eq!(table.len(), 0);
+    }
+}

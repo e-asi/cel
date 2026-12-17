@@ -918,4 +918,48 @@ mod tests {
         }
         assert_eq!(fired, expected_left);
     }
+
+    #[test]
+    fn wheel_six_levels_long_timeout_24h_and_slab_shrink() {
+        let mut w = HierarchicalWheel::new();
+        let origin = Instant::now();
+        // Deadlines well beyond the old 4-level 4.66h limit: 6h, 24h, 72h.
+        let d_6h = origin + Duration::from_secs(6 * 3600);
+        let d_24h = origin + Duration::from_secs(24 * 3600);
+        let d_72h = origin + Duration::from_secs(72 * 3600);
+        let _ = w.insert(d_72h, 72u64);
+        let _ = w.insert(d_6h, 6u64);
+        let _ = w.insert(d_24h, 24u64);
+        let mut out = Vec::new();
+        assert_eq!(w.expire_due(origin + Duration::from_secs(5 * 3600), 16, &mut out), 0);
+        assert_eq!(w.expire_due(d_6h, 16, &mut out), 1);
+        assert_eq!(out, vec![6]);
+        out.clear();
+        assert_eq!(w.expire_due(d_24h, 16, &mut out), 1);
+        assert_eq!(out, vec![24]);
+        out.clear();
+        assert_eq!(w.expire_due(d_72h, 16, &mut out), 1);
+        assert_eq!(out, vec![72]);
+        assert!(w.is_empty());
+
+        // Burst 20,000 timers then drain all -> node slab must shrink rather than pinning peak capacity.
+        let base_t = d_72h + Duration::from_secs(1);
+        let mut handles = Vec::with_capacity(20_000);
+        for i in 0..20_000u64 {
+            handles.push(w.insert(base_t + Duration::from_millis(10 + (i % 500)), i));
+        }
+        let peak_cap = w.nodes.capacity();
+        assert!(peak_cap >= 20_000);
+        let mut fired = 0usize;
+        while !w.is_empty() {
+            out.clear();
+            fired += w.expire_due(base_t + Duration::from_secs(10), 1024, &mut out);
+        }
+        assert_eq!(fired, 20_000);
+        assert!(
+            w.nodes.capacity() < peak_cap,
+            "node slab failed to shrink after burst: peak={peak_cap}, now={}",
+            w.nodes.capacity()
+        );
+    }
 }

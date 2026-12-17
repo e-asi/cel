@@ -1415,4 +1415,42 @@ mod tests {
             assert_eq!(z.zrank(m), Some(rank));
         }
     }
+
+    #[test]
+    fn zset_concurrent_add_remove_and_tie_score_lexicographical_order() {
+        use std::sync::Arc;
+        let z = Arc::new(ZSetTable::new(10_000, 10 * 1024 * 1024));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let zc = Arc::clone(&z);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..200usize {
+                    let key = format!("m_{t}_{i:03}");
+                    // Force many tied scores across threads.
+                    let score = (i % 10) as f64;
+                    zc.zadd(key.as_bytes(), score).unwrap();
+                    if i % 4 == 0 {
+                        zc.zrem(key.as_bytes());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Each thread inserted 200 and removed 50 -> 150 * 4 = 600 live members.
+        assert_eq!(z.len(), 600);
+        let all = z.zrange(0, 600, usize::MAX);
+        assert_eq!(all.len(), 600);
+        // Verify strict ascending (score, member) order on all ties.
+        for w in all.windows(2) {
+            let (m0, s0) = &w[0];
+            let (m1, s1) = &w[1];
+            assert!(
+                s0 < s1 || (s0 == s1 && m0.as_ref() < m1.as_ref()),
+                "tie-order violation: ({:?}, {}) vs ({:?}, {})",
+                m0, s0, m1, s1
+            );
+        }
+    }
 }

@@ -451,3 +451,82 @@ impl Reader {
         events
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_pg_sharded_source_pagination_and_since_cursor_consistency() {
+        let source = Source::default();
+        let scope = "alpha_scope";
+        let total = PAGE * 2 + 17;
+        // Populate > 2 pages of rows directly in the sharded source.
+        {
+            let mut shard = source.shard(scope);
+            let pub_scope = shard.scopes.entry(scope.to_owned()).or_default();
+            for i in 0..total {
+                let key = (format!("g{:03}", i / 4), i as u64);
+                pub_scope.rows.insert(key.clone(), 1);
+                pub_scope.revision += 1;
+                pub_scope.history.push_back(Change {
+                    group: key.0,
+                    pid: key.1,
+                    join: true,
+                    count: 1,
+                });
+            }
+        }
+
+        // Paginate full snapshot across multiple pages -> exact total, zero duplicates.
+        let mut cursor = Cursor::Initial;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut snap_rev;
+        loop {
+            let shard = source.shard(scope);
+            let sc = shard.scopes.get(scope).unwrap();
+            let rev = sc.revision;
+            let after = match &cursor {
+                Cursor::Snapshot(at, key) if *at == rev => Some(key.clone()),
+                _ => None,
+            };
+            let mut iter = sc.rows.range((after.map_or(Unbounded, Excluded), Unbounded));
+            let rows: Vec<(Key, u64)> = iter.by_ref().take(PAGE).map(|(k, n)| (k.clone(), *n)).collect();
+            let more = iter.next().is_some();
+            snap_rev = rev;
+            let last_key = rows.last().map(|(k, _)| k.clone());
+            for (k, n) in rows {
+                assert_eq!(n, 1);
+                assert!(seen.insert(k), "duplicate row across snapshot pages");
+            }
+            if !more {
+                break;
+            }
+            cursor = Cursor::Snapshot(rev, last_key.unwrap());
+        }
+        assert_eq!(seen.len(), total);
+        assert_eq!(snap_rev, total as u64);
+
+        // Append 3 incremental changes and verify Cursor::Since replays only the 3 new deltas.
+        {
+            let mut shard = source.shard(scope);
+            let pub_scope = shard.scopes.get_mut(scope).unwrap();
+            for j in 0..3u64 {
+                pub_scope.revision += 1;
+                pub_scope.history.push_back(Change {
+                    group: "delta".into(),
+                    pid: 9000 + j,
+                    join: true,
+                    count: 1,
+                });
+            }
+        }
+        let shard = source.shard(scope);
+        let sc = shard.scopes.get(scope).unwrap();
+        let skip = sc.history.len() - (sc.revision - snap_rev) as usize;
+        let deltas: Vec<_> = sc.history.iter().skip(skip).take(PAGE).cloned().collect();
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(deltas[0].pid, 9000);
+        assert_eq!(deltas[2].pid, 9002);
+    }
+}

@@ -103,19 +103,30 @@ impl Cells {
 
     /// Sync Vec lengths after JIT inline fast-path appends.
     #[inline]
-    pub(super) fn sync_len(&mut self, len: usize) {
+    pub(super) fn sync_len(&mut self, len: usize, pure_prefix: usize) {
         debug_assert!(len <= self.inline_data.capacity());
         debug_assert!(len <= self.meta.capacity());
         if len > self.inline_data.len() {
             // SAFETY: Cranelift IR only increments `ctx.heap_cells_len` after
-            // initializing `inline_data[idx]` within capacity. Pure-inline appends
-            // omit per-cell meta stores and rely on lazy zero-fill here.
+            // initializing `inline_data[idx]` within capacity.
             unsafe {
                 self.inline_data.set_len(len);
             }
         }
+        // Pure-inline appends (`idx < pure_prefix`) omit per-cell meta stores and
+        // rely on lazy zero-fill. General inline appends (`idx >= pure_prefix`,
+        // including Owned cells) write `meta[idx]` directly before advancing `len`,
+        // so we must NOT overwrite them with `META_INLINE_HEAP`.
+        let pure_end = pure_prefix.min(len);
+        if pure_end > self.meta.len() {
+            self.meta.resize(pure_end, META_INLINE_HEAP);
+        }
         if len > self.meta.len() {
-            self.meta.resize(len, META_INLINE_HEAP);
+            // SAFETY: Every slot in `pure_end..len` had its meta byte initialized
+            // by the Cranelift general inline fast path before `heap_cells_len` grew.
+            unsafe {
+                self.meta.set_len(len);
+            }
         }
     }
 
@@ -177,7 +188,7 @@ pub(super) extern "C" fn jit_heap_pack(
     let ctx = unsafe { &mut *ctx };
     ctx.sync_pure_heap_bytes();
     let was_pure = ctx.heap_pure_prefix == ctx.heap_cells_len;
-    ctx.heap_cells.sync_len(ctx.heap_cells_len as usize);
+    ctx.heap_cells.sync_len(ctx.heap_cells_len as usize, ctx.heap_pure_prefix as usize);
     let len = n_slots as usize;
     let wide = len > INLINE_WORDS;
     let extra = 33usize + if wide { len * size_of::<u64>() } else { 0 };
@@ -305,7 +316,7 @@ pub(super) extern "C" fn jit_heap_unpack(
         }
         return 0;
     }
-    ctx.heap_cells.sync_len(ctx.heap_cells_len as usize);
+    ctx.heap_cells.sync_len(ctx.heap_cells_len as usize, ctx.heap_pure_prefix as usize);
     let idx = handle as usize;
     let Some(&meta) = ctx.heap_cells.meta.get(idx) else {
         let err_id = ctx.texts.len() as u64;

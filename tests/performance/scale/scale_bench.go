@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"container/heap"
 	"sort"
 	"strconv"
 	"strings"
@@ -477,6 +478,78 @@ func benchRegexShardedLRUConcurrency(quick bool, workers int) {
 		percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil)
 }
 
+
+type timerItem struct {
+	deadline time.Time
+	id       uint64
+}
+type timerHeap []timerItem
+
+func (h timerHeap) Len() int           { return len(h) }
+func (h timerHeap) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
+func (h timerHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *timerHeap) Push(x any)        { *h = append(*h, x.(timerItem)) }
+func (h *timerHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+func benchTimerWheelLongHorizonAndShrink(quick bool) {
+	burst := 100000
+	if quick {
+		burst = 20000
+	}
+	var h timerHeap
+	heap.Init(&h)
+	origin := time.Now()
+
+	start := time.Now()
+	latencies := make([]uint64, 0, burst/8+16)
+	for i := 0; i < burst; i++ {
+		var delay time.Duration
+		switch i % 100 {
+		case 0:
+			delay = 72 * time.Hour
+		case 1:
+			delay = 24 * time.Hour
+		case 2:
+			delay = 6 * time.Hour
+		default:
+			delay = time.Duration(10+(i%2000)) * time.Millisecond
+		}
+		t0 := time.Now()
+		heap.Push(&h, timerItem{deadline: origin.Add(delay), id: uint64(i)})
+		if i%8 == 0 {
+			latencies = append(latencies, uint64(time.Since(t0).Nanoseconds()))
+		}
+	}
+	rssPeak := readRSSBytes()
+	fired := 0
+	horizon := origin.Add(73 * time.Hour)
+	for h.Len() > 0 && !h[0].deadline.After(horizon) {
+		_ = heap.Pop(&h)
+		fired++
+	}
+	if fired != burst {
+		panic("timer burst mismatch")
+	}
+	h = nil
+	runtime.GC()
+	elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+	rssAfter := readRSSBytes()
+	var reclaim *float64
+	if rssPeak > 0 {
+		r := float64(rssAfter) / float64(rssPeak)
+		reclaim = &r
+	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	emitJSONL("timer_wheel_long_horizon_and_shrink", 1, uint64(burst*2), elapsedMs,
+		percentileNs(latencies, 50, 100), percentileNs(latencies, 99, 100), rssAfter, nil, reclaim)
+}
+
 func main() {
 	quick := false
 	workers := 4
@@ -501,4 +574,5 @@ func main() {
 	benchContainerOrderedMapCowSlope(quick)
 	benchTableScaleExt(quick, workers)
 	benchRegexShardedLRUConcurrency(quick, workers)
+	benchTimerWheelLongHorizonAndShrink(quick)
 }

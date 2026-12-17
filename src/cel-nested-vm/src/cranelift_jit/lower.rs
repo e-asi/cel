@@ -11533,6 +11533,7 @@ pub(super) fn compile_function(
                                 if clone_id == u32::MAX && payload_slots <= 4 {
                                     let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
                                     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, handle, cur_len);
+                                    let check_pure = builder.create_block();
                                     let check_meta = builder.create_block();
                                     let fast_blk = builder.create_block();
                                     let slow_blk = builder.create_block();
@@ -11542,7 +11543,17 @@ pub(super) fn compile_function(
                                     for _ in 0..payload_slots {
                                         builder.append_block_param(done_blk, types::I64);
                                     }
-                                    builder.ins().brif(in_bounds, check_meta, &[], slow_blk, &[]);
+                                    builder.ins().brif(in_bounds, check_pure, &[], slow_blk, &[]);
+                                    builder.switch_to_block(check_pure);
+                                    let pure_prefix = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
+                                    let is_pure = builder.ins().icmp(IntCC::UnsignedLessThan, handle, pure_prefix);
+                                    if expect_owned_imm == 0 {
+                                        // Pure-inline heap cells omit per-cell meta stores and are unconditionally META_INLINE_HEAP (0).
+                                        builder.ins().brif(is_pure, fast_blk, &[], check_meta, &[]);
+                                    } else {
+                                        // Pure-inline heap cells are never Owned; bail to slow_blk without reading uninit/stale meta.
+                                        builder.ins().brif(is_pure, slow_blk, &[], check_meta, &[]);
+                                    }
                                     builder.switch_to_block(check_meta);
                                     let meta_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_META_PTR);
                                     let meta_addr = builder.ins().iadd(meta_ptr, handle);
