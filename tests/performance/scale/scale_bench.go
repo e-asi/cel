@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"container/heap"
 	"encoding/binary"
 	"fmt"
@@ -10,25 +11,10 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-func readRSSBytes() uint64 {
-	if data, err := os.ReadFile("/proc/self/statm"); err == nil {
-		fields := strings.Fields(string(data))
-		if len(fields) >= 2 {
-			if pages, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-				return pages * uint64(os.Getpagesize())
-			}
-		}
-	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	return ms.Sys
-}
 
 func percentileNs(sorted []uint64, num, den int) uint64 {
 	if len(sorted) == 0 {
@@ -38,7 +24,7 @@ func percentileNs(sorted []uint64, num, den int) uint64 {
 	return sorted[idx]
 }
 
-func emitJSONL(scenario string, workers int, ops uint64, elapsedMs float64, p50Ns, p99Ns, rssBytes uint64, slopeRatio, rssReclaimRatio *float64) {
+func emitJSONL(scenario string, workers int, ops uint64, elapsedMs float64, p50Ns, p99Ns, rssBytes uint64, slopeRatio, rssReclaimRatio *float64, note string) {
 	mops := 0.0
 	if elapsedMs > 0 {
 		mops = float64(ops) / (elapsedMs * 1000.0)
@@ -51,9 +37,13 @@ func emitJSONL(scenario string, workers int, ops uint64, elapsedMs float64, p50N
 	if rssReclaimRatio != nil {
 		reclaimStr = fmt.Sprintf("%.4f", *rssReclaimRatio)
 	}
+	noteStr := "null"
+	if note != "" {
+		noteStr = strconv.Quote(note)
+	}
 	fmt.Printf(
-		"{\"scenario\":\"%s\",\"backend\":\"go\",\"workers\":%d,\"ops\":%d,\"elapsed_ms\":%.3f,\"p50_ns\":%d,\"p99_ns\":%d,\"mops\":%.4f,\"rss_bytes\":%d,\"working_set_bytes\":%d,\"slope_ratio\":%s,\"rss_reclaim_ratio\":%s}\n",
-		scenario, workers, ops, elapsedMs, p50Ns, p99Ns, mops, rssBytes, rssBytes, slopeStr, reclaimStr,
+		"{\"scenario\":\"%s\",\"backend\":\"go\",\"workers\":%d,\"ops\":%d,\"elapsed_ms\":%.3f,\"p50_ns\":%d,\"p99_ns\":%d,\"mops\":%.4f,\"rss_bytes\":%d,\"slope_ratio\":%s,\"rss_reclaim_ratio\":%s,\"note\":%s}\n",
+		scenario, workers, ops, elapsedMs, p50Ns, p99Ns, mops, rssBytes, slopeStr, reclaimStr, noteStr,
 	)
 }
 
@@ -92,6 +82,15 @@ func benchActorDirectoryCumulativeSpawn(quick bool, workers int) {
 			}(stop)
 			ids = append(ids, id)
 		}
+		// Probe lookup on every wave before stopping.
+		probeID := ids[len(ids)/2]
+		ps := &shards[probeID&15]
+		ps.mu.Lock()
+		if _, ok := ps.m[probeID]; !ok {
+			ps.mu.Unlock()
+			panic("probe lookup failed")
+		}
+		ps.mu.Unlock()
 		for _, id := range ids {
 			s := &shards[id&15]
 			s.mu.Lock()
@@ -113,7 +112,8 @@ func benchActorDirectoryCumulativeSpawn(quick bool, workers int) {
 	}
 	sort.Slice(perOp, func(i, j int) bool { return perOp[i] < perOp[j] })
 	emitJSONL("actor_directory_cumulative_spawn", workers, uint64(waves*perWave), elapsedMs,
-		percentileNs(perOp, 50, 100), percentileNs(perOp, 99, 100), readRSSBytes(), &slope, nil)
+		percentileNs(perOp, 50, 100), percentileNs(perOp, 99, 100), readRSSBytes(), &slope, nil,
+		"goroutine spawn/stop + sharded-map churn reference only; waves do not accumulate live entries")
 }
 
 func benchActorMassExitReap(quick bool, workers int) {
@@ -121,32 +121,37 @@ func benchActorMassExitReap(quick bool, workers int) {
 	if quick {
 		count = 4_000
 	}
+	// Per-chunk WaitGroups so p50_ns/p99_ns include full goroutine reap (P-10).
+	numChunks := (count + 63) / 64
+	chunkWgs := make([]sync.WaitGroup, numChunks)
 	stops := make([]chan struct{}, count)
-	var wg sync.WaitGroup
-	wg.Add(count)
 	for i := 0; i < count; i++ {
+		cIdx := i / 64
+		chunkWgs[cIdx].Add(1)
 		ch := make(chan struct{})
 		stops[i] = ch
-		go func(c chan struct{}) {
+		go func(c chan struct{}, wg *sync.WaitGroup) {
 			defer wg.Done()
 			<-c
-		}(ch)
+		}(ch, &chunkWgs[cIdx])
 	}
-	samples := make([]uint64, 0, count/64+1)
+	samples := make([]uint64, 0, numChunks)
 	start := time.Now()
-	for i := 0; i < count; i += 64 {
+	for cIdx := 0; cIdx < numChunks; cIdx++ {
+		i := cIdx * 64
 		end := min(i+64, count)
 		cStart := time.Now()
 		for j := i; j < end; j++ {
 			close(stops[j])
 		}
+		chunkWgs[cIdx].Wait()
 		samples = append(samples, uint64(time.Since(cStart).Nanoseconds())/uint64(end-i))
 	}
-	wg.Wait()
 	elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 	emitJSONL("actor_mass_exit_reap_no_pg", workers, uint64(count), elapsedMs,
-		percentileNs(samples, 50, 100), percentileNs(samples, 99, 100), readRSSBytes(), nil, nil)
+		percentileNs(samples, 50, 100), percentileNs(samples, 99, 100), readRSSBytes(), nil, nil,
+		"per-chunk close + wg.Wait() included in p50/p99")
 
 	// With process-group (pg) registration & O(groups_joined) retire on exit.
 	const pgGroups = 64
@@ -156,51 +161,83 @@ func benchActorMassExitReap(quick bool, workers int) {
 		groups[g] = make(map[int]struct{}, count/pgGroups+1)
 	}
 	memberGroup := make([]int, count)
+	chunkWgsPG := make([]sync.WaitGroup, numChunks)
 	stopsPG := make([]chan struct{}, count)
-	var wgPG sync.WaitGroup
-	wgPG.Add(count)
 	for i := 0; i < count; i++ {
+		cIdx := i / 64
+		chunkWgsPG[cIdx].Add(1)
 		g := i % pgGroups
 		memberGroup[i] = g
 		groups[g][i] = struct{}{}
 		ch := make(chan struct{})
 		stopsPG[i] = ch
-		go func(id int, c chan struct{}) {
+		go func(id int, c chan struct{}, wg *sync.WaitGroup) {
 			defer func() {
 				pgMu.Lock()
 				delete(groups[memberGroup[id]], id)
 				pgMu.Unlock()
-				wgPG.Done()
+				wg.Done()
 			}()
 			<-c
-		}(i, ch)
+		}(i, ch, &chunkWgsPG[cIdx])
 	}
-	samplesPG := make([]uint64, 0, count/64+1)
+	samplesPG := make([]uint64, 0, numChunks)
 	startPG := time.Now()
-	for i := 0; i < count; i += 64 {
+	for cIdx := 0; cIdx < numChunks; cIdx++ {
+		i := cIdx * 64
 		end := min(i+64, count)
 		cStart := time.Now()
 		for j := i; j < end; j++ {
 			close(stopsPG[j])
 		}
+		chunkWgsPG[cIdx].Wait()
 		samplesPG = append(samplesPG, uint64(time.Since(cStart).Nanoseconds())/uint64(end-i))
 	}
-	wgPG.Wait()
 	elapsedPGMs := float64(time.Since(startPG).Nanoseconds()) / 1e6
 	sort.Slice(samplesPG, func(i, j int) bool { return samplesPG[i] < samplesPG[j] })
 	emitJSONL("actor_mass_exit_reap_with_pg", workers, uint64(count), elapsedPGMs,
-		percentileNs(samplesPG, 50, 100), percentileNs(samplesPG, 99, 100), readRSSBytes(), nil, nil)
+		percentileNs(samplesPG, 50, 100), percentileNs(samplesPG, 99, 100), readRSSBytes(), nil, nil,
+		"per-chunk close + pg retire + wg.Wait() included in p50/p99")
 }
 
 func benchActorIdleReclaimRSS(quick bool, workers int) {
-	count := 8_000
+	// Match Rust scale_bench.rs actor count (512 quick / 4000 full) and burst traffic (64 x 512B msgs/goroutine) (P-08).
+	count := 4_000
 	if quick {
-		count = 1_000
+		count = 512
 	}
-	bufs := make([][]byte, count)
+	const msgsPerActor = 64
+	type actorSlot struct {
+		in    chan []byte
+		reply chan int
+		cache [][]byte
+	}
+	slots := make([]*actorSlot, count)
+	var wg sync.WaitGroup
+	wg.Add(count)
 	for i := 0; i < count; i++ {
-		bufs[i] = make([]byte, 4096)
-		bufs[i][0] = byte(i)
+		s := &actorSlot{
+			in:    make(chan []byte, msgsPerActor),
+			reply: make(chan int, msgsPerActor),
+		}
+		slots[i] = s
+		go func(st *actorSlot) {
+			defer wg.Done()
+			for msg := range st.in {
+				st.cache = append(st.cache, msg)
+				st.reply <- len(msg)
+			}
+		}(s)
+	}
+	payload := bytes.Repeat([]byte("x"), 512)
+	for _, s := range slots {
+		for m := 0; m < msgsPerActor; m++ {
+			cp := append([]byte(nil), payload...)
+			s.in <- cp
+		}
+		for m := 0; m < msgsPerActor; m++ {
+			<-s.reply
+		}
 	}
 	rssBefore := readRSSBytes()
 	start := time.Now()
@@ -209,20 +246,31 @@ func benchActorIdleReclaimRSS(quick bool, workers int) {
 		pStart := time.Now()
 		end := min(i+64, count)
 		for j := i; j < end; j++ {
-			bufs[j] = nil
+			slots[j].cache = nil
 		}
 		pageNs = append(pageNs, uint64(time.Since(pStart).Nanoseconds()))
 	}
-	runtime.GC()
+	// P-03: stop timing BEFORE explicit runtime.GC().
 	elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
 	rssAfter := readRSSBytes()
-	reclaim := 0.0
-	if rssBefore > 0 && rssBefore >= rssAfter {
-		reclaim = float64(rssBefore-rssAfter) / float64(rssBefore)
+	var reclaim *float64
+	if rssBefore > 0 {
+		// P-07: preserve signed RSS delta (no clamping negative values to 0.0).
+		r := (float64(rssBefore) - float64(rssAfter)) / float64(rssBefore)
+		reclaim = &r
 	}
+	for _, s := range slots {
+		close(s.in)
+	}
+	wg.Wait()
 	sort.Slice(pageNs, func(i, j int) bool { return pageNs[i] < pageNs[j] })
+	note := fmt.Sprintf("real goroutine+channel burst; explicit runtime.GC() excluded from elapsed_ms (HeapAlloc=%d, HeapInuse=%d, NumGC=%d); not directly comparable to Rust paged reclaim_idle_caches",
+		ms.HeapAlloc, ms.HeapInuse, ms.NumGC)
 	emitJSONL("actor_idle_reclaim_rss", workers, uint64(count), elapsedMs,
-		percentileNs(pageNs, 50, 100), percentileNs(pageNs, 99, 100), rssAfter, nil, &reclaim)
+		percentileNs(pageNs, 50, 100), percentileNs(pageNs, 99, 100), rssAfter, nil, reclaim, note)
 }
 
 func benchContainerOrderedMapCowSlope(quick bool) {
@@ -239,25 +287,26 @@ func benchContainerOrderedMapCowSlope(quick bool) {
 		for i := 0; i < n; i++ {
 			base[uint64(i)] = uint64(i * 3)
 		}
-		// Persistent immutable snapshot semantics in Go requires cloning the map before mutating.
-		cloned := make(map[uint64]uint64, len(base)+insertsPerSize)
+		// P-12: clone base on EVERY sample to measure "first new-key insert after sharing a snapshot".
 		sizeSamples := make([]uint64, 0, insertsPerSize)
 		for j := 0; j < insertsPerSize; j++ {
 			t0 := time.Now()
-			if j == 0 {
-				for k, v := range base {
-					cloned[k] = v
-				}
+			cloned := make(map[uint64]uint64, len(base)+1)
+			for k, v := range base {
+				cloned[k] = v
 			}
 			cloned[uint64(n+j)] = uint64(j)
 			dt := uint64(time.Since(t0).Nanoseconds())
+			if len(cloned) != n+1 {
+				panic("cow map invariant mismatch")
+			}
 			sizeSamples = append(sizeSamples, dt)
 			allSamples = append(allSamples, dt)
 		}
 		sort.Slice(sizeSamples, func(i, j int) bool { return sizeSamples[i] < sizeSamples[j] })
 		perSizeNs = append(perSizeNs, percentileNs(sizeSamples, 50, 100))
-		if len(base) != n || len(cloned) != n+insertsPerSize {
-			panic("cow map invariant mismatch")
+		if len(base) != n {
+			panic("cow map base mutated")
 		}
 	}
 	elapsedMs := float64(time.Since(totalStart).Nanoseconds()) / 1e6
@@ -266,11 +315,12 @@ func benchContainerOrderedMapCowSlope(quick bool) {
 	slope := last / first
 	sort.Slice(allSamples, func(i, j int) bool { return allSamples[i] < allSamples[j] })
 	emitJSONL("container_ordered_map_cow_slope", 1, uint64(len(sizes)*insertsPerSize), elapsedMs,
-		percentileNs(allSamples, 50, 100), percentileNs(allSamples, 99, 100), readRSSBytes(), &slope, nil)
+		percentileNs(allSamples, 50, 100), percentileNs(allSamples, 99, 100), readRSSBytes(), &slope, nil,
+		"Go map is reference-typed (no persistent COW); each sample clones base + inserts 1 key")
 }
 
 func benchTableScaleExt(quick bool, workers int) {
-	// 1) CacheTable concurrent byte-scaled eviction
+	// 1) CacheTable concurrent byte-scaled eviction (P-13: circular ring with head index & zeroed evicted slots)
 	{
 		opsPerThread := 10_000
 		if quick {
@@ -282,14 +332,17 @@ func benchTableScaleExt(quick bool, workers int) {
 		}
 		type shard struct {
 			mu    sync.Mutex
-			m     map[uint64]int
+			m     map[uint64]struct{}
 			ring  []entry
+			head  int
+			count int
 			bytes int
 		}
 		const maxShardBytes = (256 * 1024) / 16
 		var shards [16]shard
 		for i := range shards {
-			shards[i].m = make(map[uint64]int, 256)
+			shards[i].m = make(map[uint64]struct{}, 256)
+			shards[i].ring = make([]entry, 512)
 		}
 		start := time.Now()
 		var wg sync.WaitGroup
@@ -310,15 +363,28 @@ func benchTableScaleExt(quick bool, workers int) {
 					t0 := time.Now()
 					s := &shards[(k^(k>>16))&15]
 					s.mu.Lock()
-					for s.bytes+len(val) > maxShardBytes && len(s.ring) > 0 {
-						old := s.ring[0]
-						s.ring = s.ring[1:]
+					for s.bytes+len(val) > maxShardBytes && s.count > 0 {
+						old := s.ring[s.head]
+						s.ring[s.head] = entry{} // release []byte reference for GC
+						s.head = (s.head + 1) % len(s.ring)
+						s.count--
 						delete(s.m, old.k)
 						s.bytes -= len(old.v)
 					}
+					if s.count == len(s.ring) {
+						// Grow circular buffer cleanly.
+						nextRing := make([]entry, len(s.ring)*2)
+						for idx := 0; idx < s.count; idx++ {
+							nextRing[idx] = s.ring[(s.head+idx)%len(s.ring)]
+						}
+						s.ring = nextRing
+						s.head = 0
+					}
 					cp := append([]byte(nil), val...)
-					s.ring = append(s.ring, entry{k: k, v: cp})
-					s.m[k] = len(s.ring) - 1
+					tail := (s.head + s.count) % len(s.ring)
+					s.ring[tail] = entry{k: k, v: cp}
+					s.count++
+					s.m[k] = struct{}{}
 					s.bytes += len(cp)
 					s.mu.Unlock()
 					if i%16 == 0 {
@@ -336,10 +402,11 @@ func benchTableScaleExt(quick bool, workers int) {
 		}
 		sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
 		emitJSONL("table_cache_byte_eviction", workers, uint64(workers*opsPerThread), elapsedMs,
-			percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil)
+			percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil,
+			"simplified circular-ring byte-cap model (no TTL/cross-shard quota)")
 	}
 
-	// 2) OrderedSet 4-table interleaved walks
+	// 2) OrderedSet 4-table interleaved walks (P-14: ordered binary-search successor lookup on sorted slice)
 	{
 		rowsPerTable := 4_000
 		if quick {
@@ -364,16 +431,27 @@ func benchTableScaleExt(quick bool, workers int) {
 		for t := 0; t < workers; t++ {
 			go func(tid int) {
 				defer wg.Done()
-				var cursors [4]int
+				var cursors [4][8]byte
+				var hasCursor [4]bool
 				local := make([]uint64, 0, rowsPerTable/8)
 				for step := 0; step < rowsPerTable; step++ {
 					t0 := time.Now()
 					for ti := 0; ti < 4; ti++ {
 						tables[ti].mu.RLock()
-						idx := cursors[ti]
-						if idx < len(tables[ti].keys) {
-							_ = tables[ti].keys[idx]
-							cursors[ti] = idx + 1
+						keys := tables[ti].keys
+						if !hasCursor[ti] {
+							if len(keys) > 0 {
+								cursors[ti] = keys[0]
+								hasCursor[ti] = true
+							}
+						} else {
+							cur := cursors[ti]
+							idx := sort.Search(len(keys), func(k int) bool {
+								return bytes.Compare(keys[k][:], cur[:]) > 0
+							})
+							if idx < len(keys) {
+								cursors[ti] = keys[idx]
+							}
 						}
 						tables[ti].mu.RUnlock()
 					}
@@ -392,59 +470,38 @@ func benchTableScaleExt(quick bool, workers int) {
 		}
 		sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
 		emitJSONL("table_ordered_set_4slot_walk", workers, uint64(workers*rowsPerTable*4), elapsedMs,
-			percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil)
+			percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil,
+			"Go sort.Search ordered successor lookup on sorted slice; non-equivalent to Cel WalkCacheSet")
 	}
 
-	// 3) DuplicateBag hot-key indexed delete_object
+	// 3) DuplicateBag hot-key delete (P-15: idiomatic Go map[string][]int bucket delete, non-equivalent)
 	{
 		nItems := 20_000
 		if quick {
 			nItems = 4_000
 		}
 		distinct := nItems / 4
-		items := make([]string, 0, nItems)
-		idx := make(map[string][]int, distinct)
+		bag := make(map[string][]int, distinct)
 		for i := 0; i < nItems; i++ {
 			v := fmt.Sprintf("obj-%05d", i%distinct)
-			pos := len(items)
-			items = append(items, v)
-			idx[v] = append(idx[v], pos)
+			bag[v] = append(bag[v], i)
 		}
 		samples := make([]uint64, 0, distinct)
 		start := time.Now()
 		for i := 0; i < distinct; i++ {
 			v := fmt.Sprintf("obj-%05d", i)
 			t0 := time.Now()
-			positions := idx[v]
-			delete(idx, v)
-			if len(positions) != 4 {
+			if len(bag[v]) != 4 {
 				panic("expected 4 copies")
 			}
-			// swap-remove in strictly descending index order
-			sort.Ints(positions)
-			for j := len(positions) - 1; j >= 0; j-- {
-				p := positions[j]
-				last := len(items) - 1
-				if p != last {
-					moved := items[last]
-					items[p] = moved
-					if list, ok := idx[moved]; ok {
-						for k := range list {
-							if list[k] == last {
-								list[k] = p
-								break
-							}
-						}
-					}
-				}
-				items = items[:last]
-			}
+			delete(bag, v)
 			samples = append(samples, uint64(time.Since(t0).Nanoseconds()))
 		}
 		elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
 		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 		emitJSONL("table_duplicate_bag_hot_delete", 1, uint64(distinct), elapsedMs,
-			percentileNs(samples, 50, 100), percentileNs(samples, 99, 100), readRSSBytes(), nil, nil)
+			percentileNs(samples, 50, 100), percentileNs(samples, 99, 100), readRSSBytes(), nil, nil,
+			"idiomatic Go map[string][]int bucket delete; non-equivalent to Cel DuplicateBag")
 	}
 }
 
@@ -564,7 +621,8 @@ func benchRegexShardedLRUConcurrency(quick bool, workers int) {
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
 	emitJSONL("regex_sharded_lru_concurrency", workers, uint64(workers*distinctPatterns*rounds), elapsedMs,
-		percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil)
+		percentileNs(all, 50, 100), percentileNs(all, 99, 100), readRSSBytes(), nil, nil,
+		"hand-rolled 16-shard clock cache + regexp.FindStringIndex; excludes Cel Value::Ok(Record) allocation")
 }
 
 type timerItem struct {
@@ -596,6 +654,7 @@ func benchTimerWheelLongHorizonAndShrink(quick bool) {
 
 	start := time.Now()
 	latencies := make([]uint64, 0, burst/8+16)
+	inserted := 0
 	for i := 0; i < burst; i++ {
 		var delay time.Duration
 		switch i % 100 {
@@ -610,35 +669,43 @@ func benchTimerWheelLongHorizonAndShrink(quick bool) {
 		}
 		t0 := time.Now()
 		heap.Push(&h, timerItem{deadline: origin.Add(delay), id: uint64(i)})
+		inserted++
 		if i%8 == 0 {
 			latencies = append(latencies, uint64(time.Since(t0).Nanoseconds()))
 		}
 	}
 	rssPeak := readRSSBytes()
 	fired := 0
+	// Phase 1 (P-17): drain all short timers while 6h/24h/72h timers remain resident.
+	shortHorizon := origin.Add(5 * time.Second)
+	for h.Len() > 0 && !h[0].deadline.After(shortHorizon) {
+		_ = heap.Pop(&h)
+		fired++
+	}
+	// Phase 2: drain remaining long-horizon timers.
 	horizon := origin.Add(73 * time.Hour)
 	for h.Len() > 0 && !h[0].deadline.After(horizon) {
 		_ = heap.Pop(&h)
 		fired++
 	}
-	if fired != burst {
+	if fired != inserted {
 		panic("timer burst mismatch")
 	}
 	h = nil
-	runtime.GC()
+	// P-03: stop timing BEFORE explicit runtime.GC().
 	elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+	runtime.GC()
 	rssAfter := readRSSBytes()
 	var reclaim *float64
 	if rssPeak > 0 {
-		r := 0.0
-		if rssPeak >= rssAfter {
-			r = float64(rssPeak-rssAfter) / float64(rssPeak)
-		}
+		// P-07: preserve signed RSS reclaim ratio.
+		r := (float64(rssPeak) - float64(rssAfter)) / float64(rssPeak)
 		reclaim = &r
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	emitJSONL("timer_wheel_long_horizon_and_shrink", 1, uint64(burst*2), elapsedMs,
-		percentileNs(latencies, 50, 100), percentileNs(latencies, 99, 100), rssAfter, nil, reclaim)
+	emitJSONL("timer_wheel_long_horizon_and_shrink", 1, uint64(inserted+fired), elapsedMs,
+		percentileNs(latencies, 50, 100), percentileNs(latencies, 99, 100), rssAfter, nil, reclaim,
+		"Go container/heap min-heap reference (not a hierarchical timer wheel); ops = actual inserted + fired; explicit runtime.GC() excluded from elapsed_ms")
 }
 
 func main() {

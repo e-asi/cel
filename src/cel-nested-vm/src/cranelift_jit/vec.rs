@@ -1931,42 +1931,49 @@ mod slice_cow_tests {
 
     #[test]
     fn vec_storage_shared_clone_write_detach_preserves_original_and_reuses_capacity() {
-        let mut buf = ArenaVec::new_in(Arena);
-        buf.extend_from_slice(&(0u64..32).collect::<Vec<_>>());
-        let rc = Rc::new(buf);
-        let orig = JitVec {
-            elem_slots: 1,
-            elem_shape_id: u32::MAX,
-            max_len: 128,
-            capacity: 32,
-            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 0, end: 32 },
-        };
-        let mut cloned = JitVec {
-            elem_slots: 1,
-            elem_shape_id: u32::MAX,
-            max_len: 128,
-            capacity: 32,
-            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 0, end: 32 },
-        };
-        assert_eq!(Rc::strong_count(&rc), 3);
-        assert!(cloned.data.as_owned_mut().is_none());
+        crate::cranelift_jit::with_test_ctx(|ctx| {
+            let ctx_ptr: *mut JitContext<'_> = ctx;
+            let orig_h = jit_vec_new(ctx_ptr, 1, 128, 32, 0, u32::MAX);
+            for i in 0u64..32 {
+                assert_ne!(jit_vec_push1(ctx_ptr, orig_h, i, 1), u64::MAX);
+            }
+            let cloned_h = jit_vec_clone(ctx_ptr, orig_h);
+            assert_ne!(cloned_h, u64::MAX);
+            assert_eq!(ctx.fault, crate::cranelift_jit::FAULT_NONE);
 
-        // Detach clone into an owned buffer and mutate it; original must remain untouched.
-        let mut detached = ArenaVec::new_in(Arena);
-        detached.reserve(64);
-        detached.extend_from_slice(cloned.data.as_slice());
-        detached[5] = 9999;
-        detached.push(32);
-        cloned.data = VecStorage::Owned(detached);
-        cloned.capacity = 64;
+            let orig_idx = orig_h as usize;
+            let cloned_idx = cloned_h as usize;
+            assert!(ctx.vecs[orig_idx].data.is_shared());
+            assert!(ctx.vecs[cloned_idx].data.is_shared());
+            assert!(ctx.vecs[cloned_idx].data.as_owned_mut().is_none());
+            assert_eq!(ctx.vecs[orig_idx].data.as_ptr(), ctx.vecs[cloned_idx].data.as_ptr());
+            assert_eq!(fast_cap(&ctx.vecs[orig_idx]), 0);
+            assert_eq!(fast_cap(&ctx.vecs[cloned_idx]), 0);
 
-        assert_eq!(orig.data.as_slice()[5], 5);
-        assert_eq!(orig.data.len(), 32);
-        assert_eq!(cloned.data.as_slice()[5], 9999);
-        assert_eq!(cloned.data.len(), 33);
-        assert!(cloned.data.owned_capacity() >= 64);
-        assert!(fast_cap(&cloned) >= 33);
-        assert_eq!(fast_cap(&orig), 0);
+            // Real JIT write + push must trigger CoW detach on cloned without touching orig.
+            let ctx_ptr: *mut JitContext<'_> = ctx;
+            assert_ne!(jit_vec_set1(ctx_ptr, cloned_h, 5, 0, 9999, 1), u64::MAX);
+            assert_eq!(ctx.fault, crate::cranelift_jit::FAULT_NONE);
+            assert!(!ctx.vecs[cloned_idx].data.is_shared(), "jit_vec_set1 must detach shared vec");
+            let cap_after_set = ctx.vecs[cloned_idx].data.owned_capacity();
+            let ptr_after_set = ctx.vecs[cloned_idx].data.as_ptr();
+
+            let ctx_ptr: *mut JitContext<'_> = ctx;
+            assert_ne!(jit_vec_push1(ctx_ptr, cloned_h, 32, 1), u64::MAX);
+            assert_eq!(ctx.fault, crate::cranelift_jit::FAULT_NONE);
+
+            assert_eq!(ctx.vecs[orig_idx].data.len(), 32);
+            assert_eq!(ctx.vecs[orig_idx].data.as_slice()[5], 5);
+            assert_eq!(ctx.vecs[cloned_idx].data.len(), 33);
+            assert_eq!(ctx.vecs[cloned_idx].data.as_slice()[5], 9999);
+            assert_eq!(ctx.vecs[cloned_idx].data.as_slice()[32], 32);
+            assert!(ctx.vecs[cloned_idx].data.owned_capacity() >= 33);
+            assert!(fast_cap(&ctx.vecs[cloned_idx]) >= 33);
+            assert_eq!(fast_cap(&ctx.vecs[orig_idx]), 0);
+            if cap_after_set >= 33 {
+                assert_eq!(ctx.vecs[cloned_idx].data.as_ptr(), ptr_after_set, "subsequent push should reuse detached capacity");
+            }
+        });
     }
 
     #[test]

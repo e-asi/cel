@@ -117,6 +117,7 @@ fn emit_jsonl(
     rss_bytes: u64,
     slope_ratio: Option<f64>,
     rss_reclaim_ratio: Option<f64>,
+    note: Option<&str>,
 ) {
     let mops = if elapsed_ms > 0.0 {
         (ops as f64) / (elapsed_ms * 1_000.0)
@@ -129,8 +130,12 @@ fn emit_jsonl(
     let reclaim_str = rss_reclaim_ratio
         .map(|v| format!("{v:.4}"))
         .unwrap_or_else(|| "null".to_string());
+    let note_str = match note {
+        Some(n) => format!("\"{}\"", n.replace('\\', "\\\\").replace('"', "\\\"")),
+        None => "null".to_string(),
+    };
     println!(
-        "{{\"scenario\":\"{scenario}\",\"backend\":\"cel\",\"workers\":{workers},\"ops\":{ops},\"elapsed_ms\":{elapsed_ms:.3},\"p50_ns\":{p50_ns},\"p99_ns\":{p99_ns},\"mops\":{mops:.4},\"rss_bytes\":{rss_bytes},\"working_set_bytes\":{rss_bytes},\"slope_ratio\":{slope_str},\"rss_reclaim_ratio\":{reclaim_str}}}"
+        "{{\"scenario\":\"{scenario}\",\"backend\":\"cel\",\"workers\":{workers},\"ops\":{ops},\"elapsed_ms\":{elapsed_ms:.3},\"p50_ns\":{p50_ns},\"p99_ns\":{p99_ns},\"mops\":{mops:.4},\"rss_bytes\":{rss_bytes},\"slope_ratio\":{slope_str},\"rss_reclaim_ratio\":{reclaim_str},\"note\":{note_str}}}"
     );
 }
 
@@ -186,49 +191,34 @@ fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
         rss,
         Some(slope),
         None,
+        None,
     );
 }
 
 fn run_mass_exit_case(label: &str, count: usize, workers: usize, with_pg: bool) {
-    let src = if with_pg {
-        "actor Leaf{state{v:u64=0;}on Join(id:u64)->Result<bool,String>{pids:Vec<u64>=vec_new();vec_push(pids,id);_ = std::pg::start('bench')?;return std::pg::join('bench',\"grp\",pids);}}"
-    } else {
-        "actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}"
-    };
+    // Both with_pg and no_pg use identical Service::attach_local + compile_managed construction (P-11);
+    // only whether actors[0] invokes std::pg::join differs.
+    let src = "actor Leaf{state{v:u64=0;}on Join(id:u64)->Result<bool,String>{pids:Vec<u64>=vec_new();vec_push(pids,id);_ = std::pg::start('bench')?;return std::pg::join('bench',\"grp\",pids);}}";
     let mut parsed = celc_parser::parse(src).unwrap();
     let image = Arc::new(CodeImage::new(1, [2; 32], 1, ()));
     let vm = Vm::new(workers, 4096).unwrap();
-    let (service, plan) = if with_pg {
-        celc_actor::local_actor::infer_suspension(&mut parsed).unwrap();
-        let prepared = celc_actor::local_actor::prepare(&parsed).unwrap();
-        let catalog = Arc::new(
-            cel_nested_vm::local_actor::Catalog::compile_managed(&prepared, image.clone()).unwrap(),
-        );
-        let plan = catalog.plans().get("Leaf").unwrap().clone();
-        let service = Service::attach_local(
-            &vm,
-            Config {
-                max_actors: count + 64,
-                ..Default::default()
-            },
-            catalog,
-            64,
-            None,
-        )
-        .unwrap();
-        (service, plan)
-    } else {
-        let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
-        let service = Service::attach(
-            &vm,
-            Config {
-                max_actors: count + 64,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        (service, plan)
-    };
+    celc_actor::local_actor::infer_suspension(&mut parsed).unwrap();
+    let prepared = celc_actor::local_actor::prepare(&parsed).unwrap();
+    let catalog = Arc::new(
+        cel_nested_vm::local_actor::Catalog::compile_managed(&prepared, image.clone()).unwrap(),
+    );
+    let plan = catalog.plans().get("Leaf").unwrap().clone();
+    let service = Service::attach_local(
+        &vm,
+        Config {
+            max_actors: count + 64,
+            ..Default::default()
+        },
+        catalog,
+        64,
+        None,
+    )
+    .unwrap();
     let mut actors = Vec::with_capacity(count);
     for _ in 0..count {
         actors.push(service.spawn(plan.clone(), image.clone(), 0).unwrap());
@@ -249,6 +239,7 @@ fn run_mass_exit_case(label: &str, count: usize, workers: usize, with_pg: bool) 
         for &id in chunk {
             service.stop(id);
         }
+        service.maintain();
         samples.push(c_start.elapsed().as_nanos() as u64 / chunk.len() as u64);
     }
     service.maintain();
@@ -268,6 +259,7 @@ fn run_mass_exit_case(label: &str, count: usize, workers: usize, with_pg: bool) 
         rss,
         None,
         None,
+        Some("per-chunk stop + maintain() included in p50/p99; identical attach_local path for A/B"),
     );
 }
 
@@ -313,7 +305,7 @@ fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
             let _ = call.receiver().recv().unwrap();
         }
     }
-    let rss_before = read_rss_bytes().max(1);
+    let rss_before = read_rss_bytes();
     let start = Instant::now();
     let mut cursor = None;
     let mut page_ns = Vec::new();
@@ -333,10 +325,10 @@ fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
     let rss_after = read_rss_bytes();
-    let reclaim_ratio = if rss_before > 0 && rss_before >= rss_after {
-        (rss_before - rss_after) as f64 / rss_before as f64
+    let reclaim_ratio = if rss_before > 0 {
+        Some((rss_before as f64 - rss_after as f64) / rss_before as f64)
     } else {
-        0.0
+        None
     };
     page_ns.sort_unstable();
     drop(actors);
@@ -352,7 +344,8 @@ fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
         percentile_ns(&page_ns, 99, 100),
         rss_after,
         None,
-        Some(reclaim_ratio),
+        reclaim_ratio,
+        Some("signed RSS delta (rss_before - rss_after) / rss_before; no GC"),
     );
 }
 
@@ -404,6 +397,7 @@ fn bench_container_ordered_map_cow_slope(quick: bool) {
         read_rss_bytes(),
         Some(slope),
         None,
+        Some("persistent OrderedMap O(1) delta COW while base snapshot remains live"),
     );
 }
 
@@ -448,6 +442,7 @@ fn bench_table_scale_ext(quick: bool, workers: usize) {
             read_rss_bytes(),
             None,
             None,
+            None,
         );
     }
 
@@ -472,14 +467,14 @@ fn bench_table_scale_ext(quick: bool, workers: usize) {
                 .map(|_| {
                     let tables = Arc::clone(&tables);
                     scope.spawn(move || {
-                        let mut cursors: Vec<Option<Vec<u8>>> = vec![None; 4];
-                        let mut local = Vec::with_capacity(rows_per_table as usize);
+                        let mut cursors: [Option<[u8; 8]>; 4] = [None; 4];
+                        let mut local = Vec::with_capacity(rows_per_table as usize / 8 + 1);
                         for step in 0..rows_per_table {
                             let t0 = Instant::now();
                             for ti in 0..4 {
                                 let next_k = match &cursors[ti] {
-                                    None => tables[ti].first().map(|(k, _)| k.to_vec()),
-                                    Some(cur) => tables[ti].next(cur).map(|(k, _)| k.to_vec()),
+                                    None => tables[ti].first().and_then(|(k, _)| k.as_ref().try_into().ok()),
+                                    Some(cur) => tables[ti].next(cur).and_then(|(k, _)| k.as_ref().try_into().ok()),
                                 };
                                 cursors[ti] = next_k;
                             }
@@ -505,6 +500,7 @@ fn bench_table_scale_ext(quick: bool, workers: usize) {
             read_rss_bytes(),
             None,
             None,
+            Some("stack [u8; 8] cursor avoids per-step key heap allocation"),
         );
     }
 
@@ -536,6 +532,7 @@ fn bench_table_scale_ext(quick: bool, workers: usize) {
             percentile_ns(&samples, 50, 100),
             percentile_ns(&samples, 99, 100),
             read_rss_bytes(),
+            None,
             None,
             None,
         );
@@ -592,6 +589,7 @@ fn bench_regex_sharded_lru_concurrency(quick: bool, workers: usize) {
         read_rss_bytes(),
         None,
         None,
+        Some("Cel execute_builtin(ReRun) includes sharded LRU lookup + regex match + Value::Ok(Record) allocation"),
     );
 }
 
@@ -603,6 +601,7 @@ fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
 
     let start = Instant::now();
     let mut latencies = Vec::with_capacity(burst / 8 + 16);
+    let mut inserted = 0usize;
     for i in 0..burst {
         let delay = match i % 100 {
             0 => Duration::from_secs(72 * 3600),
@@ -612,6 +611,7 @@ fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
         };
         let t0 = Instant::now();
         let _ = wheel.insert(origin + delay, i as u64);
+        inserted += 1;
         if i % 8 == 0 {
             latencies.push(t0.elapsed().as_nanos() as u64);
         }
@@ -634,13 +634,11 @@ fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
         out.clear();
         fired += wheel.expire_due(horizon, 1024, &mut out);
     }
-    assert_eq!(fired, burst);
+    assert_eq!(fired, inserted);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
     let rss_after = read_rss_bytes();
-    let reclaim_ratio = if rss_peak > 0 && rss_peak >= rss_after {
-        Some((rss_peak - rss_after) as f64 / rss_peak as f64)
-    } else if rss_peak > 0 {
-        Some(0.0)
+    let reclaim_ratio = if rss_peak > 0 {
+        Some((rss_peak as f64 - rss_after as f64) / rss_peak as f64)
     } else {
         None
     };
@@ -649,13 +647,14 @@ fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
     emit_jsonl(
         "timer_wheel_long_horizon_and_shrink",
         1,
-        (burst * 2) as u64,
+        (inserted + fired) as u64,
         elapsed_ms,
         percentile_ns(&latencies, 50, 100),
         percentile_ns(&latencies, 99, 100),
         rss_after,
         None,
         reclaim_ratio,
+        Some("ops = actual inserted + fired; signed RSS reclaim ratio"),
     );
 }
 

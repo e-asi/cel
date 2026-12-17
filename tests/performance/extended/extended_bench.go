@@ -145,27 +145,17 @@ func largeBinaryChunkConcat(n, seed uint64) uint64 {
 func codecsZlibRoundtrip(n, seed uint64) uint64 {
 	raw := bytes.Repeat([]byte("cel-zlib-bench-payload-0123456789-abcdef-0123456789-abcdef-0123456789-abcdef-"), 16)
 	total := seed % mod
-	var compBuf bytes.Buffer
-	var decompBuf bytes.Buffer
-	zw := zlib.NewWriter(&compBuf)
-	var zr io.ReadCloser
 	for i := uint64(0); i < n; i++ {
-		compBuf.Reset()
-		zw.Reset(&compBuf)
+		var compBuf bytes.Buffer
+		zw := zlib.NewWriter(&compBuf)
 		_, _ = zw.Write(raw)
 		_ = zw.Close()
 
-		rdr := bytes.NewReader(compBuf.Bytes())
-		var err error
-		if zr == nil {
-			zr, err = zlib.NewReader(rdr)
-		} else {
-			err = zr.(zlib.Resetter).Reset(rdr, nil)
-		}
+		zr, err := zlib.NewReader(bytes.NewReader(compBuf.Bytes()))
 		if err != nil {
 			panic(err)
 		}
-		decompBuf.Reset()
+		var decompBuf bytes.Buffer
 		_, _ = io.Copy(&decompBuf, zr)
 		_ = zr.Close()
 		total = mix(total, uint64(crc32.ChecksumIEEE(decompBuf.Bytes())))
@@ -216,11 +206,11 @@ func codecsJsonParse(n, seed uint64) uint64 {
 	return total
 }
 
-// Actor Ring: NumActors goroutines passing a token Hops times
+// Actor Ring: NumActors goroutines passing a token Hops times (counts up 0 -> hops for non-zero checksum)
 func actorRing(numActors int, hops uint64) uint64 {
-	chans := make([]chan int64, numActors)
+	chans := make([]chan uint64, numActors)
 	for i := 0; i < numActors; i++ {
-		chans[i] = make(chan int64, 1)
+		chans[i] = make(chan uint64, 1)
 	}
 	done := make(chan uint64, 1)
 	for i := 1; i < numActors; i++ {
@@ -228,20 +218,16 @@ func actorRing(numActors int, hops uint64) uint64 {
 		out := chans[(i+1)%numActors]
 		go func() {
 			for v := range in {
-				if v < 0 {
-					out <- v
+				if v == hops {
+					done <- v
 					return
 				}
-				if v == 0 {
-					done <- 0
-					return
-				}
-				out <- v - 1
+				out <- v + 1
 			}
 		}()
 	}
-	// Master owns chans[0] and sends to chans[1]
-	chans[1] <- int64(hops)
+	// Master owns chans[0] and injects initial token 0 into chans[1]
+	chans[1] <- 0
 	for {
 		select {
 		case res := <-done:
@@ -251,13 +237,13 @@ func actorRing(numActors int, hops uint64) uint64 {
 			}
 			return res
 		case v := <-chans[0]:
-			if v == 0 {
+			if v == hops {
 				for i := 1; i < numActors; i++ {
 					close(chans[i])
 				}
-				return 0
+				return v
 			}
-			chans[1] <- v - 1
+			chans[1] <- v + 1
 		}
 	}
 }

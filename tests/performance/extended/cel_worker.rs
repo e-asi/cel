@@ -37,20 +37,22 @@ actor RingNode {
     state {
         next: Option<ActorRef<RingNode>> = None;
         latch: Option<ActorRef<RingLatch>> = None;
+        target: u64 = 0;
     }
-    on Wire(n: ActorRef<RingNode>, l: ActorRef<RingLatch>) {
+    on Wire(n: ActorRef<RingNode>, l: ActorRef<RingLatch>, target: u64) {
         state.next = Some(n);
         state.latch = Some(l);
+        state.target = target;
     }
-    on Token(hops: u64) {
-        if hops == 0 -> begin
+    on Token(done: u64) {
+        if done == state.target -> begin
             case state.latch of
-                Some(l) -> begin send(l, RingLatch::Mark(0)); end;
+                Some(l) -> begin send(l, RingLatch::Mark(done)); end;
                 None -> begin end
             end
         end; _ -> begin
             case state.next of
-                Some(n) -> begin send(n, RingNode::Token(hops - 1)); end;
+                Some(n) -> begin send(n, RingNode::Token(done + 1)); end;
                 None -> begin end
             end
         end end
@@ -75,12 +77,12 @@ actor RingRunner {
         i: u64 = 1;
         while i < num_actors {
             cur = spawn(RingNode);
-            send(prev, RingNode::Wire(cur, latch));
+            send(prev, RingNode::Wire(cur, latch, hops));
             prev = cur;
             i += 1;
         }
-        send(prev, RingNode::Wire(first, latch));
-        send(first, RingNode::Token(hops));
+        send(prev, RingNode::Wire(first, latch, hops));
+        send(first, RingNode::Token(0));
         while call(latch, RingLatch::Check()) == 0 {
             std::time::sleep_ms(1);
         }

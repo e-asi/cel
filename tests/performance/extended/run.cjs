@@ -98,6 +98,15 @@ function main() {
         byKernel.get(r.kernel)[r.lang] = r;
     }
     for (const [kernel, langs] of byKernel) {
+        if (kernel !== 'cel_compile_all') {
+            for (const [lang, rec] of Object.entries(langs)) {
+                if (!rec.checksum || rec.checksum === 0) {
+                    throw new Error(
+                        `Zero checksum on ${kernel} (${lang}): checksum must be non-zero to verify execution`
+                    );
+                }
+            }
+        }
         const pairs = [
             ['rust', 'erlang'],
             ['rust', 'go'],
@@ -115,7 +124,13 @@ function main() {
         }
     }
 
-    fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify({ quick, workers, hasGo, results }, null, 2) + '\n');
+    const parityNotes = {
+        actor_ring_1000: 'Token counts up 0 -> N hops across all languages; checksum equals N (non-zero).',
+        codecs_zlib_roundtrip: 'One-shot compress+uncompress per iteration in Go (fresh Writer/Reader), Erlang (zlib:compress/uncompress), and Cel (O(1) CoW clone of input Binary).',
+        codecs_re_match: 'Go and Erlang precompile the regex outside the loop; Cel re:replace_all takes a pattern string and hits its internal sharded LRU regex cache per call (plus O(1) CoW clone).',
+    };
+
+    fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify({ quick, workers, hasGo, parityNotes, results }, null, 2) + '\n');
     console.log('\n=== Extended Cross-Language Benchmark Summary ===');
     if (hasGo) {
         console.log('| Kernel | N | Rust (ms) | Erlang (ms) | Go (ms) | Cel (ms) | Cel/Rust | Cel/Erlang | Cel/Go |');
@@ -143,6 +158,10 @@ function main() {
             const ce = fmtRatio(langs.cel?.median_ms, langs.erlang?.median_ms);
             console.log(`| ${kernel} | ${n} | ${r} | ${e} | ${c} | ${cr} | ${ce} |`);
         }
+    }
+    console.log('\nParity Notes:');
+    for (const [k, note] of Object.entries(parityNotes)) {
+        console.log(`- ${k}: ${note}`);
     }
 }
 

@@ -1,10 +1,18 @@
 actor Client {
     state {}
-    on Run(address: String) -> Result<u64,String> {
-        payload: String = "cel-bench:loopback\n";
+    on Run(address: String, payload: String) -> Result<u64,String> {
         reply = std::net::tcp_exchange(address, std::text::encode_utf8(clone(payload)), 1024)?;
-        text = std::text::decode_utf8(reply)?;
-        if str_eq(text, payload) -> begin return Ok(len(text)); end end
+        text = std::text::decode_utf8(clone(reply))?;
+        if str_eq(text, payload) -> begin
+            digest: u64 = 0;
+            i: u64 = 0;
+            n = len(reply);
+            while i < n {
+                digest = (digest * 33 + reply[i]) % 1000000007;
+                i += 1;
+            }
+            return Ok(digest);
+        end end
         return Err("unexpected echo");
     }
 }

@@ -145,16 +145,24 @@ function fileFixture() {
     return { inputs, output };
 }
 
-const echoPayload = 'cel-bench:loopback\n';
+function makeEchoPayload(seed = 37) {
+    return `cel-bench:loopback:seed=${seed}\n`;
+}
+function echoDigest(bytes) {
+    let total = 0;
+    for (const b of bytes) total = mix(total, b);
+    return total;
+}
+const echoPayload = makeEchoPayload(37);
 const processCases = [
-    { name: 'startup', size: 1, unit: 'processes', expected: 42 },
-    { name: 'startup_medium', size: 1, unit: 'processes', expected: 42 },
-    { name: 'startup_large', size: 1, unit: 'processes', expected: 42 },
-    { name: 'file_pipeline', size: fileSizes.reduce((a, b) => a + b), unit: 'input_bytes', expected: fileSizes.reduce((a, b) => a + b) + 8 },
-    { name: 'worker_fanout', size: 4, unit: 'workers', expected: values(4, i => integerBranch(4096, 37 + i)).reduce(mix, 0) },
-    { name: 'tcp_echo', size: Buffer.byteLength(echoPayload), unit: 'request_bytes', expected: Buffer.byteLength(echoPayload) },
+    { name: 'startup', size: 1, unit: 'processes', expected: 42, profile: 'process_cold_start', comparability: 'cold_start_process_includes_spawn_and_exit' },
+    { name: 'startup_medium', size: 1, unit: 'processes', expected: 42, profile: 'cel_frontend_probe', comparability: 'cel_frontend_only_other_langs_noop' },
+    { name: 'startup_large', size: 1, unit: 'processes', expected: 42, profile: 'cel_frontend_probe', comparability: 'cel_frontend_only_other_langs_noop' },
+    { name: 'file_pipeline', size: fileSizes.reduce((a, b) => a + b), unit: 'input_bytes', expected: fileSizes.reduce((a, b) => a + b) + 8, profile: 'process_cold_start', comparability: 'cold_start_process_includes_spawn_and_exit' },
+    { name: 'worker_fanout', size: 4, unit: 'workers', expected: values(4, i => integerBranch(4096, 37 + i)).reduce(mix, 0), profile: 'process_cold_start', comparability: 'cold_start_process_includes_spawn_and_exit' },
+    { name: 'tcp_echo', size: Buffer.byteLength(echoPayload), unit: 'request_bytes', expected: echoDigest(Buffer.from(echoPayload, 'utf8')), profile: 'process_cold_start', comparability: 'cold_start_process_use_tcp_steady_for_runtime' },
 ];
 
 micro.push(...require('./scalar-workloads.cjs'), ...require('./binary-workloads.cjs')(mix));
 
-module.exports = { micro, processCases, fileFixture, echoPayload, mix };
+module.exports = { micro, processCases, fileFixture, echoPayload, makeEchoPayload, echoDigest, mix };

@@ -360,8 +360,8 @@ pub fn process_case(name: &str) -> u64 {
     }
 }
 
-pub fn tcp_echo(port: &str) -> u64 {
-    let payload = b"cel-bench:loopback\n";
+pub fn tcp_echo(port: &str, payload_str: &str) -> u64 {
+    let payload = payload_str.as_bytes();
     let mut socket = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -371,5 +371,5 @@ pub fn tcp_echo(port: &str) -> u64 {
     let mut reply = Vec::new();
     socket.take(1025).read_to_end(&mut reply).unwrap();
     assert_eq!(reply, payload);
-    reply.len() as u64
+    reply.iter().fold(0u64, |acc, &b| mix(acc, b as u64))
 }

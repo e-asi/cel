@@ -1348,14 +1348,47 @@ fn ownership_nested_option_and_result_partial_move() {
         }
         "#,
     );
-    // Result<String, String> 移出后再使用原值被拒
+    // case 解构移出 Result<String, String> 的 payload 后，原 Result 不可再使用
     assert_ownership_error(
         r#"
-        fn consume(r: Result<String, String>) {}
+        fn consume_str(s: String) {}
+        fn consume_res(r: Result<String, String>) {}
         fn main() {
             r: Result<String, String> = Ok("ok");
-            consume(r);
-            consume(r);
+            case r of
+                Ok(s) -> begin consume_str(s); end;
+                Err(e) -> begin consume_str(e); end
+            end
+            consume_res(r);
+        }
+        "#,
+        "UseAfterMove",
+    );
+    // case 解构仅移出 Ok 分支 payload 时，各自独立分支可正常消费 payload
+    assert_ownership_clean(
+        r#"
+        fn consume_str(s: String) {}
+        fn main() {
+            r: Result<String, String> = Ok("ok");
+            case r of
+                Ok(s) -> begin consume_str(s); end;
+                Err(e) -> begin consume_str(e); end
+            end
+        }
+        "#,
+    );
+    // Option<String> case 解构移出 payload 后原 Option 不可再使用
+    assert_ownership_error(
+        r#"
+        fn consume_str(s: String) {}
+        fn consume_opt(o: Option<String>) {}
+        fn main() {
+            o: Option<String> = Some("hello");
+            case o of
+                Some(s) -> begin consume_str(s); end;
+                None -> begin end
+            end
+            consume_opt(o);
         }
         "#,
         "UseAfterMove",
@@ -1400,11 +1433,6 @@ fn heap_cells_reclaim_on_error_trap_and_actor_crash() {
         assert_eq!(
             after.lazy_live, before.lazy_live,
             "Heap<T> error/trap path leaked cells: before={before:?}, after={after:?}\n{source}"
-        );
-        assert_eq!(
-            after.lazy_live,
-            before.lazy_live,
-            "exact Heap<T> delta mismatch on failure path\n{source}"
         );
         assert!(after.lazy_reclaimed > before.lazy_reclaimed, "expected lazy_reclaimed to grow: before={before:?}, after={after:?}");
     }
@@ -1483,9 +1511,21 @@ fn heap_containing_owned_cross_actor_transfer_reclaims_all_cells() {
     let after = heap_codec::owned_stats();
     assert_eq!(
         after.live, before.live,
-        "Heap<Cargo{{Owned}}> leaked cells: before={before:?}, after={after:?}"
+        "Heap<Cargo{{Owned}}> leaked Owned cells: before={before:?}, after={after:?}"
     );
-    assert!(after.reclaimed >= before.reclaimed + 2);
+    assert!(
+        after.reclaimed >= before.reclaimed + 2,
+        "expected Owned+Heap<Cargo> reclaimed >= +2: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after.lazy_live, before.lazy_live,
+        "Heap<Cargo{{Owned}}> leaked lazy cells: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after.lazy_reclaimed - before.lazy_reclaimed,
+        after.lazy_allocated - before.lazy_allocated,
+        "every lazy allocation must be reclaimed: before={before:?}, after={after:?}"
+    );
 }
 
 #[test]
@@ -1532,19 +1572,66 @@ fn cross_actor_owned_vec_and_map_transfer_and_wire_rejects_corrupt_bytes() {
     assert_eq!(after.live, before.live);
     assert!(after.reclaimed >= before.reclaimed + 2);
 
-    // value_wire::encode / decode round-trip on Vec<u64> & rejection of raw/truncated bytes.
-    use celc_mir::sum_layout::ValueShape as S;
-    let vec_shape = S::Vector(Box::new(S::U64));
-    let val = V::Vector {
-        elements: SharedVec::from(vec![V::U64(1), V::U64(2), V::U64(3)]),
-        capacity: 3,
-    };
-    let encoded = celc_mir::value_wire::encode(&vec_shape, &val).unwrap();
-    let decoded = celc_mir::value_wire::decode(&vec_shape, &encoded).unwrap();
-    assert_eq!(decoded, val);
-    // Raw legacy 8-byte handle or truncated bytes must be rejected cleanly by value_wire::decode.
-    assert!(celc_mir::value_wire::decode(&vec_shape, &42u64.to_le_bytes()).is_err());
-    assert!(celc_mir::value_wire::decode(&vec_shape, &encoded[..encoded.len() / 2]).is_err());
+    // Real Owned<Vec<u64>> and Owned<Map<String, i64>> wire freeze/thaw round-trip via nested_contract
+    // plus rejection of raw legacy 8-byte handles and truncated payloads.
+    let receiver_plan = cel_eval::resident::Plan::compile(source, "Receiver", Default::default()).unwrap();
+    let proc_handler = &receiver_plan.contract().handlers[0];
+    let owned_vec_shape = &proc_handler.arguments[0].shape;
+    let owned_map_shape = &proc_handler.arguments[1].shape;
+
+    let wire_before = heap_codec::owned_stats();
+    let ov_val = run(r#"
+        fn main() -> Result<Owned<Vec<u64>>, String> {
+            v: Vec<u64> = vec_new();
+            vec_push(v, 10);
+            vec_push(v, 20);
+            vec_push(v, 30);
+            return own_new(v);
+        }
+    "#).reply.unwrap();
+    let ov_inner = match ov_val { V::Ok(inner) => *inner, other => panic!("expected Ok(Owned), got {other:?}") };
+    let encoded_ov = celc_actor::nested_contract::encode_typed(owned_vec_shape, &ov_inner).unwrap();
+    drop(ov_inner);
+    let decoded_ov = celc_actor::nested_contract::decode_typed(owned_vec_shape, &encoded_ov).unwrap();
+    assert!(
+        matches!(&decoded_ov, V::Record(fields) if matches!(fields.as_slice(), [V::Owned(_)])),
+        "expected thawed Owned<Vec<u64>> handle record, got {decoded_ov:?}"
+    );
+    drop(decoded_ov);
+
+    let om_val = run(r#"
+        fn main() -> Result<Owned<Map<String, i64>>, String> {
+            m: Map<String, i64> = map:new();
+            map:put(m, "k1", 1);
+            map:put(m, "k2", 2);
+            return own_new(m);
+        }
+    "#).reply.unwrap();
+    let om_inner = match om_val { V::Ok(inner) => *inner, other => panic!("expected Ok(Owned), got {other:?}") };
+    let encoded_om = celc_actor::nested_contract::encode_typed(owned_map_shape, &om_inner).unwrap();
+    drop(om_inner);
+    let decoded_om = celc_actor::nested_contract::decode_typed(owned_map_shape, &encoded_om).unwrap();
+    assert!(
+        matches!(&decoded_om, V::Record(fields) if matches!(fields.as_slice(), [V::Owned(_)])),
+        "expected thawed Owned<Map<String, i64>> handle record, got {decoded_om:?}"
+    );
+    drop(decoded_om);
+
+    let wire_after = heap_codec::owned_stats();
+    assert_eq!(wire_after.live, wire_before.live, "wire freeze/thaw leaked Owned cells");
+
+    // Raw legacy bare handle (U64 or 8-byte payload) and truncated wire bytes must be rejected.
+    use cel_schema::Value as WireValue;
+    assert!(celc_actor::nested_contract::decode_typed(owned_vec_shape, &WireValue::U64(42)).is_err());
+    assert!(celc_actor::nested_contract::decode_typed(owned_map_shape, &WireValue::U64(99)).is_err());
+    assert!(celc_actor::nested_contract::decode_typed(owned_vec_shape, &WireValue::Bytes(42u64.to_le_bytes().to_vec())).is_err());
+    assert!(celc_actor::nested_contract::decode_typed(owned_map_shape, &WireValue::Bytes(99u64.to_le_bytes().to_vec())).is_err());
+    if let WireValue::Bytes(raw) = &encoded_ov {
+        assert!(celc_actor::nested_contract::decode_typed(owned_vec_shape, &WireValue::Bytes(raw[..raw.len() / 2].to_vec())).is_err());
+    }
+    if let WireValue::Bytes(raw) = &encoded_om {
+        assert!(celc_actor::nested_contract::decode_typed(owned_map_shape, &WireValue::Bytes(raw[..raw.len() / 2].to_vec())).is_err());
+    }
 }
 
 #[test]

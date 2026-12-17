@@ -1701,33 +1701,62 @@ mod tests {
 
     #[test]
     fn cow_binary_clone_slice_and_64kib_append_isolation() {
-        // Inline <= 23B binary stays inline and independent on clone.
-        let small = CowBinary::from_slice(b"hello-inline-23!");
-        assert!(matches!(small, CowBinary::Inline { .. }));
-        let small_clone = small.clone();
-        assert_eq!(small.as_slice(), small_clone.as_slice());
+        // Exact 23B inline vs 24B heap boundary.
+        let b23 = CowBinary::from_slice(&[b'x'; INLINE_BIN_CAP]);
+        assert!(matches!(b23, CowBinary::Inline { .. }));
+        let b23_clone = b23.clone();
+        assert_eq!(b23.as_slice(), b23_clone.as_slice());
+        let b24 = CowBinary::from_slice(&[b'y'; INLINE_BIN_CAP + 1]);
+        assert!(!matches!(b24, CowBinary::Inline { .. }), "24B binary must spill off inline storage");
 
-        // >= 64 KiB heap binary: clone shares Arc<SharedInner> in O(1).
         let payload: Vec<u8> = (0..65_536usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
-        let big = CowBinary::from_vec(payload.clone());
-        let big_clone = big.clone();
-        let big_slice = big.slice_view(1024, 65_536 - 1024).unwrap();
-        assert_eq!(big.len(), 65_536);
-        assert_eq!(big_clone.as_slice(), payload.as_slice());
-        assert_eq!(big_slice.as_slice(), &payload[1024..65_536 - 1024]);
+        crate::cranelift_jit::with_test_ctx(|ctx| {
+            let big = CowBinary::from_vec(payload.clone());
+            let big_clone = big.clone();
+            let big_slice = big.slice_view(1024, 65_536 - 1024).unwrap();
 
-        // Simulate CoW append on big_clone (detaching because strong_count > 1):
-        let mut detached = big_clone.to_vec();
-        detached.extend_from_slice(b"__appended_64k_suffix__");
-        let mutated = CowBinary::from_vec(detached);
+            // Verify clone and slice share the exact same underlying heap buffer before mutation.
+            let big_ptr = big.as_slice().as_ptr();
+            assert_eq!(big_clone.as_slice().as_ptr(), big_ptr, "clone must share backing buffer");
+            assert_eq!(big_slice.as_slice().as_ptr(), unsafe { big_ptr.add(1024) });
 
-        // Original 64 KiB binary and its sub-slice must remain bit-for-bit intact.
-        assert_eq!(big.len(), 65_536);
-        assert_eq!(big.as_slice(), payload.as_slice());
-        assert_eq!(big_slice.as_slice(), &payload[1024..65_536 - 1024]);
-        assert_eq!(mutated.len(), 65_536 + 23);
-        assert_eq!(&mutated.as_slice()[..65_536], payload.as_slice());
-        assert_eq!(&mutated.as_slice()[65_536..], b"__appended_64k_suffix__");
+            let big_h = push_view(ctx, big).expect("push big");
+            let clone_h = push_view(ctx, big_clone).expect("push big_clone");
+            let slice_h = push_view(ctx, big_slice).expect("push big_slice");
+
+            // Call the real CoW append path while strong_count > 1.
+            let suffix = b"__appended_64k_suffix__";
+            let mutated_h = append_bytes_persistent(ctx, clone_h as usize, suffix);
+            assert_ne!(mutated_h, u64::MAX);
+            assert_eq!(ctx.fault, crate::cranelift_jit::FAULT_NONE);
+
+            let orig_bytes = ctx.binaries[big_h as usize].as_slice();
+            let slice_bytes = ctx.binaries[slice_h as usize].as_slice();
+            let mutated_bytes = ctx.binaries[mutated_h as usize].as_slice();
+
+            assert_eq!(orig_bytes.len(), 65_536);
+            assert_eq!(orig_bytes, payload.as_slice());
+            assert_eq!(slice_bytes, &payload[1024..65_536 - 1024]);
+            assert_eq!(mutated_bytes.len(), 65_536 + suffix.len());
+            assert_eq!(&mutated_bytes[..65_536], payload.as_slice());
+            assert_eq!(&mutated_bytes[65_536..], suffix);
+            // A second divergent append on `big` (whose end < tail after `mutated` extended the buffer)
+            // MUST detach to a fresh buffer, preserving `orig`, `slice`, and `mutated` bit-for-bit.
+            let suffix2 = b"__diverged_suffix_2__";
+            let mutated2_h = append_bytes_persistent(ctx, big_h as usize, suffix2);
+            assert_ne!(mutated2_h, u64::MAX);
+            assert_eq!(ctx.fault, crate::cranelift_jit::FAULT_NONE);
+            let orig_after = ctx.binaries[big_h as usize].as_slice();
+            let slice_after = ctx.binaries[slice_h as usize].as_slice();
+            let mutated_after = ctx.binaries[mutated_h as usize].as_slice();
+            let mutated2_bytes = ctx.binaries[mutated2_h as usize].as_slice();
+            assert_eq!(orig_after, payload.as_slice());
+            assert_eq!(slice_after, &payload[1024..65_536 - 1024]);
+            assert_eq!(&mutated_after[65_536..], suffix);
+            assert_eq!(&mutated2_bytes[..65_536], payload.as_slice());
+            assert_eq!(&mutated2_bytes[65_536..], suffix2);
+            assert_ne!(mutated2_bytes.as_ptr(), mutated_after.as_ptr(), "divergent append on shared prefix must detach");
+        });
 
         // External and ArcSlice zero-copy round-trips preserve exact bytes.
         let ext = CowBinary::from_shared(&celc_mir::sum_layout::SharedBytes::from_vec(payload.clone()));

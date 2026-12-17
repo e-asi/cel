@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn sharded_timer_quota_steal_fairness() {
-        let mut service = ShardedTimerService::start(4, 32);
+        let service = ShardedTimerService::start(4, 32);
         let delay = Duration::from_secs(60);
 
         // Saturate total capacity (32) on shard 0, then cancel 24 so shard 0 hoards leased_free.
@@ -639,6 +639,38 @@ mod tests {
             assert!(service.cancel(id));
         }
         assert_eq!(service.pending(), 0);
+
+        // Multi-round concurrent contention across all 4 shards under tight global capacity (32):
+        // verify every shard repeatedly acquires and releases quota without starvation.
+        let svc = Arc::new(service);
+        let mut handles = Vec::new();
+        for shard in 0..4usize {
+            let s = Arc::clone(&svc);
+            handles.push(std::thread::spawn(move || {
+                let mut acquired = 0usize;
+                for _ in 0..20 {
+                    let mut batch = Vec::new();
+                    for _ in 0..6 {
+                        if let Ok(id) = s.schedule_on(shard, delay, || {}) {
+                            assert_eq!(id.worker as usize, shard);
+                            batch.push(id);
+                            acquired += 1;
+                        }
+                    }
+                    std::thread::yield_now();
+                    for id in batch {
+                        assert!(s.cancel(id));
+                    }
+                }
+                acquired
+            }));
+        }
+        for (shard, h) in handles.into_iter().enumerate() {
+            let count = h.join().unwrap();
+            assert!(count >= 20, "shard {shard} starved under contention: acquired only {count}");
+        }
+        assert_eq!(svc.pending(), 0);
+        let mut service = Arc::try_unwrap(svc).ok().expect("unique service Arc");
         service.shutdown();
     }
 }

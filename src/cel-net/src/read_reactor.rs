@@ -29,6 +29,13 @@ const MAX_SEND_BYTES:usize=cel_wire::MAX_FRAME+4;
 const WRITE_BUDGET:usize=256*1024;
 const MAX_COMMAND_PER_TURN:usize=256;
 const HALF_CLOSE_DRAIN_GRACE:Duration=Duration::from_secs(2);
+#[cfg(test)]
+static PENDING_BACKPRESSURE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[inline]
+fn record_pending_insert() {
+ #[cfg(test)]
+ PENDING_BACKPRESSURE_HITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
 const RETRY:Duration=Duration::from_millis(20);
 
 #[derive(Debug)]
@@ -562,7 +569,7 @@ fn run(
        // Actor finish its queued reply within a finite drain window.
        if !conn.closing{ready.insert(id);}
       }
-      Ok(false)=>{pending_ids.insert(id);}
+      Ok(false)=>{{ pending_ids.insert(id); record_pending_insert(); }}
       Err(_)=>{failed_actor=true;break;}
      }
     }
@@ -660,7 +667,7 @@ fn run(
       used+=n;
       match deliver_pending(&poll,&actor,conn){
        Ok(true)=>{if conn.paused{break;}},
-       Ok(false)=>{pending_ids.insert(id);break;}
+       Ok(false)=>{{ pending_ids.insert(id); record_pending_insert(); }break;}
        Err(_)=>{failed_actor=true;break;}
       }
       if used>=PER_SOCKET_TURN{
@@ -692,7 +699,7 @@ fn run(
    if conn.closing{
     match deliver_pending(&poll,&actor,conn){
      Ok(true)=>{},
-     Ok(false)=>{pending_ids.insert(id);}
+     Ok(false)=>{{ pending_ids.insert(id); record_pending_insert(); }}
      Err(_)=>{failed_actor=true;break;}
     }
    }
@@ -766,7 +773,7 @@ fn run(
     };
     match deliver_pending(&poll,&actor,&mut conn){
      Ok(true)=>{if !conn.paused{ready.insert(id);}},
-     Ok(false)=>{pending_ids.insert(id);},
+     Ok(false)=>{{ pending_ids.insert(id); record_pending_insert(); }},
      Err(_)=>{failed_actor=true;break;}
     }
     *peer_counts.entry(peer.ip()).or_insert(0)+=1;
@@ -1136,11 +1143,16 @@ mod tests{
   let mut reactor=TcpReadReactor::bind("127.0.0.1:0",actor,4,8,8).unwrap();
   let handle=reactor.handle();
 
-  // Client 1 sends data + FIN while actor is blocked -> exercises pending_ids + closing_deadlines.
+  // Client 1 sends data + FIN while actor is blocked -> deterministically wait until pending_ids fires.
+  PENDING_BACKPRESSURE_HITS.store(0,Ordering::Release);
   let mut c1=StdStream::connect(reactor.local_addr()).unwrap();
   c1.write_all(b"backpressure-fin").unwrap();
   c1.shutdown(std::net::Shutdown::Write).unwrap();
-  std::thread::sleep(Duration::from_millis(40));
+  let wait_deadline=Instant::now()+Duration::from_secs(2);
+  while PENDING_BACKPRESSURE_HITS.load(Ordering::Acquire)==0 && Instant::now()<wait_deadline {
+   std::thread::sleep(Duration::from_millis(2));
+  }
+  assert!(PENDING_BACKPRESSURE_HITS.load(Ordering::Acquire)>0,"pending_ids backpressure path was never triggered");
   hold.store(false,Ordering::Release);
 
   let id1=match rx.recv_timeout(Duration::from_secs(2)).unwrap(){

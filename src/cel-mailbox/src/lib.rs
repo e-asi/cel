@@ -1236,4 +1236,48 @@ mod tests{
   assert_eq!(q.try_recv_tag(7).unwrap(), Some(777));
   assert_eq!(q.len(), 0);
  }
+
+ #[test]
+ fn tagged_mailbox_multi_tag_waiters_wake_only_matching_tag() {
+  use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+  let q: Arc<TaggedMailbox<u64, u64>> = Arc::new(TaggedMailbox::new(64));
+  let woke_10 = Arc::new(AtomicBool::new(false));
+  let woke_20 = Arc::new(AtomicBool::new(false));
+
+  let q1 = Arc::clone(&q);
+  let w1 = Arc::clone(&woke_10);
+  let t1 = std::thread::spawn(move || {
+   let v = q1.recv_tag(10, Duration::from_secs(5)).unwrap();
+   w1.store(true, Ordering::Release);
+   v
+  });
+
+  let q2 = Arc::clone(&q);
+  let w2 = Arc::clone(&woke_20);
+  let t2 = std::thread::spawn(move || {
+   let v = q2.recv_tag(20, Duration::from_secs(5)).unwrap();
+   w2.store(true, Ordering::Release);
+   v
+  });
+
+  // Wait until both waiters are parked on their respective tags.
+  let deadline = Instant::now() + Duration::from_secs(2);
+  while Instant::now() < deadline {
+   let parked = q.state.lock().unwrap().waiters;
+   if parked >= 2 { break; }
+   std::thread::sleep(Duration::from_millis(1));
+  }
+
+  // Sending tag 20 must wake ONLY tag 20's waiter; tag 10's waiter must stay blocked.
+  q.try_send(20, 2002).unwrap();
+  assert_eq!(t2.join().unwrap(), 2002);
+  assert!(woke_20.load(Ordering::Acquire));
+  std::thread::sleep(Duration::from_millis(15));
+  assert!(!woke_10.load(Ordering::Acquire), "unmatched tag 10 waiter must remain parked");
+
+  // Now send tag 10 -> tag 10 waiter wakes and receives exact value.
+  q.try_send(10, 1001).unwrap();
+  assert_eq!(t1.join().unwrap(), 1001);
+  assert!(woke_10.load(Ordering::Acquire));
+ }
 }

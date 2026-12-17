@@ -152,7 +152,7 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 ## 五语言基准（含 Go 参照）
 
-入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，micro 固定 `GOMAXPROCS=1`，`worker_fanout`/`tcp_echo` 使用默认并发，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
+入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，micro 与单进程探针固定 `GOMAXPROCS=1`，`worker_fanout`/`tcp_echo` 固定 `GOMAXPROCS=4` 与 Erlang `+S 4:4` 对齐，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
 
 ```powershell
 node tests/performance/four-language/run.cjs
@@ -177,10 +177,11 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 | 进程内 | `recursion`、`alloc_churn` | 朴素递归的调用总数（浅深度），以及分批创建、遍历、丢弃记录对象的分配压力 |
 | 进程内 | `list_recursion`、`bitmix` | 递归堆类型的构建与求和，32 位混合运算加字节缓冲扫描 |
 | 进程内 | `ok_path`、`error_path` | 同一校验函数在全成功与半数失败下的成本差，两侧计算量相同 |
-| 端到端 | `startup`、`startup_medium`、`startup_large` | 启动新进程、返回正确值、退出。三档只改变源码体量，用于观察前端编译成本 |
-| 端到端 | `file_pipeline` | 读取四块确定性输入，按序添加标记、拼接并写文件。驱动逐字节核对输出 |
-| 端到端 | `worker_fanout` | 启动四个工作者、分发同样的四份计算并按请求顺序校验结果 |
-| 端到端 | `tcp_echo` | 同一个本机 TCP 服务，连接、发送、关闭写端并读取到 EOF。服务与客户端都校验字节 |
+| 进程冷启动（非稳态运行） | `startup` | 启动新进程、返回 42、退出（含进程创建与退出开销，不代表稳态运行性能） |
+| 仅 Cel 前端探针（不可跨语言比） | `startup_medium`、`startup_large` | Cel 解析/检查不同体量 `.cer`（含 trait/generic 与 7 个 std 模块）；Rust/C++/Erlang/Go 侧仅为 `return 42` 空操作，仅观察 Cel 前端编译成本 |
+| 进程冷启动（非稳态运行） | `file_pipeline` | 启动新进程读取四块确定性输入，按序添加标记、拼接并写文件，驱动逐字节核对输出 |
+| 进程冷启动（非稳态运行） | `worker_fanout` | 启动新进程并发跑 4 个工作者计算并按顺序汇总校验 |
+| 进程冷启动（非稳态运行） | `tcp_echo` | 启动新进程完成单次 seed 派生载荷回显并返回字节内容摘要（含冷启动与前端编译；稳态 TCP RTT/并发吞吐见 `tests/performance/tcp-steady/`） |
 
 进程内场景使用同一组规模、起始种子和每轮调用数。计时包含场景内的数据构建、计算和结果摘要，并由驱动用参考算法校验每一轮摘要。各语言使用自己的容器，例如 Rust/C++ 的动态数组和哈希表、Erlang 的 `array` 与 `maps`、cel 的 `Vec` 与 `Map`，所以集合结果同时反映实现和容器。端到端场景计时包含进程创建、运行和退出，重复使用同一份文件，TCP 服务在计时前启动。
 

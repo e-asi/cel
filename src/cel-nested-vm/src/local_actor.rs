@@ -1038,6 +1038,13 @@ actor Counter {
         return state.count;
     }
 }
+actor Client {
+    state {}
+    on Run(c: ActorRef<Counter>) -> u64 {
+        send(c, Counter::Bump(1));
+        return call(c, Counter::Bump(2));
+    }
+}
 "#;
         let v2_additive_src = r#"
 actor Counter {
@@ -1049,6 +1056,15 @@ actor Counter {
     on Reset() -> u64 {
         state.count = 0;
         return 0;
+    }
+}
+actor Client {
+    state {}
+    on Run(c: ActorRef<Counter>) -> u64 {
+        send(c, Counter::Bump(1));
+        send(c, Counter::Reset());
+        _ = call(c, Counter::Bump(2));
+        return call(c, Counter::Reset());
     }
 }
 "#;
@@ -1063,20 +1079,34 @@ actor Other {
         let c2 = compile_catalog(v2_additive_src, 2, Some(&c1));
         let c_bad = compile_catalog(v2_removed_actor_src, 2, Some(&c1));
 
-        // Additive upgrade passes both require_additive and check_publication.
+        // Additive upgrade passes require_additive; check_publication returns Ok(false)
+        // meaning no state-migration hook is required for the newly added default-initialized field.
         c1.require_additive(&c2).expect("additive upgrade should be accepted");
-        assert!(!c1.check_publication(&c2).expect("publication check"));
+        let needs_migration = c1.check_publication(&c2).expect("publication check");
+        assert!(!needs_migration, "additive default field should not require state migration");
 
         // Removing an existing actor fails both require_additive and prepare_publication.
         assert!(c1.require_additive(&c_bad).is_err());
         assert!(c1.prepare_publication(&c_bad).is_err());
 
-        // Prebuilt route tables pick up newly added operations on upgrade.
+        // Prebuilt route tables pick up the newly added Counter::Reset operation while retaining Counter::Bump.
         let sends_v1 = build_direct_sends(&c1);
         let sends_v2 = build_direct_sends(&c2);
-        assert!(sends_v2.len() >= sends_v1.len());
+        let counter_v2 = c2.plans()["Counter"].contract();
+        let bump_id = counter_v2.handlers.iter().find(|h| h.name == "Bump").expect("Bump handler").id;
+        let reset_id = counter_v2.handlers.iter().find(|h| h.name == "Reset").expect("Reset handler").id;
+        let counter_type = counter_v2.actor_type_id;
+
+        assert_eq!(sends_v2.len(), sends_v1.len() + 1, "expected exactly 1 new direct send route");
+        assert!(sends_v1.values().any(|&v| v == (counter_type, bump_id)), "v1 must route Bump send");
+        assert!(sends_v2.values().any(|&v| v == (counter_type, bump_id)), "v2 must keep Bump send");
+        assert!(sends_v2.values().any(|&v| v == (counter_type, reset_id)), "v2 must add Reset send");
+
         let refs_v1 = build_direct_refs(&c1);
         let refs_v2 = build_direct_refs(&c2);
-        assert!(refs_v2.calls.len() > refs_v1.calls.len() || refs_v2.requests.len() >= refs_v1.requests.len());
+        assert_eq!(refs_v2.calls.len(), refs_v1.calls.len() + 1, "expected exactly 1 new direct call route");
+        assert!(refs_v1.calls.values().any(|&v| v == (counter_type, bump_id)), "v1 must route Bump call");
+        assert!(refs_v2.calls.values().any(|&v| v == (counter_type, bump_id)), "v2 must keep Bump call");
+        assert!(refs_v2.calls.values().any(|&v| v == (counter_type, reset_id)), "v2 must add Reset call");
     }
 }

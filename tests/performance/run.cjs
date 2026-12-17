@@ -256,7 +256,7 @@ function scale() {
     const goProbe = spawnSync(goExe, ['version'], { stdio: 'ignore', windowsHide: true });
     if (!goProbe.error && goProbe.status === 0) {
         const goBin = stamp('scale_bench_go' + suffix);
-        run('scale-go-build', goExe, ['build', '-o', goBin, script('scale/scale_bench.go')]);
+        run('scale-go-build', goExe, ['build', '-C', script('scale'), '-o', goBin, '.']);
         const goOut = run('scale-bench-go', goBin, args);
         fs.copyFileSync(goOut, stamp('scale-go.jsonl'));
     }

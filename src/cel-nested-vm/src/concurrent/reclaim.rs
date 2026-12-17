@@ -357,6 +357,17 @@ mod tests {
             })
             .unwrap();
 
+        // Verify the background pool actually spawned multiple worker threads (>= RECLAIM_WORKERS).
+        {
+            let guard = reclaimer.worker.lock().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                Worker::Running(_, threads) => {
+                    assert!(threads.len() >= RECLAIM_WORKERS && threads.len() > 1, "expected multi-worker pool (>1), got {}", threads.len());
+                }
+                _ => panic!("expected Worker::Running after prepare()"),
+            }
+        }
+
         // Submit 16 tables + 32 detached payloads concurrently to the multi-worker pool.
         for _ in 0..16 {
             let tbl = ManagedTable::Set(SnapshotTable::new(1, 16, 1024));

@@ -41,8 +41,12 @@ fn clone_elision_enabled() -> bool {
 /// Run last-use clone elision across all lowered MIR functions.
 /// Supports `CEL_CLONE_ELISION=0` for A/B verification (`AUD-14`).
 pub fn elide_redundant_clones(functions: &mut [Function]) -> CloneElisionStats {
+    elide_redundant_clones_with_switch(functions, clone_elision_enabled())
+}
+
+pub fn elide_redundant_clones_with_switch(functions: &mut [Function], enabled: bool) -> CloneElisionStats {
     let mut stats = CloneElisionStats::default();
-    if !clone_elision_enabled() {
+    if !enabled {
         return stats;
     }
     for f in functions {
@@ -932,30 +936,40 @@ mod tests {
                 .count()
         };
 
-        // A: Clone elision OFF (unelided baseline)
+        // A: Clone elision OFF via injectable switch
         let before_clones = count_clones(&baseline);
         assert_eq!(before_clones, 5);
+        let mut disabled = baseline.clone();
+        let stats_off = elide_redundant_clones_with_switch(&mut disabled, false);
+        assert_eq!(stats_off.total(), 0);
+        assert_eq!(count_clones(&disabled), before_clones);
+        assert_eq!(disabled[0].blocks[0].operations, baseline[0].blocks[0].operations);
 
-        // B: Clone elision ON via real public entrypoint `elide_redundant_clones`
+        // B: Clone elision ON via injectable switch
         let mut optimized = baseline.clone();
-        let stats = elide_redundant_clones(&mut optimized);
+        let stats_on = elide_redundant_clones_with_switch(&mut optimized, true);
         let after_clones = count_clones(&optimized);
+        assert_eq!(stats_on.vec_clones_elided, 1);
+        assert_eq!(stats_on.text_clones_elided, 1);
+        assert_eq!(stats_on.clones_elided, 1);
+        assert_eq!(stats_on.total(), 3);
+        assert_eq!(after_clones, before_clones - 3);
+        // Both live clones must survive (1 in f_mixed, 1 in f_live_only).
+        assert_eq!(after_clones, 2);
 
-        if clone_elision_enabled() {
-            assert_eq!(stats.vec_clones_elided, 1);
-            assert_eq!(stats.text_clones_elided, 1);
-            assert_eq!(stats.clones_elided, 1);
-            assert_eq!(stats.total(), 3);
-            assert_eq!(after_clones, before_clones - 3);
-            // Both live clones must survive (1 in f_mixed, 1 in f_live_only).
-            assert_eq!(after_clones, 2);
-            // Second pass must be strictly idempotent.
-            let stats_second = elide_redundant_clones(&mut optimized);
-            assert_eq!(stats_second.total(), 0);
-        } else {
-            assert_eq!(stats.total(), 0);
-            assert_eq!(after_clones, before_clones);
-        }
+        // Verify every elided clone's downstream register uses were rewritten to its source register:
+        // Reg(4)->Reg(3), Reg(5)->Reg(1), Reg(6)->Reg(2), while live Reg(3) clone of Reg(0) remains.
+        let ops = &optimized[0].blocks[0].operations;
+        assert!(ops.contains(&Op::VecClone { dest: Reg(3), source: Reg(0) }));
+        assert!(ops.contains(&Op::Len { dest: Reg(4), source: Reg(0) }));
+        assert!(ops.contains(&Op::Len { dest: Reg(5), source: Reg(3) }));
+        assert!(ops.contains(&Op::Len { dest: Reg(6), source: Reg(1) }));
+        assert!(ops.contains(&Op::Len { dest: Reg(7), source: Reg(2) }));
+        assert_eq!(optimized[0].blocks[0].exit, Some(Exit::Return(Reg(9))));
+
+        // Second pass must be strictly idempotent.
+        let stats_second = elide_redundant_clones_with_switch(&mut optimized, true);
+        assert_eq!(stats_second.total(), 0);
     }
 
 }

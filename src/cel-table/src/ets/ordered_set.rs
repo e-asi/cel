@@ -1292,5 +1292,35 @@ mod tests {
         let n2 = set.next(KeyRef::U64(30)).unwrap();
         assert_eq!(n2.fixed_at(0), 50);
         assert!(set.next(KeyRef::U64(50)).is_none());
+
+        // Incremental deletion: split again with 600 rows, then delete a contiguous range row-by-row
+        // so at least one non-root partition becomes empty and is detached lazily.
+        set.delete_all_objects();
+        for k in 0u64..600 {
+            let row = RowPayload::build(&schema, &[k, k * 2], &[]).unwrap();
+            assert!(set.insert(row));
+        }
+        let parts_before = set.partitions.read().len();
+        assert!(parts_before > 1);
+        let epoch_read_before = set.mutation_epoch.load(AtomicOrdering::Acquire);
+        assert_eq!(set.first().unwrap().fixed_at(0), 0);
+        assert_eq!(set.last().unwrap().fixed_at(0), 599);
+        assert_eq!(
+            set.mutation_epoch.load(AtomicOrdering::Acquire),
+            epoch_read_before,
+            "read-only first/last must not bump mutation_epoch"
+        );
+        for k in 200u64..550 {
+            assert!(set.delete(KeyRef::U64(k)));
+        }
+        assert!(
+            set.partitions.read().len() < parts_before,
+            "deleting a full partition's keys must lazily detach empty partitions (before={parts_before}, after={})",
+            set.partitions.read().len()
+        );
+        assert_eq!(set.len(), 250);
+        assert_eq!(set.first().unwrap().fixed_at(0), 0);
+        assert_eq!(set.next(KeyRef::U64(199)).unwrap().fixed_at(0), 550);
+        assert_eq!(set.last().unwrap().fixed_at(0), 599);
     }
 }

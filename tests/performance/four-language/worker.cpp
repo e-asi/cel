@@ -287,8 +287,7 @@ static Word process_case(std::string_view name) {
     throw std::runtime_error("unknown process case");
 }
 
-static Word tcp_echo(const char *port) {
-    const std::string_view payload = "cel-bench:loopback\n";
+static Word tcp_echo(const char *port, std::string_view payload) {
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) throw std::runtime_error("Winsock initialization failed");
@@ -328,7 +327,9 @@ static Word tcp_echo(const char *port) {
     close(socket);
 #endif
     if (reply != payload) throw std::runtime_error("incorrect echo");
-    return reply.size();
+    Word digest = 0;
+    for (unsigned char c : reply) digest = mix(digest, c);
+    return digest;
 }
 
 static Word owned_recursion(Word n, Word seed) { return list_recursion(n, seed); }
@@ -354,8 +355,8 @@ SCALAR_KERNELS(DECLARE)
 #endif
 
 int main(int argc, char **argv) {
-    if (argc == 3 && std::string_view(argv[1]) == "tcp_echo") {
-        std::cout << tcp_echo(argv[2]) << '\n';
+    if (argc == 4 && std::string_view(argv[1]) == "tcp_echo") {
+        std::cout << tcp_echo(argv[2], argv[3]) << '\n';
         return 0;
     }
     if (argc == 2) {

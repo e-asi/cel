@@ -938,8 +938,8 @@ func runProcessCase(name string) uint64 {
 	}
 }
 
-func runTCPEcho(port string) uint64 {
-	payload := []byte("cel-bench:loopback\n")
+func runTCPEcho(port, payloadStr string) uint64 {
+	payload := []byte(payloadStr)
 	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 5*time.Second)
 	if err != nil {
 		panic(err)
@@ -961,7 +961,11 @@ func runTCPEcho(port string) uint64 {
 	if !bytes.Equal(reply, payload) {
 		panic("tcp echo mismatch")
 	}
-	return uint64(len(reply))
+	var digest uint64
+	for _, b := range reply {
+		digest = mix(digest, uint64(b))
+	}
+	return digest
 }
 
 func main() {
@@ -998,7 +1002,7 @@ func main() {
 			fmt.Printf("%d,%d,%d,0,0\n", trial, elapsed, digest)
 		}
 	case "tcp_echo":
-		fmt.Println(runTCPEcho(args[1]))
+		fmt.Println(runTCPEcho(args[1], args[2]))
 	default:
 		fmt.Println(runProcessCase(args[0]))
 	}

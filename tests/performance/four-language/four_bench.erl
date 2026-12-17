@@ -219,21 +219,23 @@ process_case("worker_fanout") ->
         receive {Ref, Sum} -> mix(Total, Sum) after 5000 -> error(worker_timeout) end
     end, 0, References).
 
-tcp_echo(Port) ->
-    Payload = <<"cel-bench:loopback\n">>,
+mix_bin(<<>>, Total) -> Total;
+mix_bin(<<B, Rest/binary>>, Total) -> mix_bin(Rest, mix(Total, B)).
+
+tcp_echo(Port, Payload) ->
     {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 5000),
     ok = gen_tcp:send(Socket, Payload),
     ok = gen_tcp:shutdown(Socket, write),
     {ok, Payload} = gen_tcp:recv(Socket, byte_size(Payload), 5000),
     {error, closed} = gen_tcp:recv(Socket, 0, 5000),
-    byte_size(Payload).
+    mix_bin(Payload, 0).
 
 main() ->
     try
         case init:get_plain_arguments() of
             ["micro", Case, N, Seed, Batch, Warmup, Samples] ->
                 micro(Case, list_to_integer(N), list_to_integer(Seed), list_to_integer(Batch), list_to_integer(Warmup), list_to_integer(Samples));
-            ["tcp_echo", Port] -> io:format("~B~n", [tcp_echo(list_to_integer(Port))]);
+            ["tcp_echo", Port, Payload] -> io:format("~B~n", [tcp_echo(list_to_integer(Port), list_to_binary(Payload))]);
             [Case] -> io:format("~B~n", [process_case(Case)])
         end,
         halt(0)

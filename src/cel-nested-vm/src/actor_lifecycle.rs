@@ -1034,41 +1034,87 @@ mod name_registry_tests {
 
  #[test]
  fn idle_reclaim_runs_from_maintain_and_advances_cursor() {
-  let source = "actor IdleWorker { state { n: u64 = 0; } on Ping() -> u64 { return state.n; } }";
+  let source = r#"
+actor IdleWorker {
+ state { n: u64 = 0; }
+ on MakeTable() -> Result<u64, String> {
+  return std::table::new(8, 1024);
+ }
+ on Warm(tid: u64) -> u64 {
+  _ = std::table::get(tid, <<1>>);
+  state.n += 1;
+  return state.n;
+ }
+}
+"#;
   let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let catalog = Arc::new(crate::local_actor::Catalog::compile(&ast, Arc::new(CodeImage::new(1, [0; 32], 1, ()))).unwrap());
   let vm = Vm::new(2, 128).unwrap();
   let service = Service::attach_local(&vm, Config { max_actors: 128, ..Default::default() }, catalog.clone(), 8, None).unwrap();
   let plan = catalog.plans()["IdleWorker"].clone();
 
+  // Create one shared ETS table and warm cached_table on all 80 actors via real handler calls.
+  let make_h = &plan.contract().handlers[0];
+  let warm_id = plan.contract().handlers[1].id;
+  let creator = service.spawn(plan.clone(), catalog.image(), 8).unwrap();
+  let wire = creator.try_call(make_h.id, vec![]).unwrap().receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+  let tid = match celc_actor::nested_contract::decode_typed(make_h.output.as_ref().unwrap(), &wire).unwrap() {
+   Value::Ok(inner) => match *inner { Value::U64(id) => id, other => panic!("unexpected inner: {other:?}") },
+   other => panic!("unexpected MakeTable result: {other:?}"),
+  };
+  let table_slot = service.owner.concurrent.clone_table_slot(tid).expect("real TableSlot for created table");
   let mut actors = Vec::new();
   for _ in 0..80 {
-   actors.push(service.spawn(plan.clone(), catalog.image(), 8).unwrap());
+   let a = service.spawn(plan.clone(), catalog.image(), 8).unwrap();
+   let call = a.try_call(warm_id, vec![Value::U64(tid)]).unwrap();
+   call.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+   actors.push(a);
   }
+  // Mark actor[0] as busy (scheduled = true) FIRST so no background tick can reclaim it,
+  // then populate cached_table on all 80 actors and reset cursor/cadence.
+  {
+   let mut st = lock(&actors[0].state);
+   st.scheduled = true;
+   st.cached_table = Some(Arc::clone(&table_slot));
+  }
+  for a in &actors[1..] {
+   lock(&a.state).cached_table = Some(Arc::clone(&table_slot));
+  }
+  service.owner.idle_reclaim_cursor.store(0, Ordering::Relaxed);
+  service.owner.idle_reclaim_ticks.store(0, Ordering::Relaxed);
 
-  // Tick 0 (& 15 == 0) scans first page of 64 actors -> cursor advances to 64th actor.
-  service.owner.reap_stopped();
+  // Drive real Service::maintain() until the first 64-actor page is scanned.
+  for _ in 0..16 {
+   service.maintain();
+   if service.owner.idle_reclaim_cursor.load(Ordering::Relaxed) > 0 {
+    break;
+   }
+  }
   let cursor_after_first = service.owner.idle_reclaim_cursor.load(Ordering::Relaxed);
   assert!(cursor_after_first > 0, "expected cursor to advance after first 64-actor page");
+  assert!(lock(&actors[0].state).cached_table.is_some(), "busy actor cache must NOT be reclaimed");
+  let cleared_first_page = actors[1..].iter().filter(|a| lock(&a.state).cached_table.is_none()).count();
+  assert!(cleared_first_page >= 62, "page 1 of 64 must reclaim at least 62 idle actors, got {cleared_first_page}");
 
-  // Ticks 1..15 are skipped (low-frequency cadence), cursor must stay unchanged.
-  for _ in 1..16 {
-   service.owner.reap_stopped();
-  }
-  assert_eq!(service.owner.idle_reclaim_cursor.load(Ordering::Relaxed), cursor_after_first);
-
-  // Tick 16 scans remaining 16 actors -> cursor advances past first page.
-  service.owner.reap_stopped();
-  let cursor_after_second = service.owner.idle_reclaim_cursor.load(Ordering::Relaxed);
-  assert!(cursor_after_second > cursor_after_first, "expected second page to advance cursor");
-
-  // Advance 16 more ticks -> tick 32 sees empty tail page and wraps cursor back to 0.
+  // Advance through another full cadence window -> remaining idle actors must be reclaimed,
+  // while busy actor[0] remains untouched.
   for _ in 0..16 {
-   service.owner.reap_stopped();
+   service.maintain();
   }
-  assert_eq!(service.owner.idle_reclaim_cursor.load(Ordering::Relaxed), 0, "cursor must wrap to 0 after tail");
+  for a in &actors[1..] {
+   assert!(lock(&a.state).cached_table.is_none(), "every idle actor must have cached_table reclaimed");
+  }
+  assert!(lock(&actors[0].state).cached_table.is_some(), "busy actor cache must still remain intact");
+
+  // Once actor[0] becomes idle, wrapping around the directory reclaims its cache too.
+  lock(&actors[0].state).scheduled = false;
+  for _ in 0..48 {
+   service.maintain();
+  }
+  assert!(lock(&actors[0].state).cached_table.is_none(), "previously busy actor must be reclaimed once idle");
 
   drop(actors);
+  drop(creator);
  }
 
  #[test]

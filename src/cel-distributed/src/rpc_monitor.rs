@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_monitor_high_peer_tick_priority_and_cleanup() {
+    fn rpc_monitor_action_priority_and_per_peer_isolation() {
         let mut book = Book::default();
         let target_name = NodeName::parse("peer-target@localhost").unwrap();
         let target_session = 42u64;
@@ -542,5 +542,63 @@ mod tests {
         assert!(action(&mut book, &target_name, target_session).is_none());
         assert_eq!(book.local.len(), 64 + 1);
         assert_eq!(book.remote.len(), 64 + 1);
+    }
+
+    #[test]
+    fn rpc_monitor_peer_index_consistency_and_setup_timeout() {
+        let mut book = Book::default();
+        let peer_a = NodeName::parse("peer-a@localhost").unwrap();
+        let peer_b = NodeName::parse("peer-b@localhost").unwrap();
+        let route = RemoteActor { slot: 2, generation: 1, owner: NodeId([7u8; 16]), owner_epoch: 1 };
+
+        let r_a1 = Reference::fresh().unwrap();
+        let r_a2 = Reference::fresh().unwrap();
+        let r_b1 = Reference::fresh().unwrap();
+        let past = Instant::now() - Duration::from_secs(1);
+
+        let make_local = |name: &NodeName, session: u64, r: Reference, deadline: Option<Instant>| Local {
+            peer: NodeIdentity { name: name.clone(), id: NodeId(1u128.to_le_bytes()), incarnation: 1 },
+            session,
+            packet: Some(test_packet(Kind::Watch, r, route)),
+            slot: Arc::new(Slot { latch: Mutex::new(Latch::default()) }),
+            wake: None,
+            deadline,
+            sent: true,
+            writing: false,
+            acknowledged: false,
+            cancelled: false,
+            terminal: false,
+            remote_done: false,
+            cleanup_done: false,
+            exit: None,
+        };
+
+        book.insert_local(r_a1, make_local(&peer_a, 10, r_a1, Some(past)));
+        book.insert_local(r_a2, make_local(&peer_a, 10, r_a2, None));
+        book.insert_local(r_b1, make_local(&peer_b, 20, r_b1, Some(past)));
+        assert_eq!(book.local_refs(&peer_a, 10).map_or(0, |s| s.len()), 2);
+        assert_eq!(book.local_refs(&peer_b, 20).map_or(0, |s| s.len()), 1);
+
+        // Simulate tick()'s per-peer deadline sweep on (peer_a, 10): only r_a1 times out, peer_b untouched.
+        let now = Instant::now();
+        let mut wakes = Vec::new();
+        let local_refs: Vec<Reference> = book.local_refs(&peer_a, 10).unwrap().iter().copied().collect();
+        for r in local_refs {
+            if let Some(local) = book.local.get_mut(&r) {
+                if !local.acknowledged && local.deadline.is_some_and(|at| now >= at) {
+                    publish(local, MonitorReason::SetupTimeout, &mut wakes);
+                }
+            }
+        }
+        assert!(book.local[&r_a1].terminal, "expired local monitor must become terminal");
+        assert!(!book.local[&r_a2].terminal, "non-expired monitor must remain active");
+        assert!(!book.local[&r_b1].terminal, "other peer monitor must remain untouched");
+
+        // Removing local entries cleans up local_by_peer index cleanly.
+        book.remove_local(&r_a1);
+        assert_eq!(book.local_refs(&peer_a, 10).map_or(0, |s| s.len()), 1);
+        book.remove_local(&r_a2);
+        assert!(book.local_refs(&peer_a, 10).is_none(), "empty peer bucket must be removed from local_by_peer");
+        assert_eq!(book.local_refs(&peer_b, 20).map_or(0, |s| s.len()), 1);
     }
 }

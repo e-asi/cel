@@ -139,28 +139,28 @@ codecs_json_parse(N, Seed) ->
         lists:seq(1, N)
     ).
 
-%% Actor Ring: NumActors processes passing a token Hops times
+%% Actor Ring: NumActors processes passing a token Hops times (counts up 0 -> Hops for non-zero checksum)
 actor_ring(NumActors, Hops) ->
     Self = self(),
     First = lists:foldl(
-        fun(_, Next) -> spawn_link(fun() -> ring_node(Next) end) end,
+        fun(_, Next) -> spawn_link(fun() -> ring_node(Next, Hops) end) end,
         Self,
         lists:seq(1, NumActors - 1)
     ),
-    First ! {token, Hops},
-    ring_master(First).
+    First ! {token, 0},
+    ring_master(First, Hops).
 
-ring_master(First) ->
+ring_master(First, Target) ->
     receive
-        {token, 0} -> First ! stop, 0;
-        {token, H} -> First ! {token, H - 1}, ring_master(First);
+        {token, Target} -> First ! stop, Target;
+        {token, H} -> First ! {token, H + 1}, ring_master(First, Target);
         {done, V} -> V
     end.
 
-ring_node(Next) ->
+ring_node(Next, Target) ->
     receive
-        {token, 0} -> Next ! {done, 0};
-        {token, H} -> Next ! {token, H - 1}, ring_node(Next);
+        {token, Target} -> Next ! {done, Target};
+        {token, H} -> Next ! {token, H + 1}, ring_node(Next, Target);
         {done, V} -> Next ! {done, V};
         stop -> Next ! stop
     end.

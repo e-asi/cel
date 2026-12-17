@@ -4249,3 +4249,129 @@ fn decode_entry_value(
         _ => decode_value(shape, slots),
     }
 }
+
+#[cfg(test)]
+pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
+    let mut frames = HashMap::new();
+    frames.insert("test", 4096usize);
+    let stack_plans = stack::StackPlan::for_entries(&HashMap::new(), &frames);
+    let stack_plan = &stack_plans["test"];
+    let cancel = AtomicBool::new(false);
+    let mut arg_slots = vec![0u64; 16];
+    let mut ret_slots = vec![0u64; 16];
+    let mut vec_tmp = vec![0u64; 16];
+    let mut map_key_tmp = vec![0u64; 16];
+    let binaries = binary::BinaryPool::new();
+    let mut binary_headers = Vec::new();
+    let mut binary_caps = Vec::new();
+    let vecs = Vec::new();
+    let mut vec_headers = Vec::new();
+    let maps = Vec::new();
+    let mut map_scalar_headers = Vec::new();
+    let heap_cells = heap_cells::Cells::new();
+    let mut ctx = JitContext {
+        slice_fuel: 1_000_000,
+        stack_floor: 0,
+        stack_plan,
+        max_depth: 256,
+        peak_depth: 256,
+        fault: FAULT_NONE,
+        _pad: 0,
+        fuel_used: 0,
+        quantum_limit: 1_000_000,
+        slice_granted: 1_000_000,
+        cancel_ptr: &cancel as *const AtomicBool,
+        has_deadline: false,
+        deadline: Instant::now(),
+        arg_slots: slots::Slots::from(arg_slots.as_mut_slice()),
+        ret_slots: slots::Slots::from(ret_slots.as_mut_slice()),
+        wide_tmp: [0; 2],
+        vec_tmp: slots::Slots::from(vec_tmp.as_mut_slice()),
+        map_key_tmp: slots::Slots::from(map_key_tmp.as_mut_slice()),
+        binaries,
+        binary_headers_ptr: binary_headers.as_mut_ptr(),
+        binary_headers,
+        binary_caps_ptr: binary_caps.as_mut_ptr(),
+        binary_caps,
+        pinned_binary_buffers: Vec::new(),
+        vec_headers_ptr: vec_headers.as_mut_ptr(),
+        vecs,
+        vec_headers,
+        map_scalar_headers_ptr: map_scalar_headers.as_mut_ptr(),
+        maps,
+        map_scalar_headers,
+        recycled_multi_map: None,
+        recycled_vec: None,
+        heap_inline_ptr: std::ptr::null_mut(),
+        heap_meta_ptr: std::ptr::null_mut(),
+        heap_cells_cap: 0,
+        heap_pure_cap: 0,
+        heap_cells,
+        heap_cells_len: 0,
+        heap_pure_prefix: 0,
+        heap_pure_base_len: 0,
+        cons_cells_ptr: std::ptr::null_mut(),
+        cons_bytes_len: 16,
+        cons_bytes_cap: 0,
+        cons_bytes_base: 16,
+        scratch_vec_handle: u64::MAX,
+        scratch_vec_slots: 0,
+        scratch_vec_handle2: u64::MAX,
+        scratch_vec_slots2: 0,
+        heap_cell_words: ArenaVec::new_in(Arena),
+        host_cells: Vec::new(),
+        host_vm_cells: std::collections::HashMap::new(),
+        host_cells_ptr: std::ptr::null_mut(),
+        host_cells_len: 0,
+        host_cells_cap: 0,
+        host_heap_ops: std::ptr::null(),
+        host_calls: std::ptr::null(),
+        const_texts: std::ptr::null(),
+        const_bytes: std::ptr::null(),
+        ephemeral_blob_bufs: [Vec::new(), Vec::new()],
+        scratch_bin_handles: [u64::MAX, u64::MAX],
+        clone_plans: std::ptr::null(),
+        texts: text::TextArena::new(),
+        borrowed_texts: [BorrowedText::EMPTY; 8],
+        borrowed_texts_len: 0,
+        allow_borrowed_entry_texts: false,
+        text_fast_handle: u64::MAX,
+        text_fast_ptr: std::ptr::null_mut(),
+        text_fast_len: 0,
+        text_fast_cap: 0,
+        map_strings: indexmap::IndexSet::new(),
+        string_key_cache: [None; map::KEY_CACHE_SIZE],
+        output: Vec::new(),
+        max_output_bytes: 16 * 1024 * 1024,
+        heap_bytes: 0,
+        max_memory_bytes: 64 * 1024 * 1024,
+        codec_error: None,
+        peak_heap_bytes: 0,
+        scalar_next_depth: 0,
+        scalar_peak_bytes: 0,
+        table_point_host: None,
+        cached_table: None,
+        cached_table_id: 0,
+        table_slot_cell: None,
+        pdict_cell: None,
+        table_registry: None,
+        cached_atomic: None,
+        cached_atomic_id: 0,
+        cached_atomic_closed_ptr: std::ptr::null(),
+        cached_atomic_val_ptr: std::ptr::null(),
+        last_atomic_miss_id: 0,
+        call_rem_depth: 256,
+        used_resumable_bridge: false,
+        cancel: None,
+        resumable_host: None,
+        bridge_error: None,
+        native_frames: Vec::new(),
+        fiber_yielder: std::ptr::null(),
+        last_yield_fuel: 0,
+        in_fiber: false,
+        runtime_clone_plans: Vec::new(),
+        cached_mutex_scope: None,
+        cached_mutex: None,
+    };
+    f(&mut ctx)
+}

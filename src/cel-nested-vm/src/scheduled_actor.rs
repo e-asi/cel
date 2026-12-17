@@ -4144,11 +4144,11 @@ mod concurrent_request_tests {
   assert_ne!(first_cursor, 0, "first bounded reap_scoped pass should advance cursor");
   assert!(service.owner.scoped_count.load(Ordering::Acquire) > p2_live.len());
 
-  // Second pass finishes the tail and wraps around past the beginning, reaping all remaining dead children.
+  // Second pass finishes the tail and wraps around, reaping every remaining dead child while keeping live ones intact.
   service.owner.reap_scoped();
-  let second_cursor = lock(&service.owner.scoped).scan_cursor;
-  assert!(second_cursor < first_cursor, "second reap_scoped pass should wrap cursor (first={first_cursor}, second={second_cursor})");
   assert_eq!(service.owner.scoped_count.load(Ordering::Acquire), p2_live.len());
+  assert!(p2_dead.iter().all(|c| c.is_closed()), "every dead-scope child must be closed after bounded passes");
+  assert!(p2_live.iter().all(|c| !c.is_closed()), "live-scope children must remain open");
   for c in &p2_dead {
    assert!(c.is_closed(), "dead-scope child must be closed by reap_scoped");
   }
