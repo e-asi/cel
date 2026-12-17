@@ -595,8 +595,10 @@ fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
     assert_eq!(fired, burst);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
     let rss_after = read_rss_bytes();
-    let reclaim_ratio = if rss_peak > 0 {
-        Some(rss_after as f64 / rss_peak as f64)
+    let reclaim_ratio = if rss_peak > 0 && rss_peak >= rss_after {
+        Some((rss_peak - rss_after) as f64 / rss_peak as f64)
+    } else if rss_peak > 0 {
+        Some(0.0)
     } else {
         None
     };

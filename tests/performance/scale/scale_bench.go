@@ -542,7 +542,10 @@ func benchTimerWheelLongHorizonAndShrink(quick bool) {
 	rssAfter := readRSSBytes()
 	var reclaim *float64
 	if rssPeak > 0 {
-		r := float64(rssAfter) / float64(rssPeak)
+		r := 0.0
+		if rssPeak >= rssAfter {
+			r = float64(rssPeak-rssAfter) / float64(rssPeak)
+		}
 		reclaim = &r
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })

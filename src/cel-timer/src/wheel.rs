@@ -1488,13 +1488,18 @@ mod tests {
                         by_val.insert(v, h);
                     }
                 }
+                let mut fired_now = std::collections::HashSet::with_capacity(out.len());
                 for v in out {
                     let h = by_val.remove(&v).expect("wheel fired unexpected or early timer");
                     let (at, _) = model.remove(&h).unwrap();
                     assert!(at <= deadline);
+                    fired_now.insert(h);
                     if stale_handles.len() < 2048 {
                         stale_handles.push(h);
                     }
+                }
+                if !fired_now.is_empty() {
+                    live_handles.retain(|h| !fired_now.contains(h));
                 }
             }
             assert_eq!(w.len(), model.len());
@@ -1511,7 +1516,10 @@ mod tests {
         while !w.is_empty() {
             w.expire_due(far, 1024, &mut out);
         }
-        assert_eq!(out.len(), model.len());
+        let mut expected_vals: Vec<u64> = model.values().map(|&(_, v)| v).collect();
+        out.sort_unstable();
+        expected_vals.sort_unstable();
+        assert_eq!(out, expected_vals, "drained timer payloads diverged from reference model");
         assert!(w.slab_capacity() < 4096);
         assert_slab_invariants(&w);
     }
