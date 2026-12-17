@@ -53,7 +53,7 @@ fn monotonic_coarse_ms() -> u64 {
         .saturating_add((ts.tv_nsec as u64) / 1_000_000)
 }
 
-const SAMPLE_K: usize = 5;
+const SAMPLE_K: usize = 8;
 const MAX_POOLED_SHARDS: usize = 32;
 const MAX_POOL_ENTRIES: usize = 4;
 
@@ -138,8 +138,9 @@ impl CacheShard {
         Some((bytes, entry.value))
     }
 
-    // Sample distinct dense indices. A growing replacement must keep its old value
-    // until admission succeeds, even when that value is the only local entry.
+    // Sample independent pseudo-random indices across the shard (avoiding contiguous
+    // insertion-time correlation) and break coarse-ms timestamp ties in favor of larger
+    // entries so byte-deficit evictions reclaim capacity with fewer victims.
     fn evict_one_sampled(
         &mut self,
         now: u64,
@@ -149,21 +150,32 @@ impl CacheShard {
         if available == 0 {
             return None;
         }
-        let start = self.next_rand() % available;
+        let samples = SAMPLE_K.min(available);
         let mut best = 0;
         let mut oldest = u64::MAX;
-        for step in 0..SAMPLE_K.min(available) {
-            let offset = (start + step) % available;
+        let mut best_bytes = 0usize;
+        let contiguous = available <= SAMPLE_K;
+        let start = if contiguous { 0 } else { self.next_rand() % available };
+        for step in 0..samples {
+            let offset = if contiguous {
+                step
+            } else if step == 0 {
+                start
+            } else {
+                self.next_rand() % available
+            };
             let idx = offset + usize::from(protect.is_some_and(|p| p <= offset));
-            let entry = self.entries.get_index(idx).unwrap().1;
+            let (k, entry) = self.entries.get_index(idx).unwrap();
             if entry.is_expired(now) {
                 best = idx;
                 break;
             }
             let ts = entry.last_access_ms.load(Ordering::Relaxed);
-            if step == 0 || ts < oldest {
+            let bytes = k.len() + entry.value.len();
+            if step == 0 || ts < oldest || (ts == oldest && bytes > best_bytes) {
                 best = idx;
                 oldest = ts;
+                best_bytes = bytes;
             }
         }
         let (bytes, entry) = self.remove_index(best);
@@ -680,17 +692,19 @@ impl CacheTable {
             }
             // Release the target lock before taking another shard. The target
             // key and both quotas are checked again on the next attempt.
+            let byte_target = self.max_bytes - needed;
             for offset in 1..self.shards.len() {
-                let full = || {
-                    (fresh && self.len() >= self.max_entries)
-                        || self.used_bytes() > self.max_bytes - needed
+                let mut est_rows = self.len();
+                let mut est_bytes = self.used_bytes();
+                let still_full = |r: usize, b: usize| {
+                    (fresh && r >= self.max_entries) || b > byte_target
                 };
-                if !full() || remaining == 0 {
+                if !still_full(est_rows, est_bytes) || remaining == 0 {
                     break;
                 }
                 let other_slot = &self.shards[(idx + offset) & self.shard_mask].0;
                 let mut other = other_slot.lock.write().unwrap_or_else(|e| e.into_inner());
-                while remaining > 0 && full() {
+                while remaining > 0 && still_full(est_rows, est_bytes) {
                     let Some((freed, expired, val)) = other.evict_one_sampled(now, None) else {
                         break;
                     };
@@ -701,6 +715,8 @@ impl CacheTable {
                     self.record_victim(expired);
                     dropped.push(val);
                     remaining -= 1;
+                    est_rows = est_rows.saturating_sub(1);
+                    est_bytes = est_bytes.saturating_sub(freed);
                 }
                 self.row_quota.flush(&mut other.row_lease);
                 self.byte_quota.flush(&mut other.byte_lease);

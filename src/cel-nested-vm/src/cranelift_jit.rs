@@ -114,41 +114,41 @@ pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
 }
 
 /// Per-invocation runtime state passed to every JIT function as its first arg.
+/// Hot/cold cache-line-grouped per-invocation runtime state passed to every JIT
+/// function as its first arg (`r0` / `rdi`).
+///
+/// Layout discipline:
+/// - Cache lines 0–1 (bytes 0..128, x86-64 `disp8` immediate range): prologue/loop
+///   budget, stack/depth, fault, memory accounting, and atomic/container fast pointers.
+/// - Cache lines 2–4 (bytes 128..320): remaining JIT-accessed inline pointers/lengths
+///   (heap cells, cons cells, host cells, text fast buffer, scratch handles).
+/// - Tail (cold): Rust-only pools, arenas, `IndexSet`/`HashMap`, caches, and error state.
 #[repr(C)]
 pub(super) struct JitContext<'a> {
+    // --- Hot Tier 1 (bytes 0..128: single-byte disp8 in x86-64 JIT code) ---
     pub slice_fuel: i64,
     stack_floor: u64,
-    stack_plan: &'a stack::StackPlan,
-    pub max_depth: u64,
     pub peak_depth: u64,
+    pub(in crate::cranelift_jit) call_rem_depth: u64,
     pub fault: u32,
     _pad: u32,
-    pub fuel_used: u64,
-    pub quantum_limit: u64,
-    pub slice_granted: i64,
-    pub cancel_ptr: *const AtomicBool,
-    pub has_deadline: bool,
-    pub deadline: Instant,
-    arg_slots: slots::Slots<'a>,
-    ret_slots: slots::Slots<'a>,
-    pub wide_tmp: [u64; 2],
-    vec_tmp: slots::Slots<'a>,
-    map_key_tmp: slots::Slots<'a>,
-    pub binaries: binary::BinaryPool,
-    binary_headers: Vec<vec::VecHeader<u8>>,
+    /// Includes live logical guest frames, invocation arenas and ABI scratch.
+    pub heap_bytes: usize,
+    pub max_memory_bytes: usize,
+    peak_heap_bytes: usize,
+    // The currently executing scalar self-recursive tree cannot call out or
+    // allocate. Its next new depth starts exactly one frame below its peak.
+    scalar_next_depth: u64,
+    scalar_peak_bytes: usize,
+    pub(in crate::cranelift_jit) cached_atomic_id: u64,
+    pub(in crate::cranelift_jit) cached_atomic_closed_ptr: *const u8,
+    pub(in crate::cranelift_jit) cached_atomic_val_ptr: *const u64,
+    vec_headers_ptr: *const vec::JitVecHeader,
+    map_scalar_headers_ptr: *const map::ScalarMapHeader,
     binary_headers_ptr: *const vec::VecHeader<u8>,
-    binary_caps: Vec<u64>,
+
+    // --- Hot Tier 2 (remaining JIT-dereferenced pointers, lengths, scratch) ---
     binary_caps_ptr: *const u64,
-    pub(in crate::cranelift_jit) pinned_binary_buffers: Vec<binary::SharedBytes>,
-    pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
-    pub(in crate::cranelift_jit) vec_headers: Vec<vec::JitVecHeader>,
-    pub(in crate::cranelift_jit) vec_headers_ptr: *const vec::JitVecHeader,
-    pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
-    pub(in crate::cranelift_jit) map_scalar_headers: Vec<map::ScalarMapHeader>,
-    pub(in crate::cranelift_jit) map_scalar_headers_ptr: *const map::ScalarMapHeader,
-    pub(in crate::cranelift_jit) recycled_multi_map: Option<std::sync::Arc<map::MultiTable>>,
-    pub(in crate::cranelift_jit) recycled_vec: Option<ArenaVec<u64>>,
-    pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
     pub(in crate::cranelift_jit) heap_inline_ptr: *mut [u64; 4],
     pub(in crate::cranelift_jit) heap_meta_ptr: *mut u8,
     pub(in crate::cranelift_jit) heap_cells_len: u64,
@@ -160,16 +160,46 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cons_bytes_len: u64,
     pub(in crate::cranelift_jit) cons_bytes_cap: u64,
     pub(in crate::cranelift_jit) cons_bytes_base: u64,
-    pub(in crate::cranelift_jit) scratch_vec_handle: u64,
-    pub(in crate::cranelift_jit) scratch_vec_slots: u32,
-    pub(in crate::cranelift_jit) scratch_vec_handle2: u64,
-    pub(in crate::cranelift_jit) scratch_vec_slots2: u32,
-    heap_cell_words: ArenaVec<u64>,
-    pub(in crate::cranelift_jit) host_cells: Vec<host_heap::FastHostCell>,
-    pub(in crate::cranelift_jit) host_vm_cells: std::collections::HashMap<usize, Value>,
     pub(in crate::cranelift_jit) host_cells_ptr: *mut host_heap::FastHostCell,
     pub(in crate::cranelift_jit) host_cells_len: usize,
     pub(in crate::cranelift_jit) host_cells_cap: usize,
+    pub(in crate::cranelift_jit) text_fast_handle: u64,
+    pub(in crate::cranelift_jit) text_fast_ptr: *mut u8,
+    pub(in crate::cranelift_jit) text_fast_len: u64,
+    pub(in crate::cranelift_jit) text_fast_cap: u64,
+    pub(in crate::cranelift_jit) scratch_vec_handle: u64,
+    pub(in crate::cranelift_jit) scratch_vec_slots: u32,
+    pub(in crate::cranelift_jit) scratch_vec_slots2: u32,
+    pub(in crate::cranelift_jit) scratch_vec_handle2: u64,
+    pub wide_tmp: [u64; 2],
+    arg_slots: slots::Slots<'a>,
+    ret_slots: slots::Slots<'a>,
+    vec_tmp: slots::Slots<'a>,
+    map_key_tmp: slots::Slots<'a>,
+
+    // --- Warm/Cold Rust-side control, pools, and arenas ---
+    stack_plan: &'a stack::StackPlan,
+    pub max_depth: u64,
+    pub fuel_used: u64,
+    pub quantum_limit: u64,
+    pub slice_granted: i64,
+    pub cancel_ptr: *const AtomicBool,
+    pub has_deadline: bool,
+    pub deadline: Instant,
+    pub binaries: binary::BinaryPool,
+    binary_headers: Vec<vec::VecHeader<u8>>,
+    binary_caps: Vec<u64>,
+    pub(in crate::cranelift_jit) pinned_binary_buffers: Vec<binary::SharedBytes>,
+    pub(in crate::cranelift_jit) vecs: Vec<vec::JitVec>,
+    pub(in crate::cranelift_jit) vec_headers: Vec<vec::JitVecHeader>,
+    pub(in crate::cranelift_jit) maps: Vec<map::JitMap>,
+    pub(in crate::cranelift_jit) map_scalar_headers: Vec<map::ScalarMapHeader>,
+    pub(in crate::cranelift_jit) recycled_multi_map: Option<std::sync::Arc<map::MultiTable>>,
+    pub(in crate::cranelift_jit) recycled_vec: Option<ArenaVec<u64>>,
+    pub(in crate::cranelift_jit) heap_cells: heap_cells::Cells,
+    heap_cell_words: ArenaVec<u64>,
+    pub(in crate::cranelift_jit) host_cells: Vec<host_heap::FastHostCell>,
+    pub(in crate::cranelift_jit) host_vm_cells: std::collections::HashMap<usize, Value>,
     host_heap_ops: *const host_heap::Operations,
     host_calls: *const host_call::Calls,
     pub const_texts: *const Vec<String>,
@@ -181,24 +211,12 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) borrowed_texts: [BorrowedText; 8],
     pub(in crate::cranelift_jit) borrowed_texts_len: usize,
     pub(in crate::cranelift_jit) allow_borrowed_entry_texts: bool,
-    pub(in crate::cranelift_jit) text_fast_handle: u64,
-    pub(in crate::cranelift_jit) text_fast_ptr: *mut u8,
-    pub(in crate::cranelift_jit) text_fast_len: u64,
-    pub(in crate::cranelift_jit) text_fast_cap: u64,
     // Append-only: maps and the lookup cache hold indices into this invocation's immutable keys.
     map_strings: indexmap::IndexSet<map::MapString<'a>>,
     string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
     pub output: Vec<u8>,
     pub max_output_bytes: usize,
-    /// Includes live logical guest frames, invocation arenas and ABI scratch.
-    pub heap_bytes: usize,
-    pub max_memory_bytes: usize,
     codec_error: Option<String>,
-    peak_heap_bytes: usize,
-    // The currently executing scalar self-recursive tree cannot call out or
-    // allocate. Its next new depth starts exactly one frame below its peak.
-    scalar_next_depth: u64,
-    scalar_peak_bytes: usize,
     pub(in crate::cranelift_jit) table_point_host: Option<&'a dyn crate::owned_async::DirectSendHost>,
     pub(in crate::cranelift_jit) cached_table: Option<crate::concurrent::TableSlot>,
     pub(in crate::cranelift_jit) cached_table_id: u64,
@@ -206,11 +224,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
     pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
     pub(in crate::cranelift_jit) cached_atomic: Option<crate::concurrent::TableSlot>,
-    pub(in crate::cranelift_jit) cached_atomic_id: u64,
-    pub(in crate::cranelift_jit) cached_atomic_closed_ptr: *const u8,
-    pub(in crate::cranelift_jit) cached_atomic_val_ptr: *const u64,
     pub(in crate::cranelift_jit) last_atomic_miss_id: u64,
-    pub(in crate::cranelift_jit) call_rem_depth: u64,
     pub(in crate::cranelift_jit) used_resumable_bridge: bool,
     pub(in crate::cranelift_jit) cancel: Option<&'a Arc<AtomicBool>>,
     pub(in crate::cranelift_jit) resumable_host: Option<&'a dyn ResumableCalleeHost>,
@@ -223,6 +237,18 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cached_mutex_scope: Option<(std::sync::Weak<AtomicBool>, Arc<AtomicBool>)>,
     pub(in crate::cranelift_jit) cached_mutex: Option<(u64, Arc<crate::concurrent::ActorMutex>)>,
 }
+
+const _: () = {
+    assert!(offset_of!(JitContext<'_>, slice_fuel) < 128);
+    assert!(offset_of!(JitContext<'_>, stack_floor) < 128);
+    assert!(offset_of!(JitContext<'_>, peak_depth) < 128);
+    assert!(offset_of!(JitContext<'_>, call_rem_depth) < 128);
+    assert!(offset_of!(JitContext<'_>, fault) < 128);
+    assert!(offset_of!(JitContext<'_>, heap_bytes) < 128);
+    assert!(offset_of!(JitContext<'_>, max_memory_bytes) < 128);
+    assert!(offset_of!(JitContext<'_>, cached_atomic_val_ptr) < 128);
+    assert!(offset_of!(JitContext<'_>, binary_headers_ptr) < 128);
+};
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
 pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;

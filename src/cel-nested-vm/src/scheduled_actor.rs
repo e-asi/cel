@@ -209,6 +209,36 @@ impl ActorEnv{
  }
 }
 mod pg;
+const SCOPED_REAP_BUDGET:usize=128;
+#[derive(Default)]
+struct ScopedRegistry{
+ entries:BTreeMap<u64,(u64,Weak<AtomicBool>)>,
+ by_parent:HashMap<u64,Vec<u64>>,
+ scan_cursor:u64,
+}
+impl ScopedRegistry{
+ fn clear(&mut self){self.entries.clear();self.by_parent.clear();self.scan_cursor=0;}
+ fn len(&self)->usize{self.entries.len()}
+ fn is_empty(&self)->bool{self.entries.is_empty()}
+ fn insert(&mut self,child:u64,parent:u64,scope:Weak<AtomicBool>){
+  self.entries.insert(child,(parent,scope));
+  self.by_parent.entry(parent).or_default().push(child);
+ }
+ fn get(&self,child:&u64)->Option<&(u64,Weak<AtomicBool>)>{self.entries.get(child)}
+ fn remove_child(&mut self,child:u64){
+  if let Some((parent,_))=self.entries.remove(&child){
+   if let Some(children)=self.by_parent.get_mut(&parent){
+    if let Some(pos)=children.iter().position(|&c|c==child){children.swap_remove(pos);}
+    if children.is_empty(){self.by_parent.remove(&parent);}
+   }
+  }
+ }
+ fn take_parent_children(&mut self,parent:u64)->Vec<u64>{
+  let Some(children)=self.by_parent.remove(&parent) else{return Vec::new();};
+  for &child in &children{self.entries.remove(&child);}
+  children
+ }
+}
 pub(crate) struct Owner{
  pub(crate) pg:pg::Groups,
  names:lifecycle::NameRegistry,
@@ -220,7 +250,7 @@ pub(crate) struct Owner{
  // seal from an Actor worker that is currently holding its state lock.
  exits:Arc<Mutex<Vec<u64>>>,
  this:Weak<Owner>,
- actors:std::sync::RwLock<ActorsState>,life:std::sync::RwLock<lifecycle::Lifecycle>,scoped:Mutex<BTreeMap<u64,(u64,Weak<AtomicBool>)>>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
+ actors:std::sync::RwLock<ActorsState>,life:std::sync::RwLock<lifecycle::Lifecycle>,scoped:Mutex<ScopedRegistry>,scheduler:SchedulerHandle,waits:Arc<WaitRegistry>,
  timer:Mutex<Option<TimerDriver>>,config:Config,defaults:Arc<Options>,
  io:Mutex<Option<crate::std_io::Driver>>,
  local:Mutex<Option<crate::local_actor::Driver>>,domain:u64,lifecycle_reports:AtomicUsize,direct_exits:AtomicU64,closed_atomic:AtomicBool,gate:Arc<release::Gate>,
@@ -279,7 +309,7 @@ impl Owner{
  pub(crate) fn spawn_scoped(&self,parent:u64,scope:Weak<AtomicBool>,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize)->Result<Arc<ScheduledActor>,Error>{
   if !scope.upgrade().is_some_and(|flag|flag.load(Ordering::Acquire)){return Err(Error::Closed);}
   let actor=self.spawn_managed(plan,image,capacity,false,true)?;
-  {let mut s=lock(&self.scoped);s.insert(actor.id,(parent,scope));self.scoped_count.store(s.len(),Ordering::Release);}Ok(actor)
+  {let mut s=lock(&self.scoped);s.insert(actor.id,parent,scope);self.scoped_count.store(s.len(),Ordering::Release);}Ok(actor)
  }
  pub(crate) fn scoped_source(&self,parent:u64,scope:&Weak<AtomicBool>,child:u64,kind:u128)->Result<Arc<ScheduledActor>,Fault>{
   let scoped=lock(&self.scoped);
@@ -287,15 +317,58 @@ impl Owner{
   drop(scoped);
   self.directory.get(child).filter(|actor|actor.actor_type==kind&&!actor.is_closed()).ok_or(Fault::Cancelled)
  }
+ pub(crate) fn retire_scoped_for_exited(&self,exited:&[Arc<ScheduledActor>]){
+  if exited.is_empty()||self.scoped_count.load(Ordering::Acquire)==0{return;}
+  let to_stop={
+   let mut scoped=lock(&self.scoped);
+   if scoped.is_empty(){self.scoped_count.store(0,Ordering::Release);return;}
+   let mut actors=Vec::new();
+   for actor in exited{
+    let id=actor.id;
+    scoped.remove_child(id);
+    for child_id in scoped.take_parent_children(id){
+     if let Some(child)=self.directory.get(child_id){actors.push(child);}
+    }
+   }
+   self.scoped_count.store(scoped.len(),Ordering::Release);
+   actors
+  };
+  for actor in to_stop{actor.stop_with_reason(ExitReason::Shutdown);}
+ }
  pub(crate) fn reap_scoped(&self){
   if self.scoped_count.load(Ordering::Acquire)==0{return;}
   let to_stop={
    let mut scoped=lock(&self.scoped);
    if scoped.is_empty(){self.scoped_count.store(0,Ordering::Release);return;}
-   let retired=scoped.iter().filter(|(&id,(parent,scope))|!self.directory.contains_key(id)||!self.directory.contains_key(*parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire))).map(|(id,_)|*id).collect::<Vec<_>>();
+   let mut retired=Vec::new();
+   let mut scanned=0usize;
+   let mut last_id=0u64;
+   let start=scoped.scan_cursor;
+   let mut reached_end=true;
+   for (&id,(parent,scope)) in scoped.entries.range((std::ops::Bound::Excluded(start),std::ops::Bound::Unbounded)){
+    last_id=id;
+    scanned+=1;
+    if !self.directory.contains_key(id)||!self.directory.contains_key(*parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire)){
+     retired.push(id);
+    }
+    if scanned>=SCOPED_REAP_BUDGET{reached_end=false;break;}
+   }
+   if reached_end&&start!=0&&scanned<SCOPED_REAP_BUDGET{
+    let rem=SCOPED_REAP_BUDGET-scanned;
+    let mut wrap_scanned=0usize;
+    for (&id,(parent,scope)) in scoped.entries.range(..=start){
+     last_id=id;
+     wrap_scanned+=1;
+     if !self.directory.contains_key(id)||!self.directory.contains_key(*parent)||scope.upgrade().is_none_or(|live|!live.load(Ordering::Acquire)){
+      retired.push(id);
+     }
+     if wrap_scanned>=rem{reached_end=false;break;}
+    }
+   }
+   scoped.scan_cursor=if reached_end{0}else{last_id};
    let mut actors=Vec::with_capacity(retired.len());
    for id in retired{
-    scoped.remove(&id);
+    scoped.remove_child(id);
     if let Some(actor)=self.directory.get(id){actors.push(actor);}
    }
    self.scoped_count.store(scoped.len(),Ordering::Release);
@@ -505,7 +578,7 @@ impl Service{
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate),misc_next:AtomicU64::new(1)});
-  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:pg::Groups::default(),names:lifecycle::NameRegistry::default(),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(BTreeMap::new()),
+  let owner=Arc::new_cyclic(|this|Owner{env,concurrent,events,pg:pg::Groups::default(),names:lifecycle::NameRegistry::default(),directory:ActorDirectory::for_workers(timer_workers),exits,this:this.clone(),actors:std::sync::RwLock::new(ActorsState{closed:false}),life:std::sync::RwLock::new(Default::default()),scoped:Mutex::new(ScopedRegistry::default()),
    scheduler,waits,timer:Mutex::new(Some(timer)),defaults,config,io:Mutex::new(io),local:Mutex::new(None),domain,lifecycle_reports:AtomicUsize::new(0),direct_exits:AtomicU64::new(0),closed_atomic:AtomicBool::new(false),gate,idle_reclaim_cursor:AtomicU64::new(0),idle_reclaim_ticks:AtomicU64::new(0),scoped_count:AtomicUsize::new(0)});
   let weak=Arc::downgrade(&owner);
   vm.register_shutdown_hook(move||{if let Some(owner)=weak.upgrade(){owner.close();}}).map_err(Error::Runtime)?;

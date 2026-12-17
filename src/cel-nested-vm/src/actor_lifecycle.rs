@@ -744,7 +744,9 @@ if let Some(actor)=current.and_then(|id|self.directory.get(id)){actor.stop_with_
   // Keep reports in the logical pending set until their output/stats reach
   // the collector. Capture its handle under the close/admission seal too.
   let delivery=if reports.is_empty(){None}else{self.lifecycle_reports.fetch_add(1,Ordering::AcqRel);Some((lock(&self.local).as_ref().map(|driver|driver.handle()),ReportCredit(&self.lifecycle_reports)))};
-  drop(life);drop(actors);drop(retired);
+  drop(life);drop(actors);
+  self.retire_scoped_for_exited(&retired);
+  drop(retired);
   for budget in finished_budgets{self.cancel_request(&budget);}
   if let Some((Some(handle),_credit))=delivery{for report in reports{handle.collect(report);}}
   self.maybe_reclaim_idle_caches();

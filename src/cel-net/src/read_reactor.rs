@@ -4,7 +4,8 @@
 //! chunk per connection when an Actor mailbox is full. The poll registration
 //! is removed while backpressured so level-triggered sockets cannot spin.
 //! No guest or native callback pointers are stored in the network driver.
-use std::collections::{HashMap,HashSet,VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap,HashMap,HashSet,VecDeque};
 use std::io::{self,Read,Write};
 use std::net::{IpAddr,SocketAddr,ToSocketAddrs};
 use std::sync::{Arc,Condvar,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
@@ -461,6 +462,8 @@ fn run(
  let mut token_owner=HashMap::<Token,u64>::new();
  let mut ready=HashSet::<u64>::new();
  let mut send_ready=HashSet::<u64>::new();
+ let mut pending_ids=HashSet::<u64>::new();
+ let mut closing_deadlines=BinaryHeap::<Reverse<(Instant,u64)>>::new();
  let mut next_id=1u64;
  let mut next_token=1usize;
  let mut accepting=!start_paused;
@@ -548,17 +551,20 @@ fn run(
   // A blocked mailbox creates at most one pending event per connection.
   // Retry delivery only while there are such pending events, with a
   // bounded sleep; ordinary idle sessions use a fully blocking Poll.
-  let mut pending_exists=false;
-  for (&id,conn) in sessions.iter_mut(){
-   if conn.pending.is_some(){
-    match deliver_pending(&poll,&actor,conn){
-     Ok(true)=>{
-      // A peer's FIN closes READ, not the WRITE half. Let a business
-      // Actor finish its queued reply within a finite drain window.
-      if !conn.closing{ready.insert(id);}
+  if !pending_ids.is_empty(){
+   let to_retry=std::mem::take(&mut pending_ids);
+   for id in to_retry{
+    let Some(conn)=sessions.get_mut(&id) else{continue;};
+    if conn.pending.is_some(){
+     match deliver_pending(&poll,&actor,conn){
+      Ok(true)=>{
+       // A peer's FIN closes READ, not the WRITE half. Let a business
+       // Actor finish its queued reply within a finite drain window.
+       if !conn.closing{ready.insert(id);}
+      }
+      Ok(false)=>{pending_ids.insert(id);}
+      Err(_)=>{failed_actor=true;break;}
      }
-     Ok(false)=>pending_exists=true,
-     Err(_)=>{failed_actor=true;break;}
     }
    }
   }
@@ -640,8 +646,10 @@ fn run(
    loop{
     match conn.stream.read(&mut scratch){
      Ok(0)=>{
+      let closed_now=Instant::now();
       conn.closing=true;
-      conn.closed_at=Some(Instant::now());
+      conn.closed_at=Some(closed_now);
+      closing_deadlines.push(Reverse((closed_now+HALF_CLOSE_DRAIN_GRACE,id)));
       conn.pending=Some(ReadEvent::Closed{connection:id,os_error:None});
       let _=pause(&poll,conn);
       break;
@@ -652,7 +660,7 @@ fn run(
       used+=n;
       match deliver_pending(&poll,&actor,conn){
        Ok(true)=>{if conn.paused{break;}},
-       Ok(false)=>{pending_exists=true;break;}
+       Ok(false)=>{pending_ids.insert(id);break;}
        Err(_)=>{failed_actor=true;break;}
       }
       if used>=PER_SOCKET_TURN{
@@ -665,10 +673,12 @@ fn run(
      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
      Err(e)=>{
+      let closed_now=Instant::now();
       conn.closing=true;
       // Preserve a bounded grace window so ReadEvent::Closed can be delivered
       // even if the actor mailbox is momentarily full on this turn.
-      conn.closed_at=Some(Instant::now());
+      conn.closed_at=Some(closed_now);
+      closing_deadlines.push(Reverse((closed_now+HALF_CLOSE_DRAIN_GRACE,id)));
 
       conn.pending=Some(ReadEvent::Closed{
        connection:id,os_error:e.raw_os_error()
@@ -682,7 +692,7 @@ fn run(
    if conn.closing{
     match deliver_pending(&poll,&actor,conn){
      Ok(true)=>{},
-     Ok(false)=>pending_exists=true,
+     Ok(false)=>{pending_ids.insert(id);}
      Err(_)=>{failed_actor=true;break;}
     }
    }
@@ -690,27 +700,31 @@ fn run(
   // A peer FIN may arrive before its Actor handler sends a reply.
   // Retain the socket for a fixed grace period, but NEVER indefinitely:
   // a peer that stops reading cannot pin arbitrarily many send buffers.
-  let now=Instant::now();
-  let terminal:Vec<u64>=sessions.iter().filter_map(|(&id,conn)|{
-   if !conn.closing{return None;}
-   // Do NOT exempt a session merely because Closed is stuck behind a
-   // saturated ReadEvent mailbox. The FIN drain deadline also bounds
-   // the queued terminal notification and any retained socket writes.
-   let expired=conn.closed_at
-    .map(|since|now.saturating_duration_since(since)>=HALF_CLOSE_DRAIN_GRACE)
-    .unwrap_or(true);
-   expired.then_some(id)
-  }).collect();
-  for id in terminal{
-   ready.remove(&id);
-   send_ready.remove(&id);
-   close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+  if !closing_deadlines.is_empty(){
+   let now=Instant::now();
+   while let Some(&Reverse((deadline,id)))=closing_deadlines.peek(){
+    let Some(conn)=sessions.get(&id) else{
+     closing_deadlines.pop();
+     continue;
+    };
+    if !conn.closing{
+     closing_deadlines.pop();
+     continue;
+    }
+    if deadline>now{break;}
+    closing_deadlines.pop();
+    ready.remove(&id);
+    send_ready.remove(&id);
+    pending_ids.remove(&id);
+    close_session(&poll,&mut token_owner,&mut sessions,&mut peer_counts,&shared,id);
+   }
   }
   if failed_actor||shared.stopped.load(Ordering::Acquire){break;}
   // Work-proportional accept readiness: never let a flood of peers
   // prevent existing sockets and Actor backpressure from advancing.
   // Retain virtual accept readiness across the 128-attempt quota, so
   // edge-triggered pollers cannot strand a nonempty listening backlog.
+  let mut accept_backoff=false;
   if accept_pending&&accepting&&sessions.len()<max_connections{
    let mut attempts=0usize;
    while attempts<MAX_ACCEPT_PER_TURN{
@@ -732,7 +746,7 @@ fn run(
      )=>continue,
      Err(e) if matches!(e.raw_os_error(),Some(24|23|12|105))=>{
       // Keep accept_pending true so edge-triggered listeners retry once FDs free up.
-      pending_exists=true;break;
+      accept_backoff=true;break;
      }
      Err(_)=>{failed_actor=true;break;}
     };
@@ -752,7 +766,7 @@ fn run(
     };
     match deliver_pending(&poll,&actor,&mut conn){
      Ok(true)=>{if !conn.paused{ready.insert(id);}},
-     Ok(false)=>{pending_exists=true;},
+     Ok(false)=>{pending_ids.insert(id);},
      Err(_)=>{failed_actor=true;break;}
     }
     *peer_counts.entry(peer.ip()).or_insert(0)+=1;
@@ -767,12 +781,11 @@ fn run(
   // A continuous accept/command flood used to loop without Poll, thus
   // starving already accepted sockets despite finite per-turn budgets.
   // Zero-timeout Poll refreshes readiness while remaining nonblocking.
-  let virtual_ready=commands_saturated||accept_pending||
+  let virtual_ready=commands_saturated||(accept_pending&&!accept_backoff)||
    !ready.is_empty()||!send_ready.is_empty();
-  let closing_exists=sessions.values().any(|session|
-   session.closing);
+  let closing_exists=!closing_deadlines.is_empty();
   let timeout=if virtual_ready{Some(Duration::ZERO)}
-   else if pending_exists||closing_exists{Some(RETRY)}
+   else if !pending_ids.is_empty()||closing_exists||accept_backoff{Some(RETRY)}
    else{None};
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
