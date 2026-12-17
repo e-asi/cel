@@ -115,7 +115,8 @@ impl CacheShard {
         self.payload_bytes -= bytes;
         let cap = self.entries.capacity();
         if cap >= 8192 && self.entries.len() <= cap / 4 {
-            self.entries.shrink_to_fit();
+            let target = self.entries.len().saturating_mul(2).max(16);
+            self.entries.shrink_to(target);
         }
         (bytes, entry)
     }
@@ -133,7 +134,8 @@ impl CacheShard {
         self.payload_bytes -= bytes;
         let cap = self.entries.capacity();
         if cap >= 8192 && self.entries.len() <= cap / 4 {
-            self.entries.shrink_to_fit();
+            let target = self.entries.len().saturating_mul(2).max(16);
+            self.entries.shrink_to(target);
         }
         Some((bytes, entry.value))
     }
@@ -693,16 +695,19 @@ impl CacheTable {
             // Release the target lock before taking another shard. The target
             // key and both quotas are checked again on the next attempt.
             let byte_target = self.max_bytes - needed;
+            let mut est_rows = self.len();
+            let mut est_bytes = self.used_bytes();
+            let still_full = |r: usize, b: usize| {
+                (fresh && r >= self.max_entries) || b > byte_target
+            };
             for offset in 1..self.shards.len() {
-                let mut est_rows = self.len();
-                let mut est_bytes = self.used_bytes();
-                let still_full = |r: usize, b: usize| {
-                    (fresh && r >= self.max_entries) || b > byte_target
-                };
                 if !still_full(est_rows, est_bytes) || remaining == 0 {
                     break;
                 }
                 let other_slot = &self.shards[(idx + offset) & self.shard_mask].0;
+                if other_slot.live.rows.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
                 let mut other = other_slot.lock.write().unwrap_or_else(|e| e.into_inner());
                 while remaining > 0 && still_full(est_rows, est_bytes) {
                     let Some((freed, expired, val)) = other.evict_one_sampled(now, None) else {

@@ -635,37 +635,43 @@ impl ClientConn{
 fn schedule_deadline_entry(
  id:u64,
  at:Instant,
- heap:&mut std::collections::BinaryHeap<std::cmp::Reverse<(Instant,u64)>>,
+ deadlines:&mut std::collections::BTreeSet<(Instant,u64)>,
  sched:&mut HashMap<u64,Instant>,
 ){
  if sched.get(&id).copied()!=Some(at){
-  sched.insert(id,at);
-  heap.push(std::cmp::Reverse((at,id)));
-  let limit=sched.len().saturating_mul(4).max(256);
-  if heap.len()>limit{
-   heap.clear();
-   heap.extend(sched.iter().map(|(&cid,&deadline)|std::cmp::Reverse((deadline,cid))));
+  if let Some(old)=sched.insert(id,at){
+   deadlines.remove(&(old,id));
   }
+  deadlines.insert((at,id));
+ }
+}
+
+fn cancel_deadline_entry(
+ id:u64,
+ deadlines:&mut std::collections::BTreeSet<(Instant,u64)>,
+ sched:&mut HashMap<u64,Instant>,
+){
+ if let Some(old)=sched.remove(&id){
+  deadlines.remove(&(old,id));
  }
 }
 
 fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShard>){
- use std::cmp::Reverse;
- use std::collections::BinaryHeap;
+ use std::collections::BTreeSet;
  let mut events=Events::with_capacity(256);
  let mut clients=HashMap::<u64,ClientConn>::new();
  let mut active=HashSet::<u64>::new();
  let mut virtual_ready_set=HashSet::<u64>::new();
- let mut deadlines=BinaryHeap::<Reverse<(Instant,u64)>>::new();
+ let mut deadlines=BTreeSet::<(Instant,u64)>::new();
  let mut scheduled_deadline=HashMap::<u64,Instant>::new();
- let refresh_schedule=|id:u64,conn:&ClientConn,now:Instant,vset:&mut HashSet<u64>,heap:&mut BinaryHeap<Reverse<(Instant,u64)>>,sched:&mut HashMap<u64,Instant>|{
+ let refresh_schedule=|id:u64,conn:&ClientConn,now:Instant,vset:&mut HashSet<u64>,dset:&mut BTreeSet<(Instant,u64)>,sched:&mut HashMap<u64,Instant>|{
   if conn.virtual_ready{vset.insert(id);}else{vset.remove(&id);}
   match conn.next_delay(now){
    Some(delay)=>{
     let at=now+delay;
-    schedule_deadline_entry(id,at,heap,sched);
+    schedule_deadline_entry(id,at,dset,sched);
    }
-   None=>{sched.remove(&id);}
+   None=>{cancel_deadline_entry(id,dset,sched);}
   }
  };
  loop{
@@ -687,7 +693,7 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
     ControlCmd::Remove(id,ack)=>{
      active.remove(&id);
      virtual_ready_set.remove(&id);
-     scheduled_deadline.remove(&id);
+     cancel_deadline_entry(id,&mut deadlines,&mut scheduled_deadline);
      if let Some(conn)=clients.remove(&id){
       conn.teardown(&poll);
      }
@@ -710,13 +716,14 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
     active.insert(id);
    }
   }
-  while let Some(&Reverse((at,id)))=deadlines.peek(){
-   if scheduled_deadline.get(&id).copied()!=Some(at)||!clients.contains_key(&id){
-    deadlines.pop();
+  while let Some(&(at,id))=deadlines.first(){
+   if !clients.contains_key(&id){
+    deadlines.pop_first();
+    scheduled_deadline.remove(&id);
     continue;
    }
    if at<=now{
-    deadlines.pop();
+    deadlines.pop_first();
     scheduled_deadline.remove(&id);
     active.insert(id);
    }else{
@@ -734,7 +741,7 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
   }
   for id in dead{
    virtual_ready_set.remove(&id);
-   scheduled_deadline.remove(&id);
+   cancel_deadline_entry(id,&mut deadlines,&mut scheduled_deadline);
    if let Some(conn)=clients.remove(&id){
     conn.teardown(&poll);
    }
@@ -749,9 +756,10 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
    Some(Duration::ZERO)
   }else{
    let mut next_timeout:Option<Duration>=None;
-   while let Some(&Reverse((at,id)))=deadlines.peek(){
-    if scheduled_deadline.get(&id).copied()!=Some(at)||!clients.contains_key(&id){
-     deadlines.pop();
+   while let Some(&(at,id))=deadlines.first(){
+    if !clients.contains_key(&id){
+     deadlines.pop_first();
+     scheduled_deadline.remove(&id);
      continue;
     }
     next_timeout=Some(at.saturating_duration_since(now));
@@ -1110,19 +1118,21 @@ mod tests{
  }
  #[test]
  fn deadline_heap_compacts_stale_entries_under_mixed_deadlines(){
-  use std::cmp::Reverse;
-  use std::collections::BinaryHeap;
-  let mut heap=BinaryHeap::<Reverse<(Instant,u64)>>::new();
+  use std::collections::BTreeSet;
+  let mut deadlines=BTreeSet::<(Instant,u64)>::new();
   let mut sched=HashMap::<u64,Instant>::new();
   let t0=Instant::now();
-  // Connection 1 holds a short valid deadline at the top of the min-heap.
-  schedule_deadline_entry(1,t0+Duration::from_secs(1),&mut heap,&mut sched);
+  // Connection 1 holds a short valid deadline at the head of the ordered set.
+  schedule_deadline_entry(1,t0+Duration::from_secs(1),&mut deadlines,&mut sched);
   // Connection 2 repeatedly refreshes a longer deadline behind connection 1.
   for i in 0..10_000u64{
-   schedule_deadline_entry(2,t0+Duration::from_secs(30)+Duration::from_micros(i),&mut heap,&mut sched);
+   schedule_deadline_entry(2,t0+Duration::from_secs(30)+Duration::from_micros(i),&mut deadlines,&mut sched);
   }
   assert_eq!(sched.len(),2);
-  assert!(heap.len()<=256,"stale heap entries must stay bounded, got {}",heap.len());
-  assert_eq!(heap.peek().copied(),Some(Reverse((t0+Duration::from_secs(1),1))));
+  assert_eq!(deadlines.len(),2,"incremental deadline set must retain zero stale entries");
+  assert_eq!(deadlines.first().copied(),Some((t0+Duration::from_secs(1),1)));
+  cancel_deadline_entry(1,&mut deadlines,&mut sched);
+  assert_eq!(deadlines.len(),1);
+  assert_eq!(deadlines.first().copied(),Some((t0+Duration::from_secs(30)+Duration::from_micros(9_999),2)));
  }
 }

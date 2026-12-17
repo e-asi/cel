@@ -697,10 +697,94 @@ impl BPlusTree {
         let removed = self.leaves[leaf_idx as usize].remove_at(pos);
         self.len -= 1;
 
-        if self.leaves[leaf_idx as usize].len == 0 {
+        let leaf_len = self.leaves[leaf_idx as usize].len as usize;
+        if leaf_len == 0 {
             self.unlink_empty_leaf(leaf_idx, &path[..path_len]);
+        } else if path_len > 0 && leaf_len <= LEAF_CAP / 4 {
+            self.try_merge_underfull_leaf(leaf_idx, &mut path[..path_len]);
         }
         Some(removed)
+    }
+
+    /// Merge an underfull leaf (`len <= LEAF_CAP / 4`) with an adjacent same-parent
+    /// sibling when the combined occupancy stays `<= (LEAF_CAP * 3) / 4`, preventing
+    /// long-term leaf fragmentation while preserving hysteresis against split-merge thrash.
+    fn try_merge_underfull_leaf(&mut self, leaf_idx: u32, path: &mut [(u32, u8)]) {
+        const MAX_MERGED: usize = (LEAF_CAP * 3) / 4;
+        let last = path.len() - 1;
+        let (parent_idx, child_pos) = path[last];
+        let parent_len = self.internals[parent_idx as usize].len as usize;
+        let cur_len = self.leaves[leaf_idx as usize].len as usize;
+
+        // Prefer merging right sibling into `leaf_idx` (removes child_pos + 1 and separator child_pos).
+        if (child_pos as usize) < parent_len {
+            let right_idx = self.internals[parent_idx as usize].children[child_pos as usize + 1];
+            let right_len = self.leaves[right_idx as usize].len as usize;
+            if right_len > 0 && cur_len + right_len <= MAX_MERGED {
+                debug_assert_ne!(leaf_idx, right_idx);
+                // SAFETY: `leaf_idx != right_idx`, both in bounds of `self.leaves`, and
+                // `cur_len + right_len <= MAX_MERGED < LEAF_CAP`.
+                unsafe {
+                    let base = self.leaves.as_mut_ptr();
+                    let dst = &mut *base.add(leaf_idx as usize);
+                    let src = &mut *base.add(right_idx as usize);
+                    ptr::copy_nonoverlapping(
+                        src.prefixes.as_ptr(),
+                        dst.prefixes.as_mut_ptr().add(cur_len),
+                        right_len,
+                    );
+                    ptr::copy_nonoverlapping(
+                        src.keys.as_ptr(),
+                        dst.keys.as_mut_ptr().add(cur_len),
+                        right_len,
+                    );
+                    ptr::copy_nonoverlapping(
+                        src.vals.as_ptr(),
+                        dst.vals.as_mut_ptr().add(cur_len),
+                        right_len,
+                    );
+                    dst.len = (cur_len + right_len) as u16;
+                    src.len = 0;
+                }
+                path[last] = (parent_idx, child_pos + 1);
+                self.unlink_empty_leaf(right_idx, path);
+                return;
+            }
+        }
+
+        // Otherwise merge `leaf_idx` into its left sibling (removes child_pos and separator child_pos - 1).
+        if child_pos > 0 {
+            let left_idx = self.internals[parent_idx as usize].children[child_pos as usize - 1];
+            let left_len = self.leaves[left_idx as usize].len as usize;
+            if left_len > 0 && left_len + cur_len <= MAX_MERGED {
+                debug_assert_ne!(left_idx, leaf_idx);
+                // SAFETY: `left_idx != leaf_idx`, both in bounds of `self.leaves`, and
+                // `left_len + cur_len <= MAX_MERGED < LEAF_CAP`.
+                unsafe {
+                    let base = self.leaves.as_mut_ptr();
+                    let dst = &mut *base.add(left_idx as usize);
+                    let src = &mut *base.add(leaf_idx as usize);
+                    ptr::copy_nonoverlapping(
+                        src.prefixes.as_ptr(),
+                        dst.prefixes.as_mut_ptr().add(left_len),
+                        cur_len,
+                    );
+                    ptr::copy_nonoverlapping(
+                        src.keys.as_ptr(),
+                        dst.keys.as_mut_ptr().add(left_len),
+                        cur_len,
+                    );
+                    ptr::copy_nonoverlapping(
+                        src.vals.as_ptr(),
+                        dst.vals.as_mut_ptr().add(left_len),
+                        cur_len,
+                    );
+                    dst.len = (left_len + cur_len) as u16;
+                    src.len = 0;
+                }
+                self.unlink_empty_leaf(leaf_idx, path);
+            }
+        }
     }
 
     fn unlink_empty_leaf(&mut self, leaf_idx: u32, path: &[(u32, u8)]) {
@@ -1428,4 +1512,72 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bplus_tree_underflow_leaf_merge_reclaims_leaves_and_matches_btreemap() {
+        use std::collections::BTreeMap;
+        let mut tree = BPlusTree::new();
+        let mut oracle = BTreeMap::<Vec<u8>, u64>::new();
+
+        let upsert = |t: &mut BPlusTree, k: &[u8], v: u64| {
+            let row = Row { bytes: SmallBytes::from_slice(&v.to_le_bytes()), version: v };
+            match t.entry(k) {
+                Entry::Occupied(o) => *o.row = row,
+                Entry::Vacant(vac) => { vac.insert(SmallBytes::from_slice(k), row); }
+            }
+        };
+
+        // Populate 2000 keys to create a multi-level tree with many leaves.
+        for i in 0u64..2000 {
+            let k = format!("k_{i:06}").into_bytes();
+            upsert(&mut tree, &k, i);
+            oracle.insert(k, i);
+        }
+        let peak_live_leaves = tree.leaves.len() - tree.free_leaves.len();
+        assert!(peak_live_leaves > 100);
+
+        // Delete 3 out of every 4 keys so almost every leaf drops to <= LEAF_CAP/4 and merges.
+        for i in 0u64..2000 {
+            if i % 4 != 0 {
+                let k = format!("k_{i:06}").into_bytes();
+                let removed = tree.remove_entry(&k).expect("key must exist");
+                assert_eq!(removed.0.as_slice(), k.as_slice());
+                oracle.remove(&k);
+            }
+        }
+        let after_merge_live_leaves = tree.leaves.len() - tree.free_leaves.len();
+        assert!(
+            after_merge_live_leaves < peak_live_leaves / 2,
+            "expected underflow merge to reclaim >50% of leaves: peak={peak_live_leaves}, after={after_merge_live_leaves}"
+        );
+
+        // Verify exact forward & reverse iteration and point lookups against BTreeMap oracle.
+        assert_eq!(tree.len(), oracle.len());
+        let fwd: Vec<(Vec<u8>, u64)> = tree.iter().map(|(k, r)| (k.as_slice().to_vec(), r.version)).collect();
+        let exp: Vec<(Vec<u8>, u64)> = oracle.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        assert_eq!(fwd, exp);
+
+        // Churn with 5000 pseudo-random insert/delete operations across the merged tree.
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        for step in 0u64..5000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let key_num = rng % 1200;
+            let k = format!("k_{key_num:06}").into_bytes();
+            if (rng >> 32) & 1 == 0 {
+                upsert(&mut tree, &k, step);
+                oracle.insert(k, step);
+            } else {
+                let t_rm = tree.remove_entry(&k).map(|(_, r)| r.version);
+                let o_rm = oracle.remove(&k);
+                assert_eq!(t_rm, o_rm);
+            }
+        }
+        assert_eq!(tree.len(), oracle.len());
+        let fwd2: Vec<(Vec<u8>, u64)> = tree.iter().map(|(k, r)| (k.as_slice().to_vec(), r.version)).collect();
+        let exp2: Vec<(Vec<u8>, u64)> = oracle.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        assert_eq!(fwd2, exp2);
+    }
+
 }

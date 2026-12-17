@@ -1,6 +1,7 @@
 //! Reserved one-shot latches, independent of the lossy diagnostic journal.
 //! Network control never executes an Actor; a node loss is not actor death.
 use super::*;
+use std::collections::HashSet;
 #[path="rpc_link.rs"] mod links;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(u8)]
@@ -26,9 +27,55 @@ struct Local{
  peer:NodeIdentity,session:u64,packet:Option<Packet>,slot:Arc<Slot>,wake:Option<CompletionWaker>,deadline:Option<Instant>,
  sent:bool,writing:bool,acknowledged:bool,cancelled:bool,terminal:bool,remote_done:bool,cleanup_done:bool,exit:Option<RemoteExit>,
 }
-struct Remote{peer:NodeName,session:u64,packet:Packet,ack_pending:bool,down:Option<RemoteExit>,identity:NodeIdentity,observer:Option<RemoteActor>,slot:Option<Arc<Slot>>,wake:Option<CompletionWaker>,ended:bool}
+struct Remote{_peer:NodeName,session:u64,packet:Packet,ack_pending:bool,down:Option<RemoteExit>,identity:NodeIdentity,observer:Option<RemoteActor>,slot:Option<Arc<Slot>>,wake:Option<CompletionWaker>,ended:bool}
 #[derive(Default)]
-pub(super) struct Book{local:HashMap<Reference,Local>,remote:HashMap<(NodeName,u64,Reference),Remote>}
+pub(super) struct Book{
+ local:HashMap<Reference,Local>,
+ remote:HashMap<(NodeName,u64,Reference),Remote>,
+ local_by_peer:HashMap<NodeName,HashMap<u64,HashSet<Reference>>>,
+ remote_by_peer:HashMap<NodeName,HashMap<u64,HashSet<Reference>>>,
+}
+impl Book{
+ fn insert_local(&mut self,reference:Reference,local:Local){
+  let name=local.peer.name.clone();
+  let session=local.session;
+  self.local.insert(reference,local);
+  self.local_by_peer.entry(name).or_default().entry(session).or_default().insert(reference);
+ }
+ fn remove_local(&mut self,reference:&Reference)->Option<Local>{
+  let local=self.local.remove(reference)?;
+  if let Some(sessions)=self.local_by_peer.get_mut(&local.peer.name){
+   if let Some(refs)=sessions.get_mut(&local.session){
+    refs.remove(reference);
+    if refs.is_empty(){sessions.remove(&local.session);}
+   }
+   if sessions.is_empty(){self.local_by_peer.remove(&local.peer.name);}
+  }
+  Some(local)
+ }
+ fn insert_remote(&mut self,key:(NodeName,u64,Reference),remote:Remote){
+  let (ref name,session,reference)=key;
+  self.remote_by_peer.entry(name.clone()).or_default().entry(session).or_default().insert(reference);
+  self.remote.insert(key,remote);
+ }
+ fn remove_remote(&mut self,key:&(NodeName,u64,Reference))->Option<Remote>{
+  let remote=self.remote.remove(key)?;
+  if let Some(sessions)=self.remote_by_peer.get_mut(&key.0){
+   if let Some(refs)=sessions.get_mut(&key.1){
+    refs.remove(&key.2);
+    if refs.is_empty(){sessions.remove(&key.1);}
+   }
+   if sessions.is_empty(){self.remote_by_peer.remove(&key.0);}
+  }
+  Some(remote)
+ }
+ fn local_refs(&self,name:&NodeName,session:u64)->Option<&HashSet<Reference>>{
+  self.local_by_peer.get(name).and_then(|s|s.get(&session))
+ }
+ fn remote_refs(&self,name:&NodeName,session:u64)->Option<&HashSet<Reference>>{
+  self.remote_by_peer.get(name).and_then(|s|s.get(&session))
+ }
+}
 pub struct Monitor{shared:Weak<Shared>,reference:Reference,slot:Arc<Slot>}
 impl Monitor{
  pub fn try_claim(&self)->Result<Option<MonitorClaim>,Error>{
@@ -51,7 +98,7 @@ impl MonitorClaim{
  pub fn commit(mut self){{
   let mut latch=lock(&self.slot.latch);latch.consumed=true;latch.claimed=false;latch.event=None;
  }self.committed=true;
-  if let Some(key)=self.remote.take(){if let Some(shared)=self.shared.upgrade(){let mut book=lock(&shared.monitors);if book.remote.get(&key).is_some_and(|remote|remote.slot.as_ref().is_some_and(|slot|Arc::ptr_eq(slot,&self.slot))){book.remote.remove(&key);sync_count(&shared,&book);}}}
+  if let Some(key)=self.remote.take(){if let Some(shared)=self.shared.upgrade(){let mut book=lock(&shared.monitors);if book.remote.get(&key).is_some_and(|remote|remote.slot.as_ref().is_some_and(|slot|Arc::ptr_eq(slot,&self.slot))){book.remove_remote(&key);sync_count(&shared,&book);}}}
   else{cancel(&self.shared,self.reference,&self.slot);}
  }
 }
@@ -71,7 +118,7 @@ fn cancel(weak:&Weak<Shared>,reference:Reference,slot:&Arc<Slot>){
   let mut book=lock(&shared.monitors);let Some(local)=book.local.get_mut(&reference) else{return};
   if !Arc::ptr_eq(&local.slot,slot){return;}
   let peer=local.peer.name.clone();local.cancelled=true;
-  if local.packet.is_none()||local.remote_done||local.cleanup_done||(!local.sent&&!local.writing){book.local.remove(&reference);sync_count(&shared,&book);}
+  if local.packet.is_none()||local.remote_done||local.cleanup_done||(!local.sent&&!local.writing){book.remove_local(&reference);sync_count(&shared,&book);}
   peer
  };
  if let Some(peer)=shared.peers.get(&peer){let _guard=lock(&peer.state);peer.changed.notify_all();}
@@ -103,7 +150,7 @@ impl Handle{
   let mut wakes=vec![];
   let mut book=lock(&self.shared.monitors);
   if let Some(reason)=state.health.down{publish(&mut local,MonitorReason::Node(reason),&mut wakes);}
-  book.local.insert(reference,local);sync_count(&self.shared,&book);drop(book);drop(state);peer.changed.notify_all();notify(wakes);
+  book.insert_local(reference,local);sync_count(&self.shared,&book);drop(book);drop(state);peer.changed.notify_all();notify(wakes);
   Ok(Monitor{shared:Arc::downgrade(&self.shared),reference,slot})
  }
  pub fn unpublish_with_reason(&self,name:&str,reason:RemoteExit){
@@ -116,7 +163,7 @@ impl Handle{
   groups::forget(&self.shared,export.binding.address);
   let mut book=lock(&self.shared.monitors);
   for remote in book.remote.values_mut().filter(|remote|remote.packet.route==export.binding.address){remote.down=Some(reason);remote.ack_pending=false;}
-  book.remote.retain(|_,remote|!(remote.packet.route==export.binding.address&&remote.ended));
+  let ended_keys:Vec<_>=book.remote.iter().filter(|(_,remote)|remote.packet.route==export.binding.address&&remote.ended).map(|(k,_)|k.clone()).collect();for k in ended_keys{book.remove_remote(&k);}
   sync_count(&self.shared,&book);
   drop(book);drop(exports);for peer in self.shared.peers.values(){let _guard=lock(&peer.state);peer.changed.notify_all();}
  }
@@ -134,12 +181,26 @@ if Instant::now()>=until{return Err(Error::Timeout);}
 }
 pub(super) fn peer_closed(shared:&Shared,name:&NodeName,session:u64,reason:DownReason){
  let mut wakes=vec![];let mut book=lock(&shared.monitors);
- for local in book.local.values_mut().filter(|local|local.peer.name==*name&&local.session==session){publish(local,MonitorReason::Node(reason),&mut wakes);local.remote_done=true;local.writing=false;}
- book.local.retain(|_,local|!(local.peer.name==*name&&local.session==session&&local.cancelled));
- for remote in book.remote.values_mut().filter(|remote|remote.peer==*name&&remote.session==session&&remote.observer.is_some()&&remote.down.is_none()){
-  links::publish(remote,MonitorReason::Node(reason),&mut wakes);
+ let local_refs:Vec<Reference>=book.local_refs(name,session).map(|s|s.iter().copied().collect()).unwrap_or_default();
+ let mut drop_local=Vec::new();
+ for r in local_refs{
+  if let Some(local)=book.local.get_mut(&r){
+   publish(local,MonitorReason::Node(reason),&mut wakes);local.remote_done=true;local.writing=false;
+   if local.cancelled{drop_local.push(r);}
+  }
  }
- book.remote.retain(|_,remote|!(remote.peer==*name&&remote.session==session&&(remote.observer.is_none()||remote.down.is_some())));sync_count(shared,&book);drop(book);notify(wakes);
+ for r in drop_local{book.remove_local(&r);}
+ let remote_refs:Vec<Reference>=book.remote_refs(name,session).map(|s|s.iter().copied().collect()).unwrap_or_default();
+ let mut drop_remote=Vec::new();
+ for r in remote_refs{
+  let key=(name.clone(),session,r);
+  if let Some(remote)=book.remote.get_mut(&key){
+   if remote.observer.is_some()&&remote.down.is_none(){links::publish(remote,MonitorReason::Node(reason),&mut wakes);}
+   if remote.observer.is_none()||remote.down.is_some(){drop_remote.push(key);}
+  }
+ }
+ for k in drop_remote{book.remove_remote(&k);}
+ sync_count(shared,&book);drop(book);notify(wakes);
 }
 fn matches(packet:&Packet,other:&Packet)->bool{
  packet.actor==other.actor&&packet.version==other.version&&packet.directory==other.directory&&packet.route==other.route
@@ -158,7 +219,7 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
     Kind::Unwatch=>old.observer.is_none(),_=>old.observer.is_some(),
    };if !valid{return Err(Error::Protocol);}
   }
-  if matches!(packet.kind,Kind::Unwatch|Kind::Unlink){book.remote.remove(&key);sync_count(shared,&book);}
+  if matches!(packet.kind,Kind::Unwatch|Kind::Unlink){book.remove_remote(&key);sync_count(shared,&book);}
   else if packet.kind==Kind::LinkExit{
    if let Some(remote)=book.remote.get_mut(&key){links::publish(remote,MonitorReason::Remote(RemoteExit::from_code(packet.body[0]).ok_or(Error::Protocol)?),&mut wakes);}
   }
@@ -173,7 +234,7 @@ pub(super) fn receive(shared:&Shared,name:&NodeName,lease:&PeerLease,packet:Pack
    let observer=if packet.kind==Kind::Link{Some(RemoteActor{slot:u64::from_le_bytes(packet.body[..8].try_into().unwrap()),generation:u64::from_le_bytes(packet.body[8..].try_into().unwrap()),owner:lease.info().peer.id,owner_epoch:lease.info().peer.incarnation})}else{None};
    let slot=observer.map(|_|Arc::new(Slot{latch:Mutex::new(Latch::default())}));
    let wake=export.and_then(|export|export.wake.clone()).or_else(||lock(&shared.completion_waker).clone());
-   book.remote.insert(key,Remote{peer:name.clone(),session,packet,ack_pending:down.is_none(),down,identity:lease.info().peer.clone(),observer,slot,wake,ended:false});
+   book.insert_remote(key,Remote{_peer:name.clone(),session,packet,ack_pending:down.is_none(),down,identity:lease.info().peer.clone(),observer,slot,wake,ended:false});
    sync_count(shared,&book);
   }
  }else{
@@ -202,40 +263,77 @@ enum Action{Watch(Reference,Packet),Unwatch(Reference,Packet),Ack((NodeName,u64,
 fn action(book:&mut Book,name:&NodeName,session:u64)->Option<Action>{
  // Down/cleanup take precedence over new subscriptions, with an explicit
  // bounded number of control writes per writer turn.
- if let Some((key,remote))=book.remote.iter().find(|(_,remote)|remote.peer==*name&&remote.session==session&&remote.down.is_some()){
-  let mut packet=remote.packet.header();packet.kind=Kind::Down;packet.ttl=0;packet.body=vec![remote.down.unwrap() as u8];return Some(Action::Down(key.clone(),packet));
- }
- for (reference,local) in &mut book.local{
-  if local.peer.name!=*name||local.session!=session||local.packet.is_none(){continue;}
-  if (local.cancelled||local.terminal)&&!local.remote_done&&!local.cleanup_done&&local.sent&&!local.writing{
-   let original=local.packet.as_ref().unwrap();let mut packet=original.header();
-   packet.kind=if original.kind==Kind::Link{if local.exit.is_some(){Kind::LinkExit}else{Kind::Unlink}}else{Kind::Unwatch};
-   packet.ttl=0;if let Some(reason)=local.exit{packet.body=vec![reason as u8];}return Some(Action::Unwatch(*reference,packet));
+ if let Some(refs)=book.remote_refs(name,session){
+  for &r in refs{
+   let key=(name.clone(),session,r);
+   if let Some(remote)=book.remote.get(&key){
+    if let Some(down)=remote.down{
+     let mut packet=remote.packet.header();packet.kind=Kind::Down;packet.ttl=0;packet.body=vec![down as u8];
+     return Some(Action::Down(key,packet));
+    }
+   }
   }
  }
- if let Some((key,remote))=book.remote.iter().find(|(_,remote)|remote.peer==*name&&remote.session==session&&remote.ack_pending){
-  let mut packet=remote.packet.header();packet.kind=if remote.observer.is_some(){Kind::Linked}else{Kind::Watched};packet.ttl=0;return Some(Action::Ack(key.clone(),packet));
- }
- for(reference,local) in &mut book.local{
-  if local.peer.name==*name&&local.session==session&&!local.cancelled&&!local.terminal&&!local.sent&&!local.writing{
-   if let Some(packet)=&local.packet{local.writing=true;return Some(Action::Watch(*reference,packet.clone()));}
+ if let Some(refs)=book.local_refs(name,session){
+  for &reference in refs{
+   if let Some(local)=book.local.get(&reference){
+    if local.packet.is_some()&&(local.cancelled||local.terminal)&&!local.remote_done&&!local.cleanup_done&&local.sent&&!local.writing{
+     let original=local.packet.as_ref().unwrap();let mut packet=original.header();
+     packet.kind=if original.kind==Kind::Link{if local.exit.is_some(){Kind::LinkExit}else{Kind::Unlink}}else{Kind::Unwatch};
+     packet.ttl=0;if let Some(reason)=local.exit{packet.body=vec![reason as u8];}
+     return Some(Action::Unwatch(reference,packet));
+    }
+   }
   }
- }None
+ }
+ if let Some(refs)=book.remote_refs(name,session){
+  for &r in refs{
+   let key=(name.clone(),session,r);
+   if let Some(remote)=book.remote.get(&key){
+    if remote.ack_pending{
+     let mut packet=remote.packet.header();packet.kind=if remote.observer.is_some(){Kind::Linked}else{Kind::Watched};packet.ttl=0;
+     return Some(Action::Ack(key,packet));
+    }
+   }
+  }
+ }
+ let watch_ref=book.local_refs(name,session).and_then(|refs|{
+  refs.iter().copied().find(|r|{
+   book.local.get(r).is_some_and(|local|!local.cancelled&&!local.terminal&&!local.sent&&!local.writing&&local.packet.is_some())
+  })
+ });
+ if let Some(reference)=watch_ref{
+  let local=book.local.get_mut(&reference).unwrap();
+  local.writing=true;
+  return Some(Action::Watch(reference,local.packet.as_ref().unwrap().clone()));
+ }
+ None
 }
 pub(super) fn has_work(shared:&Shared,name:&NodeName,session:u64)->bool{
  if shared.monitor_entries.load(Ordering::Acquire)==0{return false;}
  let book=lock(&shared.monitors);
- book.remote.values().any(|r|r.peer==*name&&r.session==session&&(r.ack_pending||r.down.is_some()))
- ||book.local.values().any(|l|l.peer.name==*name&&l.session==session&&l.packet.is_some()&&!l.writing&&
-  ((!l.cancelled&&!l.terminal&&!l.sent)||((l.cancelled||l.terminal)&&!l.remote_done&&!l.cleanup_done&&l.sent)))
+ let remote_work=book.remote_refs(name,session).is_some_and(|refs|{
+  refs.iter().any(|&r|book.remote.get(&(name.clone(),session,r)).is_some_and(|rem|rem.ack_pending||rem.down.is_some()))
+ });
+ if remote_work{return true;}
+ book.local_refs(name,session).is_some_and(|refs|{
+  refs.iter().any(|r|book.local.get(r).is_some_and(|l|l.packet.is_some()&&!l.writing&&
+   ((!l.cancelled&&!l.terminal&&!l.sent)||((l.cancelled||l.terminal)&&!l.remote_done&&!l.cleanup_done&&l.sent))))
+ })
 }
 pub(super) fn tick(shared:&Shared,name:&NodeName,lease:&PeerLease)->bool{
  if shared.monitor_entries.load(Ordering::Acquire)==0{return true;}
  let session=lease.connection_id();let mut wakes=vec![];
  {
   let mut book=lock(&shared.monitors);
-  for local in book.local.values_mut().filter(|l|l.peer.name==*name&&l.session==session&&!l.acknowledged&&l.deadline.is_some_and(|at|Instant::now()>=at)){
-   publish(local,MonitorReason::SetupTimeout,&mut wakes);
+  let now=Instant::now();
+  let local_refs:Vec<Reference>=book.local_refs(name,session).map(|s|s.iter().copied().collect()).unwrap_or_default();
+  for r in local_refs{
+   if let Some(local)=book.local.get_mut(&r){
+    if !local.acknowledged&&local.deadline.is_some_and(|at|now>=at){
+     publish(local,MonitorReason::SetupTimeout,&mut wakes);
+    }
+   }
   }
  }notify(wakes);
  for _ in 0..4{
@@ -247,9 +345,9 @@ pub(super) fn tick(shared:&Shared,name:&NodeName,lease:&PeerLease)->bool{
   let mut book=lock(&shared.monitors);
   match next{
    Action::Watch(reference,_)=>if let Some(local)=book.local.get_mut(&reference){local.writing=false;local.sent=true;},
-   Action::Unwatch(reference,_)=>if let Some(local)=book.local.get_mut(&reference){local.cleanup_done=true;if local.cancelled{book.local.remove(&reference);sync_count(shared,&book);}},
+   Action::Unwatch(reference,_)=>{let drop_now=if let Some(local)=book.local.get_mut(&reference){local.cleanup_done=true;local.cancelled}else{false};if drop_now{book.remove_local(&reference);sync_count(shared,&book);}},
    Action::Ack(key,_)=>if let Some(remote)=book.remote.get_mut(&key){remote.ack_pending=false;},
-   Action::Down(key,_)=>{book.remote.remove(&key);sync_count(shared,&book);},
+   Action::Down(key,_)=>{book.remove_remote(&key);sync_count(shared,&book);},
   }
  }true
 }
@@ -286,10 +384,10 @@ mod tests {
         for i in 0..64u16 {
             let name = NodeName::parse(&format!("peer-{i}@localhost")).unwrap();
             let r_rem = Reference::fresh().unwrap();
-            book.remote.insert(
+            book.insert_remote(
                 (name.clone(), 1, r_rem),
                 Remote {
-                    peer: name.clone(),
+                    _peer: name.clone(),
                     session: 1,
                     packet: test_packet(Kind::Watch, r_rem, route),
                     ack_pending: true,
@@ -302,7 +400,7 @@ mod tests {
                 },
             );
             let r_loc = Reference::fresh().unwrap();
-            book.local.insert(
+            book.insert_local(
                 r_loc,
                 Local {
                     peer: NodeIdentity { name, id: NodeId((u128::from(i) + 100).to_le_bytes()), incarnation: 1 },
@@ -331,10 +429,10 @@ mod tests {
         let ref_watch = Reference::fresh().unwrap();
         let target_id = NodeIdentity { name: target_name.clone(), id: NodeId(999u128.to_le_bytes()), incarnation: 1 };
 
-        book.remote.insert(
+        book.insert_remote(
             (target_name.clone(), target_session, ref_down),
             Remote {
-                peer: target_name.clone(),
+                _peer: target_name.clone(),
                 session: target_session,
                 packet: test_packet(Kind::Watch, ref_down, route),
                 ack_pending: false,
@@ -346,10 +444,10 @@ mod tests {
                 ended: false,
             },
         );
-        book.remote.insert(
+        book.insert_remote(
             (target_name.clone(), target_session, ref_ack),
             Remote {
-                peer: target_name.clone(),
+                _peer: target_name.clone(),
                 session: target_session,
                 packet: test_packet(Kind::Watch, ref_ack, route),
                 ack_pending: true,
@@ -361,7 +459,7 @@ mod tests {
                 ended: false,
             },
         );
-        book.local.insert(
+        book.insert_local(
             ref_unwatch,
             Local {
                 peer: target_id.clone(),
@@ -380,7 +478,7 @@ mod tests {
                 exit: None,
             },
         );
-        book.local.insert(
+        book.insert_local(
             ref_watch,
             Local {
                 peer: target_id,
@@ -406,7 +504,7 @@ mod tests {
                 assert_eq!(key.2, ref_down);
                 assert_eq!(pkt.kind, Kind::Down);
                 assert_eq!(pkt.body, vec![RemoteExit::Failed as u8]);
-                book.remote.remove(&key);
+                book.remove_remote(&key);
             }
             other => panic!("expected Down first, got {}", other.is_some()),
         }
@@ -415,7 +513,7 @@ mod tests {
             Some(Action::Unwatch(r, pkt)) => {
                 assert_eq!(r, ref_unwatch);
                 assert_eq!(pkt.kind, Kind::Unwatch);
-                book.local.remove(&r);
+                book.remove_local(&r);
             }
             other => panic!("expected Unwatch second, got {}", other.is_some()),
         }

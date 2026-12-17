@@ -172,12 +172,12 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) scratch_vec_slots2: u32,
     pub(in crate::cranelift_jit) scratch_vec_handle2: u64,
     pub wide_tmp: [u64; 2],
+
+    // --- Warm/Cold Rust-side control, pools, and arenas ---
     arg_slots: slots::Slots<'a>,
     ret_slots: slots::Slots<'a>,
     vec_tmp: slots::Slots<'a>,
     map_key_tmp: slots::Slots<'a>,
-
-    // --- Warm/Cold Rust-side control, pools, and arenas ---
     stack_plan: &'a stack::StackPlan,
     pub max_depth: u64,
     pub fuel_used: u64,
@@ -342,6 +342,12 @@ impl JitContext<'_> {
         }
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(offset_of!(JitContext, binary_caps_ptr) <= 128);
+    assert!(offset_of!(JitContext, arg_slots) <= 320);
+};
 
 pub(super) const OFF_LIVE_BYTES: i32 = offset_of!(JitContext, heap_bytes) as i32;
 pub(super) const OFF_MEMORY_LIMIT: i32 = offset_of!(JitContext, max_memory_bytes) as i32;
