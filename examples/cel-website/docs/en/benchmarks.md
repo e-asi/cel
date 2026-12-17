@@ -175,23 +175,23 @@ Reproduce from the repository root:
 
 ```bash
 cargo build --release -p cel-eval --example extended_bench
-node tests/performance/extended/run.cjs
+node tests/performance/extended/run.cjs --workers 4
 ```
 
-Full-run medians (Linux x86-64, Release build, Erlang/OTP 29, 4 workers) after the Wave 1–4 runtime/JIT/table scalability overhaul and direct-register u64 tail-handoff optimization:
+Full-run medians (Linux x86-64, Release build, Erlang/OTP 29, 4 workers) after the Wave 1–4 runtime/JIT/table scalability overhaul, lazy COW `ScalarTable` promotion, and stateless actor JIT reply fast path:
 
 | Kernel | N | Rust (ms) | Erlang/OTP 29 (ms) | Cel (ms) | Cel/Rust | Cel/Erlang |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fp_matmul_hash` | 48 | 0.081 | 1.579 | 0.075 | 0.92x | 0.05x |
-| `resp_parser` | 10000 | 0.462 | 3.345 | 0.514 | 1.11x | 0.15x |
-| `large_map_cow_iter` | 8192 | 0.478 | 6.593 | 1.914 | 4.01x | 0.29x |
-| `large_binary_chunk_concat` | 32768 | 0.442 | 4.445 | 0.520 | 1.18x | 0.12x |
-| `codecs_zlib_roundtrip` | 200 | - | 1.655 | 0.561 | - | 0.34x |
-| `codecs_crypto_sha256` | 2000 | - | 2.938 | 1.524 | - | 0.52x |
-| `codecs_re_match` | 2000 | - | 6.401 | 1.507 | - | 0.24x |
-| `codecs_json_parse` | 2000 | - | 1.591 | 1.091 | - | 0.69x |
-| `actor_ring_1000` | 200000 | - | 78.964 | 56.300 | - | 0.71x |
-| `actor_mesh_32` | 512000 | - | 128.629 | 104.429 | - | 0.81x |
-| `cel_compile_all` | 8 | - | - | 7.390 | - | - |
+| `fp_matmul_hash` | 48 | 0.081 | 1.626 | 0.075 | 0.92x | 0.05x |
+| `resp_parser` | 10000 | 0.463 | 3.276 | 0.537 | 1.16x | 0.16x |
+| `large_map_cow_iter` | 8192 | 0.664 | 5.359 | 0.395 | 0.60x | 0.07x |
+| `large_binary_chunk_concat` | 32768 | 0.443 | 4.280 | 0.519 | 1.17x | 0.12x |
+| `codecs_zlib_roundtrip` | 200 | - | 1.646 | 0.573 | - | 0.35x |
+| `codecs_crypto_sha256` | 2000 | - | 2.917 | 1.536 | - | 0.53x |
+| `codecs_re_match` | 2000 | - | 6.345 | 1.492 | - | 0.24x |
+| `codecs_json_parse` | 2000 | - | 1.564 | 1.001 | - | 0.64x |
+| `actor_ring_1000` | 200000 | - | 84.849 | 64.876 | - | 0.76x |
+| `actor_mesh_32` | 512000 | - | 182.623 | 126.263 | - | 0.69x |
+| `cel_compile_all` | 8 | - | - | 8.059 | - | - |
 
-All 10 cross-language kernels beat Erlang/OTP 29 (0.05x–0.81x Erlang), including both concurrent actor benchmarks (`actor_ring_1000` and `actor_mesh_32`).
+All 10 cross-language kernels beat Erlang/OTP 29 (0.05x–0.76x Erlang), and all 4 Rust-compared kernels are within 0.60x–1.17x Rust (with both `fp_matmul_hash` and `large_map_cow_iter` faster than Rust).
