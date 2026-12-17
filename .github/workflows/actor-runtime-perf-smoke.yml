@@ -92,6 +92,10 @@ jobs:
           cargo test --locked -p cel-nested-vm --lib protocol_table_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/protocol-table.log
           cargo test --locked -p cel-timer --lib wheel_six_levels_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-6level.log
           cargo test --locked -p cel-timer --lib wheel_reclaims_empty_chunks_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-sparse-reclaim.log
+          cargo test --locked -p cel-timer --lib wheel_reclaim_threshold_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-threshold.log
+          cargo test --locked -p cel-timer --lib wheel_fragmented_reclaim_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-fragmented.log
+          cargo test --locked -p cel-timer --lib wheel_randomized_differential_ -- --test-threads=1 |& tee target/actor-perf-smoke/wheel-diff.log
+          cargo test --locked -p cel-timer --test per_worker_wheel sharded_timer_long_horizon_ -- --test-threads=1 |& tee target/actor-perf-smoke/sharded-timer-reclaim.log
           cargo test --locked -p cel-distributed --lib rpc_pg_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/rpc-pg-sharded.log
           cargo test --locked -p cel-net --lib deadline_heap_compacts_ -- --test-threads=1 |& tee target/actor-perf-smoke/wire-client-heap.log
           cargo test --locked -p cel-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log

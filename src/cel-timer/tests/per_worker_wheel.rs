@@ -239,3 +239,52 @@ fn same_shard_equal_deadline_tickets_fire_strictly_fifo() {
     assert_eq!(observed, expected, "equal-deadline tickets on one shard must fire strictly FIFO");
     svc.shutdown();
 }
+
+#[test]
+fn sharded_timer_long_horizon_survives_burst_reclaim_and_cancel() {
+    use std::sync::atomic::AtomicUsize;
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_cb = Arc::clone(&fired);
+    let mut svc = ShardedTimerService::start_with_ticket_handler(2, 16_384, move |_ticket| {
+        fired_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    // Pin two 24h timers on shard 0 so the wheel never empties during burst drain.
+    let long_at = Instant::now() + Duration::from_secs(24 * 3600);
+    let h_long_1 = svc.schedule_ticket_at(0, long_at, 999_001).unwrap();
+    // Burst 6,000 short timers on shard 0 (~24 chunks, well past 4096-slot reclaim threshold).
+    let short_at = Instant::now() + Duration::from_millis(5);
+    let mut burst_ids = Vec::with_capacity(6_000);
+    for i in 1..=6_000u64 {
+        burst_ids.push(svc.schedule_ticket_at(0, short_at, i).unwrap());
+    }
+    let h_long_2 = svc.schedule_ticket_at(0, long_at, 999_002).unwrap();
+
+    // Wait for all 6,000 short timers to fire while both 24h timers remain live.
+    let start = Instant::now();
+    while fired.load(Ordering::Acquire) < 6_000 {
+        assert!(start.elapsed() < Duration::from_secs(10), "burst timers stalled");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(svc.pending(), 2);
+
+    // Re-burst 2,000 timers to reuse reclaimed chunks, verify stale cancels return false.
+    let short_at_2 = Instant::now() + Duration::from_millis(5);
+    for i in 1..=2_000u64 {
+        let _ = svc.schedule_ticket_at(0, short_at_2, 10_000 + i).unwrap();
+    }
+    for &stale in burst_ids.iter().step_by(97) {
+        assert!(!svc.cancel(stale), "stale timer id must not cancel new or live timers");
+    }
+    let start2 = Instant::now();
+    while fired.load(Ordering::Acquire) < 8_000 {
+        assert!(start2.elapsed() < Duration::from_secs(10), "second burst stalled");
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Both original 24h timers must still be live and cancellable exactly once.
+    assert!(svc.cancel(h_long_1));
+    assert!(!svc.cancel(h_long_1));
+    assert!(svc.cancel(h_long_2));
+    assert!(!svc.cancel(h_long_2));
+    assert_eq!(svc.pending(), 0);
+    svc.shutdown();
+}

@@ -577,6 +577,16 @@ fn bench_timer_wheel_long_horizon_and_shrink(quick: bool) {
     let rss_peak = read_rss_bytes();
     let mut out = Vec::with_capacity(1024);
     let mut fired = 0usize;
+    // Phase 1: drain all short timers while 6h/24h/72h timers remain resident (exercises O(reclaimed) sparse shrink).
+    let short_horizon = origin + Duration::from_secs(5);
+    while let Some(due) = wheel.next_due() {
+        if due > short_horizon {
+            break;
+        }
+        out.clear();
+        fired += wheel.expire_due(short_horizon, 1024, &mut out);
+    }
+    // Phase 2: drain remaining long-horizon timers.
     let horizon = origin + Duration::from_secs(73 * 3600);
     while !wheel.is_empty() {
         out.clear();

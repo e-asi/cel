@@ -1,4 +1,4 @@
-//! Four-level 64-slot bitmap hierarchical timing wheel with intrusive doubly-linked
+//! Six-level 64-slot bitmap hierarchical timing wheel with intrusive doubly-linked
 //! buckets, compact generational slab slots, and exact sub-millisecond `Instant` ordering.
 
 use std::num::NonZeroU64;
@@ -9,8 +9,13 @@ use std::time::Instant;
 const LEVELS: usize = 6;
 const SLOTS: usize = 64;
 const NONE: u32 = u32::MAX;
+const NONE_LOCAL: u16 = u16::MAX;
 const OVERFLOW_BUCKET: u16 = (LEVELS * SLOTS) as u16;
 const NODES_PER_CHUNK: usize = 256;
+const RECLAIM_CHUNK_BUDGET: usize = 128;
+const CHUNK_LIST_NONE: u8 = 0;
+const CHUNK_LIST_PARTIAL: u8 = 1;
+const CHUNK_LIST_EMPTY: u8 = 2;
 const ASCENDING: u8 = 1;
 const DESCENDING: u8 = 2;
 const UNKNOWN_ORDER: u8 = 4;
@@ -42,15 +47,22 @@ struct Node<T> {
 
 struct SlabChunk<T> {
     nodes: Vec<Node<T>>,
+    prev_link: u32,
+    next_link: u32,
     live: u16,
+    free_head: u16,
+    list_kind: u8,
 }
 
 // Keep live nodes in place when the slab grows or reclaims empty chunks.
-// Handles and bucket links still use a single dense index.
+// Each chunk owns its own local free list (node.next stores local offset 0..256 or NONE_LOCAL),
+// and chunks with free slots or zero live nodes are tracked in O(1) intrusive doubly-linked lists.
 struct NodeSlab<T> {
     chunks: Vec<SlabChunk<T>>,
     reclaimed_chunks: Vec<u32>,
     append_chunk: Option<usize>,
+    partial_head: u32,
+    empty_head: u32,
     allocated_chunks: usize,
     empty_allocated_chunks: usize,
 }
@@ -61,6 +73,8 @@ impl<T> NodeSlab<T> {
             chunks: Vec::new(),
             reclaimed_chunks: Vec::new(),
             append_chunk: None,
+            partial_head: NONE,
+            empty_head: NONE,
             allocated_chunks: 0,
             empty_allocated_chunks: 0,
         }
@@ -77,7 +91,105 @@ impl<T> NodeSlab<T> {
     }
 
     #[inline(always)]
-    fn push_live(&mut self, node: Node<T>) -> u32 {
+    fn link_chunk(&mut self, ci: usize, kind: u8) {
+        let head = match kind {
+            CHUNK_LIST_PARTIAL => &mut self.partial_head,
+            CHUNK_LIST_EMPTY => &mut self.empty_head,
+            _ => unreachable!(),
+        };
+        let old_head = *head;
+        *head = ci as u32;
+        if old_head != NONE {
+            self.chunks[old_head as usize].prev_link = ci as u32;
+        }
+        let chunk = &mut self.chunks[ci];
+        chunk.prev_link = NONE;
+        chunk.next_link = old_head;
+        chunk.list_kind = kind;
+    }
+
+    #[inline(always)]
+    fn unlink_chunk(&mut self, ci: usize) {
+        let (prev, next, kind) = {
+            let c = &mut self.chunks[ci];
+            let res = (c.prev_link, c.next_link, c.list_kind);
+            c.prev_link = NONE;
+            c.next_link = NONE;
+            c.list_kind = CHUNK_LIST_NONE;
+            res
+        };
+        if prev != NONE {
+            self.chunks[prev as usize].next_link = next;
+        } else {
+            match kind {
+                CHUNK_LIST_PARTIAL => self.partial_head = next,
+                CHUNK_LIST_EMPTY => self.empty_head = next,
+                _ => {}
+            }
+        }
+        if next != NONE {
+            self.chunks[next as usize].prev_link = prev;
+        }
+    }
+
+    /// Allocate a slot in O(1): prefer a partial chunk (L1 locality), then a cached empty chunk,
+    /// and finally append into `append_chunk` (or materialize a reclaimed / new chunk).
+    #[inline(always)]
+    fn alloc_slot(
+        &mut self,
+        first_generation: u32,
+        at: Instant,
+        order: u64,
+        prev: u32,
+        bucket: u16,
+        payload: T,
+    ) -> (u32, u32) {
+        if self.partial_head != NONE {
+            let ci = self.partial_head as usize;
+            let (offset, generation, became_full) = {
+                let chunk = &mut self.chunks[ci];
+                let offset = chunk.free_head as usize;
+                let node = &mut chunk.nodes[offset];
+                chunk.free_head = node.next as u16;
+                chunk.live += 1;
+                let generation = node.generation;
+                node.at = at;
+                node.order = order;
+                node.prev = prev;
+                node.next = NONE;
+                node.bucket = bucket;
+                node.payload = Some(payload);
+                (offset, generation, chunk.free_head == NONE_LOCAL)
+            };
+            if became_full {
+                self.unlink_chunk(ci);
+            }
+            return ((ci * NODES_PER_CHUNK + offset) as u32, generation);
+        }
+        if self.empty_head != NONE {
+            let ci = self.empty_head as usize;
+            self.unlink_chunk(ci);
+            self.empty_allocated_chunks -= 1;
+            let (offset, generation, has_more_free) = {
+                let chunk = &mut self.chunks[ci];
+                let offset = chunk.free_head as usize;
+                let node = &mut chunk.nodes[offset];
+                chunk.free_head = node.next as u16;
+                chunk.live = 1;
+                let generation = node.generation;
+                node.at = at;
+                node.order = order;
+                node.prev = prev;
+                node.next = NONE;
+                node.bucket = bucket;
+                node.payload = Some(payload);
+                (offset, generation, chunk.free_head != NONE_LOCAL)
+            };
+            if has_more_free {
+                self.link_chunk(ci, CHUNK_LIST_PARTIAL);
+            }
+            return ((ci * NODES_PER_CHUNK + offset) as u32, generation);
+        }
         let ci = match self.append_chunk {
             Some(ci) if self.chunks[ci].nodes.len() < NODES_PER_CHUNK => ci,
             _ => {
@@ -89,7 +201,11 @@ impl<T> NodeSlab<T> {
                     let ci = self.chunks.len();
                     self.chunks.push(SlabChunk {
                         nodes: Vec::with_capacity(NODES_PER_CHUNK),
+                        prev_link: NONE,
+                        next_link: NONE,
                         live: 0,
+                        free_head: NONE_LOCAL,
+                        list_kind: CHUNK_LIST_NONE,
                     });
                     ci
                 };
@@ -100,34 +216,87 @@ impl<T> NodeSlab<T> {
         };
         let chunk = &mut self.chunks[ci];
         let offset = chunk.nodes.len();
-        let was_empty_allocated = offset > 0 && chunk.live == 0;
-        chunk.nodes.push(node);
+        chunk.nodes.push(Node {
+            at,
+            order,
+            generation: first_generation,
+            prev,
+            next: NONE,
+            bucket,
+            payload: Some(payload),
+        });
         chunk.live += 1;
-        if was_empty_allocated {
-            self.empty_allocated_chunks -= 1;
-        }
         if chunk.nodes.len() == NODES_PER_CHUNK {
             self.append_chunk = None;
         }
-        u32::try_from(ci * NODES_PER_CHUNK + offset).expect("timer slab index overflow")
+        let id = u32::try_from(ci * NODES_PER_CHUNK + offset).expect("timer slab index overflow");
+        assert_ne!(id, NONE, "timer slab exhausted");
+        (id, first_generation)
     }
 
     #[inline(always)]
-    fn mark_live(&mut self, index: usize) {
-        let chunk = &mut self.chunks[index / NODES_PER_CHUNK];
-        if chunk.live == 0 {
-            self.empty_allocated_chunks -= 1;
-        }
-        chunk.live += 1;
-    }
-
-    #[inline(always)]
-    fn mark_free(&mut self, index: usize) {
-        let chunk = &mut self.chunks[index / NODES_PER_CHUNK];
-        chunk.live -= 1;
-        if chunk.live == 0 {
+    fn free_slot(&mut self, id: u32) -> (T, u32) {
+        let ci = (id as usize) / NODES_PER_CHUNK;
+        let offset = (id as usize) % NODES_PER_CHUNK;
+        let (payload, generation, live, list_kind) = {
+            let chunk = &mut self.chunks[ci];
+            let node = &mut chunk.nodes[offset];
+            let generation = node.generation.checked_add(1).unwrap_or(1);
+            node.generation = generation;
+            node.next = u32::from(chunk.free_head);
+            chunk.free_head = offset as u16;
+            chunk.live -= 1;
+            (node.payload.take().unwrap(), generation, chunk.live, chunk.list_kind)
+        };
+        if live == 0 {
+            if list_kind == CHUNK_LIST_PARTIAL {
+                self.unlink_chunk(ci);
+            }
+            self.link_chunk(ci, CHUNK_LIST_EMPTY);
             self.empty_allocated_chunks += 1;
+        } else if list_kind == CHUNK_LIST_NONE {
+            self.link_chunk(ci, CHUNK_LIST_PARTIAL);
         }
+        (payload, generation)
+    }
+
+    /// Reclaim up to `budget` completely empty chunks in O(reclaimed) time without scanning
+    /// live chunks or any global free list, then trim trailing empty chunk slots with hysteresis.
+    fn reclaim_empty_chunks(&mut self, budget: usize) -> usize {
+        let mut reclaimed = 0usize;
+        while reclaimed < budget && self.empty_head != NONE {
+            let ci = self.empty_head as usize;
+            self.unlink_chunk(ci);
+            let chunk = &mut self.chunks[ci];
+            chunk.nodes = Vec::new();
+            chunk.free_head = NONE_LOCAL;
+            self.allocated_chunks -= 1;
+            self.empty_allocated_chunks -= 1;
+            if self.append_chunk == Some(ci) {
+                self.append_chunk = None;
+            }
+            self.reclaimed_chunks.push(ci as u32);
+            reclaimed += 1;
+        }
+        let mut popped_tail = false;
+        while self.chunks.last().is_some_and(|c| c.nodes.is_empty()) {
+            self.chunks.pop();
+            popped_tail = true;
+        }
+        if popped_tail {
+            let len = self.chunks.len();
+            self.reclaimed_chunks.retain(|&ci| (ci as usize) < len);
+            if self.chunks.capacity() >= 1024 && len * 4 <= self.chunks.capacity() {
+                self.chunks.shrink_to(len.max(64));
+            }
+            if self.reclaimed_chunks.capacity() >= 1024
+                && self.reclaimed_chunks.len() * 4 <= self.reclaimed_chunks.capacity()
+            {
+                let target = self.reclaimed_chunks.len().max(64);
+                self.reclaimed_chunks.shrink_to(target);
+            }
+        }
+        reclaimed
     }
 }
 
@@ -147,12 +316,11 @@ impl<T> IndexMut<usize> for NodeSlab<T> {
     }
 }
 
-/// 4-level (64^4 = 16,777,216 ms ≈ 4.66 h) hierarchical timing wheel plus overflow list.
+/// 6-level (64^6 = 68,719,476,736 ms ≈ 2.18 y) hierarchical timing wheel plus overflow list.
 pub struct HierarchicalWheel<T> {
     origin: Option<Instant>,
     current_tick: u64,
     nodes: NodeSlab<T>,
-    free: u32,
     order: u64,
     first_generation: u32,
     highest_generation: u32,
@@ -185,7 +353,6 @@ impl<T> HierarchicalWheel<T> {
             origin: None,
             current_tick: 0,
             nodes: NodeSlab::new(),
-            free: NONE,
             order: 0,
             first_generation: 1,
             highest_generation: 1,
@@ -450,16 +617,8 @@ impl<T> HierarchicalWheel<T> {
         if *earliest == id {
             *earliest = NONE;
         }
-        let (payload, generation) = {
-            let node = &mut self.nodes[id as usize];
-            let generation = node.generation.checked_add(1).unwrap_or(1);
-            node.generation = generation;
-            node.next = self.free;
-            (node.payload.take().unwrap(), generation)
-        };
+        let (payload, generation) = self.nodes.free_slot(id);
         self.highest_generation = self.highest_generation.max(generation);
-        self.free = id;
-        self.nodes.mark_free(id as usize);
         self.len -= 1;
         payload
     }
@@ -470,17 +629,17 @@ impl<T> HierarchicalWheel<T> {
             self.current_tick = 0;
             self.bitmaps = [0; LEVELS];
             if self.nodes.capacity() >= 4096 {
-                let generation = self.highest_generation.checked_add(1).unwrap_or(1);
-                self.first_generation = generation;
-                self.highest_generation = generation;
-                self.nodes = NodeSlab::new();
-                self.free = NONE;
-                self.order = 0;
+                if let Some(generation) = self.highest_generation.checked_add(1) {
+                    self.first_generation = generation;
+                    self.highest_generation = generation;
+                    self.nodes = NodeSlab::new();
+                    self.order = 0;
+                }
             }
             return;
         }
-        // Reclaim completely empty slab chunks even while long-lived timers stay resident,
-        // preserving every live TimerHandle without moving any live node.
+        // Reclaim completely empty slab chunks in O(reclaimed) even while long-lived timers
+        // stay resident, preserving every live TimerHandle without moving any live node.
         if self.nodes.empty_allocated_chunks >= 8
             && self.nodes.capacity() >= 4096
             && self.len * 4 <= self.nodes.capacity()
@@ -493,38 +652,10 @@ impl<T> HierarchicalWheel<T> {
         let Some(generation) = self.highest_generation.checked_add(1) else {
             return;
         };
-        // Strip free-list entries belonging to empty chunks before freeing their backing Vecs.
-        let mut new_free = NONE;
-        let mut cur = self.free;
-        while cur != NONE {
-            let next = self.nodes[cur as usize].next;
-            let ci = (cur as usize) / NODES_PER_CHUNK;
-            if self.nodes.chunks[ci].live > 0 {
-                self.nodes[cur as usize].next = new_free;
-                new_free = cur;
-            }
-            cur = next;
+        if self.nodes.reclaim_empty_chunks(RECLAIM_CHUNK_BUDGET) > 0 {
+            self.first_generation = generation;
+            self.highest_generation = generation;
         }
-        self.free = new_free;
-
-        for (ci, chunk) in self.nodes.chunks.iter_mut().enumerate() {
-            if chunk.live == 0 && !chunk.nodes.is_empty() {
-                chunk.nodes = Vec::new();
-                self.nodes.allocated_chunks -= 1;
-                self.nodes.empty_allocated_chunks -= 1;
-                if self.nodes.append_chunk == Some(ci) {
-                    self.nodes.append_chunk = None;
-                }
-                self.nodes.reclaimed_chunks.push(ci as u32);
-            }
-        }
-        while self.nodes.chunks.last().is_some_and(|c| c.nodes.is_empty()) {
-            self.nodes.chunks.pop();
-        }
-        let len = self.nodes.chunks.len();
-        self.nodes.reclaimed_chunks.retain(|&ci| (ci as usize) < len);
-        self.first_generation = generation;
-        self.highest_generation = generation;
     }
 
     #[inline]
@@ -546,36 +677,8 @@ impl<T> HierarchicalWheel<T> {
         let order = self.order;
         let bucket = Self::bucket_for(self.current_tick, tick);
         let tail = self.bucket_tail(bucket);
-        let (id, generation) = if self.free == NONE {
-            let generation = self.first_generation;
-            let id = self.nodes.push_live(Node {
-                at,
-                order,
-                generation,
-                prev: tail,
-                next: NONE,
-                bucket,
-                payload: Some(payload),
-            });
-            assert_ne!(id, NONE, "timer slab exhausted");
-            (id, generation)
-        } else {
-            let id = self.free;
-            let generation = {
-                let node = &mut self.nodes[id as usize];
-                self.free = node.next;
-                let generation = node.generation;
-                node.at = at;
-                node.order = order;
-                node.prev = tail;
-                node.next = NONE;
-                node.bucket = bucket;
-                node.payload = Some(payload);
-                generation
-            };
-            self.nodes.mark_live(id as usize);
-            (id, generation)
-        };
+        let (id, generation) =
+            self.nodes.alloc_slot(self.first_generation, at, order, tail, bucket, payload);
         self.append_to_bucket(id, bucket, tail, (at, order));
         let earliest = self.earliest.get_mut();
         if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
@@ -1136,5 +1239,280 @@ mod tests {
         }
         assert_eq!(drained2, 10_000);
         assert_eq!(w.slab_capacity(), 0);
+    }
+
+    fn assert_slab_invariants<T>(w: &HierarchicalWheel<T>) {
+        let mut alloc_cnt = 0usize;
+        let mut empty_cnt = 0usize;
+        let mut live_sum = 0usize;
+        let mut expected_partial = 0usize;
+        let mut expected_empty = 0usize;
+        for (ci, c) in w.nodes.chunks.iter().enumerate() {
+            if c.nodes.is_empty() {
+                assert_eq!(c.live, 0, "deallocated chunk {ci} has live={}", c.live);
+                assert_eq!(c.free_head, NONE_LOCAL);
+                assert_eq!(c.list_kind, CHUNK_LIST_NONE);
+                assert_ne!(w.nodes.append_chunk, Some(ci));
+            } else {
+                alloc_cnt += 1;
+                live_sum += c.live as usize;
+                // Walk local free list and verify count + payload.is_none().
+                let mut free_seen = 0usize;
+                let mut cur = c.free_head;
+                while cur != NONE_LOCAL {
+                    let n = &c.nodes[cur as usize];
+                    assert!(n.payload.is_none(), "free slot has live payload in chunk {ci}");
+                    free_seen += 1;
+                    assert!(free_seen <= c.nodes.len(), "cycle in local free list of chunk {ci}");
+                    cur = n.next as u16;
+                }
+                assert_eq!(
+                    free_seen + c.live as usize,
+                    c.nodes.len(),
+                    "chunk {ci}: free({free_seen}) + live({}) != nodes.len({})",
+                    c.live,
+                    c.nodes.len()
+                );
+                if c.live == 0 {
+                    empty_cnt += 1;
+                    assert_eq!(c.list_kind, CHUNK_LIST_EMPTY);
+                    expected_empty += 1;
+                } else if c.free_head != NONE_LOCAL {
+                    assert_eq!(c.list_kind, CHUNK_LIST_PARTIAL);
+                    expected_partial += 1;
+                } else {
+                    assert_eq!(c.list_kind, CHUNK_LIST_NONE);
+                }
+            }
+        }
+        assert_eq!(alloc_cnt, w.nodes.allocated_chunks);
+        assert_eq!(empty_cnt, w.nodes.empty_allocated_chunks);
+        assert_eq!(live_sum, w.len);
+
+        // Verify partial_head doubly-linked list integrity.
+        let mut seen_p = 0usize;
+        let mut prev = NONE;
+        let mut cur = w.nodes.partial_head;
+        while cur != NONE {
+            let c = &w.nodes.chunks[cur as usize];
+            assert_eq!(c.list_kind, CHUNK_LIST_PARTIAL);
+            assert_eq!(c.prev_link, prev);
+            prev = cur;
+            cur = c.next_link;
+            seen_p += 1;
+            assert!(seen_p <= expected_partial, "cycle in partial_head list");
+        }
+        assert_eq!(seen_p, expected_partial);
+
+        // Verify empty_head doubly-linked list integrity.
+        let mut seen_e = 0usize;
+        let mut prev = NONE;
+        let mut cur = w.nodes.empty_head;
+        while cur != NONE {
+            let c = &w.nodes.chunks[cur as usize];
+            assert_eq!(c.list_kind, CHUNK_LIST_EMPTY);
+            assert_eq!(c.prev_link, prev);
+            prev = cur;
+            cur = c.next_link;
+            seen_e += 1;
+            assert!(seen_e <= expected_empty, "cycle in empty_head list");
+        }
+        assert_eq!(seen_e, expected_empty);
+    }
+
+    #[test]
+    fn wheel_reclaim_threshold_boundaries_and_remove_path() {
+        let mut w = HierarchicalWheel::new();
+        let origin = Instant::now();
+        // Pin 1 long timer in chunk 0 so wheel is never empty.
+        let h_pin = w.insert(origin + Duration::from_secs(72 * 3600), 1u64);
+        // Fill 16 chunks total (4096 slots = exact capacity threshold):
+        // chunk 0 has h_pin + 255 shorts; chunks 1..16 have 15*256 = 3840 shorts.
+        let mut chunks_handles: Vec<Vec<TimerHandle>> = Vec::new();
+        let mut c0 = Vec::new();
+        for i in 0..255u64 {
+            c0.push(w.insert(origin + Duration::from_secs(10), 100 + i));
+        }
+        chunks_handles.push(c0);
+        for c in 1..16usize {
+            let mut ch = Vec::with_capacity(256);
+            for i in 0..256u64 {
+                ch.push(w.insert(origin + Duration::from_secs(10), (c as u64) * 1000 + i));
+            }
+            chunks_handles.push(ch);
+        }
+        assert_eq!(w.slab_capacity(), 4096);
+        assert_slab_invariants(&w);
+
+        // Empty 7 full chunks (chunks 1..8) via remove() -> empty_allocated_chunks == 7 (< 8),
+        // so reclamation must NOT trigger yet.
+        for c in 1..8usize {
+            for &h in &chunks_handles[c] {
+                assert!(w.remove(h).is_some());
+            }
+        }
+        assert_eq!(w.nodes.empty_allocated_chunks, 7);
+        assert_eq!(w.slab_capacity(), 4096);
+        assert_slab_invariants(&w);
+
+        // Keep chunks 8..12 live enough that len*4 > 4096 (len = 2305 > 1024),
+        // then empty chunk 8 -> empty_allocated_chunks == 8, BUT len*4 > capacity -> still NO reclaim!
+        for &h in &chunks_handles[8] {
+            assert!(w.remove(h).is_some());
+        }
+        assert_eq!(w.nodes.empty_allocated_chunks, 8);
+        assert!(w.len() * 4 > w.slab_capacity());
+        assert_eq!(w.slab_capacity(), 4096);
+
+        // Now remove chunks 9..13 via remove() so len <= 1024 (len*4 <= 4096) -> remove() MUST trigger reclaim!
+        for c in 9..13usize {
+            for &h in &chunks_handles[c] {
+                assert!(w.remove(h).is_some());
+            }
+        }
+        assert_slab_invariants(&w);
+        assert!(
+            w.slab_capacity() <= 1024,
+            "remove() path failed to reclaim sparse chunks at boundary: cap={}",
+            w.slab_capacity()
+        );
+        assert_eq!(w.remove(h_pin), Some(1));
+        assert_slab_invariants(&w);
+    }
+
+    #[test]
+    fn wheel_fragmented_reclaim_is_bounded_and_preserves_live_chunks() {
+        let mut w = HierarchicalWheel::new();
+        let origin = Instant::now();
+        // Create 200 chunks, each holding 1 live 72h timer + 255 short timers.
+        let mut live_pins = Vec::with_capacity(200);
+        let mut shorts = Vec::with_capacity(200 * 255);
+        for c in 0..200u64 {
+            live_pins.push((c, w.insert(origin + Duration::from_secs(72 * 3600), c)));
+            for i in 0..255u64 {
+                shorts.push(w.insert(origin + Duration::from_millis(50), 10_000 + c * 256 + i));
+            }
+        }
+        // Plus 16 extra pure-short burst chunks at the tail.
+        let mut burst = Vec::with_capacity(16 * 256);
+        for i in 0..(16 * 256) as u64 {
+            burst.push(w.insert(origin + Duration::from_millis(20), 900_000 + i));
+        }
+        assert_eq!(w.slab_capacity(), 216 * 256);
+        // Drain all shorts -> 200 fragmented chunks (live=1 each) remain, 16 empty tail chunks reclaimed.
+        let mut out = Vec::new();
+        while let Some(due) = w.next_due() {
+            if due > origin + Duration::from_secs(1) {
+                break;
+            }
+            out.clear();
+            w.expire_due(origin + Duration::from_secs(1), 4096, &mut out);
+        }
+        assert_eq!(w.len(), 200);
+        assert_eq!(w.slab_capacity(), 200 * 256);
+        assert_slab_invariants(&w);
+        // Verify all 200 pinned 72h timers are intact.
+        for (expected, h) in live_pins {
+            assert_eq!(w.remove(h), Some(expected));
+        }
+        assert!(w.is_empty());
+        assert!(w.slab_capacity() < 4096);
+        assert_slab_invariants(&w);
+    }
+
+    #[test]
+    fn wheel_randomized_differential_model_with_sparse_reclaim_and_invariants() {
+        use std::collections::HashMap;
+        let mut w = HierarchicalWheel::new();
+        let origin = Instant::now();
+        let mut now_ms = 0u64;
+        let mut model: HashMap<TimerHandle, (Instant, u64)> = HashMap::new();
+        let mut live_handles: Vec<TimerHandle> = Vec::new();
+        let mut stale_handles: Vec<TimerHandle> = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_rand = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Pin 3 long-horizon timers so the wheel stays non-empty across burst/drain waves.
+        for i in 0..3u64 {
+            let at = origin + Duration::from_secs(72 * 3600 + i);
+            let h = w.insert(at, u64::MAX - i);
+            model.insert(h, (at, u64::MAX - i));
+        }
+
+        let mut next_payload = 1u64;
+        for step in 0..25_000usize {
+            let r = next_rand() % 100;
+            if r < 45 || (step % 4000 < 1200 && r < 85) {
+                // Burst inserts across short + medium + long horizons.
+                let delay_ms = match next_rand() % 20 {
+                    0 => 24 * 3600 * 1000 + (next_rand() % 10_000),
+                    1 => 6 * 3600 * 1000 + (next_rand() % 10_000),
+                    _ => next_rand() % 2_000,
+                };
+                let at = origin + Duration::from_millis(now_ms + delay_ms);
+                let val = next_payload;
+                next_payload += 1;
+                let h = w.insert(at, val);
+                assert!(model.insert(h, (at, val)).is_none(), "duplicate live TimerHandle");
+                live_handles.push(h);
+            } else if r < 75 && !live_handles.is_empty() {
+                // Random cancel.
+                let idx = (next_rand() as usize) % live_handles.len();
+                let h = live_handles.swap_remove(idx);
+                let expected = model.remove(&h).map(|(_, v)| v);
+                assert_eq!(w.remove(h), expected);
+                if stale_handles.len() < 2048 {
+                    stale_handles.push(h);
+                }
+            } else if r < 85 && !stale_handles.is_empty() {
+                // Stale handle cancel must ALWAYS return None.
+                let idx = (next_rand() as usize) % stale_handles.len();
+                let h = stale_handles[idx];
+                assert_eq!(w.remove(h), None, "stale handle matched a live slot!");
+            } else {
+                // Advance time and expire a batch.
+                now_ms += 1 + (next_rand() % 400);
+                let deadline = origin + Duration::from_millis(now_ms);
+                let mut out = Vec::new();
+                let fired = w.expire_due(deadline, 512, &mut out);
+                assert_eq!(fired, out.len());
+                // Remove fired payloads from model and verify each was actually due.
+                let mut by_val: HashMap<u64, TimerHandle> = HashMap::new();
+                for (&h, &(at, v)) in &model {
+                    if at <= deadline {
+                        by_val.insert(v, h);
+                    }
+                }
+                for v in out {
+                    let h = by_val.remove(&v).expect("wheel fired unexpected or early timer");
+                    let (at, _) = model.remove(&h).unwrap();
+                    assert!(at <= deadline);
+                    if stale_handles.len() < 2048 {
+                        stale_handles.push(h);
+                    }
+                }
+            }
+            assert_eq!(w.len(), model.len());
+            if step % 500 == 0 {
+                assert_slab_invariants(&w);
+                let expected_min = model.values().map(|&(at, _)| at).min();
+                assert_eq!(w.next_due(), expected_min);
+            }
+        }
+        assert_slab_invariants(&w);
+        // Drain all remaining timers and confirm exact match with model.
+        let mut out = Vec::new();
+        let far = origin + Duration::from_secs(100 * 3600);
+        while !w.is_empty() {
+            w.expire_due(far, 1024, &mut out);
+        }
+        assert_eq!(out.len(), model.len());
+        assert!(w.slab_capacity() < 4096);
+        assert_slab_invariants(&w);
     }
 }
