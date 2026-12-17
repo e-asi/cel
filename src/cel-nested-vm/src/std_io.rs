@@ -803,7 +803,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     let id=next;let Some(after)=next.checked_add(1)else{job.effect.cancel_wait();continue;};next=after;
     let callee=job.effect.request().callee.clone();let arguments=job.effect.take_arguments();
     let deadline=job.deadline;let cancel=Arc::new(AtomicBool::new(false));let signal=Arc::clone(&cancel);
-    let state=Arc::clone(&shared);let completed=sender.clone();let permit=job.permit.clone();
+    let state=Arc::clone(&shared);let shard_waker=shared.shards[shard_idx].waker.clone();let completed=sender.clone();let permit=job.permit.clone();
     let selected=if callee==builtins::DNS_RESOLVE{
      if dns.is_none(){
       match EffectExecutor::unbounded(shared.config.file_workers){
@@ -830,7 +830,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
       (builtins::FILE_OPEN | builtins::STORE_OPEN, Ok(Value::U64(id))) => Some(filesystem::UnpublishedFile::new(state.clone(), *id, callee==builtins::STORE_OPEN)),
       _ => None,
      };
-     let _=completed.send(BlockingDone{opened,id,result,_permit:permit});let _=state.waker.wake();
+     let _=completed.send(BlockingDone{opened,id,result,_permit:permit});let _=shard_waker.wake();
     });
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
    }
@@ -1292,5 +1292,75 @@ mod tcp_partial_write_tests {
   ).unwrap();
   assert_eq!(explicit.handle.shared.config.file_workers, 5);
   drop(explicit);
+ }
+
+ #[test]
+ fn blocking_effect_wakes_owning_shard_without_poll_timeout() {
+  use cel_code_lifetime::CodeImage;
+  use crate::local_actor::Catalog;
+  use crate::owned_async::Options as FrameOptions;
+  use crate::scheduled_actor::{Config as ServiceConfig, Service};
+  use cel_runtime::Vm;
+
+  let dir = std::env::temp_dir().join(format!("cel_std_io_waker_test_{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+
+  let source = r#"
+actor FsProbe {
+    state {}
+    async on RoundTrip(path: String, payload: Binary) -> Result<u64, String> {
+        _ = (await std::fs::write(clone(path), clone(payload)))?;
+        data = (await std::fs::read(path, 4096))?;
+        return Ok(len(data));
+    }
+}
+"#;
+  let parsed = celc_parser::parse(source).unwrap();
+  let prepared = celc_actor::local_actor::prepare(&parsed).unwrap();
+  let image = Arc::new(CodeImage::new(1, [11; 32], 1, ()));
+  let catalog = Arc::new(Catalog::compile(&prepared, Arc::clone(&image)).unwrap());
+
+  // workers=4 creates 2 std_io shards; round-robin blocking ops hit both shard 0 and shard 1.
+  let mut vm = Vm::new(4, 256).unwrap();
+  let io_cfg = Config { root: dir.clone(), file_workers: 4, ..Config::default() };
+  let service = Service::attach_local(
+   &vm,
+   ServiceConfig { max_actors: 16, frame: FrameOptions::default(), ..Default::default() },
+   Arc::clone(&catalog),
+   0,
+   Some(io_cfg),
+  ).unwrap();
+
+  let plan = catalog.plans()["FsProbe"].clone();
+  let h = plan.contract().handlers.iter().find(|h| h.name == "RoundTrip").unwrap();
+  let actor = service.spawn(plan.clone(), Arc::clone(&image), 0).unwrap();
+  let payload = vec![0x42u8; 256];
+
+  // Warmup both shards (2 roundtrips = 4 blocking ops).
+  for _ in 0..2 {
+   let call = actor.try_call(h.id, vec![Value::Text("probe.bin".into()), Value::bytes(payload.clone())]).unwrap();
+   let _ = call.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+  }
+
+  let mut samples_us = Vec::with_capacity(12);
+  for _ in 0..12 {
+   let t0 = Instant::now();
+   let call = actor.try_call(h.id, vec![Value::Text("probe.bin".into()), Value::bytes(payload.clone())]).unwrap();
+   let _ = call.receiver().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+   samples_us.push(t0.elapsed().as_micros() as u64);
+  }
+  samples_us.sort_unstable();
+  let p50_us = samples_us[samples_us.len() / 2];
+
+  drop(service);
+  let _ = vm.shutdown();
+  let _ = std::fs::remove_dir_all(&dir);
+
+  // Before fixing shard_waker, every op on shard 1 waited ~10ms for sockets.poll timeout.
+  assert!(
+   p50_us < 5_000,
+   "blocking effect p50 latency too high ({p50_us} us, samples={samples_us:?}); shard waker regression?"
+  );
  }
 }
