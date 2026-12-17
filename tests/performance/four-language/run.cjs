@@ -9,14 +9,20 @@ const { Worker } = require('node:worker_threads');
 const { micro, processCases, fileFixture, echoPayload, mix } = require('./workloads.cjs');
 
 const root = path.resolve(__dirname, '../../..');
-const languages = ['rust', 'erlang', 'cel', 'cpp'];
+const baseLanguages = ['rust', 'erlang', 'cel', 'cpp'];
 const ex = name => name + (process.platform === 'win32' ? '.exe' : '');
 const cpp = process.env.CXX || 'clang++';
+const goExe = process.env.GO || 'go';
+function hasGo() {
+    const probe = spawnSync(goExe, ['version'], { encoding: 'utf8', windowsHide: true });
+    return !probe.error && probe.status === 0;
+}
 
-function run(executable, args, cwd = root, timeout = 180_000) {
+function run(executable, args, cwd = root, timeout = 180_000, extraEnv = null) {
     const start = process.hrtime.bigint();
     const child = spawnSync(executable, args.map(String), {
         cwd, encoding: 'utf8', windowsHide: true, timeout, maxBuffer: 32 * 1024 * 1024,
+        env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
     });
     const ns = Number(process.hrtime.bigint() - start);
     if (child.error || child.status !== 0) {
@@ -26,12 +32,14 @@ function run(executable, args, cwd = root, timeout = 180_000) {
 }
 
 function options(args) {
-    const config = { quick: false, withNative: false, cases: [], groups: [] };
+    const config = { quick: false, withNative: false, requireGo: false, noGo: false, cases: [], groups: [] };
     while (args.length) {
         const flag = args.shift();
         if (flag === '--quick') config.quick = true;
         else if (flag === '--list') config.list = true;
         else if (flag === '--with-native') config.withNative = true;
+        else if (flag === '--require-go') config.requireGo = true;
+        else if (flag === '--no-go') config.noGo = true;
         else if (flag === '--baseline') {
             const value = args.shift();
             if (!value || value.startsWith('--')) throw new Error('--baseline needs a directory');
@@ -83,8 +91,8 @@ function valueRuntimeLibrary() {
     return library;
 }
 
-function build(output, needsMicro, withNative) {
-    console.log('Building Rust, Erlang, cel and C++ workers');
+function build(output, needsMicro, withNative, withGo) {
+    console.log(withGo ? 'Building Rust, Erlang, cel, C++ and Go workers' : 'Building Rust, Erlang, cel and C++ workers');
     const cargo = run('cargo', ['build', '--release', '--locked', '-p', 'cel', '--message-format=json'], root, 600_000);
     const messages = cargo.stdout.split(/\r?\n/).filter(Boolean).map(JSON.parse);
     const artifacts = messages.filter(x => x.reason === 'compiler-artifact');
@@ -121,6 +129,11 @@ function build(output, needsMicro, withNative) {
     run(cpp, [...cppFlags, '-o', native]);
     run('erlc', ['-o', output, path.join(__dirname, 'four_bench.erl')]);
     const workers = { rust, cel, cpp: native, cli };
+    if (withGo) {
+        const goBin = path.join(output, ex('go-worker'));
+        run(goExe, ['build', '-o', goBin, path.join(__dirname, 'worker.go')]);
+        workers.go = goBin;
+    }
     if (needsMicro && withNative) {
         throw new Error('LLVM AOT benchmark backend has been retired; run four-language without --with-native');
     }
@@ -132,10 +145,13 @@ function invoke(language, args, workers, output, cwd, concurrent = false, timeou
         const schedulers = concurrent ? '4:4' : '1:1';
         return run('erl', ['-noshell', '+S', schedulers, '-pa', output, '-s', 'four_bench', 'main', '-extra', ...args], cwd, timeout);
     }
+    if (language === 'go') {
+        return run(workers.go, args, cwd, timeout, { GOMAXPROCS: concurrent ? '4' : '1' });
+    }
     return run(workers[language], args, cwd, timeout);
 }
 
-function ordered(offset, backends = languages) {
+function ordered(offset, backends = baseLanguages) {
     return backends.map((_, i) => backends[(i + offset) % backends.length]);
 }
 
@@ -181,13 +197,13 @@ function summarize(rows) {
     });
 }
 
-function pivot(summary, withNative) {
+function pivot(summary, withNative, withGo = false) {
     const byWorkload = new Map();
     for (const row of summary) {
         const key = `${row.case}/${row.size}`;
         if (!byWorkload.has(key)) {
             const { profile, case: name, size, unit } = row;
-            const comparison = { profile, case: name, size, unit, rust_us: null, erlang_us: null, cel_us: null, cpp_us: null, cel_backend: null, cel_metered: null };
+            const comparison = { profile, case: name, size, unit, rust_us: null, erlang_us: null, cel_us: null, cpp_us: null, ...(withGo ? { go_us: null } : {}), cel_backend: null, cel_metered: null };
             if (withNative) comparison.cel_native_us = null;
             byWorkload.set(key, comparison);
         }
@@ -210,13 +226,13 @@ function readCsv(file) {
     });
 }
 
-function compareBaseline(before, after) {
+function compareBaseline(before, after, activeLanguages) {
     const key = row => `${row.case}/${row.size}`;
     const index = new Map(before.map(row => [key(row), row]));
     return after.map(row => {
         const previous = index.get(key(row));
         const compared = { ...row };
-        for (const language of [...languages, 'cel_native']) {
+        for (const language of [...activeLanguages, 'cel_native']) {
             const column = `${language}_us`;
             const past = Number(previous?.[column]);
             const current = Number(row[column]);
@@ -242,7 +258,10 @@ function main() {
     const processes = processCases.filter(selected);
     fs.mkdirSync(path.dirname(config.output), { recursive: true });
     fs.mkdirSync(config.output);
-    const workers = build(config.output, kernels.length !== 0, config.withNative && kernels.some(w => w.native !== false));
+    const goAvailable = !config.noGo && hasGo();
+    if (config.requireGo && !goAvailable) throw new Error('Go toolchain not found (--require-go)');
+    const activeLanguages = goAvailable ? [...baseLanguages, 'go'] : [...baseLanguages];
+    const workers = build(config.output, kernels.length !== 0, config.withNative && kernels.some(w => w.native !== false), goAvailable);
     const rows = [];
     let offset = 0;
     function add(profile, workload, size, language, sample, invocations, elapsed, digest, fuel = null, peak = null, backend = null, metered = null) {
@@ -253,7 +272,7 @@ function main() {
     }
 
     for (const workload of kernels) {
-        const kernelBackends = workers.cel_native && workload.native !== false ? [...languages, 'cel_native'] : languages;
+        const kernelBackends = workers.cel_native && workload.native !== false ? [...activeLanguages, 'cel_native'] : activeLanguages;
         for (const size of config.quick ? workload.sizes.slice(0, 1) : workload.sizes) {
             if (workload.powerOfTwo && (size & (size - 1)) !== 0)
                 throw new Error(`${workload.name} requires power-of-two sizes, got ${size}`);
@@ -295,7 +314,7 @@ function main() {
             const files = workload.name === 'file_pipeline';
             const network = workload.name === 'tcp_echo';
             for (let sample = 0; sample < config.warmup + config.samples; sample++) {
-                for (const language of ordered(offset++)) {
+                for (const language of ordered(offset++, activeLanguages)) {
                     if (files && fs.existsSync(outputFile)) fs.unlinkSync(outputFile);
                     let result, digest, fuel = null, peak = null;
                     if (language === 'cel') {
@@ -322,7 +341,7 @@ function main() {
                     add('process', workload, workload.size, language, sample, 1, result.ns, digest, fuel, peak);
                 }
             }
-            console.log(`Verified ${workload.name} in all four languages`);
+            console.log(`Verified ${workload.name} in all ${activeLanguages.length} languages`);
         }
     } finally {
         echo?.worker.terminate();
@@ -331,17 +350,17 @@ function main() {
     csv(path.join(config.output, 'samples.csv'), rows);
     const summary = summarize(rows);
     csv(path.join(config.output, 'summary.csv'), summary);
-    const comparison = pivot(summary, Boolean(workers.cel_native));
+    const comparison = pivot(summary, Boolean(workers.cel_native), goAvailable);
     csv(path.join(config.output, 'comparison.csv'), comparison);
     if (config.baseline) {
         const file = path.join(config.baseline, 'comparison.csv');
         if (!fs.existsSync(file)) throw new Error(`baseline comparison not found: ${file}`);
-        const delta = compareBaseline(readCsv(file), comparison);
+        const delta = compareBaseline(readCsv(file), comparison, activeLanguages);
         csv(path.join(config.output, 'comparison-delta.csv'), delta);
-        const moved = delta.filter(row => [...languages, 'cel_native']
+        const moved = delta.filter(row => [...activeLanguages, 'cel_native']
             .some(language => Math.abs(row[`${language}_pct`] ?? 0) >= 5));
         for (const row of moved) {
-            const parts = [...languages, 'cel_native']
+            const parts = [...activeLanguages, 'cel_native']
                 .filter(language => Math.abs(row[`${language}_pct`] ?? 0) >= 5)
                 .map(language => `${language} ${row[`${language}_pct`] > 0 ? '+' : ''}${row[`${language}_pct`]}%`);
             console.log(`  ${row.case}/${row.size}: ${parts.join(', ')}`);
@@ -349,7 +368,7 @@ function main() {
         console.log(`Compared ${delta.length} rows against ${config.baseline} (${moved.length} moved >=5%)`);
     }
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|hrl|inc|rs)$/.test(name));
+    const sources = fs.readdirSync(__dirname).filter(name => /\.(cer|cjs|cpp|erl|go|hrl|inc|rs)$/.test(name));
     const { nativeValueRuntime, ...executables } = workers;
     const metadata = {
         timestamp_utc: new Date().toISOString(), host: { os: os.version(), arch: os.arch(), cpu: os.cpus()[0]?.model, logical_cpus: os.cpus().length },
@@ -357,6 +376,7 @@ function main() {
             node: process.version, rust: run('rustc', ['--version']).stdout,
             cxx: run(cpp, ['--version']).stdout.split(/\r?\n/)[0],
             erlang: run('erl', ['-noshell', '+S', '1:1', '-eval', 'io:format("OTP ~s / ERTS ~s / ~p~n", [erlang:system_info(otp_release),erlang:system_info(version),erlang:system_info(emu_flavor)]),halt().']).stdout,
+            ...(goAvailable ? { go: run(goExe, ['version']).stdout } : {}),
         },
         source_sha256: Object.fromEntries(sources.map(name => [name, sha(fs.readFileSync(path.join(__dirname, name)))])),
         executable_sha256: Object.fromEntries(Object.entries(executables).filter(([, file]) => fs.existsSync(file)).map(([name, file]) => [name, sha(fs.readFileSync(file))])),

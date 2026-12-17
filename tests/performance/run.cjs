@@ -252,6 +252,14 @@ function scale() {
     const args = ['--workers', workers, ...(quick ? ['--quick'] : [])];
     const out = run('scale-bench', example('scale_bench'), args);
     fs.copyFileSync(out, stamp('scale.jsonl'));
+    const goExe = process.env.GO || 'go';
+    const goProbe = spawnSync(goExe, ['version'], { stdio: 'ignore', windowsHide: true });
+    if (!goProbe.error && goProbe.status === 0) {
+        const goBin = stamp('scale_bench_go' + suffix);
+        run('scale-go-build', goExe, ['build', '-o', goBin, script('scale/scale_bench.go')]);
+        const goOut = run('scale-bench-go', goBin, args);
+        fs.copyFileSync(goOut, stamp('scale-go.jsonl'));
+    }
 }
 
 function extended() {
