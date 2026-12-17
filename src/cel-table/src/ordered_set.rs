@@ -1544,4 +1544,46 @@ mod tests {
             .collect();
         assert_eq!(streamed_prefix, expected_pairs);
     }
+
+    #[test]
+    fn ordered_set_multi_slot_walk_cache_interleaved_tables_and_writes() {
+        let tables: Vec<OrderedSetTable> = (0..4)
+            .map(|_| OrderedSetTable::new(1024, 1024 * 1024))
+            .collect();
+        for (ti, tbl) in tables.iter().enumerate() {
+            for i in 0..40u64 {
+                let k = (i * 2 + ti as u64 * 1000).to_be_bytes();
+                let v = (i + 1).to_be_bytes();
+                tbl.put_bytes(std::borrow::Cow::Borrowed(&k), &v, Condition::Absent).unwrap();
+            }
+        }
+        // Interleave next() walks across all 4 tables (exercising 4-slot WalkCacheSet),
+        // and mutate table 1 mid-walk to verify generation invalidation.
+        let mut cursors: Vec<Option<Vec<u8>>> = vec![None; 4];
+        let mut counts = [0usize; 4];
+        for step in 0..45 {
+            if step == 10 {
+                // Insert a new key in table 1 between step 10 and 11.
+                let k = (1000 + 21u64).to_be_bytes();
+                tables[1].put_bytes(std::borrow::Cow::Borrowed(&k), &999u64.to_be_bytes(), Condition::Absent).unwrap();
+            }
+            for ti in 0..4 {
+                let next_k = match &cursors[ti] {
+                    None => tables[ti].first().map(|(k, _)| k.to_vec()),
+                    Some(cur) => tables[ti].next(cur).map(|(k, _)| k.to_vec()),
+                };
+                if let Some(k) = next_k {
+                    if let Some(prev) = &cursors[ti] {
+                        assert!(k > *prev, "table {ti} walked out of order");
+                    }
+                    cursors[ti] = Some(k);
+                    counts[ti] += 1;
+                }
+            }
+        }
+        assert_eq!(counts[0], 40);
+        assert_eq!(counts[1], 41, "mid-walk insert must be observed after cache invalidation");
+        assert_eq!(counts[2], 40);
+        assert_eq!(counts[3], 40);
+    }
 }

@@ -1,0 +1,522 @@
+//! Scalability regression benchmark suite (`--suite scale`).
+//!
+//! Covers key scale-degradation fixes from the 2026-12-16/17 audit:
+//!   1. `actor_directory_cumulative_spawn` — cumulative spawns across waves past legacy cap
+//!   2. `actor_mass_exit_reap`             — bulk actor stop + reap throughput
+//!   3. `actor_idle_reclaim_rss`           — burst traffic + paged `reclaim_idle_caches`
+//!   4. `container_ordered_map_cow_slope`  — shared `OrderedMap` new-key delta slope T(2N)/T(N)
+//!   5. `table_cache_byte_eviction`        — `CacheTable` concurrent large-value byte eviction
+//!   6. `table_ordered_set_4slot_walk`     — `OrderedSetTable` 4-table interleaved `WalkCacheSet`
+//!   7. `table_duplicate_bag_hot_delete`   — `BagTable` (`DuplicateBag`) hot-key indexed `delete_object`
+//!   8. `regex_sharded_lru_concurrency`    — 16-shard regex LRU with >512 concurrent patterns
+//!
+//! Emits one JSONL record per scenario to stdout.
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::Instant,
+};
+
+use cel_code_lifetime::CodeImage;
+use cel_nested_vm::{
+    async_actor::Plan,
+    scheduled_actor::{Config, Service},
+};
+use cel_runtime::Vm;
+use cel_table::{
+    bag::BagTable,
+    cache::CacheTable,
+    ordered_set::OrderedSetTable,
+    snapshots::Condition,
+};
+use celc_mir::{
+    codecs,
+    ordered_map::OrderedMap,
+    sum_layout::Value,
+};
+use celc_parser::value_builtins::ValueBuiltin;
+
+fn read_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
+            let mut it = s.split_whitespace();
+            let _size = it.next();
+            if let Some(res) = it.next() {
+                if let Ok(pages) = res.parse::<u64>() {
+                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    if page_size > 0 {
+                        return pages.saturating_mul(page_size as u64);
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn percentile_ns(sorted: &[u64], num: usize, den: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (sorted.len().saturating_sub(1) * num) / den;
+    sorted[idx]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_jsonl(
+    scenario: &str,
+    workers: usize,
+    ops: u64,
+    elapsed_ms: f64,
+    p50_ns: u64,
+    p99_ns: u64,
+    rss_bytes: u64,
+    slope_ratio: Option<f64>,
+    rss_reclaim_ratio: Option<f64>,
+) {
+    let mops = if elapsed_ms > 0.0 {
+        (ops as f64) / (elapsed_ms * 1_000.0)
+    } else {
+        0.0
+    };
+    let slope_str = slope_ratio
+        .map(|v| format!("{v:.4}"))
+        .unwrap_or_else(|| "null".to_string());
+    let reclaim_str = rss_reclaim_ratio
+        .map(|v| format!("{v:.4}"))
+        .unwrap_or_else(|| "null".to_string());
+    println!(
+        "{{\"scenario\":\"{scenario}\",\"backend\":\"cel\",\"workers\":{workers},\"ops\":{ops},\"elapsed_ms\":{elapsed_ms:.3},\"p50_ns\":{p50_ns},\"p99_ns\":{p99_ns},\"mops\":{mops:.4},\"rss_bytes\":{rss_bytes},\"working_set_bytes\":{rss_bytes},\"slope_ratio\":{slope_str},\"rss_reclaim_ratio\":{reclaim_str}}}"
+    );
+}
+
+fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
+    let waves: usize = if quick { 6 } else { 30 };
+    let per_wave: usize = if quick { 5_000 } else { 10_000 };
+    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64)->u64{state.v=x;return state.v;}}").unwrap();
+    let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+
+    let vm = Vm::new(workers, 4096).unwrap();
+    let service = Service::attach(
+        &vm,
+        Config {
+            max_actors: per_wave * 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut wave_ns = Vec::with_capacity(waves);
+    let total_start = Instant::now();
+    for _ in 0..waves {
+        let w_start = Instant::now();
+        let mut ids = Vec::with_capacity(per_wave);
+        for _ in 0..per_wave {
+            let a = service.spawn(plan.clone(), image.clone(), 0).unwrap();
+            ids.push(a.id());
+        }
+        for id in ids {
+            service.stop(id);
+        }
+        service.maintain();
+        wave_ns.push(w_start.elapsed().as_nanos() as u64);
+    }
+    let elapsed_ms = total_start.elapsed().as_secs_f64() * 1e3;
+    let first = *wave_ns.first().unwrap_or(&1) as f64;
+    let last = *wave_ns.last().unwrap_or(&1) as f64;
+    let slope = last / first.max(1.0);
+    let mut per_op_ns: Vec<u64> = wave_ns.iter().map(|&ns| ns / per_wave as u64).collect();
+    per_op_ns.sort_unstable();
+    let rss = read_rss_bytes();
+    service.shutdown();
+    drop(vm);
+
+    emit_jsonl(
+        "actor_directory_cumulative_spawn",
+        workers,
+        (waves * per_wave) as u64,
+        elapsed_ms,
+        percentile_ns(&per_op_ns, 50, 100),
+        percentile_ns(&per_op_ns, 99, 100),
+        rss,
+        Some(slope),
+        None,
+    );
+}
+
+fn bench_actor_mass_exit_reap(quick: bool, workers: usize) {
+    let count: usize = if quick { 4_000 } else { 20_000 };
+    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
+    let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [2; 32], 1, ()));
+
+    let vm = Vm::new(workers, 4096).unwrap();
+    let service = Service::attach(
+        &vm,
+        Config {
+            max_actors: count + 64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        ids.push(service.spawn(plan.clone(), image.clone(), 0).unwrap().id());
+    }
+
+    let mut samples = Vec::with_capacity(count / 64 + 1);
+    let start = Instant::now();
+    for chunk in ids.chunks(64) {
+        let c_start = Instant::now();
+        for &id in chunk {
+            service.stop(id);
+        }
+        samples.push(c_start.elapsed().as_nanos() as u64 / chunk.len() as u64);
+    }
+    service.maintain();
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+    samples.sort_unstable();
+    let rss = read_rss_bytes();
+    service.shutdown();
+    drop(vm);
+
+    emit_jsonl(
+        "actor_mass_exit_reap",
+        workers,
+        count as u64,
+        elapsed_ms,
+        percentile_ns(&samples, 50, 100),
+        percentile_ns(&samples, 99, 100),
+        rss,
+        None,
+        None,
+    );
+}
+
+fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
+    let count: usize = if quick { 1_000 } else { 8_000 };
+    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64)->u64{state.v=x;return state.v;}}").unwrap();
+    let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [3; 32], 1, ()));
+
+    let vm = Vm::new(workers, 4096).unwrap();
+    let service = Service::attach(
+        &vm,
+        Config {
+            max_actors: count + 64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut actors = Vec::with_capacity(count);
+    for _ in 0..count {
+        actors.push(service.spawn(plan.clone(), image.clone(), 0).unwrap());
+    }
+    let rss_before = read_rss_bytes().max(1);
+    let start = Instant::now();
+    let mut cursor = None;
+    let mut page_ns = Vec::new();
+    let mut sweeps = 0u64;
+    loop {
+        let p_start = Instant::now();
+        let next = service.reclaim_idle_caches(cursor, 64);
+        page_ns.push(p_start.elapsed().as_nanos() as u64);
+        sweeps += 1;
+        match next {
+            Some(id) => cursor = Some(id),
+            None => break,
+        }
+        if sweeps as usize > count / 32 + 4 {
+            break;
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+    let rss_after = read_rss_bytes();
+    let reclaim_ratio = if rss_before > 0 && rss_before >= rss_after {
+        (rss_before - rss_after) as f64 / rss_before as f64
+    } else {
+        0.0
+    };
+    page_ns.sort_unstable();
+    drop(actors);
+    service.shutdown();
+    drop(vm);
+
+    emit_jsonl(
+        "actor_idle_reclaim_rss",
+        workers,
+        count as u64,
+        elapsed_ms,
+        percentile_ns(&page_ns, 50, 100),
+        percentile_ns(&page_ns, 99, 100),
+        rss_after,
+        None,
+        Some(reclaim_ratio),
+    );
+}
+
+fn bench_container_ordered_map_cow_slope(quick: bool) {
+    let sizes: &[usize] = if quick {
+        &[2_048, 4_096, 8_192]
+    } else {
+        &[2_048, 4_096, 8_192, 16_384]
+    };
+    let inserts_per_size: usize = 32;
+    let mut per_size_ns = Vec::with_capacity(sizes.len());
+    let mut all_samples = Vec::new();
+    let total_start = Instant::now();
+
+    for &n in sizes {
+        let mut base = OrderedMap::default();
+        for i in 0..n {
+            base.put(Value::U64(i as u64), Value::U64((i * 3) as u64));
+        }
+        // Keep `base` alive so `cloned` is shared (refcount == 2) and must use O(1) delta COW.
+        let mut cloned = base.clone();
+        let mut size_samples = Vec::with_capacity(inserts_per_size);
+        for j in 0..inserts_per_size {
+            let op_start = Instant::now();
+            cloned.put(Value::U64((n + j) as u64), Value::U64(j as u64));
+            let dt = op_start.elapsed().as_nanos() as u64;
+            size_samples.push(dt);
+            all_samples.push(dt);
+        }
+        size_samples.sort_unstable();
+        per_size_ns.push(percentile_ns(&size_samples, 50, 100));
+        assert_eq!(base.len(), n);
+        assert_eq!(cloned.len(), n + inserts_per_size);
+    }
+
+    let elapsed_ms = total_start.elapsed().as_secs_f64() * 1e3;
+    let first = *per_size_ns.first().unwrap_or(&1) as f64;
+    let last = *per_size_ns.last().unwrap_or(&1) as f64;
+    let slope = last / first.max(1.0);
+    all_samples.sort_unstable();
+
+    emit_jsonl(
+        "container_ordered_map_cow_slope",
+        1,
+        (sizes.len() * inserts_per_size) as u64,
+        elapsed_ms,
+        percentile_ns(&all_samples, 50, 100),
+        percentile_ns(&all_samples, 99, 100),
+        read_rss_bytes(),
+        Some(slope),
+        None,
+    );
+}
+
+fn bench_table_scale_ext(quick: bool, workers: usize) {
+    // 1) CacheTable concurrent byte-scaled eviction with large values
+    {
+        let ops_per_thread: usize = if quick { 2_000 } else { 10_000 };
+        let cache = Arc::new(CacheTable::new(16, 4096, 256 * 1024));
+        let start = Instant::now();
+        let mut latencies: Vec<u64> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    scope.spawn(move || {
+                        let mut local = Vec::with_capacity(ops_per_thread / 16);
+                        let small = [0x11u8; 64];
+                        let large = [0x22u8; 4096];
+                        for i in 0..ops_per_thread {
+                            let k = ((t as u64) << 32) | (i as u64);
+                            let val: &[u8] = if i % 16 == 0 { &large } else { &small };
+                            let t0 = Instant::now();
+                            let _ = cache.put(&k.to_be_bytes(), val);
+                            if i % 16 == 0 {
+                                local.push(t0.elapsed().as_nanos() as u64);
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+        latencies.sort_unstable();
+        emit_jsonl(
+            "table_cache_byte_eviction",
+            workers,
+            (workers * ops_per_thread) as u64,
+            elapsed_ms,
+            percentile_ns(&latencies, 50, 100),
+            percentile_ns(&latencies, 99, 100),
+            read_rss_bytes(),
+            None,
+            None,
+        );
+    }
+
+    // 2) OrderedSetTable 4-table interleaved walks (4-slot WalkCacheSet)
+    {
+        let rows_per_table: u64 = if quick { 1_000 } else { 4_000 };
+        let tables: Arc<Vec<OrderedSetTable>> = Arc::new(
+            (0..4)
+                .map(|ti| {
+                    let tbl = OrderedSetTable::new(rows_per_table as usize * 2, 16 * 1024 * 1024);
+                    for i in 0..rows_per_table {
+                        let k = (ti as u64 * 100_000 + i).to_be_bytes();
+                        tbl.put_bytes(Cow::Borrowed(&k), &k, Condition::Absent).unwrap();
+                    }
+                    tbl
+                })
+                .collect(),
+        );
+        let start = Instant::now();
+        let mut latencies: Vec<u64> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let tables = Arc::clone(&tables);
+                    scope.spawn(move || {
+                        let mut cursors: Vec<Option<Vec<u8>>> = vec![None; 4];
+                        let mut local = Vec::with_capacity(rows_per_table as usize);
+                        for step in 0..rows_per_table {
+                            let t0 = Instant::now();
+                            for ti in 0..4 {
+                                let next_k = match &cursors[ti] {
+                                    None => tables[ti].first().map(|(k, _)| k.to_vec()),
+                                    Some(cur) => tables[ti].next(cur).map(|(k, _)| k.to_vec()),
+                                };
+                                cursors[ti] = next_k;
+                            }
+                            if step % 8 == 0 {
+                                local.push(t0.elapsed().as_nanos() as u64 / 4);
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+        latencies.sort_unstable();
+        emit_jsonl(
+            "table_ordered_set_4slot_walk",
+            workers,
+            (workers as u64) * rows_per_table * 4,
+            elapsed_ms,
+            percentile_ns(&latencies, 50, 100),
+            percentile_ns(&latencies, 99, 100),
+            read_rss_bytes(),
+            None,
+            None,
+        );
+    }
+
+    // 3) DuplicateBag hot-key indexed delete_object
+    {
+        let n_items: u32 = if quick { 4_000 } else { 20_000 };
+        let bag = BagTable::new_duplicate_bag(8, (n_items as usize) + 64, 32 * 1024 * 1024);
+        for i in 0..n_items {
+            let v = format!("obj-{:05}", i % (n_items / 4));
+            bag.insert_bytes(Cow::Borrowed(b"hot_key"), v.as_bytes()).unwrap();
+        }
+        let distinct = n_items / 4;
+        let mut samples = Vec::with_capacity(distinct as usize);
+        let start = Instant::now();
+        for i in 0..distinct {
+            let v = format!("obj-{i:05}");
+            let t0 = Instant::now();
+            let removed = bag.delete_object(b"hot_key", v.as_bytes());
+            assert_eq!(removed, 4);
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+        samples.sort_unstable();
+        emit_jsonl(
+            "table_duplicate_bag_hot_delete",
+            1,
+            distinct as u64,
+            elapsed_ms,
+            percentile_ns(&samples, 50, 100),
+            percentile_ns(&samples, 99, 100),
+            read_rss_bytes(),
+            None,
+            None,
+        );
+    }
+}
+
+fn bench_regex_sharded_lru_concurrency(quick: bool, workers: usize) {
+    let distinct_patterns: usize = if quick { 640 } else { 1_024 };
+    let rounds: usize = if quick { 2 } else { 8 };
+    let patterns: Arc<Vec<(Value, Value)>> = Arc::new(
+        (0..distinct_patterns)
+            .map(|i| (
+                Value::Text(format!(r"^req_{i}_([0-9]+)$")),
+                Value::Text(format!("req_{i}_12345")),
+            ))
+            .collect(),
+    );
+
+    let start = Instant::now();
+    let mut latencies: Vec<u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|t| {
+                let patterns = Arc::clone(&patterns);
+                scope.spawn(move || {
+                    let mut local = Vec::with_capacity(distinct_patterns * rounds / 8);
+                    for r in 0..rounds {
+                        for i in 0..distinct_patterns {
+                            let idx = (i + t * 97 + r * 13) % distinct_patterns;
+                            let (pat, subj) = &patterns[idx];
+                            let t0 = Instant::now();
+                            let res = codecs::execute_builtin(ValueBuiltin::ReRun, &[subj, pat]).unwrap();
+                            assert!(matches!(res, Value::Ok(_)));
+                            if i % 8 == 0 {
+                                local.push(t0.elapsed().as_nanos() as u64);
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+    latencies.sort_unstable();
+
+    emit_jsonl(
+        "regex_sharded_lru_concurrency",
+        workers,
+        (workers * distinct_patterns * rounds) as u64,
+        elapsed_ms,
+        percentile_ns(&latencies, 50, 100),
+        percentile_ns(&latencies, 99, 100),
+        read_rss_bytes(),
+        None,
+        None,
+    );
+}
+
+fn main() {
+    let mut quick = false;
+    let mut workers = 4usize;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--quick" => quick = true,
+            "--workers" => {
+                if let Some(v) = args.next() {
+                    workers = v.parse().unwrap_or(4).max(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    bench_actor_directory_cumulative_spawn(quick, workers);
+    bench_actor_mass_exit_reap(quick, workers);
+    bench_actor_idle_reclaim_rss(quick, workers);
+    bench_container_ordered_map_cow_slope(quick);
+    bench_table_scale_ext(quick, workers);
+    bench_regex_sharded_lru_concurrency(quick, workers);
+}

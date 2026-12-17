@@ -1129,4 +1129,40 @@ mod tests {
             assert_eq!(got, expected);
         }
     }
+
+    #[test]
+    fn duplicate_bag_index_survives_swap_remove_and_pagination() {
+        let t = BagTable::new_duplicate_bag(4, 10_000, 16 * 1024 * 1024);
+        // Insert 300 entries under one key with duplicates to exercise indexed swap_remove.
+        for i in 0..300u32 {
+            let val = format!("dup-val-{:03}", i % 50);
+            t.insert_bytes(Cow::Borrowed(b"hot"), val.as_bytes()).unwrap();
+        }
+        assert_eq!(t.len(), 300);
+        // Delete every even value (all 6 copies each) via delete_object.
+        for i in (0..50u32).step_by(2) {
+            let val = format!("dup-val-{i:03}");
+            let removed = t.delete_object(b"hot", val.as_bytes());
+            assert_eq!(removed, 6, "expected 6 copies removed for {val}");
+        }
+        assert_eq!(t.len(), 150);
+        // Paginate the remaining 150 entries in pages of 19 and verify exact set + count.
+        let mut seen = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let (next, page) = t.lookup_page(b"hot", cursor, 19, 1024 * 1024).unwrap();
+            if page.is_empty() { break; }
+            seen.extend(page);
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(seen.len(), 150);
+        for item in &seen {
+            let s = std::str::from_utf8(item).unwrap();
+            let idx: u32 = s.strip_prefix("dup-val-").unwrap().parse().unwrap();
+            assert_eq!(idx % 2, 1, "even value {s} survived delete_object");
+        }
+    }
 }

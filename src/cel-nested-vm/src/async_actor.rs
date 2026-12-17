@@ -2342,4 +2342,39 @@ mod cancel_index_tests {
         let total_seqs: usize = idx.by_flag.values().map(VecDeque::len).sum();
         assert_eq!(total_seqs, 16);
     }
+
+    #[test]
+    fn cancel_index_prunes_by_budget_and_mixed_keys_bounded() {
+        let mut idx = CancelIndex::default();
+        let mut queue: VecDeque<Option<(u64, usize, usize)>> = VecDeque::new();
+        let mut head_seq: u64 = 0;
+
+        for i in 0..16usize {
+            let seq = head_seq.wrapping_add(queue.len() as u64);
+            let flag_key = 0x1000 + i * 8;
+            let budget_key = 0x9000 + (i % 4) * 8;
+            idx.by_flag.entry(flag_key).or_default().push_back(seq);
+            idx.by_budget.entry(budget_key).or_default().push_back(seq);
+            queue.push_back(Some((seq, flag_key, budget_key)));
+        }
+
+        for i in 0..50_000usize {
+            let seq = head_seq.wrapping_add(queue.len() as u64);
+            let flag_key = 0x2000 + i * 8;
+            let budget_key = 0xA000 + i * 8;
+            idx.by_flag.entry(flag_key).or_default().push_back(seq);
+            idx.by_budget.entry(budget_key).or_default().push_back(seq);
+            queue.push_back(Some((seq, flag_key, budget_key)));
+
+            let popped_seq = head_seq;
+            head_seq = head_seq.wrapping_add(1);
+            let (_, old_flag, old_budget) = queue.pop_front().unwrap().unwrap();
+            CancelIndex::remove_seq(&mut idx.by_flag, old_flag, popped_seq);
+            CancelIndex::remove_seq(&mut idx.by_budget, old_budget, popped_seq);
+        }
+
+        assert!(idx.by_flag.len() <= 16, "by_flag leaked: {}", idx.by_flag.len());
+        assert!(idx.by_budget.len() <= 16, "by_budget leaked: {}", idx.by_budget.len());
+        assert_eq!(idx.by_budget.values().map(VecDeque::len).sum::<usize>(), 16);
+    }
 }

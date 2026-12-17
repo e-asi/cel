@@ -1070,4 +1070,21 @@ mod tests {
         );
         assert_eq!(c.len(), 1000);
     }
+
+    #[test]
+    fn cache_table_evicts_by_bytes_for_large_value_without_false_byte_limit() {
+        // Fill with 6,000 tiny 16-byte entries (~96 KB total), then insert a 90 KB value
+        // into a 128 KB byte-limited cache. Dynamic eviction budget must evict enough
+        // tiny entries rather than failing prematurely with ByteLimit after 4096 evictions.
+        let c = CacheTable::new(1, 16_384, 128 * 1024);
+        for i in 0..6_000u32 {
+            let k = format!("k{i:05}");
+            let _ = c.put_ex(k.as_bytes(), b"12345678", 0);
+        }
+        let big = vec![0xABu8; 90 * 1024];
+        c.put_ex(b"big-value", &big, 0)
+            .expect("large value should evict small entries instead of hitting false ByteLimit");
+        assert_eq!(c.get(b"big-value").unwrap().as_ref(), big.as_slice());
+        assert!(c.used_bytes() <= 128 * 1024);
+    }
 }

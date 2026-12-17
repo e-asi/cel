@@ -14,7 +14,7 @@ const { values: options } = parseArgs({ options: {
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns, extended };
+const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns, extended, scale };
 if (options.help) {
     console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
@@ -245,6 +245,13 @@ function patterns() {
     run('pattern-matching', process.execPath, [script('pattern-matching/run.cjs'),
         '--worker', example('pattern_dispatch_bench'), '--output', stamp('pattern-matching'),
         ...(quick ? ['--quick'] : [])]);
+}
+
+function scale() {
+    buildExamples('scale-build', ['cel-eval'], ['scale_bench']);
+    const args = ['--workers', workers, ...(quick ? ['--quick'] : [])];
+    const out = run('scale-bench', example('scale_bench'), args);
+    fs.copyFileSync(out, stamp('scale.jsonl'));
 }
 
 function extended() {

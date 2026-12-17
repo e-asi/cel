@@ -178,4 +178,43 @@ mod tests {
         let fresh = trace.subscribe();
         assert!(fresh.page(None, None, 48).unwrap().0.is_empty());
     }
+
+    #[test]
+    fn observer_trace_sharded_concurrent_writers_respect_exact_capacity() {
+        let trace = Arc::new(Trace::default());
+        let sub = trace.subscribe();
+        let threads = 4usize;
+        let per_thread = (CAPACITY / threads) + 32;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let tr = Arc::clone(&trace);
+                scope.spawn(move || {
+                    for i in 0..per_thread {
+                        tr.record((t as u64) + 1, "send", Some((i % 7) as u32));
+                    }
+                });
+            }
+        });
+        let total_written = threads * per_thread;
+        let mut collected = Vec::new();
+        let mut before = None;
+        let mut reported_lost = None;
+        loop {
+            let (page, lost) = sub.page(before, None, 256).unwrap();
+            if reported_lost.is_none() {
+                reported_lost = Some(lost);
+            }
+            if page.is_empty() { break; }
+            before = Some(page.last().unwrap().seq);
+            collected.extend(page);
+        }
+        let lost = reported_lost.unwrap();
+        assert_eq!(
+            collected.len() as u64 + lost,
+            total_written as u64,
+            "retained + lost must equal total_written under sharded non-blocking try_lock"
+        );
+        assert!(collected.len() <= CAPACITY && !collected.is_empty());
+        assert!(collected.windows(2).all(|w| w[0].seq > w[1].seq));
+    }
 }

@@ -204,3 +204,27 @@ pub(super) fn captures(subject: &str, pattern: &str, offset: u64) -> Result<Valu
         }))
     })
 }
+
+#[cfg(test)]
+mod sharded_lru_tests {
+    use super::*;
+
+    #[test]
+    fn regex_sharded_lru_handles_beyond_512_patterns_without_thrash() {
+        // Compile and match 800 distinct patterns concurrently across 4 threads
+        // (exceeding the legacy 512 FIFO single-mutex cap) and verify exact results.
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                scope.spawn(move || {
+                    for i in 0..200usize {
+                        let id = t * 200 + i;
+                        let pat = format!(r"^item_{id}_([0-9]+)$");
+                        let subj = format!("item_{id}_42");
+                        assert!(matches!(run(&subj, &pat).unwrap(), Value::Some(_)));
+                        assert!(matches!(run("item_other_42", &pat).unwrap(), Value::None));
+                    }
+                });
+            }
+        });
+    }
+}

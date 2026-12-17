@@ -70,7 +70,17 @@ jobs:
           set -o pipefail
           cargo test --locked -p cel-mailbox --lib reference_ -- --test-threads=1 |& tee target/actor-perf-smoke/ref-blocks.log
           cargo test --locked -p cel-net --lib linux_stream::tests:: -- --test-threads=1 |& tee target/actor-perf-smoke/epoll-queue.log
-          cargo test --locked -p cel-nested-vm --lib segmented_actor_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
+          cargo test --locked -p cel-nested-vm --lib dynamic_directory_ -- --test-threads=1 |& tee target/actor-perf-smoke/compact-directory.log
+          cargo test --locked -p cel-nested-vm --lib cancel_index_ -- --test-threads=1 |& tee target/actor-perf-smoke/cancel-index.log
+          cargo test --locked -p cel-nested-vm --lib pg_multiset_ -- --test-threads=1 |& tee target/actor-perf-smoke/pg-multiset.log
+          cargo test --locked -p cel-nested-vm --lib sharded_name_registry_ -- --test-threads=1 |& tee target/actor-perf-smoke/name-registry.log
+          cargo test --locked -p cel-nested-vm --lib flat_payload_overflow_ -- --test-threads=1 |& tee target/actor-perf-smoke/flat-msg.log
+          cargo test --locked -p cel-nested-vm --lib observer_trace_sharded_ -- --test-threads=1 |& tee target/actor-perf-smoke/observer-trace.log
+          cargo test --locked -p celc-mir --lib shared_large_map_new_key_put_ -- --test-threads=1 |& tee target/actor-perf-smoke/ordered-map-cow.log
+          cargo test --locked -p celc-mir --lib regex_sharded_lru_ -- --test-threads=1 |& tee target/actor-perf-smoke/regex-lru.log
+          cargo test --locked -p cel-table --lib duplicate_bag_index_survives_ -- --test-threads=1 |& tee target/actor-perf-smoke/duplicate-bag.log
+          cargo test --locked -p cel-table --lib cache_table_evicts_by_bytes_ -- --test-threads=1 |& tee target/actor-perf-smoke/cache-bytes.log
+          cargo test --locked -p cel-table --lib ordered_set_multi_slot_walk_cache_ -- --test-threads=1 |& tee target/actor-perf-smoke/ordered-set-walk.log
           cargo test --locked -p cel-nested-vm --lib worker_register_pool_ -- --test-threads=1 |& tee target/actor-perf-smoke/register-pool.log
           cargo test --locked -p cel-nested-vm --lib actor_exit_events_ -- --test-threads=1 |& tee target/actor-perf-smoke/exit-events.log
           cargo test --locked -p cel-nested-vm --lib scalar_hot_state_ -- --test-threads=1 |& tee target/actor-perf-smoke/hot-state.log
