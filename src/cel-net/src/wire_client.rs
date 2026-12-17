@@ -1,12 +1,13 @@
-//! One Mio-driven TCP client connection for versioned Actor Wire RPC.
-//! No per-call OS thread or blocking Actor mailbox send. Socket completion
-//! is not a durable acknowledgement or a guarantee of effect idempotency.
-use std::collections::VecDeque;
+//! Shared Mio-driven TCP client reactor pool for versioned Actor Wire RPC.
+//! Many WireClient connections share a core-scaled pool of nonblocking poll
+//! threads (no per-client OS thread and no per-call blocking Actor mailbox send).
+//! Socket completion is not a durable acknowledgement or a guarantee of effect idempotency.
+use std::collections::{HashMap,HashSet,VecDeque};
 use std::io::{self,Read,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
-use std::sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender,TrySendError,TryRecvError}};
+use std::sync::{Arc,Mutex,OnceLock,mpsc::{self,Receiver,Sender,SyncSender,TrySendError,TryRecvError}};
 use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
-use std::thread::{self,JoinHandle};
+use std::thread;
 use std::time::{Duration,Instant};
 use mio::{Events,Interest,Poll,Token,Waker};
 use mio::net::TcpStream;
@@ -15,8 +16,7 @@ use crate::wire_frames;
 use crate::wire_calls::{WireCallBook,CallReceipt,CallError};
 use crate::wire_replies::ReplyDecoder;
 
-const SOCKET:Token=Token(0);
-const WAKE:Token=Token(1);
+const WAKE:Token=Token(0);
 const READ_CHUNK:usize=16*1024;
 const IO_BUDGET:usize=256*1024;
 const MAX_COMMAND_PER_TURN:usize=256;
@@ -60,15 +60,98 @@ struct SendCommand{
  offset:usize,
  request_id:Option<u128>,
 }
+
+struct ReactorShard{
+ waker:Arc<Waker>,
+ wake_pending:AtomicBool,
+ control_tx:Mutex<Sender<ControlCmd>>,
+ dirty_clients:Mutex<Vec<u64>>,
+}
+impl ReactorShard{
+ fn wake(&self)->io::Result<()>{
+  if !self.wake_pending.swap(true,Ordering::AcqRel){
+   self.waker.wake()?;
+  }
+  Ok(())
+ }
+ fn mark_dirty(&self,id:u64)->io::Result<()>{
+  {
+   let mut q=self.dirty_clients.lock().unwrap_or_else(|e|e.into_inner());
+   q.push(id);
+  }
+  self.wake()
+ }
+}
+
+enum ControlCmd{
+ Add(u64,Box<ClientConn>),
+ Remove(u64,SyncSender<()>),
+}
+
+struct WireClientPool{
+ shards:Vec<Arc<ReactorShard>>,
+ next_id:AtomicU64,
+}
+impl WireClientPool{
+ fn global()->io::Result<&'static Self>{
+  static POOL:OnceLock<Result<WireClientPool,String>>=OnceLock::new();
+  let res=POOL.get_or_init(||{
+   let count=thread::available_parallelism()
+    .map(|n|n.get())
+    .unwrap_or(4)
+    .clamp(1,16);
+   let mut shards=Vec::with_capacity(count);
+   for i in 0..count{
+    let poll=Poll::new().map_err(|e|e.to_string())?;
+    let waker=Arc::new(Waker::new(poll.registry(),WAKE).map_err(|e|e.to_string())?);
+    let (control_tx,control_rx)=mpsc::channel();
+    let shard=Arc::new(ReactorShard{
+     waker,
+     wake_pending:AtomicBool::new(false),
+     control_tx:Mutex::new(control_tx),
+     dirty_clients:Mutex::new(Vec::new()),
+    });
+    let worker_shard=Arc::clone(&shard);
+    thread::Builder::new()
+     .name(format!("cel-wire-client-{i}"))
+     .spawn(move||run_shard(poll,control_rx,worker_shard))
+     .map_err(|e|e.to_string())?;
+    shards.push(shard);
+   }
+   Ok(Self{shards,next_id:AtomicU64::new(1)})
+  });
+  match res{
+   Ok(pool)=>Ok(pool),
+   Err(msg)=>Err(io::Error::other(msg.clone())),
+  }
+ }
+ fn alloc(&self)->(u64,Arc<ReactorShard>){
+  let id=self.next_id.fetch_add(1,Ordering::Relaxed);
+  let idx=(id as usize)%self.shards.len();
+  (id,Arc::clone(&self.shards[idx]))
+ }
+}
+
 struct Shared{
+ client_id:u64,
+ shard:Arc<ReactorShard>,
+ dirty:AtomicBool,
  commands:Mutex<Option<SyncSender<SendCommand>>>,
  stopped:AtomicBool,
  outstanding_bytes:AtomicUsize,
  prune_epoch:AtomicU64,
  limit_bytes:usize,
- waker:Arc<Waker>,
  book:Arc<WireCallBook>,
 }
+impl Shared{
+ fn notify_reactor(&self)->io::Result<()>{
+  if !self.dirty.swap(true,Ordering::AcqRel){
+   self.shard.mark_dirty(self.client_id)?;
+  }
+  Ok(())
+ }
+}
+
 #[derive(Clone)]
 pub struct ClientHandle{shared:Arc<Shared>}
 impl ClientHandle{
@@ -82,12 +165,12 @@ impl ClientHandle{
   ).map_err(ClientError::Call)?;
   // Never create a strong ClientHandle -> Receipt -> ClientHandle cycle.
   // A dropped caller receipt abandons its CallBook slot and triggers
-  // the existing coalesced unsent-queue cleanup on the ONE I/O worker.
+  // the existing coalesced unsent-queue cleanup on the shared I/O worker.
   let shared=Arc::downgrade(&self.shared);
   let receipt=receipt.with_drop_hook(move||{
    if let Some(shared)=shared.upgrade(){
     shared.prune_epoch.fetch_add(1,Ordering::Release);
-    let _=shared.waker.wake();
+    let _=shared.notify_reactor();
    }
   });
   envelope.request_id=receipt.request_id;
@@ -141,7 +224,7 @@ impl ClientHandle{
   };
   match result{
    Ok(())=>{
-    if self.shared.waker.wake().is_err(){
+    if self.shared.notify_reactor().is_err(){
      self.shared.stopped.store(true,Ordering::Release);
     }
     Ok(())
@@ -160,7 +243,7 @@ impl ClientHandle{
   let removed=self.shared.book.cancel(request_id);
   if removed{
    self.shared.prune_epoch.fetch_add(1,Ordering::Release);
-   let _=self.shared.waker.wake();
+   let _=self.shared.notify_reactor();
   }
   removed
  }
@@ -175,17 +258,18 @@ impl ClientHandle{
    commands.take()
   };
   drop(sender);
-  let _=self.shared.waker.wake();
+  let _=self.shared.notify_reactor();
  }
  pub fn is_stopped(&self)->bool{self.shared.stopped.load(Ordering::Acquire)}
 }
+
 pub struct WireClient{
  handle:ClientHandle,
- worker:Option<JoinHandle<()>>,
+ removed:bool,
 }
 impl WireClient{
  /// Connection setup is a bounded HOST operation. Once connected, all
- /// calls and socket reads/writes are driven by ONE nonblocking worker.
+ /// calls and socket reads/writes are driven by a shared core-scaled Mio reactor pool.
  pub fn connect<A:ToSocketAddrs>(address:A,limits:ClientLimits)->io::Result<Self>{
   if limits.max_pending_calls==0||limits.command_capacity==0||
    limits.max_queued_write_bytes==0||limits.connect_timeout.is_zero()||
@@ -200,26 +284,57 @@ impl WireClient{
    return Err(io::Error::new(io::ErrorKind::PermissionDenied,
     "plaintext Wire RPC is loopback-only without unsafe remote opt-in"));
   }
-  let mut socket=TcpStream::connect(addr)?;
-  let poll=Poll::new()?;
-  poll.registry().register(&mut socket,SOCKET,Interest::READABLE|Interest::WRITABLE)?;
-  let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
+  let pool=WireClientPool::global()?;
+  let (client_id,shard)=pool.alloc();
+  let socket=TcpStream::connect(addr)?;
   let (commands,rx)=mpsc::sync_channel(limits.command_capacity);
   let (ready_tx,ready_rx)=mpsc::sync_channel(1);
   let book=Arc::new(WireCallBook::new(limits.max_pending_calls)
    .map_err(|_|io::Error::new(io::ErrorKind::InvalidInput,"invalid call capacity"))?);
   let shared=Arc::new(Shared{
-   commands:Mutex::new(Some(commands)),stopped:AtomicBool::new(false),
+   client_id,
+   shard:Arc::clone(&shard),
+   dirty:AtomicBool::new(false),
+   commands:Mutex::new(Some(commands)),
+   stopped:AtomicBool::new(false),
    outstanding_bytes:AtomicUsize::new(0),
    prune_epoch:AtomicU64::new(0),
-   limit_bytes:limits.max_queued_write_bytes,waker,book
+   limit_bytes:limits.max_queued_write_bytes,
+   book,
   });
-  let worker_shared=Arc::clone(&shared);
-  let worker=thread::spawn(move||run(poll,socket,rx,worker_shared,ready_tx,
-   limits.connect_timeout,limits.partial_reply_timeout,
-   limits.partial_write_timeout,limits.write_stall_timeout));
+  let conn=Box::new(ClientConn{
+   socket,
+   rx,
+   shared:Arc::clone(&shared),
+   ready_tx:Some(ready_tx),
+   connect_timeout:limits.connect_timeout,
+   partial_reply_timeout:limits.partial_reply_timeout,
+   partial_write_timeout:limits.partial_write_timeout,
+   write_stall_timeout:limits.write_stall_timeout,
+   pending:VecDeque::new(),
+   decoder:ReplyDecoder::new(),
+   partial_reply_started:None,
+   partial_write_started:None,
+   stalled_write_started:None,
+   connected:false,
+   writable:true,
+   started:Instant::now(),
+   fatal:false,
+   read_ready:false,
+   write_ready:false,
+   write_blocked:false,
+   last_prune_epoch:0,
+   virtual_ready:false,
+  });
+  {
+   let tx=shard.control_tx.lock().unwrap_or_else(|e|e.into_inner());
+   tx.send(ControlCmd::Add(client_id,conn))
+    .map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"RPC reactor shard stopped"))?;
+  }
+  let _=shard.wake();
   let mut client=Self{
-   handle:ClientHandle{shared},worker:Some(worker)
+   handle:ClientHandle{shared},
+   removed:false,
   };
   match ready_rx.recv_timeout(limits.connect_timeout){
    Ok(Ok(()))=>Ok(client),
@@ -240,13 +355,25 @@ impl WireClient{
  pub fn pending_calls(&self)->usize{self.handle.pending_calls()}
  pub fn shutdown(&mut self){
   self.handle.stop();
-  if let Some(worker)=self.worker.take(){let _=worker.join();}
+  if !self.removed{
+   self.removed=true;
+   let (ack_tx,ack_rx)=mpsc::sync_channel(1);
+   let sent={
+    let tx=self.handle.shared.shard.control_tx.lock().unwrap_or_else(|e|e.into_inner());
+    tx.send(ControlCmd::Remove(self.handle.shared.client_id,ack_tx)).is_ok()
+   };
+   if sent{
+    let _=self.handle.shared.shard.wake();
+    let _=ack_rx.recv();
+   }
+  }
   self.handle.shared.book.close();
  }
 }
 impl Drop for WireClient{
  fn drop(&mut self){self.shutdown();}
 }
+
 fn discard(shared:&Shared,command:SendCommand){
  shared.outstanding_bytes.fetch_sub(command.bytes.len(),Ordering::AcqRel);
 }
@@ -298,185 +425,281 @@ fn update_partial_reply_clock(
  if decoder.is_idle(){*started=None;}
  else if completed>0||started.is_none(){*started=Some(now);}
 }
-fn run(
- mut poll:Poll,mut socket:TcpStream,rx:Receiver<SendCommand>,
- shared:Arc<Shared>,ready_tx:SyncSender<io::Result<()>>,
- connect_timeout:Duration,partial_reply_timeout:Duration,
- partial_write_timeout:Duration,write_stall_timeout:Duration
-){
- let mut events=Events::with_capacity(128);
- let mut pending=VecDeque::<SendCommand>::new();
- let mut decoder=ReplyDecoder::new();
- // Absolute age since first incomplete reply, NOT last byte activity.
- let mut partial_reply_started:Option<Instant>=None;
- // Never release an in-flight partial frame without closing the socket.
- let mut partial_write_started:Option<Instant>=None;
- let mut stalled_write_started:Option<Instant>=None;
- let mut connected=false;
- let mut writable=true; // connecting socket needs WRITABLE initially
- let started=Instant::now();
- let mut fatal=false;
- let mut read_ready=false;
- let mut write_ready=false;
- let mut write_blocked=false;
- let mut last_prune_epoch=0u64; // Await a NEW kernel WRITABLE notification.
- while !shared.stopped.load(Ordering::Acquire)&&!fatal{
-  if !connected&&started.elapsed()>=connect_timeout{
-   let _=ready_tx.send(Err(io::Error::new(
-    io::ErrorKind::TimedOut,"RPC TCP connection did not finish"
-   )));
-   break;
+
+struct ClientConn{
+ socket:TcpStream,
+ rx:Receiver<SendCommand>,
+ shared:Arc<Shared>,
+ ready_tx:Option<SyncSender<io::Result<()>>>,
+ connect_timeout:Duration,
+ partial_reply_timeout:Duration,
+ partial_write_timeout:Duration,
+ write_stall_timeout:Duration,
+ pending:VecDeque<SendCommand>,
+ decoder:ReplyDecoder,
+ partial_reply_started:Option<Instant>,
+ partial_write_started:Option<Instant>,
+ stalled_write_started:Option<Instant>,
+ connected:bool,
+ writable:bool,
+ started:Instant,
+ fatal:bool,
+ read_ready:bool,
+ write_ready:bool,
+ write_blocked:bool,
+ last_prune_epoch:u64,
+ virtual_ready:bool,
+}
+
+impl ClientConn{
+ fn next_delay(&self,now:Instant)->Option<Duration>{
+  if self.virtual_ready{
+   return Some(Duration::ZERO);
+  }
+  if !self.connected{
+   return Some(self.connect_timeout.saturating_sub(self.started.elapsed()));
+  }
+  let call_delay=self.shared.book.next_deadline()
+   .map(|deadline|deadline.saturating_duration_since(now));
+  let reply_delay=partial_deadline_delay(
+   self.partial_reply_started,now,self.partial_reply_timeout
+  );
+  let write_delay=partial_deadline_delay(
+   self.partial_write_started,now,self.partial_write_timeout
+  );
+  let stall_delay=partial_deadline_delay(
+   self.stalled_write_started,now,self.write_stall_timeout
+  );
+  [call_delay,reply_delay,write_delay,stall_delay]
+   .into_iter().flatten().min()
+ }
+
+ /// Returns false when this connection has terminated and must be removed.
+ fn step(&mut self,poll:&Poll,token:Token)->bool{
+  if self.shared.stopped.load(Ordering::Acquire)||self.fatal{
+   return false;
+  }
+  if !self.connected&&self.started.elapsed()>=self.connect_timeout{
+   if let Some(tx)=self.ready_tx.take(){
+    let _=tx.send(Err(io::Error::new(
+     io::ErrorKind::TimedOut,"RPC TCP connection did not finish"
+    )));
+   }
+   return false;
   }
   let now=Instant::now();
-  if partial_deadline_delay(partial_reply_started,now,partial_reply_timeout)
+  if partial_deadline_delay(self.partial_reply_started,now,self.partial_reply_timeout)
    .is_some_and(|delay|delay.is_zero())||
-   partial_deadline_delay(partial_write_started,now,partial_write_timeout)
+   partial_deadline_delay(self.partial_write_started,now,self.partial_write_timeout)
    .is_some_and(|delay|delay.is_zero())||
-   partial_deadline_delay(stalled_write_started,now,write_stall_timeout)
-    .is_some_and(|delay|delay.is_zero())
-   {break;}
-  if shared.book.expire(now)>0{
-   shared.prune_epoch.fetch_add(1,Ordering::Release);
+   partial_deadline_delay(self.stalled_write_started,now,self.write_stall_timeout)
+   .is_some_and(|delay|delay.is_zero())
+  {
+   return false;
   }
-  let prune_epoch=shared.prune_epoch.load(Ordering::Acquire);
-  if prune_epoch!=last_prune_epoch{
-   prune_unsent(&shared,&mut pending,now);
-   last_prune_epoch=prune_epoch;
-   if pending.is_empty(){
-    write_ready=false;write_blocked=false;stalled_write_started=None;
+  if self.shared.book.expire(now)>0{
+   self.shared.prune_epoch.fetch_add(1,Ordering::Release);
+  }
+  let prune_epoch=self.shared.prune_epoch.load(Ordering::Acquire);
+  if prune_epoch!=self.last_prune_epoch{
+   prune_unsent(&self.shared,&mut self.pending,now);
+   self.last_prune_epoch=prune_epoch;
+   if self.pending.is_empty(){
+    self.write_ready=false;
+    self.write_blocked=false;
+    self.stalled_write_started=None;
    }
   }
   let mut command_backlog=false;
   for index in 0..MAX_COMMAND_PER_TURN{
-   match rx.try_recv(){
+   match self.rx.try_recv(){
     Ok(command)=>{
      if command.offset==0&&command.request_id.is_some_and(|id|
-      !shared.book.is_live(id,Instant::now())
+      !self.shared.book.is_live(id,Instant::now())
      ){
-      discard(&shared,command);
+      discard(&self.shared,command);
       continue;
      }
-     pending.push_back(command);
-     update_write_stall_clock(true,false,&mut stalled_write_started,Instant::now());
-     // Additional queued commands are NOT evidence of OS writability.
-     // After WouldBlock we may write again only on a new WRITABLE event.
-     if !write_blocked{write_ready=true;}
+     self.pending.push_back(command);
+     update_write_stall_clock(true,false,&mut self.stalled_write_started,Instant::now());
+     if !self.write_blocked{self.write_ready=true;}
      if index+1==MAX_COMMAND_PER_TURN{command_backlog=true;}
     }
     Err(TryRecvError::Empty|TryRecvError::Disconnected)=>break,
    }
   }
-  let want_writable=!pending.is_empty();
-  if connected&&writable!=want_writable{
-   writable=want_writable;
-   let interest=if writable{Interest::READABLE|Interest::WRITABLE}
+  let want_writable=!self.pending.is_empty();
+  if self.connected&&self.writable!=want_writable{
+   self.writable=want_writable;
+   let interest=if self.writable{Interest::READABLE|Interest::WRITABLE}
     else{Interest::READABLE};
-   if poll.registry().reregister(&mut socket,SOCKET,interest).is_err(){
-    break;
+   if poll.registry().reregister(&mut self.socket,token,interest).is_err(){
+    return false;
    }
   }
-  if connected&&write_ready{
+  if self.connected&&self.write_ready{
    let mut bytes_written=0usize;
    loop{
     if bytes_written>=IO_BUDGET{break;}
-    let Some(front)=pending.front() else{break};
-    // Before the FIRST byte, a cancelled or deadline-expired call can
-    // be skipped without creating a partial frame on the TCP stream.
-    // Once offset>0, finish that frame even if its receipt has gone.
+    let Some(front)=self.pending.front() else{break};
     if front.offset==0&&front.request_id.is_some_and(|id|
-     !shared.book.is_live(id,Instant::now())
+     !self.shared.book.is_live(id,Instant::now())
     ){
-     discard(&shared,pending.pop_front().expect("front exists"));
-     update_write_stall_clock(!pending.is_empty(),true,
-      &mut stalled_write_started,Instant::now());
+     discard(&self.shared,self.pending.pop_front().expect("front exists"));
+     update_write_stall_clock(!self.pending.is_empty(),true,
+      &mut self.stalled_write_started,Instant::now());
      continue;
     }
-    let front=pending.front_mut().expect("front exists");
+    let front=self.pending.front_mut().expect("front exists");
     let end=front.offset.saturating_add(IO_BUDGET-bytes_written)
      .min(front.bytes.len());
-    match socket.write(&front.bytes[front.offset..end]){
-     Ok(0)=>{fatal=true;break;}
+    match self.socket.write(&front.bytes[front.offset..end]){
+     Ok(0)=>{self.fatal=true;break;}
      Ok(n)=>{
       front.offset+=n;bytes_written+=n;
       let incomplete=front.offset<front.bytes.len();
-      update_partial_write_clock(incomplete,&mut partial_write_started,Instant::now());
+      update_partial_write_clock(incomplete,&mut self.partial_write_started,Instant::now());
       if !incomplete{
-       discard(&shared,pending.pop_front().expect("pending write"));
+       discard(&self.shared,self.pending.pop_front().expect("pending write"));
       }
-      update_write_stall_clock(!pending.is_empty(),true,
-       &mut stalled_write_started,Instant::now());
+      update_write_stall_clock(!self.pending.is_empty(),true,
+       &mut self.stalled_write_started,Instant::now());
      }
      Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
-      write_blocked=true;
-      write_ready=false;break;
+      self.write_blocked=true;
+      self.write_ready=false;break;
      }
      Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
-     Err(_)=>{fatal=true;break;}
+     Err(_)=>{self.fatal=true;break;}
     }
    }
-   if bytes_written<IO_BUDGET&&pending.is_empty(){write_ready=false;}
+   if bytes_written<IO_BUDGET&&self.pending.is_empty(){self.write_ready=false;}
   }
-  if fatal{break;}
-  if connected&&read_ready{
+  if self.fatal{return false;}
+  if self.connected&&self.read_ready{
    let mut used=0usize;
    let mut buffer=[0u8;READ_CHUNK];
    loop{
     if used>=IO_BUDGET{break;}
-    match socket.read(&mut buffer){
-     Ok(0)=>{fatal=true;break;}
+    match self.socket.read(&mut buffer){
+     Ok(0)=>{self.fatal=true;break;}
      Ok(n)=>{
       used+=n;
-      match decoder.feed(&buffer[..n]){
+      match self.decoder.feed(&buffer[..n]){
        Ok(replies)=>{
         update_partial_reply_clock(
-         &decoder,replies.len(),&mut partial_reply_started,Instant::now()
+         &self.decoder,replies.len(),&mut self.partial_reply_started,Instant::now()
         );
         for reply in replies{
-         match shared.book.complete(reply,Instant::now()){
+         match self.shared.book.complete(reply,Instant::now()){
           Ok(())|Err(CallError::UnknownRequest)|Err(CallError::Expired)=>{},
-          Err(CallError::WrongActor|CallError::WrongSchema)=>{fatal=true;break;}
-          Err(_)=>{fatal=true;break;}
+          Err(CallError::WrongActor|CallError::WrongSchema)=>{self.fatal=true;break;}
+          Err(_)=>{self.fatal=true;break;}
          }
         }
-        if fatal{break;}
+        if self.fatal{break;}
        }
-       Err(_)=>{fatal=true;break;}
+       Err(_)=>{self.fatal=true;break;}
       }
      }
      Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{
-      read_ready=false;break;
+      self.read_ready=false;break;
      }
      Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
-     Err(_)=>{fatal=true;break;}
+     Err(_)=>{self.fatal=true;break;}
     }
    }
   }
-  if fatal||shared.stopped.load(Ordering::Acquire){break;}
-  // A full command batch must NOT suppress Poll: that prevented
-  // asynchronous TCP connect events and incoming replies from being
-  // observed while producers were continuously filling the queue.
-  let virtual_ready=command_backlog||(connected&&read_ready)||
-   (connected&&write_ready&&!pending.is_empty());
-  let now=Instant::now();
-  let timeout=if virtual_ready{
-   Some(Duration::ZERO)
-  }else if !connected{
-   Some(connect_timeout.saturating_sub(started.elapsed()))
-  }else{
-   let call_delay=shared.book.next_deadline()
-    .map(|deadline|deadline.saturating_duration_since(now));
-   let reply_delay=partial_deadline_delay(
-    partial_reply_started,now,partial_reply_timeout
-   );
-   let write_delay=partial_deadline_delay(
-    partial_write_started,now,partial_write_timeout
-   );
-   let stall_delay=partial_deadline_delay(
-    stalled_write_started,now,write_stall_timeout
-   );
-   [call_delay,reply_delay,write_delay,stall_delay]
-    .into_iter().flatten().min()
+  if self.fatal||self.shared.stopped.load(Ordering::Acquire){
+   return false;
+  }
+  self.virtual_ready=command_backlog||(self.connected&&self.read_ready)||
+   (self.connected&&self.write_ready&&!self.pending.is_empty());
+  true
+ }
+
+ fn teardown(mut self,poll:&Poll){
+  let _=poll.registry().deregister(&mut self.socket);
+  let sender={
+   let mut admission=self.shared.commands.lock().unwrap_or_else(|e|e.into_inner());
+   self.shared.stopped.store(true,Ordering::Release);
+   admission.take()
   };
+  drop(sender);
+  while let Some(command)=self.pending.pop_front(){discard(&self.shared,command);}
+  while let Ok(command)=self.rx.try_recv(){discard(&self.shared,command);}
+  self.shared.book.close();
+ }
+}
+
+fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShard>){
+ let mut events=Events::with_capacity(256);
+ let mut clients=HashMap::<u64,ClientConn>::new();
+ let mut active=HashSet::<u64>::new();
+ loop{
+  shard.wake_pending.store(false,Ordering::Release);
+  while let Ok(cmd)=control_rx.try_recv(){
+   match cmd{
+    ControlCmd::Add(id,mut conn)=>{
+     let token=Token(id as usize);
+     if let Err(err)=poll.registry().register(
+      &mut conn.socket,token,Interest::READABLE|Interest::WRITABLE
+     ){
+      if let Some(tx)=conn.ready_tx.take(){let _=tx.send(Err(err));}
+      conn.teardown(&poll);
+     }else{
+      clients.insert(id,*conn);
+      active.insert(id);
+     }
+    }
+    ControlCmd::Remove(id,ack)=>{
+     active.remove(&id);
+     if let Some(conn)=clients.remove(&id){
+      conn.teardown(&poll);
+     }
+     let _=ack.send(());
+    }
+   }
+  }
+  {
+   let mut dirty=shard.dirty_clients.lock().unwrap_or_else(|e|e.into_inner());
+   for id in dirty.drain(..){
+    if let Some(conn)=clients.get(&id){
+     conn.shared.dirty.store(false,Ordering::Release);
+     active.insert(id);
+    }
+   }
+  }
+  let now=Instant::now();
+  for (&id,conn) in &clients{
+   if conn.virtual_ready||conn.next_delay(now).is_some_and(|d|d.is_zero()){
+    active.insert(id);
+   }
+  }
+  let mut dead=Vec::new();
+  for id in std::mem::take(&mut active){
+   if let Some(conn)=clients.get_mut(&id){
+    if !conn.step(&poll,Token(id as usize)){
+     dead.push(id);
+    }
+   }
+  }
+  for id in dead{
+   if let Some(conn)=clients.remove(&id){
+    conn.teardown(&poll);
+   }
+  }
+  let now=Instant::now();
+  let mut timeout:Option<Duration>=None;
+  for conn in clients.values(){
+   if let Some(delay)=conn.next_delay(now){
+    timeout=Some(match timeout{
+     Some(cur)=>cur.min(delay),
+     None=>delay,
+    });
+    if delay.is_zero(){break;}
+   }
+  }
   match poll.poll(&mut events,timeout){
    Ok(())=>{},
    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
@@ -484,50 +707,48 @@ fn run(
   }
   for event in events.iter(){
    if event.token()==WAKE{continue;}
-   if event.token()!=SOCKET{continue;}
-   if !connected&&(event.is_writable()||event.is_readable()||event.is_error()){
-    match socket.take_error(){
+   let id=event.token().0 as u64;
+   let Some(conn)=clients.get_mut(&id) else{continue;};
+   if !conn.connected&&(event.is_writable()||event.is_readable()||event.is_error()){
+    match conn.socket.take_error(){
      Ok(Some(error))|Err(error)=>{
-      let _=ready_tx.send(Err(error));
-      fatal=true;break;
+      if let Some(tx)=conn.ready_tx.take(){let _=tx.send(Err(error));}
+      conn.fatal=true;
+      active.insert(id);
+      continue;
      }
      Ok(None)=>{},
     }
-    match socket.peer_addr(){
+    match conn.socket.peer_addr(){
      Ok(_)=>{
-      connected=true;
-      let _=ready_tx.send(Ok(()));
-      read_ready=event.is_readable();
-      write_blocked=false;
-      write_ready = !pending.is_empty();
+      conn.connected=true;
+      if let Some(tx)=conn.ready_tx.take(){let _=tx.send(Ok(()));}
+      conn.read_ready=event.is_readable();
+      conn.write_blocked=false;
+      conn.write_ready=!conn.pending.is_empty();
+      active.insert(id);
      }
      Err(error) if matches!(error.kind(),io::ErrorKind::NotConnected|io::ErrorKind::WouldBlock)=>{},
      Err(error)=>{
-      let _=ready_tx.send(Err(error));
-      fatal=true;break;
+      if let Some(tx)=conn.ready_tx.take(){let _=tx.send(Err(error));}
+      conn.fatal=true;
+      active.insert(id);
      }
     }
-   }else if connected{
-    if event.is_readable()||event.is_read_closed(){read_ready=true;}
+   }else if conn.connected{
+    if event.is_readable()||event.is_read_closed(){conn.read_ready=true;}
     if event.is_writable(){
-     write_blocked=false;
-     write_ready = !pending.is_empty();
+     conn.write_blocked=false;
+     conn.write_ready=!conn.pending.is_empty();
     }
-    if event.is_error()||(event.is_write_closed()&&!read_ready){fatal=true;}
+    if event.is_error()||(event.is_write_closed()&&!conn.read_ready){conn.fatal=true;}
+    active.insert(id);
    }
   }
  }
- // Seal queue admission before final drain; no sender can enqueue to a
- // dead worker after it has completed the last outstanding write.
- let sender={
-  let mut admission=shared.commands.lock().unwrap_or_else(|e|e.into_inner());
-  shared.stopped.store(true,Ordering::Release);
-  admission.take()
- };
- drop(sender);
- while let Some(command)=pending.pop_front(){discard(&shared,command);}
- while let Ok(command)=rx.try_recv(){discard(&shared,command);}
- shared.book.close();
+ for (_,conn) in clients.drain(){
+  conn.teardown(&poll);
+ }
 }
 #[cfg(test)]
 mod tests{
@@ -655,11 +876,19 @@ mod tests{
   let now=Instant::now();
   let partly=book.register(10,1,now,Duration::from_secs(5)).unwrap();
   let unsent=book.register(10,1,now,Duration::from_secs(5)).unwrap();
+  let (control_tx,_control_rx)=mpsc::channel();
+  let shard=Arc::new(ReactorShard{
+   waker,
+   wake_pending:AtomicBool::new(false),
+   control_tx:Mutex::new(control_tx),
+   dirty_clients:Mutex::new(Vec::new()),
+  });
   let shared=Shared{
+   client_id:1,shard,dirty:AtomicBool::new(false),
    commands:Mutex::new(None),stopped:AtomicBool::new(false),
    outstanding_bytes:AtomicUsize::new(10),
    prune_epoch:AtomicU64::new(0),limit_bytes:100,
-   waker,book:Arc::clone(&book),
+   book:Arc::clone(&book),
   };
   let mut pending=VecDeque::from([
    SendCommand{bytes:vec![1;6],offset:3,request_id:Some(partly.request_id)},

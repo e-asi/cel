@@ -14,9 +14,19 @@ use reclaim::ManagedTable;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
+#[repr(align(64))]
+struct CachePadded<T>(T);
+impl<T> CachePadded<T> {
+    fn new(v: T) -> Self { Self(v) }
+}
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+use std::collections::BTreeSet;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-    Arc, RwLock, Weak,
+    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock, Weak,
 };
 use celc_mir::sum_layout::{Value, ValueShape};
 
@@ -116,56 +126,82 @@ impl Resource {
         }
     }
 }
+fn registry_shard_count() -> usize {
+    let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    if cores <= 1 { 1 } else { (cores * 2).next_power_of_two().clamp(2, 64) }
+}
+
+#[inline]
+fn hash_name_shard(name: &str, mask: usize) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    ((h >> 32) ^ h) as usize & mask
+}
+
+#[inline]
+fn hash_id_shard(id: u64, mask: usize) -> usize {
+    ((id >> 20) ^ id) as usize & mask
+}
+
 #[derive(Default)]
-struct Resources {
-    entries: HashMap<u64, (u64, usize)>,
+struct SlotQuota {
     free_slots: Vec<usize>,
     next_fresh_slot: usize,
-    table_ids: std::collections::BTreeSet<u64>,
-    // Reverse ownership index, maintained under the same write guard as
-    // entries. Actor retirement visits only that owner's live handles.
-    by_owner: HashMap<u64, HashSet<u64>>,
-    // Live actors that opted into table ownership/heir eligibility via self_id()
-    // or resource creation. Guaranteed to invoke retire() on exit.
-    known_live_actors: HashSet<u64>,
-    // Table heir index: table_id -> heir_actor_id, plus reverse index so an
-    // heir exiting before the owner clears its pending inheritance cleanly.
-    heirs: HashMap<u64, u64>,
-    by_heir: HashMap<u64, HashSet<u64>>,
-    // Domain-local named table registry (ETS named_table equivalent).
-    names: HashMap<String, u64>,
-    by_id_name: HashMap<u64, String>,
-    reserved: usize,
     rows: u128,
     bytes: u128,
 }
-impl Resources {
-    fn release(&mut self, count: usize, (rows, bytes): (u128, u128)) {
-        self.reserved -= count;
-        self.rows -= rows;
-        self.bytes -= bytes;
-    }
-    fn unregister_name(&mut self, id: u64) {
-        if let Some(name) = self.by_id_name.remove(&id) {
-            self.names.remove(&name);
+
+#[derive(Default)]
+struct ResourceQuotas {
+    reserved: AtomicUsize,
+    table_count: AtomicUsize,
+    atomic_count: AtomicUsize,
+    mutex_count: AtomicUsize,
+    named_tables: AtomicUsize,
+    active_heirs: AtomicUsize,
+    slots: Mutex<SlotQuota>,
+}
+
+impl ResourceQuotas {
+    fn release(&self, count: usize, (rows, bytes): (u128, u128)) {
+        if count > 0 {
+            self.reserved.fetch_sub(count, Ordering::AcqRel);
+        }
+        if rows != 0 || bytes != 0 {
+            let mut q = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            q.rows -= rows;
+            q.bytes -= bytes;
         }
     }
-    fn clear_heir(&mut self, id: u64) {
-        if let Some(heir) = self.heirs.remove(&id) {
-            if let Some(set) = self.by_heir.get_mut(&heir) {
-                set.remove(&id);
-                if set.is_empty() {
-                    self.by_heir.remove(&heir);
-                }
-            }
-        }
-    }
-    fn set_heir_unchecked(&mut self, id: u64, heir: u64) {
-        self.clear_heir(id);
-        self.heirs.insert(id, heir);
-        self.by_heir.entry(heir).or_default().insert(id);
+    fn snapshot_quotas(&self) -> (usize, u128, u128) {
+        let q = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        (self.reserved.load(Ordering::Acquire), q.rows, q.bytes)
     }
 }
+
+#[derive(Default)]
+struct EntryShard {
+    entries: HashMap<u64, (u64, usize)>,
+    table_ids: BTreeSet<u64>,
+    heirs: HashMap<u64, u64>,
+    by_id_name: HashMap<u64, String>,
+}
+
+#[derive(Default)]
+struct OwnerShard {
+    by_owner: HashMap<u64, HashSet<u64>>,
+    known_live_actors: HashSet<u64>,
+    by_heir: HashMap<u64, HashSet<u64>>,
+}
+
+#[derive(Default)]
+struct NameShard {
+    names: HashMap<String, u64>,
+}
+
 pub(crate) type TableSlot = Arc<slot_dir::SlotEntry<Resource>>;
 
 #[derive(Default)]
@@ -174,14 +210,45 @@ struct Constants {
     bytes: usize,
 }
 struct LogHandler { minimum: u64, kind: u64, handle: u64 }
-#[derive(Default)]
+
+/// W3-04: Sharded local Actor resource registry.
+/// Strict lock hierarchy (never invert):
+///   1. `entry_shards[hash_id_shard(id)]`
+///   2. `owner_shards[owner & shard_mask]` (ascending index if two needed)
+///   3. `name_shards[hash_name_shard(name)]` (ascending index if two needed)
+///   4. `quotas.slots`
 pub(crate) struct Registry {
     constants: RwLock<Constants>,
     log_handlers: RwLock<std::collections::BTreeMap<String, LogHandler>>,
-    resources: Arc<RwLock<Resources>>,
+    entry_shards: Box<[CachePadded<RwLock<EntryShard>>]>,
+    owner_shards: Box<[CachePadded<RwLock<OwnerShard>>]>,
+    name_shards: Box<[CachePadded<RwLock<NameShard>>]>,
+    shard_mask: usize,
+    quotas: Arc<ResourceQuotas>,
     slots: slot_dir::SlotDirectory<Resource>,
     waiters: mutex::Waiters,
     reclaimer: Arc<reclaim::Reclaimer>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        let n = registry_shard_count();
+        let make_entries = || (0..n).map(|_| CachePadded::new(RwLock::new(EntryShard::default()))).collect::<Vec<_>>().into_boxed_slice();
+        let make_owners = || (0..n).map(|_| CachePadded::new(RwLock::new(OwnerShard::default()))).collect::<Vec<_>>().into_boxed_slice();
+        let make_names = || (0..n).map(|_| CachePadded::new(RwLock::new(NameShard::default()))).collect::<Vec<_>>().into_boxed_slice();
+        Self {
+            constants: RwLock::default(),
+            log_handlers: RwLock::default(),
+            entry_shards: make_entries(),
+            owner_shards: make_owners(),
+            name_shards: make_names(),
+            shard_mask: n - 1,
+            quotas: Arc::new(ResourceQuotas::default()),
+            slots: slot_dir::SlotDirectory::default(),
+            waiters: mutex::Waiters::default(),
+            reclaimer: Arc::new(reclaim::Reclaimer::default()),
+        }
+    }
 }
 
 
@@ -308,25 +375,57 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
 }
 
 impl Registry {
+    #[inline]
+    fn entry_shard(&self, id: u64) -> &RwLock<EntryShard> {
+        &self.entry_shards[hash_id_shard(id, self.shard_mask)]
+    }
+    #[inline]
+    fn owner_shard(&self, owner: u64) -> &RwLock<OwnerShard> {
+        &self.owner_shards[(owner as usize) & self.shard_mask]
+    }
+    #[inline]
+    fn name_shard(&self, name: &str) -> &RwLock<NameShard> {
+        &self.name_shards[hash_name_shard(name, self.shard_mask)]
+    }
+    fn lookup_name(&self, module: &str, name: &str) -> Option<u64> {
+        let shard = self.name_shard(name).read().unwrap_or_else(|e| e.into_inner());
+        shard.names.get(name).copied().filter(|id| {
+            self.slots
+                .read(*id)
+                .is_some_and(|e| e.value().module() == module)
+        })
+    }
+    fn remove_name_entry(&self, name: &str, id: u64) {
+        let mut shard = self.name_shard(name).write().unwrap_or_else(|e| e.into_inner());
+        if shard.names.get(name) == Some(&id) {
+            shard.names.remove(name);
+            self.quotas.named_tables.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    fn remove_by_heir(&self, heir: u64, table_id: u64) {
+        let mut oshard = self.owner_shard(heir).write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = oshard.by_heir.get_mut(&heir) {
+            set.remove(&table_id);
+            if set.is_empty() {
+                oshard.by_heir.remove(&heir);
+            }
+        }
+    }
+
     fn prepare_reclaimer_with(
-        resources: &Arc<RwLock<Resources>>,
+        quotas: &Arc<ResourceQuotas>,
         reclaimer: &reclaim::Reclaimer,
     ) -> Result<(), String> {
-        let resources = Arc::clone(resources);
-        reclaimer.prepare(move |count, limits| {
-            resources
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .release(count, limits)
-        })
+        let quotas = Arc::clone(quotas);
+        reclaimer.prepare(move |count, limits| quotas.release(count, limits))
     }
 
     fn dispose_tables_with(
-        resources: &Arc<RwLock<Resources>>,
+        quotas: &Arc<ResourceQuotas>,
         reclaimer: &reclaim::Reclaimer,
         mut tables: reclaim::Tables,
     ) {
-        if tables.offload() && Self::prepare_reclaimer_with(resources, reclaimer).is_ok() {
+        if tables.offload() && Self::prepare_reclaimer_with(quotas, reclaimer).is_ok() {
             tables = match reclaimer.submit(tables) {
                 Ok(()) => return,
                 Err(tables) => tables,
@@ -335,75 +434,72 @@ impl Registry {
         // If the thread cannot start or the service is already shutting down,
         // destroy synchronously so no allocations or reservations leak.
         let (count, limits) = tables.destroy();
-        resources
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .release(count, limits);
+        quotas.release(count, limits);
     }
 
     fn dispose_resource_with(
-        resources: &Arc<RwLock<Resources>>,
+        quotas: &Arc<ResourceQuotas>,
         reclaimer: &reclaim::Reclaimer,
         resource: Resource,
     ) {
         match resource {
             Resource::Table(entry) => {
                 Self::dispose_tables_with(
-                    resources,
+                    quotas,
                     reclaimer,
                     reclaim::Tables::One(Box::new(entry.table)),
                 );
             }
             resource => {
                 drop(resource);
-                resources
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .release(1, (0, 0));
+                quotas.release(1, (0, 0));
             }
         }
     }
 
-    /// MEM-16: Collect live memory attribution across all tables and resources.
+    /// MEM-16 + W3-04: Collect live memory attribution across all tables and
+    /// resources using atomic resource counters and per-shard table_ids scans
+    /// (skipping atomics/mutexes and never holding a global registry lock).
     pub fn memory_attribution(&self) -> TableMemoryAttribution {
-        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
+        let (_, rows, bytes) = self.quotas.snapshot_quotas();
         let mut out = TableMemoryAttribution {
-            named_tables: state.names.len(),
-            active_heirs: state.heirs.len(),
-            reserved_entries: usize::try_from(state.rows).unwrap_or(usize::MAX),
-            reserved_bytes: usize::try_from(state.bytes).unwrap_or(usize::MAX),
+            atomic_count: self.quotas.atomic_count.load(Ordering::Relaxed),
+            mutex_count: self.quotas.mutex_count.load(Ordering::Relaxed),
+            named_tables: self.quotas.named_tables.load(Ordering::Relaxed),
+            active_heirs: self.quotas.active_heirs.load(Ordering::Relaxed),
+            reserved_entries: usize::try_from(rows).unwrap_or(usize::MAX),
+            reserved_bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
             pending_reclaim_tables: self.reclaimer.pending_tables(),
             ..TableMemoryAttribution::default()
         };
-        for &id in state.entries.keys() {
-            let Some(slot_entry) = self.slots.read(id) else {
-                continue;
-            };
-            match slot_entry.value() {
-                Resource::Table(entry) => {
+        for shard in self.entry_shards.iter() {
+            let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            for &id in &guard.table_ids {
+                let Some(slot_entry) = self.slots.read(id) else {
+                    continue;
+                };
+                if let Resource::Table(entry) = slot_entry.value() {
                     out.table_count += 1;
-                    let (entries, bytes) = entry.table.live_usage();
+                    let (entries, tbytes) = entry.table.live_usage();
                     out.live_entries = out.live_entries.saturating_add(entries);
-                    out.live_bytes = out.live_bytes.saturating_add(bytes);
+                    out.live_bytes = out.live_bytes.saturating_add(tbytes);
                     out.estimated_overhead_bytes = out
                         .estimated_overhead_bytes
                         .saturating_add(entry.table.estimated_overhead_bytes());
                     match entry.table.module() {
-                        "table" => out.set_bytes = out.set_bytes.saturating_add(bytes),
+                        "table" => out.set_bytes = out.set_bytes.saturating_add(tbytes),
                         "ordered_set_table" => {
-                            out.ordered_set_bytes = out.ordered_set_bytes.saturating_add(bytes)
+                            out.ordered_set_bytes = out.ordered_set_bytes.saturating_add(tbytes)
                         }
-                        "bag_table" => out.bag_bytes = out.bag_bytes.saturating_add(bytes),
+                        "bag_table" => out.bag_bytes = out.bag_bytes.saturating_add(tbytes),
                         "duplicate_bag_table" => {
-                            out.duplicate_bag_bytes = out.duplicate_bag_bytes.saturating_add(bytes)
+                            out.duplicate_bag_bytes = out.duplicate_bag_bytes.saturating_add(tbytes)
                         }
-                        "zset_table" => out.zset_bytes = out.zset_bytes.saturating_add(bytes),
-                        "cache_table" => out.cache_bytes = out.cache_bytes.saturating_add(bytes),
+                        "zset_table" => out.zset_bytes = out.zset_bytes.saturating_add(tbytes),
+                        "cache_table" => out.cache_bytes = out.cache_bytes.saturating_add(tbytes),
                         _ => {}
                     }
                 }
-                Resource::Atomic(_) => out.atomic_count += 1,
-                Resource::Mutex(_) => out.mutex_count += 1,
             }
         }
         out
@@ -414,19 +510,25 @@ impl Registry {
         if matches!(&resource, Resource::Table(entry) if reclaim::prepare_for(&entry.table)) {
             self.prepare_reclaimer()?;
         }
-        let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
         let (rows, bytes) = resource.limits();
-        if state.reserved >= MAX_RESOURCES {
-            return Err("Actor group shared resource limit reached".into());
-        }
-        let slot_idx = if let Some(reused) = state.free_slots.pop() {
-            reused
-        } else if state.next_fresh_slot < MAX_RESOURCES {
-            let idx = state.next_fresh_slot;
-            state.next_fresh_slot += 1;
+        let slot_idx = {
+            let mut q = self.quotas.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if self.quotas.reserved.load(Ordering::Acquire) >= MAX_RESOURCES {
+                return Err("Actor group shared resource limit reached".into());
+            }
+            let idx = if let Some(reused) = q.free_slots.pop() {
+                reused
+            } else if q.next_fresh_slot < MAX_RESOURCES {
+                let idx = q.next_fresh_slot;
+                q.next_fresh_slot += 1;
+                idx
+            } else {
+                return Err("Actor group shared resource limit reached".into());
+            };
+            self.quotas.reserved.fetch_add(1, Ordering::AcqRel);
+            q.rows += rows as u128;
+            q.bytes += bytes as u128;
             idx
-        } else {
-            return Err("Actor group shared resource limit reached".into());
         };
         // Randomize the starting namespace across process restarts. The odd
         // multiplier permutes the nonzero generation tags in their actual
@@ -438,31 +540,47 @@ impl Registry {
         }) {
             Ok(n) => n.wrapping_mul(*stride) & slot_dir::MAX_GENERATION,
             Err(_) => {
-                state.free_slots.push(slot_idx);
+                let mut q = self.quotas.slots.lock().unwrap_or_else(|e| e.into_inner());
+                q.free_slots.push(slot_idx);
+                q.rows -= rows as u128;
+                q.bytes -= bytes as u128;
+                self.quotas.reserved.fetch_sub(1, Ordering::AcqRel);
                 return Err("shared resource identities exhausted".into());
             }
         };
         let id = slot_dir::encode_handle(slot_idx, gen_tag);
-        let is_table = matches!(resource, Resource::Table(_));
+        let kind = match &resource {
+            Resource::Table(_) => 0u8,
+            Resource::Atomic(_) => 1u8,
+            Resource::Mutex(_) => 2u8,
+        };
         self.slots.install(slot_idx, id, owner, resource);
-        if is_table {
-            state.table_ids.insert(id);
+        match kind {
+            0 => { self.quotas.table_count.fetch_add(1, Ordering::Relaxed); }
+            1 => { self.quotas.atomic_count.fetch_add(1, Ordering::Relaxed); }
+            _ => { self.quotas.mutex_count.fetch_add(1, Ordering::Relaxed); }
         }
-        state.entries.insert(id, (owner, slot_idx));
-        state.by_owner.entry(owner).or_default().insert(id);
-        state.known_live_actors.insert(owner);
-        state.reserved += 1;
-        state.rows += rows as u128;
-        state.bytes += bytes as u128;
+        {
+            let mut eshard = self.entry_shard(id).write().unwrap_or_else(|e| e.into_inner());
+            if kind == 0 {
+                eshard.table_ids.insert(id);
+            }
+            eshard.entries.insert(id, (owner, slot_idx));
+        }
+        {
+            let mut oshard = self.owner_shard(owner).write().unwrap_or_else(|e| e.into_inner());
+            oshard.by_owner.entry(owner).or_default().insert(id);
+            oshard.known_live_actors.insert(owner);
+        }
         Ok(Value::U64(id))
     }
     fn remove(&self, owner: u64, module: &str, id: u64) -> Result<Value, String> {
-        let detached = {
-            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some(&(creator, slot_idx)) = state.entries.get(&id) else {
+        let (slot_idx, old_name, old_heir, kind, detached) = {
+            let mut eshard = self.entry_shard(id).write().unwrap_or_else(|e| e.into_inner());
+            let Some(&(creator, slot_idx)) = eshard.entries.get(&id) else {
                 return Ok(Value::Bool(false));
             };
-            {
+            let kind = {
                 let entry = self
                     .slots
                     .read(id)
@@ -470,23 +588,48 @@ impl Registry {
                 if entry.value().module() != module || creator != owner {
                     return Err("only the owner can close a matching resource".into());
                 }
+                match entry.value() {
+                    Resource::Table(_) => 0u8,
+                    Resource::Atomic(_) => 1u8,
+                    Resource::Mutex(_) => 2u8,
+                }
+            };
+            eshard.entries.remove(&id).unwrap();
+            eshard.table_ids.remove(&id);
+            let old_name = eshard.by_id_name.remove(&id);
+            let old_heir = eshard.heirs.remove(&id);
+            if old_heir.is_some() {
+                self.quotas.active_heirs.fetch_sub(1, Ordering::Relaxed);
             }
-            state.entries.remove(&id).unwrap();
-            state.table_ids.remove(&id);
-            state.unregister_name(id);
-            state.clear_heir(id);
-            let handles = state.by_owner.get_mut(&owner).expect("indexed owner");
-            let indexed = handles.remove(&id);
-            debug_assert!(indexed);
-            if handles.is_empty() {
-                state.by_owner.remove(&owner);
-            }
-            let entry = self.slots.detach_slot(slot_idx, id);
-            state.free_slots.push(slot_idx);
-            entry
+            let detached = self.slots.detach_slot(slot_idx, id);
+            (slot_idx, old_name, old_heir, kind, detached)
         };
+        match kind {
+            0 => { self.quotas.table_count.fetch_sub(1, Ordering::Relaxed); }
+            1 => { self.quotas.atomic_count.fetch_sub(1, Ordering::Relaxed); }
+            _ => { self.quotas.mutex_count.fetch_sub(1, Ordering::Relaxed); }
+        }
+        {
+            let mut oshard = self.owner_shard(owner).write().unwrap_or_else(|e| e.into_inner());
+            if let Some(handles) = oshard.by_owner.get_mut(&owner) {
+                handles.remove(&id);
+                if handles.is_empty() {
+                    oshard.by_owner.remove(&owner);
+                }
+            }
+        }
+        if let Some(heir) = old_heir {
+            self.remove_by_heir(heir, id);
+        }
+        if let Some(name) = old_name {
+            self.remove_name_entry(&name, id);
+        }
+        {
+            let mut q = self.quotas.slots.lock().unwrap_or_else(|e| e.into_inner());
+            q.free_slots.push(slot_idx);
+        }
         if let Some(resource) = self.take_or_dispose(detached) {
-            Self::dispose_resource_with(&self.resources, &self.reclaimer, resource);
+            Self::dispose_resource_with(&self.quotas, &self.reclaimer, resource);
         }
         Ok(Value::Bool(true))
     }
@@ -494,54 +637,84 @@ impl Registry {
     // reservation stays charged until the last reader and table storage are gone.
     fn take_or_dispose(&self, entry: Arc<slot_dir::SlotEntry<Resource>>) -> Option<Resource> {
         entry.value().close();
-        let resources = Arc::clone(&self.resources);
+        let quotas = Arc::clone(&self.quotas);
         let reclaimer = Arc::clone(&self.reclaimer);
         self.slots.retire_detached(entry, move |res| {
-            Self::dispose_resource_with(&resources, &reclaimer, res);
+            Self::dispose_resource_with(&quotas, &reclaimer, res);
         })
     }
     pub(crate) fn retire(&self, owner: u64) {
-        let detached = {
-            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            state.known_live_actors.remove(&owner);
-            // If this exiting actor was designated as an heir for any live tables,
-            // clear those heir designations so they never transfer to a dead actor.
-            if let Some(pending_heirs) = state.by_heir.remove(&owner) {
-                for table_id in pending_heirs {
-                    state.heirs.remove(&table_id);
+        let (pending_heirs, handles) = {
+            let mut oshard = self.owner_shard(owner).write().unwrap_or_else(|e| e.into_inner());
+            oshard.known_live_actors.remove(&owner);
+            let pending_heirs = oshard.by_heir.remove(&owner);
+            let handles = oshard.by_owner.remove(&owner);
+            (pending_heirs, handles)
+        };
+        // If this exiting actor was designated as an heir for any live tables,
+        // clear those heir designations so they never transfer to a dead actor.
+        if let Some(pending_heirs) = pending_heirs {
+            for table_id in pending_heirs {
+                let mut eshard = self.entry_shard(table_id).write().unwrap_or_else(|e| e.into_inner());
+                if eshard.heirs.get(&table_id) == Some(&owner) {
+                    eshard.heirs.remove(&table_id);
+                    self.quotas.active_heirs.fetch_sub(1, Ordering::Relaxed);
                 }
             }
-            let Some(handles) = state.by_owner.remove(&owner) else {
-                return;
+        }
+        let Some(handles) = handles else {
+            return;
+        };
+        let mut detached = Vec::with_capacity(handles.len());
+        let mut freed_slots = Vec::new();
+        for id in handles {
+            let mut eshard = self.entry_shard(id).write().unwrap_or_else(|e| e.into_inner());
+            let Some(&(creator, slot_idx)) = eshard.entries.get(&id) else {
+                continue;
             };
-            let mut detached = Vec::with_capacity(handles.len());
-            for id in handles {
-                // Check whether this table has a live heir to inherit ownership.
-                let live_heir = state
-                    .heirs
-                    .get(&id)
-                    .copied()
-                    .filter(|&heir| heir != owner && state.known_live_actors.contains(&heir));
-                if let Some(heir) = live_heir {
-                    state.clear_heir(id);
-                    if let Some((creator, _)) = state.entries.get_mut(&id) {
-                        debug_assert_eq!(*creator, owner);
-                        *creator = heir;
+            if creator != owner {
+                // Ownership was concurrently transferred via give_away.
+                continue;
+            }
+            if let Some(heir) = eshard.heirs.remove(&id) {
+                self.quotas.active_heirs.fetch_sub(1, Ordering::Relaxed);
+                if heir != owner {
+                    // Lock order: Level 1 (entry_shard) -> Level 2 (owner_shard[heir]).
+                    let mut heir_shard = self.owner_shard(heir).write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(set) = heir_shard.by_heir.get_mut(&heir) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            heir_shard.by_heir.remove(&heir);
+                        }
+                    }
+                    if heir_shard.known_live_actors.contains(&heir) {
+                        eshard.entries.get_mut(&id).unwrap().0 = heir;
                         self.slots.update_owner(id, heir);
-                        state.by_owner.entry(heir).or_default().insert(id);
+                        heir_shard.by_owner.entry(heir).or_default().insert(id);
                         continue;
                     }
                 }
-                state.clear_heir(id);
-                let (creator, slot_idx) = state.entries.remove(&id).expect("indexed resource");
-                state.table_ids.remove(&id);
-                debug_assert_eq!(creator, owner);
-                state.unregister_name(id);
-                detached.push(self.slots.detach_slot(slot_idx, id));
-                state.free_slots.push(slot_idx);
             }
-            detached
-        };
+            eshard.entries.remove(&id).unwrap();
+            eshard.table_ids.remove(&id);
+            let old_name = eshard.by_id_name.remove(&id);
+            let entry = self.slots.detach_slot(slot_idx, id);
+            match entry.value() {
+                Resource::Table(_) => { self.quotas.table_count.fetch_sub(1, Ordering::Relaxed); }
+                Resource::Atomic(_) => { self.quotas.atomic_count.fetch_sub(1, Ordering::Relaxed); }
+                Resource::Mutex(_) => { self.quotas.mutex_count.fetch_sub(1, Ordering::Relaxed); }
+            }
+            drop(eshard);
+            if let Some(name) = old_name {
+                self.remove_name_entry(&name, id);
+            }
+            freed_slots.push(slot_idx);
+            detached.push(entry);
+        }
+        if !freed_slots.is_empty() {
+            let mut q = self.quotas.slots.lock().unwrap_or_else(|e| e.into_inner());
+            q.free_slots.extend(freed_slots);
+        }
         let mut other = Vec::new();
         let mut tables = Vec::new();
         for entry in detached {
@@ -555,20 +728,17 @@ impl Registry {
         if !other.is_empty() {
             let count = other.len();
             drop(other);
-            self.resources
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .release(count, (0, 0));
+            self.quotas.release(count, (0, 0));
         }
         if !tables.is_empty() {
             self.dispose_tables(reclaim::Tables::Batch(tables));
         }
     }
     fn prepare_reclaimer(&self) -> Result<(), String> {
-        Self::prepare_reclaimer_with(&self.resources, &self.reclaimer)
+        Self::prepare_reclaimer_with(&self.quotas, &self.reclaimer)
     }
     fn dispose_tables(&self, tables: reclaim::Tables) {
-        Self::dispose_tables_with(&self.resources, &self.reclaimer, tables);
+        Self::dispose_tables_with(&self.quotas, &self.reclaimer, tables);
     }
     pub(crate) fn finish(&self) {
         self.slots.drain_all();
@@ -576,16 +746,43 @@ impl Registry {
     }
     pub(crate) fn observer_tables(&self, after:Option<u64>, limit:usize) -> Option<(usize,Vec<crate::scheduled_actor::observer::TableInfo>)> {
         use std::ops::Bound::{Excluded,Unbounded};
-        let state=self.resources.try_read().ok()?;
-        let rows=state.table_ids.range((after.map_or(Unbounded,Excluded),Unbounded)).take(limit).map(|id|{
-            let owner=state.entries.get(id)?.0;
-            let slot=self.slots.read(*id)?;
-            let Resource::Table(entry)=slot.value() else{return None};
-            let (count,bytes)=match &entry.table{ManagedTable::OrderedSet(t)=>t.try_usage()?,t=>t.live_usage()};
-            Some(crate::scheduled_actor::observer::TableInfo{id:*id,owner,name:state.by_id_name.get(id).cloned(),kind:entry.table.module(),
-                rows:count,bytes,limits:entry.table.limits(),access:match entry.access.load(Ordering::Acquire){ACCESS_PRIVATE=>"private",ACCESS_PROTECTED=>"protected",_=>"public"},browse:entry.access.load(Ordering::Acquire)!=ACCESS_PRIVATE})
+        let mut total = 0usize;
+        let mut candidates: Vec<(u64, u64, Option<String>)> = Vec::new();
+        for shard in self.entry_shards.iter() {
+            let state = shard.try_read().ok()?;
+            total += state.table_ids.len();
+            for &id in state.table_ids.range((after.map_or(Unbounded, Excluded), Unbounded)).take(limit) {
+                let owner = state.entries.get(&id)?.0;
+                candidates.push((id, owner, state.by_id_name.get(&id).cloned()));
+            }
+        }
+        candidates.sort_unstable_by_key(|(id, _, _)| *id);
+        candidates.truncate(limit);
+        let rows = candidates.into_iter().map(|(id, owner, name)| {
+            let slot = self.slots.read(id)?;
+            let Resource::Table(entry) = slot.value() else { return None };
+            let (count, bytes) = match &entry.table {
+                ManagedTable::OrderedSet(t) => t.try_usage()?,
+                t => t.live_usage(),
+            };
+            let access_code = entry.access.load(Ordering::Acquire);
+            Some(crate::scheduled_actor::observer::TableInfo {
+                id,
+                owner,
+                name,
+                kind: entry.table.module(),
+                rows: count,
+                bytes,
+                limits: entry.table.limits(),
+                access: match access_code {
+                    ACCESS_PRIVATE => "private",
+                    ACCESS_PROTECTED => "protected",
+                    _ => "public",
+                },
+                browse: access_code != ACCESS_PRIVATE,
+            })
         }).collect::<Option<Vec<_>>>()?;
-        Some((state.table_ids.len(),rows))
+        Some((total, rows))
     }
     #[allow(clippy::type_complexity)]
     pub(crate) fn observer_rows(&self,id:u64,cursor:u64,limit:usize,key:Option<&[u8]>)->Result<Option<(Option<u64>,Vec<cel_table::snapshots::RowPreview>)>, &'static str>{
@@ -619,12 +816,7 @@ impl Registry {
             let [Value::Text(name)] = args else {
                 return Err("whereis expects a table name string".into());
             };
-            let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-            let found = state.names.get(name.as_str()).copied().filter(|id| {
-                self.slots
-                    .read(*id)
-                    .is_some_and(|e| e.value().module() == point.module)
-            });
+            let found = self.lookup_name(point.module, name.as_str());
             return Ok(found.map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))));
         }
         let Some((Value::U64(id), args)) = args.split_first_mut() else {
@@ -1783,12 +1975,7 @@ impl Registry {
     }
     #[inline]
     pub(crate) fn table_whereis_raw(&self, module: &str, name: &str) -> Option<u64> {
-        let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-        state.names.get(name).copied().filter(|id| {
-            self.slots
-                .read(*id)
-                .is_some_and(|e| e.value().module() == module)
-        })
+        self.lookup_name(module, name)
     }
     #[inline]
     pub(crate) fn mutex_arc(&self, id: u64) -> Option<Arc<ActorMutex>> {
@@ -1926,7 +2113,7 @@ impl Registry {
                 return Err("self_id expects no arguments".into());
             }
             if !*owns_resources {
-                self.resources
+                self.owner_shard(owner)
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .known_live_actors
@@ -1939,12 +2126,7 @@ impl Registry {
             let [Value::Text(name)] = args else {
                 return Err("whereis expects a table name string".into());
             };
-            let state = self.resources.read().unwrap_or_else(|e| e.into_inner());
-            let found = state.names.get(name.as_str()).copied().filter(|id| {
-                self.slots
-                    .read(*id)
-                    .is_some_and(|e| e.value().module() == module)
-            });
+            let found = self.lookup_name(module, name.as_str());
             return Ok(Action::Reply(
                 found.map_or(Value::None, |id| Value::Some(Box::new(Value::U64(id)))),
             ));
@@ -1959,8 +2141,8 @@ impl Registry {
             let [Value::U64(heir)] = args else {
                 return Err("set_heir expects a table handle and heir actor id".into());
             };
-            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some(&(creator, _)) = state.entries.get(id) else {
+            let mut eshard = self.entry_shard(*id).write().unwrap_or_else(|e| e.into_inner());
+            let Some(&(creator, _)) = eshard.entries.get(id) else {
                 return Err("closed, foreign or incorrect shared resource handle".into());
             };
             {
@@ -1970,24 +2152,42 @@ impl Registry {
                 }
             }
             if *heir == 0 {
-                state.clear_heir(*id);
+                let old_heir = eshard.heirs.remove(id);
+                drop(eshard);
+                if let Some(old) = old_heir {
+                    self.quotas.active_heirs.fetch_sub(1, Ordering::Relaxed);
+                    self.remove_by_heir(old, *id);
+                }
                 return Ok(Action::Reply(Value::Bool(true)));
             }
             if *heir == owner {
                 return Err("a table owner cannot set itself as heir".into());
             }
-            if !state.known_live_actors.contains(heir) {
-                return Err("heir actor is not alive or not registered in this domain".into());
+            // Lock order: Level 1 (entry_shard) -> Level 2 (owner_shard[heir]).
+            {
+                let mut hshard = self.owner_shard(*heir).write().unwrap_or_else(|e| e.into_inner());
+                if !hshard.known_live_actors.contains(heir) {
+                    return Err("heir actor is not alive or not registered in this domain".into());
+                }
+                hshard.by_heir.entry(*heir).or_default().insert(*id);
             }
-            state.set_heir_unchecked(*id, *heir);
+            let prev_heir = eshard.heirs.insert(*id, *heir);
+            drop(eshard);
+            if let Some(old) = prev_heir {
+                if old != *heir {
+                    self.remove_by_heir(old, *id);
+                }
+            } else {
+                self.quotas.active_heirs.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(Action::Reply(Value::Bool(true)));
         }
         if op == "give_away" && is_table_module(module) {
             let [Value::U64(new_owner)] = args else {
                 return Err("give_away expects a table handle and target actor id".into());
             };
-            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some(&(creator, _)) = state.entries.get(id) else {
+            let mut eshard = self.entry_shard(*id).write().unwrap_or_else(|e| e.into_inner());
+            let Some(&(creator, _)) = eshard.entries.get(id) else {
                 return Err("closed, foreign or incorrect shared resource handle".into());
             };
             {
@@ -1999,21 +2199,64 @@ impl Registry {
             if *new_owner == owner {
                 return Ok(Action::Reply(Value::Bool(true)));
             }
-            if !state.known_live_actors.contains(new_owner) {
-                return Err("target actor is not alive or not registered in this domain".into());
-            }
-            if let Some(old_set) = state.by_owner.get_mut(&owner) {
-                old_set.remove(id);
-                if old_set.is_empty() {
-                    state.by_owner.remove(&owner);
+            let old_idx = (owner as usize) & self.shard_mask;
+            let new_idx = (*new_owner as usize) & self.shard_mask;
+            let mut cleared_heir = false;
+            if old_idx == new_idx {
+                let mut oshard = self.owner_shards[old_idx].write().unwrap_or_else(|e| e.into_inner());
+                if !oshard.known_live_actors.contains(new_owner) {
+                    return Err("target actor is not alive or not registered in this domain".into());
                 }
+                if let Some(old_set) = oshard.by_owner.get_mut(&owner) {
+                    old_set.remove(id);
+                    if old_set.is_empty() {
+                        oshard.by_owner.remove(&owner);
+                    }
+                }
+                if eshard.heirs.get(id) == Some(new_owner) {
+                    eshard.heirs.remove(id);
+                    cleared_heir = true;
+                    if let Some(set) = oshard.by_heir.get_mut(new_owner) {
+                        set.remove(id);
+                        if set.is_empty() {
+                            oshard.by_heir.remove(new_owner);
+                        }
+                    }
+                }
+                eshard.entries.get_mut(id).unwrap().0 = *new_owner;
+                self.slots.update_owner(*id, *new_owner);
+                oshard.by_owner.entry(*new_owner).or_default().insert(*id);
+            } else {
+                let (lo, hi) = if old_idx < new_idx { (old_idx, new_idx) } else { (new_idx, old_idx) };
+                let mut g_lo = self.owner_shards[lo].write().unwrap_or_else(|e| e.into_inner());
+                let mut g_hi = self.owner_shards[hi].write().unwrap_or_else(|e| e.into_inner());
+                let (old_shard, new_shard) = if old_idx < new_idx { (&mut *g_lo, &mut *g_hi) } else { (&mut *g_hi, &mut *g_lo) };
+                if !new_shard.known_live_actors.contains(new_owner) {
+                    return Err("target actor is not alive or not registered in this domain".into());
+                }
+                if let Some(old_set) = old_shard.by_owner.get_mut(&owner) {
+                    old_set.remove(id);
+                    if old_set.is_empty() {
+                        old_shard.by_owner.remove(&owner);
+                    }
+                }
+                if eshard.heirs.get(id) == Some(new_owner) {
+                    eshard.heirs.remove(id);
+                    cleared_heir = true;
+                    if let Some(set) = new_shard.by_heir.get_mut(new_owner) {
+                        set.remove(id);
+                        if set.is_empty() {
+                            new_shard.by_heir.remove(new_owner);
+                        }
+                    }
+                }
+                eshard.entries.get_mut(id).unwrap().0 = *new_owner;
+                self.slots.update_owner(*id, *new_owner);
+                new_shard.by_owner.entry(*new_owner).or_default().insert(*id);
             }
-            if state.heirs.get(id) == Some(new_owner) {
-                state.clear_heir(*id);
+            if cleared_heir {
+                self.quotas.active_heirs.fetch_sub(1, Ordering::Relaxed);
             }
-            state.entries.get_mut(id).unwrap().0 = *new_owner;
-            self.slots.update_owner(*id, *new_owner);
-            state.by_owner.entry(*new_owner).or_default().insert(*id);
             return Ok(Action::Reply(Value::Bool(true)));
         }
         if op == "register_name" && is_table_module(module) {
@@ -2023,8 +2266,8 @@ impl Registry {
             if name.is_empty() || name.len() > MAX_TABLE_NAME_BYTES {
                 return Err("table name must be 1..=128 bytes".into());
             }
-            let mut state = self.resources.write().unwrap_or_else(|e| e.into_inner());
-            let Some(&(creator, _)) = state.entries.get(id) else {
+            let mut eshard = self.entry_shard(*id).write().unwrap_or_else(|e| e.into_inner());
+            let Some(&(creator, _)) = eshard.entries.get(id) else {
                 return Err("closed, foreign or incorrect shared resource handle".into());
             };
             {
@@ -2033,12 +2276,23 @@ impl Registry {
                     return Err("only the owner can register a table name".into());
                 }
             }
-            if state.names.contains_key(name.as_str()) {
-                return Ok(Action::Reply(Value::Bool(false)));
+            // Lock order: Level 1 (entry_shard) -> Level 3 (name_shard).
+            {
+                let mut nshard = self.name_shard(name.as_str()).write().unwrap_or_else(|e| e.into_inner());
+                if nshard.names.contains_key(name.as_str()) {
+                    return Ok(Action::Reply(Value::Bool(false)));
+                }
+                nshard.names.insert(name.clone(), *id);
             }
-            state.unregister_name(*id);
-            state.names.insert(name.clone(), *id);
-            state.by_id_name.insert(*id, name.clone());
+            let old_name = eshard.by_id_name.insert(*id, name.clone());
+            drop(eshard);
+            if let Some(old) = old_name {
+                self.remove_name_entry(&old, *id);
+                // named_tables net change is 0 (added 1, removed 1 in remove_name_entry -> add 1 now).
+                self.quotas.named_tables.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.quotas.named_tables.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(Action::Reply(Value::Bool(true)));
         }
         let slot_entry = self
@@ -2135,8 +2389,19 @@ mod reclaim_tests {
     }
 
     fn quotas(pool: &Registry) -> (usize, u128, u128) {
-        let state = pool.resources.read().unwrap();
-        (state.reserved, state.rows, state.bytes)
+        pool.quotas.snapshot_quotas()
+    }
+    fn has_entry(pool: &Registry, id: u64) -> bool {
+        pool.entry_shard(id).read().unwrap().entries.contains_key(&id)
+    }
+    fn total_entries(pool: &Registry) -> usize {
+        pool.entry_shards.iter().map(|s| s.read().unwrap().entries.len()).sum()
+    }
+    fn owner_handles(pool: &Registry, owner: u64) -> Option<HashSet<u64>> {
+        pool.owner_shard(owner).read().unwrap().by_owner.get(&owner).cloned()
+    }
+    fn total_owners(pool: &Registry) -> usize {
+        pool.owner_shards.iter().map(|s| s.read().unwrap().by_owner.len()).sum()
     }
 
     #[test]
@@ -2164,9 +2429,9 @@ mod reclaim_tests {
         let foreign = small_table(&other, 1);
         let id = small_table(&pool, 2);
         {
-            let mut state = pool.resources.write().unwrap_or_else(|e| e.into_inner());
-            state.reserved = MAX_RESOURCES;
-            state.next_fresh_slot = MAX_RESOURCES;
+            let mut q = pool.quotas.slots.lock().unwrap_or_else(|e| e.into_inner());
+            pool.quotas.reserved.store(MAX_RESOURCES, Ordering::Release);
+            q.next_fresh_slot = MAX_RESOURCES;
         }
 
         let held = other.slots.read(foreign).unwrap();
@@ -2283,31 +2548,28 @@ mod reclaim_tests {
         assert_eq!(pool.remove(1, "atomic", a).unwrap(), Value::Bool(true));
         assert_eq!(pool.remove(1, "atomic", a).unwrap(), Value::Bool(false));
         {
-            let state = pool.resources.read().unwrap();
-            assert_eq!(state.by_owner[&1], HashSet::from([b]));
-            assert_eq!(state.by_owner[&2], HashSet::from([c]));
-            assert_eq!((state.reserved, state.rows, state.bytes), (130, 4, 16));
+            assert_eq!(owner_handles(&pool, 1), Some(HashSet::from([b])));
+            assert_eq!(owner_handles(&pool, 2), Some(HashSet::from([c])));
+            assert_eq!(quotas(&pool), (130, 4, 16));
         }
         pool.retire(1);
         pool.retire(1);
         pool.retire(999);
         {
-            let state = pool.resources.read().unwrap();
-            assert!(!state.by_owner.contains_key(&1));
-            assert!(!state.entries.contains_key(&b));
-            assert!(state.entries.contains_key(&c));
-            assert!(foreign.iter().all(|id| state.entries.contains_key(id)));
-            assert_eq!((state.reserved, state.rows, state.bytes), (129, 2, 8));
+            assert_eq!(owner_handles(&pool, 1), None);
+            assert!(!has_entry(&pool, b));
+            assert!(has_entry(&pool, c));
+            assert!(foreign.iter().all(|id| has_entry(&pool, *id)));
+            assert_eq!(quotas(&pool), (129, 2, 8));
         }
         for (owner, id) in (10..138).zip(foreign) {
             assert_eq!(pool.remove(owner, "atomic", id).unwrap(), Value::Bool(true));
         }
         pool.retire(2);
         pool.finish();
-        let state = pool.resources.read().unwrap();
-        assert!(state.entries.is_empty());
-        assert!(state.by_owner.is_empty());
-        assert_eq!((state.reserved, state.rows, state.bytes), (0, 0, 0));
+        assert_eq!(total_entries(&pool), 0);
+        assert_eq!(total_owners(&pool), 0);
+        assert_eq!(quotas(&pool), (0, 0, 0));
     }
 
     #[test]
@@ -2319,7 +2581,7 @@ mod reclaim_tests {
 
     fn check_background_reclamation(keep_reader: bool) {
         let pool = Registry::default();
-        let resources = Arc::clone(&pool.resources);
+        let quotas_arc = Arc::clone(&pool.quotas);
         let (dropped, observed) = mpsc::channel();
         let (allow, blocked) = mpsc::channel();
         // Freeze the worker just after destruction. This makes the in-flight
@@ -2328,7 +2590,7 @@ mod reclaim_tests {
             .prepare(move |count, limits| {
                 dropped.send(()).unwrap();
                 let _ = blocked.recv();
-                resources.write().unwrap().release(count, limits);
+                quotas_arc.release(count, limits);
             })
             .unwrap();
         let table = SnapshotTable::new(32, 1_048_576, 64 * 1024 * 1024);
@@ -2356,12 +2618,9 @@ mod reclaim_tests {
         drop(reader);
         observed.recv_timeout(Duration::from_secs(5)).unwrap();
         {
-            let state = pool.resources.read().unwrap();
-            assert!(state.entries.is_empty());
-            assert_eq!(
-                (state.rows, state.bytes, state.reserved),
-                (1_048_576, 64 * 1024 * 1024, 1)
-            );
+            assert_eq!(total_entries(&pool), 0);
+            let (res, r, b) = quotas(&pool);
+            assert_eq!((r, b, res), (1_048_576, 64 * 1024 * 1024, 1));
         }
         let next = pool.insert(23, Resource::Table(Box::new(TableEntry::new(ManagedTable::Set(
             SnapshotTable::new(1, usize::MAX - 1, usize::MAX - 1),
@@ -2384,8 +2643,8 @@ mod reclaim_tests {
             stopped.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(still_draining);
         });
-        let state = pool.resources.read().unwrap();
-        assert_eq!((state.rows, state.bytes, state.reserved), (0, 0, 0));
+        let (res, r, b) = quotas(&pool);
+        assert_eq!((r, b, res), (0, 0, 0));
     }
 
     #[test]

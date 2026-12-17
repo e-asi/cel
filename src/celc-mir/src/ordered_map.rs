@@ -514,13 +514,17 @@ impl OrderedMapInner {
     }
 }
 
-/// Lightweight persistent single-overwrite overlay node chained on top of an immutable `OrderedMapInner`.
-/// Each shared existing-key `put` allocates only one `DeltaNode` (~80 bytes) with a 64-bit `pos_mask`
-/// bloom filter for O(1) miss detection and zero refcount traffic on `base`.
+/// Lightweight persistent overlay node chained on top of an immutable `OrderedMapInner`.
+/// Supports BOTH existing-key overwrites (`pos < base.entries.len()`) and new-key inserts
+/// (`pos >= base.entries.len()`) in O(1) (~96 bytes) with 64-bit bloom filters (`pos_mask`
+/// and `key_mask`), avoiding O(N) full-table CoW clones on shared `Large` maps until `DELTA_CAP`.
 struct DeltaNode {
     prev: Option<Arc<DeltaNode>>,
     pos_mask: u64,
+    key_mask: u64,
+    key_hash: u64,
     pos: u32,
+    added: u8,
     depth: u8,
     entry: Entry,
 }
@@ -531,7 +535,25 @@ impl DeltaNode {
         Self {
             prev: None,
             pos_mask: 1u64 << (pos & 63),
+            key_mask: 0,
+            key_hash: 0,
             pos,
+            added: 0,
+            depth: 1,
+            entry,
+        }
+    }
+
+    #[inline]
+    fn root_insert(pos: u32, entry: Entry) -> Self {
+        let h = hash_value_key(&entry.0);
+        Self {
+            prev: None,
+            pos_mask: 1u64 << (pos & 63),
+            key_mask: 1u64 << (h & 63),
+            key_hash: h,
+            pos,
+            added: 1,
             depth: 1,
             entry,
         }
@@ -559,6 +581,59 @@ impl DeltaNode {
     }
 
     #[inline]
+    fn find_added(&self, key: &Value, base_entries: u32) -> Option<(u32, &Entry)> {
+        if self.added == 0 {
+            return None;
+        }
+        let h = hash_value_key(key);
+        let bit = 1u64 << (h & 63);
+        if (self.key_mask & bit) == 0 {
+            return None;
+        }
+        let mut cur: Option<&DeltaNode> = Some(self);
+        while let Some(d) = cur {
+            if d.pos >= base_entries && d.key_hash == h && d.entry.0 == *key {
+                return Some((d.pos, &d.entry));
+            }
+            cur = d.prev.as_deref();
+            if let Some(next) = cur {
+                if (next.key_mask & bit) == 0 {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_added_text(&self, key: &str, base_entries: u32) -> Option<(u32, &Entry)> {
+        if self.added == 0 {
+            return None;
+        }
+        let h = hash_map_key(crate::sum_layout::MapKey::Text(key));
+        let bit = 1u64 << (h & 63);
+        if (self.key_mask & bit) == 0 {
+            return None;
+        }
+        let mut cur: Option<&DeltaNode> = Some(self);
+        while let Some(d) = cur {
+            if d.pos >= base_entries
+                && d.key_hash == h
+                && matches!(&d.entry.0, Value::Text(t) if t == key)
+            {
+                return Some((d.pos, &d.entry));
+            }
+            cur = d.prev.as_deref();
+            if let Some(next) = cur {
+                if (next.key_mask & bit) == 0 {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
     fn entry_at<'a>(&'a self, base: &'a OrderedMapInner, position: usize) -> Option<&'a Entry> {
         if let Some(entry) = self.find_delta(position as u32) {
             return Some(entry);
@@ -576,10 +651,16 @@ impl DeltaNode {
             count += 1;
             cur = d.prev.as_deref();
         }
+        let base_entries = base.entries.len() as u32;
         let mut inner = base.clone();
         for d in chain[..count].iter().rev() {
             let d = d.unwrap();
-            *inner.entries.get_mut(d.pos as usize).unwrap() = Some(d.entry.clone());
+            if d.pos < base_entries {
+                *inner.entries.get_mut(d.pos as usize).unwrap() = Some(d.entry.clone());
+            } else {
+                let (position, slot, _) = inner.probe(&d.entry.0);
+                inner.put_probed(d.entry.0.clone(), d.entry.1.clone(), position, slot);
+            }
         }
         inner
     }
@@ -592,9 +673,19 @@ impl DeltaNode {
         value: Value,
     ) -> OrderedMapInner {
         let mut inner = self.materialize(base);
-        *inner.entries.get_mut(position).unwrap() = Some((key, value));
+        if position < base.entries.len() {
+            *inner.entries.get_mut(position).unwrap() = Some((key, value));
+        } else {
+            let (pos, slot, _) = inner.probe(&key);
+            inner.put_probed(key, value, pos, slot);
+        }
         inner
     }
+}
+
+#[inline]
+fn hash_value_key(key: &Value) -> u64 {
+    map_key(key).map(hash_map_key).unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -668,7 +759,7 @@ impl OrderedMap {
             None => 0,
             Some(MapRepr::Small(small)) => small.len as usize,
             Some(MapRepr::Large(inner)) => inner.len(),
-            Some(MapRepr::Delta { base, .. }) => base.len(),
+            Some(MapRepr::Delta { base, head }) => base.len() + head.added as usize,
         }
     }
 
@@ -735,14 +826,20 @@ impl OrderedMap {
                 inner.entry_at(pos)
             }
             MapRepr::Delta { base, head } => {
-                if ordinal >= base.len() {
-                    return None;
+                if ordinal < base.len() {
+                    let pos = match &base.index {
+                        Some(index) if index.len != base.entries.len() => index.position(ordinal),
+                        _ => ordinal,
+                    };
+                    head.entry_at(base, pos)
+                } else {
+                    let added_idx = ordinal - base.len();
+                    if added_idx < head.added as usize {
+                        head.find_delta(base.entries.len() as u32 + added_idx as u32)
+                    } else {
+                        None
+                    }
                 }
-                let pos = match &base.index {
-                    Some(index) if index.len != base.entries.len() => index.position(ordinal),
-                    _ => ordinal,
-                };
-                head.entry_at(base, pos)
             }
         }
     }
@@ -758,10 +855,14 @@ impl OrderedMap {
                 .probe(key)
                 .0
                 .map(|position| &inner.entry_at(position).unwrap().1),
-            MapRepr::Delta { base, head } => base
-                .probe(key)
-                .0
-                .map(|position| &head.entry_at(base, position).unwrap().1),
+            MapRepr::Delta { base, head } => {
+                if let Some(position) = base.probe(key).0 {
+                    Some(&head.entry_at(base, position).unwrap().1)
+                } else {
+                    head.find_added(key, base.entries.len() as u32)
+                        .map(|(_, entry)| &entry.1)
+                }
+            }
         }
     }
 
@@ -778,8 +879,12 @@ impl OrderedMap {
                 Some(&inner.entry_at(position).unwrap().1)
             }
             MapRepr::Delta { base, head } => {
-                let position = base.probe_text(key)?;
-                Some(&head.entry_at(base, position).unwrap().1)
+                if let Some(position) = base.probe_text(key) {
+                    Some(&head.entry_at(base, position).unwrap().1)
+                } else {
+                    head.find_added_text(key, base.entries.len() as u32)
+                        .map(|(_, entry)| &entry.1)
+                }
             }
         }
     }
@@ -803,10 +908,13 @@ impl OrderedMap {
             }
             Some(MapRepr::Delta { base, head }) => {
                 let (position, _, probes) = base.probe(key);
-                (
-                    position.map(|position| &head.entry_at(base, position).unwrap().1),
-                    probes,
-                )
+                if let Some(position) = position {
+                    (Some(&head.entry_at(base, position).unwrap().1), probes)
+                } else if let Some((_, entry)) = head.find_added(key, base.entries.len() as u32) {
+                    (Some(&entry.1), probes + 1)
+                } else {
+                    (None, probes)
+                }
             }
         }
     }
@@ -865,15 +973,22 @@ impl OrderedMap {
             }
             MapRepr::Delta { base, head } => {
                 let inner = base;
-                let (position, slot, probes) = inner.probe(key);
+                let (base_pos, slot, probes) = inner.probe(key);
+                let (position, value) = if let Some(pos) = base_pos {
+                    (Some(pos), Some(&head.entry_at(base, pos).unwrap().1))
+                } else if let Some((apos, entry)) = head.find_added(key, base.entries.len() as u32) {
+                    (Some(apos as usize), Some(&entry.1))
+                } else {
+                    (None, None)
+                };
                 let rebuild = match (&inner.index, inserting, position) {
-                    (Some(index), true, None) => inner.entries.len() * 2 >= index.slots.len(),
-                    (None, true, None) => inner.entries.len() == SMALL_MAP_LIMIT,
-                    (Some(index), false, Some(_)) => (index.len - 1) * 2 <= inner.entries.len(),
+                    (Some(index), true, None) => (inner.entries.len() + head.added as usize) * 2 >= index.slots.len(),
+                    (None, true, None) => inner.entries.len() + head.added as usize >= SMALL_MAP_LIMIT,
+                    (Some(index), false, Some(_)) => (index.len + head.added as usize).saturating_sub(1) * 2 <= inner.entries.len() + head.added as usize,
                     _ => false,
                 };
                 UpdateWork {
-                    value: position.map(|position| &head.entry_at(base, position).unwrap().1),
+                    value,
                     position,
                     slot,
                     probes,
@@ -913,22 +1028,26 @@ impl OrderedMap {
                     inner.put_probed(key, value, position, slot);
                     return;
                 }
-                let (position, slot, _) = arc.probe(&key);
-                if let Some(pos) = position {
-                    let base = Arc::clone(arc);
-                    self.repr = Some(MapRepr::Delta {
-                        base,
-                        head: Arc::new(DeltaNode::root(pos as u32, (key, value))),
-                    });
-                    return;
-                }
-                Arc::make_mut(arc).put_probed(key, value, None, slot);
+                let (position, _, _) = arc.probe(&key);
+                let base = Arc::clone(arc);
+                let head = if let Some(pos) = position {
+                    DeltaNode::root(pos as u32, (key, value))
+                } else {
+                    DeltaNode::root_insert(base.entries.len() as u32, (key, value))
+                };
+                self.repr = Some(MapRepr::Delta {
+                    base,
+                    head: Arc::new(head),
+                });
                 return;
             }
             Some(MapRepr::Delta { base, head }) => {
-                let (position, slot, _) = base.probe(&key);
-                if let Some(pos) = position {
-                    let pos_u32 = pos as u32;
+                let base_entries = base.entries.len() as u32;
+                let (position, _, _) = base.probe(&key);
+                let existing_pos = position
+                    .map(|p| p as u32)
+                    .or_else(|| head.find_added(&key, base_entries).map(|(p, _)| p));
+                if let Some(pos_u32) = existing_pos {
                     if let Some(delta) = Arc::get_mut(head) {
                         if delta.pos == pos_u32 {
                             delta.entry.1 = value;
@@ -937,7 +1056,10 @@ impl OrderedMap {
                     }
                     if (head.depth as usize) < DELTA_CAP {
                         let depth = head.depth + 1;
+                        let added = head.added;
                         let pos_mask = head.pos_mask | (1u64 << (pos_u32 & 63));
+                        let key_hash = if pos_u32 >= base_entries { hash_value_key(&key) } else { 0 };
+                        let key_mask = head.key_mask;
                         let Some(MapRepr::Delta { base, head: prev }) = self.repr.take() else {
                             unreachable!()
                         };
@@ -946,19 +1068,48 @@ impl OrderedMap {
                             head: Arc::new(DeltaNode {
                                 prev: Some(prev),
                                 pos_mask,
+                                key_mask,
+                                key_hash,
                                 pos: pos_u32,
+                                added,
                                 depth,
                                 entry: (key, value),
                             }),
                         });
                     } else {
-                        let inner = head.materialize_with(base, pos, key, value);
+                        let inner = head.materialize_with(base, pos_u32 as usize, key, value);
                         self.repr = Some(MapRepr::Large(Arc::new(inner)));
                     }
                     return;
                 }
+                if (head.depth as usize) < DELTA_CAP {
+                    let pos_u32 = base_entries + head.added as u32;
+                    let added = head.added + 1;
+                    let depth = head.depth + 1;
+                    let key_hash = hash_value_key(&key);
+                    let pos_mask = head.pos_mask | (1u64 << (pos_u32 & 63));
+                    let key_mask = head.key_mask | (1u64 << (key_hash & 63));
+                    let Some(MapRepr::Delta { base, head: prev }) = self.repr.take() else {
+                        unreachable!()
+                    };
+                    self.repr = Some(MapRepr::Delta {
+                        base,
+                        head: Arc::new(DeltaNode {
+                            prev: Some(prev),
+                            pos_mask,
+                            key_mask,
+                            key_hash,
+                            pos: pos_u32,
+                            added,
+                            depth,
+                            entry: (key, value),
+                        }),
+                    });
+                    return;
+                }
                 let mut inner = head.materialize(base);
-                inner.put_probed(key, value, None, slot);
+                let (p, sl, _) = inner.probe(&key);
+                inner.put_probed(key, value, p, sl);
                 self.repr = Some(MapRepr::Large(Arc::new(inner)));
                 return;
             }
@@ -996,23 +1147,32 @@ impl OrderedMap {
                     let (position, slot, _) = inner.probe(&key);
                     return inner.put_probed_returning_old(key, value, position, slot);
                 }
-                let (position, slot, _) = arc.probe(&key);
+                let (position, _, _) = arc.probe(&key);
+                let base = Arc::clone(arc);
                 if let Some(pos) = position {
-                    let old = arc.entry_at(pos).unwrap().1.clone();
-                    let base = Arc::clone(arc);
+                    let old = base.entry_at(pos).unwrap().1.clone();
                     self.repr = Some(MapRepr::Delta {
                         base,
                         head: Arc::new(DeltaNode::root(pos as u32, (key, value))),
                     });
                     return Some(old);
                 }
-                Arc::make_mut(arc).put_probed_returning_old(key, value, None, slot)
+                let head = DeltaNode::root_insert(base.entries.len() as u32, (key, value));
+                self.repr = Some(MapRepr::Delta {
+                    base,
+                    head: Arc::new(head),
+                });
+                None
             }
             Some(MapRepr::Delta { base, head }) => {
-                let (position, slot, _) = base.probe(&key);
-                if let Some(pos) = position {
-                    let old = head.entry_at(base, pos).unwrap().1.clone();
-                    let pos_u32 = pos as u32;
+                let base_entries = base.entries.len() as u32;
+                let (position, _, _) = base.probe(&key);
+                let existing = if let Some(pos) = position {
+                    Some((pos as u32, head.entry_at(base, pos).unwrap().1.clone()))
+                } else {
+                    head.find_added(&key, base_entries).map(|(p, e)| (p, e.1.clone()))
+                };
+                if let Some((pos_u32, old)) = existing {
                     if let Some(delta) = Arc::get_mut(head) {
                         if delta.pos == pos_u32 {
                             delta.entry.1 = value;
@@ -1021,7 +1181,10 @@ impl OrderedMap {
                     }
                     if (head.depth as usize) < DELTA_CAP {
                         let depth = head.depth + 1;
+                        let added = head.added;
                         let pos_mask = head.pos_mask | (1u64 << (pos_u32 & 63));
+                        let key_hash = if pos_u32 >= base_entries { hash_value_key(&key) } else { 0 };
+                        let key_mask = head.key_mask;
                         let Some(MapRepr::Delta { base, head: prev }) = self.repr.take() else {
                             unreachable!()
                         };
@@ -1030,19 +1193,48 @@ impl OrderedMap {
                             head: Arc::new(DeltaNode {
                                 prev: Some(prev),
                                 pos_mask,
+                                key_mask,
+                                key_hash,
                                 pos: pos_u32,
+                                added,
                                 depth,
                                 entry: (key, value),
                             }),
                         });
                     } else {
-                        let inner = head.materialize_with(base, pos, key, value);
+                        let inner = head.materialize_with(base, pos_u32 as usize, key, value);
                         self.repr = Some(MapRepr::Large(Arc::new(inner)));
                     }
                     return Some(old);
                 }
+                if (head.depth as usize) < DELTA_CAP {
+                    let pos_u32 = base_entries + head.added as u32;
+                    let added = head.added + 1;
+                    let depth = head.depth + 1;
+                    let key_hash = hash_value_key(&key);
+                    let pos_mask = head.pos_mask | (1u64 << (pos_u32 & 63));
+                    let key_mask = head.key_mask | (1u64 << (key_hash & 63));
+                    let Some(MapRepr::Delta { base, head: prev }) = self.repr.take() else {
+                        unreachable!()
+                    };
+                    self.repr = Some(MapRepr::Delta {
+                        base,
+                        head: Arc::new(DeltaNode {
+                            prev: Some(prev),
+                            pos_mask,
+                            key_mask,
+                            key_hash,
+                            pos: pos_u32,
+                            added,
+                            depth,
+                            entry: (key, value),
+                        }),
+                    });
+                    return None;
+                }
                 let mut inner = head.materialize(base);
-                let res = inner.put_probed_returning_old(key, value, None, slot);
+                let (p, sl, _) = inner.probe(&key);
+                let res = inner.put_probed_returning_old(key, value, p, sl);
                 self.repr = Some(MapRepr::Large(Arc::new(inner)));
                 res
             }
@@ -1082,17 +1274,21 @@ impl OrderedMap {
             Some(MapRepr::Large(arc)) => {
                 if let Some(inner) = Arc::get_mut(arc) {
                     inner.put_probed(key, value, position, slot);
-                } else if let Some(pos) = position {
+                } else {
                     let base = Arc::clone(arc);
+                    let head = if let Some(pos) = position {
+                        DeltaNode::root(pos as u32, (key, value))
+                    } else {
+                        DeltaNode::root_insert(base.entries.len() as u32, (key, value))
+                    };
                     self.repr = Some(MapRepr::Delta {
                         base,
-                        head: Arc::new(DeltaNode::root(pos as u32, (key, value))),
+                        head: Arc::new(head),
                     });
-                } else {
-                    Arc::make_mut(arc).put_probed(key, value, None, slot);
                 }
             }
             Some(MapRepr::Delta { base, head }) => {
+                let base_entries = base.entries.len() as u32;
                 if let Some(pos) = position {
                     let pos_u32 = pos as u32;
                     if let Some(delta) = Arc::get_mut(head) {
@@ -1103,7 +1299,10 @@ impl OrderedMap {
                     }
                     if (head.depth as usize) < DELTA_CAP {
                         let depth = head.depth + 1;
+                        let added = head.added;
                         let pos_mask = head.pos_mask | (1u64 << (pos_u32 & 63));
+                        let key_hash = if pos_u32 >= base_entries { hash_value_key(&key) } else { 0 };
+                        let key_mask = head.key_mask;
                         let Some(MapRepr::Delta { base, head: prev }) = self.repr.take() else {
                             unreachable!()
                         };
@@ -1112,7 +1311,10 @@ impl OrderedMap {
                             head: Arc::new(DeltaNode {
                                 prev: Some(prev),
                                 pos_mask,
+                                key_mask,
+                                key_hash,
                                 pos: pos_u32,
+                                added,
                                 depth,
                                 entry: (key, value),
                             }),
@@ -1121,9 +1323,33 @@ impl OrderedMap {
                         let inner = head.materialize_with(base, pos, key, value);
                         self.repr = Some(MapRepr::Large(Arc::new(inner)));
                     }
+                } else if (head.depth as usize) < DELTA_CAP {
+                    let pos_u32 = base_entries + head.added as u32;
+                    let added = head.added + 1;
+                    let depth = head.depth + 1;
+                    let key_hash = hash_value_key(&key);
+                    let pos_mask = head.pos_mask | (1u64 << (pos_u32 & 63));
+                    let key_mask = head.key_mask | (1u64 << (key_hash & 63));
+                    let Some(MapRepr::Delta { base, head: prev }) = self.repr.take() else {
+                        unreachable!()
+                    };
+                    self.repr = Some(MapRepr::Delta {
+                        base,
+                        head: Arc::new(DeltaNode {
+                            prev: Some(prev),
+                            pos_mask,
+                            key_mask,
+                            key_hash,
+                            pos: pos_u32,
+                            added,
+                            depth,
+                            entry: (key, value),
+                        }),
+                    });
                 } else {
                     let mut inner = head.materialize(base);
-                    inner.put_probed(key, value, None, slot);
+                    let (p, sl, _) = inner.probe(&key);
+                    inner.put_probed(key, value, p, sl);
                     self.repr = Some(MapRepr::Large(Arc::new(inner)));
                 }
             }
@@ -1144,9 +1370,16 @@ impl OrderedMap {
             }
             Some(MapRepr::Delta { base, head }) => {
                 let (position, slot, _) = base.probe(key);
-                position?;
+                if position.is_none() && head.find_added(key, base.entries.len() as u32).is_none() {
+                    return None;
+                }
                 let mut inner = head.materialize(base);
-                let removed = inner.remove_probed(position, slot);
+                let removed = if head.added == 0 {
+                    inner.remove_probed(position, slot)
+                } else {
+                    let (p, sl, _) = inner.probe(key);
+                    inner.remove_probed(p, sl)
+                };
                 self.repr = Some(MapRepr::Large(Arc::new(inner)));
                 removed
             }
@@ -1163,7 +1396,17 @@ impl OrderedMap {
             Some(MapRepr::Large(arc)) => Arc::make_mut(arc).remove_probed(Some(pos), slot),
             Some(MapRepr::Delta { base, head }) => {
                 let mut inner = head.materialize(base);
-                let removed = inner.remove_probed(Some(pos), slot);
+                let removed = if head.added == 0 {
+                    inner.remove_probed(Some(pos), slot)
+                } else {
+                    let target_key = if pos < base.entries.len() {
+                        head.entry_at(base, pos).unwrap().0.clone()
+                    } else {
+                        head.find_delta(pos as u32).unwrap().0.clone()
+                    };
+                    let (p, sl, _) = inner.probe(&target_key);
+                    inner.remove_probed(p, sl)
+                };
                 self.repr = Some(MapRepr::Large(Arc::new(inner)));
                 removed
             }
@@ -1542,6 +1785,7 @@ pub struct MapIter<'a> {
     leaf: &'a [Option<Entry>],
     leaf_idx: usize,
     pos: u32,
+    added_end: u32,
     delta: Option<&'a DeltaNode>,
 }
 
@@ -1554,12 +1798,13 @@ impl<'a> MapIter<'a> {
             leaf: &[],
             leaf_idx: 0,
             pos: 0,
+            added_end: 0,
             delta: None,
         }
     }
 
     #[inline]
-    fn from_root(mut node: &'a EntryNode, delta: Option<&'a DeltaNode>) -> Self {
+    fn from_root(mut node: &'a EntryNode, delta: Option<&'a DeltaNode>, added_end: u32) -> Self {
         let mut stack: [(&'a [Option<EntryNode>], usize); 12] = [(&[], 0); 12];
         let mut depth = 0u8;
         loop {
@@ -1571,6 +1816,7 @@ impl<'a> MapIter<'a> {
                         leaf: leaf.as_slice(),
                         leaf_idx: 0,
                         pos: 0,
+                        added_end,
                         delta,
                     };
                 }
@@ -1610,6 +1856,11 @@ impl<'a> Iterator for MapIter<'a> {
             }
             let next_node = loop {
                 if self.depth == 0 {
+                    if self.pos < self.added_end {
+                        let p = self.pos;
+                        self.pos += 1;
+                        return self.delta.and_then(|d| d.find_delta(p));
+                    }
                     return None;
                 }
                 let top = (self.depth - 1) as usize;
@@ -1658,13 +1909,15 @@ impl<'a> IntoIterator for &'a OrderedMap {
                 leaf: small.as_slice(),
                 leaf_idx: 0,
                 pos: 0,
+                added_end: 0,
                 delta: None,
             },
             Some(MapRepr::Large(inner)) if !inner.entries.is_empty() => {
-                MapIter::from_root(&inner.entries.root, None)
+                MapIter::from_root(&inner.entries.root, None, 0)
             }
             Some(MapRepr::Delta { base, head }) if !base.entries.is_empty() => {
-                MapIter::from_root(&base.entries.root, Some(head))
+                let added_end = base.entries.len() as u32 + head.added as u32;
+                MapIter::from_root(&base.entries.root, Some(head), added_end)
             }
             _ => MapIter::empty(),
         }
@@ -1810,5 +2063,43 @@ mod tests {
         assert_eq!(after_remove.get(&Value::U64(5)), None);
         assert_eq!(after_remove.len(), 63);
         assert_eq!(snapshots[4].0.get(&Value::U64(5)), Some(&Value::U64(2005)));
+    }
+    #[test]
+    fn shared_large_map_new_key_put_uses_delta_without_cloning_base() {
+        let mut base = OrderedMap::default();
+        let mut expected = Vec::new();
+        for i in 0..512u64 {
+            let k = Value::U64(i);
+            let v = Value::U64(i * 10);
+            base.put(k.clone(), v.clone());
+            expected.push((k, v));
+        }
+        let base_ptr = base.inner_ref().unwrap() as *const OrderedMapInner;
+        let mut forked = base.clone();
+        for i in 512..524u64 {
+            let k = Value::U64(i);
+            let v = Value::U64(i * 100);
+            forked.put(k.clone(), v.clone());
+            expected.push((k, v));
+            assert_eq!(forked.inner_ref().unwrap() as *const OrderedMapInner, base_ptr);
+        }
+        forked.put(Value::U64(515), Value::U64(999_999));
+        expected[515].1 = Value::U64(999_999);
+        forked.put(Value::U64(10), Value::U64(777_777));
+        expected[10].1 = Value::U64(777_777);
+        assert_eq!(forked.inner_ref().unwrap() as *const OrderedMapInner, base_ptr);
+
+        assert_eq!(forked.len(), expected.len());
+        assert_eq!(base.len(), 512);
+        assert_eq!(base.get(&Value::U64(515)), None);
+        assert_eq!(base.get(&Value::U64(10)), Some(&Value::U64(100)));
+        assert!(forked.iter().eq(expected.iter()));
+        for (ord, (k, v)) in expected.iter().enumerate() {
+            assert_eq!(forked.get(k), Some(v));
+            assert_eq!(forked.at(ord), Some(&(k.clone(), v.clone())));
+        }
+        assert_eq!(forked.remove(&Value::U64(515)), Some(Value::U64(999_999)));
+        expected.remove(515);
+        assert!(forked.iter().eq(expected.iter()));
     }
 }

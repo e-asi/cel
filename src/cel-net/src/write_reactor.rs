@@ -5,7 +5,7 @@
 use std::collections::{HashMap,HashSet,VecDeque};
 use std::io::{self,Write};
 use std::net::TcpStream as StdTcpStream;
-use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
+use std::sync::{Arc,Condvar,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::Duration;
@@ -27,23 +27,74 @@ pub enum SubmitError{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ReceiptError{Closed}
+struct WriteSlot{
+ ready:AtomicBool,
+ state:Mutex<Option<Option<Completion>>>,
+ cv:Condvar,
+}
+impl WriteSlot{
+ fn new()->Arc<Self>{
+  Arc::new(Self{
+   ready:AtomicBool::new(false),
+   state:Mutex::new(None),
+   cv:Condvar::new(),
+  })
+ }
+ fn resolve(&self,value:Option<Completion>){
+  let mut guard=self.state.lock().unwrap_or_else(|e|e.into_inner());
+  if guard.is_none(){
+   *guard=Some(value);
+   self.ready.store(true,Ordering::Release);
+   self.cv.notify_all();
+  }
+ }
+}
+struct WriteSlotSender(Arc<WriteSlot>);
+impl WriteSlotSender{
+ fn send(self,value:Completion){
+  self.0.resolve(Some(value));
+ }
+}
+impl Drop for WriteSlotSender{
+ fn drop(&mut self){
+  if !self.0.ready.load(Ordering::Acquire){
+   self.0.resolve(None);
+  }
+ }
+}
 pub struct WriteReceipt{
  pub token:OpToken,
- receiver:Receiver<Completion>,
+ slot:Arc<WriteSlot>,
 }
 impl WriteReceipt{
  pub fn try_result(&self)->Result<Option<Completion>,ReceiptError>{
-  match self.receiver.try_recv(){
-   Ok(value)=>Ok(Some(value)),
-   Err(TryRecvError::Empty)=>Ok(None),
-   Err(TryRecvError::Disconnected)=>Err(ReceiptError::Closed),
+  if !self.slot.ready.load(Ordering::Acquire){
+   return Ok(None);
+  }
+  let mut guard=self.slot.state.lock().unwrap_or_else(|e|e.into_inner());
+  match guard.take(){
+   Some(Some(value))=>Ok(Some(value)),
+   Some(None)|None=>Err(ReceiptError::Closed),
   }
  }
  pub fn wait(self,timeout:Duration)->Result<Option<Completion>,ReceiptError>{
-  match self.receiver.recv_timeout(timeout){
-   Ok(completion)=>Ok(Some(completion)),
-   Err(mpsc::RecvTimeoutError::Timeout)=>Ok(None),
-   Err(mpsc::RecvTimeoutError::Disconnected)=>Err(ReceiptError::Closed),
+  let deadline=std::time::Instant::now()+timeout;
+  let mut guard=self.slot.state.lock().unwrap_or_else(|e|e.into_inner());
+  loop{
+   if let Some(outcome)=guard.take(){
+    return match outcome{
+     Some(completion)=>Ok(Some(completion)),
+     None=>Err(ReceiptError::Closed),
+    };
+   }
+   let now=std::time::Instant::now();
+   if now>=deadline{return Ok(None);}
+   let (g,wait_res)=self.slot.cv.wait_timeout(guard,deadline.saturating_duration_since(now))
+    .unwrap_or_else(|e|e.into_inner());
+   guard=g;
+   if wait_res.timed_out()&&guard.is_none(){
+    return Ok(None);
+   }
   }
  }
 }
@@ -55,7 +106,7 @@ impl Registration{
  }
 }
 enum CompletionSink{
- Receipt(SyncSender<Completion>),
+ Receipt(WriteSlotSender),
  // Must outlive callback execution, native panic payload and captures.
  Actor{
   callback:Box<dyn FnOnce(Completion)+Send+'static>,
@@ -65,7 +116,7 @@ enum CompletionSink{
 impl CompletionSink{
  fn deliver(self,result:Completion){
   match self{
-   Self::Receipt(sender)=>{let _=sender.send(result);},
+   Self::Receipt(sender)=>{sender.send(result);},
    Self::Actor{callback,guard}=>{
     let result=std::panic::catch_unwind(
      std::panic::AssertUnwindSafe(||callback(result))
@@ -96,10 +147,19 @@ enum Command{
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  waker:Arc<Waker>,
+ wake_pending:AtomicBool,
  stopped:AtomicBool,
  cancel_epoch:AtomicU64,
  ids:AtomicU64,
  ops:Arc<OperationTable>,
+}
+impl Shared{
+ fn wake(&self)->io::Result<()>{
+  if !self.wake_pending.swap(true,Ordering::AcqRel){
+   self.waker.wake()?;
+  }
+  Ok(())
+ }
 }
 #[derive(Clone)]
 pub struct WriteHandle{shared:Arc<Shared>}
@@ -127,7 +187,7 @@ impl WriteHandle{
   // Admission succeeded. A Waker failure is terminal for the reactor,
   // but the command is already queued and MUST NOT be freed again by
   // the submitter (which would double-complete its native OpToken).
-  if self.shared.waker.wake().is_err(){
+  if self.shared.wake().is_err(){
    self.shared.stopped.store(true,Ordering::Release);
   }
   Ok(())
@@ -151,13 +211,13 @@ impl WriteHandle{
  )->Result<WriteReceipt,SubmitError>{
   if pin.reason()!=RetainReason::NativeIo{return Err(SubmitError::InvalidPinReason);}
   let token=self.shared.ops.begin_pinned(bytes,pin).map_err(SubmitError::Operation)?;
-  let (tx,rx)=mpsc::sync_channel(1);
-  if let Err(error)=self.admit(Command::Write(id,token,CompletionSink::Receipt(tx))){
+  let slot=WriteSlot::new();
+  if let Err(error)=self.admit(Command::Write(id,token,CompletionSink::Receipt(WriteSlotSender(Arc::clone(&slot))))){
    // No kernel operation has been submitted when queue admission fails.
    let _=self.shared.ops.complete(token,IoResult::Cancelled);
    return Err(error);
   }
-  Ok(WriteReceipt{token,receiver:rx})
+  Ok(WriteReceipt{token,slot})
  }
  /// Deliver completion into an Actor mailbox with no thread per request.
  /// Callback-classified CodeImage retention protects a native completion
@@ -192,7 +252,7 @@ impl WriteHandle{
   let first=self.shared.ops.cancel(token)?;
   if first{
    self.shared.cancel_epoch.fetch_add(1,Ordering::Release);
-   let _=self.shared.waker.wake();
+   let _=self.shared.wake();
   }
   Ok(first)
  }
@@ -205,7 +265,7 @@ impl WriteHandle{
   self.shared.stopped.store(true,Ordering::Release);
   guard.take();
   drop(guard);
-  let _=self.shared.waker.wake();
+  let _=self.shared.wake();
  }
 }
 pub struct TcpWriteReactor{
@@ -223,6 +283,7 @@ impl TcpWriteReactor{
   let (tx,rx)=mpsc::sync_channel(command_capacity);
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(tx)),waker,
+   wake_pending:AtomicBool::new(false),
    stopped:AtomicBool::new(false),cancel_epoch:AtomicU64::new(0),
    ids:AtomicU64::new(1),
    ops:Arc::new(OperationTable::new(max_ops)),
@@ -256,6 +317,7 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
  let mut dirty=HashSet::<ConnectionId>::new();
  let mut seen_cancel_epoch=0u64;
  loop{
+  shared.wake_pending.store(false,Ordering::Release);
   // Commands are ordered by the mutex-serialized admission channel,
   // including registration before writes submitted from other threads.
   loop{
@@ -377,7 +439,7 @@ fn run(mut poll:Poll,rx:Receiver<Command>,shared:Arc<Shared>,max_conn:usize){
     // Explicitly requeue a still-writable connection. Edge-triggered
     // pollers may not deliver a second WRITABLE event after partial writes.
     dirty.insert(id);
-    let _=shared.waker.wake();
+    let _=shared.wake();
    }
    if error.is_none()&&conn.queued.is_empty()&&conn.registered{
     // All bytes sent or cancelled; stop requesting continuously-ready

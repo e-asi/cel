@@ -7,7 +7,7 @@
 use std::collections::{HashMap,HashSet,VecDeque};
 use std::io::{self,Read,Write};
 use std::net::{IpAddr,SocketAddr,ToSocketAddrs};
-use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
+use std::sync::{Arc,Condvar,Mutex,mpsc::{self,SyncSender,Receiver,TrySendError,TryRecvError}};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::{Duration,Instant};
@@ -48,22 +48,79 @@ impl ReadEvent{
 pub enum ReadError{Closed,Full,TooLarge,OutboundBudget,ConnectionBudget,Io(io::Error)}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum WriteFailure{Closed,Socket(i32)}
-pub struct SendReceipt(Receiver<Result<usize,WriteFailure>>);
+#[repr(align(64))]
+struct CachePadded<T>(T);
+impl<T> std::ops::Deref for CachePadded<T>{type Target=T;fn deref(&self)->&T{&self.0}}
+
+fn read_reactor_shard_count()->usize{
+ let cores=std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+ if cores<=1{1}else{(cores*2).next_power_of_two().clamp(2,64)}
+}
+
+struct SendSlot{
+ ready:AtomicBool,
+ result:Mutex<Option<Option<Result<usize,WriteFailure>>>>,
+ cv:Condvar,
+}
+impl SendSlot{
+ fn new()->Arc<Self>{
+  Arc::new(Self{ready:AtomicBool::new(false),result:Mutex::new(None),cv:Condvar::new()})
+ }
+ fn complete(&self,value:Result<usize,WriteFailure>){
+  let mut g=self.result.lock().unwrap_or_else(|e|e.into_inner());
+  if g.is_none(){
+   *g=Some(Some(value));
+   self.ready.store(true,Ordering::Release);
+   self.cv.notify_one();
+  }
+ }
+ fn disconnect(&self){
+  let mut g=self.result.lock().unwrap_or_else(|e|e.into_inner());
+  if g.is_none(){
+   *g=Some(None);
+   self.ready.store(true,Ordering::Release);
+   self.cv.notify_one();
+  }
+ }
+}
+struct SendCompletion(Option<Arc<SendSlot>>);
+impl SendCompletion{
+ fn send(mut self,value:Result<usize,WriteFailure>){
+  if let Some(slot)=self.0.take(){slot.complete(value);}
+ }
+}
+impl Drop for SendCompletion{
+ fn drop(&mut self){
+  if let Some(slot)=self.0.take(){slot.disconnect();}
+ }
+}
+pub struct SendReceipt(Arc<SendSlot>);
 impl SendReceipt{
  /// Wait from a control thread, never an Actor scheduler worker.
  pub fn wait(self,timeout:Duration)->io::Result<Result<usize,WriteFailure>>{
-  self.0.recv_timeout(timeout).map_err(|error|match error{
-   mpsc::RecvTimeoutError::Timeout=>io::Error::new(io::ErrorKind::TimedOut,"send completion pending"),
-   mpsc::RecvTimeoutError::Disconnected=>io::Error::new(io::ErrorKind::BrokenPipe,"send worker stopped"),
-  })
+  let deadline=Instant::now()+timeout;
+  let mut g=self.0.result.lock().unwrap_or_else(|e|e.into_inner());
+  loop{
+   if let Some(outcome)=g.take(){
+    return outcome.ok_or_else(||io::Error::new(io::ErrorKind::BrokenPipe,"send worker stopped"));
+   }
+   let now=Instant::now();
+   if now>=deadline{
+    return Err(io::Error::new(io::ErrorKind::TimedOut,"send completion pending"));
+   }
+   let (next,_)=self.0.cv.wait_timeout(g,deadline-now).unwrap_or_else(|e|e.into_inner());
+   g=next;
+  }
  }
  pub fn try_result(&self)->Option<Result<usize,WriteFailure>>{
-  self.0.try_recv().ok()
+  if !self.0.ready.load(Ordering::Acquire){return None;}
+  let mut g=self.0.result.lock().unwrap_or_else(|e|e.into_inner());
+  g.take().flatten()
  }
 }
 struct PendingWrite{
  connection:u64,bytes:Vec<u8>,offset:usize,
- completion:SyncSender<Result<usize,WriteFailure>>,
+ completion:SendCompletion,
 }
 enum Command{
  Close(u64),Pause(u64),Resume(u64),
@@ -73,9 +130,17 @@ enum Command{
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  stopped:AtomicBool,
+ wake_pending:AtomicBool,
  waker:Arc<Waker>,
  outbound_bytes:AtomicUsize,
- per_connection_bytes:Mutex<HashMap<u64,usize>>,
+ per_connection_bytes:Box<[CachePadded<Mutex<HashMap<u64,usize>>>]>,
+ shard_mask:usize,
+}
+impl Shared{
+ #[inline]
+ fn conn_bytes_shard(&self,connection:u64)->&Mutex<HashMap<u64,usize>>{
+  &self.per_connection_bytes[(connection as usize)&self.shard_mask]
+ }
 }
 #[derive(Clone)]
 pub struct ReadHandle{shared:Arc<Shared>}
@@ -92,7 +157,7 @@ impl ReadHandle{
    |used|used.checked_add(size).filter(|total|*total<=MAX_OUTBOUND_BYTES)
   ).map_err(|_|ReadError::OutboundBudget)?;
   let per_connection={
-   let mut budgets=self.shared.per_connection_bytes.lock()
+   let mut budgets=self.shared.conn_bytes_shard(connection).lock()
     .unwrap_or_else(|error|error.into_inner());
    let current=budgets.get(&connection).copied().unwrap_or(0);
    match current.checked_add(size).filter(|total|*total<=MAX_PER_CONNECTION_BYTES){
@@ -106,11 +171,11 @@ impl ReadHandle{
    self.shared.outbound_bytes.fetch_sub(size,Ordering::AcqRel);
    return Err(error);
   }
-  let (tx,rx)=mpsc::sync_channel(1);
+  let slot=SendSlot::new();
   match self.submit(Command::Write(connection,PendingWrite{
-   connection,bytes,offset:0,completion:tx
+   connection,bytes,offset:0,completion:SendCompletion(Some(Arc::clone(&slot)))
   })){
-   Ok(())=>Ok(SendReceipt(rx)),
+   Ok(())=>Ok(SendReceipt(slot)),
    Err(err)=>{
     refund_write_bytes(&self.shared,connection,size);
     Err(err)
@@ -126,7 +191,7 @@ impl ReadHandle{
   self.shared.stopped.load(Ordering::Acquire)
  }
  pub fn connection_queued_bytes(&self,connection:u64)->usize{
-  self.shared.per_connection_bytes.lock()
+  self.shared.conn_bytes_shard(connection).lock()
    .unwrap_or_else(|error|error.into_inner())
    .get(&connection).copied().unwrap_or(0)
  }
@@ -173,8 +238,10 @@ impl ReadHandle{
   admitted?;
   // After successful admission, wake failure is not a rejection:
   // the reactor still owns the queued Close command.
-  if self.shared.waker.wake().is_err(){
-   self.shared.stopped.store(true,Ordering::Release);
+  if !self.shared.wake_pending.swap(true,Ordering::AcqRel){
+   if self.shared.waker.wake().is_err(){
+    self.shared.stopped.store(true,Ordering::Release);
+   }
   }
   Ok(())
  }
@@ -274,10 +341,14 @@ impl TcpReadReactor{
   poll.registry().register(&mut listener,LISTENER,Interest::READABLE)?;
   let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
   let (tx,rx)=mpsc::sync_channel(command_capacity);
+  let shards=read_reactor_shard_count();
+  let per_connection_bytes=(0..shards).map(|_|CachePadded(Mutex::new(HashMap::new()))).collect::<Vec<_>>().into_boxed_slice();
   let shared=Arc::new(Shared{
-   commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),waker,
+   commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),
+   wake_pending:AtomicBool::new(false),waker,
    outbound_bytes:AtomicUsize::new(0),
-   per_connection_bytes:Mutex::new(HashMap::new()),
+   per_connection_bytes,
+   shard_mask:shards-1,
   });
   let cloned=Arc::clone(&shared);
   let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
@@ -317,7 +388,7 @@ fn pause(poll:&Poll,conn:&mut Connection)->io::Result<()>{interest(poll,conn,fal
 fn arm(poll:&Poll,conn:&mut Connection)->io::Result<()>{interest(poll,conn,true)}
 fn refund_write_bytes(shared:&Shared,connection:u64,size:usize){
  {
-  let mut budgets=shared.per_connection_bytes.lock()
+  let mut budgets=shared.conn_bytes_shard(connection).lock()
    .unwrap_or_else(|error|error.into_inner());
   if let Some(used)=budgets.get_mut(&connection){
    debug_assert!(*used>=size);
@@ -329,7 +400,7 @@ fn refund_write_bytes(shared:&Shared,connection:u64,size:usize){
 }
 fn finish_write(shared:&Shared,job:PendingWrite,result:Result<usize,WriteFailure>){
  refund_write_bytes(shared,job.connection,job.bytes.len());
- let _=job.completion.send(result);
+ job.completion.send(result);
 }
 fn fail_writes(shared:&Shared,conn:&mut Connection,reason:WriteFailure){
  for job in conn.writes.drain(..){finish_write(shared,job,Err(reason));}
@@ -404,6 +475,7 @@ fn run(
  }
  let mut failed_actor=false;
  while !shared.stopped.load(Ordering::Acquire)&&!failed_actor{
+  shared.wake_pending.store(false,Ordering::Release);
   let mut commands_saturated=false;
   for command_index in 0..MAX_COMMAND_PER_TURN{
    match rx.try_recv(){
