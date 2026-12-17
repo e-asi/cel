@@ -33,7 +33,13 @@ jobs:
             --example ets_random_concurrency_bench \
             --example actor_overload_timer_bench \
             --example service_soak_upgrade_observer_bench \
-            --example scale_bench
+            --example scale_bench \
+            --example cel_frontend_bench \
+            --example cel_file_io_bench \
+            --example cel_http_qps_bench \
+            --example tcp_steady_bench
+          cargo build --release --locked -p cel-distributed \
+            --example cel_dist_rpc_bench
       - name: Restore previous nightly performance baseline
         uses: actions/cache/restore@v4
         with:
@@ -52,15 +58,23 @@ jobs:
           target/release/examples/actor_overload_timer_bench | tee target/perf-nightly/actor-overload-timer.jsonl
           target/release/examples/service_soak_upgrade_observer_bench | tee target/perf-nightly/service-soak-upgrade.jsonl
           target/release/examples/scale_bench --workers 4 | tee target/perf-nightly/scale.jsonl
+          {
+            target/release/examples/cel_frontend_bench
+            target/release/examples/cel_file_io_bench --workers 4
+            target/release/examples/cel_http_qps_bench --workers 4
+            target/release/examples/cel_dist_rpc_bench
+          } | tee target/perf-nightly/cel-self.jsonl
+          node tests/performance/tcp-steady/run.cjs --workers 4 --output target/perf-nightly/tcp-steady
+          cp target/perf-nightly/tcp-steady/tcp-steady.jsonl target/perf-nightly/tcp-steady.jsonl
           node -e "
             const fs = require('node:fs');
             const { writeCompareArtifacts } = require('./tests/performance/metrics-bridge.cjs');
-            const manifest = { selected: ['shell', 'ets', 'actors', 'service', 'scale'], options: { quick: false }, runs: [], failed: [] };
+            const manifest = { selected: ['shell', 'ets', 'actors', 'service', 'scale', 'cel-self', 'tcp-steady'], options: { quick: false }, runs: [], failed: [] };
             writeCompareArtifacts('target/perf-nightly', manifest, { updateLatest: true });
             const metrics = JSON.parse(fs.readFileSync('target/perf-nightly/metrics.json', 'utf8'));
             const keys = Object.keys(metrics);
             const suites = new Set(Object.values(metrics).map(m => m && m.suite));
-            const required = ['shell', 'ets', 'actors', 'service', 'scale'];
+            const required = ['shell', 'ets', 'actors', 'service', 'scale', 'cel-self', 'tcp-steady'];
             const missing = required.filter(s => !suites.has(s));
             if (keys.length === 0 || missing.length > 0 || manifest.failed.length > 0) {
               console.error('perf-nightly validation failed:', { metricCount: keys.length, missingSuites: missing, failed: manifest.failed });

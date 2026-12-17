@@ -83,6 +83,8 @@ function collectMetrics(outputDir, manifest = {}) {
                     ['ops_per_sec', 'ops/s'],
                     ['msgs_per_sec', 'msgs/s'],
                     ['rps', 'req/s'],
+                    ['qps', 'qps'],
+                    ['throughput_mb_s', 'MB/s'],
                     ['mops', 'Mops/s'],
                     ['rss_reclaim_ratio', 'ratio'],
                 ]) {
@@ -107,6 +109,7 @@ function collectMetrics(outputDir, manifest = {}) {
                     ['rpc_p99_us', 'us'],
                     ['timer_jitter_p99_us', 'us'],
                     ['median_us', 'us'],
+                    ['median_ms', 'ms'],
                     ['first_us', 'us'],
                     ['cold_us', 'us'],
                     ['reload_us', 'us'],

@@ -2,11 +2,12 @@
 //!
 //! Measures `std::fs::write` + `std::fs::read` inside Cel actors without CLI cold-start overhead:
 //!   - `fs_seq_64k`: sequential 64 KiB write+read roundtrips (MB/s, ops/s, P50/P99)
-//!   - `fs_conc_8workers_4k`: 8 concurrent Cel actors doing 4 KiB write+read roundtrips
+//!   - `fs_conc_8workers_4k`: 8 concurrent Cel actors doing 4 KiB write+read roundtrips (per-request P50/P99)
 use std::{
     env, fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Barrier},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -23,16 +24,22 @@ static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAlloca
 const FS_BENCH_SOURCE: &str = r#"
 actor FsWorker {
     state {}
-    async on RoundTrip(path: String, payload: Binary, iters: u64, max_bytes: u64) -> Result<u64, String> {
-        total: u64 = 0;
+    async on RoundTrip(path: String, payload: Binary, iters: u64, max_bytes: u64) -> Result<i64, String> {
+        total: i64 = 0;
         i: u64 = 0;
+        plen = len(payload);
         while i < iters {
             _ = (await std::fs::write(clone(path), clone(payload)))?;
             data = (await std::fs::read(clone(path), max_bytes))?;
-            if len(data) != len(payload) -> begin
+            if len(data) != plen -> begin
                 return Err("fs length mismatch");
             end end
-            total += len(data);
+            if std::binary::starts_with(clone(data), clone(payload)) == false -> begin
+                return Err("fs content mismatch");
+            end end
+            head = std::binary::read_i64(clone(data), 0, 32, true);
+            tail = std::binary::read_i64(data, plen - 4, 32, true);
+            total += head + tail;
             i += 1;
         }
         return Ok(total);
@@ -40,14 +47,21 @@ actor FsWorker {
 }
 "#;
 
-fn unwrap_ok_u64(v: Value) -> u64 {
+fn unwrap_ok_i64(v: Value) -> i64 {
     match v {
         Value::Ok(inner) => match *inner {
-            Value::U64(n) => n,
-            other => panic!("expected Ok(U64), got {other:?}"),
+            Value::I64(n) => n,
+            other => panic!("expected Ok(I64), got {other:?}"),
         },
-        other => panic!("expected Ok(U64), got {other:?}"),
+        other => panic!("expected Ok(I64), got {other:?}"),
     }
+}
+
+fn expected_digest(payload: &[u8]) -> u64 {
+    let n = payload.len();
+    let head = u32::from_le_bytes(payload[..4].try_into().unwrap()) as u64;
+    let tail = u32::from_le_bytes(payload[n - 4..].try_into().unwrap()) as u64;
+    head + tail
 }
 
 fn percentile_us(sorted_ns: &[u64], num: usize, den: usize) -> f64 {
@@ -60,7 +74,7 @@ fn percentile_us(sorted_ns: &[u64], num: usize, den: usize) -> f64 {
 
 fn make_payload(size: usize) -> Vec<u8> {
     (0..size)
-        .map(|i| ((i * 73 + (i >> 8) * 17) & 0xff) as u8)
+        .map(|i| ((i * 73 + (i >> 8) * 17) & 0x7f) as u8)
         .collect()
 }
 
@@ -119,6 +133,7 @@ fn main() {
     // 1. Sequential 64 KiB write+read roundtrips
     let seq_rounds = if quick { 40 } else { 200 };
     let payload_64k = make_payload(64 * 1024);
+    let digest_64k = expected_digest(&payload_64k);
     let seq_actor = service
         .spawn(plan.clone(), Arc::clone(&image), 0)
         .expect("spawn seq FsWorker");
@@ -135,7 +150,7 @@ fn main() {
             ],
         )
         .expect("warmup call");
-    let _ = unwrap_ok_u64(
+    let warm_sum = unwrap_ok_i64(
         celc_actor::nested_contract::decode_typed(
             &rt_shape,
             &warm
@@ -145,7 +160,8 @@ fn main() {
                 .expect("warmup ok"),
         )
         .expect("decode"),
-    );
+    ) as u64;
+    assert_eq!(warm_sum, digest_64k * 5, "warmup digest mismatch");
 
     let mut lat_ns = Vec::with_capacity(seq_rounds);
     let mut seq_checksum = 0u64;
@@ -169,12 +185,13 @@ fn main() {
             .expect("recv")
             .expect("ok");
         let val = celc_actor::nested_contract::decode_typed(&rt_shape, &wire).expect("decode");
-        seq_checksum += unwrap_ok_u64(val);
+        seq_checksum += unwrap_ok_i64(val) as u64;
         lat_ns.push(t0.elapsed().as_nanos() as u64);
     }
     let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     lat_ns.sort_unstable();
     let ops = seq_rounds as u64;
+    assert_eq!(seq_checksum, digest_64k * ops, "seq digest mismatch");
     let qps = (ops as f64) / (elapsed_ms / 1000.0);
     // Each roundtrip writes 64 KiB and reads 64 KiB = 128 KiB transferred
     let mb_s = ((ops as f64) * 131072.0) / (1024.0 * 1024.0) / (elapsed_ms / 1000.0);
@@ -184,10 +201,11 @@ fn main() {
         percentile_us(&lat_ns, 99, 100)
     );
 
-    // 2. Concurrent 8 actors x 4 KiB write+read roundtrips
+    // 2. Concurrent 8 actors x 4 KiB write+read roundtrips (per-request latency sampling)
     let conc_actors_n = 8usize;
-    let conc_iters_per_actor: u64 = if quick { 40 } else { 200 };
+    let conc_iters_per_actor: usize = if quick { 40 } else { 200 };
     let payload_4k = make_payload(4096);
+    let digest_4k = expected_digest(&payload_4k);
     let mut actors = Vec::with_capacity(conc_actors_n);
     for _ in 0..conc_actors_n {
         actors.push(
@@ -197,43 +215,67 @@ fn main() {
         );
     }
 
-    let t0 = Instant::now();
-    let mut pending = Vec::with_capacity(conc_actors_n);
-    for (idx, a) in actors.iter().enumerate() {
-        pending.push(
-            a.try_call(
-                rt_id,
-                vec![
-                    Value::Text(format!("conc-{idx}.bin").into()),
-                    Value::bytes(payload_4k.clone()),
-                    Value::U64(conc_iters_per_actor),
-                    Value::U64(4096),
-                ],
-            )
-            .expect("try_call conc"),
-        );
-    }
+    let start_barrier = Arc::new(Barrier::new(conc_actors_n + 1));
+    let mut conc_lat_ns = Vec::with_capacity(conc_actors_n * conc_iters_per_actor);
     let mut conc_checksum = 0u64;
-    let mut worker_lat_ns = Vec::with_capacity(conc_actors_n);
-    for call in pending {
-        let wire = call
-            .receiver()
-            .recv_timeout(Duration::from_secs(60))
-            .expect("recv")
-            .expect("ok");
-        let val = celc_actor::nested_contract::decode_typed(&rt_shape, &wire).expect("decode");
-        conc_checksum += unwrap_ok_u64(val);
-        worker_lat_ns.push(t0.elapsed().as_nanos() as u64 / conc_iters_per_actor);
-    }
-    let conc_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    worker_lat_ns.sort_unstable();
-    let conc_ops = (conc_actors_n as u64) * conc_iters_per_actor;
+    let mut conc_ms = 0.0f64;
+
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(conc_actors_n);
+        for (idx, actor) in actors.iter().enumerate() {
+            let barrier = Arc::clone(&start_barrier);
+            let payload_ref = &payload_4k;
+            let shape_ref = &rt_shape;
+            handles.push(s.spawn(move || {
+                let path_str = format!("conc-{idx}.bin");
+                let mut local_lat = Vec::with_capacity(conc_iters_per_actor);
+                let mut local_sum = 0u64;
+                barrier.wait();
+                for _ in 0..conc_iters_per_actor {
+                    let req_t0 = Instant::now();
+                    let call = actor
+                        .try_call(
+                            rt_id,
+                            vec![
+                                Value::Text(path_str.clone().into()),
+                                Value::bytes(payload_ref.clone()),
+                                Value::U64(1),
+                                Value::U64(4096),
+                            ],
+                        )
+                        .expect("try_call conc");
+                    let wire = call
+                        .receiver()
+                        .recv_timeout(Duration::from_secs(60))
+                        .expect("recv")
+                        .expect("ok");
+                    let val = celc_actor::nested_contract::decode_typed(shape_ref, &wire)
+                        .expect("decode");
+                    local_sum += unwrap_ok_i64(val) as u64;
+                    local_lat.push(req_t0.elapsed().as_nanos() as u64);
+                }
+                (local_sum, local_lat)
+            }));
+        }
+        start_barrier.wait();
+        let t0 = Instant::now();
+        for h in handles {
+            let (sum, lats) = h.join().expect("worker thread");
+            conc_checksum += sum;
+            conc_lat_ns.extend_from_slice(&lats);
+        }
+        conc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    });
+
+    conc_lat_ns.sort_unstable();
+    let conc_ops = (conc_actors_n * conc_iters_per_actor) as u64;
+    assert_eq!(conc_checksum, digest_4k * conc_ops, "conc digest mismatch");
     let conc_qps = (conc_ops as f64) / (conc_ms / 1000.0);
     let conc_mb_s = ((conc_ops as f64) * 8192.0) / (1024.0 * 1024.0) / (conc_ms / 1000.0);
     println!(
         "{{\"suite\":\"cel-self\",\"bench\":\"cel_file_io_bench\",\"scenario\":\"fs_conc_8workers_4k\",\"ops\":{conc_ops},\"elapsed_ms\":{conc_ms:.4},\"qps\":{conc_qps:.2},\"throughput_mb_s\":{conc_mb_s:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{conc_checksum}}}",
-        percentile_us(&worker_lat_ns, 50, 100),
-        percentile_us(&worker_lat_ns, 99, 100)
+        percentile_us(&conc_lat_ns, 50, 100),
+        percentile_us(&conc_lat_ns, 99, 100)
     );
 
     drop(service);

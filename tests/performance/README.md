@@ -154,7 +154,7 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 
 ## 五语言基准（含 Go 参照）
 
-入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，固定 `GOMAXPROCS=1`，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，端到端场景走 `cel run`。Erlang 进程内测试用单调度器，四工作者场景用四个调度器。
+入口构建 Rust、Erlang、cel、C++ 与 Go 的实现，并依次运行，避免不同运行时互相争用 CPU。Linux 和 Windows 上需要 Node.js、Cargo、`rustc`、`erl`、`erlc` 和带链接工具链的 `clang++`；若安装 Go 工具链则自动启用第五列 `go_us`（缺失时自动跳过并打印一次提示，传 `--require-go` 可改为强制失败）。可用 `CXX` 指定兼容 Clang/GCC 命令行的 C++ 编译器。Rust 使用 `-O` 和 ThinLTO，C++ 使用 C++20 `-O3`，Go 使用 `go build -trimpath`（不开 `-race`、`GOGC` 默认，固定 `GOMAXPROCS=1`，仅作外部参照列不设门禁），cel 的进程内测试由 Release VM 执行 `.cer`，冷启动场景（`startup`）走 `cel run`。Erlang 进程内测试使用单调度器。
 
 ```powershell
 node tests/performance/four-language/run.cjs
@@ -180,7 +180,7 @@ node tests/performance/four-language/run.cjs --baseline target/four-language-pre
 | 进程内 | `ok_path`、`error_path` | 同一校验函数在全成功与半数失败下的成本差，两侧计算量相同 |
 | 进程冷启动（非稳态运行） | `startup` | 启动新进程、返回 42、退出（含进程创建与退出开销，不代表稳态运行性能；稳态前端/文件 I/O/TCP 分别见 `cel-self` 与 `tcp-steady`） |
 
-进程内场景使用同一组规模、起始种子和每轮调用数。计时包含场景内的数据构建、计算和结果摘要，并由驱动用参考算法校验每一轮摘要。各语言使用自己的容器，例如 Rust/C++ 的动态数组和哈希表、Erlang 的 `array` 与 `maps`、cel 的 `Vec` 与 `Map`，所以集合结果同时反映实现和容器。端到端场景计时包含进程创建、运行和退出，重复使用同一份文件，TCP 服务在计时前启动。
+进程内场景使用同一组规模、起始种子和每轮调用数。计时包含场景内的数据构建、计算和结果摘要，并由驱动用参考算法校验每一轮摘要。各语言使用自己的容器，例如 Rust/C++ 的动态数组和哈希表、Erlang 的 `array` 与 `maps`、cel 的 `Vec` 与 `Map`，所以集合结果同时反映实现和容器。冷启动场景（`startup`）计时包含进程创建、运行和退出；稳态文件 I/O、HTTP/RPC 与 TCP 基准已分别拆入 `cel-self` 与 `tcp-steady` 套件。
 
 独立运算符和分支用例每次调用执行 1,024、8,192 或 32,768 次迭代。每组输入生成与校验口径保持一致，记录的耗时包含循环、更新输入及累积校验值的成本。编译器可以采用等效的无分支指令或向量化实现。
 

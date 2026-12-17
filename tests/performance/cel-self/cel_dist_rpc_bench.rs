@@ -195,6 +195,9 @@ fn run_scenario(
 }
 
 fn main() {
+    if cfg!(debug_assertions) {
+        panic!("benchmark requires --release");
+    }
     let args: Vec<String> = env::args().collect();
     let quick = args.iter().any(|a| a == "--quick");
 

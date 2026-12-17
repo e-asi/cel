@@ -54,7 +54,7 @@ cargo build --release --locked --bin cel
 
 每行 NDJSON 对应一个结构的一个阶段。`wall_ns` 为该阶段各样本耗时之和，`ns_per_item` 和 `items_per_second` 按该阶段处理的元素数量计算。未定义的操作不产生记录。Erlang 特有的 `persistent_term`、`gb_trees` 和外部 NIF 容器保留原始基准入口。
 
-Cel 行同时记录 `backend`、`jit_frames` 和 `metered`。阶段时钟经由托管 Host，执行路径以当次二进制报告的字段为准。一条记录里的 `metered=true` 不能证明热循环实际发生过让出和恢复。[四语言报告](../four-language/report.html) 中标注 `jit_metered=no` 的数据来自未计量的同步内核。
+Cel 行同时记录 `backend`、`jit_frames` 和 `metered`。阶段时钟经由托管 Host，执行路径以当次二进制报告的字段为准。一条记录里的 `metered=true` 不能证明热循环实际发生过让出和恢复。通过 [五语言报告生成脚本](../four-language/make-report.cjs) 按需生成的 HTML 报告（默认输出到运行产物目录，不再提交静态 `report.html`）中，标注 `jit_metered=no` 的数据来自未计量的同步内核。
 
 向量和 Map 的热循环放在独立函数内，由外层围绕整个阶段取时钟。扫描共享表和枚举进程字典时，拿到记录后也由独立函数遍历解码。这样能让编译器对容器循环使用专用路径，同时保持原有的 API 访问次数和校验。
 

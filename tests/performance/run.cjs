@@ -44,9 +44,10 @@ const timed = ['--duration-ms', duration, '--warmup-ms', warmup, '--trials', tri
 const suffix = process.platform === 'win32' ? '.exe' : '';
 let target;
 
-function run(name, command, args, timeout = 900_000) {
-    const stdout = stamp(name + '.stdout');
-    const stderr = stamp(name + '.stderr');
+function run(name, command, args, timeout = 900_000, logDir = output) {
+    fs.mkdirSync(logDir, { recursive: true });
+    const stdout = path.join(logDir, name + '.stdout');
+    const stderr = path.join(logDir, name + '.stderr');
     const record = { name, command, args, stdout, stderr, started: new Date() };
     console.log(`Running ${name}`);
     const out = fs.openSync(stdout, 'w');
@@ -250,7 +251,7 @@ function patterns() {
 function scale() {
     buildExamples('scale-build', ['cel-eval'], ['scale_bench']);
     const args = ['--workers', workers, ...(quick ? ['--quick'] : [])];
-    const out = run('scale-bench', example('scale_bench'), args);
+    const out = run('scale-bench', example('scale_bench'), args, 900_000, stamp('scale'));
     fs.copyFileSync(out, stamp('scale.jsonl'));
 }
 
@@ -260,20 +261,26 @@ function celSelf() {
     buildExamples('cel-self-dist-build', ['cel-distributed'], ['cel_dist_rpc_bench']);
     const args = quick ? ['--quick'] : [];
     const workerArgs = ['--workers', workers, ...args];
+    const logDir = stamp('cel-self');
     const outs = [
-        run('cel-frontend', example('cel_frontend_bench'), args),
-        run('cel-file-io', example('cel_file_io_bench'), workerArgs),
-        run('cel-http-qps', example('cel_http_qps_bench'), workerArgs),
-        run('cel-dist-rpc', example('cel_dist_rpc_bench'), args),
+        run('cel-frontend', example('cel_frontend_bench'), args, 900_000, logDir),
+        run('cel-file-io', example('cel_file_io_bench'), workerArgs, 900_000, logDir),
+        run('cel-http-qps', example('cel_http_qps_bench'), workerArgs, 900_000, logDir),
+        run('cel-dist-rpc', example('cel_dist_rpc_bench'), args, 900_000, logDir),
     ];
     const merged = outs.map(f => fs.readFileSync(f, 'utf8').trim()).filter(Boolean).join('\n') + '\n';
     fs.writeFileSync(stamp('cel-self.jsonl'), merged);
 }
 
 function tcpSteady() {
+    const dir = stamp('tcp-steady');
     run('tcp-steady', process.execPath, [script('tcp-steady/run.cjs'),
-        '--output', stamp('tcp-steady'), '--workers', workers,
+        '--output', dir, '--workers', workers,
         ...(quick ? ['--quick'] : [])]);
+    const jsonl = path.join(dir, 'tcp-steady.jsonl');
+    if (fs.existsSync(jsonl)) {
+        fs.copyFileSync(jsonl, stamp('tcp-steady.jsonl'));
+    }
 }
 
 function extended() {

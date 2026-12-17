@@ -10,8 +10,8 @@ const PAYLOAD: &[u8; 64] = b"cel-steady-tcp-echo-benchmark-payload-0123456789-ab
 #[inline]
 fn verify_and_digest(buf: &[u8; 64]) -> u64 {
     assert_eq!(buf, PAYLOAD, "echo payload mismatch");
-    let head = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
-    let tail = i32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as u64;
+    let head = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64;
+    let tail = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as u64;
     head + tail
 }
 

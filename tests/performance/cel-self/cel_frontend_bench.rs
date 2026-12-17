@@ -134,15 +134,40 @@ fn emit_stage(size: &str, lines: usize, stage: &str, samples_ns: &mut [u64], che
     );
 }
 
-fn bench_program(name: &str, source: &str, iters: usize) {
+fn catalog_digest(catalog: &Catalog) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut names: Vec<&String> = catalog.plans().keys().collect();
+    names.sort();
+    for name in names {
+        for &b in name.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let plan = &catalog.plans()[name];
+        for h in &plan.contract().handlers {
+            for &b in h.name.as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= u64::from(h.id);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn bench_program(name: &str, source: &str, expected_actors: usize, iters: usize) {
     let lines = source.lines().count();
     let image = Arc::new(CodeImage::new(1, [9; 32], 1, ()));
 
-    // Warmup
+    // Warmup & capture reference structural digest
+    let mut expected_digest = 0u64;
     for _ in 0..3 {
         let parsed = celc_parser::parse(source).expect("parse warmup");
         let prepared = celc_actor::local_actor::prepare(&parsed).expect("prepare warmup");
-        let _catalog = Catalog::compile(&prepared, Arc::clone(&image)).expect("compile warmup");
+        let catalog = Catalog::compile(&prepared, Arc::clone(&image)).expect("compile warmup");
+        assert_eq!(catalog.plans().len(), expected_actors, "actor count mismatch");
+        expected_digest = catalog_digest(&catalog);
     }
 
     let mut parse_ns = Vec::with_capacity(iters);
@@ -160,11 +185,15 @@ fn bench_program(name: &str, source: &str, iters: usize) {
         let catalog = Catalog::compile(&prepared, Arc::clone(&image)).expect("compile");
         let t3 = Instant::now();
 
+        let digest = catalog_digest(&catalog);
+        assert_eq!(catalog.plans().len(), expected_actors, "actor count mismatch");
+        assert_eq!(digest, expected_digest, "compiled catalog digest mismatch");
+
         parse_ns.push((t1 - t0).as_nanos() as u64);
         prepare_ns.push((t2 - t1).as_nanos() as u64);
         compile_ns.push((t3 - t2).as_nanos() as u64);
         total_ns.push((t3 - t0).as_nanos() as u64);
-        checksum += catalog.plans().len() as u64;
+        checksum = checksum.wrapping_add(digest);
     }
 
     emit_stage(name, lines, "parse", &mut parse_ns, checksum);
@@ -180,7 +209,7 @@ fn main() {
     let med_iters = if quick { 10 } else { 40 };
     let large_iters = if quick { 5 } else { 20 };
 
-    bench_program("small", &make_small_source(), small_iters);
-    bench_program("medium", &make_medium_source(), med_iters);
-    bench_program("large", &make_large_source(), large_iters);
+    bench_program("small", &make_small_source(), 1, small_iters);
+    bench_program("medium", &make_medium_source(), 8, med_iters);
+    bench_program("large", &make_large_source(), 24, large_iters);
 }

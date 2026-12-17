@@ -1,12 +1,13 @@
 //! Cel-only steady-state HTTP/1.1 loopback QPS benchmark (`cel_http_qps_bench`).
 //!
 //! Runs a Cel HTTP/1.1 responder actor + Cel client actors over loopback TCP:
-//!   - `http_keepalive_1conn`: single keep-alive connection steady-state QPS + P50/P99
-//!   - `http_keepalive_32conn`: 32 concurrent keep-alive connections steady-state QPS
-//!   - `http_short_conn`: connect + GET /ping + 200 OK + close QPS + P50/P99
+//!   - `http_keepalive_1conn`: single keep-alive connection steady-state QPS + per-request P50/P99
+//!   - `http_keepalive_32conn`: 32 concurrent keep-alive connections steady-state QPS + per-request P50/P99
+//!   - `http_short_conn`: connect + GET /ping + 200 OK + close QPS + per-request P50/P99
 use std::{
     env,
-    sync::Arc,
+    sync::{Arc, Barrier},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -19,6 +20,9 @@ use celc_mir::sum_layout::Value;
 
 #[global_allocator]
 static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAllocator;
+
+const EXPECTED_KA_RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong";
+const EXPECTED_CLOSE_RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong";
 
 const HTTP_BENCH_SOURCE: &str = r#"
 actor HttpConn {
@@ -100,10 +104,10 @@ actor HttpClient {
         state.sock = sock;
         return Ok(1);
     }
-    async on GetKeepAlive(iters: u64) -> Result<u64, String> {
+    async on GetKeepAlive(iters: u64) -> Result<i64, String> {
         req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n">>;
-        ok_prefix = <<"HTTP/1.1 200 OK">>;
-        total: u64 = 0;
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong">>;
+        total: i64 = 0;
         i: u64 = 0;
         while i < iters {
             _ = (await std::net::tcp_write(state.sock, clone(req)))?;
@@ -114,17 +118,20 @@ actor HttpClient {
                 if len(chunk) == 0 -> begin return Err("unexpected eof"); end end
                 buf = (std::binary::concat(buf, chunk))?;
             }
-            if std::binary::starts_with(clone(buf), clone(ok_prefix)) == false -> begin
-                return Err("bad http status");
+            if len(buf) != 66 -> begin return Err("bad http response length"); end end
+            if std::binary::starts_with(clone(buf), clone(expected)) == false -> begin
+                return Err("bad http response content");
             end end
-            total += len(buf);
+            head = std::binary::read_i64(clone(buf), 0, 32, true);
+            body = std::binary::read_i64(buf, 62, 32, true);
+            total += head + body;
             i += 1;
         }
         return Ok(total);
     }
-    async on GetShort(addr: String) -> Result<u64, String> {
+    async on GetShort(addr: String) -> Result<i64, String> {
         req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>;
-        ok_prefix = <<"HTTP/1.1 200 OK">>;
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
         sock = (await std::net::tcp_connect(addr))?;
         _ = (await std::net::tcp_set_nodelay(sock, true))?;
         _ = (await std::net::tcp_write(sock, req))?;
@@ -135,10 +142,13 @@ actor HttpClient {
             buf = (std::binary::concat(buf, chunk))?;
         }
         _ = await std::net::tcp_close(sock);
-        if std::binary::starts_with(clone(buf), ok_prefix) == false -> begin
-            return Err("bad http status");
+        if len(buf) != 61 -> begin return Err("bad http response length"); end end
+        if std::binary::starts_with(clone(buf), expected) == false -> begin
+            return Err("bad http response content");
         end end
-        return Ok(len(buf));
+        head = std::binary::read_i64(clone(buf), 0, 32, true);
+        body = std::binary::read_i64(buf, 57, 32, true);
+        return Ok(head + body);
     }
     async on Close() -> u64 {
         _ = await std::net::tcp_close(state.sock);
@@ -157,11 +167,28 @@ fn unwrap_ok_u64(v: Value) -> u64 {
     }
 }
 
+fn unwrap_ok_i64(v: Value) -> i64 {
+    match v {
+        Value::Ok(inner) => match *inner {
+            Value::I64(n) => n,
+            other => panic!("expected Ok(I64), got {other:?}"),
+        },
+        other => panic!("expected Ok(I64), got {other:?}"),
+    }
+}
+
 fn unwrap_ok_value(v: Value) -> Value {
     match v {
         Value::Ok(inner) => *inner,
         other => panic!("expected Ok(...), got {other:?}"),
     }
+}
+
+fn expected_resp_digest(resp: &[u8]) -> u64 {
+    let n = resp.len();
+    let head = u32::from_le_bytes(resp[..4].try_into().unwrap()) as u64;
+    let body = u32::from_le_bytes(resp[n - 4..].try_into().unwrap()) as u64;
+    head + body
 }
 
 fn percentile_us(sorted_ns: &[u64], num: usize, den: usize) -> f64 {
@@ -221,6 +248,9 @@ fn main() {
     let (short_id, short_shape) = find(&client_plan.contract().handlers, "GetShort");
     let (close_id, close_shape) = find(&client_plan.contract().handlers, "Close");
 
+    let ka_digest = expected_resp_digest(EXPECTED_KA_RESP);
+    let close_digest = expected_resp_digest(EXPECTED_CLOSE_RESP);
+
     macro_rules! call_sync {
         ($actor:expr, $hid:expr, $shape:expr, $args:expr $(,)?) => {{
             let call = ($actor).try_call($hid, $args).expect("try_call");
@@ -233,7 +263,7 @@ fn main() {
         }};
     }
 
-    // 1. http_keepalive_1conn (batched into 100-req windows to capture P50/P99 latency)
+    // 1. http_keepalive_1conn (per-request latency sampling)
     let ka1_addr = unwrap_ok_value(call_sync!(
         &launcher,
         start_id,
@@ -247,28 +277,29 @@ fn main() {
         unwrap_ok_u64(call_sync!(&cli1, connect_id, &connect_shape, vec![ka1_addr])),
         1
     );
-    let _ = unwrap_ok_u64(call_sync!(&cli1, ka_id, &ka_shape, vec![Value::U64(200)]));
+    let warm1 = unwrap_ok_i64(call_sync!(&cli1, ka_id, &ka_shape, vec![Value::U64(200)])) as u64;
+    assert_eq!(warm1, ka_digest * 200, "ka1 warmup digest mismatch");
 
-    let batch_size: u64 = 50;
-    let batches: usize = if quick { 40 } else { 200 };
-    let mut lat_ns = Vec::with_capacity(batches);
+    let ka1_ops: usize = if quick { 2_000 } else { 10_000 };
+    let mut lat_ns = Vec::with_capacity(ka1_ops);
     let mut checksum = 0u64;
     let t_total = Instant::now();
-    for _ in 0..batches {
+    for _ in 0..ka1_ops {
         let t0 = Instant::now();
-        let v = unwrap_ok_u64(call_sync!(
+        let v = unwrap_ok_i64(call_sync!(
             &cli1,
             ka_id,
             &ka_shape,
-            vec![Value::U64(batch_size)]
-        ));
-        lat_ns.push(t0.elapsed().as_nanos() as u64 / batch_size);
+            vec![Value::U64(1)]
+        )) as u64;
+        lat_ns.push(t0.elapsed().as_nanos() as u64);
         checksum += v;
     }
     let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let _ = call_sync!(&cli1, close_id, &close_shape, vec![]);
     lat_ns.sort_unstable();
-    let ops = (batches as u64) * batch_size;
+    let ops = ka1_ops as u64;
+    assert_eq!(checksum, ka_digest * ops, "ka1 digest mismatch");
     let qps = (ops as f64) / (elapsed_ms / 1000.0);
     println!(
         "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_keepalive_1conn\",\"ops\":{ops},\"elapsed_ms\":{elapsed_ms:.4},\"qps\":{qps:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{checksum}}}",
@@ -276,9 +307,9 @@ fn main() {
         percentile_us(&lat_ns, 99, 100)
     );
 
-    // 2. http_keepalive_32conn
+    // 2. http_keepalive_32conn (per-request latency sampling across 32 concurrent connections)
     let conns = 32usize;
-    let iters_per_conn: u64 = if quick { 150 } else { 600 };
+    let iters_per_conn: usize = if quick { 150 } else { 600 };
     let ka32_addr = unwrap_ok_value(call_sync!(
         &launcher,
         start_id,
@@ -307,42 +338,64 @@ fn main() {
         warm.push(c.try_call(ka_id, vec![Value::U64(50)]).expect("warm"));
     }
     for call in warm {
-        let _ = call.receiver().recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+        let wire = call.receiver().recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+        let v = unwrap_ok_i64(celc_actor::nested_contract::decode_typed(&ka_shape, &wire).unwrap()) as u64;
+        assert_eq!(v, ka_digest * 50, "ka32 warmup digest mismatch");
     }
 
-    let t0 = Instant::now();
-    let mut pending = Vec::with_capacity(conns);
-    for c in &clients {
-        pending.push(
-            c.try_call(ka_id, vec![Value::U64(iters_per_conn)])
-                .expect("try_call"),
-        );
-    }
+    let start_barrier = Arc::new(Barrier::new(conns + 1));
+    let mut conc_lat_ns = Vec::with_capacity(conns * iters_per_conn);
     let mut conc_checksum = 0u64;
-    let mut per_conn_lat_ns = Vec::with_capacity(conns);
-    for call in pending {
-        let wire = call
-            .receiver()
-            .recv_timeout(Duration::from_secs(60))
-            .expect("recv")
-            .expect("ok");
-        let v = unwrap_ok_u64(
-            celc_actor::nested_contract::decode_typed(&ka_shape, &wire).expect("decode"),
-        );
-        conc_checksum += v;
-        per_conn_lat_ns.push(t0.elapsed().as_nanos() as u64 / iters_per_conn);
-    }
-    let conc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut conc_ms = 0.0f64;
+
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(conns);
+        for cli in &clients {
+            let barrier = Arc::clone(&start_barrier);
+            let shape_ref = &ka_shape;
+            handles.push(s.spawn(move || {
+                let mut local_lat = Vec::with_capacity(iters_per_conn);
+                let mut local_sum = 0u64;
+                barrier.wait();
+                for _ in 0..iters_per_conn {
+                    let req_t0 = Instant::now();
+                    let call = cli.try_call(ka_id, vec![Value::U64(1)]).expect("try_call");
+                    let wire = call
+                        .receiver()
+                        .recv_timeout(Duration::from_secs(60))
+                        .expect("recv")
+                        .expect("ok");
+                    let v = unwrap_ok_i64(
+                        celc_actor::nested_contract::decode_typed(shape_ref, &wire)
+                            .expect("decode"),
+                    ) as u64;
+                    local_sum += v;
+                    local_lat.push(req_t0.elapsed().as_nanos() as u64);
+                }
+                (local_sum, local_lat)
+            }));
+        }
+        start_barrier.wait();
+        let t0 = Instant::now();
+        for h in handles {
+            let (sum, lats) = h.join().expect("client thread");
+            conc_checksum += sum;
+            conc_lat_ns.extend_from_slice(&lats);
+        }
+        conc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    });
+
     for c in &clients {
         let _ = call_sync!(c, close_id, &close_shape, vec![]);
     }
-    per_conn_lat_ns.sort_unstable();
-    let conc_ops = (conns as u64) * iters_per_conn;
+    conc_lat_ns.sort_unstable();
+    let conc_ops = (conns * iters_per_conn) as u64;
+    assert_eq!(conc_checksum, ka_digest * conc_ops, "ka32 digest mismatch");
     let conc_qps = (conc_ops as f64) / (conc_ms / 1000.0);
     println!(
         "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_keepalive_32conn\",\"ops\":{conc_ops},\"elapsed_ms\":{conc_ms:.4},\"qps\":{conc_qps:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{conc_checksum}}}",
-        percentile_us(&per_conn_lat_ns, 50, 100),
-        percentile_us(&per_conn_lat_ns, 99, 100)
+        percentile_us(&conc_lat_ns, 50, 100),
+        percentile_us(&conc_lat_ns, 99, 100)
     );
 
     // 3. http_short_conn
@@ -357,29 +410,31 @@ fn main() {
         .spawn(client_plan.clone(), Arc::clone(&image), 0)
         .expect("spawn short cli");
     for _ in 0..20 {
-        let _ = unwrap_ok_u64(call_sync!(
+        let v = unwrap_ok_i64(call_sync!(
             &short_cli,
             short_id,
             &short_shape,
             vec![short_addr.clone()]
-        ));
+        )) as u64;
+        assert_eq!(v, close_digest, "short warmup digest mismatch");
     }
     let mut short_lat_ns = Vec::with_capacity(short_n);
     let mut short_checksum = 0u64;
     let t_short = Instant::now();
     for _ in 0..short_n {
         let t0 = Instant::now();
-        let v = unwrap_ok_u64(call_sync!(
+        let v = unwrap_ok_i64(call_sync!(
             &short_cli,
             short_id,
             &short_shape,
             vec![short_addr.clone()]
-        ));
+        )) as u64;
         short_lat_ns.push(t0.elapsed().as_nanos() as u64);
         short_checksum += v;
     }
     let short_ms = t_short.elapsed().as_secs_f64() * 1000.0;
     short_lat_ns.sort_unstable();
+    assert_eq!(short_checksum, close_digest * (short_n as u64), "short digest mismatch");
     let short_qps = (short_n as f64) / (short_ms / 1000.0);
     println!(
         "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_short_conn\",\"ops\":{short_n},\"elapsed_ms\":{short_ms:.4},\"qps\":{short_qps:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{short_checksum}}}",

@@ -130,6 +130,16 @@ function main() {
     console.log('\n' + summary + '\n');
     fs.writeFileSync(path.join(cfg.output, 'summary.json'), JSON.stringify({ quick: cfg.quick, workers: cfg.workers, hasGo, results }, null, 2));
     fs.writeFileSync(path.join(cfg.output, 'summary.md'), summary + '\n');
+    const jsonl = results.map(r => JSON.stringify({
+        suite: 'tcp-steady',
+        scenario: r.kernel,
+        backend: r.lang,
+        ops: r.n,
+        median_ms: Number(r.median_ms.toFixed(4)),
+        qps: Number((r.n / (r.median_ms / 1000)).toFixed(2)),
+        checksum: r.checksum,
+    })).join('\n') + '\n';
+    fs.writeFileSync(path.join(cfg.output, 'tcp-steady.jsonl'), jsonl);
 }
 
 main();

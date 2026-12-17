@@ -24,7 +24,8 @@ const resolveDir = d => path.isAbsolute(d) ? d : path.join(target, d);
 const interpPath = path.join(resolveDir(interpDir), 'comparison.csv');
 const jitPath = path.join(resolveDir(jitDir), 'comparison.csv');
 const outArg = option(['--out'], null);
-const outPath = outArg ? path.resolve(outArg) : path.join(__dirname, 'report.html');
+const defaultOutDir = fs.existsSync(resolveDir(jitDir)) ? resolveDir(jitDir) : resolveDir(interpDir);
+const outPath = outArg ? path.resolve(outArg) : path.join(defaultOutDir, 'report.html');
 
 function readCsv(file) {
     const text = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/);
