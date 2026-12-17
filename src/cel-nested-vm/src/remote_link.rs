@@ -35,7 +35,7 @@ impl State{
  pub(super) fn bind_root(&mut self,node:&rpc::Handle,root:Arc<ScheduledActor>)->Result<(),Fault>{
   if root.is_closed()||!self.exports.is_empty(){return Err(invalid("remote link root must be live and bound once"));}
   for binding in node.unbound_exports().into_iter().filter(|binding|binding.actor_type==root.actor_type){
-   node.bind_export_context(binding.address,root.id()).map_err(|e|invalid(e.to_string()))?;
+   node.bind_export_context(binding.address,root.export_owner_id()).map_err(|e|invalid(e.to_string()))?;
    self.exports.insert(binding.address,Arc::clone(&root));
   }Ok(())
  }
@@ -43,7 +43,7 @@ impl State{
   if root.is_closed(){return Err(Fault::Cancelled);}
   if self.exports.get(&address).is_some_and(|old|!Arc::ptr_eq(old,&root)){return Err(invalid("export belongs to another Actor"));}
   let binding=node.exported_bindings().into_iter().find(|binding|binding.address==address&&binding.actor_type==root.actor_type).ok_or_else(||invalid("export/root type mismatch"))?;
-  node.bind_export_context(binding.address,root.id()).map_err(|e|invalid(e.to_string()))?;self.exports.insert(address,root);Ok(())
+  node.bind_export_context(binding.address,root.export_owner_id()).map_err(|e|invalid(e.to_string()))?;self.exports.insert(address,root);Ok(())
  }
  fn signal(&mut self,owner:&Owner,caller:u64,event:rpc::MonitorEvent){
   if owner.remote_link_exit(caller,&event,false){

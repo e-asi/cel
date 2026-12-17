@@ -69,7 +69,7 @@ impl Session{
   let expected=node.exported_bindings().into_iter().find(|binding|binding.address==address&&binding.actor_type==self.contract().actor_type_id&&binding.version==self.contract().version&&binding.directory==self.contract().directory_hash)
    .ok_or_else(||error("publish","E_PUBLISH_EXPORT","export does not match the running Actor contract"))?;
   let version=candidate.next.contract().version;let directory=candidate.next.contract().directory_hash;let handlers=candidate.handlers.clone();
-  match node.update_export_with(&expected,self.root.id(),version,directory,handlers,||self.install_publication(candidate)){
+  match node.update_export_with(&expected,self.root.export_owner_id(),version,directory,handlers,||self.install_publication(candidate)){
    Ok((binding,mut report))=>{report.binding=Some(binding.clone());report.bindings=vec![binding];Ok(report)},
    Err(rpc::ExportUpdateError::Apply(errors))=>Err(errors),
    Err(rpc::ExportUpdateError::Directory(e))=>Err(error("publish","E_PUBLISH_EXPORT",format!("directory cutover rejected: {e:?}"))),
@@ -88,9 +88,9 @@ impl Pool{
    let root=self.roots.get(id).ok_or_else(||error("publish","E_PUBLISH_EXPORT","pool export refers to an unknown instance"))?;
    let expected=bindings.iter().find(|binding|binding.address==*address&&binding.actor_type==self.contract().actor_type_id&&binding.version==self.contract().version&&binding.directory==self.contract().directory_hash)
     .ok_or_else(||error("publish","E_PUBLISH_EXPORT","pool export does not match the running contract"))?;
-   updates.push(rpc::ExportUpdate{expected:expected.clone(),owner:root.id(),version:candidate.next.contract().version,directory:candidate.next.contract().directory_hash,handlers:candidate.handlers.clone()});
+   updates.push(rpc::ExportUpdate{expected:expected.clone(),owner:root.export_owner_id(),version:candidate.next.contract().version,directory:candidate.next.contract().directory_hash,handlers:candidate.handlers.clone()});
   }
-  let mut owners=self.roots.values().map(|root|root.id()).collect::<BTreeSet<_>>();if let Some(first)=&self.first{owners.insert(first.id());}
+  let mut owners=self.roots.values().map(|root|root.export_owner_id()).collect::<BTreeSet<_>>();if let Some(first)=&self.first{owners.insert(first.export_owner_id());}
   if owners.is_empty(){return self.session.install_publication(candidate);}
   match node.update_exports_for_owners_with(&owners,updates,||self.session.install_publication(candidate)){
    Ok((bindings,mut report))=>{report.bindings=bindings;Ok(report)},

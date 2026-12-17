@@ -1027,6 +1027,12 @@ impl ScheduledActor{
   (socket.shape==ValueShape::U64 && kind.shape==ValueShape::U64 && data.shape==ValueShape::Binary && handler.output.is_none()).then_some(handler.id)
  }
  pub fn id(&self)->u64{self.id}
+ /// Globally unique non-zero export owner token combining the VM domain and local actor ID,
+ /// preventing owner collisions when multiple `Service`/`Pool` instances share one RPC node.
+ pub fn export_owner_id(&self)->u64{
+  let domain=self.owner.upgrade().map_or(0,|owner|owner.domain());
+  ((domain&0xFFFF_FFFF)<<32)|(self.id&0xFFFF_FFFF)
+ }
  pub fn snapshot(&self)->(u64,WireValue){let mut state=lock(&self.state);state.core.flush_hot_state();state.core.snapshot()}
  pub fn pending(&self)->usize{
   if self.closed_atomic.load(Ordering::Acquire){return 0;}

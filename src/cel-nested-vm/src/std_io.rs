@@ -304,7 +304,7 @@ impl Handle{
   let callee=effect.request().callee.as_str();
   let is_socket=builtins::is_socket(callee);
   let socket_handle=if is_socket||callee==TRANSFER{match effect.request().arguments.first(){Some(Value::U64(handle))=>Some(*handle),_=>None}}else{None};
-  let shard_idx=if self.shared.shards.len()==1{
+  let shard_idx=if self.shared.shards.len()==1||callee==ADOPT||builtins::protocol_signature(callee).is_some(){
    0
   }else if let Some(handle)=socket_handle{
    shard_for_handle(&self.shared,handle)

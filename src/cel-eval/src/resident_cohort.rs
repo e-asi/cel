@@ -22,10 +22,11 @@ impl PublicationGroup{
   let call=if incoming.is_continuation(){root.try_call_continuation_with_options(handler,args,options)}else{root.try_call_with_options(handler,args,options)}.map_err(|rejected|error("publish","E_ADMISSION",format!("{:?}",rejected.fault)))?;
   Ok(RemoteContinuation{call,plan,handler,request})
  }
- fn root(&self,id:u64)->Option<Arc<ScheduledActor>>{match self{Self::Session(session)=>(session.root.id()==id).then(||Arc::clone(&session.root)),Self::Pool(pool)=>pool.roots.get(&id).cloned().or_else(||pool.first.as_ref().filter(|root|root.id()==id).cloned())}}
+ fn root(&self,owner:u64)->Option<Arc<ScheduledActor>>{match self{Self::Session(session)=>(session.root.export_owner_id()==owner).then(||Arc::clone(&session.root)),Self::Pool(pool)=>pool.roots.values().find(|root|root.export_owner_id()==owner).cloned().or_else(||pool.first.as_ref().filter(|root|root.export_owner_id()==owner).cloned())}}
  fn session(&self)->&Session{match self{Self::Session(session)=>session,Self::Pool(pool)=>&pool.session}}
  fn session_mut(&mut self)->&mut Session{match self{Self::Session(session)=>session,Self::Pool(pool)=>&mut pool.session}}
- fn roots(&self)->Vec<u64>{match self{Self::Session(session)=>vec![session.root.id()],Self::Pool(pool)=>pool.roots.keys().copied().chain(pool.first.iter().map(|root|root.id())).collect()}}
+ fn roots(&self)->Vec<u64>{match self{Self::Session(session)=>vec![session.root.export_owner_id()],Self::Pool(pool)=>pool.roots.values().map(|root|root.export_owner_id()).chain(pool.first.iter().map(|root|root.export_owner_id())).collect()}}
+ fn local_root_ids(&self)->Vec<u64>{match self{Self::Session(session)=>vec![session.root.id()],Self::Pool(pool)=>pool.roots.keys().copied().chain(pool.first.iter().map(|root|root.id())).collect()}}
 }
 pub struct CohortMember{pub name:String,pub group:PublicationGroup,pub candidate:PreparedPublication}
 pub struct PublicationCohort{members:Vec<(String,PublicationGroup,Option<PreparedPublication>)>,runtime:CatalogUpgrade,node:Option<rpc::Handle>,owners:BTreeSet<u64>,updates:Vec<ExportUpdate>,reports:Vec<Publication>}
@@ -100,9 +101,10 @@ impl PublicationCohort{
    }}
   }else{self.runtime.commit().map(|_|vec![]).map_err(|fault|error("publish","E_COHORT_COMMIT",format!("{fault:?}")))}?;
   for(_,group,candidate)in &mut self.members{
-   let candidate=candidate.take().unwrap();let mut report=candidate.empty_report();let roots=group.roots();
-   report.actors=self.runtime.revisions_for(&group.session().service).len();
-   report.revision=self.runtime.revisions().iter().find(|(id,_)|roots.contains(id)).map_or(0,|(_,revision)|*revision);
+   let candidate=candidate.take().unwrap();let mut report=candidate.empty_report();let roots=group.roots();let local_ids=group.local_root_ids();
+   let service_revs=self.runtime.revisions_for(&group.session().service);
+   report.actors=service_revs.len();
+   report.revision=service_revs.iter().find(|(id,_)|local_ids.contains(id)).map_or(0,|(_,revision)|*revision);
    report.bindings=applied.iter().filter(|binding|self.updates.iter().any(|update|update.expected.address==binding.address&&roots.contains(&update.owner))).cloned().collect();
    if report.bindings.len()==1{report.binding=report.bindings.first().cloned();}
    group.session_mut().plan=candidate.next;self.reports.push(report);

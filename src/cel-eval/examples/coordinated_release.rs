@@ -55,7 +55,7 @@ fn main(){
  let plan=resident::Plan::compile(&old,"Manager",resident::Config{attached_node:true,..Default::default()}).unwrap();
  let slower=resident::Plan::compile(&old.replace("sleep_ms(150)","sleep_ms(300)"),"Manager",resident::Config{attached_node:true,..Default::default()}).unwrap();
  let(m1,r1,w1)=member(&plan,&bh,"one",&bytes,&keys);let(m2,r2,w2)=member(&plan,&bh,"two",&bytes,&keys);let(m3,r3,w3)=member(&slower,&ch,"three",&bytes,&keys);
- let first=bh.owned_exports(&[r1.id()].into_iter().collect()).pop().unwrap().0;
+ let first=bh.owned_exports(&[r1.export_owner_id()].into_iter().collect()).pop().unwrap().0;
  let binding=Binding{connection_id:ah.peer_info(&b.name).unwrap().connection_id,..first};
  let mut beta_agent=ReleaseAgent::new("demo".into(),bh.clone(),a.clone(),vec![m1,m2]).ok().unwrap();
  let mut gamma_agent=ReleaseAgent::new("demo".into(),ch.clone(),a,vec![m3]).ok().unwrap();
