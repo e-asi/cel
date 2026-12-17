@@ -9,19 +9,19 @@ use std::ops::Bound::{Excluded, Unbounded};
 const DIRECTORY: [u8; 32] = *b"cel.pg.membership.directory.v001";
 const TYPE: u128 = u128::from_be_bytes(*b"cel.pg.directory");
 const PAGE: usize = 24;
-const PG_SHARDS: usize = 16;
 const JOURNAL_PER_SHARD: usize = 512;
 const REPLY_LIMIT: usize = MAX_BODY;
 type Key = (String, u64);
 type Rows = BTreeMap<Key, u64>;
 
-fn shard_index(scope: &str) -> usize {
+#[inline]
+fn scope_hash(scope: &str) -> usize {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in scope.as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    (h as usize) & (PG_SHARDS - 1)
+    h as usize
 }
 
 #[derive(Default)]
@@ -30,14 +30,24 @@ struct Shard {
     history_order: VecDeque<String>,
 }
 
+#[repr(align(64))]
+struct PaddedShard(Mutex<Shard>);
+
 pub(super) struct Source {
-    shards: [Mutex<Shard>; PG_SHARDS],
+    shards: Box<[PaddedShard]>,
+    shard_mask: usize,
 }
 
 impl Default for Source {
     fn default() -> Self {
+        let count = super::adaptive_waiting_shards();
+        let shards = (0..count)
+            .map(|_| PaddedShard(Mutex::new(Shard::default())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(Shard::default())),
+            shards,
+            shard_mask: count - 1,
         }
     }
 }
@@ -45,7 +55,7 @@ impl Default for Source {
 impl Source {
     #[inline]
     fn shard(&self, scope: &str) -> MutexGuard<'_, Shard> {
-        lock(&self.shards[shard_index(scope)])
+        lock(&self.shards[scope_hash(scope) & self.shard_mask].0)
     }
 }
 #[derive(Default)]

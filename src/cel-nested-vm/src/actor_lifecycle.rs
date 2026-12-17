@@ -10,20 +10,14 @@ mod startup;
 #[path="remote_link_policy_tests.rs"] mod remote_link_policy_tests;
 use startup::{Backoff,StartupSpec,StartRun,RestartBatch,Phase};
 
-const NAME_SHARDS: usize = 32;
-const NAME_ACTOR_SHARDS: usize = 64;
-
-fn name_shard_idx(name: &str) -> usize {
+#[inline]
+fn name_hash(name: &str) -> usize {
  let mut h: u64 = 0xcbf29ce484222325;
  for &b in name.as_bytes() {
   h ^= u64::from(b);
   h = h.wrapping_mul(0x100000001b3);
  }
- (h as usize) & (NAME_SHARDS - 1)
-}
-
-fn name_actor_shard_idx(id: u64) -> usize {
- (id as usize) & (NAME_ACTOR_SHARDS - 1)
+ h as usize
 }
 
 /// Sharded ordered name registry with per-Actor reverse index.
@@ -31,16 +25,27 @@ fn name_actor_shard_idx(id: u64) -> usize {
 /// eliminating global `Lifecycle` lock contention on `whereis`/`register` and
 /// O(N) `names.retain` scans on Actor exit.
 pub(super) struct NameRegistry {
- shards: Box<[std::sync::RwLock<BTreeMap<Arc<str>, (u64, u128)>>; NAME_SHARDS]>,
- by_actor: Box<[Mutex<HashMap<u64, Vec<Arc<str>>>>; NAME_ACTOR_SHARDS]>,
+ shards: Box<[CachePadded<std::sync::RwLock<BTreeMap<Arc<str>, (u64, u128)>>>]>,
+ by_actor: Box<[CachePadded<Mutex<HashMap<u64, Vec<Arc<str>>>>>]>,
+ shard_mask: usize,
  count: AtomicUsize,
 }
 
 impl Default for NameRegistry {
  fn default() -> Self {
+  let count = adaptive_shards();
+  let shards = (0..count)
+   .map(|_| CachePadded(std::sync::RwLock::new(BTreeMap::new())))
+   .collect::<Vec<_>>()
+   .into_boxed_slice();
+  let by_actor = (0..count)
+   .map(|_| CachePadded(Mutex::new(HashMap::new())))
+   .collect::<Vec<_>>()
+   .into_boxed_slice();
   Self {
-   shards: Box::new(std::array::from_fn(|_| std::sync::RwLock::new(BTreeMap::new()))),
-   by_actor: Box::new(std::array::from_fn(|_| Mutex::new(HashMap::new()))),
+   shards,
+   by_actor,
+   shard_mask: count - 1,
    count: AtomicUsize::new(0),
   }
  }
@@ -63,18 +68,18 @@ impl NameRegistry {
  }
 
  pub(super) fn get(&self, name: &str) -> Option<(u64, u128)> {
-  let shard = self.shards[name_shard_idx(name)].read().unwrap_or_else(|e| e.into_inner());
+  let shard = self.shards[name_hash(name) & self.shard_mask].read().unwrap_or_else(|e| e.into_inner());
   shard.get(name).copied()
  }
 
  pub(super) fn insert(&self, name: &str, target: u64, actor_type: u128) -> bool {
-  let mut shard = self.shards[name_shard_idx(name)].write().unwrap_or_else(|e| e.into_inner());
+  let mut shard = self.shards[name_hash(name) & self.shard_mask].write().unwrap_or_else(|e| e.into_inner());
   if shard.contains_key(name) {
    return false;
   }
   let key: Arc<str> = Arc::from(name);
   shard.insert(Arc::clone(&key), (target, actor_type));
-  lock(&self.by_actor[name_actor_shard_idx(target)])
+  lock(&self.by_actor[(target as usize) & self.shard_mask])
    .entry(target)
    .or_default()
    .push(key);
@@ -83,12 +88,12 @@ impl NameRegistry {
  }
 
  pub(super) fn remove(&self, name: &str, target: u64, actor_type: u128) -> bool {
-  let mut shard = self.shards[name_shard_idx(name)].write().unwrap_or_else(|e| e.into_inner());
+  let mut shard = self.shards[name_hash(name) & self.shard_mask].write().unwrap_or_else(|e| e.into_inner());
   if shard.get(name) != Some(&(target, actor_type)) {
    return false;
   }
   shard.remove(name);
-  let mut actor_shard = lock(&self.by_actor[name_actor_shard_idx(target)]);
+  let mut actor_shard = lock(&self.by_actor[(target as usize) & self.shard_mask]);
   if let Some(names) = actor_shard.get_mut(&target) {
    names.retain(|n| n.as_ref() != name);
    if names.is_empty() {
@@ -101,10 +106,10 @@ impl NameRegistry {
 
  /// Remove all names registered to `actor_id` in O(deg) time.
  pub(super) fn retire_actor(&self, actor_id: u64) {
-  let names = lock(&self.by_actor[name_actor_shard_idx(actor_id)]).remove(&actor_id);
+  let names = lock(&self.by_actor[(actor_id as usize) & self.shard_mask]).remove(&actor_id);
   let Some(names) = names else { return; };
   for name in names {
-   let mut shard = self.shards[name_shard_idx(&name)].write().unwrap_or_else(|e| e.into_inner());
+   let mut shard = self.shards[name_hash(&name) & self.shard_mask].write().unwrap_or_else(|e| e.into_inner());
    if shard.get(name.as_ref()).is_some_and(|&(id, _)| id == actor_id) {
     shard.remove(name.as_ref());
     self.count.fetch_sub(1, Ordering::Relaxed);
@@ -142,7 +147,7 @@ impl NameRegistry {
    return out;
   }
   for &id in ids {
-   let shard = lock(&self.by_actor[name_actor_shard_idx(id)]);
+   let shard = lock(&self.by_actor[(id as usize) & self.shard_mask]);
    if let Some(names) = shard.get(&id) {
     if let Some(min_name) = names.iter().min() {
      out.insert(id, min_name.to_string());
@@ -156,7 +161,7 @@ impl NameRegistry {
   if self.len() == 0 || limit == 0 {
    return Vec::new();
   }
-  let shard = lock(&self.by_actor[name_actor_shard_idx(id)]);
+  let shard = lock(&self.by_actor[(id as usize) & self.shard_mask]);
   let Some(names) = shard.get(&id) else {
    return Vec::new();
   };

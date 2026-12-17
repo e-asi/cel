@@ -9,7 +9,7 @@
 //! `retire(id)` extracts the actor's scopes & watches from `actor_shards[id % 64]`,
 //! drops the actor shard lock, and then locks ONLY the specific scopes that actor
 //! belonged to or watched.
-use super::{lock, Owner, Value};
+use super::{CachePadded, adaptive_shards, lock, Owner, Value};
 use cel_distributed::rpc::{
     self,
     pg::{MemberChange, Reader},
@@ -17,8 +17,7 @@ use cel_distributed::rpc::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
-const ACTOR_SHARDS: usize = 64;
-const WATCH_SHARDS: usize = 64;
+
 /// Per-scope hard cap on retained events when a watch stalls. Active watches
 /// trim consumed events immediately via slowest-cursor reclamation.
 const SCOPE_EVENT_CAP: usize = 16_384;
@@ -196,27 +195,42 @@ struct Event {
 pub(crate) struct Groups {
     node: RwLock<Option<rpc::Handle>>,
     scopes: RwLock<HashMap<String, Arc<Mutex<ScopeState>>>>,
-    actor_shards: Box<[Mutex<ActorPgState>; ACTOR_SHARDS]>,
-    watch_index: Box<[Mutex<HashMap<u64, (u64, Arc<Mutex<ScopeState>>)>>; WATCH_SHARDS]>,
+    actor_shards: Box<[CachePadded<Mutex<ActorPgState>>]>,
+    watch_index: Box<[CachePadded<Mutex<HashMap<u64, (u64, Arc<Mutex<ScopeState>>)>>>]>,
+    shard_mask: usize,
 }
 
 impl Default for Groups {
     fn default() -> Self {
+        let count = adaptive_shards();
+        let actor_shards = (0..count)
+            .map(|_| CachePadded(Mutex::new(ActorPgState::default())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let watch_index = (0..count)
+            .map(|_| CachePadded(Mutex::new(HashMap::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             node: RwLock::new(None),
             scopes: RwLock::new(HashMap::new()),
-            actor_shards: Box::new(std::array::from_fn(|_| Mutex::new(ActorPgState::default()))),
-            watch_index: Box::new(std::array::from_fn(|_| Mutex::new(HashMap::new()))),
+            actor_shards,
+            watch_index,
+            shard_mask: count - 1,
         }
     }
 }
 
-fn actor_shard_idx(id: u64) -> usize {
-    (id as usize) & (ACTOR_SHARDS - 1)
-}
+impl Groups {
+    #[inline]
+    fn actor_shard(&self, id: u64) -> &Mutex<ActorPgState> {
+        &self.actor_shards[(id as usize) & self.shard_mask]
+    }
 
-fn watch_shard_idx(id: u64) -> usize {
-    (id as usize) & (WATCH_SHARDS - 1)
+    #[inline]
+    fn watch_shard(&self, id: u64) -> &Mutex<HashMap<u64, (u64, Arc<Mutex<ScopeState>>)>> {
+        &self.watch_index[(id as usize) & self.shard_mask]
+    }
 }
 
 fn vector(items: impl Iterator<Item = Value>) -> Value {
@@ -294,12 +308,12 @@ impl Groups {
     /// Safe to call concurrently with `pg:join(scope, name, [id])`.
     pub(super) fn retire(&self, id: u64) {
         let (memberships, watches) = {
-            let mut shard = lock(&self.actor_shards[actor_shard_idx(id)]);
+            let mut shard = lock(self.actor_shard(id));
             (shard.memberships.remove(&id), shard.watches.remove(&id))
         };
         if let Some(watches) = watches {
             for (watch_id, _scope_name) in watches {
-                let entry = lock(&self.watch_index[watch_shard_idx(watch_id)]).remove(&watch_id);
+                let entry = lock(self.watch_shard(watch_id)).remove(&watch_id);
                 if let Some((_owner, scope_arc)) = entry {
                     let mut st = lock(&scope_arc);
                     if st.watches.remove(&watch_id).is_some() {
@@ -346,7 +360,7 @@ impl Groups {
         }
         if let [Value::U64(watch_id)] = args {
             let scope_arc = {
-                let idx = lock(&self.watch_index[watch_shard_idx(*watch_id)]);
+                let idx = lock(self.watch_shard(*watch_id));
                 match idx.get(watch_id) {
                     Some((owner, arc)) if *owner == caller => Arc::clone(arc),
                     _ => return Err("unknown pg monitor".into()),
@@ -364,8 +378,8 @@ impl Groups {
                 st.watches.remove(watch_id);
                 st.trim_events();
                 drop(st);
-                lock(&self.watch_index[watch_shard_idx(*watch_id)]).remove(watch_id);
-                let mut shard = lock(&self.actor_shards[actor_shard_idx(caller)]);
+                lock(self.watch_shard(*watch_id)).remove(watch_id);
+                let mut shard = lock(self.actor_shard(caller));
                 if let Some(list) = shard.watches.get_mut(&caller) {
                     list.retain(|(wid, _)| wid != watch_id);
                     if list.is_empty() {
@@ -391,8 +405,8 @@ impl Groups {
                 st.watches.remove(watch_id);
                 st.trim_events();
                 drop(st);
-                lock(&self.watch_index[watch_shard_idx(*watch_id)]).remove(watch_id);
-                let mut shard = lock(&self.actor_shards[actor_shard_idx(caller)]);
+                lock(self.watch_shard(*watch_id)).remove(watch_id);
+                let mut shard = lock(self.actor_shard(caller));
                 if let Some(list) = shard.watches.get_mut(&caller) {
                     list.retain(|(wid, _)| wid != watch_id);
                     if list.is_empty() {
@@ -513,7 +527,7 @@ impl Groups {
                         }
                     }
                     for (&pid, &add) in &counts {
-                        let mut shard = lock(&self.actor_shards[actor_shard_idx(pid)]);
+                        let mut shard = lock(self.actor_shard(pid));
                         *shard
                             .memberships
                             .entry(pid)
@@ -543,7 +557,7 @@ impl Groups {
                                     st.groups.remove(name);
                                 }
                             }
-                            let mut shard = lock(&self.actor_shards[actor_shard_idx(actor.id)]);
+                            let mut shard = lock(self.actor_shard(actor.id));
                             if let Some(by_scope) = shard.memberships.get_mut(&actor.id) {
                                 if let Some(by_group) = by_scope.get_mut(scope) {
                                     if let Some(c) = by_group.get_mut(name) {
@@ -594,7 +608,7 @@ impl Groups {
                     st.groups.remove(name);
                 }
                 for (pid, dec) in dec_counts {
-                    let mut shard = lock(&self.actor_shards[actor_shard_idx(pid)]);
+                    let mut shard = lock(self.actor_shard(pid));
                     if let Some(by_scope) = shard.memberships.get_mut(&pid) {
                         if let Some(by_group) = by_scope.get_mut(scope) {
                             if let Some(c) = by_group.get_mut(name) {
@@ -630,7 +644,7 @@ impl Groups {
                 };
                 let watch_id = loop {
                     let id = getrandom::u64().map_err(|e| e.to_string())?;
-                    let mut idx = lock(&self.watch_index[watch_shard_idx(id)]);
+                    let mut idx = lock(self.watch_shard(id));
                     if !idx.contains_key(&id) {
                         idx.insert(id, (caller, Arc::clone(&scope_arc)));
                         break id;
@@ -646,7 +660,7 @@ impl Groups {
                     },
                 );
                 {
-                    let mut shard = lock(&self.actor_shards[actor_shard_idx(caller)]);
+                    let mut shard = lock(self.actor_shard(caller));
                     shard
                         .watches
                         .entry(caller)
