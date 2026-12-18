@@ -507,12 +507,14 @@ dependencies = [
 name = "cel-net"
 version = "0.0.1"
 dependencies = [
+ "arc-swap",
  "cel-app",
  "cel-code-lifetime",
  "cel-io",
  "cel-lifecycle",
  "cel-runtime",
  "cel-schema",
+ "cel-timer",
  "cel-tls",
  "cel-wire",
  "getrandom 0.3.4",

@@ -10,6 +10,8 @@ mio = { version = "1", features = ["os-poll", "net"] }
 cel-io = { path = "../cel-io" }
 cel-lifecycle = { path = "../cel-lifecycle" }
 cel-runtime = { path = "../cel-runtime" }
+cel-timer = { path = "../cel-timer" }
+arc-swap = "=1.9.2"
 cel-wire = { path = "../cel-wire" }
 cel-app = { path = "../cel-app" }
 cel-schema = { path = "../cel-schema" }

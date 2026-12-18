@@ -133,3 +133,46 @@ Sharded NetPoller (S = workers.next_power_of_two().clamp(1, 16) shards)
 3. **C100K / C1M scalability regression tests**:
    - Real multi-connection test (1K+ concurrent TCP sockets within container `ulimit -n`).
    - Synthetic 100K-entry scalability unit/bench test asserting $O(1)$ / $O(\text{expired})$ / $O(\text{own})$ time for deadline sweep, actor retirement, direct close, and lookup (no degradation between 1K and 100K entries).
+
+---
+
+## 5. Unified Single-Path `SocketIo` & Isolated I/O Timing Wheel (Eliminating Dual-Path Locks)
+
+Phases 1–4 removed all $O(N)$ scans, sharded `DirectPoller`, introduced a wait-free paged `DirectSocketTable`, zero-alloc idle `StreamBuf`, bounded per-worker pooled reads, and lock-free batched scheduler wakeups. However, a structural split-brain remained: **two competing I/O paths** (`DirectTcp` + `DirectPoller` fast path vs. legacy `mio` `Reactor` fallback path). That dual-path design forced 5 mutex locks per TCP read+write turn and created performance cliffs whenever workloads switched to `read_exact`, `read_until`, backpressured writes (`PartialWrite`), or high-rate `accept`.
+
+### 5.1 Unified Single-Path `SocketIo` (Go `pollDesc` + Tokio `ScheduledIo` + Erlang 1-to-1 Ownership)
+
+Every non-blocking TCP socket moves to **one** readiness state machine (`SocketIo`) driven by **one** `ShardedPoller` (Linux `epoll` with `EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET`):
+
+- **Single `Arc<SocketIo>` Lifetime Guard**: owns the `RawFd` until the last reference drops (preventing close-vs-syscall UAF without a data-plane mutex).
+- **Independent Lock-Free Read & Write State Machines**:
+  - `read_state: AtomicU64` (`IDLE | READY | ARMED | CLOSED` + generation) + dedicated `read_waiter` (1-to-1 bound Actor hook, stored outside any data-plane mutex).
+  - `write_state: AtomicU64` (`IDLE | READY | ARMED | CLOSED` + generation) + dedicated `write_waiter` (1-to-1 bound Actor hook).
+- **Zero-Lock Hot Path Across All Scenarios**:
+  - **Reads** (`tcp_read`, `tcp_read_exact`, `tcp_read_until`, `packet2`, `packet4`, HTTP): owning Actor loops non-blocking `recv` on its own worker; on `EAGAIN`, atomically transitions `read_state` `IDLE -> ARMED` (if `READY` arrived concurrently, consumes `READY` and retries immediately with zero park and zero mutex).
+  - **Writes** (ordinary & backpressured `PartialWrite`): owning Actor calls non-blocking `send(..., MSG_DONTWAIT | MSG_NOSIGNAL)` directly on `RawFd` without locking socket `inner`; on `EAGAIN`, atomically arms `write_state = ARMED` and resumes on `EPOLLOUT` on the same Actor — **no cross-thread `PartialWrite` handoff to `mio`**.
+  - **Poller (`ShardedPoller`)**: `epoll_wait` only atomically sets `READY` on `read_state`/`write_state` and enqueues the bound Actor via lock-free `io_ready: AtomicU8` + `schedule_fast()` — **zero socket mutex, zero `actor.state` mutex, zero business I/O in poller**.
+
+### 5.2 Isolated Dual-Instance Timing Wheels (Same `cel-timer` Code, Strict Runtime Isolation)
+
+To guarantee C100K/C1M stability under connection storms and prevent mutual interference between network I/O timeouts and business timers, Cel runs **two strictly isolated `cel-timer::wheel::TimingWheel` instances** sharing the exact same battle-tested 6-level 64-slot bitmap hierarchical timing wheel implementation (`O(1)` amortized insert/cancel, generational slab reuse, chunk reclamation, exact `next_due()`):
+
+1. **Dedicated Per-Shard I/O Timing Wheel (`IoTimingWheel` inside `ShardedPoller`)**:
+   - Replaces the current per-shard `BTreeSet<(Instant, u64)>` ($O(\log N)$ + zombie entries on early completion).
+   - Serves **exclusively** network/I/O deadlines: `read_deadline`, `write_deadline`, `accept_deadline`, and `handshake_deadline`.
+   - Early read/write completion or socket close cancels its `TimerHandle` in $O(1)$ (zero stale heap buildup at 1M connections).
+   - Feeds `next_due()` directly into `epoll_wait(timeout_ms)` for exact sub-millisecond sleep/wake accuracy.
+2. **Dedicated Business Timing Wheel (`WaitRegistry` existing `ShardedTimingWheel`)**:
+   - Serves **exclusively** business-layer timers: `sleep`, Actor `receive timeout`, RPC/service deadlines, and supervisor shutdown timers.
+   - Completely isolated from network/I/O timer churn and connection-storm bursts.
+
+### 5.3 Staged Refactoring Roadmap
+
+- **Stage 1 (Lock-Free Read Wakeup + Dedicated Per-Shard I/O Timing Wheel)**:
+  - Introduce atomic `read_state` on `DirectTcp`/`SocketIo` and lock-free `direct_read_ready: AtomicU8` + `schedule_fast()` on `ScheduledActor`, eliminating the `DirectTcp::inner` mutex in `wake_direct_reader` and the `actor.state` mutex in `ActorDirectReadHook::on_direct_read`.
+  - Replace `DirectPollerShard`'s `BTreeSet<(Instant, u64)>` with a dedicated per-shard `cel-timer::wheel::TimingWheel` instance (`O(1)` insert + `O(1)` cancel via `TimerHandle`, isolated from business `WaitRegistry`).
+- **Stage 2 (Lock-Free Full-Duplex Write Path + `EPOLLOUT` Resume)**:
+  - Register `EPOLLOUT` in `ShardedPoller` and add atomic `write_state` + `has_partial_write` guard.
+  - Execute non-blocking `send(MSG_DONTWAIT | MSG_NOSIGNAL)` directly without locking `DirectTcp::inner`, and resume partial writes directly via `EPOLLOUT` on the owning Actor (retiring `PartialWrite` fallback to `mio`).
+- **Stage 3 (Unify Framed/Delimited Reads & Listener `accept`)**:
+  - Route `tcp_read_exact`, `tcp_read_until`, and `accept` through the same `SocketIo` readiness + `IoTimingWheel` protocol on Linux, leaving `mio` solely for non-Linux fallback and legacy non-direct protocols.

@@ -466,7 +466,7 @@ impl Owner{
   let mailbox_quota=core.mailbox_quota();
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
-   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),has_pg:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
+   mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),direct_read_token:std::sync::atomic::AtomicU64::new(0),direct_read_ready:std::sync::atomic::AtomicU8::new(DIRECT_READ_WAIT),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),has_pg:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
    state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,cached_direct_tcp:None,op_cache:None,scheduled:false,wait:None,direct_receive:None,direct_tcp_read:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -868,18 +868,30 @@ impl Slot{
   is_parkable_wait(self.source,self.business_io)
  }
 }
+const DIRECT_READ_WAIT:u8=0;
+const DIRECT_READ_READABLE:u8=1;
+const DIRECT_READ_FALLBACK:u8=2;
+const DIRECT_READ_TIMED_OUT:u8=3;
+
+#[inline]
+fn encode_direct_read_token(invocation:u64,ordinal:u64)->u64{
+ let mixed=invocation.wrapping_mul(0x9E37_79B9_7F4A_7C15)^ordinal.rotate_left(32);
+ if mixed==0{1}else{mixed}
+}
+
 struct ActorDirectReadHook(std::sync::Weak<ScheduledActor>);
 impl cel_net::sockets::DirectReadHook for ActorDirectReadHook{
  fn on_direct_read(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,readable:bool){
   let Some(actor)=self.0.upgrade() else{return;};
-  let mut state=lock(&actor.state);
-  let Some(slot)=state.direct_tcp_read.as_mut() else{return;};
-  if slot.await_ticket.invocation()!=ticket.invocation
-   ||slot.await_ticket.ordinal()!=ticket.ordinal{return;}
-  if timed_out{slot.timed_out=true;}
-  else if readable{slot.readable=true;}
-  else{slot.fallback=true;}
-  actor.schedule(&mut state);
+  let expected=encode_direct_read_token(ticket.invocation,ticket.ordinal);
+  if actor.direct_read_token.load(Ordering::Acquire)!=expected{return;}
+  let code=if timed_out{DIRECT_READ_TIMED_OUT}
+   else if readable{DIRECT_READ_READABLE}
+   else{DIRECT_READ_FALLBACK};
+  let _=actor.direct_read_ready.compare_exchange(DIRECT_READ_WAIT,code,Ordering::SeqCst,Ordering::Relaxed);
+  if actor.direct_read_token.load(Ordering::Acquire)==expected&&!actor.suspended.load(Ordering::Acquire){
+   actor.schedule_atomic();
+  }
  }
 }
 #[inline]
@@ -899,9 +911,6 @@ struct DirectTcpReadWait{
  limit:usize,
  deadline:Option<Instant>,
  direct:Arc<cel_net::sockets::DirectTcp>,
- readable:bool,
- fallback:bool,
- timed_out:bool,
 }
 struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,op_cache:Option<Box<InlineOpCache>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<DirectTcpReadWait>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub(self) fn adaptive_shards() -> usize {
@@ -922,6 +931,8 @@ pub struct ScheduledActor{
  flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle,
  direct_refs:std::sync::OnceLock<Arc<Mutex<DirectRefBox>>>,
  last_direct_ref_bytes:AtomicUsize,
+ direct_read_token:std::sync::atomic::AtomicU64,
+ direct_read_ready:std::sync::atomic::AtomicU8,
  cancel_pending:AtomicBool,
  scheduled_atomic:AtomicBool,
  closed_atomic:AtomicBool,
@@ -1481,7 +1492,7 @@ impl ScheduledActor{
   if self.closed_atomic.load(Ordering::Acquire){return;}
   // Replies and cancellation do not publish through the inbox head. Their
   // release must synchronize with the clear even when the token was true.
-  if !self.scheduled_atomic.swap(true,Ordering::AcqRel)
+  if !self.scheduled_atomic.swap(true,Ordering::SeqCst)
    && !self.this.upgrade().is_some_and(|actor|self.env.scheduler.enqueue(actor)){
     self.scheduled_atomic.store(false,Ordering::Release);
    }
@@ -1495,9 +1506,20 @@ impl ScheduledActor{
    self.close_locked(state);
   }
  }
+ #[inline]
+ fn arm_direct_read_ticket(&self,ticket:cel_net::sockets::DirectReadTicket){
+  self.direct_read_ready.store(DIRECT_READ_WAIT,Ordering::Relaxed);
+  self.direct_read_token.store(encode_direct_read_token(ticket.invocation,ticket.ordinal),Ordering::Release);
+ }
+ #[inline]
+ fn clear_direct_read_ticket(&self){
+  self.direct_read_token.store(0,Ordering::Release);
+  self.direct_read_ready.store(DIRECT_READ_WAIT,Ordering::Release);
+ }
  fn retire_wait(&self,state:&mut State){
   if let Some(slot)=state.wait.take(){self.env.waits.discard(slot.ticket);}
   if let Some(wait)=state.direct_tcp_read.take(){
+   self.clear_direct_read_ticket();
    wait.direct.cancel_direct_reader();
   }
   if let Some(wait)=state.direct_receive.take(){
@@ -2124,15 +2146,18 @@ impl ScheduledActor{
         let deadline=state.core.current_deadline().map_or(timeout,|at|at.min(timeout));
         if now>=deadline{return Err(Fault::DeadlineExceeded);}
         let actor_id=self.id;
+        let read_ticket=to_direct_read_ticket(request.ticket);
+        self.arm_direct_read_ticket(read_ticket);
         match direct.try_read_or_arm_with(
          actor_id,
          limit,
          Some(deadline),
-         to_direct_read_ticket(request.ticket),
+         read_ticket,
          ||Arc::new(ActorDirectReadHook(self.this.clone())),
          celc_mir::sum_layout::SharedBytes::from_slice_pooled,
         ){
          cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
+          self.clear_direct_read_ticket();
           self.mark_used_io();
           return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::Bytes(bytes))))).map_err(|e|crate::async_actor::fault(&e));
          }
@@ -2144,13 +2169,12 @@ impl ScheduledActor{
            limit,
            deadline:Some(deadline),
            direct,
-           readable:false,
-           fallback:false,
-           timed_out:false,
           });
           return Ok(());
          }
-         cel_net::sockets::DirectReadArmWith::Fallback=>{}
+         cel_net::sockets::DirectReadArmWith::Fallback=>{
+          self.clear_direct_read_ticket();
+         }
         }
        }
       }
@@ -2210,15 +2234,18 @@ impl ScheduledActor{
   Ok(())
  }
  fn consume(&self,state:&mut State)->bool{
-  if let Some(slot)=state.direct_tcp_read.as_ref(){
-   if !slot.readable&&!slot.fallback&&!slot.timed_out{return false;}
+  if state.direct_tcp_read.is_some(){
+   let ready=self.direct_read_ready.load(Ordering::Acquire);
+   if ready==DIRECT_READ_WAIT{return false;}
    let slot=state.direct_tcp_read.take().unwrap();
-   if slot.timed_out{
+   self.clear_direct_read_ticket();
+   if ready==DIRECT_READ_TIMED_OUT{
     state.core.abort_current(Fault::DeadlineExceeded);
     return true;
    }
-   if slot.readable{
+   if ready==DIRECT_READ_READABLE{
     let ticket=to_direct_read_ticket(slot.await_ticket);
+    self.arm_direct_read_ticket(ticket);
     match slot.direct.try_read_or_arm_with(
      self.id,
      slot.limit,
@@ -2228,6 +2255,7 @@ impl ScheduledActor{
      celc_mir::sum_layout::SharedBytes::from_slice_pooled,
     ){
      cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
+      self.clear_direct_read_ticket();
       if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::Bytes(bytes))))){
        let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
         crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
@@ -2240,15 +2268,12 @@ impl ScheduledActor{
       return true;
      }
      cel_net::sockets::DirectReadArmWith::Armed=>{
-      state.direct_tcp_read=Some(DirectTcpReadWait{
-       readable:false,
-       fallback:false,
-       timed_out:false,
-       ..slot
-      });
+      state.direct_tcp_read=Some(slot);
       return false;
      }
-     cel_net::sockets::DirectReadArmWith::Fallback=>{}
+     cel_net::sockets::DirectReadArmWith::Fallback=>{
+      self.clear_direct_read_ticket();
+     }
     }
    }
    let request=AwaitRequest{
@@ -3260,15 +3285,20 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let deadline=frame_deadline.map_or(timeout,|at|at.min(timeout));
   if now>=deadline{return Err(Fault::DeadlineExceeded);}
   let actor_id=self.actor.id;
+  let read_ticket=to_direct_read_ticket(ticket);
+  self.actor.arm_direct_read_ticket(read_ticket);
   match direct.try_read_or_arm_with(
    actor_id,
    limit,
    Some(deadline),
-   to_direct_read_ticket(ticket),
+   read_ticket,
    ||Arc::new(ActorDirectReadHook(self.actor.this.clone())),
    celc_mir::sum_layout::SharedBytes::from_slice_pooled,
   ){
-   cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>Ok(crate::owned_async::TcpReadInlineOutcome::Immediate(bytes)),
+   cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
+    self.actor.clear_direct_read_ticket();
+    Ok(crate::owned_async::TcpReadInlineOutcome::Immediate(bytes))
+   }
    cel_net::sockets::DirectReadArmWith::Armed=>{
     *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
      await_ticket:ticket,
@@ -3276,13 +3306,13 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
      limit,
      deadline:Some(deadline),
      direct,
-     readable:false,
-     fallback:false,
-     timed_out:false,
     });
     Ok(crate::owned_async::TcpReadInlineOutcome::Armed)
    }
-   cel_net::sockets::DirectReadArmWith::Fallback=>Ok(crate::owned_async::TcpReadInlineOutcome::Fallback),
+   cel_net::sockets::DirectReadArmWith::Fallback=>{
+    self.actor.clear_direct_read_ticket();
+    Ok(crate::owned_async::TcpReadInlineOutcome::Fallback)
+   }
   }
  }
  fn tcp_write_inline(&self,handle:u64,bytes:&[u8])->cel_net::sockets::DirectWrite{
@@ -3449,10 +3479,9 @@ impl ScheduledActor{
   }
   if !self.consume(state){
    state.scheduled=false;
-   self.scheduled_atomic.swap(false,Ordering::AcqRel);
-   // A direct reply can arrive between consume() and clearing the token.
-   // Timer/ordinary wait wakeups take the state lock before scheduling.
-   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.readable||w.fallback||w.timed_out)
+   self.scheduled_atomic.swap(false,Ordering::SeqCst);
+   // A direct reply or lock-free I/O readiness edge can arrive between consume() and clearing the token.
+   let direct_ready=(state.direct_tcp_read.is_some()&&self.direct_read_ready.load(Ordering::SeqCst)!=DIRECT_READ_WAIT)
     ||state.direct_receive.as_ref().is_some_and(|w|
     self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if (direct_ready||self.cancel_pending.load(Ordering::Acquire))&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
@@ -3726,7 +3755,7 @@ impl ScheduledActor{
    self.scheduled_atomic.swap(false,Ordering::SeqCst);
    // Double-check against a concurrent producer whose RMW published a
    // message or reply before the token was cleared.
-   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.readable||w.fallback||w.timed_out)||state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
+   let direct_ready=(state.direct_tcp_read.is_some()&&self.direct_read_ready.load(Ordering::SeqCst)!=DIRECT_READ_WAIT)||state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if ((state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready||self.cancel_pending.load(Ordering::Acquire))
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;
