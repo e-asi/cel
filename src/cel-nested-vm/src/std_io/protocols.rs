@@ -1,23 +1,37 @@
 use super::*;
 use std::any::Any;
-use tokio::sync::oneshot;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 mod http2;
 mod http3;
 mod http_fields;
-mod ws;
-mod udp;
 mod port;
+mod udp;
+mod ws;
+
+type FastU64Set = HashSet<u64, std::hash::BuildHasherDefault<FastU64Hasher>>;
+type FastU64Map<V> = HashMap<u64, V, std::hash::BuildHasherDefault<FastU64Hasher>>;
+type ChildSet = Arc<std::sync::Mutex<FastU64Set>>;
 
 #[repr(align(64))]
 struct ProtocolShard {
-    entries: std::sync::RwLock<HashMap<u64, Entry, std::hash::BuildHasherDefault<FastU64Hasher>>>,
+    entries: std::sync::RwLock<FastU64Map<Entry>>,
+}
+
+#[repr(align(64))]
+struct ActorShard {
+    handles: std::sync::Mutex<FastU64Map<FastU64Set>>,
 }
 
 struct ProtocolTable {
     shards: Box<[ProtocolShard]>,
+    actor_shards: Box<[ActorShard]>,
     shard_mask: usize,
     count: AtomicUsize,
+    next_id: AtomicU64,
+    has_scoped: AtomicBool,
+    scoped: std::sync::Mutex<FastU64Set>,
 }
 
 impl Default for ProtocolTable {
@@ -35,10 +49,20 @@ impl ProtocolTable {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let actor_shards = (0..count)
+            .map(|_| ActorShard {
+                handles: std::sync::Mutex::new(HashMap::default()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             shards,
+            actor_shards,
             shard_mask: count - 1,
             count: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            has_scoped: AtomicBool::new(false),
+            scoped: std::sync::Mutex::new(HashSet::default()),
         }
     }
 
@@ -48,6 +72,19 @@ impl ProtocolTable {
         &self.shards[((h ^ (h >> 32)) as usize) & self.shard_mask]
     }
 
+    #[inline]
+    fn actor_shard(&self, actor_id: u64) -> &ActorShard {
+        let h = actor_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.actor_shards[((h ^ (h >> 32)) as usize) & self.shard_mask]
+    }
+
+    #[inline]
+    fn alloc_id(&self) -> u64 {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        seq | (1u64 << 63)
+    }
+
+    #[cfg(test)]
     fn contains_key(&self, id: u64) -> bool {
         self.shard(id)
             .entries
@@ -60,63 +97,247 @@ impl ProtocolTable {
         self.count.load(Ordering::Acquire)
     }
 
+    fn index_actor_handle(&self, actor_id: u64, id: u64) {
+        if actor_id == 0 {
+            return;
+        }
+        let mut map = self
+            .actor_shard(actor_id)
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(actor_id).or_default().insert(id);
+    }
+
+    fn unindex_actor_handle(&self, actor_id: u64, id: u64) {
+        if actor_id == 0 {
+            return;
+        }
+        let mut map = self
+            .actor_shard(actor_id)
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = map.get_mut(&actor_id) {
+            set.remove(&id);
+            if set.is_empty() {
+                map.remove(&actor_id);
+            }
+        }
+    }
+
+    fn index_scoped(&self, id: u64) {
+        let mut scoped = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
+        scoped.insert(id);
+        self.has_scoped.store(true, Ordering::Release);
+    }
+
+    fn unindex_scoped(&self, id: u64) {
+        if !self.has_scoped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut scoped = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
+        scoped.remove(&id);
+        if scoped.is_empty() {
+            self.has_scoped.store(false, Ordering::Release);
+        }
+    }
+
+    /// Clean up reverse indices and active child streams for an already-removed entry.
+    /// Never acquires a shard lock while holding any secondary mutex.
+    fn finish_removed(&self, id: u64, removed: Entry) {
+        removed.closed.send_replace(true);
+        if let Some(owner) = &removed.owner {
+            self.unindex_actor_handle(owner.actor_id, id);
+            if owner.scope.is_some() {
+                self.unindex_scoped(id);
+            }
+        }
+        if let Some(parent_children) = &removed.parent_children {
+            let mut set = parent_children.lock().unwrap_or_else(|e| e.into_inner());
+            set.remove(&id);
+        }
+        if let Some(children_lock) = removed.children.get() {
+            let child_ids: Vec<u64> = {
+                let mut set = children_lock.lock().unwrap_or_else(|e| e.into_inner());
+                set.drain().collect()
+            };
+            for child_id in child_ids {
+                self.remove_entry(child_id);
+            }
+        }
+    }
+
+    fn remove_entry(&self, id: u64) -> bool {
+        let removed = {
+            let mut map = self
+                .shard(id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.remove(&id);
+            if entry.is_some() {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
+            entry
+        };
+        if let Some(entry) = removed {
+            self.finish_removed(id, entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_if_owned(&self, id: u64, module: &'static str, actor_id: u64) {
+        let removed = {
+            let mut map = self
+                .shard(id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let matches = map.get(&id).is_some_and(|entry| {
+                entry.module == module
+                    && entry
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.actor_id == actor_id)
+            });
+            if matches {
+                let entry = map.remove(&id);
+                if entry.is_some() {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                }
+                entry
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = removed {
+            self.finish_removed(id, entry);
+        }
+    }
+
+    fn retire_actor(&self, actor_id: u64) {
+        if actor_id == 0 {
+            return;
+        }
+        let ids: Vec<u64> = {
+            let mut map = self
+                .actor_shard(actor_id)
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&actor_id)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default()
+        };
+        for id in ids {
+            let removed = {
+                let mut map = self
+                    .shard(id)
+                    .entries
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let still_owned = map.get(&id).is_some_and(|entry| {
+                    entry
+                        .owner
+                        .as_ref()
+                        .is_some_and(|o| o.actor_id == actor_id)
+                });
+                if still_owned {
+                    let entry = map.remove(&id);
+                    if entry.is_some() {
+                        self.count.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    entry
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = removed {
+                self.finish_removed(id, entry);
+            }
+        }
+    }
+
+    fn sweep_expired_scoped(&self) {
+        if !self.has_scoped.load(Ordering::Acquire) {
+            return;
+        }
+        let candidates: Vec<u64> = {
+            let scoped = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
+            scoped.iter().copied().collect()
+        };
+        for id in candidates {
+            let expired = {
+                let map = self
+                    .shard(id)
+                    .entries
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                match map.get(&id) {
+                    Some(entry) => entry.owner.as_ref().is_some_and(|o| o.expired()),
+                    None => {
+                        drop(map);
+                        self.unindex_scoped(id);
+                        false
+                    }
+                }
+            };
+            if expired {
+                self.remove_entry(id);
+            }
+        }
+    }
+
     fn clear(&self) {
         for shard in &self.shards {
-            let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
-            let removed = map.len();
-            map.clear();
-            if removed != 0 {
-                self.count.fetch_sub(removed, Ordering::Relaxed);
+            let entries: Vec<Entry> = {
+                let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
+                let removed = map.len();
+                let drained = map.drain().map(|(_, e)| e).collect();
+                if removed != 0 {
+                    self.count.fetch_sub(removed, Ordering::Relaxed);
+                }
+                drained
+            };
+            for entry in entries {
+                entry.closed.send_replace(true);
             }
+        }
+        for actor_shard in &self.actor_shards {
+            actor_shard
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        {
+            let mut scoped = self.scoped.lock().unwrap_or_else(|e| e.into_inner());
+            scoped.clear();
+            self.has_scoped.store(false, Ordering::Release);
         }
     }
 }
 
 type Resources = Arc<ProtocolTable>;
-
-/// Close the selected handles and their accepted request streams. Accepted
-/// connections have their own lifetime independent of the listener.
-fn retire_entries(table: &Resources, predicate: impl Fn(u64, &Entry) -> bool) {
-    let mut retired = std::collections::HashSet::new();
-    for shard in &table.shards {
-        let map = shard.entries.read().unwrap_or_else(|e| e.into_inner());
-        for (&id, e) in map.iter() {
-            if predicate(id, e) {
-                retired.insert(id);
-            }
-        }
-    }
-    if retired.is_empty() {
-        return;
-    }
-    for shard in &table.shards {
-        let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
-        let before = map.len();
-        map.retain(|&id, e| {
-            if retired.contains(&id) || e.parent.is_some_and(|parent| retired.contains(&parent)) {
-                e.closed.send_replace(true);
-                false
-            } else {
-                true
-            }
-        });
-        let removed = before - map.len();
-        if removed != 0 {
-            table.count.fetch_sub(removed, Ordering::Relaxed);
-        }
-    }
-}
-
 type Payload = Arc<dyn Any + Send + Sync>;
+
 struct Entry {
     _slot: sockets::SocketSlot,
     module: &'static str,
     owner: Option<Arc<SocketOwner>>,
     payload: Payload,
     parent: Option<u64>,
-    children: Vec<u64>,
+    /// Lazily allocated active-children set (only initialized on parent sessions).
+    children: OnceLock<ChildSet>,
+    /// Back-reference to the parent's active-children set so closing a child
+    /// removes it in O(1) with zero memory leak over long-lived sessions.
+    parent_children: Option<ChildSet>,
     closed: tokio::sync::watch::Sender<bool>,
 }
+
 /// Resources created by this operation stay provisional until publication.
 pub(super) struct Context {
     table: Resources,
@@ -141,66 +362,78 @@ impl Context {
     fn limit(&self) -> usize {
         self.bytes
     }
+
     fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Result<Value, String> {
         let slot = self.slots.acquire().map_err(|e| e.to_string())?;
-        if self.parent.is_some_and(|id| !self.table.contains_key(id)) {
-            return Err("parent session closed".into());
-        }
+        let parent_link = if let Some(pid) = self.parent {
+            let map = self
+                .table
+                .shard(pid)
+                .entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(parent_entry) = map.get(&pid) else {
+                return Err("parent session closed".into());
+            };
+            let set = Arc::clone(
+                parent_entry
+                    .children
+                    .get_or_init(|| Arc::new(std::sync::Mutex::new(HashSet::default()))),
+            );
+            let closed = parent_entry.closed.clone();
+            Some((set, closed))
+        } else {
+            None
+        };
+
+        let actor_id = self.owner.as_ref().map_or(0, |o| o.actor_id);
+        let is_scoped = self.owner.as_ref().is_some_and(|o| o.scope.is_some());
         let entry = Entry {
             _slot: slot,
             module: self.module,
             owner: self.owner.clone(),
             payload: Arc::new(value),
             parent: self.parent,
-            children: Vec::new(),
+            children: OnceLock::new(),
+            parent_children: parent_link.as_ref().map(|(set, _)| Arc::clone(set)),
             closed: tokio::sync::watch::channel(false).0,
         };
-        let id = loop {
-            let candidate = getrandom::u64().map_err(|err| err.to_string())? | (1 << 63);
+        let id = self.table.alloc_id();
+        {
             let mut map = self
                 .table
-                .shard(candidate)
+                .shard(id)
                 .entries
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let std::collections::hash_map::Entry::Vacant(vacant) = map.entry(candidate) {
-                vacant.insert(entry);
-                self.table.count.fetch_add(1, Ordering::Relaxed);
-                break candidate;
-            }
-        };
-        if let Some(pid) = self.parent {
+            map.insert(id, entry);
+            self.table.count.fetch_add(1, Ordering::Relaxed);
+        }
+        if actor_id != 0 {
+            self.table.index_actor_handle(actor_id, id);
+        }
+        if is_scoped {
+            self.table.index_scoped(id);
+        }
+        if let Some((parent_children, parent_closed)) = parent_link {
             let attached = {
-                let mut pmap = self
-                    .table
-                    .shard(pid)
-                    .entries
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(parent_entry) = pmap.get_mut(&pid) {
-                    parent_entry.children.push(id);
-                    true
-                } else {
+                let mut set = parent_children.lock().unwrap_or_else(|e| e.into_inner());
+                if *parent_closed.borrow() {
                     false
+                } else {
+                    set.insert(id);
+                    true
                 }
             };
             if !attached {
-                let mut map = self
-                    .table
-                    .shard(id)
-                    .entries
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(removed) = map.remove(&id) {
-                    removed.closed.send_replace(true);
-                    self.table.count.fetch_sub(1, Ordering::Relaxed);
-                }
+                self.table.remove_entry(id);
                 return Err("parent session closed".into());
             }
         }
         self.created.push(id);
         Ok(Value::U64(id))
     }
+
     fn get<T: Any + Send + Sync>(&self, id: u64) -> Result<Arc<T>, String> {
         self.table
             .shard(id)
@@ -212,8 +445,9 @@ impl Context {
             .and_then(|entry| entry.payload.clone().downcast::<T>().ok())
             .ok_or_else(|| "unknown protocol handle or incorrect handle kind".into())
     }
+
     fn close(&self, id: u64) -> Result<bool, String> {
-        let children = {
+        let removed = {
             let mut map = self
                 .table
                 .shard(id)
@@ -226,29 +460,20 @@ impl Context {
             if !self.owns(entry) {
                 return Err("only the controlling Actor can close this protocol handle".into());
             }
-            if let Some(removed) = map.remove(&id) {
-                removed.closed.send_replace(true);
+            let entry = map.remove(&id);
+            if entry.is_some() {
                 self.table.count.fetch_sub(1, Ordering::Relaxed);
-                removed.children
-            } else {
-                Vec::new()
             }
+            entry
         };
-        // W4-02: Close only tracked child streams in O(deg) instead of write-locking all shards.
-        for child_id in children {
-            let mut map = self
-                .table
-                .shard(child_id)
-                .entries
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(removed) = map.remove(&child_id) {
-                removed.closed.send_replace(true);
-                self.table.count.fetch_sub(1, Ordering::Relaxed);
-            }
+        if let Some(entry) = removed {
+            self.table.finish_removed(id, entry);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(true)
     }
+
     #[cfg(test)]
     fn test(module: &'static str, limit: usize) -> Self {
         Self {
@@ -262,6 +487,7 @@ impl Context {
             owner_only: false,
         }
     }
+
     pub(super) fn publish(&mut self) {
         self.created.clear();
     }
@@ -269,75 +495,152 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if !self.created.is_empty() {
-            retire_entries(&self.table, |id, _| self.created.contains(&id));
+        for id in self.created.drain(..) {
+            self.table.remove_entry(id);
         }
     }
 }
 
-struct Pending {
-    job: Job,
-    task: tokio::task::JoinHandle<()>,
-    receiver: oneshot::Receiver<(Result<Value, String>, Context)>,
-    cancel_handle: Option<(u64, &'static str, u64)>,
-}
-const RETIRE_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
-
-pub(super) struct Driver {
+/// Lock-free / sharded protocol hub shared directly across all Cel workers.
+/// Eliminates the Shard-0 single-thread funnel, `Vec<Pending>` O(N) polling,
+/// per-op `oneshot::channel`, and periodic full-table retirement scans.
+pub(super) struct ProtocolHub {
     table: Resources,
     slots: sockets::SocketSlots,
     workers: usize,
-    pending: Vec<Pending>,
-    next_retire_sweep: Instant,
     active_ports: Arc<AtomicUsize>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    has_deferred: AtomicBool,
+    deferred_replies: std::sync::Mutex<VecDeque<Completed>>,
 }
-impl Driver {
+
+impl ProtocolHub {
     pub(super) fn new(slots: sockets::SocketSlots, workers: usize) -> Self {
         Self {
             table: Arc::new(ProtocolTable::for_workers(workers)),
             slots,
             workers: workers.max(1),
-            pending: vec![],
-            next_retire_sweep: Instant::now() + RETIRE_SWEEP_INTERVAL,
             active_ports: Arc::new(AtomicUsize::new(0)),
+            shutdown: tokio::sync::watch::channel(false).0,
+            has_deferred: AtomicBool::new(false),
+            deferred_replies: std::sync::Mutex::new(VecDeque::new()),
         }
     }
-    pub(super) fn observer_page(&self,after:Option<u64>,limit:usize)->Option<Vec<ObserverResource>>{
-        let mut items=Vec::new();
-        for shard in &self.table.shards{
-            let map=shard.entries.try_read().ok()?;
-            for (&id,e) in map.iter(){
-                if after.is_none_or(|cursor|id>cursor){
-                    items.push((id,ObserverResource::Port{id,owner:e.owner.as_ref().map(|o|o.actor_id),protocol:e.module,parent:e.parent}));
+
+    pub(super) fn observer_page(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Option<Vec<ObserverResource>> {
+        let mut items = Vec::new();
+        for shard in &self.table.shards {
+            let map = shard.entries.try_read().ok()?;
+            for (&id, e) in map.iter() {
+                if after.is_none_or(|cursor| id > cursor) {
+                    items.push((
+                        id,
+                        ObserverResource::Port {
+                            id,
+                            owner: e.owner.as_ref().map(|o| o.actor_id),
+                            protocol: e.module,
+                            parent: e.parent,
+                        },
+                    ));
                 }
             }
         }
-        items.sort_unstable_by_key(|(id,_)|*id);
+        items.sort_unstable_by_key(|(id, _)| *id);
         items.truncate(limit);
-        Some(items.into_iter().map(|(_,res)|res).collect())
+        Some(items.into_iter().map(|(_, res)| res).collect())
     }
+
+    #[inline]
     pub(super) fn len(&self) -> usize {
         self.table.len()
     }
+
     pub(super) fn retire(&self, actor: u64) {
-        retire_entries(&self.table, |_, e| {
-            e.owner.as_ref().is_some_and(|o| o.actor_id == actor)
-        });
+        self.table.retire_actor(actor);
     }
+
+    pub(super) fn sweep_expired_scoped(&self) {
+        self.table.sweep_expired_scoped();
+    }
+
+    #[inline]
+    pub(super) fn has_deferred(&self) -> bool {
+        self.has_deferred.load(Ordering::Acquire)
+    }
+
+    pub(super) fn drain_deferred(&self, replies: &mut VecDeque<Completed>) {
+        if !self.has_deferred.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .deferred_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        replies.append(&mut *guard);
+        self.has_deferred.store(false, Ordering::Release);
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+        self.table.clear();
+        let mut guard = self
+            .deferred_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        self.has_deferred.store(false, Ordering::Release);
+    }
+
     pub(super) fn adopt(&self, source: u64, owner: SocketOwner) -> Context {
         let owner = Arc::new(owner);
-        let mut adopted = Vec::new();
-        for shard in &self.table.shards {
-            let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
-            for (&id, entry) in map.iter_mut() {
-                if entry
-                    .owner
-                    .as_ref()
-                    .is_some_and(|entry| entry.actor_id == source)
-                {
+        let ids: Vec<u64> = if source != 0 {
+            let mut map = self
+                .table
+                .actor_shard(source)
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&source)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut adopted = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut map = self
+                .table
+                .shard(id)
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&id) {
+                if entry.owner.as_ref().is_some_and(|o| o.actor_id == source) {
                     entry.owner = Some(owner.clone());
                     adopted.push(id);
                 }
+            }
+        }
+        if !adopted.is_empty() {
+            if owner.actor_id != 0 {
+                let mut map = self
+                    .table
+                    .actor_shard(owner.actor_id)
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.entry(owner.actor_id)
+                    .or_default()
+                    .extend(adopted.iter().copied());
+            }
+            if owner.scope.is_some() {
+                let mut scoped = self.table.scoped.lock().unwrap_or_else(|e| e.into_inner());
+                scoped.extend(adopted.iter().copied());
+                self.table.has_scoped.store(true, Ordering::Release);
             }
         }
         // Reuse the publication guard so cancellation closes adopted resources.
@@ -352,19 +655,46 @@ impl Driver {
             owner_only: false,
         }
     }
-    pub(super) fn submit(&mut self, mut job: Job, replies: &mut VecDeque<Completed>) {
+
+    fn publish_completed(&self, completed: Completed) {
+        let shared = Arc::clone(&completed._permit.shared);
+        if let Some(deferred) = completed.try_publish(&shared) {
+            let mut guard = self
+                .deferred_replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push_back(deferred);
+            self.has_deferred.store(true, Ordering::Release);
+            drop(guard);
+            let _ = shared.shards[0].waker.wake();
+        }
+    }
+
+    fn finish_job(&self, job: Job, result: Result<Value, String>, context: Option<Context>) {
+        let success = result.is_ok();
+        if let Some(mut reply) = complete(job, result) {
+            if success {
+                reply.protocol = context;
+            }
+            self.publish_completed(reply);
+        }
+    }
+
+    pub(super) fn submit(self: &Arc<Self>, mut job: Job) {
+        let shared = Arc::clone(&job.permit.shared);
+        if !live(&shared, &job.effect) {
+            job.effect.cancel_wait();
+            return;
+        }
+        if !job.unbounded_accept && job.deadline <= Instant::now() {
+            if job.effect.submission_started() || job.effect.begin_submission() {
+                self.finish_job(job, Err("operation timed out".into()), None);
+            }
+            return;
+        }
         if !job.effect.begin_submission() {
             return;
         }
-        let runtime = match shared_protocol_runtime(self.workers) {
-            Ok(runtime) => runtime,
-            Err(e) => {
-                if let Some(reply) = complete(job, Err(e)) {
-                    replies.push_back(reply);
-                }
-                return;
-            }
-        };
         let (module, op) = job
             .effect
             .request()
@@ -383,7 +713,6 @@ impl Driver {
         };
         let op = op.to_owned();
         let args = job.effect.take_arguments();
-        let shared = &job.permit.shared;
         let owner_only = matches!(
             (module, op.as_str()),
             ("ws", "recv" | "send") | (_, "read_request" | "respond")
@@ -409,8 +738,39 @@ impl Driver {
             created: vec![],
             owner_only,
         };
+
+        // Synchronous O(1) fast paths executed directly on the calling Cel worker
+        // (zero Tokio spawn, zero cross-thread hop).
+        if op == "close" {
+            let result = match args.as_slice() {
+                [Value::U64(id)] => cx.close(*id).map(Value::Bool),
+                _ => Err("close requires a handle".into()),
+            };
+            self.finish_job(job, result, Some(cx));
+            return;
+        }
+        let sync_result = match module {
+            "udp" => udp::try_run_sync(&mut cx, &op, &args),
+            "http2" => http2::try_run_sync(&mut cx, &op, &args),
+            "http3" => http3::try_run_sync(&mut cx, &op, &args),
+            "ws" => ws::try_run_sync(&mut cx, &op, &args),
+            _ => None,
+        };
+        if let Some(result) = sync_result {
+            self.finish_job(job, result, Some(cx));
+            return;
+        }
+
+        let runtime = match shared_protocol_runtime(self.workers) {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                self.finish_job(job, Err(e), None);
+                return;
+            }
+        };
+
         let (watched, cancel_handle) = match args.first() {
-            Some(Value::U64(id)) if op != "close" => self
+            Some(Value::U64(id)) => self
                 .table
                 .shard(*id)
                 .entries
@@ -426,126 +786,105 @@ impl Driver {
                 }),
             _ => (None, None),
         };
-        let (tx, receiver) = oneshot::channel();
-        let wake = shared.waker.clone();
         let port_policy = port::PortPolicy {
             allowed_ports: shared.config.allowed_ports.clone(),
             max_ports: shared.config.max_ports,
             active_ports: self.active_ports.clone(),
         };
-        let reservation = job.permit.clone();
-        let task = runtime.spawn(async move {
-            let _reservation = reservation;
-            let result = if op == "close" {
-                match args.as_slice() {
-                    [Value::U64(id)] => cx.close(*id).map(Value::Bool),
-                    _ => Err("close requires a handle".into()),
-                }
-            } else {
-                let cancelled = async {
-                    if let Some(sender) = watched {
-                        let mut signal = sender.subscribe();
-                        let _ = signal.wait_for(|closed| *closed).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                let operation = async {
-                    match module {
-                        "udp" => udp::run(&mut cx, &op, args).await,
-                        "port" => port::run(&mut cx, &port_policy, &op, args).await,
-                        "ws" => ws::run(&mut cx, &op, args).await,
-                        "http2" => http2::run(&mut cx, &op, args).await,
-                        _ => http3::run(&mut cx, &op, args).await,
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    _ = cancelled => Err("protocol handle was closed".into()),
-                    result = operation => result,
-                }
-            };
-            let _ = tx.send((result, cx));
-            let _ = wake.wake();
-        });
-        self.pending.push(Pending {
-            job,
-            task,
-            receiver,
-            cancel_handle,
-        });
-    }
-    pub(super) fn poll(&mut self, replies: &mut VecDeque<Completed>) {
-        use oneshot::error::TryRecvError;
-        let now = Instant::now();
-        if now >= self.next_retire_sweep {
-            self.next_retire_sweep = now + RETIRE_SWEEP_INTERVAL;
-            retire_entries(&self.table, |_, e| {
-                e.owner.as_ref().is_some_and(|o| o.expired())
-            });
-        }
-        let mut i = 0;
-        while i < self.pending.len() {
-            let item = &mut self.pending[i];
-            let cancelled = !live(&item.job.permit.shared, &item.job.effect)
-                || Instant::now() >= item.job.deadline;
-            let answer = if cancelled {
-                Err(TryRecvError::Closed)
-            } else {
-                item.receiver.try_recv()
-            };
-            if matches!(answer, Err(TryRecvError::Empty)) {
-                i += 1;
-                continue;
+        let hub = Arc::clone(self);
+        let mut shutdown_rx = self.shutdown.subscribe();
+        let deadline = job.deadline;
+        let unbounded_accept = job.unbounded_accept;
+
+        runtime.spawn(async move {
+            enum Outcome {
+                Done(Result<Value, String>),
+                HandleClosed,
+                CancelledOrTimedOut,
             }
-            let item = self.pending.swap_remove(i);
-            match answer {
-                Ok((result, context)) => {
-                    let success = result.is_ok();
-                    if let Some(mut reply) = complete(item.job, result) {
-                        if success {
-                            reply.protocol = Some(context);
-                        }
-                        replies.push_back(reply);
+
+            let handle_closed = async {
+                if let Some(sender) = watched {
+                    let mut signal = sender.subscribe();
+                    let _ = signal.wait_for(|closed| *closed).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let hub_shutdown = async {
+                let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
+            };
+            let timer = async {
+                if unbounded_accept {
+                    std::future::pending::<()>().await;
+                } else {
+                    let now = Instant::now();
+                    if deadline > now {
+                        let wait = deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_secs(86400 * 365));
+                        tokio::time::sleep(wait).await;
                     }
                 }
-                Err(_) => {
-                    item.task.abort();
-                    if let Some((id, module, actor)) = item.cancel_handle {
-                        retire_entries(&self.table, |key, entry| {
-                            key == id
-                                && entry.module == module
-                                && entry
-                                    .owner
-                                    .as_ref()
-                                    .is_some_and(|owner| owner.actor_id == actor)
-                        });
+            };
+            let effect_cancelled = async {
+                let mut interval = tokio::time::interval(Duration::from_millis(50));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await; // first tick is immediate; skip it
+                loop {
+                    interval.tick().await;
+                    if !live(&shared, &job.effect) {
+                        break;
                     }
-                    if let Some(reply) = complete(
-                        item.job,
+                }
+            };
+            let operation = async {
+                match module {
+                    "udp" => udp::run(&mut cx, &op, args).await,
+                    "port" => port::run(&mut cx, &port_policy, &op, args).await,
+                    "ws" => ws::run(&mut cx, &op, args).await,
+                    "http2" => http2::run(&mut cx, &op, args).await,
+                    _ => http3::run(&mut cx, &op, args).await,
+                }
+            };
+
+            let outcome = tokio::select! {
+                biased;
+                _ = hub_shutdown => Outcome::CancelledOrTimedOut,
+                _ = handle_closed => Outcome::HandleClosed,
+                _ = timer => Outcome::CancelledOrTimedOut,
+                _ = effect_cancelled => Outcome::CancelledOrTimedOut,
+                result = operation => Outcome::Done(result),
+            };
+
+            match outcome {
+                Outcome::Done(result) => {
+                    hub.finish_job(job, result, Some(cx));
+                }
+                Outcome::HandleClosed => {
+                    drop(cx);
+                    hub.finish_job(job, Err("protocol handle was closed".into()), None);
+                }
+                Outcome::CancelledOrTimedOut => {
+                    drop(cx);
+                    if let Some((id, module, actor)) = cancel_handle {
+                        hub.table.close_if_owned(id, module, actor);
+                    }
+                    hub.finish_job(
+                        job,
                         Err("protocol operation cancelled or timed out".into()),
-                    ) {
-                        replies.push_back(reply);
-                    }
+                        None,
+                    );
                 }
             }
-        }
-    }
-}
-impl Drop for Driver {
-    fn drop(&mut self) {
-        for p in self.pending.drain(..) {
-            p.task.abort();
-            p.job.effect.cancel_wait();
-        }
-        self.table.clear();
+        });
     }
 }
 
 /// Process-wide shared Tokio runtime for protocol I/O drivers.
 /// Only the first caller's `workers` count configures the pool size; subsequent
-/// `Driver` instances in the same process reuse that runtime rather than spawning
-/// duplicate Tokio worker pools.
+/// `ProtocolHub` instances in the same process reuse that runtime rather than
+/// spawning duplicate Tokio worker pools.
 fn shared_protocol_runtime(workers: usize) -> Result<&'static tokio::runtime::Runtime, String> {
     static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();
@@ -575,7 +914,9 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
         "Binary" => ValueShape::Binary,
         "Vec<Binary>" => binaries(),
         "{String,u64}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64]),
-        "{String,u64,Binary}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary]),
+        "{String,u64,Binary}" => {
+            ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary])
+        }
         _ => return Err(invalid("protocol result type")),
     };
     if req.result_shape.as_deref()
@@ -658,10 +999,14 @@ mod tests {
             created: vec![],
             owner_only: false,
         };
-        let Value::U64(parent_id) = parent_ctx.insert(0u64).unwrap() else { panic!("parent handle"); };
+        let Value::U64(parent_id) = parent_ctx.insert(0u64).unwrap() else {
+            panic!("parent handle");
+        };
         let mut unrelated_ids = Vec::new();
         for i in 0..4u64 {
-            let Value::U64(uid) = parent_ctx.insert(1000 + i).unwrap() else { panic!("unrelated handle"); };
+            let Value::U64(uid) = parent_ctx.insert(1000 + i).unwrap() else {
+                panic!("unrelated handle");
+            };
             unrelated_ids.push(uid);
         }
         parent_ctx.publish();
@@ -680,29 +1025,115 @@ mod tests {
         let mut child_ids = Vec::new();
         let mut child_shards = std::collections::HashSet::new();
         for i in 0..32u64 {
-            let Value::U64(cid) = child_ctx.insert(i).unwrap() else { panic!("child handle"); };
+            let Value::U64(cid) = child_ctx.insert(i).unwrap() else {
+                panic!("child handle");
+            };
             child_shards.insert(table.shard(cid) as *const ProtocolShard as usize);
             child_ids.push(cid);
         }
         child_ctx.publish();
-        assert!(child_shards.len() >= 2, "child streams should span multiple shards");
+        assert!(
+            child_shards.len() >= 2,
+            "child streams should span multiple shards"
+        );
         assert_eq!(table.len(), 1 + unrelated_ids.len() + child_ids.len());
 
-        // Real Context::close(parent_id) removes parent + all 32 children across shards in O(deg),
-        // leaving unrelated handles intact.
+        // Closing half the children removes them from parent's child set (zero memory leak).
+        for &cid in &child_ids[..16] {
+            assert_eq!(child_ctx.close(cid).unwrap(), true);
+        }
+        {
+            let map = table.shard(parent_id).entries.read().unwrap();
+            let active = map
+                .get(&parent_id)
+                .unwrap()
+                .children
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len();
+            assert_eq!(active, 16, "closed child streams must be removed from parent");
+        }
+
+        // Closing parent removes parent + remaining 16 active children, leaving unrelated handles intact.
         assert_eq!(parent_ctx.close(parent_id).unwrap(), true);
         assert!(!table.contains_key(parent_id));
         for &cid in &child_ids {
-            assert!(!table.contains_key(cid), "child stream {cid} should be closed with parent");
+            assert!(
+                !table.contains_key(cid),
+                "child stream {cid} should be closed with parent"
+            );
         }
         for &uid in &unrelated_ids {
-            assert!(table.contains_key(uid), "unrelated handle {uid} must remain open");
+            assert!(
+                table.contains_key(uid),
+                "unrelated handle {uid} must remain open"
+            );
         }
         assert_eq!(table.len(), unrelated_ids.len());
         // Closing an already-closed parent is a no-op returning false.
         assert_eq!(parent_ctx.close(parent_id).unwrap(), false);
 
         table.clear();
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn protocol_table_no_children_leak_over_10k_streams() {
+        let table = Arc::new(ProtocolTable::for_workers(8));
+        let slots = sockets::SocketSlots::unbounded();
+        let mut parent_ctx = Context {
+            table: Arc::clone(&table),
+            module: "http2",
+            owner: None,
+            parent: None,
+            slots: slots.clone(),
+            bytes: 4096,
+            created: vec![],
+            owner_only: false,
+        };
+        let Value::U64(parent_id) = parent_ctx.insert(0u64).unwrap() else {
+            panic!("parent handle");
+        };
+        parent_ctx.publish();
+
+        for i in 0..10_000u64 {
+            let mut child_ctx = Context {
+                table: Arc::clone(&table),
+                module: "http2",
+                owner: None,
+                parent: Some(parent_id),
+                slots: slots.clone(),
+                bytes: 4096,
+                created: vec![],
+                owner_only: false,
+            };
+            let Value::U64(cid) = child_ctx.insert(i).unwrap() else {
+                panic!("child handle");
+            };
+            child_ctx.publish();
+            assert!(child_ctx.close(cid).unwrap());
+        }
+        assert_eq!(table.len(), 1);
+        let active_children = table
+            .shard(parent_id)
+            .entries
+            .read()
+            .unwrap()
+            .get(&parent_id)
+            .unwrap()
+            .children
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+        assert_eq!(
+            active_children, 0,
+            "parent child set must stay empty after 10k closed streams"
+        );
+        assert!(parent_ctx.close(parent_id).unwrap());
         assert_eq!(table.len(), 0);
     }
 }

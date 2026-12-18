@@ -14,8 +14,11 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_STREAMS: u32 = 4096;
 const HEAD_LIMIT: u32 = 256 * 1024;
-const MAX_FRAME: usize = 16 * 1024;
-const SEND_BUFFER: usize = 512 * 1024;
+const MAX_FRAME_SIZE: u32 = 64 * 1024;
+const MAX_FRAME: usize = MAX_FRAME_SIZE as usize;
+const INITIAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const SEND_BUFFER: usize = 2 * 1024 * 1024;
 
 fn error(e: impl Display) -> String {
     e.to_string()
@@ -56,6 +59,9 @@ impl Listener {
             Box::new(tcp)
         };
         let mut connection = server::Builder::new()
+            .initial_window_size(INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(INITIAL_CONN_WINDOW)
+            .max_frame_size(MAX_FRAME_SIZE)
             .max_header_list_size(HEAD_LIMIT)
             .max_concurrent_streams(MAX_STREAMS)
             .max_send_buffer_size(SEND_BUFFER)
@@ -69,12 +75,12 @@ impl Listener {
             while let Some(Ok((req, response))) = connection.accept().await {
                 let incoming = Incoming {
                     method: req.method().clone(),
-                    request: Mutex::new(Some(req)),
-                    response: Mutex::new(Some(response)),
+                    request: std::sync::Mutex::new(Some(req)),
+                    response: std::sync::Mutex::new(Some(response)),
                 };
                 if let Err(rejected) = sender.try_send(incoming) {
                     let item = rejected.into_inner();
-                    if let Some(mut responder) = item.response.into_inner() {
+                    if let Some(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
                         responder.send_reset(Reason::REFUSED_STREAM);
                     }
                 }
@@ -112,8 +118,8 @@ struct Server {
 }
 struct Incoming {
     method: Method,
-    request: Mutex<Option<Request<RecvStream>>>,
-    response: Mutex<Option<server::SendResponse<Bytes>>>,
+    request: std::sync::Mutex<Option<Request<RecvStream>>>,
+    response: std::sync::Mutex<Option<server::SendResponse<Bytes>>>,
 }
 
 impl Client {
@@ -142,6 +148,9 @@ impl Client {
             Box::new(stream)
         };
         let (sender, connection) = client::Builder::new()
+            .initial_window_size(INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(INITIAL_CONN_WINDOW)
+            .max_frame_size(MAX_FRAME_SIZE)
             .max_header_list_size(HEAD_LIMIT)
             .max_send_buffer_size(SEND_BUFFER)
             .enable_push(false)
@@ -160,7 +169,7 @@ impl Client {
     async fn request(
         &self,
         request: Request<()>,
-        body: Vec<u8>,
+        body: Bytes,
         limit: usize,
     ) -> Result<(http::response::Parts, Vec<u8>), String> {
         if body.len() > limit {
@@ -176,7 +185,8 @@ impl Client {
         // the request still waits for its next window update.
         let receive = async {
             let (head, stream) = reply.await.map_err(error)?.into_parts();
-            let body = receive_body(stream, limit).await?;
+            let hint = http_fields::content_length_hint(&head.headers);
+            let body = receive_body(stream, limit, hint).await?;
             http_fields::check_body(&head.headers, body.len(), Some((&method, head.status)))?;
             Ok((head, body))
         };
@@ -191,8 +201,7 @@ impl Client {
     }
 }
 
-async fn send_body(mut stream: SendStream<Bytes>, body: Vec<u8>) -> Result<(), String> {
-    let mut body = Bytes::from(body);
+async fn send_body(mut stream: SendStream<Bytes>, mut body: Bytes) -> Result<(), String> {
     while !body.is_empty() {
         stream.reserve_capacity(MAX_FRAME.min(body.len()));
         let available = poll_fn(|cx| stream.poll_capacity(cx))
@@ -208,8 +217,13 @@ async fn send_body(mut stream: SendStream<Bytes>, body: Vec<u8>) -> Result<(), S
     Ok(())
 }
 
-async fn receive_body(mut stream: RecvStream, limit: usize) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
+async fn receive_body(
+    mut stream: RecvStream,
+    limit: usize,
+    content_length: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let prealloc = content_length.unwrap_or(0).min(limit).min(4 * 1024 * 1024);
+    let mut data = Vec::with_capacity(prealloc);
     while let Some(chunk) = stream.data().await {
         let chunk = chunk.map_err(error)?;
         if chunk.len() > limit - data.len() {
@@ -245,11 +259,12 @@ impl Incoming {
         let request = self
             .request
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or("HTTP/2 request body already consumed")?;
         let (head, stream) = request.into_parts();
-        let body = receive_body(stream, limit).await?;
+        let hint = http_fields::content_length_hint(&head.headers);
+        let body = receive_body(stream, limit, hint).await?;
         http_fields::check_body(&head.headers, body.len(), None)?;
         Ok(http_fields::request(
             &head.method,
@@ -263,7 +278,7 @@ impl Incoming {
         &self,
         status: StatusCode,
         headers: HeaderMap,
-        body: Vec<u8>,
+        body: Bytes,
     ) -> Result<(), String> {
         let mut reply = Response::builder()
             .status(status)
@@ -274,13 +289,43 @@ impl Incoming {
         let mut responder = self
             .response
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or("HTTP/2 request already answered")?;
         let stream = responder
             .send_response(reply, body.is_empty())
             .map_err(error)?;
         send_body(stream, body).await
+    }
+}
+
+pub(super) fn try_run_sync(
+    cx: &mut Context,
+    op: &str,
+    args: &[Value],
+) -> Option<Result<Value, String>> {
+    match (op, args) {
+        ("local_addr", [Value::U64(id)]) => Some((|| {
+            let listener = cx.get::<Listener>(*id)?;
+            Ok(Value::Text(
+                listener.tcp.local_addr().map_err(error)?.to_string(),
+            ))
+        })()),
+        ("accept_request", [Value::U64(id)]) => {
+            let server = match cx.get::<Server>(*id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut rx = server.incoming.try_lock().ok()?;
+            match rx.try_recv() {
+                Ok(incoming) => Some(cx.insert(incoming)),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    Some(Err("HTTP/2 connection closed".into()))
+                }
+                Err(mpsc::error::TryRecvError::Empty) => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -323,7 +368,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             };
             let client = cx.get::<Client>(id)?;
             let head = request_head(&method, &uri, http_fields::headers(headers)?)?;
-            let (head, body) = client.request(head, body.into_vec(), cx.limit()).await?;
+            let (head, body) = client.request(head, Bytes::from_owner(body), cx.limit()).await?;
             Ok(http_fields::response(head.status, &head.headers, body))
         }
         "accept_request" => {
@@ -363,7 +408,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             let headers = http_fields::headers(headers)?;
             let incoming = cx.get::<Incoming>(id)?;
             http_fields::check_body(&headers, body.len(), Some((&incoming.method, status)))?;
-            let result = incoming.respond(status, headers, body.into_vec()).await;
+            let result = incoming.respond(status, headers, Bytes::from_owner(body)).await;
             cx.close(id)?;
             result?;
             Ok(Value::Bool(true))
@@ -483,7 +528,7 @@ mod tests {
         let send = |path: &str| {
             session.request(
                 request_head("GET", path, HeaderMap::new()).unwrap(),
-                vec![],
+                Bytes::new(),
                 limit,
             )
         };
@@ -589,7 +634,7 @@ mod tests {
             for keep_unread in [false, true] {
                 let uploading = client.request(
                     request_head("POST", "http://localhost/upload", HeaderMap::new()).unwrap(),
-                    vec![0; 240_000],
+                    Bytes::from(vec![0u8; 240_000]),
                     240_000,
                 );
                 let (done, done_rx) = tokio::sync::oneshot::channel();
@@ -598,7 +643,7 @@ mod tests {
                     req.respond(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         HeaderMap::new(),
-                        b"limit".into(),
+                        Bytes::from_static(b"limit"),
                     )
                     .await
                     .unwrap();
@@ -635,7 +680,7 @@ mod tests {
             let (server, client) = (server.unwrap(), client.unwrap());
             let send = client.request(
                 request_head("GET", "https://localhost/", HeaderMap::new()).unwrap(),
-                vec![],
+                Bytes::new(),
                 3,
             );
             let answer = async {
@@ -646,7 +691,7 @@ mod tests {
                     .recv()
                     .await
                     .unwrap()
-                    .respond(StatusCode::OK, HeaderMap::new(), vec![0; 4])
+                    .respond(StatusCode::OK, HeaderMap::new(), Bytes::from(vec![0u8; 4]))
                     .await
                     .unwrap();
             };

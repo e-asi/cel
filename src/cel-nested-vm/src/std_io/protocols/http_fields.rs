@@ -1,6 +1,15 @@
 use super::Value;
 use http::{HeaderMap,HeaderName,HeaderValue,Method,StatusCode,Uri};
 
+/// Best-effort parsed `Content-Length` hint for pre-sizing body receive buffers.
+#[inline]
+pub(super) fn content_length_hint(fields: &HeaderMap) -> Option<usize> {
+    fields
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
 /// Validate representation length on both sides of a bounded HTTP exchange.
 /// HEAD and 304 metadata may describe the length of the selected representation.
 pub(super) fn check_body(
@@ -36,7 +45,7 @@ pub(super) fn check_body(
 pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
     let Value::Vector{elements,..}=value else{return Err("expected header pairs".into());};
     let max_headers=celc_mir::http::max_http_headers();if elements.len()%2!=0 || elements.len()>max_headers.saturating_mul(2){return Err(format!("expected at most {max_headers} header pairs"));}
-    let mut fields=HeaderMap::new();
+    let mut fields=HeaderMap::with_capacity(elements.len()/2);
     let mut it=elements.into_iter();
     while let Some(key)=it.next(){
         let (Value::Bytes(key),Some(Value::Bytes(value)))=(key,it.next()) else{return Err("expected binary header pair".into());};
@@ -51,6 +60,7 @@ pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
     Ok(fields)
 }
 fn message(mut elements:Vec<Value>,fields:&HeaderMap)->Value{
+    elements.reserve(fields.len()*2);
     for (name,value) in fields{elements.push(Value::Bytes(name.as_str().as_bytes().to_vec().into()));elements.push(Value::Bytes(value.as_bytes().to_vec().into()));}
     Value::Vector{capacity:elements.len(),elements:elements.into()}
 }

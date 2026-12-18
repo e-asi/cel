@@ -1,5 +1,7 @@
 //! HTTP/1.1 WebSocket Upgrade and bounded RFC 6455 message streams.
 use super::{Context, Value};
+use bytes::Bytes;
+use celc_mir::sum_layout::SharedBytes;
 use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
@@ -304,13 +306,13 @@ impl Session {
     }
 }
 
-fn outgoing(opcode: u64, body: Vec<u8>, limit: usize) -> Result<Message, String> {
+fn outgoing(opcode: u64, body: SharedBytes, limit: usize) -> Result<Message, String> {
     if body.len() > limit || (matches!(opcode, 8..=10) && body.len() > 125) {
         return Err("WebSocket message exceeds the payload limit".into());
     }
     Ok(match opcode {
-        1 => Message::Text(Utf8Bytes::try_from(body).map_err(error)?),
-        2 => Message::Binary(body.into()),
+        1 => Message::Text(Utf8Bytes::try_from(Bytes::from_owner(body)).map_err(error)?),
+        2 => Message::Binary(Bytes::from_owner(body)),
         8 if body.is_empty() => Message::Close(None),
         8 => {
             let [high, low, reason @ ..] = body.as_slice() else {
@@ -323,10 +325,45 @@ fn outgoing(opcode: u64, body: Vec<u8>, limit: usize) -> Result<Message, String>
             let reason = std::str::from_utf8(reason).map_err(error)?.into();
             Message::Close(Some(CloseFrame { code, reason }))
         }
-        9 => Message::Ping(body.into()),
-        10 => Message::Pong(body.into()),
+        9 => Message::Ping(Bytes::from_owner(body)),
+        10 => Message::Pong(Bytes::from_owner(body)),
         _ => return Err("unknown WebSocket message opcode".into()),
     })
+}
+
+pub(super) fn try_run_sync(
+    cx: &mut Context,
+    op: &str,
+    args: &[Value],
+) -> Option<Result<Value, String>> {
+    match (op, args) {
+        ("local_addr", [Value::U64(id)]) => Some((|| {
+            Ok(Value::Text(
+                cx.get::<Listener>(*id)?
+                    .tcp
+                    .local_addr()
+                    .map_err(error)?
+                    .to_string(),
+            ))
+        })()),
+        ("handshake_info", [Value::U64(id)]) => Some((|| {
+            let session = cx.get::<Session>(*id)?;
+            if session.handshake.iter().map(Vec::len).sum::<usize>() > cx.limit() {
+                return Err("WebSocket handshake metadata exceeds the output byte limit".into());
+            }
+            let elements = session
+                .handshake
+                .iter()
+                .cloned()
+                .map(Value::bytes)
+                .collect::<Vec<_>>();
+            Ok(Value::Vector {
+                capacity: elements.len(),
+                elements: elements.into(),
+            })
+        })()),
+        _ => None,
+    }
 }
 
 pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Result<Value, String> {
@@ -400,7 +437,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
             let Some(Value::Bytes(body)) = args.pop() else {
                 unreachable!()
             };
-            let message = outgoing(opcode, body.into_vec(), cx.limit())?;
+            let message = outgoing(opcode, body, cx.limit())?;
             match session.send(message).await {
                 Ok(()) => Ok(Value::Bool(true)),
                 Err(e) => {
@@ -509,7 +546,7 @@ mod tests {
                 async {
                     let (kind, data) = server.recv().await.unwrap();
                     server
-                        .send(outgoing(kind.into(), data, 2048).unwrap())
+                        .send(outgoing(kind.into(), data.into(), 2048).unwrap())
                         .await
                         .unwrap();
                 }
@@ -557,8 +594,8 @@ mod tests {
             (10, vec![0; 126]),
             (2, vec![0; 257]),
         ] {
-            assert!(outgoing(opcode, body, 256).is_err(), "opcode {opcode}");
+            assert!(outgoing(opcode, body.into(), 256).is_err(), "opcode {opcode}");
         }
-        assert_eq!(outgoing(8, vec![], 256).unwrap(), Message::Close(None));
+        assert_eq!(outgoing(8, Vec::new().into(), 256).unwrap(), Message::Close(None));
     }
 }

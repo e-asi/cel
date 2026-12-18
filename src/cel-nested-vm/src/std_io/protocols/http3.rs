@@ -30,9 +30,9 @@ fn transport() -> Arc<TransportConfig> {
     transport
         .max_concurrent_bidi_streams(MAX_STREAMS.into())
         .max_concurrent_uni_streams(8u32.into())
-        .stream_receive_window((1024 * 1024u32).into())
-        .receive_window((8 * 1024 * 1024u32).into())
-        .send_window(8 * 1024 * 1024)
+        .stream_receive_window((2 * 1024 * 1024u32).into())
+        .receive_window((16 * 1024 * 1024u32).into())
+        .send_window(16 * 1024 * 1024)
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0);
     Arc::new(transport)
@@ -184,8 +184,8 @@ impl<S> Drop for SendGuard<S> {
 
 struct Incoming {
     method: Method,
-    reader: Mutex<Option<(Request<()>, RecvHalf)>>,
-    writer: Mutex<Option<SendGuard<SendHalf>>>,
+    reader: std::sync::Mutex<Option<(Request<()>, RecvHalf)>>,
+    writer: std::sync::Mutex<Option<SendGuard<SendHalf>>>,
 }
 
 async fn next_request(server: &Server) -> Result<Incoming> {
@@ -201,8 +201,8 @@ async fn next_request(server: &Server) -> Result<Incoming> {
     let (send, recv) = stream.split();
     Ok(Incoming {
         method: head.method().clone(),
-        reader: Mutex::new(Some((head, recv))),
-        writer: Mutex::new(Some(SendGuard::new(send, SendHalf::stop_stream))),
+        reader: std::sync::Mutex::new(Some((head, recv))),
+        writer: std::sync::Mutex::new(Some(SendGuard::new(send, SendHalf::stop_stream))),
     })
 }
 
@@ -222,10 +222,14 @@ async fn read_request(incoming: &Incoming, limit: usize) -> Result<Value> {
     let (head, mut recv) = incoming
         .reader
         .lock()
-        .await
+        .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("HTTP/3 request already read")?;
-    let mut body = Vec::new();
+    let prealloc = http_fields::content_length_hint(head.headers())
+        .unwrap_or(0)
+        .min(limit)
+        .min(4 * 1024 * 1024);
+    let mut body = Vec::with_capacity(prealloc);
     while let Some(chunk) = recv.recv_data().await.map_err(error)? {
         if let Err(err) = append(&mut body, chunk, limit) {
             recv.stop_sending(Code::H3_EXCESSIVE_LOAD);
@@ -242,21 +246,21 @@ async fn read_request(incoming: &Incoming, limit: usize) -> Result<Value> {
     ))
 }
 
-async fn respond(incoming: &Incoming, head: Response<()>, body: Vec<u8>) -> Result<()> {
+async fn respond(incoming: &Incoming, head: Response<()>, body: Bytes) -> Result<()> {
     let mut writer = incoming
         .writer
         .lock()
-        .await
+        .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("HTTP/3 request already answered")?;
     let stream = &mut writer.stream;
     stream.send_response(head).await.map_err(error)?;
     if !body.is_empty() {
-        stream.send_data(Bytes::from(body)).await.map_err(error)?;
+        stream.send_data(body).await.map_err(error)?;
     }
     stream.finish().await.map_err(error)?;
     writer.finished = true;
-    if let Some((_, mut unread)) = incoming.reader.lock().await.take() {
+    if let Some((_, mut unread)) = incoming.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
         // A final response can complete before a large request has been uploaded.
         unread.stop_sending(Code::H3_NO_ERROR);
     }
@@ -266,7 +270,7 @@ async fn respond(incoming: &Incoming, head: Response<()>, body: Vec<u8>) -> Resu
 async fn exchange(
     client: &Client,
     head: Request<()>,
-    body: Vec<u8>,
+    body: Bytes,
     limit: usize,
 ) -> Result<Value> {
     if body.len() > limit {
@@ -281,7 +285,7 @@ async fn exchange(
     let upload = async {
         let result = async {
             if !body.is_empty() {
-                sender.stream.send_data(Bytes::from(body)).await?;
+                sender.stream.send_data(body).await?;
             }
             sender.stream.finish().await
         }
@@ -301,7 +305,11 @@ async fn exchange(
             }
             head = recv.recv_response().await.map_err(error)?;
         }
-        let mut body = Vec::new();
+        let prealloc = http_fields::content_length_hint(head.headers())
+            .unwrap_or(0)
+            .min(limit)
+            .min(4 * 1024 * 1024);
+        let mut body = Vec::with_capacity(prealloc);
         while let Some(chunk) = recv.recv_data().await.map_err(error)? {
             if let Err(err) = append(&mut body, chunk, limit) {
                 recv.stop_sending(Code::H3_EXCESSIVE_LOAD);
@@ -324,6 +332,25 @@ async fn exchange(
 fn args<const N: usize>(args: Vec<Value>) -> Result<[Value; N]> {
     args.try_into()
         .map_err(|_| "invalid HTTP/3 argument count".into())
+}
+
+pub(super) fn try_run_sync(
+    cx: &mut Context,
+    op: &str,
+    argv: &[Value],
+) -> Option<Result<Value>> {
+    match (op, argv) {
+        ("local_addr", [Value::U64(id)]) => Some((|| {
+            Ok(Value::Text(
+                cx.get::<Listener>(*id)?
+                    .0
+                    .local_addr()
+                    .map_err(error)?
+                    .to_string(),
+            ))
+        })()),
+        _ => None,
+    }
 }
 
 pub(super) async fn run(cx: &mut Context, op: &str, argv: Vec<Value>) -> Result<Value> {
@@ -384,7 +411,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, argv: Vec<Value>) -> Result<
                 .body(())
                 .map_err(error)?;
             *head.headers_mut() = http_fields::headers(fields)?;
-            exchange(&client, head, body.into_vec(), cx.limit()).await
+            exchange(&client, head, Bytes::from_owner(body), cx.limit()).await
         }
         "read_request" => {
             let [Value::U64(id)] = args(argv)? else {
@@ -415,7 +442,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, argv: Vec<Value>) -> Result<
                 body.len(),
                 Some((&incoming.method, head.status())),
             )?;
-            let result = respond(&incoming, head, body.into_vec()).await;
+            let result = respond(&incoming, head, Bytes::from_owner(body)).await;
             cx.close(id)?;
             result?;
             Ok(Value::Bool(true))
@@ -485,19 +512,19 @@ mod tests {
             let first = exchange(
                 &client,
                 Request::post("https://localhost/a").body(()).unwrap(),
-                first_bytes.clone(),
+                Bytes::from(first_bytes.clone()),
                 256_000,
             );
             let second = exchange(
                 &client,
                 Request::post("https://localhost/b").body(()).unwrap(),
-                b"short".to_vec(),
+                Bytes::from_static(b"short"),
                 256_000,
             );
             let oversized = exchange(
                 &client,
                 Request::get("https://localhost/c").body(()).unwrap(),
-                vec![],
+                Bytes::new(),
                 10,
             );
             let serve = async {
@@ -564,7 +591,7 @@ mod tests {
                     panic!("request handle")
                 };
                 let incoming = host.get::<Incoming>(handle).unwrap();
-                let (_, mut reader) = incoming.reader.lock().await.take().unwrap();
+                let (_, mut reader) = incoming.reader.lock().unwrap().take().unwrap();
                 // A stopped upload still has an independent, valid response.
                 reader.stop_sending(Code::H3_REQUEST_CANCELLED);
                 run(
@@ -606,7 +633,7 @@ mod tests {
             };
             assert!(run(&mut host, "respond", response(103)).await.is_err());
             let incoming = host.get::<Incoming>(handle).unwrap();
-            drop(incoming.writer.lock().await.take().unwrap());
+            drop(incoming.writer.lock().unwrap().take().unwrap());
             assert!(run(&mut host, "respond", response(200)).await.is_err());
             assert!(host.get::<Incoming>(handle).is_err());
             drop(request);
