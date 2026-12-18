@@ -2270,22 +2270,30 @@ impl ScheduledActor{
      if let Some(io)=self.env.io.as_ref(){
       if limit<=io.max_bytes(){
        if Self::cached_direct_tcp(state,io,handle).is_some(){
-        let now=Instant::now();
-        let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
-        let deadline=state.core.current_deadline().map_or(timeout,|at|at.min(timeout));
-        if now>=deadline{return Err(Fault::DeadlineExceeded);}
+        let outer_deadline=state.core.current_deadline();
+        if let Some(d)=outer_deadline{
+         if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+        }
         let actor_id=self.id;
         let read_ticket=to_direct_read_ticket(request.ticket);
         let mut ticket_armed=false;
+        let mut armed_deadline:Option<Instant>=None;
+        let timeout_dur=self.env.timeout;
         let res={
          let direct=&state.cached_direct_tcp.as_ref().unwrap().1;
          direct.try_read_or_arm_with(
           actor_id,
           limit,
-          Some(deadline),
           read_ticket,
           ||Arc::new(ActorDirectReadHook(self.this.clone())),
-          ||{ticket_armed=true;self.arm_direct_read_ticket(read_ticket);},
+          ||{
+           ticket_armed=true;
+           self.arm_direct_read_ticket(read_ticket);
+           let now=Instant::now();
+           let dl=now.checked_add(timeout_dur).map(|t|outer_deadline.map_or(t,|at|at.min(t))).or(outer_deadline);
+           armed_deadline=dl;
+           dl
+          },
           celc_mir::sum_layout::SharedBytes::from_slice_pooled,
          )
         };
@@ -2301,7 +2309,7 @@ impl ScheduledActor{
           state.direct_tcp_read=Some(DirectTcpReadWait{
            await_ticket:request.ticket,
            handle,
-           deadline:Some(deadline),
+           deadline:armed_deadline,
            kind:DirectTcpReadKind::Raw{direct,limit},
           });
           return Ok(());
@@ -2745,13 +2753,13 @@ impl ScheduledActor{
      if ready==DIRECT_READ_READABLE{
       let ticket=to_direct_read_ticket(slot.await_ticket);
       let mut ticket_armed=false;
+      let slot_deadline=slot.deadline;
       match direct.try_read_or_arm_with(
        self.id,
        limit,
-       slot.deadline,
        ticket,
        ||Arc::new(ActorDirectReadHook(self.this.clone())),
-       ||{ticket_armed=true;self.arm_direct_read_ticket(ticket);},
+       ||{ticket_armed=true;self.arm_direct_read_ticket(ticket);slot_deadline},
        celc_mir::sum_layout::SharedBytes::from_slice_pooled,
       ){
        cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
@@ -4100,20 +4108,27 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let Some(io)=self.actor.env.io.as_ref() else{return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);};
   if limit==0||limit>8192||limit>io.max_bytes(){return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);}
   let Some(direct)=self.lookup_direct_tcp(handle) else{return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);};
-  let now=Instant::now();
-  let timeout=now.checked_add(self.actor.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
-  let deadline=frame_deadline.map_or(timeout,|at|at.min(timeout));
-  if now>=deadline{return Err(Fault::DeadlineExceeded);}
+  if let Some(d)=frame_deadline{
+   if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+  }
   let actor_id=self.actor.id;
   let read_ticket=to_direct_read_ticket(ticket);
   let mut ticket_armed=false;
+  let mut armed_deadline:Option<Instant>=None;
+  let timeout_dur=self.actor.env.timeout;
   match direct.try_read_or_arm_with(
    actor_id,
    limit,
-   Some(deadline),
    read_ticket,
    ||Arc::new(ActorDirectReadHook(self.actor.this.clone())),
-   ||{ticket_armed=true;self.actor.arm_direct_read_ticket(read_ticket);},
+   ||{
+    ticket_armed=true;
+    self.actor.arm_direct_read_ticket(read_ticket);
+    let now=Instant::now();
+    let dl=now.checked_add(timeout_dur).map(|t|frame_deadline.map_or(t,|at|at.min(t))).or(frame_deadline);
+    armed_deadline=dl;
+    dl
+   },
    celc_mir::sum_layout::SharedBytes::from_slice_pooled,
   ){
    cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
@@ -4124,7 +4139,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
      await_ticket:ticket,
      handle,
-     deadline:Some(deadline),
+     deadline:armed_deadline,
      kind:DirectTcpReadKind::Raw{direct,limit},
     });
     Ok(crate::owned_async::TcpReadInlineOutcome::Armed)
@@ -4135,11 +4150,66 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    }
   }
  }
- fn tcp_write_inline(&self,handle:u64,bytes:&[u8])->cel_net::sockets::DirectWrite{
-  let Some(io)=self.actor.env.io.as_ref() else{return cel_net::sockets::DirectWrite::Retry;};
+ fn tcp_write_or_arm_inline(&self,handle:u64,bytes:&celc_mir::sum_layout::SharedBytes,ticket:AwaitTicket,frame_deadline:Option<Instant>)->Result<crate::owned_async::TcpWriteInlineOutcome,Fault>{
+  let Some(io)=self.actor.env.io.as_ref() else{return Ok(crate::owned_async::TcpWriteInlineOutcome::Fallback(None));};
   let max_bytes=io.max_bytes();
-  let Some(direct)=self.lookup_direct_tcp(handle) else{return cel_net::sockets::DirectWrite::Retry;};
-  direct.try_write_raw_partial(self.actor.id,bytes,max_bytes)
+  if bytes.len()>max_bytes{return Ok(crate::owned_async::TcpWriteInlineOutcome::Fallback(None));}
+  let Some(direct)=self.lookup_direct_tcp(handle) else{return Ok(crate::owned_async::TcpWriteInlineOutcome::Fallback(None));};
+  if let Some(d)=frame_deadline{
+   if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+  }
+  let write_ticket=to_direct_read_ticket(ticket);
+  let mut ticket_armed=false;
+  let mut armed_deadline:Option<Instant>=None;
+  let timeout_dur=self.actor.env.timeout;
+  match direct.try_write_or_arm(
+   self.actor.id,
+   bytes.as_slice(),
+   0,
+   max_bytes,
+   write_ticket,
+   ||Arc::new(ActorDirectReadHook(self.actor.this.clone())),
+   ||{
+    ticket_armed=true;
+    self.actor.arm_direct_read_ticket(write_ticket);
+    let now=Instant::now();
+    let dl=now.checked_add(timeout_dur).map(|t|frame_deadline.map_or(t,|at|at.min(t))).or(frame_deadline);
+    armed_deadline=dl;
+    dl
+   },
+  ){
+   cel_net::sockets::DirectWriteArm::Complete(written)=>{
+    if ticket_armed{self.actor.clear_direct_read_ticket();}
+    Ok(crate::owned_async::TcpWriteInlineOutcome::Immediate(written))
+   }
+   cel_net::sockets::DirectWriteArm::Armed{written}=>{
+    *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
+     await_ticket:ticket,
+     handle,
+     deadline:armed_deadline,
+     kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{direct,bytes:bytes.clone(),offset:written,max_bytes})),
+    });
+    Ok(crate::owned_async::TcpWriteInlineOutcome::Armed)
+   }
+   cel_net::sockets::DirectWriteArm::More{written}=>{
+    let now=Instant::now();
+    let deadline=now.checked_add(timeout_dur).map(|t|frame_deadline.map_or(t,|at|at.min(t))).or(frame_deadline);
+    self.actor.arm_direct_read_ticket(write_ticket);
+    self.actor.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
+    *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
+     await_ticket:ticket,
+     handle,
+     deadline,
+     kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{direct,bytes:bytes.clone(),offset:written,max_bytes})),
+    });
+    Ok(crate::owned_async::TcpWriteInlineOutcome::Armed)
+   }
+   cel_net::sockets::DirectWriteArm::Fallback{written}=>{
+    if ticket_armed{self.actor.clear_direct_read_ticket();}
+    let partial=(written>0).then(||direct.make_partial_write(bytes.as_slice()[written..].to_vec(),bytes.len()));
+    Ok(crate::owned_async::TcpWriteInlineOutcome::Fallback(partial))
+   }
+  }
  }
 }
 impl ScheduledActor{

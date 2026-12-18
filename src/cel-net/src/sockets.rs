@@ -1,7 +1,7 @@
 //! VM-scoped persistent sockets, owned by one nonblocking poll thread.
 //! Handles are never reused; a cancelled/partial stream operation closes its
 //! stream, so a caller cannot unknowingly repeat consumed bytes or writes.
-use std::{collections::{BTreeSet,HashMap,HashSet,VecDeque},io::{self,Read,Write},net::SocketAddr,sync::{Arc,Mutex,MutexGuard,OnceLock,atomic::{AtomicBool,AtomicI32,AtomicU8,AtomicU64,Ordering}},time::{Duration,Instant}};
+use std::{collections::{BTreeSet,HashMap,HashSet,VecDeque},io::{self,Read,Write},net::SocketAddr,sync::{Arc,Mutex,MutexGuard,OnceLock,atomic::{AtomicBool,AtomicI32,AtomicU32,AtomicU8,AtomicU64,Ordering}},time::{Duration,Instant}};
 use arc_swap::ArcSwapOption;
 use cel_timer::wheel::{HierarchicalWheel,TimerHandle};
 use mio::{Poll,Events,Interest,Token,Waker,net::{TcpListener,TcpStream}};
@@ -1402,8 +1402,8 @@ impl DirectTcp{
  /// Zero-copy callback variant of `try_read_or_arm`: on Linux steady-state,
  /// executes `recv(MSG_DONTWAIT)` and arms the `pollDesc` state machine with
  /// ZERO socket mutex locks and ZERO heap allocations.
- pub fn try_read_or_arm_with<R,F,A,C>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F,on_before_arm:A,consume:C)->DirectReadArmWith<R>
- where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce(),C:FnOnce(&[u8])->R
+ pub fn try_read_or_arm_with<R,F,A,C>(&self,actor_id:u64,limit:usize,ticket:DirectReadTicket,make_hook:F,on_before_arm:A,consume:C)->DirectReadArmWith<R>
+ where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>,C:FnOnce(&[u8])->R
  {
   if limit==0||limit>MAX_BYTES||actor_id==0{return DirectReadArmWith::Fallback;}
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
@@ -1411,6 +1411,7 @@ impl DirectTcp{
    ||self.closed.load(Ordering::Acquire){return DirectReadArmWith::Fallback;}
   let mut make_hook=Some(make_hook);
   let mut on_before_arm=Some(on_before_arm);
+  let mut armed_deadline:Option<Instant>=None;
   let mut consume=Some(consume);
   #[cfg(target_os="linux")]
   {
@@ -1447,15 +1448,15 @@ impl DirectTcp{
         Err(libc::EINTR)=>continue,
         Err(err) if err==libc::EAGAIN||err==libc::EWOULDBLOCK=>{
          if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
-         if let Some(arm)=on_before_arm.take(){arm();}
+         if let Some(arm)=on_before_arm.take(){armed_deadline=arm();}
          self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
          self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
-         let dl_ns=deadline.map_or(0,instant_to_rel_ns);
+         let dl_ns=armed_deadline.map_or(0,instant_to_rel_ns);
          self.armed_deadline_ns.store(dl_ns,Ordering::Relaxed);
          if let Some(poller)=&self.poller{poller.inc_armed(handle);}
          match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::AcqRel,Ordering::Acquire){
           Ok(_)=>{
-           if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
+           if let Some(dl)=armed_deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
            self.release_io_ref();
            return DirectReadArmWith::Armed;
           }
@@ -1511,16 +1512,16 @@ impl DirectTcp{
      state.buffer.shrink_if_empty();
      self.sync_flags(&state);
      if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
-     if let Some(arm)=on_before_arm.take(){arm();}
+     if let Some(arm)=on_before_arm.take(){armed_deadline=arm();}
      self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
      self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
-     let dl_ns=deadline.map_or(0,instant_to_rel_ns);
+     let dl_ns=armed_deadline.map_or(0,instant_to_rel_ns);
      self.armed_deadline_ns.store(dl_ns,Ordering::Relaxed);
      if let Some(poller)=&self.poller{poller.inc_armed(handle);}
      match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::AcqRel,Ordering::Acquire){
       Ok(_)=>{
        drop(state);
-       if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
+       if let Some(dl)=armed_deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
        return DirectReadArmWith::Armed;
       }
       Err(READ_READY)=>{
@@ -1542,7 +1543,7 @@ impl DirectTcp{
  pub fn try_read_or_arm<F>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectReadArm
  where F:FnOnce()->Arc<dyn DirectReadHook>
  {
-  match self.try_read_or_arm_with(actor_id,limit,deadline,ticket,make_hook,||{},|b|b.to_vec()){
+  match self.try_read_or_arm_with(actor_id,limit,ticket,make_hook,||deadline,|b|b.to_vec()){
    DirectReadArmWith::Immediate(v)=>DirectReadArm::Immediate(v),
    DirectReadArmWith::Armed=>DirectReadArm::Armed,
    DirectReadArmWith::Fallback=>DirectReadArm::Fallback,
@@ -2416,40 +2417,98 @@ impl DirectListener{
   DirectAcceptArm::Fallback
  }
 }
-struct HandleAllocatorState{
- free_slots:Vec<u32>,
- next_slot:u32,
- handle_gen:u64,
-}
-/// Per-shard handle allocator shared between the shard's `Reactor` and worker
-/// direct-accept / direct-connect paths so handle IDs and local slots never collide.
+const HANDLE_PAGE_SHIFT:usize=12;
+const HANDLE_PAGE_SIZE:usize=1<<HANDLE_PAGE_SHIFT;
+const HANDLE_PAGE_MASK:usize=HANDLE_PAGE_SIZE-1;
+const HANDLE_PAGE_COUNT:usize=256;
+const HANDLE_SLOT_MASK:u64=0xF_FFFF;
+const HANDLE_SLOT_EMPTY:u32=DIRECT_SLOT_OVERFLOW as u32;
+/// Lock-free per-shard handle allocator shared between the shard's `Reactor` and
+/// worker direct-accept / direct-connect paths so handle IDs and local slots never
+/// collide under C100K/C1M connection churn.
+///
+/// Uses a 44-bit version-tagged intrusive freelist over lazily-allocated 4096-slot
+/// pages (zero mutexes, zero per-op heap allocation, ABA-safe).
+#[repr(align(64))]
 pub struct HandleAllocator{
  shard:u8,
- state:Mutex<HandleAllocatorState>,
+ head:AtomicU64,
+ next_slot:AtomicU32,
+ handle_gen:AtomicU64,
+ next_pages:Box<[OnceLock<Box<[AtomicU32]>>]>,
 }
 impl HandleAllocator{
  pub fn new(shard:u8)->Arc<Self>{
+  let mut pages=Vec::with_capacity(HANDLE_PAGE_COUNT);
+  for _ in 0..HANDLE_PAGE_COUNT{pages.push(OnceLock::new());}
   Arc::new(Self{
    shard:shard&0xF,
-   state:Mutex::new(HandleAllocatorState{free_slots:Vec::new(),next_slot:0,handle_gen:1}),
+   head:AtomicU64::new(u64::from(HANDLE_SLOT_EMPTY)),
+   next_slot:AtomicU32::new(0),
+   handle_gen:AtomicU64::new(1),
+   next_pages:pages.into_boxed_slice(),
   })
  }
+ #[inline]
+ fn page_for(&self,slot:usize)->&[AtomicU32]{
+  let page_idx=slot>>HANDLE_PAGE_SHIFT;
+  self.next_pages[page_idx].get_or_init(||{
+   let mut page=Vec::with_capacity(HANDLE_PAGE_SIZE);
+   for _ in 0..HANDLE_PAGE_SIZE{page.push(AtomicU32::new(HANDLE_SLOT_EMPTY));}
+   page.into_boxed_slice()
+  })
+ }
+ #[inline]
+ fn pop_free_slot(&self)->Option<u32>{
+  let mut cur=self.head.load(Ordering::Acquire);
+  loop{
+   let slot=(cur&HANDLE_SLOT_MASK) as u32;
+   if slot==HANDLE_SLOT_EMPTY{return None;}
+   let page=self.page_for(slot as usize);
+   let next=page[(slot as usize)&HANDLE_PAGE_MASK].load(Ordering::Acquire)&HANDLE_SLOT_EMPTY;
+   let next_tag=(cur>>20).wrapping_add(1);
+   let new_head=(next_tag<<20)|u64::from(next);
+   match self.head.compare_exchange_weak(cur,new_head,Ordering::AcqRel,Ordering::Acquire){
+    Ok(_)=>return Some(slot),
+    Err(observed)=>cur=observed,
+   }
+  }
+ }
+ #[inline]
+ fn alloc_fresh_slot(&self)->u32{
+  let mut cur=self.next_slot.load(Ordering::Relaxed);
+  loop{
+   if (cur as usize)>=DIRECT_SLOT_OVERFLOW{return HANDLE_SLOT_EMPTY;}
+   match self.next_slot.compare_exchange_weak(cur,cur+1,Ordering::Relaxed,Ordering::Relaxed){
+    Ok(_)=>return cur,
+    Err(observed)=>cur=observed,
+   }
+  }
+ }
  pub fn alloc(&self)->u64{
-  let mut st=lock_direct(&self.state);
-  let local_slot=st.free_slots.pop().unwrap_or_else(||{
-   if (st.next_slot as usize)<DIRECT_SLOT_OVERFLOW{
-    let s=st.next_slot;st.next_slot+=1;s
-   }else{DIRECT_SLOT_OVERFLOW as u32}
-  });
-  let gen=st.handle_gen;
-  st.handle_gen=st.handle_gen.wrapping_add(1)&0xFF_FFFF_FFFF;
-  if st.handle_gen==0{st.handle_gen=1;}
+  let local_slot=self.pop_free_slot().unwrap_or_else(||self.alloc_fresh_slot());
+  let gen=loop{
+   let g=self.handle_gen.fetch_add(1,Ordering::Relaxed)&0xFF_FFFF_FFFF;
+   if g!=0{break g;}
+  };
   (gen<<24)|((local_slot as u64)<<4)|u64::from(self.shard)
  }
  pub fn release(&self,handle:u64){
-  let local_slot=((handle>>4)&0xF_FFFF) as u32;
+  let local_slot=((handle>>4)&HANDLE_SLOT_MASK) as u32;
   if (local_slot as usize)<DIRECT_SLOT_OVERFLOW{
-   lock_direct(&self.state).free_slots.push(local_slot);
+   let page=self.page_for(local_slot as usize);
+   let cell=&page[(local_slot as usize)&HANDLE_PAGE_MASK];
+   let mut cur=self.head.load(Ordering::Acquire);
+   loop{
+    let cur_slot=(cur&HANDLE_SLOT_MASK) as u32;
+    cell.store(cur_slot,Ordering::Relaxed);
+    let next_tag=(cur>>20).wrapping_add(1);
+    let new_head=(next_tag<<20)|u64::from(local_slot);
+    match self.head.compare_exchange_weak(cur,new_head,Ordering::Release,Ordering::Relaxed){
+     Ok(_)=>break,
+     Err(observed)=>cur=observed,
+    }
+   }
   }
  }
 }
@@ -4002,5 +4061,53 @@ mod btreeset_deadline_tests {
             }
         }
         assert!(got_eof, "ReadLine should return Complete(None) on clean EOF");
+    }
+    #[test]
+    fn handle_allocator_lockfree_concurrent_alloc_release_no_collisions() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Barrier, Mutex};
+        let alloc = HandleAllocator::new(3);
+        let threads = 8usize;
+        let iters = 15_000usize;
+        let batch = 16usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let active_slots = Arc::new(Mutex::new(HashSet::<u32>::new()));
+        let mut joins = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let alloc = Arc::clone(&alloc);
+            let barrier = Arc::clone(&barrier);
+            let active_slots = Arc::clone(&active_slots);
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut local = Vec::with_capacity(batch);
+                let mut max_slot = 0u32;
+                for _ in 0..(iters / batch) {
+                    for _ in 0..batch {
+                        let h = alloc.alloc();
+                        assert_eq!(h & 0xF, 3);
+                        assert_ne!(h >> 24, 0);
+                        let slot = ((h >> 4) & 0xF_FFFF) as u32;
+                        max_slot = max_slot.max(slot);
+                        assert!(active_slots.lock().unwrap().insert(slot), "duplicate live slot {slot}");
+                        local.push((h, slot));
+                    }
+                    for (h, slot) in local.drain(..) {
+                        assert!(active_slots.lock().unwrap().remove(&slot));
+                        alloc.release(h);
+                    }
+                }
+                max_slot
+            }));
+        }
+        let mut global_max_slot = 0u32;
+        for j in joins {
+            global_max_slot = global_max_slot.max(j.join().unwrap());
+        }
+        assert!(active_slots.lock().unwrap().is_empty());
+        // Slot reuse must keep max_slot bounded by concurrency, far below total ops (120,000).
+        assert!(
+            global_max_slot < (threads * batch * 4) as u32,
+            "expected lock-free slot reuse, got max_slot={global_max_slot}"
+        );
     }
 }
