@@ -539,7 +539,7 @@ struct Resource{_slot:SocketSlot,token:Token,socket:Socket,tls:Option<Arc<Server
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,ready_scratch:Vec<u64>,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
  direct_closed_flag:Arc<AtomicBool>,handshakes:BTreeSet<(Instant,u64)>,deadlines:BTreeSet<(Instant,u64)>,op_deadlines:HashMap<u64,Instant>,connecting:HashSet<u64>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
@@ -547,14 +547,14 @@ impl Reactor{
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],accepted:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
    direct_closed_flag:Arc::new(AtomicBool::new(false)),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
  /// Create a reactor without artificial socket or in-flight operation caps.
  pub fn unbounded()->io::Result<Self>{
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,completed:vec![],accepted:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
    direct_closed_flag:Arc::new(AtomicBool::new(false)),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::unbounded(),exchange_completions:vec![]})
  }
@@ -950,6 +950,11 @@ impl Reactor{
   if stream{self.close(handle);}
   true
  }
+ /// Service already-queued dirty handles immediately without waiting on poll.
+ pub fn service_dirty(&mut self)->Vec<Completion>{
+  for _ in 0..self.dirty.len().min(128){let Some(handle)=self.dirty.pop_front()else{break};self.queued.remove(&handle);self.service(handle);}
+  std::mem::take(&mut self.completed)
+ }
  /// Drive readiness and deadlines for one bounded turn, returning the available
  /// completions. Waits at most `timeout` when there is no immediate work.
  pub fn poll(&mut self,timeout:Duration)->io::Result<Vec<Completion>>{
@@ -981,7 +986,7 @@ impl Reactor{
    let timeout=if self.completed.is_empty()&&self.accepted.is_empty()&&self.dirty.is_empty(){self.exchanges.wait_timeout(now,timeout.min(until))}else{Duration::ZERO};
    match self.poll.poll(&mut self.events,Some(timeout)){Ok(())=>{},Err(error)if error.kind()==io::ErrorKind::Interrupted=>self.events.clear(),Err(error)=>return Err(error)}
    self.exchanges.drive(self.poll.registry(),&self.events,&mut self.exchange_completions);
-   let ready=self.events.iter().filter_map(|event|self.tokens.get(&event.token()).copied()).collect::<Vec<_>>();for handle in ready{self.queue(handle);}
+   self.ready_scratch.clear();for event in self.events.iter(){if let Some(&handle)=self.tokens.get(&event.token()){self.ready_scratch.push(handle);}}for idx in 0..self.ready_scratch.len(){let handle=self.ready_scratch[idx];self.queue(handle);}
   }
   // A connect that has not reported yet is retried on the next turn; blocking
   // on an edge that may never arrive would strand the caller.

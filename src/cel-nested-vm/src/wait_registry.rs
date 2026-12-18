@@ -43,7 +43,7 @@ pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),LocalReply(LocalReply),Packet4(Pack
 pub enum LocalReply{Unit,I64(i64),U64(u64),Bool(bool)}
 /// Local socket completions keep the allocations filled by the reactor.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum Packet4Reply{Frames(Option<Vec<Vec<u8>>>),Written(u64)}
+pub enum Packet4Reply{Frames(Option<Vec<Vec<u8>>>),Written(u64),Bytes(Vec<u8>)}
 impl Packet4Reply{
  fn retained_bytes(&self)->usize{
   match self{
@@ -51,6 +51,7 @@ impl Packet4Reply{
     std::mem::size_of::<Self>()+frames.capacity()*std::mem::size_of::<Vec<u8>>(),
     |bytes,frame|bytes.saturating_add(frame.capacity()),
    ),
+   Self::Bytes(bytes)=>std::mem::size_of::<Self>().saturating_add(bytes.capacity()),
    _=>std::mem::size_of::<Self>(),
   }
  }

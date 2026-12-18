@@ -3761,6 +3761,7 @@ impl Effect{
   };
   let matches=match (&reply,ok.as_ref()){
    (Packet4Reply::Written(_),ValueShape::U64)=>true,
+   (Packet4Reply::Bytes(_),ValueShape::Binary)=>true,
    (Packet4Reply::Frames(_),ValueShape::Option(value))=>
     matches!(value.as_ref(),ValueShape::Vector(element) if element.as_ref()==&ValueShape::Binary),
    _=>false,
@@ -3803,6 +3804,7 @@ impl Packet4Reply{
  fn into_value(self)->Value{
   let payload=match self{
    Self::Written(count)=>Value::U64(count),
+   Self::Bytes(bytes)=>Value::bytes(bytes),
    Self::Frames(None)=>Value::None,
    Self::Frames(Some(frames))=>{
     let capacity=frames.len();

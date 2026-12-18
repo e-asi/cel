@@ -176,6 +176,7 @@ struct ShardHandle{
  waker:WakeHandle,
  io_sleeping:AtomicBool,
  abandoned:Mutex<Vec<u64>>,
+ has_retiring:AtomicBool,
  retiring:Mutex<Vec<Arc<RetireFence>>>,
  sockets:AtomicUsize,
 }
@@ -190,6 +191,7 @@ struct Shared{
  closed:AtomicBool,budget:Budget,
  direct_sockets:DirectSocketTable,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
+ has_retiring_budget:AtomicBool,
  retiring_budget:Mutex<Vec<(u64,Arc<AtomicBool>)>>,
 }
 struct Reservation{shared:Arc<Shared>,bytes:usize,actor:u64,business:bool}
@@ -236,6 +238,7 @@ impl Handle{
   let fence=Arc::new(RetireFence{actor_id:id,remaining:AtomicUsize::new(self.shared.shards.len()),done:Arc::clone(&done)});
   for shard in self.shared.shards.iter(){
    lock(&shard.retiring).push(Arc::clone(&fence));
+   shard.has_retiring.store(true,Ordering::Release);
    let _=shard.waker.wake();
   }
   done
@@ -362,7 +365,7 @@ impl Driver{
    let (observer,queries)=mpsc::sync_channel(4);
    shard_handles.push(ShardHandle{
     sender,observer,waker,io_sleeping:AtomicBool::new(false),
-    abandoned:Mutex::new(vec![]),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0),
+    abandoned:Mutex::new(vec![]),has_retiring:AtomicBool::new(false),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0),
    });
    reactors.push(reactor);
    receivers.push(receiver);
@@ -370,7 +373,7 @@ impl Driver{
   }
   let waker=shard_handles[0].waker.clone();
   let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),workers,shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
-   budget:Budget::new(workers),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),retiring_budget:Mutex::new(vec![])});
+   budget:Budget::new(workers),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
   for (shard_idx,((reactor,receiver),queries)) in reactors.into_iter().zip(receivers).zip(query_receivers).enumerate(){
@@ -586,10 +589,14 @@ impl SocketOwner{
 fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut BTreeMap<u64,SocketOwner>,shared:&Shared){
  let result=match result{
   Ok(sockets::Value::Frames(frames)) if job.effect.request().callee==builtins::TCP_READ_FRAMES=>{
-   packet4_completion(job,Packet4Reply::Frames(frames),replies);return;
+   packet4_completion(job,Packet4Reply::Frames(frames),replies,true);return;
   },
-  Ok(sockets::Value::Count(count)) if job.effect.request().callee==builtins::TCP_WRITE_FRAMES=>{
-   packet4_completion(job,Packet4Reply::Written(count),replies);return;
+  Ok(sockets::Value::Bytes(bytes))=>{
+   packet4_completion(job,Packet4Reply::Bytes(bytes),replies,false);return;
+  },
+  Ok(sockets::Value::Count(count))=>{
+   let is_p4=job.effect.request().callee==builtins::TCP_WRITE_FRAMES;
+   packet4_completion(job,Packet4Reply::Written(count),replies,is_p4);return;
   },
   result=>result,
  };
@@ -613,9 +620,10 @@ fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sock
   replies.push_back(completed);
  }else if let Some((handle,_))=created{sockets.close(handle);}
 }
-fn packet4_completion(job:Job,result:Packet4Reply,replies:&mut VecDeque<Completed>){
+fn packet4_completion(job:Job,result:Packet4Reply,replies:&mut VecDeque<Completed>,is_p4:bool){
  let Job{effect,permit,socket_handle,..}=job;
- if permit.shared.closed.load(Ordering::Acquire){effect.cancel_wait();return;}
+ if is_p4{if permit.shared.closed.load(Ordering::Acquire){effect.cancel_wait();return;}}
+ else if !live(&permit.shared,&effect){effect.cancel_wait();return;}
  let reply=match effect.packet4_result(result){
   Ok(reply)=>reply,
   Err((fault,effect))=>{effect.fail(fault);return;},
@@ -673,6 +681,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    }).collect::<Vec<_>>();
    for handle in retired{sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
   }
+  let mut submitted_socket=false;
   for _ in 0..128{
    let Some(msg)=prefetched.take().or_else(||receiver.try_recv().ok()) else{break;};
    let mut job=match msg{
@@ -778,7 +787,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }
     let id=next;let Some(after)=next.checked_add(1)else{job.effect.cancel_wait();continue};next=after;
     let result=socket_request(&mut job.effect).and_then(|request|if job.unbounded_accept{match request{sockets::Request::Accept(listener)=>sockets.accept_unbounded(id,listener),_=>Err(input("unbounded service operation must be accept"))}}else{sockets.submit(id,request,job.deadline)});
-    match result{Ok(())=>{persistent.insert(id,job);},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
+    match result{Ok(())=>{persistent.insert(id,job);submitted_socket=true;},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
     shard.sockets.store(sockets.resources()+protocols.as_ref().map_or(0,protocols::Driver::len),Ordering::Release);
    }else if job.effect.request().callee==builtins::TCP_EXCHANGE{
     if !job.effect.begin_submission(){continue;}
@@ -833,6 +842,13 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      let _=completed.send(BlockingDone{opened,id,result,_permit:permit});let _=shard_waker.wake();
     });
     if accepted.is_err(){if let Some(entry)=blocking.remove(&id){if let Some(reply)=complete(entry.job,Err("blocking I/O queue is full".into())){replies.push_back(reply);}}}
+   }
+  }
+  if submitted_socket{
+   let immediate=sockets.service_dirty();
+   if !immediate.is_empty(){
+    did_socket_work=true;
+    for result in immediate{if active.has_read(result.id){active.complete(result.id,result.result);}else if let Some(job)=persistent.remove(&result.id){socket_completion(job,result.result,&mut sockets,&mut replies,&mut owners,&shared);}}
    }
   }
   if !pending_adopts.is_empty(){
@@ -980,29 +996,35 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     if let Some(reply)=complete(job,result.result.map(Value::bytes).map_err(|error|error.to_string())){replies.push_back(reply);}
    }
   }
-  let retirements=std::mem::take(&mut *lock(&shard.retiring));
-  for fence in retirements{
-   let id=fence.actor_id;
-   if let Some(protocols)=protocols.as_mut(){protocols.retire(id);}
-   let handles=owners.iter().filter(|(_,owner)|owner.actor_id==id||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
-   for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
-   if fence.remaining.fetch_sub(1,Ordering::AcqRel)==1{
-    if shared.budget.has_actor(id){
-     lock(&shared.retiring_budget).push((id,Arc::clone(&fence.done)));
-     let _=shared.shards[0].waker.wake();
-    }else{
-     fence.done.store(true,Ordering::Release);
+  if shard.has_retiring.load(Ordering::Acquire)&&shard.has_retiring.swap(false,Ordering::AcqRel){
+   let retirements=std::mem::take(&mut *lock(&shard.retiring));
+   for fence in retirements{
+    let id=fence.actor_id;
+    if let Some(protocols)=protocols.as_mut(){protocols.retire(id);}
+    let handles=owners.iter().filter(|(_,owner)|owner.actor_id==id||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
+    for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
+    if fence.remaining.fetch_sub(1,Ordering::AcqRel)==1{
+     if shared.budget.has_actor(id){
+      lock(&shared.retiring_budget).push((id,Arc::clone(&fence.done)));
+      shared.has_retiring_budget.store(true,Ordering::Release);
+      let _=shared.shards[0].waker.wake();
+     }else{
+      fence.done.store(true,Ordering::Release);
+     }
     }
    }
   }
-  if shard_idx==0{
+  if shard_idx==0&&shared.has_retiring_budget.load(Ordering::Acquire)&&shared.has_retiring_budget.swap(false,Ordering::AcqRel){
    let pending_budget=std::mem::take(&mut *lock(&shared.retiring_budget));
    if !pending_budget.is_empty(){
     let mut still=Vec::new();
     for (id,done) in pending_budget{
      if shared.budget.has_actor(id){still.push((id,done));}else{done.store(true,Ordering::Release);}
     }
-    if !still.is_empty(){lock(&shared.retiring_budget).extend(still);}
+    if !still.is_empty(){
+     lock(&shared.retiring_budget).extend(still);
+     shared.has_retiring_budget.store(true,Ordering::Release);
+    }
    }
   }
   shard.sockets.store(sockets.resources()+protocols.as_ref().map_or(0,protocols::Driver::len),Ordering::Release);
