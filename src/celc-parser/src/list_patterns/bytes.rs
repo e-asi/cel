@@ -408,18 +408,39 @@ impl BinaryPattern {
             }
         }
 
-        // Fast path: all segments are fixed-width + optional trailing unsized tail.
+        // Fast path: fixed-width prefix + optional single var-sized binary + optional trailing unsized tail.
+        let trailing_var_binary: Option<(&str, u64, bool)> = match segs.get(first_dynamic_idx) {
+            Some(MatchSegment::Binding {
+                spec: SegSpec { kind: SegKind::Binary, size: Some(SegSize::Var(var)), unit, .. },
+                ..
+            }) => {
+                let factor = (*unit / 8) as u64;
+                if first_dynamic_idx + 1 == segs.len() {
+                    Some((var.as_str(), factor, false))
+                } else if first_dynamic_idx + 2 == segs.len()
+                    && matches!(
+                        &segs[first_dynamic_idx + 1],
+                        MatchSegment::Binding { spec: SegSpec { kind: SegKind::Binary, size: None, .. }, .. }
+                    )
+                {
+                    Some((var.as_str(), factor, true))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let tail_only_after_static = first_dynamic_idx == segs.len()
             || (first_dynamic_idx + 1 == segs.len()
                 && matches!(
                     &segs[first_dynamic_idx],
                     MatchSegment::Binding { spec: SegSpec { kind: SegKind::Binary, size: None, .. }, .. }
                 ));
-        if tail_only_after_static {
+        if tail_only_after_static || trailing_var_binary.is_some() {
             let has_tail = first_dynamic_idx < segs.len();
             let mut cond = binary(
                 if has_tail { ">=" } else { "==" },
-                Expr::Variable(len_var),
+                Expr::Variable(len_var.clone()),
                 offset(static_prefix_bytes),
             );
             let mut pos = 0usize;
@@ -464,6 +485,26 @@ impl BinaryPattern {
                         pos += width;
                     }
                 }
+            }
+            if let Some((var, factor, var_has_tail)) = trailing_var_binary {
+                let rem = if static_prefix_bytes == 0 {
+                    Expr::Variable(len_var)
+                } else {
+                    binary("-", Expr::Variable(len_var), offset(static_prefix_bytes))
+                };
+                let size_expr = sizes.resolve(var);
+                let len_check = if factor <= 1 {
+                    binary(if var_has_tail { "<=" } else { "==" }, size_expr, rem)
+                } else if var_has_tail {
+                    binary("<=", size_expr, binary("/", rem, Expr::UnsignedInteger(factor)))
+                } else {
+                    binary(
+                        "&&",
+                        binary("==", binary("%", rem.clone(), Expr::UnsignedInteger(factor)), Expr::UnsignedInteger(0)),
+                        binary("==", size_expr, binary("/", rem, Expr::UnsignedInteger(factor))),
+                    )
+                };
+                cond = binary("&&", cond, len_check);
             }
             return scoped(body, cond);
         }
