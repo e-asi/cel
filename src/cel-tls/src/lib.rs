@@ -51,6 +51,24 @@ impl<S: Read + Write> TlsStream<S> {
         }
     }
 
+    /// True when the TLS state machine needs to read more ciphertext from the transport.
+    #[inline]
+    pub fn wants_read(&self) -> bool {
+        match self {
+            Self::Server(session) => session.conn.wants_read(),
+            Self::Client(session) => session.conn.wants_read(),
+        }
+    }
+
+    /// True when the TLS state machine has encrypted bytes queued to write to the transport.
+    #[inline]
+    pub fn wants_write(&self) -> bool {
+        match self {
+            Self::Server(session) => session.conn.wants_write(),
+            Self::Client(session) => session.conn.wants_write(),
+        }
+    }
+
     /// The negotiated protocol version once the handshake has completed.
     pub fn protocol(&self) -> Option<&'static str> {
         let version = match self {

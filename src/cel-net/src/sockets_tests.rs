@@ -709,3 +709,121 @@ fn direct_tcp_partial_write_respects_max_bytes_and_poisons_on_drop(){
  let mut byte=[0u8;1];
  assert!(matches!(peer.read(&mut byte),Ok(0)),"peer should see EOF after abandoned PartialWrite drops");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_tls_accept_connect_read_write_line_exact_via_direct_poller(){
+ use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+ struct WakeCounter(Arc<AtomicUsize>);
+ impl DirectReadHook for WakeCounter{
+  fn on_direct_read(&self,_ticket:DirectReadTicket,_timed_out:bool,_readable:bool){
+   self.0.fetch_add(1,AOrd::Relaxed);
+  }
+ }
+ let poller=Arc::new(DirectPoller::new().unwrap());
+ let slots=SocketSlots::new(16);
+ let cfg=cel_tls::server_config(CERT.as_bytes(),KEY.as_bytes()).unwrap();
+ let std_listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+ std_listener.set_nonblocking(true).unwrap();
+ let addr=std_listener.local_addr().unwrap();
+ let mio_listener=TcpListener::from_std(std_listener);
+ let listener=DirectListener::new_tls(mio_listener,Some(cfg),true,slots.clone(),Some(Arc::clone(&poller)));
+
+ let wakes=Arc::new(AtomicUsize::new(0));
+ let deadline=Some(Instant::now()+Duration::from_secs(10));
+ let t_acc=DirectReadTicket{invocation:1,ordinal:1};
+ let t_conn=DirectReadTicket{invocation:2,ordinal:1};
+ let t_srv_read=DirectReadTicket{invocation:1,ordinal:2};
+ let t_cli_write=DirectReadTicket{invocation:2,ordinal:2};
+ let t_srv_write=DirectReadTicket{invocation:1,ordinal:3};
+ let t_cli_read=DirectReadTicket{invocation:2,ordinal:3};
+
+ // 1. Start DirectTls client connect (non-blocking TCP + TLS handshake).
+ let client=match DirectTcp::start_direct_connect_tls(
+  addr,"localhost",Some(CA),200,2,slots.acquire().unwrap(),Arc::clone(&poller),deadline,t_conn,
+  ||Arc::new(WakeCounter(Arc::clone(&wakes))),
+ ){
+  DirectConnectArm::Connected(d)|DirectConnectArm::Armed(d)=>d,
+  DirectConnectArm::Err(e)=>panic!("start_direct_connect_tls failed: {e}"),
+ };
+
+ // 2. Accept TLS server stream via DirectListener on DirectPoller.
+ let mut server_opt=None;
+ for _ in 0..100{
+  match listener.try_accept_or_arm(1,deadline,t_acc,||Arc::new(WakeCounter(Arc::clone(&wakes)))){
+   DirectAcceptArm::Immediate(stream,slot)=>{
+    server_opt=Some(DirectTcp::from_accepted_direct(stream,100,1,slot,Arc::clone(&poller)));
+    break;
+   }
+   DirectAcceptArm::Armed=>{
+    std::thread::sleep(Duration::from_millis(5));
+   }
+   other=>panic!("unexpected accept outcome: {}", match other{DirectAcceptArm::Err(e)=>format!("{e}"),_=>"fallback".into()}),
+  }
+ }
+ let server=server_opt.expect("DirectListener should accept TLS connection");
+ assert_ne!(server.flags.load(AOrd::Relaxed)&FLAG_IS_TLS,0);
+ assert_ne!(client.flags.load(AOrd::Relaxed)&FLAG_IS_TLS,0);
+
+ // 3. Drive server lazy TLS handshake (via ReadMode::Line) concurrently with client resume_direct_connect.
+ let mut line_buf=Vec::new();
+ let mut client_connected=false;
+ let mut server_got_line:Option<Vec<u8>>=None;
+ let mut client_wrote_line=false;
+ for _ in 0..400{
+  if !client_connected{
+   match client.resume_direct_connect(deadline,t_conn){
+    DirectConnectResume::Connected=>{client_connected=true;}
+    DirectConnectResume::Armed=>{}
+    DirectConnectResume::Err(e)=>panic!("client TLS handshake failed: {e}"),
+   }
+  }
+  if client_connected&&!client_wrote_line{
+   match client.try_write_or_arm(2,b"GET /hello HTTP/1.1\r\n",0,1024*1024,t_cli_write,||Arc::new(WakeCounter(Arc::clone(&wakes))),||deadline){
+    DirectWriteArm::Complete(n)=>{assert_eq!(n,21);client_wrote_line=true;}
+    DirectWriteArm::Armed{..}|DirectWriteArm::More{..}=>{}
+    DirectWriteArm::Fallback{..}=>panic!("unexpected fallback on client line write"),
+   }
+  }
+  if server_got_line.is_none(){
+   match server.try_read_mode_or_arm(1,1024,&DirectReadMode::Line,&mut line_buf,deadline,t_srv_read,||Arc::new(WakeCounter(Arc::clone(&wakes)))){
+    DirectModeReadArm::Complete(Some(line))=>{server_got_line=Some(line);}
+    DirectModeReadArm::Armed=>{}
+    _=>panic!("unexpected server line read"),
+   }
+  }
+  if client_connected&&client_wrote_line&&server_got_line.is_some(){break;}
+  std::thread::sleep(Duration::from_millis(5));
+ }
+ assert!(client_connected,"client TLS handshake must complete");
+ assert_eq!(server_got_line.as_deref(),Some(b"GET /hello HTTP/1.1\r".as_slice()));
+
+ // 4. Large 256 KiB payload from server -> client to exercise TLS record chunking, EPOLLOUT & tls_flush_pending.
+ let payload:Vec<u8>=(0..262_144usize).map(|i|((i*31+7)&0xFF) as u8).collect();
+ let mut srv_off=0usize;
+ let mut srv_done=false;
+ let mut cli_received=Vec::new();
+ for _ in 0..1000{
+  if !srv_done{
+   match server.try_write_or_arm(1,&payload,srv_off,1024*1024,t_srv_write,||Arc::new(WakeCounter(Arc::clone(&wakes))),||deadline){
+    DirectWriteArm::Complete(n)=>{assert_eq!(n,payload.len() as u64);srv_done=true;}
+    DirectWriteArm::Armed{written}|DirectWriteArm::More{written}=>{srv_off=written;}
+    DirectWriteArm::Fallback{..}=>panic!("unexpected fallback on server large write"),
+   }
+  }
+  if cli_received.len()<payload.len(){
+   let rem=payload.len()-cli_received.len();
+   match client.try_read_or_arm(2,rem.min(32768),deadline,t_cli_read,||Arc::new(WakeCounter(Arc::clone(&wakes)))){
+    DirectReadArm::Immediate(chunk)=>{assert!(!chunk.is_empty());cli_received.extend_from_slice(&chunk);}
+    DirectReadArm::Armed=>{}
+    DirectReadArm::Fallback=>panic!("unexpected fallback on client large read"),
+   }
+  }
+  if srv_done&&cli_received.len()==payload.len(){break;}
+  std::thread::sleep(Duration::from_millis(2));
+ }
+ assert!(srv_done,"server large TLS write must finish");
+ assert_eq!(cli_received,payload,"client must receive exact 256 KiB decrypted payload");
+ assert!(client.close_now());
+ assert!(server.close_now());
+}

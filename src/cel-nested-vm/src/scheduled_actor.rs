@@ -2687,6 +2687,59 @@ impl ScheduledActor{
     }
    }
   }
+  #[cfg(target_os="linux")]
+  if standard_io&&(request.callee==celc_async_mir::builtins::TLS_CONNECT||request.callee==celc_async_mir::builtins::TLS_CONNECT_CA){
+   let parsed=match (request.callee.as_str(),request.arguments.as_slice()){
+    (celc_async_mir::builtins::TLS_CONNECT,[Value::Text(address),Value::Text(name)])
+     if address.len()<=128&&!address.contains('\0')&&name.len()<=253&&!name.contains('\0')=>Some((address.as_str(),name.as_str(),None)),
+    (celc_async_mir::builtins::TLS_CONNECT_CA,[Value::Text(address),Value::Text(name),Value::Text(ca)])
+     if address.len()<=128&&!address.contains('\0')&&name.len()<=253&&!name.contains('\0')&&ca.len()<=1024*1024=>Some((address.as_str(),name.as_str(),Some(ca.as_str()))),
+    _=>None,
+   };
+   if let (Some((address,name,ca)),Some(celc_mir::sum_layout::ValueShape::Result(ok,err)))=(parsed,request.result_shape.as_deref()){
+    if **ok==celc_mir::sum_layout::ValueShape::U64&&**err==celc_mir::sum_layout::ValueShape::HeapText{
+     if let Ok(addr)=address.parse::<std::net::SocketAddr>(){
+      if let Some(io)=self.env.io.as_ref(){
+       let now=Instant::now();
+       let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
+       let deadline=state.core.current_deadline().map_or(timeout,|at|at.min(timeout));
+       if now>=deadline{return Err(Fault::DeadlineExceeded);}
+       let connect_ticket=to_direct_read_ticket(request.ticket);
+       self.arm_direct_read_ticket(connect_ticket);
+       match io.start_direct_connect_tls(addr,name,ca,self.id,Some(deadline),connect_ticket,||Arc::new(ActorDirectReadHook(self.this.clone()))){
+        Ok(crate::std_io::DirectConnectStart::Connected(new_handle,direct))=>{
+         self.clear_direct_read_ticket();
+         self.mark_used_io();
+         if let Some(actor_arc)=self.this.upgrade(){
+          io.finish_direct_connect_owner(new_handle,&actor_arc,state.core.current_options());
+          Self::push_owned_direct_socket_in(state,new_handle);
+          state.cached_direct_tcp=Some((new_handle,direct));
+          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+         }
+         io.abort_direct_connect(new_handle,&direct);
+         return Err(Fault::Cancelled);
+        }
+        Ok(crate::std_io::DirectConnectStart::Armed(new_handle,direct))=>{
+         self.mark_used_io();
+         state.direct_tcp_read=Some(DirectTcpReadWait{
+          await_ticket:request.ticket,
+          handle:new_handle,
+          deadline:Some(deadline),
+          kind:DirectTcpReadKind::Connect(direct),
+         });
+         return Ok(());
+        }
+        Err(err)=>{
+         self.clear_direct_read_ticket();
+         self.mark_used_io();
+         return state.core.resume(request.ticket,Some(direct_mode_err_value(err))).map_err(|e|crate::async_actor::fault(&e));
+        }
+       }
+      }
+     }
+    }
+   }
+  }
   self.suspend_via_registry(state,request,standard_io,local_actor,mutex_wait)
  }
  fn suspend_via_registry(&self,state:&mut State,request:AwaitRequest,standard_io:bool,local_actor:bool,mutex_wait:bool)->Result<(),Fault>{

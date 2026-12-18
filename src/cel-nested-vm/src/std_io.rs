@@ -476,6 +476,41 @@ impl Handle{
    }
   }
  }
+ pub(crate) fn start_direct_connect_tls<F>(
+  &self,
+  addr:SocketAddr,
+  server_name:&str,
+  ca:Option<&str>,
+  actor_id:u64,
+  deadline:Option<Instant>,
+  ticket:sockets::DirectReadTicket,
+  make_hook:F,
+ )->Result<DirectConnectStart,io::Error>
+ where F:FnOnce()->Arc<dyn sockets::DirectReadHook>
+ {
+  if self.shared.closed.load(Ordering::Acquire){
+   return Err(io::Error::new(io::ErrorKind::Interrupted,"standard I/O closed"));
+  }
+  let slot=self.shared.slots.acquire()?;
+  let shard_count=self.shared.shards.len();
+  let target=if shard_count<=1{0}else{self.shared.next_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
+  let shard=&self.shared.shards[target];
+  let handle=shard.allocator.alloc();
+  match sockets::DirectTcp::start_direct_connect_tls(addr,server_name,ca,handle,actor_id,slot,Arc::clone(&self.shared.direct_poller),deadline,ticket,make_hook){
+   sockets::DirectConnectArm::Connected(direct)=>{
+    self.shared.direct_sockets.insert(handle,Arc::clone(&direct));
+    Ok(DirectConnectStart::Connected(handle,direct))
+   }
+   sockets::DirectConnectArm::Armed(direct)=>{
+    self.shared.direct_sockets.insert(handle,Arc::clone(&direct));
+    Ok(DirectConnectStart::Armed(handle,direct))
+   }
+   sockets::DirectConnectArm::Err(err)=>{
+    shard.allocator.release(handle);
+    Err(err)
+   }
+  }
+ }
  pub(crate) fn finish_direct_connect_owner(
   &self,
   handle:u64,
