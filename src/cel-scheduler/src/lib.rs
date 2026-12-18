@@ -109,7 +109,14 @@ struct Shared{
  // One bit per worker between its last ready-queue check and parking.
  idle:CachePadded<Vec<AtomicUsize>>,
  idle_poll_version:AtomicU64,
- idle_poll_hooks:std::sync::Mutex<Vec<std::sync::Weak<dyn Fn()->bool+Send+Sync>>>,
+ blocking_polls:AtomicUsize,
+ idle_poll_hooks:std::sync::Mutex<Vec<std::sync::Weak<dyn IdlePollHook>>>,
+}
+/// Non-blocking and optional blocking I/O poll hook registered on a Scheduler.
+pub trait IdlePollHook:Send+Sync{
+ fn poll_nonblocking(&self)->bool;
+ fn poll_blocking(&self,_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<bool>{None}
+ fn wake(&self){}
 }
 impl Shared{
  #[inline]
@@ -148,6 +155,13 @@ impl Shared{
   let start=self.wake_cursor.0.fetch_add(1,Ordering::Relaxed)%n;
   self.wake_idle_preferred(start)
  }
+ fn wake_blocking_polls(&self){
+  let hooks:Vec<Arc<dyn IdlePollHook>>={
+   let guard=self.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
+   guard.iter().filter_map(|w|w.upgrade()).collect()
+  };
+  for h in hooks{h.wake();}
+ }
  fn wake_idle_preferred(&self,preferred:usize)->bool{
   if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
   let Some(threads)=self.threads.get() else{return false};
@@ -160,7 +174,7 @@ impl Shared{
    let mut bits=word.load(Ordering::SeqCst);
    while (bits&mask)!=0{
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[preferred].unpark();return true;}
+     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[preferred].unpark();if self.blocking_polls.load(Ordering::SeqCst)>0{self.wake_blocking_polls();}return true;}
      Err(now)=>bits=now,
     }
    }
@@ -176,7 +190,7 @@ impl Shared{
     let bit=bits.trailing_zeros() as usize;
     let mask=1usize<<bit;
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[group*bits_per_word+bit].unpark();return true;}
+     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[group*bits_per_word+bit].unpark();if self.blocking_polls.load(Ordering::SeqCst)>0{self.wake_blocking_polls();}return true;}
      Err(now)=>bits=now,
     }
    }
@@ -208,7 +222,7 @@ impl SchedulerHandle{
  }
  pub fn worker_count(&self)->usize{self.shared.threads.get().map_or(0,|threads|threads.len())}
  /// Register a non-blocking I/O poll hook invoked by idle workers before parking.
- pub fn register_idle_poll(&self,hook:std::sync::Weak<dyn Fn()->bool+Send+Sync>){
+ pub fn register_idle_poll(&self,hook:std::sync::Weak<dyn IdlePollHook>){
   let mut hooks=self.shared.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
   hooks.retain(|w|w.strong_count()>0);
   hooks.push(hook);
@@ -328,6 +342,7 @@ impl Scheduler{
    parked_count:CachePadded(AtomicUsize::new(0)),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
    idle_poll_version:AtomicU64::new(0),
+   blocking_polls:AtomicUsize::new(0),
    idle_poll_hooks:std::sync::Mutex::new(Vec::new()),
   });
   let mut locals=Vec::with_capacity(worker_count);
@@ -364,6 +379,7 @@ impl Scheduler{
   if let Some(threads)=self.handle.shared.threads.get(){
    for handle in threads{handle.unpark();}
   }
+  self.handle.shared.wake_blocking_polls();
   let current=thread::current().id();
   for worker in self.workers.drain(..){
    if worker.thread().id()==current{
@@ -500,7 +516,7 @@ fn worker_loop(
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
  let home_ext=index&shared.ext_mask;
- let mut local_polls:Vec<std::sync::Weak<dyn Fn()->bool+Send+Sync>>=Vec::new();
+ let mut local_polls:Vec<std::sync::Weak<dyn IdlePollHook>>=Vec::new();
  let mut local_poll_version=0u64;
  while !shared.is_stopped(){
   let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
@@ -522,7 +538,7 @@ fn worker_loop(
     let _guard=WorkerGuard;
     let mut woke=false;
     local_polls.retain(|w|match w.upgrade(){
-     Some(hook)=>{if hook(){woke=true;}true},
+     Some(hook)=>{if hook.poll_nonblocking(){woke=true;}true},
      None=>false,
     });
     drop(_guard);
@@ -563,7 +579,36 @@ fn worker_loop(
      return None;
     }
     StealOutcome::Empty=>{
-     if !shared.is_stopped(){thread::park_timeout(Duration::from_millis(10));}
+     if !shared.is_stopped(){
+      let mut handled=false;
+      let mut woke_job=None;
+      if !local_polls.is_empty(){
+       let should_park=||!shared.is_stopped()&&(idle.load(Ordering::SeqCst)&bit)!=0;
+       shared.blocking_polls.fetch_add(1,Ordering::SeqCst);
+       let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+       let _guard=WorkerGuard;
+       for w in &local_polls{
+        if let Some(hook)=w.upgrade(){
+         if let Some(woke)=hook.poll_blocking(10,&should_park){
+          handled=true;
+          if woke{
+           woke_job=local.pop();
+          }
+          break;
+         }
+        }
+       }
+       drop(_guard);
+       shared.blocking_polls.fetch_sub(1,Ordering::Release);
+      }
+      if woke_job.is_some(){
+       if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
+       return woke_job;
+      }
+      if !handled&&!shared.is_stopped()&&(idle.load(Ordering::SeqCst)&bit)!=0{
+       thread::park_timeout(Duration::from_millis(10));
+      }
+     }
      None
     }
    };

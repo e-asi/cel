@@ -333,8 +333,13 @@ pub(crate) trait DirectSendHost{
  fn call_inline(&self,_callee:&str,_receiver:&Value,_args:&mut DirectArgs,_options:&Options)->Result<InlineOpOutcome,Fault>{
   Ok(InlineOpOutcome::Suspend)
  }
- fn tcp_read_inline(&self,_handle:u64,_limit:usize)->Option<Vec<u8>>{None}
+ fn tcp_read_or_arm_inline(&self,_handle:u64,_limit:usize,_ticket:AwaitTicket,_deadline:Option<std::time::Instant>)->Result<TcpReadInlineOutcome,Fault>{Ok(TcpReadInlineOutcome::Fallback)}
  fn tcp_write_inline(&self,_handle:u64,_bytes:&[u8])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
+}
+pub(crate) enum TcpReadInlineOutcome{
+ Immediate(Vec<u8>),
+ Armed,
+ Fallback,
 }
 pub(crate) fn send_from_registers<'a>(host:Option<&dyn DirectSendHost>,name:&str,args:&[nested::Reg],options:&Options,read:impl Fn(nested::Reg)->Result<&'a Value,Fault>)->Result<(),Fault>{
  let host=host.ok_or_else(||Fault::InvalidValue("local Actor driver is not attached".into()))?;
@@ -387,7 +392,7 @@ pub(crate) fn send_from_machine(
  };
  host.send_inline(name,domain,slot,payload,options)
 }
-struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<Arc<ValueShape>>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool,retry_after_load:bool,inline_callee:Option<String>}
+struct Waiting{ticket:AwaitTicket,carry:Vec<Value>,result:Option<Arc<ValueShape>>,bind_result:bool,next:usize,inline_dest:Option<nested::Reg>,inline_unit:bool,table_point:bool,retry_after_load:bool,fast_tcp_read:bool,inline_callee:Option<String>}
 struct Parent{plan:Arc<OwnedPlan>,segment:usize,invocation:u64,ordinal:u64,waiting:Waiting,bytes:usize}
 /// Logical positions only; diagnostics never copy captured/user values.
 #[derive(Clone,Debug)]
@@ -865,7 +870,7 @@ impl Frame{
    for(index,(function,block,operation,file,loc))in locations.into_iter().enumerate(){
     let function=if function.starts_with("__cel_owned_async_segment"){crate::service_events::clipped(self.plan.name(),512)}else{function};
     stack.push(FrameLocation{
-     function,segment:self.segment,waiting_for:if index+1==count{self.waiting.as_ref().and_then(|w|w.inline_callee.as_deref()).map(|c|crate::service_events::clipped(c,512))}else{None},block:Some(block),operation:Some(operation),
+     function,segment:self.segment,waiting_for:if index+1==count{self.waiting.as_ref().and_then(|w|w.inline_callee.as_deref().or(w.fast_tcp_read.then_some(celc_async_mir::builtins::TCP_READ))).map(|c|crate::service_events::clipped(c,512))}else{None},block:Some(block),operation:Some(operation),
      precision:if index+1<count{"continuation"}else if self.is_native(){"native-checkpoint"}else{"jit-operation"},
      file,line:loc.map(|l|l.line),column:loc.map(|l|l.column),
     });
@@ -1721,7 +1726,7 @@ impl Frame{
     if let Some(host)=table_host{
      if let Some(reply)=host.table_point(callee,&mut values[..argc],result.as_deref())?{
       values.drain(..argc);
-      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,inline_callee:None});
+      self.waiting=Some(Waiting{ticket,carry:values,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,fast_tcp_read:false,inline_callee:None});
       self.resume_inner(ticket,Some(reply),true)?;
       return Ok(Poll::Yielded);
      }
@@ -1730,7 +1735,7 @@ impl Frame{
     let args=values.by_ref().take(argc).collect();
     let carried=values.collect();
     self.request=Some(AwaitRequest{ticket,callee:callee.clone(),arguments:args,result_shape:result.clone()});
-    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,inline_callee:None});
+    self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,fast_tcp_read:false,inline_callee:None});
     let target=self.program.as_ref().and_then(|program|program.functions().get(callee)).cloned();
     self.recycle_machine();
     if let Some(target)=target{self.enter_async(target)?;Ok(Poll::Yielded)}else{Ok(Poll::Awaiting(ticket))}
@@ -1847,9 +1852,16 @@ impl Frame{
     Err(error)=>{self.finished=true;self.clear();Err(error)},
    };
   }
-  match (&waiting.result,reply.as_ref()){
-   (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
-   _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
+  if waiting.fast_tcp_read{
+   if !matches!(reply.as_ref(),Some(Value::Ok(v)) if matches!(**v,Value::Bytes(_)))
+    && !matches!(reply.as_ref(),Some(Value::Err(v)) if matches!(**v,Value::Text(_))){
+    return Err(Error::ReplyType("Owned async tcp_read reply mismatch".into()));
+   }
+  }else{
+   match (&waiting.result,reply.as_ref()){
+    (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
+    _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
+   }
   }
   if waiting.retry_after_load{
    let dest=waiting.inline_dest.expect("code load retry destination");
@@ -2033,7 +2045,7 @@ impl FrameHost<'_>{
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
    let result_shape=frame.machine.as_ref().and_then(|m|m.function.kinds.get(dest.0).cloned().map(Arc::new));
    frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:result_shape.clone()});
-   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:celc_async_mir::owned::table_point(name).is_some(),retry_after_load:false,inline_callee:Some(name.to_owned())});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:celc_async_mir::owned::table_point(name).is_some(),retry_after_load:false,fast_tcp_read:false,inline_callee:Some(name.to_owned())});
    Ok(())
   })();
   self.budget(result)
@@ -2047,7 +2059,7 @@ impl FrameHost<'_>{
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
    let result_shape=Some(Arc::new(ValueShape::Result(Box::new(ValueShape::Bool),Box::new(ValueShape::HeapText))));
    frame.request=Some(AwaitRequest{ticket,callee:nested::CODE_APPLY.to_owned(),arguments:vec![module_atom],result_shape:result_shape.clone()});
-   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:false,retry_after_load:true,inline_callee:Some(nested::CODE_APPLY.to_owned())});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:result_shape,bind_result:true,next:frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:false,retry_after_load:true,fast_tcp_read:false,inline_callee:Some(nested::CODE_APPLY.to_owned())});
    Ok(())
   })();
   self.budget(result)
@@ -2060,7 +2072,7 @@ impl FrameHost<'_>{
    frame.ordinal=frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
    let ticket=AwaitTicket{invocation:frame.invocation,ordinal:frame.ordinal,version:frame.code.version,release:frame.code.release_id};
    frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:None});
-   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:None,bind_result:false,next:frame.segment,inline_dest:None,inline_unit:true,table_point:false,retry_after_load:false,inline_callee:Some(name.to_owned())});
+   frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:None,bind_result:false,next:frame.segment,inline_dest:None,inline_unit:true,table_point:false,retry_after_load:false,fast_tcp_read:false,inline_callee:Some(name.to_owned())});
    Ok(())
   })();
   self.budget(result)
@@ -2274,13 +2286,37 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     }
    }else if name==celc_async_mir::builtins::TCP_READ{
     if let &[h,l]=args{
-     let machine=self.frame.machine.as_ref().expect("active async segment");
-     if let (Ok(Value::U64(handle)),Ok(Value::U64(limit)))=(machine.read_ref(h),machine.read_ref(l)){
-      if let Some(bytes)=host.tcp_read_inline(*handle,*limit as usize){
-       let machine=self.machine();
-       machine.store(dest,Value::Ok(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))))?;
-       machine.cursor.next_op+=1;
-       return Ok(true);
+     let parsed={
+      let machine=self.frame.machine.as_ref().expect("active async segment");
+      match (machine.read_ref(h),machine.read_ref(l)){
+       (Ok(Value::U64(handle)),Ok(Value::U64(limit)))
+        if matches!(machine.function.kinds.get(dest.0),Some(ValueShape::Result(ok,err)) if **ok==ValueShape::Binary&&**err==ValueShape::HeapText)
+        =>Some((*handle,*limit as usize)),
+       _=>None,
+      }
+     };
+     if let Some((handle,limit))=parsed{
+      let prep=(||{
+       self.frame.check_control()?;
+       if self.frame.invocation==0{self.frame.invocation=fresh_invocation()?;}
+       let next_ordinal=self.frame.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
+       let ticket=AwaitTicket{invocation:self.frame.invocation,ordinal:next_ordinal,version:self.frame.code.version,release:self.frame.code.release_id};
+       Ok((next_ordinal,ticket))
+      })();
+      let (next_ordinal,ticket)=self.budget(prep)?;
+      match host.tcp_read_or_arm_inline(handle,limit,ticket,self.frame.options.deadline)?{
+       TcpReadInlineOutcome::Immediate(bytes)=>{
+        let machine=self.machine();
+        machine.store(dest,Value::Ok(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))))?;
+        machine.cursor.next_op+=1;
+        return Ok(true);
+       }
+       TcpReadInlineOutcome::Armed=>{
+        self.frame.ordinal=next_ordinal;
+        self.frame.waiting=Some(Waiting{ticket,carry:Vec::new(),result:None,bind_result:true,next:self.frame.segment,inline_dest:Some(dest),inline_unit:false,table_point:false,retry_after_load:false,fast_tcp_read:true,inline_callee:None});
+        return Ok(false);
+       }
+       TcpReadInlineOutcome::Fallback=>{}
       }
      }
     }

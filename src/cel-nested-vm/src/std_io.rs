@@ -336,7 +336,44 @@ impl Handle{
   }
  }
 }
-pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>,idle_poll:Arc<dyn Fn()->bool+Send+Sync>}
+struct DirectIdlePoll{
+ direct_poller:Arc<sockets::DirectPoller>,
+ poll_table:Arc<DirectSocketTable>,
+}
+impl cel_scheduler::IdlePollHook for DirectIdlePoll{
+ fn poll_nonblocking(&self)->bool{
+  let mut handles=[0u64;64];
+  let n=self.direct_poller.poll_nonblocking(&mut handles);
+  if n==0{return false;}
+  let mut woken=false;
+  for &h in &handles[..n]{
+   if let Some(direct)=self.poll_table.get(h){
+    if direct.fire_direct_reader(true,false){
+     woken=true;
+    }
+   }
+  }
+  woken
+ }
+ fn poll_blocking(&self,timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<bool>{
+  let mut handles=[0u64;64];
+  let n=self.direct_poller.poll_blocking(&mut handles,timeout_ms,should_park)?;
+  if n==0{return Some(false);}
+  let mut woken=false;
+  for &h in &handles[..n]{
+   if let Some(direct)=self.poll_table.get(h){
+    if direct.fire_direct_reader(true,false){
+     woken=true;
+    }
+   }
+  }
+  Some(woken)
+ }
+ fn wake(&self){
+  self.direct_poller.wake();
+ }
+}
+pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>,idle_poll:Arc<dyn cel_scheduler::IdlePollHook>}
 impl Driver{
  pub(crate) fn start(mut config:Config,process:crate::process::Context,workers:usize)->io::Result<Self>{
   if config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES{
@@ -391,25 +428,11 @@ impl Driver{
    }
   }
   let poll_table=Arc::clone(&shared.direct_sockets);
-  let idle_poll:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(move||{
-   let mut handles=[0u64;64];
-   let n=direct_poller.poll_nonblocking(&mut handles);
-   if n==0{return false;}
-   let mut woken=false;
-   for &h in &handles[..n]{
-    if let Some(direct)=poll_table.get(h){
-     if let Some(waker)=direct.take_direct_reader(){
-      waker(false);
-      woken=true;
-     }
-    }
-   }
-   woken
-  });
+  let idle_poll:Arc<dyn cel_scheduler::IdlePollHook>=Arc::new(DirectIdlePoll{direct_poller,poll_table});
   Ok(Self{handle,threads,idle_poll})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
- pub(crate) fn idle_poll_hook(&self)->std::sync::Weak<dyn Fn()->bool+Send+Sync>{Arc::downgrade(&self.idle_poll)}
+ pub(crate) fn idle_poll_hook(&self)->std::sync::Weak<dyn cel_scheduler::IdlePollHook>{Arc::downgrade(&self.idle_poll)}
 }
 impl Drop for Driver{
  fn drop(&mut self){self.handle.close();for thread in self.threads.drain(..){let _=thread.join();}let _=self.handle.shared.stores.close_all();}
