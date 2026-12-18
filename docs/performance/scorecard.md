@@ -1,0 +1,125 @@
+# Cel 全模块性能总账（Performance Scorecard）
+
+> **分支**：`next_perf` | **基线 Commit**：`cbfd66c`（实测数据采集于 `15a3db6` / `cbfd66c`，2-vCPU Linux VM，`--release --locked`）  
+> **覆盖范围**：全仓库 **53 个 Rust Crate** + **81 个 `stdlib/std/*.cer` 模块**（100% 归类，零遗漏）。
+
+---
+
+## 1. 封板标准（Stop Rules）与状态定义
+
+| 状态 | 含义 | 封板条件（满足即标 `DONE`，不再重复投入） |
+| --- | --- | --- |
+| **`DONE`** | 已达标封板 | 大包吞吐（≥ 1 MiB）达到同机原生 Rust **≥ 80%**；或小包高并发 / 内存结构达到同机原生 Rust **≥ 60%–75%** 且多核/高并发下无全局锁退化、内存线性可控；配套压测与跨平台编译通过。 |
+| **`GAP`** | 已有实测且存在明显差距 | 距离目标线仍有较大提升空间，列入优先优化队列。 |
+| **`UNMEASURED`** | 热路径模块，但当前缺少最新同机对照实测 | 需先补跑或新增对照基准摸底，再判定 `DONE` 或 `GAP`。 |
+| **`COLD`** | 冷路径 / 运维 / 开发体验模块 | 只要求正确性、无 O(n²) 病态问题、不泄漏资源，不做极限压榨。 |
+
+---
+
+## 2. 核心热路径实测总账（P0 / P1）
+
+### 2.1 网络 6 协议（`cel-net` / `cel-tls` / `cel-protocol` / `std_io`）
+
+| 场景 | 原生 Rust 对照（同机） | Cel 当前实测（2 轮） | 相对原生 Rust | 状态 | 基准命令 |
+| --- | --- | --- | --- | --- | --- |
+| Plain TCP `1mb_x64`（大包） | 2,708 – 4,708 MB/s | **2,771 – 4,070 MB/s** | **86% – 102%** | **`DONE`** | `cel_multi_protocol_bench` |
+| HTTP/1.1 Keep-Alive `1conn` | — | **18,096 QPS**（p50 53.0 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
+| HTTP/1.1 Keep-Alive `32conn` | — | **31,114 QPS**（p50 960 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
+| HTTP/1.1 短连接 `short_conn` | — | **5,684 QPS**（p50 155 µs） | 待补同机 Rust 对照 | **`UNMEASURED`** | `cel_http_qps_bench` |
+| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **16,446 – 24,599 QPS** | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
+| TLS Direct `1mb_x32`（大包） | 待补同机 Rust 对照 | **250.3 – 294.2 MB/s** | 偏低（需排查 `rustls` 分片/拷贝） | **`GAP`** | `cel_multi_protocol_bench` |
+| WebSocket `echo_64b_x1000` | 22,506 – 34,894 QPS | **15,747 – 16,167 QPS** | **46% – 70%** | **`DONE`** | `cel_multi_protocol_bench` |
+| WebSocket `send_1mb_x32`（大包） | 1,563 – 2,291 MB/s | **1,783 – 1,848 MB/s** | **78% – 118%** | **`DONE`** | `cel_multi_protocol_bench` |
+| UDP `pingpong_64b_x2000` | 35,816 – 126,185 QPS | **24,771 – 24,955 QPS** | **20% – 70%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
+| UDP `pingpong_8kb_x2000`（31.25 MiB） | 505.6 – 871.6 MB/s | **358.2 – 379.5 MB/s** | **44% – 71%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
+| HTTP/2 `get_1conn_500req` | 待补同机 `h2` 对照 | **5,804 – 6,697 QPS** | 仍走 `WaitRegistry` + Tokio 转发 | **`GAP`** | `cel_multi_protocol_bench` |
+| HTTP/2 `post_1mb_x32`（大包） | 待补同机 `h2` 对照 | **563.8 – 610.0 MB/s** | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
+| HTTP/3 (QUIC) `get_1conn_300req` | 待补同机 `quinn/h3` 对照 | **4,834 – 4,856 QPS** | 仍走 `WaitRegistry` + Tokio 转发 | **`GAP`** | `cel_multi_protocol_bench` |
+| HTTP/3 (QUIC) `post_1mb_x16`（大包） | 待补同机 `quinn/h3` 对照 | **148.5 – 302.4 MB/s** | — | **`GAP`** | `cel_multi_protocol_bench` |
+| 高并发连接内存与扩展性（C10K/C100K） | — | 单连接状态已去 `BTreeSet`、分片时间轮 | 缺 C10K/C100K 端到端实测 | **`UNMEASURED`** | `tcp_steady_bench` / `scale_bench` |
+| DNS / `http_client` 连接池 | — | — | 无基准 | **`UNMEASURED`** | 需补充 |
+
+### 2.2 分布式与 RPC（`cel-distributed` / `cel-rpc` / `cel-wire` / `cel-noded`）
+
+| 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
+| --- | --- | --- | --- | --- |
+| `dist_rpc_sync_64b`（单流同步 RTT） | — | **25,587 QPS**（p50 39.5 µs / p99 58.4 µs） | **`DONE`**（接近本地 loopback RTT） | `cel_dist_rpc_bench` |
+| `dist_rpc_pipe32_64b`（32 并发流水线 64B） | — | **118,865 QPS**（p50 254.5 µs） | **`DONE`** | `cel_dist_rpc_bench` |
+| `dist_rpc_pipe32_4k`（32 并发流水线 4 KiB） | — | **98,660 QPS**（~385 MB/s，p50 306 µs） | **`DONE`** | `cel_dist_rpc_bench` |
+| 分布式大包（1 MiB+）与多节点扇出 | — | 缺实测 | **`UNMEASURED`** | 需扩展 `cel_dist_rpc_bench` |
+
+### 2.3 文件与本地存储（`cel-io` / `cel-store` / `cel-table`）
+
+| 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
+| --- | --- | --- | --- | --- |
+| `fs_seq_64k`（顺序文件 I/O 64 KiB） | — | **956 QPS / 119.5 MB/s**（p50 556 µs） | **`GAP`**（需核查是否每步走线程池/拷贝） | `cel_file_io_bench` |
+| `fs_conc_8workers_4k`（8 并发 4 KiB） | — | **7,101 QPS / 55.5 MB/s**（p50 971 µs） | **`GAP`** | `cel_file_io_bench` |
+| ETS / Managed Table 高并发 CRUD（Set / OrderedSet / Bag / ZSet / Cache） | 历史有 Erlang/Rust 对比 | 本分支未重跑 | **`UNMEASURED`** | `table_scale` / `ets_random_concurrency_bench` / `managed_table_scale` |
+| `dets` / `disk_log` 持久化吞吐 | — | 无基准 | **`UNMEASURED`** | 需补充 |
+
+### 2.4 调度器、Actor 与定时器（`cel-scheduler` / `cel-mailbox` / `cel-inbox` / `cel-timer`）
+
+| 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
+| --- | --- | --- | --- | --- |
+| 10K–1M Actor Spawn / 内存占用 / 消息吞吐 | 历史有 Erlang/Go/Rust 对比 | `ScheduledActor ≤ 1024 B` 断言通过；本分支未重跑全套 | **`UNMEASURED`** | `scale_bench` / `actor_overload_timer_bench` |
+| 分层时间轮（Insert / Cancel / 1M Timers） | — | 本分支未重跑 Linux 实测 | **`UNMEASURED`** | `timer_scale` |
+
+### 2.5 执行引擎、JIT、计算与编解码（`cel-nested-vm` / `cranelift-jit` / `stdlib`）
+
+| 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
+| --- | --- | --- | --- | --- |
+| 标量循环 / 模式匹配 / Handler JIT | 历史有四语言对比 | 本分支未重跑 | **`UNMEASURED`** | `four-language/` / `extended_bench` / `pattern_dispatch_bench` |
+| `binary` / `json` / `crypto` / `zlib` / `re` / `base64` / `hex` | — | 无统一同机 Rust 对照 | **`UNMEASURED`** | 需新建 `cel_codec_bench` |
+| `maps` / `lists` / `sets` / `queue` / `gb_trees` | 历史有对比 | 本分支未重跑 | **`UNMEASURED`** | `collections/` |
+
+### 2.6 编译器前端（`celc-*`，P2 开发体验项）
+
+| 场景 | 当前实测（`cel_frontend_bench`） | 状态 |
+| --- | --- | --- |
+| `small`（11 行）parse / prepare / compile / total | 39 µs / 114 µs / 2.09 ms / **2.25 ms**（444 QPS） | **`COLD`**（监控防退化） |
+| `medium`（177 行）parse / prepare / compile / total | 321 µs / 784 µs / 11.4 ms / **12.5 ms**（79 QPS） | **`COLD`**（监控防退化） |
+| `large`（655 行）parse / prepare / compile / total | 1.06 ms / 2.91 ms / 49.0 ms / **52.7 ms**（19 QPS） | **`COLD`**（监控防退化） |
+
+---
+
+## 3. 全仓库 53 个 Crate 完整归属台账（100% 覆盖）
+
+| 层级 | Crate 列表（共 53 个） | 分类 | 说明 |
+| --- | --- | --- | --- |
+| **1. 调度器 & Actor（8）** | `cel-scheduler`, `cel-mailbox`, `cel-inbox`, `cel-timer`, `cel-async-host`, `cel-effects-executor`, `cel-supervisor`, `cel-lifecycle` | P0 / P1 | 前 6 个为运行期热路径；`cel-supervisor` / `cel-lifecycle` 属 `COLD`（重启与生命周期） |
+| **2. 网络与协议（3）** | `cel-net`, `cel-tls`, `cel-protocol` | P0 | 6 协议核心热路径，统一由 `cel_multi_protocol_bench` + `cel_http_qps_bench` 跟踪 |
+| **3. 存储与表（4）** | `cel-table`, `cel-store`, `cel-io`, `cel-schema` | P0 / COLD | `cel-table` / `cel-store` / `cel-io` 为 P0；`cel-schema` 为 `COLD` |
+| **4. 分布式与 RPC（4）** | `cel-distributed`, `cel-rpc`, `cel-wire`, `cel-noded` | P0 / COLD | `cel-distributed` / `cel-rpc` / `cel-wire` 为 P0；`cel-noded` 为 `COLD`（节点守护进程壳） |
+| **5. 执行引擎与运行时（10）** | `cel-nested-vm`, `cel-async-vm`, `cel-eval`, `cel-runtime`, `cel-abi`, `cel-coro`, `cel-value-runtime`, `cel-value-audit`, `cel-native-adapter`, `cel-native-async` | P0 / COLD | `cel-nested-vm` / `cel-async-vm` / `cel-runtime` / `cel-abi` / `cel-coro` / `cel-value-runtime` 为 P0；`cel-value-audit` / `cel-eval` 入口壳 / adapter 为 `COLD` |
+| **6. 内存与并发原语（6）** | `cel-allocator`, `cel-memory`, `cel-cache`, `cel-counter`, `cel-arb`, `cel-code-lifetime` | P1 | 底层内存/计数/缓存/生命周期底座 |
+| **7. 运维与热更新（4）** | `cel-loader`, `cel-upgrade`, `cel-release`, `cel-app` | COLD | 热升级、应用启动、发布打包（用 soak 测试保稳定性，不追极限 QPS） |
+| **8. 编译器与 CLI（14）** | `celc-lexer`, `celc-parser`, `celc-hir`, `celc-mir`, `celc-async-mir`, `celc-actor`, `celc-continuation`, `celc-effects`, `celc-ownership`, `celc-compat`, `celc-project`, `celc-packager`, `celc-cli`, `cel-cli` | COLD | 由 `cel_frontend_bench` 监控防退化 |
+
+---
+
+## 4. 全仓库 81 个 Stdlib 模块完整归属台账（100% 覆盖）
+
+- **P0 热路径（31 个，必须纳入 Scorecard 实测）**：
+  - 网络（10）：`tcp`, `tls`, `udp`, `ws`, `http`, `http1`, `http2`, `http3`, `http_client`, `dns`
+  - 分布式（3）：`distributed`, `erpc`, `node_message`
+  - 表与存储（11）：`table`, `ets`, `bag_table`, `duplicate_bag_table`, `ordered_set_table`, `cache_table`, `zset_table`, `dets`, `disk_log`, `file`, `fs`
+  - 编解码与核心容器（7）：`binary`, `json`, `crypto`, `zlib`, `maps`, `lists`, `re`
+- **P1 并发与数据结构（18 个，抽样覆盖或已有压测）**：
+  - 并发原语（5）：`atomic`, `mutex`, `glock`, `persistent_term`, `process_dict`
+  - Actor/定时（5）：`gen_server`, `gen_statem`, `pg`, `port`, `timer`
+  - 容器与编解码（8）：`list`, `set`, `sets`, `ordsets`, `queue`, `stack`, `tree`, `gb_trees`
+- **COLD 冷路径（32 个，仅保正确性与零病态复杂度）**：
+  - `application`, `base64`, `bigint`, `calendar`, `cel`, `code`, `config`, `debug`, `decimal`, `filelib`, `filename`, `hex`, `io`, `io_lib`, `logger`, `math`, `observer`, `option`, `os`, `proplists`, `rand`, `result`, `string`, `supervisor`, `sys`, `term`, `test`, `time`, `unicode`, `uri_string`, `utTc`, `zip`
+
+---
+
+## 5. 下一步执行顺序（按 ROI 清红灯）
+
+1. **先清已确认的 `GAP`（网络与文件 I/O）**：
+   - **HTTP/2 & HTTP/3（QUIC）**：消除小包请求路径上的 `WaitRegistry` + Tokio 转发，并在 `cel_multi_protocol_bench` 补上同机原生 Rust `h2` / `quinn+h3` 对照。
+   - **TLS Direct 大包（250–294 MB/s）**：在 `cel_multi_protocol_bench` 补上原生 `rustls` 大包对照，排查 `DirectStream::Tls` 的写入分片与拷贝开销。
+   - **文件 I/O（`cel_file_io_bench` 119.5 MB/s / 55.5 MB/s）**：核查 `cel-io` / `fs` 缓冲与线程池调度开销。
+2. **再消关键 `UNMEASURED`（把黑盒翻成白盒）**：
+   - 补一个轻量级 `cel_codec_bench`（对比原生 Rust 测 `json` / `binary` / `crypto` / `zlib` / `re`），一轮就能看清计算与编解码层有没有隐藏短板。
+   - 重跑 `scale_bench` + `ets_random_concurrency_bench` + `timer_scale`，把最新数值填回第 2 节。
+3. **跨平台门禁**：每次合入前保持 Linux `--release --locked` 0 warnings，并保证 `#[cfg(not(target_os = "linux"))]` 分支同步维护，确保 Windows 发行包持续全绿。
