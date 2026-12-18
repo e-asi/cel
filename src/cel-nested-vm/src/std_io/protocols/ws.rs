@@ -34,6 +34,111 @@ fn error(e: impl Display) -> String {
     e.to_string()
 }
 
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static DIRECT_WS_SYNC_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+struct DirectSyncGuard(bool);
+
+#[cfg(target_os = "linux")]
+impl DirectSyncGuard {
+    #[inline]
+    fn enter() -> Self {
+        let prev = DIRECT_WS_SYNC_POLL.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectSyncGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DIRECT_WS_SYNC_POLL.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn is_direct_ws_sync_poll() -> bool {
+    DIRECT_WS_SYNC_POLL.with(|c| c.get())
+}
+
+#[cfg(target_os = "linux")]
+struct DirectWsTcp(TcpStream);
+
+#[cfg(target_os = "linux")]
+impl AsyncRead for DirectWsTcp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if is_direct_ws_sync_poll() {
+            // Zero-memset non-blocking recv directly into unfilled MaybeUninit slice,
+            // bypassing Tokio's cached Registration readiness bit (which stays 0 when
+            // DirectPoller wakes the actor without Tokio's reactor polling epoll).
+            let unfilled = unsafe { buf.unfilled_mut() };
+            match cel_net::sockets::try_read_raw_fd_uninit(self.0.as_raw_fd(), unfilled) {
+                Ok(n) => {
+                    unsafe {
+                        buf.assume_init(n);
+                    }
+                    buf.advance(n);
+                    Poll::Ready(Ok(()))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Poll::Pending,
+                Err(e) => Poll::Ready(Err(e)),
+            }
+        } else {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncWrite for DirectWsTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if is_direct_ws_sync_poll() {
+            match cel_net::sockets::try_write_raw_fd(self.0.as_raw_fd(), buf) {
+                Ok(n) => Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Poll::Pending,
+                Err(e) => Poll::Ready(Err(e)),
+            }
+        } else {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if is_direct_ws_sync_poll() {
+            Poll::Ready(Ok(()))
+        } else {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 type Stream = WebSocketStream<Box<dyn Transport>>;
@@ -43,13 +148,31 @@ struct Listener {
     tls: Option<TlsAcceptor>,
 }
 
-struct Session {
+pub(crate) struct Session {
+    /// Declared FIRST so `DirectFdWaiter::drop` deregisters from `DirectPoller`
+    /// BEFORE `reader`/`writer` drop the underlying `TcpStream` fd.
+    #[cfg(target_os = "linux")]
+    direct_waiter: std::sync::OnceLock<Arc<cel_net::sockets::DirectFdWaiter>>,
+    #[cfg(target_os = "linux")]
+    raw_fd: std::os::fd::RawFd,
     reader: Mutex<SplitStream<Stream>>,
     writer: Mutex<SplitSink<Stream, Message>>,
     handshake: Vec<Vec<u8>>,
     /// Set when `try_send_sync` enqueued a message into `writer` via `start_send`
     /// but `poll_flush` returned `Pending`; async `run("send")` then only flushes.
     flush_only: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct WsEntry(pub(super) Arc<Session>);
+
+#[cfg(target_os = "linux")]
+impl Drop for WsEntry {
+    fn drop(&mut self) {
+        if let Some(w) = self.0.direct_waiter.get() {
+            w.close_now();
+        }
+    }
 }
 
 fn target(uri: &Uri) -> &str {
@@ -170,6 +293,10 @@ impl Listener {
     async fn accept(&self, limit: usize, protocols: &[&str]) -> Result<Session, String> {
         let (socket, _) = self.tcp.accept().await.map_err(error)?;
         socket.set_nodelay(true).map_err(error)?;
+        #[cfg(target_os = "linux")]
+        let raw_fd = socket.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let socket = DirectWsTcp(socket);
         let transport: Box<dyn Transport> = match &self.tls {
             Some(acceptor) => Box::new(acceptor.accept(socket).await.map_err(error)?),
             None => Box::new(socket),
@@ -198,19 +325,92 @@ impl Listener {
         let stream = accept_hdr_async_with_config(transport, callback, Some(config(limit)))
             .await
             .map_err(error)?;
-        Ok(Session::new(stream, info))
+        Ok(Session::new(stream, info, #[cfg(target_os = "linux")] raw_fd))
     }
 }
 
 impl Session {
-    fn new(stream: Stream, handshake: Vec<Vec<u8>>) -> Self {
+    fn new(
+        stream: Stream,
+        handshake: Vec<Vec<u8>>,
+        #[cfg(target_os = "linux")] raw_fd: std::os::fd::RawFd,
+    ) -> Self {
         let (writer, reader) = stream.split();
         Self {
+            #[cfg(target_os = "linux")]
+            direct_waiter: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            raw_fd,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             handshake,
             flush_only: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_direct_poller(&self, id: u64, poller: Arc<cel_net::sockets::DirectPoller>) {
+        let _ = self
+            .direct_waiter
+            .set(cel_net::sockets::DirectFdWaiter::new(self.raw_fd, id, poller));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn wake_direct_reader(&self, readable: bool, timed_out: bool) -> bool {
+        self.direct_waiter
+            .get()
+            .is_some_and(|w| w.wake_direct_reader(readable, timed_out))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn expire_direct_io(&self, now: std::time::Instant) {
+        if let Some(w) = self.direct_waiter.get() {
+            w.expire_direct_io(now);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn cancel_direct_reader(&self) {
+        if let Some(w) = self.direct_waiter.get() {
+            w.cancel_direct_reader();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_recv_or_arm<F, A>(
+        &self,
+        actor_id: u64,
+        ticket: cel_net::sockets::DirectReadTicket,
+        make_hook: F,
+        on_before_arm: A,
+    ) -> cel_net::sockets::DirectFdArm<Result<(u8, Vec<u8>), String>>
+    where
+        F: FnOnce() -> Arc<dyn cel_net::sockets::DirectReadHook>,
+        A: FnOnce() -> Option<std::time::Instant>,
+    {
+        let Some(waiter) = self.direct_waiter.get() else {
+            return cel_net::sockets::DirectFdArm::Fallback;
+        };
+        waiter.try_arm_with(actor_id, ticket, make_hook, on_before_arm, || {
+            self.try_recv_direct()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_send_inline(
+        &self,
+        opcode: u64,
+        body: SharedBytes,
+        limit: usize,
+    ) -> Option<Result<(), String>> {
+        let message = match outgoing(opcode, body, limit) {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+        self.try_send_sync(message)
     }
 
     async fn connect(
@@ -243,6 +443,10 @@ impl Session {
         };
         let socket = TcpStream::connect(address).await.map_err(error)?;
         socket.set_nodelay(true).map_err(error)?;
+        #[cfg(target_os = "linux")]
+        let raw_fd = socket.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let socket = DirectWsTcp(socket);
         let transport: Box<dyn Transport> = match tls {
             Some((name, connector)) => {
                 Box::new(connector.connect(name, socket).await.map_err(error)?)
@@ -278,7 +482,7 @@ impl Session {
             .and_then(|s| s.to_str().ok())
             .unwrap_or("");
         let info = handshake_info(&path, selected, response.headers())?;
-        Ok(Self::new(stream, info))
+        Ok(Self::new(stream, info, #[cfg(target_os = "linux")] raw_fd))
     }
 
     async fn recv(&self) -> Result<(u8, Vec<u8>), String> {
@@ -319,8 +523,51 @@ impl Session {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_recv_direct(&self) -> cel_net::sockets::DirectFdTry<Result<(u8, Vec<u8>), String>> {
+        let Ok(mut reader) = self.reader.try_lock() else {
+            return cel_net::sockets::DirectFdTry::Fallback;
+        };
+        let _guard = DirectSyncGuard::enter();
+        let waker = Waker::noop();
+        let mut tcx = TaskContext::from_waker(waker);
+        match Pin::new(&mut *reader).poll_next(&mut tcx) {
+            Poll::Pending => cel_net::sockets::DirectFdTry::WouldBlock,
+            Poll::Ready(None) => {
+                cel_net::sockets::DirectFdTry::Ready(Err("WebSocket connection closed".into()))
+            }
+            Poll::Ready(Some(Err(e))) => cel_net::sockets::DirectFdTry::Ready(Err(error(e))),
+            Poll::Ready(Some(Ok(message))) => {
+                if matches!(message, Message::Ping(_) | Message::Close(_)) {
+                    if let Ok(mut writer) = self.writer.try_lock() {
+                        if let Poll::Ready(Err(e)) = Pin::new(&mut *writer).poll_flush(&mut tcx) {
+                            return cel_net::sockets::DirectFdTry::Ready(Err(error(e)));
+                        }
+                    }
+                }
+                cel_net::sockets::DirectFdTry::Ready(match message {
+                    Message::Text(s) => Ok((1, Bytes::from(s).into())),
+                    Message::Binary(b) => Ok((2, b.into())),
+                    Message::Close(frame) => {
+                        let mut bytes = Vec::new();
+                        if let Some(frame) = frame {
+                            bytes.extend_from_slice(&u16::from(frame.code).to_be_bytes());
+                            bytes.extend_from_slice(frame.reason.as_bytes());
+                        }
+                        Ok((8, bytes))
+                    }
+                    Message::Ping(b) => Ok((9, b.into())),
+                    Message::Pong(b) => Ok((10, b.into())),
+                    Message::Frame(_) => Err("unexpected raw WebSocket frame".into()),
+                })
+            }
+        }
+    }
+
     fn try_recv_sync(&self) -> Option<Result<(u8, Vec<u8>), String>> {
         let mut reader = self.reader.try_lock().ok()?;
+        #[cfg(target_os = "linux")]
+        let _guard = DirectSyncGuard::enter();
         let waker = Waker::noop();
         let mut tcx = TaskContext::from_waker(waker);
         match Pin::new(&mut *reader).poll_next(&mut tcx) {
@@ -356,6 +603,8 @@ impl Session {
 
     fn try_send_sync(&self, message: Message) -> Option<Result<(), String>> {
         let mut writer = self.writer.try_lock().ok()?;
+        #[cfg(target_os = "linux")]
+        let _guard = DirectSyncGuard::enter();
         let waker = Waker::noop();
         let mut tcx = TaskContext::from_waker(waker);
         if !self.flush_only.load(Ordering::Acquire) {
@@ -410,6 +659,33 @@ fn outgoing(opcode: u64, body: SharedBytes, limit: usize) -> Result<Message, Str
     })
 }
 
+
+#[cfg(target_os = "linux")]
+fn insert_session(cx: &mut Context, session: Session) -> Result<Value, String> {
+    let poller = cx.direct_poller();
+    cx.insert_with(|id| {
+        if let Some(p) = poller {
+            session.attach_direct_poller(id, p);
+        }
+        Ok(WsEntry(Arc::new(session)))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn insert_session(cx: &mut Context, session: Session) -> Result<Value, String> {
+    cx.insert(session)
+}
+
+#[cfg(target_os = "linux")]
+fn get_session(cx: &Context, id: u64) -> Result<Arc<Session>, String> {
+    Ok(Arc::clone(&cx.get::<WsEntry>(id)?.0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn get_session(cx: &Context, id: u64) -> Result<std::sync::Arc<Session>, String> {
+    get_session(cx, id)
+}
+
 pub(super) fn try_run_sync(
     cx: &mut Context,
     op: &str,
@@ -426,7 +702,7 @@ pub(super) fn try_run_sync(
             ))
         })()),
         ("handshake_info", [Value::U64(id)]) => Some((|| {
-            let session = cx.get::<Session>(*id)?;
+            let session = get_session(cx, *id)?;
             if session.handshake.iter().map(Vec::len).sum::<usize>() > cx.limit() {
                 return Err("WebSocket handshake metadata exceeds the output byte limit".into());
             }
@@ -442,7 +718,7 @@ pub(super) fn try_run_sync(
             })
         })()),
         ("recv", [Value::U64(id)]) => {
-            let session = match cx.get::<Session>(*id) {
+            let session = match get_session(cx, *id) {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
@@ -465,7 +741,7 @@ pub(super) fn try_run_sync(
             }
         }
         ("send", [Value::U64(id), Value::U64(opcode), Value::Bytes(body)]) => {
-            let session = match cx.get::<Session>(*id) {
+            let session = match get_session(cx, *id) {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
@@ -499,25 +775,25 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
         )),
         ("accept", [Value::U64(id)]) => {
             let listener = cx.get::<Listener>(*id)?;
-            cx.insert(listener.accept(cx.limit(), &[]).await?)
+            { let s = listener.accept(cx.limit(), &[]).await?; insert_session(cx, s) }
         }
         ("connect", [Value::Text(address), Value::Text(uri), Value::Text(ca)]) => {
-            cx.insert(Session::connect(address, uri, ca, cx.limit(), &[]).await?)
+            { let s = Session::connect(address, uri, ca, cx.limit(), &[]).await?; insert_session(cx, s) }
         }
         (
             "connect_protocols",
             [Value::Text(address), Value::Text(uri), Value::Text(ca), Value::Vector { elements, .. }],
         ) => {
             let protocols = protocols_from_values(elements)?;
-            cx.insert(Session::connect(address, uri, ca, cx.limit(), &protocols).await?)
+            { let s = Session::connect(address, uri, ca, cx.limit(), &protocols).await?; insert_session(cx, s) }
         }
         ("accept_protocols", [Value::U64(id), Value::Vector { elements, .. }]) => {
             let listener = cx.get::<Listener>(*id)?;
             let protocols = protocols_from_values(elements)?;
-            cx.insert(listener.accept(cx.limit(), &protocols).await?)
+            { let s = listener.accept(cx.limit(), &protocols).await?; insert_session(cx, s) }
         }
         ("handshake_info", [Value::U64(id)]) => {
-            let session = cx.get::<Session>(*id)?;
+            let session = get_session(cx, *id)?;
             if session.handshake.iter().map(Vec::len).sum::<usize>() > cx.limit() {
                 return Err("WebSocket handshake metadata exceeds the output byte limit".into());
             }
@@ -533,7 +809,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
             })
         }
         ("recv", [Value::U64(id)]) => {
-            let session = cx.get::<Session>(*id)?;
+            let session = get_session(cx, *id)?;
             match session.recv().await {
                 Ok((opcode, body)) => {
                     if opcode == 8 {
@@ -552,7 +828,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
         }
         ("send", [Value::U64(id), Value::U64(opcode), Value::Bytes(_)]) => {
             let (id, opcode) = (*id, *opcode);
-            let session = cx.get::<Session>(id)?;
+            let session = get_session(cx, id)?;
             let Some(Value::Bytes(body)) = args.pop() else {
                 unreachable!()
             };

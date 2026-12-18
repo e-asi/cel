@@ -177,3 +177,59 @@ fn closing_a_ws_listener_wakes_an_actor_awaiting_accept() {
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
 }
+
+#[test]
+fn cer_websocket_direct_poller_echo_2000_frames() {
+    let source = r#"
+import std_ws;
+actor WsEcho {
+    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
+        session = std_ws:accept_timeout(listener, 5000)?;
+        i: u64 = 0;
+        while i < count {
+            frame = std_ws:recv(session)?;
+            std_ws:send_message(session, 2, frame[1])?;
+            i += 1;
+        }
+        _ = std_ws:close(session)?;
+        return Ok(i);
+    }
+}
+async fn main() -> Result<u64, String> {
+    listener = std_ws:listen_timeout("127.0.0.1:0", "", "", 5000)?;
+    addr = std_ws:local_addr(listener)?;
+    count: u64 = 2000;
+    srv = await spawn(WsEcho);
+    pending = await request(srv, WsEcho::Serve(listener, count));
+    client = std_ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?;
+    payload = <<69>>;
+    while len(payload) < 64 {
+        payload = (std::binary::concat(clone(payload), payload))?;
+    }
+    i: u64 = 0;
+    while i < count {
+        std_ws:send_message(client, 2, clone(payload))?;
+        reply = std_ws:recv(client)?;
+        assert(len(reply[1]) == 64);
+        i += 1;
+    }
+    _ = std_ws:close(client)?;
+    res = (await receive(pending, WsEcho::Serve, 10000))?;
+    _ = std_ws:close(listener)?;
+    await stop(srv, WsEcho);
+    case res of
+        Some(Ok(n)) -> begin return Ok(n); end;
+        _ -> begin return Err("echo failed"); end
+    end
+}
+"#;
+    let runtime = Runtime {
+        io: Some(Config::default()),
+        ..Runtime::default()
+    };
+    let outcome = evaluate_with_runtime(source, Mode::Program, Options::default(), runtime)
+        .unwrap()
+        .outcome;
+    assert_eq!(outcome.error, None, "outcome: {outcome:?}");
+    assert_eq!(outcome.reply, Some(Value::Ok(Box::new(Value::U64(2000)))));
+}

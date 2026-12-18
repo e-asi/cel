@@ -9,6 +9,8 @@ mod http_fields;
 mod port;
 mod udp;
 mod ws;
+#[cfg(target_os = "linux")]
+pub(crate) type DirectWsSession = ws::Session;
 
 type FastU64Set = HashSet<u64, std::hash::BuildHasherDefault<FastU64Hasher>>;
 type FastU64Map<V> = HashMap<u64, V, std::hash::BuildHasherDefault<FastU64Hasher>>;
@@ -560,6 +562,106 @@ impl ProtocolHub {
             .filter(|entry| entry.module == "udp")
             .and_then(|entry| entry.payload.clone().downcast::<udp::UdpEntry>().ok())
             .map(|entry| Arc::clone(&entry.0))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn lookup_direct_ws(&self, id: u64, actor_id: u64) -> Option<Arc<ws::Session>> {
+        self.table
+            .shard(id)
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .filter(|entry| {
+                entry.module == "ws"
+                    && entry
+                        .owner
+                        .as_ref()
+                        .is_some_and(|o| o.actor_id == actor_id)
+            })
+            .and_then(|entry| entry.payload.clone().downcast::<ws::WsEntry>().ok())
+            .map(|entry| Arc::clone(&entry.0))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn close_protocol_handle(&self, id: u64, module: &'static str, actor_id: u64) {
+        self.table.close_if_owned(id, module, actor_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn wake_direct_protocol(&self, id: u64) -> bool {
+        enum Target {
+            Udp(Arc<sockets::DirectUdp>),
+            Ws(Arc<ws::Session>),
+        }
+        let target = {
+            let map = self
+                .table
+                .shard(id)
+                .entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&id).and_then(|entry| match entry.module {
+                "udp" => entry
+                    .payload
+                    .clone()
+                    .downcast::<udp::UdpEntry>()
+                    .ok()
+                    .map(|e| Target::Udp(Arc::clone(&e.0))),
+                "ws" => entry
+                    .payload
+                    .clone()
+                    .downcast::<ws::WsEntry>()
+                    .ok()
+                    .map(|e| Target::Ws(Arc::clone(&e.0))),
+                _ => None,
+            })
+        };
+        match target {
+            Some(Target::Udp(u)) => u.wake_direct_reader(true, false),
+            Some(Target::Ws(s)) => s.wake_direct_reader(true, false),
+            None => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn expire_direct_protocol(&self, id: u64, now: Instant) {
+        enum Target {
+            Udp(Arc<sockets::DirectUdp>),
+            Ws(Arc<ws::Session>),
+        }
+        let target = {
+            let map = self
+                .table
+                .shard(id)
+                .entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&id).and_then(|entry| match entry.module {
+                "udp" => entry
+                    .payload
+                    .clone()
+                    .downcast::<udp::UdpEntry>()
+                    .ok()
+                    .map(|e| Target::Udp(Arc::clone(&e.0))),
+                "ws" => entry
+                    .payload
+                    .clone()
+                    .downcast::<ws::WsEntry>()
+                    .ok()
+                    .map(|e| Target::Ws(Arc::clone(&e.0))),
+                _ => None,
+            })
+        };
+        match target {
+            Some(Target::Udp(u)) => u.expire_direct_io(now),
+            Some(Target::Ws(s)) => s.expire_direct_io(now),
+            None => {}
+        }
     }
 
     pub(super) fn observer_page(

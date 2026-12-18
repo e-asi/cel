@@ -969,6 +969,26 @@ struct DirectUdpRecvWait{
  requested:u64,
 }
 #[cfg(target_os="linux")]
+struct DirectWsRecvWait{
+ session:Arc<crate::std_io::DirectWsSession>,
+}
+#[cfg(target_os="linux")]
+fn ws_recv_result_shape()->&'static ValueShape{
+ static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
+ SHAPE.get_or_init(||ValueShape::Result(
+  Box::new(ValueShape::Vector(Box::new(ValueShape::Binary))),
+  Box::new(ValueShape::HeapText),
+ ))
+}
+#[cfg(target_os="linux")]
+fn ws_send_result_shape()->&'static ValueShape{
+ static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
+ SHAPE.get_or_init(||ValueShape::Result(
+  Box::new(ValueShape::Bool),
+  Box::new(ValueShape::HeapText),
+ ))
+}
+#[cfg(target_os="linux")]
 fn udp_recv_result_shape()->&'static ValueShape{
  static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
  SHAPE.get_or_init(||ValueShape::Result(
@@ -992,6 +1012,8 @@ enum DirectTcpReadKind{
  Accept(Box<DirectTcpAcceptWait>),
  #[cfg(target_os="linux")]
  UdpRecv(Box<DirectUdpRecvWait>),
+ #[cfg(target_os="linux")]
+ WsRecv(Box<DirectWsRecvWait>),
 }
 struct DirectTcpReadWait{
  await_ticket:AwaitTicket,
@@ -1676,6 +1698,10 @@ impl ScheduledActor{
     #[cfg(target_os="linux")]
     DirectTcpReadKind::UdpRecv(udp_wait)=>{
      udp_wait.udp.cancel_direct_reader();
+    }
+    #[cfg(target_os="linux")]
+    DirectTcpReadKind::WsRecv(ws_wait)=>{
+     ws_wait.session.cancel_direct_reader();
     }
    }
   }
@@ -2887,6 +2913,97 @@ impl ScheduledActor{
     }
    }
   }
+  #[cfg(target_os="linux")]
+  if standard_io&&request.callee=="std::ws::send"{
+   if let Some(io)=self.env.io.as_ref(){
+    if !io.is_closed(){
+     if let Some(d)=state.core.current_deadline(){
+      if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+     }
+     if let ([Value::U64(handle),Value::U64(opcode),Value::Bytes(body)],Some(shape))=(request.arguments.as_slice(),request.result_shape.as_deref()){
+      if shape==ws_send_result_shape()&&body.len()<=io.max_bytes(){
+       if let Some(session)=io.lookup_direct_ws(*handle,self.id){
+        if let Some(res)=session.try_send_inline(*opcode,body.clone(),io.max_bytes()){
+         self.mark_used_io();
+         let val=match res{
+          Ok(())=>Value::Ok(Box::new(Value::Bool(true))),
+          Err(msg)=>{
+           io.close_protocol_handle(*handle,"ws",self.id);
+           Value::Err(Box::new(Value::Text(msg)))
+          }
+         };
+         return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  #[cfg(target_os="linux")]
+  if standard_io&&request.callee=="std::ws::recv"{
+   if let Some(io)=self.env.io.as_ref(){
+    if !io.is_closed(){
+     if let Some(d)=state.core.current_deadline(){
+      if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+     }
+     if let ([Value::U64(handle)],Some(shape))=(request.arguments.as_slice(),request.result_shape.as_deref()){
+      if shape==ws_recv_result_shape(){
+       if let Some(session)=io.lookup_direct_ws(*handle,self.id){
+        let read_ticket=to_direct_read_ticket(request.ticket);
+        let timeout_dur=self.env.timeout;
+        let outer_deadline=state.core.current_deadline();
+        let mut ticket_armed=false;
+        let mut armed_deadline:Option<Instant>=None;
+        match session.try_recv_or_arm(
+         self.id,
+         read_ticket,
+         ||Arc::new(ActorDirectReadHook(self.this.clone())),
+         ||{
+          ticket_armed=true;
+          self.arm_direct_read_ticket(read_ticket);
+          let now=Instant::now();
+          let dl=now.checked_add(timeout_dur).map(|t|outer_deadline.map_or(t,|at|at.min(t))).or(outer_deadline);
+          armed_deadline=dl;
+          dl
+         },
+        ){
+         cel_net::sockets::DirectFdArm::Immediate(Ok((opcode,body)))=>{
+          if ticket_armed{self.clear_direct_read_ticket();}
+          if opcode==8{io.close_protocol_handle(*handle,"ws",self.id);}
+          self.mark_used_io();
+          let val=Value::Ok(Box::new(Value::Vector{
+           elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body.into())].into(),
+           capacity:2,
+          }));
+          return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+         }
+         cel_net::sockets::DirectFdArm::Immediate(Err(msg))=>{
+          if ticket_armed{self.clear_direct_read_ticket();}
+          io.close_protocol_handle(*handle,"ws",self.id);
+          self.mark_used_io();
+          return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text(msg))))).map_err(|e|crate::async_actor::fault(&e));
+         }
+         cel_net::sockets::DirectFdArm::Armed=>{
+          self.mark_used_io();
+          state.direct_tcp_read=Some(DirectTcpReadWait{
+           await_ticket:request.ticket,
+           handle:*handle,
+           deadline:armed_deadline,
+           kind:DirectTcpReadKind::WsRecv(Box::new(DirectWsRecvWait{session})),
+          });
+          return Ok(());
+         }
+         cel_net::sockets::DirectFdArm::Fallback=>{
+          if ticket_armed{self.clear_direct_read_ticket();}
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
   if standard_io&&celc_async_mir::builtins::protocol_signature(&request.callee).is_some(){
    if let Some(io)=self.env.io.as_ref(){
     if let Some(d)=state.core.current_deadline(){
@@ -3394,6 +3511,80 @@ impl ScheduledActor{
       callee:"std::udp::recv".to_owned(),
       arguments:vec![Value::U64(slot.handle),Value::U64(requested)],
       result_shape:Some(Arc::new(udp_recv_result_shape().clone())),
+     };
+     if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
+      state.core.abort_current(fault);
+     }
+     return false;
+    }
+    #[cfg(target_os="linux")]
+    DirectTcpReadKind::WsRecv(ws_wait)=>{
+     if ready==DIRECT_READ_TIMED_OUT{
+      state.core.abort_current(Fault::DeadlineExceeded);
+      return true;
+     }
+     let DirectWsRecvWait{session}=*ws_wait;
+     if ready==DIRECT_READ_READABLE{
+      let ticket=to_direct_read_ticket(slot.await_ticket);
+      let mut ticket_armed=false;
+      let slot_deadline=slot.deadline;
+      match session.try_recv_or_arm(
+       self.id,
+       ticket,
+       ||Arc::new(ActorDirectReadHook(self.this.clone())),
+       ||{ticket_armed=true;self.arm_direct_read_ticket(ticket);slot_deadline},
+      ){
+       cel_net::sockets::DirectFdArm::Immediate(Ok((opcode,body)))=>{
+        if ticket_armed{self.clear_direct_read_ticket();}
+        if opcode==8{
+         if let Some(io)=self.env.io.as_ref(){io.close_protocol_handle(slot.handle,"ws",self.id);}
+        }
+        let val=Value::Ok(Box::new(Value::Vector{
+         elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body.into())].into(),
+         capacity:2,
+        }));
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectFdArm::Immediate(Err(msg))=>{
+        if ticket_armed{self.clear_direct_read_ticket();}
+        if let Some(io)=self.env.io.as_ref(){io.close_protocol_handle(slot.handle,"ws",self.id);}
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Err(Box::new(Value::Text(msg))))){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectFdArm::Armed=>{
+        state.direct_tcp_read=Some(DirectTcpReadWait{
+         kind:DirectTcpReadKind::WsRecv(Box::new(DirectWsRecvWait{session})),
+         ..slot
+        });
+        return false;
+       }
+       cel_net::sockets::DirectFdArm::Fallback=>{
+        if ticket_armed{self.clear_direct_read_ticket();}
+       }
+      }
+     }
+     let request=AwaitRequest{
+      ticket:slot.await_ticket,
+      callee:"std::ws::recv".to_owned(),
+      arguments:vec![Value::U64(slot.handle)],
+      result_shape:Some(Arc::new(ws_recv_result_shape().clone())),
      };
      if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
       state.core.abort_current(fault);

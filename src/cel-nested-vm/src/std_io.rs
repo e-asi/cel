@@ -9,6 +9,8 @@
 //! out; registry backpressure never re-executes an operation.
 mod active;
 mod protocols;
+#[cfg(target_os = "linux")]
+pub(crate) use protocols::DirectWsSession;
 use std::collections::{BTreeMap,HashMap,VecDeque};
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek,SeekFrom,Write};
@@ -543,6 +545,16 @@ impl Handle{
  pub(crate) fn lookup_direct_udp(&self, handle: u64) -> Option<Arc<sockets::DirectUdp>> {
   self.shared.protocols.lookup_direct_udp(handle)
  }
+ #[cfg(target_os = "linux")]
+ #[inline]
+ pub(crate) fn lookup_direct_ws(&self, handle: u64, actor_id: u64) -> Option<Arc<DirectWsSession>> {
+  self.shared.protocols.lookup_direct_ws(handle, actor_id)
+ }
+ #[cfg(target_os = "linux")]
+ #[inline]
+ pub(crate) fn close_protocol_handle(&self, handle: u64, module: &'static str, actor_id: u64) {
+  self.shared.protocols.close_protocol_handle(handle, module, actor_id);
+ }
  #[inline]
  pub(crate) fn is_closed(&self) -> bool {
   self.shared.closed.load(Ordering::Acquire)
@@ -757,10 +769,8 @@ impl DirectIdlePoll{
    let ev=unsafe{slot.assume_init()};
    #[cfg(target_os="linux")]
    if (ev.handle&(1u64<<63))!=0{
-    if ev.readable{
-     if let Some(udp)=self.protocols.lookup_direct_udp(ev.handle){
-      if udp.wake_direct_reader(true,false){woken=true;}
-     }
+    if ev.readable&&self.protocols.wake_direct_protocol(ev.handle){
+     woken=true;
     }
     continue;
    }
@@ -1266,7 +1276,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    for &handle in &expired_direct{
     #[cfg(target_os="linux")]
     if (handle&(1u64<<63))!=0{
-     if let Some(udp)=shared.protocols.lookup_direct_udp(handle){udp.expire_direct_io(now);}
+     shared.protocols.expire_direct_protocol(handle,now);
      continue;
     }
     if let Some(direct)=shared.direct_sockets.get(handle){direct.expire_direct_io(now);}
