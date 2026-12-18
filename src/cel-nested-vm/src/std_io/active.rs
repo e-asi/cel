@@ -231,6 +231,16 @@ impl Subscriptions {
             }
         }
     }
+    pub(super) fn check_all_scopes(&mut self, now: Instant) {
+        if self.sockets.is_empty() {
+            return;
+        }
+        for (&h, s) in self.sockets.iter_mut() {
+            if s.expired(now) {
+                s.schedule(h, &mut self.ready);
+            }
+        }
+    }
     pub(super) fn has_read(&self, id: u64) -> bool {
         self.reads.contains_key(&id)
     }

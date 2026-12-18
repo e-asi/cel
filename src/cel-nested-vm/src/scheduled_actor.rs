@@ -870,14 +870,14 @@ impl Slot{
 }
 struct ActorDirectReadHook(std::sync::Weak<ScheduledActor>);
 impl cel_net::sockets::DirectReadHook for ActorDirectReadHook{
- fn on_direct_read(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,bytes:Option<Vec<u8>>){
+ fn on_direct_read(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,readable:bool){
   let Some(actor)=self.0.upgrade() else{return;};
   let mut state=lock(&actor.state);
   let Some(slot)=state.direct_tcp_read.as_mut() else{return;};
   if slot.await_ticket.invocation()!=ticket.invocation
    ||slot.await_ticket.ordinal()!=ticket.ordinal{return;}
   if timed_out{slot.timed_out=true;}
-  else if let Some(bytes)=bytes{slot.ready=Some(bytes);}
+  else if readable{slot.readable=true;}
   else{slot.fallback=true;}
   actor.schedule(&mut state);
  }
@@ -898,7 +898,7 @@ struct DirectTcpReadWait{
  handle:u64,
  limit:usize,
  direct:Arc<cel_net::sockets::DirectTcp>,
- ready:Option<Vec<u8>>,
+ readable:bool,
  fallback:bool,
  timed_out:bool,
 }
@@ -2137,7 +2137,7 @@ impl ScheduledActor{
            handle,
            limit,
            direct,
-           ready:None,
+           readable:false,
            fallback:false,
            timed_out:false,
           });
@@ -2204,23 +2204,25 @@ impl ScheduledActor{
  }
  fn consume(&self,state:&mut State)->bool{
   if let Some(slot)=state.direct_tcp_read.as_ref(){
-   if slot.ready.is_none()&&!slot.fallback&&!slot.timed_out{return false;}
+   if !slot.readable&&!slot.fallback&&!slot.timed_out{return false;}
    let slot=state.direct_tcp_read.take().unwrap();
    if slot.timed_out{
     state.core.abort_current(Fault::DeadlineExceeded);
     return true;
    }
-   if let Some(bytes)=slot.ready{
-    if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::bytes(bytes))))){
-     let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
-      crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
-      crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
-      crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
-      crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
-      other=>invalid(format!("await resume: {other:?}"))};
-     state.core.abort_current(fault);
+   if slot.readable{
+    if let Some(bytes)=slot.direct.try_read_raw(self.id,slot.limit,0){
+     if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::bytes(bytes))))){
+      let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+       crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+       crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+       crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+       crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+       other=>invalid(format!("await resume: {other:?}"))};
+      state.core.abort_current(fault);
+     }
+     return true;
     }
-    return true;
    }
    let request=AwaitRequest{
     ticket:slot.await_ticket,
@@ -3241,7 +3243,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
      handle,
      limit,
      direct,
-     ready:None,
+     readable:false,
      fallback:false,
      timed_out:false,
     });
@@ -3417,7 +3419,7 @@ impl ScheduledActor{
    self.scheduled_atomic.swap(false,Ordering::AcqRel);
    // A direct reply can arrive between consume() and clearing the token.
    // Timer/ordinary wait wakeups take the state lock before scheduling.
-   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.ready.is_some()||w.fallback||w.timed_out)
+   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.readable||w.fallback||w.timed_out)
     ||state.direct_receive.as_ref().is_some_and(|w|
     self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if (direct_ready||self.cancel_pending.load(Ordering::Acquire))&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
@@ -3452,7 +3454,7 @@ impl ScheduledActor{
       if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
       state.process_dict=ctx.take_process_dict();
       if let Some(slot)=ctx.take_cached_table(){state.cached_table=Some(slot);}
-   if let Some(dt)=ctx.take_direct_tcp(){state.cached_direct_tcp=Some(dt);}
+   if let Some((h,dt))=ctx.take_direct_tcp(){if !dt.is_closed(){state.cached_direct_tcp=Some((h,dt));}}
    if let Some(oc)=ctx.take_op_cache(){state.op_cache=Some(oc);}
      }
      if popped_direct>0{
@@ -3673,7 +3675,7 @@ impl ScheduledActor{
    if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
    if state.process_dict.is_none(){state.process_dict=ctx.take_process_dict();}
    if let Some(slot)=ctx.take_cached_table(){state.cached_table=Some(slot);}
-   if let Some(dt)=ctx.take_direct_tcp(){state.cached_direct_tcp=Some(dt);}
+   if let Some((h,dt))=ctx.take_direct_tcp(){if !dt.is_closed(){state.cached_direct_tcp=Some((h,dt));}}
    if let Some(oc)=ctx.take_op_cache(){state.op_cache=Some(oc);}
   }
   state.core.put_cached_burst(burst);
@@ -3691,7 +3693,7 @@ impl ScheduledActor{
    self.scheduled_atomic.swap(false,Ordering::SeqCst);
    // Double-check against a concurrent producer whose RMW published a
    // message or reply before the token was cleared.
-   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.ready.is_some()||w.fallback||w.timed_out)||state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
+   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.readable||w.fallback||w.timed_out)||state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if ((state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready||self.cancel_pending.load(Ordering::Acquire))
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;

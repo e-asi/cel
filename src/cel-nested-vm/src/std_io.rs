@@ -341,28 +341,28 @@ struct DirectIdlePoll{
  poll_table:Arc<DirectSocketTable>,
 }
 impl cel_scheduler::IdlePollHook for DirectIdlePoll{
- fn poll_nonblocking(&self)->bool{
-  let mut handles=[0u64;64];
-  let n=self.direct_poller.poll_nonblocking(&mut handles);
+ fn poll_nonblocking(&self,worker_index:usize)->bool{
+  let mut handles=[0u64;256];
+  let n=self.direct_poller.poll_nonblocking(worker_index,&mut handles);
   if n==0{return false;}
   let mut woken=false;
   for &h in &handles[..n]{
    if let Some(direct)=self.poll_table.get(h){
-    if direct.fire_direct_reader(true,false){
+    if direct.wake_direct_reader(true,false){
      woken=true;
     }
    }
   }
   woken
  }
- fn poll_blocking(&self,timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<bool>{
-  let mut handles=[0u64;64];
-  let n=self.direct_poller.poll_blocking(&mut handles,timeout_ms,should_park)?;
+ fn poll_blocking(&self,worker_index:usize,timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<bool>{
+  let mut handles=[0u64;256];
+  let n=self.direct_poller.poll_blocking(worker_index,&mut handles,timeout_ms,should_park)?;
   if n==0{return Some(false);}
   let mut woken=false;
   for &h in &handles[..n]{
    if let Some(direct)=self.poll_table.get(h){
-    if direct.fire_direct_reader(true,false){
+    if direct.wake_direct_reader(true,false){
      woken=true;
     }
    }
@@ -371,6 +371,9 @@ impl cel_scheduler::IdlePollHook for DirectIdlePoll{
  }
  fn wake(&self){
   self.direct_poller.wake();
+ }
+ fn wake_worker(&self,worker_index:usize){
+  self.direct_poller.wake_worker(worker_index);
  }
 }
 pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>,idle_poll:Arc<dyn cel_scheduler::IdlePollHook>}
@@ -386,7 +389,7 @@ impl Driver{
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
   let shard_count=reactor_shards_for_workers(workers);
   let slots=sockets::SocketSlots::unbounded();
-  let direct_poller=Arc::new(sockets::DirectPoller::new()?);
+  let direct_poller=Arc::new(sockets::DirectPoller::with_shards(shard_count)?);
   let mut reactors=Vec::with_capacity(shard_count);
   let mut receivers=Vec::with_capacity(shard_count);
   let mut query_receivers=Vec::with_capacity(shard_count);
@@ -417,8 +420,9 @@ impl Driver{
   let mut threads=Vec::with_capacity(shard_count);
   for (shard_idx,((reactor,receiver),queries)) in reactors.into_iter().zip(receivers).zip(query_receivers).enumerate(){
    let state=Arc::clone(&shared);
+   let shard_poller=Arc::clone(&direct_poller);
    let name=if shard_count==1{"cel-standard-io".to_string()}else{format!("cel-standard-io-{shard_idx}")};
-   match thread::Builder::new().name(name).spawn(move||run(state,shard_idx,receiver,reactor,queries)){
+   match thread::Builder::new().name(name).spawn(move||run(state,shard_idx,receiver,reactor,queries,shard_poller)){
     Ok(thread)=>threads.push(thread),
     Err(err)=>{
      handle.close();
@@ -628,7 +632,53 @@ impl SocketOwner{
   self.actor.upgrade().is_none_or(|actor|actor.is_closed())||self.scope.as_ref().is_some_and(|(budget,deadline)|budget.upgrade().is_none_or(|budget|budget.failure().is_some())||deadline.is_some_and(|at|Instant::now()>=at))
  }
 }
-fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut BTreeMap<u64,SocketOwner>,shared:&Shared){
+/// O(1) reverse-indexed ownership table eliminating O(N) full-table scans on
+/// actor retirement, ADOPT, and 2ms housekeeping ticks.
+#[derive(Default)]
+struct OwnerIndex{
+ map:BTreeMap<u64,SocketOwner>,
+ by_actor:HashMap<u64,Vec<u64>,std::hash::BuildHasherDefault<FastU64Hasher>>,
+ scoped:std::collections::HashSet<u64,std::hash::BuildHasherDefault<FastU64Hasher>>,
+}
+impl OwnerIndex{
+ fn insert(&mut self,handle:u64,owner:SocketOwner){
+  let new_actor=owner.actor_id;
+  let has_scope=owner.scope.is_some();
+  if let Some(prev)=self.map.insert(handle,owner){
+   if prev.actor_id!=new_actor&&prev.actor_id!=0{
+    if let Some(list)=self.by_actor.get_mut(&prev.actor_id){
+     if let Some(pos)=list.iter().position(|&h|h==handle){list.swap_remove(pos);}
+     if list.is_empty(){self.by_actor.remove(&prev.actor_id);}
+    }
+   }
+  }
+  if new_actor!=0{
+   let list=self.by_actor.entry(new_actor).or_default();
+   if !list.contains(&handle){list.push(handle);}
+  }
+  if has_scope{self.scoped.insert(handle);}else{self.scoped.remove(&handle);}
+ }
+ fn remove(&mut self,handle:u64)->Option<SocketOwner>{
+  let prev=self.map.remove(&handle)?;
+  self.scoped.remove(&handle);
+  if prev.actor_id!=0{
+   if let Some(list)=self.by_actor.get_mut(&prev.actor_id){
+    if let Some(pos)=list.iter().position(|&h|h==handle){list.swap_remove(pos);}
+    if list.is_empty(){self.by_actor.remove(&prev.actor_id);}
+   }
+  }
+  Some(prev)
+ }
+ fn take_actor_handles(&mut self,actor_id:u64)->Vec<u64>{
+  if actor_id==0{return Vec::new();}
+  self.by_actor.remove(&actor_id).unwrap_or_default()
+ }
+ fn get(&self,handle:&u64)->Option<&SocketOwner>{self.map.get(handle)}
+ fn map(&self)->&BTreeMap<u64,SocketOwner>{&self.map}
+ fn keys(&self)->std::collections::btree_map::Keys<'_,u64,SocketOwner>{self.map.keys()}
+ fn range<R:std::ops::RangeBounds<u64>>(&self,r:R)->std::collections::btree_map::Range<'_,u64,SocketOwner>{self.map.range(r)}
+}
+fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sockets::Reactor,replies:&mut VecDeque<Completed>,owners:&mut OwnerIndex,shared:&Shared){
  let result=match result{
   Ok(sockets::Value::Frames(frames)) if job.effect.request().callee==builtins::TCP_READ_FRAMES=>{
    packet4_completion(job,Packet4Reply::Frames(frames),replies,true);return;
@@ -686,16 +736,20 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
   Err((_,effect,_))=>{effect.cancel_wait();None},
  }
 }
-fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::UnboundedReceiver<ShardMsg>,mut sockets:sockets::Reactor,queries:Receiver<ObserverQuery>){
+fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::UnboundedReceiver<ShardMsg>,mut sockets:sockets::Reactor,queries:Receiver<ObserverQuery>,direct_poller:Arc<sockets::DirectPoller>){
  let shard=&shared.shards[shard_idx];
  let mut pool:Option<EffectExecutor>=None;
  let mut dns:Option<EffectExecutor>=None;
  const BLOCKING_DRAIN_BATCH:usize=256;
  let (sender,completed)=mpsc::channel::<BlockingDone>();
  let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
+ let mut blocking_deadlines=std::collections::BTreeSet::<(Instant,u64)>::new();
+ let mut network_deadlines=std::collections::BTreeSet::<(Instant,u64)>::new();
+ let mut persistent_deadlines=std::collections::BTreeSet::<(Instant,u64)>::new();
+ let mut expired_direct=Vec::<u64>::new();
  let mut active=active::Subscriptions::default();
  let mut protocols=(shard_idx==0).then(||protocols::Driver::new(sockets.slots(),shared.workers));
- let mut owners=BTreeMap::<u64,SocketOwner>::new();
+ let mut owners=OwnerIndex::default();
  let mut blocking=HashMap::<u64,Blocking>::new();
  let mut pending_adopts=Vec::<PendingAdopt>::new();
  let mut prefetched:Option<ShardMsg>=None;
@@ -714,15 +768,25 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      let _=q.reply.send(page);
     }
    }
-   for handle in std::mem::take(&mut *lock(&shard.abandoned)){sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
+   for handle in std::mem::take(&mut *lock(&shard.abandoned)){sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
    let now = Instant::now();
-   let retired = owners.iter().filter_map(|(&handle, owner)| {
-    let retire = !sockets.contains(handle) || owner.expired();
-    if !retire { if let Some(direct) = sockets.direct_tcp(handle) { direct.expire_direct_reader(now); } }
-    active.check_scope(handle, now, retire);
-    retire.then_some(handle)
-   }).collect::<Vec<_>>();
-   for handle in retired{sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
+   expired_direct.clear();
+   direct_poller.drain_expired_deadlines(shard_idx, now, &mut expired_direct);
+   for &handle in &expired_direct{
+    if let Some(direct)=sockets.direct_tcp(handle){direct.expire_direct_reader(now);}
+   }
+   if !owners.scoped.is_empty(){
+    let retired=owners.scoped.iter().copied().filter(|&handle|{
+     !sockets.contains(handle)||owners.get(&handle).is_none_or(SocketOwner::expired)
+    }).collect::<Vec<_>>();
+    for handle in retired{
+     active.check_scope(handle,now,true);
+     sockets.close(handle);
+     owners.remove(handle);
+     shared.direct_sockets.remove(handle);
+    }
+   }
+   active.check_all_scopes(now);
   }
   let mut submitted_socket=false;
   for _ in 0..128{
@@ -738,10 +802,10 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      continue;
     },
     ShardMsg::AdoptScoped{source_actor,target_owner,reply}=>{
-     let handles=owners.iter().filter(|(_,owner)|owner.actor.upgrade().as_ref().is_some_and(|o|Arc::ptr_eq(&source_actor,o))).map(|(handle,_)|*handle).collect::<Vec<_>>();
-     for handle in &handles{
-      if let Some(direct)=sockets.direct_tcp(*handle){direct.set_owner(target_owner.actor_id);direct.fence();}
-      owners.insert(*handle,target_owner.clone());
+     let handles=owners.take_actor_handles(source_actor.id());
+     for &handle in &handles{
+      if let Some(direct)=sockets.direct_tcp(handle){direct.set_owner(target_owner.actor_id);direct.fence();}
+      owners.insert(handle,target_owner.clone());
      }
      let _=reply.send(handles);
      let _=shared.shards[0].waker.wake();
@@ -761,10 +825,10 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    }else if job.effect.request().callee==ADOPT{
     let source=job.target.as_ref().and_then(Weak::upgrade);let target=job.effect.socket_owner();
     let target_owner=SocketOwner::for_effect(&job.effect,target);
-    let handles=owners.iter().filter(|(_,owner)|source.as_ref().zip(owner.actor.upgrade().as_ref()).is_some_and(|(source,owner)|Arc::ptr_eq(source,owner))).map(|(handle,_)|*handle).collect::<Vec<_>>();
-    for handle in &handles{
-     if let Some(direct)=sockets.direct_tcp(*handle){direct.set_owner(target_owner.actor_id);direct.fence();}
-     owners.insert(*handle,target_owner.clone());
+    let handles=source.as_ref().map_or_else(Vec::new,|src|owners.take_actor_handles(src.id()));
+    for &handle in &handles{
+     if let Some(direct)=sockets.direct_tcp(handle){direct.set_owner(target_owner.actor_id);direct.fence();}
+     owners.insert(handle,target_owner.clone());
     }
     let protocol=source.as_ref().and_then(|actor|protocols.as_mut().map(|p|p.adopt(actor.id(),target_owner.clone())));
     let mut remote_remaining=0usize;
@@ -787,11 +851,11 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }else if let Some(mut reply)=complete(job,Ok(Value::Bool(true))){
      reply.adopted=handles;reply.protocol=protocol;replies.push_back(reply);
     }else{
-     for handle in handles{sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
+     for handle in handles{sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
     }
    }else if job.effect.request().callee==builtins::TCP_ACTIVE{
     if !job.effect.begin_submission(){continue;}
-    let result=active.configure(&job.effect,&owners,&mut sockets,&shared.config);
+    let result=active.configure(&job.effect,owners.map(),&mut sockets,&shared.config);
     if let Some(handle)=job.socket_handle{
      if let Some(direct)=sockets.direct_tcp(handle){direct.set_direct_enabled(!active.busy(handle));direct.fence();}
     }
@@ -816,7 +880,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      // Until acknowledgement publication, cancellation must not strand a
      // socket unknown to its new controller. Reuse creation's custody guard.
      if transferred{reply.socket=Some(handle);}replies.push_back(reply);
-    }else if transferred{sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
+    }else if transferred{sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
    }else if builtins::is_socket(&job.effect.request().callee){
     if !job.effect.begin_submission(){continue;}
     if job.socket_handle.is_some_and(|h|active.busy(h))&&job.effect.request().callee.starts_with("std::net::tcp_read"){
@@ -830,7 +894,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }
     let id=next;let Some(after)=next.checked_add(1)else{job.effect.cancel_wait();continue};next=after;
     let result=socket_request(&mut job.effect).and_then(|request|if job.unbounded_accept{match request{sockets::Request::Accept(listener)=>sockets.accept_unbounded(id,listener),_=>Err(input("unbounded service operation must be accept"))}}else{sockets.submit(id,request,job.deadline)});
-    match result{Ok(())=>{persistent.insert(id,job);submitted_socket=true;},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
+    match result{Ok(())=>{if !job.unbounded_accept{persistent_deadlines.insert((job.deadline,id));}persistent.insert(id,job);submitted_socket=true;},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
     shard.sockets.store(sockets.resources()+protocols.as_ref().map_or(0,protocols::Driver::len),Ordering::Release);
    }else if job.effect.request().callee==builtins::TCP_EXCHANGE{
     if !job.effect.begin_submission(){continue;}
@@ -842,7 +906,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     let id=next;let Some(after)=next.checked_add(1) else{job.effect.cancel_wait();continue;};next=after;
     let result=address.parse::<SocketAddr>().map_err(|_|input("tcp_exchange needs a numeric IP:port address"))
      .and_then(|address|sockets.submit_exchange(id,address,bytes.into_vec(),limit as usize,job.deadline));
-    match result{Ok(())=>{network.insert(id,job);},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
+    match result{Ok(())=>{network_deadlines.insert((job.deadline,id));network.insert(id,job);},Err(error)=>{if let Some(reply)=complete(job,Err(error.to_string())){replies.push_back(reply);}}}
    }else if job.effect.request().callee==builtins::OS_GETENV{
     if !job.effect.begin_submission(){continue;}
     let result=match job.effect.take_arguments().into_iter().next(){
@@ -873,7 +937,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      }
      pool.as_ref().unwrap().handle()
     };
-    blocking.insert(id,Blocking{job,cancel});
+    blocking_deadlines.insert((job.deadline,id));blocking.insert(id,Blocking{job,cancel});
     let accepted=selected.try_submit(move||{
      let result=if signal.load(Ordering::Acquire)||state.closed.load(Ordering::Acquire)||Instant::now()>=deadline{Err("operation timed out or cancelled before execution".into())}
       else if callee==builtins::DNS_RESOLVE{resolve(arguments).map_err(|error|error.to_string())}
@@ -917,7 +981,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
       for handle in adopt.handles{
        let target_shard=shard_for_handle(&shared,handle);
        if target_shard==shard_idx{
-        sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);
+        sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);
        }else{
         let s=&shared.shards[target_shard];
         lock(&s.abandoned).push(handle);
@@ -931,24 +995,36 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    }
   }
   for _ in 0..BLOCKING_DRAIN_BATCH{match completed.try_recv(){
-   Ok(mut done)=>if let Some(entry)=blocking.remove(&done.id){
+   Ok(mut done)=>if let Some(entry)=blocking.remove(&done.id){blocking_deadlines.remove(&(entry.job.deadline,done.id));
     let result=if Instant::now()>=entry.job.deadline{drop(done.opened.take());Err("operation timed out".into())}else{done.result};
     if let Some(mut reply)=complete(entry.job,result){reply.opened=done.opened.take();replies.push_back(reply);}
    },Err(_)=>break,
   }}
   if !hot_turn{
    let now=Instant::now();
-   if !blocking.is_empty(){
-    let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||now>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-    for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   while let Some(&(at,id))=blocking_deadlines.first(){
+    if at>now{break;}
+    blocking_deadlines.pop_first();
+    if let Some(entry)=blocking.remove(&id){
+     entry.cancel.store(true,Ordering::Release);
+     if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}
+    }
    }
-   if !network.is_empty(){
-    let expired=network.iter().filter(|(_,job)|now>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-    for id in expired{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   while let Some(&(at,id))=network_deadlines.first(){
+    if at>now{break;}
+    network_deadlines.pop_first();
+    if let Some(job)=network.remove(&id){
+     sockets.cancel_exchange(id);
+     if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}
+    }
    }
-   if !persistent.is_empty(){
-    let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&now>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-    for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   while let Some(&(at,id))=persistent_deadlines.first(){
+    if at>now{break;}
+    persistent_deadlines.pop_first();
+    if let Some(job)=persistent.remove(&id){
+     sockets.cancel(id);
+     if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}
+    }
    }
    if let Some(protocols)=protocols.as_mut(){protocols.poll(&mut replies);}
   }
@@ -1044,8 +1120,8 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    for fence in retirements{
     let id=fence.actor_id;
     if let Some(protocols)=protocols.as_mut(){protocols.retire(id);}
-    let handles=owners.iter().filter(|(_,owner)|owner.actor_id==id||owner.expired()).map(|(handle,_)|*handle).collect::<Vec<_>>();
-    for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
+    let handles=owners.take_actor_handles(id);
+    for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
     if fence.remaining.fetch_sub(1,Ordering::AcqRel)==1{
      if shared.budget.has_actor(id){
       lock(&shared.retiring_budget).push((id,Arc::clone(&fence.done)));
@@ -1440,6 +1516,35 @@ actor FsProbe {
   assert!(
    p50_us < 5_000,
    "blocking effect p50 latency too high ({p50_us} us, samples={samples_us:?}); shard waker regression?"
+  );
+ }
+
+ #[test]
+ fn owner_index_100k_handles_o_own_actor_retire() {
+  let mut owners = OwnerIndex::default();
+  for actor_id in 1u64..=50_000 {
+   let h1 = actor_id * 2 - 1;
+   let h2 = actor_id * 2;
+   owners.insert(h1, SocketOwner { actor: Weak::new(), actor_id, scope: None });
+   owners.insert(h2, SocketOwner { actor: Weak::new(), actor_id, scope: None });
+  }
+  assert_eq!(owners.map.len(), 100_000);
+  let t0 = Instant::now();
+  let mut retired = 0usize;
+  for actor_id in 1u64..=100 {
+   let handles = owners.take_actor_handles(actor_id);
+   assert_eq!(handles.len(), 2);
+   for h in handles {
+    assert!(owners.remove(h).is_some());
+    retired += 1;
+   }
+  }
+  let elapsed = t0.elapsed();
+  assert_eq!(retired, 200);
+  assert_eq!(owners.map.len(), 99_800);
+  assert!(
+   elapsed < Duration::from_millis(50),
+   "retiring 100 actors out of 100k handles took {elapsed:?}, expected O(actor_sockets)"
   );
  }
 }
