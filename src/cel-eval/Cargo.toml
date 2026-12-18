@@ -135,3 +135,7 @@ path = "../../tests/performance/cel-self/cel_file_io_bench.rs"
 [[example]]
 name = "cel_http_qps_bench"
 path = "../../tests/performance/cel-self/cel_http_qps_bench.rs"
+
+[[example]]
+name = "cel_multi_protocol_bench"
+path = "../../tests/performance/cel-self/cel_multi_protocol_bench.rs"

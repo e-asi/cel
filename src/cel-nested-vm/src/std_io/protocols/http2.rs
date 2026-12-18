@@ -69,26 +69,40 @@ impl Listener {
             .await
             .map_err(error)?;
         let (sender, receiver) = mpsc::channel(MAX_STREAMS as usize);
-        let driver = Driver(tokio::spawn(async move {
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
             // A full application mailbox must still allow the connection to
             // process DATA and WINDOW_UPDATE on streams already handed out.
-            while let Some(Ok((req, response))) = connection.accept().await {
-                let incoming = Incoming {
-                    method: req.method().clone(),
-                    request: std::sync::Mutex::new(Some(req)),
-                    response: std::sync::Mutex::new(ResponseState::Pending(response)),
-                };
-                if let Err(rejected) = sender.try_send(incoming) {
-                    let item = rejected.into_inner();
-                    if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                        responder.send_reset(Reason::REFUSED_STREAM);
+            loop {
+                tokio::select! {
+                    next = connection.accept() => {
+                        let Some(Ok((req, response))) = next else { break; };
+                        let incoming = Incoming {
+                            method: req.method().clone(),
+                            request: std::sync::Mutex::new(Some(req)),
+                            response: std::sync::Mutex::new(ResponseState::Pending(response)),
+                        };
+                        if let Err(rejected) = sender.try_send(incoming) {
+                            let item = rejected.into_inner();
+                            if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                responder.send_reset(Reason::REFUSED_STREAM);
+                            }
+                        }
+                    }
+                    _ = shutdown_rx.changed() => {
+                        connection.graceful_shutdown();
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            poll_fn(|cx| connection.poll_closed(cx)),
+                        ).await;
+                        break;
                     }
                 }
             }
-        }));
+        });
         Ok(Server {
             incoming: Mutex::new(receiver),
-            _driver: driver,
+            _shutdown: ServerShutdown(shutdown_tx),
         })
     }
 }
@@ -112,9 +126,15 @@ struct Client {
     sender: client::SendRequest<Bytes>,
     _driver: Driver,
 }
+struct ServerShutdown(tokio::sync::watch::Sender<bool>);
+impl Drop for ServerShutdown {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
 struct Server {
     incoming: Mutex<mpsc::Receiver<Incoming>>,
-    _driver: Driver,
+    _shutdown: ServerShutdown,
 }
 enum ResponseState {
     Pending(server::SendResponse<Bytes>),

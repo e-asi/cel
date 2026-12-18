@@ -10,6 +10,7 @@ use crate::exchange::{self,Exchanges,WakeHandle};
 fn lock_direct<T>(m:&Mutex<T>)->MutexGuard<'_,T>{m.lock().unwrap_or_else(|e|e.into_inner())}
 const WAKE:Token=Token(0);
 const TURN_BYTES:usize=64*1024;
+const DIRECT_WRITE_TURN_BYTES:usize=256*1024;
 const TURN_CALLS:usize=32;
 /// A TLS connection that cannot finish its handshake in this window is closed.
 /// Without a bound, half-open handshakes would hold slots forever.
@@ -1416,9 +1417,9 @@ impl DirectTcp{
    let mut on_before_arm=Some(on_before_arm);
    let mut cached_deadline:Option<Instant>=None;
    let handle=self.handle.load(Ordering::Acquire);
-   let turn_limit=(offset.saturating_add(TURN_BYTES)).min(bytes.len());
+   let turn_limit=(offset.saturating_add(DIRECT_WRITE_TURN_BYTES)).min(bytes.len());
    let mut calls=0usize;
-   while offset<turn_limit&&calls<16{
+   while offset<turn_limit&&calls<32{
     if self.write_armed_state.load(Ordering::Relaxed)==READ_READY{
      let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
     }
@@ -1537,7 +1538,7 @@ impl DirectTcp{
    return DirectWriteArm::Fallback{written:offset};
   }
   let handle=self.handle.load(Ordering::Acquire);
-  let turn_limit=(offset.saturating_add(TURN_BYTES)).min(bytes.len());
+  let turn_limit=(offset.saturating_add(DIRECT_WRITE_TURN_BYTES)).min(bytes.len());
   let mut make_hook=Some(make_hook);
   let mut on_before_arm=Some(on_before_arm);
   let arm_tls_write=|state:&DirectTcpState,make_hook:&mut Option<F>,on_before_arm:&mut Option<A>|->bool{
@@ -1561,7 +1562,7 @@ impl DirectTcp{
    }
   };
   let mut calls=0usize;
-  while offset<turn_limit&&calls<16{
+  while offset<turn_limit&&calls<32{
    let stream=state.stream.as_mut().unwrap();
    match stream.write(&bytes[offset..turn_limit]){
     Ok(0)=>return DirectWriteArm::Fallback{written:offset},
