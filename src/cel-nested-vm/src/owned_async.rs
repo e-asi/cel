@@ -337,7 +337,7 @@ pub(crate) trait DirectSendHost{
  fn tcp_write_inline(&self,_handle:u64,_bytes:&[u8])->cel_net::sockets::DirectWrite{cel_net::sockets::DirectWrite::Retry}
 }
 pub(crate) enum TcpReadInlineOutcome{
- Immediate(Vec<u8>),
+ Immediate(celc_mir::sum_layout::SharedBytes),
  Armed,
  Fallback,
 }
@@ -2307,7 +2307,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       match host.tcp_read_or_arm_inline(handle,limit,ticket,self.frame.options.deadline)?{
        TcpReadInlineOutcome::Immediate(bytes)=>{
         let machine=self.machine();
-        machine.store(dest,Value::Ok(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))))?;
+        machine.store(dest,Value::Ok(Box::new(Value::Bytes(bytes))))?;
         machine.cursor.next_op+=1;
         return Ok(true);
        }

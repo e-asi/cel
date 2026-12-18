@@ -446,17 +446,21 @@ impl DirectClosedQueue{
   std::mem::take(&mut *lock_direct(&self.handles))
  }
 }
+thread_local! {
+ static DIRECT_READ_SCRATCH:std::cell::RefCell<Box<[u8;8192]>>=std::cell::RefCell::new(Box::new([0u8;8192]));
+}
+#[inline]
+fn read_direct_empty_with<R>(stream:&mut TcpStream,read_cap:usize,f:impl FnOnce(&[u8])->R)->io::Result<R>{
+ let cap=read_cap.min(8192);
+ DIRECT_READ_SCRATCH.with(|cell|{
+  let mut scratch=cell.borrow_mut();
+  let n=stream.read(&mut scratch[..cap])?;
+  Ok(f(&scratch[..n]))
+ })
+}
 #[inline]
 fn read_direct_empty(stream:&mut TcpStream,read_cap:usize)->io::Result<Vec<u8>>{
- if read_cap<=256{
-  let mut stack=[0u8;256];
-  let n=stream.read(&mut stack[..read_cap])?;
-  Ok(stack[..n].to_vec())
- }else{
-  let mut stack=[0u8;8192];
-  let n=stream.read(&mut stack[..read_cap.min(8192)])?;
-  Ok(stack[..n].to_vec())
- }
+ read_direct_empty_with(stream,read_cap,|bytes|bytes.to_vec())
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DirectReadTicket{
@@ -515,6 +519,11 @@ impl Drop for PartialWrite{
 }
 /// Outcome of attempting a non-blocking direct raw TCP read or arming a direct
 /// readiness callback on the owning `DirectTcp` handle.
+pub enum DirectReadArmWith<R>{
+ Immediate(R),
+ Armed,
+ Fallback,
+}
 pub enum DirectReadArm{
  /// Read completed immediately with `bytes` (empty on EOF).
  Immediate(Vec<u8>),
@@ -676,37 +685,41 @@ impl DirectTcp{
   self.direct_enabled.store(enabled,Ordering::Release);
   if !enabled{let _=self.wake_direct_reader(false,false);}
  }
- /// Try a non-blocking raw read; if `WouldBlock`, atomically arm a reusable
- /// direct-read hook under the socket lock with zero per-call heap allocations.
- pub fn try_read_or_arm<F>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectReadArm
- where F:FnOnce()->Arc<dyn DirectReadHook>
+ /// Zero-copy callback variant of `try_read_or_arm`: reads into a thread-local
+ /// scratch buffer without stack zeroing or intermediate `Vec<u8>` allocation.
+ pub fn try_read_or_arm_with<R,F,C>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F,consume:C)->DirectReadArmWith<R>
+ where F:FnOnce()->Arc<dyn DirectReadHook>,C:FnOnce(&[u8])->R
  {
-  if limit==0||limit>MAX_BYTES||actor_id==0{return DirectReadArm::Fallback;}
+  if limit==0||limit>MAX_BYTES||actor_id==0{return DirectReadArmWith::Fallback;}
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
-   ||self.closed.load(Ordering::Acquire){return DirectReadArm::Fallback;}
-  let Ok(mut state)=self.inner.try_lock() else{return DirectReadArm::Fallback;};
+   ||self.closed.load(Ordering::Acquire){return DirectReadArmWith::Fallback;}
+  let Ok(mut state)=self.inner.try_lock() else{return DirectReadArmWith::Fallback;};
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
    ||state.reactor_read_busy
-   ||state.armed_read.is_some(){return DirectReadArm::Fallback;}
-  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return DirectReadArm::Fallback;};
+   ||state.armed_read.is_some(){return DirectReadArmWith::Fallback;}
+  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return DirectReadArmWith::Fallback;};
   if !buffer.is_empty(){
    let count=limit.min(buffer.len()).min(TURN_BYTES);
-   let out=buffer.as_slice()[..count].to_vec();
+   let out=consume(&buffer.as_slice()[..count]);
    buffer.consume(count);
-   return DirectReadArm::Immediate(out);
+   return DirectReadArmWith::Immediate(out);
   }
-  // Publish `has_direct_reader = true` BEFORE the non-blocking read while
-  // holding `self.inner` so any concurrent `EPOLLIN` synchronizes on `self.inner`.
   self.has_direct_reader.store(true,Ordering::SeqCst);
   let read_cap=limit.min(8192);
+  let mut consume=Some(consume);
   loop{
-   match read_direct_empty(stream,read_cap){
+   let res:io::Result<R>=DIRECT_READ_SCRATCH.with(|cell|{
+    let mut scratch=cell.borrow_mut();
+    let n=stream.read(&mut scratch[..read_cap])?;
+    Ok(consume.take().unwrap()(&scratch[..n]))
+   });
+   match res{
     Ok(out)=>{
      self.has_direct_reader.store(false,Ordering::Release);
-     return DirectReadArm::Immediate(out);
+     return DirectReadArmWith::Immediate(out);
     }
     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
@@ -723,13 +736,24 @@ impl DirectTcp{
       poller.inc_armed(handle);
       if let Some(dl)=schedule_dl{poller.schedule_deadline(handle,dl);}
      }
-     return DirectReadArm::Armed;
+     return DirectReadArmWith::Armed;
     }
     Err(_)=>{
      self.has_direct_reader.store(false,Ordering::Release);
-     return DirectReadArm::Fallback;
+     return DirectReadArmWith::Fallback;
     }
    }
+  }
+ }
+ /// Try a non-blocking raw read; if `WouldBlock`, atomically arm a reusable
+ /// direct-read hook under the socket lock with zero per-call heap allocations.
+ pub fn try_read_or_arm<F>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectReadArm
+ where F:FnOnce()->Arc<dyn DirectReadHook>
+ {
+  match self.try_read_or_arm_with(actor_id,limit,deadline,ticket,make_hook,|b|b.to_vec()){
+   DirectReadArmWith::Immediate(v)=>DirectReadArm::Immediate(v),
+   DirectReadArmWith::Armed=>DirectReadArm::Armed,
+   DirectReadArmWith::Fallback=>DirectReadArm::Fallback,
   }
  }
  /// Synchronize with any in-flight worker fast-path call on this socket.
