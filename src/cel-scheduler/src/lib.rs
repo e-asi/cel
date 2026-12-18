@@ -20,6 +20,7 @@ thread_local! {
  // per-worker external injectors without contending on a single global queue.
  static EXTERNAL_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
  static HOST_REPLY: Cell<bool> = const { Cell::new(false) };
+ static BATCH_DEFER_WAKE: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline]
@@ -59,6 +60,12 @@ struct WorkerGuard;
 impl Drop for WorkerGuard {
  fn drop(&mut self) {
   let _ = ACTIVE_WORKER.try_with(|cell| cell.set(None));
+ }
+}
+struct BatchDeferWakeGuard;
+impl Drop for BatchDeferWakeGuard {
+ fn drop(&mut self) {
+  let _ = BATCH_DEFER_WAKE.try_with(|cell| cell.set(false));
  }
 }
 
@@ -111,11 +118,14 @@ struct Shared{
  idle_poll_version:AtomicU64,
  blocking_polls:AtomicUsize,
  blocking_poll_workers:CachePadded<Vec<AtomicUsize>>,
+ primary_poll_hook:OnceLock<std::sync::Weak<dyn IdlePollHook>>,
+ extra_poll_hooks:AtomicBool,
  idle_poll_hooks:std::sync::Mutex<Vec<std::sync::Weak<dyn IdlePollHook>>>,
 }
 /// Non-blocking and optional blocking I/O poll hook registered on a Scheduler.
 pub trait IdlePollHook:Send+Sync{
  fn poll_nonblocking(&self,worker_index:usize)->bool;
+ fn poll_home_nonblocking(&self,worker_index:usize)->bool{self.poll_nonblocking(worker_index)}
  fn poll_blocking(&self,_worker_index:usize,_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<bool>{None}
  fn wake(&self){}
  fn wake_worker(&self,_worker_index:usize){self.wake();}
@@ -164,15 +174,20 @@ impl Shared{
   };
   for h in hooks{h.wake();}
  }
- fn wake_blocking_poll_worker(&self,worker_index:usize){
+ fn wake_blocking_poll_worker(&self,worker_index:usize)->bool{
   let bits_per_word=usize::BITS as usize;
   let mask=1usize<<(worker_index%bits_per_word);
-  if (self.blocking_poll_workers.0[worker_index/bits_per_word].load(Ordering::SeqCst)&mask)==0{return;}
+  if (self.blocking_poll_workers.0[worker_index/bits_per_word].load(Ordering::SeqCst)&mask)==0{return false;}
+  if let Some(primary)=self.primary_poll_hook.get(){
+   if let Some(h)=primary.upgrade(){h.wake_worker(worker_index);}
+   if !self.extra_poll_hooks.load(Ordering::Acquire){return true;}
+  }
   let hooks:Vec<Arc<dyn IdlePollHook>>={
    let guard=self.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
    guard.iter().filter_map(|w|w.upgrade()).collect()
   };
   for h in hooks{h.wake_worker(worker_index);}
+  true
  }
  fn wake_idle_preferred(&self,preferred:usize)->bool{
   if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
@@ -186,7 +201,7 @@ impl Shared{
    let mut bits=word.load(Ordering::SeqCst);
    while (bits&mask)!=0{
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[preferred].unpark();if self.blocking_polls.load(Ordering::SeqCst)>0{self.wake_blocking_poll_worker(preferred);}return true;}
+     Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);if self.blocking_polls.load(Ordering::SeqCst)==0||!self.wake_blocking_poll_worker(preferred){threads[preferred].unpark();}return true;}
      Err(now)=>bits=now,
     }
    }
@@ -202,7 +217,7 @@ impl Shared{
     let bit=bits.trailing_zeros() as usize;
     let mask=1usize<<bit;
     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
-     Ok(_)=>{let w=group*bits_per_word+bit;self.parked_count.0.fetch_sub(1,Ordering::SeqCst);threads[w].unpark();if self.blocking_polls.load(Ordering::SeqCst)>0{self.wake_blocking_poll_worker(w);}return true;}
+     Ok(_)=>{let w=group*bits_per_word+bit;self.parked_count.0.fetch_sub(1,Ordering::SeqCst);if self.blocking_polls.load(Ordering::SeqCst)==0||!self.wake_blocking_poll_worker(w){threads[w].unpark();}return true;}
      Err(now)=>bits=now,
     }
    }
@@ -235,6 +250,9 @@ impl SchedulerHandle{
  pub fn worker_count(&self)->usize{self.shared.threads.get().map_or(0,|threads|threads.len())}
  /// Register a non-blocking I/O poll hook invoked by idle workers before parking.
  pub fn register_idle_poll(&self,hook:std::sync::Weak<dyn IdlePollHook>){
+  if self.shared.primary_poll_hook.set(hook.clone()).is_err(){
+   self.shared.extra_poll_hooks.store(true,Ordering::Release);
+  }
   let mut hooks=self.shared.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
   hooks.retain(|w|w.strong_count()>0);
   hooks.push(hook);
@@ -257,7 +275,8 @@ impl SchedulerHandle{
    // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
    // and `Worker::push` is called exclusively by the owning worker thread.
    unsafe{(*ptr).push(job);}
-   if self.shared.threads.get().is_some_and(|threads|threads.len()>1)
+   if !BATCH_DEFER_WAKE.try_with(|c|c.get()).unwrap_or(false)
+    && self.shared.threads.get().is_some_and(|threads|threads.len()>1)
     && unsafe{(*ptr).len()>1}
    {
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -356,6 +375,8 @@ impl Scheduler{
    idle_poll_version:AtomicU64::new(0),
    blocking_polls:AtomicUsize::new(0),
    blocking_poll_workers:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
+   primary_poll_hook:OnceLock::new(),
+   extra_poll_hooks:AtomicBool::new(false),
    idle_poll_hooks:std::sync::Mutex::new(Vec::new()),
   });
   let mut locals=Vec::with_capacity(worker_count);
@@ -543,12 +564,26 @@ fn worker_loop(
    }
    if !local_polls.is_empty(){
     let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+    let _=BATCH_DEFER_WAKE.try_with(|cell|cell.set(true));
     let _guard=WorkerGuard;
+    let _batch_guard=BatchDeferWakeGuard;
+    let mut woke=false;
     local_polls.retain(|w|match w.upgrade(){
-     Some(hook)=>{let _=hook.poll_nonblocking(index);true},
+     Some(hook)=>{if hook.poll_home_nonblocking(index){woke=true;}true},
      None=>false,
     });
+    drop(_batch_guard);
     drop(_guard);
+    if woke&&peers.len()>1{
+     let extra=local.len().saturating_sub(1);
+     if extra>0{
+      std::sync::atomic::fence(Ordering::SeqCst);
+      let to_wake=extra.min(peers.len()-1);
+      for i in 0..to_wake{
+       if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+      }
+     }
+    }
    }
   }
   let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
@@ -567,14 +602,27 @@ fn worker_loop(
    }
    if !local_polls.is_empty(){
     let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+    let _=BATCH_DEFER_WAKE.try_with(|cell|cell.set(true));
     let _guard=WorkerGuard;
+    let _batch_guard=BatchDeferWakeGuard;
     let mut woke=false;
     local_polls.retain(|w|match w.upgrade(){
      Some(hook)=>{if hook.poll_nonblocking(index){woke=true;}true},
      None=>false,
     });
+    drop(_batch_guard);
     drop(_guard);
     if woke{
+     if peers.len()>1{
+      let extra=local.len().saturating_sub(1);
+      if extra>0{
+       std::sync::atomic::fence(Ordering::SeqCst);
+       let to_wake=extra.min(peers.len()-1);
+       for i in 0..to_wake{
+        if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+       }
+      }
+     }
      if let Some(t)=local.pop(){return Some(t);}
      if let Some(t)=try_steal(index,&local,&peers,&shared,true,None,&mut probe_seed){return Some(t);}
     }
@@ -619,7 +667,9 @@ fn worker_loop(
        shared.blocking_poll_workers.0[index/usize::BITS as usize].fetch_or(bit,Ordering::SeqCst);
        shared.blocking_polls.fetch_add(1,Ordering::SeqCst);
        let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+       let _=BATCH_DEFER_WAKE.try_with(|cell|cell.set(true));
        let _guard=WorkerGuard;
+       let _batch_guard=BatchDeferWakeGuard;
        for w in &local_polls{
         if let Some(hook)=w.upgrade(){
          if let Some(woke)=hook.poll_blocking(index,10,&should_park){
@@ -631,7 +681,15 @@ fn worker_loop(
          }
         }
        }
+       drop(_batch_guard);
        drop(_guard);
+       if woke_job.is_some()&&peers.len()>1&&!local.is_empty(){
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let to_wake=local.len().min(peers.len()-1);
+        for i in 0..to_wake{
+         if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+        }
+       }
        shared.blocking_poll_workers.0[index/usize::BITS as usize].fetch_and(!bit,Ordering::Release);
        shared.blocking_polls.fetch_sub(1,Ordering::Release);
       }
@@ -653,7 +711,7 @@ fn worker_loop(
    ran_last=true;
    // A batch steal can expose work just before this worker enters a long
    // handler. Let an idle peer claim that backlog while we are running.
-   if peers.len()>1&&!local.is_empty(){
+   if peers.len()>1&&!local.is_empty()&&shared.parked_count.0.load(Ordering::Relaxed)>0{
     std::sync::atomic::fence(Ordering::SeqCst);
     shared.wake_idle_preferred((index+1)%peers.len());
    }

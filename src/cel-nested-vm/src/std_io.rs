@@ -387,13 +387,12 @@ struct DirectIdlePoll{
  direct_poller:Arc<sockets::DirectPoller>,
  poll_table:Arc<DirectSocketTable>,
 }
-impl cel_scheduler::IdlePollHook for DirectIdlePoll{
- fn poll_nonblocking(&self,worker_index:usize)->bool{
-  let mut handles=[0u64;256];
-  let n=self.direct_poller.poll_nonblocking(worker_index,&mut handles);
-  if n==0{return false;}
+impl DirectIdlePoll{
+ #[inline]
+ fn wake_ready_handles(&self,handles:&[std::mem::MaybeUninit<u64>],n:usize)->bool{
   let mut woken=false;
-  for &h in &handles[..n]{
+  for slot in &handles[..n]{
+   let h=unsafe{slot.assume_init()};
    if let Some(direct)=self.poll_table.get(h){
     if direct.wake_direct_reader(true,false){
      woken=true;
@@ -402,19 +401,25 @@ impl cel_scheduler::IdlePollHook for DirectIdlePoll{
   }
   woken
  }
+}
+impl cel_scheduler::IdlePollHook for DirectIdlePoll{
+ fn poll_home_nonblocking(&self,worker_index:usize)->bool{
+  let mut handles=[std::mem::MaybeUninit::<u64>::uninit();256];
+  let n=self.direct_poller.poll_home_nonblocking_uninit(worker_index,&mut handles);
+  if n==0{return false;}
+  self.wake_ready_handles(&handles,n)
+ }
+ fn poll_nonblocking(&self,worker_index:usize)->bool{
+  let mut handles=[std::mem::MaybeUninit::<u64>::uninit();256];
+  let n=self.direct_poller.poll_nonblocking_uninit(worker_index,&mut handles);
+  if n==0{return false;}
+  self.wake_ready_handles(&handles,n)
+ }
  fn poll_blocking(&self,worker_index:usize,timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<bool>{
-  let mut handles=[0u64;256];
-  let n=self.direct_poller.poll_blocking(worker_index,&mut handles,timeout_ms,should_park)?;
+  let mut handles=[std::mem::MaybeUninit::<u64>::uninit();256];
+  let n=self.direct_poller.poll_blocking_uninit(worker_index,&mut handles,timeout_ms,should_park)?;
   if n==0{return Some(false);}
-  let mut woken=false;
-  for &h in &handles[..n]{
-   if let Some(direct)=self.poll_table.get(h){
-    if direct.wake_direct_reader(true,false){
-     woken=true;
-    }
-   }
-  }
-  Some(woken)
+  Some(self.wake_ready_handles(&handles,n))
  }
  fn wake(&self){
   self.direct_poller.wake();

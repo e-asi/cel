@@ -260,24 +260,25 @@ impl DirectPollerShard{
    let _=unsafe{libc::read(self.wake_fd,&mut buf as *mut u64 as *mut libc::c_void,8)};
   }
  }
- fn poll_nonblocking(&self,out:&mut [u64])->usize{
+ fn poll_nonblocking_uninit(&self,out:&mut [std::mem::MaybeUninit<u64>])->usize{
   if out.is_empty()||self.armed_readers.load(Ordering::Acquire)==0{return 0;}
   if self.polling.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err(){return 0;}
-  let mut events=[libc::epoll_event{events:0,u64:0};256];
+  let mut events=[std::mem::MaybeUninit::<libc::epoll_event>::uninit();256];
   let cap=out.len().min(events.len()) as libc::c_int;
-  let n=unsafe{libc::epoll_wait(self.epfd,events.as_mut_ptr(),cap,0)};
+  let n=unsafe{libc::epoll_wait(self.epfd,events.as_mut_ptr() as *mut libc::epoll_event,cap,0)};
   let mut wrote=0usize;
   let mut saw_wake=false;
   if n>0{
    for ev in &events[..n as usize]{
-    if ev.u64==0{saw_wake=true;}else{out[wrote]=ev.u64;wrote+=1;}
+    let ev=unsafe{ev.assume_init()};
+    if ev.u64==0{saw_wake=true;}else{out[wrote].write(ev.u64);wrote+=1;}
    }
   }
   if saw_wake{self.drain_wake();}
   self.polling.store(false,Ordering::Release);
   wrote
  }
- fn poll_blocking(&self,worker_index:usize,out:&mut [u64],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+ fn poll_blocking_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<u64>],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
   if out.is_empty()||self.armed_readers.load(Ordering::Acquire)==0{return None;}
   if self.polling.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err(){return None;}
   self.parked_worker.store(worker_index,Ordering::Release);
@@ -287,15 +288,16 @@ impl DirectPollerShard{
    self.polling.store(false,Ordering::Release);
    return None;
   }
-  let mut events=[libc::epoll_event{events:0,u64:0};256];
+  let mut events=[std::mem::MaybeUninit::<libc::epoll_event>::uninit();256];
   let cap=out.len().min(events.len()) as libc::c_int;
-  let n=unsafe{libc::epoll_wait(self.epfd,events.as_mut_ptr(),cap,timeout_ms)};
+  let n=unsafe{libc::epoll_wait(self.epfd,events.as_mut_ptr() as *mut libc::epoll_event,cap,timeout_ms)};
   self.parked_in_poll.store(false,Ordering::Release);
   let mut wrote=0usize;
   let mut saw_wake=false;
   if n>0{
    for ev in &events[..n as usize]{
-    if ev.u64==0{saw_wake=true;}else{out[wrote]=ev.u64;wrote+=1;}
+    let ev=unsafe{ev.assume_init()};
+    if ev.u64==0{saw_wake=true;}else{out[wrote].write(ev.u64);wrote+=1;}
    }
   }
   if saw_wake||self.wake_signaled.load(Ordering::Acquire){self.drain_wake();}
@@ -365,36 +367,56 @@ impl DirectPoller{
   for shard in self.shards.iter(){shard.wake();}
  }
  pub fn wake_worker(&self,worker_index:usize){
-  for shard in self.shards.iter(){
+  let home=worker_index&self.shard_mask;
+  let s=&self.shards[home];
+  if s.parked_in_poll.load(Ordering::SeqCst)&&s.parked_worker.load(Ordering::Acquire)==worker_index{
+   s.wake();
+   return;
+  }
+  for offset in 1..self.shards.len(){
+   let shard=&self.shards[(home+offset)&self.shard_mask];
    if shard.parked_in_poll.load(Ordering::SeqCst)&&shard.parked_worker.load(Ordering::Acquire)==worker_index{
     shard.wake();
     return;
    }
   }
  }
+ /// Non-blocking poll of `worker_index`'s home shard only (O(1), preserves worker affinity).
+ pub fn poll_home_nonblocking_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<u64>])->usize{
+  if out.is_empty(){return 0;}
+  self.shards[worker_index&self.shard_mask].poll_nonblocking_uninit(out)
+ }
  /// Non-blocking poll biased to `worker_index`'s home shard, then helping peers.
- pub fn poll_nonblocking(&self,worker_index:usize,out:&mut [u64])->usize{
+ pub fn poll_nonblocking_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<u64>])->usize{
   if out.is_empty(){return 0;}
   let home=worker_index&self.shard_mask;
-  let n=self.shards[home].poll_nonblocking(out);
+  let n=self.shards[home].poll_nonblocking_uninit(out);
   if n>0||self.shards.len()==1{return n;}
   for offset in 1..self.shards.len(){
    let idx=(home+offset)&self.shard_mask;
-   let n=self.shards[idx].poll_nonblocking(out);
+   let n=self.shards[idx].poll_nonblocking_uninit(out);
    if n>0{return n;}
   }
   0
  }
  /// Blocking poll biased to `worker_index`'s home shard, falling back to any peer shard with armed readers.
- pub fn poll_blocking(&self,worker_index:usize,out:&mut [u64],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+ pub fn poll_blocking_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<u64>],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
   if out.is_empty(){return None;}
   let home=worker_index&self.shard_mask;
-  if let Some(n)=self.shards[home].poll_blocking(worker_index,out,timeout_ms,should_park){return Some(n);}
+  if let Some(n)=self.shards[home].poll_blocking_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
   for offset in 1..self.shards.len(){
    let idx=(home+offset)&self.shard_mask;
-   if let Some(n)=self.shards[idx].poll_blocking(worker_index,out,timeout_ms,should_park){return Some(n);}
+   if let Some(n)=self.shards[idx].poll_blocking_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
   }
   None
+ }
+ pub fn poll_nonblocking(&self,worker_index:usize,out:&mut [u64])->usize{
+  let uninit=unsafe{std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut std::mem::MaybeUninit<u64>,out.len())};
+  self.poll_nonblocking_uninit(worker_index,uninit)
+ }
+ pub fn poll_blocking(&self,worker_index:usize,out:&mut [u64],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+  let uninit=unsafe{std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut std::mem::MaybeUninit<u64>,out.len())};
+  self.poll_blocking_uninit(worker_index,uninit,timeout_ms,should_park)
  }
 }
 #[cfg(not(target_os="linux"))]
@@ -427,6 +449,9 @@ impl DirectPoller{
  }
  pub fn wake(&self){}
  pub fn wake_worker(&self,_worker_index:usize){}
+ pub fn poll_home_nonblocking_uninit(&self,_worker_index:usize,_out:&mut [std::mem::MaybeUninit<u64>])->usize{0}
+ pub fn poll_nonblocking_uninit(&self,_worker_index:usize,_out:&mut [std::mem::MaybeUninit<u64>])->usize{0}
+ pub fn poll_blocking_uninit(&self,_worker_index:usize,_out:&mut [std::mem::MaybeUninit<u64>],_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<usize>{None}
  pub fn poll_nonblocking(&self,_worker_index:usize,_out:&mut [u64])->usize{0}
  pub fn poll_blocking(&self,_worker_index:usize,_out:&mut [u64],_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<usize>{None}
 }
