@@ -880,18 +880,27 @@ fn encode_direct_read_token(invocation:u64,ordinal:u64)->u64{
 }
 
 struct ActorDirectReadHook(std::sync::Weak<ScheduledActor>);
-impl cel_net::sockets::DirectReadHook for ActorDirectReadHook{
- fn on_direct_read(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,readable:bool){
+impl ActorDirectReadHook{
+ #[inline]
+ fn notify_direct_io(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,ready:bool){
   let Some(actor)=self.0.upgrade() else{return;};
   let expected=encode_direct_read_token(ticket.invocation,ticket.ordinal);
   if actor.direct_read_token.load(Ordering::Acquire)!=expected{return;}
   let code=if timed_out{DIRECT_READ_TIMED_OUT}
-   else if readable{DIRECT_READ_READABLE}
+   else if ready{DIRECT_READ_READABLE}
    else{DIRECT_READ_FALLBACK};
   let _=actor.direct_read_ready.compare_exchange(DIRECT_READ_WAIT,code,Ordering::SeqCst,Ordering::Relaxed);
   if actor.direct_read_token.load(Ordering::Acquire)==expected&&!actor.suspended.load(Ordering::Acquire){
    actor.schedule_atomic();
   }
+ }
+}
+impl cel_net::sockets::DirectReadHook for ActorDirectReadHook{
+ fn on_direct_read(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,readable:bool){
+  self.notify_direct_io(ticket,timed_out,readable);
+ }
+ fn on_direct_write(&self,ticket:cel_net::sockets::DirectReadTicket,timed_out:bool,writable:bool){
+  self.notify_direct_io(ticket,timed_out,writable);
  }
 }
 #[inline]
@@ -905,12 +914,59 @@ fn tcp_read_result_shape()->Arc<celc_mir::sum_layout::ValueShape>{
   Box::new(celc_mir::sum_layout::ValueShape::HeapText),
  ))))
 }
+fn tcp_write_result_shape()->Arc<celc_mir::sum_layout::ValueShape>{
+ static SHAPE:std::sync::OnceLock<Arc<celc_mir::sum_layout::ValueShape>>=std::sync::OnceLock::new();
+ Arc::clone(SHAPE.get_or_init(||Arc::new(celc_mir::sum_layout::ValueShape::Result(
+  Box::new(celc_mir::sum_layout::ValueShape::U64),
+  Box::new(celc_mir::sum_layout::ValueShape::HeapText),
+ ))))
+}
+fn tcp_opt_binary_result_shape()->Arc<celc_mir::sum_layout::ValueShape>{
+ static SHAPE:std::sync::OnceLock<Arc<celc_mir::sum_layout::ValueShape>>=std::sync::OnceLock::new();
+ Arc::clone(SHAPE.get_or_init(||Arc::new(celc_mir::sum_layout::ValueShape::Result(
+  Box::new(celc_mir::sum_layout::ValueShape::Option(Box::new(celc_mir::sum_layout::ValueShape::Binary))),
+  Box::new(celc_mir::sum_layout::ValueShape::HeapText),
+ ))))
+}
+fn direct_mode_ok_value(mode:&cel_net::sockets::DirectReadMode,opt:Option<Vec<u8>>)->Value{
+ match mode{
+  cel_net::sockets::DirectReadMode::Exact=>{
+   let bytes=opt.unwrap_or_default();
+   Value::Ok(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes))))
+  }
+  cel_net::sockets::DirectReadMode::Line|cel_net::sockets::DirectReadMode::Until(_)=>{
+   let inner=match opt{
+    Some(bytes)=>Value::Some(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))),
+    None=>Value::None,
+   };
+   Value::Ok(Box::new(inner))
+  }
+ }
+}
+fn direct_mode_err_value(err:std::io::Error)->Value{
+ Value::Err(Box::new(Value::Text(err.to_string().chars().take(1024).collect())))
+}
+struct DirectTcpModeWait{
+ mode:cel_net::sockets::DirectReadMode,
+ limit:usize,
+ bytes:Vec<u8>,
+}
+struct DirectTcpWriteWait{
+ bytes:celc_mir::sum_layout::SharedBytes,
+ offset:usize,
+ max_bytes:usize,
+}
+enum DirectTcpReadKind{
+ Raw{limit:usize},
+ Mode(Box<DirectTcpModeWait>),
+ Write(Box<DirectTcpWriteWait>),
+}
 struct DirectTcpReadWait{
  await_ticket:AwaitTicket,
  handle:u64,
- limit:usize,
  deadline:Option<Instant>,
  direct:Arc<cel_net::sockets::DirectTcp>,
+ kind:DirectTcpReadKind,
 }
 struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,op_cache:Option<Box<InlineOpCache>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<DirectTcpReadWait>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub(self) fn adaptive_shards() -> usize {
@@ -1520,7 +1576,17 @@ impl ScheduledActor{
   if let Some(slot)=state.wait.take(){self.env.waits.discard(slot.ticket);}
   if let Some(wait)=state.direct_tcp_read.take(){
    self.clear_direct_read_ticket();
-   wait.direct.cancel_direct_reader();
+   match wait.kind{
+    DirectTcpReadKind::Raw{..}=>wait.direct.cancel_direct_reader(),
+    DirectTcpReadKind::Mode(mode_wait)=>{
+     if !mode_wait.bytes.is_empty(){wait.direct.poison_and_close_write();}
+     else{wait.direct.cancel_direct_reader();}
+    }
+    DirectTcpReadKind::Write(write_wait)=>{
+     if write_wait.offset>0{wait.direct.poison_and_close_write();}
+     else{wait.direct.cancel_direct_writer();}
+    }
+   }
   }
   if let Some(wait)=state.direct_receive.take(){
    if let Some(timer)=wait.timer{self.env.waits.discard(timer);}
@@ -2166,9 +2232,9 @@ impl ScheduledActor{
           state.direct_tcp_read=Some(DirectTcpReadWait{
            await_ticket:request.ticket,
            handle,
-           limit,
            deadline:Some(deadline),
            direct,
+           kind:DirectTcpReadKind::Raw{limit},
           });
           return Ok(());
          }
@@ -2176,6 +2242,156 @@ impl ScheduledActor{
           self.clear_direct_read_ticket();
          }
         }
+       }
+      }
+     }
+    }
+   }
+  }
+  if standard_io&&matches!(request.callee.as_str(),celc_async_mir::builtins::TCP_READ_EXACT|celc_async_mir::builtins::TCP_READ_LINE|celc_async_mir::builtins::TCP_READ_UNTIL){
+   let parsed_mode=match (request.callee.as_str(),request.arguments.as_slice(),request.result_shape.as_deref()){
+    (celc_async_mir::builtins::TCP_READ_EXACT,[Value::U64(handle),Value::U64(limit)],Some(celc_mir::sum_layout::ValueShape::Result(ok,err)))
+     if **ok==celc_mir::sum_layout::ValueShape::Binary&&**err==celc_mir::sum_layout::ValueShape::HeapText&&*limit>0
+     =>Some((*handle,*limit as usize,cel_net::sockets::DirectReadMode::Exact)),
+    (celc_async_mir::builtins::TCP_READ_LINE,[Value::U64(handle),Value::U64(limit)],Some(celc_mir::sum_layout::ValueShape::Result(ok,err)))
+     if matches!(ok.as_ref(),celc_mir::sum_layout::ValueShape::Option(inner) if **inner==celc_mir::sum_layout::ValueShape::Binary)&&**err==celc_mir::sum_layout::ValueShape::HeapText&&*limit>0
+     =>Some((*handle,*limit as usize,cel_net::sockets::DirectReadMode::Line)),
+    (celc_async_mir::builtins::TCP_READ_UNTIL,[Value::U64(handle),Value::Bytes(delim),Value::U64(limit)],Some(celc_mir::sum_layout::ValueShape::Result(ok,err)))
+     if matches!(ok.as_ref(),celc_mir::sum_layout::ValueShape::Option(inner) if **inner==celc_mir::sum_layout::ValueShape::Binary)&&**err==celc_mir::sum_layout::ValueShape::HeapText&&*limit>0&&!delim.is_empty()&&delim.len()<=8
+     =>Some((*handle,*limit as usize,cel_net::sockets::DirectReadMode::Until(delim.as_slice().to_vec()))),
+    _=>None,
+   };
+   if let Some((handle,limit,mode))=parsed_mode{
+    if let Some(io)=self.env.io.as_ref(){
+     if limit<=io.max_bytes(){
+      if let Some(direct)=io.lookup_direct_tcp(handle){
+       let now=Instant::now();
+       let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
+       let deadline=state.core.current_deadline().map_or(timeout,|at|at.min(timeout));
+       if now>=deadline{return Err(Fault::DeadlineExceeded);}
+       let read_ticket=to_direct_read_ticket(request.ticket);
+       self.arm_direct_read_ticket(read_ticket);
+       let mut bytes=Vec::new();
+       match direct.try_read_mode_or_arm(
+        self.id,
+        limit,
+        &mode,
+        &mut bytes,
+        Some(deadline),
+        read_ticket,
+        ||Arc::new(ActorDirectReadHook(self.this.clone())),
+       ){
+        cel_net::sockets::DirectModeReadArm::Complete(opt)=>{
+         self.clear_direct_read_ticket();
+         self.mark_used_io();
+         return state.core.resume(request.ticket,Some(direct_mode_ok_value(&mode,opt))).map_err(|e|crate::async_actor::fault(&e));
+        }
+        cel_net::sockets::DirectModeReadArm::Armed=>{
+         self.mark_used_io();
+         state.direct_tcp_read=Some(DirectTcpReadWait{
+          await_ticket:request.ticket,
+          handle,
+          deadline:Some(deadline),
+          direct,
+          kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{mode,limit,bytes})),
+         });
+         return Ok(());
+        }
+        cel_net::sockets::DirectModeReadArm::More=>{
+         self.mark_used_io();
+         self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
+         state.direct_tcp_read=Some(DirectTcpReadWait{
+          await_ticket:request.ticket,
+          handle,
+          deadline:Some(deadline),
+          direct,
+          kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{mode,limit,bytes})),
+         });
+         return Ok(());
+        }
+        cel_net::sockets::DirectModeReadArm::Err(err)=>{
+         self.clear_direct_read_ticket();
+         self.mark_used_io();
+         return state.core.resume(request.ticket,Some(direct_mode_err_value(err))).map_err(|e|crate::async_actor::fault(&e));
+        }
+        cel_net::sockets::DirectModeReadArm::Fallback=>{
+         self.clear_direct_read_ticket();
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  if standard_io&&request.callee==celc_async_mir::builtins::TCP_WRITE{
+   if let [Value::U64(handle),Value::Bytes(bytes)]=request.arguments.as_slice(){
+    let handle=*handle;
+    if let Some(io)=self.env.io.as_ref(){
+     let max_bytes=io.max_bytes();
+     if bytes.len()<=max_bytes{
+      if let Some(direct)=io.lookup_direct_tcp(handle){
+       let mut existing_partial=state.core.take_partial_write();
+       let start_offset=match existing_partial.as_mut(){
+        Some(partial)=>partial.disarm_for_direct(&direct,bytes.len()),
+        None=>Some(0),
+       };
+       if let Some(start_offset)=start_offset{
+       let now=Instant::now();
+       let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
+       let deadline=state.core.current_deadline().map_or(timeout,|at|at.min(timeout));
+       if now>=deadline{
+        if start_offset>0{direct.poison_and_close_write();}
+        return Err(Fault::DeadlineExceeded);
+       }
+       let write_ticket=to_direct_read_ticket(request.ticket);
+       self.arm_direct_read_ticket(write_ticket);
+       match direct.try_write_or_arm(
+        self.id,
+        bytes.as_slice(),
+        start_offset,
+        max_bytes,
+        Some(deadline),
+        write_ticket,
+        ||Arc::new(ActorDirectReadHook(self.this.clone())),
+       ){
+        cel_net::sockets::DirectWriteArm::Complete(written)=>{
+         self.clear_direct_read_ticket();
+         self.mark_used_io();
+         return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(written))))).map_err(|e|crate::async_actor::fault(&e));
+        }
+        cel_net::sockets::DirectWriteArm::Armed{written}=>{
+         self.mark_used_io();
+         state.direct_tcp_read=Some(DirectTcpReadWait{
+          await_ticket:request.ticket,
+          handle,
+          deadline:Some(deadline),
+          direct,
+          kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{bytes:bytes.clone(),offset:written,max_bytes})),
+         });
+         return Ok(());
+        }
+        cel_net::sockets::DirectWriteArm::More{written}=>{
+         self.mark_used_io();
+         self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
+         state.direct_tcp_read=Some(DirectTcpReadWait{
+          await_ticket:request.ticket,
+          handle,
+          deadline:Some(deadline),
+          direct,
+          kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{bytes:bytes.clone(),offset:written,max_bytes})),
+         });
+         return Ok(());
+        }
+        cel_net::sockets::DirectWriteArm::Fallback{written}=>{
+         self.clear_direct_read_ticket();
+         if written>0{
+          let partial=direct.make_partial_write(bytes.as_slice()[written..].to_vec(),bytes.len());
+          state.core.set_partial_write(partial);
+         }
+        }
+       }
+       }else if let Some(partial)=existing_partial{
+        state.core.set_partial_write(partial);
        }
       }
      }
@@ -2239,24 +2455,119 @@ impl ScheduledActor{
    if ready==DIRECT_READ_WAIT{return false;}
    let slot=state.direct_tcp_read.take().unwrap();
    self.clear_direct_read_ticket();
-   if ready==DIRECT_READ_TIMED_OUT{
-    state.core.abort_current(Fault::DeadlineExceeded);
-    return true;
-   }
-   if ready==DIRECT_READ_READABLE{
-    let ticket=to_direct_read_ticket(slot.await_ticket);
-    self.arm_direct_read_ticket(ticket);
-    match slot.direct.try_read_or_arm_with(
-     self.id,
-     slot.limit,
-     slot.deadline,
-     ticket,
-     ||Arc::new(ActorDirectReadHook(self.this.clone())),
-     celc_mir::sum_layout::SharedBytes::from_slice_pooled,
-    ){
-     cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
-      self.clear_direct_read_ticket();
-      if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::Bytes(bytes))))){
+   match slot.kind{
+    DirectTcpReadKind::Raw{limit}=>{
+     if ready==DIRECT_READ_TIMED_OUT{
+      state.core.abort_current(Fault::DeadlineExceeded);
+      return true;
+     }
+     if ready==DIRECT_READ_READABLE{
+      let ticket=to_direct_read_ticket(slot.await_ticket);
+      self.arm_direct_read_ticket(ticket);
+      match slot.direct.try_read_or_arm_with(
+       self.id,
+       limit,
+       slot.deadline,
+       ticket,
+       ||Arc::new(ActorDirectReadHook(self.this.clone())),
+       celc_mir::sum_layout::SharedBytes::from_slice_pooled,
+      ){
+       cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
+        self.clear_direct_read_ticket();
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::Bytes(bytes))))){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectReadArmWith::Armed=>{
+        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Raw{limit},..slot});
+        return false;
+       }
+       cel_net::sockets::DirectReadArmWith::Fallback=>{
+        self.clear_direct_read_ticket();
+       }
+      }
+     }
+     let request=AwaitRequest{
+      ticket:slot.await_ticket,
+      callee:celc_async_mir::builtins::TCP_READ.to_owned(),
+      arguments:vec![Value::U64(slot.handle),Value::U64(limit as u64)],
+      result_shape:Some(tcp_read_result_shape()),
+     };
+     if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
+      state.core.abort_current(fault);
+     }
+     return false;
+    }
+    DirectTcpReadKind::Mode(mode_wait)=>{
+     let DirectTcpModeWait{mode,limit,mut bytes}=*mode_wait;
+     if ready==DIRECT_READ_TIMED_OUT{
+      if !bytes.is_empty(){slot.direct.poison_and_close_write();}
+      state.core.abort_current(Fault::DeadlineExceeded);
+      return true;
+     }
+     if ready==DIRECT_READ_READABLE{
+      let ticket=to_direct_read_ticket(slot.await_ticket);
+      self.arm_direct_read_ticket(ticket);
+      match slot.direct.try_read_mode_or_arm(
+       self.id,
+       limit,
+       &mode,
+       &mut bytes,
+       slot.deadline,
+       ticket,
+       ||Arc::new(ActorDirectReadHook(self.this.clone())),
+      ){
+       cel_net::sockets::DirectModeReadArm::Complete(opt)=>{
+        self.clear_direct_read_ticket();
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_ok_value(&mode,opt))){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectModeReadArm::Armed=>{
+        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{mode,limit,bytes})),..slot});
+        return false;
+       }
+       cel_net::sockets::DirectModeReadArm::More=>{
+        self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
+        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{mode,limit,bytes})),..slot});
+        return false;
+       }
+       cel_net::sockets::DirectModeReadArm::Err(err)=>{
+        self.clear_direct_read_ticket();
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectModeReadArm::Fallback=>{
+        self.clear_direct_read_ticket();
+       }
+      }
+     }
+     if !bytes.is_empty(){
+      slot.direct.poison_and_close_write();
+      let err=std::io::Error::new(std::io::ErrorKind::BrokenPipe,"socket closed");
+      if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
        let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
         crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
         crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -2267,25 +2578,99 @@ impl ScheduledActor{
       }
       return true;
      }
-     cel_net::sockets::DirectReadArmWith::Armed=>{
-      state.direct_tcp_read=Some(slot);
-      return false;
+     let (callee,arguments,result_shape)=match mode{
+      cel_net::sockets::DirectReadMode::Exact=>(
+       celc_async_mir::builtins::TCP_READ_EXACT.to_owned(),
+       vec![Value::U64(slot.handle),Value::U64(limit as u64)],
+       Some(tcp_read_result_shape()),
+      ),
+      cel_net::sockets::DirectReadMode::Line=>(
+       celc_async_mir::builtins::TCP_READ_LINE.to_owned(),
+       vec![Value::U64(slot.handle),Value::U64(limit as u64)],
+       Some(tcp_opt_binary_result_shape()),
+      ),
+      cel_net::sockets::DirectReadMode::Until(delim)=>(
+       celc_async_mir::builtins::TCP_READ_UNTIL.to_owned(),
+       vec![Value::U64(slot.handle),Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(delim)),Value::U64(limit as u64)],
+       Some(tcp_opt_binary_result_shape()),
+      ),
+     };
+     let request=AwaitRequest{ticket:slot.await_ticket,callee,arguments,result_shape};
+     if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
+      state.core.abort_current(fault);
      }
-     cel_net::sockets::DirectReadArmWith::Fallback=>{
-      self.clear_direct_read_ticket();
+     return false;
+    }
+    DirectTcpReadKind::Write(write_wait)=>{
+     let DirectTcpWriteWait{bytes,offset,max_bytes}=*write_wait;
+     if ready==DIRECT_READ_TIMED_OUT{
+      if offset>0{slot.direct.poison_and_close_write();}
+      state.core.abort_current(Fault::DeadlineExceeded);
+      return true;
      }
+     let mut fallback_written=offset;
+     if ready==DIRECT_READ_READABLE{
+      let ticket=to_direct_read_ticket(slot.await_ticket);
+      self.arm_direct_read_ticket(ticket);
+      match slot.direct.try_write_or_arm(
+       self.id,
+       bytes.as_slice(),
+       offset,
+       max_bytes,
+       slot.deadline,
+       ticket,
+       ||Arc::new(ActorDirectReadHook(self.this.clone())),
+      ){
+       cel_net::sockets::DirectWriteArm::Complete(written)=>{
+        self.clear_direct_read_ticket();
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::U64(written))))){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectWriteArm::Armed{written}=>{
+        state.direct_tcp_read=Some(DirectTcpReadWait{
+         kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{bytes,offset:written,max_bytes})),
+         ..slot
+        });
+        return false;
+       }
+       cel_net::sockets::DirectWriteArm::More{written}=>{
+        self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
+        state.direct_tcp_read=Some(DirectTcpReadWait{
+         kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{bytes,offset:written,max_bytes})),
+         ..slot
+        });
+        return false;
+       }
+       cel_net::sockets::DirectWriteArm::Fallback{written}=>{
+        self.clear_direct_read_ticket();
+        fallback_written=written;
+       }
+      }
+     }
+     if fallback_written>0{
+      let partial=slot.direct.make_partial_write(bytes.as_slice()[fallback_written..].to_vec(),bytes.len());
+      state.core.set_partial_write(partial);
+     }
+     let request=AwaitRequest{
+      ticket:slot.await_ticket,
+      callee:celc_async_mir::builtins::TCP_WRITE.to_owned(),
+      arguments:vec![Value::U64(slot.handle),Value::Bytes(bytes)],
+      result_shape:Some(tcp_write_result_shape()),
+     };
+     if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
+      state.core.abort_current(fault);
+     }
+     return false;
     }
    }
-   let request=AwaitRequest{
-    ticket:slot.await_ticket,
-    callee:celc_async_mir::builtins::TCP_READ.to_owned(),
-    arguments:vec![Value::U64(slot.handle),Value::U64(slot.limit as u64)],
-    result_shape:Some(tcp_read_result_shape()),
-   };
-   if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
-    state.core.abort_current(fault);
-   }
-   return false;
   }
   if let Some(wait)=state.direct_receive.as_ref(){
    let timer_event=wait.timer.and_then(|t|self.env.waits.take_ready(t)).map(|d|d.event);
@@ -3303,9 +3688,9 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
      await_ticket:ticket,
      handle,
-     limit,
      deadline:Some(deadline),
      direct,
+     kind:DirectTcpReadKind::Raw{limit},
     });
     Ok(crate::owned_async::TcpReadInlineOutcome::Armed)
    }

@@ -389,12 +389,15 @@ struct DirectIdlePoll{
 }
 impl DirectIdlePoll{
  #[inline]
- fn wake_ready_handles(&self,handles:&[std::mem::MaybeUninit<u64>],n:usize)->bool{
+ fn wake_ready_events(&self,events:&[std::mem::MaybeUninit<sockets::DirectPollEvent>],n:usize)->bool{
   let mut woken=false;
-  for slot in &handles[..n]{
-   let h=unsafe{slot.assume_init()};
-   if let Some(direct)=self.poll_table.get(h){
-    if direct.wake_direct_reader(true,false){
+  for slot in &events[..n]{
+   let ev=unsafe{slot.assume_init()};
+   if let Some(direct)=self.poll_table.get(ev.handle){
+    if ev.readable&&direct.wake_direct_reader(true,false){
+     woken=true;
+    }
+    if ev.writable&&direct.wake_direct_writer(true,false){
      woken=true;
     }
    }
@@ -404,22 +407,22 @@ impl DirectIdlePoll{
 }
 impl cel_scheduler::IdlePollHook for DirectIdlePoll{
  fn poll_home_nonblocking(&self,worker_index:usize)->bool{
-  let mut handles=[std::mem::MaybeUninit::<u64>::uninit();256];
-  let n=self.direct_poller.poll_home_nonblocking_uninit(worker_index,&mut handles);
+  let mut events=[std::mem::MaybeUninit::<sockets::DirectPollEvent>::uninit();256];
+  let n=self.direct_poller.poll_home_nonblocking_events_uninit(worker_index,&mut events);
   if n==0{return false;}
-  self.wake_ready_handles(&handles,n)
+  self.wake_ready_events(&events,n)
  }
  fn poll_nonblocking(&self,worker_index:usize)->bool{
-  let mut handles=[std::mem::MaybeUninit::<u64>::uninit();256];
-  let n=self.direct_poller.poll_nonblocking_uninit(worker_index,&mut handles);
+  let mut events=[std::mem::MaybeUninit::<sockets::DirectPollEvent>::uninit();256];
+  let n=self.direct_poller.poll_nonblocking_events_uninit(worker_index,&mut events);
   if n==0{return false;}
-  self.wake_ready_handles(&handles,n)
+  self.wake_ready_events(&events,n)
  }
  fn poll_blocking(&self,worker_index:usize,timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<bool>{
-  let mut handles=[std::mem::MaybeUninit::<u64>::uninit();256];
-  let n=self.direct_poller.poll_blocking_uninit(worker_index,&mut handles,timeout_ms,should_park)?;
+  let mut events=[std::mem::MaybeUninit::<sockets::DirectPollEvent>::uninit();256];
+  let n=self.direct_poller.poll_blocking_events_uninit(worker_index,&mut events,timeout_ms,should_park)?;
   if n==0{return Some(false);}
-  Some(self.wake_ready_handles(&handles,n))
+  Some(self.wake_ready_events(&events,n))
  }
  fn wake(&self){
   self.direct_poller.wake();
@@ -828,7 +831,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    expired_direct.clear();
    direct_poller.drain_expired_deadlines(shard_idx, now, &mut expired_direct);
    for &handle in &expired_direct{
-    if let Some(direct)=sockets.direct_tcp(handle){direct.expire_direct_reader(now);}
+    if let Some(direct)=sockets.direct_tcp(handle){direct.expire_direct_io(now);}
    }
    if !owners.scoped.is_empty(){
     let retired=owners.scoped.iter().copied().filter(|&handle|{

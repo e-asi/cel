@@ -1797,6 +1797,7 @@ impl Actor{
  }
  pub fn take_request(&mut self)->Option<AwaitRequest>{self.current.as_mut()?.frame.take_request()}
  pub(crate) fn take_partial_write(&mut self)->Option<cel_net::sockets::PartialWrite>{self.current.as_mut()?.frame.take_partial_write()}
+ pub(crate) fn set_partial_write(&mut self,partial:cel_net::sockets::PartialWrite){if let Some(active)=self.current.as_mut(){active.frame.set_partial_write(partial);}}
  pub fn resume(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),owned_async::Error>{
   let active=self.current.as_mut().ok_or(owned_async::Error::NotWaiting)?;
   let result=active.frame.resume(ticket,reply);

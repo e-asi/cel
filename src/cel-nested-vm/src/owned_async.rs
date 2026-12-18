@@ -1272,6 +1272,9 @@ impl Frame{
  pub(crate) fn take_partial_write(&mut self)->Option<cel_net::sockets::PartialWrite>{
   self.pending_partial_write.take()
  }
+ pub(crate) fn set_partial_write(&mut self,partial:cel_net::sockets::PartialWrite){
+  self.pending_partial_write=Some(partial);
+ }
  fn clear(&mut self){
   self.native_fiber=None;
   self.local_loop=None;
