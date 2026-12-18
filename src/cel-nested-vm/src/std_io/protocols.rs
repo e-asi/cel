@@ -991,10 +991,14 @@ impl ProtocolHub {
                 }),
             _ => (None, None),
         };
-        let port_policy = port::PortPolicy {
-            allowed_ports: shared.config.allowed_ports.clone(),
-            max_ports: shared.config.max_ports,
-            active_ports: self.active_ports.clone(),
+        let port_policy = if module == "port" {
+            Some(port::PortPolicy {
+                allowed_ports: shared.config.allowed_ports.clone(),
+                max_ports: shared.config.max_ports,
+                active_ports: self.active_ports.clone(),
+            })
+        } else {
+            None
         };
         let hub = Arc::clone(self);
         let mut shutdown_rx = self.shutdown.subscribe();
@@ -1019,25 +1023,19 @@ impl ProtocolHub {
             let hub_shutdown = async {
                 let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
             };
-            let timer = async {
-                if unbounded_accept {
-                    std::future::pending::<()>().await;
-                } else {
-                    let now = Instant::now();
-                    if deadline > now {
-                        let wait = deadline
-                            .saturating_duration_since(now)
-                            .min(Duration::from_secs(86400 * 365));
-                        tokio::time::sleep(wait).await;
-                    }
-                }
-            };
-            let effect_cancelled = async {
-                let mut interval = tokio::time::interval(Duration::from_millis(50));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                interval.tick().await; // first tick is immediate; skip it
+            let timer_or_cancelled = async {
+                let cancel_poll = Duration::from_millis(50);
                 loop {
-                    interval.tick().await;
+                    let now = Instant::now();
+                    if !unbounded_accept && now >= deadline {
+                        break;
+                    }
+                    let step = if unbounded_accept {
+                        cancel_poll
+                    } else {
+                        deadline.saturating_duration_since(now).min(cancel_poll)
+                    };
+                    tokio::time::sleep(step).await;
                     if !live(&shared, &job.effect) {
                         break;
                     }
@@ -1046,7 +1044,7 @@ impl ProtocolHub {
             let operation = async {
                 match module {
                     "udp" => udp::run(&mut cx, &op, args).await,
-                    "port" => port::run(&mut cx, &port_policy, &op, args).await,
+                    "port" => port::run(&mut cx, port_policy.as_ref().unwrap(), &op, args).await,
                     "ws" => ws::run(&mut cx, &op, args).await,
                     "http2" => http2::run(&mut cx, &op, args).await,
                     _ => http3::run(&mut cx, &op, args).await,
@@ -1057,8 +1055,7 @@ impl ProtocolHub {
                 biased;
                 _ = hub_shutdown => Outcome::CancelledOrTimedOut,
                 _ = handle_closed => Outcome::HandleClosed,
-                _ = timer => Outcome::CancelledOrTimedOut,
-                _ = effect_cancelled => Outcome::CancelledOrTimedOut,
+                _ = timer_or_cancelled => Outcome::CancelledOrTimedOut,
                 result = operation => Outcome::Done(result),
             };
 

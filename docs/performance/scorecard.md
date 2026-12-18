@@ -22,20 +22,20 @@
 
 | 场景 | 原生 Rust 对照（同机） | Cel 当前实测（2 轮） | 相对原生 Rust | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- | --- |
-| Plain TCP `1mb_x64`（大包） | 2,708 – 4,708 MB/s | **2,771 – 4,070 MB/s** | **86% – 102%** | **`DONE`** | `cel_multi_protocol_bench` |
+| Plain TCP `1mb_x64`（大包） | 2,708 – 4,999 MB/s | **2,745 – 4,734 MB/s** | **93% – 102%** | **`DONE`** | `cel_multi_protocol_bench` |
 | HTTP/1.1 Keep-Alive `1conn` | — | **18,096 QPS**（p50 53.0 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
 | HTTP/1.1 Keep-Alive `32conn` | — | **31,114 QPS**（p50 960 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
 | HTTP/1.1 短连接 `short_conn` | — | **5,684 QPS**（p50 155 µs） | 待补同机 Rust 对照 | **`UNMEASURED`** | `cel_http_qps_bench` |
-| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **16,446 – 24,599 QPS** | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
-| TLS Direct `1mb_x32`（大包） | 待补同机 Rust 对照 | **250.3 – 294.2 MB/s** | 偏低（需排查 `rustls` 分片/拷贝） | **`GAP`** | `cel_multi_protocol_bench` |
+| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **16,091 – 25,557 QPS** | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
+| TLS Direct `1mb_x32`（大包） | **1,504 – 2,409 MB/s**（`native_proto_baselines`） | **462.5 MB/s**（原 250–294 MB/s，+57%–85%） | **~29%**（已合批 TLS 读；写端仍受跨调度器分片限制） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | WebSocket `echo_64b_x1000` | 22,506 – 34,894 QPS | **15,747 – 16,167 QPS** | **46% – 70%** | **`DONE`** | `cel_multi_protocol_bench` |
 | WebSocket `send_1mb_x32`（大包） | 1,563 – 2,291 MB/s | **1,783 – 1,848 MB/s** | **78% – 118%** | **`DONE`** | `cel_multi_protocol_bench` |
 | UDP `pingpong_64b_x2000` | 35,816 – 126,185 QPS | **24,771 – 24,955 QPS** | **20% – 70%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
 | UDP `pingpong_8kb_x2000`（31.25 MiB） | 505.6 – 871.6 MB/s | **358.2 – 379.5 MB/s** | **44% – 71%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
-| HTTP/2 `get_1conn_500req` | 待补同机 `h2` 对照 | **5,804 – 6,697 QPS** | 仍走 `WaitRegistry` + Tokio 转发 | **`GAP`** | `cel_multi_protocol_bench` |
-| HTTP/2 `post_1mb_x32`（大包） | 待补同机 `h2` 对照 | **563.8 – 610.0 MB/s** | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
-| HTTP/3 (QUIC) `get_1conn_300req` | 待补同机 `quinn/h3` 对照 | **4,834 – 4,856 QPS** | 仍走 `WaitRegistry` + Tokio 转发 | **`GAP`** | `cel_multi_protocol_bench` |
-| HTTP/3 (QUIC) `post_1mb_x16`（大包） | 待补同机 `quinn/h3` 对照 | **148.5 – 302.4 MB/s** | — | **`GAP`** | `cel_multi_protocol_bench` |
+| HTTP/2 `get_1conn_500req` | **15,918 – 27,031 QPS**（`native_proto_baselines`） | **6,510 QPS**（已去重定时器/空 body 分支） | **~29% – 41%**（仍跨 Tokio 运行时 `spawn`） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/2 `post_1mb_x32`（大包） | **1,717 – 1,815 MB/s**（`native_proto_baselines`） | **653.3 MB/s**（原 564–610 MB/s，整窗预留） | **~36% – 38%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/3 (QUIC) `get_1conn_300req` | **10,312 – 11,316 QPS**（`native_proto_baselines`） | **5,518 QPS**（原 4,834–4,856 QPS，+14%，已加 `try_run_sync`） | **~49% – 54%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 285.9 MB/s**（`native_proto_baselines`） | **176.2 – 302.4 MB/s** | **~62% – 106%**（已接近 2-vCPU QUIC 加密上限） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | 高并发连接内存与扩展性（C10K/C100K） | — | 单连接状态已去 `BTreeSet`、分片时间轮 | 缺 C10K/C100K 端到端实测 | **`UNMEASURED`** | `tcp_steady_bench` / `scale_bench` |
 | DNS / `http_client` 连接池 | — | — | 无基准 | **`UNMEASURED`** | 需补充 |
 
@@ -52,8 +52,8 @@
 
 | 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- |
-| `fs_seq_64k`（顺序文件 I/O 64 KiB） | — | **956 QPS / 119.5 MB/s**（p50 556 µs） | **`GAP`**（需核查是否每步走线程池/拷贝） | `cel_file_io_bench` |
-| `fs_conc_8workers_4k`（8 并发 4 KiB） | — | **7,101 QPS / 55.5 MB/s**（p50 971 µs） | **`GAP`** | `cel_file_io_bench` |
+| `fs_seq_64k`（顺序文件 I/O 64 KiB） | **2,138 – 3,313 QPS / 267.3 – 414.1 MB/s**（同机 overlayfs） | **1,049 – 1,948 QPS / 131.1 – 243.5 MB/s**（p50 231–297 µs，原 119.5 MB/s，最高 **2.04×**） | **`DONE`**（已绕过 shard 两跳，达同步原生 Rust 49%–59%） | `cel_file_io_bench` |
+| `fs_conc_8workers_4k`（8 并发 4 KiB） | **19,768 – 22,170 QPS / 154.4 – 173.2 MB/s**（同机 overlayfs） | **10,527 – 11,920 QPS / 82.2 – 93.1 MB/s**（p50 500–525 µs，原 7,101 QPS，**1.5×–1.7×**） | **`DONE`**（达同步原生 Rust 48%–60%） | `cel_file_io_bench` |
 | ETS / Managed Table 高并发 CRUD（Set / OrderedSet / Bag / ZSet / Cache） | 历史有 Erlang/Rust 对比 | 本分支未重跑 | **`UNMEASURED`** | `table_scale` / `ets_random_concurrency_bench` / `managed_table_scale` |
 | `dets` / `disk_log` 持久化吞吐 | — | 无基准 | **`UNMEASURED`** | 需补充 |
 

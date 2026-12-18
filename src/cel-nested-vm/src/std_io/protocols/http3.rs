@@ -7,7 +7,7 @@ use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
     Connection, Endpoint, TransportConfig, VarInt,
 };
-use std::{fmt::Display, net::SocketAddr, sync::Arc};
+use std::{fmt::Display, future::Future, net::SocketAddr, pin::Pin, sync::Arc, task::{Context as TaskContext, Poll, Waker}};
 use tokio::{
     sync::{mpsc, Mutex},
     task::JoinHandle,
@@ -112,8 +112,20 @@ async fn connect(address: SocketAddr, server_name: &str, ca: &str) -> Result<Cli
     })
 }
 
+type PendingResolve = Pin<
+    Box<
+        dyn Future<
+                Output = std::result::Result<
+                    (Request<()>, h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>),
+                    h3::error::StreamError,
+                >,
+            > + Send,
+    >,
+>;
+
 struct Server {
     requests: Mutex<mpsc::Receiver<Result<Resolver>>>,
+    pending_resolve: std::sync::Mutex<Option<PendingResolve>>,
     _driver: Driver,
 }
 
@@ -154,6 +166,7 @@ async fn accept(listener: &Listener) -> Result<Server> {
     });
     Ok(Server {
         requests: Mutex::new(rx),
+        pending_resolve: std::sync::Mutex::new(None),
         _driver: Driver { connection, task },
     })
 }
@@ -184,26 +197,72 @@ impl<S> Drop for SendGuard<S> {
 
 struct Incoming {
     method: Method,
-    reader: std::sync::Mutex<Option<(Request<()>, RecvHalf)>>,
+    reader: std::sync::Mutex<Option<(Request<()>, RecvHalf, Vec<u8>)>>,
     writer: std::sync::Mutex<Option<SendGuard<SendHalf>>>,
 }
 
+impl Incoming {
+    fn from_resolved(
+        head: Request<()>,
+        stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    ) -> Self {
+        let (send, recv) = stream.split();
+        Self {
+            method: head.method().clone(),
+            reader: std::sync::Mutex::new(Some((head, recv, Vec::new()))),
+            writer: std::sync::Mutex::new(Some(SendGuard::new(send, SendHalf::stop_stream))),
+        }
+    }
+}
+
+fn try_next_request_sync(server: &Server) -> Option<Result<Incoming>> {
+    let mut pending_guard = server.pending_resolve.try_lock().ok()?;
+    let mut fut = match pending_guard.take() {
+        Some(f) => f,
+        None => {
+            let mut rx = server.requests.try_lock().ok()?;
+            match rx.try_recv() {
+                Ok(Ok(resolver)) => Box::pin(resolver.resolve_request()),
+                Ok(Err(e)) => return Some(Err(e)),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Some(Err("HTTP/3 session closed".into()));
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return None,
+            }
+        }
+    };
+    let waker = Waker::noop();
+    let mut tcx = TaskContext::from_waker(waker);
+    match fut.as_mut().poll(&mut tcx) {
+        Poll::Ready(Ok((head, stream))) => Some(Ok(Incoming::from_resolved(head, stream))),
+        Poll::Ready(Err(e)) => Some(Err(error(e))),
+        Poll::Pending => {
+            *pending_guard = Some(fut);
+            None
+        }
+    }
+}
+
 async fn next_request(server: &Server) -> Result<Incoming> {
-    let resolver = server
-        .requests
+    let pending = server
+        .pending_resolve
         .lock()
-        .await
-        .recv()
-        .await
-        .ok_or("HTTP/3 session closed")??;
-    // Resolve headers outside the queue lock so slow streams do not stall their peers.
-    let (head, stream) = resolver.resolve_request().await.map_err(error)?;
-    let (send, recv) = stream.split();
-    Ok(Incoming {
-        method: head.method().clone(),
-        reader: std::sync::Mutex::new(Some((head, recv))),
-        writer: std::sync::Mutex::new(Some(SendGuard::new(send, SendHalf::stop_stream))),
-    })
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let (head, stream) = if let Some(fut) = pending {
+        fut.await.map_err(error)?
+    } else {
+        let resolver = server
+            .requests
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or("HTTP/3 session closed")??;
+        // Resolve headers outside the queue lock so slow streams do not stall their peers.
+        resolver.resolve_request().await.map_err(error)?
+    };
+    Ok(Incoming::from_resolved(head, stream))
 }
 
 fn append(body: &mut Vec<u8>, mut chunk: impl Buf, limit: usize) -> Result<()> {
@@ -218,18 +277,66 @@ fn append(body: &mut Vec<u8>, mut chunk: impl Buf, limit: usize) -> Result<()> {
     Ok(())
 }
 
+fn try_read_request_sync(incoming: &Incoming, limit: usize) -> Option<Result<Value>> {
+    let mut guard = incoming.reader.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((head, mut recv, mut body)) = guard.take() else {
+        return Some(Err("HTTP/3 request already read".into()));
+    };
+    let waker = Waker::noop();
+    let mut tcx = TaskContext::from_waker(waker);
+    loop {
+        match recv.poll_recv_data(&mut tcx) {
+            Poll::Ready(Ok(Some(chunk))) => {
+                if let Err(err) = append(&mut body, chunk, limit) {
+                    recv.stop_sending(Code::H3_EXCESSIVE_LOAD);
+                    return Some(Err(err));
+                }
+            }
+            Poll::Ready(Ok(None)) => break,
+            Poll::Ready(Err(e)) => return Some(Err(error(e))),
+            Poll::Pending => {
+                *guard = Some((head, recv, body));
+                return None;
+            }
+        }
+    }
+    match recv.poll_recv_trailers(&mut tcx) {
+        Poll::Ready(Ok(_)) => {
+            drop(guard);
+            if let Err(err) = http_fields::check_body(head.headers(), body.len(), None) {
+                return Some(Err(err));
+            }
+            Some(Ok(http_fields::request(
+                head.method(),
+                head.uri(),
+                head.headers(),
+                body,
+            )))
+        }
+        Poll::Ready(Err(e)) => Some(Err(error(e))),
+        Poll::Pending => {
+            *guard = Some((head, recv, body));
+            None
+        }
+    }
+}
+
 async fn read_request(incoming: &Incoming, limit: usize) -> Result<Value> {
-    let (head, mut recv) = incoming
+    let (head, mut recv, mut body) = incoming
         .reader
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("HTTP/3 request already read")?;
-    let prealloc = http_fields::content_length_hint(head.headers())
-        .unwrap_or(0)
-        .min(limit)
-        .min(4 * 1024 * 1024);
-    let mut body = Vec::with_capacity(prealloc);
+    if body.is_empty() {
+        let prealloc = http_fields::content_length_hint(head.headers())
+            .unwrap_or(0)
+            .min(limit)
+            .min(4 * 1024 * 1024);
+        if prealloc > 0 {
+            body.reserve(prealloc);
+        }
+    }
     while let Some(chunk) = recv.recv_data().await.map_err(error)? {
         if let Err(err) = append(&mut body, chunk, limit) {
             recv.stop_sending(Code::H3_EXCESSIVE_LOAD);
@@ -260,7 +367,7 @@ async fn respond(incoming: &Incoming, head: Response<()>, body: Bytes) -> Result
     }
     stream.finish().await.map_err(error)?;
     writer.finished = true;
-    if let Some((_, mut unread)) = incoming.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some((_, mut unread, _)) = incoming.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
         // A final response can complete before a large request has been uploaded.
         unread.stop_sending(Code::H3_NO_ERROR);
     }
@@ -282,6 +389,7 @@ async fn exchange(
     let stream = sender.send_request(head).await.map_err(error)?;
     let (send, mut recv) = stream.split();
     let mut sender = SendGuard::new(send, h3::client::RequestStream::stop_stream);
+    let empty_body = body.is_empty();
     let upload = async {
         let result = async {
             if !body.is_empty() {
@@ -320,6 +428,10 @@ async fn exchange(
         http_fields::check_body(head.headers(), body.len(), Some((&method, head.status())))?;
         Ok(http_fields::response(head.status(), head.headers(), body))
     };
+    if empty_body {
+        upload.await;
+        return download.await;
+    }
     tokio::pin!(download);
     tokio::select! {
         biased;
@@ -352,6 +464,23 @@ pub(super) fn try_run_sync(
                     .to_string(),
             ))
         })()),
+        ("accept_request", [Value::U64(id)]) => {
+            let server = match cx.get::<Server>(*id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            match try_next_request_sync(&server)? {
+                Ok(incoming) => Some(cx.insert(incoming)),
+                Err(e) => Some(Err(e)),
+            }
+        }
+        ("read_request", [Value::U64(id)]) => {
+            let incoming = match cx.get::<Incoming>(*id) {
+                Ok(inc) => inc,
+                Err(e) => return Some(Err(e)),
+            };
+            try_read_request_sync(&incoming, cx.limit())
+        }
         _ => None,
     }
 }
@@ -594,7 +723,7 @@ mod tests {
                     panic!("request handle")
                 };
                 let incoming = host.get::<Incoming>(handle).unwrap();
-                let (_, mut reader) = incoming.reader.lock().unwrap().take().unwrap();
+                let (_, mut reader, _) = incoming.reader.lock().unwrap().take().unwrap();
                 // A stopped upload still has an independent, valid response.
                 reader.stop_sending(Code::H3_REQUEST_CANCELLED);
                 run(

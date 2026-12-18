@@ -1706,12 +1706,25 @@ impl DirectTcp{
   }
   let read_cap=limit.min(65536);
   let handle=self.handle.load(Ordering::Acquire);
+  let is_tls=state.stream.as_ref().is_some_and(DirectStream::is_tls);
   loop{
    let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
    let res:io::Result<R>=DIRECT_READ_SCRATCH.with(|cell|{
     let mut scratch=cell.borrow_mut();
-    let n=state.stream.as_mut().unwrap().read(&mut scratch[..read_cap])?;
-    Ok(consume.take().unwrap()(&scratch[..n]))
+    let stream=state.stream.as_mut().unwrap();
+    let mut filled=stream.read(&mut scratch[..read_cap])?;
+    if is_tls&&filled>0&&filled<read_cap{
+     while filled<read_cap{
+      match stream.read(&mut scratch[filled..read_cap]){
+       Ok(0)=>break,
+       Ok(n)=>filled+=n,
+       Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+       Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
+       Err(_)=>break,
+      }
+     }
+    }
+    Ok(consume.take().unwrap()(&scratch[..filled]))
    });
    match res{
     Ok(out)=>return DirectReadArmWith::Immediate(out),

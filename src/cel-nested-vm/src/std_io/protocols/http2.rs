@@ -15,7 +15,6 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const MAX_STREAMS: u32 = 4096;
 const HEAD_LIMIT: u32 = 256 * 1024;
 const MAX_FRAME_SIZE: u32 = 64 * 1024;
-const MAX_FRAME: usize = MAX_FRAME_SIZE as usize;
 const INITIAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 const SEND_BUFFER: usize = 2 * 1024 * 1024;
@@ -215,6 +214,9 @@ impl Client {
             http_fields::check_body(&head.headers, body.len(), Some((&method, head.status)))?;
             Ok((head, body))
         };
+        if body.is_empty() {
+            return receive.await;
+        }
         tokio::pin!(receive);
         // A final response is authoritative even when the peer closes the upload
         // window or sends RST_STREAM(NO_ERROR) before the request body finishes.
@@ -228,7 +230,7 @@ impl Client {
 
 async fn send_body(mut stream: SendStream<Bytes>, mut body: Bytes) -> Result<(), String> {
     while !body.is_empty() {
-        stream.reserve_capacity(MAX_FRAME.min(body.len()));
+        stream.reserve_capacity(body.len());
         let available = poll_fn(|cx| stream.poll_capacity(cx))
             .await
             .ok_or("HTTP/2 stream closed during write")?
@@ -247,12 +249,19 @@ async fn receive_body(
     limit: usize,
     content_length: Option<usize>,
 ) -> Result<Vec<u8>, String> {
+    if stream.is_end_stream() {
+        return Ok(Vec::new());
+    }
     let prealloc = content_length.unwrap_or(0).min(limit).min(4 * 1024 * 1024);
     let mut data = Vec::with_capacity(prealloc);
     while let Some(chunk) = stream.data().await {
         let chunk = chunk.map_err(error)?;
         if chunk.len() > limit - data.len() {
             return Err("HTTP/2 received body exceeds the byte limit".into());
+        }
+        if data.is_empty() && content_length.is_none() && !stream.is_end_stream() {
+            let grow = (chunk.len() * 4).max(64 * 1024).min(limit).min(1024 * 1024);
+            data.reserve(grow);
         }
         data.extend_from_slice(&chunk);
         stream
@@ -465,7 +474,8 @@ pub(super) fn try_run_sync(
             if let Err(e) = http_fields::check_body(&headers, body.len(), Some((&incoming.method, status))) {
                 return Some(Err(e));
             }
-            let result = incoming.try_respond_sync(status, headers, Bytes::from_owner(body.clone()))?;
+            let payload = if body.is_empty() { Bytes::new() } else { Bytes::from_owner(body.clone()) };
+            let result = incoming.try_respond_sync(status, headers, payload)?;
             if let Err(e) = cx.close(*id) {
                 return Some(Err(e));
             }
