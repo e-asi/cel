@@ -384,8 +384,14 @@ impl DirectPoller{
  }
  pub(crate) fn register(&self,stream:&TcpStream,handle:u64){
   use std::os::fd::AsRawFd;
-  let mut ev=libc::epoll_event{events:(libc::EPOLLIN|libc::EPOLLOUT|libc::EPOLLRDHUP|libc::EPOLLET) as u32,u64:handle};
+  let mut ev=libc::epoll_event{events:(libc::EPOLLIN|libc::EPOLLRDHUP|libc::EPOLLET) as u32,u64:handle};
   let _=unsafe{libc::epoll_ctl(self.shard_for(handle).epfd,libc::EPOLL_CTL_ADD,stream.as_raw_fd(),&mut ev)};
+ }
+ pub(crate) fn set_write_interest(&self,fd:std::os::fd::RawFd,handle:u64,enabled:bool){
+  let mut events=(libc::EPOLLIN|libc::EPOLLRDHUP|libc::EPOLLET) as u32;
+  if enabled{events|=libc::EPOLLOUT as u32;}
+  let mut ev=libc::epoll_event{events,u64:handle};
+  let _=unsafe{libc::epoll_ctl(self.shard_for(handle).epfd,libc::EPOLL_CTL_MOD,fd,&mut ev)};
  }
  pub(crate) fn deregister(&self,stream:&TcpStream,handle:u64){
   use std::os::fd::AsRawFd;
@@ -706,6 +712,8 @@ pub struct DirectTcp{
  armed_state:AtomicU8,
  /// Go `pollDesc` 3-state write machine: `READ_IDLE` (0), `READ_READY` (1), `READ_ARMED` (2).
  write_armed_state:AtomicU8,
+ /// Whether `EPOLLOUT` is currently registered on `DirectPoller` (armed on-demand on write `EAGAIN`).
+ epollout_armed:AtomicBool,
  /// Mirror of `DirectTcpState` flags & `buffer.is_empty()` for lock-free fast-path checks.
  flags:AtomicU8,
  /// Go `fdMutex` refcount + `IO_CLOSED_BIT` preventing fd close while lock-free I/O runs.
@@ -761,6 +769,7 @@ impl DirectTcp{
    closed:AtomicBool::new(false),
    armed_state:AtomicU8::new(READ_IDLE),
    write_armed_state:AtomicU8::new(READ_IDLE),
+   epollout_armed:AtomicBool::new(false),
    flags:AtomicU8::new(0),
    io_refs:AtomicU64::new(0),
    raw_fd:AtomicI32::new(raw_fd),
@@ -957,6 +966,13 @@ impl DirectTcp{
   let handle=self.handle.load(Ordering::Acquire);
   if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
    if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+  }
+  #[cfg(target_os="linux")]
+  if self.epollout_armed.load(Ordering::Relaxed)&&self.epollout_armed.swap(false,Ordering::AcqRel){
+   if let Some(fd)=self.acquire_io_ref(){
+    if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
+    self.release_io_ref();
+   }
   }
  }
  /// Lock-free wakeup of an armed direct writer on `EPOLLOUT` (or fallback/close).
@@ -1213,6 +1229,9 @@ impl DirectTcp{
      offset+=n as usize;
      calls+=1;
      if offset==bytes.len(){
+      if self.epollout_armed.load(Ordering::Relaxed)&&self.epollout_armed.swap(false,Ordering::AcqRel){
+       if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
+      }
       self.release_io_ref();
       return DirectWriteArm::Complete(bytes.len() as u64);
      }
@@ -1232,8 +1251,13 @@ impl DirectTcp{
       match self.write_armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::SeqCst){
        Ok(_)=>{
         if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
+        // Arm EPOLLOUT on-demand on first EAGAIN so normal read-heavy / keep-alive sockets
+        // never suffer spurious EPOLLOUT wakeups from peer TCP ACKs.
+        if !self.epollout_armed.load(Ordering::Relaxed)&&!self.epollout_armed.swap(true,Ordering::AcqRel){
+         if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,true);}
+        }
         // Dekker edge-triggered double-check: if kernel buffer drained between EAGAIN
-        // and READ_ARMED, retry send once so we can never miss an EPOLLOUT edge.
+        // and READ_ARMED/EPOLLOUT, retry send once so we can never miss an EPOLLOUT edge.
         let retry=unsafe{libc::send(fd,bytes[offset..turn_limit].as_ptr() as *const libc::c_void,turn_limit-offset,libc::MSG_DONTWAIT|libc::MSG_NOSIGNAL)};
         if retry>0{
          if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
@@ -1242,6 +1266,9 @@ impl DirectTcp{
          offset+=retry as usize;
          calls+=1;
          if offset==bytes.len(){
+          if self.epollout_armed.load(Ordering::Relaxed)&&self.epollout_armed.swap(false,Ordering::AcqRel){
+           if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
+          }
           self.release_io_ref();
           return DirectWriteArm::Complete(bytes.len() as u64);
          }
