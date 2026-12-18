@@ -683,7 +683,7 @@ fn get_session(cx: &Context, id: u64) -> Result<Arc<Session>, String> {
 
 #[cfg(not(target_os = "linux"))]
 fn get_session(cx: &Context, id: u64) -> Result<std::sync::Arc<Session>, String> {
-    get_session(cx, id)
+    cx.get::<Session>(id)
 }
 
 pub(super) fn try_run_sync(

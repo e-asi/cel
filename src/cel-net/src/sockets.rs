@@ -1517,7 +1517,7 @@ impl DirectTcp{
   }
   #[cfg(not(target_os="linux"))]
   {
-   let _=(deadline,ticket,make_hook);
+   let _=(actor_id,bytes,ticket,make_hook,on_before_arm);
    DirectWriteArm::Fallback{written:offset}
   }
  }
