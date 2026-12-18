@@ -962,12 +962,36 @@ struct DirectTcpAcceptWait{
  listener:Arc<cel_net::sockets::DirectListener>,
  observes_shutdown:bool,
 }
+#[cfg(target_os="linux")]
+struct DirectUdpRecvWait{
+ udp:Arc<cel_net::sockets::DirectUdp>,
+ limit:usize,
+ requested:u64,
+}
+#[cfg(target_os="linux")]
+fn udp_recv_result_shape()->&'static ValueShape{
+ static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
+ SHAPE.get_or_init(||ValueShape::Result(
+  Box::new(ValueShape::tuple([ValueShape::HeapText,ValueShape::U64,ValueShape::Binary])),
+  Box::new(ValueShape::HeapText),
+ ))
+}
+#[cfg(target_os="linux")]
+fn udp_send_result_shape()->&'static ValueShape{
+ static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
+ SHAPE.get_or_init(||ValueShape::Result(
+  Box::new(ValueShape::U64),
+  Box::new(ValueShape::HeapText),
+ ))
+}
 enum DirectTcpReadKind{
  Raw{direct:Arc<cel_net::sockets::DirectTcp>,limit:usize},
  Mode(Box<DirectTcpModeWait>),
  Write(Box<DirectTcpWriteWait>),
  Connect(Arc<cel_net::sockets::DirectTcp>),
  Accept(Box<DirectTcpAcceptWait>),
+ #[cfg(target_os="linux")]
+ UdpRecv(Box<DirectUdpRecvWait>),
 }
 struct DirectTcpReadWait{
  await_ticket:AwaitTicket,
@@ -1648,6 +1672,10 @@ impl ScheduledActor{
     }
     DirectTcpReadKind::Accept(accept_wait)=>{
      accept_wait.listener.cancel_direct_acceptor();
+    }
+    #[cfg(target_os="linux")]
+    DirectTcpReadKind::UdpRecv(udp_wait)=>{
+     udp_wait.udp.cancel_direct_reader();
     }
    }
   }
@@ -2740,6 +2768,125 @@ impl ScheduledActor{
     }
    }
   }
+  #[cfg(target_os="linux")]
+  if standard_io&&request.callee=="std::udp::send"{
+   if let Some(io)=self.env.io.as_ref(){
+    if !io.is_closed(){
+     if let Some(d)=state.core.current_deadline(){
+      if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+     }
+     if let ([Value::U64(handle),Value::Text(ip),Value::U64(port),Value::Bytes(data)],Some(shape))=(request.arguments.as_slice(),request.result_shape.as_deref()){
+      if shape==udp_send_result_shape()&&data.len()<=io.max_bytes(){
+       if let Some(udp)=io.lookup_direct_udp(*handle){
+        let target=match (ip.parse::<std::net::IpAddr>(),u16::try_from(*port)){
+         (Ok(addr),Ok(p))=>Ok(std::net::SocketAddr::new(addr,p)),
+         (Err(_),_)=>Err("expected numeric IP address".to_string()),
+         (_,Err(_))=>Err("port outside 0..65535".to_string()),
+        };
+        match target{
+         Err(msg)=>{
+          self.mark_used_io();
+          return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text(msg))))).map_err(|e|crate::async_actor::fault(&e));
+         }
+         Ok(addr)=>{
+          match udp.try_send_to(data,addr){
+           Ok(n)=>{
+            self.mark_used_io();
+            return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(n as u64))))).map_err(|e|crate::async_actor::fault(&e));
+           }
+           Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{}
+           Err(e)=>{
+            self.mark_used_io();
+            return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text(e.to_string()))))).map_err(|e|crate::async_actor::fault(&e));
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  #[cfg(target_os="linux")]
+  if standard_io&&request.callee=="std::udp::recv"{
+   if let Some(io)=self.env.io.as_ref(){
+    if !io.is_closed(){
+     if let Some(d)=state.core.current_deadline(){
+      if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+     }
+     if let ([Value::U64(handle),Value::U64(requested)],Some(shape))=(request.arguments.as_slice(),request.result_shape.as_deref()){
+      if shape==udp_recv_result_shape(){
+       let cap=io.max_bytes().min(65535);
+       let limit_res=if *requested==0{
+        Ok(cap)
+       }else{
+        usize::try_from(*requested).ok().filter(|n|*n<=cap).ok_or_else(||"UDP receive limit exceeds byte budget".to_string())
+       };
+       if let Some(udp)=io.lookup_direct_udp(*handle){
+        match limit_res{
+         Err(msg)=>{
+          self.mark_used_io();
+          return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text(msg))))).map_err(|e|crate::async_actor::fault(&e));
+         }
+         Ok(limit)=>{
+          let read_ticket=to_direct_read_ticket(request.ticket);
+          let timeout_dur=self.env.timeout;
+          let outer_deadline=state.core.current_deadline();
+          let mut ticket_armed=false;
+          let mut armed_deadline:Option<Instant>=None;
+          match udp.try_recv_or_arm_with(
+           self.id,
+           limit,
+           read_ticket,
+           ||Arc::new(ActorDirectReadHook(self.this.clone())),
+           ||{
+            ticket_armed=true;
+            self.arm_direct_read_ticket(read_ticket);
+            let now=Instant::now();
+            let dl=now.checked_add(timeout_dur).map(|t|outer_deadline.map_or(t,|at|at.min(t))).or(outer_deadline);
+            armed_deadline=dl;
+            dl
+           },
+           celc_mir::sum_layout::SharedBytes::from_slice_pooled,
+          ){
+           cel_net::sockets::DirectUdpRecvArm::Immediate{from,bytes}=>{
+            if ticket_armed{self.clear_direct_read_ticket();}
+            self.mark_used_io();
+            let val=Value::Ok(Box::new(Value::Record(vec![
+             Value::Text(from.ip().to_string()),
+             Value::U64(from.port().into()),
+             Value::Bytes(bytes),
+            ])));
+            return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+           }
+           cel_net::sockets::DirectUdpRecvArm::Err(msg)=>{
+            if ticket_armed{self.clear_direct_read_ticket();}
+            self.mark_used_io();
+            return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text(msg))))).map_err(|e|crate::async_actor::fault(&e));
+           }
+           cel_net::sockets::DirectUdpRecvArm::Armed=>{
+            self.mark_used_io();
+            state.direct_tcp_read=Some(DirectTcpReadWait{
+             await_ticket:request.ticket,
+             handle:*handle,
+             deadline:armed_deadline,
+             kind:DirectTcpReadKind::UdpRecv(Box::new(DirectUdpRecvWait{udp,limit,requested:*requested})),
+            });
+            return Ok(());
+           }
+           cel_net::sockets::DirectUdpRecvArm::Fallback=>{
+            if ticket_armed{self.clear_direct_read_ticket();}
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
   if standard_io&&celc_async_mir::builtins::protocol_signature(&request.callee).is_some(){
    if let Some(io)=self.env.io.as_ref(){
     if let Some(d)=state.core.current_deadline(){
@@ -3174,6 +3321,79 @@ impl ScheduledActor{
       callee:callee.to_owned(),
       arguments:vec![Value::U64(slot.handle)],
       result_shape:Some(tcp_write_result_shape()),
+     };
+     if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
+      state.core.abort_current(fault);
+     }
+     return false;
+    }
+    #[cfg(target_os="linux")]
+    DirectTcpReadKind::UdpRecv(udp_wait)=>{
+     if ready==DIRECT_READ_TIMED_OUT{
+      state.core.abort_current(Fault::DeadlineExceeded);
+      return true;
+     }
+     let DirectUdpRecvWait{udp,limit,requested}=*udp_wait;
+     if ready==DIRECT_READ_READABLE{
+      let ticket=to_direct_read_ticket(slot.await_ticket);
+      let mut ticket_armed=false;
+      let slot_deadline=slot.deadline;
+      match udp.try_recv_or_arm_with(
+       self.id,
+       limit,
+       ticket,
+       ||Arc::new(ActorDirectReadHook(self.this.clone())),
+       ||{ticket_armed=true;self.arm_direct_read_ticket(ticket);slot_deadline},
+       celc_mir::sum_layout::SharedBytes::from_slice_pooled,
+      ){
+       cel_net::sockets::DirectUdpRecvArm::Immediate{from,bytes}=>{
+        if ticket_armed{self.clear_direct_read_ticket();}
+        let val=Value::Ok(Box::new(Value::Record(vec![
+         Value::Text(from.ip().to_string()),
+         Value::U64(from.port().into()),
+         Value::Bytes(bytes),
+        ])));
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectUdpRecvArm::Err(msg)=>{
+        if ticket_armed{self.clear_direct_read_ticket();}
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Err(Box::new(Value::Text(msg))))){
+         let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+          crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+          crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+          crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+          crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+          other=>invalid(format!("await resume: {other:?}"))};
+         state.core.abort_current(fault);
+        }
+        return true;
+       }
+       cel_net::sockets::DirectUdpRecvArm::Armed=>{
+        state.direct_tcp_read=Some(DirectTcpReadWait{
+         kind:DirectTcpReadKind::UdpRecv(Box::new(DirectUdpRecvWait{udp,limit,requested})),
+         ..slot
+        });
+        return false;
+       }
+       cel_net::sockets::DirectUdpRecvArm::Fallback=>{
+        if ticket_armed{self.clear_direct_read_ticket();}
+       }
+      }
+     }
+     let request=AwaitRequest{
+      ticket:slot.await_ticket,
+      callee:"std::udp::recv".to_owned(),
+      arguments:vec![Value::U64(slot.handle),Value::U64(requested)],
+      result_shape:Some(Arc::new(udp_recv_result_shape().clone())),
      };
      if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
       state.core.abort_current(fault);

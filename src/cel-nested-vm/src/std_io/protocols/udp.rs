@@ -1,15 +1,31 @@
 //! Passive UDP operations preserve one send/receive per datagram. Read an
 //! extra byte so truncated application messages are reported as errors.
 use super::{Context, Value};
-use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
+
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(not(target_os = "linux"))]
+use std::cell::RefCell;
+#[cfg(not(target_os = "linux"))]
 use tokio::net::UdpSocket;
 
+#[cfg(not(target_os = "linux"))]
 thread_local! {
     /// Per-thread 64 KiB + 1 byte datagram scratch buffer so UDP receives never
     /// allocate 64 KiB on the heap while parked or for small datagrams.
     static UDP_SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0u8; 65536].into_boxed_slice());
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct UdpEntry(pub(super) Arc<cel_net::sockets::DirectUdp>);
+
+#[cfg(target_os = "linux")]
+impl Drop for UdpEntry {
+    fn drop(&mut self) {
+        self.0.close_now();
+    }
 }
 
 fn address(ip: &str, port: u64) -> Result<SocketAddr, String> {
@@ -34,8 +50,165 @@ fn resolve_recv_limit(cx: &Context, requested: u64) -> Result<usize, String> {
 }
 
 /// Non-blocking synchronous fast path executed directly on the calling Cel
-/// worker thread. Returns `None` only when the operation must yield to Tokio
-/// (e.g. `open`, or `WouldBlock` on `send`/`recv`).
+/// worker thread. Returns `None` only when the operation must yield
+/// (e.g. `WouldBlock` on `send`/`recv`).
+#[cfg(target_os = "linux")]
+pub(super) fn try_run_sync(
+    cx: &mut Context,
+    op: &str,
+    args: &[Value],
+) -> Option<Result<Value, String>> {
+    match (op, args) {
+        ("open", [Value::U64(port), Value::Text(ip)]) => Some((|| {
+            let poller = cx
+                .direct_poller()
+                .ok_or_else(|| "UDP direct poller unavailable".to_string())?;
+            let target = address(ip, *port)?;
+            cx.insert_with(|id| {
+                let std_sock = std::net::UdpSocket::bind(target).map_err(|e| e.to_string())?;
+                let direct =
+                    cel_net::sockets::DirectUdp::new(std_sock, id, poller).map_err(|e| e.to_string())?;
+                Ok(UdpEntry(direct))
+            })
+        })()),
+        ("local_addr", [Value::U64(id)]) => Some((|| {
+            let addr = cx
+                .get::<UdpEntry>(*id)?
+                .0
+                .local_addr()
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Record(vec![
+                Value::Text(addr.ip().to_string()),
+                Value::U64(addr.port().into()),
+            ]))
+        })()),
+        ("send", [Value::U64(id), Value::Text(ip), Value::U64(port), Value::Bytes(data)]) => {
+            let entry = match cx.get::<UdpEntry>(*id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            let target = match address(ip, *port) {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            match entry.0.try_send_to(data, target) {
+                Ok(size) => Some(Ok(Value::U64(size as u64))),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+                Err(e) => Some(Err(e.to_string())),
+            }
+        }
+        ("recv", [Value::U64(id), Value::U64(requested)]) => {
+            let entry = match cx.get::<UdpEntry>(*id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            let limit = match resolve_recv_limit(cx, *requested) {
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            match entry
+                .0
+                .try_recv_from_with(limit, celc_mir::sum_layout::SharedBytes::from_slice_pooled)
+            {
+                Ok(Ok((from, bytes))) => Some(Ok(Value::Record(vec![
+                    Value::Text(from.ip().to_string()),
+                    Value::U64(from.port().into()),
+                    Value::Bytes(bytes),
+                ]))),
+                Ok(Err(msg)) => Some(Err(msg)),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+                Err(e) => Some(Err(e.to_string())),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<Value, String> {
+    match (op, args.as_slice()) {
+        ("open", [Value::U64(port), Value::Text(ip)]) => {
+            let poller = cx
+                .direct_poller()
+                .ok_or_else(|| "UDP direct poller unavailable".to_string())?;
+            let target = address(ip, *port)?;
+            cx.insert_with(|id| {
+                let std_sock = std::net::UdpSocket::bind(target).map_err(|e| e.to_string())?;
+                let direct =
+                    cel_net::sockets::DirectUdp::new(std_sock, id, poller).map_err(|e| e.to_string())?;
+                Ok(UdpEntry(direct))
+            })
+        }
+        ("local_addr", [Value::U64(id)]) => {
+            let addr = cx
+                .get::<UdpEntry>(*id)?
+                .0
+                .local_addr()
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Record(vec![
+                Value::Text(addr.ip().to_string()),
+                Value::U64(addr.port().into()),
+            ]))
+        }
+        ("send", [Value::U64(id), Value::Text(ip), Value::U64(port), Value::Bytes(data)]) => {
+            let entry = cx.get::<UdpEntry>(*id)?;
+            let target = address(ip, *port)?;
+            let mut spins = 0u32;
+            loop {
+                match entry.0.try_send_to(data, target) {
+                    Ok(size) => return Ok(Value::U64(size as u64)),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if entry.0.is_closed() {
+                            return Err("unknown protocol handle or incorrect handle kind".into());
+                        }
+                        if spins < 4 {
+                            spins += 1;
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+        ("recv", [Value::U64(id), Value::U64(requested)]) => {
+            let entry = cx.get::<UdpEntry>(*id)?;
+            let limit = resolve_recv_limit(cx, *requested)?;
+            let mut spins = 0u32;
+            loop {
+                match entry
+                    .0
+                    .try_recv_from_with(limit, celc_mir::sum_layout::SharedBytes::from_slice_pooled)
+                {
+                    Ok(Ok((from, bytes))) => {
+                        return Ok(Value::Record(vec![
+                            Value::Text(from.ip().to_string()),
+                            Value::U64(from.port().into()),
+                            Value::Bytes(bytes),
+                        ]))
+                    }
+                    Ok(Err(msg)) => return Err(msg),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if entry.0.is_closed() {
+                            return Err("unknown protocol handle or incorrect handle kind".into());
+                        }
+                        if spins < 4 {
+                            spins += 1;
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_micros(100)).await;
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+        _ => Err("invalid UDP operation".into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(super) fn try_run_sync(
     cx: &mut Context,
     op: &str,
@@ -107,6 +280,7 @@ pub(super) fn try_run_sync(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<Value, String> {
     match (op, args.as_slice()) {
         ("open", [Value::U64(port), Value::Text(ip)]) => {

@@ -2853,6 +2853,264 @@ impl HandleAllocator{
   }
  }
 }
+/// Outcome of an inline lock-free UDP receive attempt on `DirectUdp`.
+pub enum DirectUdpRecvArm<B>{
+ Immediate{from:SocketAddr,bytes:B},
+ Armed,
+ Err(String),
+ Fallback,
+}
+/// Lock-free direct UDP socket backed by `DirectPoller` `EPOLLIN | EPOLLET`
+/// and the per-shard I/O timing wheel (zero Tokio spawn, zero `WaitRegistry`).
+pub struct DirectUdp{
+ handle:u64,
+ closed:AtomicBool,
+ armed_state:AtomicU8,
+ armed_invocation:AtomicU64,
+ armed_ordinal:AtomicU64,
+ armed_deadline_ns:AtomicU64,
+ wheel_deadline_ns:AtomicU64,
+ wheel_timer_raw:AtomicU64,
+ hook_actor_id:AtomicU64,
+ hook_binding:ArcSwapOption<DirectHookBinding>,
+ poller:Arc<DirectPoller>,
+ socket:std::net::UdpSocket,
+}
+impl Drop for DirectUdp{
+ fn drop(&mut self){
+  self.close_now();
+  if self.armed_state.swap(READ_IDLE,Ordering::AcqRel)==READ_ARMED{
+   self.poller.dec_armed(self.handle);
+  }
+ }
+}
+impl DirectUdp{
+ pub fn new(socket:std::net::UdpSocket,handle:u64,poller:Arc<DirectPoller>)->io::Result<Arc<Self>>{
+  socket.set_nonblocking(true)?;
+  #[cfg(target_os="linux")]
+  {
+   use std::os::fd::AsRawFd;
+   poller.register_fd(socket.as_raw_fd(),handle,false);
+  }
+  Ok(Arc::new(Self{
+   handle,
+   closed:AtomicBool::new(false),
+   armed_state:AtomicU8::new(READ_IDLE),
+   armed_invocation:AtomicU64::new(0),
+   armed_ordinal:AtomicU64::new(0),
+   armed_deadline_ns:AtomicU64::new(0),
+   wheel_deadline_ns:AtomicU64::new(0),
+   wheel_timer_raw:AtomicU64::new(0),
+   hook_actor_id:AtomicU64::new(0),
+   hook_binding:ArcSwapOption::empty(),
+   poller,
+   socket,
+  }))
+ }
+ #[inline]
+ pub fn handle(&self)->u64{self.handle}
+ #[inline]
+ pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
+ #[inline]
+ pub fn local_addr(&self)->io::Result<SocketAddr>{self.socket.local_addr()}
+ #[inline]
+ pub fn try_send_to(&self,data:&[u8],target:SocketAddr)->io::Result<usize>{
+  if self.closed.load(Ordering::Acquire){return Err(closed());}
+  self.socket.send_to(data,target)
+ }
+ #[inline]
+ pub fn try_recv_from_with<R,C:FnOnce(&[u8])->R>(&self,limit:usize,consume:C)->io::Result<Result<(SocketAddr,R),String>>{
+  if self.closed.load(Ordering::Acquire){return Err(closed());}
+  let cap=limit.min(65535)+1;
+  DIRECT_READ_SCRATCH.with(|cell|{
+   let mut scratch=cell.borrow_mut();
+   let (size,from)=self.socket.recv_from(&mut scratch[..cap])?;
+   if size>limit{
+    Ok(Err("datagram exceeds receive limit".into()))
+   }else{
+    Ok(Ok((from,consume(&scratch[..size]))))
+   }
+  })
+ }
+ #[inline]
+ fn cancel_wheel_deadline(&self){
+  self.wheel_deadline_ns.store(0,Ordering::Release);
+  let old_raw=self.wheel_timer_raw.swap(0,Ordering::AcqRel);
+  if old_raw!=0{
+   self.poller.cancel_deadline(self.handle,old_raw);
+  }
+ }
+ #[inline]
+ fn ensure_wheel_deadline(&self,dl:Instant,dl_ns:u64){
+  let cur_ns=self.wheel_deadline_ns.load(Ordering::Acquire);
+  if cur_ns!=0&&dl_ns>=cur_ns{return;}
+  let new_raw=self.poller.schedule_deadline(self.handle,dl);
+  let old_raw=self.wheel_timer_raw.swap(new_raw,Ordering::AcqRel);
+  self.wheel_deadline_ns.store(dl_ns,Ordering::Release);
+  if old_raw!=0{self.poller.cancel_deadline(self.handle,old_raw);}
+  if self.closed.load(Ordering::Acquire){
+   self.cancel_wheel_deadline();
+  }
+ }
+ #[inline]
+ fn ensure_hook<F:FnOnce()->Arc<dyn DirectReadHook>>(&self,actor_id:u64,make_hook:F){
+  if self.hook_actor_id.load(Ordering::Acquire)==actor_id{return;}
+  self.hook_binding.store(Some(Arc::new(DirectHookBinding{actor_id,hook:make_hook()})));
+  self.hook_actor_id.store(actor_id,Ordering::Release);
+ }
+ #[inline]
+ fn fire_hook(&self,ticket:DirectReadTicket,timed_out:bool,readable:bool){
+  let guard=self.hook_binding.load();
+  if let Some(binding)=guard.as_deref(){
+   let hook=Arc::clone(&binding.hook);
+   drop(guard);
+   hook.on_direct_read(ticket,timed_out,readable);
+  }
+ }
+ pub fn close_now(&self){
+  if self.closed.swap(true,Ordering::AcqRel){return;}
+  self.cancel_wheel_deadline();
+  #[cfg(target_os="linux")]
+  {
+   use std::os::fd::AsRawFd;
+   self.poller.deregister_fd(self.socket.as_raw_fd(),self.handle);
+  }
+  let _=self.wake_direct_reader(false,false);
+ }
+ pub fn cancel_direct_reader(&self){
+  self.cancel_wheel_deadline();
+  if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+   self.poller.dec_armed(self.handle);
+  }
+ }
+ pub fn wake_direct_reader(&self,readable:bool,timed_out:bool)->bool{
+  if !readable{
+   if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Acquire).is_err(){
+    return false;
+   }
+   let ticket=DirectReadTicket{
+    invocation:self.armed_invocation.load(Ordering::Acquire),
+    ordinal:self.armed_ordinal.load(Ordering::Acquire),
+   };
+   self.poller.dec_armed(self.handle);
+   self.fire_hook(ticket,timed_out,false);
+   return true;
+  }
+  loop{
+   match self.armed_state.load(Ordering::Acquire){
+    READ_ARMED=>{
+     if self.armed_state.compare_exchange_weak(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+      let ticket=DirectReadTicket{
+       invocation:self.armed_invocation.load(Ordering::Acquire),
+       ordinal:self.armed_ordinal.load(Ordering::Acquire),
+      };
+      self.poller.dec_armed(self.handle);
+      self.fire_hook(ticket,timed_out,true);
+      return true;
+     }
+    }
+    READ_IDLE=>{
+     if self.armed_state.compare_exchange_weak(READ_IDLE,READ_READY,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+      return false;
+     }
+    }
+    _=>return false,
+   }
+  }
+ }
+ pub fn expire_direct_io(&self,now:Instant){
+  self.wheel_deadline_ns.store(0,Ordering::Release);
+  self.wheel_timer_raw.store(0,Ordering::Release);
+  if self.armed_state.load(Ordering::Acquire)!=READ_ARMED{return;}
+  let dl_ns=self.armed_deadline_ns.load(Ordering::Acquire);
+  if dl_ns==0{return;}
+  let now_ns=instant_to_rel_ns(now);
+  if now_ns>=dl_ns{
+   if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+    let ticket=DirectReadTicket{
+     invocation:self.armed_invocation.load(Ordering::Acquire),
+     ordinal:self.armed_ordinal.load(Ordering::Acquire),
+    };
+    self.poller.dec_armed(self.handle);
+    self.fire_hook(ticket,true,false);
+   }
+  }else if !self.closed.load(Ordering::Acquire){
+   self.ensure_wheel_deadline(rel_ns_to_instant(dl_ns),dl_ns);
+  }
+ }
+ pub fn try_recv_or_arm_with<R,F,A,C>(
+  &self,
+  actor_id:u64,
+  limit:usize,
+  ticket:DirectReadTicket,
+  make_hook:F,
+  on_before_arm:A,
+  consume:C,
+ )->DirectUdpRecvArm<R>
+ where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>,C:FnOnce(&[u8])->R
+ {
+  if actor_id==0||limit==0||limit>65535||self.closed.load(Ordering::Acquire){
+   return DirectUdpRecvArm::Fallback;
+  }
+  if self.armed_state.load(Ordering::Acquire)==READ_ARMED{
+   return DirectUdpRecvArm::Fallback;
+  }
+  let cap=limit+1;
+  let mut make_hook=Some(make_hook);
+  let mut on_before_arm=Some(on_before_arm);
+  let mut armed_deadline:Option<Instant>=None;
+  let mut consume=Some(consume);
+  loop{
+   if self.armed_state.load(Ordering::Relaxed)==READ_READY{
+    let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+   }
+   let attempt:io::Result<Result<(SocketAddr,R),String>>=DIRECT_READ_SCRATCH.with(|cell|{
+    let mut scratch=cell.borrow_mut();
+    let (size,from)=self.socket.recv_from(&mut scratch[..cap])?;
+    if size>limit{
+     Ok(Err("datagram exceeds receive limit".into()))
+    }else{
+     Ok(Ok((from,consume.take().unwrap()(&scratch[..size]))))
+    }
+   });
+   match attempt{
+    Ok(Ok((from,bytes)))=>return DirectUdpRecvArm::Immediate{from,bytes},
+    Ok(Err(msg))=>return DirectUdpRecvArm::Err(msg),
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+     if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+     if let Some(arm)=on_before_arm.take(){armed_deadline=arm();}
+     self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
+     self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
+     let dl_ns=armed_deadline.map_or(0,instant_to_rel_ns);
+     self.armed_deadline_ns.store(dl_ns,Ordering::Relaxed);
+     self.poller.inc_armed(self.handle);
+     match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::Acquire){
+      Ok(_)=>{
+       if self.closed.load(Ordering::Acquire){
+        if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         self.poller.dec_armed(self.handle);
+        }
+        return DirectUdpRecvArm::Fallback;
+       }
+       if let Some(dl)=armed_deadline{self.ensure_wheel_deadline(dl,dl_ns);}
+       return DirectUdpRecvArm::Armed;
+      }
+      Err(READ_READY)=>{
+       self.poller.dec_armed(self.handle);
+       continue;
+      }
+      Err(_)=>{
+       self.poller.dec_armed(self.handle);
+       return DirectUdpRecvArm::Fallback;
+      }
+     }
+    }
+    Err(e)=>return DirectUdpRecvArm::Err(e.to_string()),
+   }
+  }
+ }
+}
 pub struct SocketInfo {pub descriptor:u64,pub protocol:&'static str,pub kind:&'static str,pub local:Option<SocketAddr>,pub peer:Option<SocketAddr>,pub reads:usize,pub writing:bool,pub buffered:usize,pub handshake:bool}
 enum Socket{Listener(Arc<DirectListener>),Stream(Arc<DirectTcp>),Tls(Box<TlsStream<TcpStream>>)}
 /// Shared count of live TCP, TLS and application-protocol handles in a VM.

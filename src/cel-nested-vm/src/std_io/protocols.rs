@@ -345,6 +345,7 @@ pub(super) struct Context {
     owner: Option<Arc<SocketOwner>>,
     parent: Option<u64>,
     slots: sockets::SocketSlots,
+    direct_poller: Option<Arc<sockets::DirectPoller>>,
     bytes: usize,
     created: Vec<u64>,
     owner_only: bool,
@@ -363,7 +364,19 @@ impl Context {
         self.bytes
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn direct_poller(&self) -> Option<Arc<sockets::DirectPoller>> {
+        self.direct_poller.clone()
+    }
+
     fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Result<Value, String> {
+        self.insert_with(|_| Ok(value))
+    }
+
+    fn insert_with<T: Any + Send + Sync, F: FnOnce(u64) -> Result<T, String>>(
+        &mut self,
+        build: F,
+    ) -> Result<Value, String> {
         let slot = self.slots.acquire().map_err(|e| e.to_string())?;
         let parent_link = if let Some(pid) = self.parent {
             let map = self
@@ -386,6 +399,8 @@ impl Context {
             None
         };
 
+        let id = self.table.alloc_id();
+        let value = build(id)?;
         let actor_id = self.owner.as_ref().map_or(0, |o| o.actor_id);
         let is_scoped = self.owner.as_ref().is_some_and(|o| o.scope.is_some());
         let entry = Entry {
@@ -398,7 +413,6 @@ impl Context {
             parent_children: parent_link.as_ref().map(|(set, _)| Arc::clone(set)),
             closed: tokio::sync::watch::channel(false).0,
         };
-        let id = self.table.alloc_id();
         {
             let mut map = self
                 .table
@@ -482,6 +496,7 @@ impl Context {
             owner: None,
             parent: None,
             slots: sockets::SocketSlots::new(32),
+            direct_poller: sockets::DirectPoller::new().ok().map(Arc::new),
             bytes: limit,
             created: vec![],
             owner_only: false,
@@ -507,6 +522,7 @@ impl Drop for Context {
 pub(super) struct ProtocolHub {
     table: Resources,
     slots: sockets::SocketSlots,
+    direct_poller: Arc<sockets::DirectPoller>,
     workers: usize,
     active_ports: Arc<AtomicUsize>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -515,16 +531,35 @@ pub(super) struct ProtocolHub {
 }
 
 impl ProtocolHub {
-    pub(super) fn new(slots: sockets::SocketSlots, workers: usize) -> Self {
+    pub(super) fn new(
+        slots: sockets::SocketSlots,
+        direct_poller: Arc<sockets::DirectPoller>,
+        workers: usize,
+    ) -> Self {
         Self {
             table: Arc::new(ProtocolTable::for_workers(workers)),
             slots,
+            direct_poller,
             workers: workers.max(1),
             active_ports: Arc::new(AtomicUsize::new(0)),
             shutdown: tokio::sync::watch::channel(false).0,
             has_deferred: AtomicBool::new(false),
             deferred_replies: std::sync::Mutex::new(VecDeque::new()),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(super) fn lookup_direct_udp(&self, id: u64) -> Option<Arc<sockets::DirectUdp>> {
+        self.table
+            .shard(id)
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .filter(|entry| entry.module == "udp")
+            .and_then(|entry| entry.payload.clone().downcast::<udp::UdpEntry>().ok())
+            .map(|entry| Arc::clone(&entry.0))
     }
 
     pub(super) fn observer_page(
@@ -650,6 +685,7 @@ impl ProtocolHub {
             owner: Some(owner),
             parent: None,
             slots: self.slots.clone(),
+            direct_poller: Some(Arc::clone(&self.direct_poller)),
             bytes: 0,
             created: adopted,
             owner_only: false,
@@ -715,6 +751,7 @@ impl ProtocolHub {
                 None
             },
             slots: self.slots.clone(),
+            direct_poller: Some(Arc::clone(&self.direct_poller)),
             bytes: max_bytes,
             created: vec![],
             owner_only,
@@ -724,6 +761,8 @@ impl ProtocolHub {
                 [Value::U64(id)] => cx.close(*id).map(Value::Bool),
                 _ => Err("close requires a handle".into()),
             })
+        } else if cfg!(target_os = "linux") && module == "udp" {
+            udp::try_run_sync(&mut cx, op, args)
         } else {
             let Ok(runtime) = shared_protocol_runtime(self.workers) else { return None; }; let _guard = runtime.enter();
             match module {
@@ -794,6 +833,7 @@ impl ProtocolHub {
                 None
             },
             slots: self.slots.clone(),
+            direct_poller: Some(Arc::clone(&self.direct_poller)),
             bytes: shared.config.max_bytes,
             created: vec![],
             owner_only,
@@ -1067,6 +1107,7 @@ mod tests {
             owner: None,
             parent: None,
             slots: slots.clone(),
+            direct_poller: None,
             bytes: 4096,
             created: vec![],
             owner_only: false,
@@ -1090,6 +1131,7 @@ mod tests {
             owner: None,
             parent: Some(parent_id),
             slots: slots.clone(),
+            direct_poller: None,
             bytes: 4096,
             created: vec![],
             owner_only: false,
@@ -1161,6 +1203,7 @@ mod tests {
             owner: None,
             parent: None,
             slots: slots.clone(),
+            direct_poller: None,
             bytes: 4096,
             created: vec![],
             owner_only: false,
@@ -1177,6 +1220,7 @@ mod tests {
                 owner: None,
                 parent: Some(parent_id),
                 slots: slots.clone(),
+                direct_poller: None,
                 bytes: 4096,
                 created: vec![],
                 owner_only: false,

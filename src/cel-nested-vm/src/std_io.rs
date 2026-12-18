@@ -538,6 +538,15 @@ impl Handle{
   }
   shard.allocator.release(handle);
  }
+ #[cfg(target_os = "linux")]
+ #[inline]
+ pub(crate) fn lookup_direct_udp(&self, handle: u64) -> Option<Arc<sockets::DirectUdp>> {
+  self.shared.protocols.lookup_direct_udp(handle)
+ }
+ #[inline]
+ pub(crate) fn is_closed(&self) -> bool {
+  self.shared.closed.load(Ordering::Acquire)
+ }
  pub(crate) fn try_protocol_inline(
   &self,
   callee:&str,
@@ -738,6 +747,7 @@ impl Handle{
 struct DirectIdlePoll{
  direct_poller:Arc<sockets::DirectPoller>,
  poll_table:Arc<DirectSocketTable>,
+ protocols:Arc<protocols::ProtocolHub>,
 }
 impl DirectIdlePoll{
  #[inline]
@@ -745,6 +755,15 @@ impl DirectIdlePoll{
   let mut woken=false;
   for slot in &events[..n]{
    let ev=unsafe{slot.assume_init()};
+   #[cfg(target_os="linux")]
+   if (ev.handle&(1u64<<63))!=0{
+    if ev.readable{
+     if let Some(udp)=self.protocols.lookup_direct_udp(ev.handle){
+      if udp.wake_direct_reader(true,false){woken=true;}
+     }
+    }
+    continue;
+   }
    let matched=self.poll_table.with_direct(ev.handle,|direct|{
     let mut w=false;
     if ev.readable&&direct.wake_direct_reader(true,false){w=true;}
@@ -830,7 +849,7 @@ impl Driver{
    receivers.push(receiver);
    query_receivers.push(queries);
   }
-  let protocols=Arc::new(protocols::ProtocolHub::new(slots.clone(),workers));
+  let protocols=Arc::new(protocols::ProtocolHub::new(slots.clone(),Arc::clone(&direct_poller),workers));
   let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),shards:shard_handles.into_boxed_slice(),protocols,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
    budget:Budget::new(workers),slots,direct_poller:Arc::clone(&direct_poller),direct_sockets:Arc::new(DirectSocketTable::new(shard_count)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
@@ -849,7 +868,7 @@ impl Driver{
    }
   }
   let poll_table=Arc::clone(&shared.direct_sockets);
-  let idle_poll:Arc<dyn cel_scheduler::IdlePollHook>=Arc::new(DirectIdlePoll{direct_poller,poll_table});
+  let idle_poll:Arc<dyn cel_scheduler::IdlePollHook>=Arc::new(DirectIdlePoll{direct_poller,poll_table,protocols:Arc::clone(&shared.protocols)});
   Ok(Self{handle,threads,idle_poll})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
@@ -1245,6 +1264,11 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    expired_direct.clear();
    direct_poller.drain_expired_deadlines(shard_idx, now, &mut expired_direct);
    for &handle in &expired_direct{
+    #[cfg(target_os="linux")]
+    if (handle&(1u64<<63))!=0{
+     if let Some(udp)=shared.protocols.lookup_direct_udp(handle){udp.expire_direct_io(now);}
+     continue;
+    }
     if let Some(direct)=shared.direct_sockets.get(handle){direct.expire_direct_io(now);}
     else if let Some(listener)=shared.direct_sockets.get_listener(handle){listener.expire_direct_accept(now);}
    }

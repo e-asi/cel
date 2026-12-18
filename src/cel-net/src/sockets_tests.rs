@@ -827,3 +827,79 @@ fn direct_tls_accept_connect_read_write_line_exact_via_direct_poller(){
  assert!(client.close_now());
  assert!(server.close_now());
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn direct_udp_epoll_recv_and_send_via_direct_poller(){
+ use std::sync::atomic::{AtomicUsize,Ordering};
+ struct WakeCounter(Arc<AtomicUsize>);
+ impl DirectReadHook for WakeCounter{
+  fn on_direct_read(&self,_ticket:DirectReadTicket,_timed_out:bool,_readable:bool){
+   self.0.fetch_add(1,Ordering::AcqRel);
+  }
+ }
+ let poller=Arc::new(DirectPoller::with_shards(2).expect("direct poller"));
+ let s1=std::net::UdpSocket::bind("127.0.0.1:0").expect("bind s1");
+ let s2=std::net::UdpSocket::bind("127.0.0.1:0").expect("bind s2");
+ let h1=(1u64<<63)|101;
+ let h2=(1u64<<63)|102;
+ let u1=DirectUdp::new(s1,h1,Arc::clone(&poller)).expect("u1");
+ let u2=DirectUdp::new(s2,h2,Arc::clone(&poller)).expect("u2");
+ let a1=u1.local_addr().unwrap();
+ let a2=u2.local_addr().unwrap();
+
+ let wakes=Arc::new(AtomicUsize::new(0));
+ let ticket=DirectReadTicket{invocation:1,ordinal:1};
+ let deadline=Some(Instant::now()+Duration::from_secs(2));
+
+ // 1. Arm u1 when no datagram is queued yet -> Armed
+ match u1.try_recv_or_arm_with(1,64,ticket,||Arc::new(WakeCounter(Arc::clone(&wakes))),||deadline,|b|b.to_vec()){
+  DirectUdpRecvArm::Armed=>{}
+  _=>panic!("expected Armed on empty UDP socket"),
+ }
+
+ // 2. Send from u2 -> u1 and poll DirectPoller -> wakes u1
+ assert_eq!(u2.try_send_to(b"hello-direct-udp",a1).unwrap(),16);
+ let mut evs=[std::mem::MaybeUninit::<DirectPollEvent>::uninit();16];
+ let mut got_h1=false;
+ for _ in 0..50{
+  let n=poller.poll_nonblocking_events_uninit(0,&mut evs);
+  for slot in &evs[..n]{
+   let ev=unsafe{slot.assume_init()};
+   if ev.handle==h1&&ev.readable{
+    assert!(u1.wake_direct_reader(true,false));
+    got_h1=true;
+   }
+  }
+  if got_h1{break;}
+  std::thread::sleep(Duration::from_millis(2));
+ }
+ assert!(got_h1,"DirectPoller must report EPOLLIN for DirectUdp");
+ assert_eq!(wakes.load(Ordering::Acquire),1);
+
+ // 3. Immediate receive after wakeup
+ match u1.try_recv_or_arm_with(1,64,ticket,||Arc::new(WakeCounter(Arc::clone(&wakes))),||deadline,|b|b.to_vec()){
+  DirectUdpRecvArm::Immediate{from,bytes}=>{
+   assert_eq!(from,a2);
+   assert_eq!(bytes,b"hello-direct-udp");
+  }
+  _=>panic!("expected Immediate datagram"),
+ }
+
+ // 4. Oversized datagram returns Err("datagram exceeds receive limit")
+ assert_eq!(u2.try_send_to(b"0123456789",a1).unwrap(),10);
+ match u1.try_recv_or_arm_with(1,4,ticket,||Arc::new(WakeCounter(Arc::clone(&wakes))),||deadline,|b|b.to_vec()){
+  DirectUdpRecvArm::Err(msg)=>assert_eq!(msg,"datagram exceeds receive limit"),
+  _=>panic!("expected oversized datagram error"),
+ }
+
+ // 5. Closing wakes an armed reader
+ match u1.try_recv_or_arm_with(1,64,ticket,||Arc::new(WakeCounter(Arc::clone(&wakes))),||deadline,|b|b.to_vec()){
+  DirectUdpRecvArm::Armed=>{}
+  _=>panic!("expected Armed"),
+ }
+ u1.close_now();
+ assert_eq!(wakes.load(Ordering::Acquire),2);
+ assert!(u1.is_closed());
+ u2.close_now();
+}
