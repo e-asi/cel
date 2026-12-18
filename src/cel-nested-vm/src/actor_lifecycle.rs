@@ -822,7 +822,7 @@ fn drain_exits<'a>(owner:&'a Owner,actors:&ActorsState,mut life:std::sync::RwLoc
    let context=life.exit_contexts.remove(&id).or(context);
    // Registered names are released BEFORE DOWN/EXIT delivery (pg already retired off-lock above).
    owner.names.retire_actor(id);
-   if let Some(actor)=owner.directory.remove_returning(id){retired.push(actor);if let Some(io)=owner.io_handle(){life.retiring.insert(id,io.retire_actor(id));}}life.exits=life.exits.saturating_add(1);life.draining.remove(&id);
+   if let Some(actor)=owner.directory.remove_returning(id){if let Some(io)=owner.io_handle(){actor.close_owned_direct_sockets(&io);life.retiring.insert(id,io.retire_actor(id));}retired.push(actor);}life.exits=life.exits.saturating_add(1);life.draining.remove(&id);
    life.traps.remove(&id);life.groups.remove(&id);life.pending.remove(&id);
    if let Some(obs_ids)=life.monitors_by_observer.remove(&id){
     for mon_id in obs_ids{

@@ -716,6 +716,7 @@ pub struct DirectTcp{
  handle:AtomicU64,
  owner_actor_id:AtomicU64,
  direct_enabled:AtomicBool,
+ materialized:AtomicBool,
  closed:AtomicBool,
  /// Go `pollDesc` 3-state read machine: `READ_IDLE` (0), `READ_READY` (1), `READ_ARMED` (2).
  armed_state:AtomicU8,
@@ -775,6 +776,7 @@ impl DirectTcp{
    handle:AtomicU64::new(0),
    owner_actor_id:AtomicU64::new(0),
    direct_enabled:AtomicBool::new(direct_enabled),
+   materialized:AtomicBool::new(false),
    closed:AtomicBool::new(false),
    armed_state:AtomicU8::new(READ_IDLE),
    write_armed_state:AtomicU8::new(READ_IDLE),
@@ -897,6 +899,69 @@ impl DirectTcp{
  }
  #[inline]
  pub fn handle(&self)->u64{self.handle.load(Ordering::Acquire)}
+ #[inline]
+ pub fn owner_actor_id(&self)->u64{self.owner_actor_id.load(Ordering::Acquire)}
+ #[inline]
+ pub fn is_materialized(&self)->bool{self.materialized.load(Ordering::Acquire)}
+ #[inline]
+ pub fn try_mark_materialized(&self)->bool{
+  self.materialized.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok()
+ }
+ #[inline]
+ pub fn is_idle_for_transfer(&self)->bool{
+  !self.closed.load(Ordering::Acquire)
+   && !self.materialized.load(Ordering::Acquire)
+   && self.armed_state.load(Ordering::Acquire)!=READ_ARMED
+   && self.write_armed_state.load(Ordering::Acquire)!=READ_ARMED
+   && (self.flags.load(Ordering::Acquire)&(FLAG_REACTOR_READ_BUSY|FLAG_REACTOR_WRITE_BUSY|FLAG_PARTIAL_WRITE_PENDING))==0
+ }
+ pub fn set_nodelay_direct(&self,enabled:bool)->io::Result<()>{
+  #[cfg(target_os="linux")]
+  {
+   if let Some(fd)=self.acquire_io_ref(){
+    let val:libc::c_int=if enabled{1}else{0};
+    let rc=unsafe{libc::setsockopt(fd,libc::IPPROTO_TCP,libc::TCP_NODELAY,&val as *const libc::c_int as *const libc::c_void,std::mem::size_of::<libc::c_int>() as libc::socklen_t)};
+    self.release_io_ref();
+    return if rc==0{Ok(())}else{Err(io::Error::last_os_error())};
+   }
+   return Err(closed());
+  }
+  #[cfg(not(target_os="linux"))]
+  {
+   let state=lock_direct(&self.inner);
+   let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+   stream.set_nodelay(enabled)
+  }
+ }
+ pub fn nodelay_direct(&self)->io::Result<bool>{
+  #[cfg(target_os="linux")]
+  {
+   if let Some(fd)=self.acquire_io_ref(){
+    let mut val:libc::c_int=0;
+    let mut len:libc::socklen_t=std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc=unsafe{libc::getsockopt(fd,libc::IPPROTO_TCP,libc::TCP_NODELAY,&mut val as *mut libc::c_int as *mut libc::c_void,&mut len)};
+    self.release_io_ref();
+    return if rc==0{Ok(val!=0)}else{Err(io::Error::last_os_error())};
+   }
+   return Err(closed());
+  }
+  #[cfg(not(target_os="linux"))]
+  {
+   let state=lock_direct(&self.inner);
+   let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+   stream.nodelay()
+  }
+ }
+ pub fn local_addr_direct(&self)->io::Result<SocketAddr>{
+  let state=lock_direct(&self.inner);
+  let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+  stream.local_addr()
+ }
+ pub fn peer_addr_direct(&self)->io::Result<SocketAddr>{
+  let state=lock_direct(&self.inner);
+  let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+  stream.peer_addr()
+ }
  #[inline]
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
  pub fn poison_and_close_write(&self){
@@ -1199,8 +1264,8 @@ impl DirectTcp{
    }
   }
  }
- pub fn try_write_or_arm<F>(&self,actor_id:u64,bytes:&[u8],mut offset:usize,max_bytes:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectWriteArm
- where F:FnOnce()->Arc<dyn DirectReadHook>
+ pub fn try_write_or_arm<F,A>(&self,actor_id:u64,bytes:&[u8],mut offset:usize,max_bytes:usize,ticket:DirectReadTicket,make_hook:F,on_before_arm:A)->DirectWriteArm
+ where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>
  {
   let cap=max_bytes.min(MAX_BYTES);
   if actor_id==0||bytes.len()>cap||offset>bytes.len(){return DirectWriteArm::Fallback{written:offset};}
@@ -1227,6 +1292,8 @@ impl DirectTcp{
     return DirectWriteArm::Fallback{written:offset};
    }
    let mut make_hook=Some(make_hook);
+   let mut on_before_arm=Some(on_before_arm);
+   let mut cached_deadline:Option<Instant>=None;
    let handle=self.handle.load(Ordering::Acquire);
    let turn_limit=(offset.saturating_add(TURN_BYTES)).min(bytes.len());
    let mut calls=0usize;
@@ -1253,6 +1320,8 @@ impl DirectTcp{
      if err==libc::EINTR{continue;}
      if err==libc::EAGAIN||err==libc::EWOULDBLOCK{
       if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+      if let Some(arm)=on_before_arm.take(){cached_deadline=arm();}
+      let deadline=cached_deadline;
       self.write_invocation.store(ticket.invocation,Ordering::Relaxed);
       self.write_ordinal.store(ticket.ordinal,Ordering::Relaxed);
       let dl_ns=deadline.map_or(0,instant_to_rel_ns);
@@ -1333,14 +1402,15 @@ impl DirectTcp{
  /// Zero-copy callback variant of `try_read_or_arm`: on Linux steady-state,
  /// executes `recv(MSG_DONTWAIT)` and arms the `pollDesc` state machine with
  /// ZERO socket mutex locks and ZERO heap allocations.
- pub fn try_read_or_arm_with<R,F,C>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F,consume:C)->DirectReadArmWith<R>
- where F:FnOnce()->Arc<dyn DirectReadHook>,C:FnOnce(&[u8])->R
+ pub fn try_read_or_arm_with<R,F,A,C>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F,on_before_arm:A,consume:C)->DirectReadArmWith<R>
+ where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce(),C:FnOnce(&[u8])->R
  {
   if limit==0||limit>MAX_BYTES||actor_id==0{return DirectReadArmWith::Fallback;}
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire){return DirectReadArmWith::Fallback;}
   let mut make_hook=Some(make_hook);
+  let mut on_before_arm=Some(on_before_arm);
   let mut consume=Some(consume);
   #[cfg(target_os="linux")]
   {
@@ -1377,6 +1447,7 @@ impl DirectTcp{
         Err(libc::EINTR)=>continue,
         Err(err) if err==libc::EAGAIN||err==libc::EWOULDBLOCK=>{
          if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+         if let Some(arm)=on_before_arm.take(){arm();}
          self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
          self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
          let dl_ns=deadline.map_or(0,instant_to_rel_ns);
@@ -1440,6 +1511,7 @@ impl DirectTcp{
      state.buffer.shrink_if_empty();
      self.sync_flags(&state);
      if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+     if let Some(arm)=on_before_arm.take(){arm();}
      self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
      self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
      let dl_ns=deadline.map_or(0,instant_to_rel_ns);
@@ -1470,7 +1542,7 @@ impl DirectTcp{
  pub fn try_read_or_arm<F>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectReadArm
  where F:FnOnce()->Arc<dyn DirectReadHook>
  {
-  match self.try_read_or_arm_with(actor_id,limit,deadline,ticket,make_hook,|b|b.to_vec()){
+  match self.try_read_or_arm_with(actor_id,limit,deadline,ticket,make_hook,||{},|b|b.to_vec()){
    DirectReadArmWith::Immediate(v)=>DirectReadArm::Immediate(v),
    DirectReadArmWith::Armed=>DirectReadArm::Armed,
    DirectReadArmWith::Fallback=>DirectReadArm::Fallback,
@@ -2076,6 +2148,11 @@ impl DirectListener{
  }
  #[inline]
  pub fn handle(&self)->u64{self.handle.load(Ordering::Acquire)}
+ pub fn local_addr_direct(&self)->io::Result<SocketAddr>{
+  let guard=lock_direct(&self.inner);
+  let Some(listener)=guard.as_ref() else{return Err(closed());};
+  listener.local_addr()
+ }
  #[inline]
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
  #[inline]
@@ -2512,6 +2589,7 @@ impl Reactor{
   };
   let token=Token(self.next);
   self.next=self.next.checked_add(2).ok_or_else(||io::Error::other("socket token exhausted"))?;
+  direct.materialized.store(true,Ordering::Release);
   self.tokens.insert(token,handle);
   self.resources.insert(handle,Resource{_slot:slot,token,mio_registered:false,socket:Socket::Stream(direct),tls:None,handshake:None,accepts:VecDeque::new(),read:None,write:None,write_queue:VecDeque::new(),buffer:StreamBuf::default()});
   Ok(())
@@ -2564,6 +2642,7 @@ impl Reactor{
    },
    Socket::Stream(direct)=>{
     direct.handle.store(handle,Ordering::Release);
+    direct.materialized.store(true,Ordering::Release);
     let mut state=lock_direct(&direct.inner);
     let Some(stream)=state.stream.as_mut() else{return Err(closed());};
     let _=stream.set_nodelay(true);
@@ -3632,7 +3711,7 @@ mod btreeset_deadline_tests {
         let ticket = DirectReadTicket { invocation: 1, ordinal: 1 };
 
         while offset < payload.len() {
-            match direct.try_write_or_arm(77, &payload, offset, payload.len(), Some(far), ticket, || Arc::clone(&hook_ref)) {
+            match direct.try_write_or_arm(77, &payload, offset, payload.len(), ticket, || Arc::clone(&hook_ref), || Some(far)) {
                 DirectWriteArm::Complete(total) => {
                     assert_eq!(total as usize, payload.len());
                     offset = payload.len();
@@ -3681,7 +3760,7 @@ mod btreeset_deadline_tests {
             }
             if flag.0.swap(false, Ordering::AcqRel) {
                 loop {
-                    match direct.try_write_or_arm(77, &payload, offset, payload.len(), Some(far), ticket, || Arc::clone(&hook_ref)) {
+                    match direct.try_write_or_arm(77, &payload, offset, payload.len(), ticket, || Arc::clone(&hook_ref), || Some(far)) {
                         DirectWriteArm::Complete(total) => {
                             assert_eq!(total as usize, payload.len());
                             offset = payload.len();
@@ -3788,7 +3867,7 @@ mod btreeset_deadline_tests {
         };
         let server_handle = alloc.alloc();
         let server = DirectTcp::from_accepted_direct(accepted_stream, server_handle, 10, accepted_slot, Arc::clone(&poller));
-        match client.try_write_or_arm(20, b"ping", 0, 4096, Some(dl), DirectReadTicket { invocation: 3, ordinal: 1 }, || Arc::clone(&connect_hook) as Arc<dyn DirectReadHook>) {
+        match client.try_write_or_arm(20, b"ping", 0, 4096, DirectReadTicket { invocation: 3, ordinal: 1 }, || Arc::clone(&connect_hook) as Arc<dyn DirectReadHook>, || Some(dl)) {
             DirectWriteArm::Complete(4) => {},
             _ => panic!("expected immediate write"),
         }

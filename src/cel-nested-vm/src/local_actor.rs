@@ -825,6 +825,16 @@ fn route(owner:&Owner,handle:&Handle,catalog:&Catalog,mailbox:usize,mut job:Job,
    let io=match owner.io_handle(){
     Some(io)=>io,None=>return Err((invalid("socket transfer requires standard I/O"),job.effect)),
    };
+   if let Some(caller)=job.effect.socket_owner().upgrade(){
+    if let Some(res)=io.try_direct_transfer(socket,&caller,&target,Some(job.effect.execution_options())){
+     let val=match res{
+      Ok(())=>Value::Ok(Box::new(Value::Bool(true))),
+      Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+     };
+     result(job.effect,Some(val),job.permit,ready);
+     return Ok(());
+    }
+   }
    return io.try_transfer(job.effect,socket,Arc::downgrade(&target));
   },
   Kind::Register|Kind::Unregister=>{
