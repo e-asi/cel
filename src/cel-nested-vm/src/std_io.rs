@@ -189,7 +189,7 @@ struct Shared{
  next_shard:AtomicUsize,
  next_accept_shard:AtomicUsize,
  closed:AtomicBool,budget:Budget,
- direct_sockets:DirectSocketTable,
+ direct_sockets:Arc<DirectSocketTable>,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
  has_retiring_budget:AtomicBool,
  retiring_budget:Mutex<Vec<(u64,Arc<AtomicBool>)>>,
@@ -336,7 +336,7 @@ impl Handle{
   }
  }
 }
-pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>}
+pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>,idle_poll:Arc<dyn Fn()->bool+Send+Sync>}
 impl Driver{
  pub(crate) fn start(mut config:Config,process:crate::process::Context,workers:usize)->io::Result<Self>{
   if config.max_bytes==0||config.max_bytes>sockets::MAX_BYTES{
@@ -349,6 +349,7 @@ impl Driver{
   if !config.root.is_dir(){return Err(input("standard I/O root must be a directory"));}
   let shard_count=reactor_shards_for_workers(workers);
   let slots=sockets::SocketSlots::unbounded();
+  let direct_poller=Arc::new(sockets::DirectPoller::new()?);
   let mut reactors=Vec::with_capacity(shard_count);
   let mut receivers=Vec::with_capacity(shard_count);
   let mut query_receivers=Vec::with_capacity(shard_count);
@@ -356,7 +357,8 @@ impl Driver{
   for shard_idx in 0..shard_count{
    let mut reactor=sockets::Reactor::unbounded()?
     .with_shared_slots(slots.clone())
-    .with_max_queued_writes(config.max_queued_writes);
+    .with_max_queued_writes(config.max_queued_writes)
+    .with_direct_poller(Arc::clone(&direct_poller));
    if shard_count>1{
     reactor=reactor.with_handle_shard(shard_idx as u8).with_deferred_accept(true);
    }
@@ -373,7 +375,7 @@ impl Driver{
   }
   let waker=shard_handles[0].waker.clone();
   let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),workers,shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
-   budget:Budget::new(workers),direct_sockets:DirectSocketTable::new(workers),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
+   budget:Budget::new(workers),direct_sockets:Arc::new(DirectSocketTable::new(workers)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
   for (shard_idx,((reactor,receiver),queries)) in reactors.into_iter().zip(receivers).zip(query_receivers).enumerate(){
@@ -388,9 +390,26 @@ impl Driver{
     }
    }
   }
-  Ok(Self{handle,threads})
+  let poll_table=Arc::clone(&shared.direct_sockets);
+  let idle_poll:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(move||{
+   let mut handles=[0u64;64];
+   let n=direct_poller.poll_nonblocking(&mut handles);
+   if n==0{return false;}
+   let mut woken=false;
+   for &h in &handles[..n]{
+    if let Some(direct)=poll_table.get(h){
+     if let Some(waker)=direct.take_direct_reader(){
+      waker(false);
+      woken=true;
+     }
+    }
+   }
+   woken
+  });
+  Ok(Self{handle,threads,idle_poll})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
+ pub(crate) fn idle_poll_hook(&self)->std::sync::Weak<dyn Fn()->bool+Send+Sync>{Arc::downgrade(&self.idle_poll)}
 }
 impl Drop for Driver{
  fn drop(&mut self){self.handle.close();for thread in self.threads.drain(..){let _=thread.join();}let _=self.handle.shared.stores.close_all();}

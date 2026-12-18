@@ -108,6 +108,8 @@ struct Shared{
  parked_count:CachePadded<AtomicUsize>,
  // One bit per worker between its last ready-queue check and parking.
  idle:CachePadded<Vec<AtomicUsize>>,
+ idle_poll_version:AtomicU64,
+ idle_poll_hooks:std::sync::Mutex<Vec<std::sync::Weak<dyn Fn()->bool+Send+Sync>>>,
 }
 impl Shared{
  #[inline]
@@ -205,6 +207,13 @@ impl SchedulerHandle{
   self.shared.observer_clocks.get().filter(|_|!self.shared.is_stopped()).into_iter().flatten()
  }
  pub fn worker_count(&self)->usize{self.shared.threads.get().map_or(0,|threads|threads.len())}
+ /// Register a non-blocking I/O poll hook invoked by idle workers before parking.
+ pub fn register_idle_poll(&self,hook:std::sync::Weak<dyn Fn()->bool+Send+Sync>){
+  let mut hooks=self.shared.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
+  hooks.retain(|w|w.strong_count()>0);
+  hooks.push(hook);
+  self.shared.idle_poll_version.fetch_add(1,Ordering::Release);
+ }
  /// Scheduler identity is the shared scheduling domain, not the number
  /// of worker threads or an Actor ID (which can overlap across VMs).
  pub fn same_scheduler(&self,other:&SchedulerHandle)->bool{
@@ -318,6 +327,8 @@ impl Scheduler{
    wake_cursor:CachePadded(AtomicUsize::new(0)),
    parked_count:CachePadded(AtomicUsize::new(0)),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
+   idle_poll_version:AtomicU64::new(0),
+   idle_poll_hooks:std::sync::Mutex::new(Vec::new()),
   });
   let mut locals=Vec::with_capacity(worker_count);
   let mut stealers=Vec::with_capacity(worker_count);
@@ -489,6 +500,8 @@ fn worker_loop(
  let idle=&shared.idle.0[index/usize::BITS as usize];
  let bit=1usize<<(index%usize::BITS as usize);
  let home_ext=index&shared.ext_mask;
+ let mut local_polls:Vec<std::sync::Weak<dyn Fn()->bool+Send+Sync>>=Vec::new();
+ let mut local_poll_version=0u64;
  while !shared.is_stopped(){
   let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
   if poll_external{local_slices=0;}
@@ -498,6 +511,26 @@ fn worker_loop(
    Some(peer)
   }else{None};
   let task=try_steal(index,&local,&peers,&shared,poll_external,donor,&mut probe_seed).or_else(||{
+   let ver=shared.idle_poll_version.load(Ordering::Acquire);
+   if ver!=local_poll_version{
+    local_poll_version=ver;
+    let hooks=shared.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
+    local_polls=hooks.iter().filter(|w|w.strong_count()>0).cloned().collect();
+   }
+   if !local_polls.is_empty(){
+    let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+    let _guard=WorkerGuard;
+    let mut woke=false;
+    local_polls.retain(|w|match w.upgrade(){
+     Some(hook)=>{if hook(){woke=true;}true},
+     None=>false,
+    });
+    drop(_guard);
+    if woke{
+     if let Some(t)=local.pop(){return Some(t);}
+     if let Some(t)=try_steal(index,&local,&peers,&shared,true,None,&mut probe_seed){return Some(t);}
+    }
+   }
    if ran_last{
     // A woken host caller on the same CPU cannot run concurrently with
     // this spin. Keep a short window for work arriving from peers.
