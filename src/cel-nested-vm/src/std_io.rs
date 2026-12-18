@@ -350,6 +350,7 @@ struct ShardHandle{
 }
 struct Shared{
  stores:store::Stores,
+ file_pool:std::sync::OnceLock<EffectExecutor>,
  files:filesystem::Files,
  shards:Box<[ShardHandle]>,
  protocols:Arc<protocols::ProtocolHub>,
@@ -725,6 +726,70 @@ impl Handle{
    self.shared.protocols.submit(job);
    return Ok(());
   }
+  if callee==builtins::OS_GETENV{
+   let unbounded_accept=effect.unbounded_service_accept();
+   let mut job=Job{effect,permit,socket_handle:None,target,deadline,unbounded_accept};
+   self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+   if !live(&self.shared,&job.effect){job.effect.cancel_wait();return Ok(());}
+   if !job.effect.begin_submission(){return Ok(());}
+   let result=match job.effect.take_arguments().into_iter().next(){
+    Some(Value::Text(key))=>Ok(self.shared.config.environment.get(&key).map_or(Value::None,|v|Value::Some(Box::new(Value::Text(v.clone()))))),
+    _=>Err("expected environment key".into()),
+   };
+   if let Some(reply)=complete(job,result){self.shared.protocols.publish_completed(reply);}
+   return Ok(());
+  }
+  if !builtins::is_socket(callee)
+   &&callee!=TRANSFER
+   &&callee!=ADOPT
+   &&callee!=builtins::TCP_EXCHANGE
+   &&callee!=builtins::DNS_RESOLVE
+   &&callee!=builtins::INPUT_LINE
+   &&callee!=builtins::INPUT_CHARS
+  {
+   let unbounded_accept=effect.unbounded_service_accept();
+   let mut job=Job{effect,permit,socket_handle:None,target,deadline,unbounded_accept};
+   self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+   if !live(&self.shared,&job.effect){job.effect.cancel_wait();return Ok(());}
+   if job.deadline<=Instant::now(){
+    if job.effect.begin_submission(){
+     if let Some(reply)=complete(job,Err("operation timed out".into())){self.shared.protocols.publish_completed(reply);}
+    }
+    return Ok(());
+   }
+   if !job.effect.begin_submission(){return Ok(());}
+   let pool=if let Some(exec)=self.shared.file_pool.get(){
+    exec
+   }else{
+    match EffectExecutor::unbounded(self.shared.config.file_workers){
+     Ok(exec)=>{let _=self.shared.file_pool.set(exec);self.shared.file_pool.get().unwrap()}
+     Err(error)=>{
+      if let Some(reply)=complete(job,Err(error.into())){self.shared.protocols.publish_completed(reply);}
+      return Ok(());
+     }
+    }
+   };
+   let callee_owned=job.effect.request().callee.clone();
+   let arguments=job.effect.take_arguments();
+   let state=Arc::clone(&self.shared);
+   let _=pool.handle().try_submit(move||{
+    let cancel=AtomicBool::new(false);
+    let result=if !live(&state,&job.effect)||Instant::now()>=deadline{
+     Err("operation timed out or cancelled before execution".into())
+    }else{
+     file_operation(&state,&callee_owned,arguments,&cancel,deadline).map_err(|error|error.to_string())
+    };
+    let opened=match (callee_owned.as_str(),&result){
+     (builtins::FILE_OPEN|builtins::STORE_OPEN,Ok(Value::U64(id)))=>Some(filesystem::UnpublishedFile::new(state.clone(),*id,callee_owned==builtins::STORE_OPEN)),
+     _=>None,
+    };
+    if let Some(mut reply)=complete(job,result){
+     reply.opened=opened;
+     state.protocols.publish_completed(reply);
+    }
+   });
+   return Ok(());
+  }
   let is_socket=builtins::is_socket(callee);
   let socket_handle=if is_socket||callee==TRANSFER{match effect.request().arguments.first(){Some(Value::U64(handle))=>Some(*handle),_=>None}}else{None};
   let shard_idx=if self.shared.shards.len()==1||callee==ADOPT{
@@ -860,7 +925,7 @@ impl Driver{
    query_receivers.push(queries);
   }
   let protocols=Arc::new(protocols::ProtocolHub::new(slots.clone(),Arc::clone(&direct_poller),workers));
-  let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),shards:shard_handles.into_boxed_slice(),protocols,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
+  let shared=Arc::new(Shared{stores:Default::default(),file_pool:std::sync::OnceLock::new(),files:filesystem::Files::for_workers(workers),shards:shard_handles.into_boxed_slice(),protocols,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
    budget:Budget::new(workers),slots,direct_poller:Arc::clone(&direct_poller),direct_sockets:Arc::new(DirectSocketTable::new(shard_count)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
@@ -1805,7 +1870,21 @@ fn reject_relative_symlinks(root:&Path,relative:&Path)->io::Result<()>{
  }
  Ok(())
 }
+#[inline]
+fn is_simple_filename(name:&str)->bool{
+ !name.is_empty()
+  &&name!="."
+  &&name!=".."
+  &&!name.bytes().any(|b|matches!(b,b'/'|b'\\'|b'\0'|b':'))
+}
 fn path(root:&Path,name:&str,write:bool)->io::Result<PathBuf>{
+ if is_simple_filename(name){
+  // `root` is already canonicalized at driver initialization, so a single-component
+  // normal filename cannot traverse out of `root`. Regular-file and non-symlink
+  // invariants are enforced by `symlink_metadata` + `file.metadata` (and Unix dev/ino)
+  // in `file_operation` (or below for `FS_SIZE`).
+  return Ok(root.join(name));
+ }
  let relative=Path::new(name);
  if name.is_empty()||name.contains('\0')||relative.components().any(|part|!matches!(part,Component::Normal(_)|Component::CurDir)){
   return Err(input("file path must be relative without parent traversal"));
@@ -1869,7 +1948,11 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
  let append=matches!(callee,builtins::FS_APPEND|builtins::FS_APPEND_TEXT);
  let write=append||matches!(callee,builtins::FS_WRITE|builtins::FS_WRITE_TEXT);
  check(shared,cancel,deadline)?;let path=path(&shared.config.root,&name,write)?;check(shared,cancel,deadline)?;
- if callee==builtins::FS_SIZE{return Ok(Value::U64(path.metadata()?.len()));}
+ if callee==builtins::FS_SIZE{
+  let meta=path.symlink_metadata()?;
+  if meta.file_type().is_symlink()||!meta.file_type().is_file(){return Err(input("standard file I/O requires a regular non-symlink file"));}
+  return Ok(Value::U64(meta.len()));
+ }
  let data=arguments.next().ok_or_else(||input("file data/limit missing"))?;
  if write{
   let bytes=match data{Value::Bytes(bytes)=>bytes,Value::Text(text)=>text.into_bytes().into(),_=>return Err(input("write data missing"))};
@@ -1889,8 +1972,8 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
     return Err(input("file changed concurrently during open"));
    }
   }
-  for chunk in bytes.chunks(16*1024){check(shared,cancel,deadline)?;file.write_all(chunk)?;}
-  check(shared,cancel,deadline)?;file.flush()?;Ok(Value::U64(bytes.len() as u64))
+  for chunk in bytes.chunks(256*1024){check(shared,cancel,deadline)?;file.write_all(chunk)?;}
+  Ok(Value::U64(bytes.len() as u64))
  }else{
   let Value::U64(first)=data else{return Err(input("read limit or offset missing"));};
   let pre_meta=path.symlink_metadata()?;
@@ -1907,25 +1990,50 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
     return Err(input("file changed concurrently during open"));
    }
   }
+  let file_len=post_meta.len();
   let ranged=callee==builtins::FS_READ_RANGE;
   let limit=if ranged{
    let Some(Value::U64(limit))=arguments.next() else{return Err(input("range limit missing"));};
-   if first>=file.metadata()?.len(){return Ok(Value::Bytes(vec![].into()));}
+   if first>=file_len{return Ok(Value::Bytes(vec![].into()));}
    file.seek(SeekFrom::Start(first))?;
    limit
-  }else{first} as usize;
-  let mut bytes=Vec::new();let mut scratch=[0u8;16384];
+  }else{
+   if file_len>first{return Err(io::Error::new(io::ErrorKind::InvalidData,"file exceeds max_bytes"));}
+   first
+  } as usize;
+  let initial_cap=if ranged{
+   usize::try_from(file_len.saturating_sub(first)).unwrap_or(limit).min(limit)
+  }else{
+   usize::try_from(file_len).unwrap_or(limit).min(limit)
+  };
+  let mut bytes=Vec::with_capacity(initial_cap);
+  let mut pos=0usize;
   loop{
    check(shared,cancel,deadline)?;
-   let remaining=limit-bytes.len();
+   let remaining=limit-pos;
    if ranged&&remaining==0{break;}
-   let count=scratch.len().min(remaining+usize::from(!ranged));
-   match file.read(&mut scratch[..count]){
-    Ok(0)=>break,Ok(count)=>{
-     if count>limit-bytes.len(){return Err(io::Error::new(io::ErrorKind::InvalidData,"file exceeds max_bytes"));}
-     bytes.extend_from_slice(&scratch[..count]);
-    },
-    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,Err(error)=>return Err(error),
+   let want=if remaining==0{1}else{remaining.min(256*1024)};
+   if bytes.len()<pos+want{bytes.resize(pos+want,0);}
+   match file.read(&mut bytes[pos..pos+want]){
+    Ok(0)=>{bytes.truncate(pos);break;}
+    Ok(n)=>{
+     if n>limit-pos{return Err(io::Error::new(io::ErrorKind::InvalidData,"file exceeds max_bytes"));}
+     pos+=n;
+     bytes.truncate(pos);
+     if !ranged&&pos==initial_cap&&pos<limit{
+      // Verify EOF in a single 1-byte probe if file didn't grow concurrently.
+      let mut probe=[0u8;1];
+      match file.read(&mut probe){
+       Ok(0)=>break,
+       Ok(1)=>{bytes.push(probe[0]);pos+=1;}
+       Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+       Err(e)=>return Err(e),
+       Ok(_)=>unreachable!(),
+      }
+     }
+    }
+    Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(error)=>return Err(error),
    }
   }
   if callee==builtins::FS_READ_TEXT{String::from_utf8(bytes).map(Value::Text).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"file is not valid UTF-8"))}

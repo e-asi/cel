@@ -278,6 +278,86 @@ fn main() {
         percentile_us(&conc_lat_ns, 99, 100)
     );
 
+    // 3. Native Rust baselines on the exact same root_dir for apples-to-apples comparison
+    {
+        let seq_path = root_dir.join("rust_seq.bin");
+        for _ in 0..5 {
+            fs::write(&seq_path, &payload_64k).expect("rust warmup write");
+            let data = fs::read(&seq_path).expect("rust warmup read");
+            assert_eq!(data.len(), payload_64k.len());
+        }
+        let mut r_lat = Vec::with_capacity(seq_rounds);
+        let mut r_sum = 0u64;
+        let t_total = Instant::now();
+        for _ in 0..seq_rounds {
+            let t0 = Instant::now();
+            fs::write(&seq_path, &payload_64k).expect("rust write");
+            let data = fs::read(&seq_path).expect("rust read");
+            assert!(data.len() == payload_64k.len() && data.starts_with(&payload_64k));
+            let head = u32::from_le_bytes(data[..4].try_into().unwrap()) as u64;
+            let tail = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as u64;
+            r_sum += head + tail;
+            r_lat.push(t0.elapsed().as_nanos() as u64);
+        }
+        let r_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        r_lat.sort_unstable();
+        assert_eq!(r_sum, digest_64k * ops);
+        let r_qps = (ops as f64) / (r_ms / 1000.0);
+        let r_mb_s = ((ops as f64) * 131072.0) / (1024.0 * 1024.0) / (r_ms / 1000.0);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_file_io_bench\",\"scenario\":\"rust_native_seq_64k\",\"ops\":{ops},\"elapsed_ms\":{r_ms:.4},\"qps\":{r_qps:.2},\"throughput_mb_s\":{r_mb_s:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{r_sum}}}",
+            percentile_us(&r_lat, 50, 100),
+            percentile_us(&r_lat, 99, 100)
+        );
+    }
+    {
+        let start_b = Arc::new(Barrier::new(conc_actors_n + 1));
+        let mut r_lat = Vec::with_capacity(conc_actors_n * conc_iters_per_actor);
+        let mut r_sum = 0u64;
+        let mut r_ms = 0.0f64;
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(conc_actors_n);
+            for idx in 0..conc_actors_n {
+                let barrier = Arc::clone(&start_b);
+                let path = root_dir.join(format!("rust_conc-{idx}.bin"));
+                let payload_ref = &payload_4k;
+                handles.push(s.spawn(move || {
+                    let mut local_lat = Vec::with_capacity(conc_iters_per_actor);
+                    let mut local_sum = 0u64;
+                    barrier.wait();
+                    for _ in 0..conc_iters_per_actor {
+                        let t0 = Instant::now();
+                        fs::write(&path, payload_ref).expect("rust conc write");
+                        let data = fs::read(&path).expect("rust conc read");
+                        assert!(data.len() == payload_ref.len() && data.starts_with(payload_ref));
+                        let head = u32::from_le_bytes(data[..4].try_into().unwrap()) as u64;
+                        let tail = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as u64;
+                        local_sum += head + tail;
+                        local_lat.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    (local_sum, local_lat)
+                }));
+            }
+            start_b.wait();
+            let t0 = Instant::now();
+            for h in handles {
+                let (sum, lats) = h.join().expect("rust conc worker");
+                r_sum += sum;
+                r_lat.extend_from_slice(&lats);
+            }
+            r_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        });
+        r_lat.sort_unstable();
+        assert_eq!(r_sum, digest_4k * conc_ops);
+        let r_qps = (conc_ops as f64) / (r_ms / 1000.0);
+        let r_mb_s = ((conc_ops as f64) * 8192.0) / (1024.0 * 1024.0) / (r_ms / 1000.0);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_file_io_bench\",\"scenario\":\"rust_native_conc_8workers_4k\",\"ops\":{conc_ops},\"elapsed_ms\":{r_ms:.4},\"qps\":{r_qps:.2},\"throughput_mb_s\":{r_mb_s:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{r_sum}}}",
+            percentile_us(&r_lat, 50, 100),
+            percentile_us(&r_lat, 99, 100)
+        );
+    }
+
     drop(service);
     let _ = vm.shutdown();
     let _ = fs::remove_dir_all(&root_dir);

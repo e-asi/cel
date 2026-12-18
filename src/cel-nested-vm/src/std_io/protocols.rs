@@ -794,7 +794,7 @@ impl ProtocolHub {
         }
     }
 
-    fn publish_completed(&self, completed: Completed) {
+    pub(super) fn publish_completed(&self, completed: Completed) {
         let shared = Arc::clone(&completed._permit.shared);
         if let Some(deferred) = completed.try_publish(&shared) {
             let mut guard = self
