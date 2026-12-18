@@ -2063,6 +2063,9 @@ impl CompiledProgram {
                 flag_builder
                     .set("use_colocated_libcalls", "false")
                     .map_err(|e| format!("cranelift flag error: {e}"))?;
+                flag_builder
+                    .set("is_pic", "true")
+                    .map_err(|e| format!("cranelift flag error: {e}"))?;
                 if fuel_register::ENABLED {
                     flag_builder.enable("enable_pinned_reg").map_err(|e| e.to_string())?;
                 }

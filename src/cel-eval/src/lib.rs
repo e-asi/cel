@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Source-to-Typed-MIR evaluation without clang or executable artifacts.
 //! Synchronous functions, async main, one-shot and resident Actor calls.
 //! Execution limits are cooperative logical budgets, not an OS sandbox.

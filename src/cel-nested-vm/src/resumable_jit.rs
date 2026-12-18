@@ -895,9 +895,15 @@ fn isa(speed: bool) -> Result<Arc<dyn TargetIsa>, String> {
     static FAST: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
     let isa = if speed { &FAST } else { &ISA };
     isa.get_or_init(|| {
+        use cranelift_codegen::settings::Configurable;
         let mut settings = settings::builder();
+        settings
+            .set("use_colocated_libcalls", "false")
+            .map_err(|e| e.to_string())?;
+        settings
+            .set("is_pic", "true")
+            .map_err(|e| e.to_string())?;
         if speed {
-            use cranelift_codegen::settings::Configurable;
             settings
                 .set("opt_level", "speed")
                 .map_err(|e| e.to_string())?;
