@@ -467,7 +467,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),has_pg:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
-   state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,op_cache:None,scheduled:false,wait:None,direct_receive:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
+   state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,op_cache:None,scheduled:false,wait:None,direct_receive:None,direct_tcp_read:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -868,7 +868,15 @@ impl Slot{
  }
 }
 #[allow(clippy::box_collection)]
-struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,op_cache:Option<Box<InlineOpCache>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct DirectTcpReadWait{
+ await_ticket:AwaitTicket,
+ direct:Arc<cel_net::sockets::DirectTcp>,
+ ready:Option<Vec<u8>>,
+ fallback:bool,
+ timed_out:bool,
+ request:Option<AwaitRequest>,
+}
+struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,op_cache:Option<Box<InlineOpCache>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<Box<DirectTcpReadWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 pub(self) fn adaptive_shards() -> usize {
  let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
  if cores <= 1 { 1 } else { cores.saturating_mul(2).next_power_of_two().clamp(2, 256) }
@@ -1009,7 +1017,7 @@ impl ScheduledActor{
   let Some(state)=state else{return diagnostic};
   let pending=self.pending_locked(state);
   let image=state.core.code_image();let(handler,stack)=state.core.diagnostic_stack(include_stack);
-  diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some()||state.direct_receive.is_some(){"waiting"}else if pending>0{"runnable"}else{"idle"};
+  diagnostic.status=if state.closed{"closed"}else if !state.ready{"starting"}else if state.stopping{"stopping"}else if state.wait.is_some()||state.direct_receive.is_some()||state.direct_tcp_read.is_some(){"waiting"}else if pending>0{"runnable"}else{"idle"};
   diagnostic.pending=Some(pending);diagnostic.handler=handler;diagnostic.stack=stack;
   diagnostic.turn_id=state.core.current_turn_id();
   diagnostic.directory_hash=Some(state.core.contract().directory_hash);
@@ -1139,7 +1147,7 @@ impl ScheduledActor{
   let _gate=self.env.gate.try_fast_ticket()?;
   let mut state=self.state.try_lock().ok()?;
   if state.closed||state.stopping||!state.ready||state.scheduled
-   ||self.env.process.requested()||state.wait.is_some()||state.direct_receive.is_some()
+   ||self.env.process.requested()||state.wait.is_some()||state.direct_receive.is_some()||state.direct_tcp_read.is_some()
    ||self.scheduled_atomic.load(Ordering::Acquire)
    ||!unsafe{self.direct_inbox.is_empty_consumer()}{
    return None;
@@ -1172,7 +1180,7 @@ impl ScheduledActor{
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("Actor initialization has not completed")},arguments});
   }
   let pending=!unsafe{self.direct_inbox.is_empty_consumer()};
-  if !pending&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()
+  if !pending&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()
    &&!self.env.process.requested()
    &&!self.scheduled_atomic.load(Ordering::Acquire)
    &&!self.env.gate.pauses_shell_type(self.actor_type)
@@ -1245,7 +1253,7 @@ impl ScheduledActor{
    state.core.try_call_reported(handler,arguments,call_options)?
   };
   self.env.trace.record(self.id,"admit",Some(handler));
-  let run_inline=key.is_none()&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()
+  let run_inline=key.is_none()&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()
    &&state.core.pending()==1
    &&!self.env.process.requested()
    &&!self.env.gate.pauses_shell_type(self.actor_type)
@@ -1462,6 +1470,9 @@ impl ScheduledActor{
  }
  fn retire_wait(&self,state:&mut State){
   if let Some(slot)=state.wait.take(){self.env.waits.discard(slot.ticket);}
+  if let Some(wait)=state.direct_tcp_read.take(){
+   let _=wait.direct.take_direct_reader();
+  }
   if let Some(wait)=state.direct_receive.take(){
    if let Some(timer)=wait.timer{self.env.waits.discard(timer);}
    if let Some(refs)=self.direct_refs.get(){
@@ -1561,7 +1572,7 @@ impl ScheduledActor{
   if state.closed||state.stopping||!state.ready{return Ok(LocalRequestResult::BusyFallback);}
   if !state.core.is_sync_local_handler(handler){return Ok(LocalRequestResult::BusyFallback);}
   if !self.fold_directs_if_ready(&mut state){return Ok(LocalRequestResult::BusyFallback);}
-  if state.wait.is_none()&&state.direct_receive.is_none(){
+  if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){
    match state.core.try_run_local_sync(handler,arguments.values(),options,256)?{
     crate::async_actor::SyncLocalOutcome::Completed(res)=>{
      if res.is_err(){self.close_failed_turn(&mut state);}
@@ -1582,7 +1593,7 @@ impl ScheduledActor{
   let args=arguments.take();
   match state.core.try_call_callback(handler,args,call_opts,on_done){
    Ok(())=>{
-    if state.wait.is_none()&&state.direct_receive.is_none(){self.schedule(&mut state);}
+    if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){self.schedule(&mut state);}
     Ok(LocalRequestResult::Queued)
    }
    Err(rejected)=>{arguments.restore(rejected.arguments);Err(rejected.fault)}
@@ -1607,7 +1618,7 @@ impl ScheduledActor{
   };
   if state.closed||state.stopping||!state.ready{return Err(Fault::Cancelled);}
   if !self.fold_directs_if_ready(&mut state){return Ok(LocalRequestResult::BusyFallback);}
-  if state.wait.is_none()&&state.direct_receive.is_none(){
+  if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){
    match state.core.try_run_local_sync(handler,arguments.values(),options,256)?{
     crate::async_actor::SyncLocalOutcome::Completed(res)=>{
      if res.is_err(){self.close_failed_turn(&mut state);}
@@ -1631,7 +1642,7 @@ impl ScheduledActor{
   let args=arguments.take();
   match state.core.try_call_callback(handler,args,call_opts,on_done){
    Ok(())=>{
-    if state.wait.is_none()&&state.direct_receive.is_none(){self.schedule(&mut state);}
+    if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){self.schedule(&mut state);}
     Ok(LocalRequestResult::Queued)
    }
    Err(rejected)=>{
@@ -1654,7 +1665,7 @@ impl ScheduledActor{
  /// cached_burst, cached_table) when the Actor is truly idle without blocking busy workers.
  pub(crate) fn reclaim_idle_caches(&self){
   let Ok(mut state)=self.state.try_lock() else{return;};
-  if state.closed||state.scheduled||state.core.pending()>0||state.wait.is_some()||state.direct_receive.is_some(){return;}
+  if state.closed||state.scheduled||state.core.pending()>0||state.wait.is_some()||state.direct_receive.is_some()||state.direct_tcp_read.is_some(){return;}
   if !unsafe{self.direct_inbox.is_empty_consumer()}{return;}
   state.cached_table=None;
   state.flat_pending.drain();
@@ -2072,6 +2083,61 @@ impl ScheduledActor{
     return Ok(());
    }
   }
+  if standard_io&&request.callee==celc_async_mir::builtins::TCP_READ{
+   if let [Value::U64(handle),Value::U64(limit)]=request.arguments.as_slice(){
+    let handle=*handle;let limit=*limit as usize;
+    if limit>0&&limit<=8192{
+     if let Some(io)=self.env.io.as_ref(){
+      if limit<=io.max_bytes(){
+       if let Some(direct)=io.lookup_direct_tcp(handle){
+        let now=Instant::now();
+        let timeout=now.checked_add(self.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
+        let deadline=state.core.current_deadline().map_or(timeout,|at|at.min(timeout));
+        if now>=deadline{return Err(Fault::DeadlineExceeded);}
+        let actor_weak=self.this.clone();
+        let direct_cb=Arc::clone(&direct);
+        let await_ticket=request.ticket;
+        let actor_id=self.id;
+        match direct.try_read_or_arm(actor_id,limit,Some(deadline),move||{
+         Box::new(move|timed_out:bool|{
+          let Some(actor)=actor_weak.upgrade() else{return;};
+          let bytes_opt=if timed_out{None}else{direct_cb.try_read_raw(actor_id,limit,0)};
+          let mut state=lock(&actor.state);
+          let Some(slot)=state.direct_tcp_read.as_mut() else{return;};
+          if slot.await_ticket!=await_ticket{return;}
+          if timed_out{slot.timed_out=true;}
+          else if let Some(bytes)=bytes_opt{slot.ready=Some(bytes);}
+          else{slot.fallback=true;}
+          actor.schedule(&mut state);
+         })
+        }){
+         cel_net::sockets::DirectReadArm::Immediate(bytes)=>{
+          self.mark_used_io();
+          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::bytes(bytes))))).map_err(|e|crate::async_actor::fault(&e));
+         }
+         cel_net::sockets::DirectReadArm::Armed=>{
+          self.mark_used_io();
+          state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
+           await_ticket:request.ticket,
+           direct,
+           ready:None,
+           fallback:false,
+           timed_out:false,
+           request:Some(request),
+          }));
+          return Ok(());
+         }
+         cel_net::sockets::DirectReadArm::Fallback=>{}
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  self.suspend_via_registry(state,request,standard_io,local_actor,mutex_wait)
+ }
+ fn suspend_via_registry(&self,state:&mut State,request:AwaitRequest,standard_io:bool,local_actor:bool,mutex_wait:bool)->Result<(),Fault>{
   let id=self.env.fresh_misc_id()?;let now=Instant::now();let image=state.core.code_image();
   let operation=celc_async_mir::builtins::timeout_base(&request.callee).unwrap_or(&request.callee);
   let run_ready=matches!(operation,celc_async_mir::builtins::TCP_READ_FRAMES|celc_async_mir::builtins::TCP_WRITE_FRAMES|celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE);
@@ -2121,6 +2187,33 @@ impl ScheduledActor{
   Ok(())
  }
  fn consume(&self,state:&mut State)->bool{
+  if let Some(slot)=state.direct_tcp_read.as_ref(){
+   if slot.ready.is_none()&&!slot.fallback&&!slot.timed_out{return false;}
+   let slot=state.direct_tcp_read.take().unwrap();
+   if slot.timed_out{
+    state.core.abort_current(Fault::DeadlineExceeded);
+    return true;
+   }
+   if let Some(bytes)=slot.ready{
+    if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::bytes(bytes))))){
+     let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+      crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+      crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+      crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+      crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+      other=>invalid(format!("await resume: {other:?}"))};
+     state.core.abort_current(fault);
+    }
+    return true;
+   }
+   if let Some(request)=slot.request{
+    if let Err(fault)=self.suspend_via_registry(state,request,true,false,false){
+     state.core.abort_current(fault);
+    }
+    return false;
+   }
+   return true;
+  }
   if let Some(wait)=state.direct_receive.as_ref(){
    let timer_event=wait.timer.and_then(|t|self.env.waits.take_ready(t)).map(|d|d.event);
    let turn_expired=state.core.current_deadline().is_some_and(|d|Instant::now()>=d);
@@ -3060,7 +3153,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if state.closed||state.stopping||!state.ready{return Ok(InlineOpOutcome::Suspend);}
   if !state.core.is_sync_local_handler(handler){return Ok(InlineOpOutcome::Suspend);}
   if !target.fold_directs_if_ready(&mut state){return Ok(InlineOpOutcome::Suspend);}
-  if state.wait.is_none()&&state.direct_receive.is_none(){
+  if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){
    let owned_opts;
    let call_opts=if options.cancel.is_some(){
     owned_opts=Options{cancel:None,..options.clone()};
@@ -3222,6 +3315,7 @@ impl ScheduledActor{
    ||state.stopping
    ||state.wait.is_some()
    ||state.direct_receive.is_some()
+   ||state.direct_tcp_read.is_some()
    ||self.cancel_pending.load(Ordering::Acquire)
    ||self.env.gate.pauses_shell_type(self.actor_type)
    ||self.env.gate.pause_release_mailbox.load(Ordering::Acquire)
@@ -3279,7 +3373,8 @@ impl ScheduledActor{
    self.scheduled_atomic.swap(false,Ordering::AcqRel);
    // A direct reply can arrive between consume() and clearing the token.
    // Timer/ordinary wait wakeups take the state lock before scheduling.
-   let direct_ready=state.direct_receive.as_ref().is_some_and(|w|
+   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.ready.is_some()||w.fallback||w.timed_out)
+    ||state.direct_receive.as_ref().is_some_and(|w|
     self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
    if (direct_ready||self.cancel_pending.load(Ordering::Acquire))&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;return (true,false,None);
@@ -3485,7 +3580,7 @@ impl ScheduledActor{
       if let Err(fault)=registration{
        state.core.abort_current(fault);
        if self.close_failed_turn(state){return (false,true,None);}
-      }else if state.wait.is_none()&&state.direct_receive.is_none(){
+      }else if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){
        // Synchronous fast-path effect (std_table / std_atomic / direct send / direct request)
        // resumed immediately without parking — continue executing in this slice!
        if let Some(ctx)=&send_ctx{
@@ -3513,7 +3608,7 @@ impl ScheduledActor{
      self.close_locked(state);return (false,true,None);
     },
     Poll::Finished{..}=>{
-     if state.wait.is_some()||state.direct_receive.is_some(){break;}
+     if state.wait.is_some()||state.direct_receive.is_some()||state.direct_tcp_read.is_some(){break;}
      // The next poll already attempts to take an inbox message. Only the
      // end-of-burst recheck needs to observe the producer's head.
     },
@@ -3530,7 +3625,7 @@ impl ScheduledActor{
   state.core.put_cached_burst(burst);
   let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
   if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
-  let again=state.wait.is_none()&&state.direct_receive.is_none()&&(state.core.pending()>0||!inbox_empty);
+  let again=state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&(state.core.pending()>0||!inbox_empty);
   state.core.finish_hot_state(again);
   if self.close_failed_turn(state){return (false,true,None);}
   let mut handoff=None;
@@ -3542,8 +3637,8 @@ impl ScheduledActor{
    self.scheduled_atomic.swap(false,Ordering::SeqCst);
    // Double-check against a concurrent producer whose RMW published a
    // message or reply before the token was cleared.
-   let direct_ready=state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
-   if ((state.wait.is_none()&&state.direct_receive.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready||self.cancel_pending.load(Ordering::Acquire))
+   let direct_ready=state.direct_tcp_read.as_ref().is_some_and(|w|w.ready.is_some()||w.fallback||w.timed_out)||state.direct_receive.as_ref().is_some_and(|w|self.direct_refs.get().is_some_and(|r|lock(r).entries.get(&w.reference).is_some_and(|e|e.result.is_some())));
+   if ((state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&!unsafe{self.direct_inbox.is_empty_consumer()})||direct_ready||self.cancel_pending.load(Ordering::Acquire))
     &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
     state.scheduled=true;
     return (true,notify_local,None);

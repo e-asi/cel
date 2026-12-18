@@ -676,6 +676,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    let now = Instant::now();
    let retired = owners.iter().filter_map(|(&handle, owner)| {
     let retire = !sockets.contains(handle) || owner.expired();
+    if !retire { if let Some(direct) = sockets.direct_tcp(handle) { direct.expire_direct_reader(now); } }
     active.check_scope(handle, now, retire);
     retire.then_some(handle)
    }).collect::<Vec<_>>();
@@ -933,7 +934,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
   // remain, keep the bounded wait instead of spinning on the full mailbox.
   let timeout=if replies.len()>deferred_replies{Duration::ZERO}else{Duration::from_millis(10)};
   let idle_wait=timeout>Duration::ZERO&&persistent.is_empty()&&network.is_empty()&&blocking.is_empty()&&replies.is_empty()&&pending_adopts.is_empty();
-  if idle_wait&&did_socket_work{
+  if idle_wait&&did_socket_work&&sockets.resources()==0{
    let until=Instant::now()+Duration::from_micros(150);
    let mut spins=0u32;
    while !shared.closed.load(Ordering::Acquire){

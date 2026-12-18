@@ -188,6 +188,7 @@ struct DirectTcpState{
  reactor_write_busy:bool,
  partial_write_pending:bool,
  write_poisoned:bool,
+ direct_read_waker:Option<(Option<Instant>,Box<dyn FnOnce(bool)+Send>)>,
 }
 /// Remaining wire bytes from a partially completed direct Packet4 write.
 /// Bound strictly to the originating request: if dropped before being handed
@@ -219,6 +220,17 @@ impl Drop for PartialWrite{
   }
  }
 }
+/// Outcome of attempting a non-blocking direct raw TCP read or arming a direct
+/// readiness callback on the owning `DirectTcp` handle.
+pub enum DirectReadArm{
+ /// Read completed immediately with `bytes` (empty on EOF).
+ Immediate(Vec<u8>),
+ /// Socket would block; the readiness callback was atomically armed.
+ Armed,
+ /// Not eligible for direct arming (not owner, closed, busy, or error);
+ /// caller should fall back to the normal Reactor channel path.
+ Fallback,
+}
 /// Outcome of a non-blocking direct Packet4 write attempt.
 pub enum DirectWrite{
  /// All frames were written to the socket; value is total payload bytes.
@@ -236,6 +248,7 @@ pub struct DirectTcp{
  owner_actor_id:AtomicU64,
  direct_enabled:AtomicBool,
  closed:AtomicBool,
+ has_direct_reader:AtomicBool,
  reactor_closed_flag:Arc<AtomicBool>,
  inner:Mutex<DirectTcpState>,
 }
@@ -245,6 +258,7 @@ impl DirectTcp{
    owner_actor_id:AtomicU64::new(0),
    direct_enabled:AtomicBool::new(direct_enabled),
    closed:AtomicBool::new(false),
+   has_direct_reader:AtomicBool::new(false),
    reactor_closed_flag,
    inner:Mutex::new(DirectTcpState{
     stream:Some(stream),
@@ -254,6 +268,7 @@ impl DirectTcp{
     reactor_write_busy:false,
     partial_write_pending:false,
     write_poisoned:false,
+    direct_read_waker:None,
    }),
   })
  }
@@ -261,19 +276,99 @@ impl DirectTcp{
   self.closed.store(true,Ordering::Release);
   self.reactor_closed_flag.store(true,Ordering::Release);
   self.direct_enabled.store(false,Ordering::Release);
+  let waker={
+   let mut state=lock_direct(&self.inner);
+   state.partial_write_pending=false;
+   state.write_poisoned=true;
+   if let Some(stream)=state.stream.take(){
+    let _=stream.shutdown(std::net::Shutdown::Both);
+    drop(stream);
+   }
+   self.has_direct_reader.store(false,Ordering::Release);
+   state.direct_read_waker.take()
+  };
+  if let Some((_,waker))=waker{waker(false);}
+ }
+ pub fn has_direct_reader(&self)->bool{
+  self.has_direct_reader.load(Ordering::Acquire)
+ }
+ pub fn take_direct_reader(&self)->Option<Box<dyn FnOnce(bool)+Send>>{
+  if !self.has_direct_reader.load(Ordering::Acquire){return None;}
   let mut state=lock_direct(&self.inner);
-  state.partial_write_pending=false;
-  state.write_poisoned=true;
-  if let Some(stream)=state.stream.take(){
-   let _=stream.shutdown(std::net::Shutdown::Both);
-   drop(stream);
-  }
+  self.has_direct_reader.store(false,Ordering::Release);
+  state.direct_read_waker.take().map(|(_,w)|w)
+ }
+ pub fn expire_direct_reader(&self,now:Instant){
+  if !self.has_direct_reader.load(Ordering::Acquire){return;}
+  let expired={
+   let mut state=lock_direct(&self.inner);
+   if state.direct_read_waker.as_ref().is_some_and(|(dl,_)|dl.is_some_and(|at|now>=at)){
+    self.has_direct_reader.store(false,Ordering::Release);
+    state.direct_read_waker.take().map(|(_,w)|w)
+   }else{None}
+  };
+  if let Some(waker)=expired{waker(true);}
  }
  pub fn set_owner(&self,actor_id:u64){
   self.owner_actor_id.store(actor_id,Ordering::Release);
+  if let Some(waker)=self.take_direct_reader(){waker(false);}
  }
  pub fn set_direct_enabled(&self,enabled:bool){
   self.direct_enabled.store(enabled,Ordering::Release);
+  if !enabled{if let Some(waker)=self.take_direct_reader(){waker(false);}}
+ }
+ /// Try a non-blocking raw read; if `WouldBlock`, atomically arm `make_waker()`
+ /// under the socket lock so `Reactor::poll` invokes it on the next `EPOLLIN`
+ /// without any `mpsc` message or `eventfd` wakeup.
+ pub fn try_read_or_arm<F>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,make_waker:F)->DirectReadArm
+ where F:FnOnce()->Box<dyn FnOnce(bool)+Send>
+ {
+  if limit==0||limit>MAX_BYTES||actor_id==0{return DirectReadArm::Fallback;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return DirectReadArm::Fallback;}
+  let Ok(mut state)=self.inner.try_lock() else{return DirectReadArm::Fallback;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_read_busy
+   ||state.direct_read_waker.is_some(){return DirectReadArm::Fallback;}
+  let DirectTcpState{stream:Some(stream),buffer,..}=&mut *state else{return DirectReadArm::Fallback;};
+  if !buffer.is_empty(){
+   let count=limit.min(buffer.len()).min(TURN_BYTES);
+   let out=buffer.as_slice()[..count].to_vec();
+   buffer.consume(count);
+   return DirectReadArm::Immediate(out);
+  }
+  // Publish `has_direct_reader = true` BEFORE the non-blocking read while
+  // holding `self.inner` so any concurrent `EPOLLIN` on the reactor thread
+  // synchronizes on `self.inner` and cannot miss the armed waker.
+  self.has_direct_reader.store(true,Ordering::SeqCst);
+  let read_cap=limit.min(8192);
+  loop{
+   match buffer.read_from(stream,read_cap){
+    Ok(0)=>{
+     self.has_direct_reader.store(false,Ordering::Release);
+     return DirectReadArm::Immediate(Vec::new());
+    }
+    Ok(_)=>{
+     let count=limit.min(buffer.len()).min(TURN_BYTES);
+     let out=buffer.as_slice()[..count].to_vec();
+     buffer.consume(count);
+     self.has_direct_reader.store(false,Ordering::Release);
+     return DirectReadArm::Immediate(out);
+    }
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+     state.direct_read_waker=Some((deadline,make_waker()));
+     return DirectReadArm::Armed;
+    }
+    Err(_)=>{
+     self.has_direct_reader.store(false,Ordering::Release);
+     return DirectReadArm::Fallback;
+    }
+   }
+  }
  }
  /// Synchronize with any in-flight worker fast-path call on this socket.
  pub fn fence(&self){
@@ -608,7 +703,7 @@ impl Reactor{
  /// Check whether a handle still refers to a resource in this reactor.
  pub fn contains(&self,handle:u64)->bool{self.resources.contains_key(&handle)}
  /// Check for an existing resource with no pending accept, read or write.
- pub fn is_idle(&self,handle:u64)->bool{self.resources.get(&handle).is_some_and(|resource|resource.accepts.is_empty()&&resource.read.is_none()&&resource.write.is_none()&&resource.write_queue.is_empty())}
+ pub fn is_idle(&self,handle:u64)->bool{self.resources.get(&handle).is_some_and(|resource|!matches!(&resource.socket,Socket::Stream(d) if d.has_direct_reader())&&resource.accepts.is_empty()&&resource.read.is_none()&&resource.write.is_none()&&resource.write_queue.is_empty())}
  /// Hint whether the next `poll(timeout)` call may block waiting for OS events.
  pub fn is_poll_blocking_hint(&self)->bool{self.completed.is_empty()&&self.accepted.is_empty()&&self.dirty.is_empty()}
  /// Return the shared direct-I/O handle for an established plain TCP stream.
@@ -910,15 +1005,20 @@ impl Reactor{
    Socket::Stream(direct)=>{
     direct.closed.store(true,Ordering::Release);
     direct.direct_enabled.store(false,Ordering::Release);
-    let mut state=lock_direct(&direct.inner);
-    state.reactor_read_busy=false;
-    state.reactor_write_busy=false;
-    state.partial_write_pending=false;
-    if let Some(mut stream)=state.stream.take(){
-     let _=registry.deregister(&mut stream);
-     let _=stream.shutdown(std::net::Shutdown::Both);
-     drop(stream);
-    }
+    let waker={
+     let mut state=lock_direct(&direct.inner);
+     state.reactor_read_busy=false;
+     state.reactor_write_busy=false;
+     state.partial_write_pending=false;
+     if let Some(mut stream)=state.stream.take(){
+      let _=registry.deregister(&mut stream);
+      let _=stream.shutdown(std::net::Shutdown::Both);
+      drop(stream);
+     }
+     direct.has_direct_reader.store(false,Ordering::Release);
+     state.direct_read_waker.take()
+    };
+    if let Some((_,waker))=waker{waker(false);}
    },
    Socket::Tls(session)=>{let _=registry.deregister(session.tcp());},
   }
@@ -986,7 +1086,18 @@ impl Reactor{
    let timeout=if self.completed.is_empty()&&self.accepted.is_empty()&&self.dirty.is_empty(){self.exchanges.wait_timeout(now,timeout.min(until))}else{Duration::ZERO};
    match self.poll.poll(&mut self.events,Some(timeout)){Ok(())=>{},Err(error)if error.kind()==io::ErrorKind::Interrupted=>self.events.clear(),Err(error)=>return Err(error)}
    self.exchanges.drive(self.poll.registry(),&self.events,&mut self.exchange_completions);
-   self.ready_scratch.clear();for event in self.events.iter(){if let Some(&handle)=self.tokens.get(&event.token()){self.ready_scratch.push(handle);}}for idx in 0..self.ready_scratch.len(){let handle=self.ready_scratch[idx];self.queue(handle);}
+   self.ready_scratch.clear();for event in self.events.iter(){if let Some(&handle)=self.tokens.get(&event.token()){self.ready_scratch.push(handle);}}for idx in 0..self.ready_scratch.len(){
+     let handle=self.ready_scratch[idx];
+     if let Some(resource)=self.resources.get(&handle){
+      if let Socket::Stream(direct)=&resource.socket{
+       if direct.has_direct_reader(){
+        if let Some(waker)=direct.take_direct_reader(){waker(false);}
+        if resource.read.is_none()&&resource.write.is_none(){continue;}
+       }
+      }
+     }
+     self.queue(handle);
+    }
   }
   // A connect that has not reported yet is retried on the next turn; blocking
   // on an edge that may never arrive would strand the caller.
