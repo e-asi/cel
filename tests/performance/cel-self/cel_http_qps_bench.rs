@@ -74,6 +74,7 @@ actor HttpServer {
             case await std::net::tcp_accept(state.listener) of
                 Ok(conn) -> begin
                     w = spawn(HttpConn);
+                    _ = await controlling_process(w, HttpConn, conn);
                     send(w, HttpConn::Serve(conn, keepalive));
                 end;
                 Err(_) -> begin

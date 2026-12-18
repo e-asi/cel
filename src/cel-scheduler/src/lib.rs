@@ -501,7 +501,9 @@ fn worker_loop(
    if ran_last{
     // A woken host caller on the same CPU cannot run concurrently with
     // this spin. Keep a short window for work arriving from peers.
-    let spin_us=if std::mem::take(&mut replied_to_host){0}else{150};
+    static CPUS:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
+    let cpus=*CPUS.get_or_init(||std::thread::available_parallelism().map_or(1,|n|n.get()));
+    let spin_us=if std::mem::take(&mut replied_to_host)||peers.len()>=cpus{0}else{30};
     if spin_us>0{
      let until=std::time::Instant::now()+Duration::from_micros(spin_us);
      let mut spins=0u32;

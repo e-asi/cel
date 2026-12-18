@@ -56,6 +56,7 @@ actor EchoServer {
             case await std::net::tcp_accept(state.listener) of
                 Ok(conn) -> begin
                     worker = spawn(EchoConn);
+                    _ = await controlling_process(worker, EchoConn, conn);
                     send(worker, EchoConn::Serve(conn));
                 end;
                 Err(_) -> begin

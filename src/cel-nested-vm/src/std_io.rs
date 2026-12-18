@@ -652,7 +652,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
  let mut did_socket_work=false;
  let mut last_housekeeping=Instant::now();
  while !shared.closed.load(Ordering::Acquire){
-  let hot_turn=prefetched.is_some()&&blocking.is_empty()&&network.is_empty()&&replies.is_empty()&&pending_adopts.is_empty()&&last_housekeeping.elapsed()<Duration::from_micros(500);
+  let hot_turn=!shared.process.requested()&&blocking.is_empty()&&network.is_empty()&&pending_adopts.is_empty()&&last_housekeeping.elapsed()<Duration::from_millis(2);
   if !hot_turn{
    last_housekeeping=Instant::now();
    if let Ok(q)=queries.try_recv(){
@@ -673,7 +673,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    }).collect::<Vec<_>>();
    for handle in retired{sockets.close(handle);owners.remove(&handle);shared.direct_sockets.remove(handle);}
   }
-  for _ in 0..64{
+  for _ in 0..128{
    let Some(msg)=prefetched.take().or_else(||receiver.try_recv().ok()) else{break;};
    let mut job=match msg{
     ShardMsg::Job(job)=>job,
@@ -878,12 +878,19 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    },Err(_)=>break,
   }}
   if !hot_turn{
-   let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||Instant::now()>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-   for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
-   let expired=network.iter().filter(|(_,job)|Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-   for id in expired{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
-   let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&Instant::now()>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-   for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   let now=Instant::now();
+   if !blocking.is_empty(){
+    let expired=blocking.iter().filter(|(_,entry)|!live(&shared,&entry.job.effect)||now>=entry.job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
+    for id in expired{if let Some(entry)=blocking.remove(&id){entry.cancel.store(true,Ordering::Release);if let Some(reply)=complete(entry.job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   }
+   if !network.is_empty(){
+    let expired=network.iter().filter(|(_,job)|now>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
+    for id in expired{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   }
+   if !persistent.is_empty(){
+    let expired=persistent.iter().filter(|(_,job)|!job.unbounded_accept&&now>=job.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
+    for id in expired{sockets.cancel(id);if let Some(job)=persistent.remove(&id){if let Some(reply)=complete(job,Err("operation timed out".into())){replies.push_back(reply);}}}
+   }
    if let Some(protocols)=protocols.as_mut(){protocols.poll(&mut replies);}
   }
   if !replies.is_empty(){
@@ -935,8 +942,15 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
   if will_sleep||idle_wait{shard.io_sleeping.store(false,Ordering::Release);}
   match poll_result{
    Ok(results)=>{
-    if !results.is_empty(){did_socket_work=true;}
-    for result in results{if active.has_read(result.id){active.complete(result.id,result.result);}else if let Some(job)=persistent.remove(&result.id){socket_completion(job,result.result,&mut sockets,&mut replies,&mut owners,&shared);}}
+    if !results.is_empty(){
+     did_socket_work=true;
+     for result in results{if active.has_read(result.id){active.complete(result.id,result.result);}else if let Some(job)=persistent.remove(&result.id){socket_completion(job,result.result,&mut sockets,&mut replies,&mut owners,&shared);}}
+     if !replies.is_empty(){
+      for _ in 0..replies.len(){
+       if let Some(deferred)=replies.pop_front().unwrap().try_publish(&shared){replies.push_back(deferred);}
+      }
+     }
+    }
    },Err(_)=>break,
   }
   let accepted=sockets.take_accepted();
