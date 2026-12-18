@@ -2,7 +2,7 @@
 //! exclusive turn; subsequent messages stay in a bounded queue. No background
 //! scheduler/effect thread, native image or network request is started here.
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
-use std::sync::{Arc,Mutex,mpsc};
+use std::sync::{Arc,Mutex,OnceLock,mpsc};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::time::Instant;
 use cel_code_lifetime::CodeImage;
@@ -42,25 +42,33 @@ fn handler_index(handlers:&[HandlerContract],id:u32)->Option<usize>{
  }
  handlers.binary_search_by_key(&id,|h|h.id).ok()
 }
-pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,send_leaves:Box<[Option<local_leaf::DirectSendLeaf>]>,pure_jits:Box<[Option<owned_async::DirectPureJit>]>,output_wire_digests:Box<[Option<[u8;16]>]>}
+pub struct Plan{name:Arc<str>,contract:Arc<ActorTypeContract>,initial_state:Arc<WireValue>,handlers:BTreeMap<u32,Arc<owned_async::Executable>>,shell_entry:bool,uses_wait_any:bool,hot_state_eligible:bool,retain_scalar_state:bool,sync_local_handlers:BTreeSet<u32>,inline_host_handlers:BTreeSet<u32>,leaves:Box<[Option<local_leaf::Leaf>]>,send_leaves:Box<[Option<local_leaf::DirectSendLeaf>]>,pure_jit_eligible:Box<[bool]>,pure_jits:Box<[OnceLock<Option<owned_async::DirectPureJit>>]>,output_wire_digests:Box<[Option<[u8;16]>]>}
 impl Plan{
  pub fn compile(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
   Self::compile_external(program,name,version,&[])
  }
+ pub(crate) fn compile_checked(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
+  Self::compile_with(program,name,version,Some(&[]),true)
+ }
  /// Explicit host-effect names keep the previous intent-only semantics;
  /// every other declared async body runs as an internal async call.
  pub fn compile_external(program:&celc_parser::Program,name:&str,version:u32,external:&[&str])->Result<Self,Fault>{
-  Self::compile_with(program,name,version,Some(external))
+  Self::compile_with(program,name,version,Some(external),false)
  }
  /// Compile a managed-only Actor that can call the local table service inside MIR.
  pub fn compile_managed(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
-  Self::compile_with(program,name,version,None)
+  Self::compile_with(program,name,version,None,false)
  }
- fn compile_with(program:&celc_parser::Program,name:&str,version:u32,external:Option<&[&str]>)->Result<Self,Fault>{
+ pub(crate) fn compile_managed_checked(program:&celc_parser::Program,name:&str,version:u32)->Result<Self,Fault>{
+  Self::compile_with(program,name,version,None,true)
+ }
+ fn compile_with(program:&celc_parser::Program,name:&str,version:u32,external:Option<&[&str]>,effects_checked:bool)->Result<Self,Fault>{
   if name.starts_with("__cel_shared_"){return Err(Fault::InvalidPlan(celc_async_mir::shared::DISABLED_MESSAGE.into()));}
-  let (contract,handlers)=match external{
-   Some(external)=>celc_actor::async_actor::lower_programs(program,name,version,external),
-   None=>celc_actor::async_actor::lower_managed_programs(program,name,version),
+  let (contract,handlers)=match (external,effects_checked){
+   (Some(external),false)=>celc_actor::async_actor::lower_programs(program,name,version,external),
+   (Some(external),true)=>celc_actor::async_actor::lower_programs_checked(program,name,version,external),
+   (None,false)=>celc_actor::async_actor::lower_managed_programs(program,name,version),
+   (None,true)=>celc_actor::async_actor::lower_managed_programs_checked(program,name,version),
   }.map_err(|error|Fault::InvalidPlan(error.0))?;
   if contract.state.iter().any(|f|contains_shared_shape(&f.shape))
    ||contract.handlers.iter().any(|h|h.arguments.iter().any(|a|contains_shared_shape(&a.shape))||h.output.as_ref().is_some_and(contains_shared_shape)){
@@ -106,12 +114,13 @@ impl Plan{
    if leaves[idx].is_some(){return None;}
    handlers.get(&h.id).and_then(|exe|local_leaf::DirectSendLeaf::prepare(exe,h,&contract))
   }).collect();
-  let pure_jits:Box<[Option<owned_async::DirectPureJit>]>=contract.handlers.iter().enumerate().map(|(idx,h)|{
-   if leaves[idx].is_some()||send_leaves[idx].is_some(){return None;}
-   handlers.get(&h.id).and_then(|exe|exe.direct_pure_acyclic_jit(h.arguments.len(),h.output.is_some()))
+  let pure_jit_eligible:Box<[bool]>=contract.handlers.iter().enumerate().map(|(idx,h)|{
+   leaves[idx].is_none()&&send_leaves[idx].is_none()
+    &&handlers.get(&h.id).is_some_and(|exe|exe.is_direct_pure_acyclic_eligible())
   }).collect();
+  let pure_jits:Box<[OnceLock<Option<owned_async::DirectPureJit>>]>=(0..contract.handlers.len()).map(|_|OnceLock::new()).collect();
   let output_wire_digests:Box<[Option<[u8;16]>]>=contract.handlers.iter().map(|h|h.output.as_ref().and_then(precompute_portable_digest)).collect();
-  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,send_leaves,pure_jits,output_wire_digests})
+  Ok(Self{name:name.into(),contract:Arc::new(contract),initial_state,handlers,shell_entry:name==crate::scheduled_actor::SHELL_ENTRY_ACTOR,uses_wait_any,hot_state_eligible,retain_scalar_state,sync_local_handlers,inline_host_handlers,leaves,send_leaves,pure_jit_eligible,pure_jits,output_wire_digests})
  }
  pub fn contract(&self)->&ActorTypeContract{&self.contract}
  #[inline]
@@ -130,7 +139,12 @@ impl Plan{
  }
  #[inline]
  fn pure_jit(&self,id:u32)->Option<&owned_async::DirectPureJit>{
-  self.handler_index(id).and_then(|index|self.pure_jits.get(index)?.as_ref())
+  let index=self.handler_index(id)?;
+  if !*self.pure_jit_eligible.get(index)?{return None;}
+  self.pure_jits.get(index)?.get_or_init(||{
+   let h=&self.contract.handlers[index];
+   self.handlers.get(&h.id)?.direct_pure_acyclic_jit(h.arguments.len(),h.output.is_some())
+  }).as_ref()
  }
  #[inline]
  fn output_wire_digest(&self,id:u32)->Option<&[u8;16]>{

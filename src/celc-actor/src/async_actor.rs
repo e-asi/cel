@@ -57,15 +57,31 @@ pub fn handler_function_name(actor: &str, handler: &str) -> String {
 /// Handlers which complete without an await. Constructors/upgrades remain
 /// outside this first profile, as in ActorTypeContract.
 pub fn lower(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeContract,BTreeMap<u32,OwnedPlan>)>{
+ check_program_effects(program)?;
  let (contract,sources)=lower_sources(program,actor_name,version)?;
  let plans=sources.into_iter().map(|(id,(source,name))|
   owned::lower(&source,&name).map(|plan|(id,plan)).map_err(|error|CodegenError(error.0))).collect::<Result<_>>()?;
  Ok((contract,plans))
 }
+pub fn check_program_effects(program:&Program)->Result<()>{
+ let effects=celc_effects::check(program).into_iter()
+  .filter(|error|matches!(error.code,"AwaitOutsideAsync"|"EffectAnalysisBudget"|"InitializerMaySuspend"|"InitializerUnknownEffect"|"InitializerRuntimeEffect"))
+  .map(|error|error.message).collect::<Vec<_>>();
+ if !effects.is_empty(){return Err(CodegenError(effects.join("\n")));}
+ Ok(())
+}
 pub fn lower_programs(program:&Program,actor_name:&str,version:u32,external:&[&str])->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
+ check_program_effects(program)?;
+ lower_programs_checked(program,actor_name,version,external)
+}
+pub fn lower_programs_checked(program:&Program,actor_name:&str,version:u32,external:&[&str])->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
  lower_with(program,actor_name,version,|source,name|owned::lower_program_external(source,name,external))
 }
 pub fn lower_managed_programs(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
+ check_program_effects(program)?;
+ lower_managed_programs_checked(program,actor_name,version)
+}
+pub fn lower_managed_programs_checked(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
  lower_with(program,actor_name,version,owned::lower_managed_program)
 }
 fn lower_with(program:&Program,actor_name:&str,version:u32,lower:impl Fn(&Program,&str)->std::result::Result<OwnedProgram,celc_async_mir::Error>)->Result<(ActorTypeContract,BTreeMap<u32,OwnedProgram>)>{
@@ -74,12 +90,70 @@ fn lower_with(program:&Program,actor_name:&str,version:u32,lower:impl Fn(&Progra
   lower(&source,&name).map(|plan|(id,plan)).map_err(|error|CodegenError(error.0))).collect::<Result<_>>()?;
  Ok((contract,plans))
 }
+fn collect_expr_refs(expr:&Expr,out:&mut std::collections::BTreeSet<String>){
+ match expr{
+  Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Atom(_)|Expr::Char(_)=>{}
+  Expr::Variable(name)=>{out.insert(name.clone());}
+  Expr::Case{scrutinee,arms}=>{collect_expr_refs(scrutinee,out);for arm in arms{for st in &arm.body{collect_stmt_refs(st,out);}}}
+  Expr::Typed{expression,..}|Expr::Unary{operand:expression,..}|Expr::Field{base:expression,..}|Expr::Group(expression)=>{collect_expr_refs(expression,out);}
+  Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{collect_expr_refs(left,out);collect_expr_refs(right,out);}
+  Expr::Call{callee,arguments}=>{collect_expr_refs(callee,out);for a in arguments{collect_expr_refs(a,out);}}
+  Expr::Record{fields,..}=>{for (_,e) in fields{collect_expr_refs(e,out);}}
+  Expr::Array(items)|Expr::BinaryLiteral(items)=>{for e in items{collect_expr_refs(e,out);}}
+  Expr::MapLiteral(entries)=>{for (k,v) in entries{collect_expr_refs(k,out);collect_expr_refs(v,out);}}
+  Expr::Comprehension{output,qualifiers}=>{
+   match output{
+    celc_parser::ComprehensionOutput::List(e)=>{collect_expr_refs(e,out);}
+    celc_parser::ComprehensionOutput::Map{key,value}=>{collect_expr_refs(key,out);collect_expr_refs(value,out);}
+    celc_parser::ComprehensionOutput::Binary(items)=>{for e in items{collect_expr_refs(e,out);}}
+   }
+   for q in qualifiers{
+    match q{
+     celc_parser::Qualifier::Generate{iterable,..}|celc_parser::Qualifier::MapGenerate{iterable,..}|celc_parser::Qualifier::BinaryGenerate{iterable,..}|celc_parser::Qualifier::Filter(iterable)=>{collect_expr_refs(iterable,out);}
+    }
+   }
+  }
+  Expr::Slice{base,start,end}=>{
+   collect_expr_refs(base,out);
+   if let Some(s)=start{collect_expr_refs(s,out);}
+   if let Some(e)=end{collect_expr_refs(e,out);}
+  }
+ }
+}
+fn collect_stmt_refs(stmt:&Statement,out:&mut std::collections::BTreeSet<String>){
+ match stmt{
+  Statement::Let{value,..}|Statement::Expr(value)=>{collect_expr_refs(value,out);}
+  Statement::Return(v)=>{if let Some(e)=v{collect_expr_refs(e,out);}}
+  Statement::Block(stmts)=>{for s in stmts{collect_stmt_refs(s,out);}}
+  Statement::If{condition,then_body,else_body}=>{collect_expr_refs(condition,out);for s in then_body{collect_stmt_refs(s,out);}for s in else_body{collect_stmt_refs(s,out);}}
+  Statement::While{condition,body}|Statement::For{iterable:condition,body,..}=>{collect_expr_refs(condition,out);for s in body{collect_stmt_refs(s,out);}}
+  Statement::Match{scrutinee,arms}=>{collect_expr_refs(scrutinee,out);for arm in arms{for s in &arm.body{collect_stmt_refs(s,out);}}}
+  Statement::Break|Statement::Continue=>{}
+ }
+}
+fn reachable_top_level_functions(program:&Program,root_body:&[Statement])->Vec<Item>{
+ let mut all_fns=BTreeMap::new();
+ for item in &program.items{
+  if let Item::Function(f)=item{all_fns.insert(f.name.as_str(),f);}
+ }
+ if all_fns.is_empty(){return Vec::new();}
+ let mut pending=std::collections::BTreeSet::new();
+ for s in root_body{collect_stmt_refs(s,&mut pending);}
+ let mut keep=std::collections::BTreeSet::new();
+ while let Some(name)=pending.pop_first(){
+  if let Some(func)=all_fns.get(name.as_str()){
+   if keep.insert(name){
+    for s in &func.body{collect_stmt_refs(s,&mut pending);}
+   }
+  }
+ }
+ program.items.iter().filter_map(|item|match item{
+  Item::Function(f) if keep.contains(&f.name)=>Some(Item::Function(f.clone())),
+  _=>None,
+ }).collect()
+}
 type HandlerSources=BTreeMap<u32,(Program,String)>;
 fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeContract,HandlerSources)>{
- let effects=celc_effects::check(program).into_iter()
-  .filter(|error|matches!(error.code,"AwaitOutsideAsync"|"EffectAnalysisBudget"|"InitializerMaySuspend"|"InitializerUnknownEffect"|"InitializerRuntimeEffect"))
-  .map(|error|error.message).collect::<Vec<_>>();
- if !effects.is_empty(){return Err(CodegenError(effects.join("\n")));}
  let contract=ActorTypeContract::compile_async_vm(program,actor_name,version)?;
  let actor=program.items.iter().find_map(|item|match item{Item::Actor(actor) if actor.name==actor_name=>Some(actor),_=>None})
   .ok_or_else(||CodegenError("async Actor missing".into()))?;
@@ -119,7 +193,7 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
   let mut params=state.clone();params.extend(handler.params.clone());
   let function=Function{name:name.clone(),params,output:Some(Type{name:result_name,arguments:Vec::new()}),
    type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:true,public:false,message_id:None,body};
-  let mut items=program.items.iter().filter_map(|item|match item{Item::Function(function)=>Some(Item::Function(function.clone())),_=>None}).collect::<Vec<_>>();
+  let mut items=reachable_top_level_functions(program,&function.body);
   items.push(Item::Function(function));
   let mut spans=program.spans.clone();
   if let Some(handler_spans)=spans.remove(&celc_parser::actor_handler_span_key(&actor.name,&handler.name)){

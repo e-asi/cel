@@ -151,19 +151,19 @@ impl Catalog{
  pub(crate) fn source_schema(&self,name:&str)->Option<&ActorSourceSchema>{self.sources.get(name)}
  pub(crate) fn actor_image(&self,name:&str)->Arc<CodeImage>{self.sources.get(name).map_or_else(||self.image(),|schema|Arc::clone(&schema.image))}
  pub fn compile(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
-  Self::compile_profile(source,image,false,Plan::compile_managed)
+  Self::compile_profile(source,image,false,Plan::compile_managed_checked)
  }
  pub fn compile_unmanaged(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
-  Self::compile_profile(source,image,false,Plan::compile)
+  Self::compile_profile(source,image,false,Plan::compile_checked)
  }
  pub fn compile_managed(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
-  Self::compile_profile(source,image,false,Plan::compile_managed)
+  Self::compile_profile(source,image,false,Plan::compile_managed_checked)
  }
  pub fn compile_aligned(source:&Prepared,image:Arc<CodeImage>,previous:Option<&Self>)->Result<Self,Fault>{
   Self::compile(source,image)?.with_member_history(previous)
  }
  pub fn compile_shell(source:&Prepared,image:Arc<CodeImage>)->Result<Self,Fault>{
-  Self::compile_profile(source,image,true,Plan::compile)
+  Self::compile_profile(source,image,true,Plan::compile_checked)
  }
  pub fn compile_code_change_source(mut program:celc_parser::Program,previous:Option<&Self>)->Result<Self,Fault>{
   if let Some(previous)=previous{previous.align_member_ids(&mut program);}
@@ -193,8 +193,37 @@ impl Catalog{
    }else{Arc::clone(&image)};
    schemas.insert(actor.name.clone(),ActorSourceSchema{image:actor_image,program:Arc::clone(&program),upgrades:source.code_changes(&actor.name).to_vec()});
   }}
-  let plans=source.actors().iter().map(|name|compile_plan(source.program(),name,schemas.get(name).map_or(image.state_schema,|schema|schema.image.state_schema))
-   .map(|plan|(name.clone(),Arc::new(plan))).map_err(|fault|match fault{Fault::InvalidPlan(message)=>Fault::InvalidPlan(format!("Actor {name}: {message}")),other=>other})).collect::<Result<BTreeMap<_,_>,_>>()?;
+  if let Some(first_actor)=source.actors().first(){
+   celc_actor::async_actor::check_program_effects(source.program())
+    .map_err(|error|Fault::InvalidPlan(format!("Actor {first_actor}: {}",error.0)))?;
+  }
+  let actors=source.actors();
+  let compile_one=|name:&String|->Result<(String,Arc<Plan>),Fault>{
+   compile_plan(source.program(),name,schemas.get(name).map_or(image.state_schema,|schema|schema.image.state_schema))
+    .map(|plan|(name.clone(),Arc::new(plan)))
+    .map_err(|fault|match fault{Fault::InvalidPlan(message)=>Fault::InvalidPlan(format!("Actor {name}: {message}")),other=>other})
+  };
+  let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(actors.len());
+  let plans=if threads>1 && actors.len()>=4{
+   let next=std::sync::atomic::AtomicUsize::new(0);
+   let results:Vec<Result<Vec<(String,Arc<Plan>)>,Fault>>=std::thread::scope(|scope|{
+    let handles:Vec<_>=(0..threads).map(|_|scope.spawn(||{
+     let mut local=Vec::new();
+     loop{
+      let idx=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+      if idx>=actors.len(){break;}
+      local.push(compile_one(&actors[idx])?);
+     }
+     Ok(local)
+    })).collect();
+    handles.into_iter().map(|h|h.join().unwrap_or_else(|_|Err(invalid("actor compilation thread panicked")))).collect()
+   });
+   let mut map=BTreeMap::new();
+   for chunk in results{for (name,plan) in chunk?{map.insert(name,plan);}}
+   map
+  }else{
+   actors.iter().map(compile_one).collect::<Result<BTreeMap<_,_>,_>>()?
+  };
   let mut operations=BTreeMap::new();
   for (name,operation) in source.operations(){
    let function=source.program().items.iter().find_map(|item|match item{

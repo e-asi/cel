@@ -786,15 +786,6 @@ impl HelperJit{
   if meta.kind==HelperKind::Ineligible||(self.one_shot&&meta.acyclic){return None;}
   self.cache.require_arc(name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
- fn direct_segment0_eligible(&self)->bool{
-  self.seg_meta.len()==1
-   &&matches!(self.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete))
-   &&self.seg_meta.first().is_some_and(|meta|
-    matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded)
-     &&!meta.has_print
-     &&!meta.has_direct_send
-     &&!(self.one_shot&&meta.acyclic))
- }
  fn compiled_segment_arc(&self,segment:usize)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
   let meta=*self.seg_meta.get(segment)?;
   if meta.kind==HelperKind::Ineligible||(self.one_shot&&meta.acyclic){return None;}
@@ -815,13 +806,17 @@ pub struct Executable{
 }
 impl Executable{
  pub(crate) fn native_enabled(&self)->bool{false}
+ pub(crate) fn is_direct_pure_acyclic_eligible(&self)->bool{
+  if self.native_enabled(){return false;}
+  let Some(hj)=self.helper_jits.get(self.program.entry().name()) else{return false;};
+  hj.seg_meta.len()==1
+   &&matches!(hj.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete))
+   &&hj.seg_meta.first().is_some_and(|meta|meta.kind==HelperKind::Pure&&meta.acyclic&&!meta.has_print&&!hj.one_shot)
+ }
  pub(crate) fn direct_pure_acyclic_jit(&self,arg_count:usize,has_output:bool)->Option<DirectPureJit>{
-  if self.native_enabled(){return None;}
+  if !self.is_direct_pure_acyclic_eligible(){return None;}
   let hj=self.helper_jits.get(self.program.entry().name())?;
-  if hj.seg_meta.len()!=1{return None;}
-  if !matches!(hj.plan.segments().first().map(|s|&s.exit),Some(SegmentExit::Complete)){return None;}
-  let (meta,compiled)=hj.compiled_segment_arc(0)?;
-  if meta.kind!=HelperKind::Pure||!meta.acyclic||meta.has_print{return None;}
+  let (_meta,compiled)=hj.compiled_segment_arc(0)?;
   let seg_name:Arc<str>=hj.plan.segments()[0].function.name.as_str().into();
   Some(DirectPureJit{compiled,seg_name,arg_count,has_output})
  }
@@ -919,7 +914,6 @@ impl Executable{
   let mut helper_jits=HashMap::new();
   for (name,plan) in program.functions(){
    let helper_jit=native_jit.then(||Arc::new(HelperJit::new(Arc::clone(plan),one_shot)));
-   let defer_resumable=helper_jit.as_deref().is_some_and(HelperJit::direct_segment0_eligible);
    let cache=Arc::new(crate::resumable_jit::Cache::with_segments_one_shot(
     plan.segments().iter().map(|s|s.function.name.clone()),one_shot));
    let helpers=plan.helpers().iter().map(|f|(f.name.clone(),Arc::new(f.clone()))).collect::<HashMap<_,_>>();
@@ -928,11 +922,9 @@ impl Executable{
     let function=Arc::new(segment.function.clone());let mut table=helpers.clone();
     table.insert(function.name.clone(),Arc::clone(&function));
     let mut prepared=Machine::prepare_functions(function,Arc::new(table),true)?;
-    if defer_resumable{
-     prepared.jit=Arc::clone(&cache);
-    }else{
-     prepared.compile_into(Arc::clone(&cache))?;
-    }
+    // Always defer Cranelift resumable JIT compilation until first execution
+    // (`take_jit_body` populates the segment `OnceLock` on demand).
+    prepared.jit=Arc::clone(&cache);
     segments.push(prepared);
    }
    machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));

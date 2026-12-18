@@ -80,14 +80,80 @@ fn resolve_term_type(program:&mut Program)->String{
  program.types.push(canonical_term_enum("Term"));
  "Term".into()
 }
+fn collect_expr_names<'a>(expr:&'a Expr,out:&mut std::collections::HashSet<&'a str>){
+ match expr{
+  Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Atom(_)|Expr::Char(_)=>{}
+  Expr::Variable(name)=>{out.insert(name.as_str());}
+  Expr::Case{scrutinee,arms}=>{collect_expr_names(scrutinee,out);for arm in arms{for st in &arm.body{collect_stmt_names(st,out);}}}
+  Expr::Typed{expression,..}|Expr::Unary{operand:expression,..}|Expr::Field{base:expression,..}|Expr::Group(expression)=>{collect_expr_names(expression,out);}
+  Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{collect_expr_names(left,out);collect_expr_names(right,out);}
+  Expr::Call{callee,arguments}=>{collect_expr_names(callee,out);for a in arguments{collect_expr_names(a,out);}}
+  Expr::Record{fields,..}=>{for (_,e) in fields{collect_expr_names(e,out);}}
+  Expr::Array(items)|Expr::BinaryLiteral(items)=>{for e in items{collect_expr_names(e,out);}}
+  Expr::MapLiteral(entries)=>{for (k,v) in entries{collect_expr_names(k,out);collect_expr_names(v,out);}}
+  Expr::Comprehension{output,qualifiers}=>{
+   match output{
+    celc_parser::ComprehensionOutput::List(e)=>{collect_expr_names(e,out);}
+    celc_parser::ComprehensionOutput::Map{key,value}=>{collect_expr_names(key,out);collect_expr_names(value,out);}
+    celc_parser::ComprehensionOutput::Binary(items)=>{for e in items{collect_expr_names(e,out);}}
+   }
+   for q in qualifiers{
+    match q{
+     celc_parser::Qualifier::Generate{iterable,..}|celc_parser::Qualifier::MapGenerate{iterable,..}|celc_parser::Qualifier::BinaryGenerate{iterable,..}|celc_parser::Qualifier::Filter(iterable)=>{collect_expr_names(iterable,out);}
+    }
+   }
+  }
+  Expr::Slice{base,start,end}=>{
+   collect_expr_names(base,out);
+   if let Some(s)=start{collect_expr_names(s,out);}
+   if let Some(e)=end{collect_expr_names(e,out);}
+  }
+ }
+}
+fn collect_stmt_names<'a>(stmt:&'a Statement,out:&mut std::collections::HashSet<&'a str>){
+ match stmt{
+  Statement::Let{value,..}|Statement::Expr(value)=>{collect_expr_names(value,out);}
+  Statement::Return(v)=>{if let Some(e)=v{collect_expr_names(e,out);}}
+  Statement::Block(stmts)=>{for s in stmts{collect_stmt_names(s,out);}}
+  Statement::If{condition,then_body,else_body}=>{collect_expr_names(condition,out);for s in then_body{collect_stmt_names(s,out);}for s in else_body{collect_stmt_names(s,out);}}
+  Statement::While{condition,body}|Statement::For{iterable:condition,body,..}=>{collect_expr_names(condition,out);for s in body{collect_stmt_names(s,out);}}
+  Statement::Match{scrutinee,arms}=>{collect_expr_names(scrutinee,out);for arm in arms{for s in &arm.body{collect_stmt_names(s,out);}}}
+  Statement::Break|Statement::Continue=>{}
+ }
+}
+fn referenced_builtins(program:&Program)->std::collections::HashSet<String>{
+ let mut names=std::collections::HashSet::new();
+ for item in &program.items{
+  match item{
+   Item::Function(f)=>{for s in &f.body{collect_stmt_names(s,&mut names);}}
+   Item::Actor(a)=>{
+    for field in &a.state{collect_expr_names(&field.initial,&mut names);}
+    for h in &a.handlers{for s in &h.body{collect_stmt_names(s,&mut names);}}
+   }
+  }
+ }
+ let mut needed=std::collections::HashSet::new();
+ for name in names{
+  if is_builtin(name){
+   needed.insert(name.to_string());
+   if let Some(base)=timeout_base(name){
+    needed.insert(base.to_string());
+   }
+  }
+ }
+ needed
+}
 pub fn inject(program:&Program)->Result<Program>{
  if program.items.iter().any(|item|matches!(item,Item::Function(function) if is_builtin(&function.name))){
   return Err(Error("compiler-owned async standard-library function cannot be redefined".into()));
  }
+ let needed=referenced_builtins(program);
  let mut program=program.clone();
  let term_ty=resolve_term_type(&mut program);
+ if needed.is_empty(){return Ok(program);}
  let signature=|name:&str,parameters:&[(&str,&str)],result:Option<&str>|builtin_signature(name,parameters,result,&term_ty);
  for &(name,parameters,result) in CODE_OPERATIONS{
+  if !needed.contains(name){continue;}
   let mut function=signature(name,parameters,Some(result));
   function.is_async=name!=CODE_APPLY;
   program.items.push(Item::Function(function));
@@ -169,9 +235,10 @@ pub fn inject(program:&Program)->Result<Program>{
   signature(TCP_READ_UNTIL,&[("socket","u64"),("delimiter","Binary"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(TCP_UNTIL_SHUTDOWN,&[("socket","u64"),("delimiter","Binary"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(DNS_RESOLVE,&[("host","String"),("port","u64")],Some("Vec<String>")),
- ]{program.items.push(Item::Function(function));}
+ ]{if needed.contains(&function.name){program.items.push(Item::Function(function));}}
  for (name,result) in [(UNIX_MS,Some(ty("i64"))),(MONOTONIC_NS,Some(ty("u64"))),(MONOTONIC_US,Some(ty("u64"))),(MONOTONIC_MS,Some(ty("u64"))),(PROCESS_ARGS,Some(ty("Vec<String>"))),(WAIT_SHUTDOWN,None),
   (SHUTDOWN_REQUESTED,Some(ty("bool"))),(REQUEST_SHUTDOWN,Some(ty("bool")))]{
+  if !needed.contains(name){continue;}
   let mut function=signature(name,&[],None);function.output=result;
   function.body=match name{
    UNIX_MS=>vec![Statement::Return(Some(Expr::Integer(0)))],
@@ -184,12 +251,15 @@ pub fn inject(program:&Program)->Result<Program>{
  for (module,ops) in [("http2",HTTP_OPS),("http3",HTTP_OPS),("ws",WS_OPS),("udp",UDP_OPS),("port",PORT_OPS)].into_iter().chain(CONCURRENT.iter().copied()) {
   for (op,args,result) in ops {
    let name=format!("std::{module}::{op}");
+   if !needed.contains(&name){continue;}
    program.items.push(Item::Function(signature(&name,args,Some(result))));
   }
  }
  let timed=program.items.iter().filter_map(|item|match item{
   Item::Function(function)if plain_io(&function.name)=>{
-   let mut function=function.clone();function.name.push_str("_timeout");
+   let mut tname=function.name.clone();tname.push_str("_timeout");
+   if !needed.contains(&tname){return None;}
+   let mut function=function.clone();function.name=tname;
    function.params.push(Parameter{name:"timeout_ms".into(),ty:ty("u64")});Some(Item::Function(function))
   },_=>None,
  }).collect::<Vec<_>>();program.items.extend(timed);

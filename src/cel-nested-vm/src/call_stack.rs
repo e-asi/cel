@@ -134,6 +134,7 @@ pub(crate) struct Prepared{
 impl Prepared{
  /// Compile exactly the synchronous graph reachable from this segment. Segment
  /// entry names and helpers belong to the same immutable source plan.
+ #[allow(dead_code)]
  pub(crate) fn compile_into(&mut self,cache:Arc<crate::resumable_jit::Cache>)->Result<(),Fault>{
   let mut pending=vec![self.entry];let mut visited=vec![false;self.targets.len()];
   while let Some(id)=pending.pop(){
