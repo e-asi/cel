@@ -98,7 +98,7 @@ fn frozen_recovery_upgrade_preserves_live_socket_shared_state_then_restart_uses_
  let parent=service.spawn(old.plans()["Root"].clone(),old.image(),8).unwrap();
  let spec=service.owner.supervise_start(parent.id(),old.plans()["Resource"].clone(),old.image(),8,RestartPolicy::Temporary,8,10000,1,vec![Value::Text(address.clone())],1000,service.owner.config.frame.clone()).unwrap();
  let actor=ready(&service,parent.id(),spec,kind);assert_eq!(peek(&actor),format!("{address}keptv1"));
- let holding=actor.try_call(3,vec![]).unwrap();wait(&service,||lock(&actor.state).wait.is_some());
+ let holding=actor.try_call(3,vec![]).unwrap();wait(&service,||{let st=lock(&actor.state);st.wait.is_some()||st.direct_tcp_read.is_some()});
  let next=catalog(2);let mut ticket=service.queue_catalog_upgrade(old.clone(),next.clone(),Duration::from_secs(2)).unwrap();
  assert_eq!(ticket.poll_prepare(),ReleasePhase::Draining);assert_eq!(service.io_stats().unwrap().sockets,1);holding.cancel();
  let until=Instant::now()+Duration::from_secs(2);while ticket.poll_prepare()==ReleasePhase::Draining{assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(1));}

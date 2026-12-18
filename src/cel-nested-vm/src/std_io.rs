@@ -147,12 +147,56 @@ impl DirectSocketShard{
   v.into_boxed_slice().try_into().ok().expect("socket page length")
  }
 }
-struct DirectSocketTable{shards:Box<[DirectSocketShard]>}
+struct DirectSocketTable{
+ shards:Box<[DirectSocketShard]>,
+ has_listeners:AtomicBool,
+ listeners:RwLock<HashMap<u64,Arc<sockets::DirectListener>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+}
 impl DirectSocketTable{
  fn new(shard_count:usize)->Self{
   let count=shard_count.clamp(1,16);
   let shards=(0..count).map(|_|DirectSocketShard::new()).collect::<Vec<_>>().into_boxed_slice();
-  Self{shards}
+  Self{shards,has_listeners:AtomicBool::new(false),listeners:RwLock::new(HashMap::default())}
+ }
+ fn insert_listener(&self,handle:u64,listener:Arc<sockets::DirectListener>){
+  self.listeners.write().unwrap_or_else(|p|p.into_inner()).insert(handle,listener);
+  self.has_listeners.store(true,Ordering::Release);
+ }
+ #[inline]
+ fn get_listener(&self,handle:u64)->Option<Arc<sockets::DirectListener>>{
+  if !self.has_listeners.load(Ordering::Acquire){return None;}
+  self.listeners.read().unwrap_or_else(|p|p.into_inner()).get(&handle).cloned()
+ }
+ fn remove_listener(&self,handle:u64){
+  if !self.has_listeners.load(Ordering::Acquire){return;}
+  let mut guard=self.listeners.write().unwrap_or_else(|p|p.into_inner());
+  guard.remove(&handle);
+  if guard.is_empty(){self.has_listeners.store(false,Ordering::Release);}
+ }
+ fn wake_all_listeners_for_shutdown(&self){
+  if !self.has_listeners.load(Ordering::Acquire){return;}
+  let list:Vec<Arc<sockets::DirectListener>>=self.listeners.read().unwrap_or_else(|p|p.into_inner()).values().cloned().collect();
+  for listener in list{
+   let _=listener.wake_direct_acceptor(false,false);
+  }
+ }
+ fn take(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
+  let shard=self.shards.get((handle as usize)&0xF)?;
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get()?;
+   let cell=&page[slot&SOCKET_PAGE_MASK];
+   loop{
+    let cur=cell.load();
+    let direct=cur.as_ref()?;
+    if direct.handle()!=handle{return None;}
+    let prev=cell.compare_and_swap(&cur,None);
+    if prev.as_ref().is_some_and(|p|Arc::ptr_eq(p,direct)){
+     return Some(Arc::clone(direct));
+    }
+   }
+  }
+  shard.overflow.write().unwrap_or_else(|p|p.into_inner()).remove(&handle)
  }
  #[inline]
  fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
@@ -200,6 +244,8 @@ impl DirectSocketTable{
    }
    shard.overflow.write().unwrap_or_else(|p|p.into_inner()).clear();
   }
+  self.listeners.write().unwrap_or_else(|p|p.into_inner()).clear();
+  self.has_listeners.store(false,Ordering::Release);
  }
 }
 fn reactor_shards_for_workers(workers:usize)->usize{
@@ -225,6 +271,9 @@ struct ShardHandle{
  abandoned:Mutex<Vec<u64>>,
  has_retiring:AtomicBool,
  retiring:Mutex<Vec<Arc<RetireFence>>>,
+ allocator:Arc<sockets::HandleAllocator>,
+ direct_owners:Mutex<OwnerIndex>,
+ direct_only_sockets:AtomicUsize,
  sockets:AtomicUsize,
 }
 struct Shared{
@@ -236,6 +285,8 @@ struct Shared{
  next_shard:AtomicUsize,
  next_accept_shard:AtomicUsize,
  closed:AtomicBool,budget:Budget,
+ slots:sockets::SocketSlots,
+ direct_poller:Arc<sockets::DirectPoller>,
  direct_sockets:Arc<DirectSocketTable>,
  config:Config,process:crate::process::Context,submitted:AtomicU64,delivered:AtomicU64,discarded:AtomicU64,
  has_retiring_budget:AtomicBool,
@@ -275,6 +326,10 @@ if !self.adopted.is_empty(){
  }
 }}
 }
+pub(crate) enum DirectConnectStart{
+ Connected(u64,Arc<sockets::DirectTcp>),
+ Armed(u64,Arc<sockets::DirectTcp>),
+}
 #[derive(Clone)]
 pub(crate) struct Handle{shared:Arc<Shared>}
 impl Handle{
@@ -292,6 +347,93 @@ impl Handle{
  }
  pub(crate) fn lookup_direct_tcp(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
   self.shared.direct_sockets.get(handle)
+ }
+ pub(crate) fn lookup_direct_listener(&self,handle:u64)->Option<Arc<sockets::DirectListener>>{
+  self.shared.direct_sockets.get_listener(handle)
+ }
+ pub(crate) fn register_direct_accepted(
+  &self,
+  stream:sockets::DirectAcceptedStream,
+  slot:sockets::SocketSlot,
+  actor:&Arc<ScheduledActor>,
+  options:Option<crate::owned_async::Options>,
+ )->u64{
+  let shard_count=self.shared.shards.len();
+  let target=if shard_count<=1{0}else{self.shared.next_accept_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
+  let shard=&self.shared.shards[target];
+  let handle=shard.allocator.alloc();
+  let direct=sockets::DirectTcp::from_accepted_direct(stream,handle,actor.id(),slot,Arc::clone(&self.shared.direct_poller));
+  let owner=SocketOwner::for_options(options,actor);
+  self.shared.direct_sockets.insert(handle,direct);
+  lock(&shard.direct_owners).insert(handle,owner);
+  shard.direct_only_sockets.fetch_add(1,Ordering::Relaxed);
+  handle
+ }
+ pub(crate) fn start_direct_connect<F>(
+  &self,
+  addr:SocketAddr,
+  actor_id:u64,
+  deadline:Option<Instant>,
+  ticket:sockets::DirectReadTicket,
+  make_hook:F,
+ )->Result<DirectConnectStart,io::Error>
+ where F:FnOnce()->Arc<dyn sockets::DirectReadHook>
+ {
+  if self.shared.closed.load(Ordering::Acquire){
+   return Err(io::Error::new(io::ErrorKind::Interrupted,"standard I/O closed"));
+  }
+  let slot=self.shared.slots.acquire()?;
+  let shard_count=self.shared.shards.len();
+  let target=if shard_count<=1{0}else{self.shared.next_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
+  let shard=&self.shared.shards[target];
+  let handle=shard.allocator.alloc();
+  match sockets::DirectTcp::start_direct_connect(addr,handle,actor_id,slot,Arc::clone(&self.shared.direct_poller),deadline,ticket,make_hook){
+   sockets::DirectConnectArm::Connected(direct)=>{
+    self.shared.direct_sockets.insert(handle,Arc::clone(&direct));
+    Ok(DirectConnectStart::Connected(handle,direct))
+   }
+   sockets::DirectConnectArm::Armed(direct)=>{
+    self.shared.direct_sockets.insert(handle,Arc::clone(&direct));
+    Ok(DirectConnectStart::Armed(handle,direct))
+   }
+   sockets::DirectConnectArm::Err(err)=>{
+    shard.allocator.release(handle);
+    Err(err)
+   }
+  }
+ }
+ pub(crate) fn finish_direct_connect_owner(
+  &self,
+  handle:u64,
+  actor:&Arc<ScheduledActor>,
+  options:Option<crate::owned_async::Options>,
+ ){
+  let shard=&self.shared.shards[shard_for_handle(&self.shared,handle)];
+  let owner=SocketOwner::for_options(options,actor);
+  lock(&shard.direct_owners).insert(handle,owner);
+  shard.direct_only_sockets.fetch_add(1,Ordering::Relaxed);
+ }
+ pub(crate) fn abort_direct_connect(&self,handle:u64,direct:&Arc<sockets::DirectTcp>){
+  let _=self.shared.direct_sockets.take(handle);
+  direct.close_now();
+  let shard=&self.shared.shards[shard_for_handle(&self.shared,handle)];
+  if lock(&shard.direct_owners).remove(handle).is_some(){
+   shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+  }
+  shard.allocator.release(handle);
+ }
+ pub(crate) fn try_direct_close(&self,handle:u64)->Option<bool>{
+  let direct=self.shared.direct_sockets.take(handle)?;
+  let closed=direct.close_now();
+  let shard=&self.shared.shards[shard_for_handle(&self.shared,handle)];
+  if lock(&shard.direct_owners).remove(handle).is_some(){
+   shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+   shard.allocator.release(handle);
+  }else{
+   lock(&shard.abandoned).push(handle);
+   let _=shard.waker.wake();
+  }
+  Some(closed)
  }
  pub(crate) fn max_bytes(&self)->usize{
   self.shared.config.max_bytes
@@ -326,7 +468,7 @@ impl Handle{
   Some(combined)
  }
  fn read_stats(&self)->Stats{
-  let sockets=self.shared.shards.iter().map(|s|s.sockets.load(Ordering::Acquire)).sum();
+  let sockets=self.shared.shards.iter().map(|s|s.sockets.load(Ordering::Acquire)+s.direct_only_sockets.load(Ordering::Acquire)).sum();
   Stats{inflight:self.shared.budget.inflight.load(Ordering::Relaxed),business_inflight:self.shared.budget.business.load(Ordering::Relaxed),request_bytes:self.shared.budget.bytes.load(Ordering::Relaxed),submitted:self.shared.submitted.load(Ordering::Relaxed),
    delivered:self.shared.delivered.load(Ordering::Relaxed),discarded:self.shared.discarded.load(Ordering::Relaxed),
    closed:self.shared.closed.load(Ordering::Acquire),sockets}
@@ -400,6 +542,12 @@ impl DirectIdlePoll{
     if ev.writable&&direct.wake_direct_writer(true,false){
      woken=true;
     }
+   }else if ev.readable{
+    if let Some(listener)=self.poll_table.get_listener(ev.handle){
+     if listener.wake_direct_acceptor(true,false){
+      woken=true;
+     }
+    }
    }
   }
   woken
@@ -450,10 +598,11 @@ impl Driver{
   let mut query_receivers=Vec::with_capacity(shard_count);
   let mut shard_handles=Vec::with_capacity(shard_count);
   for shard_idx in 0..shard_count{
+   let allocator=sockets::HandleAllocator::new(shard_idx as u8);
    let mut reactor=sockets::Reactor::unbounded()?
     .with_shared_slots(slots.clone())
     .with_max_queued_writes(config.max_queued_writes)
-    .with_handle_shard(shard_idx as u8)
+    .with_handle_allocator(shard_idx as u8,Arc::clone(&allocator))
     .with_direct_poller(Arc::clone(&direct_poller));
    if shard_count>1{
     reactor=reactor.with_deferred_accept(true);
@@ -463,7 +612,8 @@ impl Driver{
    let (observer,queries)=mpsc::sync_channel(4);
    shard_handles.push(ShardHandle{
     sender,observer,waker,io_sleeping:AtomicBool::new(false),
-    abandoned:Mutex::new(vec![]),has_retiring:AtomicBool::new(false),retiring:Mutex::new(vec![]),sockets:AtomicUsize::new(0),
+    abandoned:Mutex::new(vec![]),has_retiring:AtomicBool::new(false),retiring:Mutex::new(vec![]),
+    allocator,direct_owners:Mutex::new(OwnerIndex::default()),direct_only_sockets:AtomicUsize::new(0),sockets:AtomicUsize::new(0),
    });
    reactors.push(reactor);
    receivers.push(receiver);
@@ -471,7 +621,7 @@ impl Driver{
   }
   let waker=shard_handles[0].waker.clone();
   let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),workers,shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
-   budget:Budget::new(workers),direct_sockets:Arc::new(DirectSocketTable::new(shard_count)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
+   budget:Budget::new(workers),slots,direct_poller:Arc::clone(&direct_poller),direct_sockets:Arc::new(DirectSocketTable::new(shard_count)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
   for (shard_idx,((reactor,receiver),queries)) in reactors.into_iter().zip(receivers).zip(query_receivers).enumerate(){
@@ -684,6 +834,10 @@ impl SocketOwner{
   let actor_id=actor.upgrade().map_or(0,|actor|actor.id());
   Self{actor,actor_id,scope:options.shared.filter(|budget|budget.is_request()).map(|budget|(Arc::downgrade(&budget),options.deadline))}
  }
+ fn for_options(options:Option<crate::owned_async::Options>,actor:&Arc<ScheduledActor>)->Self{
+  let scope=options.and_then(|o|o.shared.filter(|b|b.is_request()).map(|b|(Arc::downgrade(&b),o.deadline)));
+  Self{actor:Arc::downgrade(actor),actor_id:actor.id(),scope}
+ }
  fn expired(&self)->bool{
   self.actor.upgrade().is_none_or(|actor|actor.is_closed())||self.scope.as_ref().is_some_and(|(budget,deadline)|budget.upgrade().is_none_or(|budget|budget.failure().is_some())||deadline.is_some_and(|at|Instant::now()>=at))
  }
@@ -762,6 +916,8 @@ fn socket_completion(job:Job,result:io::Result<sockets::Value>,sockets:&mut sock
    if let Some(direct)=sockets.direct_tcp(handle){
     direct.set_owner(owner.actor_id);
     shared.direct_sockets.insert(handle,direct);
+   }else if let Some(listener)=sockets.direct_listener(handle){
+    shared.direct_sockets.insert_listener(handle,listener);
    }
    owners.insert(handle,owner);completed.socket=Some(handle);
   }
@@ -792,6 +948,19 @@ fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
   Err((_,effect,_))=>{effect.cancel_wait();None},
  }
 }
+fn materialize_direct_tcp(handle:u64,sockets:&mut sockets::Reactor,owners:&mut OwnerIndex,shard:&ShardHandle,shared:&Shared){
+ if sockets.contains(handle){return;}
+ let Some(owner)=lock(&shard.direct_owners).remove(handle) else{return;};
+ shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+ if let Some(direct)=shared.direct_sockets.get(handle){
+  if sockets.adopt_direct_stream(handle,direct).is_ok(){
+   owners.insert(handle,owner);
+   return;
+  }
+ }
+ let _=shared.direct_sockets.take(handle);
+ shard.allocator.release(handle);
+}
 fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::UnboundedReceiver<ShardMsg>,mut sockets:sockets::Reactor,queries:Receiver<ObserverQuery>,direct_poller:Arc<sockets::DirectPoller>){
  let shard=&shared.shards[shard_idx];
  let mut pool:Option<EffectExecutor>=None;
@@ -821,17 +990,38 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     if !q.reply.is_closed(){
      use std::ops::Bound::{Excluded,Unbounded};
      let page=if q.ports{protocols.as_mut().and_then(|p|p.observer_page(q.after,q.limit))}else{
-      Some(owners.range((q.after.map_or(Unbounded,Excluded),Unbounded)).take(q.limit).filter_map(|(&id,o)|Some(ObserverResource::Socket{id,owner:o.actor_id,socket:sockets.observer_socket(id)?})).collect())
+      {
+       let mut items:Vec<ObserverResource>=owners.range((q.after.map_or(Unbounded,Excluded),Unbounded)).take(q.limit).filter_map(|(&id,o)|Some(ObserverResource::Socket{id,owner:o.actor_id,socket:sockets.observer_socket(id)?})).collect();
+       let d_owners=lock(&shard.direct_owners);
+       for (&id,o) in d_owners.range((q.after.map_or(Unbounded,Excluded),Unbounded)).take(q.limit){
+        if let Some(direct)=shared.direct_sockets.get(id){
+         if let Some(socket)=direct.observer_socket(){
+          items.push(ObserverResource::Socket{id,owner:o.actor_id,socket});
+         }
+        }
+       }
+       drop(d_owners);
+       items.sort_by_key(|res|match res{ObserverResource::Socket{id,..}|ObserverResource::Port{id,..}=>*id});
+       items.truncate(q.limit);
+       Some(items)
+      }
      };
      let _=q.reply.send(page);
     }
    }
-   for handle in std::mem::take(&mut *lock(&shard.abandoned)){sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
+   for handle in std::mem::take(&mut *lock(&shard.abandoned)){
+    sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);shared.direct_sockets.remove_listener(handle);
+    if lock(&shard.direct_owners).remove(handle).is_some(){
+     shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+     shard.allocator.release(handle);
+    }
+   }
    let now = Instant::now();
    expired_direct.clear();
    direct_poller.drain_expired_deadlines(shard_idx, now, &mut expired_direct);
    for &handle in &expired_direct{
-    if let Some(direct)=sockets.direct_tcp(handle){direct.expire_direct_io(now);}
+    if let Some(direct)=shared.direct_sockets.get(handle){direct.expire_direct_io(now);}
+    else if let Some(listener)=shared.direct_sockets.get_listener(handle){listener.expire_direct_accept(now);}
    }
    if !owners.scoped.is_empty(){
     let retired=owners.scoped.iter().copied().filter(|&handle|{
@@ -842,6 +1032,21 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      sockets.close(handle);
      owners.remove(handle);
      shared.direct_sockets.remove(handle);
+     shared.direct_sockets.remove_listener(handle);
+    }
+   }
+   {
+    let mut d_owners=lock(&shard.direct_owners);
+    if !d_owners.scoped.is_empty(){
+     let retired=d_owners.scoped.iter().copied().filter(|&handle|{
+      d_owners.get(&handle).is_none_or(SocketOwner::expired)
+     }).collect::<Vec<_>>();
+     for handle in retired{
+      d_owners.remove(handle);
+      shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+      if let Some(direct)=shared.direct_sockets.take(handle){direct.close_now();}
+      shard.allocator.release(handle);
+     }
     }
    }
    active.check_all_scopes(now);
@@ -860,11 +1065,21 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      continue;
     },
     ShardMsg::AdoptScoped{source_actor,target_owner,reply}=>{
-     let handles=owners.take_actor_handles(source_actor.id());
+     let mut handles=owners.take_actor_handles(source_actor.id());
      for &handle in &handles{
       if let Some(direct)=sockets.direct_tcp(handle){direct.set_owner(target_owner.actor_id);direct.fence();}
       owners.insert(handle,target_owner.clone());
      }
+     let direct_handles={
+      let mut d_owners=lock(&shard.direct_owners);
+      let hs=d_owners.take_actor_handles(source_actor.id());
+      for &handle in &hs{d_owners.insert(handle,target_owner.clone());}
+      hs
+     };
+     for &handle in &direct_handles{
+      if let Some(direct)=shared.direct_sockets.get(handle){direct.set_owner(target_owner.actor_id);direct.fence();}
+     }
+     handles.extend(direct_handles);
      let _=reply.send(handles);
      let _=shared.shards[0].waker.wake();
      continue;
@@ -883,10 +1098,22 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    }else if job.effect.request().callee==ADOPT{
     let source=job.target.as_ref().and_then(Weak::upgrade);let target=job.effect.socket_owner();
     let target_owner=SocketOwner::for_effect(&job.effect,target);
-    let handles=source.as_ref().map_or_else(Vec::new,|src|owners.take_actor_handles(src.id()));
+    let mut handles=source.as_ref().map_or_else(Vec::new,|src|owners.take_actor_handles(src.id()));
     for &handle in &handles{
      if let Some(direct)=sockets.direct_tcp(handle){direct.set_owner(target_owner.actor_id);direct.fence();}
      owners.insert(handle,target_owner.clone());
+    }
+    if let Some(src)=source.as_ref(){
+     let direct_handles={
+      let mut d_owners=lock(&shard.direct_owners);
+      let hs=d_owners.take_actor_handles(src.id());
+      for &handle in &hs{d_owners.insert(handle,target_owner.clone());}
+      hs
+     };
+     for &handle in &direct_handles{
+      if let Some(direct)=shared.direct_sockets.get(handle){direct.set_owner(target_owner.actor_id);direct.fence();}
+     }
+     handles.extend(direct_handles);
     }
     let protocol=source.as_ref().and_then(|actor|protocols.as_mut().map(|p|p.adopt(actor.id(),target_owner.clone())));
     let mut remote_remaining=0usize;
@@ -913,6 +1140,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }
    }else if job.effect.request().callee==builtins::TCP_ACTIVE{
     if !job.effect.begin_submission(){continue;}
+    if let Some(handle)=job.socket_handle{materialize_direct_tcp(handle,&mut sockets,&mut owners,shard,&shared);}
     let result=active.configure(&job.effect,owners.map(),&mut sockets,&shared.config);
     if let Some(handle)=job.socket_handle{
      if let Some(direct)=sockets.direct_tcp(handle){direct.set_direct_enabled(!active.busy(handle));direct.fence();}
@@ -920,6 +1148,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     if let Some(reply)=complete(job,result){replies.push_back(reply);}
    }else if job.effect.request().callee==TRANSFER{
     let handle=job.socket_handle.unwrap();
+    materialize_direct_tcp(handle,&mut sockets,&mut owners,shard,&shared);
     let controller=owners.get(&handle).and_then(|owner|owner.actor.upgrade());
     let caller=job.effect.socket_owner().upgrade();let target=job.target.as_ref().and_then(Weak::upgrade);
     let result=if !job.effect.submission_started(){Err("socket transfer was not admitted".into())}
@@ -941,6 +1170,13 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }else if transferred{sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
    }else if builtins::is_socket(&job.effect.request().callee){
     if !job.effect.begin_submission(){continue;}
+    if let Some(handle)=job.socket_handle{
+     materialize_direct_tcp(handle,&mut sockets,&mut owners,shard,&shared);
+     if job.effect.request().callee==builtins::TCP_CLOSE{
+      shared.direct_sockets.remove_listener(handle);
+      shared.direct_sockets.remove(handle);
+     }
+    }
     if job.socket_handle.is_some_and(|h|active.busy(h))&&job.effect.request().callee.starts_with("std::net::tcp_read"){
      if let Some(reply)=complete(job,Err("passive read requires active mode to be disabled".into())){replies.push_back(reply);}continue;
     }
@@ -1094,6 +1330,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
   let deferred_replies=replies.len();
   if !hot_turn{
    if shared.process.requested(){
+    if shard_idx==0{shared.direct_sockets.wake_all_listeners_for_shutdown();}
     let stopping=persistent.iter().filter(|(_,job)|builtins::observes_shutdown(&job.effect.request().callee)).map(|(id,_)|*id).collect::<Vec<_>>();
     for id in stopping{if sockets.interrupt_for_shutdown(id){if let Some(job)=persistent.remove(&id){
      let result=shutdown_socket_result(&job.effect.request().callee);
@@ -1210,7 +1447,13 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     let id=fence.actor_id;
     if let Some(protocols)=protocols.as_mut(){protocols.retire(id);}
     let handles=owners.take_actor_handles(id);
-    for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);}
+    for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);shared.direct_sockets.remove_listener(handle);}
+    let direct_handles=lock(&shard.direct_owners).take_actor_handles(id);
+    for handle in direct_handles{
+     shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+     if let Some(direct)=shared.direct_sockets.take(handle){direct.close_now();}
+     shard.allocator.release(handle);
+    }
     if fence.remaining.fetch_sub(1,Ordering::AcqRel)==1{
      if shared.budget.has_actor(id){
       lock(&shared.retiring_budget).push((id,Arc::clone(&fence.done)));
@@ -1257,7 +1500,10 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
  }
  drop(replies);
  for reply in completed.try_iter(){drop(reply);}
- for &handle in owners.keys(){shared.direct_sockets.remove(handle);}
+ for &handle in owners.keys(){shared.direct_sockets.remove(handle);shared.direct_sockets.remove_listener(handle);}
+ for handle in lock(&shard.direct_owners).keys().copied().collect::<Vec<_>>(){
+  if let Some(direct)=shared.direct_sockets.take(handle){direct.close_now();}
+ }
  drop(sockets);
  if shard_idx==0{shared.direct_sockets.clear();}
  shard.sockets.store(0,Ordering::Release);
