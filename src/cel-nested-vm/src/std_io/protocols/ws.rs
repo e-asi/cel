@@ -4,7 +4,12 @@ use bytes::Bytes;
 use celc_mir::sum_layout::SharedBytes;
 use futures_util::{
     stream::{SplitSink, SplitStream},
-    SinkExt, StreamExt,
+    Sink, SinkExt, Stream as FuturesStream, StreamExt,
+};
+use std::{
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context as TaskContext, Poll, Waker},
 };
 use http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderMap, HeaderName, HeaderValue, Uri};
 use std::{fmt::Display, net::SocketAddr};
@@ -42,6 +47,9 @@ struct Session {
     reader: Mutex<SplitStream<Stream>>,
     writer: Mutex<SplitSink<Stream, Message>>,
     handshake: Vec<Vec<u8>>,
+    /// Set when `try_send_sync` enqueued a message into `writer` via `start_send`
+    /// but `poll_flush` returned `Pending`; async `run("send")` then only flushes.
+    flush_only: AtomicBool,
 }
 
 fn target(uri: &Uri) -> &str {
@@ -201,6 +209,7 @@ impl Session {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             handshake,
+            flush_only: AtomicBool::new(false),
         }
     }
 
@@ -285,7 +294,7 @@ impl Session {
             self.writer.lock().await.flush().await.map_err(error)?;
         }
         Ok(match message {
-            Message::Text(s) => (1, s.as_bytes().to_vec()),
+            Message::Text(s) => (1, Bytes::from(s).into()),
             Message::Binary(b) => (2, b.into()),
             Message::Close(frame) => {
                 let mut bytes = Vec::new();
@@ -302,7 +311,77 @@ impl Session {
     }
 
     async fn send(&self, message: Message) -> Result<(), String> {
-        self.writer.lock().await.send(message).await.map_err(error)
+        let mut writer = self.writer.lock().await;
+        if self.flush_only.swap(false, Ordering::AcqRel) {
+            writer.flush().await.map_err(error)
+        } else {
+            writer.send(message).await.map_err(error)
+        }
+    }
+
+    fn try_recv_sync(&self) -> Option<Result<(u8, Vec<u8>), String>> {
+        let mut reader = self.reader.try_lock().ok()?;
+        let waker = Waker::noop();
+        let mut tcx = TaskContext::from_waker(waker);
+        match Pin::new(&mut *reader).poll_next(&mut tcx) {
+            Poll::Pending => None,
+            Poll::Ready(None) => Some(Err("WebSocket connection closed".into())),
+            Poll::Ready(Some(Err(e))) => Some(Err(error(e))),
+            Poll::Ready(Some(Ok(message))) => {
+                if matches!(message, Message::Ping(_) | Message::Close(_)) {
+                    if let Ok(mut writer) = self.writer.try_lock() {
+                        if let Poll::Ready(Err(e)) = Pin::new(&mut *writer).poll_flush(&mut tcx) {
+                            return Some(Err(error(e)));
+                        }
+                    }
+                }
+                Some(match message {
+                    Message::Text(s) => Ok((1, Bytes::from(s).into())),
+                    Message::Binary(b) => Ok((2, b.into())),
+                    Message::Close(frame) => {
+                        let mut bytes = Vec::new();
+                        if let Some(frame) = frame {
+                            bytes.extend_from_slice(&u16::from(frame.code).to_be_bytes());
+                            bytes.extend_from_slice(frame.reason.as_bytes());
+                        }
+                        Ok((8, bytes))
+                    }
+                    Message::Ping(b) => Ok((9, b.into())),
+                    Message::Pong(b) => Ok((10, b.into())),
+                    Message::Frame(_) => Err("unexpected raw WebSocket frame".into()),
+                })
+            }
+        }
+    }
+
+    fn try_send_sync(&self, message: Message) -> Option<Result<(), String>> {
+        let mut writer = self.writer.try_lock().ok()?;
+        let waker = Waker::noop();
+        let mut tcx = TaskContext::from_waker(waker);
+        if !self.flush_only.load(Ordering::Acquire) {
+            match Pin::new(&mut *writer).poll_ready(&mut tcx) {
+                Poll::Pending => return None,
+                Poll::Ready(Err(e)) => return Some(Err(error(e))),
+                Poll::Ready(Ok(())) => {}
+            }
+            if let Err(e) = Pin::new(&mut *writer).start_send(message) {
+                return Some(Err(error(e)));
+            }
+        }
+        match Pin::new(&mut *writer).poll_flush(&mut tcx) {
+            Poll::Ready(Ok(())) => {
+                self.flush_only.store(false, Ordering::Release);
+                Some(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                self.flush_only.store(false, Ordering::Release);
+                Some(Err(error(e)))
+            }
+            Poll::Pending => {
+                self.flush_only.store(true, Ordering::Release);
+                None
+            }
+        }
     }
 }
 
@@ -362,6 +441,46 @@ pub(super) fn try_run_sync(
                 elements: elements.into(),
             })
         })()),
+        ("recv", [Value::U64(id)]) => {
+            let session = match cx.get::<Session>(*id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            match session.try_recv_sync()? {
+                Ok((opcode, body)) => {
+                    if opcode == 8 {
+                        if let Err(e) = cx.close(*id) {
+                            return Some(Err(e));
+                        }
+                    }
+                    Some(Ok(Value::Vector {
+                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body.into())].into(),
+                        capacity: 2,
+                    }))
+                }
+                Err(e) => {
+                    let _ = cx.close(*id);
+                    Some(Err(e))
+                }
+            }
+        }
+        ("send", [Value::U64(id), Value::U64(opcode), Value::Bytes(body)]) => {
+            let session = match cx.get::<Session>(*id) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            let message = match outgoing(*opcode, body.clone(), cx.limit()) {
+                Ok(m) => m,
+                Err(e) => return Some(Err(e)),
+            };
+            match session.try_send_sync(message)? {
+                Ok(()) => Some(Ok(Value::Bool(true))),
+                Err(e) => {
+                    let _ = cx.close(*id);
+                    Some(Err(e))
+                }
+            }
+        }
         _ => None,
     }
 }

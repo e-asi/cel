@@ -680,6 +680,66 @@ impl ProtocolHub {
         }
     }
 
+    /// Zero-suspend synchronous fast path called directly from a Cel worker
+    /// before allocating a `WaitRegistry` ticket or spawning on Tokio.
+    pub(super) fn try_run_inline(
+        &self,
+        callee: &str,
+        args: &[Value],
+        owner: SocketOwner,
+        max_bytes: usize,
+    ) -> Option<Result<Value, String>> {
+        let (module, op) = callee.strip_prefix("std::")?.split_once("::")?;
+        let module = match module {
+            "ws" => "ws",
+            "udp" => "udp",
+            "port" => "port",
+            "http2" => "http2",
+            "http3" => "http3",
+            _ => return None,
+        };
+        let owner_only = matches!(
+            (module, op),
+            ("ws", "recv" | "send") | (_, "read_request" | "respond")
+        );
+        let mut cx = Context {
+            table: self.table.clone(),
+            module,
+            owner: Some(Arc::new(owner)),
+            parent: if op == "accept_request" {
+                match args.first() {
+                    Some(Value::U64(h)) => Some(*h),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+            slots: self.slots.clone(),
+            bytes: max_bytes,
+            created: vec![],
+            owner_only,
+        };
+        let result = if op == "close" {
+            Some(match args {
+                [Value::U64(id)] => cx.close(*id).map(Value::Bool),
+                _ => Err("close requires a handle".into()),
+            })
+        } else {
+            let Ok(runtime) = shared_protocol_runtime(self.workers) else { return None; }; let _guard = runtime.enter();
+            match module {
+                "udp" => udp::try_run_sync(&mut cx, op, args),
+                "http2" => http2::try_run_sync(&mut cx, op, args),
+                "http3" => http3::try_run_sync(&mut cx, op, args),
+                "ws" => ws::try_run_sync(&mut cx, op, args),
+                _ => None,
+            }
+        }?;
+        if result.is_ok() {
+            cx.publish();
+        }
+        Some(result)
+    }
+
     pub(super) fn submit(self: &Arc<Self>, mut job: Job) {
         let shared = Arc::clone(&job.permit.shared);
         if !live(&shared, &job.effect) {
@@ -749,12 +809,15 @@ impl ProtocolHub {
             self.finish_job(job, result, Some(cx));
             return;
         }
-        let sync_result = match module {
-            "udp" => udp::try_run_sync(&mut cx, &op, &args),
-            "http2" => http2::try_run_sync(&mut cx, &op, &args),
-            "http3" => http3::try_run_sync(&mut cx, &op, &args),
-            "ws" => ws::try_run_sync(&mut cx, &op, &args),
-            _ => None,
+        let sync_result = {
+            let _guard = shared_protocol_runtime(self.workers).ok().map(|rt| rt.enter());
+            match module {
+                "udp" => udp::try_run_sync(&mut cx, &op, &args),
+                "http2" => http2::try_run_sync(&mut cx, &op, &args),
+                "http3" => http3::try_run_sync(&mut cx, &op, &args),
+                "ws" => ws::try_run_sync(&mut cx, &op, &args),
+                _ => None,
+            }
         };
         if let Some(result) = sync_result {
             self.finish_job(job, result, Some(cx));
@@ -904,7 +967,16 @@ fn shared_protocol_runtime(workers: usize) -> Result<&'static tokio::runtime::Ru
 
 pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault> {
     let req = effect.request();
-    let (params, out) = builtins::protocol_signature(&req.callee)
+    admission_parts(&req.callee, &req.arguments, req.result_shape.as_deref(), config)
+}
+
+pub(super) fn admission_parts(
+    callee: &str,
+    arguments: &[Value],
+    result_shape: Option<&ValueShape>,
+    config: &Config,
+) -> Result<usize, Fault> {
+    let (params, out) = builtins::protocol_signature(callee)
         .ok_or_else(|| invalid("unknown protocol operation"))?;
     let binaries = || ValueShape::Vector(Box::new(ValueShape::Binary));
     let shape = match out {
@@ -919,17 +991,17 @@ pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault
         }
         _ => return Err(invalid("protocol result type")),
     };
-    if req.result_shape.as_deref()
+    if result_shape
         != Some(&ValueShape::Result(
             Box::new(shape),
             Box::new(ValueShape::HeapText),
         ))
-        || params.len() != req.arguments.len()
+        || params.len() != arguments.len()
     {
         return Err(invalid("protocol signature mismatch"));
     }
     let mut size = 128;
-    for ((field, kind), v) in params.iter().zip(&req.arguments) {
+    for ((field, kind), v) in params.iter().zip(arguments) {
         size += match (*kind, v) {
             ("u64", Value::U64(_)) => 8,
             ("String", Value::Text(text))

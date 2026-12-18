@@ -340,6 +340,9 @@ pub(super) fn try_run_sync(
     argv: &[Value],
 ) -> Option<Result<Value>> {
     match (op, argv) {
+        ("listen", [Value::Text(addr), Value::Text(cert), Value::Text(key)]) => Some((|| {
+            cx.insert(listen(addr.parse().map_err(error)?, cert, key)?)
+        })()),
         ("local_addr", [Value::U64(id)]) => Some((|| {
             Ok(Value::Text(
                 cx.get::<Listener>(*id)?

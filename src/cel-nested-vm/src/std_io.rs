@@ -538,6 +538,28 @@ impl Handle{
   }
   shard.allocator.release(handle);
  }
+ pub(crate) fn try_protocol_inline(
+  &self,
+  callee:&str,
+  arguments:&[Value],
+  result_shape:Option<&ValueShape>,
+  actor:&Arc<ScheduledActor>,
+  options:Option<crate::owned_async::Options>,
+ )->Option<Result<Value,Fault>>{
+  if builtins::protocol_signature(callee).is_none(){return None;}
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  if let Err(fault)=protocols::admission_parts(callee,arguments,result_shape,&self.shared.config){
+   return Some(Err(fault));
+  }
+  let owner=SocketOwner::for_options(options,actor);
+  let res=self.shared.protocols.try_run_inline(callee,arguments,owner,self.shared.config.max_bytes)?;
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  let val=match res{
+   Ok(v)=>Value::Ok(Box::new(v)),
+   Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+  };
+  Some(Ok(val))
+ }
  pub(crate) fn try_direct_close(&self,handle:u64)->Option<bool>{
   let direct=self.shared.direct_sockets.take(handle)?;
   let closed=direct.close_now();

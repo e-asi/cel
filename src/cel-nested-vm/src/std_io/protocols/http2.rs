@@ -76,11 +76,11 @@ impl Listener {
                 let incoming = Incoming {
                     method: req.method().clone(),
                     request: std::sync::Mutex::new(Some(req)),
-                    response: std::sync::Mutex::new(Some(response)),
+                    response: std::sync::Mutex::new(ResponseState::Pending(response)),
                 };
                 if let Err(rejected) = sender.try_send(incoming) {
                     let item = rejected.into_inner();
-                    if let Some(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
                         responder.send_reset(Reason::REFUSED_STREAM);
                     }
                 }
@@ -116,10 +116,15 @@ struct Server {
     incoming: Mutex<mpsc::Receiver<Incoming>>,
     _driver: Driver,
 }
+enum ResponseState {
+    Pending(server::SendResponse<Bytes>),
+    Flushing(SendStream<Bytes>, Bytes),
+    Done,
+}
 struct Incoming {
     method: Method,
     request: std::sync::Mutex<Option<Request<RecvStream>>>,
-    response: std::sync::Mutex<Option<server::SendResponse<Bytes>>>,
+    response: std::sync::Mutex<ResponseState>,
 }
 
 impl Client {
@@ -274,28 +279,111 @@ impl Incoming {
         ))
     }
 
+    fn try_read_sync(&self) -> Option<Result<Value, String>> {
+        let mut guard = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(req) = guard.as_ref() else {
+            return Some(Err("HTTP/2 request body already consumed".into()));
+        };
+        if !req.body().is_end_stream() {
+            return None;
+        }
+        let req = guard.take().unwrap();
+        drop(guard);
+        let (head, _stream) = req.into_parts();
+        if let Err(e) = http_fields::check_body(&head.headers, 0, None) {
+            return Some(Err(e));
+        }
+        Some(Ok(http_fields::request(
+            &head.method,
+            &head.uri,
+            &head.headers,
+            Vec::new(),
+        )))
+    }
+
+    fn try_respond_sync(
+        &self,
+        status: StatusCode,
+        headers: HeaderMap,
+        mut body: Bytes,
+    ) -> Option<Result<(), String>> {
+        let mut guard = self.response.lock().unwrap_or_else(|e| e.into_inner());
+        let state = std::mem::replace(&mut *guard, ResponseState::Done);
+        let mut stream = match state {
+            ResponseState::Pending(mut responder) => {
+                let mut reply = match Response::builder()
+                    .status(status)
+                    .version(http::Version::HTTP_2)
+                    .body(())
+                {
+                    Ok(r) => r,
+                    Err(e) => return Some(Err(error(e))),
+                };
+                *reply.headers_mut() = headers;
+                match responder.send_response(reply, body.is_empty()) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(error(e))),
+                }
+            }
+            ResponseState::Flushing(s, rem) => {
+                body = rem;
+                s
+            }
+            ResponseState::Done => return Some(Err("HTTP/2 request already answered".into())),
+        };
+        if body.is_empty() {
+            return Some(Ok(()));
+        }
+        let waker = std::task::Waker::noop();
+        let mut tcx = std::task::Context::from_waker(waker);
+        while !body.is_empty() {
+            stream.reserve_capacity(body.len());
+            match stream.poll_capacity(&mut tcx) {
+                std::task::Poll::Ready(Some(Ok(cap))) if cap > 0 => {
+                    let chunk = body.split_to(cap.min(body.len()));
+                    if let Err(e) = stream.send_data(chunk, body.is_empty()) {
+                        return Some(Err(error(e)));
+                    }
+                }
+                std::task::Poll::Ready(Some(Ok(_))) | std::task::Poll::Pending => {
+                    *guard = ResponseState::Flushing(stream, body);
+                    return None;
+                }
+                std::task::Poll::Ready(Some(Err(e))) => return Some(Err(error(e))),
+                std::task::Poll::Ready(None) => {
+                    return Some(Err("HTTP/2 peer closed the stream".into()));
+                }
+            }
+        }
+        Some(Ok(()))
+    }
+
     async fn respond(
         &self,
         status: StatusCode,
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<(), String> {
-        let mut reply = Response::builder()
-            .status(status)
-            .version(http::Version::HTTP_2)
-            .body(())
-            .map_err(error)?;
-        *reply.headers_mut() = headers;
-        let mut responder = self
-            .response
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or("HTTP/2 request already answered")?;
-        let stream = responder
-            .send_response(reply, body.is_empty())
-            .map_err(error)?;
-        send_body(stream, body).await
+        let state = {
+            let mut guard = self.response.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, ResponseState::Done)
+        };
+        match state {
+            ResponseState::Pending(mut responder) => {
+                let mut reply = Response::builder()
+                    .status(status)
+                    .version(http::Version::HTTP_2)
+                    .body(())
+                    .map_err(error)?;
+                *reply.headers_mut() = headers;
+                let stream = responder
+                    .send_response(reply, body.is_empty())
+                    .map_err(error)?;
+                send_body(stream, body).await
+            }
+            ResponseState::Flushing(stream, rem) => send_body(stream, rem).await,
+            ResponseState::Done => Err("HTTP/2 request already answered".into()),
+        }
     }
 }
 
@@ -324,6 +412,44 @@ pub(super) fn try_run_sync(
                 }
                 Err(mpsc::error::TryRecvError::Empty) => None,
             }
+        }
+        ("read_request", [Value::U64(id)]) => {
+            let incoming = match cx.get::<Incoming>(*id) {
+                Ok(inc) => inc,
+                Err(e) => return Some(Err(e)),
+            };
+            incoming.try_read_sync()
+        }
+        ("respond", [Value::U64(id), Value::U64(status), headers, Value::Bytes(body)]) => {
+            if body.len() > cx.limit() {
+                return Some(Err("HTTP/2 response exceeds byte limit".into()));
+            }
+            let status = match u16::try_from(*status)
+                .map_err(error)
+                .and_then(|s| StatusCode::from_u16(s).map_err(error))
+            {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            if status.is_informational() {
+                return Some(Err("HTTP/2 response requires a final status".into()));
+            }
+            let headers = match http_fields::headers(headers.clone()) {
+                Ok(h) => h,
+                Err(e) => return Some(Err(e)),
+            };
+            let incoming = match cx.get::<Incoming>(*id) {
+                Ok(inc) => inc,
+                Err(e) => return Some(Err(e)),
+            };
+            if let Err(e) = http_fields::check_body(&headers, body.len(), Some((&incoming.method, status))) {
+                return Some(Err(e));
+            }
+            let result = incoming.try_respond_sync(status, headers, Bytes::from_owner(body.clone()))?;
+            if let Err(e) = cx.close(*id) {
+                return Some(Err(e));
+            }
+            Some(result.map(|()| Value::Bool(true)))
         }
         _ => None,
     }

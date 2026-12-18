@@ -2266,7 +2266,7 @@ impl ScheduledActor{
   if standard_io&&request.callee==celc_async_mir::builtins::TCP_READ{
    if let [Value::U64(handle),Value::U64(limit)]=request.arguments.as_slice(){
     let handle=*handle;let limit=*limit as usize;
-    if limit>0&&limit<=8192{
+    if limit>0{
      if let Some(io)=self.env.io.as_ref(){
       if limit<=io.max_bytes(){
        if Self::cached_direct_tcp(state,io,handle).is_some(){
@@ -2736,6 +2736,20 @@ impl ScheduledActor{
         }
        }
       }
+     }
+    }
+   }
+  }
+  if standard_io&&celc_async_mir::builtins::protocol_signature(&request.callee).is_some(){
+   if let Some(io)=self.env.io.as_ref(){
+    if let Some(d)=state.core.current_deadline(){
+     if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+    }
+    if let Some(actor_arc)=self.this.upgrade(){
+     if let Some(res)=io.try_protocol_inline(&request.callee,&request.arguments,request.result_shape.as_deref(),&actor_arc,state.core.current_options()){
+      let val=res?;
+      self.mark_used_io();
+      return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
      }
     }
    }
@@ -4159,7 +4173,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  }
  fn tcp_read_or_arm_inline(&self,handle:u64,limit:usize,ticket:AwaitTicket,frame_deadline:Option<Instant>)->Result<crate::owned_async::TcpReadInlineOutcome,Fault>{
   let Some(io)=self.actor.env.io.as_ref() else{return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);};
-  if limit==0||limit>8192||limit>io.max_bytes(){return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);}
+  if limit==0||limit>io.max_bytes(){return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);}
   let Some(direct)=self.lookup_direct_tcp(handle) else{return Ok(crate::owned_async::TcpReadInlineOutcome::Fallback);};
   if let Some(d)=frame_deadline{
    if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}

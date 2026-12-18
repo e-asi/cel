@@ -550,7 +550,7 @@ impl DirectClosedQueue{
  }
 }
 thread_local! {
- static DIRECT_READ_SCRATCH:std::cell::RefCell<Box<[u8;8192]>>=std::cell::RefCell::new(Box::new([0u8;8192]));
+ static DIRECT_READ_SCRATCH:std::cell::RefCell<Box<[u8]>>=std::cell::RefCell::new(vec![0u8;65536].into_boxed_slice());
 }
 #[inline]
 fn read_direct_empty_with<R>(stream:&mut impl Read,read_cap:usize,f:impl FnOnce(&[u8])->R)->io::Result<R>{
@@ -1632,7 +1632,7 @@ impl DirectTcp{
       &&(f2&(FLAG_REACTOR_READ_BUSY|FLAG_BUFFER_NON_EMPTY|FLAG_IS_TLS))==0
       &&self.armed_state.load(Ordering::Acquire)!=READ_ARMED
      {
-      let read_cap=limit.min(8192);
+      let read_cap=limit.min(65536);
       let handle=self.handle.load(Ordering::Acquire);
       loop{
        if self.armed_state.load(Ordering::Relaxed)==READ_READY{
@@ -1703,7 +1703,7 @@ impl DirectTcp{
    self.sync_flags(&state);
    return DirectReadArmWith::Immediate(out);
   }
-  let read_cap=limit.min(8192);
+  let read_cap=limit.min(65536);
   let handle=self.handle.load(Ordering::Acquire);
   loop{
    let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
@@ -1789,7 +1789,7 @@ impl DirectTcp{
    self.sync_flags(&state);
    return Some(out);
   }
-  let read_cap=limit.min(8192);
+  let read_cap=limit.min(65536);
   let try_once=|stream:&mut DirectStream,_buffer:&mut StreamBuf|->Option<Option<Vec<u8>>>{
    loop{
     match read_direct_empty(stream,read_cap){

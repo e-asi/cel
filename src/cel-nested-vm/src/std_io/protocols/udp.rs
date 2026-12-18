@@ -42,6 +42,13 @@ pub(super) fn try_run_sync(
     args: &[Value],
 ) -> Option<Result<Value, String>> {
     match (op, args) {
+        ("open", [Value::U64(port), Value::Text(ip)]) => Some((|| {
+            let std_sock = std::net::UdpSocket::bind(address(ip, *port)?)
+                .map_err(|e| e.to_string())?;
+            std_sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let socket = UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
+            cx.insert(socket)
+        })()),
         ("local_addr", [Value::U64(id)]) => Some((|| {
             let addr = cx
                 .get::<UdpSocket>(*id)?
