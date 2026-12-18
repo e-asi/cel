@@ -126,33 +126,80 @@ impl std::hash::Hasher for FastU64Hasher{
  #[inline] fn write(&mut self,bytes:&[u8]){for &b in bytes{self.0=(self.0.rotate_left(5)^(b as u64)).wrapping_mul(0x517cc1b727220a95);}}
  #[inline] fn write_u64(&mut self,i:u64){self.0=(self.0.rotate_left(5)^i).wrapping_mul(0x517cc1b727220a95);}
 }
+const SOCKET_PAGE_SHIFT:usize=10;
+const SOCKET_PAGE_SIZE:usize=1<<SOCKET_PAGE_SHIFT;
+const SOCKET_PAGE_MASK:usize=SOCKET_PAGE_SIZE-1;
+const SOCKET_PAGE_COUNT:usize=1024;
+type SocketPage=Box<[arc_swap::ArcSwapOption<sockets::DirectTcp>;SOCKET_PAGE_SIZE]>;
 #[repr(align(64))]
 struct DirectSocketShard{
- map:RwLock<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+ pages:Box<[std::sync::OnceLock<SocketPage>]>,
+ overflow:RwLock<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
 }
-struct DirectSocketTable{shards:Box<[DirectSocketShard]>,shard_mask:usize}
+impl DirectSocketShard{
+ fn new()->Self{
+  let pages=(0..SOCKET_PAGE_COUNT).map(|_|std::sync::OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
+  Self{pages,overflow:RwLock::new(HashMap::default())}
+ }
+ fn alloc_page()->SocketPage{
+  let mut v=Vec::with_capacity(SOCKET_PAGE_SIZE);
+  for _ in 0..SOCKET_PAGE_SIZE{v.push(arc_swap::ArcSwapOption::empty());}
+  v.into_boxed_slice().try_into().ok().expect("socket page length")
+ }
+}
+struct DirectSocketTable{shards:Box<[DirectSocketShard]>}
 impl DirectSocketTable{
- fn new(workers:usize)->Self{
-  let count=socket_shards_for_workers(workers);
-  let shards=(0..count).map(|_|DirectSocketShard{map:RwLock::new(HashMap::default())}).collect::<Vec<_>>().into_boxed_slice();
-  Self{shards,shard_mask:count-1}
+ fn new(shard_count:usize)->Self{
+  let count=shard_count.clamp(1,16);
+  let shards=(0..count).map(|_|DirectSocketShard::new()).collect::<Vec<_>>().into_boxed_slice();
+  Self{shards}
  }
  #[inline]
- fn shard(&self,handle:u64)->&DirectSocketShard{
-  let h=handle.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-  &self.shards[((h^(h>>32)) as usize)&self.shard_mask]
- }
  fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
-  self.shard(handle).map.read().unwrap_or_else(|p|p.into_inner()).get(&handle).cloned()
+  let shard=self.shards.get((handle as usize)&0xF)?;
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get()?;
+   let guard=page[slot&SOCKET_PAGE_MASK].load();
+   let direct=guard.as_ref()?;
+   if direct.handle()==handle{return Some(Arc::clone(direct));}
+   return None;
+  }
+  shard.overflow.read().unwrap_or_else(|p|p.into_inner()).get(&handle).cloned()
  }
  fn insert(&self,handle:u64,direct:Arc<sockets::DirectTcp>){
-  self.shard(handle).map.write().unwrap_or_else(|p|p.into_inner()).insert(handle,direct);
+  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get_or_init(DirectSocketShard::alloc_page);
+   page[slot&SOCKET_PAGE_MASK].store(Some(direct));
+  }else{
+   shard.overflow.write().unwrap_or_else(|p|p.into_inner()).insert(handle,direct);
+  }
  }
  fn remove(&self,handle:u64){
-  self.shard(handle).map.write().unwrap_or_else(|p|p.into_inner()).remove(&handle);
+  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   if let Some(page)=shard.pages[slot>>SOCKET_PAGE_SHIFT].get(){
+    let cell=&page[slot&SOCKET_PAGE_MASK];
+    if cell.load().as_ref().is_some_and(|d|d.handle()==handle){
+     cell.store(None);
+    }
+   }
+  }else{
+   shard.overflow.write().unwrap_or_else(|p|p.into_inner()).remove(&handle);
+  }
  }
  fn clear(&self){
-  for shard in &self.shards{shard.map.write().unwrap_or_else(|p|p.into_inner()).clear();}
+  for shard in self.shards.iter(){
+   for cell in shard.pages.iter(){
+    if let Some(page)=cell.get(){
+     for slot in page.iter(){slot.store(None);}
+    }
+   }
+   shard.overflow.write().unwrap_or_else(|p|p.into_inner()).clear();
+  }
  }
 }
 fn reactor_shards_for_workers(workers:usize)->usize{
@@ -398,9 +445,10 @@ impl Driver{
    let mut reactor=sockets::Reactor::unbounded()?
     .with_shared_slots(slots.clone())
     .with_max_queued_writes(config.max_queued_writes)
+    .with_handle_shard(shard_idx as u8)
     .with_direct_poller(Arc::clone(&direct_poller));
    if shard_count>1{
-    reactor=reactor.with_handle_shard(shard_idx as u8).with_deferred_accept(true);
+    reactor=reactor.with_deferred_accept(true);
    }
    let waker=reactor.waker();
    let (sender,receiver)=tokio::sync::mpsc::unbounded_channel();
@@ -415,7 +463,7 @@ impl Driver{
   }
   let waker=shard_handles[0].waker.clone();
   let shared=Arc::new(Shared{stores:Default::default(),files:filesystem::Files::for_workers(workers),workers,shards:shard_handles.into_boxed_slice(),waker,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
-   budget:Budget::new(workers),direct_sockets:Arc::new(DirectSocketTable::new(workers)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
+   budget:Budget::new(workers),direct_sockets:Arc::new(DirectSocketTable::new(shard_count)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
   for (shard_idx,((reactor,receiver),queries)) in reactors.into_iter().zip(receivers).zip(query_receivers).enumerate(){
@@ -742,7 +790,7 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
  let mut dns:Option<EffectExecutor>=None;
  const BLOCKING_DRAIN_BATCH:usize=256;
  let (sender,completed)=mpsc::channel::<BlockingDone>();
- let mut replies=VecDeque::<Completed>::new();let mut network=HashMap::<u64,Job>::new();let mut persistent=HashMap::<u64,Job>::new();let mut next=1u64;
+ let mut replies=VecDeque::<Completed>::new();let mut network=BTreeMap::<u64,Job>::new();let mut persistent=BTreeMap::<u64,Job>::new();let mut next=1u64;
  let mut blocking_deadlines=std::collections::BTreeSet::<(Instant,u64)>::new();
  let mut network_deadlines=std::collections::BTreeSet::<(Instant,u64)>::new();
  let mut persistent_deadlines=std::collections::BTreeSet::<(Instant,u64)>::new();
@@ -755,6 +803,8 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
  let mut prefetched:Option<ShardMsg>=None;
  let mut did_socket_work=false;
  let mut last_housekeeping=Instant::now();
+ let mut cancel_cursor_net=0u64;
+ let mut cancel_cursor_pers=0u64;
  while !shared.closed.load(Ordering::Acquire){
   let hot_turn=!shared.process.requested()&&blocking.is_empty()&&network.is_empty()&&pending_adopts.is_empty()&&last_housekeeping.elapsed()<Duration::from_millis(2);
   if !hot_turn{
@@ -1042,10 +1092,41 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
      if let Some(reply)=complete(job,result){replies.push_back(reply);}
     }}}
    }
-   let cancelled=network.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
-   for id in cancelled{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){job.effect.cancel_wait();}}
-   let cancelled=persistent.iter().filter(|(_,job)|!live(&shared,&job.effect)).map(|(id,_)|*id).collect::<Vec<_>>();
-   for id in cancelled{sockets.cancel(id);if let Some(job)=persistent.remove(&id){job.effect.cancel_wait();}}
+   let full_sweep=shared.closed.load(Ordering::Acquire)||shared.process.requested();
+   if !network.is_empty(){
+    let mut cancelled=Vec::new();
+    if full_sweep{
+     for (&id,job) in network.iter(){if !live(&shared,&job.effect){cancelled.push(id);}}
+    }else{
+     let mut scanned=0usize;
+     let mut last_id=None;
+     for (&id,job) in network.range(cancel_cursor_net..){
+      last_id=Some(id);
+      if !live(&shared,&job.effect){cancelled.push(id);}
+      scanned+=1;
+      if scanned>=64{break;}
+     }
+     cancel_cursor_net=if scanned<64{0}else{last_id.map_or(0,|id|id.wrapping_add(1))};
+    }
+    for id in cancelled{sockets.cancel_exchange(id);if let Some(job)=network.remove(&id){network_deadlines.remove(&(job.deadline,id));job.effect.cancel_wait();}}
+   }
+   if !persistent.is_empty(){
+    let mut cancelled=Vec::new();
+    if full_sweep{
+     for (&id,job) in persistent.iter(){if !live(&shared,&job.effect){cancelled.push(id);}}
+    }else{
+     let mut scanned=0usize;
+     let mut last_id=None;
+     for (&id,job) in persistent.range(cancel_cursor_pers..){
+      last_id=Some(id);
+      if !live(&shared,&job.effect){cancelled.push(id);}
+      scanned+=1;
+      if scanned>=64{break;}
+     }
+     cancel_cursor_pers=if scanned<64{0}else{last_id.map_or(0,|id|id.wrapping_add(1))};
+    }
+    for id in cancelled{sockets.cancel(id);if let Some(job)=persistent.remove(&id){persistent_deadlines.remove(&(job.deadline,id));job.effect.cancel_wait();}}
+   }
    active.poll(&mut sockets,&mut next,&shared.process);
   }
   // Publish new replies on the next turn. When only backpressured replies

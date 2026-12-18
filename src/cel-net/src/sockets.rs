@@ -115,61 +115,81 @@ enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usi
 enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize},WriteVectored{chunks:Vec<Vec<u8>>,chunk_idx:usize,offset:usize,reported:usize},WriteFrames{frames:Vec<Arc<Vec<u8>>>,headers:Vec<[u8;4]>,part_idx:usize,offset:usize,reported:usize}}
 struct Pending{id:u64,deadline:Option<Instant>,work:Work}
 enum Progress{Complete(Value),Blocked,More}
-struct StreamBuf{data:Arc<Vec<u8>>,pos:usize,end:usize}
+struct StreamBuf{data:Option<Arc<Vec<u8>>>,pos:usize,end:usize}
 impl Default for StreamBuf{
- fn default()->Self{Self{data:Arc::new(Vec::new()),pos:0,end:0}}
+ fn default()->Self{Self{data:None,pos:0,end:0}}
 }
 impl StreamBuf{
  #[inline] fn len(&self)->usize{self.end-self.pos}
  #[inline] fn is_empty(&self)->bool{self.pos==self.end}
- #[inline] fn as_slice(&self)->&[u8]{&self.data[self.pos..self.end]}
+ #[inline] fn as_slice(&self)->&[u8]{self.data.as_deref().map_or(&[],|d|&d[self.pos..self.end])}
+ #[inline] fn shrink_if_empty(&mut self){
+  if self.pos==self.end{
+   self.pos=0;
+   self.end=0;
+   self.data=None;
+  }
+ }
  #[inline] fn consume(&mut self,n:usize){
   self.pos+=n;
   if self.pos==self.end{self.pos=0;self.end=0;}
-  else if self.pos>=32768&&self.pos*2>=self.end&&Arc::strong_count(&self.data)==1{
-   let rem=self.end-self.pos;
-   Arc::make_mut(&mut self.data).copy_within(self.pos..self.end,0);
-   self.pos=0;self.end=rem;
+  else if self.pos>=32768&&self.pos*2>=self.end{
+   if let Some(arc)=self.data.as_mut(){
+    if Arc::strong_count(arc)==1{
+     let rem=self.end-self.pos;
+     Arc::make_mut(arc).copy_within(self.pos..self.end,0);
+     self.pos=0;self.end=rem;
+    }
+   }
   }
  }
  #[inline] fn pop_front(&mut self)->Option<u8>{
   if self.is_empty(){return None;}
-  let b=self.data[self.pos];self.consume(1);Some(b)
+  let b=self.data.as_ref()?[self.pos];self.consume(1);Some(b)
  }
  fn push_front_slice(&mut self,prefix:&[u8]){
   if prefix.is_empty(){return;}
-  if self.pos>=prefix.len()&&Arc::strong_count(&self.data)==1{
+  if self.pos>=prefix.len()&&self.data.as_ref().is_some_and(|a|Arc::strong_count(a)==1){
    self.pos-=prefix.len();
-   Arc::make_mut(&mut self.data)[self.pos..self.pos+prefix.len()].copy_from_slice(prefix);
+   Arc::make_mut(self.data.as_mut().unwrap())[self.pos..self.pos+prefix.len()].copy_from_slice(prefix);
   }else{
    let rem=self.len();
-   let mut next=Vec::with_capacity((prefix.len()+rem).max(self.data.len()));
+   let cur_len=self.data.as_ref().map_or(0,|d|d.len());
+   let mut next=Vec::with_capacity((prefix.len()+rem).max(cur_len));
    next.extend_from_slice(prefix);
    next.extend_from_slice(self.as_slice());
    self.end=next.len();
-   if next.len()<self.data.len(){next.resize(self.data.len(),0);}
-   self.data=Arc::new(next);self.pos=0;
+   if next.len()<cur_len{next.resize(cur_len,0);}
+   self.data=Some(Arc::new(next));self.pos=0;
   }
  }
  fn read_from<R:Read>(&mut self,stream:&mut R,chunk:usize)->io::Result<usize>{
-  if Arc::strong_count(&self.data)>1{
-   // Detached snapshots still reference the previous backing buffer; allocate
-   // a fresh 64 KiB buffer carrying only any unconsumed tail bytes.
+  let need_alloc=match self.data.as_ref(){
+   None=>true,
+   Some(arc)=>Arc::strong_count(arc)>1,
+  };
+  if need_alloc{
    let rem=self.end-self.pos;
-   let mut next=vec![0u8;(rem+chunk).max(65536)];
-   if rem>0{next[..rem].copy_from_slice(&self.data[self.pos..self.end]);}
-   self.data=Arc::new(next);
+   let target=(rem+chunk.min(65536)).max(chunk.clamp(4096,65536));
+   let mut next=vec![0u8;target];
+   if rem>0{
+    if let Some(prev)=self.data.as_ref(){
+     next[..rem].copy_from_slice(&prev[self.pos..self.end]);
+    }
+   }
+   self.data=Some(Arc::new(next));
    self.pos=0;
    self.end=rem;
   }
-  let data=Arc::make_mut(&mut self.data);
+  let data=Arc::make_mut(self.data.as_mut().unwrap());
   if self.pos==self.end{self.pos=0;self.end=0;}
-  else if self.pos>0&&data.len()-self.end<16384{
+  else if self.pos>0&&data.len()-self.end<4096{
    let rem=self.end-self.pos;
    data.copy_within(self.pos..self.end,0);
    self.pos=0;self.end=rem;
   }
-  if data.len()<65536{data.resize(65536,0);}
+  let want=chunk.clamp(4096,65536);
+  if data.len()<want{data.resize(want,0);}
   if data.len()-self.end<4096{
    let needed=self.end+chunk.min(65536);
    data.resize(needed,0);
@@ -566,6 +586,8 @@ impl DirectTcp{
   })
  }
  #[inline]
+ pub fn handle(&self)->u64{self.handle.load(Ordering::Acquire)}
+ #[inline]
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
  fn poison_and_close_write(&self){
   let handle=self.handle.load(Ordering::Acquire);
@@ -688,6 +710,7 @@ impl DirectTcp{
     }
     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+     state.buffer.shrink_if_empty();
      if state.cached_hook.as_ref().is_none_or(|(id,_)|*id!=actor_id){
       state.cached_hook=Some((actor_id,make_hook()));
      }
@@ -967,7 +990,9 @@ struct Resource{_slot:SocketSlot,token:Token,mio_registered:bool,socket:Socket,t
 /// Drive it from one owner thread. Other threads can wake that owner through
 /// the [wake handle](Self::waker). Each connection admits one pending read and
 /// one pending write. Listeners can queue several accepts.
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,ready_scratch:Vec<u64>,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
+/// Sentinel local slot index indicating per-shard wait-free table overflow (>1,048,575 live sockets on one shard).
+pub const DIRECT_SLOT_OVERFLOW:usize=0xF_FFFF;
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,free_slots:Vec<u32>,next_slot:u32,handle_gen:u64,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,ready_scratch:Vec<u64>,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
  closed_queue:Arc<DirectClosedQueue>,direct_poller:Option<Arc<DirectPoller>>,pending_drain_ids:HashSet<u64>,handshakes:BTreeSet<(Instant,u64)>,deadlines:BTreeSet<(Instant,u64)>,op_deadlines:HashMap<u64,Instant>,connecting:HashSet<u64>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
@@ -975,14 +1000,14 @@ impl Reactor{
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,free_slots:Vec::new(),next_slot:0,handle_gen:1,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
    closed_queue:DirectClosedQueue::new(),direct_poller:None,pending_drain_ids:HashSet::new(),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
  /// Create a reactor without artificial socket or in-flight operation caps.
  pub fn unbounded()->io::Result<Self>{
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,free_slots:Vec::new(),next_slot:0,handle_gen:1,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
    closed_queue:DirectClosedQueue::new(),direct_poller:None,pending_drain_ids:HashSet::new(),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::unbounded(),exchange_completions:vec![]})
  }
@@ -1058,8 +1083,15 @@ impl Reactor{
  fn insert(&mut self,mut socket:Socket,tls:Option<Arc<ServerConfig>>)->io::Result<u64>{
   let slot=self.slots.acquire()?;
   let handle=if let Some(shard)=self.handle_shard{
-   let seq=NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|(id<(u64::MAX>>4)).then(||id+1)).map_err(|_|io::Error::other("socket handle exhausted"))?;
-   (seq<<4)|u64::from(shard)
+   let local_slot=self.free_slots.pop().unwrap_or_else(||{
+    if (self.next_slot as usize)<DIRECT_SLOT_OVERFLOW{
+     let s=self.next_slot;self.next_slot+=1;s
+    }else{DIRECT_SLOT_OVERFLOW as u32}
+   });
+   let gen=self.handle_gen;
+   self.handle_gen=self.handle_gen.wrapping_add(1)&0xFF_FFFF_FFFF;
+   if self.handle_gen==0{self.handle_gen=1;}
+   (gen<<24)|((local_slot as u64)<<4)|u64::from(shard)
   }else{
    NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?
   };
@@ -1356,6 +1388,10 @@ impl Reactor{
  /// Remove a resource and fail its pending operations. Returns false for a stale handle.
  pub fn close(&mut self,handle:u64)->bool{
   let Some(mut resource)=self.resources.remove(&handle)else{return false};self.tokens.remove(&resource.token);self.queued.remove(&handle);self.connecting.remove(&handle);
+  if self.handle_shard.is_some(){
+   let local_slot=((handle>>4)&0xF_FFFF) as u32;
+   if (local_slot as usize)<DIRECT_SLOT_OVERFLOW{self.free_slots.push(local_slot);}
+  }
   if let Some(at)=resource.handshake.take(){self.handshakes.remove(&(at,handle));}
   Self::close_socket(self.poll.registry(),&mut resource.socket,resource.mio_registered);
   for pending in resource.accepts.into_iter().chain(resource.read).chain(resource.write).chain(resource.write_queue){self.done(pending.id,Err(closed()));}true
@@ -1822,7 +1858,7 @@ fn read<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,mode:&mut Mode,b
     return Ok(Progress::Complete(if matches!(mode,Mode::Raw){Value::Bytes(vec![])}else{Value::Frame(None)}));
    },
    Ok(_)=>{},
-   Err(error)if error.kind()==io::ErrorKind::WouldBlock=>return Ok(Progress::Blocked),
+   Err(error)if error.kind()==io::ErrorKind::WouldBlock=>{buffer.shrink_if_empty();return Ok(Progress::Blocked);},
    Err(error)if error.kind()==io::ErrorKind::Interrupted=>continue,
    Err(error)=>return Err(error),
   }}
@@ -1897,7 +1933,7 @@ fn read_frames_slab<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_
     pos=pos.checked_add(4).and_then(|v|v.checked_add(size))
      .ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"frame cursor overflow"))?;
    }
-   let backing=Arc::clone(&buffer.data);
+   let backing=Arc::clone(buffer.data.as_ref().unwrap());
    buffer.consume(pos);
    return Ok(Some(Some((backing,ranges))));
   }
@@ -1906,7 +1942,7 @@ fn read_frames_slab<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_
    Ok(0) if buffer.is_empty()=>return Ok(Some(None)),
    Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"EOF inside a Packet4 message")),
    Ok(n)=>{read_bytes+=n;},
-   Err(error) if error.kind()==io::ErrorKind::WouldBlock=>return Ok(None),
+   Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{buffer.shrink_if_empty();return Ok(None);},
    Err(error) if error.kind()==io::ErrorKind::Interrupted=>{},
    Err(error)=>return Err(error),
   }
@@ -1934,7 +1970,7 @@ fn read_frames<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_frame
    Ok(0) if buffer.is_empty()=>return Ok(Progress::Complete(Value::Frames(None))),
    Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"EOF inside a Packet4 message")),
    Ok(count)=>{read_bytes+=count;},
-   Err(error) if error.kind()==io::ErrorKind::WouldBlock=>return Ok(Progress::Blocked),
+   Err(error) if error.kind()==io::ErrorKind::WouldBlock=>{buffer.shrink_if_empty();return Ok(Progress::Blocked);},
    Err(error) if error.kind()==io::ErrorKind::Interrupted=>{},
    Err(error)=>return Err(error),
   }
@@ -2018,5 +2054,44 @@ mod btreeset_deadline_tests {
             elapsed < Duration::from_millis(50),
             "draining 10 expired out of 100k deadlines took {elapsed:?}, expected O(expired)"
         );
+    }
+
+    #[test]
+    fn stream_buf_zero_alloc_idle_and_shrink_on_empty() {
+        let mut buf = StreamBuf::default();
+        assert!(buf.data.is_none(), "idle StreamBuf must hold zero heap bytes");
+        let mut cursor = std::io::Cursor::new(b"hello world".to_vec());
+        let n = buf.read_from(&mut cursor, 4096).unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(buf.as_slice(), b"hello world");
+        assert!(
+            buf.data.as_ref().unwrap().len() <= 4096,
+            "small read must not force 64KiB allocation"
+        );
+        buf.consume(11);
+        assert!(buf.is_empty());
+        buf.shrink_if_empty();
+        assert!(buf.data.is_none(), "empty StreamBuf must release backing memory on idle");
+    }
+
+    #[test]
+    fn reactor_recycles_local_slots_with_monotonic_generation() {
+        let mut reactor = Reactor::unbounded().unwrap().with_handle_shard(3);
+        let far = Instant::now() + Duration::from_secs(30);
+        let mut seen = HashSet::new();
+        for i in 1u64..=200 {
+            reactor.submit(i, Request::Listen("127.0.0.1:0".parse().unwrap()), far).unwrap();
+            let completions = reactor.poll(Duration::from_millis(10)).unwrap();
+            let handle = match completions.into_iter().find(|c| c.id == i).unwrap().result.unwrap() {
+                Value::Handle(h) => h,
+                other => panic!("expected Handle, got {other:?}"),
+            };
+            assert_eq!(handle & 0xF, 3);
+            let local_slot = (handle >> 4) & 0xF_FFFF;
+            assert_eq!(local_slot, 0, "closed slot 0 must be recycled immediately");
+            assert!(seen.insert(handle), "generation must prevent handle collision");
+            assert!(reactor.close(handle));
+        }
+        assert_eq!(reactor.resources(), 0);
     }
 }

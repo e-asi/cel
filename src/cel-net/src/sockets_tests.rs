@@ -158,7 +158,7 @@ fn write_queue_enforces_max_queued_writes_bound() {
 
 #[test]
 fn packet4_batch_retains_partial_tail_and_limits_complete_frames() {
-    let mut buffer = StreamBuf{data: Arc::new(b"\0\0\0\x03one\0\0\0\x02tw\0\0\0\x03".to_vec()), pos: 0, end: 17};
+    let mut buffer = StreamBuf{data: Some(Arc::new(b"\0\0\0\x03one\0\0\0\x02tw\0\0\0\x03".to_vec())), pos: 0, end: 17};
     let mut input = io::Cursor::new(b"end");
     assert!(matches!(read_frames(&mut input, &mut buffer, 3, 8).unwrap(),
         Progress::Complete(Value::Frames(Some(frames))) if frames == [b"one".to_vec()]));
