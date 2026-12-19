@@ -46,7 +46,7 @@
 | `dist_rpc_sync_64b`（单流同步 RTT） | — | **25,587 QPS**（p50 39.5 µs / p99 58.4 µs） | **`DONE`**（接近本地 loopback RTT） | `cel_dist_rpc_bench` |
 | `dist_rpc_pipe32_64b`（32 并发流水线 64B） | — | **118,865 QPS**（p50 254.5 µs） | **`DONE`** | `cel_dist_rpc_bench` |
 | `dist_rpc_pipe32_4k`（32 并发流水线 4 KiB） | — | **98,660 QPS**（~385 MB/s，p50 306 µs） | **`DONE`** | `cel_dist_rpc_bench` |
-| 分布式大包（1 MiB+）与多节点扇出 | — | 缺实测 | **`UNMEASURED`** | 需扩展 `cel_dist_rpc_bench` |
+| `dist_rpc_pipe4_1mb`（4 并发 1 MiB 双向 Echo RPC） | — | **804.3 QPS**（单向 **804 MB/s** / 双向 **1,609 MB/s**，p50 4.50 ms / p99 8.16 ms） | **`DONE`**（16 MiB 流控窗口，无大包退化） | `cel_dist_rpc_bench` |
 
 ### 2.3 文件与本地存储（`cel-io` / `cel-store` / `cel-table`）
 
@@ -62,8 +62,8 @@
 
 | 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- |
-| 10K–1M Actor Spawn / 内存占用 / 消息吞吐 | 历史有 Erlang/Go/Rust 对比 | `ScheduledActor ≤ 1024 B` 断言通过；本分支未重跑全套 | **`UNMEASURED`** | `scale_bench` / `actor_overload_timer_bench` |
-| 分层时间轮（Insert / Cancel / 1M Timers） | — | 本分支未重跑 Linux 实测 | **`UNMEASURED`** | `timer_scale` |
+| Actor 规模调度（Spawn/Reap/PG/RSS，`scale_bench`） | — | 350K 累计波次 Spawn **0.925M/s**（p50 1.06 µs / slope 0.61）；20K 批量退出回收 **1.42M/s**（无 PG）/ **1.32M/s**（含 PG）；`ScheduledActor ≤ 1024 B` | **`DONE`** | `cargo run --release --locked -p cel-eval --example scale_bench` |
+| 分层时间轮（长跨度 + 200K Spread / Churn） | — | `HierarchicalWheel` 200K 长跨度 **21.17M/s**（p50 37 ns / p99 636 ns）；`timer_scale spread` 200K 注册 **2.41M/s** / 取消 **1.57M/s** / 到期派发 **1.51M/s**（探针 p50 96.7 µs）；`churn` 10 轮稳态注册 **5.72M/s** / 取消 **4.94M/s** | **`DONE`** | `scale_bench` / `timer_scale` |
 
 ### 2.5 执行引擎、JIT、计算与编解码（`cel-nested-vm` / `cranelift-jit` / `stdlib`）
 

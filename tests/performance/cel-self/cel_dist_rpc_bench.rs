@@ -211,7 +211,7 @@ fn main() {
         vec![lease_c],
         vec![],
         LivenessConfig::default(),
-        CreditConfig::default(),
+        CreditConfig { frames: 64, bytes: 16 * 1024 * 1024 },
         batch_cfg.clone(),
     )
     .expect("start client endpoint");
@@ -228,7 +228,7 @@ fn main() {
         vec![lease_s],
         exports,
         LivenessConfig::default(),
-        CreditConfig::default(),
+        CreditConfig { frames: 64, bytes: 16 * 1024 * 1024 },
         batch_cfg,
     )
     .expect("start server endpoint");
@@ -281,10 +281,12 @@ fn main() {
     let sync_ops = if quick { 2_000 } else { 10_000 };
     let pipe_ops = if quick { 10_000 } else { 50_000 };
     let pipe4k_ops = if quick { 4_000 } else { 20_000 };
+    let pipe1m_ops = if quick { 16 } else { 64 };
 
     run_scenario("dist_rpc_sync_64b", &handle, &binding, 64, 1, sync_ops);
     run_scenario("dist_rpc_pipe32_64b", &handle, &binding, 64, 32, pipe_ops);
     run_scenario("dist_rpc_pipe32_4k", &handle, &binding, 4096, 32, pipe4k_ops);
+    run_scenario("dist_rpc_pipe4_1mb", &handle, &binding, 1024 * 1024, 4, pipe1m_ops);
 
     stop.store(true, Ordering::Relaxed);
     drop(client);
