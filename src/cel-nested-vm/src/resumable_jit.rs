@@ -311,22 +311,43 @@ fn runtime_op(op: &Op, primitive: Primitive, managed: bool) -> Site {
         })),
     }
 }
-/// Fixed-width codecs cannot switch frames. Prepare their register operands and
-/// builtin ID once, retaining the ordinary site's fuel and memory checks.
-fn binary_word_site(op: &Op) -> Option<Site> {
+/// Pure value builtins cannot switch frames. Pre-resolve their builtin ID and
+/// verify register shapes once at compile time so execution stays inside the
+/// compiled body without `SWITCHED` frame-loop bounces or name lookups.
+fn value_builtin_site(op: &Op, function: &Function) -> Option<Site> {
     use celc_parser::value_builtins::ValueBuiltin;
     let Op::Call { name, args, dest } = op else { return None };
     let builtin = ValueBuiltin::from_name(name)?;
-    if !matches!(builtin, ValueBuiltin::BinaryPackI64 | ValueBuiltin::BinaryPackU64 | ValueBuiltin::BinaryUnpackU64) {
+    let signature = celc_mir::nested::value_intrinsic_signature(name)?;
+    if signature.result.as_ref() != function.kinds.get(dest.0)
+        || args.len() != signature.parameters.len()
+        || args.len() > 6
+        || !args.iter().zip(&signature.parameters).all(|(reg, shape)| function.kinds.get(reg.0) == Some(shape))
+    {
         return None;
     }
-    let &[source, order] = args.as_slice() else { return None };
     let dest = *dest;
-    Some(runtime_op(op, Box::new(move |m| {
-        let value = celc_mir::codecs::execute_builtin(builtin, &[m.read_ref(source)?, m.read_ref(order)?])
-            .map_err(Fault::InvalidValue)?;
-        m.write(dest, value)
-    }), false))
+    let mut regs = [Reg(0); 6];
+    let argc = args.len();
+    regs[..argc].copy_from_slice(args);
+    Some(Site {
+        budget: None,
+        reduction: None,
+        operation: Some(op.clone()),
+        action: SiteAction::General(Box::new(move |exec| {
+            let m = exec.host.machine();
+            let mut values = [&Value::None; 6];
+            for i in 0..argc {
+                values[i] = m.read_ref(regs[i])?;
+            }
+            let value = celc_mir::codecs::execute_builtin(builtin, &values[..argc])
+                .map_err(Fault::InvalidValue)?;
+            m.write(dest, value)?;
+            m.cursor.next_op += 1;
+            exec.host.after()?;
+            Ok(if exec.budget == 0 { YIELDED } else { 0 })
+        })),
+    })
 }
 /// Heap/Owned pack & unpack codecs cannot switch frames. Pre-resolve `Prepared`
 /// and verify register shapes once at compile time so execution stays inside
@@ -1073,7 +1094,7 @@ impl Body {
                         continue;
                     }
                 }
-                if let Some(site) = binary_word_site(op)
+                if let Some(site) = value_builtin_site(op, function)
                     .or_else(|| actor.then(|| heap_codec_site(op, function, plan, block_id, index)).flatten())
                     .or_else(|| heap_adapter_site(op, function, plan, helpers, block_id, index))
                     .or_else(|| std_list_site(op, function, plan, helpers, block_id, index))
