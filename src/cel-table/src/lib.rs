@@ -131,91 +131,10 @@ impl<T> std::ops::Deref for StripedReadGuard<'_, T> {
     }
 }
 
-struct ActiveStripedReads {
-    len: usize,
-    slots: [(usize, u32); 8],
-}
-
-thread_local! {
-    static ACTIVE_STRIPED_READS: std::cell::UnsafeCell<ActiveStripedReads> = const {
-        std::cell::UnsafeCell::new(ActiveStripedReads {
-            len: 0,
-            slots: [(0, 0); 8],
-        })
-    };
-}
-
-#[inline(always)]
-fn striped_read_enter_if_reentrant(ptr: usize) -> bool {
-    ACTIVE_STRIPED_READS.with(|cell| {
-        // SAFETY: Thread-local, non-reentrant, no user callbacks inside this closure.
-        let state = unsafe { &mut *cell.get() };
-        let len = state.len;
-        if len == 0 {
-            return false;
-        }
-        for i in 0..len {
-            let entry = &mut state.slots[i];
-            if entry.0 == ptr {
-                entry.1 = entry.1.saturating_add(1);
-                return true;
-            }
-        }
-        false
-    })
-}
-
-#[inline(always)]
-fn striped_read_record_enter(ptr: usize) {
-    ACTIVE_STRIPED_READS.with(|cell| {
-        // SAFETY: Thread-local, non-reentrant, no user callbacks inside this closure.
-        let state = unsafe { &mut *cell.get() };
-        let len = state.len;
-        for i in 0..len {
-            let entry = &mut state.slots[i];
-            if entry.0 == ptr {
-                entry.1 = entry.1.saturating_add(1);
-                return;
-            }
-        }
-        if len < state.slots.len() {
-            state.slots[len] = (ptr, 1);
-            state.len = len + 1;
-        }
-    });
-}
-
-#[inline(always)]
-fn striped_read_record_exit(ptr: usize) {
-    ACTIVE_STRIPED_READS.with(|cell| {
-        // SAFETY: Thread-local, non-reentrant, no user callbacks inside this closure.
-        let state = unsafe { &mut *cell.get() };
-        let mut i = state.len;
-        while i > 0 {
-            i -= 1;
-            if state.slots[i].0 == ptr {
-                let next = state.slots[i].1.saturating_sub(1);
-                if next == 0 {
-                    let last = state.len - 1;
-                    if i != last {
-                        state.slots[i] = state.slots[last];
-                    }
-                    state.len = last;
-                } else {
-                    state.slots[i].1 = next;
-                }
-                return;
-            }
-        }
-    });
-}
-
 impl<T> Drop for StripedReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
-        let ptr = self.lock as *const StripedRwLock<T> as usize;
-        striped_read_record_exit(ptr);
     }
 }
 
@@ -256,14 +175,10 @@ impl<T> StripedRwLock<T> {
         }
     }
 
+    /// Fast non-reentrant striped read lock (zero per-op TLS re-entrancy bookkeeping).
     #[inline(always)]
     pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
         let slot = thread_stripe();
-        let self_ptr = self as *const Self as usize;
-        if striped_read_enter_if_reentrant(self_ptr) {
-            self.readers[slot].0.fetch_add(1, Ordering::Relaxed);
-            return StripedReadGuard { lock: self, slot };
-        }
         let mut spins = 0u32;
         loop {
             while self.writer.load(Ordering::Acquire) {
@@ -278,13 +193,11 @@ impl<T> StripedRwLock<T> {
             }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
             if !self.writer.load(Ordering::SeqCst) {
-                striped_read_record_enter(self_ptr);
                 return StripedReadGuard { lock: self, slot };
             }
             self.readers[slot].0.fetch_sub(1, Ordering::Release);
         }
     }
-
 
     #[allow(dead_code)]
     #[inline]

@@ -255,5 +255,142 @@ fn main() {
             h.join().unwrap();
         }
         report("4T MULTI-KEY lookup_elem", total_ops, t0.elapsed());
+
+        // ------------------------------------------------------------------
+        // 6. Apples-to-apples Native Rust 64-shard RwLock<HashMap> baseline
+        // ------------------------------------------------------------------
+        {
+            use cel_table::FastBuildHasher;
+            use std::collections::HashMap;
+            use std::hash::{BuildHasher, Hasher};
+            use std::sync::RwLock;
+
+            #[repr(align(64))]
+            struct NativeShard(RwLock<HashMap<u64, (i64, u64, SmallBytes), FastBuildHasher>>);
+
+            let hasher = FastBuildHasher::new();
+            let shards: Arc<Box<[NativeShard]>> = Arc::new(
+                (0..64)
+                    .map(|_| NativeShard(RwLock::new(HashMap::with_hasher(FastBuildHasher::new()))))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let shard_of = |k: u64, h: &FastBuildHasher| -> usize {
+                let mut st = h.build_hasher();
+                st.write_u64(k);
+                ((st.finish() >> 32) as usize) & 63
+            };
+
+            // 6a. Native Rust 1T insert (100K)
+            let t0 = Instant::now();
+            {
+                let name = SmallBytes::from_slice(b"player_x");
+                for i in 0..100_000u64 {
+                    let s = &shards[shard_of(i, &hasher)].0;
+                    s.write().unwrap().insert(i, (i as i64, 1, name.clone()));
+                }
+            }
+            report("Native 64-shard 1T insert (100K)", 100_000, t0.elapsed());
+
+            // 6b. Native Rust 1T lookup (100K)
+            let t0 = Instant::now();
+            {
+                let mut sum = 0i64;
+                for i in 0..100_000u64 {
+                    let s = &shards[shard_of(i, &hasher)].0;
+                    if let Some(v) = s.read().unwrap().get(&i) {
+                        sum = sum.wrapping_add(v.0);
+                    }
+                }
+                std::hint::black_box(sum);
+            }
+            report("Native 64-shard 1T lookup (100K)", 100_000, t0.elapsed());
+
+            // 6c. Native Rust 4T MULTI-KEY insert (400K)
+            let shards4: Arc<Box<[NativeShard]>> = Arc::new(
+                (0..64)
+                    .map(|_| NativeShard(RwLock::new(HashMap::with_hasher(FastBuildHasher::new()))))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let t0 = Instant::now();
+            let handles: Vec<_> = (0..threads)
+                .map(|tid| {
+                    let sh = Arc::clone(&shards4);
+                    thread::spawn(move || {
+                        let h = FastBuildHasher::new();
+                        let base = (tid as u64) * (ops_per_thread as u64);
+                        let name = SmallBytes::from_slice(b"player_x");
+                        for i in 0..ops_per_thread as u64 {
+                            let k = base + i;
+                            let mut st = h.build_hasher();
+                            st.write_u64(k);
+                            let idx = ((st.finish() >> 32) as usize) & 63;
+                            sh[idx].0.write().unwrap().insert(k, (i as i64, 1, name.clone()));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            report("Native 64-shard 4T MULTI-KEY insert", total_ops, t0.elapsed());
+
+            // 6d. Native Rust 4T MULTI-KEY lookup (400K)
+            let t0 = Instant::now();
+            let handles: Vec<_> = (0..threads)
+                .map(|tid| {
+                    let sh = Arc::clone(&shards4);
+                    thread::spawn(move || {
+                        let h = FastBuildHasher::new();
+                        let base = (tid as u64) * (ops_per_thread as u64);
+                        let mut sum = 0i64;
+                        for i in 0..ops_per_thread as u64 {
+                            let k = base + i;
+                            let mut st = h.build_hasher();
+                            st.write_u64(k);
+                            let idx = ((st.finish() >> 32) as usize) & 63;
+                            if let Some(v) = sh[idx].0.read().unwrap().get(&k) {
+                                sum = sum.wrapping_add(v.0);
+                            }
+                        }
+                        std::hint::black_box(sum);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            report("Native 64-shard 4T MULTI-KEY lookup", total_ops, t0.elapsed());
+
+            // 6e. Native Rust 4T SAME-KEY 2R+2W mixed
+            let hot_native = Arc::new(RwLock::new(HashMap::with_hasher(FastBuildHasher::new())));
+            hot_native.write().unwrap().insert(1u64, (0i64, 0u64, SmallBytes::from_slice(b"hot_player")));
+            let t0 = Instant::now();
+            let handles: Vec<_> = (0..threads)
+                .map(|tid| {
+                    let m = Arc::clone(&hot_native);
+                    thread::spawn(move || {
+                        let mut acc = 0i64;
+                        if tid % 2 == 0 {
+                            for _ in 0..ops_per_thread {
+                                acc ^= m.read().unwrap().get(&1u64).map_or(0, |v| v.0);
+                            }
+                        } else {
+                            for _ in 0..ops_per_thread {
+                                if let Some(v) = m.write().unwrap().get_mut(&1u64) {
+                                    v.0 += 1;
+                                }
+                            }
+                        }
+                        std::hint::black_box(acc);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            report("Native RwLock 4T SAME-KEY 2R+2W mixed", total_ops, t0.elapsed());
+        }
     }
 }
