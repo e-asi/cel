@@ -155,6 +155,17 @@ unsafe impl Stack for PooledStack {
     }
 }
 
+/// Reply delivered into a suspended `NativeFiberSession` on I/O wakeup.
+/// `DirectReadBytes` bypasses `Value::Ok(Box<Value::Bytes>)` boxing/unboxing
+/// on the `DirectTcp` read hot path.
+#[derive(Default)]
+pub(crate) enum FiberIoReply {
+    #[default]
+    None,
+    Value(Value),
+    DirectReadBytes(celc_mir::sum_layout::SharedBytes),
+}
+
 /// Synchronous resume payload handed to a suspended `NativeFiberSession` for
 /// the duration of a single scheduler poll turn.
 pub(crate) struct FiberResume {
@@ -167,7 +178,7 @@ pub(crate) struct FiberResume {
     pub(super) has_deadline: bool,
     pub(super) deadline: Instant,
     pub(super) force_fault: u32,
-    pub(super) io_reply: Option<Value>,
+    pub(super) io_reply: FiberIoReply,
 }
 
 // SAFETY: `FiberResume` is constructed on the polling worker thread, passed
@@ -182,7 +193,7 @@ impl FiberResume {
         table_point_host: Option<&dyn DirectSendHost>,
         cancel: Option<&Arc<AtomicBool>>,
         deadline: Option<Instant>,
-        io_reply: Option<Value>,
+        io_reply: FiberIoReply,
     ) -> Self {
         let pdict_cell = table_point_host
             .and_then(|h| h.pdict_cell())
@@ -224,7 +235,7 @@ impl FiberResume {
             has_deadline: false,
             deadline: *super::DUMMY_DEADLINE.get_or_init(Instant::now),
             force_fault: fault,
-            io_reply: None,
+            io_reply: FiberIoReply::None,
         }
     }
 }
@@ -346,7 +357,7 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
 pub(super) fn suspend_for_io(
     ctx: &mut JitContext<'_>,
     kind: FiberYieldKind,
-) -> Result<Option<Value>, u8> {
+) -> Result<FiberIoReply, u8> {
     if ctx.fiber_yielder.is_null() {
         return Err(super::FAULT_HOST_CALL as u8);
     }
@@ -481,7 +492,7 @@ impl NativeFiberSession {
         table_point_host: Option<&dyn DirectSendHost>,
         cancel: Option<&Arc<AtomicBool>>,
         deadline: Option<Instant>,
-        io_reply: Option<Value>,
+        io_reply: FiberIoReply,
     ) -> FiberPoll {
         let coro = self.coro.as_mut().expect("polled completed NativeFiberSession");
         let resume = FiberResume::from_turn(quantum, max_output_bytes, table_point_host, cancel, deadline, io_reply);

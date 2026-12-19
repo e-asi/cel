@@ -593,6 +593,44 @@ fn worker_loop(
    peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}
    Some(peer)
   }else{None};
+  // When the local deque empties, harvest ready I/O events from this worker's
+  // own home epoll shard BEFORE stealing from peers. This preserves actor/fiber
+  // core affinity and prevents cross-worker stealing & wake storms under
+  // multi-connection I/O concurrency while keeping full work-stealing fallback
+  // whenever the home shard has no ready events.
+  if donor.is_none()&&local.is_empty()&&(!poll_external||shared.external_nonempty.0.iter().all(|w|w.load(Ordering::Relaxed)==0)){
+   let ver=shared.idle_poll_version.load(Ordering::Acquire);
+   if ver!=local_poll_version{
+    local_poll_version=ver;
+    let hooks=shared.idle_poll_hooks.lock().unwrap_or_else(|e|e.into_inner());
+    local_polls=hooks.iter().filter(|w|w.strong_count()>0).cloned().collect();
+   }
+   if !local_polls.is_empty(){
+    let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+    let _=BATCH_DEFER_WAKE.try_with(|cell|cell.set(true));
+    let _guard=WorkerGuard;
+    let _batch_guard=BatchDeferWakeGuard;
+    let mut woke=false;
+    local_polls.retain(|w|match w.upgrade(){
+     Some(hook)=>{if hook.poll_home_nonblocking(index){woke=true;}true},
+     None=>false,
+    });
+    drop(_batch_guard);
+    drop(_guard);
+    if woke&&peers.len()>1{
+     let extra=local.len().saturating_sub(1);
+     if extra>0{
+      std::sync::atomic::fence(Ordering::SeqCst);
+      if shared.parked_count.0.load(Ordering::Acquire)>0{
+       let to_wake=extra.min(peers.len()-1);
+       for i in 0..to_wake{
+        if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+       }
+      }
+     }
+    }
+   }
+  }
   let task=try_steal(index,&local,&peers,&shared,poll_external,donor,&mut probe_seed).or_else(||{
    let ver=shared.idle_poll_version.load(Ordering::Acquire);
    if ver!=local_poll_version{

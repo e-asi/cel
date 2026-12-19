@@ -151,6 +151,22 @@ impl CowBinary {
     }
 
     #[inline]
+    pub fn from_owned_shared(bytes: celc_mir::sum_layout::SharedBytes) -> Self {
+        let len = bytes.len();
+        if len <= INLINE_BIN_CAP {
+            let mut buf = [0u8; INLINE_BIN_CAP];
+            buf[..len].copy_from_slice(bytes.as_slice());
+            Self::Inline { len: len as u8, buf }
+        } else {
+            Self::External {
+                data: bytes,
+                start: 0,
+                end: len,
+            }
+        }
+    }
+
+    #[inline]
     pub fn to_shared_bytes(&self) -> celc_mir::sum_layout::SharedBytes {
         match self {
             Self::External { data, start, end } if *start == 0 && *end == data.len() => {

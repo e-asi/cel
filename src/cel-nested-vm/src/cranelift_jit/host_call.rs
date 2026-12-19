@@ -397,6 +397,7 @@ enum Target {
     DirectTcpWrite,
     DirectTcpClose,
     DirectTcpSetNodelay,
+    DirectTcpConnect,
 }
 
 pub(super) struct Call {
@@ -422,7 +423,7 @@ pub(super) fn scan_call_pools(
         Target::DirectTcpRead { .. } | Target::DirectTcpWrite => {
             *bin = true;
         }
-        Target::DirectTcpClose | Target::DirectTcpSetNodelay => {}
+        Target::DirectTcpClose | Target::DirectTcpSetNodelay | Target::DirectTcpConnect => {}
         Target::ConstTable(_) | Target::DirectSend { .. } | Target::TablePoint { .. } => {
             for (shape, _) in &call.arguments {
                 super::scan_shape_pools(shape, bin, vec, map, heap);
@@ -460,6 +461,7 @@ pub(super) fn recognizes(name: &str) -> bool {
                     | celc_async_mir::builtins::TCP_WRITE
                     | celc_async_mir::builtins::TCP_CLOSE
                     | celc_async_mir::builtins::TCP_SET_NODELAY
+                    | celc_async_mir::builtins::TCP_CONNECT
             )
         )
         || celc_mir::const_table::is_const_table(name)
@@ -578,6 +580,8 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
         Target::DirectTcpClose
     } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::TCP_SET_NODELAY) {
         Target::DirectTcpSetNodelay
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::TCP_CONNECT) {
+        Target::DirectTcpConnect
     } else if celc_async_mir::owned::is_direct_send(name) {
         let inline_scalars = compute_inline_scalars(&arguments);
         let flat_desc = if inline_scalars.is_none() {
@@ -1014,7 +1018,8 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         | Target::DirectTcpRead { .. }
         | Target::DirectTcpWrite
         | Target::DirectTcpClose
-        | Target::DirectTcpSetNodelay => {
+        | Target::DirectTcpSetNodelay
+        | Target::DirectTcpConnect => {
             unreachable!("handled in invoke fast path")
         }
         Target::Pattern(op) => {
@@ -2637,7 +2642,8 @@ fn finish_result_shared_bytes(
 ) -> u8 {
     match res {
         Ok(bytes) => {
-            let view = super::binary::CowBinary::from_shared(&bytes);
+            let cap = bytes.capacity();
+            let view = super::binary::CowBinary::from_owned_shared(bytes);
             if let Some(idx) = reuse_slot {
                 if let Some(slot) = ctx.io_read_bin_slots[idx as usize] {
                     super::binary::replace_view(ctx, slot, view);
@@ -2652,7 +2658,7 @@ fn finish_result_shared_bytes(
                 ctx.ret_slots[0] = 0;
                 ctx.ret_slots[1] = handle;
             } else {
-                if !super::map::check_mem(ctx, bytes.capacity()) {
+                if !super::map::check_mem(ctx, cap) {
                     return FAULT_MEMORY as u8;
                 }
                 let Some(handle) = super::binary::push_view(ctx, view) else {
@@ -2675,13 +2681,16 @@ fn finish_result_shared_bytes(
     }
 }
 
-fn finish_tcp_read_reply(ctx: &mut JitContext<'_>, reply: Option<super::Value>, reuse_slot: Option<u8>) -> u8 {
+fn finish_tcp_read_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoReply, reuse_slot: Option<u8>) -> u8 {
     match reply {
-        Some(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectReadBytes(bytes) => {
+            finish_result_shared_bytes(ctx, Ok(bytes), reuse_slot)
+        }
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Bytes(bytes) => finish_result_shared_bytes(ctx, Ok(bytes), reuse_slot),
             _ => FAULT_INVALID_VALUE as u8,
         },
-        Some(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_shared_bytes(ctx, Err(msg), reuse_slot),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -2689,13 +2698,13 @@ fn finish_tcp_read_reply(ctx: &mut JitContext<'_>, reply: Option<super::Value>, 
     }
 }
 
-fn finish_tcp_write_reply(ctx: &mut JitContext<'_>, reply: Option<super::Value>) -> u8 {
+fn finish_tcp_write_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoReply) -> u8 {
     match reply {
-        Some(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::U64(n) => finish_result_u64(ctx, Ok(n)),
             _ => FAULT_INVALID_VALUE as u8,
         },
-        Some(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_u64(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -2786,13 +2795,13 @@ fn finish_result_bool(ctx: &mut JitContext<'_>, res: Result<bool, String>) -> u8
     }
 }
 
-fn finish_tcp_bool_reply(ctx: &mut JitContext<'_>, reply: Option<super::Value>) -> u8 {
+fn finish_tcp_bool_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoReply) -> u8 {
     match reply {
-        Some(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Bool(b) => finish_result_bool(ctx, Ok(b)),
             _ => FAULT_INVALID_VALUE as u8,
         },
-        Some(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_bool(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -2864,6 +2873,62 @@ fn fast_direct_tcp_set_nodelay(ctx: &mut JitContext<'_>) -> u8 {
     ) {
         Ok(reply) => finish_tcp_bool_reply(ctx, reply),
         Err(code) => code,
+    }
+}
+
+fn fast_direct_tcp_connect(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct tcp host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let addr_handle = ctx.arg_slots[0];
+    ctx.slice_fuel -= 1;
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let deadline = ctx.has_deadline.then_some(ctx.deadline);
+    let Some(addr_str) = super::text::resolve_str(ctx, addr_handle) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    let outcome = host.tcp_connect_or_arm_inline(addr_str, ticket, deadline);
+    match outcome {
+        Ok(crate::owned_async::TcpConnectInlineOutcome::Immediate(handle)) => {
+            finish_result_u64(ctx, Ok(handle))
+        }
+        Ok(crate::owned_async::TcpConnectInlineOutcome::Err(msg)) => {
+            finish_result_u64(ctx, Err(msg))
+        }
+        Ok(crate::owned_async::TcpConnectInlineOutcome::Armed) => {
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitDirectTcp { ticket, is_read: false },
+            ) {
+                Ok(reply) => finish_tcp_write_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback) => {
+            let addr_owned = super::text::resolve_str(ctx, addr_handle).unwrap_or("").to_owned();
+            let result_shape = Arc::new(ValueShape::Result(
+                Box::new(ValueShape::U64),
+                Box::new(ValueShape::HeapText),
+            ));
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::FallbackAwait {
+                    ticket,
+                    callee: celc_async_mir::builtins::TCP_CONNECT,
+                    args: vec![super::Value::Text(addr_owned)],
+                    result_shape,
+                    partial_write: None,
+                },
+            ) {
+                Ok(reply) => finish_tcp_write_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
     }
 }
 
@@ -2962,6 +3027,9 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         }
         if matches!(call.target, Target::DirectTcpSetNodelay) {
             return fast_direct_tcp_set_nodelay(ctx);
+        }
+        if matches!(call.target, Target::DirectTcpConnect) {
+            return fast_direct_tcp_connect(ctx);
         }
         if let Target::TablePoint { fast, .. } = call.target {
             if let Some(status) = try_fast_table_point(ctx, fast) {

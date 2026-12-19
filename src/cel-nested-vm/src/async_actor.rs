@@ -1804,6 +1804,12 @@ impl Actor{
   if let Err(error)=&result{if active.frame.is_finished(){active.failure=Some(fault(error));}}
   result
  }
+ pub fn resume_direct_tcp_bytes(&mut self,ticket:AwaitTicket,bytes:celc_mir::sum_layout::SharedBytes)->Result<(),owned_async::Error>{
+  let active=self.current.as_mut().ok_or(owned_async::Error::NotWaiting)?;
+  let result=active.frame.resume_direct_tcp_bytes(ticket,bytes);
+  if let Err(error)=&result{if active.frame.is_finished(){active.failure=Some(fault(error));}}
+  result
+ }
  pub fn cancel_current(&mut self)->bool{
   let cancelled=self.abort_current(Fault::Cancelled);
   if cancelled{self.apply_pending_upgrade();}cancelled
