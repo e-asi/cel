@@ -236,6 +236,11 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) runtime_clone_plans: Vec<Arc<ClonePlan>>,
     pub(in crate::cranelift_jit) cached_mutex_scope: Option<(std::sync::Weak<AtomicBool>, Arc<AtomicBool>)>,
     pub(in crate::cranelift_jit) cached_mutex: Option<(u64, Arc<crate::concurrent::ActorMutex>)>,
+    pub(in crate::cranelift_jit) io_invocation: u64,
+    pub(in crate::cranelift_jit) io_ordinal: u64,
+    pub(in crate::cranelift_jit) io_version: u64,
+    pub(in crate::cranelift_jit) io_release: [u8; 32],
+    pub(in crate::cranelift_jit) io_read_bin_slots: [Option<usize>; 4],
 }
 
 const _: () = {
@@ -2796,6 +2801,11 @@ impl CompiledProgram {
             runtime_clone_plans: Vec::new(),
             cached_mutex_scope: None,
             cached_mutex: None,
+            io_invocation: 0,
+            io_ordinal: 0,
+            io_version: 0,
+            io_release: [0u8; 32],
+            io_read_bin_slots: [None; 4],
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
@@ -3146,6 +3156,7 @@ impl CompiledProgram {
         parameters: &[Value],
         base_options: &Options,
         charge_entry_copy: bool,
+        io_ticket_base: Option<(u64, u64, u64, [u8; 32])>,
         first_resume: fiber::FiberResume,
         yielder: &corosensei::Yielder<fiber::FiberResume, fiber::FiberYield>,
     ) -> Outcome {
@@ -3170,7 +3181,7 @@ impl CompiledProgram {
             None,
             charge_entry_copy,
             Some(first_resume.quantum_limit),
-            Some((yielder as *const _ as *const (), first_resume.cancel_ptr)),
+            Some((yielder as *const _ as *const (), first_resume.cancel_ptr, io_ticket_base)),
             fiber::FIBER_USABLE_STACK_BYTES,
         )
         .unwrap_or_else(|| Outcome {
@@ -3217,7 +3228,7 @@ impl CompiledProgram {
         resumable_host: Option<&dyn ResumableCalleeHost>,
         charge_entry_copy: bool,
         quantum_limit: Option<u64>,
-        fiber_cfg: Option<(*const (), *const AtomicBool)>,
+        fiber_cfg: Option<(*const (), *const AtomicBool, Option<(u64, u64, u64, [u8; 32])>)>,
         available_stack: usize,
     ) -> Option<Outcome> {
         let info = self.get_entry(entry)?;
@@ -3235,8 +3246,9 @@ impl CompiledProgram {
         }
 
         // Pre-entry control checks.
+        let io_ticket_base = fiber_cfg.and_then(|(_, _, base)| base);
         let effective_cancel_ptr = match fiber_cfg {
-            Some((_, ptr)) => ptr,
+            Some((_, ptr, _)) => ptr,
             None => options
                 .cancel
                 .as_ref()
@@ -3468,12 +3480,17 @@ impl CompiledProgram {
             resumable_host,
             bridge_error: None,
             native_frames: Vec::new(),
-            fiber_yielder: fiber_cfg.map_or(std::ptr::null(), |(y, _)| y),
+            fiber_yielder: fiber_cfg.map_or(std::ptr::null(), |(y, _, _)| y),
             last_yield_fuel: 0,
             in_fiber: fiber_cfg.is_some(),
             runtime_clone_plans: Vec::new(),
             cached_mutex_scope: None,
             cached_mutex: None,
+            io_invocation: io_ticket_base.map_or(0, |t| t.0),
+            io_ordinal: io_ticket_base.map_or(0, |t| t.1),
+            io_version: io_ticket_base.map_or(0, |t| t.2),
+            io_release: io_ticket_base.map_or([0u8; 32], |t| t.3),
+            io_read_bin_slots: [None; 4],
         };
         let mut encoded = StackSlotBuf::new();
         let head_len = parameters.as_slice().len();
@@ -4375,6 +4392,11 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         runtime_clone_plans: Vec::new(),
         cached_mutex_scope: None,
         cached_mutex: None,
+        io_invocation: 0,
+        io_ordinal: 0,
+        io_version: 0,
+        io_release: [0u8; 32],
+        io_read_bin_slots: [None; 4],
     };
     f(&mut ctx)
 }

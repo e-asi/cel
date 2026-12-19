@@ -498,6 +498,18 @@ fn invalidate_binary_cap(ctx: &mut JitContext, idx: usize) {
 }
 
 #[inline]
+pub(super) fn replace_view(ctx: &mut JitContext, slot: usize, view: CowBinary) {
+    let wcap = compute_write_cap(&view);
+    ctx.binaries[slot] = view;
+    let slice = ctx.binaries[slot].as_slice();
+    ctx.binary_headers[slot] = super::vec::VecHeader {
+        ptr: slice.as_ptr(),
+        len: slice.len() as u64,
+    };
+    ctx.binary_caps[slot] = wcap;
+}
+
+#[inline]
 pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
     if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
         return None;

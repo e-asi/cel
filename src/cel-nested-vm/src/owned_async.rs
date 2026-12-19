@@ -125,7 +125,7 @@ impl From<Fault> for Error{fn from(error:Fault)->Self{Self::Machine(error)}}
 /// A process-local invocation and await generation. This is a correlation
 /// fence, not authentication or a reusable durable request identity.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
-pub struct AwaitTicket{invocation:u64,ordinal:u64,version:u64,release:[u8;32]}
+pub struct AwaitTicket{pub(crate) invocation:u64,pub(crate) ordinal:u64,pub(crate) version:u64,pub(crate) release:[u8;32]}
 impl AwaitTicket{
  pub fn invocation(&self)->u64{self.invocation}
  pub fn ordinal(&self)->u64{self.ordinal}
@@ -335,6 +335,10 @@ pub(crate) trait DirectSendHost{
  }
  fn tcp_read_or_arm_inline(&self,_handle:u64,_limit:usize,_ticket:AwaitTicket,_deadline:Option<std::time::Instant>)->Result<TcpReadInlineOutcome,Fault>{Ok(TcpReadInlineOutcome::Fallback)}
  fn tcp_write_or_arm_inline(&self,_handle:u64,_bytes:&celc_mir::sum_layout::SharedBytes,_ticket:AwaitTicket,_deadline:Option<std::time::Instant>)->Result<TcpWriteInlineOutcome,Fault>{Ok(TcpWriteInlineOutcome::Fallback(None))}
+ fn tcp_write_slice_or_arm_inline(&self,handle:u64,bytes:&[u8],ticket:AwaitTicket,deadline:Option<std::time::Instant>)->Result<TcpWriteInlineOutcome,Fault>{
+  let shared=celc_mir::sum_layout::SharedBytes::from_slice_pooled(bytes);
+  self.tcp_write_or_arm_inline(handle,&shared,ticket,deadline)
+ }
 }
 pub(crate) enum TcpReadInlineOutcome{
  Immediate(celc_mir::sum_layout::SharedBytes),
@@ -456,6 +460,7 @@ struct ActiveNativeFiber{
  base_mem:usize,
  /// `None` for a segment-level fiber; `Some(dest)` for a helper-call fiber.
  helper_dest:Option<Option<nested::Reg>>,
+ pending_io_reply:Option<Value>,
 }
 fn is_acyclic(func:&nested::Function)->bool{
  let n=func.blocks.len();
@@ -505,7 +510,8 @@ enum HelperKind{
  TablePointReadOnly=2,
  TablePointBounded=3,
  TablePoint=4,
- Ineligible=5,
+ DirectTcpIo=5,
+ Ineligible=6,
 }
 fn is_read_only_table_point(callee:&str)->bool{
  let Some(point)=celc_async_mir::owned::table_point(callee) else{return false;};
@@ -753,11 +759,16 @@ impl HelperJit{
        if HelperKind::TablePoint>kind{kind=HelperKind::TablePoint;}
       }else if is_print(name){
        has_print=true;
+      }else if let Some(p4)=celc_async_mir::owned::inline_packet4_callee(name){
+       if matches!(p4,celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE){
+        if HelperKind::DirectTcpIo>kind{kind=HelperKind::DirectTcpIo;}
+       }else{
+        kind=HelperKind::Ineligible;
+       }
       }else if name==nested::STACKTRACE || name==nested::CODE_APPLY
        || crate::nif::parse_nif_callee(name).is_some()
        || celc_async_mir::owned::is_direct_local_op(name)
        || celc_parser::runtime_primitives::is_local_actor(name)
-       || celc_async_mir::owned::inline_packet4_callee(name).is_some()
       {
        kind=HelperKind::Ineligible;
       }else if let Some(&hi)=index.get(name){
@@ -1419,7 +1430,8 @@ impl Frame{
     let step_quantum=u64::from(quantum);
     let max_output_bytes=self.options.available_output(self.output_used);
     let host_arg=if active.kind==HelperKind::Pure{None}else{send_host};
-    match active.session.poll(step_quantum,max_output_bytes,host_arg,self.options.cancel.as_ref(),self.options.deadline){
+    let io_reply=active.pending_io_reply.take();
+    match active.session.poll(step_quantum,max_output_bytes,host_arg,self.options.cancel.as_ref(),self.options.deadline,io_reply){
      crate::cranelift_jit::fiber::FiberPoll::Yielded{fuel_consumed,output}=>{
       if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
       if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
@@ -1428,6 +1440,38 @@ impl Frame{
       self.stats.jit_frames="native-stack";
       self.native_fiber=Some(active);
       return Poll::Yielded;
+     }
+     crate::cranelift_jit::fiber::FiberPoll::AwaitingDirectTcp{ticket,is_read,fuel_consumed,output}=>{
+      if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
+      if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
+      self.stats.steps=self.stats.steps.saturating_add(fuel_consumed);
+      self.stats.backend="cranelift-jit";
+      self.stats.jit_frames="native-stack";
+      self.ordinal=ticket.ordinal;
+      self.waiting=Some(Waiting{
+       ticket,carry:Vec::new(),result:None,bind_result:false,next:self.segment,
+       inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,
+       fast_tcp_read:is_read,fast_tcp_write:!is_read,inline_callee:None,
+      });
+      self.native_fiber=Some(active);
+      return Poll::Awaiting(ticket);
+     }
+     crate::cranelift_jit::fiber::FiberPoll::AwaitingFallback{ticket,callee,args,result_shape,partial_write,fuel_consumed,output}=>{
+      if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
+      if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
+      self.stats.steps=self.stats.steps.saturating_add(fuel_consumed);
+      self.stats.backend="cranelift-jit";
+      self.stats.jit_frames="native-stack";
+      self.ordinal=ticket.ordinal;
+      if let Some(partial)=partial_write{self.pending_partial_write=Some(partial);}
+      self.request=Some(AwaitRequest{ticket,callee:callee.to_owned(),arguments:args,result_shape:Some(Arc::clone(&result_shape))});
+      self.waiting=Some(Waiting{
+       ticket,carry:Vec::new(),result:Some(result_shape),bind_result:false,next:self.segment,
+       inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,
+       fast_tcp_read:false,fast_tcp_write:false,inline_callee:Some(callee.to_owned()),
+      });
+      self.native_fiber=Some(active);
+      return Poll::Awaiting(ticket);
      }
      crate::cranelift_jit::fiber::FiberPoll::Complete{outcome,remaining_fuel}=>{
       match outcome.error{
@@ -1504,6 +1548,7 @@ impl Frame{
        HelperKind::TablePointReadOnly=>send_host.is_some(),
        HelperKind::TablePointBounded=>send_host.is_some(),
        HelperKind::TablePoint=>send_host.is_some(),
+       HelperKind::DirectTcpIo=>send_host.is_some()&&!self.options.shared.as_ref().is_some_and(|b|b.is_control()),
        HelperKind::Ineligible=>false,
       };
       if kind_ok {
@@ -1538,7 +1583,7 @@ impl Frame{
           }
          }
          if params_ok {
-          let side_effectful=matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded);
+          let side_effectful=matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded|HelperKind::DirectTcpIo);
           let non_replayable=meta.has_print || side_effectful;
           let jit_opts=crate::eval::Options{
            max_depth:avail_depth,
@@ -1548,17 +1593,31 @@ impl Frame{
            deadline:self.options.deadline,
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
-          let use_fiber=!meta.acyclic && seg_kind!=HelperKind::TablePointBounded;
+          let use_fiber=seg_kind==HelperKind::DirectTcpIo||(!meta.acyclic && seg_kind!=HelperKind::TablePointBounded);
           if use_fiber {
-           if let Ok(session)=crate::cranelift_jit::fiber::NativeFiberSession::start(
-            Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,false,
-           ){
+           let started=if seg_kind==HelperKind::DirectTcpIo{
+            if self.invocation==0{
+             match fresh_invocation(){
+              Ok(inv)=>self.invocation=inv,
+              Err(err)=>return self.fail(err),
+             }
+            }
+            crate::cranelift_jit::fiber::NativeFiberSession::start_io(
+             Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,
+             (self.invocation,self.ordinal,self.code.version,self.code.release_id),
+            ).ok().flatten()
+           }else{
+            crate::cranelift_jit::fiber::NativeFiberSession::start(
+             Arc::clone(&compiled_arc),seg_name.to_owned(),params,jit_opts,false,
+            ).ok()
+           };
+           if let Some(session)=started{
             self.native_fiber=Some(Box::new(ActiveNativeFiber{
-             session,kind:seg_kind,base_depth,base_mem,helper_dest:None,
+             session,kind:seg_kind,base_depth,base_mem,helper_dest:None,pending_io_reply:None,
             }));
             continue;
            }
-           // Fall through to resumable_jit if OS stack reservation fails.
+           // Fall through to resumable_jit if I/O fiber cap is reached or stack reservation fails.
           }else{
           let quantum_limit=(!side_effectful).then_some(u64::from(quantum));
           let outcome=compiled.run_with_host(
@@ -1875,6 +1934,18 @@ impl Frame{
     (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
     _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
    }
+  }
+  if self.native_fiber.is_some(){
+   let bytes=boundary_bytes(reply.iter())?;
+   let loading=1+(bytes as u64)/64;
+   if bytes>self.options.max_memory_bytes{
+    self.finished=true;self.clear();return Err(Error::MemoryExceeded);
+   }
+   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(bytes);
+   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+   self.waiting=None;
+   self.native_fiber.as_mut().unwrap().pending_io_reply=reply;
+   return Ok(());
   }
   if waiting.retry_after_load{
    let dest=waiting.inline_dest.expect("code load retry destination");
@@ -2626,7 +2697,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
           Arc::clone(&compiled_arc),name.to_owned(),arg_vals,jit_opts,false,
          ){
           self.frame.native_fiber=Some(Box::new(ActiveNativeFiber{
-           session,kind,base_depth,base_mem,helper_dest:Some(dest),
+           session,kind,base_depth,base_mem,helper_dest:Some(dest),pending_io_reply:None,
           }));
           return Ok(None);
          }

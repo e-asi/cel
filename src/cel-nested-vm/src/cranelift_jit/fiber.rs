@@ -15,11 +15,12 @@
 //!   waiting on `SegmentExit::Await` hold zero fiber stacks (~755 B RSS).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use celc_mir::sum_layout::Value;
+use celc_mir::sum_layout::{Value, ValueShape};
+use crate::owned_async::AwaitTicket;
 use corosensei::stack::{DefaultStack, Stack, StackPointer};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 
@@ -34,7 +35,41 @@ const FIBER_STACK_BYTES: usize = 1024 * 1024;
 pub(super) const FIBER_USABLE_STACK_BYTES: usize = FIBER_STACK_BYTES - 64 * 1024;
 
 const TLS_POOL_CAP: usize = 4;
-const GLOBAL_POOL_CAP: usize = 64;
+const GLOBAL_POOL_CAP: usize = 128;
+/// Bounded cap on concurrently parked/active direct-I/O fibers so 100K+ idle
+/// connections stay on ~755 B `resumable_jit` frames while hot connections run
+/// natively in Cranelift machine code (256 * ~16 KiB committed <= 4 MiB).
+const MAX_IO_FIBERS: usize = 256;
+
+static ACTIVE_IO_FIBERS: AtomicUsize = AtomicUsize::new(0);
+
+struct IoFiberPermit;
+
+impl IoFiberPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_IO_FIBERS.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_IO_FIBERS {
+                return None;
+            }
+            match ACTIVE_IO_FIBERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for IoFiberPermit {
+    fn drop(&mut self) {
+        ACTIVE_IO_FIBERS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 thread_local! {
     static TLS_STACK_POOL: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
@@ -132,6 +167,7 @@ pub(crate) struct FiberResume {
     pub(super) has_deadline: bool,
     pub(super) deadline: Instant,
     pub(super) force_fault: u32,
+    pub(super) io_reply: Option<Value>,
 }
 
 // SAFETY: `FiberResume` is constructed on the polling worker thread, passed
@@ -146,6 +182,7 @@ impl FiberResume {
         table_point_host: Option<&dyn DirectSendHost>,
         cancel: Option<&Arc<AtomicBool>>,
         deadline: Option<Instant>,
+        io_reply: Option<Value>,
     ) -> Self {
         let pdict_cell = table_point_host
             .and_then(|h| h.pdict_cell())
@@ -172,6 +209,7 @@ impl FiberResume {
             has_deadline: deadline.is_some(),
             deadline: deadline.unwrap_or_else(|| *super::DUMMY_DEADLINE.get_or_init(Instant::now)),
             force_fault: 0,
+            io_reply,
         }
     }
 
@@ -186,18 +224,50 @@ impl FiberResume {
             has_deadline: false,
             deadline: *super::DUMMY_DEADLINE.get_or_init(Instant::now),
             force_fault: fault,
+            io_reply: None,
         }
     }
+}
+
+pub(crate) enum FiberYieldKind {
+    Quantum,
+    AwaitDirectTcp {
+        ticket: AwaitTicket,
+        is_read: bool,
+    },
+    FallbackAwait {
+        ticket: AwaitTicket,
+        callee: &'static str,
+        args: Vec<Value>,
+        result_shape: Arc<ValueShape>,
+        partial_write: Option<cel_net::sockets::PartialWrite>,
+    },
 }
 
 pub(crate) struct FiberYield {
     pub(super) fuel_consumed: u64,
     pub(super) output: Vec<u8>,
+    pub(super) kind: FiberYieldKind,
 }
 
 /// Outcome of polling a `NativeFiberSession` for one scheduler slice.
 pub(crate) enum FiberPoll {
     Yielded { fuel_consumed: u64, output: Vec<u8> },
+    AwaitingDirectTcp {
+        ticket: AwaitTicket,
+        is_read: bool,
+        fuel_consumed: u64,
+        output: Vec<u8>,
+    },
+    AwaitingFallback {
+        ticket: AwaitTicket,
+        callee: &'static str,
+        args: Vec<Value>,
+        result_shape: Arc<ValueShape>,
+        partial_write: Option<cel_net::sockets::PartialWrite>,
+        fuel_consumed: u64,
+        output: Vec<u8>,
+    },
     Complete { outcome: Outcome, remaining_fuel: u64 },
 }
 
@@ -232,6 +302,7 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     let resume = yielder.suspend(FiberYield {
         fuel_consumed: delta,
         output,
+        kind: FiberYieldKind::Quantum,
     });
 
     if resume.force_fault != 0 {
@@ -269,10 +340,84 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     0
 }
 
+/// Suspend the active native fiber waiting on an inline DirectTcp I/O or
+/// WaitRegistry fallback await, clearing all transient host pointers first so
+/// the fiber remains 100% `Send` and work-stealing safe while parked.
+pub(super) fn suspend_for_io(
+    ctx: &mut JitContext<'_>,
+    kind: FiberYieldKind,
+) -> Result<Option<Value>, u8> {
+    if ctx.fiber_yielder.is_null() {
+        return Err(super::FAULT_HOST_CALL as u8);
+    }
+    ctx.table_point_host = None;
+    ctx.pdict_cell = None;
+    ctx.table_registry = None;
+    ctx.cancel_ptr = std::ptr::null();
+    ctx.cancel = None;
+    ctx.resumable_host = None;
+    ctx.cached_table = None;
+    ctx.cached_table_id = 0;
+    ctx.table_slot_cell = None;
+    ctx.cached_atomic = None;
+    ctx.cached_atomic_id = 0;
+    ctx.cached_atomic_closed_ptr = std::ptr::null();
+    ctx.cached_atomic_val_ptr = std::ptr::null();
+    ctx.cached_mutex = None;
+    ctx.cached_mutex_scope = None;
+
+    let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+    ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
+    let delta = ctx.fuel_used.saturating_sub(ctx.last_yield_fuel);
+    ctx.last_yield_fuel = ctx.fuel_used;
+    let output = std::mem::take(&mut ctx.output);
+
+    let yielder = unsafe { &*(ctx.fiber_yielder as *const Yielder<FiberResume, FiberYield>) };
+    let resume = yielder.suspend(FiberYield {
+        fuel_consumed: delta,
+        output,
+        kind,
+    });
+
+    if resume.force_fault != 0 {
+        ctx.fault = resume.force_fault;
+        return Err(resume.force_fault as u8);
+    }
+
+    ctx.table_point_host = resume.table_point_host.map(|p| unsafe { &*p });
+    ctx.pdict_cell = resume.pdict_cell.map(|p| unsafe { &*p });
+    ctx.table_registry = resume
+        .table_registry
+        .map(|(owner, reg)| (owner, unsafe { &*reg }));
+    ctx.cancel_ptr = resume.cancel_ptr;
+    ctx.has_deadline = resume.has_deadline;
+    ctx.deadline = resume.deadline;
+    ctx.max_output_bytes = resume.max_output_bytes;
+
+    if !ctx.cancel_ptr.is_null() {
+        let flag = unsafe { &*ctx.cancel_ptr };
+        if flag.load(Ordering::Acquire) {
+            ctx.fault = FAULT_CANCELLED;
+            return Err(FAULT_CANCELLED as u8);
+        }
+    }
+    if ctx.has_deadline && Instant::now() >= ctx.deadline {
+        ctx.fault = FAULT_DEADLINE;
+        return Err(FAULT_DEADLINE as u8);
+    }
+
+    ctx.quantum_limit = ctx.fuel_used.saturating_add(resume.quantum_limit);
+    let next_slice = resume.quantum_limit.min(FUEL_SLICE as u64) as i64;
+    ctx.slice_granted = next_slice;
+    ctx.slice_fuel = next_slice;
+    Ok(resume.io_reply)
+}
+
 /// A live, `Send` suspendable native-stack Cranelift JIT invocation.
 pub(crate) struct NativeFiberSession {
     coro: Option<Coroutine<FiberResume, FiberYield, Outcome, PooledStack>>,
     fuel_reported: u64,
+    _io_permit: Option<IoFiberPermit>,
 }
 
 // SAFETY:
@@ -295,12 +440,37 @@ impl NativeFiberSession {
     ) -> Result<Self, std::io::Error> {
         let stack = PooledStack::acquire()?;
         let coro = Coroutine::with_stack(stack, move |yielder, first_resume| {
-            compiled.run_inside_fiber(&entry, &parameters, &options, charge_entry_copy, first_resume, yielder)
+            compiled.run_inside_fiber(&entry, &parameters, &options, charge_entry_copy, None, first_resume, yielder)
         });
         Ok(Self {
             coro: Some(coro),
             fuel_reported: 0,
+            _io_permit: None,
         })
+    }
+
+    /// Start a bounded direct-I/O native fiber (`DirectTcp` read/write loops).
+    /// Returns `Ok(None)` when the global I/O fiber cap is reached so excess
+    /// idle connections seamlessly run on ~755 B `resumable_jit` frames.
+    pub(crate) fn start_io(
+        compiled: Arc<CompiledProgram>,
+        entry: String,
+        parameters: Vec<Value>,
+        options: Options,
+        io_ticket_base: (u64, u64, u64, [u8; 32]),
+    ) -> Result<Option<Self>, std::io::Error> {
+        let Some(permit) = IoFiberPermit::try_acquire() else {
+            return Ok(None);
+        };
+        let stack = PooledStack::acquire()?;
+        let coro = Coroutine::with_stack(stack, move |yielder, first_resume| {
+            compiled.run_inside_fiber(&entry, &parameters, &options, false, Some(io_ticket_base), first_resume, yielder)
+        });
+        Ok(Some(Self {
+            coro: Some(coro),
+            fuel_reported: 0,
+            _io_permit: Some(permit),
+        }))
     }
 
     /// Drive the fiber for up to `quantum` fuel on the current worker thread.
@@ -311,15 +481,39 @@ impl NativeFiberSession {
         table_point_host: Option<&dyn DirectSendHost>,
         cancel: Option<&Arc<AtomicBool>>,
         deadline: Option<Instant>,
+        io_reply: Option<Value>,
     ) -> FiberPoll {
         let coro = self.coro.as_mut().expect("polled completed NativeFiberSession");
-        let resume = FiberResume::from_turn(quantum, max_output_bytes, table_point_host, cancel, deadline);
+        let resume = FiberResume::from_turn(quantum, max_output_bytes, table_point_host, cancel, deadline, io_reply);
         match coro.resume(resume) {
             CoroutineResult::Yield(y) => {
                 self.fuel_reported = self.fuel_reported.saturating_add(y.fuel_consumed);
-                FiberPoll::Yielded {
-                    fuel_consumed: y.fuel_consumed,
-                    output: y.output,
+                match y.kind {
+                    FiberYieldKind::Quantum => FiberPoll::Yielded {
+                        fuel_consumed: y.fuel_consumed,
+                        output: y.output,
+                    },
+                    FiberYieldKind::AwaitDirectTcp { ticket, is_read } => FiberPoll::AwaitingDirectTcp {
+                        ticket,
+                        is_read,
+                        fuel_consumed: y.fuel_consumed,
+                        output: y.output,
+                    },
+                    FiberYieldKind::FallbackAwait {
+                        ticket,
+                        callee,
+                        args,
+                        result_shape,
+                        partial_write,
+                    } => FiberPoll::AwaitingFallback {
+                        ticket,
+                        callee,
+                        args,
+                        result_shape,
+                        partial_write,
+                        fuel_consumed: y.fuel_consumed,
+                        output: y.output,
+                    },
                 }
             }
             CoroutineResult::Return(outcome) => {
