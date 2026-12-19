@@ -120,9 +120,7 @@ impl Listener {
                                         let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
                                         let now = std::time::Instant::now();
                                         while let Some(w) = guard.waiters.pop_front() {
-                                            if super::live(&w.shared, &w.job.effect)
-                                                && (w.job.unbounded_accept || now < w.job.deadline)
-                                            {
+                                            if w.waiter.is_live(now) {
                                                 chosen = Some(w);
                                                 break;
                                             }
@@ -140,17 +138,12 @@ impl Listener {
                                         }
                                     }
                                     for waiter in expired {
-                                        drop(waiter.cx);
-                                        waiter.hub.finish_job(
-                                            waiter.job,
-                                            Err("protocol operation cancelled or timed out".into()),
-                                            None,
-                                        );
+                                        waiter.waiter.finish_expired(Some(waiter.cx));
                                     }
                                     if let Some(mut waiter) = chosen {
                                         let item = rejected.take().unwrap();
-                                        let res = waiter.cx.insert(item);
-                                        waiter.hub.finish_job(waiter.job, res, Some(waiter.cx));
+                                        let res = waiter.cx.insert_transient(item);
+                                        waiter.waiter.finish(res, Some(waiter.cx));
                                     } else if let Some(item) = rejected {
                                         if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
                                             responder.send_reset(Reason::REFUSED_STREAM);
@@ -185,7 +178,7 @@ impl Listener {
                             let mut released = false;
                             if let Some(res) = in_flight_reads[i].poll_progress(tcx, &mut released) {
                                 let req = in_flight_reads.swap_remove(i);
-                                req.hub.finish_job(req.job, res, Some(req.cx));
+                                req.waiter.finish(res, Some(req.cx));
                                 read_progressed = true;
                             } else {
                                 if released {
@@ -210,9 +203,7 @@ impl Listener {
                                         let mut dead = Vec::new();
                                         let mut keep = VecDeque::with_capacity(guard.waiters.len());
                                         while let Some(w) = guard.waiters.pop_front() {
-                                            if super::live(&w.shared, &w.job.effect)
-                                                && (w.job.unbounded_accept || now < w.job.deadline)
-                                            {
+                                            if w.waiter.is_live(now) {
                                                 keep.push_back(w);
                                             } else {
                                                 dead.push(w);
@@ -223,25 +214,13 @@ impl Listener {
                                     }
                                 };
                                 for waiter in expired_waiters {
-                                    drop(waiter.cx);
-                                    waiter.hub.finish_job(
-                                        waiter.job,
-                                        Err("protocol operation cancelled or timed out".into()),
-                                        None,
-                                    );
+                                    waiter.waiter.finish_expired(Some(waiter.cx));
                                 }
                                 let mut j = 0;
                                 while j < in_flight_reads.len() {
-                                    if !super::live(&in_flight_reads[j].shared, &in_flight_reads[j].job.effect)
-                                        || now >= in_flight_reads[j].job.deadline
-                                    {
+                                    if !in_flight_reads[j].waiter.is_live(now) {
                                         let req = in_flight_reads.swap_remove(j);
-                                        drop(req.cx);
-                                        req.hub.finish_job(
-                                            req.job,
-                                            Err("protocol operation cancelled or timed out".into()),
-                                            None,
-                                        );
+                                        req.waiter.finish_expired(Some(req.cx));
                                     } else {
                                         j += 1;
                                     }
@@ -293,12 +272,10 @@ impl Listener {
                 "HTTP/2 connection closed"
             };
             for waiter in remaining_waiters {
-                drop(waiter.cx);
-                waiter.hub.finish_job(waiter.job, Err(err_msg.into()), None);
+                waiter.waiter.finish_closed(err_msg, Some(waiter.cx));
             }
             for req in in_flight_reads {
-                drop(req.cx);
-                req.hub.finish_job(req.job, Err(err_msg.into()), None);
+                req.waiter.finish_closed(err_msg, Some(req.cx));
             }
             if local_closed {
                 connection.graceful_shutdown();
@@ -342,11 +319,8 @@ enum InFlightPhase {
 }
 
 struct ClientInFlight {
-    hub: Arc<super::ProtocolHub>,
-    shared: Arc<super::Shared>,
-    job: super::Job,
+    waiter: super::ProtoWaiter,
     cx: Context,
-    _active: super::ActiveOpGuard,
     method: Method,
     limit: usize,
     remaining_send: Option<(SendStream<Bytes>, Bytes)>,
@@ -553,11 +527,8 @@ impl Drop for ServerShutdown {
     }
 }
 struct AcceptWaiter {
-    hub: Arc<super::ProtocolHub>,
-    shared: Arc<super::Shared>,
-    job: super::Job,
+    waiter: super::ProtoWaiter,
     cx: Context,
-    _active: super::ActiveOpGuard,
 }
 enum ServerReadPhase {
     Body {
@@ -575,11 +546,8 @@ enum ServerReadPhase {
     Done,
 }
 struct ServerReadInFlight {
-    hub: Arc<super::ProtocolHub>,
-    shared: Arc<super::Shared>,
-    job: super::Job,
+    waiter: super::ProtoWaiter,
     cx: Context,
-    _active: super::ActiveOpGuard,
     limit: usize,
     phase: ServerReadPhase,
 }
@@ -806,9 +774,7 @@ impl Client {
                         all.append(&mut guard.pending);
                     }
                     for req in all {
-                        drop(req.cx);
-                        req.hub
-                            .finish_job(req.job, Err("protocol handle was closed".into()), None);
+                        req.waiter.finish_closed("protocol handle was closed", Some(req.cx));
                     }
                     return Poll::Ready(());
                 }
@@ -829,7 +795,7 @@ impl Client {
                     while i < in_flight.len() {
                         if let Some(res) = in_flight[i].poll_progress(tcx) {
                             let req = in_flight.swap_remove(i);
-                            req.hub.finish_job(req.job, res, Some(req.cx));
+                            req.waiter.finish(res, Some(req.cx));
                             progressed = true;
                         } else {
                             i += 1;
@@ -849,9 +815,7 @@ impl Client {
                             all.append(&mut guard.pending);
                         }
                         for req in all {
-                            drop(req.cx);
-                            req.hub
-                                .finish_job(req.job, Err("HTTP/2 connection closed".into()), None);
+                            req.waiter.finish_closed("HTTP/2 connection closed", Some(req.cx));
                         }
                         return Poll::Ready(());
                     }
@@ -867,25 +831,14 @@ impl Client {
                             if let Poll::Ready(ok) = tf.as_mut().poll(tcx) {
                                 tick_fut = None;
                                 if ok {
-                                    // Re-subscribe on next tick via hub's watch? We took rx,
-                                    // so keep polling by checking deadlines here.
+                                    // Re-subscribe on next tick via hub's watch.
                                 }
                                 let now = std::time::Instant::now();
                                 let mut j = 0;
                                 while j < in_flight.len() {
-                                    let dead = !super::live(
-                                        &in_flight[j].shared,
-                                        &in_flight[j].job.effect,
-                                    ) || (!in_flight[j].job.unbounded_accept
-                                        && now >= in_flight[j].job.deadline);
-                                    if dead {
+                                    if !in_flight[j].waiter.is_live(now) {
                                         let req = in_flight.swap_remove(j);
-                                        drop(req.cx);
-                                        req.hub.finish_job(
-                                            req.job,
-                                            Err("protocol operation cancelled or timed out".into()),
-                                            None,
-                                        );
+                                        req.waiter.finish_expired(Some(req.cx));
                                     } else {
                                         j += 1;
                                     }
@@ -922,9 +875,7 @@ impl Client {
                             all.append(&mut guard.pending);
                         }
                         for req in all {
-                            drop(req.cx);
-                            req.hub
-                                .finish_job(req.job, Err("HTTP/2 connection closed".into()), None);
+                            req.waiter.finish_closed("HTTP/2 connection closed", Some(req.cx));
                         }
                         return Poll::Ready(());
                     }
@@ -1196,6 +1147,36 @@ impl Incoming {
     }
 }
 
+pub(super) fn try_park_accept_waiter(
+    mut cx: Context,
+    args: &[Value],
+    waiter: super::ProtoWaiter,
+) -> Result<super::ParkOutcome, ()> {
+    let [Value::U64(id)] = args else {
+        return Err(());
+    };
+    let Ok(server) = cx.get::<Server>(*id) else {
+        return Err(());
+    };
+    let mut guard = server.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(incoming) = guard.queue.pop_front() {
+        drop(guard);
+        let res = cx.insert_transient(incoming);
+        if res.is_ok() {
+            cx.publish();
+        }
+        return Ok(super::ParkOutcome::Immediate(res));
+    }
+    if guard.closed {
+        drop(guard);
+        return Ok(super::ParkOutcome::Immediate(Err(
+            "HTTP/2 connection closed".into(),
+        )));
+    }
+    guard.waiters.push_back(AcceptWaiter { waiter, cx });
+    Ok(super::ParkOutcome::Parked)
+}
+
 pub(super) fn try_park_accept(
     mut cx: Context,
     args: &[Value],
@@ -1219,7 +1200,7 @@ pub(super) fn try_park_accept(
     let mut guard = server.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(incoming) = guard.queue.pop_front() {
         drop(guard);
-        let res = cx.insert(incoming);
+        let res = cx.insert_transient(incoming);
         hub.finish_job(job, res, Some(cx));
         return Ok(());
     }
@@ -1229,13 +1210,72 @@ pub(super) fn try_park_accept(
         return Ok(());
     }
     guard.waiters.push_back(AcceptWaiter {
-        hub,
-        shared,
-        job,
+        waiter: super::ProtoWaiter::Job {
+            hub,
+            shared,
+            job,
+            _active: active,
+        },
         cx,
-        _active: active,
     });
     Ok(())
+}
+
+pub(super) fn try_park_read_request_waiter(
+    cx: Context,
+    args: &[Value],
+    waiter: super::ProtoWaiter,
+) -> Result<super::ParkOutcome, ()> {
+    let [Value::U64(id)] = args else {
+        return Err(());
+    };
+    let Ok(incoming) = cx.get::<Incoming>(*id) else {
+        return Err(());
+    };
+    let req = {
+        let mut guard = incoming.request.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(req) = req else {
+        return Ok(super::ParkOutcome::Immediate(Err(
+            "HTTP/2 request body already consumed".into(),
+        )));
+    };
+    let limit = cx.limit();
+    let (head, stream) = req.into_parts();
+    let content_length = http_fields::content_length_hint(&head.headers);
+    let mut in_flight = ServerReadInFlight {
+        waiter,
+        cx,
+        limit,
+        phase: ServerReadPhase::Body {
+            head,
+            stream,
+            content_length,
+            pooled: None,
+            plain: Vec::new(),
+        },
+    };
+    let waker = std::task::Waker::noop();
+    let mut tcx = std::task::Context::from_waker(waker);
+    let mut released = false;
+    if let Some(res) = in_flight.poll_progress(&mut tcx, &mut released) {
+        if released {
+            incoming.inbox.driver_notify.notify_one();
+        }
+        return Ok(super::ParkOutcome::Immediate(res));
+    }
+    let mut guard = incoming.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        drop(guard);
+        return Ok(super::ParkOutcome::Immediate(Err(
+            "HTTP/2 connection closed".into(),
+        )));
+    }
+    guard.pending_reads.push(in_flight);
+    drop(guard);
+    incoming.inbox.driver_notify.notify_one();
+    Ok(super::ParkOutcome::Parked)
 }
 
 pub(super) fn try_park_read_request(
@@ -1269,11 +1309,13 @@ pub(super) fn try_park_read_request(
     let (head, stream) = req.into_parts();
     let content_length = http_fields::content_length_hint(&head.headers);
     let mut in_flight = ServerReadInFlight {
-        hub,
-        shared,
-        job,
+        waiter: super::ProtoWaiter::Job {
+            hub,
+            shared,
+            job,
+            _active: active,
+        },
         cx,
-        _active: active,
         limit,
         phase: ServerReadPhase::Body {
             head,
@@ -1290,16 +1332,15 @@ pub(super) fn try_park_read_request(
         if released {
             incoming.inbox.driver_notify.notify_one();
         }
-        in_flight.hub.finish_job(in_flight.job, res, Some(in_flight.cx));
+        in_flight.waiter.finish(res, Some(in_flight.cx));
         return Ok(());
     }
     let mut guard = incoming.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
     if guard.closed {
         drop(guard);
-        drop(in_flight.cx);
         in_flight
-            .hub
-            .finish_job(in_flight.job, Err("HTTP/2 connection closed".into()), None);
+            .waiter
+            .finish_closed("HTTP/2 connection closed", Some(in_flight.cx));
         return Ok(());
     }
     guard.pending_reads.push(in_flight);
@@ -1446,6 +1487,122 @@ fn try_start_request_with_client(
     })
 }
 
+fn try_start_request_ref(
+    cx: &Context,
+    client: &Client,
+    args: &[Value],
+) -> Result<Option<StartedRequest>, Result<Value, String>> {
+    let [Value::U64(id), Value::Text(method), Value::Text(uri), headers, Value::Bytes(body)] = args
+    else {
+        return Err(Err("invalid HTTP/2 request arguments".into()));
+    };
+    let client_id = *id;
+    let mut sender = client.sender.clone();
+    let waker = std::task::Waker::noop();
+    let mut tcx = std::task::Context::from_waker(waker);
+    match sender.poll_ready(&mut tcx) {
+        std::task::Poll::Ready(Ok(())) => {}
+        std::task::Poll::Ready(Err(e)) => return Err(Err(error(e))),
+        std::task::Poll::Pending => return Ok(None),
+    }
+    let limit = cx.limit();
+    if body.len() > limit {
+        return Err(Err("HTTP/2 request body exceeds the byte limit".into()));
+    }
+    let headers = match http_fields::headers(headers.clone()) {
+        Ok(h) => h,
+        Err(e) => return Err(Err(e)),
+    };
+    let head = match request_head(method, uri, headers) {
+        Ok(h) => h,
+        Err(e) => return Err(Err(e)),
+    };
+    if let Err(e) = http_fields::check_body(head.headers(), body.len(), None) {
+        return Err(Err(e));
+    }
+    let req_method = head.method().clone();
+    let mut payload = if body.is_empty() {
+        Bytes::new()
+    } else {
+        Bytes::from_owner(body.clone())
+    };
+    let (reply, mut send) = match sender.send_request(head, payload.is_empty()) {
+        Ok(pair) => pair,
+        Err(e) => return Err(Err(error(e))),
+    };
+    let mut remaining_send = None;
+    if !payload.is_empty() {
+        while !payload.is_empty() {
+            send.reserve_capacity(payload.len());
+            match send.poll_capacity(&mut tcx) {
+                std::task::Poll::Ready(Some(Ok(cap))) if cap > 0 => {
+                    let chunk = payload.split_to(cap.min(payload.len()));
+                    if let Err(e) = send.send_data(chunk, payload.is_empty()) {
+                        return Err(Err(error(e)));
+                    }
+                }
+                std::task::Poll::Ready(Some(Ok(_))) | std::task::Poll::Pending => {
+                    remaining_send = Some((send, payload));
+                    break;
+                }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    return Err(Err(error(e)));
+                }
+                std::task::Poll::Ready(None) => {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(StartedRequest {
+        client_id,
+        method: req_method,
+        reply,
+        remaining_send,
+        limit,
+    }))
+}
+
+pub(super) fn try_park_request_waiter_ref(
+    cx: Context,
+    args: &[Value],
+    waiter: super::ProtoWaiter,
+) -> Result<super::ParkOutcome, ()> {
+    let Some(Value::U64(client_id)) = args.first() else {
+        return Ok(super::ParkOutcome::Immediate(Err(
+            "invalid HTTP/2 request arguments".into(),
+        )));
+    };
+    let client = match cx.get::<Client>(*client_id) {
+        Ok(c) => c,
+        Err(e) => return Ok(super::ParkOutcome::Immediate(Err(e))),
+    };
+    match try_start_request_ref(&cx, &client, args) {
+        Ok(Some(started)) => {
+            let mut guard = client.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                drop(guard);
+                return Ok(super::ParkOutcome::Immediate(Err(
+                    "HTTP/2 connection closed".into(),
+                )));
+            }
+            guard.pending.push(ClientInFlight {
+                waiter,
+                cx,
+                method: started.method,
+                limit: started.limit,
+                remaining_send: started.remaining_send,
+                phase: InFlightPhase::AwaitingHead(started.reply),
+            });
+            drop(guard);
+            client.inbox.notify.notify_one();
+            Ok(super::ParkOutcome::Parked)
+        }
+        Ok(None) => Err(()),
+        Err(result) => Ok(super::ParkOutcome::Immediate(result)),
+    }
+}
+
 pub(super) fn try_park_request(
     cx: Context,
     args: Vec<Value>,
@@ -1482,11 +1639,13 @@ pub(super) fn try_park_request(
                 return Ok(());
             }
             guard.pending.push(ClientInFlight {
-                hub,
-                shared,
-                job,
+                waiter: super::ProtoWaiter::Job {
+                    hub,
+                    shared,
+                    job,
+                    _active: active,
+                },
                 cx,
-                _active: active,
                 method: started.method,
                 limit: started.limit,
                 remaining_send: started.remaining_send,
@@ -1524,7 +1683,7 @@ pub(super) fn try_run_sync(
             let mut guard = server.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(incoming) = guard.queue.pop_front() {
                 drop(guard);
-                Some(cx.insert(incoming))
+                Some(cx.insert_transient(incoming))
             } else if guard.closed {
                 Some(Err("HTTP/2 connection closed".into()))
             } else {
@@ -1622,7 +1781,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             };
             let server = cx.get::<Server>(id)?;
             let incoming = server.recv().await.ok_or("HTTP/2 connection closed")?;
-            cx.insert(incoming)
+            cx.insert_transient(incoming)
         }
         "read_request" => {
             let Ok([Value::U64(id)]) = <[Value; 1]>::try_from(args) else {

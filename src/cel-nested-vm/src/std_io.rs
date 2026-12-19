@@ -11,6 +11,7 @@ mod active;
 mod protocols;
 #[cfg(target_os = "linux")]
 pub(crate) use protocols::DirectWsSession;
+pub(crate) use protocols::{DirectProtoSlot, ProtocolInlineOutcome};
 use std::collections::{BTreeMap,HashMap,VecDeque};
 use std::fs::OpenOptions;
 use std::io::{self,Read,Seek,SeekFrom,Write};
@@ -574,28 +575,42 @@ impl Handle{
  pub(crate) fn is_closed(&self) -> bool {
   self.shared.closed.load(Ordering::Acquire)
  }
- pub(crate) fn try_protocol_inline(
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn try_protocol_inline_or_park(
   &self,
   callee:&str,
   arguments:&[Value],
   result_shape:Option<&ValueShape>,
   actor:&Arc<ScheduledActor>,
   options:Option<crate::owned_async::Options>,
- )->Option<Result<Value,Fault>>{
-  if !protocols::ProtocolHub::is_sync_inline_candidate(callee){return None;}
-  if builtins::protocol_signature(callee).is_none(){return None;}
-  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  deadline:Option<Instant>,
+  deadline_is_fault:bool,
+  can_direct_park:bool,
+  arm_direct:impl FnOnce()->u64,
+ )->ProtocolInlineOutcome{
+  if !protocols::ProtocolHub::is_sync_inline_candidate(callee){return ProtocolInlineOutcome::Fallback;}
+  if builtins::protocol_signature(callee).is_none(){return ProtocolInlineOutcome::Fallback;}
+  if self.shared.closed.load(Ordering::Acquire){return ProtocolInlineOutcome::Ready(Err(Fault::Cancelled));}
   if let Err(fault)=protocols::admission_parts(callee,arguments,result_shape,&self.shared.config){
-   return Some(Err(fault));
+   return ProtocolInlineOutcome::Ready(Err(fault));
   }
   let owner=SocketOwner::for_options(options,actor);
-  let res=self.shared.protocols.try_run_inline(callee,arguments,owner,self.shared.config.max_bytes)?;
-  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
-  let val=match res{
-   Ok(v)=>Value::Ok(Box::new(v)),
-   Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
-  };
-  Some(Ok(val))
+  let out=self.shared.protocols.try_run_inline_or_park(
+   callee,
+   arguments,
+   owner,
+   self.shared.config.max_bytes,
+   &self.shared,
+   actor,
+   deadline,
+   deadline_is_fault,
+   can_direct_park,
+   arm_direct,
+  );
+  if !matches!(out,ProtocolInlineOutcome::Fallback){
+   self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  }
+  out
  }
  pub(crate) fn try_store_read_inline(
   &self,

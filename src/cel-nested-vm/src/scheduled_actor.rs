@@ -1010,6 +1010,7 @@ enum DirectTcpReadKind{
  Write(Box<DirectTcpWriteWait>),
  Connect(Arc<cel_net::sockets::DirectTcp>),
  Accept(Box<DirectTcpAcceptWait>),
+ Protocol(Arc<crate::std_io::DirectProtoSlot>),
  #[cfg(target_os="linux")]
  UdpRecv(Box<DirectUdpRecvWait>),
  #[cfg(target_os="linux")]
@@ -1626,6 +1627,15 @@ impl ScheduledActor{
   self.direct_read_ready.store(DIRECT_READ_WAIT,Ordering::Release);
  }
  #[inline]
+ pub(crate) fn complete_direct_protocol(&self,token:u64,timed_out:bool){
+  if self.direct_read_token.load(Ordering::Acquire)!=token{return;}
+  let code=if timed_out{DIRECT_READ_TIMED_OUT}else{DIRECT_READ_READABLE};
+  let _=self.direct_read_ready.compare_exchange(DIRECT_READ_WAIT,code,Ordering::SeqCst,Ordering::Relaxed);
+  if self.direct_read_token.load(Ordering::Acquire)==token&&!self.suspended.load(Ordering::Acquire){
+   self.schedule_atomic();
+  }
+ }
+ #[inline]
  fn push_owned_direct_socket_in(state:&mut State,handle:u64){
   let list=state.owned_direct_sockets.get_or_insert_with(||Box::new(Vec::with_capacity(2)));
   if !list.contains(&handle){list.push(handle);}
@@ -1700,6 +1710,9 @@ impl ScheduledActor{
     }
     DirectTcpReadKind::Accept(accept_wait)=>{
      accept_wait.listener.cancel_direct_acceptor();
+    }
+    DirectTcpReadKind::Protocol(proto_slot)=>{
+     proto_slot.cancel();
     }
     #[cfg(target_os="linux")]
     DirectTcpReadKind::UdpRecv(udp_wait)=>{
@@ -3042,25 +3055,80 @@ impl ScheduledActor{
   }
   let inline_proto=if standard_io{
    if celc_async_mir::builtins::protocol_signature(&request.callee).is_some(){
-    Some((request.callee.as_str(),request.arguments.as_slice()))
+    Some((request.callee.as_str(),request.arguments.as_slice(),None))
    }else if let Some(base)=celc_async_mir::builtins::timeout_base(&request.callee){
-    if celc_async_mir::builtins::protocol_signature(base).is_some()
-     && matches!(request.arguments.last(),Some(Value::U64(ms)) if *ms>0)
-    {
-     Some((base,&request.arguments[..request.arguments.len()-1]))
+    if celc_async_mir::builtins::protocol_signature(base).is_some(){
+     if let Some(Value::U64(ms))=request.arguments.last(){
+      if *ms>0{Some((base,&request.arguments[..request.arguments.len()-1],Some(*ms)))}else{None}
+     }else{None}
     }else{None}
    }else{None}
   }else{None};
-  if let Some((proto_callee,proto_args))=inline_proto{
+  if let Some((proto_callee,proto_args,timeout_ms))=inline_proto{
    if let Some(io)=self.env.io.as_ref(){
-    if let Some(d)=state.core.current_deadline(){
-     if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+    let now=Instant::now();
+    let actor_deadline=state.core.current_deadline();
+    if let Some(d)=actor_deadline{
+     if now>=d{return Err(Fault::DeadlineExceeded);}
     }
     if let Some(actor_arc)=self.this.upgrade(){
-     if let Some(res)=io.try_protocol_inline(proto_callee,proto_args,request.result_shape.as_deref(),&actor_arc,state.core.current_options()){
-      let val=res?;
-      self.mark_used_io();
-      return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+     let (deadline,deadline_is_fault)=if let Some(ms)=timeout_ms{
+      let op_d=now.checked_add(Duration::from_millis(ms));
+      match (actor_deadline,op_d){
+       (Some(a),Some(o))=>(Some(a.min(o)),a<=o),
+       (Some(a),None)=>(Some(a),true),
+       (None,Some(o))=>(Some(o),false),
+       (None,None)=>(None,false),
+      }
+     }else if matches!(proto_callee,"std::http2::accept_request"|"std::http3::accept_request"){
+      (actor_deadline,actor_deadline.is_some())
+     }else{
+      let def_d=now.checked_add(self.env.timeout);
+      match (actor_deadline,def_d){
+       (Some(a),Some(o))=>(Some(a.min(o)),a<=o),
+       (Some(a),None)=>(Some(a),true),
+       (None,Some(o))=>(Some(o),false),
+       (None,None)=>(None,false),
+      }
+     };
+     let can_direct_park=!self.cancel_pending.load(Ordering::Acquire);
+     let ticket=to_direct_read_ticket(request.ticket);
+     let mut armed=false;
+     let outcome=io.try_protocol_inline_or_park(
+      proto_callee,
+      proto_args,
+      request.result_shape.as_deref(),
+      &actor_arc,
+      state.core.current_options(),
+      deadline,
+      deadline_is_fault,
+      can_direct_park,
+      ||{
+       armed=true;
+       self.arm_direct_read_ticket(ticket);
+       encode_direct_read_token(ticket.invocation,ticket.ordinal)
+      },
+     );
+     match outcome{
+      crate::std_io::ProtocolInlineOutcome::Ready(res)=>{
+       if armed{self.clear_direct_read_ticket();}
+       let val=res?;
+       self.mark_used_io();
+       return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+      }
+      crate::std_io::ProtocolInlineOutcome::Parked(slot)=>{
+       self.mark_used_io();
+       state.direct_tcp_read=Some(DirectTcpReadWait{
+        await_ticket:request.ticket,
+        handle:0,
+        deadline,
+        kind:DirectTcpReadKind::Protocol(slot),
+       });
+       return Ok(());
+      }
+      crate::std_io::ProtocolInlineOutcome::Fallback=>{
+       if armed{self.clear_direct_read_ticket();}
+      }
      }
     }
    }
@@ -3514,6 +3582,28 @@ impl ScheduledActor{
       state.core.abort_current(fault);
      }
      return false;
+    }
+    DirectTcpReadKind::Protocol(proto_slot)=>{
+     if ready==DIRECT_READ_TIMED_OUT{
+      proto_slot.cancel();
+      state.core.abort_current(Fault::DeadlineExceeded);
+      return true;
+     }
+     let res=proto_slot.take_result().unwrap_or_else(||Err("protocol operation cancelled".into()));
+     let val=match res{
+      Ok(v)=>Value::Ok(Box::new(v)),
+      Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+     };
+     if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){
+      let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
+       crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
+       crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
+       crate::owned_async::Error::MemoryExceeded=>Fault::MemoryExceeded,
+       crate::owned_async::Error::OutputExceeded=>Fault::OutputExceeded,
+       other=>invalid(format!("await resume: {other:?}"))};
+      state.core.abort_current(fault);
+     }
+     return true;
     }
     #[cfg(target_os="linux")]
     DirectTcpReadKind::UdpRecv(udp_wait)=>{

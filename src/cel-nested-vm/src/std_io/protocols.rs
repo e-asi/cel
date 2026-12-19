@@ -21,6 +21,26 @@ struct ProtocolShard {
     entries: std::sync::RwLock<FastU64Map<Entry>>,
 }
 
+const TRANSIENT_BIT: u64 = 1u64 << 62;
+const TRANSIENT_SLOTS: usize = 64;
+const TRANSIENT_MASK: usize = TRANSIENT_SLOTS - 1;
+const TRANSIENT_SEQ_MASK: u64 = (1u64 << 54) - 1;
+
+struct TransientEntry {
+    id: u64,
+    _slot: sockets::SocketSlot,
+    module: &'static str,
+    actor_id: u64,
+    parent_id: u64,
+    proto_shard: usize,
+    payload: Payload,
+}
+
+#[repr(align(64))]
+struct TransientSlot {
+    entry: std::sync::Mutex<Option<TransientEntry>>,
+}
+
 #[repr(align(64))]
 struct ActorShard {
     handles: std::sync::Mutex<FastU64Map<FastU64Set>>,
@@ -29,6 +49,8 @@ struct ActorShard {
 struct ProtocolTable {
     shards: Box<[ProtocolShard]>,
     actor_shards: Box<[ActorShard]>,
+    transient_slots: Box<[TransientSlot]>,
+    transient_active: AtomicUsize,
     shard_mask: usize,
     count: AtomicUsize,
     next_id: AtomicU64,
@@ -57,15 +79,45 @@ impl ProtocolTable {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let transient_slots = (0..TRANSIENT_SLOTS)
+            .map(|_| TransientSlot {
+                entry: std::sync::Mutex::new(None),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             shards,
             actor_shards,
+            transient_slots,
+            transient_active: AtomicUsize::new(0),
             shard_mask: count - 1,
             count: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             has_scoped: AtomicBool::new(false),
             scoped: std::sync::Mutex::new(HashSet::default()),
         }
+    }
+
+    #[inline]
+    fn is_transient_id(id: u64) -> bool {
+        (id & TRANSIENT_BIT) != 0
+    }
+
+    #[inline]
+    fn transient_slot_for_actor(actor_id: u64) -> usize {
+        let h = actor_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h ^ (h >> 32)) as usize) & TRANSIENT_MASK
+    }
+
+    #[inline]
+    fn transient_slot_for_id(id: u64) -> usize {
+        ((id >> 54) as usize) & TRANSIENT_MASK
+    }
+
+    #[inline]
+    fn alloc_transient_id(&self, slot_idx: usize) -> u64 {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed) & TRANSIENT_SEQ_MASK;
+        (1u64 << 63) | TRANSIENT_BIT | ((slot_idx as u64) << 54) | seq
     }
 
     #[inline]
@@ -82,12 +134,21 @@ impl ProtocolTable {
 
     #[inline]
     fn alloc_id(&self) -> u64 {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed) & TRANSIENT_SEQ_MASK;
         seq | (1u64 << 63)
     }
 
     #[cfg(test)]
     fn contains_key(&self, id: u64) -> bool {
+        if Self::is_transient_id(id) {
+            let slot = &self.transient_slots[Self::transient_slot_for_id(id)];
+            return slot
+                .entry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|e| e.id == id);
+        }
         self.shard(id)
             .entries
             .read()
@@ -101,6 +162,16 @@ impl ProtocolTable {
 
     #[inline]
     fn proto_shard_for(&self, id: u64) -> Option<usize> {
+        if Self::is_transient_id(id) {
+            let slot = &self.transient_slots[Self::transient_slot_for_id(id)];
+            return slot
+                .entry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|e| e.id == id)
+                .map(|e| e.proto_shard);
+        }
         self.shard(id)
             .entries
             .read()
@@ -180,9 +251,40 @@ impl ProtocolTable {
                 self.remove_entry(child_id);
             }
         }
+        if matches!(removed.module, "http2" | "http3")
+            && self.transient_active.load(Ordering::Acquire) > 0
+        {
+            for slot in &self.transient_slots {
+                let taken = {
+                    let mut guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|e| e.parent_id == id) {
+                        self.count.fetch_sub(1, Ordering::Relaxed);
+                        self.transient_active.fetch_sub(1, Ordering::AcqRel);
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(taken);
+            }
+        }
     }
 
     fn remove_entry(&self, id: u64) -> bool {
+        if Self::is_transient_id(id) {
+            let slot = &self.transient_slots[Self::transient_slot_for_id(id)];
+            let taken = {
+                let mut guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|e| e.id == id) {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    self.transient_active.fetch_sub(1, Ordering::AcqRel);
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            return taken.is_some();
+        }
         let removed = {
             let mut map = self
                 .shard(id)
@@ -204,6 +306,24 @@ impl ProtocolTable {
     }
 
     fn close_if_owned(&self, id: u64, module: &'static str, actor_id: u64) {
+        if Self::is_transient_id(id) {
+            let slot = &self.transient_slots[Self::transient_slot_for_id(id)];
+            let taken = {
+                let mut guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|e| e.id == id && e.module == module && e.actor_id == actor_id)
+                {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    self.transient_active.fetch_sub(1, Ordering::AcqRel);
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            drop(taken);
+            return;
+        }
         let removed = {
             let mut map = self
                 .shard(id)
@@ -235,6 +355,20 @@ impl ProtocolTable {
     fn retire_actor(&self, actor_id: u64) {
         if actor_id == 0 {
             return;
+        }
+        if self.transient_active.load(Ordering::Acquire) > 0 {
+            let slot = &self.transient_slots[Self::transient_slot_for_actor(actor_id)];
+            let taken = {
+                let mut guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|e| e.actor_id == actor_id) {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    self.transient_active.fetch_sub(1, Ordering::AcqRel);
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            drop(taken);
         }
         let ids: Vec<u64> = {
             let mut map = self
@@ -322,6 +456,19 @@ impl ProtocolTable {
                 }
             }
         }
+        for slot in &self.transient_slots {
+            let taken = {
+                let mut guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_some() {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    self.transient_active.fetch_sub(1, Ordering::AcqRel);
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            drop(taken);
+        }
         for actor_shard in &self.actor_shards {
             actor_shard
                 .handles
@@ -401,6 +548,44 @@ impl Context {
         self.insert_with(|_| Ok(value))
     }
 
+    /// Fast 1-slot transient handle path for short-lived `Incoming` streams
+    /// (`accept_request -> read_request -> respond`). Avoids `ProtocolShard` write lock,
+    /// `ActorShard` mutex, and `parent_children` mutex when the actor holds 1 stream at a time;
+    /// falls back seamlessly to `insert()` when multiplexing or scoped.
+    fn insert_transient<T: Any + Send + Sync>(&mut self, value: T) -> Result<Value, String> {
+        if let (Some(owner), Some(parent_id)) = (&self.owner, self.parent) {
+            if owner.actor_id != 0 && owner.scope.is_none() {
+                let slot_idx = ProtocolTable::transient_slot_for_actor(owner.actor_id);
+                let mut guard = self.table.transient_slots[slot_idx]
+                    .entry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    let slot = match self.slots.acquire() {
+                        Ok(s) => s,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    let id = self.table.alloc_transient_id(slot_idx);
+                    *guard = Some(TransientEntry {
+                        id,
+                        _slot: slot,
+                        module: self.module,
+                        actor_id: owner.actor_id,
+                        parent_id,
+                        proto_shard: self.proto_shard,
+                        payload: Arc::new(value),
+                    });
+                    drop(guard);
+                    self.table.count.fetch_add(1, Ordering::Relaxed);
+                    self.table.transient_active.fetch_add(1, Ordering::AcqRel);
+                    self.created.push(id);
+                    return Ok(Value::U64(id));
+                }
+            }
+        }
+        self.insert(value)
+    }
+
     fn insert_with<T: Any + Send + Sync, F: FnOnce(u64) -> Result<T, String>>(
         &mut self,
         build: F,
@@ -478,6 +663,20 @@ impl Context {
     }
 
     fn get<T: Any + Send + Sync>(&self, id: u64) -> Result<Arc<T>, String> {
+        if ProtocolTable::is_transient_id(id) {
+            let slot = &self.table.transient_slots[ProtocolTable::transient_slot_for_id(id)];
+            let guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+            let caller_id = self.owner.as_ref().map(|o| o.actor_id);
+            return guard
+                .as_ref()
+                .filter(|entry| {
+                    entry.id == id
+                        && entry.module == self.module
+                        && (!self.owner_only || caller_id == Some(entry.actor_id))
+                })
+                .and_then(|entry| entry.payload.clone().downcast::<T>().ok())
+                .ok_or_else(|| "unknown protocol handle or incorrect handle kind".into());
+        }
         self.table
             .shard(id)
             .entries
@@ -490,6 +689,24 @@ impl Context {
     }
 
     fn close(&self, id: u64) -> Result<bool, String> {
+        if ProtocolTable::is_transient_id(id) {
+            let slot = &self.table.transient_slots[ProtocolTable::transient_slot_for_id(id)];
+            let caller_id = self.owner.as_ref().map(|o| o.actor_id);
+            let taken = {
+                let mut guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = guard.as_ref().filter(|e| e.id == id && e.module == self.module) else {
+                    return Ok(false);
+                };
+                if caller_id != Some(entry.actor_id) {
+                    return Err("only the controlling Actor can close this protocol handle".into());
+                }
+                self.table.count.fetch_sub(1, Ordering::Relaxed);
+                self.table.transient_active.fetch_sub(1, Ordering::AcqRel);
+                guard.take()
+            };
+            drop(taken);
+            return Ok(true);
+        }
         let removed = {
             let mut map = self
                 .table
@@ -609,6 +826,165 @@ impl Drop for ActiveOpGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Lightweight direct-wait completion slot for HTTP/2 and HTTP/3 parked ops.
+/// Bypasses `WaitRegistry::register`, `Arc<WakeActor>`, `Box<Slot>`, `Box<AwaitRequest>`,
+/// `Budget::reserve`, `Effect`, and `Job`.
+pub(crate) struct DirectProtoSlot {
+    actor: std::sync::Weak<ScheduledActor>,
+    token: u64,
+    cancelled: AtomicBool,
+    deadline: Option<Instant>,
+    deadline_is_fault: bool,
+    result: std::sync::Mutex<Option<Result<Value, String>>>,
+}
+
+impl DirectProtoSlot {
+    pub(super) fn new(
+        actor: std::sync::Weak<ScheduledActor>,
+        token: u64,
+        deadline: Option<Instant>,
+        deadline_is_fault: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            actor,
+            token,
+            cancelled: AtomicBool::new(false),
+            deadline,
+            deadline_is_fault,
+            result: std::sync::Mutex::new(None),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn take_result(&self) -> Option<Result<Value, String>> {
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    #[inline]
+    pub(super) fn is_live(&self, shared: &Shared, now: Instant) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && !shared.closed.load(Ordering::Acquire)
+            && self.actor.strong_count() > 0
+            && !self.deadline.is_some_and(|d| now >= d)
+    }
+
+    pub(super) fn finish(&self, result: Result<Value, String>, mut cx: Option<Context>) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            drop(cx);
+            return;
+        }
+        if result.is_ok() {
+            if let Some(c) = cx.as_mut() {
+                c.publish();
+            }
+        }
+        drop(cx);
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        if let Some(actor) = self.actor.upgrade() {
+            actor.complete_direct_protocol(self.token, false);
+        }
+        notify_current_inline_tokio();
+    }
+
+    pub(super) fn finish_expired(&self, cx: Option<Context>) {
+        drop(cx);
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.deadline_is_fault {
+            if let Some(actor) = self.actor.upgrade() {
+                actor.complete_direct_protocol(self.token, true);
+            }
+        } else {
+            *self.result.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Err("protocol operation cancelled or timed out".into()));
+            if let Some(actor) = self.actor.upgrade() {
+                actor.complete_direct_protocol(self.token, false);
+            }
+        }
+        notify_current_inline_tokio();
+    }
+}
+
+pub(super) enum ProtoWaiter {
+    Job {
+        hub: Arc<ProtocolHub>,
+        shared: Arc<Shared>,
+        job: Job,
+        _active: ActiveOpGuard,
+    },
+    Direct {
+        slot: Arc<DirectProtoSlot>,
+        shared: Arc<Shared>,
+        _active: ActiveOpGuard,
+    },
+}
+
+impl ProtoWaiter {
+    #[inline]
+    pub(super) fn is_live(&self, now: Instant) -> bool {
+        match self {
+            Self::Job { shared, job, .. } => {
+                live(shared, &job.effect) && (job.unbounded_accept || now < job.deadline)
+            }
+            Self::Direct { slot, shared, .. } => slot.is_live(shared, now),
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish(self, result: Result<Value, String>, cx: Option<Context>) {
+        match self {
+            Self::Job { hub, job, .. } => hub.finish_job(job, result, cx),
+            Self::Direct { slot, .. } => slot.finish(result, cx),
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_expired(self, cx: Option<Context>) {
+        match self {
+            Self::Job { hub, job, .. } => {
+                drop(cx);
+                hub.finish_job(
+                    job,
+                    Err("protocol operation cancelled or timed out".into()),
+                    None,
+                );
+            }
+            Self::Direct { slot, .. } => slot.finish_expired(cx),
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_closed(self, msg: &'static str, cx: Option<Context>) {
+        match self {
+            Self::Job { hub, job, .. } => {
+                drop(cx);
+                hub.finish_job(job, Err(msg.into()), None);
+            }
+            Self::Direct { slot, .. } => {
+                drop(cx);
+                slot.finish(Err(msg.into()), None);
+            }
+        }
+    }
+}
+
+pub(super) enum ParkOutcome {
+    Parked,
+    Immediate(Result<Value, String>),
+}
+
+pub(crate) enum ProtocolInlineOutcome {
+    Ready(Result<Value, Fault>),
+    Parked(Arc<DirectProtoSlot>),
+    Fallback,
 }
 
 pub(super) struct ProtocolHub {
@@ -1129,8 +1505,8 @@ impl ProtocolHub {
         }
     }
 
-    /// Quick pre-check before `admission_parts` so ops that always suspend
-    /// (`http2`/`http3` `request`/`connect`/`listen`/`accept`) skip duplicate validation.
+    /// Quick pre-check before `admission_parts` so ops that always use the full
+    /// Tokio spawn path (`http2`/`http3` `connect`/`listen`/`accept`) skip duplicate validation.
     #[inline]
     pub(super) fn is_sync_inline_candidate(callee: &str) -> bool {
         let Some((module, op)) = callee.strip_prefix("std::").and_then(|s| s.split_once("::")) else {
@@ -1141,7 +1517,7 @@ impl ProtocolHub {
         }
         !matches!(
             (module, op),
-            ("http2" | "http3", "request" | "connect" | "listen" | "accept")
+            ("http2" | "http3", "connect" | "listen" | "accept")
         )
     }
 
@@ -1154,34 +1530,50 @@ impl ProtocolHub {
         }
     }
 
-    /// Zero-suspend synchronous fast path called directly from a Cel worker
-    /// before allocating a `WaitRegistry` ticket or spawning on Tokio.
-    pub(super) fn try_run_inline(
-        &self,
+    /// Zero-suspend synchronous fast path AND direct-park fast path for HTTP/2 & HTTP/3
+    /// called directly from a Cel worker before allocating a `WaitRegistry` ticket,
+    /// `Arc<WakeActor>`, `Box<Slot>`, `Box<AwaitRequest>`, `Effect`, or `Job`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_run_inline_or_park(
+        self: &Arc<Self>,
         callee: &str,
         args: &[Value],
         owner: SocketOwner,
         max_bytes: usize,
-    ) -> Option<Result<Value, String>> {
-        let (module, op) = callee.strip_prefix("std::")?.split_once("::")?;
+        shared: &Arc<Shared>,
+        actor: &Arc<ScheduledActor>,
+        deadline: Option<Instant>,
+        deadline_is_fault: bool,
+        can_direct_park: bool,
+        arm_direct: impl FnOnce() -> u64,
+    ) -> ProtocolInlineOutcome {
+        let Some((module, op)) = callee.strip_prefix("std::").and_then(|s| s.split_once("::")) else {
+            return ProtocolInlineOutcome::Fallback;
+        };
         let module = match module {
             "ws" => "ws",
             "udp" => "udp",
             "port" => "port",
             "http2" => "http2",
             "http3" => "http3",
-            _ => return None,
+            _ => return ProtocolInlineOutcome::Fallback,
         };
         if matches!(
             (module, op),
-            ("http2" | "http3", "request" | "connect" | "listen" | "accept")
+            ("http2" | "http3", "connect" | "listen" | "accept")
         ) {
-            return None;
+            return ProtocolInlineOutcome::Fallback;
         }
+        let owner_scoped = owner.scope.is_some();
         let owner_only = matches!(
             (module, op),
             ("ws", "recv" | "send") | (_, "read_request" | "respond")
         );
+        let shard_key = if matches!(module, "http2" | "http3") {
+            self.resolve_shard_key(args, false)
+        } else {
+            0
+        };
         let mut cx = Context {
             table: self.table.clone(),
             module,
@@ -1200,9 +1592,11 @@ impl ProtocolHub {
             bytes: max_bytes,
             created: vec![],
             owner_only,
-            proto_shard: 0,
+            proto_shard: shard_key,
         };
-        let result = if op == "close" {
+
+        // 1. Synchronous O(1) inline fast paths (zero suspend).
+        let sync_result = if op == "close" {
             Some(match args {
                 [Value::U64(id)] => cx.close(*id).map(Value::Bool),
                 _ => Err("close requires a handle".into()),
@@ -1210,10 +1604,24 @@ impl ProtocolHub {
         } else if cfg!(target_os = "linux") && module == "udp" {
             udp::try_run_sync(&mut cx, op, args)
         } else if module == "http2" && matches!(op, "accept_request" | "read_request" | "respond") {
-            http2::try_run_sync(&mut cx, op, args)
+            let out = http2::try_run_sync(&mut cx, op, args);
+            if out.is_some() && op == "respond" {
+                if let Ok((_, shard_idx)) = self.protocol_runtime(shard_key) {
+                    self.notify_tokio_shard(shard_idx);
+                }
+            }
+            out
+        } else if matches!((module, op), ("http2" | "http3", "request")) {
+            None
         } else {
-            let shard_key = self.resolve_shard_key(args, false);
-            let Ok((runtime, shard_idx)) = self.protocol_runtime(shard_key) else { return None; };
+            let sk = if matches!(module, "http2" | "http3") {
+                shard_key
+            } else {
+                self.resolve_shard_key(args, false)
+            };
+            let Ok((runtime, shard_idx)) = self.protocol_runtime(sk) else {
+                return ProtocolInlineOutcome::Fallback;
+            };
             cx.set_proto_shard(shard_idx);
             let _guard = runtime.enter();
             let out = match module {
@@ -1227,11 +1635,78 @@ impl ProtocolHub {
                 self.notify_tokio_shard(shard_idx);
             }
             out
-        }?;
-        if result.is_ok() {
-            cx.publish();
+        };
+
+        if let Some(res) = sync_result {
+            if res.is_ok() {
+                cx.publish();
+            }
+            let val = match res {
+                Ok(v) => Value::Ok(Box::new(v)),
+                Err(msg) => Value::Err(Box::new(Value::Text(msg))),
+            };
+            return ProtocolInlineOutcome::Ready(Ok(val));
         }
-        Some(result)
+
+        // 2. Direct protocol wait slot for HTTP/2 and HTTP/3 parked ops.
+        let direct_parkable = can_direct_park
+            && !owner_scoped
+            && !self.shutting_down.load(Ordering::Acquire)
+            && deadline.is_none_or(|d| d >= Instant::now() + Duration::from_millis(60))
+            && matches!(
+                (module, op),
+                ("http2", "accept_request" | "request" | "read_request")
+                    | ("http3", "accept_request" | "request")
+            );
+        if !direct_parkable {
+            return ProtocolInlineOutcome::Fallback;
+        }
+        let Ok((runtime, shard_idx)) = self.protocol_runtime(shard_key) else {
+            return ProtocolInlineOutcome::Fallback;
+        };
+        cx.set_proto_shard(shard_idx);
+        let token = arm_direct();
+        let slot = DirectProtoSlot::new(Arc::downgrade(actor), token, deadline, deadline_is_fault);
+        let active = self.enter_active_op(runtime);
+        let waiter = ProtoWaiter::Direct {
+            slot: Arc::clone(&slot),
+            shared: Arc::clone(shared),
+            _active: active,
+        };
+        let parked = match (module, op) {
+            ("http2", "accept_request") => http2::try_park_accept_waiter(cx, args, waiter),
+            ("http2", "read_request") => {
+                let _guard = runtime.enter();
+                http2::try_park_read_request_waiter(cx, args, waiter)
+            }
+            ("http2", "request") => {
+                let _guard = runtime.enter();
+                http2::try_park_request_waiter_ref(cx, args, waiter)
+            }
+            ("http3", "accept_request") => http3::try_park_accept_waiter(cx, args, waiter),
+            ("http3", "request") => {
+                let _guard = runtime.enter();
+                http3::try_park_request_waiter_ref(cx, args, waiter)
+            }
+            _ => Err(()),
+        };
+        match parked {
+            Ok(ParkOutcome::Parked) => {
+                self.notify_tokio_shard(shard_idx);
+                ProtocolInlineOutcome::Parked(slot)
+            }
+            Ok(ParkOutcome::Immediate(res)) => {
+                let val = match res {
+                    Ok(v) => Value::Ok(Box::new(v)),
+                    Err(msg) => Value::Err(Box::new(Value::Text(msg))),
+                };
+                ProtocolInlineOutcome::Ready(Ok(val))
+            }
+            Err(()) => {
+                slot.cancel();
+                ProtocolInlineOutcome::Fallback
+            }
+        }
     }
 
     pub(super) fn submit(self: &Arc<Self>, mut job: Job) {

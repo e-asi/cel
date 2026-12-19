@@ -166,11 +166,8 @@ impl Drop for Driver {
 }
 
 struct ClientInFlight {
-    hub: Arc<super::ProtocolHub>,
-    shared: Arc<super::Shared>,
-    job: super::Job,
+    waiter: super::ProtoWaiter,
     cx: Context,
-    _active: super::ActiveOpGuard,
     fut: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
 }
 
@@ -264,7 +261,7 @@ async fn connect(
                     match in_flight[i].fut.as_mut().poll(tcx) {
                         Poll::Ready(res) => {
                             let req = in_flight.swap_remove(i);
-                            req.hub.finish_job(req.job, res, Some(req.cx));
+                            req.waiter.finish(res, Some(req.cx));
                         }
                         Poll::Pending => {
                             i += 1;
@@ -280,16 +277,9 @@ async fn connect(
                             let now = std::time::Instant::now();
                             let mut j = 0;
                             while j < in_flight.len() {
-                                if !super::live(&in_flight[j].shared, &in_flight[j].job.effect)
-                                    || now >= in_flight[j].job.deadline
-                                {
+                                if !in_flight[j].waiter.is_live(now) {
                                     let req = in_flight.swap_remove(j);
-                                    drop(req.cx);
-                                    req.hub.finish_job(
-                                        req.job,
-                                        Err("protocol operation cancelled or timed out".into()),
-                                        None,
-                                    );
+                                    req.waiter.finish_expired(Some(req.cx));
                                 } else {
                                     j += 1;
                                 }
@@ -326,9 +316,7 @@ async fn connect(
             all.append(&mut guard.pending);
         }
         for req in all {
-            drop(req.cx);
-            req.hub
-                .finish_job(req.job, Err("HTTP/3 session closed".into()), None);
+            req.waiter.finish_closed("HTTP/3 session closed", Some(req.cx));
         }
     });
     Ok(Client {
@@ -351,11 +339,8 @@ type PendingResolve = Pin<
 >;
 
 struct AcceptWaiter {
-    hub: Arc<super::ProtocolHub>,
-    shared: Arc<super::Shared>,
-    job: super::Job,
+    waiter: super::ProtoWaiter,
     cx: Context,
-    _active: super::ActiveOpGuard,
 }
 
 struct ServerInboxState {
@@ -383,9 +368,7 @@ fn deliver_incoming(inbox: &ServerInbox, item: Result<Incoming>) {
         let mut guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         while let Some(w) = guard.waiters.pop_front() {
-            if super::live(&w.shared, &w.job.effect)
-                && (w.job.unbounded_accept || now < w.job.deadline)
-            {
+            if w.waiter.is_live(now) {
                 chosen = Some(w);
                 break;
             }
@@ -399,20 +382,15 @@ fn deliver_incoming(inbox: &ServerInbox, item: Result<Incoming>) {
         }
     }
     for waiter in expired {
-        drop(waiter.cx);
-        waiter.hub.finish_job(
-            waiter.job,
-            Err("protocol operation cancelled or timed out".into()),
-            None,
-        );
+        waiter.waiter.finish_expired(Some(waiter.cx));
     }
     if let Some(mut waiter) = chosen {
         let it = item_slot.take().unwrap();
         let res = match it {
-            Ok(incoming) => waiter.cx.insert(incoming),
+            Ok(incoming) => waiter.cx.insert_transient(incoming),
             Err(e) => Err(e),
         };
-        waiter.hub.finish_job(waiter.job, res, Some(waiter.cx));
+        waiter.waiter.finish(res, Some(waiter.cx));
     } else if queued {
         inbox.notify.notify_one();
     }
@@ -557,9 +535,7 @@ async fn accept(
                             let mut dead = Vec::new();
                             let mut keep = VecDeque::with_capacity(guard.waiters.len());
                             while let Some(w) = guard.waiters.pop_front() {
-                                if super::live(&w.shared, &w.job.effect)
-                                    && (w.job.unbounded_accept || now < w.job.deadline)
-                                {
+                                if w.waiter.is_live(now) {
                                     keep.push_back(w);
                                 } else {
                                     dead.push(w);
@@ -570,12 +546,7 @@ async fn accept(
                         }
                     };
                     for waiter in expired {
-                        drop(waiter.cx);
-                        waiter.hub.finish_job(
-                            waiter.job,
-                            Err("protocol operation cancelled or timed out".into()),
-                            None,
-                        );
+                        waiter.waiter.finish_expired(Some(waiter.cx));
                     }
                 }
             }
@@ -587,10 +558,9 @@ async fn accept(
         };
         inbox_drv.notify.notify_waiters();
         for waiter in remaining {
-            drop(waiter.cx);
             waiter
-                .hub
-                .finish_job(waiter.job, Err("HTTP/3 session closed".into()), None);
+                .waiter
+                .finish_closed("HTTP/3 session closed", Some(waiter.cx));
         }
     });
     Ok(Server {
@@ -679,6 +649,39 @@ async fn next_request(server: &Server) -> Result<Incoming> {
     }
 }
 
+pub(super) fn try_park_accept_waiter(
+    mut cx: Context,
+    args: &[Value],
+    waiter: super::ProtoWaiter,
+) -> std::result::Result<super::ParkOutcome, ()> {
+    let [Value::U64(id)] = args else {
+        return Err(());
+    };
+    let Ok(server) = cx.get::<Server>(*id) else {
+        return Err(());
+    };
+    let mut guard = server.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = guard.queue.pop_front() {
+        drop(guard);
+        let res = match item {
+            Ok(incoming) => cx.insert_transient(incoming),
+            Err(e) => Err(e),
+        };
+        if res.is_ok() {
+            cx.publish();
+        }
+        return Ok(super::ParkOutcome::Immediate(res));
+    }
+    if guard.closed {
+        drop(guard);
+        return Ok(super::ParkOutcome::Immediate(Err(
+            "HTTP/3 session closed".into(),
+        )));
+    }
+    guard.waiters.push_back(AcceptWaiter { waiter, cx });
+    Ok(super::ParkOutcome::Parked)
+}
+
 pub(super) fn try_park_accept(
     mut cx: Context,
     args: &[Value],
@@ -702,7 +705,7 @@ pub(super) fn try_park_accept(
     if let Some(item) = guard.queue.pop_front() {
         drop(guard);
         let res = match item {
-            Ok(incoming) => cx.insert(incoming),
+            Ok(incoming) => cx.insert_transient(incoming),
             Err(e) => Err(e),
         };
         hub.finish_job(job, res, Some(cx));
@@ -714,13 +717,74 @@ pub(super) fn try_park_accept(
         return Ok(());
     }
     guard.waiters.push_back(AcceptWaiter {
-        hub,
-        shared,
-        job,
+        waiter: super::ProtoWaiter::Job {
+            hub,
+            shared,
+            job,
+            _active: active,
+        },
         cx,
-        _active: active,
     });
     Ok(())
+}
+
+pub(super) fn try_park_request_waiter_ref(
+    cx: Context,
+    args: &[Value],
+    waiter: super::ProtoWaiter,
+) -> std::result::Result<super::ParkOutcome, ()> {
+    let [Value::U64(id), Value::Text(method), Value::Text(uri), fields, Value::Bytes(body)] = args
+    else {
+        return Err(());
+    };
+    let Ok(client) = cx.get::<Client>(*id) else {
+        return Err(());
+    };
+    let limit = cx.limit();
+    let prep = (|| -> Result<(Request<()>, Bytes)> {
+        let uri: Uri = uri.parse().map_err(error)?;
+        if uri.scheme_str() != Some("https") || uri.authority().is_none() {
+            return Err("HTTP/3 requires an absolute https URI".into());
+        }
+        let mut head = Request::builder()
+            .method(method.as_str())
+            .uri(uri)
+            .body(())
+            .map_err(error)?;
+        *head.headers_mut() = http_fields::headers(fields.clone())?;
+        if body.len() > limit {
+            return Err("HTTP/3 body exceeds byte limit".into());
+        }
+        http_fields::check_body(head.headers(), body.len(), None)?;
+        let payload = if body.is_empty() {
+            Bytes::new()
+        } else {
+            Bytes::from_owner(body.clone())
+        };
+        Ok((head, payload))
+    })();
+    let (head, body_bytes) = match prep {
+        Ok(v) => v,
+        Err(e) => return Ok(super::ParkOutcome::Immediate(Err(e))),
+    };
+    let mut fut: Pin<Box<dyn Future<Output = Result<Value>> + Send>> =
+        Box::pin(exchange_owned(client.sender.clone(), head, body_bytes, limit));
+    let waker = Waker::noop();
+    let mut tcx = TaskContext::from_waker(waker);
+    if let Poll::Ready(res) = fut.as_mut().poll(&mut tcx) {
+        return Ok(super::ParkOutcome::Immediate(res));
+    }
+    let mut guard = client.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        drop(guard);
+        return Ok(super::ParkOutcome::Immediate(Err(
+            "HTTP/3 session closed".into(),
+        )));
+    }
+    guard.pending.push(ClientInFlight { waiter, cx, fut });
+    drop(guard);
+    client.inbox.notify.notify_one();
+    Ok(super::ParkOutcome::Parked)
 }
 
 pub(super) fn try_park_request(
@@ -790,11 +854,13 @@ pub(super) fn try_park_request(
         return Ok(());
     }
     guard.pending.push(ClientInFlight {
-        hub,
-        shared,
-        job,
+        waiter: super::ProtoWaiter::Job {
+            hub,
+            shared,
+            job,
+            _active: active,
+        },
         cx,
-        _active: active,
         fut,
     });
     drop(guard);
@@ -1051,7 +1117,7 @@ pub(super) fn try_run_sync(
                 Err(e) => return Some(Err(e)),
             };
             match try_next_request_sync(&server)? {
-                Ok(incoming) => Some(cx.insert(incoming)),
+                Ok(incoming) => Some(cx.insert_transient(incoming)),
                 Err(e) => Some(Err(e)),
             }
         }
@@ -1141,7 +1207,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, argv: Vec<Value>) -> Result<
                 return Err(invalid.into());
             };
             let server = cx.get::<Server>(id)?;
-            cx.insert(next_request(&server).await?)
+            cx.insert_transient(next_request(&server).await?)
         }
         "request" => {
             let [Value::U64(id), Value::Text(method), Value::Text(uri), fields, Value::Bytes(body)] =
