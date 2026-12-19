@@ -311,11 +311,13 @@ struct DirectLifecycleRoutes{
  spawns:HashMap<String,DirectSpawnEntry>,
  stops:HashMap<String,u128>,
  self_refs:HashMap<String,u128>,
+ controlling_processes:HashMap<String,u128>,
 }
 fn build_direct_lifecycle(catalog:&Catalog,epoch:u64,mailbox:usize)->DirectLifecycleRoutes{
  let mut spawns=HashMap::new();
  let mut stops=HashMap::new();
  let mut self_refs=HashMap::new();
+ let mut controlling_processes=HashMap::new();
  for (name,resolved) in &catalog.operations{
   let Some(plan)=catalog.plans.get(&resolved.operation.actor) else{continue;};
   match resolved.operation.kind{
@@ -332,10 +334,13 @@ fn build_direct_lifecycle(catalog:&Catalog,epoch:u64,mailbox:usize)->DirectLifec
    Kind::SelfRef=>{
     self_refs.insert(name.clone(),plan.contract().actor_type_id);
    }
+   Kind::ControllingProcess=>{
+    controlling_processes.insert(name.clone(),plan.contract().actor_type_id);
+   }
    _=>{}
   }
  }
- DirectLifecycleRoutes{epoch,mailbox,spawns,stops,self_refs}
+ DirectLifecycleRoutes{epoch,mailbox,spawns,stops,self_refs,controlling_processes}
 }
 struct Shared{sender:Mutex<Option<Sender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
  business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,mailbox:usize,catalog_epoch:AtomicU64,direct_sends:ArcSwap<HashMap<String,(u128,u32)>>,direct_refs:ArcSwap<DirectRefRoutes>,direct_lifecycle:ArcSwap<DirectLifecycleRoutes>}
@@ -423,6 +428,9 @@ impl Handle{
  }
  pub(crate) fn resolve_direct_self_ref(&self,callee:&str)->Option<u128>{
   self.shared.direct_lifecycle.load().self_refs.get(callee).copied()
+ }
+ pub(crate) fn resolve_direct_controlling_process(&self,callee:&str)->Option<u128>{
+  self.shared.direct_lifecycle.load().controlling_processes.get(callee).copied()
  }
  pub(crate) fn resolve_direct_request(&self,callee:&str)->Option<(u128,u32)>{
   let routes=self.shared.direct_refs.load();

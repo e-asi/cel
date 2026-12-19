@@ -1643,6 +1643,12 @@ impl ScheduledActor{
   let mut state=lock(&self.state);
   Self::push_owned_direct_socket_in(&mut state,handle);
  }
+ pub(crate) fn try_add_owned_direct_socket(&self,handle:u64)->bool{
+  let Ok(mut state)=self.state.try_lock() else{return false;};
+  if state.closed{return false;}
+  Self::push_owned_direct_socket_in(&mut state,handle);
+  true
+ }
  pub(crate) fn remove_owned_direct_socket(&self,handle:u64){
   let mut state=lock(&self.state);
   Self::remove_owned_direct_socket_in(&mut state,handle);
@@ -2085,6 +2091,36 @@ impl ScheduledActor{
       if owner.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
       if self.actor_type!=target_type||state.closed{return Err(invalid("stale ActorRef or Actor type mismatch"));}
       return state.core.resume(request.ticket,Some(Value::Record(vec![Value::U64(owner.domain()),Value::U64(self.id)]))).map_err(|e|crate::async_actor::fault(&e));
+     }
+    }
+    if let Some(target_type)=local_handle.resolve_direct_controlling_process(&request.callee){
+     if let [Value::Record(reference),Value::U64(socket)]=request.arguments.as_slice(){
+      if let [Value::U64(domain),Value::U64(slot)]=reference.as_slice(){
+       let owner=self.owner.upgrade().ok_or(Fault::Cancelled)?;
+       if *domain!=owner.domain(){return Err(invalid("ActorRef belongs to a different runtime"));}
+       if owner.closed_atomic.load(Ordering::Acquire){return Err(Fault::Cancelled);}
+       let target=match owner.remote_link_actor(*slot){
+        Ok(target) if target.actor_type==target_type=>target,
+        _=>return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text("socket target Actor is closed or has a different type".into()))))).map_err(|e|crate::async_actor::fault(&e)),
+       };
+       if let Some(io)=owner.io_handle(){
+        target.mark_used_io();
+        let options=state.core.current_options().unwrap_or_else(||self.env.defaults.as_ref().clone());
+        if let Some(res)=io.try_direct_transfer_inline(*socket,self.id,&target,Some(options)){
+         if res.is_ok()&&target.id()!=self.id{
+          Self::remove_owned_direct_socket_in(state,*socket);
+          if state.cached_direct_tcp.as_ref().is_some_and(|(h,_)|*h==*socket){
+           state.cached_direct_tcp=None;
+          }
+         }
+         let val=match res{
+          Ok(())=>Value::Ok(Box::new(Value::Bool(true))),
+          Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+         };
+         return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+        }
+       }
+      }
      }
     }
    }

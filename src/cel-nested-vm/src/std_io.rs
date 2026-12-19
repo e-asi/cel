@@ -699,6 +699,10 @@ impl Handle{
   direct.fence();
   caller.remove_owned_direct_socket(handle);
   target.add_owned_direct_socket(handle);
+  self.update_scoped_direct_owner(handle,target,options);
+  Some(Ok(()))
+ }
+ fn update_scoped_direct_owner(&self,handle:u64,target:&Arc<ScheduledActor>,options:Option<crate::owned_async::Options>){
   let shard=&self.shared.shards[shard_for_handle(&self.shared,handle)];
   let new_scoped=options.and_then(|o|{
    let ow=SocketOwner::for_options(Some(o),target);
@@ -714,6 +718,35 @@ impl Handle{
     if scoped.is_empty(){shard.has_scoped_direct.store(false,Ordering::Release);}
    }
   }
+ }
+ /// Lock-free in-worker transfer when `caller` already holds its own `State` mutex.
+ /// Uses `try_add_owned_direct_socket` on `target` to avoid any ABBA lock-order cycle;
+ /// returns `None` to fall back to the `local_actor` thread if `target` is contended or
+ /// the socket is materialized / non-idle.
+ pub(crate) fn try_direct_transfer_inline(
+  &self,
+  handle:u64,
+  caller_id:u64,
+  target:&Arc<ScheduledActor>,
+  options:Option<crate::owned_async::Options>,
+ )->Option<Result<(),String>>{
+  let direct=self.shared.direct_sockets.get(handle)?;
+  if direct.is_materialized(){return None;}
+  if direct.owner_actor_id()!=caller_id{
+   return Some(Err("only the current socket controller may transfer ownership".into()));
+  }
+  if target.is_closed(){
+   return Some(Err("socket target Actor is closed".into()));
+  }
+  if !direct.is_idle_for_transfer(){
+   return None;
+  }
+  if target.id()!=caller_id&&!target.try_add_owned_direct_socket(handle){
+   return None;
+  }
+  direct.set_owner(target.id());
+  direct.fence();
+  self.update_scoped_direct_owner(handle,target,options);
   Some(Ok(()))
  }
  pub(crate) fn max_bytes(&self)->usize{
