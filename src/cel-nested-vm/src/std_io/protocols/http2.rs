@@ -14,7 +14,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_STREAMS: u32 = 4096;
 const HEAD_LIMIT: u32 = 256 * 1024;
-const MAX_FRAME_SIZE: u32 = 64 * 1024;
+const MAX_FRAME_SIZE: u32 = 256 * 1024;
 const INITIAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 const INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 const SEND_BUFFER: usize = 2 * 1024 * 1024;
@@ -182,11 +182,15 @@ impl Listener {
                         let mut read_progressed = false;
                         let mut i = 0;
                         while i < in_flight_reads.len() {
-                            if let Some(res) = in_flight_reads[i].poll_progress(tcx) {
+                            let mut released = false;
+                            if let Some(res) = in_flight_reads[i].poll_progress(tcx, &mut released) {
                                 let req = in_flight_reads.swap_remove(i);
                                 req.hub.finish_job(req.job, res, Some(req.cx));
                                 read_progressed = true;
                             } else {
+                                if released {
+                                    read_progressed = true;
+                                }
                                 i += 1;
                             }
                         }
@@ -580,7 +584,7 @@ struct ServerReadInFlight {
     phase: ServerReadPhase,
 }
 impl ServerReadInFlight {
-    fn poll_progress(&mut self, tcx: &mut std::task::Context<'_>) -> Option<Result<Value, String>> {
+    fn poll_progress(&mut self, tcx: &mut std::task::Context<'_>, released: &mut bool) -> Option<Result<Value, String>> {
         loop {
             match &mut self.phase {
                 ServerReadPhase::Body {
@@ -640,6 +644,7 @@ impl ServerReadInFlight {
                                 self.phase = ServerReadPhase::Done;
                                 return Some(Err(error(e)));
                             }
+                            *released = true;
                         }
                         Poll::Ready(Some(Err(e))) => {
                             self.phase = ServerReadPhase::Done;
@@ -1273,7 +1278,11 @@ pub(super) fn try_park_read_request(
     };
     let waker = std::task::Waker::noop();
     let mut tcx = std::task::Context::from_waker(waker);
-    if let Some(res) = in_flight.poll_progress(&mut tcx) {
+    let mut released = false;
+    if let Some(res) = in_flight.poll_progress(&mut tcx, &mut released) {
+        if released {
+            incoming.inbox.driver_notify.notify_one();
+        }
         in_flight.hub.finish_job(in_flight.job, res, Some(in_flight.cx));
         return Ok(());
     }
@@ -1339,11 +1348,23 @@ pub(super) fn try_start_request(cx: &Context, args: Vec<Value>) -> StartRequestO
     else {
         return StartRequestOutcome::Finished(Err("invalid HTTP/2 request arguments".into()));
     };
-    let client_id = *id;
-    let client = match cx.get::<Client>(client_id) {
+    let client = match cx.get::<Client>(*id) {
         Ok(c) => c,
         Err(e) => return StartRequestOutcome::Finished(Err(e)),
     };
+    try_start_request_with_client(cx, &client, args)
+}
+
+fn try_start_request_with_client(
+    cx: &Context,
+    client: &Client,
+    args: Vec<Value>,
+) -> StartRequestOutcome {
+    let [Value::U64(id), Value::Text(_), Value::Text(_), _, Value::Bytes(_)] = args.as_slice()
+    else {
+        return StartRequestOutcome::Finished(Err("invalid HTTP/2 request arguments".into()));
+    };
+    let client_id = *id;
     let mut sender = client.sender.clone();
     let waker = std::task::Waker::noop();
     let mut tcx = std::task::Context::from_waker(waker);
@@ -1445,7 +1466,7 @@ pub(super) fn try_park_request(
             return Ok(());
         }
     };
-    match try_start_request(&cx, args) {
+    match try_start_request_with_client(&cx, &client, args) {
         StartRequestOutcome::Started(started) => {
             let mut guard = client.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {

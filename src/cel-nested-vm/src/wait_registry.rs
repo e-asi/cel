@@ -43,7 +43,15 @@ pub enum WaitEvent{Io(IoResult),Rpc(Vec<u8>),LocalReply(LocalReply),Packet4(Pack
 pub enum LocalReply{Unit,I64(i64),U64(u64),Bool(bool)}
 /// Local socket completions keep the allocations filled by the reactor.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum Packet4Reply{Frames(Option<Vec<Vec<u8>>>),Written(u64),Bytes(Vec<u8>)}
+pub enum Packet4Reply{
+ Frames(Option<Vec<Vec<u8>>>),
+ Written(u64),
+ Bytes(Vec<u8>),
+ SharedBytes(celc_mir::sum_layout::SharedBytes),
+ ByteVec(Vec<celc_mir::sum_layout::SharedBytes>),
+ Bool(bool),
+ Text(String),
+}
 impl Packet4Reply{
  fn retained_bytes(&self)->usize{
   match self{
@@ -52,6 +60,12 @@ impl Packet4Reply{
     |bytes,frame|bytes.saturating_add(frame.capacity()),
    ),
    Self::Bytes(bytes)=>std::mem::size_of::<Self>().saturating_add(bytes.capacity()),
+   Self::SharedBytes(bytes)=>std::mem::size_of::<Self>().saturating_add(bytes.len()),
+   Self::ByteVec(items)=>items.iter().fold(
+    std::mem::size_of::<Self>()+items.capacity()*std::mem::size_of::<celc_mir::sum_layout::SharedBytes>(),
+    |bytes,item|bytes.saturating_add(item.len()),
+   ),
+   Self::Text(text)=>std::mem::size_of::<Self>().saturating_add(text.capacity()),
    _=>std::mem::size_of::<Self>(),
   }
  }

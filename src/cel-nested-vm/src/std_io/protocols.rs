@@ -900,6 +900,12 @@ impl ProtocolHub {
             "http3" => "http3",
             _ => return None,
         };
+        if matches!(
+            (module, op),
+            ("http2" | "http3", "request" | "connect" | "listen" | "accept")
+        ) {
+            return None;
+        }
         let owner_only = matches!(
             (module, op),
             ("ws", "recv" | "send") | (_, "read_request" | "respond")
@@ -1017,7 +1023,12 @@ impl ProtocolHub {
             self.finish_job(job, result, Some(cx));
             return;
         }
-        let sync_result = {
+        let sync_result = if matches!(
+            (module, op.as_str()),
+            ("http2" | "http3", "request" | "connect" | "listen" | "accept")
+        ) {
+            None
+        } else {
             let _guard = shared_protocol_runtime(self.workers).ok().map(|rt| rt.enter());
             match module {
                 "udp" => udp::try_run_sync(&mut cx, &op, &args),

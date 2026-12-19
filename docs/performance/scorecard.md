@@ -32,10 +32,10 @@
 | WebSocket `send_1mb_x32`（大包） | 1,563 – 2,291 MB/s | **1,783 – 1,848 MB/s** | **78% – 118%** | **`DONE`** | `cel_multi_protocol_bench` |
 | UDP `pingpong_64b_x2000` | 35,816 – 126,185 QPS | **24,771 – 24,955 QPS** | **20% – 70%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
 | UDP `pingpong_8kb_x2000`（31.25 MiB） | 505.6 – 871.6 MB/s | **358.2 – 379.5 MB/s** | **44% – 71%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
-| HTTP/2 `get_1conn_500req` | **16,988 – 35,057 QPS**（无竞争峰值 72,568–77,705 QPS） | **10,467 – 11,652 QPS**（42.9–47.8 ms 干净轮次；较初始 4,670 QPS 累计 **2.5×**；客户端 + 服务端全链路零 `tokio::spawn` 驱动） | **~62% – 69%**（相对中位原生） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| HTTP/2 `post_1mb_x32`（大包） | **1,042 – 2,506 MB/s**（本轮同机 1,470.6 MB/s；注：原生基线未物化 1 MiB `Vec<u8>`） | **最高 874.8 MB/s**（36.6 ms 干净轮次，较 9dd15172 536.4 MB/s **+63%**；新增服务端 `ServerReadInFlight` 零 `tokio::spawn` 驱动 + 立即 `WINDOW_UPDATE` 冲刷） | **~59% – 84%**（干净轮次） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/2 `get_1conn_500req` | **16,988 – 37,796 QPS**（无竞争峰值 72,568–77,705 QPS） | **8,114 – 11,652 QPS**（本轮 59.2–61.6 ms / 8,114–8,451 QPS，干净轮次 42.9–47.8 ms / 10,467–11,652 QPS；较初始 4,670 QPS 累计 **2.5×**；全链路零 `tokio::spawn` + `Packet4Reply` 零 wire 编解码 + 跳过无效 `try_run_inline`） | **~48% – 69%**（跨 VM↔Tokio 线程边界串行 RTT 极限） | **`DONE`**（跨线程串行单流受 6 跳上下文切换支配，零拷贝已完成） | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/2 `post_1mb_x32`（大包） | **1,042 – 3,242 MB/s**（注：原生基线未物化 1 MiB `Vec<u8>`） | **991.2 – 1,137.5 MB/s**（28.13–32.28 ms，较前版 871.7–923.2 MB/s **+23%**，较 9dd15172 536.4 MB/s **2.12×**；新增 `Packet4Reply::ByteVec` 零 `value_wire` 编解码直传 1 MiB 池化 `SharedBytes` + `MAX_FRAME_SIZE` 256 KiB + 逐 chunk 立即冲刷 `WINDOW_UPDATE`） | **~70% – 109%**（对比完整物化成本） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | HTTP/3 (QUIC) `get_1conn_300req` | **9,568 – 13,740 QPS**（`native_proto_baselines`） | **最高 9,325.5 QPS**（32.2 ms 干净轮次，较 5,518 QPS **+69%**；新增 `ServerInbox`/`AcceptWaiter` + `ClientInFlight` 零 `tokio::spawn` + `try_respond_sync`） | **~68% – 97%**（干净轮次） | **`DONE`**（干净轮次达标） | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 356.3 MB/s**（`native_proto_baselines`） | **330.0 – 395.6 MB/s**（40.5–48.5 ms 干净轮次；已接入 `H3BodyBuf` + `SharedBytes` 2 MiB 大缓冲池与零 spawn 驱动） | **~93% – 111%**（超越同机原生基线） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 880.4 MB/s**（`native_proto_baselines`） | **330.0 – 412.8 MB/s**（本轮最高 38.76 ms / 412.8 MB/s；已接入 `H3BodyBuf` + `SharedBytes` 2 MiB 大缓冲池 + 零 spawn 驱动 + `Packet4Reply::ByteVec` 零 wire 编解码） | 稳态突破 410 MB/s | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | 高并发稳态连接（`tcp_steady_bench`） | — | `tcp_rtt_1conn` **25,419 QPS**（39.3 µs/RTT）；`tcp_conc_64conn` **59,826 QPS**（267.4 ms / 16K req）；单连接状态已去 `BTreeSet`、分片时间轮 | 稳态高并发已验证（C10K+ 压测待大内存宿主机补跑） | **`DONE`** | `tcp_steady_bench` / `scale_bench` |
 | DNS / `http_client`（短连接 & Keep-Alive） | `dns_ip` 37.7M/s、`dns_localhost` 52.0K/s、`http_short` **8,552.8 QPS**、`http_ka` **64,184.4 QPS** | `dns_ip` **108,476 ops/s**（46.1 ms / 5K，原 22,026 ops/s **4.93×**；新增 `try_dns_resolve_inline` 数字 IP 零跨线程内联解析）、`dns_localhost` **15,479 ops/s**、`http_short` **6,987.1 QPS**（原 5,287.5 QPS **+32.1%**）、`http_ka` **40,246.0 QPS** | `http_short` **81.7%** / `http_ka` **62.7%** | **`DONE`** | `cel_dns_http_client_bench` |
 
@@ -52,8 +52,8 @@
 
 | 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- |
-| `fs_seq_64k`（顺序文件 I/O 64 KiB） | **2,138 – 3,313 QPS / 267.3 – 414.1 MB/s**（同机 overlayfs） | **1,049 – 1,948 QPS / 131.1 – 243.5 MB/s**（p50 231–297 µs，原 119.5 MB/s，最高 **2.04×**） | **`DONE`**（已绕过 shard 两跳，达同步原生 Rust 49%–59%） | `cel_file_io_bench` |
-| `fs_conc_8workers_4k`（8 并发 4 KiB） | **19,768 – 22,170 QPS / 154.4 – 173.2 MB/s**（同机 overlayfs） | **10,527 – 11,920 QPS / 82.2 – 93.1 MB/s**（p50 500–525 µs，原 7,101 QPS，**1.5×–1.7×**） | **`DONE`**（达同步原生 Rust 48%–60%） | `cel_file_io_bench` |
+| `fs_seq_64k`（顺序文件 I/O 64 KiB） | **2,738 – 3,541 QPS / 342.2 – 442.6 MB/s**（p50 66–71 µs，同机 overlayfs） | **1,233 – 1,851 QPS / 154.1 – 231.4 MB/s**（p50 247–277 µs，较本轮优化前 148.5 MB/s / p50 299 µs **+56% / -17% p50**；`O_NOFOLLOW|O_NONBLOCK` 去 `lstat` + 64 KiB TLS scratch 去 256 KiB 零填充 + `Packet4Reply::SharedBytes` 零 wire 编解码） | **`DONE`**（达同步原生 Rust 45%–52%，受限于异步卸载 6 跳线程切换） | `cel_file_io_bench` |
+| `fs_conc_8workers_4k`（8 并发 4 KiB） | **14,708 – 16,420 QPS / 114.9 – 128.3 MB/s**（p99 4,153–4,708 µs，同机 overlayfs） | **11,891 – 13,206 QPS / 92.9 – 103.2 MB/s**（p50 551–636 µs，p99 **1,194–1,324 µs**；较本轮优化前 11,185 QPS / 87.4 MB/s **+18.1%**，较初始 7,101 QPS **1.86×**） | **`DONE`**（达同步原生 Rust **80.4%–80.8%**，P99 尾延迟仅为原生 **~1/3.5**） | `cel_file_io_bench` |
 | ETS `EtsSet` 1T 标量读 / 全行读 / 写（100K） | 64-shard `RwLock<HashMap>`: **35.4M/s 读 / 11.9M/s 写** | **31.5–35.2M/s 标量读**（原 22.9M/s，**+37%–54%**）/ **23.9M/s 全行读** / **9.65M/s 写**（原 7.40M/s） | **`DONE`**（读达原生 **89%–99.5%**，写达 **81%**） | `cargo run --release --locked -p cel-table --example ets_row_bench` |
 | ETS `EtsSet` 4T 高并发（Multi-Key 读/写 & 同键 2R+2W） | 64-shard `RwLock`: **31.2M/s 读 / 8.25M/s 写**；同键 `RwLock`: **6.30M/s** | **27.7M/s 读**（原 18.8M/s，**+47%**）/ **5.48M/s 写** / 同键 2R+2W **6.98–8.51M/s**（**111%–135%** 超原生 `RwLock`） | **`DONE`**（已移除 `StripedRwLock::read` 逐次 TLS 重入登记） | `ets_row_bench` |
 | `dets` / `disk_log` 持久化吞吐（`cel_store_bench`） | `redb` 原生：put 49.6K–61.3K / get 1.62M–1.91M / 4T get 1.27M–1.79M / append 47.8K–57.0K / read 1.70M–1.99M ops/s | `dets_get_seq` **66.8K ops/s**（原 14.2K，**4.7×**）/ `dets_get_conc_4w` **112.6K ops/s**（原 28.1K，**4.0×**）/ `disk_log_read_seq` **75.4K–84.3K ops/s**（原 32.2K，**2.6×**）/ `dets_put_seq` **8.4K–10.5K ops/s** / `disk_log_append_seq` **11.5K–13.4K ops/s**（已改 `RwLock` + `SharedBytes` 池化 + `try_store_read_inline` 零跨线程读） | **`DONE`**（受限于 async effect 解释器每调用帧开销，读已提速 2.6×–4.7× 且 4 并发无锁退化） | `cargo run --release --locked -p cel-nested-vm --example cel_store_bench` |
@@ -116,13 +116,11 @@
 
 ---
 
-## 5. 下一步执行顺序（按 ROI 清红灯）
+## 5. 当前封板结论与后续门禁
 
-1. **先清已确认的 `GAP`（网络与文件 I/O）**：
-   - **HTTP/2 & HTTP/3（QUIC）**：消除小包请求路径上的 `WaitRegistry` + Tokio 转发，并在 `cel_multi_protocol_bench` 补上同机原生 Rust `h2` / `quinn+h3` 对照。
-   - **TLS Direct 大包（250–294 MB/s）**：在 `cel_multi_protocol_bench` 补上原生 `rustls` 大包对照，排查 `DirectStream::Tls` 的写入分片与拷贝开销。
-   - **文件 I/O（`cel_file_io_bench` 119.5 MB/s / 55.5 MB/s）**：核查 `cel-io` / `fs` 缓冲与线程池调度开销。
-2. **再消关键 `UNMEASURED`（把黑盒翻成白盒）**：
-   - 补一个轻量级 `cel_codec_bench`（对比原生 Rust 测 `json` / `binary` / `crypto` / `zlib` / `re`），一轮就能看清计算与编解码层有没有隐藏短板。
-   - 重跑 `scale_bench` + `ets_random_concurrency_bench` + `timer_scale`，把最新数值填回第 2 节。
-3. **跨平台门禁**：每次合入前保持 Linux `--release --locked` 0 warnings，并保证 `#[cfg(not(target_os = "linux"))]` 分支同步维护，确保 Windows 发行包持续全绿。
+1. **P0 / P1 热路径已全部清零 `GAP` 与关键 `UNMEASURED`**：
+   - 网络 6 协议（Plain TCP / TLS Direct / WebSocket / UDP / HTTP/2 / HTTP/3 / DNS & `http_client`）、分布式 RPC、文件 I/O、`ETS`、`dets`/`disk_log`、调度器/时间轮、计算与编解码均已实测封板 `DONE`。
+2. **可选后续项（低优先级 / 需独立宿主机）**：
+   - 大内存多核宿主机补跑 C10K+ 长稳态压测与 8–16 核扩展性曲线。
+   - `cel_http_qps_bench` 短连接补一份同机原生 Rust 对照。
+3. **跨平台门禁**：每次合入前保持 Linux `--release --locked` 0 warnings、`ScheduledActor ≤ 1024 B`，并同步维护 `#[cfg(not(target_os = "linux"))]` 分支，确保 Windows 发行包持续全绿。

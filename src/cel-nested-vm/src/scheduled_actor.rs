@@ -5377,7 +5377,10 @@ impl Effect{
   };
   let matches=match (&reply,ok.as_ref()){
    (Packet4Reply::Written(_),ValueShape::U64)=>true,
-   (Packet4Reply::Bytes(_),ValueShape::Binary)=>true,
+   (Packet4Reply::Bytes(_)|Packet4Reply::SharedBytes(_),ValueShape::Binary)=>true,
+   (Packet4Reply::ByteVec(_),ValueShape::Vector(element))=>element.as_ref()==&ValueShape::Binary,
+   (Packet4Reply::Bool(_),ValueShape::Bool)=>true,
+   (Packet4Reply::Text(_),ValueShape::HeapText)=>true,
    (Packet4Reply::Frames(_),ValueShape::Option(value))=>
     matches!(value.as_ref(),ValueShape::Vector(element) if element.as_ref()==&ValueShape::Binary),
    _=>false,
@@ -5421,6 +5424,14 @@ impl Packet4Reply{
   let payload=match self{
    Self::Written(count)=>Value::U64(count),
    Self::Bytes(bytes)=>Value::bytes(bytes),
+   Self::SharedBytes(bytes)=>Value::Bytes(bytes),
+   Self::ByteVec(items)=>{
+    let capacity=items.len();
+    let elements=items.into_iter().map(Value::Bytes).collect();
+    Value::Vector{elements,capacity}
+   },
+   Self::Bool(flag)=>Value::Bool(flag),
+   Self::Text(text)=>Value::Text(text),
    Self::Frames(None)=>Value::None,
    Self::Frames(Some(frames))=>{
     let capacity=frames.len();

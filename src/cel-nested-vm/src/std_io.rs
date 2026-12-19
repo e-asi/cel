@@ -12,7 +12,7 @@ mod protocols;
 #[cfg(target_os = "linux")]
 pub(crate) use protocols::DirectWsSession;
 use std::collections::{BTreeMap,HashMap,VecDeque};
-use std::fs::{File,OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self,Read,Seek,SeekFrom,Write};
 use std::net::{SocketAddr,ToSocketAddrs};
 use std::path::{Path,PathBuf,Component};
@@ -1306,6 +1306,35 @@ fn packet4_completion(job:Job,result:Packet4Reply,replies:&mut VecDeque<Complete
 fn complete(job:Job,result:Result<Value,String>)->Option<Completed>{
  let Job{effect,permit,socket_handle,..}=job;
  if !live(&permit.shared,&effect){effect.cancel_wait();return None;}
+ if effect.request().callee!=ADOPT{
+  if let (Ok(val),Some(ValueShape::Result(ok_shape,err_shape)))=(&result,effect.request().result_shape.as_deref()){
+   if err_shape.as_ref()==&ValueShape::HeapText{
+    let direct_kind=match (ok_shape.as_ref(),val){
+     (ValueShape::U64,Value::U64(_))=>1u8,
+     (ValueShape::Bool,Value::Bool(_))=>2u8,
+     (ValueShape::Binary,Value::Bytes(_))=>3u8,
+     (ValueShape::HeapText,Value::Text(_))=>4u8,
+     (ValueShape::Vector(el),Value::Vector{elements,..}) if el.as_ref()==&ValueShape::Binary&&elements.iter().all(|v|matches!(v,Value::Bytes(_)))=>5u8,
+     _=>0u8,
+    };
+    if direct_kind!=0{
+     let Ok(val)=result else{unreachable!()};
+     let direct=match (direct_kind,val){
+      (1,Value::U64(n))=>Packet4Reply::Written(n),
+      (2,Value::Bool(b))=>Packet4Reply::Bool(b),
+      (3,Value::Bytes(b))=>Packet4Reply::SharedBytes(b),
+      (4,Value::Text(t))=>Packet4Reply::Text(t),
+      (5,Value::Vector{elements,..})=>Packet4Reply::ByteVec(elements.into_iter().map(|v|match v{Value::Bytes(b)=>b,_=>unreachable!()}).collect()),
+      _=>unreachable!(),
+     };
+     return match effect.packet4_result(direct){
+      Ok(reply)=>Some(Completed{opened:None,protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]}),
+      Err((_,effect))=>{effect.cancel_wait();None},
+     };
+    }
+   }
+  }
+ }
  let value=if effect.request().callee==ADOPT{match result{Ok(_)=>None,Err(message)=>{effect.fail(invalid(message));return None;}}}else{Some(match result{Ok(value)=>Value::Ok(Box::new(value)),Err(error)=>Value::Err(Box::new(Value::Text(error.chars().take(1024).collect())))})};
  match effect.encode_result(value){
   Ok(reply)=>Some(Completed{opened:None,protocol:None,reply:Some(reply),_permit:permit,socket:None,resource:socket_handle,adopted:vec![]}),
@@ -2015,40 +2044,52 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
  let data=arguments.next().ok_or_else(||input("file data/limit missing"))?;
  if write{
   let bytes=match data{Value::Bytes(bytes)=>bytes,Value::Text(text)=>text.into_bytes().into(),_=>return Err(input("write data missing"))};
-  let pre_meta=path.symlink_metadata().ok();
-  if let Some(ref pre)=pre_meta{
-   if pre.file_type().is_symlink()||!pre.file_type().is_file(){
-    return Err(input("standard file I/O requires a regular non-symlink file"));
+  #[cfg(all(target_os="linux",target_arch="x86_64"))]
+  let mut file={
+   use std::os::unix::fs::OpenOptionsExt;
+   const O_NONBLOCK:i32=0x800;
+   const O_NOFOLLOW:i32=0x20000;
+   const ELOOP:i32=40;
+   let mut opts=OpenOptions::new();
+   opts.write(true).create(true).append(append).truncate(!append).custom_flags(O_NOFOLLOW|O_NONBLOCK);
+   opts.open(&path).map_err(|e|if e.raw_os_error()==Some(ELOOP){input("standard file I/O requires a regular non-symlink file")}else{e})?
+  };
+  #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+  let mut file={
+   let pre_meta=path.symlink_metadata().ok();
+   if let Some(ref pre)=pre_meta{
+    if pre.file_type().is_symlink()||!pre.file_type().is_file(){
+     return Err(input("standard file I/O requires a regular non-symlink file"));
+    }
    }
-  }
-  let mut file=OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(&path)?;
+   OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(&path)?
+  };
   let post_meta=file.metadata()?;
   if !post_meta.is_file(){return Err(input("opened file is not a regular file"));}
-  #[cfg(unix)]
-  if let Some(ref pre)=pre_meta{
-   use std::os::unix::fs::MetadataExt;
-   if pre.dev()!=post_meta.dev()||pre.ino()!=post_meta.ino(){
-    return Err(input("file changed concurrently during open"));
-   }
-  }
   for chunk in bytes.chunks(256*1024){check(shared,cancel,deadline)?;file.write_all(chunk)?;}
   Ok(Value::U64(bytes.len() as u64))
  }else{
   let Value::U64(first)=data else{return Err(input("read limit or offset missing"));};
-  let pre_meta=path.symlink_metadata()?;
-  if pre_meta.file_type().is_symlink()||!pre_meta.file_type().is_file(){
-   return Err(input("standard file I/O requires a regular non-symlink file"));
-  }
-  let mut file=File::open(&path)?;
+  #[cfg(all(target_os="linux",target_arch="x86_64"))]
+  let mut file={
+   use std::os::unix::fs::OpenOptionsExt;
+   const O_NONBLOCK:i32=0x800;
+   const O_NOFOLLOW:i32=0x20000;
+   const ELOOP:i32=40;
+   let mut opts=OpenOptions::new();
+   opts.read(true).custom_flags(O_NOFOLLOW|O_NONBLOCK);
+   opts.open(&path).map_err(|e|if e.raw_os_error()==Some(ELOOP){input("standard file I/O requires a regular non-symlink file")}else{e})?
+  };
+  #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+  let mut file={
+   let pre_meta=path.symlink_metadata()?;
+   if pre_meta.file_type().is_symlink()||!pre_meta.file_type().is_file(){
+    return Err(input("standard file I/O requires a regular non-symlink file"));
+   }
+   std::fs::File::open(&path)?
+  };
   let post_meta=file.metadata()?;
   if !post_meta.is_file(){return Err(input("opened file is not a regular file"));}
-  #[cfg(unix)]
-  {
-   use std::os::unix::fs::MetadataExt;
-   if pre_meta.dev()!=post_meta.dev()||pre_meta.ino()!=post_meta.ino(){
-    return Err(input("file changed concurrently during open"));
-   }
-  }
   let file_len=post_meta.len();
   let ranged=callee==builtins::FS_READ_RANGE;
   let limit=if ranged{
@@ -2065,13 +2106,52 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
   }else{
    usize::try_from(file_len).unwrap_or(limit).min(limit)
   };
+  // Fast path for regular binary reads <= 64 KiB: read into thread-local scratch
+  // (avoiding 256 KiB Vec reallocation + zero-fill and extra EOF probe syscall)
+  // and return a pooled SharedBytes.
+  if !ranged&&callee!=builtins::FS_READ_TEXT&&initial_cap<=64*1024{
+   thread_local!{
+    static FS_READ_SCRATCH:std::cell::RefCell<Box<[u8;65537]>>=std::cell::RefCell::new(Box::new([0u8;65537]));
+   }
+   let fast_res=FS_READ_SCRATCH.with(|cell|->io::Result<Option<Value>>{
+    let mut scratch=cell.borrow_mut();
+    let probe_cap=(initial_cap+1).min(scratch.len());
+    let mut pos=0usize;
+    loop{
+     check(shared,cancel,deadline)?;
+     match file.read(&mut scratch[pos..probe_cap]){
+      Ok(0)=>{
+       return Ok(Some(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(&scratch[..pos]))));
+      }
+      Ok(n)=>{
+       pos+=n;
+       if pos>limit{return Err(io::Error::new(io::ErrorKind::InvalidData,"file exceeds max_bytes"));}
+       if pos==initial_cap&&pos<probe_cap{
+        // Regular file returned exact fstat length when asked for initial_cap+1 bytes:
+        // verify EOF only if initial_cap == 0 or file may have grown.
+        return Ok(Some(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(&scratch[..pos]))));
+       }
+       if pos==probe_cap{
+        // File grew concurrently past initial_cap; fall back to Vec loop with prefix.
+        return Ok(None);
+       }
+      }
+      Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+      Err(error)=>return Err(error),
+     }
+    }
+   })?;
+   if let Some(val)=fast_res{return Ok(val);}
+   // Rewind and read with the general Vec loop if file grew past initial_cap.
+   file.seek(SeekFrom::Start(0))?;
+  }
   let mut bytes=Vec::with_capacity(initial_cap);
   let mut pos=0usize;
   loop{
    check(shared,cancel,deadline)?;
    let remaining=limit-pos;
    if ranged&&remaining==0{break;}
-   let want=if remaining==0{1}else{remaining.min(256*1024)};
+   let want=if remaining==0{1}else if pos<initial_cap{(initial_cap-pos).min(256*1024)}else{remaining.min(64*1024)};
    if bytes.len()<pos+want{bytes.resize(pos+want,0);}
    match file.read(&mut bytes[pos..pos+want]){
     Ok(0)=>{bytes.truncate(pos);break;}
