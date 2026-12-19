@@ -892,14 +892,15 @@ impl DirectProtoSlot {
             drop(cx);
             return;
         }
-        if result.is_ok() {
+        let actor = self.actor.upgrade().filter(|a| a.is_direct_protocol_live(self.token));
+        if actor.is_some() && result.is_ok() {
             if let Some(c) = cx.as_mut() {
                 c.publish();
             }
         }
         drop(cx);
         *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        if let Some(actor) = self.actor.upgrade() {
+        if let Some(actor) = actor {
             actor.complete_direct_protocol(self.token, false);
         }
         notify_current_inline_tokio();
@@ -1327,8 +1328,15 @@ impl ProtocolHub {
         let shard = &pool.shards[idx];
         let Ok(guard) = shard.rt.try_lock() else { return None; };
         let Some(rt) = guard.as_ref() else { return None; };
+        struct BlockOnGuard<'a>(&'a AtomicBool);
+        impl Drop for BlockOnGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         shard.woke_cel.store(false, Ordering::Relaxed);
         shard.in_block_on.store(true, Ordering::SeqCst);
+        let _block_on = BlockOnGuard(&shard.in_block_on);
         let _tls = InlineTokioGuard::enter(shard);
         rt.block_on(async {
             let notified = shard.wake.notified();
@@ -1349,7 +1357,7 @@ impl ProtocolHub {
             }
         });
         drop(_tls);
-        shard.in_block_on.store(false, Ordering::Release);
+        drop(_block_on);
         Some(shard.woke_cel.swap(false, Ordering::AcqRel))
     }
 
@@ -1771,7 +1779,12 @@ impl ProtocolHub {
             "listen" => "listen",
             "local_addr" => "local_addr",
             "accept" => "accept",
+            "accept_protocols" => "accept_protocols",
             "connect" => "connect",
+            "connect_protocols" => "connect_protocols",
+            "handshake_info" => "handshake_info",
+            "exit_status" => "exit_status",
+            "os_pid" => "os_pid",
             "request" => "request",
             "accept_request" => "accept_request",
             "read_request" => "read_request",

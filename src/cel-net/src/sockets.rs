@@ -295,10 +295,9 @@ impl DirectPollerShard{
  }
  #[inline]
  fn drain_wake(&self){
-  if self.wake_signaled.swap(false,Ordering::AcqRel){
-   let mut buf:u64=0;
-   let _=unsafe{libc::read(self.wake_fd,&mut buf as *mut u64 as *mut libc::c_void,8)};
-  }
+  self.wake_signaled.store(false,Ordering::Release);
+  let mut buf:u64=0;
+  let _=unsafe{libc::read(self.wake_fd,&mut buf as *mut u64 as *mut libc::c_void,8)};
  }
  #[inline]
  fn decode_event(ev:libc::epoll_event)->DirectPollEvent{
@@ -1631,6 +1630,17 @@ impl DirectTcp{
     Ok(())=>{
      self.tls_flush_pending.store(false,Ordering::Release);
      drop(state);
+     #[cfg(target_os="linux")]
+     if offset==bytes.len()
+      &&!self.tls_read_wants_write.load(Ordering::Acquire)
+      &&self.epollout_armed.load(Ordering::Relaxed)
+      &&self.epollout_armed.swap(false,Ordering::AcqRel)
+     {
+      if let (Some(poller),Some(fd))=(&self.poller,self.acquire_io_ref()){
+       poller.set_write_interest(fd,handle,false);
+       self.release_io_ref();
+      }
+     }
      if offset==bytes.len(){
       return DirectWriteArm::Complete(bytes.len() as u64);
      }
@@ -3413,6 +3423,12 @@ impl DirectUdp{
  )->DirectUdpRecvArm<R>
  where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>,C:FnOnce(&[u8])->R
  {
+  #[cfg(not(target_os="linux"))]
+  {
+   let _=(actor_id,limit,ticket,make_hook,on_before_arm,consume);
+   return DirectUdpRecvArm::Fallback;
+  }
+  #[cfg(target_os="linux")]
   if actor_id==0||limit==0||limit>65535||self.closed.load(Ordering::Acquire){
    return DirectUdpRecvArm::Fallback;
   }

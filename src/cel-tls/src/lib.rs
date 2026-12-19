@@ -21,9 +21,29 @@ pub use rustls::{ClientConfig, ServerConfig};
 ///
 /// Both directions are exposed through the plain `Read`/`Write` traits, which
 /// is what lets the socket reactor treat TLS and plaintext identically.
+pub struct TlsInner<C, S: Read + Write> {
+    session: StreamOwned<C, S>,
+    pending_rx: Option<(Vec<u8>, usize)>,
+}
+
+impl<C, S: Read + Write> std::ops::Deref for TlsInner<C, S> {
+    type Target = StreamOwned<C, S>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl<C, S: Read + Write> std::ops::DerefMut for TlsInner<C, S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}
+
 pub enum TlsStream<S: Read + Write> {
-    Server(Box<StreamOwned<ServerConnection, S>>),
-    Client(Box<StreamOwned<ClientConnection, S>>),
+    Server(Box<TlsInner<ServerConnection, S>>),
+    Client(Box<TlsInner<ClientConnection, S>>),
 }
 
 impl<S: Read + Write> TlsStream<S> {
@@ -84,8 +104,8 @@ impl<S: Read + Write> TlsStream<S> {
             return self.write(buffer);
         }
         match self {
-            Self::Server(session) => write_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
-            Self::Client(session) => write_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
+            Self::Server(session) => write_nonblocking_conn(&mut session.session.conn, &mut session.session.sock, buffer),
+            Self::Client(session) => write_nonblocking_conn(&mut session.session.conn, &mut session.session.sock, buffer),
         }
     }
 
@@ -96,8 +116,8 @@ impl<S: Read + Write> TlsStream<S> {
             return self.flush();
         }
         match self {
-            Self::Server(session) => drain_tls_writes(&mut session.conn, &mut session.sock),
-            Self::Client(session) => drain_tls_writes(&mut session.conn, &mut session.sock),
+            Self::Server(session) => drain_tls_writes(&mut session.session.conn, &mut session.session.sock),
+            Self::Client(session) => drain_tls_writes(&mut session.session.conn, &mut session.session.sock),
         }
     }
 
@@ -114,8 +134,8 @@ impl<S: Read + Write> TlsStream<S> {
             return self.read(buffer);
         }
         match self {
-            Self::Server(session) => read_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
-            Self::Client(session) => read_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
+            Self::Server(inner) => read_nonblocking_conn(&mut inner.session.conn, &mut inner.session.sock, &mut inner.pending_rx, buffer),
+            Self::Client(inner) => read_nonblocking_conn(&mut inner.session.conn, &mut inner.session.sock, &mut inner.pending_rx, buffer),
         }
     }
 
@@ -217,11 +237,8 @@ fn write_nonblocking_conn<D, S: Read + Write>(
     if conn.wants_write() {
         match drain_tls_writes(conn, sock) {
             Ok(()) => {}
-            Err(e) => {
-                if len == 0 {
-                    return Err(e);
-                }
-            }
+            Err(e) if len > 0 && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e),
         }
     }
     if len == 0 {
@@ -244,6 +261,7 @@ thread_local! {
 fn read_nonblocking_conn<D, S: Read + Write>(
     conn: &mut rustls::ConnectionCommon<D>,
     sock: &mut S,
+    pending_rx: &mut Option<(Vec<u8>, usize)>,
     buffer: &mut [u8],
 ) -> io::Result<usize> {
     match conn.reader().read(buffer) {
@@ -254,9 +272,48 @@ fn read_nonblocking_conn<D, S: Read + Write>(
     if conn.wants_write() {
         let _ = drain_tls_writes(conn, sock);
     }
+    let mut filled = 0usize;
+    if let Some((buf, pos)) = pending_rx.as_mut() {
+        while *pos < buf.len() {
+            let mut slice = &buf[*pos..];
+            let consumed = conn.read_tls(&mut slice)?;
+            if consumed == 0 {
+                break;
+            }
+            *pos += consumed;
+            conn.process_new_packets()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            while filled < buffer.len() {
+                match conn.reader().read(&mut buffer[filled..]) {
+                    Ok(0) => {
+                        if *pos >= buf.len() {
+                            *pending_rx = None;
+                        }
+                        return Ok(filled);
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        if *pos >= buf.len() {
+                            *pending_rx = None;
+                        }
+                        if filled > 0 {
+                            return Ok(filled);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if *pos >= buf.len() {
+            *pending_rx = None;
+        }
+        if filled > 0 {
+            return Ok(filled);
+        }
+    }
     TLS_READ_SCRATCH.with(|cell| {
         let mut raw = cell.borrow_mut();
-        let mut filled = 0usize;
         loop {
             let overhead = (buffer.len() / TLS_RECORD_PLAINTEXT + 1) * 64;
             let read_max = buffer.len().saturating_add(overhead).clamp(4096, raw.len());
@@ -269,7 +326,13 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                     let _ = conn.read_tls(&mut empty)?;
                     conn.process_new_packets()
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    return conn.reader().read(buffer);
+                    return match conn.reader().read(buffer) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TLS peer closed connection without close_notify",
+                        )),
+                        other => other,
+                    };
                 }
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -285,6 +348,7 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                 let mut slice = &raw[pos..raw_len];
                 let consumed = conn.read_tls(&mut slice)?;
                 if consumed == 0 {
+                    *pending_rx = Some((raw[pos..raw_len].to_vec(), 0));
                     break;
                 }
                 pos += consumed;
@@ -293,14 +357,17 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                 while filled < buffer.len() {
                     match conn.reader().read(&mut buffer[filled..]) {
                         Ok(0) => {
-                            if filled > 0 {
-                                return Ok(filled);
+                            if pos < raw_len {
+                                *pending_rx = Some((raw[pos..raw_len].to_vec(), 0));
                             }
-                            return Ok(0);
+                            return Ok(filled);
                         }
                         Ok(n) => filled += n,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
+                            if pos < raw_len {
+                                *pending_rx = Some((raw[pos..raw_len].to_vec(), 0));
+                            }
                             if filled > 0 {
                                 return Ok(filled);
                             }
@@ -431,7 +498,7 @@ pub fn client_config_mtls(
 pub fn accept<S: Read + Write>(config: &Arc<ServerConfig>, stream: S) -> Result<TlsStream<S>, String> {
     let mut session = ServerConnection::new(Arc::clone(config)).map_err(|error| format!("TLS session setup failed: {error}"))?;
     session.set_buffer_limit(Some(256 * 1024));
-    Ok(TlsStream::Server(Box::new(StreamOwned::new(session, stream))))
+    Ok(TlsStream::Server(Box::new(TlsInner { session: StreamOwned::new(session, stream), pending_rx: None })))
 }
 
 /// Client configuration trusting only the caller-supplied anchor certificates.
@@ -483,7 +550,7 @@ pub fn connect<S: Read + Write>(config: &Arc<ClientConfig>, name: &str, stream: 
     let name = server_name(name)?;
     let mut session = ClientConnection::new(Arc::clone(config), name).map_err(|error| format!("TLS client session setup failed: {error}"))?;
     session.set_buffer_limit(Some(256 * 1024));
-    Ok(TlsStream::Client(Box::new(StreamOwned::new(session, stream))))
+    Ok(TlsStream::Client(Box::new(TlsInner { session: StreamOwned::new(session, stream), pending_rx: None })))
 }
 
 #[cfg(test)]

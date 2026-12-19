@@ -1,7 +1,7 @@
 # Cel 高性能高并发全协议网络架构设计（1 ～ 1,000,000 连接）
 
 > 本文档是 Cel 网络与 Actor I/O 子系统的统一架构设计文档，覆盖：
-> - **第一部分（已落地，`HEAD: c9d8cfe`）**：明文 TCP / HTTP/1.1 的统一无锁单路径 `SocketIo`、分片 `DirectPoller`、双独立时间轮与内联热路径。
+> - **第一部分（已落地，`next_perf（Phase 1–7 + P2-1~P2-7 已落地）`）**：明文 TCP / HTTP/1.1 的统一无锁单路径 `SocketIo`、分片 `DirectPoller`、双独立时间轮与内联热路径。
 > - **第二部分（待实施，Phase 5–7）**：全协议高性能高并发升级方案——一次性补齐 **TLS（加密 HTTP/1.1）**、**HTTP/2**、**HTTP/3（QUIC）**、**WebSocket**、**UDP** 的架构瓶颈与高并发改造。
 
 ---

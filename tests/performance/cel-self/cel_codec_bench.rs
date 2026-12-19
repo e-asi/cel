@@ -142,20 +142,23 @@ fn bench_crypto() {
     let val_aad = Value::bytes(aad.to_vec());
     let aead_rounds = 1_000usize; // 64 MiB
 
-    // Native ring encrypt
-    let t0 = Instant::now();
-    let mut ct_sample = Vec::new();
+    // Native ring encrypt (key schedule hoisted outside timed loop)
+    let enc_key = LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &key).unwrap());
+    let mut ct_sample = buf64.clone();
+    let tag_init = enc_key
+        .seal_in_place_separate_tag(
+            Nonce::try_assume_unique_for_key(&iv).unwrap(),
+            Aad::from(aad),
+            &mut ct_sample,
+        )
+        .unwrap();
     let mut tag_sample = [0u8; 16];
-    for i in 0..aead_rounds {
-        let uk = UnboundKey::new(&aead::AES_256_GCM, &key).unwrap();
-        let lk = LessSafeKey::new(uk);
+    tag_sample.copy_from_slice(tag_init.as_ref());
+    let t0 = Instant::now();
+    for _ in 0..aead_rounds {
         let nonce = Nonce::try_assume_unique_for_key(&iv).unwrap();
         let mut work = buf64.clone();
-        let tag = lk.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut work).unwrap();
-        if i == 0 {
-            ct_sample = work.clone();
-            tag_sample.copy_from_slice(tag.as_ref());
-        }
+        let tag = enc_key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut work).unwrap();
         let _ = black_box((work, tag.as_ref()));
     }
     let nat_enc_mb = ((buf64.len() * aead_rounds) as f64 / (1024.0 * 1024.0)) / t0.elapsed().as_secs_f64();
@@ -171,16 +174,15 @@ fn bench_crypto() {
     }
     report_mb("crypto", "aes256gcm_encrypt_64k", buf64.len() * aead_rounds, t0.elapsed().as_secs_f64(), Some(nat_enc_mb));
 
-    // Native ring decrypt
+    // Native ring decrypt (key schedule hoisted outside timed loop)
+    let dec_key = LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &key).unwrap());
     let t0 = Instant::now();
     for _ in 0..aead_rounds {
-        let uk = UnboundKey::new(&aead::AES_256_GCM, &key).unwrap();
-        let lk = LessSafeKey::new(uk);
         let nonce = Nonce::try_assume_unique_for_key(&iv).unwrap();
         let mut work = Vec::with_capacity(ct_sample.len() + tag_sample.len());
         work.extend_from_slice(&ct_sample);
         work.extend_from_slice(&tag_sample);
-        let plain_len = lk.open_in_place(nonce, Aad::from(aad), &mut work).unwrap().len();
+        let plain_len = dec_key.open_in_place(nonce, Aad::from(aad), &mut work).unwrap().len();
         work.truncate(plain_len);
         black_box(work);
     }

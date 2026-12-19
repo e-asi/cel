@@ -8,7 +8,7 @@ use futures_util::{
 };
 use std::{
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
     task::{Context as TaskContext, Poll, Waker},
 };
 use http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderMap, HeaderName, HeaderValue, Uri};
@@ -158,9 +158,10 @@ pub(crate) struct Session {
     reader: Mutex<SplitStream<Stream>>,
     writer: Mutex<SplitSink<Stream, Message>>,
     handshake: Vec<Vec<u8>>,
-    /// Set when `try_send_sync` enqueued a message into `writer` via `start_send`
-    /// but `poll_flush` returned `Pending`; async `run("send")` then only flushes.
-    flush_only: AtomicBool,
+    /// Non-zero message fingerprint when `try_send_sync` enqueued a message via
+    /// `start_send` and `poll_flush` returned `Pending`; prevents dropping a
+    /// different subsequent message if the original send is cancelled.
+    pending_send_hash: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(target_os = "linux")]
@@ -344,7 +345,7 @@ impl Session {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             handshake,
-            flush_only: AtomicBool::new(false),
+            pending_send_hash: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -514,10 +515,39 @@ impl Session {
         })
     }
 
+    fn msg_fingerprint(message: &Message) -> u64 {
+        let (tag, bytes): (u64, &[u8]) = match message {
+            Message::Text(s) => (1, s.as_bytes()),
+            Message::Binary(b) => (2, b.as_ref()),
+            Message::Ping(b) => (9, b.as_ref()),
+            Message::Pong(b) => (10, b.as_ref()),
+            Message::Close(Some(f)) => (8, f.reason.as_bytes()),
+            Message::Close(None) => (8, &[]),
+            Message::Frame(_) => (15, &[]),
+        };
+        let mut h: u64 = 0xcbf29ce484222325 ^ tag;
+        h = h.wrapping_mul(0x100000001b3) ^ (bytes.len() as u64);
+        let sample = bytes.len().min(64);
+        for &b in &bytes[..sample] {
+            h = (h ^ (b as u64)).wrapping_mul(0x100000001b3);
+        }
+        if bytes.len() > 64 {
+            for &b in &bytes[bytes.len() - 32..] {
+                h = (h ^ (b as u64)).wrapping_mul(0x100000001b3);
+            }
+        }
+        if h == 0 { 1 } else { h }
+    }
+
     async fn send(&self, message: Message) -> Result<(), String> {
         let mut writer = self.writer.lock().await;
-        if self.flush_only.swap(false, Ordering::AcqRel) {
+        let fp = Self::msg_fingerprint(&message);
+        let pending = self.pending_send_hash.swap(0, Ordering::AcqRel);
+        if pending == fp {
             writer.flush().await.map_err(error)
+        } else if pending != 0 {
+            writer.flush().await.map_err(error)?;
+            writer.send(message).await.map_err(error)
         } else {
             writer.send(message).await.map_err(error)
         }
@@ -607,27 +637,42 @@ impl Session {
         let _guard = DirectSyncGuard::enter();
         let waker = Waker::noop();
         let mut tcx = TaskContext::from_waker(waker);
-        if !self.flush_only.load(Ordering::Acquire) {
-            match Pin::new(&mut *writer).poll_ready(&mut tcx) {
+        let fp = Self::msg_fingerprint(&message);
+        let pending = self.pending_send_hash.load(Ordering::Acquire);
+        if pending != 0 {
+            match Pin::new(&mut *writer).poll_flush(&mut tcx) {
+                Poll::Ready(Ok(())) => {
+                    self.pending_send_hash.store(0, Ordering::Release);
+                    if pending == fp {
+                        return Some(Ok(()));
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    self.pending_send_hash.store(0, Ordering::Release);
+                    return Some(Err(error(e)));
+                }
                 Poll::Pending => return None,
-                Poll::Ready(Err(e)) => return Some(Err(error(e))),
-                Poll::Ready(Ok(())) => {}
             }
-            if let Err(e) = Pin::new(&mut *writer).start_send(message) {
-                return Some(Err(error(e)));
-            }
+        }
+        match Pin::new(&mut *writer).poll_ready(&mut tcx) {
+            Poll::Pending => return None,
+            Poll::Ready(Err(e)) => return Some(Err(error(e))),
+            Poll::Ready(Ok(())) => {}
+        }
+        if let Err(e) = Pin::new(&mut *writer).start_send(message) {
+            return Some(Err(error(e)));
         }
         match Pin::new(&mut *writer).poll_flush(&mut tcx) {
             Poll::Ready(Ok(())) => {
-                self.flush_only.store(false, Ordering::Release);
+                self.pending_send_hash.store(0, Ordering::Release);
                 Some(Ok(()))
             }
             Poll::Ready(Err(e)) => {
-                self.flush_only.store(false, Ordering::Release);
+                self.pending_send_hash.store(0, Ordering::Release);
                 Some(Err(error(e)))
             }
             Poll::Pending => {
-                self.flush_only.store(true, Ordering::Release);
+                self.pending_send_hash.store(fp, Ordering::Release);
                 None
             }
         }

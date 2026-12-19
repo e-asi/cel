@@ -2139,17 +2139,20 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
  let data=arguments.next().ok_or_else(||input("file data/limit missing"))?;
  if write{
   let bytes=match data{Value::Bytes(bytes)=>bytes,Value::Text(text)=>text.into_bytes().into(),_=>return Err(input("write data missing"))};
-  #[cfg(all(target_os="linux",target_arch="x86_64"))]
+  #[cfg(any(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")),target_os="macos"))]
   let mut file={
    use std::os::unix::fs::OpenOptionsExt;
-   const O_NONBLOCK:i32=0x800;
-   const O_NOFOLLOW:i32=0x20000;
-   const ELOOP:i32=40;
+   #[cfg(all(target_os="linux",target_arch="x86_64"))]
+   const FLAGS:(i32,i32)=(0x800|0x20000,40);
+   #[cfg(all(target_os="linux",target_arch="aarch64"))]
+   const FLAGS:(i32,i32)=(0x800|0x10000,40);
+   #[cfg(target_os="macos")]
+   const FLAGS:(i32,i32)=(0x4|0x100,62);
    let mut opts=OpenOptions::new();
-   opts.write(true).create(true).append(append).truncate(!append).custom_flags(O_NOFOLLOW|O_NONBLOCK);
-   opts.open(&path).map_err(|e|if e.raw_os_error()==Some(ELOOP){input("standard file I/O requires a regular non-symlink file")}else{e})?
+   opts.write(true).create(true).append(append).custom_flags(FLAGS.0);
+   opts.open(&path).map_err(|e|if e.raw_os_error()==Some(FLAGS.1){input("standard file I/O requires a regular non-symlink file")}else{e})?
   };
-  #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+  #[cfg(not(any(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")),target_os="macos")))]
   let mut file={
    let pre_meta=path.symlink_metadata().ok();
    if let Some(ref pre)=pre_meta{
@@ -2157,25 +2160,29 @@ fn file_operation(shared:&Shared,callee:&str,arguments:Vec<Value>,cancel:&Atomic
      return Err(input("standard file I/O requires a regular non-symlink file"));
     }
    }
-   OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(&path)?
+   OpenOptions::new().write(true).create(true).append(append).open(&path)?
   };
   let post_meta=file.metadata()?;
   if !post_meta.is_file(){return Err(input("opened file is not a regular file"));}
+  if !append{file.set_len(0)?;}
   for chunk in bytes.chunks(256*1024){check(shared,cancel,deadline)?;file.write_all(chunk)?;}
   Ok(Value::U64(bytes.len() as u64))
  }else{
   let Value::U64(first)=data else{return Err(input("read limit or offset missing"));};
-  #[cfg(all(target_os="linux",target_arch="x86_64"))]
+  #[cfg(any(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")),target_os="macos"))]
   let mut file={
    use std::os::unix::fs::OpenOptionsExt;
-   const O_NONBLOCK:i32=0x800;
-   const O_NOFOLLOW:i32=0x20000;
-   const ELOOP:i32=40;
+   #[cfg(all(target_os="linux",target_arch="x86_64"))]
+   const FLAGS:(i32,i32)=(0x800|0x20000,40);
+   #[cfg(all(target_os="linux",target_arch="aarch64"))]
+   const FLAGS:(i32,i32)=(0x800|0x10000,40);
+   #[cfg(target_os="macos")]
+   const FLAGS:(i32,i32)=(0x4|0x100,62);
    let mut opts=OpenOptions::new();
-   opts.read(true).custom_flags(O_NOFOLLOW|O_NONBLOCK);
-   opts.open(&path).map_err(|e|if e.raw_os_error()==Some(ELOOP){input("standard file I/O requires a regular non-symlink file")}else{e})?
+   opts.read(true).custom_flags(FLAGS.0);
+   opts.open(&path).map_err(|e|if e.raw_os_error()==Some(FLAGS.1){input("standard file I/O requires a regular non-symlink file")}else{e})?
   };
-  #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+  #[cfg(not(any(all(target_os="linux",any(target_arch="x86_64",target_arch="aarch64")),target_os="macos")))]
   let mut file={
    let pre_meta=path.symlink_metadata()?;
    if pre_meta.file_type().is_symlink()||!pre_meta.file_type().is_file(){

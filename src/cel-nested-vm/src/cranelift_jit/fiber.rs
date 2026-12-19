@@ -10,7 +10,7 @@
 //!   `corosensei::stack::DefaultStack`), lazily committing only the touched
 //!   physical pages (~16–64 KiB).
 //! - Stacks are recycled through a 2-tier pool (Worker TLS cache of 4 hot
-//!   stacks -> bounded global pool of 64 stacks).
+//!   stacks -> bounded global pool of 128 stacks).
 //! - Only actively running/CPU-yielded segments hold a stack; parked actors
 //!   waiting on `SegmentExit::Await` hold zero fiber stacks (~755 B RSS).
 

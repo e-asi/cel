@@ -506,7 +506,8 @@ fn can_reuse_tcp_read_slot(function: &Function) -> bool {
                     }
                 }
                 celc_mir::nested::Op::Call { name, .. } | celc_mir::nested::Op::CallUnit { name, .. } => {
-                    if celc_async_mir::owned::is_direct_send(name)
+                    if !recognizes(name)
+                        || celc_async_mir::owned::is_direct_send(name)
                         || celc_async_mir::owned::table_point_callee(name).is_some()
                     {
                         return false;
@@ -2657,17 +2658,30 @@ fn finish_result_shared_bytes(
     match res {
         Ok(bytes) => {
             let cap = bytes.capacity();
-            if !super::map::check_mem(ctx, cap) {
-                return FAULT_MEMORY as u8;
-            }
-            let view = super::binary::CowBinary::from_owned_shared(bytes);
             if let Some(idx) = reuse_slot {
                 if let Some(slot) = ctx.io_read_bin_slots[idx as usize] {
+                    let old_cap = match &ctx.binaries[slot] {
+                        super::binary::CowBinary::External { data, .. } => data.capacity(),
+                        super::binary::CowBinary::Inline { .. } => 0,
+                        other => other.len(),
+                    };
+                    if cap > old_cap {
+                        if !super::map::check_mem(ctx, cap - old_cap) {
+                            return FAULT_MEMORY as u8;
+                        }
+                    } else {
+                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(old_cap - cap);
+                    }
+                    let view = super::binary::CowBinary::from_owned_shared(bytes);
                     super::binary::replace_view(ctx, slot, view);
                     ctx.ret_slots[0] = 0;
                     ctx.ret_slots[1] = slot as u64;
                     return 0;
                 }
+                if !super::map::check_mem(ctx, cap) {
+                    return FAULT_MEMORY as u8;
+                }
+                let view = super::binary::CowBinary::from_owned_shared(bytes);
                 let Some(handle) = super::binary::push_view(ctx, view) else {
                     return FAULT_MEMORY as u8;
                 };
@@ -2675,6 +2689,10 @@ fn finish_result_shared_bytes(
                 ctx.ret_slots[0] = 0;
                 ctx.ret_slots[1] = handle;
             } else {
+                if !super::map::check_mem(ctx, cap) {
+                    return FAULT_MEMORY as u8;
+                }
+                let view = super::binary::CowBinary::from_owned_shared(bytes);
                 let Some(handle) = super::binary::push_view(ctx, view) else {
                     return FAULT_MEMORY as u8;
                 };

@@ -37,9 +37,16 @@ jobs:
             --example cel_frontend_bench \
             --example cel_file_io_bench \
             --example cel_http_qps_bench \
+            --example cel_multi_protocol_bench \
             --example tcp_steady_bench
           cargo build --release --locked -p cel-distributed \
             --example cel_dist_rpc_bench
+          cargo build --release --locked -p celc-mir \
+            --example cel_codec_bench
+          cargo build --release --locked -p cel-table \
+            --example ets_row_bench
+          cargo build --release --locked -p cel-nested-vm \
+            --example cel_store_bench
       - name: Restore previous nightly performance baseline
         uses: actions/cache/restore@v4
         with:
@@ -62,7 +69,11 @@ jobs:
             target/release/examples/cel_frontend_bench
             target/release/examples/cel_file_io_bench --workers 4
             target/release/examples/cel_http_qps_bench --workers 4
+            target/release/examples/cel_multi_protocol_bench --workers 4
             target/release/examples/cel_dist_rpc_bench
+            target/release/examples/cel_codec_bench
+            target/release/examples/ets_row_bench
+            target/release/examples/cel_store_bench
           } | tee target/perf-nightly/cel-self.jsonl
           node tests/performance/tcp-steady/run.cjs --workers 4 --output target/perf-nightly/tcp-steady
           cp target/perf-nightly/tcp-steady/tcp-steady.jsonl target/perf-nightly/tcp-steady.jsonl

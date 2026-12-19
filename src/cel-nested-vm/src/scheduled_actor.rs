@@ -1627,6 +1627,10 @@ impl ScheduledActor{
   self.direct_read_ready.store(DIRECT_READ_WAIT,Ordering::Release);
  }
  #[inline]
+ pub(crate) fn is_direct_protocol_live(&self,token:u64)->bool{
+  !self.closed_atomic.load(Ordering::Acquire)&&self.direct_read_token.load(Ordering::Acquire)==token
+ }
+ #[inline]
  pub(crate) fn complete_direct_protocol(&self,token:u64,timed_out:bool){
   if self.direct_read_token.load(Ordering::Acquire)!=token{return;}
   let code=if timed_out{DIRECT_READ_TIMED_OUT}else{DIRECT_READ_READABLE};
@@ -3591,8 +3595,8 @@ impl ScheduledActor{
      }
      let res=proto_slot.take_result().unwrap_or_else(||Err("protocol operation cancelled".into()));
      let val=match res{
-      Ok(v)=>Value::Ok(Box::new(v)),
-      Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+      Ok(v)=>Value::Ok(crate::box_value(v)),
+      Err(msg)=>Value::Err(crate::box_value(Value::Text(msg))),
      };
      if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){
       let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,

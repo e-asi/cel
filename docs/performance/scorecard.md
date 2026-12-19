@@ -1,6 +1,6 @@
 # Cel 全模块性能总账（Performance Scorecard）
 
-> **分支**：`next_perf_p2` | **基线 Commit**：`next_perf` (`1bc802bc`) → `next_perf_p2`（P2-1~P2-7，2-vCPU Linux VM，`--release --locked`）  
+> **分支**：`next_perf`（含 Phase 1 + P2-1~P2-7 + 审计修复） | **环境**：2-vCPU Linux VM，`--release --locked`  
 > **覆盖范围**：全仓库 **53 个 Rust Crate** + **81 个 `stdlib/std/*.cer` 模块**（100% 归类，零遗漏）。
 
 ---
@@ -123,3 +123,7 @@
 2. **当前明确 `GAP` 队列（以 5 轮中位数验真）**：
    - `http2 get_1conn_500req`（同批 5 轮中位数 **9,946 QPS / 36.6%**，较前版累计 +27.9%）与 `http3 get_1conn_300req`（同批 5 轮中位数 **7,977 QPS / 45.4%**，峰值 8.78K / 50.3%，较前版累计 +34.3%）：P2-6 已合入 Cel worker 内联 Tokio，P2-7（层 A）进一步通过 `DirectProtoSlot` 绕过 `WaitRegistry`/`WakeActor`/`Effect`/`Job` 并加入瞬时 `Incoming` 句柄快路径（Windows/Linux 同构，`ScheduledActor` 0 字节增长）；剩余 ~55–65 µs/req 瓶颈已完全收口到 `owned_async` 每请求 4 次 async/await 帧切换与解释器分发。
 3. **跨平台门禁**：每次合入前保持 Linux `--release --locked` 0 warnings、`ScheduledActor ≤ 1024 B`，并同步维护 `#[cfg(not(target_os = "linux"))]` 分支，确保 Windows 发行包持续全绿。
+4. **基准口径与已知边界说明**：
+   - `cel_http_qps_bench` 的原生 Rust 对照为每连接 1 个阻塞 OS 线程（`32conn` 下 64 线程在 2-vCPU 上竞争），且双方均为固定长度字节应答、未解析 HTTP/1.1 头；外部 `try_call` 桥接场景仍为 20.1K（41.8%）/ 41.8K（20.8%）QPS。
+   - `tls_direct 1mb_x32` 对照原生非阻塞 `cel-tls`（3,350 MB/s）实际约 **76%–81%**（>100% 系对比阻塞双线程基线）。
+   - 混合使用 `DirectTcp` 与 `InlineTokio`（HTTP/2 / HTTP/3）时，Linux `DirectIdlePoll::poll_blocking` 当前将 `epoll_wait` 截断为 1 ms；>16 核扩展性与 100K–1M 空闲连接实测尚待大规格宿主机补跑。
