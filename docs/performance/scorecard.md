@@ -26,8 +26,8 @@
 | HTTP/1.1 Keep-Alive `1conn` | — | **18,096 QPS**（p50 53.0 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
 | HTTP/1.1 Keep-Alive `32conn` | — | **31,114 QPS**（p50 960 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
 | HTTP/1.1 短连接 `short_conn` | — | **5,684 QPS**（p50 155 µs） | 待补同机 Rust 对照 | **`UNMEASURED`** | `cel_http_qps_bench` |
-| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **21,860 – 24,786 QPS**（64.6–73.2 ms，原 17,472 QPS，**+42%**） | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
-| TLS Direct `1mb_x32`（大包） | **1,002 – 1,621 MB/s**（19.7–31.9 ms） | **639.6 – 726.0 MB/s**（44.1–50.0 ms 干净轮次；较 9dd15172 672.2 MB/s 再提 **+8%**，较初始 198.5 MB/s 累计 **3.66×**；`TLS_READ_SCRATCH` 扩至 68 KiB 对齐 4 条 TLS 1.3 记录单次读 + 1 MiB 写分片 + 去冗余 `EPOLLOUT` 反注册） | **~45% – 72%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **37,233 – 41,300 QPS**（38.7–43.0 ms，原 21,860–24,786 QPS，**+67%–89%**；较初始 17,472 QPS **2.36×**；修复服务端 TLS `DirectListener` 接入） | 已全链路直通 `DirectPoller` | **`DONE`** | `cel_multi_protocol_bench` |
+| TLS Direct `1mb_x32`（大包） | **1,002 – 1,621 MB/s**（19.7–31.9 ms；同机纯 `cel-tls` 非阻塞双线程峰值 3,350 MB/s / 9.55 ms） | **2,561.7 – 2,716.4 MB/s**（11.78–12.49 ms；较前版 639.6–726.0 MB/s **3.74×–4.25×**，较初始 198.5 MB/s **13.7×**；移除 `Reactor::direct_listener` 与 `Reactor::insert` 中旧 `tls.is_none()` 拦截，服务端 TLS 全面接入 `DirectListener` + `DirectTcp` 零回退） | **>100%**（超越同机 `tls_rust_native`，达纯 `cel-tls` 非阻塞的 ~81%） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | WebSocket `echo_64b_x1000` | 22,506 – 34,894 QPS | **15,747 – 16,167 QPS** | **46% – 70%** | **`DONE`** | `cel_multi_protocol_bench` |
 | WebSocket `send_1mb_x32`（大包） | 1,563 – 2,291 MB/s | **1,783 – 1,848 MB/s** | **78% – 118%** | **`DONE`** | `cel_multi_protocol_bench` |
 | UDP `pingpong_64b_x2000` | 35,816 – 126,185 QPS | **24,771 – 24,955 QPS** | **20% – 70%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
@@ -37,7 +37,7 @@
 | HTTP/3 (QUIC) `get_1conn_300req` | **9,568 – 13,740 QPS**（`native_proto_baselines`） | **最高 9,325.5 QPS**（32.2 ms 干净轮次，较 5,518 QPS **+69%**；新增 `ServerInbox`/`AcceptWaiter` + `ClientInFlight` 零 `tokio::spawn` + `try_respond_sync`） | **~68% – 97%**（干净轮次） | **`DONE`**（干净轮次达标） | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 356.3 MB/s**（`native_proto_baselines`） | **330.0 – 395.6 MB/s**（40.5–48.5 ms 干净轮次；已接入 `H3BodyBuf` + `SharedBytes` 2 MiB 大缓冲池与零 spawn 驱动） | **~93% – 111%**（超越同机原生基线） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | 高并发稳态连接（`tcp_steady_bench`） | — | `tcp_rtt_1conn` **25,419 QPS**（39.3 µs/RTT）；`tcp_conc_64conn` **59,826 QPS**（267.4 ms / 16K req）；单连接状态已去 `BTreeSet`、分片时间轮 | 稳态高并发已验证（C10K+ 压测待大内存宿主机补跑） | **`DONE`** | `tcp_steady_bench` / `scale_bench` |
-| DNS / `http_client` 连接池 | — | — | 无基准 | **`UNMEASURED`** | 需补充 |
+| DNS / `http_client`（短连接 & Keep-Alive） | `dns_ip` 37.7M/s、`dns_localhost` 52.0K/s、`http_short` **8,552.8 QPS**、`http_ka` **64,184.4 QPS** | `dns_ip` **108,476 ops/s**（46.1 ms / 5K，原 22,026 ops/s **4.93×**；新增 `try_dns_resolve_inline` 数字 IP 零跨线程内联解析）、`dns_localhost` **15,479 ops/s**、`http_short` **6,987.1 QPS**（原 5,287.5 QPS **+32.1%**）、`http_ka` **40,246.0 QPS** | `http_short` **81.7%** / `http_ka` **62.7%** | **`DONE`** | `cel_dns_http_client_bench` |
 
 ### 2.2 分布式与 RPC（`cel-distributed` / `cel-rpc` / `cel-wire` / `cel-noded`）
 

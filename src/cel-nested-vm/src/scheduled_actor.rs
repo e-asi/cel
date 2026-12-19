@@ -3041,6 +3041,18 @@ impl ScheduledActor{
     }
    }
   }
+  if standard_io&&request.callee==celc_async_mir::builtins::DNS_RESOLVE{
+   if let Some(io)=self.env.io.as_ref(){
+    if let Some(d)=state.core.current_deadline(){
+     if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+    }
+    if let Some(res)=io.try_dns_resolve_inline(&request.callee,&request.arguments,request.result_shape.as_deref()){
+     let val=res?;
+     self.mark_used_io();
+     return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
+    }
+   }
+  }
   self.suspend_via_registry(state,request,standard_io,local_actor,mutex_wait)
  }
  fn suspend_via_registry(&self,state:&mut State,request:AwaitRequest,standard_io:bool,local_actor:bool,mutex_wait:bool)->Result<(),Fault>{

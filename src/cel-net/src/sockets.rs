@@ -3537,10 +3537,9 @@ impl Reactor{
    _=>None,
   }
  }
- /// Return the shared direct-I/O handle for a plain TCP listener.
+ /// Return the shared direct-I/O handle for a TCP or TLS listener.
  pub fn direct_listener(&self,handle:u64)->Option<Arc<DirectListener>>{
   let r=self.resources.get(&handle)?;
-  if r.tls.is_some(){return None;}
   match &r.socket{
    Socket::Listener(listener)=>Some(Arc::clone(listener)),
    _=>None,
@@ -3597,7 +3596,7 @@ impl Reactor{
     let mut guard=lock_direct(&listener.inner);
     let Some(socket)=guard.as_mut() else{return Err(closed());};
     #[cfg(target_os="linux")]
-    let use_direct=tls.is_none()&&listener.poller.is_some()&&listener.direct_enabled.load(Ordering::Acquire);
+    let use_direct=listener.poller.is_some()&&listener.direct_enabled.load(Ordering::Acquire);
     #[cfg(not(target_os="linux"))]
     let use_direct=false;
     if use_direct{

@@ -611,6 +611,36 @@ impl Handle{
   };
   Some(Ok(val))
  }
+ /// Zero-hop inline fast path for `std::net::resolve` when `host` is a numeric
+ /// IP literal (`127.0.0.1`, `::1`, etc.). Avoids cross-thread DNS pool dispatch
+ /// while preserving identical validation and output formatting.
+ pub(crate) fn try_dns_resolve_inline(
+  &self,
+  callee:&str,
+  arguments:&[Value],
+  result_shape:Option<&ValueShape>,
+ )->Option<Result<Value,Fault>>{
+  if callee!=builtins::DNS_RESOLVE{return None;}
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  let valid_shape=matches!(
+   result_shape,
+   Some(ValueShape::Result(ok,err))
+    if matches!(ok.as_ref(),ValueShape::Vector(inner) if **inner==ValueShape::HeapText)
+    && **err==ValueShape::HeapText
+  );
+  if !valid_shape{return None;}
+  let [Value::Text(host),Value::U64(port)]=arguments else{return None;};
+  if host.is_empty()||host.len()>253||!host.is_ascii()
+   ||host.bytes().any(|b|b.is_ascii_control()||b==b' '||b==b'\0')
+   ||*port==0||*port>65535
+  {
+   return None;
+  }
+  let ip=host.parse::<std::net::IpAddr>().ok()?;
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  let addr=SocketAddr::new(ip,*port as u16).to_string();
+  Some(Ok(Value::Ok(Box::new(Value::Vector{elements:vec![Value::Text(addr)].into(),capacity:1}))))
+ }
  pub(crate) fn try_direct_close(&self,handle:u64)->Option<bool>{
   let direct=self.shared.direct_sockets.take(handle)?;
   let closed=direct.close_now();
