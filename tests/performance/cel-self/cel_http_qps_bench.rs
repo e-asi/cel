@@ -64,7 +64,18 @@ actor HttpConn {
 }
 
 actor HttpServer {
-    state { listener: u64 = 0; }
+    state {
+        listener: u64 = 0;
+        accept_ns: u64 = 0;
+        spawn_ns: u64 = 0;
+        transfer_ns: u64 = 0;
+        send_ns: u64 = 0;
+        conn_nodelay_ns: u64 = 0;
+        conn_read_ns: u64 = 0;
+        conn_write_ns: u64 = 0;
+        conn_close_ns: u64 = 0;
+        conn_done: u64 = 0;
+    }
     async on Listen() -> Result<String, String> {
         listener = (await std::net::tcp_listen("127.0.0.1:0"))?;
         state.listener = listener;
@@ -87,6 +98,56 @@ actor HttpServer {
         }
         _ = await std::net::tcp_close(state.listener);
     }
+    async on AcceptNTimed(count: u64, warmup: u64) {
+        i: u64 = 0;
+        while i < count {
+            t = std::time::monotonic_ns();
+            case await std::net::tcp_accept(state.listener) of
+                Ok(conn) -> begin
+                    d_acc = std::time::monotonic_ns() - t;
+                    t = std::time::monotonic_ns();
+                    w = spawn(HttpConn);
+                    d_sp = std::time::monotonic_ns() - t;
+                    t = std::time::monotonic_ns();
+                    _ = await controlling_process(w, HttpConn, conn);
+                    d_tr = std::time::monotonic_ns() - t;
+                    t = std::time::monotonic_ns();
+                    send(w, HttpConn::Serve(conn, 0));
+                    d_sd = std::time::monotonic_ns() - t;
+                    if i >= warmup -> begin
+                        state.accept_ns += d_acc;
+                        state.spawn_ns += d_sp;
+                        state.transfer_ns += d_tr;
+                        state.send_ns += d_sd;
+                    end end
+                end;
+                Err(_) -> begin
+                    return;
+                end
+            end
+            i += 1;
+        }
+        _ = await std::net::tcp_close(state.listener);
+        state.conn_done = count - warmup;
+    }
+    on AddConnTiming(nodelay_ns: u64, read_ns: u64, write_ns: u64, close_ns: u64) {
+        state.conn_nodelay_ns += nodelay_ns;
+        state.conn_read_ns += read_ns;
+        state.conn_write_ns += write_ns;
+        state.conn_close_ns += close_ns;
+        state.conn_done += 1;
+    }
+    on GetStat(idx: u64) -> u64 {
+        if idx == 0 -> begin return state.accept_ns; end end
+        if idx == 1 -> begin return state.spawn_ns; end end
+        if idx == 2 -> begin return state.transfer_ns; end end
+        if idx == 3 -> begin return state.send_ns; end end
+        if idx == 4 -> begin return state.conn_nodelay_ns; end end
+        if idx == 5 -> begin return state.conn_read_ns; end end
+        if idx == 6 -> begin return state.conn_write_ns; end end
+        if idx == 7 -> begin return state.conn_close_ns; end end
+        return state.conn_done;
+    }
 }
 
 actor HttpLauncher {
@@ -100,7 +161,14 @@ actor HttpLauncher {
 }
 
 actor HttpClient {
-    state { sock: u64 = 0; }
+    state {
+        sock: u64 = 0;
+        cli_connect_ns: u64 = 0;
+        cli_nodelay_ns: u64 = 0;
+        cli_write_ns: u64 = 0;
+        cli_read_ns: u64 = 0;
+        cli_close_ns: u64 = 0;
+    }
     async on Connect(addr: String) -> Result<u64, String> {
         sock = (await std::net::tcp_connect(addr))?;
         _ = (await std::net::tcp_set_nodelay(sock, true))?;
@@ -152,6 +220,82 @@ actor HttpClient {
         head = std::binary::read_i64(clone(buf), 0, 32, true);
         body = std::binary::read_i64(buf, 57, 32, true);
         return Ok(head + body);
+    }
+    async on GetShortBatch(addr: String, iters: u64) -> Result<i64, String> {
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>;
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
+        total: i64 = 0;
+        i: u64 = 0;
+        while i < iters {
+            sock = (await std::net::tcp_connect(clone(addr)))?;
+            _ = (await std::net::tcp_set_nodelay(sock, true))?;
+            _ = (await std::net::tcp_write(sock, clone(req)))?;
+            buf = (await std::net::tcp_read(sock, 61))?;
+            while len(buf) < 61 {
+                chunk = (await std::net::tcp_read(sock, 61 - len(buf)))?;
+                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end
+                buf = (std::binary::concat(buf, chunk))?;
+            }
+            _ = await std::net::tcp_close(sock);
+            if len(buf) != 61 -> begin return Err("bad http response length"); end end
+            if std::binary::starts_with(clone(buf), clone(expected)) == false -> begin
+                return Err("bad http response content");
+            end end
+            head = std::binary::read_i64(clone(buf), 0, 32, true);
+            body = std::binary::read_i64(buf, 57, 32, true);
+            total += head + body;
+            i += 1;
+        }
+        return Ok(total);
+    }
+    async on GetShortTimed(addr: String, iters: u64) -> Result<i64, String> {
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>;
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
+        state.cli_connect_ns = 0;
+        state.cli_nodelay_ns = 0;
+        state.cli_write_ns = 0;
+        state.cli_read_ns = 0;
+        state.cli_close_ns = 0;
+        total: i64 = 0;
+        i: u64 = 0;
+        while i < iters {
+            t = std::time::monotonic_ns();
+            sock = (await std::net::tcp_connect(clone(addr)))?;
+            state.cli_connect_ns += std::time::monotonic_ns() - t;
+            t = std::time::monotonic_ns();
+            _ = (await std::net::tcp_set_nodelay(sock, true))?;
+            state.cli_nodelay_ns += std::time::monotonic_ns() - t;
+            t = std::time::monotonic_ns();
+            _ = (await std::net::tcp_write(sock, clone(req)))?;
+            state.cli_write_ns += std::time::monotonic_ns() - t;
+            t = std::time::monotonic_ns();
+            buf = (await std::net::tcp_read(sock, 61))?;
+            while len(buf) < 61 {
+                chunk = (await std::net::tcp_read(sock, 61 - len(buf)))?;
+                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end
+                buf = (std::binary::concat(buf, chunk))?;
+            }
+            state.cli_read_ns += std::time::monotonic_ns() - t;
+            t = std::time::monotonic_ns();
+            _ = await std::net::tcp_close(sock);
+            state.cli_close_ns += std::time::monotonic_ns() - t;
+            if len(buf) != 61 -> begin return Err("bad http response length"); end end
+            if std::binary::starts_with(clone(buf), clone(expected)) == false -> begin
+                return Err("bad http response content");
+            end end
+            head = std::binary::read_i64(clone(buf), 0, 32, true);
+            body = std::binary::read_i64(buf, 57, 32, true);
+            total += head + body;
+            i += 1;
+        }
+        return Ok(total);
+    }
+    on GetClientStat(idx: u64) -> u64 {
+        if idx == 0 -> begin return state.cli_connect_ns; end end
+        if idx == 1 -> begin return state.cli_nodelay_ns; end end
+        if idx == 2 -> begin return state.cli_write_ns; end end
+        if idx == 3 -> begin return state.cli_read_ns; end end
+        return state.cli_close_ns;
     }
     async on Close() -> u64 {
         _ = await std::net::tcp_close(state.sock);
@@ -245,10 +389,24 @@ fn main() {
         .spawn(launcher_plan, Arc::clone(&image), 0)
         .expect("spawn launcher");
 
+    let server_plan = catalog.plans()["HttpServer"].clone();
+    let (srv_listen_id, srv_listen_shape) = find(&server_plan.contract().handlers, "Listen");
+    let srv_accept_timed_id = server_plan
+        .contract()
+        .handlers
+        .iter()
+        .find(|h| h.name == "AcceptNTimed")
+        .expect("AcceptNTimed handler")
+        .id;
+    let (srv_stat_id, srv_stat_shape) = find(&server_plan.contract().handlers, "GetStat");
+
     let client_plan = catalog.plans()["HttpClient"].clone();
     let (connect_id, connect_shape) = find(&client_plan.contract().handlers, "Connect");
     let (ka_id, ka_shape) = find(&client_plan.contract().handlers, "GetKeepAlive");
     let (short_id, short_shape) = find(&client_plan.contract().handlers, "GetShort");
+    let (short_batch_id, short_batch_shape) = find(&client_plan.contract().handlers, "GetShortBatch");
+    let (short_timed_id, short_timed_shape) = find(&client_plan.contract().handlers, "GetShortTimed");
+    let (cli_stat_id, cli_stat_shape) = find(&client_plan.contract().handlers, "GetClientStat");
     let (close_id, close_shape) = find(&client_plan.contract().handlers, "Close");
 
     let ka_digest = expected_resp_digest(EXPECTED_KA_RESP);
@@ -444,6 +602,217 @@ fn main() {
         percentile_us(&short_lat_ns, 50, 100),
         percentile_us(&short_lat_ns, 99, 100)
     );
+
+    // 3b. Pure in-VM scenarios (no per-request external try_call + decode_typed bridge)
+    // 3b-1. http_keepalive_1conn_invm
+    {
+        let ka1_invm_addr = unwrap_ok_value(call_sync!(
+            &launcher,
+            start_id,
+            &start_shape,
+            vec![Value::U64(1), Value::U64(1)]
+        ));
+        let cli1_invm = service
+            .spawn(client_plan.clone(), Arc::clone(&image), 0)
+            .expect("spawn cli1_invm");
+        assert_eq!(
+            unwrap_ok_u64(call_sync!(
+                &cli1_invm,
+                connect_id,
+                &connect_shape,
+                vec![ka1_invm_addr]
+            )),
+            1
+        );
+        let warm = unwrap_ok_i64(call_sync!(
+            &cli1_invm,
+            ka_id,
+            &ka_shape,
+            vec![Value::U64(200)]
+        )) as u64;
+        assert_eq!(warm, ka_digest * 200);
+
+        let t0 = Instant::now();
+        let sum = unwrap_ok_i64(call_sync!(
+            &cli1_invm,
+            ka_id,
+            &ka_shape,
+            vec![Value::U64(ka1_ops as u64)]
+        )) as u64;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = call_sync!(&cli1_invm, close_id, &close_shape, vec![]);
+        assert_eq!(sum, ka_digest * (ka1_ops as u64));
+        let qps = (ka1_ops as f64) / (ms / 1000.0);
+        let avg_us = (ms * 1000.0) / (ka1_ops as f64);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_keepalive_1conn_invm\",\"ops\":{ka1_ops},\"elapsed_ms\":{ms:.4},\"qps\":{qps:.2},\"avg_us\":{avg_us:.2},\"checksum\":{sum}}}"
+        );
+    }
+
+    // 3b-2. http_keepalive_32conn_invm
+    {
+        let ka32_invm_addr = unwrap_ok_value(call_sync!(
+            &launcher,
+            start_id,
+            &start_shape,
+            vec![Value::U64(conns as u64), Value::U64(1)]
+        ));
+        let mut clients_invm = Vec::with_capacity(conns);
+        for _ in 0..conns {
+            let c = service
+                .spawn(client_plan.clone(), Arc::clone(&image), 0)
+                .expect("spawn conc cli invm");
+            assert_eq!(
+                unwrap_ok_u64(call_sync!(
+                    &c,
+                    connect_id,
+                    &connect_shape,
+                    vec![ka32_invm_addr.clone()]
+                )),
+                1
+            );
+            clients_invm.push(c);
+        }
+        let mut warm = Vec::with_capacity(conns);
+        for c in &clients_invm {
+            warm.push(c.try_call(ka_id, vec![Value::U64(50)]).expect("warm invm"));
+        }
+        for call in warm {
+            let wire = call.receiver().recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+            let v = unwrap_ok_i64(celc_actor::nested_contract::decode_typed(&ka_shape, &wire).unwrap()) as u64;
+            assert_eq!(v, ka_digest * 50);
+        }
+        let t0 = Instant::now();
+        let mut calls = Vec::with_capacity(conns);
+        for c in &clients_invm {
+            calls.push(
+                c.try_call(ka_id, vec![Value::U64(iters_per_conn as u64)])
+                    .expect("invm ka32 call"),
+            );
+        }
+        let mut sum = 0u64;
+        for call in calls {
+            let wire = call
+                .receiver()
+                .recv_timeout(Duration::from_secs(60))
+                .expect("invm ka32 recv")
+                .expect("invm ka32 ok");
+            sum += unwrap_ok_i64(
+                celc_actor::nested_contract::decode_typed(&ka_shape, &wire).expect("decode"),
+            ) as u64;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        for c in &clients_invm {
+            let _ = call_sync!(c, close_id, &close_shape, vec![]);
+        }
+        assert_eq!(sum, ka_digest * conc_ops);
+        let qps = (conc_ops as f64) / (ms / 1000.0);
+        let avg_us = (ms * 1000.0) / (conc_ops as f64);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_keepalive_32conn_invm\",\"ops\":{conc_ops},\"elapsed_ms\":{ms:.4},\"qps\":{qps:.2},\"avg_us\":{avg_us:.2},\"checksum\":{sum}}}"
+        );
+    }
+
+    // 3b-3. http_short_conn_invm
+    {
+        let short_invm_addr = unwrap_ok_value(call_sync!(
+            &launcher,
+            start_id,
+            &start_shape,
+            vec![Value::U64((short_n + 20) as u64), Value::U64(0)]
+        ));
+        let short_invm_cli = service
+            .spawn(client_plan.clone(), Arc::clone(&image), 0)
+            .expect("spawn short invm cli");
+        let warm = unwrap_ok_i64(call_sync!(
+            &short_invm_cli,
+            short_batch_id,
+            &short_batch_shape,
+            vec![short_invm_addr.clone(), Value::U64(20)]
+        )) as u64;
+        assert_eq!(warm, close_digest * 20);
+        let t0 = Instant::now();
+        let sum = unwrap_ok_i64(call_sync!(
+            &short_invm_cli,
+            short_batch_id,
+            &short_batch_shape,
+            vec![short_invm_addr, Value::U64(short_n as u64)]
+        )) as u64;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sum, close_digest * (short_n as u64));
+        let qps = (short_n as f64) / (ms / 1000.0);
+        let avg_us = (ms * 1000.0) / (short_n as f64);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_short_conn_invm\",\"ops\":{short_n},\"elapsed_ms\":{ms:.4},\"qps\":{qps:.2},\"avg_us\":{avg_us:.2},\"checksum\":{sum}}}"
+        );
+    }
+
+    // 3c. http_short_conn_breakdown (per-stage avg microseconds, pure in-VM)
+    {
+        let timed_srv = service
+            .spawn(server_plan.clone(), Arc::clone(&image), 0)
+            .expect("spawn timed srv");
+        let timed_addr = unwrap_ok_value(call_sync!(
+            &timed_srv,
+            srv_listen_id,
+            &srv_listen_shape,
+            vec![]
+        ));
+        let _accept_call = timed_srv
+            .try_call(
+                srv_accept_timed_id,
+                vec![Value::U64((short_n + 20) as u64), Value::U64(20)],
+            )
+            .expect("call AcceptNTimed");
+        let timed_cli = service
+            .spawn(client_plan.clone(), Arc::clone(&image), 0)
+            .expect("spawn timed cli");
+        let warm = unwrap_ok_i64(call_sync!(
+            &timed_cli,
+            short_batch_id,
+            &short_batch_shape,
+            vec![timed_addr.clone(), Value::U64(20)]
+        )) as u64;
+        assert_eq!(warm, close_digest * 20);
+        let t0 = Instant::now();
+        let sum = unwrap_ok_i64(call_sync!(
+            &timed_cli,
+            short_timed_id,
+            &short_timed_shape,
+            vec![timed_addr, Value::U64(short_n as u64)]
+        )) as u64;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sum, close_digest * (short_n as u64));
+
+        // Wait briefly until all server-side HttpConn::ServeTimed messages are tallied
+        let get_u64 = |actor: &cel_nested_vm::scheduled_actor::ScheduledActor, hid, shape: &celc_mir::sum_layout::ValueShape, idx: u64| -> u64 {
+            match call_sync!(actor, hid, shape, vec![Value::U64(idx)]) {
+                Value::U64(v) => v,
+                other => panic!("expected U64, got {other:?}"),
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while get_u64(&timed_srv, srv_stat_id, &srv_stat_shape, 8) < short_n as u64
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let n = short_n as f64;
+        let to_us = |ns: u64| (ns as f64) / 1000.0 / n;
+        let srv_accept_us = to_us(get_u64(&timed_srv, srv_stat_id, &srv_stat_shape, 0));
+        let srv_spawn_us = to_us(get_u64(&timed_srv, srv_stat_id, &srv_stat_shape, 1));
+        let srv_transfer_us = to_us(get_u64(&timed_srv, srv_stat_id, &srv_stat_shape, 2));
+        let srv_send_us = to_us(get_u64(&timed_srv, srv_stat_id, &srv_stat_shape, 3));
+        let cli_connect_us = to_us(get_u64(&timed_cli, cli_stat_id, &cli_stat_shape, 0));
+        let cli_nodelay_us = to_us(get_u64(&timed_cli, cli_stat_id, &cli_stat_shape, 1));
+        let cli_write_us = to_us(get_u64(&timed_cli, cli_stat_id, &cli_stat_shape, 2));
+        let cli_read_us = to_us(get_u64(&timed_cli, cli_stat_id, &cli_stat_shape, 3));
+        let cli_close_us = to_us(get_u64(&timed_cli, cli_stat_id, &cli_stat_shape, 4));
+        let wall_us = (total_ms * 1000.0) / n;
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"http_short_conn_breakdown\",\"ops\":{short_n},\"wall_us\":{wall_us:.2},\"cli_connect_us\":{cli_connect_us:.2},\"cli_nodelay_us\":{cli_nodelay_us:.2},\"cli_write_us\":{cli_write_us:.2},\"cli_read_us\":{cli_read_us:.2},\"cli_close_us\":{cli_close_us:.2},\"srv_accept_wait_us\":{srv_accept_us:.2},\"srv_spawn_us\":{srv_spawn_us:.2},\"srv_transfer_us\":{srv_transfer_us:.2},\"srv_send_us\":{srv_send_us:.2}}}"
+        );
+    }
 
     drop(service);
     let _ = vm.shutdown();

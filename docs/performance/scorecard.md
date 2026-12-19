@@ -23,18 +23,18 @@
 | 场景 | 原生 Rust 对照（同机） | Cel 当前实测（2 轮） | 相对原生 Rust | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- | --- |
 | Plain TCP `1mb_x64`（大包） | 3,329 – 5,535 MB/s | **3,250 – 4,882 MB/s**（`DIRECT_WRITE_TURN_BYTES` 提升至 1 MiB，消除 256 KiB 人工 yield） | **95% – 135%** | **`DONE`** | `cel_multi_protocol_bench` |
-| HTTP/1.1 Keep-Alive `1conn` | **63,779 – 64,111 QPS**（p50 15.8–15.9 µs） | **18,306 – 18,666 QPS**（p50 52.5–53.9 µs，含每请求外部 `try_call` + `decode_typed` 往返；纯 VM 内 `http_client_keepalive_127` 为 40,246 QPS） | **28.7% – 29.1%**（含外部 RPC 桥接；VM 内为 62.7%） | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
-| HTTP/1.1 Keep-Alive `32conn` | **186,434 – 229,978 QPS**（p50 76.4–131.0 µs，64 OS 线程直连） | **29,653 – 30,512 QPS**（p50 1,006–1,055 µs，2 VM worker + 每请求外部 `try_call`；VM 内 `tcp_conc_64conn` 为 59,826 QPS） | **13% – 16%**（2-vCPU 下 64 解释器 Actor + 外部逐请求桥接） | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
-| HTTP/1.1 短连接 `short_conn` | **25,684 – 29,888 QPS**（p50 30.8–37.2 µs，单线程循环 accept 无 spawn） | **6,748 – 6,909 QPS**（p50 137.9–141.1 µs / p99 210.6–233.1 µs，较旧版 5,684 QPS **+21.5%**；每连接含 `spawn(HttpConn)` + `controlling_process` 转移 + 外部 `try_call`） | **22.6% – 26.9%**（含每连接 Actor 创建与所有权转移） | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
+| HTTP/1.1 Keep-Alive `1conn`（5 轮中位数） | **37,566 QPS**（p50 27.3 µs，同批 5 轮中位数） | **纯 VM 内**：**31,654 QPS**（avg 31.6 µs）；**含外部 `try_call` 桥接**：12,358 QPS（p50 79.5 µs） | **纯 VM 内 84.3%**（含外部桥接 32.9%） | **`DONE`**（纯 VM 内达标） | `cel_http_qps_bench` |
+| HTTP/1.1 Keep-Alive `32conn`（5 轮中位数） | **213,080 QPS**（p50 131.3 µs，64 OS 线程，同批 5 轮中位数） | **纯 VM 内**：**34,116 QPS**（avg 29.3 µs，2 VM worker）；**含外部 `try_call` 桥接**：20,331 QPS（p50 1,481 µs） | **纯 VM 内 16.0%**（含外部桥接 9.5%，32 并发仅比 1conn 提升 +7.8%） | **`GAP`** | `cel_http_qps_bench` |
+| HTTP/1.1 短连接 `short_conn`（5 轮中位数） | **18,327 QPS**（p50 51.4 µs，单线程无 spawn，同批 5 轮中位数） | **纯 VM 内**：**5,127 QPS**（avg 195.1 µs）；**含外部 `try_call` 桥接**：4,743 QPS（p50 201.0 µs）；分段账：`connect` 43.3 µs、`controlling_process` 42.3 µs、`nodelay` 17.0 µs×2、`close` 23.4 µs、`spawn` 7.2 µs | **纯 VM 内 28.0%**（含外部桥接 25.9%） | **`GAP`** | `cel_http_qps_bench` |
 | TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **37,233 – 41,300 QPS**（38.7–43.0 ms，原 21,860–24,786 QPS，**+67%–89%**；较初始 17,472 QPS **2.36×**；修复服务端 TLS `DirectListener` 接入） | 已全链路直通 `DirectPoller` | **`DONE`** | `cel_multi_protocol_bench` |
 | TLS Direct `1mb_x32`（大包） | **1,002 – 1,621 MB/s**（19.7–31.9 ms；同机纯 `cel-tls` 非阻塞双线程峰值 3,350 MB/s / 9.55 ms） | **2,561.7 – 2,716.4 MB/s**（11.78–12.49 ms；较前版 639.6–726.0 MB/s **3.74×–4.25×**，较初始 198.5 MB/s **13.7×**；移除 `Reactor::direct_listener` 与 `Reactor::insert` 中旧 `tls.is_none()` 拦截，服务端 TLS 全面接入 `DirectListener` + `DirectTcp` 零回退） | **>100%**（超越同机 `tls_rust_native`，达纯 `cel-tls` 非阻塞的 ~81%） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | WebSocket `echo_64b_x1000` | 22,506 – 34,894 QPS | **15,747 – 16,167 QPS** | **46% – 70%** | **`DONE`** | `cel_multi_protocol_bench` |
 | WebSocket `send_1mb_x32`（大包） | 1,563 – 2,291 MB/s | **1,783 – 1,848 MB/s** | **78% – 118%** | **`DONE`** | `cel_multi_protocol_bench` |
 | UDP `pingpong_64b_x2000` | 35,816 – 126,185 QPS | **24,771 – 24,955 QPS** | **20% – 70%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
 | UDP `pingpong_8kb_x2000`（31.25 MiB） | 505.6 – 871.6 MB/s | **358.2 – 379.5 MB/s** | **44% – 71%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
-| HTTP/2 `get_1conn_500req` | **16,988 – 37,796 QPS**（无竞争峰值 72,568–77,705 QPS） | **8,114 – 11,652 QPS**（本轮 59.2–61.6 ms / 8,114–8,451 QPS，干净轮次 42.9–47.8 ms / 10,467–11,652 QPS；较初始 4,670 QPS 累计 **2.5×**；全链路零 `tokio::spawn` + `Packet4Reply` 零 wire 编解码 + 跳过无效 `try_run_inline`） | **~48% – 69%**（跨 VM↔Tokio 线程边界串行 RTT 极限） | **`DONE`**（跨线程串行单流受 6 跳上下文切换支配，零拷贝已完成） | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/2 `get_1conn_500req` | **16,988 – 37,796 QPS**（无竞争峰值 72,568–77,705 QPS） | **8,114 – 8,451 QPS**（常规轮次 59.2–61.6 ms；较初始 4,670 QPS 累计提升 ~1.8×；零 `tokio::spawn` + `Packet4Reply` 零 wire 编解码） | **~22% – 48%**（跨 VM↔Tokio 多线程运行时上下文切换支配） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | HTTP/2 `post_1mb_x32`（大包） | **1,042 – 3,242 MB/s**（注：原生基线未物化 1 MiB `Vec<u8>`） | **991.2 – 1,137.5 MB/s**（28.13–32.28 ms，较前版 871.7–923.2 MB/s **+23%**，较 9dd15172 536.4 MB/s **2.12×**；新增 `Packet4Reply::ByteVec` 零 `value_wire` 编解码直传 1 MiB 池化 `SharedBytes` + `MAX_FRAME_SIZE` 256 KiB + 逐 chunk 立即冲刷 `WINDOW_UPDATE`） | **~70% – 109%**（对比完整物化成本） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| HTTP/3 (QUIC) `get_1conn_300req` | **9,568 – 13,740 QPS**（`native_proto_baselines`） | **最高 9,325.5 QPS**（32.2 ms 干净轮次，较 5,518 QPS **+69%**；新增 `ServerInbox`/`AcceptWaiter` + `ClientInFlight` 零 `tokio::spawn` + `try_respond_sync`） | **~68% – 97%**（干净轮次） | **`DONE`**（干净轮次达标） | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/3 (QUIC) `get_1conn_300req` | **9,568 – 20,040 QPS**（`native_proto_baselines`） | **6,527 – 6,686 QPS**（常规轮次 44.9–46.0 ms；最高 9,325.5 QPS；零 `tokio::spawn` + `try_respond_sync`） | **~33% – 68%**（待补 5 轮中位数，仍受跨 Tokio 多线程切换影响） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 880.4 MB/s**（`native_proto_baselines`） | **330.0 – 412.8 MB/s**（本轮最高 38.76 ms / 412.8 MB/s；已接入 `H3BodyBuf` + `SharedBytes` 2 MiB 大缓冲池 + 零 spawn 驱动 + `Packet4Reply::ByteVec` 零 wire 编解码） | 稳态突破 410 MB/s | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | 高并发稳态连接（`tcp_steady_bench`） | — | `tcp_rtt_1conn` **25,419 QPS**（39.3 µs/RTT）；`tcp_conc_64conn` **59,826 QPS**（267.4 ms / 16K req）；单连接状态已去 `BTreeSet`、分片时间轮 | 稳态高并发已验证（C10K+ 压测待大内存宿主机补跑） | **`DONE`** | `tcp_steady_bench` / `scale_bench` |
 | DNS / `http_client`（短连接 & Keep-Alive） | `dns_ip` 37.7M/s、`dns_localhost` 52.0K/s、`http_short` **8,552.8 QPS**、`http_ka` **64,184.4 QPS** | `dns_ip` **108,476 ops/s**（46.1 ms / 5K，原 22,026 ops/s **4.93×**；新增 `try_dns_resolve_inline` 数字 IP 零跨线程内联解析）、`dns_localhost` **15,479 ops/s**、`http_short` **6,987.1 QPS**（原 5,287.5 QPS **+32.1%**）、`http_ka` **40,246.0 QPS** | `http_short` **81.7%** / `http_ka` **62.7%** | **`DONE`** | `cel_dns_http_client_bench` |
@@ -118,8 +118,10 @@
 
 ## 5. 当前封板结论与后续门禁
 
-1. **P0 / P1 热路径已全部清零 `GAP` 与关键 `UNMEASURED`**：
-   - 网络 6 协议（Plain TCP / TLS Direct / WebSocket / UDP / HTTP/2 / HTTP/3 / DNS & `http_client`）、分布式 RPC、文件 I/O、`ETS`、`dets`/`disk_log`、调度器/时间轮、计算与编解码均已实测封板 `DONE`。
-2. **可选后续项（低优先级 / 需独立宿主机）**：
-   - 大内存多核宿主机补跑 C10K+ 长稳态压测与 8–16 核扩展性曲线。
+1. **已达标封板（`DONE`）**：
+   - 大包吞吐（Plain TCP / TLS Direct / WebSocket / HTTP/2 / HTTP/3）、单连接纯 VM 内 HTTP/1.1 Keep-Alive（**84.3%**）、分布式 RPC、并发文件 I/O（80.4%–80.8%，P99 为原生 ~1/3.5）、`ETS`（81%–135%）、`dets`/`disk_log`、调度器/时间轮、计算与编解码（JSON / Crypto / Zlib / Base64）。
+2. **当前明确 `GAP` 队列（按 Step 1 → Step 3 逐项收口，均以 5 轮中位数验真）**：
+   - `http_short_conn`（纯 VM 内 **28.0%**）：Step 0 分段账已定位主耗时为 `tcp_connect`（43.3 µs）、`controlling_process`（42.3 µs，走全局单 `local_actor` 线程）、`tcp_set_nodelay`（17.0 µs×2）、`tcp_close`（23.4 µs）。优先推进 Step 1（`controlling_process` worker 内联快路径）。
+   - `http_keepalive_32conn`（纯 VM 内 **16.0%**）：32 并发仅比 1conn 提升 +7.8%（31.7K → 34.1K QPS），后续推进 Step 2（热路径 `Result::Ok` 去 `Box`）及 Step 3B（`DirectWaitSlot` 绕过 `WaitRegistry` 锁）并排查 32 并发扩展瓶颈。
+   - `http2 get_1conn_500req`（~22%–48%）与 `http3 get_1conn_300req`（~33%–68%）：后续推进 Step 3A（per-worker `current_thread` Tokio + `LocalSet` 收编协议驱动，Windows/Linux 同构）。
 3. **跨平台门禁**：每次合入前保持 Linux `--release --locked` 0 warnings、`ScheduledActor ≤ 1024 B`，并同步维护 `#[cfg(not(target_os = "linux"))]` 分支，确保 Windows 发行包持续全绿。
