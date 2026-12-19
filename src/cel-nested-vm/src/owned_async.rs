@@ -2273,7 +2273,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
         }
        };
        let machine=self.machine();
-       machine.store(dest,Value::Ok(Box::new(payload)))?;
+       machine.store_ok(dest,payload)?;
        machine.cursor.next_op+=1;
        return Ok(true);
       }
@@ -2286,7 +2286,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       match host.packet4_write_inline(*handle,elements){
        cel_net::sockets::DirectWrite::Complete(written)=>{
         let machine=self.machine();
-        machine.store(dest,Value::Ok(Box::new(Value::U64(written))))?;
+        machine.store_ok(dest,Value::U64(written))?;
         machine.cursor.next_op+=1;
         return Ok(true);
        }
@@ -2320,7 +2320,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       match host.tcp_read_or_arm_inline(handle,limit,ticket,self.frame.options.deadline)?{
        TcpReadInlineOutcome::Immediate(bytes)=>{
         let machine=self.machine();
-        machine.store(dest,Value::Ok(Box::new(Value::Bytes(bytes))))?;
+        machine.store_ok(dest,Value::Bytes(bytes))?;
         machine.cursor.next_op+=1;
         return Ok(true);
        }
@@ -2362,7 +2362,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
        match outcome{
         TcpWriteInlineOutcome::Immediate(written)=>{
          let machine=self.machine();
-         machine.store(dest,Value::Ok(Box::new(Value::U64(written))))?;
+         machine.store_ok(dest,Value::U64(written))?;
          machine.cursor.next_op+=1;
          return Ok(true);
         }

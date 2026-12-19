@@ -622,7 +622,7 @@ fn std_list_site(
                 prepared.execute_lazy(&[bytes]).map_err(Fault::InvalidValue)?
             };
             match unboxed {
-                Value::Ok(rest) => m.store(dest, *rest),
+                Value::Ok(rest) => m.store(dest, crate::unbox_value(rest)),
                 Value::Err(_) => Err(Fault::ExplicitTrap),
                 _ => Err(Fault::InvalidPlan("std_list heap_unbox returned non-Result".into())),
             }

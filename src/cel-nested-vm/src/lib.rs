@@ -571,6 +571,19 @@ impl Machine{
  fn store(&mut self,r:Reg,value:Value)->Result<(),Fault>{
   self.store_with_cost(r,value,None)
  }
+ fn store_ok(&mut self,r:Reg,inner:Value)->Result<(),Fault>{
+  if self.memory.is_none(){
+   let dest=self.registers.get_mut(r.0)
+    .ok_or_else(||Fault::InvalidPlan("SSA destination out of bounds".into()))?;
+   if let Some(Value::Ok(existing))=dest.as_mut(){
+    **existing=inner;
+    return Ok(());
+   }
+   *dest=Some(Value::Ok(box_value(inner)));
+   return Ok(());
+  }
+  self.store(r,Value::Ok(box_value(inner)))
+ }
  fn store_with_cost(&mut self,r:Reg,value:Value,known_cost:Option<usize>)->Result<(),Fault>{
   if let Some(memory)=&mut self.memory{
    let shape=self.function.kinds.get(r.0).ok_or_else(||Fault::InvalidPlan("unknown typed register".into()))?;
@@ -1264,4 +1277,31 @@ mod tests{
   assert_eq!(task.take_result(),None);
   scheduler.shutdown();
  }
+}
+
+thread_local! {
+ static VALUE_BOX_POOL: std::cell::RefCell<Vec<Box<Value>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(crate) fn box_value(value: Value) -> Box<Value> {
+ let recycled = VALUE_BOX_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten();
+ if let Some(mut b) = recycled {
+  *b = value;
+  b
+ } else {
+  Box::new(value)
+ }
+}
+
+#[inline]
+pub(crate) fn unbox_value(mut boxed: Box<Value>) -> Value {
+ let inner = std::mem::replace(&mut *boxed, Value::None);
+ let _ = VALUE_BOX_POOL.try_with(|pool| {
+  let mut guard = pool.borrow_mut();
+  if guard.len() < 16 {
+   guard.push(boxed);
+  }
+ });
+ inner
 }

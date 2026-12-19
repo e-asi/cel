@@ -2114,7 +2114,7 @@ impl ScheduledActor{
           }
          }
          let val=match res{
-          Ok(())=>Value::Ok(Box::new(Value::Bool(true))),
+          Ok(())=>Value::Ok(crate::box_value(Value::Bool(true))),
           Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
          };
          return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
@@ -2391,7 +2391,7 @@ impl ScheduledActor{
          cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
           if ticket_armed{self.clear_direct_read_ticket();}
           self.mark_used_io();
-          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::Bytes(bytes))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::Bytes(bytes))))).map_err(|e|crate::async_actor::fault(&e));
          }
          cel_net::sockets::DirectReadArmWith::Armed=>{
           let direct=Arc::clone(&state.cached_direct_tcp.as_ref().unwrap().1);
@@ -2534,7 +2534,7 @@ impl ScheduledActor{
         cel_net::sockets::DirectWriteArm::Complete(written)=>{
          if ticket_armed{self.clear_direct_read_ticket();}
          self.mark_used_io();
-         return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(written))))).map_err(|e|crate::async_actor::fault(&e));
+         return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(written))))).map_err(|e|crate::async_actor::fault(&e));
         }
         cel_net::sockets::DirectWriteArm::Armed{written}=>{
          let direct=Arc::clone(&state.cached_direct_tcp.as_ref().unwrap().1);
@@ -2589,7 +2589,7 @@ impl ScheduledActor{
        if let Some(direct)=Self::cached_direct_tcp(state,io,handle){
         if !direct.is_closed()&&direct.owner_actor_id()==self.id{
          let val=match direct.set_nodelay_direct(*enabled){
-          Ok(())=>Value::Ok(Box::new(Value::Bool(true))),
+          Ok(())=>Value::Ok(crate::box_value(Value::Bool(true))),
           Err(e)=>Value::Err(Box::new(Value::Text(e.to_string().chars().take(1024).collect()))),
          };
          self.mark_used_io();
@@ -2665,7 +2665,7 @@ impl ScheduledActor{
        Self::remove_owned_direct_socket_in(state,handle);
        if state.cached_direct_tcp.as_ref().is_some_and(|(h,_)|*h==handle){state.cached_direct_tcp=None;}
        self.mark_used_io();
-       return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::Bool(closed))))).map_err(|e|crate::async_actor::fault(&e));
+       return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::Bool(closed))))).map_err(|e|crate::async_actor::fault(&e));
       }
      }
     }
@@ -2703,7 +2703,7 @@ impl ScheduledActor{
           let (new_handle,new_direct)=io.register_direct_accepted(stream,slot,&actor_arc,state.core.current_options());
           Self::push_owned_direct_socket_in(state,new_handle);
           state.cached_direct_tcp=Some((new_handle,new_direct));
-          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
          }
          return Err(Fault::Cancelled);
         }
@@ -2751,7 +2751,7 @@ impl ScheduledActor{
           io.finish_direct_connect_owner(new_handle,&actor_arc,state.core.current_options());
           Self::push_owned_direct_socket_in(state,new_handle);
           state.cached_direct_tcp=Some((new_handle,direct));
-          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
          }
          io.abort_direct_connect(new_handle,&direct);
          return Err(Fault::Cancelled);
@@ -2804,7 +2804,7 @@ impl ScheduledActor{
           io.finish_direct_connect_owner(new_handle,&actor_arc,state.core.current_options());
           Self::push_owned_direct_socket_in(state,new_handle);
           state.cached_direct_tcp=Some((new_handle,direct));
-          return state.core.resume(request.ticket,Some(Value::Ok(Box::new(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
          }
          io.abort_direct_connect(new_handle,&direct);
          return Err(Fault::Cancelled);
@@ -2962,7 +2962,7 @@ impl ScheduledActor{
         if let Some(res)=session.try_send_inline(*opcode,body.clone(),io.max_bytes()){
          self.mark_used_io();
          let val=match res{
-          Ok(())=>Value::Ok(Box::new(Value::Bool(true))),
+          Ok(())=>Value::Ok(crate::box_value(Value::Bool(true))),
           Err(msg)=>{
            io.close_protocol_handle(*handle,"ws",self.id);
            Value::Err(Box::new(Value::Text(msg)))
@@ -3166,7 +3166,7 @@ impl ScheduledActor{
       ){
        cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
         if ticket_armed{self.clear_direct_read_ticket();}
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::Bytes(bytes))))){
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::Bytes(bytes))))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3316,7 +3316,7 @@ impl ScheduledActor{
       ){
        cel_net::sockets::DirectWriteArm::Complete(written)=>{
         if ticket_armed{self.clear_direct_read_ticket();}
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::U64(written))))){
+        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::U64(written))))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3385,7 +3385,7 @@ impl ScheduledActor{
          io.finish_direct_connect_owner(slot.handle,&actor_arc,state.core.current_options());
          Self::push_owned_direct_socket_in(state,slot.handle);
          state.cached_direct_tcp=Some((slot.handle,direct));
-         if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::U64(slot.handle))))){
+         if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::U64(slot.handle))))){
           Self::remove_owned_direct_socket_in(state,slot.handle);
           if state.cached_direct_tcp.as_ref().is_some_and(|(h,_)|*h==slot.handle){state.cached_direct_tcp=None;}
           let _=io.try_direct_close(slot.handle);
@@ -3464,7 +3464,7 @@ impl ScheduledActor{
          let (new_handle,new_direct)=io.register_direct_accepted(stream,s_slot,&actor_arc,state.core.current_options());
          Self::push_owned_direct_socket_in(state,new_handle);
          state.cached_direct_tcp=Some((new_handle,new_direct));
-         if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(Box::new(Value::U64(new_handle))))){
+         if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))){
           Self::remove_owned_direct_socket_in(state,new_handle);
           if state.cached_direct_tcp.as_ref().is_some_and(|(h,_)|*h==new_handle){state.cached_direct_tcp=None;}
           let _=io.try_direct_close(new_handle);

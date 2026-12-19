@@ -20,7 +20,7 @@ impl Machine {
         if move_src {
             if payload.is_none() { return Err(Fault::WrongVariant); }
             let moved = match self.take_return(source)? {
-                Value::Some(v) | Value::Ok(v) | Value::Err(v) | Value::Variant { payload: Some(v), .. } => *v,
+                Value::Some(v) | Value::Ok(v) | Value::Err(v) | Value::Variant { payload: Some(v), .. } => crate::unbox_value(v),
                 _ => return Err(Fault::WrongVariant),
             };
             return self.write_built(dest, moved);
