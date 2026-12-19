@@ -69,6 +69,38 @@ impl<S: Read + Write> TlsStream<S> {
         }
     }
 
+    /// Non-blocking write for reactor/direct-socket callers.
+    ///
+    /// Once the handshake is complete, drains any queued ciphertext before
+    /// encrypting more plaintext and never invokes `read_tls` during writes.
+    /// Returns `Err(WouldBlock)` instead of `Ok(0)` when the underlying socket
+    /// cannot accept more ciphertext so callers can arm `EPOLLOUT` cleanly
+    /// without falling back to a slower path.
+    pub fn write_nonblocking(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.is_handshaking() {
+            return self.write(buffer);
+        }
+        match self {
+            Self::Server(session) => write_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
+            Self::Client(session) => write_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
+        }
+    }
+
+    /// Non-blocking flush of queued ciphertext without invoking `read_tls` once
+    /// the handshake has completed.
+    pub fn flush_nonblocking(&mut self) -> io::Result<()> {
+        if self.is_handshaking() {
+            return self.flush();
+        }
+        match self {
+            Self::Server(session) => drain_tls_writes(&mut session.conn, &mut session.sock),
+            Self::Client(session) => drain_tls_writes(&mut session.conn, &mut session.sock),
+        }
+    }
+
     /// The negotiated protocol version once the handshake has completed.
     pub fn protocol(&self) -> Option<&'static str> {
         let version = match self {
@@ -137,6 +169,50 @@ impl<S: Read + Write> Write for TlsStream<S> {
             Self::Client(session) => session.flush(),
         }
     }
+}
+
+fn drain_tls_writes<D, S: Write>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    sock: &mut S,
+) -> io::Result<()> {
+    while conn.wants_write() {
+        let n = conn.write_tls(sock)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "TLS transport write returned 0",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_nonblocking_conn<D, S: Read + Write>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    sock: &mut S,
+    buffer: &[u8],
+) -> io::Result<usize> {
+    if conn.wants_write() {
+        drain_tls_writes(conn, sock)?;
+    }
+    let len = conn.writer().write(buffer)?;
+    if conn.wants_write() {
+        match drain_tls_writes(conn, sock) {
+            Ok(()) => {}
+            Err(e) => {
+                if len == 0 {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "TLS send buffer full",
+        ));
+    }
+    Ok(len)
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {

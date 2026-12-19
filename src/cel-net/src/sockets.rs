@@ -619,6 +619,12 @@ impl DirectStream{
  fn wants_read(&self)->bool{match self{Self::Plain(_)=>false,Self::Tls(t)=>t.wants_read()}}
  #[inline]
  fn wants_write(&self)->bool{match self{Self::Plain(_)=>false,Self::Tls(t)=>t.wants_write()}}
+ #[cfg(target_os="linux")]
+ #[inline]
+ fn write_nonblocking(&mut self,buf:&[u8])->io::Result<usize>{match self{Self::Plain(s)=>s.write(buf),Self::Tls(t)=>t.write_nonblocking(buf)}}
+ #[cfg(target_os="linux")]
+ #[inline]
+ fn flush_nonblocking(&mut self)->io::Result<()>{match self{Self::Plain(s)=>s.flush(),Self::Tls(t)=>t.flush_nonblocking()}}
  #[inline]
  fn tcp(&mut self)->&mut TcpStream{match self{Self::Plain(s)=>s,Self::Tls(t)=>t.tcp()}}
  #[inline]
@@ -1544,7 +1550,10 @@ impl DirectTcp{
   let mut on_before_arm=Some(on_before_arm);
   let mut cached_deadline:Option<Instant>=None;
   let arm_tls_write=|state:&mut DirectTcpState,make_hook:&mut Option<F>,on_before_arm:&mut Option<A>,cached_deadline:&mut Option<Instant>|->TlsArm{
-   let wants_read=state.stream.as_ref().is_some_and(DirectStream::wants_read);
+   // On an established rustls session, `conn.wants_read()` is always true;
+   // only gate writes on read readiness while the TLS handshake is active.
+   let handshaking=state.stream.as_ref().is_some_and(DirectStream::is_handshaking);
+   let wants_read=handshaking&&state.stream.as_ref().is_some_and(DirectStream::wants_read);
    let wants_write=state.stream.as_ref().is_some_and(DirectStream::wants_write);
    if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
    if let Some(arm)=on_before_arm.take(){*cached_deadline=arm();}
@@ -1564,7 +1573,7 @@ impl DirectTcp{
      // can never be missed.
      if !wants_read{
       let stream=state.stream.as_mut().unwrap();
-      match stream.flush(){
+      match stream.flush_nonblocking(){
        Ok(())=>{
         self.tls_flush_pending.store(false,Ordering::Release);
         if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
@@ -1606,7 +1615,7 @@ impl DirectTcp{
     let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
    }
    let stream=state.stream.as_mut().unwrap();
-   match stream.write(&bytes[offset..turn_limit]){
+   match stream.write_nonblocking(&bytes[offset..turn_limit]){
     Ok(0)=>return DirectWriteArm::Fallback{written:offset},
     Ok(n)=>{
      offset+=n;
@@ -1629,7 +1638,7 @@ impl DirectTcp{
     let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
    }
    let stream=state.stream.as_mut().unwrap();
-   match stream.flush(){
+   match stream.flush_nonblocking(){
     Ok(())=>{
      self.tls_flush_pending.store(false,Ordering::Release);
      drop(state);

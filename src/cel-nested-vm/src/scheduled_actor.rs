@@ -3004,13 +3004,24 @@ impl ScheduledActor{
     }
    }
   }
-  if standard_io&&celc_async_mir::builtins::protocol_signature(&request.callee).is_some(){
+  let inline_proto=if standard_io{
+   if celc_async_mir::builtins::protocol_signature(&request.callee).is_some(){
+    Some((request.callee.as_str(),request.arguments.as_slice()))
+   }else if let Some(base)=celc_async_mir::builtins::timeout_base(&request.callee){
+    if celc_async_mir::builtins::protocol_signature(base).is_some()
+     && matches!(request.arguments.last(),Some(Value::U64(ms)) if *ms>0)
+    {
+     Some((base,&request.arguments[..request.arguments.len()-1]))
+    }else{None}
+   }else{None}
+  }else{None};
+  if let Some((proto_callee,proto_args))=inline_proto{
    if let Some(io)=self.env.io.as_ref(){
     if let Some(d)=state.core.current_deadline(){
      if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
     }
     if let Some(actor_arc)=self.this.upgrade(){
-     if let Some(res)=io.try_protocol_inline(&request.callee,&request.arguments,request.result_shape.as_deref(),&actor_arc,state.core.current_options()){
+     if let Some(res)=io.try_protocol_inline(proto_callee,proto_args,request.result_shape.as_deref(),&actor_arc,state.core.current_options()){
       let val=res?;
       self.mark_used_io();
       return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));

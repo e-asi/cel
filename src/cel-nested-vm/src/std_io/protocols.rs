@@ -348,6 +348,7 @@ pub(super) struct Context {
     parent: Option<u64>,
     slots: sockets::SocketSlots,
     direct_poller: Option<Arc<sockets::DirectPoller>>,
+    tick: Option<tokio::sync::watch::Sender<u64>>,
     bytes: usize,
     created: Vec<u64>,
     owner_only: bool,
@@ -364,6 +365,10 @@ impl Context {
 
     fn limit(&self) -> usize {
         self.bytes
+    }
+
+    fn tick_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.tick.as_ref().map(|t| t.subscribe())
     }
 
     #[cfg(target_os = "linux")]
@@ -499,6 +504,7 @@ impl Context {
             parent: None,
             slots: sockets::SocketSlots::new(32),
             direct_poller: sockets::DirectPoller::new().ok().map(Arc::new),
+            tick: None,
             bytes: limit,
             created: vec![],
             owner_only: false,
@@ -521,6 +527,16 @@ impl Drop for Context {
 /// Lock-free / sharded protocol hub shared directly across all Cel workers.
 /// Eliminates the Shard-0 single-thread funnel, `Vec<Pending>` O(N) polling,
 /// per-op `oneshot::channel`, and periodic full-table retirement scans.
+pub(super) struct ActiveOpGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveOpGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) struct ProtocolHub {
     table: Resources,
     slots: sockets::SocketSlots,
@@ -528,6 +544,10 @@ pub(super) struct ProtocolHub {
     workers: usize,
     active_ports: Arc<AtomicUsize>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    tick: tokio::sync::watch::Sender<u64>,
+    tick_started: AtomicBool,
+    active_async_ops: Arc<AtomicUsize>,
+    tick_wake: Arc<tokio::sync::Notify>,
     has_deferred: AtomicBool,
     deferred_replies: std::sync::Mutex<VecDeque<Completed>>,
 }
@@ -545,6 +565,10 @@ impl ProtocolHub {
             workers: workers.max(1),
             active_ports: Arc::new(AtomicUsize::new(0)),
             shutdown: tokio::sync::watch::channel(false).0,
+            tick: tokio::sync::watch::channel(0u64).0,
+            tick_started: AtomicBool::new(false),
+            active_async_ops: Arc::new(AtomicUsize::new(0)),
+            tick_wake: Arc::new(tokio::sync::Notify::new()),
             has_deferred: AtomicBool::new(false),
             deferred_replies: std::sync::Mutex::new(VecDeque::new()),
         }
@@ -788,6 +812,7 @@ impl ProtocolHub {
             parent: None,
             slots: self.slots.clone(),
             direct_poller: Some(Arc::clone(&self.direct_poller)),
+            tick: Some(self.tick.clone()),
             bytes: 0,
             created: adopted,
             owner_only: false,
@@ -808,7 +833,46 @@ impl ProtocolHub {
         }
     }
 
-    fn finish_job(&self, job: Job, result: Result<Value, String>, context: Option<Context>) {
+    pub(super) fn enter_active_op(&self, runtime: &tokio::runtime::Runtime) -> ActiveOpGuard {
+        if !self.tick_started.load(Ordering::Acquire)
+            && !self.tick_started.swap(true, Ordering::AcqRel)
+        {
+            let mut shutdown_rx = self.shutdown.subscribe();
+            let tick_tx = self.tick.clone();
+            let active = Arc::clone(&self.active_async_ops);
+            let wake = Arc::clone(&self.tick_wake);
+            runtime.spawn(async move {
+                let mut seq = 0u64;
+                loop {
+                    if active.load(Ordering::Acquire) == 0 {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.wait_for(|s| *s) => break,
+                            _ = wake.notified() => {}
+                        }
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|s| *s) => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            seq = seq.wrapping_add(1);
+                            tick_tx.send_replace(seq);
+                        }
+                    }
+                }
+            });
+        }
+        let prev = self.active_async_ops.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.tick_wake.notify_one();
+        }
+        ActiveOpGuard {
+            active: Arc::clone(&self.active_async_ops),
+        }
+    }
+
+    pub(super) fn finish_job(&self, job: Job, result: Result<Value, String>, context: Option<Context>) {
         let success = result.is_ok();
         if let Some(mut reply) = complete(job, result) {
             if success {
@@ -854,6 +918,7 @@ impl ProtocolHub {
             },
             slots: self.slots.clone(),
             direct_poller: Some(Arc::clone(&self.direct_poller)),
+            tick: Some(self.tick.clone()),
             bytes: max_bytes,
             created: vec![],
             owner_only,
@@ -936,6 +1001,7 @@ impl ProtocolHub {
             },
             slots: self.slots.clone(),
             direct_poller: Some(Arc::clone(&self.direct_poller)),
+            tick: Some(self.tick.clone()),
             bytes: shared.config.max_bytes,
             created: vec![],
             owner_only,
@@ -974,6 +1040,48 @@ impl ProtocolHub {
             }
         };
 
+        // Zero-spawn direct waiter path for HTTP/2 accept_request: parks directly
+        // inside the connection driver's ServerInbox without spawning a Tokio task.
+        if module == "http2" && op == "accept_request" {
+            let active_guard = self.enter_active_op(runtime);
+            match http2::try_park_accept(
+                cx,
+                &args,
+                Arc::clone(self),
+                Arc::clone(&shared),
+                job,
+                active_guard,
+            ) {
+                Ok(()) => return,
+                Err((returned_cx, returned_job)) => {
+                    cx = returned_cx;
+                    job = returned_job;
+                }
+            }
+        }
+
+        // Eagerly dispatch HTTP/2 client request + initial body frames on the
+        // calling thread so the h2 driver starts flushing immediately before
+        // the lightweight response-wait task is even scheduled.
+        let mut started_h2_req = None;
+        let mut args = args;
+        if module == "http2" && op == "request" {
+            let _guard = runtime.enter();
+            match http2::try_start_request(&cx, args) {
+                http2::StartRequestOutcome::Started(started) => {
+                    started_h2_req = Some(started);
+                    args = Vec::new();
+                }
+                http2::StartRequestOutcome::Finished(result) => {
+                    self.finish_job(job, result, Some(cx));
+                    return;
+                }
+                http2::StartRequestOutcome::Defer(returned_args) => {
+                    args = returned_args;
+                }
+            }
+        }
+
         let (watched, cancel_handle) = match args.first() {
             Some(Value::U64(id)) => self
                 .table
@@ -989,7 +1097,18 @@ impl ProtocolHub {
                         owner_only.then_some((*id, module, owner.actor_id)),
                     )
                 }),
-            _ => (None, None),
+            _ => match started_h2_req.as_ref().map(|s| s.client_id) {
+                Some(id) => self
+                    .table
+                    .shard(id)
+                    .entries
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .filter(|entry| entry.module == module)
+                    .map_or((None, None), |entry| (Some(entry.closed.clone()), None)),
+                None => (None, None),
+            },
         };
         let port_policy = if module == "port" {
             Some(port::PortPolicy {
@@ -1002,10 +1121,13 @@ impl ProtocolHub {
         };
         let hub = Arc::clone(self);
         let mut shutdown_rx = self.shutdown.subscribe();
+        let mut tick_rx = self.tick.subscribe();
+        let active_guard = self.enter_active_op(runtime);
         let deadline = job.deadline;
         let unbounded_accept = job.unbounded_accept;
 
         runtime.spawn(async move {
+            let _active_guard = active_guard;
             enum Outcome {
                 Done(Result<Value, String>),
                 HandleClosed,
@@ -1030,18 +1152,28 @@ impl ProtocolHub {
                     if !unbounded_accept && now >= deadline {
                         break;
                     }
-                    let step = if unbounded_accept {
-                        cancel_poll
-                    } else {
-                        deadline.saturating_duration_since(now).min(cancel_poll)
-                    };
-                    tokio::time::sleep(step).await;
+                    if !unbounded_accept {
+                        let rem = deadline.saturating_duration_since(now);
+                        if rem < cancel_poll {
+                            tokio::time::sleep(rem).await;
+                            if !live(&shared, &job.effect) || Instant::now() >= deadline {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if tick_rx.changed().await.is_err() {
+                        break;
+                    }
                     if !live(&shared, &job.effect) {
                         break;
                     }
                 }
             };
             let operation = async {
+                if let Some(started) = started_h2_req {
+                    return started.finish().await;
+                }
                 match module {
                     "udp" => udp::run(&mut cx, &op, args).await,
                     "port" => port::run(&mut cx, port_policy.as_ref().unwrap(), &op, args).await,
@@ -1207,6 +1339,7 @@ mod tests {
             parent: None,
             slots: slots.clone(),
             direct_poller: None,
+            tick: None,
             bytes: 4096,
             created: vec![],
             owner_only: false,
@@ -1231,6 +1364,7 @@ mod tests {
             parent: Some(parent_id),
             slots: slots.clone(),
             direct_poller: None,
+            tick: None,
             bytes: 4096,
             created: vec![],
             owner_only: false,
@@ -1303,6 +1437,7 @@ mod tests {
             parent: None,
             slots: slots.clone(),
             direct_poller: None,
+            tick: None,
             bytes: 4096,
             created: vec![],
             owner_only: false,
@@ -1320,6 +1455,7 @@ mod tests {
                 parent: Some(parent_id),
                 slots: slots.clone(),
                 direct_poller: None,
+                tick: None,
                 bytes: 4096,
                 created: vec![],
                 owner_only: false,

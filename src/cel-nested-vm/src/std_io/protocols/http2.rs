@@ -47,7 +47,10 @@ impl Listener {
         Ok(Self { tcp, tls })
     }
 
-    async fn accept(&self) -> Result<Server, String> {
+    async fn accept(
+        &self,
+        mut tick_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Server, String> {
         let (tcp, _) = self.tcp.accept().await.map_err(error)?;
         tcp.set_nodelay(true).map_err(error)?;
         let transport: Wire = if let Some(tls) = &self.tls {
@@ -70,6 +73,7 @@ impl Listener {
         let inbox = Arc::new(ServerInbox {
             state: std::sync::Mutex::new(ServerInboxState {
                 queue: VecDeque::with_capacity(16),
+                waiters: VecDeque::new(),
                 closed: false,
             }),
             notify: Notify::new(),
@@ -77,35 +81,31 @@ impl Listener {
         let inbox_drv = Arc::clone(&inbox);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
+            let mut local_closed = false;
             // A full application mailbox must still allow the connection to
             // process DATA and WINDOW_UPDATE on streams already handed out.
             loop {
-                tokio::select! {
-                    next = connection.accept() => {
-                        let Some(Ok((req, response))) = next else { break; };
-                        let incoming = Incoming {
-                            method: req.method().clone(),
-                            request: std::sync::Mutex::new(Some(req)),
-                            response: std::sync::Mutex::new(ResponseState::Pending(response)),
-                        };
-                        let rejected = {
-                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.queue.len() < MAX_STREAMS as usize {
-                                guard.queue.push_back(incoming);
-                                None
-                            } else {
-                                Some(incoming)
-                            }
-                        };
-                        if let Some(item) = rejected {
-                            if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                                responder.send_reset(Reason::REFUSED_STREAM);
-                            }
-                        } else {
-                            inbox_drv.notify.notify_one();
-                        }
+                let tick_fut = async {
+                    if let Some(rx) = tick_rx.as_mut() {
+                        let _ = rx.changed().await;
+                    } else {
+                        std::future::pending::<()>().await;
                     }
+                };
+                tokio::select! {
+                    biased;
                     _ = shutdown_rx.changed() => {
+                        local_closed = true;
+                        let waiters = {
+                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.closed = true;
+                            std::mem::take(&mut guard.waiters)
+                        };
+                        inbox_drv.notify.notify_waiters();
+                        for waiter in waiters {
+                            drop(waiter.cx);
+                            waiter.hub.finish_job(waiter.job, Err("protocol handle was closed".into()), None);
+                        }
                         connection.graceful_shutdown();
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(200),
@@ -113,13 +113,109 @@ impl Listener {
                         ).await;
                         break;
                     }
+                    next = connection.accept() => {
+                        let Some(Ok((req, response))) = next else { break; };
+                        let incoming = Incoming {
+                            method: req.method().clone(),
+                            request: std::sync::Mutex::new(Some(req)),
+                            response: std::sync::Mutex::new(ResponseState::Pending(response)),
+                        };
+                        let mut expired = Vec::new();
+                        let mut chosen: Option<AcceptWaiter> = None;
+                        let mut rejected: Option<Incoming> = None;
+                        let mut queued = false;
+                        {
+                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let now = std::time::Instant::now();
+                            while let Some(w) = guard.waiters.pop_front() {
+                                if super::live(&w.shared, &w.job.effect)
+                                    && (w.job.unbounded_accept || now < w.job.deadline)
+                                {
+                                    chosen = Some(w);
+                                    break;
+                                }
+                                expired.push(w);
+                            }
+                            if chosen.is_none() {
+                                if guard.queue.len() < MAX_STREAMS as usize {
+                                    guard.queue.push_back(incoming);
+                                    queued = true;
+                                } else {
+                                    rejected = Some(incoming);
+                                }
+                            } else {
+                                // `incoming` moved into chosen below via Option
+                                rejected = Some(incoming);
+                            }
+                        }
+                        for waiter in expired {
+                            drop(waiter.cx);
+                            waiter.hub.finish_job(
+                                waiter.job,
+                                Err("protocol operation cancelled or timed out".into()),
+                                None,
+                            );
+                        }
+                        if let Some(mut waiter) = chosen {
+                            let item = rejected.take().unwrap();
+                            let res = waiter.cx.insert(item);
+                            waiter.hub.finish_job(waiter.job, res, Some(waiter.cx));
+                        } else if let Some(item) = rejected {
+                            if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                responder.send_reset(Reason::REFUSED_STREAM);
+                            }
+                        } else if queued {
+                            inbox_drv.notify.notify_one();
+                        }
+                    }
+                    _ = tick_fut => {
+                        let expired = {
+                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.waiters.is_empty() {
+                                Vec::new()
+                            } else {
+                                let now = std::time::Instant::now();
+                                let mut dead = Vec::new();
+                                let mut keep = VecDeque::with_capacity(guard.waiters.len());
+                                while let Some(w) = guard.waiters.pop_front() {
+                                    if super::live(&w.shared, &w.job.effect)
+                                        && (w.job.unbounded_accept || now < w.job.deadline)
+                                    {
+                                        keep.push_back(w);
+                                    } else {
+                                        dead.push(w);
+                                    }
+                                }
+                                guard.waiters = keep;
+                                dead
+                            }
+                        };
+                        for waiter in expired {
+                            drop(waiter.cx);
+                            waiter.hub.finish_job(
+                                waiter.job,
+                                Err("protocol operation cancelled or timed out".into()),
+                                None,
+                            );
+                        }
+                    }
                 }
             }
-            {
+            let remaining = {
                 let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.closed = true;
-            }
+                std::mem::take(&mut guard.waiters)
+            };
             inbox_drv.notify.notify_waiters();
+            let err_msg = if local_closed {
+                "protocol handle was closed"
+            } else {
+                "HTTP/2 connection closed"
+            };
+            for waiter in remaining {
+                drop(waiter.cx);
+                waiter.hub.finish_job(waiter.job, Err(err_msg.into()), None);
+            }
         });
         Ok(Server {
             inbox,
@@ -153,8 +249,16 @@ impl Drop for ServerShutdown {
         let _ = self.0.send(true);
     }
 }
+struct AcceptWaiter {
+    hub: Arc<super::ProtocolHub>,
+    shared: Arc<super::Shared>,
+    job: super::Job,
+    cx: Context,
+    _active: super::ActiveOpGuard,
+}
 struct ServerInboxState {
     queue: VecDeque<Incoming>,
+    waiters: VecDeque<AcceptWaiter>,
     closed: bool,
 }
 struct ServerInbox {
@@ -306,14 +410,23 @@ async fn receive_body(
         if chunk.len() > limit - data.len() {
             return Err("HTTP/2 received body exceeds the byte limit".into());
         }
+        let chunk_len = chunk.len();
+        if data.is_empty() && stream.is_end_stream() {
+            data = chunk.into();
+            stream
+                .flow_control()
+                .release_capacity(chunk_len)
+                .map_err(error)?;
+            break;
+        }
         if data.is_empty() && content_length.is_none() && !stream.is_end_stream() {
-            let grow = (chunk.len() * 16).max(64 * 1024).min(limit).min(1024 * 1024);
+            let grow = (chunk_len * 16).max(64 * 1024).min(limit).min(1024 * 1024);
             data.reserve(grow);
         }
         data.extend_from_slice(&chunk);
         stream
             .flow_control()
-            .release_capacity(chunk.len())
+            .release_capacity(chunk_len)
             .map_err(error)?;
     }
     stream.trailers().await.map_err(error)?;
@@ -463,6 +576,174 @@ impl Incoming {
     }
 }
 
+pub(super) fn try_park_accept(
+    mut cx: Context,
+    args: &[Value],
+    hub: Arc<super::ProtocolHub>,
+    shared: Arc<super::Shared>,
+    job: super::Job,
+    active: super::ActiveOpGuard,
+) -> Result<(), (Context, super::Job)> {
+    // Keep millisecond-exact sleep for short deadlines (< 60ms).
+    if !job.unbounded_accept
+        && job.deadline < std::time::Instant::now() + std::time::Duration::from_millis(60)
+    {
+        return Err((cx, job));
+    }
+    let [Value::U64(id)] = args else {
+        return Err((cx, job));
+    };
+    let Ok(server) = cx.get::<Server>(*id) else {
+        return Err((cx, job));
+    };
+    let mut guard = server.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(incoming) = guard.queue.pop_front() {
+        drop(guard);
+        let res = cx.insert(incoming);
+        hub.finish_job(job, res, Some(cx));
+        return Ok(());
+    }
+    if guard.closed {
+        drop(guard);
+        hub.finish_job(job, Err("HTTP/2 connection closed".into()), None);
+        return Ok(());
+    }
+    guard.waiters.push_back(AcceptWaiter {
+        hub,
+        shared,
+        job,
+        cx,
+        _active: active,
+    });
+    Ok(())
+}
+
+pub(super) struct StartedRequest {
+    pub(super) client_id: u64,
+    method: Method,
+    reply: client::ResponseFuture,
+    remaining_send: Option<(SendStream<Bytes>, Bytes)>,
+    limit: usize,
+}
+
+impl StartedRequest {
+    pub(super) async fn finish(self) -> Result<Value, String> {
+        let Self {
+            method,
+            reply,
+            remaining_send,
+            limit,
+            ..
+        } = self;
+        let receive = async {
+            let (head, stream) = reply.await.map_err(error)?.into_parts();
+            let hint = http_fields::content_length_hint(&head.headers);
+            let body = receive_body(stream, limit, hint).await?;
+            http_fields::check_body(&head.headers, body.len(), Some((&method, head.status)))?;
+            Ok(http_fields::response(head.status, &head.headers, body))
+        };
+        let Some((send, body)) = remaining_send else {
+            return receive.await;
+        };
+        tokio::pin!(receive);
+        tokio::select! {
+            biased;
+            reply = &mut receive => reply,
+            _ = send_body(send, body) => receive.await,
+        }
+    }
+}
+
+pub(super) enum StartRequestOutcome {
+    Started(StartedRequest),
+    Finished(Result<Value, String>),
+    Defer(Vec<Value>),
+}
+
+pub(super) fn try_start_request(cx: &Context, args: Vec<Value>) -> StartRequestOutcome {
+    let [Value::U64(id), Value::Text(_), Value::Text(_), _, Value::Bytes(_)] = args.as_slice()
+    else {
+        return StartRequestOutcome::Finished(Err("invalid HTTP/2 request arguments".into()));
+    };
+    let client_id = *id;
+    let client = match cx.get::<Client>(client_id) {
+        Ok(c) => c,
+        Err(e) => return StartRequestOutcome::Finished(Err(e)),
+    };
+    let mut sender = client.sender.clone();
+    let waker = std::task::Waker::noop();
+    let mut tcx = std::task::Context::from_waker(waker);
+    match sender.poll_ready(&mut tcx) {
+        std::task::Poll::Ready(Ok(())) => {}
+        std::task::Poll::Ready(Err(e)) => return StartRequestOutcome::Finished(Err(error(e))),
+        std::task::Poll::Pending => return StartRequestOutcome::Defer(args),
+    }
+    let Ok([_, Value::Text(method), Value::Text(uri), headers, Value::Bytes(body)]) =
+        <[Value; 5]>::try_from(args)
+    else {
+        unreachable!()
+    };
+    let limit = cx.limit();
+    if body.len() > limit {
+        return StartRequestOutcome::Finished(Err(
+            "HTTP/2 request body exceeds the byte limit".into(),
+        ));
+    }
+    let headers = match http_fields::headers(headers) {
+        Ok(h) => h,
+        Err(e) => return StartRequestOutcome::Finished(Err(e)),
+    };
+    let head = match request_head(&method, &uri, headers) {
+        Ok(h) => h,
+        Err(e) => return StartRequestOutcome::Finished(Err(e)),
+    };
+    if let Err(e) = http_fields::check_body(head.headers(), body.len(), None) {
+        return StartRequestOutcome::Finished(Err(e));
+    }
+    let req_method = head.method().clone();
+    let mut payload = if body.is_empty() {
+        Bytes::new()
+    } else {
+        Bytes::from_owner(body)
+    };
+    let (reply, mut send) = match sender.send_request(head, payload.is_empty()) {
+        Ok(pair) => pair,
+        Err(e) => return StartRequestOutcome::Finished(Err(error(e))),
+    };
+    let mut remaining_send = None;
+    if !payload.is_empty() {
+        while !payload.is_empty() {
+            send.reserve_capacity(payload.len());
+            match send.poll_capacity(&mut tcx) {
+                std::task::Poll::Ready(Some(Ok(cap))) if cap > 0 => {
+                    let chunk = payload.split_to(cap.min(payload.len()));
+                    if let Err(e) = send.send_data(chunk, payload.is_empty()) {
+                        return StartRequestOutcome::Finished(Err(error(e)));
+                    }
+                }
+                std::task::Poll::Ready(Some(Ok(_))) | std::task::Poll::Pending => {
+                    remaining_send = Some((send, payload));
+                    break;
+                }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    return StartRequestOutcome::Finished(Err(error(e)));
+                }
+                std::task::Poll::Ready(None) => {
+                    // Peer closed upload early; still await final response.
+                    break;
+                }
+            }
+        }
+    }
+    StartRequestOutcome::Started(StartedRequest {
+        client_id,
+        method: req_method,
+        reply,
+        remaining_send,
+        limit,
+    })
+}
+
 pub(super) fn try_run_sync(
     cx: &mut Context,
     op: &str,
@@ -553,7 +834,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
                     listener.tcp.local_addr().map_err(error)?.to_string(),
                 ));
             }
-            cx.insert(listener.accept().await?)
+            cx.insert(listener.accept(cx.tick_receiver()).await?)
         }
         "connect" => {
             let Ok([Value::Text(addr), Value::Text(name), Value::Text(ca)]) =
@@ -827,7 +1108,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(4), async {
             let listener = Listener::bind("127.0.0.1:0", "", "").await.unwrap();
             let addr = listener.tcp.local_addr().unwrap().to_string();
-            let (server, client) = tokio::join!(listener.accept(), Client::connect(&addr, "", ""));
+            let (server, client) = tokio::join!(listener.accept(None), Client::connect(&addr, "", ""));
             let (server, client) = (server.unwrap(), client.unwrap());
             for keep_unread in [false, true] {
                 let uploading = client.request(
@@ -869,12 +1150,12 @@ mod tests {
             let listener = Listener::bind("127.0.0.1:0", CERT, KEY).await.unwrap();
             let addr = listener.tcp.local_addr().unwrap().to_string();
             let (server, client) = tokio::join!(
-                listener.accept(),
+                listener.accept(None),
                 Client::connect(&addr, "other.example", CA)
             );
             assert!(client.is_err() && server.is_err());
             let (server, client) =
-                tokio::join!(listener.accept(), Client::connect(&addr, "localhost", CA));
+                tokio::join!(listener.accept(None), Client::connect(&addr, "localhost", CA));
             let (server, client) = (server.unwrap(), client.unwrap());
             let send = client.request(
                 request_head("GET", "https://localhost/", HeaderMap::new()).unwrap(),
