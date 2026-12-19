@@ -431,7 +431,9 @@ impl Handle{
   options:Option<crate::owned_async::Options>,
  )->(u64,Arc<sockets::DirectTcp>){
   let shard_count=self.shared.shards.len();
-  let target=if shard_count<=1{0}else{self.shared.next_accept_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
+  let target=if shard_count<=1{0}
+   else if let Some(hint)=stream.symmetric_shard_hint(){hint%shard_count}
+   else{self.shared.next_accept_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
   let shard=&self.shared.shards[target];
   let handle=shard.allocator.alloc();
   let direct=sockets::DirectTcp::from_accepted_direct(stream,handle,actor.id(),slot,Arc::clone(&self.shared.direct_poller));
@@ -461,20 +463,32 @@ impl Handle{
   }
   let slot=self.shared.slots.acquire()?;
   let shard_count=self.shared.shards.len();
-  let target=if shard_count<=1{0}else{self.shared.next_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
-  let shard=&self.shared.shards[target];
-  let handle=shard.allocator.alloc();
-  match sockets::DirectTcp::start_direct_connect(addr,handle,actor_id,slot,Arc::clone(&self.shared.direct_poller),deadline,ticket,make_hook){
+  let mut allocated:Option<(usize,u64)>=None;
+  match sockets::DirectTcp::start_direct_connect_sharded(
+   addr,actor_id,slot,Arc::clone(&self.shared.direct_poller),deadline,ticket,make_hook,
+   |hint|{
+    let target=if shard_count<=1{0}
+     else if let Some(h)=hint{h%shard_count}
+     else{self.shared.next_shard.fetch_add(1,Ordering::Relaxed)%shard_count};
+    let h=self.shared.shards[target].allocator.alloc();
+    allocated=Some((target,h));
+    h
+   },
+  ){
    sockets::DirectConnectArm::Connected(direct)=>{
+    let handle=allocated.expect("direct connect allocated handle").1;
     self.shared.direct_sockets.insert(handle,Arc::clone(&direct));
     Ok(DirectConnectStart::Connected(handle,direct))
    }
    sockets::DirectConnectArm::Armed(direct)=>{
+    let handle=allocated.expect("direct connect allocated handle").1;
     self.shared.direct_sockets.insert(handle,Arc::clone(&direct));
     Ok(DirectConnectStart::Armed(handle,direct))
    }
    sockets::DirectConnectArm::Err(err)=>{
-    shard.allocator.release(handle);
+    if let Some((target,handle))=allocated{
+     self.shared.shards[target].allocator.release(handle);
+    }
     Err(err)
    }
   }

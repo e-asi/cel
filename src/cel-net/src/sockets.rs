@@ -2167,6 +2167,13 @@ impl DirectTcp{
   let _=self.wake_direct_writer(false,false);
   true
  }
+ /// Symmetric 4-tuple port hash so loopback / same-host client and server endpoints
+ /// land on the same `DirectPoller` shard while remote connections distribute uniformly.
+ #[inline]
+ pub fn symmetric_port_hash(a:u16,b:u16)->usize{
+  let x=(a^b) as usize;
+  x^(x>>4)^(x>>8)
+ }
  /// Start a non-blocking TCP connect directly on `DirectPoller` (Linux).
  #[cfg(target_os="linux")]
  pub fn start_direct_connect<F>(
@@ -2181,11 +2188,31 @@ impl DirectTcp{
  )->DirectConnectArm
  where F:FnOnce()->Arc<dyn DirectReadHook>
  {
+  Self::start_direct_connect_sharded(addr,owner_actor_id,slot,poller,deadline,ticket,make_hook,|_|handle)
+ }
+ /// Start a non-blocking TCP connect directly on `DirectPoller` (Linux), allocating
+ /// the socket handle after `connect()` assigns the local ephemeral port so both
+ /// endpoints of a same-host connection map to the same epoll shard.
+ #[cfg(target_os="linux")]
+ pub fn start_direct_connect_sharded<F,A>(
+  addr:SocketAddr,
+  owner_actor_id:u64,
+  slot:SocketSlot,
+  poller:Arc<DirectPoller>,
+  deadline:Option<Instant>,
+  ticket:DirectReadTicket,
+  make_hook:F,
+  alloc_handle:A,
+ )->DirectConnectArm
+ where F:FnOnce()->Arc<dyn DirectReadHook>, A:FnOnce(Option<usize>)->u64
+ {
   use std::os::fd::AsRawFd;
   let mut stream=match TcpStream::connect(addr){
    Ok(s)=>s,
    Err(e)=>return DirectConnectArm::Err(e),
   };
+  let hint=stream.local_addr().ok().map(|l|Self::symmetric_port_hash(l.port(),addr.port()));
+  let handle=alloc_handle(hint);
   match connect_progress(&mut stream){
    Ok(Progress::Complete(_))=>{
     poller.register(&stream,handle);
@@ -2248,6 +2275,21 @@ impl DirectTcp{
   _make_hook:F,
  )->DirectConnectArm
  where F:FnOnce()->Arc<dyn DirectReadHook>
+ {
+  DirectConnectArm::Err(io::Error::new(io::ErrorKind::Unsupported,"direct connect requires linux"))
+ }
+ #[cfg(not(target_os="linux"))]
+ pub fn start_direct_connect_sharded<F,A>(
+  _addr:SocketAddr,
+  _owner_actor_id:u64,
+  _slot:SocketSlot,
+  _poller:Arc<DirectPoller>,
+  _deadline:Option<Instant>,
+  _ticket:DirectReadTicket,
+  _make_hook:F,
+  _alloc_handle:A,
+ )->DirectConnectArm
+ where F:FnOnce()->Arc<dyn DirectReadHook>, A:FnOnce(Option<usize>)->u64
  {
   DirectConnectArm::Err(io::Error::new(io::ErrorKind::Unsupported,"direct connect requires linux"))
  }
@@ -2447,6 +2489,15 @@ impl DirectTcp{
 /// Outcome of attempting a lock-free non-blocking direct TCP accept or arming `DirectPoller`.
 /// An accepted non-blocking TCP stream ready for `DirectTcp::from_accepted_direct`.
 pub struct DirectAcceptedStream(DirectStream);
+impl DirectAcceptedStream{
+ /// Symmetric shard hint derived from `(local_port, peer_port)` so same-host
+ /// accepted streams land on the same `DirectPoller` shard as their client peer.
+ pub fn symmetric_shard_hint(&self)->Option<usize>{
+  let local=self.0.local_addr().ok()?;
+  let peer=self.0.peer_addr().ok()?;
+  Some(DirectTcp::symmetric_port_hash(local.port(),peer.port()))
+ }
+}
 pub enum DirectAcceptArm{
  /// Accepted a new TCP stream and reserved its `SocketSlot` immediately.
  Immediate(DirectAcceptedStream,SocketSlot),

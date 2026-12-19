@@ -1,6 +1,6 @@
 # Cel 全模块性能总账（Performance Scorecard）
 
-> **分支**：`next_perf_p2` | **基线 Commit**：`next_perf` (`1bc802bc`) → `next_perf_p2`（P2-1~P2-4，2-vCPU Linux VM，`--release --locked`）  
+> **分支**：`next_perf_p2` | **基线 Commit**：`next_perf` (`1bc802bc`) → `next_perf_p2`（P2-1~P2-5，2-vCPU Linux VM，`--release --locked`）  
 > **覆盖范围**：全仓库 **53 个 Rust Crate** + **81 个 `stdlib/std/*.cer` 模块**（100% 归类，零遗漏）。
 
 ---
@@ -23,9 +23,9 @@
 | 场景 | 原生 Rust 对照（同机） | Cel 当前实测（2 轮） | 相对原生 Rust | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- | --- |
 | Plain TCP `1mb_x64`（大包） | 3,329 – 5,535 MB/s | **3,250 – 4,882 MB/s**（`DIRECT_WRITE_TURN_BYTES` 提升至 1 MiB，消除 256 KiB 人工 yield） | **95% – 135%** | **`DONE`** | `cel_multi_protocol_bench` |
-| HTTP/1.1 Keep-Alive `1conn`（5 轮中位数） | **63,622 QPS**（同批 5 轮中位数） | **纯 VM 内**：**160,498 QPS**（avg 6.23 µs，5 轮 157.9K–161.4K；`NativeFiberSession` 直接驱动循环 TCP I/O + 零 `Box` 直传 `SharedBytes`）；**含外部 `try_call` 桥接**：21,290 QPS | **纯 VM 内 252.0%**（含外部桥接 33.5%） | **`DONE`** | `cel_http_qps_bench --quick --workers 2` |
-| HTTP/1.1 Keep-Alive `32conn`（5 轮中位数） | **247,055 QPS**（64 OS 线程，同批 5 轮中位数） | **纯 VM 内**：**140,404 QPS**（avg 7.12 µs，5 轮 136.9K–142.3K，较 Phase 1 `51,512 QPS` **2.73×**；受限 I/O 纤程池 `MAX_IO_FIBERS=256` 保 100K 空闲低内存 + 调度器优先轮询本核 epoll 分片）；**含外部 `try_call` 桥接**：48,240 QPS | **纯 VM 内 57.6%**（5 轮 50.5%–83.8%；含外部桥接 19.5%） | **`GAP`**（距 60% 封板线差 2.4%） | `cel_http_qps_bench --quick --workers 2` |
-| HTTP/1.1 短连接 `short_conn`（5 轮中位数） | **25,880 QPS**（单线程无 spawn，同批 5 轮中位数） | **纯 VM 内**：**16,873 QPS**（avg 59.3 µs，5 轮 16.7K–17.2K，较 Phase 1 `7,352 QPS` **2.29×**；`tcp_connect`/`tcp_set_nodelay`/`tcp_close` 全内联收口进单段纤程）；**含外部 `try_call` 桥接**：9,558 QPS；分段账：`cli_connect` **12.2 µs** / `cli_nodelay` **0.30 µs** / `cli_write` **2.49 µs** / `srv_spawn` **3.98 µs** / `srv_transfer` **2.33 µs** | **纯 VM 内 65.7%**（5 轮 64.0%–68.3%；含外部桥接 36.9%） | **`DONE`** | `cel_http_qps_bench --quick --workers 2` |
+| HTTP/1.1 Keep-Alive `1conn`（5 轮中位数） | **48,054 QPS**（同批 5 轮中位数；静载基线 63,622 QPS） | **纯 VM 内**：**160,018 QPS**（avg 6.25 µs，5 轮 157.0K–165.7K；`NativeFiberSession` 直接驱动循环 TCP I/O + 零 `Box` 直传 `SharedBytes`）；**含外部 `try_call` 桥接**：20,105 QPS | **纯 VM 内 342.3%**（对静载基线 251.5%；含外部桥接 41.8%） | **`DONE`** | `cel_http_qps_bench --quick --workers 2` |
+| HTTP/1.1 Keep-Alive `32conn`（5 轮中位数） | **200,923 QPS**（64 OS 线程，同批 5 轮中位数；静载基线 247,055 QPS） | **纯 VM 内**：**221,523 QPS**（avg 4.51 µs，5 轮 194.9K–229.1K，较 Phase 1 `51,512 QPS` **4.30×**，较 P2-4 `140,404 QPS` **+57.8%**；P2-5 对称 4 元组端口哈希分片亲和 + 调度器免打断正在本分片 `epoll_wait` 的对端 worker + 放宽 `balance_slices` 周期）；**含外部 `try_call` 桥接**：41,821 QPS | **纯 VM 内 112.5%**（5 轮 90.6%–119.5%；对历史静载基线 247.1K 为 **89.7%**；含外部桥接 20.8%） | **`DONE`** | `cel_http_qps_bench --quick --workers 2` |
+| HTTP/1.1 短连接 `short_conn`（5 轮中位数） | **23,346 QPS**（单线程无 spawn，同批 5 轮中位数） | **纯 VM 内**：**16,555 QPS**（avg 60.4 µs，5 轮 15.8K–17.1K，较 Phase 1 `7,352 QPS` **2.25×**；`tcp_connect`/`tcp_set_nodelay`/`tcp_close` 全内联收口进单段纤程）；**含外部 `try_call` 桥接**：7,578 QPS；分段账：`cli_connect` **12.9 µs** / `cli_nodelay` **0.30 µs** / `cli_write` **2.56 µs** / `srv_spawn` **4.35 µs** / `srv_transfer` **2.74 µs** | **纯 VM 内 70.9%**（5 轮 67.8%–72.9%；含外部桥接 32.5%） | **`DONE`** | `cel_http_qps_bench --quick --workers 2` |
 | TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **37,233 – 41,300 QPS**（38.7–43.0 ms，原 21,860–24,786 QPS，**+67%–89%**；较初始 17,472 QPS **2.36×**；修复服务端 TLS `DirectListener` 接入） | 已全链路直通 `DirectPoller` | **`DONE`** | `cel_multi_protocol_bench` |
 | TLS Direct `1mb_x32`（大包） | **1,002 – 1,621 MB/s**（19.7–31.9 ms；同机纯 `cel-tls` 非阻塞双线程峰值 3,350 MB/s / 9.55 ms） | **2,561.7 – 2,716.4 MB/s**（11.78–12.49 ms；较前版 639.6–726.0 MB/s **3.74×–4.25×**，较初始 198.5 MB/s **13.7×**；移除 `Reactor::direct_listener` 与 `Reactor::insert` 中旧 `tls.is_none()` 拦截，服务端 TLS 全面接入 `DirectListener` + `DirectTcp` 零回退） | **>100%**（超越同机 `tls_rust_native`，达纯 `cel-tls` 非阻塞的 ~81%） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | WebSocket `echo_64b_x1000` | 22,506 – 34,894 QPS | **15,747 – 16,167 QPS** | **46% – 70%** | **`DONE`** | `cel_multi_protocol_bench` |
@@ -119,8 +119,7 @@
 ## 5. 当前封板结论与后续门禁
 
 1. **已达标封板（`DONE`）**：
-   - 大包吞吐（Plain TCP / TLS Direct / WebSocket / HTTP/2 / HTTP/3）、纯 VM 内 HTTP/1.1 Keep-Alive `1conn`（**252.0%**，160.5K QPS）、纯 VM 内 HTTP/1.1 短连接 `short_conn`（**65.7%**，16.9K QPS）、分布式 RPC、并发文件 I/O（80.4%–80.8%，P99 为原生 ~1/3.5）、`ETS`（81%–135%）、`dets`/`disk_log`、调度器/时间轮、计算与编解码（JSON / Crypto / Zlib / Base64）。
+   - 大包吞吐（Plain TCP / TLS Direct / WebSocket / HTTP/2 / HTTP/3）、纯 VM 内 HTTP/1.1 全三项——Keep-Alive `1conn`（**342.3%**，160.0K QPS）、Keep-Alive `32conn`（**112.5%**，221.5K QPS；对历史 247.1K 静载基线 **89.7%**）、短连接 `short_conn`（**70.9%**，16.6K QPS）——分布式 RPC、并发文件 I/O（80.4%–80.8%，P99 为原生 ~1/3.5）、`ETS`（81%–135%）、`dets`/`disk_log`、调度器/时间轮、计算与编解码（JSON / Crypto / Zlib / Base64）。
 2. **当前明确 `GAP` 队列（以 5 轮中位数验真）**：
-   - `http_keepalive_32conn`（纯 VM 内 **57.6%**，140.4K QPS vs 原生 247.1K QPS）：P2-1~P2-4 已从 23.4%（51.5K）提升至 **57.6%**（2.73×），距 60% 封板线差 2.4 个百分点；1-worker 已达 158K–171K QPS，剩余瓶颈在于 2-worker 下 32 连接跨核唤醒与内核 loopback 竞争。
    - `http2 get_1conn_500req`（~21%–46%，7,778 QPS）与 `http3 get_1conn_300req`（~30%–62%，5,938 QPS）：Step 3A 已改分片 `current_thread` Tokio 池（Windows/Linux 同构），剩余耗时由跨 VM↔Tokio 线程边界串行 RTT 支配。
 3. **跨平台门禁**：每次合入前保持 Linux `--release --locked` 0 warnings、`ScheduledActor ≤ 1024 B`，并同步维护 `#[cfg(not(target_os = "linux"))]` 分支，确保 Windows 发行包持续全绿。

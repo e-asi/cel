@@ -224,6 +224,48 @@ impl Shared{
   }
   false
  }
+ /// Wake an idle worker that is NOT currently parked in a blocking I/O poll on its own
+ /// shard. Preserves per-shard epoll/cache affinity under multi-connection I/O while still
+ /// waking genuinely idle (parked) workers for single-shard or CPU-bound bursts.
+ fn wake_idle_unpark_only_preferred(&self,preferred:usize)->bool{
+  if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
+  let Some(threads)=self.threads.get() else{return false};
+  let bits_per_word=usize::BITS as usize;
+  if preferred<threads.len(){
+   let group=preferred/bits_per_word;
+   let mask=1usize<<(preferred%bits_per_word);
+   if (self.blocking_poll_workers.0[group].load(Ordering::Acquire)&mask)==0{
+    let word=&self.idle.0[group];
+    let mut bits=word.load(Ordering::SeqCst);
+    while (bits&mask)!=0{
+     match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
+      Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);if self.blocking_polls.load(Ordering::SeqCst)==0||!self.wake_blocking_poll_worker(preferred){threads[preferred].unpark();}return true;}
+      Err(now)=>bits=now,
+     }
+    }
+   }
+  }
+  let groups=self.idle.0.len();
+  if groups==0{return false;}
+  let start_group=(preferred/bits_per_word)%groups;
+  for offset in 0..groups{
+   let group=(start_group+offset)%groups;
+   let word=&self.idle.0[group];
+   let mut cur=word.load(Ordering::SeqCst);
+   loop{
+    let bp=self.blocking_poll_workers.0[group].load(Ordering::Acquire);
+    let eligible=cur&!bp;
+    if eligible==0{break;}
+    let bit=eligible.trailing_zeros() as usize;
+    let mask=1usize<<bit;
+    match word.compare_exchange_weak(cur,cur & !mask,Ordering::SeqCst,Ordering::SeqCst){
+     Ok(_)=>{let w=group*bits_per_word+bit;self.parked_count.0.fetch_sub(1,Ordering::SeqCst);if self.blocking_polls.load(Ordering::SeqCst)==0||!self.wake_blocking_poll_worker(w){threads[w].unpark();}return true;}
+     Err(now)=>cur=now,
+    }
+   }
+  }
+  false
+ }
 }
 #[derive(Clone)]
 pub struct SchedulerHandle{shared:Arc<Shared>}
@@ -580,7 +622,9 @@ fn worker_loop(
       std::sync::atomic::fence(Ordering::SeqCst);
       let to_wake=extra.min(peers.len()-1);
       for i in 0..to_wake{
-       if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+       let p=(index+1+i)%peers.len();
+       let woke_peer=if extra>32{shared.wake_idle_preferred(p)}else{shared.wake_idle_unpark_only_preferred(p)};
+       if !woke_peer{break;}
       }
      }
     }
@@ -588,7 +632,7 @@ fn worker_loop(
   }
   let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
   if poll_external{local_slices=0;}
-  let donor=if balance_slices==32&&peers.len()>1{
+  let donor=if balance_slices==128&&peers.len()>1{
    balance_slices=0;
    peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}
    Some(peer)
@@ -624,7 +668,9 @@ fn worker_loop(
       if shared.parked_count.0.load(Ordering::Acquire)>0{
        let to_wake=extra.min(peers.len()-1);
        for i in 0..to_wake{
-        if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+        let p=(index+1+i)%peers.len();
+        let woke_peer=if extra>32{shared.wake_idle_preferred(p)}else{shared.wake_idle_unpark_only_preferred(p)};
+        if !woke_peer{break;}
        }
       }
      }
@@ -751,7 +797,11 @@ fn worker_loop(
    // handler. Let an idle peer claim that backlog while we are running.
    if peers.len()>1&&!local.is_empty()&&shared.parked_count.0.load(Ordering::Relaxed)>0{
     std::sync::atomic::fence(Ordering::SeqCst);
-    shared.wake_idle_preferred((index+1)%peers.len());
+    if local.len()>32{
+     shared.wake_idle_preferred((index+1)%peers.len());
+    }else{
+     shared.wake_idle_unpark_only_preferred((index+1)%peers.len());
+    }
    }
    local_slices+=1;
    if peers.len()>1{balance_slices+=1;}
