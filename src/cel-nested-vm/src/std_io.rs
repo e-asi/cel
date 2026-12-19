@@ -659,6 +659,25 @@ impl Handle{
   }
   Some(closed)
  }
+ pub(crate) fn try_direct_close_for_actor(&self,actor_id:u64,handle:u64)->Option<bool>{
+  let ok=self.shared.direct_sockets.with_direct(handle,|d|!d.is_materialized()&&d.owner_actor_id()==actor_id).unwrap_or(false);
+  if !ok{return None;}
+  let direct=self.shared.direct_sockets.take(handle)?;
+  if direct.is_materialized()||direct.owner_actor_id()!=actor_id{
+   self.shared.direct_sockets.insert(handle,direct);
+   return None;
+  }
+  let closed=direct.close_now();
+  let shard=&self.shared.shards[shard_for_handle(&self.shared,handle)];
+  shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+  if shard.has_scoped_direct.load(Ordering::Acquire){
+   let mut scoped=lock(&shard.scoped_direct);
+   scoped.remove(&handle);
+   if scoped.is_empty(){shard.has_scoped_direct.store(false,Ordering::Release);}
+  }
+  shard.allocator.release(handle);
+  Some(closed)
+ }
  pub(crate) fn close_direct_owned(&self,handle:u64,actor_id:u64){
   let is_mine=self.shared.direct_sockets.with_direct(handle,|d|!d.is_materialized()&&d.owner_actor_id()==actor_id).unwrap_or(false);
   if !is_mine{return;}

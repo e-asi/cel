@@ -4823,6 +4823,19 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    }
   }
  }
+ fn tcp_close_inline(&self,handle:u64)->Option<bool>{
+  let io=self.actor.env.io.as_ref()?;
+  let closed=io.try_direct_close_for_actor(self.actor.id,handle)?;
+  if self.direct_tcp.borrow().as_ref().is_some_and(|(h,_)|*h==handle){
+   *self.direct_tcp.borrow_mut()=None;
+  }
+  Some(closed)
+ }
+ fn tcp_set_nodelay_inline(&self,handle:u64,enabled:bool)->Option<bool>{
+  let direct=self.lookup_direct_tcp(handle)?;
+  if direct.owner_actor_id()!=self.actor.id||direct.is_closed(){return None;}
+  direct.set_nodelay_direct(enabled).ok().map(|()|true)
+ }
 }
 impl ScheduledActor{
  fn wake_local(&self){if let Some(local)=self.env.local.get(){local.wake_if_inflight();}}

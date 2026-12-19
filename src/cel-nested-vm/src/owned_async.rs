@@ -339,6 +339,8 @@ pub(crate) trait DirectSendHost{
   let shared=celc_mir::sum_layout::SharedBytes::from_slice_pooled(bytes);
   self.tcp_write_or_arm_inline(handle,&shared,ticket,deadline)
  }
+ fn tcp_close_inline(&self,_handle:u64)->Option<bool>{None}
+ fn tcp_set_nodelay_inline(&self,_handle:u64,_enabled:bool)->Option<bool>{None}
 }
 pub(crate) enum TcpReadInlineOutcome{
  Immediate(celc_mir::sum_layout::SharedBytes),
@@ -760,7 +762,7 @@ impl HelperJit{
       }else if is_print(name){
        has_print=true;
       }else if let Some(p4)=celc_async_mir::owned::inline_packet4_callee(name){
-       if matches!(p4,celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE){
+       if matches!(p4,celc_async_mir::builtins::TCP_READ|celc_async_mir::builtins::TCP_WRITE|celc_async_mir::builtins::TCP_CLOSE|celc_async_mir::builtins::TCP_SET_NODELAY){
         if HelperKind::DirectTcpIo>kind{kind=HelperKind::DirectTcpIo;}
        }else{
         kind=HelperKind::Ineligible;
@@ -1548,7 +1550,7 @@ impl Frame{
        HelperKind::TablePointReadOnly=>send_host.is_some(),
        HelperKind::TablePointBounded=>send_host.is_some(),
        HelperKind::TablePoint=>send_host.is_some(),
-       HelperKind::DirectTcpIo=>send_host.is_some()&&!self.options.shared.as_ref().is_some_and(|b|b.is_control()),
+       HelperKind::DirectTcpIo=>!meta.acyclic&&send_host.is_some()&&!self.options.shared.as_ref().is_some_and(|b|b.is_control()),
        HelperKind::Ineligible=>false,
       };
       if kind_ok {
@@ -2401,6 +2403,46 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
         return Ok(false);
        }
        TcpReadInlineOutcome::Fallback=>{}
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::TCP_CLOSE{
+    if let &[h]=args{
+     let handle={
+      let machine=self.frame.machine.as_ref().expect("active async segment");
+      match machine.read_ref(h){
+       Ok(Value::U64(handle))
+        if matches!(machine.function.kinds.get(dest.0),Some(ValueShape::Result(ok,err)) if **ok==ValueShape::Bool&&**err==ValueShape::HeapText)
+        =>Some(*handle),
+       _=>None,
+      }
+     };
+     if let Some(handle)=handle{
+      if let Some(closed)=host.tcp_close_inline(handle){
+       let machine=self.machine();
+       machine.store_ok(dest,Value::Bool(closed))?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::TCP_SET_NODELAY{
+    if let &[h,e]=args{
+     let parsed={
+      let machine=self.frame.machine.as_ref().expect("active async segment");
+      match (machine.read_ref(h),machine.read_ref(e)){
+       (Ok(Value::U64(handle)),Ok(Value::Bool(enabled)))
+        if matches!(machine.function.kinds.get(dest.0),Some(ValueShape::Result(ok,err)) if **ok==ValueShape::Bool&&**err==ValueShape::HeapText)
+        =>Some((*handle,*enabled)),
+       _=>None,
+      }
+     };
+     if let Some((handle,enabled))=parsed{
+      if let Some(ok)=host.tcp_set_nodelay_inline(handle,enabled){
+       let machine=self.machine();
+       machine.store_ok(dest,Value::Bool(ok))?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
       }
      }
     }
