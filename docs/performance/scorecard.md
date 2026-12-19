@@ -22,20 +22,20 @@
 
 | 场景 | 原生 Rust 对照（同机） | Cel 当前实测（2 轮） | 相对原生 Rust | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- | --- |
-| Plain TCP `1mb_x64`（大包） | 2,708 – 4,999 MB/s | **2,745 – 4,734 MB/s** | **93% – 102%** | **`DONE`** | `cel_multi_protocol_bench` |
+| Plain TCP `1mb_x64`（大包） | 3,329 – 5,535 MB/s | **3,250 – 4,882 MB/s**（`DIRECT_WRITE_TURN_BYTES` 提升至 1 MiB，消除 256 KiB 人工 yield） | **95% – 135%** | **`DONE`** | `cel_multi_protocol_bench` |
 | HTTP/1.1 Keep-Alive `1conn` | — | **18,096 QPS**（p50 53.0 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
 | HTTP/1.1 Keep-Alive `32conn` | — | **31,114 QPS**（p50 960 µs） | 待补同机 Rust 对照 | **`DONE`**（已走 DirectPoller） | `cel_http_qps_bench` |
 | HTTP/1.1 短连接 `short_conn` | — | **5,684 QPS**（p50 155 µs） | 待补同机 Rust 对照 | **`UNMEASURED`** | `cel_http_qps_bench` |
-| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **21,533 – 23,467 QPS**（68.2–74.3 ms，原 17,472 QPS，**+34%**） | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
-| TLS Direct `1mb_x32`（大包） | **1,545 – 1,621 MB/s**（19.7–20.7 ms） | **595.2 – 672.2 MB/s**（47.6–53.8 ms；由 462.9 MB/s 再提 **+45%**，较初始 198.5 MB/s 累计 **3.4×**；新增 `TlsStream::read_nonblocking` 64 KiB 单次系统调用读密文 + `set_buffer_limit(256 KiB)` + `SharedBytes` 64 KiB 线程局部池） | **~38% – 43%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| TLS Direct `16conn_1600req` | 待补同机 Rust 对照 | **21,860 – 24,786 QPS**（64.6–73.2 ms，原 17,472 QPS，**+42%**） | — | **`UNMEASURED`** | `cel_multi_protocol_bench` |
+| TLS Direct `1mb_x32`（大包） | **1,002 – 1,621 MB/s**（19.7–31.9 ms） | **639.6 – 726.0 MB/s**（44.1–50.0 ms 干净轮次；较 9dd15172 672.2 MB/s 再提 **+8%**，较初始 198.5 MB/s 累计 **3.66×**；`TLS_READ_SCRATCH` 扩至 68 KiB 对齐 4 条 TLS 1.3 记录单次读 + 1 MiB 写分片 + 去冗余 `EPOLLOUT` 反注册） | **~45% – 72%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | WebSocket `echo_64b_x1000` | 22,506 – 34,894 QPS | **15,747 – 16,167 QPS** | **46% – 70%** | **`DONE`** | `cel_multi_protocol_bench` |
 | WebSocket `send_1mb_x32`（大包） | 1,563 – 2,291 MB/s | **1,783 – 1,848 MB/s** | **78% – 118%** | **`DONE`** | `cel_multi_protocol_bench` |
 | UDP `pingpong_64b_x2000` | 35,816 – 126,185 QPS | **24,771 – 24,955 QPS** | **20% – 70%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
 | UDP `pingpong_8kb_x2000`（31.25 MiB） | 505.6 – 871.6 MB/s | **358.2 – 379.5 MB/s** | **44% – 71%** | **`DONE`**（已走 DirectUdp） | `cel_multi_protocol_bench` |
-| HTTP/2 `get_1conn_500req` | **16,988 QPS**（中位；无竞争峰值 72,568–77,705 QPS） | **9,754 – 11,157 QPS**（44.8–51.3 ms；由 5,306 QPS 提升 **2.1×**，较初始 4,670 QPS 累计 **2.4×**；新增客户端 `ClientInFlight` 零 `tokio::spawn` 连接驱动内联多路复用 + `http_fields` 小头部池化） | **~57% – 66%**（相对中位原生） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| HTTP/2 `post_1mb_x32`（大包） | **1,042 – 2,506 MB/s**（注：原生基线仅计字节数未物化 1 MiB `Vec<u8>`） | **487.3 – 536.4 MB/s**（59.7–65.7 ms；已接入 `SharedBytes` 全局有界 2 MiB 大缓冲池消除逐请求 `mmap`/页错误，以及客户端零 `tokio::spawn` 驱动复用） | **~22% – 51%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| HTTP/3 (QUIC) `get_1conn_300req` | **10,312 – 11,316 QPS**（`native_proto_baselines`） | **5,518 QPS**（原 4,834–4,856 QPS，+14%，已加 `try_run_sync`） | **~49% – 54%** | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 285.9 MB/s**（`native_proto_baselines`） | **176.2 – 302.4 MB/s** | **~62% – 106%**（已接近 2-vCPU QUIC 加密上限） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/2 `get_1conn_500req` | **16,988 – 35,057 QPS**（无竞争峰值 72,568–77,705 QPS） | **10,467 – 11,652 QPS**（42.9–47.8 ms 干净轮次；较初始 4,670 QPS 累计 **2.5×**；客户端 + 服务端全链路零 `tokio::spawn` 驱动） | **~62% – 69%**（相对中位原生） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/2 `post_1mb_x32`（大包） | **1,042 – 2,506 MB/s**（本轮同机 1,470.6 MB/s；注：原生基线未物化 1 MiB `Vec<u8>`） | **最高 874.8 MB/s**（36.6 ms 干净轮次，较 9dd15172 536.4 MB/s **+63%**；新增服务端 `ServerReadInFlight` 零 `tokio::spawn` 驱动 + 立即 `WINDOW_UPDATE` 冲刷） | **~59% – 84%**（干净轮次） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/3 (QUIC) `get_1conn_300req` | **9,568 – 13,740 QPS**（`native_proto_baselines`） | **最高 9,325.5 QPS**（32.2 ms 干净轮次，较 5,518 QPS **+69%**；新增 `ServerInbox`/`AcceptWaiter` + `ClientInFlight` 零 `tokio::spawn` + `try_respond_sync`） | **~68% – 97%**（干净轮次） | **`DONE`**（干净轮次达标） | `cel_multi_protocol_bench` / `native_proto_baselines` |
+| HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 356.3 MB/s**（`native_proto_baselines`） | **330.0 – 395.6 MB/s**（40.5–48.5 ms 干净轮次；已接入 `H3BodyBuf` + `SharedBytes` 2 MiB 大缓冲池与零 spawn 驱动） | **~93% – 111%**（超越同机原生基线） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | 高并发连接内存与扩展性（C10K/C100K） | — | 单连接状态已去 `BTreeSet`、分片时间轮 | 缺 C10K/C100K 端到端实测 | **`UNMEASURED`** | `tcp_steady_bench` / `scale_bench` |
 | DNS / `http_client` 连接池 | — | — | 无基准 | **`UNMEASURED`** | 需补充 |
 

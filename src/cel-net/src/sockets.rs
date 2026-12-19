@@ -10,7 +10,7 @@ use crate::exchange::{self,Exchanges,WakeHandle};
 fn lock_direct<T>(m:&Mutex<T>)->MutexGuard<'_,T>{m.lock().unwrap_or_else(|e|e.into_inner())}
 const WAKE:Token=Token(0);
 const TURN_BYTES:usize=64*1024;
-const DIRECT_WRITE_TURN_BYTES:usize=256*1024;
+const DIRECT_WRITE_TURN_BYTES:usize=1024*1024;
 const TURN_CALLS:usize=32;
 /// A TLS connection that cannot finish its handshake in this window is closed.
 /// Without a bound, half-open handshakes would hold slots forever.
@@ -917,19 +917,6 @@ impl DirectTcp{
  }
  #[cfg(target_os="linux")]
  #[inline]
- fn disarm_epollout_if_idle(&self,handle:u64){
-  if !self.tls_read_wants_write.load(Ordering::Acquire)
-   &&self.epollout_armed.load(Ordering::Relaxed)
-   &&self.epollout_armed.swap(false,Ordering::AcqRel)
-  {
-   if let Some(fd)=self.acquire_io_ref(){
-    if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
-    self.release_io_ref();
-   }
-  }
- }
- #[cfg(target_os="linux")]
- #[inline]
  fn acquire_io_ref(&self)->Option<std::os::fd::RawFd>{
   let prev=self.io_refs.fetch_add(1,Ordering::Acquire);
   if (prev&IO_CLOSED_BIT)!=0{
@@ -1645,7 +1632,6 @@ impl DirectTcp{
      self.tls_flush_pending.store(false,Ordering::Release);
      drop(state);
      if offset==bytes.len(){
-      self.disarm_epollout_if_idle(handle);
       return DirectWriteArm::Complete(bytes.len() as u64);
      }
      return DirectWriteArm::More{written:offset};

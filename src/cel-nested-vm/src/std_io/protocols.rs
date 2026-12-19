@@ -1040,8 +1040,8 @@ impl ProtocolHub {
             }
         };
 
-        // Zero-spawn direct waiter path for HTTP/2 accept_request: parks directly
-        // inside the connection driver's ServerInbox without spawning a Tokio task.
+        // Zero-spawn direct waiter paths for HTTP/2 and HTTP/3 server ops:
+        // park directly inside the connection driver without spawning a Tokio task.
         if module == "http2" && op == "accept_request" {
             let active_guard = self.enter_active_op(runtime);
             match http2::try_park_accept(
@@ -1059,12 +1059,65 @@ impl ProtocolHub {
                 }
             }
         }
+        if module == "http2" && op == "read_request" {
+            let _guard = runtime.enter();
+            let active_guard = self.enter_active_op(runtime);
+            match http2::try_park_read_request(
+                cx,
+                &args,
+                Arc::clone(self),
+                Arc::clone(&shared),
+                job,
+                active_guard,
+            ) {
+                Ok(()) => return,
+                Err((returned_cx, returned_job)) => {
+                    cx = returned_cx;
+                    job = returned_job;
+                }
+            }
+        }
+        if module == "http3" && op == "accept_request" {
+            let active_guard = self.enter_active_op(runtime);
+            match http3::try_park_accept(
+                cx,
+                &args,
+                Arc::clone(self),
+                Arc::clone(&shared),
+                job,
+                active_guard,
+            ) {
+                Ok(()) => return,
+                Err((returned_cx, returned_job)) => {
+                    cx = returned_cx;
+                    job = returned_job;
+                }
+            }
+        }
 
-        // Zero-spawn direct multiplexing for HTTP/2 client requests: sends
-        // HEADERS + initial DATA eagerly on the calling thread and parks the
-        // response state machine directly inside the Client connection driver.
+        // Zero-spawn direct multiplexing for HTTP/2 and HTTP/3 client requests:
+        // starts eagerly on the calling thread and parks inside the Client driver.
         let mut started_h2_req = None;
         let mut args = args;
+        if module == "http3" && op == "request" {
+            let _guard = runtime.enter();
+            let active_guard = self.enter_active_op(runtime);
+            match http3::try_park_request(
+                cx,
+                args,
+                Arc::clone(self),
+                Arc::clone(&shared),
+                job,
+                active_guard,
+            ) {
+                Ok(()) => return,
+                Err((returned_cx, returned_args, returned_job)) => {
+                    cx = returned_cx;
+                    args = returned_args;
+                    job = returned_job;
+                }
+            }
+        }
         if module == "http2" && op == "request" {
             let _guard = runtime.enter();
             let active_guard = self.enter_active_op(runtime);

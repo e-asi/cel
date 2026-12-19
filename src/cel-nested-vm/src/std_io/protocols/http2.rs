@@ -74,147 +74,235 @@ impl Listener {
             state: std::sync::Mutex::new(ServerInboxState {
                 queue: VecDeque::with_capacity(16),
                 waiters: VecDeque::new(),
+                pending_reads: Vec::new(),
                 closed: false,
             }),
             notify: Notify::new(),
+            driver_notify: Notify::new(),
         });
         let inbox_drv = Arc::clone(&inbox);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            let mut local_closed = false;
-            // A full application mailbox must still allow the connection to
-            // process DATA and WINDOW_UPDATE on streams already handed out.
-            loop {
-                let tick_fut = async {
-                    if let Some(rx) = tick_rx.as_mut() {
-                        let _ = rx.changed().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {
-                        local_closed = true;
-                        let waiters = {
-                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.closed = true;
-                            std::mem::take(&mut guard.waiters)
-                        };
-                        inbox_drv.notify.notify_waiters();
-                        for waiter in waiters {
-                            drop(waiter.cx);
-                            waiter.hub.finish_job(waiter.job, Err("protocol handle was closed".into()), None);
+            let mut in_flight_reads: Vec<ServerReadInFlight> = Vec::new();
+            let local_closed = {
+                let mut shutdown_fut = Box::pin(shutdown_rx.changed());
+                let mut tick_fut: Option<
+                    Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<u64>>> + Send>>,
+                > = tick_rx.take().map(|mut rx| {
+                    Box::pin(async move { rx.changed().await.ok().map(|()| rx) }) as _
+                });
+                let notify_fut = inbox_drv.driver_notify.notified();
+                tokio::pin!(notify_fut);
+                let mut notify_armed = false;
+
+                poll_fn(|tcx| {
+                    loop {
+                        if shutdown_fut.as_mut().poll(tcx).is_ready() {
+                            return Poll::Ready(true);
                         }
-                        connection.graceful_shutdown();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(200),
-                            poll_fn(|cx| connection.poll_closed(cx)),
-                        ).await;
-                        break;
-                    }
-                    next = connection.accept() => {
-                        let Some(Ok((req, response))) = next else { break; };
-                        let incoming = Incoming {
-                            method: req.method().clone(),
-                            request: std::sync::Mutex::new(Some(req)),
-                            response: std::sync::Mutex::new(ResponseState::Pending(response)),
-                        };
-                        let mut expired = Vec::new();
-                        let mut chosen: Option<AcceptWaiter> = None;
-                        let mut rejected: Option<Incoming> = None;
-                        let mut queued = false;
-                        {
-                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
-                            let now = std::time::Instant::now();
-                            while let Some(w) = guard.waiters.pop_front() {
-                                if super::live(&w.shared, &w.job.effect)
-                                    && (w.job.unbounded_accept || now < w.job.deadline)
-                                {
-                                    chosen = Some(w);
-                                    break;
-                                }
-                                expired.push(w);
-                            }
-                            if chosen.is_none() {
-                                if guard.queue.len() < MAX_STREAMS as usize {
-                                    guard.queue.push_back(incoming);
-                                    queued = true;
-                                } else {
-                                    rejected = Some(incoming);
-                                }
-                            } else {
-                                // `incoming` moved into chosen below via Option
-                                rejected = Some(incoming);
-                            }
-                        }
-                        for waiter in expired {
-                            drop(waiter.cx);
-                            waiter.hub.finish_job(
-                                waiter.job,
-                                Err("protocol operation cancelled or timed out".into()),
-                                None,
-                            );
-                        }
-                        if let Some(mut waiter) = chosen {
-                            let item = rejected.take().unwrap();
-                            let res = waiter.cx.insert(item);
-                            waiter.hub.finish_job(waiter.job, res, Some(waiter.cx));
-                        } else if let Some(item) = rejected {
-                            if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                                responder.send_reset(Reason::REFUSED_STREAM);
-                            }
-                        } else if queued {
-                            inbox_drv.notify.notify_one();
-                        }
-                    }
-                    _ = tick_fut => {
-                        let expired = {
-                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.waiters.is_empty() {
-                                Vec::new()
-                            } else {
-                                let now = std::time::Instant::now();
-                                let mut dead = Vec::new();
-                                let mut keep = VecDeque::with_capacity(guard.waiters.len());
-                                while let Some(w) = guard.waiters.pop_front() {
-                                    if super::live(&w.shared, &w.job.effect)
-                                        && (w.job.unbounded_accept || now < w.job.deadline)
+
+                        // Accept all ready incoming streams from the HTTP/2 connection.
+                        let mut conn_closed = false;
+                        loop {
+                            match connection.poll_accept(tcx) {
+                                Poll::Ready(Some(Ok((req, response)))) => {
+                                    let incoming = Incoming {
+                                        method: req.method().clone(),
+                                        inbox: Arc::clone(&inbox_drv),
+                                        request: std::sync::Mutex::new(Some(req)),
+                                        response: std::sync::Mutex::new(ResponseState::Pending(response)),
+                                    };
+                                    let mut expired = Vec::new();
+                                    let mut chosen: Option<AcceptWaiter> = None;
+                                    let mut rejected: Option<Incoming> = None;
+                                    let mut queued = false;
                                     {
-                                        keep.push_back(w);
-                                    } else {
-                                        dead.push(w);
+                                        let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        let now = std::time::Instant::now();
+                                        while let Some(w) = guard.waiters.pop_front() {
+                                            if super::live(&w.shared, &w.job.effect)
+                                                && (w.job.unbounded_accept || now < w.job.deadline)
+                                            {
+                                                chosen = Some(w);
+                                                break;
+                                            }
+                                            expired.push(w);
+                                        }
+                                        if chosen.is_none() {
+                                            if guard.queue.len() < MAX_STREAMS as usize {
+                                                guard.queue.push_back(incoming);
+                                                queued = true;
+                                            } else {
+                                                rejected = Some(incoming);
+                                            }
+                                        } else {
+                                            rejected = Some(incoming);
+                                        }
+                                    }
+                                    for waiter in expired {
+                                        drop(waiter.cx);
+                                        waiter.hub.finish_job(
+                                            waiter.job,
+                                            Err("protocol operation cancelled or timed out".into()),
+                                            None,
+                                        );
+                                    }
+                                    if let Some(mut waiter) = chosen {
+                                        let item = rejected.take().unwrap();
+                                        let res = waiter.cx.insert(item);
+                                        waiter.hub.finish_job(waiter.job, res, Some(waiter.cx));
+                                    } else if let Some(item) = rejected {
+                                        if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                                            responder.send_reset(Reason::REFUSED_STREAM);
+                                        }
+                                    } else if queued {
+                                        inbox_drv.notify.notify_one();
                                     }
                                 }
-                                guard.waiters = keep;
-                                dead
+                                Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                                    conn_closed = true;
+                                    break;
+                                }
+                                Poll::Pending => break,
                             }
-                        };
-                        for waiter in expired {
-                            drop(waiter.cx);
-                            waiter.hub.finish_job(
-                                waiter.job,
-                                Err("protocol operation cancelled or timed out".into()),
-                                None,
-                            );
                         }
+                        if conn_closed {
+                            return Poll::Ready(false);
+                        }
+
+                        // Drain newly parked server body reads.
+                        {
+                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if !guard.pending_reads.is_empty() {
+                                in_flight_reads.append(&mut guard.pending_reads);
+                            }
+                        }
+
+                        // Poll all in-flight server body reads.
+                        let mut read_progressed = false;
+                        let mut i = 0;
+                        while i < in_flight_reads.len() {
+                            if let Some(res) = in_flight_reads[i].poll_progress(tcx) {
+                                let req = in_flight_reads.swap_remove(i);
+                                req.hub.finish_job(req.job, res, Some(req.cx));
+                                read_progressed = true;
+                            } else {
+                                i += 1;
+                            }
+                        }
+
+                        // Check periodic tick for expired accept waiters and in-flight reads.
+                        if let Some(fut) = tick_fut.as_mut() {
+                            if let Poll::Ready(next_rx) = fut.as_mut().poll(tcx) {
+                                tick_fut = next_rx.map(|mut rx| {
+                                    Box::pin(async move { rx.changed().await.ok().map(|()| rx) }) as _
+                                });
+                                let now = std::time::Instant::now();
+                                let expired_waiters = {
+                                    let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.waiters.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let mut dead = Vec::new();
+                                        let mut keep = VecDeque::with_capacity(guard.waiters.len());
+                                        while let Some(w) = guard.waiters.pop_front() {
+                                            if super::live(&w.shared, &w.job.effect)
+                                                && (w.job.unbounded_accept || now < w.job.deadline)
+                                            {
+                                                keep.push_back(w);
+                                            } else {
+                                                dead.push(w);
+                                            }
+                                        }
+                                        guard.waiters = keep;
+                                        dead
+                                    }
+                                };
+                                for waiter in expired_waiters {
+                                    drop(waiter.cx);
+                                    waiter.hub.finish_job(
+                                        waiter.job,
+                                        Err("protocol operation cancelled or timed out".into()),
+                                        None,
+                                    );
+                                }
+                                let mut j = 0;
+                                while j < in_flight_reads.len() {
+                                    if !super::live(&in_flight_reads[j].shared, &in_flight_reads[j].job.effect)
+                                        || now >= in_flight_reads[j].job.deadline
+                                    {
+                                        let req = in_flight_reads.swap_remove(j);
+                                        drop(req.cx);
+                                        req.hub.finish_job(
+                                            req.job,
+                                            Err("protocol operation cancelled or timed out".into()),
+                                            None,
+                                        );
+                                    } else {
+                                        j += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        if read_progressed {
+                            // Re-poll connection immediately so released flow-control
+                            // capacity flushes WINDOW_UPDATE frames without waiting.
+                            continue;
+                        }
+
+                        if !notify_armed {
+                            notify_fut.set(inbox_drv.driver_notify.notified());
+                            notify_armed = true;
+                        }
+                        if notify_fut.as_mut().poll(tcx).is_ready() {
+                            notify_armed = false;
+                            continue;
+                        }
+                        let has_more_reads = !inbox_drv
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pending_reads
+                            .is_empty();
+                        if has_more_reads {
+                            continue;
+                        }
+                        return Poll::Pending;
                     }
-                }
-            }
-            let remaining = {
+                })
+                .await
+            };
+            let (remaining_waiters, mut remaining_reads) = {
                 let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.closed = true;
-                std::mem::take(&mut guard.waiters)
+                (
+                    std::mem::take(&mut guard.waiters),
+                    std::mem::take(&mut guard.pending_reads),
+                )
             };
+            in_flight_reads.append(&mut remaining_reads);
             inbox_drv.notify.notify_waiters();
             let err_msg = if local_closed {
                 "protocol handle was closed"
             } else {
                 "HTTP/2 connection closed"
             };
-            for waiter in remaining {
+            for waiter in remaining_waiters {
                 drop(waiter.cx);
                 waiter.hub.finish_job(waiter.job, Err(err_msg.into()), None);
+            }
+            for req in in_flight_reads {
+                drop(req.cx);
+                req.hub.finish_job(req.job, Err(err_msg.into()), None);
+            }
+            if local_closed {
+                connection.graceful_shutdown();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(200),
+                    poll_fn(|cx| connection.poll_closed(cx)),
+                )
+                .await;
             }
         });
         Ok(Server {
@@ -467,14 +555,150 @@ struct AcceptWaiter {
     cx: Context,
     _active: super::ActiveOpGuard,
 }
+enum ServerReadPhase {
+    Body {
+        head: http::request::Parts,
+        stream: RecvStream,
+        content_length: Option<usize>,
+        pooled: Option<Arc<Vec<u8>>>,
+        plain: Vec<u8>,
+    },
+    Trailers {
+        head: http::request::Parts,
+        stream: RecvStream,
+        body: SharedBytes,
+    },
+    Done,
+}
+struct ServerReadInFlight {
+    hub: Arc<super::ProtocolHub>,
+    shared: Arc<super::Shared>,
+    job: super::Job,
+    cx: Context,
+    _active: super::ActiveOpGuard,
+    limit: usize,
+    phase: ServerReadPhase,
+}
+impl ServerReadInFlight {
+    fn poll_progress(&mut self, tcx: &mut std::task::Context<'_>) -> Option<Result<Value, String>> {
+        loop {
+            match &mut self.phase {
+                ServerReadPhase::Body {
+                    stream,
+                    content_length,
+                    pooled,
+                    plain,
+                    ..
+                } => loop {
+                    match stream.poll_data(tcx) {
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            let cur_len = pooled.as_ref().map_or(plain.len(), |p| p.len());
+                            if chunk.len() > self.limit - cur_len {
+                                self.phase = ServerReadPhase::Done;
+                                return Some(Err(
+                                    "HTTP/2 received body exceeds the byte limit".into(),
+                                ));
+                            }
+                            let chunk_len = chunk.len();
+                            if cur_len == 0 && stream.is_end_stream() {
+                                let body = if chunk_len <= 65536 {
+                                    SharedBytes::from_slice_pooled(&chunk)
+                                } else {
+                                    SharedBytes::from_vec(chunk.into())
+                                };
+                                if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
+                                    self.phase = ServerReadPhase::Done;
+                                    return Some(Err(error(e)));
+                                }
+                                let ServerReadPhase::Body { head, stream, .. } =
+                                    std::mem::replace(&mut self.phase, ServerReadPhase::Done)
+                                else {
+                                    unreachable!()
+                                };
+                                self.phase = ServerReadPhase::Trailers { head, stream, body };
+                                break;
+                            }
+                            if cur_len == 0 {
+                                let hint = content_length
+                                    .unwrap_or_else(|| {
+                                        (chunk_len * 16).max(64 * 1024).min(1024 * 1024)
+                                    })
+                                    .min(self.limit)
+                                    .min(4 * 1024 * 1024);
+                                if hint > 65536 && hint <= 2 * 1024 * 1024 {
+                                    *pooled = Some(SharedBytes::take_large_buf(hint));
+                                } else if hint > 0 {
+                                    plain.reserve(hint);
+                                }
+                            }
+                            if let Some(p) = pooled.as_mut() {
+                                Arc::get_mut(p).unwrap().extend_from_slice(&chunk);
+                            } else {
+                                plain.extend_from_slice(&chunk);
+                            }
+                            if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
+                                self.phase = ServerReadPhase::Done;
+                                return Some(Err(error(e)));
+                            }
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            self.phase = ServerReadPhase::Done;
+                            return Some(Err(error(e)));
+                        }
+                        Poll::Ready(None) => {
+                            let ServerReadPhase::Body {
+                                head,
+                                stream,
+                                pooled,
+                                plain,
+                                ..
+                            } = std::mem::replace(&mut self.phase, ServerReadPhase::Done)
+                            else {
+                                unreachable!()
+                            };
+                            let body = if let Some(p) = pooled {
+                                SharedBytes::from_large_pooled(p)
+                            } else {
+                                SharedBytes::from_vec(plain)
+                            };
+                            self.phase = ServerReadPhase::Trailers { head, stream, body };
+                            break;
+                        }
+                        Poll::Pending => return None,
+                    }
+                },
+                ServerReadPhase::Trailers { stream, .. } => match stream.poll_trailers(tcx) {
+                    Poll::Ready(Ok(_)) => {
+                        let ServerReadPhase::Trailers { head, body, .. } =
+                            std::mem::replace(&mut self.phase, ServerReadPhase::Done)
+                        else {
+                            unreachable!()
+                        };
+                        let res = http_fields::check_body(&head.headers, body.len(), None)
+                            .map(|()| http_fields::request(&head.method, &head.uri, &head.headers, body));
+                        return Some(res);
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.phase = ServerReadPhase::Done;
+                        return Some(Err(error(e)));
+                    }
+                    Poll::Pending => return None,
+                },
+                ServerReadPhase::Done => return None,
+            }
+        }
+    }
+}
 struct ServerInboxState {
     queue: VecDeque<Incoming>,
     waiters: VecDeque<AcceptWaiter>,
+    pending_reads: Vec<ServerReadInFlight>,
     closed: bool,
 }
 struct ServerInbox {
     state: std::sync::Mutex<ServerInboxState>,
     notify: Notify,
+    driver_notify: Notify,
 }
 struct Server {
     inbox: Arc<ServerInbox>,
@@ -504,6 +728,7 @@ enum ResponseState {
 }
 struct Incoming {
     method: Method,
+    inbox: Arc<ServerInbox>,
     request: std::sync::Mutex<Option<Request<RecvStream>>>,
     response: std::sync::Mutex<ResponseState>,
 }
@@ -998,6 +1223,72 @@ pub(super) fn try_park_accept(
         cx,
         _active: active,
     });
+    Ok(())
+}
+
+pub(super) fn try_park_read_request(
+    cx: Context,
+    args: &[Value],
+    hub: Arc<super::ProtocolHub>,
+    shared: Arc<super::Shared>,
+    job: super::Job,
+    active: super::ActiveOpGuard,
+) -> Result<(), (Context, super::Job)> {
+    if !job.unbounded_accept
+        && job.deadline < std::time::Instant::now() + std::time::Duration::from_millis(60)
+    {
+        return Err((cx, job));
+    }
+    let [Value::U64(id)] = args else {
+        return Err((cx, job));
+    };
+    let Ok(incoming) = cx.get::<Incoming>(*id) else {
+        return Err((cx, job));
+    };
+    let req = {
+        let mut guard = incoming.request.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(req) = req else {
+        hub.finish_job(job, Err("HTTP/2 request body already consumed".into()), Some(cx));
+        return Ok(());
+    };
+    let limit = cx.limit();
+    let (head, stream) = req.into_parts();
+    let content_length = http_fields::content_length_hint(&head.headers);
+    let mut in_flight = ServerReadInFlight {
+        hub,
+        shared,
+        job,
+        cx,
+        _active: active,
+        limit,
+        phase: ServerReadPhase::Body {
+            head,
+            stream,
+            content_length,
+            pooled: None,
+            plain: Vec::new(),
+        },
+    };
+    let waker = std::task::Waker::noop();
+    let mut tcx = std::task::Context::from_waker(waker);
+    if let Some(res) = in_flight.poll_progress(&mut tcx) {
+        in_flight.hub.finish_job(in_flight.job, res, Some(in_flight.cx));
+        return Ok(());
+    }
+    let mut guard = incoming.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        drop(guard);
+        drop(in_flight.cx);
+        in_flight
+            .hub
+            .finish_job(in_flight.job, Err("HTTP/2 connection closed".into()), None);
+        return Ok(());
+    }
+    guard.pending_reads.push(in_flight);
+    drop(guard);
+    incoming.inbox.driver_notify.notify_one();
     Ok(())
 }
 

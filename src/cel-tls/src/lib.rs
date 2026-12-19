@@ -233,9 +233,12 @@ fn write_nonblocking_conn<D, S: Read + Write>(
     Ok(len)
 }
 
+const TLS_RECORD_PLAINTEXT: usize = 16 * 1024;
+const TLS_READ_SCRATCH_CAP: usize = 68 * 1024;
+
 thread_local! {
-    static TLS_READ_SCRATCH: std::cell::RefCell<Box<[u8; 65536]>> =
-        std::cell::RefCell::new(Box::new([0u8; 65536]));
+    static TLS_READ_SCRATCH: std::cell::RefCell<Box<[u8; TLS_READ_SCRATCH_CAP]>> =
+        std::cell::RefCell::new(Box::new([0u8; TLS_READ_SCRATCH_CAP]));
 }
 
 fn read_nonblocking_conn<D, S: Read + Write>(
@@ -255,7 +258,8 @@ fn read_nonblocking_conn<D, S: Read + Write>(
         let mut raw = cell.borrow_mut();
         let mut filled = 0usize;
         loop {
-            let read_max = buffer.len().clamp(4096, raw.len());
+            let overhead = (buffer.len() / TLS_RECORD_PLAINTEXT + 1) * 64;
+            let read_max = buffer.len().saturating_add(overhead).clamp(4096, raw.len());
             let raw_len = match sock.read(&mut raw[..read_max]) {
                 Ok(0) => {
                     if filled > 0 {
