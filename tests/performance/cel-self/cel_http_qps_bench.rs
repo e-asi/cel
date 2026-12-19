@@ -6,6 +6,8 @@
 //!   - `http_short_conn`: connect + GET /ping + 200 OK + close QPS + per-request P50/P99
 use std::{
     env,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
@@ -445,4 +447,195 @@ fn main() {
 
     drop(service);
     let _ = vm.shutdown();
+
+    // 4. Same-host native Rust baselines matching the exact 3 scenarios above
+    const KA_REQ: &[u8] = b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    const CLOSE_REQ: &[u8] = b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // 4a. rust_native_http_keepalive_1conn
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("native ka1 bind");
+        let addr = listener.local_addr().expect("native ka1 addr");
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("native ka1 accept");
+            sock.set_nodelay(true).expect("nodelay");
+            let mut buf = [0u8; 256];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if sock.write_all(EXPECTED_KA_RESP).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut cli = TcpStream::connect(addr).expect("native ka1 connect");
+        cli.set_nodelay(true).expect("nodelay");
+        let mut rbuf = [0u8; 66];
+        for _ in 0..200 {
+            cli.write_all(KA_REQ).expect("warm write");
+            cli.read_exact(&mut rbuf).expect("warm read");
+            assert_eq!(&rbuf, EXPECTED_KA_RESP);
+        }
+        let mut r_lat = Vec::with_capacity(ka1_ops);
+        let mut r_sum = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..ka1_ops {
+            let req_t0 = Instant::now();
+            cli.write_all(KA_REQ).expect("write");
+            cli.read_exact(&mut rbuf).expect("read");
+            assert_eq!(&rbuf, EXPECTED_KA_RESP);
+            let head = u32::from_le_bytes(rbuf[..4].try_into().unwrap()) as u64;
+            let body = u32::from_le_bytes(rbuf[62..66].try_into().unwrap()) as u64;
+            r_sum += head + body;
+            r_lat.push(req_t0.elapsed().as_nanos() as u64);
+        }
+        let r_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        drop(cli);
+        srv.join().expect("native ka1 srv join");
+        r_lat.sort_unstable();
+        assert_eq!(r_sum, ka_digest * (ka1_ops as u64));
+        let r_qps = (ka1_ops as f64) / (r_ms / 1000.0);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"rust_native_http_keepalive_1conn\",\"ops\":{ka1_ops},\"elapsed_ms\":{r_ms:.4},\"qps\":{r_qps:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{r_sum}}}",
+            percentile_us(&r_lat, 50, 100),
+            percentile_us(&r_lat, 99, 100)
+        );
+    }
+
+    // 4b. rust_native_http_keepalive_32conn
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("native ka32 bind");
+        let addr = listener.local_addr().expect("native ka32 addr");
+        let srv_accept = thread::spawn(move || {
+            let mut srv_workers = Vec::with_capacity(conns);
+            for _ in 0..conns {
+                let (mut sock, _) = listener.accept().expect("native ka32 accept");
+                sock.set_nodelay(true).expect("nodelay");
+                srv_workers.push(thread::spawn(move || {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match sock.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if sock.write_all(EXPECTED_KA_RESP).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in srv_workers {
+                let _ = h.join();
+            }
+        });
+        let barrier = Arc::new(Barrier::new(conns + 1));
+        let mut r_lat = Vec::with_capacity(conns * iters_per_conn);
+        let mut r_sum = 0u64;
+        let mut r_ms = 0.0f64;
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(conns);
+            for _ in 0..conns {
+                let b = Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    let mut cli = TcpStream::connect(addr).expect("native ka32 connect");
+                    cli.set_nodelay(true).expect("nodelay");
+                    let mut rbuf = [0u8; 66];
+                    for _ in 0..50 {
+                        cli.write_all(KA_REQ).expect("warm write");
+                        cli.read_exact(&mut rbuf).expect("warm read");
+                        assert_eq!(&rbuf, EXPECTED_KA_RESP);
+                    }
+                    let mut local_lat = Vec::with_capacity(iters_per_conn);
+                    let mut local_sum = 0u64;
+                    b.wait();
+                    for _ in 0..iters_per_conn {
+                        let req_t0 = Instant::now();
+                        cli.write_all(KA_REQ).expect("write");
+                        cli.read_exact(&mut rbuf).expect("read");
+                        assert_eq!(&rbuf, EXPECTED_KA_RESP);
+                        let head = u32::from_le_bytes(rbuf[..4].try_into().unwrap()) as u64;
+                        let body = u32::from_le_bytes(rbuf[62..66].try_into().unwrap()) as u64;
+                        local_sum += head + body;
+                        local_lat.push(req_t0.elapsed().as_nanos() as u64);
+                    }
+                    drop(cli);
+                    (local_sum, local_lat)
+                }));
+            }
+            barrier.wait();
+            let t0 = Instant::now();
+            for h in handles {
+                let (sum, lats) = h.join().expect("native ka32 client");
+                r_sum += sum;
+                r_lat.extend_from_slice(&lats);
+            }
+            r_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        });
+        srv_accept.join().expect("native ka32 srv join");
+        r_lat.sort_unstable();
+        assert_eq!(r_sum, ka_digest * conc_ops);
+        let r_qps = (conc_ops as f64) / (r_ms / 1000.0);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"rust_native_http_keepalive_32conn\",\"ops\":{conc_ops},\"elapsed_ms\":{r_ms:.4},\"qps\":{r_qps:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{r_sum}}}",
+            percentile_us(&r_lat, 50, 100),
+            percentile_us(&r_lat, 99, 100)
+        );
+    }
+
+    // 4c. rust_native_http_short_conn
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("native short bind");
+        let addr = listener.local_addr().expect("native short addr");
+        let total_accepts = short_n + 20;
+        let srv = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            for _ in 0..total_accepts {
+                let (mut sock, _) = listener.accept().expect("native short accept");
+                let _ = sock.set_nodelay(true);
+                if let Ok(n) = sock.read(&mut buf) {
+                    if n > 0 {
+                        let _ = sock.write_all(EXPECTED_CLOSE_RESP);
+                    }
+                }
+            }
+        });
+        let mut rbuf = [0u8; 61];
+        for _ in 0..20 {
+            let mut cli = TcpStream::connect(addr).expect("native short warm connect");
+            cli.set_nodelay(true).expect("nodelay");
+            cli.write_all(CLOSE_REQ).expect("warm write");
+            cli.read_exact(&mut rbuf).expect("warm read");
+            assert_eq!(&rbuf, EXPECTED_CLOSE_RESP);
+        }
+        let mut r_lat = Vec::with_capacity(short_n);
+        let mut r_sum = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..short_n {
+            let req_t0 = Instant::now();
+            let mut cli = TcpStream::connect(addr).expect("native short connect");
+            cli.set_nodelay(true).expect("nodelay");
+            cli.write_all(CLOSE_REQ).expect("write");
+            cli.read_exact(&mut rbuf).expect("read");
+            drop(cli);
+            assert_eq!(&rbuf, EXPECTED_CLOSE_RESP);
+            let head = u32::from_le_bytes(rbuf[..4].try_into().unwrap()) as u64;
+            let body = u32::from_le_bytes(rbuf[57..61].try_into().unwrap()) as u64;
+            r_sum += head + body;
+            r_lat.push(req_t0.elapsed().as_nanos() as u64);
+        }
+        let r_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        srv.join().expect("native short srv join");
+        r_lat.sort_unstable();
+        assert_eq!(r_sum, close_digest * (short_n as u64));
+        let r_qps = (short_n as f64) / (r_ms / 1000.0);
+        println!(
+            "{{\"suite\":\"cel-self\",\"bench\":\"cel_http_qps_bench\",\"scenario\":\"rust_native_http_short_conn\",\"ops\":{short_n},\"elapsed_ms\":{r_ms:.4},\"qps\":{r_qps:.2},\"p50_us\":{:.2},\"p99_us\":{:.2},\"checksum\":{r_sum}}}",
+            percentile_us(&r_lat, 50, 100),
+            percentile_us(&r_lat, 99, 100)
+        );
+    }
 }
