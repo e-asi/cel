@@ -833,7 +833,7 @@ impl ProtocolHub {
         }
     }
 
-    pub(super) fn enter_active_op(&self, runtime: &tokio::runtime::Runtime) -> ActiveOpGuard {
+    pub(super) fn enter_active_op(&self, runtime: &tokio::runtime::Handle) -> ActiveOpGuard {
         if !self.tick_started.load(Ordering::Acquire)
             && !self.tick_started.swap(true, Ordering::AcqRel)
         {
@@ -937,7 +937,8 @@ impl ProtocolHub {
         } else if cfg!(target_os = "linux") && module == "udp" {
             udp::try_run_sync(&mut cx, op, args)
         } else {
-            let Ok(runtime) = shared_protocol_runtime(self.workers) else { return None; }; let _guard = runtime.enter();
+            let shard_key = match args.first() { Some(Value::U64(id)) => *id, _ => 0 };
+            let Ok(runtime) = shared_protocol_handle(self.workers, shard_key) else { return None; }; let _guard = runtime.enter();
             match module {
                 "udp" => udp::try_run_sync(&mut cx, op, args),
                 "http2" => http2::try_run_sync(&mut cx, op, args),
@@ -1029,7 +1030,8 @@ impl ProtocolHub {
         ) {
             None
         } else {
-            let _guard = shared_protocol_runtime(self.workers).ok().map(|rt| rt.enter());
+            let shard_key = match args.first() { Some(Value::U64(id)) => *id, _ => 0 };
+            let _guard = shared_protocol_handle(self.workers, shard_key).ok().map(|rt| rt.enter());
             match module {
                 "udp" => udp::try_run_sync(&mut cx, &op, &args),
                 "http2" => http2::try_run_sync(&mut cx, &op, &args),
@@ -1043,7 +1045,11 @@ impl ProtocolHub {
             return;
         }
 
-        let runtime = match shared_protocol_runtime(self.workers) {
+        let shard_key = match args.first() {
+            Some(Value::U64(id)) => *id,
+            _ => 0,
+        };
+        let runtime = match shared_protocol_handle(self.workers, shard_key) {
             Ok(runtime) => runtime,
             Err(e) => {
                 self.finish_job(job, Err(e), None);
@@ -1294,25 +1300,52 @@ impl ProtocolHub {
     }
 }
 
-/// Process-wide shared Tokio runtime for protocol I/O drivers.
-/// Only the first caller's `workers` count configures the pool size; subsequent
-/// `ProtocolHub` instances in the same process reuse that runtime rather than
-/// spawning duplicate Tokio worker pools.
-fn shared_protocol_runtime(workers: usize) -> Result<&'static tokio::runtime::Runtime, String> {
-    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+/// Process-wide sharded single-threaded (`current_thread`) Tokio runtime pool for
+/// protocol I/O drivers (HTTP/2, HTTP/3, WebSocket, UDP).
+/// Each shard runs on a dedicated OS thread with zero work-stealing or cross-worker
+/// task migration, keeping each connection driver pinned to one thread identically on
+/// Linux and Windows.
+fn shared_protocol_handle(
+    workers: usize,
+    shard_key: u64,
+) -> Result<&'static tokio::runtime::Handle, String> {
+    static SHARDS: std::sync::OnceLock<Result<Vec<tokio::runtime::Handle>, String>> =
         std::sync::OnceLock::new();
-    let threads = workers.max(1);
-    match RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(threads)
-            .enable_all()
-            .thread_name("cel-protocol")
-            .build()
-            .map_err(|e| e.to_string())
+    let count = workers.max(1);
+    let handles = match SHARDS.get_or_init(|| {
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+            std::thread::Builder::new()
+                .name(format!("cel-proto-{idx}"))
+                .spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            let handle = rt.handle().clone();
+                            let _ = tx.send(Ok(handle));
+                            rt.block_on(std::future::pending::<()>());
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            let handle = rx
+                .recv()
+                .map_err(|_| "protocol runtime thread exited during startup".to_owned())??;
+            out.push(handle);
+        }
+        Ok(out)
     }) {
-        Ok(runtime) => Ok(runtime),
-        Err(e) => Err(e.clone()),
-    }
+        Ok(handles) => handles,
+        Err(e) => return Err(e.clone()),
+    };
+    let idx = (shard_key as usize) % handles.len();
+    Ok(&handles[idx])
 }
 
 pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault> {
