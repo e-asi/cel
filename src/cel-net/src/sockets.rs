@@ -1525,6 +1525,7 @@ impl DirectTcp{
  fn try_write_tls_or_arm<F,A>(&self,actor_id:u64,bytes:&[u8],mut offset:usize,ticket:DirectReadTicket,make_hook:F,on_before_arm:A)->DirectWriteArm
  where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>
  {
+  enum TlsArm{Armed,Retry,Fallback}
   let Ok(mut state)=self.inner.try_lock() else{return DirectWriteArm::Fallback{written:offset};};
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
@@ -1541,28 +1542,69 @@ impl DirectTcp{
   let turn_limit=(offset.saturating_add(DIRECT_WRITE_TURN_BYTES)).min(bytes.len());
   let mut make_hook=Some(make_hook);
   let mut on_before_arm=Some(on_before_arm);
-  let arm_tls_write=|state:&DirectTcpState,make_hook:&mut Option<F>,on_before_arm:&mut Option<A>|->bool{
+  let mut cached_deadline:Option<Instant>=None;
+  let arm_tls_write=|state:&mut DirectTcpState,make_hook:&mut Option<F>,on_before_arm:&mut Option<A>,cached_deadline:&mut Option<Instant>|->TlsArm{
    let wants_read=state.stream.as_ref().is_some_and(DirectStream::wants_read);
    let wants_write=state.stream.as_ref().is_some_and(DirectStream::wants_write);
    if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
-   let deadline=on_before_arm.take().and_then(|arm|arm());
+   if let Some(arm)=on_before_arm.take(){*cached_deadline=arm();}
+   let deadline=*cached_deadline;
    self.write_invocation.store(ticket.invocation,Ordering::Relaxed);
    self.write_ordinal.store(ticket.ordinal,Ordering::Relaxed);
    let dl_ns=deadline.map_or(0,instant_to_rel_ns);
    self.write_deadline_ns.store(dl_ns,Ordering::Relaxed);
    if wants_read{self.tls_write_wants_read.store(true,Ordering::Release);}
    if let Some(poller)=&self.poller{poller.inc_armed(handle);}
-   if self.write_armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::SeqCst).is_ok(){
-    if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
-    if wants_write||!wants_read{self.arm_epollout(handle);}
-    true
-   }else{
-    if let Some(poller)=&self.poller{poller.dec_armed(handle);}
-    false
+   match self.write_armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::SeqCst){
+    Ok(_)=>{
+     if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
+     if wants_write||!wants_read{self.arm_epollout(handle);}
+     // Dekker edge-triggered double-check: if kernel send buffer drained between
+     // WouldBlock and READ_ARMED/EPOLLOUT, retry flush once so an EPOLLOUT edge
+     // can never be missed.
+     if !wants_read{
+      let stream=state.stream.as_mut().unwrap();
+      match stream.flush(){
+       Ok(())=>{
+        self.tls_flush_pending.store(false,Ordering::Release);
+        if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        }
+        return TlsArm::Retry;
+       }
+       Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{}
+       Err(e) if e.kind()==io::ErrorKind::Interrupted=>{
+        if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        }
+        return TlsArm::Retry;
+       }
+       Err(_)=>{
+        if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        }
+        return TlsArm::Fallback;
+       }
+      }
+     }
+     TlsArm::Armed
+    }
+    Err(READ_READY)=>{
+     if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+     let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+     TlsArm::Retry
+    }
+    Err(_)=>{
+     if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+     TlsArm::Fallback
+    }
    }
   };
   let mut calls=0usize;
   while offset<turn_limit&&calls<32{
+   if self.write_armed_state.load(Ordering::Relaxed)==READ_READY{
+    let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+   }
    let stream=state.stream.as_mut().unwrap();
    match stream.write(&bytes[offset..turn_limit]){
     Ok(0)=>return DirectWriteArm::Fallback{written:offset},
@@ -1573,16 +1615,19 @@ impl DirectTcp{
     }
     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
-     return if arm_tls_write(&state,&mut make_hook,&mut on_before_arm){
-      DirectWriteArm::Armed{written:offset}
-     }else{
-      DirectWriteArm::Fallback{written:offset}
-     };
+     match arm_tls_write(&mut state,&mut make_hook,&mut on_before_arm,&mut cached_deadline){
+      TlsArm::Armed=>return DirectWriteArm::Armed{written:offset},
+      TlsArm::Retry=>continue,
+      TlsArm::Fallback=>return DirectWriteArm::Fallback{written:offset},
+     }
     }
     Err(_)=>return DirectWriteArm::Fallback{written:offset},
    }
   }
   loop{
+   if self.write_armed_state.load(Ordering::Relaxed)==READ_READY{
+    let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+   }
    let stream=state.stream.as_mut().unwrap();
    match stream.flush(){
     Ok(())=>{
@@ -1597,11 +1642,11 @@ impl DirectTcp{
     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
      self.tls_flush_pending.store(true,Ordering::Release);
-     return if arm_tls_write(&state,&mut make_hook,&mut on_before_arm){
-      DirectWriteArm::Armed{written:offset}
-     }else{
-      DirectWriteArm::Fallback{written:offset}
-     };
+     match arm_tls_write(&mut state,&mut make_hook,&mut on_before_arm,&mut cached_deadline){
+      TlsArm::Armed=>return DirectWriteArm::Armed{written:offset},
+      TlsArm::Retry=>continue,
+      TlsArm::Fallback=>return DirectWriteArm::Fallback{written:offset},
+     }
     }
     Err(_)=>return DirectWriteArm::Fallback{written:offset},
    }

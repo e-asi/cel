@@ -3,11 +3,11 @@ use super::{http_fields, Context, Value};
 use bytes::Bytes;
 use h2::{client, server, Reason, RecvStream, SendStream};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
-use std::{fmt::Display, future::poll_fn, net::SocketAddr, sync::Arc};
+use std::{collections::VecDeque, fmt::Display, future::poll_fn, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, Mutex},
+    sync::Notify,
     task::JoinHandle,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -67,7 +67,14 @@ impl Listener {
             .handshake::<_, Bytes>(transport)
             .await
             .map_err(error)?;
-        let (sender, receiver) = mpsc::channel(MAX_STREAMS as usize);
+        let inbox = Arc::new(ServerInbox {
+            state: std::sync::Mutex::new(ServerInboxState {
+                queue: VecDeque::with_capacity(16),
+                closed: false,
+            }),
+            notify: Notify::new(),
+        });
+        let inbox_drv = Arc::clone(&inbox);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             // A full application mailbox must still allow the connection to
@@ -81,11 +88,21 @@ impl Listener {
                             request: std::sync::Mutex::new(Some(req)),
                             response: std::sync::Mutex::new(ResponseState::Pending(response)),
                         };
-                        if let Err(rejected) = sender.try_send(incoming) {
-                            let item = rejected.into_inner();
+                        let rejected = {
+                            let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.queue.len() < MAX_STREAMS as usize {
+                                guard.queue.push_back(incoming);
+                                None
+                            } else {
+                                Some(incoming)
+                            }
+                        };
+                        if let Some(item) = rejected {
                             if let ResponseState::Pending(mut responder) = item.response.into_inner().unwrap_or_else(|e| e.into_inner()) {
                                 responder.send_reset(Reason::REFUSED_STREAM);
                             }
+                        } else {
+                            inbox_drv.notify.notify_one();
                         }
                     }
                     _ = shutdown_rx.changed() => {
@@ -98,9 +115,14 @@ impl Listener {
                     }
                 }
             }
+            {
+                let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+            }
+            inbox_drv.notify.notify_waiters();
         });
         Ok(Server {
-            incoming: Mutex::new(receiver),
+            inbox,
             _shutdown: ServerShutdown(shutdown_tx),
         })
     }
@@ -131,9 +153,34 @@ impl Drop for ServerShutdown {
         let _ = self.0.send(true);
     }
 }
+struct ServerInboxState {
+    queue: VecDeque<Incoming>,
+    closed: bool,
+}
+struct ServerInbox {
+    state: std::sync::Mutex<ServerInboxState>,
+    notify: Notify,
+}
 struct Server {
-    incoming: Mutex<mpsc::Receiver<Incoming>>,
+    inbox: Arc<ServerInbox>,
     _shutdown: ServerShutdown,
+}
+impl Server {
+    async fn recv(&self) -> Option<Incoming> {
+        loop {
+            let notified = self.inbox.notify.notified();
+            {
+                let mut guard = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = guard.queue.pop_front() {
+                    return Some(item);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
 }
 enum ResponseState {
     Pending(server::SendResponse<Bytes>),
@@ -260,7 +307,7 @@ async fn receive_body(
             return Err("HTTP/2 received body exceeds the byte limit".into());
         }
         if data.is_empty() && content_length.is_none() && !stream.is_end_stream() {
-            let grow = (chunk.len() * 4).max(64 * 1024).min(limit).min(1024 * 1024);
+            let grow = (chunk.len() * 16).max(64 * 1024).min(limit).min(1024 * 1024);
             data.reserve(grow);
         }
         data.extend_from_slice(&chunk);
@@ -433,13 +480,14 @@ pub(super) fn try_run_sync(
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
-            let mut rx = server.incoming.try_lock().ok()?;
-            match rx.try_recv() {
-                Ok(incoming) => Some(cx.insert(incoming)),
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    Some(Err("HTTP/2 connection closed".into()))
-                }
-                Err(mpsc::error::TryRecvError::Empty) => None,
+            let mut guard = server.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(incoming) = guard.queue.pop_front() {
+                drop(guard);
+                Some(cx.insert(incoming))
+            } else if guard.closed {
+                Some(Err("HTTP/2 connection closed".into()))
+            } else {
+                None
             }
         }
         ("read_request", [Value::U64(id)]) => {
@@ -532,13 +580,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
                 return Err("expected HTTP/2 server session".into());
             };
             let server = cx.get::<Server>(id)?;
-            let incoming = server
-                .incoming
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or("HTTP/2 connection closed")?;
+            let incoming = server.recv().await.ok_or("HTTP/2 connection closed")?;
             cx.insert(incoming)
         }
         "read_request" => {
@@ -795,7 +837,7 @@ mod tests {
                 );
                 let (done, done_rx) = tokio::sync::oneshot::channel();
                 let rejecting = async {
-                    let req = server.incoming.lock().await.recv().await.unwrap();
+                    let req = server.recv().await.unwrap();
                     req.respond(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         HeaderMap::new(),
@@ -841,9 +883,6 @@ mod tests {
             );
             let answer = async {
                 server
-                    .incoming
-                    .lock()
-                    .await
                     .recv()
                     .await
                     .unwrap()
