@@ -468,26 +468,40 @@ pub(super) fn recognizes(name: &str) -> bool {
         || (heap_codec::is_builtin(name) && super::heap_cells::classify_heap_intrinsic(name).is_none())
 }
 
+fn shape_contains_binary(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Binary => true,
+        ValueShape::Vector(inner)
+        | ValueShape::Map(inner)
+        | ValueShape::Array(inner, _)
+        | ValueShape::Slice(inner)
+        | ValueShape::Option(inner) => shape_contains_binary(inner),
+        ValueShape::Result(ok, err) => shape_contains_binary(ok) || shape_contains_binary(err),
+        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, s)| shape_contains_binary(s)),
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, s)| s.as_ref().is_some_and(shape_contains_binary)),
+        _ => false,
+    }
+}
+
 fn can_reuse_tcp_read_slot(function: &Function) -> bool {
-    let shape_has_bin = |s: &ValueShape| matches!(s, ValueShape::Binary);
     if function.kinds.iter().any(|s| matches!(s, ValueShape::Vector(_) | ValueShape::Map(_))) {
         return false;
     }
-    if function.signature.result.as_ref().is_some_and(shape_has_bin) {
+    if function.signature.result.as_ref().is_some_and(shape_contains_binary) {
         return false;
     }
     for block in &function.blocks {
         for op in &block.operations {
             match op {
                 celc_mir::nested::Op::Phi { dest, .. } => {
-                    if let Some(s) = function.kinds.get(dest.0) {
-                        if matches!(s, ValueShape::Binary | ValueShape::Result(_, _) | ValueShape::Option(_)) {
-                            return false;
-                        }
+                    if function.kinds.get(dest.0).is_some_and(shape_contains_binary) {
+                        return false;
                     }
                 }
                 celc_mir::nested::Op::Record { fields, .. } => {
-                    if fields.iter().any(|r| function.kinds.get(r.0).is_some_and(shape_has_bin)) {
+                    if fields.iter().any(|r| function.kinds.get(r.0).is_some_and(shape_contains_binary)) {
                         return false;
                     }
                 }
@@ -2643,6 +2657,9 @@ fn finish_result_shared_bytes(
     match res {
         Ok(bytes) => {
             let cap = bytes.capacity();
+            if !super::map::check_mem(ctx, cap) {
+                return FAULT_MEMORY as u8;
+            }
             let view = super::binary::CowBinary::from_owned_shared(bytes);
             if let Some(idx) = reuse_slot {
                 if let Some(slot) = ctx.io_read_bin_slots[idx as usize] {
@@ -2658,9 +2675,6 @@ fn finish_result_shared_bytes(
                 ctx.ret_slots[0] = 0;
                 ctx.ret_slots[1] = handle;
             } else {
-                if !super::map::check_mem(ctx, cap) {
-                    return FAULT_MEMORY as u8;
-                }
                 let Some(handle) = super::binary::push_view(ctx, view) else {
                     return FAULT_MEMORY as u8;
                 };

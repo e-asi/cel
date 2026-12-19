@@ -566,6 +566,18 @@ impl Context {
                         Err(e) => return Err(e.to_string()),
                     };
                     let id = self.table.alloc_transient_id(slot_idx);
+                    let parent_alive = {
+                        let map = self
+                            .table
+                            .shard(parent_id)
+                            .entries
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.contains_key(&parent_id)
+                    };
+                    if !parent_alive {
+                        return Err("protocol handle was closed".into());
+                    }
                     *guard = Some(TransientEntry {
                         id,
                         _slot: slot,
@@ -575,9 +587,9 @@ impl Context {
                         proto_shard: self.proto_shard,
                         payload: Arc::new(value),
                     });
-                    drop(guard);
                     self.table.count.fetch_add(1, Ordering::Relaxed);
                     self.table.transient_active.fetch_add(1, Ordering::AcqRel);
+                    drop(guard);
                     self.created.push(id);
                     return Ok(Value::U64(id));
                 }
@@ -913,6 +925,21 @@ impl DirectProtoSlot {
     }
 }
 
+pub(super) struct DirectWaiterSlot(Arc<DirectProtoSlot>);
+
+impl Drop for DirectWaiterSlot {
+    fn drop(&mut self) {
+        if !self.0.cancelled.swap(true, Ordering::AcqRel) {
+            *self.0.result.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Err("protocol handle was closed".into()));
+            if let Some(actor) = self.0.actor.upgrade() {
+                actor.complete_direct_protocol(self.0.token, false);
+            }
+            notify_current_inline_tokio();
+        }
+    }
+}
+
 pub(super) enum ProtoWaiter {
     Job {
         hub: Arc<ProtocolHub>,
@@ -921,7 +948,7 @@ pub(super) enum ProtoWaiter {
         _active: ActiveOpGuard,
     },
     Direct {
-        slot: Arc<DirectProtoSlot>,
+        slot: DirectWaiterSlot,
         shared: Arc<Shared>,
         _active: ActiveOpGuard,
     },
@@ -934,7 +961,7 @@ impl ProtoWaiter {
             Self::Job { shared, job, .. } => {
                 live(shared, &job.effect) && (job.unbounded_accept || now < job.deadline)
             }
-            Self::Direct { slot, shared, .. } => slot.is_live(shared, now),
+            Self::Direct { slot, shared, .. } => slot.0.is_live(shared, now),
         }
     }
 
@@ -942,7 +969,7 @@ impl ProtoWaiter {
     pub(super) fn finish(self, result: Result<Value, String>, cx: Option<Context>) {
         match self {
             Self::Job { hub, job, .. } => hub.finish_job(job, result, cx),
-            Self::Direct { slot, .. } => slot.finish(result, cx),
+            Self::Direct { slot, .. } => slot.0.finish(result, cx),
         }
     }
 
@@ -957,7 +984,7 @@ impl ProtoWaiter {
                     None,
                 );
             }
-            Self::Direct { slot, .. } => slot.finish_expired(cx),
+            Self::Direct { slot, .. } => slot.0.finish_expired(cx),
         }
     }
 
@@ -970,7 +997,7 @@ impl ProtoWaiter {
             }
             Self::Direct { slot, .. } => {
                 drop(cx);
-                slot.finish(Err(msg.into()), None);
+                slot.0.finish(Err(msg.into()), None);
             }
         }
     }
@@ -1669,7 +1696,7 @@ impl ProtocolHub {
         let slot = DirectProtoSlot::new(Arc::downgrade(actor), token, deadline, deadline_is_fault);
         let active = self.enter_active_op(runtime);
         let waiter = ProtoWaiter::Direct {
-            slot: Arc::clone(&slot),
+            slot: DirectWaiterSlot(Arc::clone(&slot)),
             shared: Arc::clone(shared),
             _active: active,
         };
@@ -2385,5 +2412,61 @@ mod tests {
         );
         assert!(parent_ctx.close(parent_id).unwrap());
         assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn direct_waiter_slot_drop_completes_slot_with_error() {
+        let slot = DirectProtoSlot::new(std::sync::Weak::new(), 7, None, false);
+        let guard = DirectWaiterSlot(Arc::clone(&slot));
+        drop(guard);
+        assert!(slot.cancelled.load(Ordering::Acquire));
+        let res = slot.take_result();
+        match res {
+            Some(Err(msg)) => assert!(msg.contains("closed"), "unexpected err: {msg}"),
+            other => panic!("expected closed error on dropped waiter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insert_transient_rejects_closed_parent() {
+        let table = Arc::new(ProtocolTable::default());
+        let slots = sockets::SocketSlots::new(64);
+        let owner = Arc::new(SocketOwner { actor: std::sync::Weak::new(), actor_id: 42, scope: None });
+        let mut parent_ctx = Context {
+            table: Arc::clone(&table),
+            module: "http2",
+            owner: Some(Arc::clone(&owner)),
+            parent: None,
+            slots: slots.clone(),
+            direct_poller: None,
+            tick: None,
+            bytes: 4096,
+            created: vec![],
+            owner_only: false,
+            proto_shard: 0,
+        };
+        let Value::U64(parent_id) = parent_ctx.insert(1u64).unwrap() else {
+            panic!("parent handle");
+        };
+        parent_ctx.publish();
+        assert!(parent_ctx.close(parent_id).unwrap());
+
+        let mut child_ctx = Context {
+            table: Arc::clone(&table),
+            module: "http2",
+            owner: Some(owner),
+            parent: Some(parent_id),
+            slots,
+            direct_poller: None,
+            tick: None,
+            bytes: 4096,
+            created: vec![],
+            owner_only: false,
+            proto_shard: 0,
+        };
+        let err = child_ctx.insert_transient(2u64).unwrap_err();
+        assert!(err.contains("closed"), "unexpected err: {err}");
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.transient_active.load(Ordering::Acquire), 0);
     }
 }

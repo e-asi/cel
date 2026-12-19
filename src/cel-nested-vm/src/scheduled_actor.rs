@@ -3948,6 +3948,7 @@ struct InlineSendCtx<'a>{
  route_caches:std::cell::RefCell<Option<Box<InlineRouteCaches>>>,
  direct_tcp:std::cell::RefCell<Option<(u64,Arc<cel_net::sockets::DirectTcp>)>>,
  new_direct_sockets:std::cell::RefCell<Vec<u64>>,
+ closed_direct_sockets:std::cell::RefCell<Vec<u64>>,
  pending_direct_tcp_read:std::cell::RefCell<Option<DirectTcpReadWait>>,
  pending_inline_call:std::cell::Cell<Option<(cel_mailbox::Reference,u128,u32)>>,
  staged:std::cell::RefCell<StagedDirectBatch>,
@@ -4062,6 +4063,7 @@ impl<'a> InlineSendCtx<'a>{
    route_caches:std::cell::RefCell::new(None),
    direct_tcp:std::cell::RefCell::new(cached_direct_tcp),
    new_direct_sockets:std::cell::RefCell::new(Vec::new()),
+   closed_direct_sockets:std::cell::RefCell::new(Vec::new()),
    pending_direct_tcp_read:std::cell::RefCell::new(None),
    pending_inline_call:std::cell::Cell::new(None),
    staged:std::cell::RefCell::new(StagedDirectBatch::new()),
@@ -4105,7 +4107,7 @@ impl<'a> InlineSendCtx<'a>{
  fn put_process_dict(&self,val:Option<Box<crate::process_dict::Dictionary>>){*self.process_dict.borrow_mut()=val;}
  fn take_cached_table(&self)->Option<crate::concurrent::TableSlot>{self.cached_table.borrow_mut().take()}
  fn take_direct_tcp(&self)->Option<(u64,Arc<cel_net::sockets::DirectTcp>)>{self.direct_tcp.borrow_mut().take()}
- fn drain_new_direct_sockets(&self,state:&mut State){for h in self.new_direct_sockets.borrow_mut().drain(..){ScheduledActor::push_owned_direct_socket_in(state,h);}}
+ fn drain_new_direct_sockets(&self,state:&mut State){for h in self.closed_direct_sockets.borrow_mut().drain(..){ScheduledActor::remove_owned_direct_socket_in(state,h);}for h in self.new_direct_sockets.borrow_mut().drain(..){ScheduledActor::push_owned_direct_socket_in(state,h);}}
  #[inline]
  fn take_op_cache(&self)->Option<Box<InlineOpCache>>{
   self.op_cache.borrow_mut().take()
@@ -4925,6 +4927,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   {
    let mut newly=self.new_direct_sockets.borrow_mut();
    if let Some(pos)=newly.iter().position(|&h|h==handle){newly.swap_remove(pos);}
+   else{self.closed_direct_sockets.borrow_mut().push(handle);}
   }
   Some(closed)
  }
