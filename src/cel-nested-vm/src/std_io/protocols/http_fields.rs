@@ -22,6 +22,9 @@ pub(super) fn check_body(
     if metadata && size != 0 {
         return Err("unexpected HTTP response body".into());
     }
+    if fields.is_empty() {
+        return Ok(());
+    }
     if response.is_some_and(|(_, status)| status == StatusCode::NO_CONTENT) && fields.contains_key(CONTENT_LENGTH) {
         return Err("204 responses cannot contain content-length".into());
     }
@@ -44,6 +47,7 @@ pub(super) fn check_body(
 
 pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
     let Value::Vector{elements,..}=value else{return Err("expected header pairs".into());};
+    if elements.is_empty(){return Ok(HeaderMap::new());}
     let max_headers=celc_mir::http::max_http_headers();if elements.len()%2!=0 || elements.len()>max_headers.saturating_mul(2){return Err(format!("expected at most {max_headers} header pairs"));}
     let mut fields=HeaderMap::with_capacity(elements.len()/2);
     let mut it=elements.into_iter();

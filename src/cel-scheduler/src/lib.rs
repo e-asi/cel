@@ -189,6 +189,23 @@ impl Shared{
   for h in hooks{h.wake_worker(worker_index);}
   true
  }
+ fn wake_idle_specific(&self,worker:usize)->bool{
+  if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
+  let Some(threads)=self.threads.get() else{return false};
+  if worker>=threads.len(){return false;}
+  let bits_per_word=usize::BITS as usize;
+  let group=worker/bits_per_word;
+  let mask=1usize<<(worker%bits_per_word);
+  let word=&self.idle.0[group];
+  let mut bits=word.load(Ordering::SeqCst);
+  while (bits&mask)!=0{
+   match word.compare_exchange_weak(bits,bits & !mask,Ordering::SeqCst,Ordering::SeqCst){
+    Ok(_)=>{self.parked_count.0.fetch_sub(1,Ordering::SeqCst);if self.blocking_polls.load(Ordering::SeqCst)==0||!self.wake_blocking_poll_worker(worker){threads[worker].unpark();}return true;}
+    Err(now)=>bits=now,
+   }
+  }
+  false
+ }
  fn wake_idle_preferred(&self,preferred:usize)->bool{
   if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
   let Some(threads)=self.threads.get() else{return false};
@@ -290,6 +307,8 @@ impl SchedulerHandle{
   self.shared.observer_clocks.get().filter(|_|!self.shared.is_stopped()).into_iter().flatten()
  }
  pub fn worker_count(&self)->usize{self.shared.threads.get().map_or(0,|threads|threads.len())}
+ /// Wake an idle worker (unparking or interrupting its blocking I/O poll) so it can service newly submitted work.
+ pub fn wake_idle_worker(&self,worker_index:usize){let _=self.shared.wake_idle_specific(worker_index);}
  /// Register a non-blocking I/O poll hook invoked by idle workers before parking.
  pub fn register_idle_poll(&self,hook:std::sync::Weak<dyn IdlePollHook>){
   if self.shared.primary_poll_hook.set(hook.clone()).is_err(){

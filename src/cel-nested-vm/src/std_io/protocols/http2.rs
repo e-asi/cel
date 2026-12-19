@@ -813,13 +813,15 @@ impl Client {
                     return Poll::Ready(());
                 }
 
-                let conn_done = connection.as_mut().poll(tcx).is_ready();
+                let mut conn_done = connection.as_mut().poll(tcx).is_ready();
 
                 loop {
+                    let mut progressed = false;
                     {
                         let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
                         if !guard.pending.is_empty() {
                             in_flight.append(&mut guard.pending);
+                            progressed = true;
                         }
                     }
 
@@ -828,9 +830,14 @@ impl Client {
                         if let Some(res) = in_flight[i].poll_progress(tcx) {
                             let req = in_flight.swap_remove(i);
                             req.hub.finish_job(req.job, res, Some(req.cx));
+                            progressed = true;
                         } else {
                             i += 1;
                         }
+                    }
+
+                    if progressed && !conn_done {
+                        conn_done = connection.as_mut().poll(tcx).is_ready();
                     }
 
                     if conn_done {

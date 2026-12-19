@@ -582,6 +582,7 @@ impl Handle{
   actor:&Arc<ScheduledActor>,
   options:Option<crate::owned_async::Options>,
  )->Option<Result<Value,Fault>>{
+  if !protocols::ProtocolHub::is_sync_inline_candidate(callee){return None;}
   if builtins::protocol_signature(callee).is_none(){return None;}
   if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
   if let Err(fault)=protocols::admission_parts(callee,arguments,result_shape,&self.shared.config){
@@ -985,10 +986,12 @@ impl DirectIdlePoll{
 }
 impl cel_scheduler::IdlePollHook for DirectIdlePoll{
  fn poll_home_nonblocking(&self,worker_index:usize)->bool{
+  let mut woken=false;
   let mut events=[std::mem::MaybeUninit::<sockets::DirectPollEvent>::uninit();256];
   let n=self.direct_poller.poll_home_nonblocking_events_uninit(worker_index,&mut events);
-  if n==0{return false;}
-  self.wake_ready_events(&events,n)
+  if n>0&&self.wake_ready_events(&events,n){woken=true;}
+  if self.protocols.has_inline_tokio()&&self.protocols.poll_tokio_home_throttled(worker_index){woken=true;}
+  woken
  }
  fn poll_nonblocking(&self,worker_index:usize)->bool{
   let mut events=[std::mem::MaybeUninit::<sockets::DirectPollEvent>::uninit();256];
@@ -997,16 +1000,26 @@ impl cel_scheduler::IdlePollHook for DirectIdlePoll{
   self.wake_ready_events(&events,n)
  }
  fn poll_blocking(&self,worker_index:usize,timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<bool>{
+  let tokio_active=self.protocols.has_inline_tokio();
+  let direct_timeout=if tokio_active{timeout_ms.min(1)}else{timeout_ms};
   let mut events=[std::mem::MaybeUninit::<sockets::DirectPollEvent>::uninit();256];
-  let n=self.direct_poller.poll_blocking_events_uninit(worker_index,&mut events,timeout_ms,should_park)?;
-  if n==0{return Some(false);}
-  Some(self.wake_ready_events(&events,n))
+  if let Some(n)=self.direct_poller.poll_blocking_events_uninit(worker_index,&mut events,direct_timeout,should_park){
+   let mut woken=n>0&&self.wake_ready_events(&events,n);
+   if !woken&&tokio_active&&self.protocols.poll_tokio_nonblocking(worker_index){woken=true;}
+   return Some(woken);
+  }
+  if tokio_active{
+   return self.protocols.poll_tokio_blocking(worker_index,timeout_ms,should_park);
+  }
+  None
  }
  fn wake(&self){
   self.direct_poller.wake();
+  self.protocols.wake_tokio_all();
  }
  fn wake_worker(&self,worker_index:usize){
   self.direct_poller.wake_worker(worker_index);
+  self.protocols.wake_tokio_worker(worker_index);
  }
 }
 pub(crate) struct Driver{handle:Handle,threads:Vec<JoinHandle<()>>,idle_poll:Arc<dyn cel_scheduler::IdlePollHook>}
@@ -1072,6 +1085,7 @@ impl Driver{
   Ok(Self{handle,threads,idle_poll})
  }
  pub(crate) fn handle(&self)->Handle{self.handle.clone()}
+ pub(crate) fn attach_scheduler(&self,scheduler:cel_scheduler::SchedulerHandle){self.handle.shared.protocols.attach_scheduler(scheduler);}
  pub(crate) fn idle_poll_hook(&self)->std::sync::Weak<dyn cel_scheduler::IdlePollHook>{Arc::downgrade(&self.idle_poll)}
 }
 impl Drop for Driver{

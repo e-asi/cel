@@ -577,7 +577,7 @@ impl Service{
   let exits=Arc::new(Mutex::new(Vec::new()));
   let defaults=Arc::new(config.frame.clone());
   let gate=Arc::new(release::Gate::for_workers(timer_workers));
-  if let Some(driver)=io.as_ref(){scheduler.register_idle_poll(driver.idle_poll_hook());}
+  if let Some(driver)=io.as_ref(){driver.attach_scheduler(scheduler.clone());scheduler.register_idle_poll(driver.idle_poll_hook());}
   let io_handle=io.as_ref().map(|d|d.handle());
   let events=Arc::new(crate::service_events::Journal::default());
   let env=Arc::new(ActorEnv{trace:events.trace.clone(),code:Default::default(),concurrent:Arc::clone(&concurrent),scheduler:scheduler.clone(),waits:Arc::clone(&waits),exits:Arc::clone(&exits),timeout:config.await_timeout,defaults:Arc::clone(&defaults),io:io_handle,process:config.process.clone(),local:std::sync::OnceLock::new(),gate:Arc::clone(&gate),misc_next:AtomicU64::new(1)});

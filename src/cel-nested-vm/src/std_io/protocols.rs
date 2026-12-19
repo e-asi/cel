@@ -99,6 +99,16 @@ impl ProtocolTable {
         self.count.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn proto_shard_for(&self, id: u64) -> Option<usize> {
+        self.shard(id)
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|e| e.proto_shard)
+    }
+
     fn index_actor_handle(&self, actor_id: u64, id: u64) {
         if actor_id == 0 {
             return;
@@ -148,7 +158,9 @@ impl ProtocolTable {
     /// Clean up reverse indices and active child streams for an already-removed entry.
     /// Never acquires a shard lock while holding any secondary mutex.
     fn finish_removed(&self, id: u64, removed: Entry) {
-        removed.closed.send_replace(true);
+        if let Some(tx) = removed.closed.get() {
+            tx.send_replace(true);
+        }
         if let Some(owner) = &removed.owner {
             self.unindex_actor_handle(owner.actor_id, id);
             if owner.scope.is_some() {
@@ -305,7 +317,9 @@ impl ProtocolTable {
                 drained
             };
             for entry in entries {
-                entry.closed.send_replace(true);
+                if let Some(tx) = entry.closed.get() {
+                    tx.send_replace(true);
+                }
             }
         }
         for actor_shard in &self.actor_shards {
@@ -337,7 +351,8 @@ struct Entry {
     /// Back-reference to the parent's active-children set so closing a child
     /// removes it in O(1) with zero memory leak over long-lived sessions.
     parent_children: Option<ChildSet>,
-    closed: tokio::sync::watch::Sender<bool>,
+    closed: OnceLock<tokio::sync::watch::Sender<bool>>,
+    proto_shard: usize,
 }
 
 /// Resources created by this operation stay provisional until publication.
@@ -352,6 +367,7 @@ pub(super) struct Context {
     bytes: usize,
     created: Vec<u64>,
     owner_only: bool,
+    proto_shard: usize,
 }
 
 impl Context {
@@ -365,6 +381,11 @@ impl Context {
 
     fn limit(&self) -> usize {
         self.bytes
+    }
+
+    #[inline]
+    pub(super) fn set_proto_shard(&mut self, shard: usize) {
+        self.proto_shard = shard;
     }
 
     fn tick_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -400,7 +421,7 @@ impl Context {
                     .children
                     .get_or_init(|| Arc::new(std::sync::Mutex::new(HashSet::default()))),
             );
-            let closed = parent_entry.closed.clone();
+            let closed = parent_entry.closed.get_or_init(|| tokio::sync::watch::channel(false).0).clone();
             Some((set, closed))
         } else {
             None
@@ -418,7 +439,8 @@ impl Context {
             parent: self.parent,
             children: OnceLock::new(),
             parent_children: parent_link.as_ref().map(|(set, _)| Arc::clone(set)),
-            closed: tokio::sync::watch::channel(false).0,
+            closed: OnceLock::new(),
+            proto_shard: self.proto_shard,
         };
         {
             let mut map = self
@@ -508,6 +530,7 @@ impl Context {
             bytes: limit,
             created: vec![],
             owner_only: false,
+            proto_shard: 0,
         }
     }
 
@@ -527,6 +550,57 @@ impl Drop for Context {
 /// Lock-free / sharded protocol hub shared directly across all Cel workers.
 /// Eliminates the Shard-0 single-thread funnel, `Vec<Pending>` O(N) polling,
 /// per-op `oneshot::channel`, and periodic full-table retirement scans.
+
+struct InlineTokioShard {
+    rt: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
+    handle: tokio::runtime::Handle,
+    wake: tokio::sync::Notify,
+    woke_cel: AtomicBool,
+    in_block_on: AtomicBool,
+    home_ticks: AtomicU64,
+}
+
+struct InlineTokioPool {
+    shards: Box<[InlineTokioShard]>,
+}
+
+thread_local! {
+    static CURRENT_INLINE_TOKIO: std::cell::Cell<Option<*const InlineTokioShard>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct InlineTokioGuard {
+    prev: Option<*const InlineTokioShard>,
+}
+
+impl InlineTokioGuard {
+    #[inline]
+    fn enter(shard: &InlineTokioShard) -> Self {
+        let prev = CURRENT_INLINE_TOKIO.with(|c| c.replace(Some(shard as *const InlineTokioShard)));
+        Self { prev }
+    }
+}
+
+impl Drop for InlineTokioGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_INLINE_TOKIO.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+fn notify_current_inline_tokio() {
+    CURRENT_INLINE_TOKIO.with(|c| {
+        if let Some(ptr) = c.get() {
+            // SAFETY: `ptr` points to an `InlineTokioShard` owned by `Arc<ProtocolHub>`
+            // held alive by the active `DirectIdlePoll` stack frame executing `block_on`.
+            let shard = unsafe { &*ptr };
+            shard.woke_cel.store(true, Ordering::Release);
+            shard.wake.notify_one();
+        }
+    });
+}
+
 pub(super) struct ActiveOpGuard {
     active: Arc<AtomicUsize>,
 }
@@ -542,6 +616,10 @@ pub(super) struct ProtocolHub {
     slots: sockets::SocketSlots,
     direct_poller: Arc<sockets::DirectPoller>,
     workers: usize,
+    next_proto_shard: AtomicUsize,
+    scheduler: OnceLock<cel_scheduler::SchedulerHandle>,
+    inline_tokio: OnceLock<Result<InlineTokioPool, String>>,
+    shutting_down: AtomicBool,
     active_ports: Arc<AtomicUsize>,
     shutdown: tokio::sync::watch::Sender<bool>,
     tick: tokio::sync::watch::Sender<u64>,
@@ -563,6 +641,10 @@ impl ProtocolHub {
             slots,
             direct_poller,
             workers: workers.max(1),
+            next_proto_shard: AtomicUsize::new(0),
+            scheduler: OnceLock::new(),
+            inline_tokio: OnceLock::new(),
+            shutting_down: AtomicBool::new(false),
             active_ports: Arc::new(AtomicUsize::new(0)),
             shutdown: tokio::sync::watch::channel(false).0,
             tick: tokio::sync::watch::channel(0u64).0,
@@ -745,8 +827,148 @@ impl ProtocolHub {
         self.has_deferred.store(false, Ordering::Release);
     }
 
+    pub(super) fn attach_scheduler(&self, scheduler: cel_scheduler::SchedulerHandle) {
+        let _ = self.scheduler.set(scheduler);
+    }
+
+    #[inline]
+    pub(super) fn has_inline_tokio(&self) -> bool {
+        self.inline_tokio.get().is_some() && !self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn protocol_runtime(&self, shard_key: usize) -> Result<(&tokio::runtime::Handle, usize), String> {
+        if self.scheduler.get().is_some() {
+            let pool = match self.inline_tokio.get_or_init(|| {
+                let count = self.workers.max(1);
+                let mut shards = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let handle = rt.handle().clone();
+                    shards.push(InlineTokioShard {
+                        rt: std::sync::Mutex::new(Some(rt)),
+                        handle,
+                        wake: tokio::sync::Notify::new(),
+                        woke_cel: AtomicBool::new(false),
+                        in_block_on: AtomicBool::new(false),
+                        home_ticks: AtomicU64::new(0),
+                    });
+                }
+                Ok(InlineTokioPool {
+                    shards: shards.into_boxed_slice(),
+                })
+            }) {
+                Ok(pool) => pool,
+                Err(e) => return Err(e.clone()),
+            };
+            let idx = shard_key % pool.shards.len();
+            return Ok((&pool.shards[idx].handle, idx));
+        }
+        let (handle, idx, _) = shared_protocol_handle_indexed(self.workers, shard_key)?;
+        Ok((handle, idx))
+    }
+
+    #[inline]
+    fn notify_tokio_shard(&self, shard_idx: usize) {
+        let Some(Ok(pool)) = self.inline_tokio.get() else { return; };
+        let idx = shard_idx % pool.shards.len();
+        if !pool.shards[idx].in_block_on.load(Ordering::Acquire) {
+            if let Some(sched) = self.scheduler.get() {
+                sched.wake_idle_worker(idx);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn poll_tokio_home_throttled(&self, worker_index: usize) -> bool {
+        let Some(Ok(pool)) = self.inline_tokio.get() else { return false; };
+        let idx = worker_index % pool.shards.len();
+        if (pool.shards[idx].home_ticks.fetch_add(1, Ordering::Relaxed) & 15) != 0 {
+            return false;
+        }
+        self.poll_tokio_nonblocking(worker_index)
+    }
+
+    pub(super) fn poll_tokio_nonblocking(&self, worker_index: usize) -> bool {
+        let Some(Ok(pool)) = self.inline_tokio.get() else { return false; };
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let idx = worker_index % pool.shards.len();
+        let shard = &pool.shards[idx];
+        let Ok(guard) = shard.rt.try_lock() else { return false; };
+        let Some(rt) = guard.as_ref() else { return false; };
+        shard.woke_cel.store(false, Ordering::Relaxed);
+        let _tls = InlineTokioGuard::enter(shard);
+        rt.block_on(tokio::task::yield_now());
+        drop(_tls);
+        shard.woke_cel.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn poll_tokio_blocking(
+        &self,
+        worker_index: usize,
+        timeout_ms: i32,
+        should_park: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        let Some(Ok(pool)) = self.inline_tokio.get() else { return None; };
+        if self.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.active_async_ops.load(Ordering::Acquire) == 0 && self.table.len() == 0 {
+            return None;
+        }
+        let idx = worker_index % pool.shards.len();
+        let shard = &pool.shards[idx];
+        let Ok(guard) = shard.rt.try_lock() else { return None; };
+        let Some(rt) = guard.as_ref() else { return None; };
+        shard.woke_cel.store(false, Ordering::Relaxed);
+        shard.in_block_on.store(true, Ordering::SeqCst);
+        let _tls = InlineTokioGuard::enter(shard);
+        rt.block_on(async {
+            let notified = shard.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !should_park()
+                || shard.woke_cel.load(Ordering::Acquire)
+                || self.shutting_down.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = &mut sleep => {}
+            }
+        });
+        drop(_tls);
+        shard.in_block_on.store(false, Ordering::Release);
+        Some(shard.woke_cel.swap(false, Ordering::AcqRel))
+    }
+
+    pub(super) fn wake_tokio_worker(&self, worker_index: usize) {
+        if let Some(Ok(pool)) = self.inline_tokio.get() {
+            let idx = worker_index % pool.shards.len();
+            pool.shards[idx].wake.notify_one();
+        }
+    }
+
+    pub(super) fn wake_tokio_all(&self) {
+        if let Some(Ok(pool)) = self.inline_tokio.get() {
+            for shard in pool.shards.iter() {
+                shard.wake.notify_one();
+            }
+        }
+    }
+
     pub(super) fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         self.shutdown.send_replace(true);
+        self.wake_tokio_all();
         self.table.clear();
         let mut guard = self
             .deferred_replies
@@ -754,6 +976,28 @@ impl ProtocolHub {
             .unwrap_or_else(|e| e.into_inner());
         guard.clear();
         self.has_deferred.store(false, Ordering::Release);
+        if let Some(Ok(pool)) = self.inline_tokio.get() {
+            let mut rts = Vec::new();
+            for shard in pool.shards.iter() {
+                shard.wake.notify_one();
+                if let Some(rt) = shard.rt.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    rts.push(rt);
+                }
+            }
+            if !rts.is_empty() {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let _ = std::thread::spawn(move || {
+                        for rt in rts {
+                            rt.shutdown_background();
+                        }
+                    });
+                } else {
+                    for rt in rts {
+                        rt.shutdown_background();
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn adopt(&self, source: u64, owner: SocketOwner) -> Context {
@@ -816,6 +1060,7 @@ impl ProtocolHub {
             bytes: 0,
             created: adopted,
             owner_only: false,
+            proto_shard: 0,
         }
     }
 
@@ -830,6 +1075,8 @@ impl ProtocolHub {
             self.has_deferred.store(true, Ordering::Release);
             drop(guard);
             let _ = shared.shards[0].waker.wake();
+        } else {
+            notify_current_inline_tokio();
         }
     }
 
@@ -882,6 +1129,31 @@ impl ProtocolHub {
         }
     }
 
+    /// Quick pre-check before `admission_parts` so ops that always suspend
+    /// (`http2`/`http3` `request`/`connect`/`listen`/`accept`) skip duplicate validation.
+    #[inline]
+    pub(super) fn is_sync_inline_candidate(callee: &str) -> bool {
+        let Some((module, op)) = callee.strip_prefix("std::").and_then(|s| s.split_once("::")) else {
+            return false;
+        };
+        if !matches!(module, "ws" | "udp" | "port" | "http2" | "http3") {
+            return false;
+        }
+        !matches!(
+            (module, op),
+            ("http2" | "http3", "request" | "connect" | "listen" | "accept")
+        )
+    }
+
+    #[inline]
+    fn resolve_shard_key(&self, args: &[Value], alloc_new: bool) -> usize {
+        match args.first() {
+            Some(Value::U64(id)) => self.table.proto_shard_for(*id).unwrap_or(*id as usize),
+            _ if alloc_new => self.next_proto_shard.fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+
     /// Zero-suspend synchronous fast path called directly from a Cel worker
     /// before allocating a `WaitRegistry` ticket or spawning on Tokio.
     pub(super) fn try_run_inline(
@@ -928,6 +1200,7 @@ impl ProtocolHub {
             bytes: max_bytes,
             created: vec![],
             owner_only,
+            proto_shard: 0,
         };
         let result = if op == "close" {
             Some(match args {
@@ -936,16 +1209,24 @@ impl ProtocolHub {
             })
         } else if cfg!(target_os = "linux") && module == "udp" {
             udp::try_run_sync(&mut cx, op, args)
+        } else if module == "http2" && matches!(op, "accept_request" | "read_request" | "respond") {
+            http2::try_run_sync(&mut cx, op, args)
         } else {
-            let shard_key = match args.first() { Some(Value::U64(id)) => *id, _ => 0 };
-            let Ok(runtime) = shared_protocol_handle(self.workers, shard_key) else { return None; }; let _guard = runtime.enter();
-            match module {
+            let shard_key = self.resolve_shard_key(args, false);
+            let Ok((runtime, shard_idx)) = self.protocol_runtime(shard_key) else { return None; };
+            cx.set_proto_shard(shard_idx);
+            let _guard = runtime.enter();
+            let out = match module {
                 "udp" => udp::try_run_sync(&mut cx, op, args),
                 "http2" => http2::try_run_sync(&mut cx, op, args),
                 "http3" => http3::try_run_sync(&mut cx, op, args),
                 "ws" => ws::try_run_sync(&mut cx, op, args),
                 _ => None,
+            };
+            if out.is_some() && matches!(op, "respond") {
+                self.notify_tokio_shard(shard_idx);
             }
+            out
         }?;
         if result.is_ok() {
             cx.publish();
@@ -984,21 +1265,46 @@ impl ProtocolHub {
             "http3" => "http3",
             _ => unreachable!(),
         };
-        let op = op.to_owned();
+        let op_str: &'static str = match op {
+            "listen" => "listen",
+            "local_addr" => "local_addr",
+            "accept" => "accept",
+            "connect" => "connect",
+            "request" => "request",
+            "accept_request" => "accept_request",
+            "read_request" => "read_request",
+            "respond" => "respond",
+            "close" => "close",
+            "send" => "send",
+            "recv" => "recv",
+            "bind" => "bind",
+            "send_to" => "send_to",
+            "recv_from" => "recv_from",
+            "open" => "open",
+            "read" => "read",
+            "write" => "write",
+            "wait" => "wait",
+            "kill" => "kill",
+            _ => {
+                let owned = op.to_owned();
+                return self.finish_job(job, Err(format!("unknown protocol operation: {owned}")), None);
+            }
+        };
         let args = job.effect.take_arguments();
         let owner_only = matches!(
-            (module, op.as_str()),
+            (module, op_str),
             ("ws", "recv" | "send") | (_, "read_request" | "respond")
         );
         let owner = Arc::new(SocketOwner::for_effect(
             &job.effect,
             job.effect.socket_owner(),
         ));
+        let shard_key = self.resolve_shard_key(&args, matches!(op_str, "listen" | "connect"));
         let mut cx = Context {
             table: self.table.clone(),
             module,
             owner: Some(owner.clone()),
-            parent: if op == "accept_request" {
+            parent: if op_str == "accept_request" {
                 match args.first() {
                     Some(Value::U64(h)) => Some(*h),
                     _ => None,
@@ -1012,11 +1318,12 @@ impl ProtocolHub {
             bytes: shared.config.max_bytes,
             created: vec![],
             owner_only,
+            proto_shard: shard_key,
         };
 
         // Synchronous O(1) fast paths executed directly on the calling Cel worker
         // (zero Tokio spawn, zero cross-thread hop).
-        if op == "close" {
+        if op_str == "close" {
             let result = match args.as_slice() {
                 [Value::U64(id)] => cx.close(*id).map(Value::Bool),
                 _ => Err("close requires a handle".into()),
@@ -1024,19 +1331,26 @@ impl ProtocolHub {
             self.finish_job(job, result, Some(cx));
             return;
         }
+        let (runtime, shard_idx) = match self.protocol_runtime(shard_key) {
+            Ok(v) => v,
+            Err(e) => {
+                self.finish_job(job, Err(e), None);
+                return;
+            }
+        };
+        cx.set_proto_shard(shard_idx);
         let sync_result = if matches!(
-            (module, op.as_str()),
-            ("http2" | "http3", "request" | "connect" | "listen" | "accept")
+            (module, op_str),
+            ("http2" | "http3", "request" | "accept_request" | "connect" | "listen" | "accept")
         ) {
             None
         } else {
-            let shard_key = match args.first() { Some(Value::U64(id)) => *id, _ => 0 };
-            let _guard = shared_protocol_handle(self.workers, shard_key).ok().map(|rt| rt.enter());
+            let _guard = runtime.enter();
             match module {
-                "udp" => udp::try_run_sync(&mut cx, &op, &args),
-                "http2" => http2::try_run_sync(&mut cx, &op, &args),
-                "http3" => http3::try_run_sync(&mut cx, &op, &args),
-                "ws" => ws::try_run_sync(&mut cx, &op, &args),
+                "udp" => udp::try_run_sync(&mut cx, op_str, &args),
+                "http2" => http2::try_run_sync(&mut cx, op_str, &args),
+                "http3" => http3::try_run_sync(&mut cx, op_str, &args),
+                "ws" => ws::try_run_sync(&mut cx, op_str, &args),
                 _ => None,
             }
         };
@@ -1045,21 +1359,9 @@ impl ProtocolHub {
             return;
         }
 
-        let shard_key = match args.first() {
-            Some(Value::U64(id)) => *id,
-            _ => 0,
-        };
-        let runtime = match shared_protocol_handle(self.workers, shard_key) {
-            Ok(runtime) => runtime,
-            Err(e) => {
-                self.finish_job(job, Err(e), None);
-                return;
-            }
-        };
-
         // Zero-spawn direct waiter paths for HTTP/2 and HTTP/3 server ops:
         // park directly inside the connection driver without spawning a Tokio task.
-        if module == "http2" && op == "accept_request" {
+        if module == "http2" && op_str == "accept_request" {
             let active_guard = self.enter_active_op(runtime);
             match http2::try_park_accept(
                 cx,
@@ -1069,14 +1371,14 @@ impl ProtocolHub {
                 job,
                 active_guard,
             ) {
-                Ok(()) => return,
+                Ok(()) => { self.notify_tokio_shard(shard_idx); return; }
                 Err((returned_cx, returned_job)) => {
                     cx = returned_cx;
                     job = returned_job;
                 }
             }
         }
-        if module == "http2" && op == "read_request" {
+        if module == "http2" && op_str == "read_request" {
             let _guard = runtime.enter();
             let active_guard = self.enter_active_op(runtime);
             match http2::try_park_read_request(
@@ -1087,14 +1389,14 @@ impl ProtocolHub {
                 job,
                 active_guard,
             ) {
-                Ok(()) => return,
+                Ok(()) => { self.notify_tokio_shard(shard_idx); return; }
                 Err((returned_cx, returned_job)) => {
                     cx = returned_cx;
                     job = returned_job;
                 }
             }
         }
-        if module == "http3" && op == "accept_request" {
+        if module == "http3" && op_str == "accept_request" {
             let active_guard = self.enter_active_op(runtime);
             match http3::try_park_accept(
                 cx,
@@ -1104,7 +1406,7 @@ impl ProtocolHub {
                 job,
                 active_guard,
             ) {
-                Ok(()) => return,
+                Ok(()) => { self.notify_tokio_shard(shard_idx); return; }
                 Err((returned_cx, returned_job)) => {
                     cx = returned_cx;
                     job = returned_job;
@@ -1116,7 +1418,7 @@ impl ProtocolHub {
         // starts eagerly on the calling thread and parks inside the Client driver.
         let mut started_h2_req = None;
         let mut args = args;
-        if module == "http3" && op == "request" {
+        if module == "http3" && op_str == "request" {
             let _guard = runtime.enter();
             let active_guard = self.enter_active_op(runtime);
             match http3::try_park_request(
@@ -1127,7 +1429,7 @@ impl ProtocolHub {
                 job,
                 active_guard,
             ) {
-                Ok(()) => return,
+                Ok(()) => { self.notify_tokio_shard(shard_idx); return; }
                 Err((returned_cx, returned_args, returned_job)) => {
                     cx = returned_cx;
                     args = returned_args;
@@ -1135,7 +1437,7 @@ impl ProtocolHub {
                 }
             }
         }
-        if module == "http2" && op == "request" {
+        if module == "http2" && op_str == "request" {
             let _guard = runtime.enter();
             let active_guard = self.enter_active_op(runtime);
             match http2::try_park_request(
@@ -1146,7 +1448,7 @@ impl ProtocolHub {
                 job,
                 active_guard,
             ) {
-                Ok(()) => return,
+                Ok(()) => { self.notify_tokio_shard(shard_idx); return; }
                 Err((returned_cx, returned_args, returned_job)) => {
                     cx = returned_cx;
                     job = returned_job;
@@ -1178,7 +1480,7 @@ impl ProtocolHub {
                 .filter(|entry| entry.module == module && (!owner_only || cx.owns(entry)))
                 .map_or((None, None), |entry| {
                     (
-                        Some(entry.closed.clone()),
+                        Some(entry.closed.get_or_init(|| tokio::sync::watch::channel(false).0).clone()),
                         owner_only.then_some((*id, module, owner.actor_id)),
                     )
                 }),
@@ -1191,7 +1493,7 @@ impl ProtocolHub {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&id)
                     .filter(|entry| entry.module == module)
-                    .map_or((None, None), |entry| (Some(entry.closed.clone()), None)),
+                    .map_or((None, None), |entry| (Some(entry.closed.get_or_init(|| tokio::sync::watch::channel(false).0).clone()), None)),
                 None => (None, None),
             },
         };
@@ -1259,6 +1561,7 @@ impl ProtocolHub {
                 if let Some(started) = started_h2_req {
                     return started.finish().await;
                 }
+                let op = op_str;
                 match module {
                     "udp" => udp::run(&mut cx, &op, args).await,
                     "port" => port::run(&mut cx, port_policy.as_ref().unwrap(), &op, args).await,
@@ -1297,6 +1600,7 @@ impl ProtocolHub {
                 }
             }
         });
+        self.notify_tokio_shard(shard_idx);
     }
 }
 
@@ -1305,10 +1609,10 @@ impl ProtocolHub {
 /// Each shard runs on a dedicated OS thread with zero work-stealing or cross-worker
 /// task migration, keeping each connection driver pinned to one thread identically on
 /// Linux and Windows.
-fn shared_protocol_handle(
+pub(super) fn shared_protocol_handle_indexed(
     workers: usize,
-    shard_key: u64,
-) -> Result<&'static tokio::runtime::Handle, String> {
+    shard_key: usize,
+) -> Result<(&'static tokio::runtime::Handle, usize, usize), String> {
     static SHARDS: std::sync::OnceLock<Result<Vec<tokio::runtime::Handle>, String>> =
         std::sync::OnceLock::new();
     let count = workers.max(1);
@@ -1344,8 +1648,8 @@ fn shared_protocol_handle(
         Ok(handles) => handles,
         Err(e) => return Err(e.clone()),
     };
-    let idx = (shard_key as usize) % handles.len();
-    Ok(&handles[idx])
+    let idx = shard_key % handles.len();
+    Ok((&handles[idx], idx, handles.len()))
 }
 
 pub(super) fn admission(effect: &Effect, config: &Config) -> Result<usize, Fault> {
@@ -1361,26 +1665,30 @@ pub(super) fn admission_parts(
 ) -> Result<usize, Fault> {
     let (params, out) = builtins::protocol_signature(callee)
         .ok_or_else(|| invalid("unknown protocol operation"))?;
-    let binaries = || ValueShape::Vector(Box::new(ValueShape::Binary));
-    let shape = match out {
-        "u64" => ValueShape::U64,
-        "String" => ValueShape::HeapText,
-        "bool" => ValueShape::Bool,
-        "Binary" => ValueShape::Binary,
-        "Vec<Binary>" => binaries(),
-        "{String,u64}" => ValueShape::tuple([ValueShape::HeapText, ValueShape::U64]),
-        "{String,u64,Binary}" => {
-            ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary])
+    let shape_ok = match result_shape {
+        Some(ValueShape::Result(ok, err)) if matches!(err.as_ref(), ValueShape::HeapText) => {
+            match (out, ok.as_ref()) {
+                ("u64", ValueShape::U64)
+                | ("String", ValueShape::HeapText)
+                | ("bool", ValueShape::Bool)
+                | ("Binary", ValueShape::Binary) => true,
+                ("Vec<Binary>", ValueShape::Vector(inner)) => {
+                    matches!(inner.as_ref(), ValueShape::Binary)
+                }
+                ("{String,u64}", other) => {
+                    static SHAPE: OnceLock<ValueShape> = OnceLock::new();
+                    other == SHAPE.get_or_init(|| ValueShape::tuple([ValueShape::HeapText, ValueShape::U64]))
+                }
+                ("{String,u64,Binary}", other) => {
+                    static SHAPE: OnceLock<ValueShape> = OnceLock::new();
+                    other == SHAPE.get_or_init(|| ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary]))
+                }
+                _ => false,
+            }
         }
-        _ => return Err(invalid("protocol result type")),
+        _ => false,
     };
-    if result_shape
-        != Some(&ValueShape::Result(
-            Box::new(shape),
-            Box::new(ValueShape::HeapText),
-        ))
-        || params.len() != arguments.len()
-    {
+    if !shape_ok || params.len() != arguments.len() {
         return Err(invalid("protocol signature mismatch"));
     }
     let mut size = 128;
@@ -1455,6 +1763,7 @@ mod tests {
             bytes: 4096,
             created: vec![],
             owner_only: false,
+            proto_shard: 0,
         };
         let Value::U64(parent_id) = parent_ctx.insert(0u64).unwrap() else {
             panic!("parent handle");
@@ -1480,6 +1789,7 @@ mod tests {
             bytes: 4096,
             created: vec![],
             owner_only: false,
+            proto_shard: 0,
         };
         let mut child_ids = Vec::new();
         let mut child_shards = std::collections::HashSet::new();
@@ -1553,6 +1863,7 @@ mod tests {
             bytes: 4096,
             created: vec![],
             owner_only: false,
+            proto_shard: 0,
         };
         let Value::U64(parent_id) = parent_ctx.insert(0u64).unwrap() else {
             panic!("parent handle");
@@ -1571,6 +1882,7 @@ mod tests {
                 bytes: 4096,
                 created: vec![],
                 owner_only: false,
+                proto_shard: 0,
             };
             let Value::U64(cid) = child_ctx.insert(i).unwrap() else {
                 panic!("child handle");
