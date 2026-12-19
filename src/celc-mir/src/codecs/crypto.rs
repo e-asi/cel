@@ -122,10 +122,12 @@ pub fn aead_decrypt(
     let mut buf = Vec::with_capacity(ciphertext.len() + tag.len());
     buf.extend_from_slice(ciphertext);
     buf.extend_from_slice(tag);
-    let plain = opening_key
+    let plain_len = opening_key
         .open_in_place(nonce, Aad::from(aad), &mut buf)
-        .map_err(|_| "AEAD authentication failed".to_string())?;
-    Ok(plain.to_vec())
+        .map_err(|_| "AEAD authentication failed".to_string())?
+        .len();
+    buf.truncate(plain_len);
+    Ok(buf)
 }
 
 /// PBKDF2-HMAC key derivation aligned with Erlang `crypto:pbkdf2_hmac/5`.

@@ -26,30 +26,51 @@ pub fn is_builtin(name:&str)->bool{
  ValueBuiltin::from_name(name).is_some()||crate::heap_codec::is_builtin(name)
 }
 type Result<T>=std::result::Result<T,String>;
-struct Guard<'a>{bytes:&'a[u8],at:usize,nodes:usize}
+struct Guard<'a>{bytes:&'a[u8],at:usize,nodes:usize,max_depth:usize,max_nodes:usize}
 impl Guard<'_>{
- fn space(&mut self){while self.bytes.get(self.at).is_some_and(|byte|matches!(byte,b' '|b'\n'|b'\r'|b'\t')){self.at+=1;}}
- fn string(&mut self)->Result<&str>{let start=self.at;if self.bytes.get(self.at)!=Some(&b'"'){return Err("JSON object key must be a string".into());}self.at+=1;
-  loop{match self.bytes.get(self.at){Some(b'"')=>{self.at+=1;return std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_|"invalid JSON UTF-8".into());},Some(b'\\')=>self.at+=2,Some(_)=>self.at+=1,None=>return Err("unterminated JSON string".into())}}
+ #[inline]
+ fn space(&mut self){while self.at<self.bytes.len()&&matches!(self.bytes[self.at],b' '|b'\n'|b'\r'|b'\t'){self.at+=1;}}
+ #[inline]
+ fn decode_string(&mut self)->Result<String>{
+  let start=self.at;
+  if self.bytes.get(self.at)!=Some(&b'"'){return Err("JSON object key must be a string".into());}
+  self.at+=1;
+  let mut has_escape=false;
+  while self.at<self.bytes.len(){
+   let b=self.bytes[self.at];
+   if b==b'"'{
+    self.at+=1;
+    // Input `&str` is already valid UTF-8, and boundaries are ASCII `"` bytes.
+    let raw=unsafe{std::str::from_utf8_unchecked(&self.bytes[start..self.at])};
+    if !has_escape{
+     return Ok(raw[1..raw.len()-1].to_owned());
+    }
+    return serde_json::from_str(raw).map_err(|error|error.to_string());
+   }
+   if b==b'\\'{has_escape=true;self.at+=2;continue;}
+   if b<0x20{return Err("control character in JSON string".into());}
+   self.at+=1;
+  }
+  Err("unterminated JSON string".into())
  }
  fn value(&mut self,depth:usize)->Result<Json>{
-  self.space();self.nodes+=1;if depth>max_codec_depth()||self.nodes>max_codec_nodes(){return Err("JSON exceeds configured depth or node limit".into());}
+  self.space();self.nodes+=1;if depth>self.max_depth||self.nodes>self.max_nodes{return Err("JSON exceeds configured depth or node limit".into());}
   let value=match self.bytes.get(self.at){
    Some(b'{')=>{self.at+=1;self.space();let mut values=serde_json::Map::new();if self.bytes.get(self.at)==Some(&b'}'){self.at+=1;return Ok(Json::Object(values));}
-    loop{self.space();let key:String=serde_json::from_str(self.string()?).map_err(|error|error.to_string())?;if values.contains_key(&key){return Err("duplicate JSON object key".into());}self.space();if self.bytes.get(self.at)!=Some(&b':'){return Err("JSON object needs ':'".into());}self.at+=1;let value=self.value(depth+1)?;values.insert(key,value);self.space();match self.bytes.get(self.at){Some(b'}')=>{self.at+=1;break;},Some(b',')=>self.at+=1,_=>return Err("JSON object needs ',' or '}'".into())}}Json::Object(values)
+    loop{self.space();let key=self.decode_string()?;if values.contains_key(&key){return Err("duplicate JSON object key".into());}self.space();if self.bytes.get(self.at)!=Some(&b':'){return Err("JSON object needs ':'".into());}self.at+=1;let value=self.value(depth+1)?;values.insert(key,value);self.space();match self.bytes.get(self.at){Some(b'}')=>{self.at+=1;break;},Some(b',')=>self.at+=1,_=>return Err("JSON object needs ',' or '}'".into())}}Json::Object(values)
    },
    Some(b'[')=>{self.at+=1;self.space();let mut values=vec![];if self.bytes.get(self.at)==Some(&b']'){self.at+=1;return Ok(Json::Array(values));}loop{values.push(self.value(depth+1)?);self.space();match self.bytes.get(self.at){Some(b']')=>{self.at+=1;break;},Some(b',')=>self.at+=1,_=>return Err("JSON array needs ',' or ']'".into())}}Json::Array(values)},
-   Some(b'"')=>Json::String(serde_json::from_str(self.string()?).map_err(|error|error.to_string())?),
-   Some(_)=>{let start=self.at;while self.bytes.get(self.at).is_some_and(|byte|!matches!(byte,b' '|b'\n'|b'\r'|b'\t'|b','|b']'|b'}')){self.at+=1;}if self.at==start{return Err("invalid JSON value".into());}let token=std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_|"invalid JSON UTF-8")?;match token{"null"=>Json::Null,"true"=>Json::Bool(true),"false"=>Json::Bool(false),_=>Json::Number(token.parse::<serde_json::Number>().map_err(|error|error.to_string())?)}},
+   Some(b'"')=>Json::String(self.decode_string()?),
+   Some(_)=>{let start=self.at;while self.at<self.bytes.len()&&!matches!(self.bytes[self.at],b' '|b'\n'|b'\r'|b'\t'|b','|b']'|b'}'){self.at+=1;}if self.at==start{return Err("invalid JSON value".into());}let token=std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_|"invalid JSON UTF-8")?;match token{"null"=>Json::Null,"true"=>Json::Bool(true),"false"=>Json::Bool(false),_=>Json::Number(token.parse::<serde_json::Number>().map_err(|error|error.to_string())?)}},
    None=>return Err("missing JSON value".into()),
   };Ok(value)
  }
 }
 pub fn parse(text:&str)->Result<Json>{
- if text.len()>max_codec_bytes(){return Err("JSON exceeds codec byte limit".into());}let mut guard=Guard{bytes:text.as_bytes(),at:0,nodes:0};let value=guard.value(0)?;guard.space();if guard.at!=text.len(){return Err("trailing JSON data".into());}Ok(value)
+ if text.len()>max_codec_bytes(){return Err("JSON exceeds codec byte limit".into());}let mut guard=Guard{bytes:text.as_bytes(),at:0,nodes:0,max_depth:max_codec_depth(),max_nodes:max_codec_nodes()};let value=guard.value(0)?;guard.space();if guard.at!=text.len(){return Err("trailing JSON data".into());}Ok(value)
 }
-struct Bounded(Vec<u8>);
-impl Write for Bounded{fn write(&mut self,bytes:&[u8])->io::Result<usize>{if self.0.len().checked_add(bytes.len()).is_none_or(|size|size>max_codec_bytes()){return Err(io::Error::other("encoded value exceeds codec byte limit"));}self.0.extend_from_slice(bytes);Ok(bytes.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+struct Bounded(Vec<u8>,usize);
+impl Write for Bounded{fn write(&mut self,bytes:&[u8])->io::Result<usize>{if self.0.len().checked_add(bytes.len()).is_none_or(|size|size>self.1){return Err(io::Error::other("encoded value exceeds codec byte limit"));}self.0.extend_from_slice(bytes);Ok(bytes.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
 fn check_json_limits(value:&Json,depth:usize,nodes:&mut usize)->Result<()>{
  *nodes+=1;
  if depth>max_codec_depth()||*nodes>max_codec_nodes(){return Err("JSON exceeds configured depth or node limit".into());}
@@ -63,7 +84,7 @@ fn check_json_limits(value:&Json,depth:usize,nodes:&mut usize)->Result<()>{
 fn encode(value:&Json)->Result<String>{
  let mut nodes=0usize;
  check_json_limits(value,0,&mut nodes)?;
- let mut bytes=Bounded(Vec::with_capacity(64));
+ let mut bytes=Bounded(Vec::with_capacity(64),max_codec_bytes());
  serde_json::to_writer(&mut bytes,value).map_err(|error|error.to_string())?;
  String::from_utf8(bytes.0).map_err(|_|"invalid encoded UTF-8".into())
 }
@@ -142,7 +163,7 @@ impl<'a> CanonicalParser<'a>{
    return Ok(std::borrow::Cow::Borrowed(&raw[1..raw.len()-1]));
   }
   let decoded:String=serde_json::from_str(raw).map_err(|e|e.to_string())?;
-  let mut buf=Bounded(Vec::with_capacity(raw.len()));
+  let mut buf=Bounded(Vec::with_capacity(raw.len()),self.max_bytes);
   serde_json::to_writer(&mut buf,&decoded).map_err(|e|e.to_string())?;
   self.push_bytes(&buf.0)?;
   Ok(std::borrow::Cow::Owned(decoded))

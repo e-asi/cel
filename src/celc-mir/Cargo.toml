@@ -23,3 +23,7 @@ iri-string = "0.7"
 regex = "1"
 sha2-stream = { package = "sha2", version = "0.11" }
 sha1-stream = { package = "sha1", version = "0.11" }
+
+[[example]]
+name = "cel_codec_bench"
+path = "../../tests/performance/cel-self/cel_codec_bench.rs"
