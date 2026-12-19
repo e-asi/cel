@@ -3,7 +3,9 @@
 //! redb when reopening a database after an unclean process exit.
 use super::*;
 use cap_std::fs::Dir;
+use celc_mir::sum_layout::SharedBytes;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use std::sync::RwLock;
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("cel.meta.v1");
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cel.rows.v1");
@@ -16,14 +18,14 @@ struct Store {
 
 #[derive(Default)]
 pub(super) struct Stores {
-    entries: Mutex<HashMap<u64, Arc<Store>>>,
+    entries: RwLock<HashMap<u64, Arc<Store>>>,
 }
 impl Stores {
     pub(super) fn close(&self, id: u64) -> bool {
-        lock(&self.entries).remove(&id).is_some()
+        self.entries.write().unwrap_or_else(|e| e.into_inner()).remove(&id).is_some()
     }
     pub(super) fn close_all(&self) -> usize {
-        let mut entries = lock(&self.entries);
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let count = entries.len();
         entries.clear();
         count
@@ -31,7 +33,7 @@ impl Stores {
     fn open(&self, shared: &Shared, name: &str, log: bool, keypos: u64) -> Result<Value, Error> {
         // Reserve admission before creating or modifying a file. Open is rare
         // and serialized so concurrent callers cannot both take the final slot.
-        let mut entries = lock(&self.entries);
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let root = &shared.config.root;
         let path = filesystem::relative(root, name, true)?;
         let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
@@ -76,6 +78,18 @@ impl Stores {
         entries.insert(id, Arc::new(Store { db, log }));
         Ok(Value::U64(id))
     }
+    pub(super) fn try_read_inline(
+        &self,
+        shared: &Shared,
+        op: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, String>> {
+        use builtins::*;
+        if !matches!(op, STORE_GET | STORE_READ) {
+            return None;
+        }
+        Some(self.run(shared, op, args).map_err(|e| e.to_string()))
+    }
     pub(super) fn execute(&self, shared: &Shared, op: &str, args: &[Value]) -> io::Result<Value> {
         self.run(shared, op, args)
             .map_err(|e| io::Error::other(e.to_string()))
@@ -96,7 +110,9 @@ impl Stores {
         if op == STORE_CLOSE {
             return Ok(Value::Bool(self.close(*id)));
         }
-        let store = lock(&self.entries)
+        let store = self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
             .ok_or("closed store handle")?;
@@ -105,7 +121,15 @@ impl Stores {
                 Some(v) if v.value().len() > shared.config.max_bytes => {
                     Err("stored record exceeds I/O budget".into())
                 }
-                Some(v) => Ok(Value::Some(Box::new(Value::bytes(v.value().to_vec())))),
+                Some(v) => {
+                    let raw = v.value();
+                    let bytes = if raw.len() <= 65536 {
+                        SharedBytes::from_slice_pooled(raw)
+                    } else {
+                        SharedBytes::from_vec(raw.to_vec())
+                    };
+                    Ok(Value::Some(Box::new(Value::Bytes(bytes))))
+                }
                 None => Ok(Value::None),
             }
         };

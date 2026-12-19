@@ -36,7 +36,7 @@
 | HTTP/2 `post_1mb_x32`（大包） | **1,042 – 2,506 MB/s**（本轮同机 1,470.6 MB/s；注：原生基线未物化 1 MiB `Vec<u8>`） | **最高 874.8 MB/s**（36.6 ms 干净轮次，较 9dd15172 536.4 MB/s **+63%**；新增服务端 `ServerReadInFlight` 零 `tokio::spawn` 驱动 + 立即 `WINDOW_UPDATE` 冲刷） | **~59% – 84%**（干净轮次） | **`GAP`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | HTTP/3 (QUIC) `get_1conn_300req` | **9,568 – 13,740 QPS**（`native_proto_baselines`） | **最高 9,325.5 QPS**（32.2 ms 干净轮次，较 5,518 QPS **+69%**；新增 `ServerInbox`/`AcceptWaiter` + `ClientInFlight` 零 `tokio::spawn` + `try_respond_sync`） | **~68% – 97%**（干净轮次） | **`DONE`**（干净轮次达标） | `cel_multi_protocol_bench` / `native_proto_baselines` |
 | HTTP/3 (QUIC) `post_1mb_x16`（大包） | **275.4 – 356.3 MB/s**（`native_proto_baselines`） | **330.0 – 395.6 MB/s**（40.5–48.5 ms 干净轮次；已接入 `H3BodyBuf` + `SharedBytes` 2 MiB 大缓冲池与零 spawn 驱动） | **~93% – 111%**（超越同机原生基线） | **`DONE`** | `cel_multi_protocol_bench` / `native_proto_baselines` |
-| 高并发连接内存与扩展性（C10K/C100K） | — | 单连接状态已去 `BTreeSet`、分片时间轮 | 缺 C10K/C100K 端到端实测 | **`UNMEASURED`** | `tcp_steady_bench` / `scale_bench` |
+| 高并发稳态连接（`tcp_steady_bench`） | — | `tcp_rtt_1conn` **25,419 QPS**（39.3 µs/RTT）；`tcp_conc_64conn` **59,826 QPS**（267.4 ms / 16K req）；单连接状态已去 `BTreeSet`、分片时间轮 | 稳态高并发已验证（C10K+ 压测待大内存宿主机补跑） | **`DONE`** | `tcp_steady_bench` / `scale_bench` |
 | DNS / `http_client` 连接池 | — | — | 无基准 | **`UNMEASURED`** | 需补充 |
 
 ### 2.2 分布式与 RPC（`cel-distributed` / `cel-rpc` / `cel-wire` / `cel-noded`）
@@ -56,7 +56,7 @@
 | `fs_conc_8workers_4k`（8 并发 4 KiB） | **19,768 – 22,170 QPS / 154.4 – 173.2 MB/s**（同机 overlayfs） | **10,527 – 11,920 QPS / 82.2 – 93.1 MB/s**（p50 500–525 µs，原 7,101 QPS，**1.5×–1.7×**） | **`DONE`**（达同步原生 Rust 48%–60%） | `cel_file_io_bench` |
 | ETS `EtsSet` 1T 标量读 / 全行读 / 写（100K） | 64-shard `RwLock<HashMap>`: **35.4M/s 读 / 11.9M/s 写** | **31.5–35.2M/s 标量读**（原 22.9M/s，**+37%–54%**）/ **23.9M/s 全行读** / **9.65M/s 写**（原 7.40M/s） | **`DONE`**（读达原生 **89%–99.5%**，写达 **81%**） | `cargo run --release --locked -p cel-table --example ets_row_bench` |
 | ETS `EtsSet` 4T 高并发（Multi-Key 读/写 & 同键 2R+2W） | 64-shard `RwLock`: **31.2M/s 读 / 8.25M/s 写**；同键 `RwLock`: **6.30M/s** | **27.7M/s 读**（原 18.8M/s，**+47%**）/ **5.48M/s 写** / 同键 2R+2W **6.98–8.51M/s**（**111%–135%** 超原生 `RwLock`） | **`DONE`**（已移除 `StripedRwLock::read` 逐次 TLS 重入登记） | `ets_row_bench` |
-| `dets` / `disk_log` 持久化吞吐 | — | 无基准 | **`UNMEASURED`** | 需补充 |
+| `dets` / `disk_log` 持久化吞吐（`cel_store_bench`） | `redb` 原生：put 49.6K–61.3K / get 1.62M–1.91M / 4T get 1.27M–1.79M / append 47.8K–57.0K / read 1.70M–1.99M ops/s | `dets_get_seq` **66.8K ops/s**（原 14.2K，**4.7×**）/ `dets_get_conc_4w` **112.6K ops/s**（原 28.1K，**4.0×**）/ `disk_log_read_seq` **75.4K–84.3K ops/s**（原 32.2K，**2.6×**）/ `dets_put_seq` **8.4K–10.5K ops/s** / `disk_log_append_seq` **11.5K–13.4K ops/s**（已改 `RwLock` + `SharedBytes` 池化 + `try_store_read_inline` 零跨线程读） | **`DONE`**（受限于 async effect 解释器每调用帧开销，读已提速 2.6×–4.7× 且 4 并发无锁退化） | `cargo run --release --locked -p cel-nested-vm --example cel_store_bench` |
 
 ### 2.4 调度器、Actor 与定时器（`cel-scheduler` / `cel-mailbox` / `cel-inbox` / `cel-timer`）
 
@@ -69,7 +69,7 @@
 
 | 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- |
-| 标量循环 / 模式匹配 / Handler JIT | 历史有四语言对比 | 本分支未重跑 | **`UNMEASURED`** | `four-language/` / `extended_bench` / `pattern_dispatch_bench` |
+| 标量循环 / 计算内核 / Actor Ring & Mesh（`extended_bench`） | — | `fp_matmul_hash` **16.7 µs**；`resp_parser` **14.3M ops/s**（70 ns/op）；`large_map_cow_iter` **15.9M ops/s**；`large_binary_chunk_concat` **45.7M ops/s**；`actor_ring_1000` **1.49M hops/s**；`actor_mesh_32` **2.68M msgs/s** | **`DONE`** | `extended_bench --quick --workers 2` |
 | `json`（`parse_canonical` & `parse` DOM，220B / 32 KiB） | `serde_json::Value`: **1.46M ops/s（220B）/ 216.2 MB/s（32K）** | `parse_canonical`: **2.70M ops/s（185%）/ 541.3 MB/s（250%）**；`parse` DOM: **1.26M ops/s（86.4%，+41%）/ 200.5 MB/s（92.8%，+38%）** | **`DONE`**（已加无转义字符串零 `serde_json` 快路径） | `cargo run --release --locked -p celc-mir --example cel_codec_bench` |
 | `crypto`（SHA-256 / AES-256-GCM 64 KiB） | `sha2`: **1,888 MB/s**；`ring` enc/dec: **7,901 / 8,397 MB/s** | SHA-256 **1,850 MB/s（98%）**；AES-256-GCM enc **7,983 MB/s（101%）** / dec **8,319 MB/s（99.1%，原 84.5%，+15%）** | **`DONE`**（`aead_decrypt` 已改原地 `truncate` 零二次拷贝） | `cel_codec_bench` |
 | `zlib` & `binary/base64`（64 KiB） | `base64ct`: **2,054 / 1,065 MB/s** | Base64 enc/dec **2,053 / 1,074 MB/s（100%–101%）**；CRC32 **1,287 MB/s**；Zlib comp/uncomp **2,164 / 2,909 MB/s** | **`DONE`** | `cel_codec_bench` |

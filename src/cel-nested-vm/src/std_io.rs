@@ -582,6 +582,35 @@ impl Handle{
   };
   Some(Ok(val))
  }
+ pub(crate) fn try_store_read_inline(
+  &self,
+  callee:&str,
+  arguments:&[Value],
+  result_shape:Option<&ValueShape>,
+ )->Option<Result<Value,Fault>>{
+  if !matches!(callee,builtins::STORE_GET|builtins::STORE_READ){return None;}
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  let valid_args=match (callee,arguments){
+   (builtins::STORE_GET,[Value::U64(_),Value::Bytes(b)])=>b.len()<=self.shared.config.max_bytes,
+   (builtins::STORE_READ,[Value::U64(_),Value::U64(_)])=>true,
+   _=>false,
+  };
+  if !valid_args{return None;}
+  let valid_shape=matches!(
+   result_shape,
+   Some(ValueShape::Result(ok,err))
+    if matches!(ok.as_ref(),ValueShape::Option(inner) if **inner==ValueShape::Binary)
+    && **err==ValueShape::HeapText
+  );
+  if !valid_shape{return None;}
+  let res=self.shared.stores.try_read_inline(&self.shared,callee,arguments)?;
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  let val=match res{
+   Ok(v)=>Value::Ok(Box::new(v)),
+   Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+  };
+  Some(Ok(val))
+ }
  pub(crate) fn try_direct_close(&self,handle:u64)->Option<bool>{
   let direct=self.shared.direct_sockets.take(handle)?;
   let closed=direct.close_now();
