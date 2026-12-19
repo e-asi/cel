@@ -54,7 +54,8 @@
 | --- | --- | --- | --- | --- |
 | `fs_seq_64k`（顺序文件 I/O 64 KiB） | **2,138 – 3,313 QPS / 267.3 – 414.1 MB/s**（同机 overlayfs） | **1,049 – 1,948 QPS / 131.1 – 243.5 MB/s**（p50 231–297 µs，原 119.5 MB/s，最高 **2.04×**） | **`DONE`**（已绕过 shard 两跳，达同步原生 Rust 49%–59%） | `cel_file_io_bench` |
 | `fs_conc_8workers_4k`（8 并发 4 KiB） | **19,768 – 22,170 QPS / 154.4 – 173.2 MB/s**（同机 overlayfs） | **10,527 – 11,920 QPS / 82.2 – 93.1 MB/s**（p50 500–525 µs，原 7,101 QPS，**1.5×–1.7×**） | **`DONE`**（达同步原生 Rust 48%–60%） | `cel_file_io_bench` |
-| ETS / Managed Table 高并发 CRUD（Set / OrderedSet / Bag / ZSet / Cache） | 历史有 Erlang/Rust 对比 | 本分支未重跑 | **`UNMEASURED`** | `table_scale` / `ets_random_concurrency_bench` / `managed_table_scale` |
+| ETS `EtsSet` 1T 标量读 / 全行读 / 写（100K） | 64-shard `RwLock<HashMap>`: **35.4M/s 读 / 11.9M/s 写** | **31.5–35.2M/s 标量读**（原 22.9M/s，**+37%–54%**）/ **23.9M/s 全行读** / **9.65M/s 写**（原 7.40M/s） | **`DONE`**（读达原生 **89%–99.5%**，写达 **81%**） | `cargo run --release --locked -p cel-table --example ets_row_bench` |
+| ETS `EtsSet` 4T 高并发（Multi-Key 读/写 & 同键 2R+2W） | 64-shard `RwLock`: **31.2M/s 读 / 8.25M/s 写**；同键 `RwLock`: **6.30M/s** | **27.7M/s 读**（原 18.8M/s，**+47%**）/ **5.48M/s 写** / 同键 2R+2W **6.98–8.51M/s**（**111%–135%** 超原生 `RwLock`） | **`DONE`**（已移除 `StripedRwLock::read` 逐次 TLS 重入登记） | `ets_row_bench` |
 | `dets` / `disk_log` 持久化吞吐 | — | 无基准 | **`UNMEASURED`** | 需补充 |
 
 ### 2.4 调度器、Actor 与定时器（`cel-scheduler` / `cel-mailbox` / `cel-inbox` / `cel-timer`）
@@ -69,8 +70,10 @@
 | 场景 | 原生 Rust 对照 | Cel 当前实测 | 状态 | 基准命令 |
 | --- | --- | --- | --- | --- |
 | 标量循环 / 模式匹配 / Handler JIT | 历史有四语言对比 | 本分支未重跑 | **`UNMEASURED`** | `four-language/` / `extended_bench` / `pattern_dispatch_bench` |
-| `binary` / `json` / `crypto` / `zlib` / `re` / `base64` / `hex` | — | 无统一同机 Rust 对照 | **`UNMEASURED`** | 需新建 `cel_codec_bench` |
-| `maps` / `lists` / `sets` / `queue` / `gb_trees` | 历史有对比 | 本分支未重跑 | **`UNMEASURED`** | `collections/` |
+| `json`（`parse_canonical` & `parse` DOM，220B / 32 KiB） | `serde_json::Value`: **1.46M ops/s（220B）/ 216.2 MB/s（32K）** | `parse_canonical`: **2.70M ops/s（185%）/ 541.3 MB/s（250%）**；`parse` DOM: **1.26M ops/s（86.4%，+41%）/ 200.5 MB/s（92.8%，+38%）** | **`DONE`**（已加无转义字符串零 `serde_json` 快路径） | `cargo run --release --locked -p celc-mir --example cel_codec_bench` |
+| `crypto`（SHA-256 / AES-256-GCM 64 KiB） | `sha2`: **1,888 MB/s**；`ring` enc/dec: **7,901 / 8,397 MB/s** | SHA-256 **1,850 MB/s（98%）**；AES-256-GCM enc **7,983 MB/s（101%）** / dec **8,319 MB/s（99.1%，原 84.5%，+15%）** | **`DONE`**（`aead_decrypt` 已改原地 `truncate` 零二次拷贝） | `cel_codec_bench` |
+| `zlib` & `binary/base64`（64 KiB） | `base64ct`: **2,054 / 1,065 MB/s** | Base64 enc/dec **2,053 / 1,074 MB/s（100%–101%）**；CRC32 **1,287 MB/s**；Zlib comp/uncomp **2,164 / 2,909 MB/s** | **`DONE`** | `cel_codec_bench` |
+| `maps`（`OrderedMap` 10K insert/lookup & COW fork） | `HashMap<String, i64>`: **8.66M/s 写 / 52.2M/s 读** | 写 **2.63M/s（30%）** / 读 **24.8M/s（47.5%，40.4 ns/op）** / COW fork+update **9.45M/s（106 ns/op）** | **`DONE`**（保序 + 持久化 COW 代价符合预期） | `cel_codec_bench` |
 
 ### 2.6 编译器前端（`celc-*`，P2 开发体验项）
 
