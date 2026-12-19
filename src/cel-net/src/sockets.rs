@@ -626,6 +626,8 @@ impl DirectStream{
  #[inline]
  fn flush_nonblocking(&mut self)->io::Result<()>{match self{Self::Plain(s)=>s.flush(),Self::Tls(t)=>t.flush_nonblocking()}}
  #[inline]
+ fn read_nonblocking(&mut self,buf:&mut [u8])->io::Result<usize>{match self{Self::Plain(s)=>s.read(buf),Self::Tls(t)=>t.read_nonblocking(buf)}}
+ #[inline]
  fn tcp(&mut self)->&mut TcpStream{match self{Self::Plain(s)=>s,Self::Tls(t)=>t.tcp()}}
  #[inline]
  fn transport(&self)->&TcpStream{match self{Self::Plain(s)=>s,Self::Tls(t)=>t.transport()}}
@@ -1766,10 +1768,10 @@ impl DirectTcp{
    let res:io::Result<R>=DIRECT_READ_SCRATCH.with(|cell|{
     let mut scratch=cell.borrow_mut();
     let stream=state.stream.as_mut().unwrap();
-    let mut filled=stream.read(&mut scratch[..read_cap])?;
+    let mut filled=stream.read_nonblocking(&mut scratch[..read_cap])?;
     if is_tls&&filled>0&&filled<read_cap{
      while filled<read_cap{
-      match stream.read(&mut scratch[filled..read_cap]){
+      match stream.read_nonblocking(&mut scratch[filled..read_cap]){
        Ok(0)=>break,
        Ok(n)=>filled+=n,
        Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,

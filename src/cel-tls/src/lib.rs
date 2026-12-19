@@ -101,6 +101,24 @@ impl<S: Read + Write> TlsStream<S> {
         }
     }
 
+    /// Non-blocking read for reactor/direct-socket callers.
+    ///
+    /// Once the handshake is complete, reads up to 64 KiB of ciphertext from the
+    /// underlying transport in a single `read` syscall (avoiding rustls's 4 KiB
+    /// `read_tls` chunking) and decrypts directly into `buffer`.
+    pub fn read_nonblocking(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.is_handshaking() {
+            return self.read(buffer);
+        }
+        match self {
+            Self::Server(session) => read_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
+            Self::Client(session) => read_nonblocking_conn(&mut session.conn, &mut session.sock, buffer),
+        }
+    }
+
     /// The negotiated protocol version once the handshake has completed.
     pub fn protocol(&self) -> Option<&'static str> {
         let version = match self {
@@ -215,6 +233,90 @@ fn write_nonblocking_conn<D, S: Read + Write>(
     Ok(len)
 }
 
+thread_local! {
+    static TLS_READ_SCRATCH: std::cell::RefCell<Box<[u8; 65536]>> =
+        std::cell::RefCell::new(Box::new([0u8; 65536]));
+}
+
+fn read_nonblocking_conn<D, S: Read + Write>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    sock: &mut S,
+    buffer: &mut [u8],
+) -> io::Result<usize> {
+    match conn.reader().read(buffer) {
+        Ok(n) => return Ok(n),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+    if conn.wants_write() {
+        let _ = drain_tls_writes(conn, sock);
+    }
+    TLS_READ_SCRATCH.with(|cell| {
+        let mut raw = cell.borrow_mut();
+        let mut filled = 0usize;
+        loop {
+            let read_max = buffer.len().clamp(4096, raw.len());
+            let raw_len = match sock.read(&mut raw[..read_max]) {
+                Ok(0) => {
+                    if filled > 0 {
+                        return Ok(filled);
+                    }
+                    let mut empty: &[u8] = &[];
+                    let _ = conn.read_tls(&mut empty)?;
+                    conn.process_new_packets()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    return conn.reader().read(buffer);
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if filled > 0 {
+                        return Ok(filled);
+                    }
+                    return Err(e);
+                }
+            };
+            let mut pos = 0usize;
+            while pos < raw_len {
+                let mut slice = &raw[pos..raw_len];
+                let consumed = conn.read_tls(&mut slice)?;
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+                conn.process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                while filled < buffer.len() {
+                    match conn.reader().read(&mut buffer[filled..]) {
+                        Ok(0) => {
+                            if filled > 0 {
+                                return Ok(filled);
+                            }
+                            return Ok(0);
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            if filled > 0 {
+                                return Ok(filled);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if filled > 0 {
+                return Ok(filled);
+            }
+            match conn.reader().read(buffer) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    })
+}
+
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(ring::default_provider())
 }
@@ -323,7 +425,8 @@ pub fn client_config_mtls(
 /// Wraps an accepted non-blocking stream. The handshake happens lazily on the
 /// first read or write, driven by the caller's ordinary readiness loop.
 pub fn accept<S: Read + Write>(config: &Arc<ServerConfig>, stream: S) -> Result<TlsStream<S>, String> {
-    let session = ServerConnection::new(Arc::clone(config)).map_err(|error| format!("TLS session setup failed: {error}"))?;
+    let mut session = ServerConnection::new(Arc::clone(config)).map_err(|error| format!("TLS session setup failed: {error}"))?;
+    session.set_buffer_limit(Some(256 * 1024));
     Ok(TlsStream::Server(Box::new(StreamOwned::new(session, stream))))
 }
 
@@ -374,7 +477,8 @@ pub fn server_name(name: &str) -> Result<ServerName<'static>, String> {
 /// Wraps a connected non-blocking stream for the client side.
 pub fn connect<S: Read + Write>(config: &Arc<ClientConfig>, name: &str, stream: S) -> Result<TlsStream<S>, String> {
     let name = server_name(name)?;
-    let session = ClientConnection::new(Arc::clone(config), name).map_err(|error| format!("TLS client session setup failed: {error}"))?;
+    let mut session = ClientConnection::new(Arc::clone(config), name).map_err(|error| format!("TLS client session setup failed: {error}"))?;
+    session.set_buffer_limit(Some(256 * 1024));
     Ok(TlsStream::Client(Box::new(StreamOwned::new(session, stream))))
 }
 
@@ -413,6 +517,84 @@ mod tests {
         assert!(server_name("bad name.test").is_err());
         assert!(server_name("https://example.test").is_err());
     }
+
+    #[test]
+    fn nonblocking_read_and_write_roundtrip_large_payload() {
+        let ca = include_bytes!("../../../examples/http-service/tls/ca.pem");
+        let srv_cfg = server_config(CERT, KEY).unwrap();
+        let cli_cfg = client_config_with_ca(ca).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cli_tcp = std::net::TcpStream::connect(addr).unwrap();
+        let (srv_tcp, _) = listener.accept().unwrap();
+        cli_tcp.set_nodelay(true).unwrap();
+        srv_tcp.set_nodelay(true).unwrap();
+        cli_tcp.set_nonblocking(true).unwrap();
+        srv_tcp.set_nonblocking(true).unwrap();
+
+        let mut cli = connect(&cli_cfg, "localhost", cli_tcp).unwrap();
+        let mut srv = accept(&srv_cfg, srv_tcp).unwrap();
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let srv_thr = std::thread::spawn(move || {
+            let mut got = Vec::with_capacity(expected.len());
+            let mut buf = vec![0u8; 32768];
+            while got.len() < expected.len() {
+                match srv.read_nonblocking(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                    Err(e) => panic!("server read_nonblocking failed: {e}"),
+                }
+            }
+            assert_eq!(got, expected);
+            let mut ack_off = 0;
+            let ack = b"OK";
+            while ack_off < ack.len() {
+                match srv.write_nonblocking(&ack[ack_off..]) {
+                    Ok(n) => ack_off += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                    Err(e) => panic!("server write_nonblocking failed: {e}"),
+                }
+            }
+            loop {
+                match srv.flush_nonblocking() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                    Err(e) => panic!("server flush_nonblocking failed: {e}"),
+                }
+            }
+        });
+
+        let mut off = 0;
+        while off < payload.len() {
+            match cli.write_nonblocking(&payload[off..]) {
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("client write_nonblocking failed: {e}"),
+            }
+        }
+        loop {
+            match cli.flush_nonblocking() {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("client flush_nonblocking failed: {e}"),
+            }
+        }
+        let mut ack = [0u8; 2];
+        let mut ack_got = 0;
+        while ack_got < 2 {
+            match cli.read_nonblocking(&mut ack[ack_got..]) {
+                Ok(n) => ack_got += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("client read_nonblocking failed: {e}"),
+            }
+        }
+        assert_eq!(&ack, b"OK");
+        srv_thr.join().unwrap();
+    }
+
 }
 
 #[cfg(test)]

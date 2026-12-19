@@ -55,11 +55,22 @@ enum ByteStorage {
 const SHARED_BYTES_POOL_CAP: usize = 16;
 const SHARED_BYTES_POOL_MIN_BYTES: usize = 64;
 const SHARED_BYTES_POOL_MAX_BYTES: usize = 8192;
+const MEDIUM_BYTES_POOL_CAP: usize = 4;
+const MEDIUM_BYTES_POOL_MAX_BYTES: usize = 65536;
+const LARGE_BYTES_POOL_CAP: usize = 4;
+const LARGE_BYTES_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+struct ThreadBytesPool {
+    small: Vec<Arc<Vec<u8>>>,
+    medium: Vec<Arc<Vec<u8>>>,
+}
 
 thread_local! {
-    static SHARED_BYTES_POOL: std::cell::RefCell<Vec<Arc<Vec<u8>>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static SHARED_BYTES_POOL: std::cell::RefCell<ThreadBytesPool> =
+        const { std::cell::RefCell::new(ThreadBytesPool { small: Vec::new(), medium: Vec::new() }) };
 }
+
+static LARGE_BYTES_POOL: std::sync::Mutex<Vec<Arc<Vec<u8>>>> = std::sync::Mutex::new(Vec::new());
 
 impl Drop for SharedBytes {
     #[inline]
@@ -75,11 +86,35 @@ impl Drop for SharedBytes {
                     };
                     let _ = SHARED_BYTES_POOL.try_with(|cell| {
                         if let Ok(mut pool) = cell.try_borrow_mut() {
-                            if pool.len() < SHARED_BYTES_POOL_CAP {
-                                pool.push(owned);
+                            if pool.small.len() < SHARED_BYTES_POOL_CAP {
+                                pool.small.push(owned);
                             }
                         }
                     });
+                } else if (SHARED_BYTES_POOL_MAX_BYTES + 1..=MEDIUM_BYTES_POOL_MAX_BYTES).contains(&cap) {
+                    v.clear();
+                    let owned = match std::mem::replace(&mut self.0, ByteStorage::Empty) {
+                        ByteStorage::Pooled(a) => a,
+                        _ => unreachable!(),
+                    };
+                    let _ = SHARED_BYTES_POOL.try_with(|cell| {
+                        if let Ok(mut pool) = cell.try_borrow_mut() {
+                            if pool.medium.len() < MEDIUM_BYTES_POOL_CAP {
+                                pool.medium.push(owned);
+                            }
+                        }
+                    });
+                } else if (MEDIUM_BYTES_POOL_MAX_BYTES + 1..=LARGE_BYTES_POOL_MAX_BYTES).contains(&cap) {
+                    v.clear();
+                    let owned = match std::mem::replace(&mut self.0, ByteStorage::Empty) {
+                        ByteStorage::Pooled(a) => a,
+                        _ => unreachable!(),
+                    };
+                    if let Ok(mut pool) = LARGE_BYTES_POOL.try_lock() {
+                        if pool.len() < LARGE_BYTES_POOL_CAP {
+                            pool.push(owned);
+                        }
+                    }
                 }
             }
         }
@@ -137,7 +172,7 @@ impl SharedBytes {
         if slice.is_empty() { return Self(ByteStorage::Empty); }
         if slice.len() <= SHARED_BYTES_POOL_MAX_BYTES {
             let recycled = SHARED_BYTES_POOL.try_with(|cell| {
-                cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop())
+                cell.try_borrow_mut().ok().and_then(|mut pool| pool.small.pop())
             }).ok().flatten();
             if let Some(mut arc) = recycled {
                 if let Some(v) = Arc::get_mut(&mut arc) {
@@ -150,7 +185,51 @@ impl SharedBytes {
             v.extend_from_slice(slice);
             return Self(ByteStorage::Pooled(Arc::new(v)));
         }
+        if slice.len() <= MEDIUM_BYTES_POOL_MAX_BYTES {
+            let recycled = SHARED_BYTES_POOL.try_with(|cell| {
+                cell.try_borrow_mut().ok().and_then(|mut pool| pool.medium.pop())
+            }).ok().flatten();
+            if let Some(mut arc) = recycled {
+                if let Some(v) = Arc::get_mut(&mut arc) {
+                    v.clear();
+                    v.extend_from_slice(slice);
+                    return Self(ByteStorage::Pooled(arc));
+                }
+            }
+            let mut v = Vec::with_capacity(MEDIUM_BYTES_POOL_MAX_BYTES);
+            v.extend_from_slice(slice);
+            return Self(ByteStorage::Pooled(Arc::new(v)));
+        }
         Self::from_vec(slice.to_vec())
+    }
+    /// Acquire a pre-faulted large buffer (`> 64 KiB` up to `2 MiB`) from the
+    /// bounded process-wide pool to avoid repeated `mmap`/`munmap` + minor page
+    /// faults on streaming protocol payloads (HTTP/2, HTTP/3, WebSocket).
+    pub fn take_large_buf(min_cap: usize) -> Arc<Vec<u8>> {
+        if min_cap <= LARGE_BYTES_POOL_MAX_BYTES {
+            if let Ok(mut pool) = LARGE_BYTES_POOL.lock() {
+                if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+                    let mut arc = pool.swap_remove(idx);
+                    if let Some(v) = Arc::get_mut(&mut arc) {
+                        v.clear();
+                        return arc;
+                    }
+                } else if let Some(mut arc) = pool.pop() {
+                    if let Some(v) = Arc::get_mut(&mut arc) {
+                        v.clear();
+                        v.reserve(min_cap);
+                        return arc;
+                    }
+                }
+            }
+        }
+        Arc::new(Vec::with_capacity(min_cap))
+    }
+    /// Wrap a buffer acquired from `take_large_buf` so its backing memory is
+    /// returned to the bounded large pool when the last `SharedBytes` clone drops.
+    #[inline] pub fn from_large_pooled(arc: Arc<Vec<u8>>) -> Self {
+        if arc.is_empty() { return Self(ByteStorage::Empty); }
+        Self(ByteStorage::Pooled(arc))
     }
     /// Create a batch of copy-on-write sub-slices sharing one backing allocation.
     pub fn from_batch(backing: Vec<u8>, ranges: &[(u32, u32)]) -> Vec<Self> {
@@ -2470,25 +2549,29 @@ mod dynamic_element_layout_tests {
  #[test]
  fn shared_bytes_from_slice_pooled_recycles_and_bounds_pool() {
   // Drain any prior pooled buffers on this test thread.
-  SHARED_BYTES_POOL.with(|cell| cell.borrow_mut().clear());
+  SHARED_BYTES_POOL.with(|cell| {
+      let mut p = cell.borrow_mut();
+      p.small.clear();
+      p.medium.clear();
+  });
 
   let empty = SharedBytes::from_slice_pooled(&[]);
   assert!(matches!(empty.0, ByteStorage::Empty));
   assert_eq!(empty.capacity(), 0);
   drop(empty);
-  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().len(), 0));
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().small.len(), 0));
 
   // Non-pooled SharedBytes must NOT enter the thread-local pool on drop.
   let plain = SharedBytes::from_vec(vec![7u8; 256]);
   assert!(matches!(plain.0, ByteStorage::Vector(_)));
   drop(plain);
-  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().len(), 0));
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().small.len(), 0));
 
   let a = SharedBytes::from_slice_pooled(b"hello pooled");
   let ptr_a = a.as_slice().as_ptr();
   assert_eq!(a.as_slice(), b"hello pooled");
   drop(a);
-  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().len(), 1));
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().small.len(), 1));
 
   // Next pooled allocation on the same thread reuses the exact backing buffer.
   let b = SharedBytes::from_slice_pooled(b"reused!");
@@ -2497,15 +2580,38 @@ mod dynamic_element_layout_tests {
   // Cloned SharedBytes must NOT recycle while another ref is alive.
   let b_clone = b.clone();
   drop(b);
-  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().len(), 0));
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().small.len(), 0));
   drop(b_clone);
-  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().len(), 1));
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().small.len(), 1));
 
-  // Pool stays strictly bounded at SHARED_BYTES_POOL_CAP.
+  // Small pool stays strictly bounded at SHARED_BYTES_POOL_CAP.
   let many: Vec<SharedBytes> = (0..(SHARED_BYTES_POOL_CAP + 8))
       .map(|i| SharedBytes::from_slice_pooled(&[i as u8; 128]))
       .collect();
   drop(many);
-  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().len(), SHARED_BYTES_POOL_CAP));
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().small.len(), SHARED_BYTES_POOL_CAP));
+
+  // Medium (64 KiB) pool recycles and stays bounded at MEDIUM_BYTES_POOL_CAP.
+  let m1 = SharedBytes::from_slice_pooled(&vec![5u8; 32768]);
+  let m_ptr = m1.as_slice().as_ptr();
+  drop(m1);
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().medium.len(), 1));
+  let m2 = SharedBytes::from_slice_pooled(&vec![6u8; 65536]);
+  assert_eq!(m2.as_slice().as_ptr(), m_ptr);
+  drop(m2);
+  let many_m: Vec<SharedBytes> = (0..(MEDIUM_BYTES_POOL_CAP + 4))
+      .map(|_| SharedBytes::from_slice_pooled(&vec![9u8; 16384]))
+      .collect();
+  drop(many_m);
+  SHARED_BYTES_POOL.with(|cell| assert_eq!(cell.borrow().medium.len(), MEDIUM_BYTES_POOL_CAP));
+
+  // Global large pool recycles pre-faulted 1 MiB buffers across drops.
+  let mut lb = SharedBytes::take_large_buf(1024 * 1024);
+  Arc::get_mut(&mut lb).unwrap().extend_from_slice(&[3u8; 128]);
+  let lb_ptr = lb.as_ptr();
+  let sb = SharedBytes::from_large_pooled(lb);
+  drop(sb);
+  let lb2 = SharedBytes::take_large_buf(1024 * 1024);
+  assert_eq!(lb2.as_ptr(), lb_ptr);
  }
 }

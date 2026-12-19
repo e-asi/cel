@@ -61,12 +61,12 @@ pub(super) fn headers(value:Value)->Result<HeaderMap,String>{
 }
 fn message(mut elements:Vec<Value>,fields:&HeaderMap)->Value{
     elements.reserve(fields.len()*2);
-    for (name,value) in fields{elements.push(Value::Bytes(name.as_str().as_bytes().to_vec().into()));elements.push(Value::Bytes(value.as_bytes().to_vec().into()));}
+    for (name,value) in fields{elements.push(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(name.as_str().as_bytes())));elements.push(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(value.as_bytes())));}
     Value::Vector{capacity:elements.len(),elements:elements.into()}
 }
-pub(super) fn response(status:StatusCode,fields:&HeaderMap,body:Vec<u8>)->Value{
-    message(vec![Value::Bytes(status.as_str().as_bytes().to_vec().into()),Value::Bytes(body.into())],fields)
+pub(super) fn response(status:StatusCode,fields:&HeaderMap,body:impl Into<celc_mir::sum_layout::SharedBytes>)->Value{
+    message(vec![Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(status.as_str().as_bytes())),Value::Bytes(body.into())],fields)
 }
-pub(super) fn request(method:&Method,uri:&Uri,fields:&HeaderMap,body:Vec<u8>)->Value{
-    message(vec![Value::Bytes(method.as_str().as_bytes().to_vec().into()),Value::Bytes(uri.to_string().into_bytes().into()),Value::Bytes(body.into())],fields)
+pub(super) fn request(method:&Method,uri:&Uri,fields:&HeaderMap,body:impl Into<celc_mir::sum_layout::SharedBytes>)->Value{
+    message(vec![Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(method.as_str().as_bytes())),Value::Bytes(celc_mir::sum_layout::SharedBytes::from_slice_pooled(uri.to_string().as_bytes())),Value::Bytes(body.into())],fields)
 }

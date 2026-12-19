@@ -1060,24 +1060,39 @@ impl ProtocolHub {
             }
         }
 
-        // Eagerly dispatch HTTP/2 client request + initial body frames on the
-        // calling thread so the h2 driver starts flushing immediately before
-        // the lightweight response-wait task is even scheduled.
+        // Zero-spawn direct multiplexing for HTTP/2 client requests: sends
+        // HEADERS + initial DATA eagerly on the calling thread and parks the
+        // response state machine directly inside the Client connection driver.
         let mut started_h2_req = None;
         let mut args = args;
         if module == "http2" && op == "request" {
             let _guard = runtime.enter();
-            match http2::try_start_request(&cx, args) {
-                http2::StartRequestOutcome::Started(started) => {
-                    started_h2_req = Some(started);
-                    args = Vec::new();
-                }
-                http2::StartRequestOutcome::Finished(result) => {
-                    self.finish_job(job, result, Some(cx));
-                    return;
-                }
-                http2::StartRequestOutcome::Defer(returned_args) => {
-                    args = returned_args;
+            let active_guard = self.enter_active_op(runtime);
+            match http2::try_park_request(
+                cx,
+                args,
+                Arc::clone(self),
+                Arc::clone(&shared),
+                job,
+                active_guard,
+            ) {
+                Ok(()) => return,
+                Err((returned_cx, returned_args, returned_job)) => {
+                    cx = returned_cx;
+                    job = returned_job;
+                    match http2::try_start_request(&cx, returned_args) {
+                        http2::StartRequestOutcome::Started(started) => {
+                            started_h2_req = Some(started);
+                            args = Vec::new();
+                        }
+                        http2::StartRequestOutcome::Finished(result) => {
+                            self.finish_job(job, result, Some(cx));
+                            return;
+                        }
+                        http2::StartRequestOutcome::Defer(deferred_args) => {
+                            args = deferred_args;
+                        }
+                    }
                 }
             }
         }

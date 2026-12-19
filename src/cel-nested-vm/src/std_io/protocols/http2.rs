@@ -3,12 +3,12 @@ use super::{http_fields, Context, Value};
 use bytes::Bytes;
 use h2::{client, server, Reason, RecvStream, SendStream};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
-use std::{collections::VecDeque, fmt::Display, future::poll_fn, net::SocketAddr, sync::Arc};
+use celc_mir::sum_layout::SharedBytes;
+use std::{collections::VecDeque, fmt::Display, future::{poll_fn, Future}, net::SocketAddr, pin::Pin, sync::Arc, task::Poll};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::Notify,
-    task::JoinHandle,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -232,16 +232,227 @@ fn require_h2(alpn: Option<&[u8]>) -> Result<(), String> {
     }
 }
 
-struct Driver(JoinHandle<()>);
-impl Drop for Driver {
+enum InFlightPhase {
+    AwaitingHead(client::ResponseFuture),
+    AwaitingBody {
+        head: http::response::Parts,
+        stream: RecvStream,
+        content_length: Option<usize>,
+        pooled: Option<Arc<Vec<u8>>>,
+        plain: Vec<u8>,
+    },
+    AwaitingTrailers {
+        head: http::response::Parts,
+        stream: RecvStream,
+        body: SharedBytes,
+    },
+    Done,
+}
+
+struct ClientInFlight {
+    hub: Arc<super::ProtocolHub>,
+    shared: Arc<super::Shared>,
+    job: super::Job,
+    cx: Context,
+    _active: super::ActiveOpGuard,
+    method: Method,
+    limit: usize,
+    remaining_send: Option<(SendStream<Bytes>, Bytes)>,
+    phase: InFlightPhase,
+}
+
+impl ClientInFlight {
+    fn poll_progress(&mut self, tcx: &mut std::task::Context<'_>) -> Option<Result<Value, String>> {
+        if let Some((ref mut send, ref mut body)) = self.remaining_send {
+            while !body.is_empty() {
+                send.reserve_capacity(body.len());
+                match send.poll_capacity(tcx) {
+                    Poll::Ready(Some(Ok(cap))) if cap > 0 => {
+                        let chunk = body.split_to(cap.min(body.len()));
+                        if send.send_data(chunk, body.is_empty()).is_err() {
+                            self.remaining_send = None;
+                            break;
+                        }
+                    }
+                    Poll::Ready(Some(Ok(_))) | Poll::Pending => break,
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                        self.remaining_send = None;
+                        break;
+                    }
+                }
+            }
+            if let Some((_, ref body)) = self.remaining_send {
+                if body.is_empty() {
+                    self.remaining_send = None;
+                }
+            }
+        }
+        loop {
+            match &mut self.phase {
+                InFlightPhase::AwaitingHead(reply) => match Pin::new(reply).poll(tcx) {
+                    Poll::Ready(Ok(resp)) => {
+                        let (head, stream) = resp.into_parts();
+                        if stream.is_end_stream() {
+                            let res = http_fields::check_body(
+                                &head.headers,
+                                0,
+                                Some((&self.method, head.status)),
+                            )
+                            .map(|()| {
+                                http_fields::response(head.status, &head.headers, SharedBytes::new())
+                            });
+                            self.phase = InFlightPhase::Done;
+                            return Some(res);
+                        }
+                        let content_length = http_fields::content_length_hint(&head.headers);
+                        self.phase = InFlightPhase::AwaitingBody {
+                            head,
+                            stream,
+                            content_length,
+                            pooled: None,
+                            plain: Vec::new(),
+                        };
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.phase = InFlightPhase::Done;
+                        return Some(Err(error(e)));
+                    }
+                    Poll::Pending => return None,
+                },
+                InFlightPhase::AwaitingBody {
+                    stream,
+                    content_length,
+                    pooled,
+                    plain,
+                    ..
+                } => loop {
+                    match stream.poll_data(tcx) {
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            let cur_len = pooled.as_ref().map_or(plain.len(), |p| p.len());
+                            if chunk.len() > self.limit - cur_len {
+                                self.phase = InFlightPhase::Done;
+                                return Some(Err(
+                                    "HTTP/2 received body exceeds the byte limit".into(),
+                                ));
+                            }
+                            let chunk_len = chunk.len();
+                            if cur_len == 0 && stream.is_end_stream() {
+                                let body = if chunk_len <= 65536 {
+                                    SharedBytes::from_slice_pooled(&chunk)
+                                } else {
+                                    SharedBytes::from_vec(chunk.into())
+                                };
+                                if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
+                                    self.phase = InFlightPhase::Done;
+                                    return Some(Err(error(e)));
+                                }
+                                let InFlightPhase::AwaitingBody { head, stream, .. } =
+                                    std::mem::replace(&mut self.phase, InFlightPhase::Done)
+                                else {
+                                    unreachable!()
+                                };
+                                self.phase = InFlightPhase::AwaitingTrailers { head, stream, body };
+                                break;
+                            }
+                            if cur_len == 0 {
+                                let hint = content_length
+                                    .unwrap_or_else(|| {
+                                        (chunk_len * 16).max(64 * 1024).min(1024 * 1024)
+                                    })
+                                    .min(self.limit)
+                                    .min(4 * 1024 * 1024);
+                                if hint > 65536 && hint <= 2 * 1024 * 1024 {
+                                    *pooled = Some(SharedBytes::take_large_buf(hint));
+                                } else if hint > 0 {
+                                    plain.reserve(hint);
+                                }
+                            }
+                            if let Some(p) = pooled.as_mut() {
+                                Arc::get_mut(p).unwrap().extend_from_slice(&chunk);
+                            } else {
+                                plain.extend_from_slice(&chunk);
+                            }
+                            if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
+                                self.phase = InFlightPhase::Done;
+                                return Some(Err(error(e)));
+                            }
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            self.phase = InFlightPhase::Done;
+                            return Some(Err(error(e)));
+                        }
+                        Poll::Ready(None) => {
+                            let InFlightPhase::AwaitingBody {
+                                head,
+                                stream,
+                                pooled,
+                                plain,
+                                ..
+                            } = std::mem::replace(&mut self.phase, InFlightPhase::Done)
+                            else {
+                                unreachable!()
+                            };
+                            let body = if let Some(p) = pooled {
+                                SharedBytes::from_large_pooled(p)
+                            } else {
+                                SharedBytes::from_vec(plain)
+                            };
+                            self.phase = InFlightPhase::AwaitingTrailers { head, stream, body };
+                            break;
+                        }
+                        Poll::Pending => return None,
+                    }
+                },
+                InFlightPhase::AwaitingTrailers { stream, .. } => {
+                    match stream.poll_trailers(tcx) {
+                        Poll::Ready(Ok(_)) => {
+                            let InFlightPhase::AwaitingTrailers { head, body, .. } =
+                                std::mem::replace(&mut self.phase, InFlightPhase::Done)
+                            else {
+                                unreachable!()
+                            };
+                            let res = http_fields::check_body(
+                                &head.headers,
+                                body.len(),
+                                Some((&self.method, head.status)),
+                            )
+                            .map(|()| http_fields::response(head.status, &head.headers, body));
+                            return Some(res);
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.phase = InFlightPhase::Done;
+                            return Some(Err(error(e)));
+                        }
+                        Poll::Pending => return None,
+                    }
+                }
+                InFlightPhase::Done => return None,
+            }
+        }
+    }
+}
+
+struct ClientInboxState {
+    pending: Vec<ClientInFlight>,
+    closed: bool,
+}
+
+struct ClientInbox {
+    state: std::sync::Mutex<ClientInboxState>,
+    notify: Notify,
+}
+
+struct ClientShutdown(tokio::sync::watch::Sender<bool>);
+impl Drop for ClientShutdown {
     fn drop(&mut self) {
-        self.0.abort();
+        let _ = self.0.send(true);
     }
 }
 
 struct Client {
     sender: client::SendRequest<Bytes>,
-    _driver: Driver,
+    inbox: Arc<ClientInbox>,
+    _shutdown: ClientShutdown,
 }
 struct ServerShutdown(tokio::sync::watch::Sender<bool>);
 impl Drop for ServerShutdown {
@@ -298,7 +509,12 @@ struct Incoming {
 }
 
 impl Client {
-    async fn connect(addr: &str, name: &str, ca: &str) -> Result<Self, String> {
+    async fn connect(
+        addr: &str,
+        name: &str,
+        ca: &str,
+        tick_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Self, String> {
         if name.is_empty() && !ca.is_empty() {
             return Err("TLS CA requires a server name".into());
         }
@@ -332,12 +548,158 @@ impl Client {
             .handshake::<_, Bytes>(transport)
             .await
             .map_err(error)?;
-        let driver = Driver(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
+        let inbox = Arc::new(ClientInbox {
+            state: std::sync::Mutex::new(ClientInboxState {
+                pending: Vec::new(),
+                closed: false,
+            }),
+            notify: Notify::new(),
+        });
+        let inbox_drv = Arc::clone(&inbox);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut connection = Box::pin(connection);
+            let mut in_flight: Vec<ClientInFlight> = Vec::new();
+            let mut shutdown_fut = Box::pin(async move {
+                let _ = shutdown_rx.wait_for(|v| *v).await;
+            });
+            let mut tick_fut: Option<Pin<Box<dyn Future<Output = bool> + Send>>> = None;
+            let mut notify_fut = Box::pin(inbox_drv.notify.notified());
+            let mut notify_armed = false;
+
+            let _ = poll_fn(|tcx| {
+                if shutdown_fut.as_mut().poll(tcx).is_ready() {
+                    let mut all = std::mem::take(&mut in_flight);
+                    {
+                        let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.closed = true;
+                        all.append(&mut guard.pending);
+                    }
+                    for req in all {
+                        drop(req.cx);
+                        req.hub
+                            .finish_job(req.job, Err("protocol handle was closed".into()), None);
+                    }
+                    return Poll::Ready(());
+                }
+
+                let conn_done = connection.as_mut().poll(tcx).is_ready();
+
+                loop {
+                    {
+                        let mut guard = inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.pending.is_empty() {
+                            in_flight.append(&mut guard.pending);
+                        }
+                    }
+
+                    let mut i = 0;
+                    while i < in_flight.len() {
+                        if let Some(res) = in_flight[i].poll_progress(tcx) {
+                            let req = in_flight.swap_remove(i);
+                            req.hub.finish_job(req.job, res, Some(req.cx));
+                        } else {
+                            i += 1;
+                        }
+                    }
+
+                    if conn_done {
+                        let mut all = std::mem::take(&mut in_flight);
+                        {
+                            let mut guard =
+                                inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.closed = true;
+                            all.append(&mut guard.pending);
+                        }
+                        for req in all {
+                            drop(req.cx);
+                            req.hub
+                                .finish_job(req.job, Err("HTTP/2 connection closed".into()), None);
+                        }
+                        return Poll::Ready(());
+                    }
+
+                    if !in_flight.is_empty() {
+                        if tick_fut.is_none() {
+                            if let Some(ref rx) = tick_rx {
+                                let mut rx_clone = rx.clone();
+                                tick_fut = Some(Box::pin(async move { rx_clone.changed().await.is_ok() }));
+                            }
+                        }
+                        if let Some(tf) = tick_fut.as_mut() {
+                            if let Poll::Ready(ok) = tf.as_mut().poll(tcx) {
+                                tick_fut = None;
+                                if ok {
+                                    // Re-subscribe on next tick via hub's watch? We took rx,
+                                    // so keep polling by checking deadlines here.
+                                }
+                                let now = std::time::Instant::now();
+                                let mut j = 0;
+                                while j < in_flight.len() {
+                                    let dead = !super::live(
+                                        &in_flight[j].shared,
+                                        &in_flight[j].job.effect,
+                                    ) || (!in_flight[j].job.unbounded_accept
+                                        && now >= in_flight[j].job.deadline);
+                                    if dead {
+                                        let req = in_flight.swap_remove(j);
+                                        drop(req.cx);
+                                        req.hub.finish_job(
+                                            req.job,
+                                            Err("protocol operation cancelled or timed out".into()),
+                                            None,
+                                        );
+                                    } else {
+                                        j += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !notify_armed {
+                        notify_fut.set(inbox_drv.notify.notified());
+                        notify_armed = true;
+                    }
+                    if notify_fut.as_mut().poll(tcx).is_ready() {
+                        notify_armed = false;
+                        continue;
+                    }
+                    // Re-check pending after arming notify to avoid lost wakeups.
+                    let has_more = !inbox_drv
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending
+                        .is_empty();
+                    if has_more {
+                        continue;
+                    }
+                    // Poll connection once more in case poll_progress wrote data/window updates.
+                    if connection.as_mut().poll(tcx).is_ready() {
+                        let mut all = std::mem::take(&mut in_flight);
+                        {
+                            let mut guard =
+                                inbox_drv.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.closed = true;
+                            all.append(&mut guard.pending);
+                        }
+                        for req in all {
+                            drop(req.cx);
+                            req.hub
+                                .finish_job(req.job, Err("HTTP/2 connection closed".into()), None);
+                        }
+                        return Poll::Ready(());
+                    }
+                    return Poll::Pending;
+                }
+            })
+            .await;
+        });
         Ok(Self {
             sender,
-            _driver: driver,
+            inbox,
+            _shutdown: ClientShutdown(shutdown_tx),
         })
     }
 
@@ -346,7 +708,7 @@ impl Client {
         request: Request<()>,
         body: Bytes,
         limit: usize,
-    ) -> Result<(http::response::Parts, Vec<u8>), String> {
+    ) -> Result<(http::response::Parts, SharedBytes), String> {
         if body.len() > limit {
             return Err("HTTP/2 request body exceeds the byte limit".into());
         }
@@ -399,38 +761,59 @@ async fn receive_body(
     mut stream: RecvStream,
     limit: usize,
     content_length: Option<usize>,
-) -> Result<Vec<u8>, String> {
+) -> Result<SharedBytes, String> {
     if stream.is_end_stream() {
-        return Ok(Vec::new());
+        return Ok(SharedBytes::new());
     }
-    let prealloc = content_length.unwrap_or(0).min(limit).min(4 * 1024 * 1024);
-    let mut data = Vec::with_capacity(prealloc);
+    let mut pooled: Option<Arc<Vec<u8>>> = None;
+    let mut data: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.data().await {
         let chunk = chunk.map_err(error)?;
-        if chunk.len() > limit - data.len() {
+        let cur_len = pooled.as_ref().map_or(data.len(), |p| p.len());
+        if chunk.len() > limit - cur_len {
             return Err("HTTP/2 received body exceeds the byte limit".into());
         }
         let chunk_len = chunk.len();
-        if data.is_empty() && stream.is_end_stream() {
-            data = chunk.into();
+        if cur_len == 0 && stream.is_end_stream() {
+            let out = if chunk_len <= 65536 {
+                SharedBytes::from_slice_pooled(&chunk)
+            } else {
+                SharedBytes::from_vec(chunk.into())
+            };
             stream
                 .flow_control()
                 .release_capacity(chunk_len)
                 .map_err(error)?;
-            break;
+            stream.trailers().await.map_err(error)?;
+            return Ok(out);
         }
-        if data.is_empty() && content_length.is_none() && !stream.is_end_stream() {
-            let grow = (chunk_len * 16).max(64 * 1024).min(limit).min(1024 * 1024);
-            data.reserve(grow);
+        if cur_len == 0 {
+            let hint = content_length
+                .unwrap_or_else(|| (chunk_len * 16).max(64 * 1024).min(1024 * 1024))
+                .min(limit)
+                .min(4 * 1024 * 1024);
+            if hint > 65536 && hint <= 2 * 1024 * 1024 {
+                pooled = Some(SharedBytes::take_large_buf(hint));
+            } else if hint > 0 {
+                data.reserve(hint);
+            }
         }
-        data.extend_from_slice(&chunk);
+        if let Some(p) = pooled.as_mut() {
+            Arc::get_mut(p).unwrap().extend_from_slice(&chunk);
+        } else {
+            data.extend_from_slice(&chunk);
+        }
         stream
             .flow_control()
             .release_capacity(chunk_len)
             .map_err(error)?;
     }
     stream.trailers().await.map_err(error)?;
-    Ok(data)
+    if let Some(p) = pooled {
+        Ok(SharedBytes::from_large_pooled(p))
+    } else {
+        Ok(SharedBytes::from_vec(data))
+    }
 }
 
 fn request_head(method: &str, uri: &str, headers: HeaderMap) -> Result<Request<()>, String> {
@@ -744,6 +1127,64 @@ pub(super) fn try_start_request(cx: &Context, args: Vec<Value>) -> StartRequestO
     })
 }
 
+pub(super) fn try_park_request(
+    cx: Context,
+    args: Vec<Value>,
+    hub: Arc<super::ProtocolHub>,
+    shared: Arc<super::Shared>,
+    job: super::Job,
+    active: super::ActiveOpGuard,
+) -> Result<(), (Context, Vec<Value>, super::Job)> {
+    if !job.unbounded_accept
+        && job.deadline < std::time::Instant::now() + std::time::Duration::from_millis(60)
+    {
+        return Err((cx, args, job));
+    }
+    let client_id = match args.first() {
+        Some(Value::U64(id)) => *id,
+        _ => {
+            hub.finish_job(job, Err("invalid HTTP/2 request arguments".into()), Some(cx));
+            return Ok(());
+        }
+    };
+    let client = match cx.get::<Client>(client_id) {
+        Ok(c) => c,
+        Err(e) => {
+            hub.finish_job(job, Err(e), Some(cx));
+            return Ok(());
+        }
+    };
+    match try_start_request(&cx, args) {
+        StartRequestOutcome::Started(started) => {
+            let mut guard = client.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                drop(guard);
+                hub.finish_job(job, Err("HTTP/2 connection closed".into()), None);
+                return Ok(());
+            }
+            guard.pending.push(ClientInFlight {
+                hub,
+                shared,
+                job,
+                cx,
+                _active: active,
+                method: started.method,
+                limit: started.limit,
+                remaining_send: started.remaining_send,
+                phase: InFlightPhase::AwaitingHead(started.reply),
+            });
+            drop(guard);
+            client.inbox.notify.notify_one();
+            Ok(())
+        }
+        StartRequestOutcome::Finished(result) => {
+            hub.finish_job(job, result, Some(cx));
+            Ok(())
+        }
+        StartRequestOutcome::Defer(returned_args) => Err((cx, returned_args, job)),
+    }
+}
+
 pub(super) fn try_run_sync(
     cx: &mut Context,
     op: &str,
@@ -842,7 +1283,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             else {
                 return Err("invalid HTTP/2 connection arguments".into());
             };
-            cx.insert(Client::connect(&addr, &name, &ca).await?)
+            cx.insert(Client::connect(&addr, &name, &ca, cx.tick_receiver()).await?)
         }
         "request" => {
             let Ok(
@@ -1108,7 +1549,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(4), async {
             let listener = Listener::bind("127.0.0.1:0", "", "").await.unwrap();
             let addr = listener.tcp.local_addr().unwrap().to_string();
-            let (server, client) = tokio::join!(listener.accept(None), Client::connect(&addr, "", ""));
+            let (server, client) = tokio::join!(listener.accept(None), Client::connect(&addr, "", "", None));
             let (server, client) = (server.unwrap(), client.unwrap());
             for keep_unread in [false, true] {
                 let uploading = client.request(
@@ -1134,7 +1575,7 @@ mod tests {
                 let receive = async {
                     let (head, body) = uploading.await.unwrap();
                     assert_eq!(head.status, StatusCode::PAYLOAD_TOO_LARGE);
-                    assert_eq!(body, b"limit");
+                    assert_eq!(body.as_slice(), b"limit");
                     let _ = done.send(());
                 };
                 tokio::join!(rejecting, receive);
@@ -1151,11 +1592,11 @@ mod tests {
             let addr = listener.tcp.local_addr().unwrap().to_string();
             let (server, client) = tokio::join!(
                 listener.accept(None),
-                Client::connect(&addr, "other.example", CA)
+                Client::connect(&addr, "other.example", CA, None)
             );
             assert!(client.is_err() && server.is_err());
             let (server, client) =
-                tokio::join!(listener.accept(None), Client::connect(&addr, "localhost", CA));
+                tokio::join!(listener.accept(None), Client::connect(&addr, "localhost", CA, None));
             let (server, client) = (server.unwrap(), client.unwrap());
             let send = client.request(
                 request_head("GET", "https://localhost/", HeaderMap::new()).unwrap(),
