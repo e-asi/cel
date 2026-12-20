@@ -1,0 +1,15 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
+        <server id="celLanguageServer"
+                name="Cel Language Server"
+                factoryClass="dev.cel.idea.CelLanguageServerFactory">
+            <description><![CDATA[
+                Runs <code>cel lsp --root $PROJECT_DIR$</code> over stdio for real-time diagnostics,
+                completion, definition, hover, references, rename, signatureHelp, and formatting.
+            ]]></description>
+        </server>
+        <fileNamePatternMapping patterns="*.cer;*.cel"
+                                serverId="celLanguageServer"
+                                languageId="cel"/>
+    </extensions>
+</idea-plugin>

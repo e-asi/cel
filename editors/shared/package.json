@@ -1,0 +1,23 @@
+{
+  "name": "cel",
+  "version": "1.0.0-rc.1",
+  "description": "Cel language support",
+  "license": "MIT",
+  "contributes": {
+    "languages": [
+      {
+        "id": "cel",
+        "aliases": ["Cel", "cel", "cer"],
+        "extensions": [".cer", ".cel"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cel",
+        "scopeName": "source.cel",
+        "path": "./cel.tmLanguage.json"
+      }
+    ]
+  }
+}
