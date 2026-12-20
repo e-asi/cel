@@ -69,7 +69,7 @@ function collectMetrics(outputDir, manifest = {}) {
             const base = entry.replace(/\.(jsonl|ndjson|stdout)$/, '');
             for (const row of parseJsonLines(fullPath)) {
                 const suite = row.suite || base.split('-')[0] || 'other';
-                const caseName = row.case || row.scenario || row.name || row.benchmark || row.mode;
+                const caseName = row.case || row.scenario || row.name || row.benchmark || row.bench || row.mode;
                 if (!caseName) continue;
                 if (row.ok === false || row.verified === false || (typeof row.errors === 'number' && row.errors > 0)) {
                     if (Array.isArray(manifest.failed)) {
@@ -77,14 +77,19 @@ function collectMetrics(outputDir, manifest = {}) {
                     }
                     continue;
                 }
-                const backendPrefix = row.scenario && row.backend ? `${row.backend}/` : '';
-                const labelPrefix = row.scenario && row.backend ? `${row.backend}:` : '';
+                const scopeTag = row.backend || row.engine || row.domain || null;
+                const backendPrefix = (row.scenario || row.bench) && scopeTag ? `${scopeTag}/` : '';
+                const labelPrefix = (row.scenario || row.bench) && scopeTag ? `${scopeTag}:` : '';
                 for (const [field, unit] of [
                     ['ops_per_sec', 'ops/s'],
+                    ['ops_per_s', 'ops/s'],
                     ['msgs_per_sec', 'msgs/s'],
+                    ['rpc_per_second', 'rpc/s'],
                     ['rps', 'req/s'],
                     ['qps', 'qps'],
                     ['throughput_mb_s', 'MB/s'],
+                    ['mb_s', 'MB/s'],
+                    ['mb_per_s', 'MB/s'],
                     ['mops', 'Mops/s'],
                     ['rss_reclaim_ratio', 'ratio'],
                 ]) {
@@ -96,7 +101,7 @@ function collectMetrics(outputDir, manifest = {}) {
                             higher_is_better: true,
                             suite,
                             label: `${labelPrefix}${caseName} (${unit})`,
-                            backend: row.backend || null,
+                            backend: scopeTag,
                         };
                     }
                 }
@@ -127,7 +132,7 @@ function collectMetrics(outputDir, manifest = {}) {
                             higher_is_better: false,
                             suite,
                             label: `${labelPrefix}${caseName} (${field})`,
-                            backend: row.backend || null,
+                            backend: scopeTag,
                         };
                     }
                 }

@@ -2600,7 +2600,7 @@ impl DirectListener{
  #[inline]
  pub fn has_direct_acceptor(&self)->bool{self.armed_state.load(Ordering::Acquire)==READ_ARMED}
  pub fn set_direct_enabled(&self,enabled:bool){
-  self.direct_enabled.store(enabled,Ordering::Release);
+  self.direct_enabled.store(enabled,Ordering::SeqCst);
   if !enabled{let _=self.wake_direct_acceptor(false,false);}
  }
  #[cfg(target_os="linux")]
@@ -2712,7 +2712,7 @@ impl DirectListener{
  pub fn wake_direct_acceptor(&self,readable:bool,timed_out:bool)->bool{
   let handle=self.handle.load(Ordering::Acquire);
   if !readable{
-   if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Acquire).is_err(){
+   if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::SeqCst,Ordering::SeqCst).is_err(){
     return false;
    }
    let ticket=DirectReadTicket{
@@ -2825,6 +2825,14 @@ impl DirectListener{
      if let Some(poller)=&self.poller{poller.inc_armed(handle);}
      match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::Acquire){
       Ok(_)=>{
+       // SeqCst Dekker double-check: catch concurrent set_direct_enabled(false) or close
+       // that ran before CAS(READ_ARMED) and therefore saw READ_IDLE in wake_direct_acceptor.
+       if !self.direct_enabled.load(Ordering::SeqCst)||self.closed.load(Ordering::SeqCst){
+        if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        }
+        return DirectAcceptArm::Fallback;
+       }
        // SeqCst Dekker double-check: catch a connection queued before CAS(READ_ARMED).
        match self.try_accept_raw(){
         Ok(Some(stream))=>{

@@ -11,12 +11,29 @@ const { values: options } = parseArgs({ options: {
     suite: { type: 'string', multiple: true },
     output: { type: 'string' },
     quick: { type: 'boolean' },
+    workers: { type: 'string' },
     'with-native': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
 } });
-const suites = { language, actors, network, distributed, containers, tables, timers, handlers, shell, patterns, extended, scale, 'tcp-steady': tcpSteady, 'cel-self': celSelf };
+const suites = {
+    language,
+    actors,
+    network,
+    distributed,
+    containers,
+    tables,
+    timers,
+    handlers,
+    shell,
+    patterns,
+    extended,
+    scale,
+    'tcp-steady': tcpSteady,
+    'cel-self': celSelf,
+    soak,
+};
 if (options.help) {
-    console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--output DIR]');
+    console.log('node tests/performance/run.cjs [--suite NAME] [--quick] [--workers N] [--output DIR]');
     console.log('Suites: ' + Object.keys(suites).join(', ') + ', all. Default: language.');
     process.exit(0);
 }
@@ -35,7 +52,10 @@ const stamp = name => path.join(output, name);
 const script = name => path.join(__dirname, name);
 const manifest = { started: new Date(), options, selected, runs: [] };
 const quick = Boolean(options.quick);
-const workers = 4;
+const workers = options.workers ? Number.parseInt(options.workers, 10) : 4;
+if (!Number.isInteger(workers) || workers < 1) {
+    throw Error(`invalid --workers value: ${options.workers}`);
+}
 const width = `${workers}:${workers}`;
 const trials = quick ? 1 : 3;
 const duration = quick ? 200 : 2000;
@@ -43,6 +63,7 @@ const warmup = quick ? 50 : 300;
 const timed = ['--duration-ms', duration, '--warmup-ms', warmup, '--trials', trials];
 const suffix = process.platform === 'win32' ? '.exe' : '';
 let target;
+let celBinBuilt = false;
 
 function run(name, command, args, timeout = 900_000, logDir = output) {
     fs.mkdirSync(logDir, { recursive: true });
@@ -82,6 +103,14 @@ function example(name) {
     return path.join(cargoTarget(), 'release', 'examples', name + suffix);
 }
 
+function ensureCelBin() {
+    if (!celBinBuilt) {
+        run('cel-bin-build', 'cargo', ['build', '--locked', '--release', '-p', 'cel']);
+        celBinBuilt = true;
+    }
+    return path.join(cargoTarget(), 'release', 'cel' + suffix);
+}
+
 function buildExamples(label, packages, names) {
     run(label, 'cargo', ['build', '--locked', '--release',
         ...packages.flatMap(pkg => ['-p', pkg]), ...names.flatMap(name => ['--example', name])]);
@@ -99,20 +128,71 @@ function erlang(name, beam, module, entry, args = [], flags = []) {
 }
 
 function resolvePwsh() {
-    if (process.platform !== 'win32') return 'pwsh';
-    const probe = spawnSync('pwsh', ['-v'], { stdio: 'ignore', windowsHide: true });
-    if (!probe.error && probe.status === 0) return 'pwsh';
-    return 'powershell';
+    const probePwsh = spawnSync('pwsh', ['-v'], { stdio: 'ignore', windowsHide: true });
+    if (!probePwsh.error && probePwsh.status === 0) return 'pwsh';
+    if (process.platform === 'win32') {
+        const probeWinPs = spawnSync('powershell', ['-NoLogo', '-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()'], {
+            stdio: 'ignore',
+            windowsHide: true,
+        });
+        if (!probeWinPs.error && probeWinPs.status === 0) return 'powershell';
+    }
+    return null;
 }
 const pwshExe = resolvePwsh();
+const hasPwsh = Boolean(pwshExe);
 
 function pwsh(name, file, args, timeout) {
+    if (!pwshExe) throw Error(`PowerShell (pwsh) is not installed; cannot run ${file}`);
     run(name, pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script(file), ...args], timeout);
 }
 
 // Keep paths literal when invoking a PowerShell script with an array parameter.
 function psLiteral(value) {
     return "'" + String(value).replaceAll("'", "''") + "'";
+}
+
+function median(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    if (sorted.length === 0) return 0;
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function runActorWaitCrossPlatform() {
+    const outDir = stamp('actor-wait');
+    fs.mkdirSync(outDir, { recursive: true });
+    const rows = [];
+    for (let round = 1; round <= trials; round++) {
+        const modes = round % 2 ? ['poll', 'blocking'] : ['blocking', 'poll'];
+        for (const mode of modes) {
+            const args = ['--remote-only', 1, '--duration-ms', duration, '--warmup-ms', warmup, '--trials', 1];
+            if (mode === 'blocking') args.push('--blocking-only', 1);
+            const out = run(`actor-wait-${mode}-${round}`, example('actor_bench'), args, 900_000, outDir);
+            const lines = fs.readFileSync(out, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+            for (const line of lines) {
+                try {
+                    const row = JSON.parse(line);
+                    rows.push({ ...row, mode, round });
+                } catch {
+                    // Ignore non-JSON diagnostic lines.
+                }
+            }
+        }
+    }
+    fs.writeFileSync(path.join(outDir, 'actor.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const summary = ['poll', 'blocking'].map(mode => {
+        const group = rows.filter(r => r.mode === mode);
+        const rps = group.map(r => Number(r.rpc_per_second)).filter(Number.isFinite);
+        const p99 = group.map(r => Number(r.p99_us)).filter(Number.isFinite);
+        return {
+            mode,
+            trials: group.length,
+            median_rpc_per_second: median(rps),
+            median_p99_us: median(p99),
+        };
+    });
+    fs.writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
 }
 
 function language() {
@@ -129,7 +209,7 @@ function actors() {
         ['actor_scale_bench', 'scale_compare', []],
     ];
     buildExamples('actors-build', ['cel-eval', 'cel-distributed'],
-        ['actor_bench', 'rust_actor_bench', ...cases.map(([name]) => name)]);
+        ['actor_bench', 'actor_msg_bench', 'rust_actor_bench', ...cases.map(([name]) => name)]);
     const beam = compileBeam('actors-beam', [...cases.map(([, name]) => name), 'compare_erlang', 'compare_gen_server']);
     for (let trial = 1; trial <= trials; trial++) {
         for (const [name, module, args] of cases) {
@@ -139,6 +219,7 @@ function actors() {
         }
     }
     run('counter-cel-local', example('actor_bench'), ['--local-only', 1, ...timed]);
+    run('actor-msg-burst', example('actor_msg_bench'), []);
     run('counter-rust', example('rust_actor_bench'), timed);
     for (const module of ['compare_erlang', 'compare_gen_server'])
         erlang(`counter-${module}-local`, beam, module, 'local', timed);
@@ -158,43 +239,56 @@ function network() {
     for (const language of ['rust', 'erlang'])
         run(`shared-tcp-${language}`, example('shared_tcp_bench'), ['--language', language, '--erl', 'erl', '--beam-dir', beam, ...timed]);
     run('socket-cost', example('socket_cost'), []);
-    pwsh('actor-wait', 'actor-wait-comparison.ps1', ['-Executable', example('actor_bench'),
-        '-DurationMs', duration, '-WarmupMs', warmup, '-Trials', trials, '-OutputDirectory', stamp('actor-wait')]);
+    if (hasPwsh) {
+        pwsh('actor-wait', 'actor-wait-comparison.ps1', ['-Executable', example('actor_bench'),
+            '-DurationMs', duration, '-WarmupMs', warmup, '-Trials', trials, '-OutputDirectory', stamp('actor-wait')]);
+    } else {
+        runActorWaitCrossPlatform();
+    }
     if (process.platform === 'linux') {
         for (const module of ['compare_erlang', 'compare_gen_server'])
             run(`counter-${module}-remote`, 'python3', [script('erlang-dist.py'), module, beam, ...timed]);
     }
 }
 
-
 function distributed() {
-    buildExamples('distributed-build', ['cel-distributed'], ['rpc_bench']);
+    buildExamples('distributed-build', ['cel-distributed'], ['rpc_bench', 'cel_dist_rpc_bench']);
     run('rpc-cel', example('rpc_bench'), timed);
+    run('cel-dist-rpc', example('cel_dist_rpc_bench'), quick ? ['--quick'] : []);
 }
 
 function containers() {
-    run('containers-build', 'cargo', ['build', '--locked', '--release', '-p', 'cel']);
-    const cel = path.join(cargoTarget(), 'release', 'cel' + suffix);
-    for (const size of quick ? [64] : [64, 256, 1024]) {
-        pwsh(`crud-${size}`, 'measure/run-paired.ps1', ['-Cel', cel, '-PerOperation', '-WithRust', '-WithCpp',
-            '-Size', size, '-Trials', quick ? 1 : 6, '-Repetitions', quick ? 2 : 24,
-            '-Schedulers', 1, ...(quick ? [] : ['-MinBatchMs', 10]), '-Output', stamp(`crud-${size}.ndjson`)],
-            quick ? undefined : 2_700_000);
+    const cel = ensureCelBin();
+    run('crud-cel', process.execPath, [script('measure/run-crud.cjs'), '--json', ...(quick ? ['--quick'] : [])]);
+    if (hasPwsh) {
+        for (const size of quick ? [64] : [64, 256, 1024]) {
+            pwsh(`crud-${size}`, 'measure/run-paired.ps1', ['-Cel', cel, '-PerOperation', '-WithRust', '-WithCpp',
+                '-Size', size, '-Trials', quick ? 1 : 6, '-Repetitions', quick ? 2 : 24,
+                '-Schedulers', 1, ...(quick ? [] : ['-MinBatchMs', 10]), '-Output', stamp(`crud-${size}.ndjson`)],
+                quick ? undefined : 2_700_000);
+        }
+        pwsh('paired-containers', 'measure/run-paired.ps1', ['-Cel', cel,
+            '-Size', quick ? 64 : 256, '-Trials', quick ? 1 : 5, '-Repetitions', quick ? 2 : 30,
+            '-Schedulers', 1, '-Output', stamp('paired-containers.ndjson')]);
+        pwsh('collection-comparison', 'collection-comparison-windows.ps1', ['-OutputDirectory', stamp('collection')]);
     }
-    pwsh('paired-containers', 'measure/run-paired.ps1', ['-Cel', cel,
-        '-Size', quick ? 64 : 256, '-Trials', quick ? 1 : 5, '-Repetitions', quick ? 2 : 30,
-        '-Schedulers', 1, '-Output', stamp('paired-containers.ndjson')]);
-    pwsh('collection-comparison', 'collection-comparison-windows.ps1', ['-OutputDirectory', stamp('collection')]);
     run('retained-map', process.execPath, [script('retained-map.mjs'), stamp('retained-map.jsonl')]);
 }
 
 function tables() {
-    const driver = '& ' + psLiteral(script('ets-comparison-windows.ps1'));
-    const counts = quick ? '1024' : '100000,1000000,10000000';
-    run('ets-comparison', pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-        `${driver} -Counts ${counts} -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials 1 -ResultsRoot ${psLiteral(stamp('ets'))}`], 1_800_000);
-    run('ets-actor-set', pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-        `${driver} -ActorSetOnly -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials ${quick ? 1 : 5} -ResultsRoot ${psLiteral(stamp('ets-set'))}`]);
+    buildExamples('tables-build', ['cel-table'], ['ets_row_bench', 'ets_table_bench', 'redis_table_bench']);
+    const tableDir = stamp('tables');
+    run('ets-row-bench', example('ets_row_bench'), [], 900_000, tableDir);
+    run('ets-table-bench', example('ets_table_bench'), [], 900_000, tableDir);
+    run('redis-table-bench', example('redis_table_bench'), [], 900_000, tableDir);
+    if (hasPwsh) {
+        const driver = '& ' + psLiteral(script('ets-comparison-windows.ps1'));
+        const counts = quick ? '1024' : '100000,1000000,10000000';
+        run('ets-comparison', pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+            `${driver} -Counts ${counts} -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials 1 -ResultsRoot ${psLiteral(stamp('ets'))}`], 1_800_000);
+        run('ets-actor-set', pwshExe, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+            `${driver} -ActorSetOnly -Actors 1,4 -ManagedCount ${quick ? 1024 : 100000} -Trials ${quick ? 1 : 5} -ResultsRoot ${psLiteral(stamp('ets-set'))}`]);
+    }
 }
 
 function timers() {
@@ -230,7 +324,6 @@ function handlers() {
         '--out', stamp('handler-jit'), ...(quick ? ['--quick'] : [])]);
 }
 
-
 function shell() {
     buildExamples('shell-ets-overload-build', ['cel-eval'],
         ['shell_session_bench', 'ets_random_concurrency_bench', 'actor_overload_timer_bench', 'service_soak_upgrade_observer_bench']);
@@ -255,10 +348,21 @@ function scale() {
     fs.copyFileSync(out, stamp('scale.jsonl'));
 }
 
-
 function celSelf() {
-    buildExamples('cel-self-eval-build', ['cel-eval'], ['cel_frontend_bench', 'cel_file_io_bench', 'cel_http_qps_bench']);
+    buildExamples('cel-self-eval-build', ['cel-eval'], [
+        'cel_frontend_bench',
+        'cel_file_io_bench',
+        'cel_http_qps_bench',
+        'cel_multi_protocol_bench',
+    ]);
     buildExamples('cel-self-dist-build', ['cel-distributed'], ['cel_dist_rpc_bench']);
+    buildExamples('cel-self-vm-build', ['cel-nested-vm'], [
+        'native_proto_baselines',
+        'cel_dns_http_client_bench',
+        'cel_store_bench',
+    ]);
+    buildExamples('cel-self-codec-build', ['celc-mir'], ['cel_codec_bench']);
+    buildExamples('cel-self-wire-build', ['cel-wire'], ['wire_bench']);
     const args = quick ? ['--quick'] : [];
     const workerArgs = ['--workers', workers, ...args];
     const logDir = stamp('cel-self');
@@ -266,7 +370,13 @@ function celSelf() {
         run('cel-frontend', example('cel_frontend_bench'), args, 900_000, logDir),
         run('cel-file-io', example('cel_file_io_bench'), workerArgs, 900_000, logDir),
         run('cel-http-qps', example('cel_http_qps_bench'), workerArgs, 900_000, logDir),
+        run('cel-multi-protocol', example('cel_multi_protocol_bench'), [], 900_000, logDir),
+        run('native-proto-baselines', example('native_proto_baselines'), [], 900_000, logDir),
+        run('cel-dns-http-client', example('cel_dns_http_client_bench'), [], 900_000, logDir),
+        run('cel-store', example('cel_store_bench'), [], 900_000, logDir),
         run('cel-dist-rpc', example('cel_dist_rpc_bench'), args, 900_000, logDir),
+        run('cel-codec', example('cel_codec_bench'), [], 900_000, logDir),
+        run('cel-wire', example('wire_bench'), [], 900_000, logDir),
     ];
     const merged = outs.map(f => fs.readFileSync(f, 'utf8').trim()).filter(Boolean).join('\n') + '\n';
     fs.writeFileSync(stamp('cel-self.jsonl'), merged);
@@ -287,6 +397,12 @@ function extended() {
     run('extended', process.execPath, [script('extended/run.cjs'),
         '--output', stamp('extended'), '--workers', workers,
         ...(quick ? ['--quick'] : [])]);
+}
+
+function soak() {
+    const cel = ensureCelBin();
+    run('http-tls-soak', process.execPath, [script('http_tls_soak.cjs'),
+        '--cel', cel, ...(quick ? ['--quick'] : [])]);
 }
 
 const failed = [];
