@@ -3,25 +3,82 @@
     <name>Cel Language Support</name>
     <vendor email="maintainers@cel-lang.dev" url="https://github.com/e-asi/cel">Cel Language</vendor>
     <description><![CDATA[
-        Syntax highlighting (TextMate bundle synced with celc-lexer) and Language Server Protocol
-        integration via LSP4IJ for Cel (.cer / .cel) projects, plus Run/Check/Test actions.
+        Cel (.cer / .cel) support for IntelliJ IDEA and other JetBrains IDEs:
+        <ul>
+            <li>Syntax highlighting via the TextMate bundle synced with <code>celc-lexer</code>
+                (requires the bundled TextMate Bundles plugin).</li>
+            <li>Language Server Protocol integration via the optional
+                <a href="https://plugins.jetbrains.com/plugin/23257-lsp4ij">LSP4IJ</a> plugin:
+                diagnostics, completion, go-to-definition, hover, references, rename,
+                signature help, document/workspace symbols and formatting.</li>
+            <li>Run / Check / Test / Format actions for the <code>cel</code> CLI.</li>
+        </ul>
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
     <depends>org.jetbrains.plugins.textmate</depends>
-    <depends>com.redhat.devtools.lsp4ij</depends>
+    <!-- LSP4IJ is optional so syntax highlighting and CLI actions still work without it.
+         When LSP4IJ is installed, META-INF/lsp4ij.xml wires up the Cel language server. -->
+    <depends optional="true" config-file="lsp4ij.xml">com.redhat.devtools.lsp4ij</depends>
 
-    <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
-        <server id="celLanguageServer"
-                name="Cel Language Server"
-                factoryClass="dev.cel.idea.CelLanguageServerFactory">
-            <description><![CDATA[
-                Runs <code>cel lsp --root $PROJECT_DIR$</code> over stdio for real-time diagnostics,
-                completion, definition, hover, references, rename, signatureHelp, and formatting.
-            ]]></description>
-        </server>
-        <fileNamePatternMapping patterns="*.cer;*.cel"
-                                serverId="celLanguageServer"
-                                languageId="cel"/>
+    <extensions defaultExtensionNs="com.intellij">
+        <language id="Cel" implementationClass="dev.cel.idea.CelLanguage"/>
+        <fileType name="Cel"
+                  language="Cel"
+                  implementationClass="dev.cel.idea.CelFileType"
+                  fieldName="INSTANCE"
+                  extensions="cer;cel"/>
+        <lang.parserDefinition language="Cel"
+                               implementationClass="dev.cel.idea.CelParserDefinition"/>
+        <lang.syntaxHighlighterFactory language="Cel"
+                                       implementationClass="dev.cel.idea.CelSyntaxHighlighterFactory"/>
+        <psi.referenceContributor language="Cel"
+                                  implementation="dev.cel.idea.CelReferenceContributor"/>
+        <postStartupActivity implementation="dev.cel.idea.CelStartupActivity"/>
+        <textmate.bundleProvider implementation="dev.cel.idea.CelTextMateBundleProvider"/>
+        <applicationService serviceImplementation="dev.cel.idea.CelSettings"/>
+        <applicationConfigurable groupId="language"
+                                 id="dev.cel.idea.settings"
+                                 instance="dev.cel.idea.CelSettingsConfigurable"
+                                 bundle="messages.CelBundle"
+                                 key="settings.display.name"/>
+        <notificationGroup id="Cel"
+                           displayType="BALLOON"
+                           bundle="messages.CelBundle"
+                           key="notification.group"/>
     </extensions>
+
+    <actions>
+        <action id="Cel.RunFile"
+                class="dev.cel.idea.actions.CelRunFileAction"
+                text="Run Cel File"
+                description="Run the current Cel (.cer/.cel) file with `cel run`">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+        <action id="Cel.Check"
+                class="dev.cel.idea.actions.CelCheckAction"
+                text="Check Cel Project / File"
+                description="Type-check the current Cel file or the project with `cel check`">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+        <action id="Cel.Test"
+                class="dev.cel.idea.actions.CelTestAction"
+                text="Run Cel Tests"
+                description="Run Cel tests in the project with `cel test`">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+        <action id="Cel.FormatFile"
+                class="dev.cel.idea.actions.CelFormatFileAction"
+                text="Format Cel File"
+                description="Format the current Cel file in place with `cel fmt --write`">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+    </actions>
 </idea-plugin>

@@ -1,4 +1,9 @@
 /target/
+/editors/idea/.gradle/
+/editors/idea/.intellijPlatform/
+/editors/idea/build/
+/cel_crash.dump
+/cel_perf_benchmark_data_*.md
 **/*.rs.bk
 .DS_Store
 .idea

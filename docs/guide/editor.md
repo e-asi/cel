@@ -40,7 +40,17 @@ cel grammar --textmate > editors/shared/cel.tmLanguage.json
 
 ## 5. IntelliJ IDEA / JetBrains
 
-见 `editors/idea/README.md`：支持通过 `gradle buildPlugin` 构建完整 LSP4IJ + TextMate 插件包，也支持直接加载 `editors/shared/` TextMate Bundle 并配置 LSP4IJ（`cel lsp --root $PROJECT_DIR$`）。
+```bash
+cd editors/idea
+./gradlew buildPlugin
+# 产物：editors/idea/build/distributions/cel-idea-plugin-1.0.0-rc.1.zip
+```
+
+1. 在 **Settings -> Plugins -> Marketplace** 安装 **LSP4IJ**（或离线安装 `lsp4ij-0.21.0.zip`）。
+2. **Settings -> Plugins -> ⚙ -> Install Plugin from Disk...** 选择上面的 zip，重启 IDE。
+3. 插件自动注册 TextMate 语法高亮（`editors/shared` 单源同步）、拉起 `cel lsp --root <project>`（LSP4IJ 可选依赖），并在 **Tools** 菜单与右键菜单提供 `Run Cel File` / `Check Cel Project / File` / `Run Cel Tests` / `Format Cel File` 动作。
+4. 找不到 `cel` 时在 **Settings -> Languages & Frameworks -> Cel** 配置可执行文件路径（默认按 `PATH` 查找 `cel`）。
+5. 不想构建插件时，也可手动把 `editors/shared/` 导入 **Settings -> Editor -> TextMate Bundles**，并在 **Settings -> Languages & Frameworks -> Language Servers** 新增 `cel lsp --root $PROJECT_DIR$`（`*.cer;*.cel`）。详见 `editors/idea/README.md`。
 
 ## 6. Neovim (`nvim-lspconfig`) 与 Helix
 
