@@ -682,13 +682,117 @@ enum PosChild {
     Branch(Arc<PosBranch>),
 }
 
+const POS_INLINE_CAP: usize = 4;
+
+#[derive(Clone)]
+enum PosChildren {
+    Inline {
+        len: u8,
+        items: [Option<PosChild>; POS_INLINE_CAP],
+    },
+    Heap(Box<[PosChild]>),
+}
+
+impl PosChildren {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [None, None, None, None],
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &PosChild {
+        match self {
+            Self::Inline { items, .. } => items[idx].as_ref().expect("valid inline PosChild"),
+            Self::Heap(slice) => &slice[idx],
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> &mut PosChild {
+        match self {
+            Self::Inline { items, .. } => items[idx].as_mut().expect("valid inline PosChild"),
+            Self::Heap(slice) => &mut slice[idx],
+        }
+    }
+
+    fn insert(&mut self, idx: usize, child: PosChild) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                if n < POS_INLINE_CAP {
+                    for i in (idx..n).rev() {
+                        items[i + 1] = items[i].take();
+                    }
+                    items[idx] = Some(child);
+                    *len = (n + 1) as u8;
+                    return;
+                }
+                let mut vec = Vec::with_capacity(n + 1);
+                for slot in items.iter_mut().take(idx) {
+                    vec.push(slot.take().expect("valid inline PosChild"));
+                }
+                vec.push(child);
+                for slot in items.iter_mut().skip(idx).take(n - idx) {
+                    vec.push(slot.take().expect("valid inline PosChild"));
+                }
+                *self = Self::Heap(vec.into_boxed_slice());
+            }
+            Self::Heap(slice) => {
+                let old = std::mem::replace(slice, Box::new([]));
+                let mut vec = old.into_vec();
+                vec.insert(idx, child);
+                *slice = vec.into_boxed_slice();
+            }
+        }
+    }
+
+    fn for_each(&self, f: &mut impl FnMut(&PosChild)) {
+        match self {
+            Self::Inline { len, items } => {
+                for slot in items.iter().take(*len as usize) {
+                    f(slot.as_ref().expect("valid inline PosChild"));
+                }
+            }
+            Self::Heap(slice) => {
+                for child in slice.iter() {
+                    f(child);
+                }
+            }
+        }
+    }
+
+    fn extra_storage_bytes(&self) -> usize {
+        let mut total = match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(slice) => slice.len() * std::mem::size_of::<PosChild>(),
+        };
+        self.for_each(&mut |c| {
+            if let PosChild::Branch(b) = c {
+                total += b.storage_bytes();
+            }
+        });
+        total
+    }
+}
+
 #[derive(Clone)]
 struct PosBranch {
     bitmap: u16,
-    children: Vec<PosChild>,
+    children: PosChildren,
 }
 
 impl PosBranch {
+    #[inline]
+    fn new_empty() -> Self {
+        Self {
+            bitmap: 0,
+            children: PosChildren::new(),
+        }
+    }
+
     #[inline]
     fn bit_pos(key: u32, shift: u32) -> u16 {
         1u16 << ((key >> shift) & 0xF)
@@ -709,7 +813,7 @@ impl PosBranch {
             if (cur.bitmap & bit) == 0 {
                 return None;
             }
-            match &cur.children[cur.dense_index(bit)] {
+            match cur.children.get(cur.dense_index(bit)) {
                 PosChild::Leaf { pos: p, entry } => {
                     return (*p == pos).then_some(entry.as_ref());
                 }
@@ -735,20 +839,17 @@ impl PosBranch {
             branch.children.insert(idx, PosChild::Leaf { pos, entry });
             return None;
         }
-        match &mut branch.children[idx] {
+        match branch.children.get_mut(idx) {
             PosChild::Leaf { pos: existing_pos, entry: existing_entry } => {
                 if *existing_pos == pos {
                     return Some(std::mem::replace(existing_entry, entry));
                 }
                 let old_pos = *existing_pos;
                 let old_entry = existing_entry.clone();
-                let mut child = Arc::new(PosBranch {
-                    bitmap: 0,
-                    children: Vec::with_capacity(2),
-                });
+                let mut child = Arc::new(Self::new_empty());
                 Self::insert(&mut child, old_pos, old_entry, shift + 4);
                 Self::insert(&mut child, pos, entry, shift + 4);
-                branch.children[idx] = PosChild::Branch(child);
+                *branch.children.get_mut(idx) = PosChild::Branch(child);
                 None
             }
             PosChild::Branch(child) => Self::insert(child, pos, entry, shift + 4),
@@ -756,25 +857,14 @@ impl PosBranch {
     }
 
     fn for_each(&self, f: &mut impl FnMut(u32, Option<&Entry>)) {
-        for child in &self.children {
-            match child {
-                PosChild::Leaf { pos, entry } => f(*pos, entry.as_ref()),
-                PosChild::Branch(branch) => branch.for_each(f),
-            }
-        }
+        self.children.for_each(&mut |child| match child {
+            PosChild::Leaf { pos, entry } => f(*pos, entry.as_ref()),
+            PosChild::Branch(branch) => branch.for_each(f),
+        });
     }
 
     fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<PosBranch>()
-            + self.children.capacity() * std::mem::size_of::<PosChild>()
-            + self
-                .children
-                .iter()
-                .map(|c| match c {
-                    PosChild::Leaf { .. } => 0,
-                    PosChild::Branch(b) => b.storage_bytes(),
-                })
-                .sum::<usize>()
+        std::mem::size_of::<PosBranch>() + self.children.extra_storage_bytes()
     }
 }
 
@@ -1002,8 +1092,8 @@ struct Overlay {
     overwrites: Option<Arc<PosBranch>>,
     added_entries: EntryTree,
     added_index: Option<Arc<HashBranch>>,
-    removed_base_ordinals: Vec<u32>,
-    removed_added_indices: Vec<u32>,
+    removed_base_ordinals: Arc<Vec<u32>>,
+    removed_added_indices: Arc<Vec<u32>>,
 }
 
 impl Overlay {
@@ -1012,8 +1102,8 @@ impl Overlay {
             overwrites: None,
             added_entries: EntryTree::default(),
             added_index: None,
-            removed_base_ordinals: Vec::new(),
-            removed_added_indices: Vec::new(),
+            removed_base_ordinals: Arc::new(Vec::new()),
+            removed_added_indices: Arc::new(Vec::new()),
         }
     }
 
@@ -1098,12 +1188,9 @@ impl Overlay {
 
     #[inline]
     fn put_overwrite(&mut self, pos: u32, entry: Option<Entry>) -> Option<Option<Entry>> {
-        let root = self.overwrites.get_or_insert_with(|| {
-            Arc::new(PosBranch {
-                bitmap: 0,
-                children: Vec::with_capacity(4),
-            })
-        });
+        let root = self
+            .overwrites
+            .get_or_insert_with(|| Arc::new(PosBranch::new_empty()));
         PosBranch::insert(root, pos, entry, 0)
     }
 
@@ -2075,7 +2162,7 @@ impl OrderedMap {
                     let base_ord = base_ordinal_of(base, pos) as u32;
                     let ov = Arc::make_mut(overlay);
                     ov.put_overwrite(pos as u32, None);
-                    insert_sorted_unique(&mut ov.removed_base_ordinals, base_ord);
+                    insert_sorted_unique(Arc::make_mut(&mut ov.removed_base_ordinals), base_ord);
                     if ov.should_compact(base) {
                         let inner = ov.materialize(base);
                         self.repr = Some(MapRepr::Large(Arc::new(inner)));
@@ -2087,7 +2174,7 @@ impl OrderedMap {
                     let ov = Arc::make_mut(overlay);
                     let old = ov.added_entries.get_mut(idx as usize).unwrap().take().unwrap().1;
                     ov.remove_added_index(h, idx);
-                    insert_sorted_unique(&mut ov.removed_added_indices, idx);
+                    insert_sorted_unique(Arc::make_mut(&mut ov.removed_added_indices), idx);
                     if ov.should_compact(base) {
                         let inner = ov.materialize(base);
                         self.repr = Some(MapRepr::Large(Arc::new(inner)));
@@ -2133,7 +2220,7 @@ impl OrderedMap {
                     let base_ord = base_ordinal_of(base, pos) as u32;
                     let ov = Arc::make_mut(overlay);
                     ov.put_overwrite(pos as u32, None);
-                    insert_sorted_unique(&mut ov.removed_base_ordinals, base_ord);
+                    insert_sorted_unique(Arc::make_mut(&mut ov.removed_base_ordinals), base_ord);
                     if ov.should_compact(base) {
                         let inner = ov.materialize(base);
                         self.repr = Some(MapRepr::Large(Arc::new(inner)));
@@ -2146,7 +2233,7 @@ impl OrderedMap {
                 let ov = Arc::make_mut(overlay);
                 let old = ov.added_entries.get_mut(idx as usize)?.take()?.1;
                 ov.remove_added_index(h, idx);
-                insert_sorted_unique(&mut ov.removed_added_indices, idx);
+                insert_sorted_unique(Arc::make_mut(&mut ov.removed_added_indices), idx);
                 if ov.should_compact(base) {
                     let inner = ov.materialize(base);
                     self.repr = Some(MapRepr::Large(Arc::new(inner)));

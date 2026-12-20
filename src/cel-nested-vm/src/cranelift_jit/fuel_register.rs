@@ -114,6 +114,13 @@ impl Counter {
         self.set(b, left);
         left
     }
+
+    pub(super) fn subtract_val(self, b: &mut FunctionBuilder, cost: Value) -> Value {
+        let fuel = self.get(b);
+        let left = b.ins().isub(fuel, cost);
+        self.set(b, left);
+        left
+    }
 }
 
 /// Imports that settle fuel or re-enter guest code must synchronize even on

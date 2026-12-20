@@ -4,11 +4,11 @@
 //! - Bit 63 set (`CONST_TEXT_TAG`): immutable index into `CompiledProgram::const_texts` (zero-copy).
 //! - Bit 63 clear: mutable index into `JitContext::texts` (dropped with `JitContext`).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 enum TextSlot {
     Owned(String),
-    Shared(Rc<String>),
+    Shared(Arc<String>),
 }
 
 impl TextSlot {
@@ -16,7 +16,7 @@ impl TextSlot {
     fn as_string(&self) -> &String {
         match self {
             TextSlot::Owned(s) => s,
-            TextSlot::Shared(rc) => rc.as_ref(),
+            TextSlot::Shared(arc) => arc.as_ref(),
         }
     }
 
@@ -29,7 +29,16 @@ impl TextSlot {
     fn get_mut_unique(&mut self) -> Option<&mut String> {
         match self {
             TextSlot::Owned(s) => Some(s),
-            TextSlot::Shared(rc) => Rc::get_mut(rc),
+            TextSlot::Shared(arc) => Arc::get_mut(arc),
+        }
+    }
+
+    #[inline]
+    fn unique_capacity(&self) -> usize {
+        match self {
+            TextSlot::Owned(s) => s.capacity(),
+            TextSlot::Shared(arc) if Arc::strong_count(arc) == 1 => arc.capacity(),
+            TextSlot::Shared(_) => 0,
         }
     }
 
@@ -42,25 +51,25 @@ impl TextSlot {
         max_extra_budget: usize,
     ) -> Result<(&mut String, usize), u32> {
         let mut cow_extra = 0usize;
-        if let TextSlot::Shared(rc) = self {
-            if Rc::strong_count(rc) == 1 {
+        if let TextSlot::Shared(arc) = self {
+            if Arc::strong_count(arc) == 1 {
                 match std::mem::replace(self, TextSlot::Owned(String::new())) {
-                    TextSlot::Shared(rc) => match Rc::try_unwrap(rc) {
+                    TextSlot::Shared(arc) => match Arc::try_unwrap(arc) {
                         Ok(owned) => *self = TextSlot::Owned(owned),
-                        Err(rc) => {
-                            *self = TextSlot::Shared(rc);
+                        Err(arc) => {
+                            *self = TextSlot::Shared(arc);
                             return Err(FAULT_INVALID_VALUE);
                         }
                     },
                     TextSlot::Owned(s) => *self = TextSlot::Owned(s),
                 }
             } else {
-                let needed_cap = rc.len().saturating_add(extra_cap);
+                let needed_cap = arc.len().saturating_add(extra_cap);
                 if needed_cap > max_extra_budget {
                     return Err(FAULT_MEMORY);
                 }
                 let target_cap = if extra_cap > 0 {
-                    rc.len()
+                    arc.len()
                         .saturating_mul(2)
                         .max(needed_cap)
                         .min(max_extra_budget)
@@ -71,7 +80,7 @@ impl TextSlot {
                 if target_cap > 0 && cloned.try_reserve(target_cap).is_err() {
                     return Err(FAULT_MEMORY);
                 }
-                cloned.push_str(rc.as_str());
+                cloned.push_str(arc.as_str());
                 cow_extra = cloned.capacity();
                 *self = TextSlot::Owned(cloned);
             }
@@ -166,19 +175,34 @@ impl TextArena {
     #[inline]
     pub fn clone_slot(&mut self, idx: usize) -> Option<u64> {
         let slot = self.slots.get_mut(idx)?;
-        let rc = match slot {
-            TextSlot::Shared(rc) => Rc::clone(rc),
+        let arc = match slot {
+            TextSlot::Shared(arc) => Arc::clone(arc),
             TextSlot::Owned(s) => {
                 let owned = std::mem::take(s);
-                let rc = Rc::new(owned);
-                let cloned = Rc::clone(&rc);
-                *slot = TextSlot::Shared(rc);
+                let arc = Arc::new(owned);
+                let cloned = Arc::clone(&arc);
+                *slot = TextSlot::Shared(arc);
                 cloned
             }
         };
         let id = self.slots.len() as u64;
-        self.slots.push(TextSlot::Shared(rc));
+        self.slots.push(TextSlot::Shared(arc));
         Some(id)
+    }
+
+    /// Truncate back to `new_len`, returning the total heap capacity of uniquely
+    /// owned string buffers freed by this rewind.
+    #[inline]
+    pub fn truncate_reclaiming_bytes(&mut self, new_len: usize) -> usize {
+        if new_len >= self.slots.len() {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for slot in &self.slots[new_len..] {
+            freed = freed.saturating_add(slot.unique_capacity());
+        }
+        self.slots.truncate(new_len);
+        freed
     }
 }
 
@@ -685,6 +709,40 @@ pub(super) extern "C" fn jit_text_truncate(
     let id = ctx.texts.len() as u64;
     ctx.texts.push(prefix);
     id
+}
+
+pub(super) fn rewind_texts(ctx: &mut JitContext, saved_text_len: usize) {
+    if saved_text_len >= ctx.texts.len() {
+        return;
+    }
+    if ctx.text_fast_handle != u64::MAX && (ctx.text_fast_handle as usize) >= saved_text_len {
+        ctx.text_fast_handle = u64::MAX;
+        ctx.text_fast_ptr = std::ptr::null_mut();
+        ctx.text_fast_len = 0;
+        ctx.text_fast_cap = 0;
+    } else {
+        ctx.sync_text_fast();
+    }
+    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+    let freed = ctx.texts.truncate_reclaiming_bytes(saved_text_len);
+    ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed);
+    for slot in &mut ctx.string_key_cache {
+        if let Some((h, _)) = *slot {
+            if (h & IMMUTABLE_TEXT_TAGS) == 0 && (h as usize) >= saved_text_len {
+                *slot = None;
+            }
+        }
+    }
+}
+
+pub(super) extern "C" fn jit_text_mark(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &*ctx };
+    ctx.texts.len() as u64
+}
+
+pub(super) extern "C" fn jit_text_rewind(ctx: *mut JitContext, saved_text_len: u64) {
+    let ctx = unsafe { &mut *ctx };
+    rewind_texts(ctx, saved_text_len as usize);
 }
 
 /// `query`: 0 = Contains, 1 = StartsWith, 2 = EndsWith, 3 = Find (writes index to `ctx.wide_tmp[0]`).

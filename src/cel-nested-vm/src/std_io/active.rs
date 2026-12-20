@@ -314,11 +314,37 @@ impl Subscriptions {
         }
         const ACTIVE_CALL_BATCH: usize = 256;
         while let Some(event) = s.events.pop_front() {
+            let bytes = event.body.len();
+            if s.options.shared.is_none() {
+                // Fast lock-free direct inbox delivery: avoids per-event Call / mpsc::channel
+                // allocation and the global 256 in-flight call ceiling for high-concurrency sockets.
+                let retry_socket = event.socket;
+                let retry_kind = event.kind;
+                let retry_body = event.body.clone();
+                let args = crate::owned_async::DirectArgs::Many(event.into_args());
+                match actor.try_send_direct(s.handler, args, Some(s.options.clone())) {
+                    Ok(()) => {
+                        s.queued_bytes -= bytes;
+                    }
+                    Err(Fault::Cancelled) => {
+                        return false;
+                    }
+                    Err(_) => {
+                        // Mailbox backpressure or transient refusal; restore event and retry next poll.
+                        s.events.push_front(SocketEvent {
+                            socket: retry_socket,
+                            kind: retry_kind,
+                            body: retry_body,
+                        });
+                        return !process.requested();
+                    }
+                }
+                continue;
+            }
             if calls.len() >= ACTIVE_CALL_BATCH {
                 s.events.push_front(event);
                 return true;
             }
-            let bytes = event.body.len();
             match actor.admit_tcp_event(s.handler, event.into_args(), s.options.clone()) {
                 Ok(call) => {
                     calls.push(call);

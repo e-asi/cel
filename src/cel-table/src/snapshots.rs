@@ -1,36 +1,39 @@
 //! Per-key atomic, versioned byte snapshots for managed Actor tables.
-use super::{ChunkedQuota, ShardLease, ShardLive, BYTE_LEASE_CHUNK, ROW_LEASE_CHUNK};
+use super::{
+    ChunkedQuota, ShardLease, ShardLive, StripedReadGuard, StripedRwLock, StripedWriteGuard,
+    BYTE_LEASE_CHUNK, ROW_LEASE_CHUNK,
+};
 use crate::fast_hash::FastBuildHasher;
 use crate::small_bytes::SmallBytes;
 use hashbrown::HashTable;
 use std::borrow::Cow;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Mutex, OnceLock,
 };
 
 #[repr(align(64))]
-struct AlignedSnapshotShard(RwLock<SnapshotShard>);
+struct AlignedSnapshotShard(StripedRwLock<SnapshotShard>);
 
 impl AlignedSnapshotShard {
     #[inline(always)]
     fn new(shard: SnapshotShard) -> Self {
-        Self(RwLock::new(shard))
+        Self(StripedRwLock::new(shard))
     }
 
     #[inline(always)]
-    fn read(&self) -> RwLockReadGuard<'_, SnapshotShard> {
-        self.0.read().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> StripedReadGuard<'_, SnapshotShard> {
+        self.0.read()
     }
 
     #[inline(always)]
-    fn write(&self) -> RwLockWriteGuard<'_, SnapshotShard> {
-        self.0.write().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> StripedWriteGuard<'_, SnapshotShard> {
+        self.0.write()
     }
 
     #[inline(always)]
     fn get_mut(&mut self) -> &mut SnapshotShard {
-        self.0.get_mut().unwrap_or_else(|e| e.into_inner())
+        self.0.get_mut()
     }
 }
 
@@ -990,7 +993,7 @@ impl SnapshotTable {
         let stop = shard_id.saturating_add((2 * limit) as u64);
         while shard_id < count {
             if shard_id == stop { return Some((Some(shard_id), rows)); }
-            let shard = self.shards[shard_id as usize].0.try_read().ok()?;
+            let shard = self.shards[shard_id as usize].0.try_read()?;
             for (key, row) in shard.entries.slice_from(offset).iter() {
                 if rows.len() == limit {
                     return Some((Some((offset as u64).checked_mul(count)?.checked_add(shard_id)?), rows));

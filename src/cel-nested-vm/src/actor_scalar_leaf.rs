@@ -500,7 +500,6 @@ impl Leaf {
             update.apply_u64(&mut hot.values, arg)?;
             hot.dirty = true;
             hot.state_modified = true;
-        hot.state_modified = true;
             return Some(*stats);
         }
         let args = [Value::U64(arg)];
@@ -508,6 +507,109 @@ impl Leaf {
         hot.dirty = true;
         hot.state_modified = true;
         Some(stats)
+    }
+
+    #[inline]
+    pub(super) fn run_u64_batch(
+        &self,
+        image: &Arc<CodeImage>,
+        hot: &mut HotState,
+        first: u64,
+        budget: u32,
+        max_batch: u32,
+        options: &owned_async::Options,
+        mut next_u64: impl FnMut() -> Option<u64>,
+    ) -> Result<(u32, crate::eval::Stats, Option<u64>), u64> {
+        if self.has_reply || options.cancel.is_some() || options.deadline.is_some() || options.shared.is_some() {
+            return Err(first);
+        }
+        let max_batch = max_batch.max(1);
+        if let Code::UnsignedUpdate(update, per_stats) = &self.code {
+            let per_fuel = per_stats.fuel_used.max(1);
+            if !fits_limits(per_stats, budget, options) {
+                return Err(first);
+            }
+            if hot.values.len() != update.state_len
+                || hot.values.iter().any(|slot| !matches!(slot, Value::U64(_)))
+            {
+                return Err(first);
+            }
+            let Some(&Value::U64(mut cur_state)) = hot.values.get(update.field) else {
+                return Err(first);
+            };
+            let mut processed = 0u32;
+            let mut total_fuel = 0u64;
+            let mut cur_arg = first;
+            let mut leftover = None;
+            loop {
+                let (left, right) = if update.argument_first {
+                    (cur_arg, cur_state)
+                } else {
+                    (cur_state, cur_arg)
+                };
+                let next_val = match update.arithmetic {
+                    Arithmetic::Add => left.checked_add(right),
+                    Arithmetic::Subtract => left.checked_sub(right),
+                    Arithmetic::Multiply => left.checked_mul(right),
+                };
+                let Some(next_val) = next_val else {
+                    if processed == 0 {
+                        return Err(cur_arg);
+                    }
+                    leftover = Some(cur_arg);
+                    break;
+                };
+                cur_state = next_val;
+                processed += 1;
+                total_fuel = total_fuel.saturating_add(per_fuel);
+                if processed >= max_batch || total_fuel.saturating_add(per_fuel) > u64::from(budget) {
+                    break;
+                }
+                let Some(nxt) = next_u64() else {
+                    break;
+                };
+                cur_arg = nxt;
+            }
+            hot.values[update.field] = Value::U64(cur_state);
+            hot.dirty = true;
+            hot.state_modified = true;
+            let mut stats = *per_stats;
+            stats.fuel_used = total_fuel;
+            return Ok((processed, stats, leftover));
+        }
+        let mut processed = 0u32;
+        let mut total_stats = crate::eval::Stats::default();
+        let mut rem_budget = budget;
+        let mut cur_arg = first;
+        let mut leftover = None;
+        loop {
+            let args = [Value::U64(cur_arg)];
+            let Some((_, st)) = self.eval(image, &mut hot.values, &args, rem_budget, options) else {
+                if processed == 0 {
+                    return Err(cur_arg);
+                }
+                leftover = Some(cur_arg);
+                break;
+            };
+            processed += 1;
+            let used = st.fuel_used.max(1);
+            if processed == 1 {
+                total_stats = st;
+            } else {
+                total_stats.merge_usage(&st);
+            }
+            rem_budget = rem_budget.saturating_sub(used.min(u64::from(u32::MAX)) as u32);
+            if processed >= max_batch || rem_budget == 0 {
+                break;
+            }
+            let Some(nxt) = next_u64() else {
+                break;
+            };
+            cur_arg = nxt;
+        }
+        hot.dirty = true;
+        hot.state_modified = true;
+        Ok((processed, total_stats, leftover))
     }
 
     #[inline]
@@ -1396,6 +1498,269 @@ impl DirectSendLeaf {
             blocks: compiled_blocks.into_boxed_slice(),
             min_fuel: (total_ops as u64) + 2,
         })
+    }
+
+    #[inline]
+    pub(super) fn run_u64_batch(
+        &self,
+        hot: &mut HotState,
+        first: u64,
+        budget: u32,
+        max_batch: u32,
+        options: &owned_async::Options,
+        send_host: &dyn owned_async::DirectSendHost,
+        mut next_u64: impl FnMut() -> Option<u64>,
+    ) -> Result<(u32, crate::eval::Stats, Option<u64>), u64> {
+        if self.arg_regs.len() != 1
+            || self.arg_regs[0].kind != Kind::Unsigned
+            || options.cancel.is_some()
+            || options.deadline.is_some()
+            || options.shared.is_some()
+            || u64::from(budget) < self.min_fuel
+            || hot.values.len() != self.state_slots.len()
+        {
+            return Err(first);
+        }
+        let max_batch = max_batch.max(1);
+        let state_len = self.state_slots.len();
+        if state_len > MAX_SEND_REGS {
+            return Err(first);
+        }
+        let mut state_vals = [0u64; MAX_SEND_REGS];
+        let mut state_refs = [None::<(u64, u64)>; MAX_SEND_REGS];
+        for (i, slot) in self.state_slots.iter().enumerate() {
+            match *slot {
+                SendStateSlot::Scalar(kind, _) => {
+                    let Some(bits) = kind.bits(&hot.values[i]) else {
+                        return Err(first);
+                    };
+                    state_vals[i] = bits;
+                }
+                SendStateSlot::Ref(rk, _) => {
+                    let Some(r) = load_ref_state(rk, &hot.values[i]) else {
+                        return Err(first);
+                    };
+                    state_refs[i] = r;
+                }
+            }
+        }
+
+        let arg_reg = self.arg_regs[0].index;
+        let mut regs = [0u64; MAX_SEND_REGS];
+        let mut refs = [None::<(u64, u64)>; MAX_SEND_REGS];
+        let mut processed = 0u32;
+        let mut total_fuel = 0u64;
+        let mut any_modified = false;
+        let mut cur_arg = first;
+        let mut leftover = None;
+
+        'batch: loop {
+            for (i, slot) in self.state_slots.iter().enumerate() {
+                match *slot {
+                    SendStateSlot::Scalar(_, reg) => regs[reg] = state_vals[i],
+                    SendStateSlot::Ref(_, reg) => refs[reg] = state_refs[i],
+                }
+            }
+            regs[arg_reg] = cur_arg;
+
+            let mut block = 0usize;
+            let mut prev = usize::MAX;
+            let mut fuel = 1u64;
+            let rem_budget = u64::from(budget).saturating_sub(total_fuel);
+
+            let out_scalars = loop {
+                let b = &self.blocks[block];
+                for step in &b.steps {
+                    fuel += 1;
+                    let ok = match step {
+                        SendStep::Const(d, v) => {
+                            regs[*d] = *v;
+                            true
+                        }
+                        SendStep::Copy(d, s) => {
+                            regs[*d] = regs[*s];
+                            true
+                        }
+                        SendStep::CopyRef(d, s) => {
+                            refs[*d] = refs[*s];
+                            true
+                        }
+                        SendStep::Add(d, l, r) => match regs[*l].checked_add(regs[*r]) {
+                            Some(v) => {
+                                regs[*d] = v;
+                                true
+                            }
+                            None => false,
+                        },
+                        SendStep::Sub(d, l, r) => match regs[*l].checked_sub(regs[*r]) {
+                            Some(v) => {
+                                regs[*d] = v;
+                                true
+                            }
+                            None => false,
+                        },
+                        SendStep::Binary(d, kind, op, l, r) => {
+                            let (a, b) = (regs[*l], regs[*r]);
+                            let res = match *kind {
+                                Kind::Signed => crate::checked_integer_binary!(*op, a as i64, b as i64, |n| n as u64, u64::from),
+                                Kind::Unsigned => crate::checked_integer_binary!(*op, a, b, |n| n, u64::from),
+                                Kind::Bool if *op == Binary::NotEqual => Some(u64::from(a != b)),
+                                Kind::Bool => None,
+                            };
+                            match res {
+                                Some(v) => {
+                                    regs[*d] = v;
+                                    true
+                                }
+                                None => false,
+                            }
+                        }
+                        SendStep::Equal(d, l, r) => {
+                            regs[*d] = u64::from(regs[*l] == regs[*r]);
+                            true
+                        }
+                        SendStep::Neg(d, v) => match (regs[*v] as i64).checked_neg() {
+                            Some(v) => {
+                                regs[*d] = v as u64;
+                                true
+                            }
+                            None => false,
+                        },
+                        SendStep::Not(d, v) => {
+                            regs[*d] = u64::from(regs[*v] == 0);
+                            true
+                        }
+                        SendStep::BitNot(d, v) => {
+                            regs[*d] = !regs[*v];
+                            true
+                        }
+                        SendStep::TestSome(d, s) => {
+                            regs[*d] = u64::from(refs[*s].is_some());
+                            true
+                        }
+                        SendStep::TestNone(d, s) => {
+                            regs[*d] = u64::from(refs[*s].is_none());
+                            true
+                        }
+                        SendStep::ExtractSome(d, s) => match refs[*s] {
+                            Some(r) => {
+                                refs[*d] = Some(r);
+                                true
+                            }
+                            None => false,
+                        },
+                        SendStep::Phi(d, sources) => match sources.iter().find(|(blk, _)| *blk == prev) {
+                            Some((_, src)) => {
+                                regs[*d] = regs[*src];
+                                true
+                            }
+                            None => false,
+                        },
+                        SendStep::PhiRef(d, sources) => match sources.iter().find(|(blk, _)| *blk == prev) {
+                            Some((_, src)) => {
+                                refs[*d] = refs[*src];
+                                true
+                            }
+                            None => false,
+                        },
+                        SendStep::DirectSend { callee, target, arg_regs, arg_meta, arg_len } => {
+                            if let Some((domain, slot)) = refs[*target] {
+                                let mut values = [0u64; 4];
+                                let n = usize::from(*arg_len);
+                                for k in 0..n {
+                                    values[k] = regs[arg_regs[k]];
+                                }
+                                let scalars = owned_async::InlineScalars {
+                                    meta: *arg_meta,
+                                    values,
+                                };
+                                match send_host.send_inline_scalars(callee, domain, slot, scalars, options) {
+                                    Ok(true) => true,
+                                    Ok(false) => send_host
+                                        .send_inline(callee, domain, slot, scalars.into_direct_args(), options)
+                                        .is_ok(),
+                                    Err(_) => false,
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if !ok {
+                        if processed == 0 {
+                            return Err(cur_arg);
+                        }
+                        leftover = Some(cur_arg);
+                        break 'batch;
+                    }
+                }
+                if fuel > rem_budget {
+                    if processed == 0 {
+                        return Err(cur_arg);
+                    }
+                    leftover = Some(cur_arg);
+                    break 'batch;
+                }
+                match &b.exit {
+                    SendExit::Jump(t) => {
+                        prev = block;
+                        block = *t;
+                    }
+                    SendExit::Branch { cond, yes, no } => {
+                        prev = block;
+                        block = if regs[*cond] != 0 { *yes } else { *no };
+                    }
+                    SendExit::Trap => {
+                        if processed == 0 {
+                            return Err(cur_arg);
+                        }
+                        leftover = Some(cur_arg);
+                        break 'batch;
+                    }
+                    SendExit::Return(out_scalars) => break out_scalars,
+                }
+            };
+
+            for &(field_idx, _kind, out_reg) in out_scalars.iter() {
+                let new_bits = regs[out_reg];
+                if state_vals[field_idx] != new_bits {
+                    state_vals[field_idx] = new_bits;
+                    any_modified = true;
+                }
+            }
+            processed += 1;
+            total_fuel = total_fuel.saturating_add(fuel);
+            if processed >= max_batch || total_fuel.saturating_add(self.min_fuel) > u64::from(budget) {
+                break;
+            }
+            let Some(nxt) = next_u64() else {
+                break;
+            };
+            cur_arg = nxt;
+        }
+
+        if any_modified {
+            for (i, slot) in self.state_slots.iter().enumerate() {
+                if let SendStateSlot::Scalar(kind, _) = *slot {
+                    let bits = state_vals[i];
+                    if kind.bits(&hot.values[i]) != Some(bits) {
+                        hot.values[i] = kind.value(bits);
+                    }
+                }
+            }
+            hot.state_modified = true;
+        }
+        hot.dirty = true;
+        Ok((
+            processed,
+            crate::eval::Stats {
+                fuel_used: total_fuel,
+                max_depth: 1,
+                backend: "actor-send-leaf",
+                ..Default::default()
+            },
+            leftover,
+        ))
     }
 
     #[inline]

@@ -3,6 +3,16 @@
 use celc_parser::{Program,Item,Function,Parameter,Type,Statement,Expr};
 use crate::{Error,Result};
 pub use celc_parser::runtime_primitives::*;
+pub const UDP_SEND:&str="std::udp::send";
+pub const UDP_RECV:&str="std::udp::recv";
+pub const WS_SEND:&str="std::ws::send";
+pub const WS_RECV:&str="std::ws::recv";
+pub const HTTP2_REQUEST:&str="std::http2::request";
+pub const HTTP2_ACCEPT_REQUEST:&str="std::http2::accept_request";
+pub const HTTP2_RESPOND:&str="std::http2::respond";
+pub const HTTP3_REQUEST:&str="std::http3::request";
+pub const HTTP3_ACCEPT_REQUEST:&str="std::http3::accept_request";
+pub const HTTP3_RESPOND:&str="std::http3::respond";
 fn ty(name:&str)->Type{
  signature_type(name,"Term")
 }

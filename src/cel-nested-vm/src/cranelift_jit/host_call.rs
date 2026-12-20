@@ -398,6 +398,14 @@ enum Target {
     DirectTcpClose,
     DirectTcpSetNodelay,
     DirectTcpConnect,
+    DirectDnsResolve,
+    DirectStoreGet,
+    DirectStoreRead,
+    DirectUdpSend,
+    DirectUdpRecv,
+    DirectWsSend,
+    DirectWsRecv,
+    DirectProtocol { callee: &'static str },
 }
 
 pub(super) struct Call {
@@ -420,8 +428,27 @@ pub(super) fn scan_call_pools(
 ) {
     match &call.target {
         Target::NativeFramePush(_) | Target::NativeFramePop | Target::FlatConstTable(_) => {}
-        Target::DirectTcpRead { .. } | Target::DirectTcpWrite => {
+        Target::DirectTcpRead { .. }
+        | Target::DirectTcpWrite
+        | Target::DirectStoreGet
+        | Target::DirectStoreRead
+        | Target::DirectUdpSend
+        | Target::DirectUdpRecv
+        | Target::DirectWsSend => {
             *bin = true;
+        }
+        Target::DirectWsRecv => {
+            *bin = true;
+            *vec = true;
+        }
+        Target::DirectProtocol { .. } => {
+            *bin = true;
+            *vec = true;
+            *map = true;
+            *heap = true;
+        }
+        Target::DirectDnsResolve => {
+            *vec = true;
         }
         Target::DirectTcpClose | Target::DirectTcpSetNodelay | Target::DirectTcpConnect => {}
         Target::ConstTable(_) | Target::DirectSend { .. } | Target::TablePoint { .. } => {
@@ -462,6 +489,19 @@ pub(super) fn recognizes(name: &str) -> bool {
                     | celc_async_mir::builtins::TCP_CLOSE
                     | celc_async_mir::builtins::TCP_SET_NODELAY
                     | celc_async_mir::builtins::TCP_CONNECT
+                    | celc_async_mir::builtins::DNS_RESOLVE
+                    | celc_async_mir::builtins::STORE_GET
+                    | celc_async_mir::builtins::STORE_READ
+                    | celc_async_mir::builtins::UDP_SEND
+                    | celc_async_mir::builtins::UDP_RECV
+                    | celc_async_mir::builtins::WS_SEND
+                    | celc_async_mir::builtins::WS_RECV
+                    | celc_async_mir::builtins::HTTP2_REQUEST
+                    | celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST
+                    | celc_async_mir::builtins::HTTP2_RESPOND
+                    | celc_async_mir::builtins::HTTP3_REQUEST
+                    | celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST
+                    | celc_async_mir::builtins::HTTP3_RESPOND
             )
         )
         || celc_mir::const_table::is_const_table(name)
@@ -477,7 +517,11 @@ fn shape_contains_binary(shape: &ValueShape) -> bool {
         | ValueShape::Slice(inner)
         | ValueShape::Option(inner) => shape_contains_binary(inner),
         ValueShape::Result(ok, err) => shape_contains_binary(ok) || shape_contains_binary(err),
-        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, s)| shape_contains_binary(s)),
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || name.starts_with("__cel_heap_")
+                || fields.iter().any(|(_, s)| shape_contains_binary(s))
+        }
         ValueShape::Enum { variants, .. } => variants
             .iter()
             .any(|(_, s)| s.as_ref().is_some_and(shape_contains_binary)),
@@ -596,6 +640,32 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
         Target::DirectTcpSetNodelay
     } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::TCP_CONNECT) {
         Target::DirectTcpConnect
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::DNS_RESOLVE) {
+        Target::DirectDnsResolve
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::STORE_GET) {
+        Target::DirectStoreGet
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::STORE_READ) {
+        Target::DirectStoreRead
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::UDP_SEND) {
+        Target::DirectUdpSend
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::UDP_RECV) {
+        Target::DirectUdpRecv
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::WS_SEND) {
+        Target::DirectWsSend
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::WS_RECV) {
+        Target::DirectWsRecv
+    } else if let Some(callee) = celc_async_mir::owned::inline_packet4_callee(name).filter(|c| {
+        matches!(
+            *c,
+            celc_async_mir::builtins::HTTP2_REQUEST
+                | celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST
+                | celc_async_mir::builtins::HTTP2_RESPOND
+                | celc_async_mir::builtins::HTTP3_REQUEST
+                | celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST
+                | celc_async_mir::builtins::HTTP3_RESPOND
+        )
+    }) {
+        Target::DirectProtocol { callee }
     } else if celc_async_mir::owned::is_direct_send(name) {
         let inline_scalars = compute_inline_scalars(&arguments);
         let flat_desc = if inline_scalars.is_none() {
@@ -1033,7 +1103,15 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         | Target::DirectTcpWrite
         | Target::DirectTcpClose
         | Target::DirectTcpSetNodelay
-        | Target::DirectTcpConnect => {
+        | Target::DirectTcpConnect
+        | Target::DirectDnsResolve
+        | Target::DirectStoreGet
+        | Target::DirectStoreRead
+        | Target::DirectUdpSend
+        | Target::DirectUdpRecv
+        | Target::DirectWsSend
+        | Target::DirectWsRecv
+        | Target::DirectProtocol { .. } => {
             unreachable!("handled in invoke fast path")
         }
         Target::Pattern(op) => {
@@ -2963,6 +3041,691 @@ fn fast_direct_tcp_connect(ctx: &mut JitContext<'_>) -> u8 {
     }
 }
 
+fn finish_result_opt_shared_bytes(
+    ctx: &mut JitContext<'_>,
+    res: Result<Option<celc_mir::sum_layout::SharedBytes>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            0
+        }
+        Ok(Some(bytes)) => {
+            let cap = bytes.capacity();
+            if !super::map::check_mem(ctx, cap) {
+                return FAULT_MEMORY as u8;
+            }
+            let view = super::binary::CowBinary::from_owned_shared(bytes);
+            let Some(handle) = super::binary::push_view(ctx, view) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = handle;
+            0
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.texts.push(msg);
+            0
+        }
+    }
+}
+
+fn finish_store_opt_bytes_reply(
+    ctx: &mut JitContext<'_>,
+    reply: super::fiber::FiberIoReply,
+) -> u8 {
+    match reply {
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+            super::Value::None => finish_result_opt_shared_bytes(ctx, Ok(None)),
+            super::Value::Some(b) => match crate::unbox_value(b) {
+                super::Value::Bytes(bytes) => finish_result_opt_shared_bytes(ctx, Ok(Some(bytes))),
+                _ => FAULT_INVALID_VALUE as u8,
+            },
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+            super::Value::Text(msg) => finish_result_opt_shared_bytes(ctx, Err(msg)),
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        _ => FAULT_INVALID_VALUE as u8,
+    }
+}
+
+fn finish_result_vec_strings(
+    ctx: &mut JitContext<'_>,
+    res: Result<Vec<String>, String>,
+) -> u8 {
+    match res {
+        Ok(items) => {
+            let count = items.len();
+            let Some(mut data) = super::vec::try_alloc_words(ctx, count) else {
+                return FAULT_MEMORY as u8;
+            };
+            for s in items {
+                if !super::map::check_mem(ctx, s.capacity()) {
+                    return FAULT_MEMORY as u8;
+                }
+                let th = ctx.texts.len() as u64;
+                ctx.texts.push(s);
+                data.push(th);
+            }
+            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+            let vh = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: super::TEXT_SINGLE_PLAN_ID,
+                    max_len,
+                    capacity: count,
+                    data: super::vec::VecStorage::Owned(data),
+                },
+            );
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = vh;
+            0
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.texts.push(msg);
+            0
+        }
+    }
+}
+
+fn finish_dns_resolve_reply(
+    ctx: &mut JitContext<'_>,
+    reply: super::fiber::FiberIoReply,
+) -> u8 {
+    match reply {
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+            super::Value::Vector { elements, .. } => {
+                let mut out = Vec::with_capacity(elements.len());
+                for elem in elements.iter() {
+                    let super::Value::Text(s) = elem else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    out.push(s.clone());
+                }
+                finish_result_vec_strings(ctx, Ok(out))
+            }
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+            super::Value::Text(msg) => finish_result_vec_strings(ctx, Err(msg)),
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        _ => FAULT_INVALID_VALUE as u8,
+    }
+}
+
+fn fast_direct_dns_resolve(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct dns host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let host_handle = ctx.arg_slots[0];
+    let port = ctx.arg_slots[1];
+    ctx.slice_fuel -= 1;
+    let Some(host_str) = super::text::resolve_str(ctx, host_handle) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    if let Some(outcome) = host.dns_resolve_inline(host_str, port) {
+        return match outcome {
+            Ok(addr) => finish_result_vec_strings(ctx, Ok(vec![addr])),
+            Err(fault) => map_direct_io_fault(ctx, fault),
+        };
+    }
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let host_owned = super::text::resolve_str(ctx, host_handle).unwrap_or("").to_owned();
+    let result_shape = Arc::new(ValueShape::Result(
+        Box::new(ValueShape::Vector(Box::new(ValueShape::HeapText))),
+        Box::new(ValueShape::HeapText),
+    ));
+    match super::fiber::suspend_for_io(
+        ctx,
+        super::fiber::FiberYieldKind::FallbackAwait {
+            ticket,
+            callee: celc_async_mir::builtins::DNS_RESOLVE,
+            args: vec![super::Value::Text(host_owned), super::Value::U64(port)],
+            result_shape,
+            partial_write: None,
+        },
+    ) {
+        Ok(reply) => finish_dns_resolve_reply(ctx, reply),
+        Err(code) => code,
+    }
+}
+
+fn fast_direct_store_get(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct store host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let handle = ctx.arg_slots[0];
+    let key_handle = ctx.arg_slots[1] as usize;
+    ctx.slice_fuel -= 1;
+    let Some(bin) = ctx.binaries.get(key_handle) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    if let Some(outcome) = host.store_get_inline(handle, bin.as_slice()) {
+        return match outcome {
+            Ok(res) => finish_result_opt_shared_bytes(ctx, res),
+            Err(fault) => map_direct_io_fault(ctx, fault),
+        };
+    }
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let shared_key = ctx.binaries[key_handle].to_shared_bytes();
+    let result_shape = Arc::new(ValueShape::Result(
+        Box::new(ValueShape::Option(Box::new(ValueShape::Binary))),
+        Box::new(ValueShape::HeapText),
+    ));
+    match super::fiber::suspend_for_io(
+        ctx,
+        super::fiber::FiberYieldKind::FallbackAwait {
+            ticket,
+            callee: celc_async_mir::builtins::STORE_GET,
+            args: vec![super::Value::U64(handle), super::Value::Bytes(shared_key)],
+            result_shape,
+            partial_write: None,
+        },
+    ) {
+        Ok(reply) => finish_store_opt_bytes_reply(ctx, reply),
+        Err(code) => code,
+    }
+}
+
+fn fast_direct_store_read(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct store host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let handle = ctx.arg_slots[0];
+    let seq = ctx.arg_slots[1];
+    ctx.slice_fuel -= 1;
+    if let Some(outcome) = host.store_read_inline(handle, seq) {
+        return match outcome {
+            Ok(res) => finish_result_opt_shared_bytes(ctx, res),
+            Err(fault) => map_direct_io_fault(ctx, fault),
+        };
+    }
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let result_shape = Arc::new(ValueShape::Result(
+        Box::new(ValueShape::Option(Box::new(ValueShape::Binary))),
+        Box::new(ValueShape::HeapText),
+    ));
+    match super::fiber::suspend_for_io(
+        ctx,
+        super::fiber::FiberYieldKind::FallbackAwait {
+            ticket,
+            callee: celc_async_mir::builtins::STORE_READ,
+            args: vec![super::Value::U64(handle), super::Value::U64(seq)],
+            result_shape,
+            partial_write: None,
+        },
+    ) {
+        Ok(reply) => finish_store_opt_bytes_reply(ctx, reply),
+        Err(code) => code,
+    }
+}
+
+fn finish_result_udp_recv(
+    ctx: &mut JitContext<'_>,
+    res: Result<(String, u64, celc_mir::sum_layout::SharedBytes), String>,
+) -> u8 {
+    match res {
+        Ok((from_ip, from_port, bytes)) => {
+            let cap = bytes.capacity();
+            if !super::map::check_mem(ctx, from_ip.capacity().saturating_add(cap)) {
+                return FAULT_MEMORY as u8;
+            }
+            let view = super::binary::CowBinary::from_owned_shared(bytes);
+            let Some(bin_handle) = super::binary::push_view(ctx, view) else {
+                return FAULT_MEMORY as u8;
+            };
+            let ip_handle = ctx.texts.len() as u64;
+            ctx.texts.push(from_ip);
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = ip_handle;
+            ctx.ret_slots[2] = from_port;
+            ctx.ret_slots[3] = bin_handle;
+            0
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.texts.push(msg);
+            0
+        }
+    }
+}
+
+fn finish_udp_recv_reply(
+    ctx: &mut JitContext<'_>,
+    reply: super::fiber::FiberIoReply,
+) -> u8 {
+    match reply {
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+            super::Value::Record(mut fields) if fields.len() == 3 => {
+                let bytes = match fields.pop() {
+                    Some(super::Value::Bytes(b)) => b,
+                    _ => return FAULT_INVALID_VALUE as u8,
+                };
+                let port = match fields.pop() {
+                    Some(super::Value::U64(p)) => p,
+                    _ => return FAULT_INVALID_VALUE as u8,
+                };
+                let ip = match fields.pop() {
+                    Some(super::Value::Text(s)) => s,
+                    _ => return FAULT_INVALID_VALUE as u8,
+                };
+                finish_result_udp_recv(ctx, Ok((ip, port, bytes)))
+            }
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+            super::Value::Text(msg) => finish_result_udp_recv(ctx, Err(msg)),
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        _ => FAULT_INVALID_VALUE as u8,
+    }
+}
+
+fn fast_direct_udp_send(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct udp host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let handle = ctx.arg_slots[0];
+    let ip_handle = ctx.arg_slots[1];
+    let port = ctx.arg_slots[2];
+    let bin_handle = ctx.arg_slots[3] as usize;
+    ctx.slice_fuel -= 1;
+    let Some(ip_str) = super::text::resolve_str(ctx, ip_handle) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    let Some(bin) = ctx.binaries.get(bin_handle) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    match host.udp_send_inline(handle, ip_str, port, bin.as_slice()) {
+        Ok(crate::owned_async::UdpSendInlineOutcome::Immediate(written)) => {
+            finish_result_u64(ctx, Ok(written))
+        }
+        Ok(crate::owned_async::UdpSendInlineOutcome::Err(msg)) => {
+            finish_result_u64(ctx, Err(msg))
+        }
+        Ok(crate::owned_async::UdpSendInlineOutcome::Fallback) => {
+            let Some(ticket) = next_io_ticket(ctx) else {
+                ctx.codec_error = Some("await ticket exhausted".into());
+                return FAULT_HOST_CALL as u8;
+            };
+            let ip_owned = super::text::resolve_str(ctx, ip_handle).unwrap_or("").to_owned();
+            let shared_bytes = ctx.binaries[bin_handle].to_shared_bytes();
+            let result_shape = Arc::new(ValueShape::Result(
+                Box::new(ValueShape::U64),
+                Box::new(ValueShape::HeapText),
+            ));
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::FallbackAwait {
+                    ticket,
+                    callee: celc_async_mir::builtins::UDP_SEND,
+                    args: vec![
+                        super::Value::U64(handle),
+                        super::Value::Text(ip_owned),
+                        super::Value::U64(port),
+                        super::Value::Bytes(shared_bytes),
+                    ],
+                    result_shape,
+                    partial_write: None,
+                },
+            ) {
+                Ok(reply) => finish_tcp_write_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
+    }
+}
+
+fn fast_direct_udp_recv(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct udp host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let handle = ctx.arg_slots[0];
+    let requested = ctx.arg_slots[1];
+    ctx.slice_fuel -= 1;
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let deadline = ctx.has_deadline.then_some(ctx.deadline);
+    match host.udp_recv_or_arm_inline(handle, requested, ticket, deadline) {
+        Ok(crate::owned_async::UdpRecvInlineOutcome::Immediate { from_ip, from_port, bytes }) => {
+            finish_result_udp_recv(ctx, Ok((from_ip, from_port, bytes)))
+        }
+        Ok(crate::owned_async::UdpRecvInlineOutcome::Err(msg)) => {
+            finish_result_udp_recv(ctx, Err(msg))
+        }
+        Ok(crate::owned_async::UdpRecvInlineOutcome::Armed) => {
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitDirectTcp { ticket, is_read: true },
+            ) {
+                Ok(reply) => finish_udp_recv_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback) => {
+            let result_shape = Arc::new(ValueShape::Result(
+                Box::new(ValueShape::tuple([
+                    ValueShape::HeapText,
+                    ValueShape::U64,
+                    ValueShape::Binary,
+                ])),
+                Box::new(ValueShape::HeapText),
+            ));
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::FallbackAwait {
+                    ticket,
+                    callee: celc_async_mir::builtins::UDP_RECV,
+                    args: vec![super::Value::U64(handle), super::Value::U64(requested)],
+                    result_shape,
+                    partial_write: None,
+                },
+            ) {
+                Ok(reply) => finish_udp_recv_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
+    }
+}
+
+fn finish_result_vec_binaries(
+    ctx: &mut JitContext<'_>,
+    res: Result<Vec<celc_mir::sum_layout::SharedBytes>, String>,
+) -> u8 {
+    match res {
+        Ok(items) => {
+            let count = items.len();
+            let Some(mut data) = super::vec::try_alloc_words(ctx, count) else {
+                return FAULT_MEMORY as u8;
+            };
+            for bytes in items {
+                let cap = bytes.capacity();
+                if !super::map::check_mem(ctx, cap) {
+                    return FAULT_MEMORY as u8;
+                }
+                let view = super::binary::CowBinary::from_owned_shared(bytes);
+                let Some(bh) = super::binary::push_view(ctx, view) else {
+                    return FAULT_MEMORY as u8;
+                };
+                data.push(bh);
+            }
+            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+            let vh = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
+                    max_len,
+                    capacity: count,
+                    data: super::vec::VecStorage::Owned(data),
+                },
+            );
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = vh;
+            0
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.texts.push(msg);
+            0
+        }
+    }
+}
+
+fn finish_ws_recv_reply(
+    ctx: &mut JitContext<'_>,
+    reply: super::fiber::FiberIoReply,
+) -> u8 {
+    match reply {
+        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+            super::Value::Vector { elements, .. } => {
+                let mut out = Vec::with_capacity(elements.len());
+                for elem in elements.iter() {
+                    let super::Value::Bytes(b) = elem else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    out.push(b.clone());
+                }
+                finish_result_vec_binaries(ctx, Ok(out))
+            }
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+            super::Value::Text(msg) => finish_result_vec_binaries(ctx, Err(msg)),
+            _ => FAULT_INVALID_VALUE as u8,
+        },
+        _ => FAULT_INVALID_VALUE as u8,
+    }
+}
+
+fn fast_direct_ws_send(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct ws host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let handle = ctx.arg_slots[0];
+    let opcode = ctx.arg_slots[1];
+    let bin_handle = ctx.arg_slots[2] as usize;
+    ctx.slice_fuel -= 1;
+    let Some(bin) = ctx.binaries.get(bin_handle) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    let shared_body = bin.to_shared_bytes();
+    match host.ws_send_inline(handle, opcode, &shared_body) {
+        Ok(crate::owned_async::WsSendInlineOutcome::Immediate(ok)) => {
+            finish_result_bool(ctx, Ok(ok))
+        }
+        Ok(crate::owned_async::WsSendInlineOutcome::Err(msg)) => {
+            finish_result_bool(ctx, Err(msg))
+        }
+        Ok(crate::owned_async::WsSendInlineOutcome::Fallback) => {
+            let Some(ticket) = next_io_ticket(ctx) else {
+                ctx.codec_error = Some("await ticket exhausted".into());
+                return FAULT_HOST_CALL as u8;
+            };
+            let result_shape = Arc::new(ValueShape::Result(
+                Box::new(ValueShape::Bool),
+                Box::new(ValueShape::HeapText),
+            ));
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::FallbackAwait {
+                    ticket,
+                    callee: celc_async_mir::builtins::WS_SEND,
+                    args: vec![
+                        super::Value::U64(handle),
+                        super::Value::U64(opcode),
+                        super::Value::Bytes(shared_body),
+                    ],
+                    result_shape,
+                    partial_write: None,
+                },
+            ) {
+                Ok(reply) => finish_tcp_bool_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
+    }
+}
+
+fn fast_direct_ws_recv(ctx: &mut JitContext<'_>) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct ws host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let handle = ctx.arg_slots[0];
+    ctx.slice_fuel -= 1;
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let deadline = ctx.has_deadline.then_some(ctx.deadline);
+    match host.ws_recv_or_arm_inline(handle, ticket, deadline) {
+        Ok(crate::owned_async::WsRecvInlineOutcome::Immediate { opcode, body }) => {
+            finish_result_vec_binaries(ctx, Ok(vec![vec![opcode].into(), body.into()]))
+        }
+        Ok(crate::owned_async::WsRecvInlineOutcome::Err(msg)) => {
+            finish_result_vec_binaries(ctx, Err(msg))
+        }
+        Ok(crate::owned_async::WsRecvInlineOutcome::Armed) => {
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitDirectTcp { ticket, is_read: true },
+            ) {
+                Ok(reply) => finish_ws_recv_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Ok(crate::owned_async::WsRecvInlineOutcome::Fallback) => {
+            let result_shape = Arc::new(ValueShape::Result(
+                Box::new(ValueShape::Vector(Box::new(ValueShape::Binary))),
+                Box::new(ValueShape::HeapText),
+            ));
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::FallbackAwait {
+                    ticket,
+                    callee: celc_async_mir::builtins::WS_RECV,
+                    args: vec![super::Value::U64(handle)],
+                    result_shape,
+                    partial_write: None,
+                },
+            ) {
+                Ok(reply) => finish_ws_recv_reply(ctx, reply),
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
+    }
+}
+
+fn finish_generic_value_reply(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    val: super::Value,
+) -> u8 {
+    let mut encoded = Vec::new();
+    if super::encode_entry_value(ctx, shape, &val, &mut encoded).is_none() {
+        return if ctx.fault != super::FAULT_NONE {
+            ctx.fault as u8
+        } else {
+            FAULT_INVALID_VALUE as u8
+        };
+    }
+    if encoded.len() > ctx.ret_slots.len() {
+        return FAULT_INVALID_VALUE as u8;
+    }
+    ctx.ret_slots[..encoded.len()].copy_from_slice(&encoded);
+    0
+}
+
+fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static str) -> u8 {
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct protocol host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let Some(result_shape_ref) = call.result.as_ref() else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    ctx.slice_fuel -= 1;
+    let mut args = Vec::with_capacity(call.arguments.len());
+    for (shape, range) in &call.arguments {
+        let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        args.push(value);
+    }
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    let deadline = ctx.has_deadline.then_some(ctx.deadline);
+    match host.protocol_inline_or_park(callee, &args, Some(result_shape_ref), ticket, deadline) {
+        Ok(crate::owned_async::ProtocolDirectOutcome::Ready(val)) => {
+            finish_generic_value_reply(ctx, result_shape_ref, val)
+        }
+        Ok(crate::owned_async::ProtocolDirectOutcome::Parked) => {
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitDirectTcp { ticket, is_read: true },
+            ) {
+                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                    finish_generic_value_reply(ctx, result_shape_ref, val)
+                }
+                Ok(_) => FAULT_INVALID_VALUE as u8,
+                Err(code) => code,
+            }
+        }
+        Ok(crate::owned_async::ProtocolDirectOutcome::Fallback) => {
+            let result_shape = Arc::new(result_shape_ref.clone());
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::FallbackAwait {
+                    ticket,
+                    callee,
+                    args,
+                    result_shape,
+                    partial_write: None,
+                },
+            ) {
+                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                    finish_generic_value_reply(ctx, result_shape_ref, val)
+                }
+                Ok(_) => FAULT_INVALID_VALUE as u8,
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
+    }
+}
+
 fn fast_direct_tcp_write(ctx: &mut JitContext<'_>) -> u8 {
     let Some(host) = ctx.table_point_host else {
         ctx.codec_error = Some("direct tcp host not attached".into());
@@ -3061,6 +3824,30 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         }
         if matches!(call.target, Target::DirectTcpConnect) {
             return fast_direct_tcp_connect(ctx);
+        }
+        if matches!(call.target, Target::DirectDnsResolve) {
+            return fast_direct_dns_resolve(ctx);
+        }
+        if matches!(call.target, Target::DirectStoreGet) {
+            return fast_direct_store_get(ctx);
+        }
+        if matches!(call.target, Target::DirectStoreRead) {
+            return fast_direct_store_read(ctx);
+        }
+        if matches!(call.target, Target::DirectUdpSend) {
+            return fast_direct_udp_send(ctx);
+        }
+        if matches!(call.target, Target::DirectUdpRecv) {
+            return fast_direct_udp_recv(ctx);
+        }
+        if matches!(call.target, Target::DirectWsSend) {
+            return fast_direct_ws_send(ctx);
+        }
+        if matches!(call.target, Target::DirectWsRecv) {
+            return fast_direct_ws_recv(ctx);
+        }
+        if let Target::DirectProtocol { callee } = call.target {
+            return fast_direct_protocol(ctx, call, callee);
         }
         if let Target::TablePoint { fast, .. } = call.target {
             if let Some(status) = try_fast_table_point(ctx, fast) {

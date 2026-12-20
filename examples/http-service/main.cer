@@ -212,7 +212,7 @@ run(): Result<u64,String> ->
     host=std::config::string(clone(config),"server.host","127.0.0.1"),
     port=std::config::string(clone(config),"server.port","4050"),
     address=str_concat(str_concat(host,":"),port),
-    workers=setting(clone(config),"service.workers","2",8)?,
+    workers=setting(clone(config),"service.workers","2",256)?,
     request_ms=setting(clone(config),"service.request_ms","5000",60000)?,
     write_ms=setting(clone(config),"service.write_ms","1000",5000)?,
     secure=std::config::boolean(clone(config),"server.tls",false)?,

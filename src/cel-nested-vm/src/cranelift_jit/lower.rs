@@ -117,6 +117,9 @@ pub(super) struct RuntimeHelperIds {
     binary_mark: Option<FuncId>,
     vec_map_mark: Option<FuncId>,
     binary_rewind: Option<FuncId>,
+    text_mark: Option<FuncId>,
+    text_rewind: Option<FuncId>,
+    loop_arena_rewind: Option<FuncId>,
     host_heap: Option<FuncId>,
     host_call: Option<FuncId>,
     pdict_get_bytes: Option<FuncId>,
@@ -233,6 +236,9 @@ impl RuntimeHelperIds {
             binary_mark: None,
             vec_map_mark: None,
             binary_rewind: None,
+            text_mark: None,
+            text_rewind: None,
+            loop_arena_rewind: None,
             host_heap: None,
             host_call: None,
             pdict_get_bytes: None,
@@ -576,6 +582,18 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.binary_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_rewind", &[ptr_ty, types::I64, types::I64, types::I64], &[]))
     }
+    fn id_text_mark(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_mark.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_mark", &[ptr_ty], &[types::I64]))
+    }
+    fn id_text_rewind(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.text_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_text_rewind", &[ptr_ty, types::I64], &[]))
+    }
+    fn id_loop_arena_rewind(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.loop_arena_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_loop_arena_rewind", &[ptr_ty, types::I64, types::I64, types::I64], &[]))
+    }
     fn id_host_heap(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.host_heap.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_host_heap", &[ptr_ty, types::I32], &[types::I8]))
@@ -788,6 +806,9 @@ pub(super) struct RuntimeHelperRefs<'a> {
     binary_mark: Option<FuncRef>,
     vec_map_mark: Option<FuncRef>,
     binary_rewind: Option<FuncRef>,
+    text_mark: Option<FuncRef>,
+    text_rewind: Option<FuncRef>,
+    loop_arena_rewind: Option<FuncRef>,
     host_heap: Option<FuncRef>,
     host_call: Option<FuncRef>,
     pdict_get_bytes: Option<FuncRef>,
@@ -904,6 +925,9 @@ impl<'a> RuntimeHelperRefs<'a> {
             binary_mark: None,
             vec_map_mark: None,
             binary_rewind: None,
+            text_mark: None,
+            text_rewind: None,
+            loop_arena_rewind: None,
             host_heap: None,
             host_call: None,
             pdict_get_bytes: None,
@@ -1771,6 +1795,39 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_binary_rewind(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.binary_rewind(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_mark(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_mark { return r; }
+        let id = self.ids.id_text_mark(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_mark = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_mark(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_mark(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn text_rewind(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.text_rewind { return r; }
+        let id = self.ids.id_text_rewind(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.text_rewind = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_text_rewind(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.text_rewind(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn loop_arena_rewind(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.loop_arena_rewind { return r; }
+        let id = self.ids.id_loop_arena_rewind(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.loop_arena_rewind = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_loop_arena_rewind(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.loop_arena_rewind(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn host_heap(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -4921,6 +4978,7 @@ fn can_rewind_binaries(
     func: &Function,
     functions: &HashMap<&str, &Function>,
     bridged_callees: &std::collections::HashSet<&str>,
+    entry_slice_plan: &BinarySlicePlan,
 ) -> bool {
     if !func.captures.is_empty()
         || func.signature.result.as_ref().is_some_and(shape_forbids_binary_rewind)
@@ -4935,7 +4993,9 @@ fn can_rewind_binaries(
         if !visited.insert(f.name.as_str()) {
             continue;
         }
-        for block in &f.blocks {
+        let is_entry = std::ptr::eq(f, func);
+        let mut callee_slice_plan: Option<BinarySlicePlan> = None;
+        for (b_idx, block) in f.blocks.iter().enumerate() {
             match &block.exit {
                 Some(
                     Exit::Return(_)
@@ -4946,7 +5006,7 @@ fn can_rewind_binaries(
                 ) => {}
                 _ => return false,
             }
-            for op in &block.operations {
+            for (op_idx, op) in block.operations.iter().enumerate() {
                 match op {
                     Op::BinaryNew { .. }
                     | Op::BinaryPush { .. }
@@ -4962,7 +5022,18 @@ fn can_rewind_binaries(
                         allocates_binaries = true;
                     }
                     Op::Slice { source, .. } if f.kinds[source.0] == ValueShape::Binary => {
-                        allocates_binaries = true;
+                        let is_ephemeral = if is_entry {
+                            entry_slice_plan.ephemeral.contains(&(b_idx, op_idx))
+                        } else {
+                            let plan = callee_slice_plan.get_or_insert_with(|| {
+                                let elided = find_elided_clones(f, functions);
+                                analyze_binary_slices(f, &elided)
+                            });
+                            plan.ephemeral.contains(&(b_idx, op_idx))
+                        };
+                        if !is_ephemeral {
+                            allocates_binaries = true;
+                        }
                     }
                     Op::Call { name, .. } | Op::CallUnit { name, .. } => {
                         if bridged_callees.contains(name.as_str()) {
@@ -4985,6 +5056,109 @@ fn can_rewind_binaries(
         }
     }
     allocates_binaries
+}
+
+fn shape_forbids_text_rewind(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::U64
+        | ValueShape::I64
+        | ValueShape::Bool
+        | ValueShape::Float(_)
+        | ValueShape::Narrow(_)
+        | ValueShape::Atom
+        | ValueShape::Binary
+        | ValueShape::Wide(_) => false,
+        ValueShape::Option(e) => shape_forbids_text_rewind(e),
+        ValueShape::Result(ok, err) => {
+            shape_forbids_text_rewind(ok) || shape_forbids_text_rewind(err)
+        }
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || name.starts_with("__cel_heap_")
+                || fields.iter().any(|(_, f)| shape_forbids_text_rewind(f))
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, v)| v.as_ref().is_some_and(shape_forbids_text_rewind)),
+        _ => true,
+    }
+}
+
+fn can_rewind_texts(
+    func: &Function,
+    functions: &HashMap<&str, &Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
+) -> bool {
+    if !func.captures.is_empty()
+        || func.signature.result.as_ref().is_some_and(shape_forbids_text_rewind)
+        || func.parameters.iter().any(|r| shape_forbids_text_rewind(&func.kinds[r.0]))
+    {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![func];
+    let mut allocates_texts = false;
+    while let Some(f) = stack.pop() {
+        if !visited.insert(f.name.as_str()) {
+            continue;
+        }
+        for block in &f.blocks {
+            match &block.exit {
+                Some(
+                    Exit::Return(_)
+                    | Exit::ReturnUnit
+                    | Exit::Jump(_)
+                    | Exit::Branch { .. }
+                    | Exit::Trap,
+                ) => {}
+                _ => return false,
+            }
+            for op in &block.operations {
+                match op {
+                    Op::TextConcat { .. }
+                    | Op::TextSplice { .. }
+                    | Op::TextTruncate { .. } => {
+                        allocates_texts = true;
+                    }
+                    Op::Slice { source, .. }
+                        if matches!(f.kinds[source.0], ValueShape::Text | ValueShape::HeapText) =>
+                    {
+                        allocates_texts = true;
+                    }
+                    Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                        if bridged_callees.contains(name.as_str()) {
+                            return false;
+                        }
+                        if super::host_call::recognizes(name) || super::codecs::operation(name).is_some() {
+                            allocates_texts = true;
+                        } else if print_builtin_kind(name).is_some()
+                            || classify_heap_intrinsic(name).is_some()
+                        {
+                        } else if let Some(&callee) = functions.get(name.as_str()) {
+                            stack.push(callee);
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    allocates_texts
+}
+
+fn is_pure_scalar_loop_shape(shape: &ValueShape) -> bool {
+    matches!(
+        shape,
+        ValueShape::U64
+            | ValueShape::I64
+            | ValueShape::Bool
+            | ValueShape::Float(_)
+            | ValueShape::Narrow(_)
+            | ValueShape::Atom
+            | ValueShape::Wide(_)
+    )
 }
 
 fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) -> bool {
@@ -7017,7 +7191,7 @@ pub(super) fn compile_function(
         builder.def_var(v_cons, saved_cons);
         (v, v_cons)
     });
-    let binary_rewind_var = can_rewind_binaries(func, functions, bridged_callees).then(|| {
+    let binary_rewind_var = can_rewind_binaries(func, functions, bridged_callees, &binary_slice_plan).then(|| {
         let v_bin = Variable::from_u32(next_inline_var);
         next_inline_var += 1;
         let v_vm = Variable::from_u32(next_inline_var);
@@ -7036,6 +7210,15 @@ pub(super) fn compile_function(
         let saved_heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
         builder.def_var(v_heap, saved_heap);
         (v_bin, v_vm, v_heap)
+    });
+    let text_rewind_var = can_rewind_texts(func, functions, bridged_callees).then(|| {
+        let v_text = Variable::from_u32(next_inline_var);
+        next_inline_var += 1;
+        builder.declare_var(v_text, types::I64);
+        let call_text = helpers.call_text_mark(&mut builder, &[ctx_ptr]);
+        let saved_text = builder.inst_results(call_text)[0];
+        builder.def_var(v_text, saved_text);
+        v_text
     });
     let has_binary_param = func.parameters.iter().any(|r| func.kinds[r.0] == ValueShape::Binary);
     let readonly_binaries = has_binary_param && func.blocks.iter().enumerate().all(|(bi, b)| {
@@ -9063,6 +9246,77 @@ pub(super) fn compile_function(
             t,
             SplitLoopInfo { outer_header, inner_header, unroll_check, unroll_plan, push_plan, scan_plan, loop_set, invariants },
         );
+    }
+    let func_has_outer_containers = func.kinds.iter().any(|s| {
+        matches!(s, ValueShape::Vector(_) | ValueShape::Map(_))
+            || matches!(s, ValueShape::Struct { name, .. } if name.starts_with("__cel_owned_") || name.starts_with("__cel_heap_"))
+    });
+    let func_allocates_bin_or_text = func.blocks.iter().any(|b| {
+        b.operations.iter().any(|op| match op {
+            Op::BinaryNew { .. }
+            | Op::BinaryPush { .. }
+            | Op::BinaryConcat { .. }
+            | Op::TextConcat { .. }
+            | Op::TextSplice { .. }
+            | Op::TextTruncate { .. } => true,
+            Op::Slice { source, .. } => matches!(
+                func.kinds[source.0],
+                ValueShape::Binary | ValueShape::Text | ValueShape::HeapText
+            ),
+            Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                super::host_call::recognizes(name) || super::codecs::operation(name).is_some()
+            }
+            _ => false,
+        })
+    });
+    let mut loop_arena_headers: HashMap<usize, (usize, Variable, Variable, Variable)> = HashMap::new();
+    let mut loop_arena_preheaders: HashMap<usize, Vec<(Variable, Variable, Variable)>> = HashMap::new();
+    if !func_has_outer_containers && func_allocates_bin_or_text {
+        let mut fwd_preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+        let mut has_back_edge: Vec<bool> = vec![false; func.blocks.len()];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            if rpo_pos[bi] == usize::MAX { continue; }
+            let mut record_edge = |tgt: usize| {
+                if rpo_pos[tgt] == usize::MAX { return; }
+                if rpo_pos[bi] >= rpo_pos[tgt] {
+                    has_back_edge[tgt] = true;
+                } else {
+                    fwd_preds[tgt].push(bi);
+                }
+            };
+            match &blk.exit {
+                Some(Exit::Jump(t)) => record_edge(t.0),
+                Some(Exit::Branch { yes, no, .. }) => { record_edge(yes.0); record_edge(no.0); }
+                _ => {}
+            }
+        }
+        for h in 0..func.blocks.len() {
+            if !has_back_edge[h] || fwd_preds[h].len() != 1 {
+                continue;
+            }
+            let pre = fwd_preds[h][0];
+            if !matches!(func.blocks[pre].exit, Some(Exit::Jump(t)) if t.0 == h) {
+                continue;
+            }
+            let phis_safe = block_phis[h].iter().all(|(d, srcs)| {
+                is_pure_scalar_loop_shape(&func.kinds[d.0])
+                    || srcs.iter().all(|&(pred, src)| rpo_pos[pred.0] < rpo_pos[h] || src == *d)
+            });
+            if !phis_safe {
+                continue;
+            }
+            let v_bin = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            let v_text = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            let v_heap = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            builder.declare_var(v_bin, types::I64);
+            builder.declare_var(v_text, types::I64);
+            builder.declare_var(v_heap, types::I64);
+            loop_arena_headers.insert(h, (pre, v_bin, v_text, v_heap));
+            loop_arena_preheaders.entry(pre).or_default().push((v_bin, v_text, v_heap));
+        }
     }
     let mut saved_inv_regs: Option<(std::collections::HashSet<usize>, Vec<(Reg, Vec<ClifVal>, Vec<ClifVal>)>)> = None;
     for b_idx in rpo {
@@ -12354,6 +12608,26 @@ pub(super) fn compile_function(
                     }
                 }
                 let mut args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
+                if let Some(marks) = loop_arena_preheaders.get(&b_idx) {
+                    for &(v_bin, v_text, v_heap) in marks {
+                        let call_bin = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
+                        let saved_bin = builder.inst_results(call_bin)[0];
+                        builder.def_var(v_bin, saved_bin);
+                        let call_text = helpers.call_text_mark(&mut builder, &[ctx_ptr]);
+                        let saved_text = builder.inst_results(call_text)[0];
+                        builder.def_var(v_text, saved_text);
+                        let saved_heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
+                        builder.def_var(v_heap, saved_heap);
+                    }
+                }
+                if rpo_pos[b_idx] >= rpo_pos[target.0] {
+                    if let Some(&(_, v_bin, v_text, v_heap)) = loop_arena_headers.get(&target.0) {
+                        let saved_bin = builder.use_var(v_bin);
+                        let saved_text = builder.use_var(v_text);
+                        let saved_heap = builder.use_var(v_heap);
+                        helpers.call_loop_arena_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_text, saved_heap]);
+                    }
+                }
                 if let Some(info) = split_loops.get(&target.0) {
                     if rpo_pos[b_idx] >= rpo_pos[target.0] {
                         for &inv in &info.invariants {
@@ -12555,13 +12829,16 @@ pub(super) fn compile_function(
                         continue;
                     }
                     let is_split_loop = |b: usize| split_loops.contains_key(&b);
-                    if let Some((join, mut args, interior)) = super::branches::select_diamond(
+                    if let Some((join, mut args, interior, extra_cost)) = super::branches::select_diamond(
                         func, b_idx, *yes, *no, &predecessors, &needs_safepoint, &costs,
                         &block_phis, &copies, &threaded_targets, &is_split_loop, &safe_midpoint_ops, &mut const_ints,
                         &mut builder, cond, &mut regs, fault_block,
                     ) {
                         for b in interior {
                             selected[b] = true;
+                        }
+                        if let Some(cost_val) = extra_cost {
+                            helpers.safepoint.counter.subtract_val(&mut builder, cost_val);
                         }
                         if let Some(info) = split_loops.get(&join.0) {
                             if rpo_pos[b_idx] >= rpo_pos[join.0] {
@@ -12693,6 +12970,10 @@ pub(super) fn compile_function(
                     let saved_heap = builder.use_var(saved_heap_var);
                     helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
                 }
+                if let Some(saved_text_var) = text_rewind_var {
+                    let saved_text = builder.use_var(saved_text_var);
+                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
+                }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
@@ -12738,6 +13019,10 @@ pub(super) fn compile_function(
                     let saved_vm = builder.use_var(saved_vm_var);
                     let saved_heap = builder.use_var(saved_heap_var);
                     helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
+                }
+                if let Some(saved_text_var) = text_rewind_var {
+                    let saved_text = builder.use_var(saved_text_var);
+                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }

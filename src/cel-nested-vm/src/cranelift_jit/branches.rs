@@ -927,7 +927,7 @@ pub(super) fn select_diamond(
     root_cond: ClifVal,
     regs: &mut [Vec<ClifVal>],
     fault: Block,
-) -> Option<(MirBlock, Vec<ClifVal>, Vec<usize>)> {
+) -> Option<(MirBlock, Vec<ClifVal>, Vec<usize>, Option<ClifVal>)> {
     use celc_mir::nested::Unary;
     use celc_parser::bitwise::Bitwise;
     use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -957,7 +957,7 @@ pub(super) fn select_diamond(
     }
 
     enum RegionNode {
-        Leaf { pred_block: MirBlock },
+        Leaf { pred_block: MirBlock, cost: u64 },
         Jump { block: usize, next: Box<RegionNode> },
         Branch { block: usize, cond_reg: Reg, yes: Box<RegionNode>, no: Box<RegionNode> },
         SubDiamond {
@@ -1063,13 +1063,12 @@ pub(super) fn select_diamond(
                 return None;
             }
             leaf_preds.push(MirBlock(parent_blk));
-            return Some(RegionNode::Leaf { pred_block: MirBlock(parent_blk) });
+            return Some(RegionNode::Leaf { pred_block: MirBlock(parent_blk), cost: 0 });
         }
         let b = target.0;
         if allow_shared_leaves
             && predecessors[b] >= 2
             && !safepoints[b]
-            && costs[b] == 0
             && block_phis[b].is_empty()
             && !copies.contains_key(&(parent_blk, b))
             && !copies.contains_key(&(b, join.0))
@@ -1103,16 +1102,15 @@ pub(super) fn select_diamond(
                 leaf_preds.push(MirBlock(b));
                 return Some(RegionNode::Jump {
                     block: b,
-                    next: Box::new(RegionNode::Leaf { pred_block: MirBlock(b) }),
+                    next: Box::new(RegionNode::Leaf { pred_block: MirBlock(b), cost: 0 }),
                 });
             }
-            return Some(RegionNode::Leaf { pred_block: MirBlock(b) });
+            return Some(RegionNode::Leaf { pred_block: MirBlock(b), cost: costs[b] });
         }
         if interior.len() >= 16
             || !seen.insert(b)
             || predecessors[b] != 1
             || safepoints[b]
-            || costs[b] != 0
             || !block_phis[b].is_empty()
             || copies.contains_key(&(parent_blk, b))
             || threaded_targets[b]
@@ -1171,7 +1169,6 @@ pub(super) fn select_diamond(
                         && !seen.contains(&sj)
                         && predecessors[sj] >= 2
                         && !safepoints[sj]
-                        && costs[sj] == 0
                         && !threaded_targets[sj]
                         && !is_split_loop(sj)
                         && !block_phis[sj].is_empty()
@@ -1461,7 +1458,7 @@ pub(super) fn select_diamond(
         bool01: &mut std::collections::HashMap<ClifVal, ClifVal>,
     ) -> ClifVal {
         match node {
-            RegionNode::Leaf { pred_block } => {
+            RegionNode::Leaf { pred_block, .. } => {
                 let r = sources.iter().find(|(b, _)| *b == *pred_block).unwrap().1;
                 regs[r.0][0]
             }
@@ -1541,7 +1538,88 @@ pub(super) fn select_diamond(
         args.push(emit_smart_select(builder, root_cond, vy, vn, &const_i64, &mut bool01));
     }
 
-    Some((join, args, interior))
+    let has_nonzero_cost = interior.iter().any(|&b| costs[b] != 0);
+    let extra_cost = if has_nonzero_cost {
+        enum CostExpr {
+            Const(u64),
+            Dyn(ClifVal),
+        }
+        impl CostExpr {
+            fn into_val(self, builder: &mut FunctionBuilder) -> ClifVal {
+                match self {
+                    Self::Const(c) => builder.ins().iconst(types::I64, c as i64),
+                    Self::Dyn(v) => v,
+                }
+            }
+            fn add_const(self, builder: &mut FunctionBuilder, extra: u64) -> Self {
+                if extra == 0 {
+                    return self;
+                }
+                match self {
+                    Self::Const(c) => Self::Const(c.saturating_add(extra)),
+                    Self::Dyn(v) => Self::Dyn(builder.ins().iadd_imm(v, extra as i64)),
+                }
+            }
+            fn add(self, other: Self, builder: &mut FunctionBuilder) -> Self {
+                match (self, other) {
+                    (Self::Const(a), Self::Const(b)) => Self::Const(a.saturating_add(b)),
+                    (Self::Const(0), x) | (x, Self::Const(0)) => x,
+                    (Self::Const(a), Self::Dyn(b)) | (Self::Dyn(b), Self::Const(a)) => {
+                        Self::Dyn(builder.ins().iadd_imm(b, a as i64))
+                    }
+                    (Self::Dyn(a), Self::Dyn(b)) => Self::Dyn(builder.ins().iadd(a, b)),
+                }
+            }
+            fn select(cond: ClifVal, yes: Self, no: Self, builder: &mut FunctionBuilder) -> Self {
+                match (yes, no) {
+                    (Self::Const(a), Self::Const(b)) if a == b => Self::Const(a),
+                    (y, n) => {
+                        let yv = y.into_val(builder);
+                        let nv = n.into_val(builder);
+                        Self::Dyn(builder.ins().select(cond, yv, nv))
+                    }
+                }
+            }
+        }
+        fn eval_cost(
+            node: &RegionNode,
+            costs: &[u64],
+            builder: &mut FunctionBuilder,
+            regs: &[Vec<ClifVal>],
+        ) -> CostExpr {
+            match node {
+                RegionNode::Leaf { cost, .. } => CostExpr::Const(*cost),
+                RegionNode::Jump { block, next } => {
+                    eval_cost(next, costs, builder, regs).add_const(builder, costs[*block])
+                }
+                RegionNode::Branch { block, cond_reg, yes, no } => {
+                    let cy = eval_cost(yes, costs, builder, regs);
+                    let cn = eval_cost(no, costs, builder, regs);
+                    CostExpr::select(regs[cond_reg.0][0], cy, cn, builder)
+                        .add_const(builder, costs[*block])
+                }
+                RegionNode::SubDiamond { block, cond_reg, yes, no, sub_join, cont } => {
+                    let cy = eval_cost(yes, costs, builder, regs);
+                    let cn = eval_cost(no, costs, builder, regs);
+                    let sub = CostExpr::select(regs[cond_reg.0][0], cy, cn, builder)
+                        .add_const(builder, costs[*block].saturating_add(costs[*sub_join]));
+                    let rest = eval_cost(cont, costs, builder, regs);
+                    sub.add(rest, builder)
+                }
+            }
+        }
+        let cy = eval_cost(&yes_node, costs, builder, regs);
+        let cn = eval_cost(&no_node, costs, builder, regs);
+        let total = CostExpr::select(root_cond, cy, cn, builder);
+        match total {
+            CostExpr::Const(0) => None,
+            other => Some(other.into_val(builder)),
+        }
+    } else {
+        None
+    };
+
+    Some((join, args, interior, extra_cost))
 }
 
 /// O(1) open-addressing hash table mapping sparse 64-bit integer keys to

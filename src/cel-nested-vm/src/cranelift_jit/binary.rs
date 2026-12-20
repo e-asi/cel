@@ -716,25 +716,46 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
                     *slot = u64::MAX;
                 }
             }
+            for slot in &mut ctx.io_read_bin_slots {
+                if slot.is_some_and(|idx| idx >= saved_bin_len) {
+                    *slot = None;
+                }
+            }
         }
     }
     if vm_mark != u64::MAX {
         let saved_vec_len = (vm_mark >> 32) as usize;
         let saved_map_len = (vm_mark & 0xFFFF_FFFF) as usize;
-        if saved_vec_len < ctx.vecs.len() {
+        // Preserve freshly cached scratch_vec_handle / scratch_vec_handle2 at the
+        // head of the function's vec range so subsequent calls reuse the backing
+        // buffer instead of allocating on every invocation.
+        let mut keep_vec_len = saved_vec_len;
+        if ctx.scratch_vec_handle != u64::MAX
+            && (ctx.scratch_vec_handle as usize) == keep_vec_len
+            && keep_vec_len < ctx.vecs.len()
+        {
+            keep_vec_len += 1;
+        }
+        if ctx.scratch_vec_handle2 != u64::MAX
+            && (ctx.scratch_vec_handle2 as usize) == keep_vec_len
+            && keep_vec_len < ctx.vecs.len()
+        {
+            keep_vec_len += 1;
+        }
+        if keep_vec_len < ctx.vecs.len() {
             ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
             let mut freed_vec_bytes = 0usize;
-            for v in &ctx.vecs[saved_vec_len..] {
+            for v in &ctx.vecs[keep_vec_len..] {
                 freed_vec_bytes = freed_vec_bytes
                     .saturating_add(v.data.owned_capacity().saturating_mul(size_of::<u64>()));
             }
             ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_vec_bytes);
-            ctx.vecs.truncate(saved_vec_len);
-            ctx.vec_headers.truncate(saved_vec_len);
-            if ctx.scratch_vec_handle != u64::MAX && (ctx.scratch_vec_handle as usize) >= saved_vec_len {
+            ctx.vecs.truncate(keep_vec_len);
+            ctx.vec_headers.truncate(keep_vec_len);
+            if ctx.scratch_vec_handle != u64::MAX && (ctx.scratch_vec_handle as usize) >= keep_vec_len {
                 ctx.scratch_vec_handle = u64::MAX;
             }
-            if ctx.scratch_vec_handle2 != u64::MAX && (ctx.scratch_vec_handle2 as usize) >= saved_vec_len {
+            if ctx.scratch_vec_handle2 != u64::MAX && (ctx.scratch_vec_handle2 as usize) >= keep_vec_len {
                 ctx.scratch_vec_handle2 = u64::MAX;
             }
         }
@@ -752,6 +773,32 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
     }
     if ctx.heap_bytes < min_heap {
         ctx.heap_bytes = min_heap;
+    }
+}
+
+/// Amortized loop back-edge arena rewind: only rewinds once temporary binary or
+/// text handles allocated inside a scalar-carried loop grow past a small batch
+/// threshold, keeping long-lived server loops at O(1) steady-state memory.
+pub(super) extern "C" fn jit_loop_arena_rewind(
+    ctx: *mut JitContext,
+    bin_mark: u64,
+    text_mark: u64,
+    saved_heap: u64,
+) {
+    let ctx_ref = unsafe { &*ctx };
+    let saved_bin_len = if bin_mark != u64::MAX { (bin_mark >> 20) as usize } else { usize::MAX };
+    let saved_text_len = text_mark as usize;
+    let bin_grown = ctx_ref.binaries.len().saturating_sub(saved_bin_len);
+    let text_grown = ctx_ref.texts.len().saturating_sub(saved_text_len);
+    if bin_grown < 32 && text_grown < 32 {
+        return;
+    }
+    if bin_grown > 0 && bin_mark != u64::MAX {
+        jit_binary_rewind(ctx, bin_mark, u64::MAX, saved_heap);
+    }
+    if text_grown > 0 {
+        let ctx_mut = unsafe { &mut *ctx };
+        super::text::rewind_texts(ctx_mut, saved_text_len);
     }
 }
 

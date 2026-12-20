@@ -671,6 +671,39 @@ impl Handle{
   let addr=SocketAddr::new(ip,*port as u16).to_string();
   Some(Ok(Value::Ok(Box::new(Value::Vector{elements:vec![Value::Text(addr)].into(),capacity:1}))))
  }
+ pub(crate) fn try_dns_resolve_inline_raw(&self,host:&str,port:u64)->Option<Result<String,Fault>>{
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  if host.is_empty()||host.len()>253||!host.is_ascii()
+   ||host.bytes().any(|b|b.is_ascii_control()||b==b' '||b==b'\0')
+   ||port==0||port>65535
+  {
+   return None;
+  }
+  let ip=host.parse::<std::net::IpAddr>().ok()?;
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  Some(Ok(SocketAddr::new(ip,port as u16).to_string()))
+ }
+ pub(crate) fn try_store_get_inline_raw(
+  &self,
+  handle:u64,
+  key:&[u8],
+ )->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  if key.len()>self.shared.config.max_bytes{return None;}
+  let res=self.shared.stores.try_get_inline_raw(&self.shared,handle,key);
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  Some(Ok(res))
+ }
+ pub(crate) fn try_store_read_seq_inline_raw(
+  &self,
+  handle:u64,
+  seq:u64,
+ )->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  let res=self.shared.stores.try_read_seq_inline_raw(&self.shared,handle,seq);
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  Some(Ok(res))
+ }
  pub(crate) fn try_direct_close(&self,handle:u64)->Option<bool>{
   let direct=self.shared.direct_sockets.take(handle)?;
   let closed=direct.close_now();

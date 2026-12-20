@@ -4401,3 +4401,29 @@ fn unrolled_f64_affine_vec_loop_matches_mir_and_traps() {
     assert!(mir_ovf.error.is_some(), "expected MIR overflow fault");
     assert_eq!(jit_ovf.error, mir_ovf.error, "JIT must preserve Arithmetic overflow trap in unrolled f64 loop");
 }
+
+#[test]
+fn loop_arena_rewind_bounds_memory_for_temporary_binaries_and_texts() {
+    let program = build_program(r#"
+        fn churn_loop(n: u64) -> u64 {
+            prefix: Binary = <<"0123456789abcdef0123456789abcdef">>;
+            base: String = "abcdefghijklmnopqrstuvwxyz0123456789";
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                b = <<prefix/binary, prefix/binary, prefix/binary>>;
+                s = str_concat(clone(base), clone(base));
+                acc += len(b) + len(s);
+                i += 1;
+            }
+            return acc;
+        }
+    "#);
+    let tight_opts = Options {
+        max_memory_bytes: 64 * 1024,
+        ..Options::default()
+    };
+    let out = program.run_with_engine("churn_loop", &[Value::U64(1000)], tight_opts, Engine::CraneliftJit);
+    assert_eq!(out.error, None, "loop arena rewind must prevent MemoryExceeded, got {:?}", out.error);
+    assert_eq!(out.reply, Some(Value::U64(1000 * (96 + 72))));
+}

@@ -142,7 +142,7 @@ async function runHttpSoak(cfg, observerOn) {
     }
     const relConf = path.join('examples', 'http-service', `.soak-${process.pid}-${port}.conf`);
     const confPath = path.join(ROOT, relConf);
-    fs.writeFileSync(confPath, `[server]\nhost = 127.0.0.1\nport = ${port}\ntls = false\ncert = examples/http-service/tls/cert.pem\nkey = examples/http-service/tls/key.pem\n[service]\nname = cel-http-soak\nworkers = ${Math.min(8, Math.max(4, cfg.concurrency))}\nrequest_ms = 5000\nwrite_ms = 1000\n[records]\nnode =\nexport = records\n`);
+    fs.writeFileSync(confPath, `[server]\nhost = 127.0.0.1\nport = ${port}\ntls = false\ncert = examples/http-service/tls/cert.pem\nkey = examples/http-service/tls/key.pem\n[service]\nname = cel-http-soak\nworkers = ${Math.min(256, Math.max(8, cfg.concurrency + 4))}\nrequest_ms = 5000\nwrite_ms = 1000\n[records]\nnode =\nexport = records\n`);
     args.push('--', relConf);
 
     const child = spawn(cfg.cel, args, {

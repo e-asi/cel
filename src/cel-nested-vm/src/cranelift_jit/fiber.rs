@@ -35,7 +35,37 @@ const FIBER_STACK_BYTES: usize = 1024 * 1024;
 pub(super) const FIBER_USABLE_STACK_BYTES: usize = FIBER_STACK_BYTES - 64 * 1024;
 
 const TLS_POOL_CAP: usize = 4;
-const GLOBAL_POOL_CAP: usize = 512;
+const GLOBAL_POOL_CAP: usize = 128;
+/// Top stack bytes kept warm when advising cold pages back to the OS on Linux.
+#[cfg(target_os = "linux")]
+const WARM_STACK_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const MADV_DONTNEED: i32 = 4;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+}
+
+/// Advise the Linux kernel to reclaim physical pages from the cold lower
+/// portion of a pooled fiber stack (above the guard page, below the top 64 KiB
+/// warm zone) so deep-recursion spikes do not permanently pin RSS in the pool.
+#[cfg(target_os = "linux")]
+fn release_cold_stack_pages(stack: &DefaultStack) {
+    let limit = stack.limit().get();
+    let base = stack.base().get();
+    if base > limit.saturating_add(WARM_STACK_BYTES) {
+        let cold_len = (base - limit - WARM_STACK_BYTES) & !4095usize;
+        if cold_len >= 4096 {
+            unsafe {
+                let _ = madvise(limit as *mut std::ffi::c_void, cold_len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn release_cold_stack_pages(_stack: &DefaultStack) {}
 /// Bounded cap on concurrently parked/active direct-I/O fibers so 100K+ idle
 /// connections stay on ~755 B `resumable_jit` frames while hot connections run
 /// natively in Cranelift machine code (2048 * ~16 KiB committed <= 32 MiB).
@@ -119,6 +149,7 @@ impl Drop for PooledStack {
             }
         });
         if let Some(stack) = stack_opt {
+            release_cold_stack_pages(&stack);
             let mut global = global_pool().lock().unwrap_or_else(|e| e.into_inner());
             if global.len() < GLOBAL_POOL_CAP {
                 global.push(stack);

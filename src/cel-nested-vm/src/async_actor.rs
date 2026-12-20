@@ -1362,6 +1362,65 @@ impl Actor{
   Some(stats.fuel_used.max(1))
  }
  #[inline]
+ pub(crate) fn try_run_direct_leaf_u64_batch(
+  &mut self,
+  handler_id:u32,
+  first:u64,
+  budget:u32,
+  send_host:Option<&dyn owned_async::DirectSendHost>,
+  reported_backend:&mut bool,
+  next_u64:impl FnMut()->Option<u64>,
+ )->Result<(u64,Option<u64>),u64>{
+  let leaf=self.plan.leaf(handler_id);
+  let send_leaf=if leaf.is_none(){self.plan.send_leaf(handler_id)}else{None};
+  if leaf.is_none()&&send_leaf.is_none(){return Err(first);}
+  if send_leaf.is_some()&&send_host.is_none(){return Err(first);}
+  if self.hot_state.is_none(){
+   let Some(signature)=self.plan.signature(handler_id) else{return Err(first);};
+   if signature.arguments.len()!=1{return Err(first);}
+   let Ok((revision,original,_))=self.store.snapshot_release(&self.plan.contract) else{return Err(first);};
+   let WireValue::Record(fields)=original.as_ref() else{return Err(first);};
+   let mut values=Vec::with_capacity(self.plan.contract.state.len());
+   for field in &self.plan.contract.state{
+    let Some(raw)=fields.get(&field.id) else{return Err(first);};
+    let Ok(val)=decode_typed(&field.shape,raw) else{return Err(first);};
+    values.push(val);
+   }
+   self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
+  }
+  {
+   let hot=self.hot_state.as_ref().unwrap();
+   if hot.deferred_revisions!=0&&!hot.dirty{return Err(first);}
+  }
+  let (processed,stats,leftover)=if let Some(leaf)=leaf{
+   leaf.run_u64_batch(&self.image,self.hot_state.as_mut().unwrap(),first,budget,256,self.options.as_ref(),next_u64)?
+  }else{
+   send_leaf.unwrap().run_u64_batch(self.hot_state.as_mut().unwrap(),first,budget,256,self.options.as_ref(),send_host.unwrap(),next_u64)?
+  };
+  if processed>1{
+   let hot=self.hot_state.as_mut().unwrap();
+   hot.deferred_revisions=hot.deferred_revisions.saturating_add(u64::from(processed-1));
+  }
+  let used=stats.fuel_used.max(u64::from(processed));
+  self.last_stats=stats;
+  if *reported_backend{
+   if let Some(total)=&mut self.unreported_stats{total.merge_usage(&self.last_stats);}
+   else{self.record_unreported_stats();}
+  }else{
+   self.record_unreported_stats();
+   *reported_backend=true;
+  }
+  if let Some((id,j))=&self.events{
+   if j.trace.is_enabled(){
+    for _ in 0..processed{
+     j.trace.record(*id,"receive",Some(handler_id));
+     j.trace.record(*id,"complete",Some(handler_id));
+    }
+   }
+  }
+  Ok((used,leftover))
+ }
+ #[inline]
  pub(crate) fn try_run_direct_leaf_scalars(
   &mut self,
   handler_id:u32,

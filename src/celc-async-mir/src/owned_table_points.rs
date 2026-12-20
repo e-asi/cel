@@ -175,7 +175,7 @@ const POINTS: &[TablePoint] = &[
 ];
 
 
-const PACKET4_POINTS: [(&str, &str); 8] = [
+const PACKET4_POINTS: [(&str, &str); 21] = [
     ("std::net::tcp_read_frames", "__cel_owned_async_tcp_read_frames"),
     ("std::net::tcp_write_frames", "__cel_owned_async_tcp_write_frames"),
     ("std::net::tcp_read", "__cel_owned_async_tcp_read"),
@@ -183,6 +183,19 @@ const PACKET4_POINTS: [(&str, &str); 8] = [
     ("std::net::tcp_close", "__cel_owned_async_tcp_close"),
     ("std::net::tcp_set_nodelay", "__cel_owned_async_tcp_set_nodelay"),
     ("std::net::tcp_connect", "__cel_owned_async_tcp_connect"),
+    ("std::net::resolve", "__cel_owned_async_dns_resolve"),
+    ("std::store::get", "__cel_owned_async_store_get"),
+    ("std::store::read", "__cel_owned_async_store_read"),
+    ("std::udp::send", "__cel_owned_async_udp_send"),
+    ("std::udp::recv", "__cel_owned_async_udp_recv"),
+    ("std::ws::send", "__cel_owned_async_ws_send"),
+    ("std::ws::recv", "__cel_owned_async_ws_recv"),
+    ("std::http2::request", "__cel_owned_async_http2_request"),
+    ("std::http2::accept_request", "__cel_owned_async_http2_accept_request"),
+    ("std::http2::respond", "__cel_owned_async_http2_respond"),
+    ("std::http3::request", "__cel_owned_async_http3_request"),
+    ("std::http3::accept_request", "__cel_owned_async_http3_accept_request"),
+    ("std::http3::respond", "__cel_owned_async_http3_respond"),
     ("std::time::sleep_ms", "__cel_owned_async_sleep_ms"),
 ];
 

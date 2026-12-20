@@ -9,7 +9,7 @@
 use super::arena::{Arena, ArenaVec};
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY, FAULT_NONE};
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const SLICE_VIEW_OVERHEAD_BYTES: usize =
     std::mem::size_of::<JitVec>() + std::mem::size_of::<JitVecHeader>();
@@ -35,7 +35,7 @@ pub(super) struct JitVecHeader {
 pub(super) enum VecStorage {
     Owned(ArenaVec<u64>),
     Shared {
-        buf: Rc<ArenaVec<u64>>,
+        buf: Arc<ArenaVec<u64>>,
         start: usize,
         end: usize,
     },
@@ -288,7 +288,7 @@ fn ensure_owned(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bool {
     let (can_unwrap, cur_len) = match &ctx.vecs[idx].data {
         VecStorage::Owned(_) => return true,
         VecStorage::Shared { buf, start, end } => (
-            Rc::strong_count(buf) == 1 && *start == 0 && *end == buf.len(),
+            Arc::strong_count(buf) == 1 && *start == 0 && *end == buf.len(),
             *end - *start,
         ),
     };
@@ -298,7 +298,7 @@ fn ensure_owned(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bool {
             VecStorage::Owned(ArenaVec::new_in(Arena)),
         );
         if let VecStorage::Shared { buf, .. } = taken {
-            match Rc::try_unwrap(buf) {
+            match Arc::try_unwrap(buf) {
                 Ok(owned) => {
                     ctx.vecs[idx].data = VecStorage::Owned(owned);
                     sync_vec_header(ctx, idx);
@@ -540,7 +540,7 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
         }
         let shared_storage = match &ctx.vecs[idx].data {
             VecStorage::Shared { buf, start, end } => VecStorage::Shared {
-                buf: Rc::clone(buf),
+                buf: Arc::clone(buf),
                 start: *start,
                 end: *end,
             },
@@ -553,9 +553,9 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
                     VecStorage::Owned(v) => v,
                     VecStorage::Shared { .. } => unreachable!(),
                 };
-                let rc = Rc::new(owned);
+                let rc = Arc::new(owned);
                 ctx.vecs[idx].data = VecStorage::Shared {
-                    buf: Rc::clone(&rc),
+                    buf: Arc::clone(&rc),
                     start: 0,
                     end: words,
                 };
@@ -1226,7 +1226,7 @@ pub(super) extern "C" fn jit_vec_slice(
         return 0;
     }
     let (buf, base_start) = match &mut ctx.vecs[idx].data {
-        VecStorage::Shared { buf, start: s, .. } => (Rc::clone(buf), *s),
+        VecStorage::Shared { buf, start: s, .. } => (Arc::clone(buf), *s),
         slot @ VecStorage::Owned(_) => {
             let taken = match std::mem::replace(slot, VecStorage::Owned(ArenaVec::new_in(Arena))) {
                 VecStorage::Owned(v) => v,
@@ -1236,9 +1236,9 @@ pub(super) extern "C" fn jit_vec_slice(
                 }
             };
             let full_end = taken.len();
-            let rc = Rc::new(taken);
+            let rc = Arc::new(taken);
             *slot = VecStorage::Shared {
-                buf: Rc::clone(&rc),
+                buf: Arc::clone(&rc),
                 start: 0,
                 end: full_end,
             };
@@ -1901,7 +1901,7 @@ mod slice_cow_tests {
         assert!(fast_cap(&owned) >= 10);
         assert!(!owned.data.is_shared());
 
-        let rc = Rc::new(match owned.data {
+        let rc = Arc::new(match owned.data {
             VecStorage::Owned(v) => v,
             VecStorage::Shared { .. } => unreachable!(),
         });
@@ -1910,21 +1910,21 @@ mod slice_cow_tests {
             elem_shape_id: u32::MAX,
             max_len: 64,
             capacity: 16,
-            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 0, end: 10 },
+            data: VecStorage::Shared { buf: Arc::clone(&rc), start: 0, end: 10 },
         };
         let slice1 = JitVec {
             elem_slots: 1,
             elem_shape_id: u32::MAX,
             max_len: 64,
             capacity: 6,
-            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 2, end: 8 },
+            data: VecStorage::Shared { buf: Arc::clone(&rc), start: 2, end: 8 },
         };
         let slice2 = JitVec {
             elem_slots: 1,
             elem_shape_id: u32::MAX,
             max_len: 64,
             capacity: 4,
-            data: VecStorage::Shared { buf: Rc::clone(&rc), start: 3, end: 7 },
+            data: VecStorage::Shared { buf: Arc::clone(&rc), start: 3, end: 7 },
         };
 
         assert_eq!(fast_cap(&parent), 0);
