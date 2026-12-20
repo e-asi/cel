@@ -24,9 +24,12 @@ fn name_hash(name: &str) -> usize {
 /// Preserves exact global lexicographical pagination via k-way shard merge while
 /// eliminating global `Lifecycle` lock contention on `whereis`/`register` and
 /// O(N) `names.retain` scans on Actor exit.
+type NameShard = CachePadded<std::sync::RwLock<BTreeMap<Arc<str>, (u64, u128)>>>;
+type ActorNamesShard = CachePadded<Mutex<HashMap<u64, Vec<Arc<str>>>>>;
+
 pub(super) struct NameRegistry {
- shards: Box<[CachePadded<std::sync::RwLock<BTreeMap<Arc<str>, (u64, u128)>>>]>,
- by_actor: Box<[CachePadded<Mutex<HashMap<u64, Vec<Arc<str>>>>>]>,
+ shards: Box<[NameShard]>,
+ by_actor: Box<[ActorNamesShard]>,
  shard_mask: usize,
  count: AtomicUsize,
 }

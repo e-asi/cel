@@ -807,6 +807,11 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::sys::get_status(actor: u64) -> Result<String, String>` | 读取指定 Actor 的运行状态文本。 |
 | `std::sys::count_children(parent: u64) -> Result<{u64, u64}, String>` | 返回 `{子项总数, 处于 ready 状态的子项数}`。 |
 | `std::sys::which_children(parent: u64) -> Result<Vec<{u64, u64, String}>, String>` | 列出子项的 `{规格 ID, 当前 Actor ID, 阶段}`。无当前 Actor 时其 ID 为 0。 |
+| `std::sys::suspend(actor: u64) -> Result<bool, String>` | 挂起指定 Actor 的消息处理循环，直到收到恢复信号。 |
+| `std::sys::resume(actor: u64) -> Result<bool, String>` | 恢复被挂起的指定 Actor。 |
+| `std::sys::is_suspended(actor: u64) -> Result<bool, String>` | 查询指定 Actor 当前是否处于挂起状态。 |
+| `std::sys::trace(actor: u64, enabled: bool) -> Result<bool, String>` | 开启或关闭指定 Actor 的系统消息追踪开关。 |
+| `std::sys::get_state_summary(actor: u64) -> Result<String, String>` | 读取指定 Actor 的状态摘要文本。 |
 | `std::logger::add(id: String, minimum: u64, kind: u64, handle: u64) -> Result<bool, String>` | 注册日志处理器。`kind` 为 0、1、2 时依次写到标准输出、标准错误、文件，文件目标使用 `handle`。 |
 | `std::logger::remove(id: String) -> Result<bool, String>` | 按名称移除日志处理器，返回是否移除了已有处理器。 |
 | `std::logger::targets(level: u64) -> Result<Vec<{u64, u64}>, String>` | 按最低日志级别筛选目标，返回 `{设备类型, 句柄}` 列表。 |
@@ -868,3 +873,29 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::ets::select_count_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片读锁内零拷贝计数。 |
 | `std::ets::select_delete_filter(table: u64, filter: String) -> Result<u64, String>` | 下推过滤表达式在分片内就地批量删除并返回删除条数。 |
 | `std::ets::insert_u64_4(table: u64, c0: u64, c1: u64, c2: u64, c3: u64) -> Result<bool, String>` | JIT 寄存器直通快速路径：零装箱插入 4 列标量行（内联零堆分配）。 |
+
+### Atom 表原语（`std::cel::*`）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::cel::atom_to_string(value: atom) -> String` | 将 Atom 转换为其对应的字符串文本。 |
+| `std::cel::string_to_atom(text: String) -> Result<atom, String>` | 将字符串转换为 Atom，不存在时在全局 Atom 表中注册（受表上限约束）。 |
+| `std::cel::string_to_existing_atom(text: String) -> Result<atom, String>` | 仅当全局 Atom 表中已存在该名称时返回对应 Atom，否则返回 `Err`。 |
+| `std::cel::atom_count() -> u64` | 返回当前全局 Atom 表中已注册的 Atom 数量。 |
+
+### 外部进程端口原语（`std::port::*`）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::port::open(command: String, args: Vec<String>, framing: String) -> Result<u64, String>` | 启动外部子进程并按指定分帧模式（如 `line`、`packet4`、`stream`）创建端口句柄。 |
+| `std::port::open_timeout(command: String, args: Vec<String>, framing: String, timeout_ms: u64) -> Result<u64, String>` | 在 `timeout_ms` 毫秒内启动外部子进程并创建端口句柄。 |
+| `std::port::send(port: u64, data: Binary) -> Result<bool, String>` | 向指定端口的标准输入写入一帧二进制数据。 |
+| `std::port::send_timeout(port: u64, data: Binary, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内向指定端口写入数据。 |
+| `std::port::recv(port: u64) -> Result<Binary, String>` | 从指定端口读取下一帧二进制输出。 |
+| `std::port::recv_timeout(port: u64, timeout_ms: u64) -> Result<Binary, String>` | 在 `timeout_ms` 毫秒内从指定端口读取下一帧输出。 |
+| `std::port::exit_status(port: u64) -> Result<String, String>` | 查询外部子进程的退出状态描述文本。 |
+| `std::port::exit_status_timeout(port: u64, timeout_ms: u64) -> Result<String, String>` | 在 `timeout_ms` 毫秒内查询外部子进程的退出状态。 |
+| `std::port::os_pid(port: u64) -> Result<u64, String>` | 返回端口关联外部子进程的操作系统 PID。 |
+| `std::port::os_pid_timeout(port: u64, timeout_ms: u64) -> Result<u64, String>` | 在 `timeout_ms` 毫秒内返回端口关联外部子进程的操作系统 PID。 |
+| `std::port::close(port: u64) -> Result<bool, String>` | 关闭端口并回收关联的外部子进程资源。 |
+| `std::port::close_timeout(port: u64, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内关闭端口并回收资源。 |

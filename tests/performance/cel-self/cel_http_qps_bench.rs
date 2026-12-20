@@ -815,7 +815,7 @@ fn main() {
     }
 
     drop(service);
-    let _ = vm.shutdown();
+    vm.shutdown();
 
     // 4. Same-host native Rust baselines matching the exact 3 scenarios above
     const KA_REQ: &[u8] = b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";

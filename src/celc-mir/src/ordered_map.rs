@@ -2375,12 +2375,11 @@ fn hash_map_key(key: crate::sum_layout::MapKey<'_>) -> u64 {
         MapKey::Text(s) => {
             let bytes = s.as_bytes();
             let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            let mut chunks = bytes.chunks_exact(8);
-            for chunk in &mut chunks {
-                let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            let (chunks, rem) = bytes.as_chunks::<8>();
+            for &chunk in chunks {
+                let word = u64::from_ne_bytes(chunk);
                 h = h.rotate_left(5).bitxor_mul(word);
             }
-            let rem = chunks.remainder();
             if !rem.is_empty() {
                 let mut tail = 0u64;
                 for (i, &b) in rem.iter().enumerate() {
@@ -3104,7 +3103,7 @@ mod tests {
         let mut base = OrderedMap::default();
         let mut expected = Vec::with_capacity(6000);
         for i in 0..6000u64 {
-            let k = Value::Text(format!("b_{i}").into());
+            let k = Value::Text(format!("b_{i}"));
             let v = Value::U64(i);
             base.put(k.clone(), v.clone());
             expected.push((k, v));
@@ -3113,7 +3112,7 @@ mod tests {
         let mut cur = base.clone();
         // Promote to Overlay via > DELTA_CAP new keys.
         for i in 0..200u64 {
-            let k = Value::Text(format!("a_{i}").into());
+            let k = Value::Text(format!("a_{i}"));
             let v = Value::U64(100_000 + i);
             cur.put(k.clone(), v.clone());
             expected.push((k, v));
@@ -3162,7 +3161,7 @@ mod tests {
 
         // Delete enough keys to cross should_compact (>= 4096 dead & dead*2 >= base+added = 6200).
         for i in 0..4200u64 {
-            let k = Value::Text(format!("b_{i}").into());
+            let k = Value::Text(format!("b_{i}"));
             let removed = cur.remove(&k);
             if i == 10 {
                 assert_eq!(removed, None);
@@ -3174,7 +3173,7 @@ mod tests {
             Value::Text(t) => t
                 .strip_prefix("b_")
                 .and_then(|n| n.parse::<u64>().ok())
-                .map_or(true, |n| n >= 4200),
+                .is_none_or(|n| n >= 4200),
             _ => true,
         });
         // Compaction must have materialized back into MapRepr::Large.
@@ -3199,13 +3198,13 @@ mod tests {
         let mut base = OrderedMap::default();
         let mut expected: Vec<(Value, Value)> = Vec::new();
         for i in 0..300u64 {
-            let k = Value::Text(format!("k_{i}").into());
+            let k = Value::Text(format!("k_{i}"));
             let v = Value::U64(i);
             base.put(k.clone(), v.clone());
             expected.push((k, v));
         }
         for i in (0..300u64).step_by(3) {
-            let k = Value::Text(format!("k_{i}").into());
+            let k = Value::Text(format!("k_{i}"));
             assert_eq!(base.remove(&k), Some(Value::U64(i)));
             expected.retain(|(ek, _)| ek != &k);
         }
@@ -3223,7 +3222,7 @@ mod tests {
         for step in 0..2_500usize {
             let r = next_rand() % 100;
             let key_id = next_rand() % 450;
-            let k = Value::Text(format!("k_{key_id}").into());
+            let k = Value::Text(format!("k_{key_id}"));
             if r < 60 {
                 let v = Value::U64(10_000 + step as u64);
                 let old = cur.put_returning_old(k.clone(), v.clone());

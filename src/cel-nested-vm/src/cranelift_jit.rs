@@ -3218,6 +3218,7 @@ impl CompiledProgram {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     fn run_with_hosts_inner(
         &self,
         entry: &str,

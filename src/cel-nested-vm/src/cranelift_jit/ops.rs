@@ -733,7 +733,7 @@ fn lower_single_op(
                 let pos_ptr = builder.ins().iadd(data_ptr, pos_off);
                 let end_ptr = builder.ins().iadd(data_ptr, len_off);
                 let need_shift = builder.ins().icmp(IntCC::UnsignedGreaterThan, end_ptr, pos_ptr);
-                builder.ins().brif(need_shift, shift_blk, &[end_ptr.into()], store_blk, &[]);
+                builder.ins().brif(need_shift, shift_blk, &[end_ptr], store_blk, &[]);
 
                 builder.switch_to_block(shift_blk);
                 let cur_ptr = builder.block_params(shift_blk)[0];
@@ -743,7 +743,7 @@ fn lower_single_op(
                     builder.ins().store(MemFlags::trusted(), word, cur_ptr, (i as i32) * 8);
                 }
                 let more = builder.ins().icmp(IntCC::UnsignedGreaterThan, prev_ptr, pos_ptr);
-                builder.ins().brif(more, shift_blk, &[prev_ptr.into()], store_blk, &[]);
+                builder.ins().brif(more, shift_blk, &[prev_ptr], store_blk, &[]);
 
                 builder.switch_to_block(store_blk);
                 for (i, (&val, &ty)) in regs[value.0].iter().zip(elem_layout.slots.iter()).enumerate() {

@@ -505,13 +505,12 @@ fn can_reuse_tcp_read_slot(function: &Function) -> bool {
                         return false;
                     }
                 }
-                celc_mir::nested::Op::Call { name, .. } | celc_mir::nested::Op::CallUnit { name, .. } => {
+                celc_mir::nested::Op::Call { name, .. } | celc_mir::nested::Op::CallUnit { name, .. }
                     if !recognizes(name)
                         || celc_async_mir::owned::is_direct_send(name)
-                        || celc_async_mir::owned::table_point_callee(name).is_some()
-                    {
-                        return false;
-                    }
+                        || celc_async_mir::owned::table_point_callee(name).is_some() =>
+                {
+                    return false;
                 }
                 _ => {}
             }

@@ -776,9 +776,9 @@ impl Drop for Context {
     }
 }
 
-/// Lock-free / sharded protocol hub shared directly across all Cel workers.
-/// Eliminates the Shard-0 single-thread funnel, `Vec<Pending>` O(N) polling,
-/// per-op `oneshot::channel`, and periodic full-table retirement scans.
+// Lock-free / sharded protocol hub shared directly across all Cel workers.
+// Eliminates the Shard-0 single-thread funnel, `Vec<Pending>` O(N) polling,
+// per-op `oneshot::channel`, and periodic full-table retirement scans.
 
 struct InlineTokioShard {
     rt: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
@@ -941,6 +941,7 @@ impl Drop for DirectWaiterSlot {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ProtoWaiter {
     Job {
         hub: Arc<ProtocolHub>,
@@ -1327,7 +1328,7 @@ impl ProtocolHub {
         let idx = worker_index % pool.shards.len();
         let shard = &pool.shards[idx];
         let Ok(guard) = shard.rt.try_lock() else { return None; };
-        let Some(rt) = guard.as_ref() else { return None; };
+        let rt = guard.as_ref()?;
         struct BlockOnGuard<'a>(&'a AtomicBool);
         impl Drop for BlockOnGuard<'_> {
             fn drop(&mut self) {
@@ -2078,11 +2079,11 @@ impl ProtocolHub {
                 }
                 let op = op_str;
                 match module {
-                    "udp" => udp::run(&mut cx, &op, args).await,
-                    "port" => port::run(&mut cx, port_policy.as_ref().unwrap(), &op, args).await,
-                    "ws" => ws::run(&mut cx, &op, args).await,
-                    "http2" => http2::run(&mut cx, &op, args).await,
-                    _ => http3::run(&mut cx, &op, args).await,
+                    "udp" => udp::run(&mut cx, op, args).await,
+                    "port" => port::run(&mut cx, port_policy.as_ref().unwrap(), op, args).await,
+                    "ws" => ws::run(&mut cx, op, args).await,
+                    "http2" => http2::run(&mut cx, op, args).await,
+                    _ => http3::run(&mut cx, op, args).await,
                 }
             };
 
@@ -2324,7 +2325,7 @@ mod tests {
 
         // Closing half the children removes them from parent's child set (zero memory leak).
         for &cid in &child_ids[..16] {
-            assert_eq!(child_ctx.close(cid).unwrap(), true);
+            assert!(child_ctx.close(cid).unwrap());
         }
         {
             let map = table.shard(parent_id).entries.read().unwrap();
@@ -2341,7 +2342,7 @@ mod tests {
         }
 
         // Closing parent removes parent + remaining 16 active children, leaving unrelated handles intact.
-        assert_eq!(parent_ctx.close(parent_id).unwrap(), true);
+        assert!(parent_ctx.close(parent_id).unwrap());
         assert!(!table.contains_key(parent_id));
         for &cid in &child_ids {
             assert!(
@@ -2357,7 +2358,7 @@ mod tests {
         }
         assert_eq!(table.len(), unrelated_ids.len());
         // Closing an already-closed parent is a no-op returning false.
-        assert_eq!(parent_ctx.close(parent_id).unwrap(), false);
+        assert!(!parent_ctx.close(parent_id).unwrap());
 
         table.clear();
         assert_eq!(table.len(), 0);

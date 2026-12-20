@@ -155,7 +155,7 @@ impl TraceSession {
             );
         }
         if sampled_shards == 0 { return None; }
-        rows.sort_unstable_by(|a, b| b.seq.cmp(&a.seq));
+        rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.seq));
         rows.truncate(cap);
         Some((rows, self.0.lost.load(Ordering::Relaxed)))
     }

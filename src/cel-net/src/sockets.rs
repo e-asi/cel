@@ -118,10 +118,8 @@ enum Mode{Raw,Exact,Frame{header:[u8;4],width:usize,used:usize,length:Option<usi
 enum Work{Connect,Accept,Read{limit:usize,mode:Mode,bytes:Vec<u8>},Write{bytes:Vec<u8>,offset:usize,reported:usize},WriteVectored{chunks:Vec<Vec<u8>>,chunk_idx:usize,offset:usize,reported:usize},WriteFrames{frames:Vec<Arc<Vec<u8>>>,headers:Vec<[u8;4]>,part_idx:usize,offset:usize,reported:usize}}
 struct Pending{id:u64,deadline:Option<Instant>,work:Work}
 enum Progress{Complete(Value),Blocked,More}
+#[derive(Default)]
 struct StreamBuf{data:Option<Arc<Vec<u8>>>,pos:usize,end:usize}
-impl Default for StreamBuf{
- fn default()->Self{Self{data:None,pos:0,end:0}}
-}
 impl StreamBuf{
  #[inline] fn len(&self)->usize{self.end-self.pos}
  #[inline] fn is_empty(&self)->bool{self.pos==self.end}
@@ -269,7 +267,7 @@ impl DirectPollerShard{
   let now_ns=instant_to_rel_ns(Instant::now());
   let dl_ms=if next_ns<=now_ns{0}else{
    let rem_ns=next_ns-now_ns;
-   let ms=(rem_ns+999_999)/1_000_000;
+   let ms=rem_ns.div_ceil(1_000_000);
    ms.min(i32::MAX as u64) as i32
   };
   if timeout_ms<0{dl_ms}else{timeout_ms.min(dl_ms)}
@@ -1020,7 +1018,7 @@ impl DirectTcp{
     self.release_io_ref();
     return if rc==0{Ok(())}else{Err(io::Error::last_os_error())};
    }
-   return Err(closed());
+   Err(closed())
   }
   #[cfg(not(target_os="linux"))]
   {
@@ -1039,7 +1037,7 @@ impl DirectTcp{
     self.release_io_ref();
     return if rc==0{Ok(val!=0)}else{Err(io::Error::last_os_error())};
    }
-   return Err(closed());
+   Err(closed())
   }
   #[cfg(not(target_os="linux"))]
   {
@@ -1922,20 +1920,20 @@ impl DirectTcp{
    }
    self.release_io_ref();
    if written==bytes.len(){
-    return DirectWrite::Complete(bytes.len() as u64);
+    DirectWrite::Complete(bytes.len() as u64)
    }else if written==0{
-    return DirectWrite::Retry;
+    DirectWrite::Retry
    }else{
     let mut state=lock_direct(&self.inner);
     state.partial_write_pending=true;
     self.sync_flags(&state);
-    return DirectWrite::Partial(PartialWrite{
+    DirectWrite::Partial(PartialWrite{
      direct:Arc::clone(self),
      bytes:bytes[written..].to_vec(),
      offset:0,
      reported:bytes.len(),
      handed_off:false,
-    });
+    })
    }
   }
   #[cfg(not(target_os="linux"))]
@@ -2902,6 +2900,12 @@ pub struct HandleAllocator{
  handle_gen:AtomicU64,
  next_pages:Box<[OnceLock<Box<[AtomicU32]>>]>,
 }
+static NEXT_HANDLE_EPOCH:AtomicU64=AtomicU64::new(0);
+#[inline]
+fn next_handle_gen_seed()->u64{
+ let epoch=NEXT_HANDLE_EPOCH.fetch_add(1,Ordering::Relaxed)&0xF_FFFF;
+ ((epoch<<20)|1)&0xFF_FFFF_FFFF
+}
 impl HandleAllocator{
  pub fn new(shard:u8)->Arc<Self>{
   let mut pages=Vec::with_capacity(HANDLE_PAGE_COUNT);
@@ -2910,7 +2914,7 @@ impl HandleAllocator{
    shard:shard&0xF,
    head:AtomicU64::new(u64::from(HANDLE_SLOT_EMPTY)),
    next_slot:AtomicU32::new(0),
-   handle_gen:AtomicU64::new(1),
+   handle_gen:AtomicU64::new(next_handle_gen_seed()),
    next_pages:pages.into_boxed_slice(),
   })
  }
@@ -3537,14 +3541,14 @@ impl Reactor{
  pub fn new(capacity:usize,inflight:usize)->io::Result<Self>{
   if capacity==0||inflight==0{return Err(invalid("invalid persistent socket capacities"));}
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,handle_allocator:None,free_slots:Vec::new(),next_slot:0,handle_gen:1,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::new(capacity),inflight:Some(inflight),max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,handle_allocator:None,free_slots:Vec::new(),next_slot:0,handle_gen:next_handle_gen_seed(),defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
    closed_queue:DirectClosedQueue::new(),direct_poller:None,pending_drain_ids:HashSet::new(),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::new(inflight)?,exchange_completions:vec![]})
  }
  /// Create a reactor without artificial socket or in-flight operation caps.
  pub fn unbounded()->io::Result<Self>{
   let poll=Poll::new()?;let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
-  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,handle_allocator:None,free_slots:Vec::new(),next_slot:0,handle_gen:1,defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
+  Ok(Self{poll,events:Events::with_capacity(256),waker,slots:SocketSlots::unbounded(),inflight:None,max_queued_writes:DEFAULT_MAX_QUEUED_WRITES,handshake:HANDSHAKE_TIMEOUT,next:2,handle_shard:None,handle_allocator:None,free_slots:Vec::new(),next_slot:0,handle_gen:next_handle_gen_seed(),defer_accept:false,resources:HashMap::new(),tokens:HashMap::new(),ids:HashMap::new(),active_reads:HashSet::new(),dirty:VecDeque::new(),queued:HashSet::new(),dirty_streak:0,ready_scratch:Vec::with_capacity(64),completed:vec![],accepted:vec![],
    closed_queue:DirectClosedQueue::new(),direct_poller:None,pending_drain_ids:HashSet::new(),handshakes:BTreeSet::new(),deadlines:BTreeSet::new(),op_deadlines:HashMap::new(),connecting:HashSet::new(),
    exchanges:Exchanges::unbounded(),exchange_completions:vec![]})
  }

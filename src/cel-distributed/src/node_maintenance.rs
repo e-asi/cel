@@ -21,6 +21,7 @@ impl DiscoveryRecovery{
 pub struct RegistrationInfo{pub registered:bool,pub generation:Option<u64>,pub attempts:u64,pub recoveries:u64,pub retry_in_ms:u64,pub last_error:Option<&'static str>}
 struct State{registered:bool,generation:Option<u64>,attempts:u64,recoveries:u64,next:Option<Instant>,last_error:Option<&'static str>}
 struct Shared{stop:AtomicBool,state:Mutex<State>,wake:Condvar}
+#[allow(clippy::large_enum_variant)]
 enum ControlCommand {
  SetCookie { cookie: Cookie, applied: SyncSender<()> },
  Connect { peer: NodeName, timeout: Duration, reply: SyncSender<Result<bool, String>> },

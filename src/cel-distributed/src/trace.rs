@@ -220,7 +220,7 @@ fn decode_hex(hex: &str, out: &mut [u8]) -> Result<(), Error> {
     if bytes.len() != out.len() * 2 {
         return Err(Error::Protocol);
     }
-    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         *slot = (hi << 4) | lo;

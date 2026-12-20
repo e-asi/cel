@@ -1280,6 +1280,7 @@ mod tests{
 }
 
 thread_local! {
+ #[allow(clippy::vec_box)]
  static VALUE_BOX_POOL: std::cell::RefCell<Vec<Box<Value>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

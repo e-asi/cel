@@ -5,6 +5,7 @@
 //!   - `prepare` : `celc_actor::local_actor::prepare` (HIR + typecheck + actor lowering)
 //!   - `compile` : `Catalog::compile` (MIR + Cranelift JIT)
 //!   - `total`   : end-to-end `parse + prepare + compile`
+//!
 //! across `small`, `medium`, and `large` `.cer` programs.
 use std::{env, sync::Arc, time::Instant};
 

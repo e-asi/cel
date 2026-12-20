@@ -196,9 +196,11 @@ pub(crate) struct Groups {
     node: RwLock<Option<rpc::Handle>>,
     scopes: RwLock<HashMap<String, Arc<Mutex<ScopeState>>>>,
     actor_shards: Box<[CachePadded<Mutex<ActorPgState>>]>,
-    watch_index: Box<[CachePadded<Mutex<HashMap<u64, (u64, Arc<Mutex<ScopeState>>)>>>]>,
+    watch_index: Box<[WatchShard]>,
     shard_mask: usize,
 }
+type WatchEntry = (u64, Arc<Mutex<ScopeState>>);
+type WatchShard = CachePadded<Mutex<HashMap<u64, WatchEntry>>>;
 
 impl Default for Groups {
     fn default() -> Self {
@@ -228,7 +230,7 @@ impl Groups {
     }
 
     #[inline]
-    fn watch_shard(&self, id: u64) -> &Mutex<HashMap<u64, (u64, Arc<Mutex<ScopeState>>)>> {
+    fn watch_shard(&self, id: u64) -> &Mutex<HashMap<u64, WatchEntry>> {
         &self.watch_index[(id as usize) & self.shard_mask]
     }
 }
@@ -645,8 +647,8 @@ impl Groups {
                 let watch_id = loop {
                     let id = getrandom::u64().map_err(|e| e.to_string())?;
                     let mut idx = lock(self.watch_shard(id));
-                    if !idx.contains_key(&id) {
-                        idx.insert(id, (caller, Arc::clone(&scope_arc)));
+                    if let std::collections::hash_map::Entry::Vacant(slot) = idx.entry(id) {
+                        slot.insert((caller, Arc::clone(&scope_arc)));
                         break id;
                     }
                 };

@@ -98,8 +98,9 @@ impl std::fmt::Display for Ty{
 }
 pub use celc_parser::comprehension::{ResultDemand, can_discard_comprehension};
 
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Default)]
 pub enum Severity{
+ #[default]
  Error,
  Warning,
  Note,
@@ -115,9 +116,7 @@ impl Severity{
  pub const fn is_error(self)->bool{matches!(self,Self::Error)}
  pub const fn is_warning(self)->bool{matches!(self,Self::Warning)}
 }
-impl Default for Severity{
- fn default()->Self{Self::Error}
-}
+
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Diagnostic{

@@ -147,13 +147,15 @@ pub fn inject(program:&Program)->Result<Program>{
  if program.items.iter().any(|item|matches!(item,Item::Function(function) if is_builtin(&function.name))){
   return Err(Error("compiler-owned async standard-library function cannot be redefined".into()));
  }
- let needed=referenced_builtins(program);
+ let filter=!program.items.is_empty();
+ let needed=if filter{referenced_builtins(program)}else{std::collections::HashSet::new()};
  let mut program=program.clone();
  let term_ty=resolve_term_type(&mut program);
- if needed.is_empty(){return Ok(program);}
+ if filter&&needed.is_empty(){return Ok(program);}
+ let want=|name:&str|!filter||needed.contains(name);
  let signature=|name:&str,parameters:&[(&str,&str)],result:Option<&str>|builtin_signature(name,parameters,result,&term_ty);
  for &(name,parameters,result) in CODE_OPERATIONS{
-  if !needed.contains(name){continue;}
+  if !want(name){continue;}
   let mut function=signature(name,parameters,Some(result));
   function.is_async=name!=CODE_APPLY;
   program.items.push(Item::Function(function));
@@ -235,10 +237,10 @@ pub fn inject(program:&Program)->Result<Program>{
   signature(TCP_READ_UNTIL,&[("socket","u64"),("delimiter","Binary"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(TCP_UNTIL_SHUTDOWN,&[("socket","u64"),("delimiter","Binary"),("max_bytes","u64")],Some("Option<Binary>")),
   signature(DNS_RESOLVE,&[("host","String"),("port","u64")],Some("Vec<String>")),
- ]{if needed.contains(&function.name){program.items.push(Item::Function(function));}}
+ ]{if want(&function.name){program.items.push(Item::Function(function));}}
  for (name,result) in [(UNIX_MS,Some(ty("i64"))),(MONOTONIC_NS,Some(ty("u64"))),(MONOTONIC_US,Some(ty("u64"))),(MONOTONIC_MS,Some(ty("u64"))),(PROCESS_ARGS,Some(ty("Vec<String>"))),(WAIT_SHUTDOWN,None),
   (SHUTDOWN_REQUESTED,Some(ty("bool"))),(REQUEST_SHUTDOWN,Some(ty("bool")))]{
-  if !needed.contains(name){continue;}
+  if !want(name){continue;}
   let mut function=signature(name,&[],None);function.output=result;
   function.body=match name{
    UNIX_MS=>vec![Statement::Return(Some(Expr::Integer(0)))],
@@ -251,14 +253,14 @@ pub fn inject(program:&Program)->Result<Program>{
  for (module,ops) in [("http2",HTTP_OPS),("http3",HTTP_OPS),("ws",WS_OPS),("udp",UDP_OPS),("port",PORT_OPS)].into_iter().chain(CONCURRENT.iter().copied()) {
   for (op,args,result) in ops {
    let name=format!("std::{module}::{op}");
-   if !needed.contains(&name){continue;}
+   if !want(&name){continue;}
    program.items.push(Item::Function(signature(&name,args,Some(result))));
   }
  }
  let timed=program.items.iter().filter_map(|item|match item{
   Item::Function(function)if plain_io(&function.name)=>{
    let mut tname=function.name.clone();tname.push_str("_timeout");
-   if !needed.contains(&tname){return None;}
+   if !want(&tname){return None;}
    let mut function=function.clone();function.name=tname;
    function.params.push(Parameter{name:"timeout_ms".into(),ty:ty("u64")});Some(Item::Function(function))
   },_=>None,

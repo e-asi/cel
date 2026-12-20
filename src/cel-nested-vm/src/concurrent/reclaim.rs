@@ -17,6 +17,7 @@ const INLINE_BYTES: usize = 16 * 1024;
 // these allocations an Actor worker destroys during a single owner exit.
 const INLINE_TABLES: usize = 4;
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ManagedTable {
     Set(SnapshotTable),
     OrderedSet(OrderedSetTable),

@@ -239,8 +239,10 @@ async main(): Result<Binary, String> ->
     end.
 "#;
         // 1. Default config (empty allowed_ports) must deny `cat`.
-        let mut rt_denied = crate::Runtime::default();
-        rt_denied.io = Some(cel_nested_vm::std_io::Config::default());
+        let rt_denied = crate::Runtime {
+            io: Some(cel_nested_vm::std_io::Config::default()),
+            ..Default::default()
+        };
         let exec_denied = crate::evaluate_with_runtime(
             src,
             crate::Mode::Program,
@@ -258,12 +260,14 @@ async main(): Result<Binary, String> ->
         }
 
         // 2. With allowed_ports = ["cat"], line-framed echo succeeds.
-        let mut rt_ok = crate::Runtime::default();
-        rt_ok.io = Some(cel_nested_vm::std_io::Config {
+        let rt_ok = crate::Runtime {
+            io: Some(cel_nested_vm::std_io::Config {
             allowed_ports: vec!["cat".into()],
             max_ports: 4,
             ..Default::default()
-        });
+        }),
+            ..Default::default()
+        };
         let exec_ok = crate::evaluate_with_runtime(
             src,
             crate::Mode::Program,

@@ -1253,7 +1253,7 @@ mod tests {
         let cache = HotKeyCache::new();
         // Construct 4 distinct hashes mapping to slots 0, 1, 2, 3 via (hash >> 32) & 3.
         let entries: [(u64, &[u8], &[u8]); 4] = [
-            ((0u64 << 32) | 0x11, b"k0", b"value_00"),
+            (0x11, b"k0", b"value_00"),
             ((1u64 << 32) | 0x22, b"k1", b"value_01"),
             ((2u64 << 32) | 0x33, b"k2", b"value_02"),
             ((3u64 << 32) | 0x44, b"k3", b"value_03"),

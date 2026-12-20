@@ -277,8 +277,8 @@ fn action(book:&mut Book,name:&NodeName,session:u64)->Option<Action>{
  if let Some(refs)=book.local_refs(name,session){
   for &reference in refs{
    if let Some(local)=book.local.get(&reference){
-    if local.packet.is_some()&&(local.cancelled||local.terminal)&&!local.remote_done&&!local.cleanup_done&&local.sent&&!local.writing{
-     let original=local.packet.as_ref().unwrap();let mut packet=original.header();
+    if let Some(original)=local.packet.as_ref().filter(|_|(local.cancelled||local.terminal)&&!local.remote_done&&!local.cleanup_done&&local.sent&&!local.writing){
+     let mut packet=original.header();
      packet.kind=if original.kind==Kind::Link{if local.exit.is_some(){Kind::LinkExit}else{Kind::Unlink}}else{Kind::Unwatch};
      packet.ttl=0;if let Some(reason)=local.exit{packet.body=vec![reason as u8];}
      return Some(Action::Unwatch(reference,packet));

@@ -299,5 +299,5 @@ fn main() {
     );
 
     drop(service);
-    let _ = vm.shutdown();
+    vm.shutdown();
 }

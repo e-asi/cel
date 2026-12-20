@@ -403,6 +403,7 @@ fn run_suite(args: TestArgs) -> i32 {
     if failed == 0 { 0 } else { 1 }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_test_file(
     file: &Path,
     project_modules: Option<&BTreeMap<String, String>>,
@@ -531,9 +532,10 @@ fn run_test_file(
         } else {
             let mut runtime = Runtime::default();
             if allow_io && (is_async || has_actors || !exposed_env.is_empty()) {
-                let mut io_cfg = cel_nested_vm::std_io::Config::default();
-                io_cfg.environment = exposed_env.clone();
-                runtime.io = Some(io_cfg);
+                runtime.io = Some(cel_nested_vm::std_io::Config {
+                    environment: exposed_env.clone(),
+                    ..Default::default()
+                });
             }
             if has_main && fn_name != "main" {
                 if let Some(mods) = project_modules {

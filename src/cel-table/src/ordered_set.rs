@@ -132,16 +132,12 @@ impl WalkCacheSet {
 
     #[inline]
     fn find_hit(&mut self, table_id: u64, epoch: u64, key: &[u8]) -> Option<&mut WalkCache> {
-        for slot in &mut self.slots {
-            if slot.table_id == table_id
+        self.slots.iter_mut().find(|slot| {
+            slot.table_id == table_id
                 && slot.epoch == epoch
                 && slot.pos + 1 < slot.entries.len()
                 && slot.entries[slot.pos].0.eq_slice(key)
-            {
-                return Some(slot);
-            }
-        }
-        None
+        })
     }
 
     #[inline]

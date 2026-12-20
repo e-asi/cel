@@ -220,6 +220,14 @@ fn expand(&mut self,body: &mut Vec<Statement>) -> Result<()> {
     Ok(())
 }
 }
+fn place_has_index(expr:&Expr)->bool{
+ match expr{
+  Expr::Index{..}=>true,
+  Expr::Field{base,..}=>place_has_index(base),
+  Expr::Group(inner)|Expr::Typed{expression:inner,..}=>place_has_index(inner),
+  _=>false,
+ }
+}
 pub(super) fn expand(program:&ast::Program,function:&ast::Function,ordinal:&mut usize)->Result<Vec<Statement>>{let mut body=function.body.clone();Expansion{ordinal,logical:0,hints:Hints::new(program,function)}.expand(&mut body)?;Ok(body)}
 
 #[cfg(test)]
@@ -256,11 +264,3 @@ mod tests {
     }
 }
 
-fn place_has_index(expr:&Expr)->bool{
- match expr{
-  Expr::Index{..}=>true,
-  Expr::Field{base,..}=>place_has_index(base),
-  Expr::Group(inner)|Expr::Typed{expression:inner,..}=>place_has_index(inner),
-  _=>false,
- }
-}

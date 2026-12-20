@@ -3259,12 +3259,10 @@ fn try_emit_unrolled_packed_binary_loop(
             Op::Len { dest, source } if bin_regs.contains(source) => {
                 len_regs.insert(*dest);
             }
-            Op::Binary { dest, op: celc_mir::nested::Binary::Less, left, right } if *dest == condition => {
-                if len_regs.contains(right) {
-                    idx_phi = Some(*left);
-                } else {
-                    return Ok(None);
-                }
+            Op::Binary { dest, op: celc_mir::nested::Binary::Less, left, right }
+                if *dest == condition && len_regs.contains(right) =>
+            {
+                idx_phi = Some(*left);
             }
             _ => return Ok(None),
         }
@@ -7515,9 +7513,7 @@ pub(super) fn compile_function(
                     if def_rpo[source.0] >= h_pos {
                         return None;
                     }
-                    let Some(&af) = iv_affine.get(index) else {
-                        return None;
-                    };
+                    let &af = iv_affine.get(index)?;
                     let is_vec = kind != UnrollIndexKind::BinaryByte;
                     if !indexed_sources.contains(&(*source, is_vec)) {
                         indexed_sources.push((*source, is_vec));
@@ -8136,13 +8132,11 @@ pub(super) fn compile_function(
                         local_consts.insert(*dest, *v);
                     }
                     Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right }
-                        if *dest == iv_next =>
+                        if *dest == iv_next
+                            && ((*left == *iv_phi && local_consts.get(right) == Some(&1))
+                                || (*right == *iv_phi && local_consts.get(left) == Some(&1))) =>
                     {
-                        if (*left == *iv_phi && local_consts.get(right) == Some(&1))
-                            || (*right == *iv_phi && local_consts.get(left) == Some(&1))
-                        {
-                            iv_step_ok = true;
-                        }
+                        iv_step_ok = true;
                     }
                     _ => {}
                 }
@@ -8769,10 +8763,12 @@ pub(super) fn compile_function(
         loop_set.insert(t);
         let mut bfs: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         for &pr in &all_preds[t] {
-            if rpo_pos[pr] != usize::MAX && rpo_pos[pr] >= t_pos && rpo_pos[pr] <= max_rpo {
-                if loop_set.insert(pr) {
-                    bfs.push_back(pr);
-                }
+            if rpo_pos[pr] != usize::MAX
+                && rpo_pos[pr] >= t_pos
+                && rpo_pos[pr] <= max_rpo
+                && loop_set.insert(pr)
+            {
+                bfs.push_back(pr);
             }
         }
         while let Some(b) = bfs.pop_front() {

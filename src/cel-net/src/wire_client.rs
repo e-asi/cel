@@ -792,7 +792,7 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
       if let Some(tx)=conn.ready_tx.take(){let _=tx.send(Ok(()));}
       conn.read_ready=event.is_readable();
       conn.write_blocked=false;
-      conn.write_ready=!conn.pending.is_empty();
+      conn.write_ready = !conn.pending.is_empty();
       active.insert(id);
      }
      Err(error) if matches!(error.kind(),io::ErrorKind::NotConnected|io::ErrorKind::WouldBlock)=>{},
@@ -806,7 +806,7 @@ fn run_shard(mut poll:Poll,control_rx:Receiver<ControlCmd>,shard:Arc<ReactorShar
     if event.is_readable()||event.is_read_closed(){conn.read_ready=true;}
     if event.is_writable(){
      conn.write_blocked=false;
-     conn.write_ready=!conn.pending.is_empty();
+     conn.write_ready = !conn.pending.is_empty();
     }
     if event.is_error()||(event.is_write_closed()&&!conn.read_ready){conn.fatal=true;}
     active.insert(id);

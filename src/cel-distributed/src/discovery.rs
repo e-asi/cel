@@ -395,7 +395,7 @@ fn serve_connection(
                 return respond(&mut stream, REGISTER, Err(Status::InvalidRequest));
             }
             let request = (|| {
-                let mut input = Input::new(&payload);
+                let mut input = Input::new(payload);
                 let identity = input.identity()?;
                 let address = input.address()?;
                 if !network { loopback_address(address, false)?; }
@@ -426,7 +426,7 @@ fn serve_connection(
             }
         }
         LOOKUP => {
-            let mut input = Input::new(&payload);
+            let mut input = Input::new(payload);
             let name = match input.name().and_then(|name| { input.end()?; Ok(name) }) {
                 Ok(name) => name,
                 Err(_) => return respond(&mut stream, LOOKUP, Err(Status::InvalidRequest)),
@@ -439,7 +439,7 @@ fn serve_connection(
             respond(&mut stream, LOOKUP, result)
         }
         LIST => {
-            let mut input = Input::new(&payload);
+            let mut input = Input::new(payload);
             let limit = match input.u16().and_then(|limit| { input.end()?; Ok(usize::from(limit)) }) {
                 Ok(limit) if (1..=MAX_LIST_ENTRIES).contains(&limit) => limit,
                 _ => return respond(&mut stream, LIST, Err(Status::InvalidRequest)),

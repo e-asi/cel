@@ -296,14 +296,13 @@ impl<T> Directory<T> {
     }
 
     pub(super) fn remove_returning(&self, id: u64) -> Option<Arc<T>> {
-        let removed = self.with_page(id, |entry| {
+        self.with_page(id, |entry| {
             let (page, slot) = entry?;
             let removed = page.slots[slot].swap(None)?;
             self.count.fetch_sub(1, Ordering::AcqRel);
             self.retire_page_slot(id, page);
             Some(removed)
-        });
-        removed
+        })
     }
 
     #[cfg(test)]
@@ -326,14 +325,12 @@ impl<T> Directory<T> {
             let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.extra_groups.swap(Arc::new(Vec::new()))
         };
-        for group_opt in old_extra.iter() {
-            if let Some(group) = group_opt {
-                for page_slot in group.pages.iter() {
-                    if let Some(page) = page_slot.swap(None) {
-                        for slot in page.slots.iter() {
-                            if let Some(actor) = slot.swap(None) {
-                                all.push(actor);
-                            }
+        for group in old_extra.iter().flatten() {
+            for page_slot in group.pages.iter() {
+                if let Some(page) = page_slot.swap(None) {
+                    for slot in page.slots.iter() {
+                        if let Some(actor) = slot.swap(None) {
+                            all.push(actor);
                         }
                     }
                 }
@@ -425,10 +422,10 @@ impl<T> Directory<T> {
             return Vec::new();
         };
         let mut all = Vec::with_capacity(limit.min(self.len()));
-        if start_group == 0 {
-            if Self::visit_group_entries(0, &self.group0, start_page, start_slot, limit, &mut all) {
-                return all;
-            }
+        if start_group == 0
+            && Self::visit_group_entries(0, &self.group0, start_page, start_slot, limit, &mut all)
+        {
+            return all;
         }
         let extra = self.extra_groups.load();
         let extra_start = start_group.saturating_sub(1);

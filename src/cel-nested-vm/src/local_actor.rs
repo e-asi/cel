@@ -206,7 +206,8 @@ impl Catalog{
   let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(actors.len());
   let plans=if threads>1 && actors.len()>=4{
    let next=std::sync::atomic::AtomicUsize::new(0);
-   let results:Vec<Result<Vec<(String,Arc<Plan>)>,Fault>>=std::thread::scope(|scope|{
+   type CompileBatch=Result<Vec<(String,Arc<Plan>)>,Fault>;
+   let results:Vec<CompileBatch>=std::thread::scope(|scope|{
     let handles:Vec<_>=(0..threads).map(|_|scope.spawn(||{
      let mut local=Vec::new();
      loop{

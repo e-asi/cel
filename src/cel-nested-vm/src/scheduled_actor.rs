@@ -1022,8 +1022,9 @@ struct DirectTcpReadWait{
  deadline:Option<Instant>,
  kind:DirectTcpReadKind,
 }
+#[allow(clippy::box_collection)]
 struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,owned_direct_sockets:Option<Box<Vec<u64>>>,op_cache:Option<Box<InlineOpCache>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<DirectTcpReadWait>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
-pub(self) fn adaptive_shards() -> usize {
+fn adaptive_shards() -> usize {
  let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
  if cores <= 1 { 1 } else { cores.saturating_mul(2).next_power_of_two().clamp(2, 256) }
 }
@@ -2375,8 +2376,7 @@ impl ScheduledActor{
     let handle=*handle;let limit=*limit as usize;
     if limit>0{
      if let Some(io)=self.env.io.as_ref(){
-      if limit<=io.max_bytes(){
-       if Self::cached_direct_tcp(state,io,handle).is_some(){
+      if limit<=io.max_bytes() && Self::cached_direct_tcp(state,io,handle).is_some(){
         let outer_deadline=state.core.current_deadline();
         if let Some(d)=outer_deadline{
          if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
@@ -2425,7 +2425,6 @@ impl ScheduledActor{
           if ticket_armed{self.clear_direct_read_ticket();}
          }
         }
-       }
       }
      }
     }
@@ -2509,8 +2508,7 @@ impl ScheduledActor{
     let handle=*handle;
     if let Some(io)=self.env.io.as_ref(){
      let max_bytes=io.max_bytes();
-     if bytes.len()<=max_bytes{
-      if Self::cached_direct_tcp(state,io,handle).is_some(){
+     if bytes.len()<=max_bytes && Self::cached_direct_tcp(state,io,handle).is_some(){
        let mut existing_partial=state.core.take_partial_write();
        let start_offset=match existing_partial.as_mut(){
         Some(partial)=>partial.disarm_for_direct(&state.cached_direct_tcp.as_ref().unwrap().1,bytes.len()),
@@ -2591,7 +2589,6 @@ impl ScheduledActor{
        }else if let Some(partial)=existing_partial{
         state.core.set_partial_write(partial);
        }
-      }
      }
     }
    }
@@ -3968,10 +3965,10 @@ impl PendingHandoff{
  fn enqueue_or_drop(self){
   let PendingHandoff{target,direct_u64}=self;
   if let Some((handler,value))=direct_u64{
-   if !target.closed_atomic.load(Ordering::Acquire){
-    if target.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok(){
-     target.env.trace.record(target.id,"send",Some(handler));
-    }
+   if !target.closed_atomic.load(Ordering::Acquire)
+    && target.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok()
+   {
+    target.env.trace.record(target.id,"send",Some(handler));
    }
   }
   if !target.env.scheduler.enqueue(Arc::clone(&target) as Arc<dyn Runnable>){
@@ -5473,10 +5470,10 @@ impl Runnable for ScheduledActor{
       match actor.try_drive_direct_u64_handoff(&mut state,handler,value,budget,allow_handoff,cached_owner.as_ref()){
        Ok((again,next_handoff))=>(again,false,next_handoff),
        Err(())=>{
-        if !state.closed{
-         if actor.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok(){
-          actor.env.trace.record(actor.id,"send",Some(handler));
-         }
+        if !state.closed
+         && actor.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok()
+        {
+         actor.env.trace.record(actor.id,"send",Some(handler));
         }
         actor.env.trace.record(actor.id,"schedule",None);
         actor.drive_with_turn_limit_handoff(&mut state,budget,512,allow_handoff,cached_owner.as_ref())
@@ -5522,10 +5519,10 @@ impl Runnable for ScheduledActor{
        std::panic::resume_unwind(payload);
       }
      }
-    }else if !actor.closed_atomic.load(Ordering::Acquire){
-     if actor.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok(){
-      actor.env.trace.record(actor.id,"send",Some(handler));
-     }
+    }else if !actor.closed_atomic.load(Ordering::Acquire)
+     && actor.direct_inbox.push(Ingress::SendU64{handler,value}).is_ok()
+    {
+     actor.env.trace.record(actor.id,"send",Some(handler));
     }
    }
    actor.env.trace.record(actor.id,"schedule",None);

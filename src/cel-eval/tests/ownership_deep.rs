@@ -992,7 +992,7 @@ fn owned_cells_across_actor_await_and_state_replacement_reclaim() {
         "resident actor leaked Owned cells: before={before:?}, after={after:?}"
     );
     assert!(
-        after.reclaimed >= before.reclaimed + 2 + 20 + 1,
+        after.reclaimed > before.reclaimed + 2 + 20,
         "expected all actor Owned cells reclaimed: before={before:?}, after={after:?}"
     );
 }
@@ -1037,7 +1037,7 @@ fn shared_bytes_clone_shares_backing_and_detaches_on_write() {
 fn ordered_map_whitebox_clone_and_persistent_overlay_do_not_duplicate_base() {
     let mut base = OrderedMap::default();
     for i in 0..512i64 {
-        base.put(V::Text(format!("k{i}").into()), V::I64(i));
+        base.put(V::Text(format!("k{i}")), V::I64(i));
     }
     assert!(base.is_unique());
     let base_bytes = base.storage_bytes();
@@ -1050,10 +1050,10 @@ fn ordered_map_whitebox_clone_and_persistent_overlay_do_not_duplicate_base() {
 
     // 跨过 DELTA_CAP=32 持续插入新键 + 墓碑删除，base 快照保持完全独立且无整表克隆
     for i in 0..64i64 {
-        derived.put(V::Text(format!("new_{i}").into()), V::I64(1000 + i));
+        derived.put(V::Text(format!("new_{i}")), V::I64(1000 + i));
     }
     for i in 0..16i64 {
-        let removed = derived.remove(&V::Text(format!("k{i}").into()));
+        let removed = derived.remove(&V::Text(format!("k{i}")));
         assert_eq!(removed, Some(V::I64(i)));
     }
     assert_eq!(base.len(), 512);

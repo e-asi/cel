@@ -2,7 +2,7 @@
 //!
 //! Wire framing:
 //! - `CELACT06` (default fast path when `trace` is `None`): 139-byte fixed header
-//!   + name + body. Zero per-frame cryptographic hashing overhead; relies on
+//!   plus name and body. Zero per-frame cryptographic hashing overhead; relies on
 //!   handshake Cookie authentication and TCP checksums for maximum throughput.
 //! - `CELACT07` (custom lightweight extension frame when `trace` is `Some`):
 //!   same 139-byte header + name + body + TLV extension block (`RequestContext`)

@@ -237,7 +237,7 @@ fn main() {
                         .try_call(
                             rt_id,
                             vec![
-                                Value::Text(path_str.clone().into()),
+                                Value::Text(path_str.clone()),
                                 Value::bytes(payload_ref.clone()),
                                 Value::U64(1),
                                 Value::U64(4096),
@@ -359,6 +359,6 @@ fn main() {
     }
 
     drop(service);
-    let _ = vm.shutdown();
+    vm.shutdown();
     let _ = fs::remove_dir_all(&root_dir);
 }

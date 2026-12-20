@@ -1346,8 +1346,8 @@ mod tests {
 
         // Empty 7 full chunks (chunks 1..8) via remove() -> empty_allocated_chunks == 7 (< 8),
         // so reclamation must NOT trigger yet.
-        for c in 1..8usize {
-            for &h in &chunks_handles[c] {
+        for handles in &chunks_handles[1..8] {
+            for &h in handles {
                 assert!(w.remove(h).is_some());
             }
         }
@@ -1365,8 +1365,8 @@ mod tests {
         assert_eq!(w.slab_capacity(), 4096);
 
         // Now remove chunks 9..13 via remove() so len <= 1024 (len*4 <= 4096) -> remove() MUST trigger reclaim!
-        for c in 9..13usize {
-            for &h in &chunks_handles[c] {
+        for handles in &chunks_handles[9..13] {
+            for &h in handles {
                 assert!(w.remove(h).is_some());
             }
         }

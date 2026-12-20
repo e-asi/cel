@@ -195,7 +195,7 @@ fn read_framed(
             }
         }
         Framing::Raw => {
-            let mut buf = vec![0u8; max_bytes.min(65536).max(1)];
+            let mut buf = vec![0u8; max_bytes.clamp(1, 65536)];
             match reader.read(&mut buf) {
                 Ok(0) => None,
                 Ok(n) => {

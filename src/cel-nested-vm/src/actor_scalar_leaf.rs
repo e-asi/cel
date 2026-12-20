@@ -1074,10 +1074,8 @@ impl DirectSendLeaf {
             let reg = f.parameters[i].0;
             if let Some(kind) = Kind::from_shape(&field.shape) {
                 state_slots.push(SendStateSlot::Scalar(kind, reg));
-            } else if let Some(rk) = ref_kind_of(&field.shape) {
-                state_slots.push(SendStateSlot::Ref(rk, reg));
             } else {
-                return None;
+                state_slots.push(SendStateSlot::Ref(ref_kind_of(&field.shape)?, reg));
             }
         }
         // Arguments must all be scalars.
@@ -1119,10 +1117,8 @@ impl DirectSendLeaf {
                 classes.push(SendRegClass::ReturnRecord);
             } else if let Some(kind) = Kind::from_shape(shape) {
                 classes.push(SendRegClass::Scalar(kind));
-            } else if let Some(rk) = ref_kind_of(shape) {
-                classes.push(SendRegClass::Ref(rk));
             } else {
-                return None;
+                classes.push(SendRegClass::Ref(ref_kind_of(shape)?));
             }
         }
 
@@ -1625,14 +1621,14 @@ actor MeshNode {
         if ring_plan.send_leaf(token_id).is_none() {
             let exe = ring_plan.handlers.get(&token_id).unwrap();
             let segs = exe.program().entry().segments();
-            panic!("RingNode::Token did NOT match DirectSendLeaf! segs={} kinds={:?} blocks={:?}", segs.len(), &segs[0].function.kinds, &segs[0].function.blocks);
+            panic!("RingNode::Token did NOT match DirectSendLeaf! segs={} kinds={:?} blocks={:?}", segs.len(), segs[0].function.kinds, segs[0].function.blocks);
         }
         let mesh_plan = &catalog.plans()["MeshNode"];
         let msg_id = mesh_plan.contract().handlers.iter().find(|h| h.name == "Msg").unwrap().id;
         if mesh_plan.send_leaf(msg_id).is_none() {
             let exe = mesh_plan.handlers.get(&msg_id).unwrap();
             let segs = exe.program().entry().segments();
-            panic!("MeshNode::Msg did NOT match DirectSendLeaf! segs={} kinds={:?} blocks={:?}", segs.len(), &segs[0].function.kinds, &segs[0].function.blocks);
+            panic!("MeshNode::Msg did NOT match DirectSendLeaf! segs={} kinds={:?} blocks={:?}", segs.len(), segs[0].function.kinds, segs[0].function.blocks);
         }
     }
 }

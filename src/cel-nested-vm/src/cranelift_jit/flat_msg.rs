@@ -1139,8 +1139,8 @@ mod tests {
         p.words_len = n as u16;
         {
             let dst = p.prepare_words_mut(n);
-            for i in 0..n {
-                dst[i] = (i as u64) * 3 + 1;
+            for (i, slot) in dst.iter_mut().enumerate().take(n) {
+                *slot = (i as u64) * 3 + 1;
             }
         }
         assert!(p.words_overflow.is_some());

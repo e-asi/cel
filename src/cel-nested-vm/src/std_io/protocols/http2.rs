@@ -86,9 +86,8 @@ impl Listener {
             let mut in_flight_reads: Vec<ServerReadInFlight> = Vec::new();
             let local_closed = {
                 let mut shutdown_fut = Box::pin(shutdown_rx.changed());
-                let mut tick_fut: Option<
-                    Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<u64>>> + Send>>,
-                > = tick_rx.take().map(|mut rx| {
+                type TickFut = Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<u64>>> + Send>>;
+                let mut tick_fut: Option<TickFut> = tick_rx.take().map(|mut rx| {
                     Box::pin(async move { rx.changed().await.ok().map(|()| rx) }) as _
                 });
                 let notify_fut = inbox_drv.driver_notify.notified();
@@ -423,7 +422,7 @@ impl ClientInFlight {
                             if cur_len == 0 {
                                 let hint = content_length
                                     .unwrap_or_else(|| {
-                                        (chunk_len * 16).max(64 * 1024).min(1024 * 1024)
+                                        (chunk_len * 16).clamp(64 * 1024, 1024 * 1024)
                                     })
                                     .min(self.limit)
                                     .min(4 * 1024 * 1024);
@@ -593,7 +592,7 @@ impl ServerReadInFlight {
                             if cur_len == 0 {
                                 let hint = content_length
                                     .unwrap_or_else(|| {
-                                        (chunk_len * 16).max(64 * 1024).min(1024 * 1024)
+                                        (chunk_len * 16).clamp(64 * 1024, 1024 * 1024)
                                     })
                                     .min(self.limit)
                                     .min(4 * 1024 * 1024);
@@ -977,7 +976,7 @@ async fn receive_body(
         }
         if cur_len == 0 {
             let hint = content_length
-                .unwrap_or_else(|| (chunk_len * 16).max(64 * 1024).min(1024 * 1024))
+                .unwrap_or_else(|| (chunk_len * 16).clamp(64 * 1024, 1024 * 1024))
                 .min(limit)
                 .min(4 * 1024 * 1024);
             if hint > 65536 && hint <= 2 * 1024 * 1024 {
@@ -1177,6 +1176,7 @@ pub(super) fn try_park_accept_waiter(
     Ok(super::ParkOutcome::Parked)
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn try_park_accept(
     mut cx: Context,
     args: &[Value],
@@ -1278,6 +1278,7 @@ pub(super) fn try_park_read_request_waiter(
     Ok(super::ParkOutcome::Parked)
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn try_park_read_request(
     cx: Context,
     args: &[Value],
@@ -1603,6 +1604,7 @@ pub(super) fn try_park_request_waiter_ref(
     }
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn try_park_request(
     cx: Context,
     args: Vec<Value>,

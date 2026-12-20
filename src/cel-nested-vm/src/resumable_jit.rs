@@ -1094,7 +1094,7 @@ impl Body {
                         continue;
                     }
                 }
-                if let Some(site) = value_builtin_site(op, function)
+                if let Some(site) = actor.then(|| value_builtin_site(op, function)).flatten()
                     .or_else(|| actor.then(|| heap_codec_site(op, function, plan, block_id, index)).flatten())
                     .or_else(|| heap_adapter_site(op, function, plan, helpers, block_id, index))
                     .or_else(|| std_list_site(op, function, plan, helpers, block_id, index))

@@ -369,7 +369,9 @@ fn parse_quoted_str(input: &str) -> Result<(String, &str), String> {
     Err("unterminated string in cel.lock".into())
 }
 
-fn load_lock_file(path: &Path) -> Result<BTreeMap<String, (String, String, Option<String>)>, String> {
+type LockEntry = (String, String, Option<String>);
+
+fn load_lock_file(path: &Path) -> Result<BTreeMap<String, LockEntry>, String> {
     let mut out = BTreeMap::new();
     if !path.is_file() {
         return Ok(out);
@@ -537,12 +539,10 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        for chunk in data.chunks_exact(64) {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            self.compress(&block);
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            self.compress(block);
         }
-        let rem = data.chunks_exact(64).remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();

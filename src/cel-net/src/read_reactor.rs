@@ -135,13 +135,14 @@ enum Command{
  Write(u64,PendingWrite),
  StartAccepting(Option<SyncSender<io::Result<()>>>),
 }
+type ConnBytesShard=CachePadded<Mutex<HashMap<u64,usize>>>;
 struct Shared{
  commands:Mutex<Option<SyncSender<Command>>>,
  stopped:AtomicBool,
  wake_pending:AtomicBool,
  waker:Arc<Waker>,
  outbound_bytes:AtomicUsize,
- per_connection_bytes:Box<[CachePadded<Mutex<HashMap<u64,usize>>>]>,
+ per_connection_bytes:Box<[ConnBytesShard]>,
  shard_mask:usize,
 }
 impl Shared{
@@ -246,10 +247,8 @@ impl ReadHandle{
   admitted?;
   // After successful admission, wake failure is not a rejection:
   // the reactor still owns the queued Close command.
-  if !self.shared.wake_pending.swap(true,Ordering::AcqRel){
-   if self.shared.waker.wake().is_err(){
-    self.shared.stopped.store(true,Ordering::Release);
-   }
+  if !self.shared.wake_pending.swap(true,Ordering::AcqRel) && self.shared.waker.wake().is_err(){
+   self.shared.stopped.store(true,Ordering::Release);
   }
   Ok(())
  }

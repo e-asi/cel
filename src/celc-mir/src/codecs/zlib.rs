@@ -40,15 +40,15 @@ const CRC32_TABLES: [[u32; 256]; 4] = {
 /// IEEE 802.3 CRC-32 checksum (used by gzip and ZIP).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        crc ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &chunk in chunks {
+        crc ^= u32::from_le_bytes(chunk);
         crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
             ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
             ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
             ^ CRC32_TABLES[0][(crc >> 24) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
@@ -60,14 +60,14 @@ pub fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
     for chunk in data.chunks(5552) {
-        let mut pairs = chunk.chunks_exact(4);
-        for p in &mut pairs {
+        let (pairs, rem) = chunk.as_chunks::<4>();
+        for p in pairs {
             a += u32::from(p[0]); b += a;
             a += u32::from(p[1]); b += a;
             a += u32::from(p[2]); b += a;
             a += u32::from(p[3]); b += a;
         }
-        for &byte in pairs.remainder() {
+        for &byte in rem {
             a += u32::from(byte);
             b += a;
         }

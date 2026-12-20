@@ -233,9 +233,8 @@ async fn connect(
         let wait_idle = driver.wait_idle();
         tokio::pin!(wait_idle);
         let mut idle_done = false;
-        let mut tick_fut: Option<
-            Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<u64>>> + Send>>,
-        > = tick_rx.take().map(|mut rx| {
+        type TickFut = Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<u64>>> + Send>>;
+        let mut tick_fut: Option<TickFut> = tick_rx.take().map(|mut rx| {
             Box::pin(async move { rx.changed().await.ok().map(|()| rx) }) as _
         });
         let notify_fut = inbox_drv.notify.notified();
@@ -435,12 +434,12 @@ async fn accept(
                 while i < resolving.len() {
                     match resolving[i].as_mut().poll(&mut tcx) {
                         Poll::Ready(Ok((head, stream))) => {
-                            let _ = resolving.swap_remove(i);
+                            drop(resolving.swap_remove(i));
                             deliver_incoming(&inbox_drv, Ok(Incoming::from_resolved(head, stream)));
                             progress = true;
                         }
                         Poll::Ready(Err(e)) => {
-                            let _ = resolving.swap_remove(i);
+                            drop(resolving.swap_remove(i));
                             deliver_incoming(&inbox_drv, Err(error(e)));
                             progress = true;
                         }
@@ -466,7 +465,7 @@ async fn accept(
                 while i < resolving.len() {
                     match resolving[i].as_mut().poll(tcx) {
                         Poll::Ready(res) => {
-                            let _ = resolving.swap_remove(i);
+                            drop(resolving.swap_remove(i));
                             return Poll::Ready(res);
                         }
                         Poll::Pending => i += 1,
@@ -593,6 +592,7 @@ impl<S> Drop for SendGuard<S> {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum WriterState {
     Ready(SendGuard<SendHalf>),
     InFlight(Pin<Box<dyn Future<Output = Result<()>> + Send>>),
@@ -682,6 +682,7 @@ pub(super) fn try_park_accept_waiter(
     Ok(super::ParkOutcome::Parked)
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn try_park_accept(
     mut cx: Context,
     args: &[Value],
@@ -787,6 +788,7 @@ pub(super) fn try_park_request_waiter_ref(
     Ok(super::ParkOutcome::Parked)
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) fn try_park_request(
     cx: Context,
     args: Vec<Value>,

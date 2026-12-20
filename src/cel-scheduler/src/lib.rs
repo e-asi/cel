@@ -512,6 +512,7 @@ fn try_steal(
   StealOutcome::Empty|StealOutcome::Contested=>None,
  }
 }
+#[allow(clippy::too_many_arguments)]
 fn try_steal_outcome(
  current:usize,local:&Worker<Job>,peers:&[Stealer<Job>],shared:&Shared,
  poll_external:bool,donor:Option<usize>,full_scan:bool,probe_seed:&mut usize,

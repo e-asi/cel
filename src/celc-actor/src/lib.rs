@@ -697,12 +697,9 @@ mod tests{
    let source=format!("actor Counter{{state{{count:u64=0}} Get()->u64{{return {expression};}}}}");
    let program=celc_parser::parse(&source).unwrap();
    let root=Path::new("/tmp/cel");
-   for result in [
-    generate(&program,"Counter",1,root).map(|_|()),
-   ]{
-    let error=result.expect_err("Actor sequence expressions must be rejected");
-    assert!(error.0.contains("array/")||error.0.contains("slicing"),"{error:?}");
-   }
+   let result=generate(&program,"Counter",1,root).map(|_|());
+   let error=result.expect_err("Actor sequence expressions must be rejected");
+   assert!(error.0.contains("array/")||error.0.contains("slicing"),"{error:?}");
   }
  }
  use celc_parser::parse;

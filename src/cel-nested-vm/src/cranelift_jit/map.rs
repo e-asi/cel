@@ -2098,11 +2098,11 @@ pub(super) extern "C" fn jit_map_put1(
                 entries.upsert_flat(key, val);
                 ctx.sync_map_header(target_idx);
             }
-            return target_idx as u64;
+            target_idx as u64
         }
         JitMap::ScalarPersistent { .. } | JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
-            return 0;
+            0
         }
     }
 }

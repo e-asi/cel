@@ -1965,7 +1965,7 @@ impl Actor{
     if let Some((_,shapes))=arg_shapes_opt{
      b.arg_shapes=shapes;
      b.sync_local_ready=true;
-     b.sync_local_needs_host=!self.plan.sync_local_handlers.contains(&handler_id);
+     b.sync_local_needs_host = !self.plan.sync_local_handlers.contains(&handler_id);
     }
     if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
     if let Some(step)=b.frame.try_run_pure_acyclic_jit_direct(&hot.values,arguments,options,budget,send_host){

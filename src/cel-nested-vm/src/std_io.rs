@@ -2463,7 +2463,7 @@ actor FsProbe {
   let p50_us = samples_us[samples_us.len() / 2];
 
   drop(service);
-  let _ = vm.shutdown();
+  vm.shutdown();
   let _ = std::fs::remove_dir_all(&dir);
 
   // Before fixing shard_waker, every op on shard 1 waited ~10ms for sockets.poll timeout.
