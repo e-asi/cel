@@ -104,8 +104,10 @@ impl Cells {
     /// Sync Vec lengths after JIT inline fast-path appends.
     #[inline]
     pub(super) fn sync_len(&mut self, len: usize, pure_prefix: usize) {
-        debug_assert!(len <= self.inline_data.capacity());
-        debug_assert!(len <= self.meta.capacity());
+        assert!(
+            len <= self.inline_data.capacity() && len <= self.meta.capacity(),
+            "heap_cells sync_len exceeded capacity"
+        );
         if len > self.inline_data.len() {
             // SAFETY: Cranelift IR only increments `ctx.heap_cells_len` after
             // initializing `inline_data[idx]` within capacity.

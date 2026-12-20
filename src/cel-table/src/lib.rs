@@ -99,9 +99,10 @@ pub(crate) struct AlignedAtomicUsize(pub(crate) AtomicUsize);
 #[repr(align(64))]
 pub(crate) struct AlignedShard<T>(pub(crate) RwLock<T>);
 
+const READER_STRIPES: usize = 32;
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
-    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & 7;
+    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (READER_STRIPES - 1);
 }
 #[inline(always)]
 fn thread_stripe() -> usize {
@@ -109,8 +110,11 @@ fn thread_stripe() -> usize {
 }
 
 pub(crate) struct StripedRwLock<T> {
-    readers: [AlignedAtomicUsize; 8],
+    readers: [AlignedAtomicUsize; READER_STRIPES],
     writer: std::sync::atomic::AtomicBool,
+    waiters: AtomicUsize,
+    wait_mu: std::sync::Mutex<()>,
+    wait_cv: std::sync::Condvar,
     write_mutex: std::sync::Mutex<()>,
     data: std::cell::UnsafeCell<T>,
 }
@@ -134,7 +138,11 @@ impl<T> std::ops::Deref for StripedReadGuard<'_, T> {
 impl<T> Drop for StripedReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
+        let prev = self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
+        if prev == 1 && self.lock.waiters.load(Ordering::Acquire) != 0 {
+            let _g = self.lock.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
+            self.lock.wait_cv.notify_all();
+        }
     }
 }
 
@@ -162,17 +170,39 @@ impl<T> Drop for StripedWriteGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.lock.writer.store(false, Ordering::Release);
+        if self.lock.waiters.load(Ordering::Acquire) != 0 {
+            let _g = self.lock.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
+            self.lock.wait_cv.notify_all();
+        }
     }
 }
 
 impl<T> StripedRwLock<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
-            readers: [const { AlignedAtomicUsize(AtomicUsize::new(0)) }; 8],
+            readers: [const { AlignedAtomicUsize(AtomicUsize::new(0)) }; READER_STRIPES],
             writer: std::sync::atomic::AtomicBool::new(false),
+            waiters: AtomicUsize::new(0),
+            wait_mu: std::sync::Mutex::new(()),
+            wait_cv: std::sync::Condvar::new(),
             write_mutex: std::sync::Mutex::new(()),
             data: std::cell::UnsafeCell::new(value),
         }
+    }
+
+    #[cold]
+    fn wait_event(&self, mut still_blocked: impl FnMut() -> bool) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
+        if still_blocked() {
+            let (ng, _) = self
+                .wait_cv
+                .wait_timeout(g, std::time::Duration::from_millis(1))
+                .unwrap_or_else(|p| p.into_inner());
+            g = ng;
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, Ordering::Release);
     }
 
     /// Fast non-reentrant striped read lock (zero per-op TLS re-entrancy bookkeeping).
@@ -184,10 +214,10 @@ impl<T> StripedRwLock<T> {
             while self.writer.load(Ordering::Acquire) {
                 if spins < 64 {
                     std::hint::spin_loop();
-                } else if spins < 1024 {
+                } else if spins < 80 {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    self.wait_event(|| self.writer.load(Ordering::Acquire));
                 }
                 spins = spins.saturating_add(1);
             }
@@ -195,7 +225,11 @@ impl<T> StripedRwLock<T> {
             if !self.writer.load(Ordering::SeqCst) {
                 return StripedReadGuard { lock: self, slot };
             }
-            self.readers[slot].0.fetch_sub(1, Ordering::Release);
+            let prev = self.readers[slot].0.fetch_sub(1, Ordering::Release);
+            if prev == 1 && self.waiters.load(Ordering::Acquire) != 0 {
+                let _g = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
+                self.wait_cv.notify_all();
+            }
         }
     }
 
@@ -223,10 +257,10 @@ impl<T> StripedRwLock<T> {
             while r.0.load(Ordering::SeqCst) != 0 {
                 if spins < 64 {
                     std::hint::spin_loop();
-                } else if spins < 1024 {
+                } else if spins < 80 {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    self.wait_event(|| r.0.load(Ordering::SeqCst) != 0);
                 }
                 spins = spins.saturating_add(1);
             }

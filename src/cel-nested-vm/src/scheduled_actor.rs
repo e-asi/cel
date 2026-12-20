@@ -1125,9 +1125,9 @@ impl Runnable for WakeActor{
   if !state.wait.as_ref().is_some_and(|slot|slot.await_ticket==self.ticket)
    &&!state.direct_receive.as_ref().is_some_and(|slot|slot.await_ticket==self.ticket){return false;}
   if !self.run_ready{actor.schedule(&mut state);return false;}
-  if state.closed||state.scheduled{return false;}
-  state.scheduled=true;
+  if state.closed||state.scheduled||actor.suspended.load(Ordering::Acquire){return false;}
   if actor.scheduled_atomic.swap(true,Ordering::AcqRel){return false;}
+  state.scheduled=true;
   // This notification already runs on a scheduler worker. Use the
   // Actor's ordinary token and slice instead of enqueuing it a second time.
   actor.env.trace.record(actor.id,"schedule",None);
@@ -1575,18 +1575,9 @@ impl ScheduledActor{
   self.cancel_pending.swap(true,Ordering::AcqRel);
   self.schedule_atomic();
  }
- // The caller of this helper owns state and has just cleared the token
- // with an AcqRel RMW. A racing producer either observes that clear and
- // enqueues, or publishes its pending bit before our acquire check.
- fn rearm_cancel(&self,state:&mut State)->bool{
-  if self.cancel_pending.load(Ordering::Acquire)
-   &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-   state.scheduled=true;true
-  }else{false}
- }
  #[inline]
  fn try_claim_schedule(&self)->Option<Arc<ScheduledActor>>{
-  if self.closed_atomic.load(Ordering::Acquire){return None;}
+  if self.closed_atomic.load(Ordering::Acquire)||self.suspended.load(Ordering::Acquire){return None;}
   if !self.scheduled_atomic.load(Ordering::SeqCst)&&!self.scheduled_atomic.swap(true,Ordering::AcqRel){
    if let Some(actor)=self.this.upgrade(){return Some(actor);}
    self.scheduled_atomic.store(false,Ordering::Release);
@@ -1600,7 +1591,7 @@ impl ScheduledActor{
   if !self.scheduled_atomic.load(Ordering::SeqCst){self.schedule_atomic();}
  }
  fn schedule_atomic(&self){
-  if self.closed_atomic.load(Ordering::Acquire){return;}
+  if self.closed_atomic.load(Ordering::Acquire)||self.suspended.load(Ordering::Acquire){return;}
   // Replies and cancellation do not publish through the inbox head. Their
   // release must synchronize with the clear even when the token was true.
   if !self.scheduled_atomic.swap(true,Ordering::SeqCst)
@@ -5136,6 +5127,13 @@ impl ScheduledActor{
  }
  fn drive_with_turn_limit_handoff(&self,state:&mut State,budget:usize,max_turns:usize,allow_handoff:bool,cached_owner:Option<&Arc<Owner>>)->(bool,bool,Option<PendingHandoff>){
   if state.closed{state.scheduled=false;self.scheduled_atomic.store(false,Ordering::Release);return (false,false,None);}
+  if self.suspended.load(Ordering::Acquire){
+   state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::SeqCst);
+   if !self.suspended.load(Ordering::Acquire)&&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+    state.scheduled=true;return (true,false,None);
+   }
+   return (false,false,None);
+  }
   // A suspended Handler cannot observe its cancel flag by polling itself.
   // Retire marked queued calls and the matching active turn on its own
   // worker, before consulting either wait registry or direct reply slots.
@@ -5145,8 +5143,11 @@ impl ScheduledActor{
   }
   if !state.core.can_fast_direct(){self.drain_direct_inbox(state);}
   if self.env.gate.pause.load(Ordering::Acquire)&&state.wait.as_ref().is_some_and(|slot|slot.is_parkable_control_wait())&&state.core.parked_control(){
-   state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);
-   return (self.rearm_cancel(state),false,None);
+   state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::SeqCst);
+   let rearm=(!self.env.gate.pause.load(Ordering::Acquire)||self.cancel_pending.load(Ordering::Acquire))
+    &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok();
+   if rearm{state.scheduled=true;}
+   return (rearm,false,None);
   }
   if !self.consume(state){
    state.scheduled=false;
@@ -5195,8 +5196,13 @@ impl ScheduledActor{
       let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
       unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}
      }
-     drop(burst);state.core.flush_hot_state();
-     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::AcqRel);return (self.rearm_cancel(state),notify_local,None);
+     state.core.put_cached_burst(burst);state.core.flush_hot_state();
+     state.scheduled=false;self.scheduled_atomic.swap(false,Ordering::SeqCst);
+     let still_paused=self.env.gate.pauses_shell_type(self.actor_type)||self.env.gate.pause_release_mailbox.load(Ordering::Acquire);
+     let rearm=(!still_paused||self.cancel_pending.load(Ordering::Acquire))
+      &&self.scheduled_atomic.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok();
+     if rearm{state.scheduled=true;}
+     return (rearm,notify_local,None);
     }
    }
    let fast_direct=leaf_streak>0||state.core.can_fast_direct();
@@ -5384,7 +5390,11 @@ impl ScheduledActor{
        if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
        state.process_dict=ctx.take_process_dict();
       }
-      drop(burst);state.core.flush_hot_state();
+      if popped_direct>0{
+       let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
+       unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}
+      }
+      state.core.put_cached_burst(burst);state.core.flush_hot_state();
       return (true,notify_local,None);
      }
      break;

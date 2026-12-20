@@ -35,11 +35,11 @@ const FIBER_STACK_BYTES: usize = 1024 * 1024;
 pub(super) const FIBER_USABLE_STACK_BYTES: usize = FIBER_STACK_BYTES - 64 * 1024;
 
 const TLS_POOL_CAP: usize = 4;
-const GLOBAL_POOL_CAP: usize = 128;
+const GLOBAL_POOL_CAP: usize = 512;
 /// Bounded cap on concurrently parked/active direct-I/O fibers so 100K+ idle
 /// connections stay on ~755 B `resumable_jit` frames while hot connections run
-/// natively in Cranelift machine code (256 * ~16 KiB committed <= 4 MiB).
-const MAX_IO_FIBERS: usize = 256;
+/// natively in Cranelift machine code (2048 * ~16 KiB committed <= 32 MiB).
+const MAX_IO_FIBERS: usize = 2048;
 
 static ACTIVE_IO_FIBERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -550,7 +550,11 @@ impl Drop for NativeFiberSession {
                 // `JitContext::drop` recycles all buffers and drops `Arc<CompiledProgram>`
                 // before `PooledStack` returns to the pool.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = coro.resume(FiberResume::abort(FAULT_CANCELLED));
+                    let res = coro.resume(FiberResume::abort(FAULT_CANCELLED));
+                    debug_assert!(
+                        matches!(res, CoroutineResult::Return(_)),
+                        "aborted fiber yielded instead of returning"
+                    );
                 }));
             }
         }

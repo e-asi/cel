@@ -636,6 +636,9 @@ impl Groups {
             ("monitor", Some(_), _) | ("monitor_scope", None, _) => {
                 if let Some(caller_actor) = vm.live_actor_for_pg(caller) {
                     caller_actor.mark_pg();
+                    if caller_actor.is_closed_seqcst() {
+                        return Err("actor closed".into());
+                    }
                 }
                 let snapshot = match name {
                     Some(n) => st.all_members(node.as_ref(), n),

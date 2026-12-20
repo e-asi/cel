@@ -35,6 +35,7 @@ type FastHandler = Box<
 struct State {
     handler: Option<Handler>,
     sender: Option<SyncSender<Effect>>,
+    worker: Option<thread::JoinHandle<()>>,
     closed: bool,
 }
 #[derive(Default)]
@@ -70,10 +71,18 @@ impl Service {
 impl Driver {
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let mut state = crate::lock(&self.state);
-        state.closed = true;
-        state.handler.take();
-        state.sender.take();
+        let worker = {
+            let mut state = crate::lock(&self.state);
+            state.closed = true;
+            state.handler.take();
+            state.sender.take();
+            state.worker.take()
+        };
+        if let Some(handle) = worker {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
     pub(super) fn prepare_dynamic_call(
         &self,
@@ -100,7 +109,7 @@ impl Driver {
                 .ok_or_else(|| Fault::InvalidValue("module loader unavailable".into()))?;
             let (tx, rx) = mpsc::sync_channel::<Effect>(64);
             let closed = Arc::clone(&self.closed);
-            thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name("cel-code".into())
                 .spawn(move || {
                     for mut effect in rx {
@@ -110,14 +119,17 @@ impl Driver {
                         let mut options = effect.execution_options();
                         options.deadline = effect.deadline();
                         let req = effect.request();
-                        let value = match handler(
-                            &req.callee,
-                            &req.arguments,
-                            options,
-                            req.result_shape.as_deref(),
-                        ) {
-                            Ok(v) => Value::Ok(Box::new(v)),
-                            Err(message) => Value::Err(Box::new(Value::Text(message))),
+                        let value = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handler(
+                                &req.callee,
+                                &req.arguments,
+                                options,
+                                req.result_shape.as_deref(),
+                            )
+                        })) {
+                            Ok(Ok(v)) => Value::Ok(Box::new(v)),
+                            Ok(Err(message)) => Value::Err(Box::new(Value::Text(message))),
+                            Err(_) => Value::Err(Box::new(Value::Text("module loader panicked".into()))),
                         };
                         let mut reply = match effect.encode_result(Some(value)) {
                             Ok(reply) => reply,
@@ -136,6 +148,7 @@ impl Driver {
                     }
                 })
                 .map_err(|e| Fault::InvalidValue(e.to_string()))?;
+            state.worker = Some(handle);
             state.sender = Some(tx);
         }
         state

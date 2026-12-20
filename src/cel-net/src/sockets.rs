@@ -411,8 +411,14 @@ impl DirectPoller{
  pub(crate) fn schedule_deadline(&self,handle:u64,deadline:Instant)->u64{
   let shard=self.shard_for(handle);
   let mut guard=lock_direct(&shard.deadlines);
+  let prev_ns=shard.next_deadline_ns.load(Ordering::Acquire);
   let timer=guard.insert(deadline,handle);
   shard.sync_next_deadline(&guard);
+  let new_ns=shard.next_deadline_ns.load(Ordering::Acquire);
+  drop(guard);
+  if new_ns!=0&&(prev_ns==0||new_ns<prev_ns){
+   shard.wake();
+  }
   timer.raw()
  }
  /// Cancel a previously scheduled I/O deadline in O(1) using its `TimerHandle`.
@@ -599,6 +605,52 @@ fn rel_ns_to_instant(rel_ns:u64)->Instant{
  io_time_epoch()+Duration::from_nanos(rel_ns)
 }
 
+struct WheelDeadlineSlot{
+ deadline_ns:AtomicU64,
+ guard:Mutex<(u64,u64)>,
+}
+impl WheelDeadlineSlot{
+ #[inline]
+ fn new()->Self{
+  Self{deadline_ns:AtomicU64::new(0),guard:Mutex::new((0,0))}
+ }
+ #[inline]
+ fn cancel(&self,poller:&DirectPoller,handle:u64){
+  let old_raw={
+   let mut g=lock_direct(&self.guard);
+   let old=g.1;
+   *g=(0,0);
+   self.deadline_ns.store(0,Ordering::Release);
+   old
+  };
+  if old_raw!=0{poller.cancel_deadline(handle,old_raw);}
+ }
+ #[inline]
+ fn ensure(&self,poller:&DirectPoller,handle:u64,dl:Instant,dl_ns:u64,closed:&AtomicBool){
+  let cur_ns=self.deadline_ns.load(Ordering::Acquire);
+  if cur_ns!=0&&dl_ns>=cur_ns{return;}
+  let mut g=lock_direct(&self.guard);
+  if g.0!=0&&dl_ns>=g.0{return;}
+  if closed.load(Ordering::Acquire){return;}
+  let new_raw=poller.schedule_deadline(handle,dl);
+  let old_raw=g.1;
+  *g=(dl_ns,new_raw);
+  self.deadline_ns.store(dl_ns,Ordering::Release);
+  drop(g);
+  if old_raw!=0{poller.cancel_deadline(handle,old_raw);}
+  if closed.load(Ordering::Acquire){
+   self.cancel(poller,handle);
+  }
+ }
+ #[inline]
+ fn on_expired(&self,now_ns:u64){
+  let mut g=lock_direct(&self.guard);
+  if g.0!=0&&g.0<=now_ns{
+   *g=(0,0);
+   self.deadline_ns.store(0,Ordering::Release);
+  }
+ }
+}
 struct DirectHookBinding{
  actor_id:u64,
  hook:Arc<dyn DirectReadHook>,
@@ -812,8 +864,7 @@ pub struct DirectTcp{
  write_invocation:AtomicU64,
  write_ordinal:AtomicU64,
  write_deadline_ns:AtomicU64,
- wheel_deadline_ns:AtomicU64,
- wheel_timer_raw:AtomicU64,
+ wheel_deadline:WheelDeadlineSlot,
  hook_actor_id:AtomicU64,
  hook_binding:ArcSwapOption<DirectHookBinding>,
  closed_queue:Arc<DirectClosedQueue>,
@@ -873,8 +924,7 @@ impl DirectTcp{
    write_invocation:AtomicU64::new(0),
    write_ordinal:AtomicU64::new(0),
    write_deadline_ns:AtomicU64::new(0),
-   wheel_deadline_ns:AtomicU64::new(0),
-   wheel_timer_raw:AtomicU64::new(0),
+   wheel_deadline:WheelDeadlineSlot::new(),
    hook_actor_id:AtomicU64::new(0),
    hook_binding:ArcSwapOption::empty(),
    closed_queue,
@@ -942,24 +992,12 @@ impl DirectTcp{
  }
  #[inline]
  fn cancel_wheel_deadline(&self,handle:u64){
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  let old_raw=self.wheel_timer_raw.swap(0,Ordering::AcqRel);
-  if old_raw!=0{
-   if let Some(poller)=&self.poller{poller.cancel_deadline(handle,old_raw);}
-  }
+  if let Some(poller)=&self.poller{self.wheel_deadline.cancel(poller,handle);}
  }
  #[inline]
  fn ensure_wheel_deadline(&self,handle:u64,dl:Instant,dl_ns:u64){
-  let cur_ns=self.wheel_deadline_ns.load(Ordering::Acquire);
-  if cur_ns!=0&&dl_ns>=cur_ns{return;}
   let Some(poller)=&self.poller else{return;};
-  let new_raw=poller.schedule_deadline(handle,dl);
-  let old_raw=self.wheel_timer_raw.swap(new_raw,Ordering::AcqRel);
-  self.wheel_deadline_ns.store(dl_ns,Ordering::Release);
-  if old_raw!=0{poller.cancel_deadline(handle,old_raw);}
-  if self.closed.load(Ordering::Acquire){
-   self.cancel_wheel_deadline(handle);
-  }
+  self.wheel_deadline.ensure(poller,handle,dl,dl_ns,&self.closed);
  }
  #[inline]
  fn ensure_hook<F:FnOnce()->Arc<dyn DirectReadHook>>(&self,actor_id:u64,make_hook:F){
@@ -1179,8 +1217,7 @@ impl DirectTcp{
  }
  pub fn expire_direct_io(&self,now:Instant){
   let handle=self.handle.load(Ordering::Acquire);
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  self.wheel_timer_raw.store(0,Ordering::Release);
+  self.wheel_deadline.on_expired(instant_to_rel_ns(now));
   let now_ns=instant_to_rel_ns(now);
   let mut next_ns:u64=0;
   if self.armed_state.load(Ordering::Acquire)==READ_ARMED{
@@ -2527,8 +2564,7 @@ pub struct DirectListener{
  armed_invocation:AtomicU64,
  armed_ordinal:AtomicU64,
  armed_deadline_ns:AtomicU64,
- wheel_deadline_ns:AtomicU64,
- wheel_timer_raw:AtomicU64,
+ wheel_deadline:WheelDeadlineSlot,
  hook_actor_id:AtomicU64,
  hook_binding:ArcSwapOption<DirectHookBinding>,
  slots:SocketSlots,
@@ -2576,8 +2612,7 @@ impl DirectListener{
    armed_invocation:AtomicU64::new(0),
    armed_ordinal:AtomicU64::new(0),
    armed_deadline_ns:AtomicU64::new(0),
-   wheel_deadline_ns:AtomicU64::new(0),
-   wheel_timer_raw:AtomicU64::new(0),
+   wheel_deadline:WheelDeadlineSlot::new(),
    hook_actor_id:AtomicU64::new(0),
    hook_binding:ArcSwapOption::empty(),
    slots,
@@ -2629,24 +2664,12 @@ impl DirectListener{
  }
  #[inline]
  fn cancel_wheel_deadline(&self,handle:u64){
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  let old_raw=self.wheel_timer_raw.swap(0,Ordering::AcqRel);
-  if old_raw!=0{
-   if let Some(poller)=&self.poller{poller.cancel_deadline(handle,old_raw);}
-  }
+  if let Some(poller)=&self.poller{self.wheel_deadline.cancel(poller,handle);}
  }
  #[inline]
  fn ensure_wheel_deadline(&self,handle:u64,dl:Instant,dl_ns:u64){
-  let cur_ns=self.wheel_deadline_ns.load(Ordering::Acquire);
-  if cur_ns!=0&&dl_ns>=cur_ns{return;}
   let Some(poller)=&self.poller else{return;};
-  let new_raw=poller.schedule_deadline(handle,dl);
-  let old_raw=self.wheel_timer_raw.swap(new_raw,Ordering::AcqRel);
-  self.wheel_deadline_ns.store(dl_ns,Ordering::Release);
-  if old_raw!=0{poller.cancel_deadline(handle,old_raw);}
-  if self.closed.load(Ordering::Acquire){
-   self.cancel_wheel_deadline(handle);
-  }
+  self.wheel_deadline.ensure(poller,handle,dl,dl_ns,&self.closed);
  }
  #[inline]
  fn ensure_hook<F:FnOnce()->Arc<dyn DirectReadHook>>(&self,actor_id:u64,make_hook:F){
@@ -2745,8 +2768,7 @@ impl DirectListener{
  }
  pub fn expire_direct_accept(&self,now:Instant){
   let handle=self.handle.load(Ordering::Acquire);
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  self.wheel_timer_raw.store(0,Ordering::Release);
+  self.wheel_deadline.on_expired(instant_to_rel_ns(now));
   if self.armed_state.load(Ordering::Acquire)!=READ_ARMED{return;}
   let dl_ns=self.armed_deadline_ns.load(Ordering::Acquire);
   if dl_ns==0{return;}
@@ -3043,8 +3065,7 @@ pub struct DirectFdWaiter{
  armed_invocation:AtomicU64,
  armed_ordinal:AtomicU64,
  armed_deadline_ns:AtomicU64,
- wheel_deadline_ns:AtomicU64,
- wheel_timer_raw:AtomicU64,
+ wheel_deadline:WheelDeadlineSlot,
  hook_actor_id:AtomicU64,
  hook_binding:ArcSwapOption<DirectHookBinding>,
  poller:Arc<DirectPoller>,
@@ -3070,8 +3091,7 @@ impl DirectFdWaiter{
    armed_invocation:AtomicU64::new(0),
    armed_ordinal:AtomicU64::new(0),
    armed_deadline_ns:AtomicU64::new(0),
-   wheel_deadline_ns:AtomicU64::new(0),
-   wheel_timer_raw:AtomicU64::new(0),
+   wheel_deadline:WheelDeadlineSlot::new(),
    hook_actor_id:AtomicU64::new(0),
    hook_binding:ArcSwapOption::empty(),
    poller,
@@ -3081,23 +3101,11 @@ impl DirectFdWaiter{
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
  #[inline]
  fn cancel_wheel_deadline(&self){
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  let old_raw=self.wheel_timer_raw.swap(0,Ordering::AcqRel);
-  if old_raw!=0{
-   self.poller.cancel_deadline(self.handle,old_raw);
-  }
+  self.wheel_deadline.cancel(&self.poller,self.handle);
  }
  #[inline]
  fn ensure_wheel_deadline(&self,dl:Instant,dl_ns:u64){
-  let cur_ns=self.wheel_deadline_ns.load(Ordering::Acquire);
-  if cur_ns!=0&&dl_ns>=cur_ns{return;}
-  let new_raw=self.poller.schedule_deadline(self.handle,dl);
-  let old_raw=self.wheel_timer_raw.swap(new_raw,Ordering::AcqRel);
-  self.wheel_deadline_ns.store(dl_ns,Ordering::Release);
-  if old_raw!=0{self.poller.cancel_deadline(self.handle,old_raw);}
-  if self.closed.load(Ordering::Acquire){
-   self.cancel_wheel_deadline();
-  }
+  self.wheel_deadline.ensure(&self.poller,self.handle,dl,dl_ns,&self.closed);
  }
  #[inline]
  fn ensure_hook<F:FnOnce()->Arc<dyn DirectReadHook>>(&self,actor_id:u64,make_hook:F){
@@ -3162,8 +3170,7 @@ impl DirectFdWaiter{
   }
  }
  pub fn expire_direct_io(&self,now:Instant){
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  self.wheel_timer_raw.store(0,Ordering::Release);
+  self.wheel_deadline.on_expired(instant_to_rel_ns(now));
   if self.armed_state.load(Ordering::Acquire)!=READ_ARMED{return;}
   let dl_ns=self.armed_deadline_ns.load(Ordering::Acquire);
   if dl_ns==0{return;}
@@ -3255,8 +3262,7 @@ pub struct DirectUdp{
  armed_invocation:AtomicU64,
  armed_ordinal:AtomicU64,
  armed_deadline_ns:AtomicU64,
- wheel_deadline_ns:AtomicU64,
- wheel_timer_raw:AtomicU64,
+ wheel_deadline:WheelDeadlineSlot,
  hook_actor_id:AtomicU64,
  hook_binding:ArcSwapOption<DirectHookBinding>,
  poller:Arc<DirectPoller>,
@@ -3285,8 +3291,7 @@ impl DirectUdp{
    armed_invocation:AtomicU64::new(0),
    armed_ordinal:AtomicU64::new(0),
    armed_deadline_ns:AtomicU64::new(0),
-   wheel_deadline_ns:AtomicU64::new(0),
-   wheel_timer_raw:AtomicU64::new(0),
+   wheel_deadline:WheelDeadlineSlot::new(),
    hook_actor_id:AtomicU64::new(0),
    hook_binding:ArcSwapOption::empty(),
    poller,
@@ -3299,6 +3304,11 @@ impl DirectUdp{
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
  #[inline]
  pub fn local_addr(&self)->io::Result<SocketAddr>{self.socket.local_addr()}
+ #[inline]
+ pub fn try_clone_socket(&self)->io::Result<std::net::UdpSocket>{
+  if self.closed.load(Ordering::Acquire){return Err(closed());}
+  self.socket.try_clone()
+ }
  #[inline]
  pub fn try_send_to(&self,data:&[u8],target:SocketAddr)->io::Result<usize>{
   if self.closed.load(Ordering::Acquire){return Err(closed());}
@@ -3320,23 +3330,11 @@ impl DirectUdp{
  }
  #[inline]
  fn cancel_wheel_deadline(&self){
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  let old_raw=self.wheel_timer_raw.swap(0,Ordering::AcqRel);
-  if old_raw!=0{
-   self.poller.cancel_deadline(self.handle,old_raw);
-  }
+  self.wheel_deadline.cancel(&self.poller,self.handle);
  }
  #[inline]
  fn ensure_wheel_deadline(&self,dl:Instant,dl_ns:u64){
-  let cur_ns=self.wheel_deadline_ns.load(Ordering::Acquire);
-  if cur_ns!=0&&dl_ns>=cur_ns{return;}
-  let new_raw=self.poller.schedule_deadline(self.handle,dl);
-  let old_raw=self.wheel_timer_raw.swap(new_raw,Ordering::AcqRel);
-  self.wheel_deadline_ns.store(dl_ns,Ordering::Release);
-  if old_raw!=0{self.poller.cancel_deadline(self.handle,old_raw);}
-  if self.closed.load(Ordering::Acquire){
-   self.cancel_wheel_deadline();
-  }
+  self.wheel_deadline.ensure(&self.poller,self.handle,dl,dl_ns,&self.closed);
  }
  #[inline]
  fn ensure_hook<F:FnOnce()->Arc<dyn DirectReadHook>>(&self,actor_id:u64,make_hook:F){
@@ -3405,8 +3403,7 @@ impl DirectUdp{
   }
  }
  pub fn expire_direct_io(&self,now:Instant){
-  self.wheel_deadline_ns.store(0,Ordering::Release);
-  self.wheel_timer_raw.store(0,Ordering::Release);
+  self.wheel_deadline.on_expired(instant_to_rel_ns(now));
   if self.armed_state.load(Ordering::Acquire)!=READ_ARMED{return;}
   let dl_ns=self.armed_deadline_ns.load(Ordering::Acquire);
   if dl_ns==0{return;}

@@ -81,27 +81,35 @@ struct PortHandle {
 impl Drop for PortHandle {
     fn drop(&mut self) {
         self.active_counter.fetch_sub(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                kill_child_tree(&mut child);
-            }
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
+            kill_child_tree(&mut child);
+        } else {
+            kill_pid_tree(self.os_pid);
         }
     }
 }
 
-fn kill_child_tree(child: &mut Child) {
+fn kill_pid_tree(os_pid: u32) {
     #[cfg(unix)]
     {
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        let pid = child.id() as i32;
+        let pid = os_pid as i32;
         if pid > 1 {
             unsafe {
                 kill(-pid, 9);
+                kill(pid, 9);
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = os_pid;
+}
+
+fn kill_child_tree(child: &mut Child) {
+    kill_pid_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -144,7 +152,8 @@ fn read_framed(
     match framing {
         Framing::Line => {
             let mut buf = Vec::new();
-            match reader.read_until(b'\n', &mut buf) {
+            let limit = (max_bytes as u64).saturating_add(1);
+            match reader.by_ref().take(limit).read_until(b'\n', &mut buf) {
                 Ok(0) => None,
                 Ok(_) => {
                     if buf.len() > max_bytes {
@@ -268,7 +277,7 @@ pub(super) async fn run(
             let exit_status = Arc::new(Mutex::new(None::<String>));
             let max_bytes = cx.limit().max(4096);
 
-            let _ = std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name(format!("cel-port-in-{os_pid}"))
                 .spawn(move || {
                     while let Some(payload) = stdin_rx.blocking_recv() {
@@ -276,11 +285,20 @@ pub(super) async fn run(
                             break;
                         }
                     }
-                });
+                })
+            {
+                policy.active_ports.fetch_sub(1, Ordering::AcqRel);
+                if let Ok(mut guard) = child_arc.lock() {
+                    if let Some(mut c) = guard.take() {
+                        kill_child_tree(&mut c);
+                    }
+                }
+                return Err(format!("port stdin thread spawn failed: {e}"));
+            }
 
             let child_for_reader = child_arc.clone();
             let status_for_reader = exit_status.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name(format!("cel-port-out-{os_pid}"))
                 .spawn(move || {
                     let mut reader = BufReader::new(child_stdout);
@@ -289,20 +307,28 @@ pub(super) async fn run(
                             break;
                         }
                     }
-                    if let Ok(mut guard) = child_for_reader.lock() {
-                        if let Some(ref mut c) = *guard {
-                            if let Ok(st) = c.wait() {
-                                let label = match st.code() {
-                                    Some(code) => format!("exit:{code}"),
-                                    None => "signal".into(),
-                                };
-                                if let Ok(mut s) = status_for_reader.lock() {
-                                    *s = Some(label);
-                                }
+                    let child = child_for_reader.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut c) = child {
+                        if let Ok(st) = c.wait() {
+                            let label = match st.code() {
+                                Some(code) => format!("exit:{code}"),
+                                None => "signal".into(),
+                            };
+                            if let Ok(mut s) = status_for_reader.lock() {
+                                *s = Some(label);
                             }
                         }
                     }
-                });
+                })
+            {
+                policy.active_ports.fetch_sub(1, Ordering::AcqRel);
+                if let Ok(mut guard) = child_arc.lock() {
+                    if let Some(mut c) = guard.take() {
+                        kill_child_tree(&mut c);
+                    }
+                }
+                return Err(format!("port stdout thread spawn failed: {e}"));
+            }
 
             let handle = PortHandle {
                 os_pid,

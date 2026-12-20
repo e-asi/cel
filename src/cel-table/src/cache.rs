@@ -396,10 +396,15 @@ impl CacheTable {
     }
 
     pub fn len(&self) -> usize {
+        // `row_quota` strictly bounds instantaneous live entries to `max_entries`.
+        // A lock-free cross-shard sum can transiently observe pre-eviction shard `i`
+        // alongside post-insert shard `j > i`; clamping preserves linearizability
+        // without adding global atomic contention on writes.
         self.shards
             .iter()
             .map(|s| s.0.live.rows.load(Ordering::Acquire))
-            .sum()
+            .sum::<usize>()
+            .min(self.max_entries)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -424,7 +429,8 @@ impl CacheTable {
         self.shards
             .iter()
             .map(|s| s.0.live.bytes.load(Ordering::Acquire))
-            .sum()
+            .sum::<usize>()
+            .min(self.max_bytes)
     }
 
     /// A page examines a bounded number of slots even when every item has expired.
@@ -554,10 +560,10 @@ impl CacheTable {
                 .is_some_and(|(_, e)| e.is_expired(now));
             if still_expired {
                 if let Some((freed, val)) = guard.remove_key_hashed(hash, key) {
-                    self.byte_quota.release(&mut guard.byte_lease, freed);
-                    self.row_quota.release(&mut guard.row_lease, 1);
                     slot.live.rows.store(guard.entries.len(), Ordering::Release);
                     slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                    self.byte_quota.release(&mut guard.byte_lease, freed);
+                    self.row_quota.release(&mut guard.row_lease, 1);
                     self.expirations.0.fetch_add(1, Ordering::Relaxed);
                     Some(val)
                 } else {
@@ -626,10 +632,10 @@ impl CacheTable {
                             entry.last_access_ms.store(now, Ordering::Relaxed);
                             let freed = old_len.saturating_sub(new_len);
                             *payload_bytes = *payload_bytes - old_len + new_len;
+                            slot.live.bytes.store(*payload_bytes, Ordering::Release);
                             if freed > 0 {
                                 self.byte_quota.release(byte_lease, freed);
                             }
-                            slot.live.bytes.store(*payload_bytes, Ordering::Release);
                             drop(guard);
                             drop(old);
                             return Ok(true);
@@ -673,10 +679,10 @@ impl CacheTable {
                     return Err(Error::ByteLimit);
                 }
                 if let Some((freed, expired, val)) = guard.evict_one_sampled(now, position) {
-                    self.byte_quota.release(&mut guard.byte_lease, freed);
-                    self.row_quota.release(&mut guard.row_lease, 1);
                     slot.live.rows.store(guard.entries.len(), Ordering::Release);
                     slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                    self.byte_quota.release(&mut guard.byte_lease, freed);
+                    self.row_quota.release(&mut guard.row_lease, 1);
                     self.record_victim(expired);
                     dropped.push(val);
                     remaining -= 1;
@@ -713,10 +719,10 @@ impl CacheTable {
                     let Some((freed, expired, val)) = other.evict_one_sampled(now, None) else {
                         break;
                     };
-                    self.byte_quota.release(&mut other.byte_lease, freed);
-                    self.row_quota.release(&mut other.row_lease, 1);
                     other_slot.live.rows.store(other.entries.len(), Ordering::Release);
                     other_slot.live.bytes.store(other.payload_bytes, Ordering::Release);
+                    self.byte_quota.release(&mut other.byte_lease, freed);
+                    self.row_quota.release(&mut other.row_lease, 1);
                     self.record_victim(expired);
                     dropped.push(val);
                     remaining -= 1;
@@ -787,10 +793,10 @@ impl CacheTable {
                 let (k, entry) = occ.swap_remove_entry();
                 let freed = k.len() + entry.value.len();
                 guard.payload_bytes -= freed;
-                self.byte_quota.release(&mut guard.byte_lease, freed);
-                self.row_quota.release(&mut guard.row_lease, 1);
                 slot.live.rows.store(guard.entries.len(), Ordering::Release);
                 slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                self.byte_quota.release(&mut guard.byte_lease, freed);
+                self.row_quota.release(&mut guard.row_lease, 1);
                 self.expirations.0.fetch_add(1, Ordering::Relaxed);
                 Some((k, entry.value))
             } else {
@@ -840,10 +846,10 @@ impl CacheTable {
             let (k, entry) = occ.swap_remove_entry();
             let freed = k.len() + entry.value.len();
             guard.payload_bytes -= freed;
-            self.byte_quota.release(&mut guard.byte_lease, freed);
-            self.row_quota.release(&mut guard.row_lease, 1);
             slot.live.rows.store(guard.entries.len(), Ordering::Release);
             slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+            self.byte_quota.release(&mut guard.byte_lease, freed);
+            self.row_quota.release(&mut guard.row_lease, 1);
             if expired {
                 self.expirations.0.fetch_add(1, Ordering::Relaxed);
             }
@@ -906,10 +912,10 @@ impl CacheTable {
                         }
                     }
                     if shard_removed > 0 {
-                        self.byte_quota.release(&mut guard.byte_lease, shard_freed);
-                        self.row_quota.release(&mut guard.row_lease, shard_removed);
                         slot.live.rows.store(guard.entries.len(), Ordering::Release);
                         slot.live.bytes.store(guard.payload_bytes, Ordering::Release);
+                        self.byte_quota.release(&mut guard.byte_lease, shard_freed);
+                        self.row_quota.release(&mut guard.row_lease, shard_removed);
                         self.expirations
                             .0
                             .fetch_add(shard_removed as u64, Ordering::Relaxed);
@@ -952,12 +958,12 @@ impl CacheTable {
                 let freed_bytes = std::mem::take(&mut guard.payload_bytes);
                 let freed_rows = drained.len();
                 guard.expire_cursor = 0;
+                slot.live.rows.store(0, Ordering::Release);
+                slot.live.bytes.store(0, Ordering::Release);
                 self.byte_quota.release(&mut guard.byte_lease, freed_bytes);
                 self.row_quota.release(&mut guard.row_lease, freed_rows);
                 self.row_quota.flush(&mut guard.row_lease);
                 self.byte_quota.flush(&mut guard.byte_lease);
-                slot.live.rows.store(0, Ordering::Release);
-                slot.live.bytes.store(0, Ordering::Release);
                 drained
             };
             total += drained.len();

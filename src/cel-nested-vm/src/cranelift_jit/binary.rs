@@ -685,6 +685,30 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
             ctx.binary_headers.truncate(saved_bin_len);
             ctx.binary_caps.truncate(saved_bin_len);
             if saved_pinned_len < ctx.pinned_binary_buffers.len() {
+                let mut freed_pinned = 0usize;
+                for buf in &ctx.pinned_binary_buffers[saved_pinned_len..] {
+                    let vec_ref = unsafe { &*buf.get() };
+                    #[cfg(debug_assertions)]
+                    {
+                        let base = vec_ref.as_ptr() as usize;
+                        let end = base.saturating_add(vec_ref.len());
+                        for kept_idx in 0..saved_bin_len {
+                            if let Some(CowBinary::PinnedSlice { ptr, len }) = ctx.binaries.get(kept_idx) {
+                                if *len > 0 {
+                                    let p = (*ptr) as usize;
+                                    debug_assert!(
+                                        p < base || p >= end,
+                                        "jit_binary_rewind would drop pinned buffer referenced by surviving PinnedSlice"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if buf.strong_count() == 1 {
+                        freed_pinned = freed_pinned.saturating_add(vec_ref.capacity());
+                    }
+                }
+                ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_pinned);
                 ctx.pinned_binary_buffers.truncate(saved_pinned_len);
             }
             for slot in &mut ctx.scratch_bin_handles {
@@ -1598,11 +1622,12 @@ pub(super) extern "C" fn jit_binary_slice(
             push_pinned_slice(ctx, sub_ptr, sub_len).unwrap_or(0)
         }
         Some(CowBinary::Shared { .. }) => {
-            let (ptr, len) = pin_shared_binary(ctx, idx);
-            if start > end || end > len {
+            let cur_len = ctx.binaries[idx].len();
+            if start > end || end > cur_len {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return 0;
             }
+            let (ptr, _len) = pin_shared_binary(ctx, idx);
             let sub_len = end - start;
             let sub_ptr = if sub_len == 0 { ptr } else { unsafe { ptr.add(start) } };
             if moved != 0 {

@@ -1296,20 +1296,47 @@ impl ProtocolHub {
         self.poll_tokio_nonblocking(worker_index)
     }
 
+    fn poll_one_shard_nonblocking(shard: &InlineTokioShard) -> Option<bool> {
+        let guard = shard.rt.try_lock().ok()?;
+        let rt = guard.as_ref()?;
+        shard.woke_cel.store(false, Ordering::Relaxed);
+        let _tls = InlineTokioGuard::enter(shard);
+        rt.block_on(tokio::task::yield_now());
+        drop(_tls);
+        Some(shard.woke_cel.swap(false, Ordering::AcqRel))
+    }
+
     pub(super) fn poll_tokio_nonblocking(&self, worker_index: usize) -> bool {
         let Some(Ok(pool)) = self.inline_tokio.get() else { return false; };
         if self.shutting_down.load(Ordering::Acquire) {
             return false;
         }
-        let idx = worker_index % pool.shards.len();
-        let shard = &pool.shards[idx];
-        let Ok(guard) = shard.rt.try_lock() else { return false; };
-        let Some(rt) = guard.as_ref() else { return false; };
-        shard.woke_cel.store(false, Ordering::Relaxed);
-        let _tls = InlineTokioGuard::enter(shard);
-        rt.block_on(tokio::task::yield_now());
-        drop(_tls);
-        shard.woke_cel.swap(false, Ordering::AcqRel)
+        let n = pool.shards.len();
+        let idx = worker_index % n;
+        if Self::poll_one_shard_nonblocking(&pool.shards[idx]).unwrap_or(false) {
+            return true;
+        }
+        if n > 1 && (self.active_async_ops.load(Ordering::Acquire) > 0 || self.table.len() > 0) {
+            let tick = pool.shards[idx].home_ticks.load(Ordering::Relaxed) as usize;
+            let start = (idx + 1 + (tick % (n - 1))) % n;
+            for offset in 0..(n - 1) {
+                let peer_idx = (start + offset) % n;
+                if peer_idx == idx {
+                    continue;
+                }
+                let peer = &pool.shards[peer_idx];
+                if peer.in_block_on.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Some(woke) = Self::poll_one_shard_nonblocking(peer) {
+                    if woke {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn poll_tokio_blocking(
@@ -1349,12 +1376,16 @@ impl ProtocolHub {
             {
                 return;
             }
-            let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
-            tokio::pin!(sleep);
-            tokio::select! {
-                biased;
-                _ = &mut notified => {}
-                _ = &mut sleep => {}
+            if timeout_ms < 0 {
+                notified.await;
+            } else {
+                let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = &mut sleep => {}
+                }
             }
         });
         drop(_tls);

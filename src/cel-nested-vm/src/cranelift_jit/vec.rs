@@ -76,6 +76,14 @@ impl VecStorage {
     }
 
     #[inline]
+    pub(super) fn readable_cap(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.capacity(),
+            Self::Shared { start, end, .. } => end - start,
+        }
+    }
+
+    #[inline]
     pub(super) fn is_shared(&self) -> bool {
         matches!(self, Self::Shared { .. })
     }

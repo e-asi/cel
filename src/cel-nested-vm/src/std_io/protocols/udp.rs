@@ -153,6 +153,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
         ("send", [Value::U64(id), Value::Text(ip), Value::U64(port), Value::Bytes(data)]) => {
             let entry = cx.get::<UdpEntry>(*id)?;
             let target = address(ip, *port)?;
+            let mut async_sock: Option<tokio::net::UdpSocket> = None;
             let mut spins = 0u32;
             loop {
                 match entry.0.try_send_to(data, target) {
@@ -161,11 +162,19 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
                         if entry.0.is_closed() {
                             return Err("unknown protocol handle or incorrect handle kind".into());
                         }
-                        if spins < 4 {
+                        if spins < 2 {
                             spins += 1;
                             tokio::task::yield_now().await;
                         } else {
-                            tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                            let sock = match async_sock.as_ref() {
+                                Some(s) => s,
+                                None => {
+                                    let std_sock = entry.0.try_clone_socket().map_err(|e| e.to_string())?;
+                                    let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
+                                    async_sock.insert(s)
+                                }
+                            };
+                            sock.writable().await.map_err(|e| e.to_string())?;
                         }
                     }
                     Err(e) => return Err(e.to_string()),
@@ -175,6 +184,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
         ("recv", [Value::U64(id), Value::U64(requested)]) => {
             let entry = cx.get::<UdpEntry>(*id)?;
             let limit = resolve_recv_limit(cx, *requested)?;
+            let mut async_sock: Option<tokio::net::UdpSocket> = None;
             let mut spins = 0u32;
             loop {
                 match entry
@@ -193,11 +203,19 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
                         if entry.0.is_closed() {
                             return Err("unknown protocol handle or incorrect handle kind".into());
                         }
-                        if spins < 4 {
+                        if spins < 2 {
                             spins += 1;
                             tokio::task::yield_now().await;
                         } else {
-                            tokio::time::sleep(std::time::Duration::from_micros(100)).await;
+                            let sock = match async_sock.as_ref() {
+                                Some(s) => s,
+                                None => {
+                                    let std_sock = entry.0.try_clone_socket().map_err(|e| e.to_string())?;
+                                    let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
+                                    async_sock.insert(s)
+                                }
+                            };
+                            sock.readable().await.map_err(|e| e.to_string())?;
                         }
                     }
                     Err(e) => return Err(e.to_string()),

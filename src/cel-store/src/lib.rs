@@ -80,6 +80,10 @@ impl SnapshotStore{
    let mut f=OpenOptions::new().create_new(true).write(true).open(&temp)?;
    f.write_all(&payload)?;f.sync_all()?;
    fs::rename(&temp,&final_path)?;
+   #[cfg(unix)]
+   if let Ok(dir)=fs::File::open(&self.root){
+    let _=dir.sync_all();
+   }
    Ok(())
   })();
   if result.is_err(){let _=fs::remove_file(temp);}
@@ -90,7 +94,9 @@ impl SnapshotStore{
   &self,path:&Path,actor_slot:u64,actor_generation:u64
  )->Result<Snapshot,Error>{
   if path.parent()!=Some(self.root.as_path()){return Err(Error::Format);}
-  if !fs::symlink_metadata(path)?.file_type().is_file(){return Err(Error::Format);}
+  const MAX_SNAPSHOT_BYTES:u64=64*1024*1024;
+  let meta=fs::symlink_metadata(path)?;
+  if !meta.file_type().is_file()||meta.len()>MAX_SNAPSHOT_BYTES{return Err(Error::Format);}
   decode_snapshot(&fs::read(path)?,actor_slot,actor_generation)
  }
 }

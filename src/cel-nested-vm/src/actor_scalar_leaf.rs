@@ -1171,7 +1171,15 @@ impl DirectSendLeaf {
             matches!(
                 op,
                 Op::Binary {
-                    op: Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide | Binary::Remainder,
+                    op: Binary::Add
+                        | Binary::Subtract
+                        | Binary::Multiply
+                        | Binary::Divide
+                        | Binary::Remainder
+                        | Binary::Bits(
+                            celc_parser::bitwise::Bitwise::Left
+                                | celc_parser::bitwise::Bitwise::Right
+                        ),
                     ..
                 } | Op::Unary { op: Unary::Neg, .. }
                     | Op::Extract { .. }
@@ -1187,6 +1195,9 @@ impl DirectSendLeaf {
                     block_has_fault_op[bi] = true;
                 }
                 if matches!(op, Op::CallUnit { name, .. } if celc_async_mir::owned::is_direct_send(name)) {
+                    if seen_send {
+                        return None;
+                    }
                     seen_send = true;
                     block_has_send[bi] = true;
                 }
@@ -1209,6 +1220,11 @@ impl DirectSendLeaf {
                         after_send[t] = true;
                     }
                 }
+            }
+        }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if (block_has_send[bi] || after_send[bi]) && matches!(b.exit, Some(Exit::Trap)) {
+                return None;
             }
         }
 

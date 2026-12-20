@@ -485,12 +485,14 @@ impl Owner{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
   self.mark_actor_lifecycle(caller);
+  if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   let trap=life.traps.entry(caller).or_default();let old=trap.enabled;trap.enabled=enabled;Ok(old)
  }
  pub(crate) fn claim_exit(&self,caller:u64)->Result<(),Fault>{
   let actors=self.read_actors();if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   let mut life=self.write_life();
   self.mark_actor_lifecycle(caller);
+  if !active(self,&actors,caller){return Err(Fault::Cancelled);}
   let trap=life.traps.entry(caller).or_default();if trap.waiting{return Err(invalid("Actor already has an exit-signal waiter"));}trap.waiting=true;Ok(())
  }
  pub(crate) fn poll_exit(&self,caller:u64)->Result<Option<ExitSignal>,Fault>{
@@ -853,7 +855,7 @@ fn drain_exits<'a>(owner:&'a Owner,actors:&ActorsState,mut life:std::sync::RwLoc
     }
     if !active(owner,actors,peer){continue;}
     if life.traps.get(&peer).is_some_and(|trap|trap.enabled){
-     match owner.env.fresh_misc_id(){Ok(serial)=>life.traps.get_mut(&peer).unwrap().signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()}),Err(error)=>{if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("{error:?}")));}} }
+     match owner.env.fresh_misc_id(){Ok(serial)=>{let trap=life.traps.get_mut(&peer).unwrap();if trap.signals.len()>=65_536{trap.signals.pop_front();}trap.signals.push_back(ExitSignal{serial,actor_id:id,reason:reason.clone()});},Err(error)=>{if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("{error:?}")));}} }
     }else if reason.abnormal(){if let Some(p)=owner.directory.get(peer){p.stop_with_reason(ExitReason::failed(format!("linked Actor {id}: {reason:?}")));}}
    }
    let owned:Vec<u64>=life.children_by_parent.get(&id).into_iter().flat_map(|s|s.iter().copied()).collect();

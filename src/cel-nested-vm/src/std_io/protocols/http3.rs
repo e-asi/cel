@@ -417,36 +417,12 @@ async fn accept(
     let inbox_drv = Arc::clone(&inbox);
     let transport = connection.clone();
     let task = tokio::spawn(async move {
-        let mut resolving: Vec<PendingResolve> = Vec::new();
+        let mut resolving: futures_util::stream::FuturesUnordered<PendingResolve> =
+            futures_util::stream::FuturesUnordered::new();
         let mut accept_done = false;
 
-
-        // SAFETY-free safe polling loop using h3::server::Connection::accept().
-        // We store `accept_fut` as an Option only while polling `resolving` in parallel.
+        // O(1) wakeup-driven polling loop using FuturesUnordered + h3::server::Connection::accept().
         loop {
-            // Drain any already-ready resolutions before awaiting the next accept.
-            let mut progress = true;
-            while progress {
-                progress = false;
-                let waker = Waker::noop();
-                let mut tcx = TaskContext::from_waker(waker);
-                let mut i = 0;
-                while i < resolving.len() {
-                    match resolving[i].as_mut().poll(&mut tcx) {
-                        Poll::Ready(Ok((head, stream))) => {
-                            drop(resolving.swap_remove(i));
-                            deliver_incoming(&inbox_drv, Ok(Incoming::from_resolved(head, stream)));
-                            progress = true;
-                        }
-                        Poll::Ready(Err(e)) => {
-                            drop(resolving.swap_remove(i));
-                            deliver_incoming(&inbox_drv, Err(error(e)));
-                            progress = true;
-                        }
-                        Poll::Pending => i += 1,
-                    }
-                }
-            }
             if accept_done && resolving.is_empty() {
                 break;
             }
@@ -457,22 +433,17 @@ async fn accept(
                     server.accept().await
                 }
             };
-            let next_resolve = poll_fn(|tcx| {
+            let next_resolve = async {
                 if resolving.is_empty() {
-                    return Poll::Pending;
-                }
-                let mut i = 0;
-                while i < resolving.len() {
-                    match resolving[i].as_mut().poll(tcx) {
-                        Poll::Ready(res) => {
-                            drop(resolving.swap_remove(i));
-                            return Poll::Ready(res);
-                        }
-                        Poll::Pending => i += 1,
+                    std::future::pending().await
+                } else {
+                    use futures_util::StreamExt;
+                    match resolving.next().await {
+                        Some(res) => res,
+                        None => std::future::pending().await,
                     }
                 }
-                Poll::Pending
-            });
+            };
             let next_tick = async {
                 if let Some(rx) = tick_rx.as_mut() {
                     let _ = rx.changed().await;
@@ -502,18 +473,7 @@ async fn accept(
                                 resolving.clear();
                                 break;
                             }
-                            let mut fut: PendingResolve = Box::pin(resolver.resolve_request());
-                            let waker = Waker::noop();
-                            let mut tcx = TaskContext::from_waker(waker);
-                            match fut.as_mut().poll(&mut tcx) {
-                                Poll::Ready(Ok((head, stream))) => {
-                                    deliver_incoming(&inbox_drv, Ok(Incoming::from_resolved(head, stream)));
-                                }
-                                Poll::Ready(Err(e)) => {
-                                    deliver_incoming(&inbox_drv, Err(error(e)));
-                                }
-                                Poll::Pending => resolving.push(fut),
-                            }
+                            resolving.push(Box::pin(resolver.resolve_request()));
                         }
                         Ok(None) => {
                             accept_done = true;

@@ -311,6 +311,9 @@ fn read_nonblocking_conn<D, S: Read + Write>(
         if filled > 0 {
             return Ok(filled);
         }
+        if pending_rx.is_some() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
     }
     TLS_READ_SCRATCH.with(|cell| {
         let mut raw = cell.borrow_mut();
@@ -389,7 +392,9 @@ fn read_nonblocking_conn<D, S: Read + Write>(
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(ring::default_provider())
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(ring::default_provider())))
 }
 
 fn pem_certificates(pem: &[u8]) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {

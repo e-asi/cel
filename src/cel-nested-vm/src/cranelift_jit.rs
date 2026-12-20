@@ -314,6 +314,10 @@ impl JitContext<'_> {
                     unsafe {
                         dst.as_mut_vec().set_len(new_len);
                     }
+                    debug_assert!(
+                        std::str::from_utf8(dst.as_bytes()).is_ok(),
+                        "sync_text_fast produced invalid UTF-8"
+                    );
                 } else {
                     self.fault = FAULT_INVALID_VALUE;
                 }
@@ -4146,7 +4150,11 @@ fn decode_entry_value(
             let idx = *slots.first()? as usize;
             let v = ctx.vecs.get(idx)?;
             let vlen = ctx.vec_headers.get(idx).map_or(v.len(), |h| h.len as usize);
-            let words = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen * v.elem_slots) };
+            let total_words = vlen.checked_mul(v.elem_slots)?;
+            if total_words > v.data.readable_cap() {
+                return None;
+            }
+            let words = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), total_words) };
             let elements: Vec<Value> = match elem.as_ref() {
                 ValueShape::U64 => words.iter().copied().map(Value::U64).collect(),
                 ValueShape::I64 => words.iter().map(|&n| Value::I64(n as i64)).collect(),

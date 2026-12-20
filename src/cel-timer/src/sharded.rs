@@ -83,14 +83,14 @@ impl Shared {
         }
         drop(state);
 
-        // W4-01: Fast path — probe up to 2 donor shards via try_lock before all-shard fallback.
+        // Fast path — probe peer donor shards via try_lock before all-shard fallback.
         let n = self.shards.len();
         if n > 1 {
             let start = self.next_affinity.fetch_add(1, Ordering::Relaxed);
-            for probe in 0..2.min(n - 1) {
-                let mut donor_idx = (start + probe) % n;
+            for probe in 0..n {
+                let donor_idx = (start + probe) % n;
                 if donor_idx == shard_idx {
-                    donor_idx = (donor_idx + 1) % n;
+                    continue;
                 }
                 if let Ok(mut donor) = self.shards[donor_idx].state.try_lock() {
                     if donor.leased_free > 0 {
