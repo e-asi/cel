@@ -21,6 +21,7 @@ import re;
 import string;
 import tcp;
 import time;
+import vec;
 
 export [main/0].
 
@@ -30,15 +31,6 @@ struct Config { cel_bin: String, noded_bin: String, only: String, keep_artifacts
 // ---------------------------------------------------------------------------
 // 通用辅助函数
 // ---------------------------------------------------------------------------
-
-vec_contains(items: Vec<String>, target: String): bool ->
-    n = len(items),
-    i: u64 = 0,
-    while i < n {
-        if string:eq(clone(items[i]), clone(target)) -> return true; end
-        i += 1;
-    },
-    false.
 
 path_ancestor(path: String, levels: u64): String ->
     cur = path,
@@ -199,8 +191,8 @@ async run_standalone(cel_bin: String): SuiteStats ->
                 skip = false;
                 if len(parts) < 2 -> skip = true ; _ -> _ = false end;
                 if not skip andalso is_excluded_top(clone(parts[1])) -> skip = true ; _ -> _ = false end;
-                if not skip andalso vec_contains(clone(parts), "rejected") -> skip = true ; _ -> _ = false end;
-                if not skip andalso vec_contains(clone(parts), "guards")
+                if not skip andalso vec:contains(clone(parts), "rejected") -> skip = true ; _ -> _ = false end;
+                if not skip andalso vec:contains(clone(parts), "guards")
                     andalso not string:eq(clone(rel), "examples/native-checks/guards/string-capacity.cer") ->
                     skip = true
                 ; _ -> _ = false

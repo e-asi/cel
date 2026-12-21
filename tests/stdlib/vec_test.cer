@@ -1,0 +1,141 @@
+//! `vec` 标准库模块与 `Vec<T>` 模式匹配单元测试。
+
+test_vec_builtins_and_capacity(): bool ->
+    empty: Vec<i64> = vec:new(),
+    cap_v: Vec<i64> = vec:with_capacity(8),
+    nums = vec:from([10, 20, 30]),
+    vec:push(nums, 40),
+    popped = vec:pop(nums),
+    strs = vec:from(["alpha", "beta"]),
+    cleared = vec:clear(clone(nums)),
+    vec:is_empty(empty)
+        andalso vec:is_empty(clone(cap_v))
+        andalso vec:capacity(cap_v) >= 8
+        andalso vec:len(clone(nums)) == 3
+        andalso (popped ?? -1) == 40
+        andalso vec:len(clone(strs)) == 2
+        andalso str:eq(clone(strs[0]), "alpha")
+        andalso str:eq(clone(strs[1]), "beta")
+        andalso vec:is_empty(cleared).
+
+test_vec_mutators(): bool ->
+    rev = vec:reverse(vec:from([1, 2, 3])),
+    ext = vec:extend(vec:from([1, 2]), vec:from([3, 4])),
+    trunc = vec:truncate(vec:from([1, 2, 3, 4]), 2),
+    swapped = vec:swap(vec:from([10, 20, 30]), 0, 2),
+    inserted = vec:insert(vec:from([10, 30]), 1, 20),
+    rev[0] == 3 andalso rev[2] == 1
+        andalso vec:len(clone(ext)) == 4 andalso ext[3] == 4
+        andalso vec:len(clone(trunc)) == 2 andalso trunc[1] == 2
+        andalso swapped[0] == 30 andalso swapped[2] == 10
+        andalso vec:len(clone(inserted)) == 3 andalso inserted[1] == 20.
+
+test_vec_queries_and_slicing(): bool ->
+    xs = vec:from([10, 20, 30, 40]),
+    empty: Vec<i64> = vec:new(),
+    sub = vec:slice(clone(xs), 1, 3),
+    clamped = vec:slice(clone(xs), 2, 99),
+    bad_range = vec:slice(clone(xs), 3, 1),
+    taken = vec:take(clone(xs), 2),
+    dropped = vec:drop(clone(xs), 2),
+    (vec:get(clone(xs), 2) ?? -1) == 30
+        andalso (vec:get(clone(xs), 9) ?? -1) == -1
+        andalso (vec:first(clone(xs)) ?? -1) == 10
+        andalso (vec:last(clone(xs)) ?? -1) == 40
+        andalso (vec:first(clone(empty)) ?? -1) == -1
+        andalso (vec:last(empty) ?? -1) == -1
+        andalso vec:contains(clone(xs), 30)
+        andalso (not vec:contains(clone(xs), 99))
+        andalso (vec:index_of(clone(xs), 30) ?? 99) == 2
+        andalso (vec:index_of(xs, 99) ?? 99) == 99
+        andalso vec:len(clone(sub)) == 2 andalso sub[0] == 20 andalso sub[1] == 30
+        andalso vec:len(clone(clamped)) == 2 andalso clamped[0] == 30 andalso clamped[1] == 40
+        andalso vec:is_empty(bad_range)
+        andalso vec:len(clone(taken)) == 2 andalso taken[1] == 20
+        andalso vec:len(clone(dropped)) == 2 andalso dropped[0] == 30.
+
+test_vec_builders_and_combinators(): bool ->
+    rep = vec:repeat("ok", 3),
+    joined = vec:concat(vec:from([1, 2]), vec:from([3, 4])),
+    nested: Vec<Vec<i64>> = vec:new(),
+    vec:push(nested, vec:from([1, 2])),
+    vec:push(nested, vec:from([3])),
+    flat = vec:flatten(nested),
+    uniq = vec:dedup(vec:from([3, 1, 2, 1, 3, 2])),
+    zipped = vec:zip(vec:from([1, 2, 3]), vec:from(["a", "b"])),
+    {z0_k, z0_v} = clone(zipped[0]),
+    {z1_k, z1_v} = clone(zipped[1]),
+    en = vec:enumerate(vec:from(["x", "y"])),
+    {e1_i, e1_v} = clone(en[1]),
+    vec:len(clone(rep)) == 3 andalso str:eq(clone(rep[2]), "ok")
+        andalso vec:len(clone(joined)) == 4 andalso joined[2] == 3
+        andalso vec:len(clone(flat)) == 3 andalso flat[2] == 3
+        andalso vec:len(clone(uniq)) == 3 andalso uniq[0] == 3 andalso uniq[1] == 1 andalso uniq[2] == 2
+        andalso vec:len(zipped) == 2 andalso z0_k == 1 andalso str:eq(z0_v, "a")
+        andalso z1_k == 2 andalso str:eq(z1_v, "b")
+        andalso vec:len(en) == 2 andalso e1_i == 1 andalso str:eq(e1_v, "y").
+
+test_vec_higher_order(): bool ->
+    xs = vec:from([1, 2, 3, 4, 5]),
+    empty: Vec<i64> = vec:new(),
+    doubled = vec:map(clone(xs), fn (x: i64): i64 -> x * 2 end),
+    evens = vec:filter(clone(xs), fn (x: i64): bool -> x % 2 == 0 end),
+    total = vec:fold(clone(xs), 0, fn (acc: i64, x: i64): i64 -> acc + x end),
+    found = vec:find(clone(xs), fn (x: i64): bool -> x > 3 end),
+    missing = vec:find(clone(xs), fn (x: i64): bool -> x > 10 end),
+    has_big = vec:any(clone(xs), fn (x: i64): bool -> x == 5 end),
+    all_pos = vec:all(clone(xs), fn (x: i64): bool -> x > 0 end),
+    not_all_even = vec:all(xs, fn (x: i64): bool -> x % 2 == 0 end),
+    empty_all = vec:all(clone(empty), fn (x: i64): bool -> x > 0 end),
+    empty_any = vec:any(empty, fn (x: i64): bool -> x > 0 end),
+    doubled[0] == 2 andalso doubled[4] == 10
+        andalso vec:len(clone(evens)) == 2 andalso evens[0] == 2 andalso evens[1] == 4
+        andalso total == 15
+        andalso (found ?? -1) == 4
+        andalso (missing ?? -1) == -1
+        andalso has_big
+        andalso all_pos
+        andalso (not not_all_even)
+        andalso empty_all
+        andalso (not empty_any).
+
+test_vec_pattern_matching_copy(): bool ->
+    empty: Vec<i64> = vec:new(),
+    empty_res = case empty of
+        [] -> 100;
+        _ -> 0
+    end,
+    pair = vec:from([20, 22]),
+    pair_res = case pair of
+        [] -> 0;
+        [a, b] -> a + b;
+        _ -> -1
+    end,
+    many = vec:from([10, 20, 30, 40]),
+    ht_res = case clone(many) of
+        [] -> 0;
+        [h | t] -> h + t[0] + (len(t) as? i64 ?? 0)
+    end,
+    [first, second | rest] = many,
+    empty_res == 100
+        andalso pair_res == 42
+        andalso ht_res == 33
+        andalso first == 10
+        andalso second == 20
+        andalso len(clone(rest)) == 2
+        andalso rest[0] == 30
+        andalso rest[1] == 40.
+
+test_vec_pattern_matching_owned(): bool ->
+    words = vec:from(["alpha", "beta", "gamma"]),
+    matched = case clone(words) of
+        [] -> "empty";
+        [only] -> only;
+        [h | t] -> str:concat(h, str:concat(":", clone(t[0])))
+    end,
+    [first, second | rest] = words,
+    str:eq(matched, "alpha:beta")
+        andalso str:eq(first, "alpha")
+        andalso str:eq(second, "beta")
+        andalso len(clone(rest)) == 1
+        andalso str:eq(clone(rest[0]), "gamma").

@@ -891,6 +891,8 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::port::open_timeout(command: String, args: Vec<String>, framing: String, timeout_ms: u64) -> Result<u64, String>` | 在 `timeout_ms` 毫秒内启动外部子进程并创建端口句柄。 |
 | `std::port::send(port: u64, data: Binary) -> Result<bool, String>` | 向指定端口的标准输入写入一帧二进制数据。 |
 | `std::port::send_timeout(port: u64, data: Binary, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内向指定端口写入数据。 |
+| `std::port::close_stdin(port: u64) -> Result<bool, String>` | 关闭端口的标准输入通道，通知子进程输入结束（EOF）。 |
+| `std::port::close_stdin_timeout(port: u64, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内关闭端口的标准输入通道。 |
 | `std::port::recv(port: u64) -> Result<Binary, String>` | 从指定端口读取下一帧二进制输出。 |
 | `std::port::recv_timeout(port: u64, timeout_ms: u64) -> Result<Binary, String>` | 在 `timeout_ms` 毫秒内从指定端口读取下一帧输出。 |
 | `std::port::exit_status(port: u64) -> Result<String, String>` | 查询外部子进程的退出状态描述文本。 |
@@ -899,3 +901,5 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::port::os_pid_timeout(port: u64, timeout_ms: u64) -> Result<u64, String>` | 在 `timeout_ms` 毫秒内返回端口关联外部子进程的操作系统 PID。 |
 | `std::port::close(port: u64) -> Result<bool, String>` | 关闭端口并回收关联的外部子进程资源。 |
 | `std::port::close_timeout(port: u64, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内关闭端口并回收资源。 |
+| `std::port::run(command: String, args: Vec<String>, stdin: String) -> Result<Vec<String>, String>` | 运行外部子进程并等待完成，返回 `[exit_code, stdout, stderr]` 三元素字符串向量。 |
+| `std::port::run_timeout(command: String, args: Vec<String>, stdin: String, timeout_ms: u64) -> Result<Vec<String>, String>` | 在 `timeout_ms` 毫秒内运行外部子进程并返回 `[exit_code, stdout, stderr]`，超时时自动终止进程组。 |
