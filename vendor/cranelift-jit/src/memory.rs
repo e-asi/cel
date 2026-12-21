@@ -16,10 +16,94 @@ use std::sync::{
 };
 use wasmtime_jit_icache_coherence as icache_coherence;
 
+#[cfg(target_os = "windows")]
+pub(crate) struct WindowsArena {
+    base: *mut u8,
+    capacity: usize,
+    offset: AtomicUsize,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsArena {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for WindowsArena {}
+
+#[cfg(target_os = "windows")]
+impl WindowsArena {
+    // 4 MiB virtual reservation (zero physical RAM until committed per page).
+    // Guarantees code, readonly, and writable segments of a JITModule stay within 4 MiB
+    // of each other (< 0.2% of x86_64's ±2 GiB 32-bit PC-relative range).
+    const RESERVE_BYTES: usize = 4 * 1024 * 1024;
+
+    pub(crate) fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_NOACCESS};
+        let ptr = unsafe {
+            VirtualAlloc(
+                ptr::null_mut(),
+                Self::RESERVE_BYTES,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                base: ptr as *mut u8,
+                capacity: Self::RESERVE_BYTES,
+                offset: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    fn alloc_committed(&self, size: usize) -> Option<(*mut u8, usize)> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+        let alloc_size = region::page::ceil(size.max(1) as *const ()) as usize;
+        let mut cur = self.offset.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(alloc_size)?;
+            if next > self.capacity {
+                return None;
+            }
+            match self.offset.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let ptr = unsafe { self.base.add(cur) };
+                    let committed = unsafe {
+                        VirtualAlloc(ptr.cast(), alloc_size, MEM_COMMIT, PAGE_READWRITE)
+                    };
+                    if committed.is_null() {
+                        return None;
+                    }
+                    return Some((committed as *mut u8, alloc_size));
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsArena {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        if !self.base.is_null() {
+            let released = unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+            debug_assert_ne!(released, 0);
+        }
+    }
+}
+
 /// A simple struct consisting of a pointer and length.
 struct PtrLen {
     #[cfg(all(not(target_os = "windows"), feature = "selinux-fix"))]
     map: Option<MmapMut>,
+    #[cfg(target_os = "windows")]
+    from_arena: bool,
 
     ptr: *mut u8,
     len: usize,
@@ -31,6 +115,8 @@ impl PtrLen {
         Self {
             #[cfg(all(not(target_os = "windows"), feature = "selinux-fix"))]
             map: None,
+            #[cfg(target_os = "windows")]
+            from_arena: false,
 
             ptr: ptr::null_mut(),
             len: 0,
@@ -73,11 +159,27 @@ impl PtrLen {
     }
 
     #[cfg(target_os = "windows")]
-    fn with_size_near(size: usize, anchor: &AtomicUsize) -> io::Result<Self> {
+    fn with_size_near(size: usize, anchor: &AtomicUsize, arena: Option<&WindowsArena>) -> io::Result<Self> {
         use windows_sys::Win32::System::Memory::{
             VirtualAlloc, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE,
             MEM_RESERVE, PAGE_READWRITE,
         };
+
+        if let Some(arena) = arena {
+            if let Some((ptr, len)) = arena.alloc_committed(size) {
+                let _ = anchor.compare_exchange(
+                    0,
+                    arena.base as usize,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                return Ok(Self {
+                    from_arena: true,
+                    ptr,
+                    len,
+                });
+            }
+        }
 
         // Windows VirtualAlloc always reserves at 64 KiB granularity. Using at least 64 KiB
         // avoids wasting virtual address space and dramatically reduces multi-chunk fragmentation
@@ -152,6 +254,7 @@ impl PtrLen {
                 .or_else(|| try_alloc_range(lower, anchor_addr))
             {
                 return Ok(Self {
+                    from_arena: false,
                     ptr,
                     len: alloc_size,
                 });
@@ -170,6 +273,7 @@ impl PtrLen {
         if !ptr.is_null() {
             let _ = anchor.compare_exchange(0, ptr as usize, Ordering::Relaxed, Ordering::Relaxed);
             Ok(Self {
+                from_arena: false,
                 ptr: ptr as *mut u8,
                 len: alloc_size,
             })
@@ -199,9 +303,8 @@ impl Drop for PtrLen {
 impl Drop for PtrLen {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
-        if !self.ptr.is_null() {
-            // with_size reserves this complete region in a single VirtualAlloc.
-            // MEM_RELEASE takes the allocation base and a zero length.
+        if !self.ptr.is_null() && !self.from_arena {
+            // Standalone VirtualAlloc region: MEM_RELEASE takes the allocation base and zero length.
             let released = unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
             debug_assert_ne!(released, 0);
         }
@@ -229,6 +332,8 @@ pub(crate) struct Memory {
     branch_protection: BranchProtection,
     #[cfg(target_os = "windows")]
     anchor: Arc<AtomicUsize>,
+    #[cfg(target_os = "windows")]
+    arena: Option<Arc<WindowsArena>>,
 }
 
 unsafe impl Send for Memory {}
@@ -244,6 +349,8 @@ impl Memory {
             branch_protection,
             #[cfg(target_os = "windows")]
             anchor: Arc::new(AtomicUsize::new(0)),
+            #[cfg(target_os = "windows")]
+            arena: WindowsArena::new().map(Arc::new),
         }
     }
 
@@ -251,6 +358,7 @@ impl Memory {
     pub(crate) fn new_with_anchor(
         branch_protection: BranchProtection,
         anchor: Arc<AtomicUsize>,
+        arena: Option<Arc<WindowsArena>>,
     ) -> Self {
         Self {
             allocations: Vec::new(),
@@ -259,6 +367,7 @@ impl Memory {
             position: 0,
             branch_protection,
             anchor,
+            arena,
         }
     }
 
@@ -287,7 +396,7 @@ impl Memory {
         // TODO: Allocate more at a time.
         #[cfg(target_os = "windows")]
         {
-            self.current = PtrLen::with_size_near(size, &self.anchor)?;
+            self.current = PtrLen::with_size_near(size, &self.anchor, self.arena.as_deref())?;
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -387,6 +496,11 @@ impl Memory {
     pub(crate) unsafe fn free_memory(&mut self) {
         self.allocations.clear();
         self.already_protected = 0;
+        #[cfg(target_os = "windows")]
+        {
+            self.current = PtrLen::new();
+            self.arena = None;
+        }
     }
 }
 
@@ -396,6 +510,10 @@ impl Drop for Memory {
         mem::replace(&mut self.allocations, Vec::new())
             .into_iter()
             .for_each(mem::forget);
+        #[cfg(target_os = "windows")]
+        if let Some(arena) = self.arena.take() {
+            mem::forget(arena);
+        }
     }
 }
 

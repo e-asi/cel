@@ -228,7 +228,23 @@ impl ServerState {
                             "signatureHelpProvider": {
                                 "triggerCharacters": ["(", ","]
                             },
-                            "workspaceSymbolProvider": true
+                            "workspaceSymbolProvider": true,
+                            "codeActionProvider": {
+                                "codeActionKinds": ["quickfix", "source.fixAll.cel"]
+                            },
+                            "foldingRangeProvider": true,
+                            "inlayHintProvider": true,
+                            "callHierarchyProvider": true,
+                            "semanticTokensProvider": {
+                                "legend": {
+                                    "tokenTypes": [
+                                        "keyword", "type", "function", "variable", "number",
+                                        "string", "operator", "comment", "macro", "namespace"
+                                    ],
+                                    "tokenModifiers": ["declaration"]
+                                },
+                                "full": true
+                            }
                         },
                         "serverInfo": {
                             "name": "cel-lsp",
@@ -399,6 +415,62 @@ impl ServerState {
                     "jsonrpc": "2.0",
                     "id": id.unwrap_or(Value::Null),
                     "result": syms
+                })]
+            }
+            "textDocument/codeAction" => {
+                let actions = self.handle_code_action(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": actions
+                })]
+            }
+            "textDocument/foldingRange" => {
+                let ranges = self.handle_folding_range(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": ranges
+                })]
+            }
+            "textDocument/semanticTokens/full" => {
+                let tokens = self.handle_semantic_tokens_full(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": tokens
+                })]
+            }
+            "textDocument/inlayHint" => {
+                let hints = self.handle_inlay_hint(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": hints
+                })]
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let items = self.handle_prepare_call_hierarchy(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": items
+                })]
+            }
+            "callHierarchy/incomingCalls" => {
+                let calls = self.handle_incoming_calls(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": calls
+                })]
+            }
+            "callHierarchy/outgoingCalls" => {
+                let calls = self.handle_outgoing_calls(&params);
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": calls
                 })]
             }
             _ => {
@@ -824,6 +896,422 @@ impl ServerState {
             }
         }
         Value::Null
+    }
+
+    fn handle_code_action(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let line_index = LineIndex::new(text);
+        let req_start_line = params.pointer("/range/start/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let req_end_line = params.pointer("/range/end/line").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+        let mut actions = Vec::new();
+
+        for w in celc_parser::legacy_lint::lint_legacy_syntax(text) {
+            let (s_line, _) = line_index.offset_to_position(text, w.span.start);
+            let (e_line, _) = line_index.offset_to_position(text, w.span.end);
+            if e_line < req_start_line || s_line > req_end_line {
+                continue;
+            }
+            let raw = &text[w.span.clone()];
+            let replacement = match w.code {
+                "W_LEGACY_MODULE_SEMI" | "W_LEGACY_EXPORT_SEMI" => {
+                    raw.strip_suffix(';').map(|prefix| format!("{prefix}."))
+                }
+                "W_LEGACY_BOOL_OP" => match raw {
+                    "&&" => Some("andalso".to_string()),
+                    "||" => Some("orelse".to_string()),
+                    _ => None,
+                },
+                "W_DEPRECATED_MODULE_ALIAS" => {
+                    if let Some((m, rest)) = raw.split_once("::") {
+                        celc_parser::legacy_lint::safe_alias_call_replacement(m, rest)
+                            .map(|(cm, cr)| format!("{cm}::{cr}"))
+                    } else if let Some((m, rest)) = raw.split_once(':') {
+                        celc_parser::legacy_lint::safe_alias_call_replacement(m, rest)
+                            .map(|(cm, cr)| format!("{cm}:{cr}"))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(new_text) = replacement {
+                let range = line_index.span_to_range(text, w.span.start, w.span.end);
+                actions.push(json!({
+                    "title": format!("Replace `{raw}` with `{new_text}`"),
+                    "kind": "quickfix",
+                    "edit": {
+                        "changes": {
+                            uri: [{ "range": range, "newText": new_text }]
+                        }
+                    }
+                }));
+            }
+        }
+
+        if let Ok((fixed, edits)) = super::fix_cli::fix_source(text, super::fmt_cli::Style::Erlang) {
+            if edits > 0 && fixed != *text {
+                let full_range = line_index.span_to_range(text, 0, text.len());
+                actions.push(json!({
+                    "title": "Apply all Cel quick fixes (cel fix)",
+                    "kind": "source.fixAll.cel",
+                    "edit": {
+                        "changes": {
+                            uri: [{ "range": full_range, "newText": fixed }]
+                        }
+                    }
+                }));
+            }
+        }
+        Value::Array(actions)
+    }
+
+    fn handle_folding_range(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let line_index = LineIndex::new(text);
+        let mut ranges = Vec::new();
+        let mut brace_stack: Vec<usize> = Vec::new();
+        let mut kw_stack: Vec<usize> = Vec::new();
+
+        if let Ok(tokens) = celc_lexer::tokenize(text) {
+            for tok in &tokens {
+                if tok.kind == celc_lexer::Kind::Eof {
+                    break;
+                }
+                let raw = &text[tok.span.clone()];
+                let (line, _) = line_index.offset_to_position(text, tok.span.start);
+                match raw {
+                    "{" => brace_stack.push(line),
+                    "}" => {
+                        if let Some(start) = brace_stack.pop() {
+                            if line > start {
+                                ranges.push(json!({ "startLine": start, "endLine": line, "kind": "region" }));
+                            }
+                        }
+                    }
+                    "case" | "if" | "begin" | "receive" | "maybe" | "select" => kw_stack.push(line),
+                    "end" => {
+                        if let Some(start) = kw_stack.pop() {
+                            if line > start {
+                                ranges.push(json!({ "startLine": start, "endLine": line, "kind": "region" }));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Contiguous `//` comment blocks
+        let mut comment_start: Option<usize> = None;
+        let mut last_comment: usize = 0;
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                if comment_start.is_none() {
+                    comment_start = Some(idx);
+                }
+                last_comment = idx;
+            } else if let Some(start) = comment_start.take() {
+                if last_comment > start {
+                    ranges.push(json!({ "startLine": start, "endLine": last_comment, "kind": "comment" }));
+                }
+            }
+        }
+        if let Some(start) = comment_start {
+            if last_comment > start {
+                ranges.push(json!({ "startLine": start, "endLine": last_comment, "kind": "comment" }));
+            }
+        }
+
+        Value::Array(ranges)
+    }
+
+    fn handle_semantic_tokens_full(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!({ "data": [] });
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!({ "data": [] });
+        };
+        let Ok(tokens) = celc_lexer::tokenize(text) else {
+            return json!({ "data": [] });
+        };
+        let line_index = LineIndex::new(text);
+        let mut data: Vec<u32> = Vec::new();
+        let mut prev_line = 0usize;
+        let mut prev_col = 0usize;
+
+        for (i, tok) in tokens.iter().enumerate() {
+            if tok.kind == celc_lexer::Kind::Eof || tok.span.is_empty() {
+                continue;
+            }
+            let raw = &text[tok.span.clone()];
+            let prev_raw = i.checked_sub(1).map(|p| &text[tokens[p].span.clone()]);
+            let next_raw = tokens
+                .get(i + 1)
+                .filter(|n| n.kind != celc_lexer::Kind::Eof)
+                .map(|n| &text[n.span.clone()]);
+
+            // Legend indices: 0=keyword, 1=type, 2=function, 3=variable, 4=number,
+            // 5=string, 6=operator, 7=comment, 8=macro, 9=namespace
+            let (ttype, tmod): (u32, u32) = match &tok.kind {
+                celc_lexer::Kind::Keyword(_) => (0, 0),
+                celc_lexer::Kind::Integer(_)
+                | celc_lexer::Kind::UnsignedInteger(_)
+                | celc_lexer::Kind::WideInteger(_)
+                | celc_lexer::Kind::Float(_) => (4, 0),
+                celc_lexer::Kind::String(_)
+                | celc_lexer::Kind::Char(_)
+                | celc_lexer::Kind::Atom(_) => (5, 0),
+                celc_lexer::Kind::Symbol(s) => {
+                    if matches!(*s, "(" | ")" | "{" | "}" | "[" | "]" | "," | ";" | ".") {
+                        continue;
+                    }
+                    (6, 0)
+                }
+                celc_lexer::Kind::Ident(_) => {
+                    if prev_raw == Some("?") {
+                        (8, 0)
+                    } else if matches!(next_raw, Some(":" | "::")) {
+                        (9, 0)
+                    } else if all_keywords().any(|k| k == raw) {
+                        (0, 0)
+                    } else if celc_parser::type_aliases::builtin_type(raw)
+                        || raw.chars().next().is_some_and(char::is_uppercase)
+                    {
+                        (1, 0)
+                    } else if next_raw == Some("(") {
+                        let is_decl = matches!(prev_raw, Some("fn" | "pub" | "async" | "." | ";"))
+                            || prev_raw.is_none();
+                        (2, if is_decl { 1 } else { 0 })
+                    } else {
+                        (3, 0)
+                    }
+                }
+                celc_lexer::Kind::Eof => continue,
+            };
+
+            let (line, col) = line_index.offset_to_position(text, tok.span.start);
+            let (end_line, end_col) = line_index.offset_to_position(text, tok.span.end);
+            if end_line != line || end_col <= col {
+                continue;
+            }
+            let delta_line = line.saturating_sub(prev_line);
+            let delta_start = if delta_line == 0 {
+                col.saturating_sub(prev_col)
+            } else {
+                col
+            };
+            let length = end_col - col;
+            data.extend_from_slice(&[delta_line as u32, delta_start as u32, length as u32, ttype, tmod]);
+            prev_line = line;
+            prev_col = col;
+        }
+        json!({ "data": data })
+    }
+
+    fn handle_inlay_hint(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let start_line = params.pointer("/range/start/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let end_line = params.pointer("/range/end/line").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+        let Ok(tokens) = celc_lexer::tokenize(text) else {
+            return json!([]);
+        };
+        let line_index = LineIndex::new(text);
+        let mut hints = Vec::new();
+        let mut seen_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for i in 0..tokens.len().saturating_sub(2) {
+            let tok = &tokens[i];
+            let eq = &tokens[i + 1];
+            let rhs = &tokens[i + 2];
+            if !matches!(tok.kind, celc_lexer::Kind::Ident(_))
+                || &text[eq.span.clone()] != "="
+                || rhs.kind == celc_lexer::Kind::Eof
+            {
+                continue;
+            }
+            // Skip if preceded by `.` (field assign) or `:` (already typed)
+            if i > 0 && matches!(&text[tokens[i - 1].span.clone()], "." | ":") {
+                continue;
+            }
+            let var_name = &text[tok.span.clone()];
+            if var_name == "_" || !seen_vars.insert(var_name.to_string()) {
+                continue;
+            }
+            let (line, col) = line_index.offset_to_position(text, tok.span.end);
+            if line < start_line || line > end_line {
+                continue;
+            }
+            let inferred: Option<&str> = match &rhs.kind {
+                celc_lexer::Kind::Integer(_) => Some("i64"),
+                celc_lexer::Kind::UnsignedInteger(_) => Some("u64"),
+                celc_lexer::Kind::Float(_) => Some("f64"),
+                celc_lexer::Kind::String(_) => Some("String"),
+                celc_lexer::Kind::Char(_) => Some("char"),
+                celc_lexer::Kind::Atom(_) => Some("atom"),
+                celc_lexer::Kind::Keyword("true" | "false") => Some("bool"),
+                celc_lexer::Kind::Ident(name) => match name.as_str() {
+                    "vec_from" | "vec_new" => Some("Vec<_>"),
+                    "map_new" => Some("Map<_, _>"),
+                    "binary_new" => Some("Binary"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(ty) = inferred {
+                hints.push(json!({
+                    "position": { "line": line, "character": col },
+                    "label": format!(": {ty}"),
+                    "kind": 1
+                }));
+            }
+        }
+        Value::Array(hints)
+    }
+
+    fn handle_prepare_call_hierarchy(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let line = params.pointer("/position/line").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let ch = params.pointer("/position/character").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let line_index = LineIndex::new(text);
+        let offset = position_to_offset(text, line, ch);
+        let Some(sym) = qualified_identifier_at(text, offset) else {
+            return json!([]);
+        };
+        let name = sym.rsplit(':').next().unwrap_or(&sym);
+        for decl in scan_declarations(text) {
+            if decl.kind == 12 && decl.name == name {
+                let range = line_index.span_to_range(text, decl.start_offset, decl.end_offset);
+                return json!([{
+                    "name": decl.name,
+                    "kind": 12,
+                    "uri": uri,
+                    "range": range,
+                    "selectionRange": range
+                }]);
+            }
+        }
+        json!([])
+    }
+
+    fn handle_incoming_calls(&self, params: &Value) -> Value {
+        let Some(target) = params.pointer("/item/name").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let mut incoming = Vec::new();
+        for (doc_uri, text) in &self.documents {
+            let line_index = LineIndex::new(text);
+            let decls: Vec<DeclInfo> = scan_declarations(text).into_iter().filter(|d| d.kind == 12).collect();
+            let Ok(tokens) = celc_lexer::tokenize(text) else { continue };
+            for (idx, decl) in decls.iter().enumerate() {
+                let body_start = decl.end_offset;
+                let body_end = decls.get(idx + 1).map_or(text.len(), |next| next.start_offset);
+                let mut from_ranges = Vec::new();
+                for i in 0..tokens.len().saturating_sub(1) {
+                    let t = &tokens[i];
+                    if t.span.start < body_start || t.span.end > body_end {
+                        continue;
+                    }
+                    if matches!(t.kind, celc_lexer::Kind::Ident(_))
+                        && &text[t.span.clone()] == target
+                        && &text[tokens[i + 1].span.clone()] == "("
+                    {
+                        from_ranges.push(line_index.span_to_range(text, t.span.start, t.span.end));
+                    }
+                }
+                if !from_ranges.is_empty() {
+                    let decl_range = line_index.span_to_range(text, decl.start_offset, decl.end_offset);
+                    incoming.push(json!({
+                        "from": {
+                            "name": decl.name,
+                            "kind": 12,
+                            "uri": doc_uri,
+                            "range": decl_range,
+                            "selectionRange": decl_range
+                        },
+                        "fromRanges": from_ranges
+                    }));
+                }
+            }
+        }
+        Value::Array(incoming)
+    }
+
+    fn handle_outgoing_calls(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/item/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(caller) = params.pointer("/item/name").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let line_index = LineIndex::new(text);
+        let decls: Vec<DeclInfo> = scan_declarations(text).into_iter().filter(|d| d.kind == 12).collect();
+        let Some((idx, decl)) = decls.iter().enumerate().find(|(_, d)| d.name == caller) else {
+            return json!([]);
+        };
+        let body_start = decl.end_offset;
+        let body_end = decls.get(idx + 1).map_or(text.len(), |next| next.start_offset);
+        let Ok(tokens) = celc_lexer::tokenize(text) else {
+            return json!([]);
+        };
+        let mut by_callee: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+        for i in 0..tokens.len().saturating_sub(1) {
+            let t = &tokens[i];
+            if t.span.start < body_start || t.span.end > body_end {
+                continue;
+            }
+            if matches!(t.kind, celc_lexer::Kind::Ident(_))
+                && &text[tokens[i + 1].span.clone()] == "("
+            {
+                let callee = text[t.span.clone()].to_string();
+                if decls.iter().any(|d| d.name == callee) {
+                    by_callee
+                        .entry(callee)
+                        .or_default()
+                        .push(line_index.span_to_range(text, t.span.start, t.span.end));
+                }
+            }
+        }
+        let mut outgoing = Vec::new();
+        for (callee, from_ranges) in by_callee {
+            if let Some(target_decl) = decls.iter().find(|d| d.name == callee) {
+                let target_range = line_index.span_to_range(text, target_decl.start_offset, target_decl.end_offset);
+                outgoing.push(json!({
+                    "to": {
+                        "name": target_decl.name,
+                        "kind": 12,
+                        "uri": uri,
+                        "range": target_range,
+                        "selectionRange": target_range
+                    },
+                    "fromRanges": from_ranges
+                }));
+            }
+        }
+        Value::Array(outgoing)
     }
 
     fn handle_workspace_symbols(&self, params: &Value) -> Value {
@@ -1824,5 +2312,61 @@ mod tests {
             "params": { "textDocument": { "uri": uri }, "text": new_text }
         }));
         assert_eq!(save_res[0]["method"], "textDocument/publishDiagnostics");
+
+        // semanticTokens/full
+        let sem_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 15, "method": "textDocument/semanticTokens/full",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        assert!(!sem_res[0]["result"]["data"].as_array().unwrap().is_empty());
+
+        // callHierarchy: prepare + incoming + outgoing on `add` / `main`
+        let prep_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 16, "method": "textDocument/prepareCallHierarchy",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 1 } }
+        }));
+        let item = prep_res[0]["result"][0].clone();
+        assert_eq!(item["name"], "add");
+
+        let inc_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 17, "method": "callHierarchy/incomingCalls",
+            "params": { "item": item }
+        }));
+        assert_eq!(inc_res[0]["result"][0]["from"]["name"], "main");
+
+        let prep_main = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 18, "method": "textDocument/prepareCallHierarchy",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 1 } }
+        }));
+        let out_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 19, "method": "callHierarchy/outgoingCalls",
+            "params": { "item": prep_main[0]["result"][0] }
+        }));
+        assert_eq!(out_res[0]["result"][0]["to"]["name"], "add");
+
+        // codeAction + foldingRange + inlayHint on a legacy/multiline document
+        let uri2 = "file:///p13_adv.cer";
+        let src2 = "// line 1\n// line 2\nmodule demo;\nfn f() -> i64 {\n    x = 42;\n    return x;\n}\n";
+        state.handle_message(json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri2, "text": src2 } }
+        }));
+        let ca_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 20, "method": "textDocument/codeAction",
+            "params": { "textDocument": { "uri": uri2 }, "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 12 } } }
+        }));
+        assert!(!ca_res[0]["result"].as_array().unwrap().is_empty());
+
+        let fold_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 21, "method": "textDocument/foldingRange",
+            "params": { "textDocument": { "uri": uri2 } }
+        }));
+        assert!(fold_res[0]["result"].as_array().unwrap().len() >= 2);
+
+        let hint_res = state.handle_message(json!({
+            "jsonrpc": "2.0", "id": 22, "method": "textDocument/inlayHint",
+            "params": { "textDocument": { "uri": uri2 }, "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 10, "character": 0 } } }
+        }));
+        assert_eq!(hint_res[0]["result"][0]["label"], ": i64");
     }
 }

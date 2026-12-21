@@ -537,11 +537,12 @@ impl JITModule {
                 #[cfg(target_os = "windows")]
                 {
                     let anchor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let arena = crate::memory::WindowsArena::new().map(std::sync::Arc::new);
                     MemoryHandle {
-                        code: Memory::new_with_anchor(branch_protection, anchor.clone()),
+                        code: Memory::new_with_anchor(branch_protection, anchor.clone(), arena.clone()),
                         // Branch protection is not applicable to non-executable memory.
-                        readonly: Memory::new_with_anchor(BranchProtection::None, anchor.clone()),
-                        writable: Memory::new_with_anchor(BranchProtection::None, anchor),
+                        readonly: Memory::new_with_anchor(BranchProtection::None, anchor.clone(), arena.clone()),
+                        writable: Memory::new_with_anchor(BranchProtection::None, anchor, arena),
                     }
                 }
                 #[cfg(not(target_os = "windows"))]

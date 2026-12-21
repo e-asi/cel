@@ -38,7 +38,7 @@ fn max_generic_type_depth()->usize{
 // full parameter/result trees here, while using a scalar placeholder solely
 // for the pre-layout generic registry. HIR checks real environments afterward.
 fn callable_placeholder(ty:&Type)->Type{
- if matches!(ty.name.as_str(),"Heap"|"Fn"|"Shared"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RemoteMonitorRef"|"Ref"){return Type{name:"u64".into(),arguments:vec![]};}
+ if matches!(ty.name.as_str(),"Heap"|"Fn"|"Shared"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RequestRef"|"RemoteMonitorRef"|"Ref"){return Type{name:"u64".into(),arguments:vec![]};}
  Type{name:ty.name.clone(),arguments:ty.arguments.iter().map(callable_placeholder).collect()}
 }
 fn validate_concrete_callable(ty:&Type,definitions:&[TypeDecl],traits:&crate::traits::Registry)->Result<()>{
@@ -99,7 +99,7 @@ fn validate_profile_type(
     }
     return validate(&ty.arguments[0],declared,used,definitions,traits,depth+1);
    },
-   _=>{if let Some(params)=nominal::parameters(&ty.name,definitions){params.len()}else if matches!(ty.name.as_str(),"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"){1}else{return fail("generic function signatures require a supported container or declared concrete type");}},
+   _=>{if let Some(params)=nominal::parameters(&ty.name,definitions){params.len()}else if matches!(ty.name.as_str(),"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RequestRef"){1}else{return fail("generic function signatures require a supported container or declared concrete type");}},
   };
   if ty.arguments.len()!=count{
    return fail("generic container has invalid type arity");

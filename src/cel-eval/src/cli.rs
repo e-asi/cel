@@ -38,7 +38,7 @@ mod lsp_cli;
 
 pub const USAGE:&str="Direct source execution & project toolchain:
   cel new NAME
-  cel get-deps [DIR] [--update] [--json]     fetch Git/path deps & write cel.lock
+  cel get-deps [DIR] [--update] [--json]     fetch Registry/Git/path deps & write cel.lock
   cel compile [DIR] [-o DIR] [--debug-info] [--deterministic] [--force] [-v] [--json]
   cel pack [DIR] [--out FILE.cpl] [--json]   single-file VM library package (.cpl)
   cel escriptize [DIR] [--out FILE.cps] [--json] executable script package (.cps)

@@ -98,6 +98,49 @@ fn lower_map_key(builder: &mut FunctionBuilder, shape: &ValueShape, key: ClifVal
     }
 }
 
+fn lower_map_key_slots(
+    builder: &mut FunctionBuilder,
+    shape: &ValueShape,
+    vals: &[ClifVal],
+    insert: bool,
+    ctx: ClifVal,
+    fault_block: Block,
+    helpers: &mut RuntimeHelperRefs<'_>,
+    out: &mut Vec<ClifVal>,
+) -> Result<usize, String> {
+    match shape {
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                cursor += lower_map_key_slots(builder, fs, &vals[cursor..], insert, ctx, fault_block, helpers, out)?;
+            }
+            Ok(cursor)
+        }
+        _ => {
+            let key = *vals.first().ok_or("missing map key slot")?;
+            out.push(lower_map_key(builder, shape, key, insert, ctx, fault_block, helpers));
+            Ok(1)
+        }
+    }
+}
+
+fn map_key_text_slot_offsets(shape: &ValueShape, base: usize, out: &mut Vec<usize>) -> usize {
+    match shape {
+        ValueShape::HeapText => {
+            out.push(base);
+            1
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                cursor += map_key_text_slot_offsets(fs, base + cursor, out);
+            }
+            cursor
+        }
+        _ => 1,
+    }
+}
+
 fn element_clone_id(builder: &mut FunctionBuilder, sequence: &ValueShape, shapes: &mut Vec<ValueShape>) -> Result<ClifVal, String> {
     let elem = sequence.sequence_element().map_err(|e| e.0)?;
     let id = if needs_deep_clone(elem) { intern_clone_shape(shapes, elem) } else { u32::MAX };
@@ -388,9 +431,33 @@ pub(super) fn lower_op(
         }
         Op::MapRemove { dest, updated, source, key } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
-            let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
+            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
             let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+            if k_layout.slots.len() > 1 {
+                let mut pk_slots = Vec::with_capacity(k_layout.slots.len());
+                lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+                for (i, pk) in pk_slots.into_iter().enumerate() {
+                    store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, (i as i32) * 8, pk);
+                }
+                let call = helpers.call_map_remove_tmp(builder, &[ctx_ptr, regs[source.0][0], m_flag]);
+                let new_h = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                regs[updated.0] = vec![new_h];
+                let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                let tag = builder.ins().ireduce(types::I8, raw_tag);
+                let mut opt_vals = Vec::with_capacity(1 + v_layout.slots.len());
+                opt_vals.push(tag);
+                for i in 0..v_layout.slots.len() {
+                    let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
+                    opt_vals.push(raw);
+                }
+                regs[dest.0] = opt_vals;
+                return Ok(());
+            }
+            let mut pk_slots = Vec::with_capacity(1);
+            lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+            let pk = pk_slots[0];
             if v_layout.slots.len() == 1 {
                 let call = helpers.call_map_remove1(builder, &[ctx_ptr, regs[source.0][0], pk, m_flag]);
                 let new_h = builder.inst_results(call)[0];
@@ -1108,8 +1175,24 @@ fn lower_single_op(
         }
         Op::MapPut { dest, source, key, value } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
-            let pk = lower_map_key(builder, k_shape, regs[key.0][0], true, ctx_ptr, fault_block, helpers);
+            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
+            if k_layout.slots.len() > 1 {
+                let mut pk_slots = Vec::with_capacity(k_layout.slots.len());
+                lower_map_key_slots(builder, k_shape, &regs[key.0], true, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+                for (i, pk) in pk_slots.into_iter().enumerate() {
+                    store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, (i as i32) * 8, pk);
+                }
+                store_slots(builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &v_layout.slots);
+                let m_flag = builder.ins().iconst(types::I8, i64::from(moved));
+                let call = helpers.call_map_put_tmp(builder, &[ctx_ptr, regs[source.0][0], m_flag]);
+                let h = if moved { regs[source.0][0] } else { builder.inst_results(call)[0] };
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                return Ok(Some((*dest, vec![h])));
+            }
+            let mut pk_slots = Vec::with_capacity(1);
+            lower_map_key_slots(builder, k_shape, &regs[key.0], true, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+            let pk = pk_slots[0];
             if moved && v_layout.slots.len() == 2 {
                 let pv0 = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
                 let pv1 = pack_slot_to_i64(builder, regs[value.0][1], v_layout.slots[1]);
@@ -1224,8 +1307,25 @@ fn lower_single_op(
         }
         Op::MapGet { dest, source, key } => {
             let (k_shape, v_shape) = func.kinds[source.0].map_parts().map_err(|e| e.0)?;
+            let k_layout = ShapeLayout::of(k_shape).ok_or("unsupported map key")?;
             let v_layout = ShapeLayout::of(v_shape).ok_or("unsupported map val")?;
-            let opt_vals = if *k_shape == ValueShape::HeapText {
+            let opt_vals = if k_layout.slots.len() > 1 {
+                let mut pk_slots = Vec::with_capacity(k_layout.slots.len());
+                lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+                for (i, pk) in pk_slots.into_iter().enumerate() {
+                    store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, (i as i32) * 8, pk);
+                }
+                let call = helpers.call_map_get_tmp(builder, &[ctx_ptr, regs[source.0][0]]);
+                let tag = builder.inst_results(call)[0];
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                let mut vals = Vec::with_capacity(1 + v_layout.slots.len());
+                vals.push(tag);
+                for i in 0..v_layout.slots.len() {
+                    let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
+                    vals.push(raw);
+                }
+                vals
+            } else if *k_shape == ValueShape::HeapText {
                 let handle = regs[source.0][0];
                 let text_key = regs[key.0][0];
                 if v_layout.slots.len() == 1 {
@@ -1247,7 +1347,9 @@ fn lower_single_op(
                     vals
                 }
             } else if v_layout.slots.len() == 1 {
-                let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
+                let mut pk_slots = Vec::with_capacity(1);
+                lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+                let pk = pk_slots[0];
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
                 let handle = regs[source.0][0];
                 let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
@@ -1313,7 +1415,9 @@ fn lower_single_op(
                 builder.seal_block(merge_blk);
                 vec![merge_tag, merge_val]
             } else if v_layout.slots.len() == 2 {
-                let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
+                let mut pk_slots = Vec::with_capacity(1);
+                lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+                let pk = pk_slots[0];
                 let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
                 let handle = regs[source.0][0];
                 let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
@@ -1386,7 +1490,9 @@ fn lower_single_op(
                 builder.seal_block(merge_blk);
                 vec![merge_tag, merge_v0, merge_v1]
             } else {
-                let pk = lower_map_key(builder, k_shape, regs[key.0][0], false, ctx_ptr, fault_block, helpers);
+                let mut pk_slots = Vec::with_capacity(1);
+                lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
+                let pk = pk_slots[0];
                 store_slot(builder, ctx_ptr, OFF_MAP_KEY_TMP, 0, pk);
                 let call = helpers.call_map_get_tmp(builder, &[ctx_ptr, regs[source.0][0]]);
                 let tag = builder.inst_results(call)[0];
@@ -1460,6 +1566,7 @@ fn lower_single_op(
             let shape = &func.kinds[source.0];
             if let ValueShape::Map(_) = shape {
                 let (key, value) = shape.map_parts().map_err(|e| e.0)?;
+                let k_slots = ShapeLayout::of(key).ok_or("unsupported map key")?.slots.len();
                 let is_text = builder.ins().iconst(types::I8, i64::from(*key == ValueShape::HeapText));
                 helpers.call_map_at(builder, &[ctx_ptr, regs[source.0][0], regs[index.0][0], is_text]);
                 check_ctx_fault(builder, ctx_ptr, fault_block);
@@ -1469,9 +1576,18 @@ fn lower_single_op(
                     let word = load_slot(builder, ctx_ptr, OFF_VEC_TMP, slot as i32 * 8);
                     entry.push(unpack_slot_from_i64(builder, word, ty));
                 }
+                if matches!(key, ValueShape::Struct { .. }) {
+                    let mut text_offsets = Vec::new();
+                    map_key_text_slot_offsets(key, 0, &mut text_offsets);
+                    for off in text_offsets {
+                        let call = helpers.call_map_key_to_text(builder, &[ctx_ptr, entry[off]]);
+                        entry[off] = builder.inst_results(call)[0];
+                        check_ctx_fault(builder, ctx_ptr, fault_block);
+                    }
+                }
                 if !index_read.elide_clone && needs_deep_clone(value) {
-                    let cloned = lower_clone_value(builder, value, &entry[1..], ctx_ptr, fault_block, helpers, clone_shapes)?;
-                    entry.truncate(1);
+                    let cloned = lower_clone_value(builder, value, &entry[k_slots..], ctx_ptr, fault_block, helpers, clone_shapes)?;
+                    entry.truncate(k_slots);
                     entry.extend(cloned);
                 }
                 return Ok(Some((*dest, entry)));

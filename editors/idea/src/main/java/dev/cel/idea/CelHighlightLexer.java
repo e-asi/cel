@@ -38,7 +38,7 @@ final class CelHighlightLexer extends LexerBase {
     private static final Set<String> TYPES = Set.of(
             "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64",
             "usize", "isize", "bool", "char", "String", "Binary", "Vec", "Map", "Option", "Result",
-            "List", "atom", "Self");
+            "List", "atom", "Self", "ActorRef", "RequestRef");
 
     private CharSequence buffer = "";
     private int bufferEnd;

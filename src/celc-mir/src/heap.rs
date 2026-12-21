@@ -100,6 +100,7 @@ pub fn identity(t: &Type, p: &Program) -> Result<String> {
                 | "MonitorRef"
                 | "ChildRef"
                 | "RemoteRef"
+                | "RequestRef"
                 | "RemoteMonitorRef"
                 | "Ref"
         ) || ["__cel_local_", "__cel_shared_", "__cel_fn_", "__cel_callable_"]

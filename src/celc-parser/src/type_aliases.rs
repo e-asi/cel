@@ -7,7 +7,7 @@ pub fn builtin_type(name: &str) -> bool {
         TUPLE_TYPE | VOID_TYPE | "Heap" | "Owned" | "Shared" | "Fn" | "Ref" |
         "i64" | "u64" | "i128" | "u128" | "f32" | "f64" | "bool" | "atom" | "char" |
         "String" | "string" | "Text" | "Option" | "Result" | "Array" | "Slice" | "Vec" |
-        "Map" | "Binary" | "Json" | "ActorRef" | "MonitorRef" | "ChildRef" | "RemoteRef" |
+        "Map" | "Binary" | "Json" | "ActorRef" | "MonitorRef" | "ChildRef" | "RemoteRef" | "RequestRef" |
         "RemoteMonitorRef" | "ActorExit" | "ActorExitSignal" | "SupervisionInfo" |
         "ChildInfo" | "NodeInfo" | "NodeMonitorRef" | "NodeDown" | "RemoteActorDown")
 }

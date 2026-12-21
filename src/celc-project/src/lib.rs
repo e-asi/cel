@@ -24,6 +24,7 @@ pub const RUNTIME_VERSION:&str=env!("CARGO_PKG_VERSION");
 pub mod bundle;
 pub mod config;
 pub mod deps;
+pub mod registry;
 mod discovery;
 mod module_info;
 pub mod code_path;
@@ -69,13 +70,13 @@ macro_rules! standard_modules {
 
 standard_modules! {
     "application", "atomic", "bag_table", "base64", "bigint", "binary", "cache_table",
-    "calendar", "cel", "code", "config", "crypto", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
+    "calendar", "cel", "code", "config", "crypto", "csv", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
     "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
     "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process_dict",
     "proplists", "queue", "rand", "re", "result", "set", "sets", "stack", "string", "supervisor", "sys",
-    "table", "tcp", "term", "test", "time", "timer", "tls", "tree", "uri_string",
-    "udp", "unicode", "utTc" => "std_ut_tc", "ws", "zip", "zlib", "zset_table",
+    "table", "tcp", "template", "term", "test", "time", "timer", "tls", "toml", "tree", "uri_string",
+    "udp", "unicode", "utTc" => "std_ut_tc", "ws", "xml", "yaml", "zip", "zlib", "zset_table",
 }
 
 pub fn standard_module_exports(module: &str) -> Vec<String> {

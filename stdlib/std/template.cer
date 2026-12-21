@@ -1,0 +1,62 @@
+//! 轻量级纯 `.cer` Mustache 风格模板引擎（支持 `{{key}}` 插值与 `{{! comment }}` 注释）。
+module template.
+export [render/2, render_strict/2].
+
+/// 渲染模板：将 `{{key}}` 替换为 `vars` 中对应值（缺键替换为空串），忽略 `{{! ... }}` 注释。
+render(tpl: String, vars: Map<String, String>): String ->
+    out: String = "",
+    rem = tpl,
+    while len(rem) > 0 {
+        case string:find(clone(rem), "{{") of
+            None ->
+                out = str:concat(out, rem),
+                return out;
+            Some(open_pos) ->
+                out = str:concat(out, str:slice(rem, 0, open_pos)),
+                after_open = str:slice(rem, open_pos + 2, len(rem)),
+                case string:find(clone(after_open), "}}") of
+                    None ->
+                        out = str:concat(out, "{{"),
+                        out = str:concat(out, after_open),
+                        return out;
+                    Some(close_pos) ->
+                        key = string:trim(str:slice(after_open, 0, close_pos)),
+                        if len(key) > 0 andalso str:slice(key, 0, 1) != "!" ->
+                            val = maps:get(key, clone(vars), ""),
+                            out = str:concat(out, val);
+                        _ -> out = out
+                        end,
+                        rem = str:slice(after_open, close_pos + 2, len(after_open))
+                end
+        end;
+    },
+    out.
+
+/// 严格模式渲染：遇到 `vars` 中未定义的 `{{key}}` 返回 `Err`。
+render_strict(tpl: String, vars: Map<String, String>): Result<String, String> ->
+    out: String = "",
+    rem = tpl,
+    while len(rem) > 0 {
+        case string:find(clone(rem), "{{") of
+            None ->
+                out = str:concat(out, rem),
+                return Ok(out);
+            Some(open_pos) ->
+                out = str:concat(out, str:slice(rem, 0, open_pos)),
+                after_open = str:slice(rem, open_pos + 2, len(rem)),
+                case string:find(clone(after_open), "}}") of
+                    None -> return Err("unterminated template tag `{{`");
+                    Some(close_pos) ->
+                        key = string:trim(str:slice(after_open, 0, close_pos)),
+                        if len(key) > 0 andalso str:slice(key, 0, 1) != "!" ->
+                            case map:get(vars, clone(key)) of
+                                Some(val) -> out = str:concat(out, val);
+                                None -> return Err("missing template key: ${key}");
+                            end;
+                        _ -> out = out
+                        end,
+                        rem = str:slice(after_open, close_pos + 2, len(after_open))
+                end
+        end;
+    },
+    Ok(out).

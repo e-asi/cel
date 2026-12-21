@@ -7,6 +7,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use crate::config::{DepSpec, GitRef, ProjectConfig};
+use crate::registry::{
+    load_package_releases, resolve_registry_deps, resolve_registry_location, ReleaseSource, Semver,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LockEntry {
+    Git {
+        url: String,
+        rev: String,
+        hash: Option<String>,
+    },
+    Registry {
+        registry: String,
+        version: String,
+        hash: String,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepsReport {
@@ -44,7 +61,9 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
         }
     };
     let existing_lock = load_lock_file(&lock_read_path)?;
-    let mut locked: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
+    let mut locked: BTreeMap<String, LockEntry> = BTreeMap::new();
+    let mut registry_roots: Vec<(String, String, String)> = Vec::new();
+    let mut registry_locations: BTreeMap<String, String> = BTreeMap::new();
     let mut fetched = 0usize;
     let mut updated = 0usize;
     let mut cached = 0usize;
@@ -57,6 +76,14 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                 .map_err(|e| format!("local dependency `{name}` not found at {}: {e}", owner_root.join(path).display()))?),
             other => other,
         };
+        if let DepSpec::Registry { req, registry } = spec {
+            validate_dep_name(&name)?;
+            let (reg_name, reg_loc) =
+                resolve_registry_location(registry.as_deref(), &cfg.registries, &cfg.root)?;
+            registry_locations.insert(reg_name.clone(), reg_loc);
+            registry_roots.push((name, req, reg_name));
+            continue;
+        }
         if let Some(prev) = resolved_specs.get(&name) {
             if prev != &spec {
                 return Err(format!(
@@ -85,7 +112,14 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                 fs::create_dir_all(&deps_dir)
                     .map_err(|e| format!("cannot create {}: {e}", deps_dir.display()))?;
                 let target = deps_dir.join(&name);
-                let pinned = if !update { existing_lock.get(&name) } else { None };
+                let pinned = if !update {
+                    match existing_lock.get(&name) {
+                        Some(LockEntry::Git { url, rev, hash }) => Some((url, rev, hash)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if let Some((locked_url, _, _)) = pinned {
                     if locked_url != &url {
                         return Err(format!(
@@ -131,9 +165,17 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
                         }
                     }
                 }
-                locked.insert(name.clone(), (url, rev, Some(content_hash)));
+                locked.insert(
+                    name.clone(),
+                    LockEntry::Git {
+                        url,
+                        rev,
+                        hash: Some(content_hash),
+                    },
+                );
                 target
             }
+            DepSpec::Registry { .. } => unreachable!("handled above"),
         };
 
         // Load transitive dependencies if the dependency has its own cel.config / ucell.config / rebar.config.
@@ -150,16 +192,126 @@ pub fn fetch_deps(cfg: &ProjectConfig, update: bool) -> Result<DepsReport, Strin
         }
     }
 
+    // Resolve and materialize all registry dependencies via the Semver backtracking solver.
+    if !registry_roots.is_empty() {
+        let mut pinned_registry: BTreeMap<String, (String, Semver)> = BTreeMap::new();
+        if !update {
+            for (pkg, entry) in &existing_lock {
+                if let LockEntry::Registry { registry, version, .. } = entry {
+                    if let Ok(sv) = Semver::parse(version) {
+                        pinned_registry.insert(pkg.clone(), (registry.clone(), sv));
+                    }
+                }
+            }
+        }
+        let solved = resolve_registry_deps(&registry_roots, &pinned_registry, |reg_name, pkg| {
+            let loc = registry_locations
+                .get(reg_name)
+                .cloned()
+                .ok_or_else(|| format!("unknown registry `{reg_name}` for `{pkg}`"))?;
+            load_package_releases(reg_name, &loc, pkg)
+        })?;
+        fs::create_dir_all(&deps_dir)
+            .map_err(|e| format!("cannot create {}: {e}", deps_dir.display()))?;
+        for (pkg, release) in solved {
+            validate_dep_name(&pkg)?;
+            if !names.contains(&pkg) {
+                names.push(pkg.clone());
+            }
+            let target = deps_dir.join(&pkg);
+            let ver_str = release.version.format();
+            let locked_entry = if !update {
+                match existing_lock.get(&pkg) {
+                    Some(LockEntry::Registry { registry, version, hash })
+                        if registry == &release.registry_name && version == &ver_str =>
+                    {
+                        Some(hash.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let needs_materialize = !target.is_dir() || update || locked_entry.is_none();
+            if needs_materialize {
+                if target.is_dir() {
+                    fs::remove_dir_all(&target)
+                        .map_err(|e| format!("cannot refresh {}: {e}", target.display()))?;
+                }
+                match &release.source {
+                    ReleaseSource::Path(src_dir) => {
+                        if !src_dir.is_dir() {
+                            return Err(format!(
+                                "registry package `{pkg}@{ver_str}` source directory not found: {}",
+                                src_dir.display()
+                            ));
+                        }
+                        copy_dir_recursive(src_dir, &target)?;
+                    }
+                    ReleaseSource::Git { url, rev } => {
+                        clone_git(url, &target, &GitRef::Rev(rev.clone()))?;
+                    }
+                }
+                if update {
+                    updated += 1;
+                } else {
+                    fetched += 1;
+                }
+            } else {
+                cached += 1;
+            }
+
+            let content_hash = compute_dir_sha256(&target)?;
+            if let Some(expected_idx_hash) = &release.sha256 {
+                if expected_idx_hash != &content_hash {
+                    return Err(format!(
+                        "registry package `{pkg}@{ver_str}` checksum mismatch against index: expected `{expected_idx_hash}`, got `{content_hash}`"
+                    ));
+                }
+            }
+            if let Some(expected_lock_hash) = &locked_entry {
+                if expected_lock_hash != &content_hash {
+                    return Err(format!(
+                        "registry package `{pkg}@{ver_str}` content hash mismatch against cel.lock: expected `{expected_lock_hash}`, got `{content_hash}`; run with --update to refresh cel.lock"
+                    ));
+                }
+            }
+            locked.insert(
+                pkg,
+                LockEntry::Registry {
+                    registry: release.registry_name,
+                    version: ver_str,
+                    hash: content_hash,
+                },
+            );
+        }
+    }
+
     let lock_file = if !locked.is_empty() {
         let path = cfg.root.join("cel.lock");
         let mut content = String::from("%% Auto-generated by cel get-deps\n{cel_lock, 1, [\n");
-        for (idx, (name, (url, rev, hash))) in locked.iter().enumerate() {
+        for (idx, (name, entry)) in locked.iter().enumerate() {
             let comma = if idx + 1 < locked.len() { "," } else { "" };
-            let url_esc = url.replace('\\', "\\\\").replace('"', "\\\"");
-            if let Some(digest) = hash {
-                content.push_str(&format!("  {{{name}, {{git, \"{url_esc}\", \"{rev}\", \"{digest}\"}}}}{comma}\n"));
-            } else {
-                content.push_str(&format!("  {{{name}, {{git, \"{url_esc}\", \"{rev}\"}}}}{comma}\n"));
+            match entry {
+                LockEntry::Git { url, rev, hash } => {
+                    let url_esc = url.replace('\\', "\\\\").replace('"', "\\\"");
+                    if let Some(digest) = hash {
+                        content.push_str(&format!(
+                            "  {{{name}, {{git, \"{url_esc}\", \"{rev}\", \"{digest}\"}}}}{comma}\n"
+                        ));
+                    } else {
+                        content.push_str(&format!(
+                            "  {{{name}, {{git, \"{url_esc}\", \"{rev}\"}}}}{comma}\n"
+                        ));
+                    }
+                }
+                LockEntry::Registry { registry, version, hash } => {
+                    let reg_esc = registry.replace('\\', "\\\\").replace('"', "\\\"");
+                    content.push_str(&format!(
+                        "  {{{name}, {{registry, \"{reg_esc}\", \"{version}\", \"{hash}\"}}}}{comma}\n"
+                    ));
+                }
             }
         }
         content.push_str("]}.\n");
@@ -369,7 +521,28 @@ fn parse_quoted_str(input: &str) -> Result<(String, &str), String> {
     Err("unterminated string in cel.lock".into())
 }
 
-type LockEntry = (String, String, Option<String>);
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" || name_str == "_build" || name_str == "target" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let ft = entry.file_type().map_err(|e| format!("file_type error: {e}"))?;
+        if ft.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|e| {
+                format!("cannot copy {} -> {}: {e}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
 
 fn load_lock_file(path: &Path) -> Result<BTreeMap<String, LockEntry>, String> {
     let mut out = BTreeMap::new();
@@ -411,37 +584,60 @@ fn load_lock_file(path: &Path) -> Result<BTreeMap<String, LockEntry>, String> {
         };
         let name = name_part.trim();
         validate_dep_name(name)?;
-        let Some(git_inner) = rest
-            .trim()
+        let spec_str = rest.trim();
+        let parsed_entry = if let Some(git_inner) = spec_str
             .strip_prefix("{git,")
             .and_then(|s| s.strip_suffix('}'))
-        else {
-            return Err(format!("malformed git spec in cel.lock at line {}", line_no + 1));
-        };
-        let (url, after_url) = parse_quoted_str(git_inner)?;
-        let Some(after_comma) = after_url.trim_start().strip_prefix(',') else {
-            return Err(format!("missing rev comma in cel.lock at line {}", line_no + 1));
-        };
-        let (rev, trailing) = parse_quoted_str(after_comma)?;
-        let content_hash = if trailing.trim().is_empty() {
-            None
-        } else {
-            let Some(after_hash_comma) = trailing.trim_start().strip_prefix(',') else {
-                return Err(format!("unexpected trailing tokens in cel.lock at line {}", line_no + 1));
+        {
+            let (url, after_url) = parse_quoted_str(git_inner)?;
+            let Some(after_comma) = after_url.trim_start().strip_prefix(',') else {
+                return Err(format!("missing rev comma in cel.lock at line {}", line_no + 1));
             };
-            let (digest, rest2) = parse_quoted_str(after_hash_comma)?;
+            let (rev, trailing) = parse_quoted_str(after_comma)?;
+            let content_hash = if trailing.trim().is_empty() {
+                None
+            } else {
+                let Some(after_hash_comma) = trailing.trim_start().strip_prefix(',') else {
+                    return Err(format!("unexpected trailing tokens in cel.lock at line {}", line_no + 1));
+                };
+                let (digest, rest2) = parse_quoted_str(after_hash_comma)?;
+                if !rest2.trim().is_empty() {
+                    return Err(format!("unexpected trailing tokens in cel.lock at line {}", line_no + 1));
+                }
+                if !is_valid_content_hash(&digest) {
+                    return Err(format!("invalid locked content hash `{digest}` at line {}", line_no + 1));
+                }
+                Some(digest)
+            };
+            if !is_valid_git_sha(&rev) {
+                return Err(format!("invalid locked git revision `{rev}` at line {}", line_no + 1));
+            }
+            LockEntry::Git { url, rev, hash: content_hash }
+        } else if let Some(reg_inner) = spec_str
+            .strip_prefix("{registry,")
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            let (registry, after_reg) = parse_quoted_str(reg_inner)?;
+            let Some(after_c1) = after_reg.trim_start().strip_prefix(',') else {
+                return Err(format!("missing version comma in cel.lock at line {}", line_no + 1));
+            };
+            let (version, after_ver) = parse_quoted_str(after_c1)?;
+            let Some(after_c2) = after_ver.trim_start().strip_prefix(',') else {
+                return Err(format!("missing hash comma in cel.lock at line {}", line_no + 1));
+            };
+            let (digest, rest2) = parse_quoted_str(after_c2)?;
             if !rest2.trim().is_empty() {
                 return Err(format!("unexpected trailing tokens in cel.lock at line {}", line_no + 1));
             }
             if !is_valid_content_hash(&digest) {
                 return Err(format!("invalid locked content hash `{digest}` at line {}", line_no + 1));
             }
-            Some(digest)
+            let _ = Semver::parse(&version)?;
+            LockEntry::Registry { registry, version, hash: digest }
+        } else {
+            return Err(format!("malformed spec in cel.lock at line {}", line_no + 1));
         };
-        if !is_valid_git_sha(&rev) {
-            return Err(format!("invalid locked git revision `{rev}` at line {}", line_no + 1));
-        }
-        if out.insert(name.to_owned(), (url, rev, content_hash)).is_some() {
+        if out.insert(name.to_owned(), parsed_entry).is_some() {
             return Err(format!("duplicate dependency `{name}` in cel.lock"));
         }
     }
@@ -621,8 +817,13 @@ mod lock_security_tests {
         )
         .unwrap();
         let parsed = load_lock_file(&good).expect("valid lock should parse");
-        assert_eq!(parsed.get("demo").unwrap().0, "https://example.com/a\"b.git");
-        assert_eq!(parsed.get("demo").unwrap().1, sha);
+        match parsed.get("demo").unwrap() {
+            LockEntry::Git { url, rev, .. } => {
+                assert_eq!(url, "https://example.com/a\"b.git");
+                assert_eq!(rev, sha);
+            }
+            other => panic!("expected git lock entry, got {other:?}"),
+        }
 
         let bad_sha = dir.join("bad_sha.lock");
         fs::write(
@@ -654,7 +855,10 @@ mod lock_security_tests {
         );
         atomic_write_lock(&lock, body.as_bytes()).unwrap();
         let parsed = load_lock_file(&lock).unwrap();
-        assert_eq!(parsed.get("dep").unwrap().1, sha);
+        match parsed.get("dep").unwrap() {
+            LockEntry::Git { rev, .. } => assert_eq!(rev, sha),
+            other => panic!("expected git lock entry, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -682,11 +886,97 @@ mod lock_security_tests {
         let body = format!("{{cel_lock, 1, [\n  {{demo, {{git, \"https://example.com/demo.git\", \"{sha}\", \"{h1}\"}}}}\n]}}.\n");
         atomic_write_lock(&lock_path, body.as_bytes()).unwrap();
         let parsed = load_lock_file(&lock_path).unwrap();
-        assert_eq!(parsed.get("demo").unwrap().2.as_deref(), Some(h1.as_str()));
+        match parsed.get("demo").unwrap() {
+            LockEntry::Git { hash, .. } => assert_eq!(hash.as_deref(), Some(h1.as_str())),
+            other => panic!("expected git lock entry, got {other:?}"),
+        }
 
         fs::write(dir.join("src/a.cer"), "module a. f(): i64 -> 2.\n").unwrap();
         let h2 = compute_dir_sha256(&dir).unwrap();
         assert_ne!(h1, h2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_fetch_resolves_semver_transitive_deps_verifies_sha256_and_locks() {
+        let base = std::env::temp_dir().join(format!("cel-registry-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let reg_dir = base.join("corp-registry");
+        let app_dir = base.join("my_app");
+
+        // Publish `core@1.2.0` and `http_kit@1.0.0` (depends on `core ^1.0`)
+        let core_src = reg_dir.join("blobs/core-1.2.0");
+        fs::create_dir_all(core_src.join("src")).unwrap();
+        fs::write(core_src.join("cel.config"), "{app, core}.\n{vsn, \"1.2.0\"}.\n").unwrap();
+        fs::write(core_src.join("src/core_mod.cer"), "module core_mod.\nexport_all.\nval(): i64 -> 42.\n").unwrap();
+        let core_hash = compute_dir_sha256(&core_src).unwrap();
+
+        let http_src = reg_dir.join("blobs/http_kit-1.0.0");
+        fs::create_dir_all(http_src.join("src")).unwrap();
+        fs::write(http_src.join("cel.config"), "{app, http_kit}.\n{vsn, \"1.0.0\"}.\n").unwrap();
+        fs::write(http_src.join("src/http_kit.cer"), "module http_kit.\nexport_all.\nport(): i64 -> 8080.\n").unwrap();
+        let http_hash = compute_dir_sha256(&http_src).unwrap();
+
+        let index_json = format!(
+            r#"{{
+              "packages": {{
+                "core": [
+                  {{ "version": "1.2.0", "source": {{ "path": "blobs/core-1.2.0" }}, "sha256": "{core_hash}" }}
+                ],
+                "http_kit": [
+                  {{ "version": "1.0.0", "source": {{ "path": "blobs/http_kit-1.0.0" }}, "sha256": "{http_hash}", "deps": {{ "core": "^1.0" }} }}
+                ]
+              }}
+            }}"#
+        );
+        fs::write(reg_dir.join("index.json"), index_json).unwrap();
+
+        // Create consumer project declaring private registry `corp`
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+        let reg_esc = reg_dir.to_string_lossy().replace('\\', "/");
+        fs::write(
+            app_dir.join("cel.config"),
+            format!(
+                "{{app, my_app}}.\n{{registries, [{{corp, \"{reg_esc}\"}}]}}.\n{{deps, [{{http_kit, {{registry, \"^1.0\", corp}}}}]}}.\n"
+            ),
+        )
+        .unwrap();
+        fs::write(app_dir.join("src/main.cer"), "main(): i64 -> 0.\n").unwrap();
+
+        let cfg = ProjectConfig::load(&app_dir).unwrap();
+        let report = fetch_deps(&cfg, false).unwrap();
+        assert_eq!(report.fetched, 2);
+        assert!(report.lock_file.as_ref().unwrap().is_file());
+
+        // Lockfile contains both direct and transitive registry packages with SHA-256
+        let lock = load_lock_file(report.lock_file.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            lock.get("core"),
+            Some(&LockEntry::Registry {
+                registry: "corp".into(),
+                version: "1.2.0".into(),
+                hash: core_hash.clone(),
+            })
+        );
+        assert_eq!(
+            lock.get("http_kit"),
+            Some(&LockEntry::Registry {
+                registry: "corp".into(),
+                version: "1.0.0".into(),
+                hash: http_hash.clone(),
+            })
+        );
+
+        // Second fetch uses cache and verifies lock hash
+        let report2 = fetch_deps(&cfg, false).unwrap();
+        assert_eq!(report2.cached, 2);
+        assert_eq!(report2.fetched, 0);
+
+        // Tampering with materialized dependency must fail checksum verification
+        fs::write(app_dir.join("_build/deps/core/src/core_mod.cer"), "module core_mod.\nexport_all.\nval(): i64 -> 999.\n").unwrap();
+        let err = fetch_deps(&cfg, false).unwrap_err();
+        assert!(err.contains("checksum mismatch") || err.contains("content hash mismatch"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

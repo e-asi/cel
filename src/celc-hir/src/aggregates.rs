@@ -65,8 +65,14 @@ fn tuple_layout(children:impl IntoIterator<Item=InlineLayout>)->Result<InlineLay
  }
  bounded(InlineLayout{size:align_up(size,align)?,align,depth:depth+1})
 }
-fn map_key(ty:&Type)->bool{
- ty.arguments.is_empty()&&matches!(ty.name.as_str(),"i64"|"u64"|"bool"|"atom"|"String"|"string"|"Text")
+fn map_key_with_types(types:&AggregateTypes,ty:&Type,depth:usize)->bool{
+ if depth>value_limits::max_type_depth().unwrap_or(value_limits::DEFAULT_MAX_TYPE_DEPTH){return false;}
+ match (ty.name.as_str(),ty.arguments.as_slice()){
+  ("i64"|"u64"|"bool"|"atom"|"String"|"string"|"Text",[])=>true,
+  (celc_parser::TUPLE_TYPE,args)=>!args.is_empty()&&args.iter().all(|a|map_key_with_types(types,a,depth+1)),
+  (name,[])=>types.struct_fields(name).is_some_and(|fields|!fields.is_empty()&&fields.iter().all(|f|map_key_with_types(types,&f.ty,depth+1))),
+  _=>false,
+ }
 }
 fn map_layout(key:InlineLayout,value:InlineLayout)->Result<InlineLayout,Diagnostic>{
  let align=key.align.max(value.align);
@@ -185,7 +191,7 @@ impl AggregateTypes{
    ("String"|"string"|"Text"|"Binary",[])=>scalar(8,8,false),
    ("Owned",[_])=>scalar(8,8,false),
    ("Map",[key,value])=>{
-    if !map_key(key){return Err(err("MapKeyType","Map keys must be i64, u64, bool, atom or String"));}
+    if !map_key_with_types(self,key,0){return Err(err("MapKeyType","Map keys must be i64, u64, bool, atom, String, or a pure-value tuple/struct of them"));}
     let key=self.layout_type(key,invalid,visiting,cache)?.layout;
     let value=self.layout_type(value,invalid,visiting,cache)?.layout;
     Ok(TypeInfo{layout:map_layout(key,value)?,copy:false})
@@ -297,7 +303,7 @@ impl AggregateTypes{
      .collect::<Option<Vec<_>>>()?).ok(),
     ("String"|"string"|"Text"|"Binary"|"atom",[])=>Some(InlineLayout{size:8,align:8,depth:0}),
     ("Map",[key,value])=>{
-     if !map_key(key){return None;}
+     if !map_key_with_types(types,key,0){return None;}
      map_layout(inner(types,key,depth+1)?,inner(types,value,depth+1)?).ok()
     }
     ("Vec",[element])|("Slice",[element])=>{

@@ -1653,20 +1653,23 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
         };
         let mut host_text_key_done = false;
         let cost = if let Some((k_shape, v_shape, k_val, v_val)) = host_pair {
-            let ks = if k_shape == celc_mir::sum_layout::ValueShape::HeapText {
+            let mut ks = Vec::with_capacity(4);
+            if k_shape == celc_mir::sum_layout::ValueShape::HeapText {
                 let celc_mir::sum_layout::Value::Text(s) = k_val else { return None; };
                 if !check_mem(ctx, s.capacity()) { return None; }
                 let id = ctx.texts.len() as u64;
                 ctx.texts.push(s);
                 host_text_key_done = true;
-                id
+                ks.push(id);
             } else {
-                super::encode_pure_scalar(&k_shape, &k_val)?
-            };
+                super::encode_map_key(ctx, &k_shape, &k_val, &mut ks)?;
+            }
             let mut vs = Vec::with_capacity(4);
             super::encode_entry_value(ctx, &v_shape, &v_val, &mut vs)?;
-            ctx.vec_tmp[0] = ks;
-            ctx.vec_tmp.get_mut(1..=vs.len())?.copy_from_slice(&vs);
+            let total = ks.len().checked_add(vs.len())?;
+            let dst = ctx.vec_tmp.get_mut(..total)?;
+            dst[..ks.len()].copy_from_slice(&ks);
+            dst[ks.len()..].copy_from_slice(&vs);
             match ctx.maps.get(handle_idx)? {
                 JitMap::Host { entries, .. } => entries.len().checked_ilog2().map_or(1, |l| l as usize + 1),
                 _ => 1usize,
@@ -1686,9 +1689,10 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
                 }
                 JitMap::Multi { entries, .. } => {
                     let ((key, value), cost) = entries.at(index)?;
-                    let [key] = *key else { return None };
-                    ctx.vec_tmp[0] = key;
-                    ctx.vec_tmp.get_mut(1..=value.len())?.copy_from_slice(value);
+                    let total = key.len().checked_add(value.len())?;
+                    let dst = ctx.vec_tmp.get_mut(..total)?;
+                    dst[..key.len()].copy_from_slice(key);
+                    dst[key.len()..].copy_from_slice(value);
                     cost
                 }
             }
@@ -1806,6 +1810,31 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
 }
 
 pub(super) const KEY_CACHE_SIZE: usize = 8;
+
+pub(super) extern "C" fn jit_map_key_to_text(ctx: *mut JitContext, id: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(idx) = usize::try_from(id).ok() else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    match ctx.map_strings.get_index(idx) {
+        Some(MapString::Const(_, const_handle)) => *const_handle,
+        Some(MapString::Owned(s)) => {
+            let len = s.len();
+            let text = s.to_string();
+            if !check_mem(ctx, len) {
+                return 0;
+            }
+            let handle = ctx.texts.len() as u64;
+            ctx.texts.push(text);
+            handle
+        }
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            0
+        }
+    }
+}
 
 pub(super) extern "C" fn jit_map_string_key(ctx: *mut JitContext, text: u64, insert: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };

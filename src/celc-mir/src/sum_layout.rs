@@ -813,13 +813,26 @@ pub fn max_container_items()->usize{
 }
 static BINARY_ELEMENT:ValueShape=ValueShape::U64;
 #[derive(PartialEq,Eq,Hash)]
-pub(crate) enum MapKey<'a>{I64(i64),U64(u64),Bool(bool),Atom(AtomId),Text(&'a str)}
+pub(crate) enum MapKey<'a>{I64(i64),U64(u64),Bool(bool),Atom(AtomId),Text(&'a str),Record(Vec<MapKey<'a>>)}
 pub(crate) fn map_key(value:&Value)->Result<MapKey<'_>>{
  match value{
   Value::I64(n)=>Ok(MapKey::I64(*n)),Value::U64(n)=>Ok(MapKey::U64(*n)),
   Value::Bool(v)=>Ok(MapKey::Bool(*v)),Value::Text(text)=>Ok(MapKey::Text(text)),
   Value::Atom(id)=>Ok(MapKey::Atom(*id)),
-  _=>bad("Map key must be i64, u64, bool, atom or String"),
+  Value::Record(fields) if !fields.is_empty()=>{
+   let mut out=Vec::with_capacity(fields.len());
+   for f in fields{out.push(map_key(f)?);}
+   Ok(MapKey::Record(out))
+  }
+  _=>bad("Map key must be i64, u64, bool, atom, String, or a pure-value tuple/struct of them"),
+ }
+}
+fn is_valid_map_key_shape(shape:&ValueShape,depth:usize)->bool{
+ if depth>max_type_depth(){return false;}
+ match shape{
+  ValueShape::I64|ValueShape::U64|ValueShape::Bool|ValueShape::Atom|ValueShape::HeapText=>true,
+  ValueShape::Struct{fields,..}=>!fields.is_empty()&&fields.iter().all(|(_,f)|is_valid_map_key_shape(f,depth+1)),
+  _=>false,
  }
 }
 fn round_up(value:usize,align:usize)->Result<usize>{
@@ -1284,8 +1297,8 @@ impl ValueShape{
   if name!="__cel_map_entry"||key_name!="key"||value_name!="value"{
    return bad("Map entry has a different nominal identity or field directory");
   }
-  if !matches!(key,Self::I64|Self::U64|Self::Bool|Self::Atom|Self::HeapText){
-   return bad("Map key must be i64, u64, bool, atom or String");
+  if !is_valid_map_key_shape(key,0){
+   return bad("Map key must be i64, u64, bool, atom, String, or a pure-value tuple/struct of them");
   }
   Ok((key,value))
  }

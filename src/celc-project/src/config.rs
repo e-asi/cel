@@ -16,6 +16,7 @@ pub enum GitRef {
 pub enum DepSpec {
     Path(PathBuf),
     Git { url: String, git_ref: GitRef },
+    Registry { req: String, registry: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct ProjectConfig {
     pub out_dir: PathBuf,
     pub dist_dir: PathBuf,
     pub deps: Vec<(String, DepSpec)>,
+    pub registries: BTreeMap<String, String>,
     pub escript_name: Option<String>,
     pub nifs: Vec<(String, PathBuf)>,
     pub config_source: Option<PathBuf>,
@@ -55,6 +57,7 @@ impl ProjectConfig {
             out_dir: PathBuf::from("cbin"),
             dist_dir: PathBuf::from("dist"),
             deps: Vec::new(),
+            registries: BTreeMap::new(),
             escript_name: None,
             nifs: Vec::new(),
             config_source: None,
@@ -127,7 +130,7 @@ impl ProjectConfig {
             for (name, spec) in &project.deps {
                 let dir = match spec {
                     DepSpec::Path(path) => project.root.join(path),
-                    DepSpec::Git { .. } => {
+                    DepSpec::Git { .. } | DepSpec::Registry { .. } => {
                         super::deps::validate_dep_name(name)?;
                         self.deps_dir().join(name)
                     }
@@ -442,11 +445,36 @@ fn parse_rebar_config(text: &str, cfg: &mut ProjectConfig) -> Result<(), String>
                                                         }));
                                                     }
                                                 }
+                                                Some("registry" | "vsn") => {
+                                                    if let Some(req) = term_as_str(&spec[1]) {
+                                                        let registry = spec
+                                                            .get(2)
+                                                            .and_then(term_as_str)
+                                                            .map(|s| s.to_owned());
+                                                        cfg.deps.push((name.to_owned(), DepSpec::Registry {
+                                                            req: req.to_owned(),
+                                                            registry,
+                                                        }));
+                                                    }
+                                                }
                                                 _ => {}
                                             }
                                         }
                                         _ => {}
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "registries" => {
+                if let Term::List(items) = &elems[1] {
+                    for item in items {
+                        if let Term::Tuple(pair) = item {
+                            if pair.len() == 2 {
+                                if let (Some(name), Some(loc)) = (term_as_str(&pair[0]), term_as_str(&pair[1])) {
+                                    cfg.registries.insert(name.to_owned(), loc.to_owned());
                                 }
                             }
                         }

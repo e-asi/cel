@@ -1,0 +1,38 @@
+// End-to-end tests for typed async request handles `RequestRef<T>`.
+
+actor MathWorker {
+    Add(a: i64, b: i64): i64 -> a + b.
+    Greet(name: String): String -> "hi ${name}".
+}
+
+struct PendingAdd {
+    req: RequestRef<i64>,
+}
+
+await_add(r: RequestRef<i64>, timeout_ms: u64): Result<Option<i64>, String> ->
+    receive(r, MathWorker::Add, timeout_ms).
+
+await_greet(r: RequestRef<String>, timeout_ms: u64): Result<Option<String>, String> ->
+    receive(r, MathWorker::Greet, timeout_ms).
+
+cancel_any<T>(r: RequestRef<T>): bool ->
+    cancel_request(r).
+
+test_request_ref_typed_pass_and_struct_field(): Result<bool, String> ->
+    w = spawn(MathWorker),
+    r1: RequestRef<i64> = request(w, MathWorker::Add(20, 22)),
+    v1 = await_add(r1, 2000)?,
+    assert((v1 ?? -1) == 42),
+
+    r2: RequestRef<String> = try_request(w, MathWorker::Greet("cel"))?,
+    v2 = await_greet(r2, 2000)?,
+    assert((v2 ?? "") == "hi cel"),
+
+    pending = PendingAdd { req: request(w, MathWorker::Add(3, 4)) },
+    v3 = await_add(pending.req, 2000)?,
+    assert((v3 ?? -1) == 7),
+
+    r4: RequestRef<i64> = request(w, MathWorker::Add(1, 2)),
+    _ = cancel_any(r4),
+    stop(w, MathWorker),
+    Ok(true).

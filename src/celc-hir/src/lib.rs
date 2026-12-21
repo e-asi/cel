@@ -225,7 +225,7 @@ fn validate_type(ty:&Type,types:&AggregateTypes,errors:&mut Vec<Diagnostic>){
   }
  }
  if matches!(resolved,Ty::Map(_,_)|Ty::Binary)&&types.value_layout(ty).is_none(){
-  errors.push(err("MapBinaryLayout","Map requires primitive/String keys and nonzero aligned entries within the layout budget; Binary has no type arguments"));
+  errors.push(err("MapBinaryLayout","Map requires primitive, String, or pure-value tuple/struct keys and nonzero aligned entries within the layout budget; Binary has no type arguments"));
  }
  if matches!(ty.name.as_str(),"Option"|"Result")&&types.value_layout(ty)
     .is_none(){
@@ -380,7 +380,7 @@ impl Context<'_>{
  }
  fn sequence_type(&mut self,ty:&Ty){
   if matches!(ty,Ty::Map(_,_)|Ty::Binary)&&self.types.value_layout(&ty.to_ast()).is_none(){
-   self.diagnostics.push(err("MapBinaryLayout","Map requires primitive/String keys and nonzero aligned entries within the layout budget"));
+   self.diagnostics.push(err("MapBinaryLayout","Map requires primitive, String, or pure-value tuple/struct keys and nonzero aligned entries within the layout budget"));
   }
   if let Ty::Vec(element)=ty{
    if self.types.value_layout(&element.to_ast()).is_none_or(|layout|layout.size==0){

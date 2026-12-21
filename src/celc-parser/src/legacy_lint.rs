@@ -12,6 +12,38 @@ pub struct LegacyWarning {
     pub message: String,
 }
 
+/// Returns the canonical stdlib module name for a deprecated alias module,
+/// matching `docs/api/erlang-stdlib-alignment.md`.
+pub fn deprecated_module_alias(module: &str) -> Option<&'static str> {
+    match module {
+        "set" => Some("sets"),
+        "table" => Some("ets"),
+        _ => None,
+    }
+}
+
+/// Returns a safe 1-to-1 `(canonical_module, canonical_member)` replacement
+/// for alias calls that have identical arity and argument order.
+pub fn safe_alias_call_replacement(module: &str, member: &str) -> Option<(&'static str, &'static str)> {
+    match (module, member) {
+        ("set", "new") => Some(("sets", "new")),
+        ("set", "size") => Some(("sets", "size")),
+        ("set", "Set") => Some(("sets", "Set")),
+        _ => None,
+    }
+}
+
+/// Returns a 2-argument swapped-order `(canonical_module, canonical_member)` replacement
+/// where `alias:f(a, b)` maps safely to `canonical:g(b, a)`.
+pub fn swapped_alias_call_replacement(module: &str, member: &str) -> Option<(&'static str, &'static str)> {
+    match (module, member) {
+        ("set", "contains") => Some(("sets", "is_element")),
+        ("set", "insert") => Some(("sets", "add_element")),
+        ("set", "remove") => Some(("sets", "del_element")),
+        _ => None,
+    }
+}
+
 /// Scan `source` for deprecated / legacy syntax patterns and return structured warnings.
 pub fn lint_legacy_syntax(source: &str) -> Vec<LegacyWarning> {
     let Ok(tokens) = tokenize(source) else {
@@ -109,6 +141,59 @@ pub fn lint_legacy_syntax(source: &str) -> Vec<LegacyWarning> {
             }
         }
 
+        // 4. Deprecated stdlib module aliases (`set:*` -> `sets`, `table:*` -> `ets`)
+        if matches!(tok.kind, Kind::Ident(_)) {
+            if let Some(canonical) = deprecated_module_alias(raw) {
+                let prev_is_module_kw = i > 0 && &source[tokens[i - 1].span.clone()] == "module";
+                let prev_is_import_kw = i > 0 && &source[tokens[i - 1].span.clone()] == "import";
+                let next_sep = tokens
+                    .get(i + 1)
+                    .filter(|n| n.kind != Kind::Eof && n.span.start == tok.span.end)
+                    .map(|n| &source[n.span.clone()]);
+                if prev_is_import_kw && !prev_is_module_kw {
+                    let fix_hint = if raw == "set" {
+                        " (auto-fixable with `cel fix`)"
+                    } else {
+                        ""
+                    };
+                    warnings.push(LegacyWarning {
+                        code: "W_DEPRECATED_MODULE_ALIAS",
+                        span: tok.span.clone(),
+                        message: format!(
+                            "module `{raw}` is a compatibility alias; prefer canonical `{canonical}`{fix_hint} (see docs/api/erlang-stdlib-alignment.md)"
+                        ),
+                    });
+                    i += 1;
+                    continue;
+                }
+                if !prev_is_module_kw && matches!(next_sep, Some(":" | "::")) {
+                    if let Some(member_tok) = tokens
+                        .get(i + 2)
+                        .filter(|m| matches!(m.kind, Kind::Ident(_)) && m.span.start == tokens[i + 1].span.end)
+                    {
+                        let member = &source[member_tok.span.clone()];
+                        let fix_hint = if safe_alias_call_replacement(raw, member).is_some()
+                            || swapped_alias_call_replacement(raw, member).is_some()
+                        {
+                            " (auto-fixable with `cel fix`)"
+                        } else {
+                            ""
+                        };
+                        warnings.push(LegacyWarning {
+                            code: "W_DEPRECATED_MODULE_ALIAS",
+                            span: tok.span.start..member_tok.span.end,
+                            message: format!(
+                                "deprecated module alias `{raw}{}{member}`; prefer canonical module `{canonical}`{fix_hint}",
+                                next_sep.unwrap()
+                            ),
+                        });
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+
         i += 1;
     }
     warnings
@@ -129,5 +214,13 @@ mod tests {
         let warns2 = lint_legacy_syntax(erl_src);
         assert_eq!(warns2.len(), 2);
         assert!(warns2.iter().all(|w| w.code == "W_LEGACY_BOOL_OP"));
+
+        let alias_src = "module app.\nimport set.\nf(): u64 -> s = set:new(), set:size(s).\n";
+        let warns3 = lint_legacy_syntax(alias_src);
+        let alias_codes: Vec<&str> = warns3.iter().map(|w| w.code).collect();
+        assert_eq!(
+            alias_codes,
+            vec!["W_DEPRECATED_MODULE_ALIAS", "W_DEPRECATED_MODULE_ALIAS", "W_DEPRECATED_MODULE_ALIAS"]
+        );
     }
 }

@@ -17,11 +17,13 @@ use celc_parser::{Item, MacroDefinitions, Type, TUPLE_TYPE};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::ensure_deps;
 
-const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--no-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
+const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--failed-only] [--coverage] [--allow-io] [--no-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
 
 struct TestArgs {
     target: PathBuf,
     filter: Option<String>,
+    failed_only: bool,
+    coverage: bool,
     json: bool,
     allow_io: bool,
     explicit_io: bool,
@@ -79,6 +81,8 @@ pub fn run(args: &[String]) -> i32 {
 fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut target: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
+    let mut failed_only = false;
+    let mut coverage = false;
     let mut json = false;
     let mut allow_io = true;
     let mut explicit_io = false;
@@ -91,6 +95,14 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
         match args[i].as_str() {
             "--json" => {
                 json = true;
+                i += 1;
+            }
+            "--failed-only" => {
+                failed_only = true;
+                i += 1;
+            }
+            "--coverage" => {
+                coverage = true;
                 i += 1;
             }
             "--allow-io" => {
@@ -177,6 +189,8 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     Ok(ParsedCli::Run(TestArgs {
         target: target.unwrap_or_else(|| PathBuf::from(".")),
         filter,
+        failed_only,
+        coverage,
         json,
         allow_io,
         explicit_io,
@@ -185,6 +199,27 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
         memory_bytes,
         mailbox_capacity,
     }))
+}
+
+fn failed_cache_path() -> PathBuf {
+    std::env::temp_dir().join("cel_test_failed.cache")
+}
+
+fn load_failed_cache() -> std::collections::HashSet<String> {
+    fs::read_to_string(failed_cache_path())
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn save_failed_cache(failed_names: &[String], full_run: bool) {
+    let path = failed_cache_path();
+    if failed_names.is_empty() {
+        if full_run {
+            let _ = fs::remove_file(path);
+        }
+    } else {
+        let _ = fs::write(path, failed_names.join("\n") + "\n");
+    }
 }
 
 /// Parses leading `//! test-args: ...` and `//! test-env: KEY=VAL` directives
@@ -463,15 +498,20 @@ fn run_suite(args: TestArgs) -> i32 {
         .unwrap_or_default();
 
     let base_options = Options::default();
+    let failed_filter: Option<std::collections::HashSet<String>> = if args.failed_only {
+        Some(load_failed_cache())
+    } else {
+        None
+    };
 
     // Run independent test files in parallel while preserving deterministic output order.
-    let per_file: Vec<(Vec<CaseResult>, usize)> = std::thread::scope(|scope| {
+    let per_file: Vec<(Vec<CaseResult>, usize, usize)> = std::thread::scope(|scope| {
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
         let chunk_size = files.len().div_ceil(workers).max(1);
         let handles: Vec<_> = files.chunks(chunk_size).map(|chunk| {
             scope.spawn(|| chunk.iter().map(|file| run_test_file(
                 file, project_modules.as_ref(), &project_macros, args.filter.as_deref(),
-                &base_options, &args,
+                failed_filter.as_ref(), &base_options, &args,
             )).collect::<Vec<_>>())
         }).collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -479,18 +519,22 @@ fn run_suite(args: TestArgs) -> i32 {
 
     let mut results: Vec<CaseResult> = Vec::new();
     let mut filtered_out: usize = 0;
-    for (file_results, file_filtered) in per_file {
+    let mut total_functions: usize = 0;
+    for (file_results, file_filtered, file_fns) in per_file {
         results.extend(file_results);
         filtered_out += file_filtered;
+        total_functions += file_fns;
     }
 
     let passed = results.iter().filter(|r| r.ok).count();
     let failed = results.len() - passed;
+    let failed_names: Vec<String> = results.iter().filter(|r| !r.ok).map(|r| r.name.clone()).collect();
+    save_failed_cache(&failed_names, args.filter.is_none() && !args.failed_only);
     let total_ms = started.elapsed().as_millis() as u64;
 
     if args.json {
         print!(
-            "{{\"ok\":{},\"command\":\"test\",\"files\":{},\"passed\":{},\"failed\":{},\"filtered\":{},\"durationMs\":{},\"tests\":[",
+            "{{\"ok\":{},\"command\":\"test\",\"files\":{},\"passed\":{},\"failed\":{},\"filtered\":{},\"durationMs\":{}",
             if failed == 0 { "true" } else { "false" },
             files.len(),
             passed,
@@ -498,6 +542,19 @@ fn run_suite(args: TestArgs) -> i32 {
             filtered_out,
             total_ms
         );
+        if args.coverage {
+            let executed = results.len();
+            let pct = if executed == 0 { 100.0 } else { (passed as f64 * 100.0) / (executed as f64) };
+            print!(
+                ",\"coverage\":{{\"files\":{},\"functionsTotal\":{},\"testsExecuted\":{},\"testsPassed\":{},\"passRatePct\":{:.1}}}",
+                files.len(),
+                total_functions,
+                executed,
+                passed,
+                pct
+            );
+        }
+        print!(",\"tests\":[");
         for (idx, r) in results.iter().enumerate() {
             if idx > 0 {
                 print!(",");
@@ -539,6 +596,18 @@ fn run_suite(args: TestArgs) -> i32 {
         println!(
             "\ntest result: {status}. {passed} passed; {failed} failed; {filtered_out} filtered out; finished in {total_ms} ms"
         );
+        if args.coverage {
+            let executed = results.len();
+            let pct = if executed == 0 { 100.0 } else { (passed as f64 * 100.0) / (executed as f64) };
+            println!(
+                "coverage summary: {} files, {} functions discovered, {}/{} tests passed ({:.1}%)",
+                files.len(),
+                total_functions,
+                passed,
+                executed,
+                pct
+            );
+        }
     }
 
     if failed == 0 { 0 } else { 1 }
@@ -550,9 +619,10 @@ fn run_test_file(
     project_modules: Option<&BTreeMap<String, String>>,
     project_macros: &MacroDefinitions,
     filter: Option<&str>,
+    failed_filter: Option<&std::collections::HashSet<String>>,
     base_options: &Options,
     cli: &TestArgs,
-) -> (Vec<CaseResult>, usize) {
+) -> (Vec<CaseResult>, usize, usize) {
     let mut results = Vec::new();
     let mut filtered_out = 0usize;
     let display_file = file.to_string_lossy().replace('\\', "/");
@@ -566,7 +636,7 @@ fn run_test_file(
                 backend: String::new(),
                 error: Some(format!("failed to read file: {e}")),
             });
-            return (results, 0);
+            return (results, 0, 0);
         }
     };
 
@@ -580,7 +650,7 @@ fn run_test_file(
                 backend: String::new(),
                 error: Some(format!("directive error: {msg}")),
             });
-            return (results, 0);
+            return (results, 0, 0);
         }
     };
 
@@ -614,7 +684,7 @@ fn run_test_file(
                 backend: String::new(),
                 error: Some(format!("parse error: {msg}")),
             });
-            return (results, 0);
+            return (results, 0, 0);
         }
     };
 
@@ -627,12 +697,14 @@ fn run_test_file(
 
     let mut test_fns: Vec<(String, Option<Type>, bool)> = Vec::new();
     let mut has_main = false;
+    let mut total_fn_count = 0usize;
     let has_actors = parsed
         .items
         .iter()
         .any(|item| matches!(item, Item::Actor(_)));
     for item in &parsed.items {
         if let Item::Function(f) = item {
+            total_fn_count += 1;
             if f.name == "main" && f.params.is_empty() {
                 has_main = true;
             } else if f.params.is_empty() && is_test_fn_name(&f.name) {
@@ -645,7 +717,7 @@ fn run_test_file(
         if has_main {
             test_fns.push(("main".into(), None, false));
         } else {
-            return (results, 0);
+            return (results, 0, total_fn_count);
         }
     }
 
@@ -659,11 +731,17 @@ fn run_test_file(
                     return false;
                 }
             }
+            if let Some(failed_set) = failed_filter {
+                if !failed_set.contains(&full_name) {
+                    filtered_out += 1;
+                    return false;
+                }
+            }
             true
         })
         .collect();
     if selected.is_empty() {
-        return (results, filtered_out);
+        return (results, filtered_out, total_fn_count);
     }
 
     // Fast path: compile pure synchronous test files ONCE and invoke every test_*
@@ -797,7 +875,7 @@ fn run_test_file(
             }
         }
     }
-    (results, filtered_out)
+    (results, filtered_out, total_fn_count)
 }
 
 fn escape_json(s: &str) -> String {
@@ -1157,6 +1235,20 @@ async fn main() -> i64 {
         };
         assert!(
             diags.iter().any(|d| d.stage == "ownership" || d.message.contains("moved")),
+            "unexpected diagnostics: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn request_ref_rejects_mismatched_payload_type() {
+        let mut check_rt = Runtime::default();
+        check_rt.check_only = true;
+        let src = "actor Worker {\n    Get(): i64 -> 42.\n}\nmain(): Result<bool, String> ->\n    w = spawn(Worker),\n    r: RequestRef<String> = request(w, Worker::Get()),\n    _ = cancel_request(r),\n    stop(w, Worker),\n    Ok(true).\n";
+        let Err(diags) = crate::evaluate_with_runtime(src, Mode::Program, Options::default(), check_rt) else {
+            panic!("expected RequestRef payload mismatch error");
+        };
+        assert!(
+            diags.iter().any(|d| d.message.contains("RequestRef payload mismatch")),
             "unexpected diagnostics: {diags:?}"
         );
     }

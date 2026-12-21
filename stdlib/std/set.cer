@@ -1,4 +1,6 @@
-//! 无重复元素集合（Set）模块。
+//! [DEPRECATED 兼容别名] 无重复元素集合（Set）模块。
+//! 请优先使用规范模块 `sets`（见 `docs/api/erlang-stdlib-alignment.md`），
+//! 可运行 `cel fix` 一键将 `import set.`、`set::Set` 与全部 `set:*` 调用自动迁移至 `sets`。
 module set.
 export [Set, new/0, size/1, contains/2, insert/2, remove/2].
 

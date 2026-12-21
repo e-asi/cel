@@ -1,0 +1,70 @@
+// End-to-end tests for composite Map keys (pure-value Tuples and Structs,
+// including String fields, nested keys, iteration, overwrite, and removal).
+
+struct RouteKey {
+    method: String,
+    path: String,
+}
+
+struct TagKey {
+    name: String,
+}
+
+test_tuple_composite_map_keys(): bool ->
+    m0: Map<{String, i64}, i64> = map_new(),
+    k1 = {"tenant_a", 1},
+    k2 = {"tenant_a", 2},
+    k3 = {"tenant_b", 1},
+    m1 = m0
+        |>> maps:put(k1, 100)
+        |>> maps:put(k2, 200)
+        |>> maps:put(k3, 300),
+    assert(maps:size(m1) == 3),
+    // Lookup with freshly built String/i64 tuple keys (proves content-based interning)
+    assert(maps:get({"tenant_a", 1}, m1, -1) == 100),
+    assert(maps:get({"tenant_a", 2}, m1, -1) == 200),
+    assert(maps:get({"tenant_b", 1}, m1, -1) == 300),
+    assert(maps:get({"tenant_b", 9}, m1, -1) == -1),
+    // Overwrite and remove
+    m2 = m1 |>> maps:put({"tenant_a", 1}, 999) |>> maps:remove({"tenant_a", 2}),
+    assert(maps:size(m2) == 2),
+    assert(maps:get({"tenant_a", 1}, m2, -1) == 999),
+    assert(maps:get({"tenant_a", 2}, m2, -1) == -1),
+    // Iteration via maps:values reconstructs values cleanly
+    sum: i64 = 0,
+    for v in maps:values(m2) {
+        sum += v;
+    },
+    assert(sum == 1299),
+    true.
+
+test_struct_and_nested_composite_map_keys(): bool ->
+    routes: Map<RouteKey, i64> = map_new(),
+    routes = routes
+        |>> maps:put(RouteKey { method: "GET", path: "/users" }, 1)
+        |>> maps:put(RouteKey { method: "POST", path: "/users" }, 2)
+        |>> maps:put(RouteKey { method: "GET", path: "/health" }, 3),
+    assert(maps:size(routes) == 3),
+    assert(maps:get(RouteKey { method: "GET", path: "/users" }, routes, 0) == 1),
+    assert(maps:get(RouteKey { method: "POST", path: "/users" }, routes, 0) == 2),
+    assert(maps:get(RouteKey { method: "DELETE", path: "/users" }, routes, 0) == 0),
+
+    // Verify keys iteration preserves String fields cleanly
+    seen_get: i64 = 0,
+    for k in maps:keys(routes) {
+        if k.method == "GET" -> seen_get += 1; _ -> seen_get += 0 end;
+    },
+    assert(seen_get == 2),
+
+    // Nested tuple + struct key with String values
+    nested: Map<{i64, RouteKey}, String> = map_new(),
+    nested = nested |>> maps:put({1, RouteKey { method: "GET", path: "/v1" }}, "ok_v1"),
+    assert(maps:get({1, RouteKey { method: "GET", path: "/v1" }}, nested, "") == "ok_v1"),
+    assert(maps:get({2, RouteKey { method: "GET", path: "/v1" }}, nested, "") == ""),
+
+    // Single-field struct wrapping String
+    tags: Map<TagKey, i64> = map_new(),
+    tags = tags |>> maps:put(TagKey { name: "alpha" }, 7) |>> maps:put(TagKey { name: "beta" }, 8),
+    assert(maps:get(TagKey { name: "alpha" }, tags, 0) == 7),
+    assert(maps:get(TagKey { name: "beta" }, tags, 0) == 8),
+    true.

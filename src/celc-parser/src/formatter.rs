@@ -72,6 +72,124 @@ pub fn format_source(source:&str)->Result<String,Vec<LexError>>{
     Ok(out)
 }
 
+/// Structural pretty-printer (`cel fmt --pretty [--max-width N]`):
+/// - Re-indents blocks (`{ ... }`, `case/if/begin/receive/maybe/select ... end`) and Erlang
+///   arrow-body continuations (`->` ... `.`) to canonical 4-space indentation.
+/// - Wraps lines exceeding `max_width` at safe top-level break points (`|>`, `|>>`, `,`).
+/// - Preserves all comments, string/atom/char literals, and token identities verbatim.
+pub fn format_source_pretty(source:&str,max_width:usize)->Result<String,Vec<LexError>>{
+    let tokens=tokenize(source)?;
+    let max_width=max_width.max(40);
+    // First normalize intra-line whitespace conservatively so comments and adjacency stay intact.
+    let base=format_source(source)?;
+    let mut out=String::with_capacity(base.len()+64);
+    let mut indent:usize=0;
+    let mut in_arrow_body=false;
+    let mut paren_depth:usize=0;
+
+    for raw_line in base.lines(){
+        let trimmed=raw_line.trim();
+        if trimmed.is_empty(){
+            out.push('\n');
+            continue;
+        }
+        // Compute leading dedent for closing delimiters on this line.
+        let line_tokens=tokenize(trimmed).unwrap_or_default();
+        let first_tok=line_tokens.first().filter(|t|t.kind!=Kind::Eof).map(|t|&trimmed[t.span.clone()]);
+        let leading_dedent=matches!(first_tok,Some("}"|"end"|"]"|")"));
+        let effective_indent=if leading_dedent{
+            indent.saturating_sub(1)
+        }else if in_arrow_body&&indent==0{
+            1
+        }else{
+            indent
+        };
+
+        // Wrap long non-comment lines at `|>` / `|>>` or `, ` when exceeding `max_width`.
+        let is_comment=trimmed.starts_with("//")||trimmed.starts_with('%')||trimmed.starts_with("/*");
+        let prefix_spaces=effective_indent*4;
+        if !is_comment&&prefix_spaces+trimmed.len()>max_width{
+            let mut segments:Vec<String>=Vec::new();
+            let mut seg_start=0usize;
+            let mut last_break:Option<usize>=None;
+            for tok in &line_tokens{
+                if tok.kind==Kind::Eof{break;}
+                let s=&trimmed[tok.span.clone()];
+                let seg_indent=if segments.is_empty(){prefix_spaces}else{prefix_spaces+4};
+                let col=seg_indent+(tok.span.end.saturating_sub(seg_start));
+                if matches!(s,"|>"|"|>>")&&tok.span.start>seg_start{
+                    if col>max_width{
+                        let cut=last_break.filter(|&b|b>seg_start).unwrap_or(tok.span.start);
+                        let part=trimmed[seg_start..cut].trim_end();
+                        if !part.is_empty(){segments.push(part.to_string());}
+                        seg_start=trimmed[cut..].find(|c:char|!c.is_whitespace()).map_or(cut,|o|cut+o);
+                    }
+                    last_break=Some(tok.span.start);
+                }else if s==","&&tok.span.end<trimmed.len(){
+                    if col>max_width{
+                        let cut=last_break.filter(|&b|b>seg_start).unwrap_or(tok.span.end);
+                        let part=trimmed[seg_start..cut].trim_end();
+                        if !part.is_empty(){segments.push(part.to_string());}
+                        seg_start=trimmed[cut..].find(|c:char|!c.is_whitespace()).map_or(cut,|o|cut+o);
+                    }
+                    last_break=Some(tok.span.end);
+                }
+            }
+            let tail_indent=if segments.is_empty(){prefix_spaces}else{prefix_spaces+4};
+            if tail_indent+trimmed[seg_start..].len()>max_width{
+                if let Some(cut)=last_break.filter(|&b|b>seg_start){
+                    let part=trimmed[seg_start..cut].trim_end();
+                    if !part.is_empty(){segments.push(part.to_string());}
+                    seg_start=trimmed[cut..].find(|c:char|!c.is_whitespace()).map_or(cut,|o|cut+o);
+                }
+            }
+            let tail=trimmed[seg_start..].trim();
+            if !tail.is_empty(){segments.push(tail.to_string());}
+            for (idx,seg) in segments.iter().enumerate(){
+                let sp=if idx==0{prefix_spaces}else{prefix_spaces+4};
+                out.extend(std::iter::repeat_n(' ',sp));
+                out.push_str(seg);
+                out.push('\n');
+            }
+        }else{
+            out.extend(std::iter::repeat_n(' ',prefix_spaces));
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+
+        // Update block/arrow nesting state for subsequent lines.
+        let mut last_sig:Option<&str>=None;
+        for tok in &line_tokens{
+            if tok.kind==Kind::Eof{break;}
+            let s=&trimmed[tok.span.clone()];
+            last_sig=Some(s);
+            match s{
+                "{"|"case"|"if"|"begin"|"receive"|"maybe"|"select"=>{indent+=1;}
+                "}"|"end"=>{indent=indent.saturating_sub(1);}
+                "("=>{paren_depth+=1;}
+                ")"=>{paren_depth=paren_depth.saturating_sub(1);}
+                _=>{}
+            }
+        }
+        if indent==0&&paren_depth==0{
+            if last_sig==Some("->"){
+                in_arrow_body=true;
+            }else if matches!(last_sig,Some("."|";")){
+                in_arrow_body=false;
+            }
+        }
+    }
+
+    // Verify token-stream equivalence (all comments/literals preserved and re-lexes cleanly).
+    let formatted_tokens=tokenize(&out)?;
+    let same_tokens=tokens.len()==formatted_tokens.len()
+        &&tokens.iter().zip(&formatted_tokens).all(|(a,b)|a.kind==b.kind&&source[a.span.clone()]==out[b.span.clone()]);
+    if !same_tokens{
+        return Err(vec![LexError{span:0..source.len(),message:"pretty formatter would alter token stream".into()}]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -100,5 +218,18 @@ mod tests{
     #[test]
     fn invalid_source_is_not_rewritten(){
         assert!(format_source("f() -> \"unterminated.").is_err());
+    }
+    #[test]
+    fn pretty_formatter_indents_blocks_arrow_bodies_and_wraps_long_pipes(){
+        let src="fn demo(x: i64) -> i64 {\nif x > 0 ->\nreturn x;\n_ ->\nreturn 0;\nend\n}\n";
+        let pretty=format_source_pretty(src,80).unwrap();
+        assert!(pretty.contains("    if x > 0 ->\n"),"{pretty}");
+        assert!(pretty.contains("        return x;\n"),"{pretty}");
+        assert_eq!(format_source_pretty(&pretty,80).unwrap(),pretty,"pretty formatter must be idempotent");
+
+        let long_pipe="f(xs: Vec<i64>): Vec<i64> ->\nxs |>> lists:filter(|x| x > 1) |>> lists:map(|x| x * 2) |>> lists:map(|x| x + 1).\n";
+        let wrapped=format_source_pretty(long_pipe,50).unwrap();
+        assert!(wrapped.lines().count()>=4,"expected wrapped lines: {wrapped}");
+        assert_eq!(crate::parse(long_pipe).unwrap().items,crate::parse(&wrapped).unwrap().items);
     }
 }

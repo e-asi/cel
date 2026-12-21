@@ -108,6 +108,72 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
             idx += 2;
             continue;
         }
+        // Deprecated `import set.` / `import set;` -> `import sets.` / `import sets;`
+        if raw == "import"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| matches!(t.kind, Kind::Ident(_)) && &source[t.span.clone()] == "set")
+            && tokens
+                .get(idx + 2)
+                .is_some_and(|t| t.kind != Kind::Eof && matches!(&source[t.span.clone()], "." | ";"))
+        {
+            let mod_tok = &tokens[idx + 1];
+            rewritten.push_str(&source[tok.span.start..mod_tok.span.start]);
+            rewritten.push_str("sets");
+            edits += 1;
+            cursor = mod_tok.span.end;
+            idx += 2;
+            continue;
+        }
+        // Safe deprecated stdlib module alias migration:
+        // 1-to-1: `set:new` -> `sets:new`, `set:size` -> `sets:size`, `set::Set` -> `sets::Set`
+        // 2-arg swapped: `set:contains(s, v)` -> `sets:is_element(v, s)`,
+        //                `set:insert(s, v)` -> `sets:add_element(v, s)`,
+        //                `set:remove(s, v)` -> `sets:del_element(v, s)`
+        if matches!(tok.kind, Kind::Ident(_)) {
+            if let Some(sep_tok) = tokens
+                .get(idx + 1)
+                .filter(|n| n.kind != Kind::Eof && n.span.start == tok.span.end && matches!(&source[n.span.clone()], ":" | "::"))
+            {
+                if let Some(member_tok) = tokens
+                    .get(idx + 2)
+                    .filter(|m| matches!(m.kind, Kind::Ident(_)) && m.span.start == sep_tok.span.end)
+                {
+                    let member = &source[member_tok.span.clone()];
+                    if let Some((canon_mod, canon_mem)) = celc_parser::legacy_lint::safe_alias_call_replacement(raw, member) {
+                        rewritten.push_str(canon_mod);
+                        rewritten.push_str(&source[sep_tok.span.clone()]);
+                        rewritten.push_str(canon_mem);
+                        edits += 1;
+                        cursor = member_tok.span.end;
+                        idx += 3;
+                        continue;
+                    }
+                    if let Some((canon_mod, canon_mem)) = celc_parser::legacy_lint::swapped_alias_call_replacement(raw, member) {
+                        if let Some((arg1_span, arg2_span, close_idx)) =
+                            find_two_call_args(source, &tokens, idx + 3)
+                        {
+                            let arg1_raw = source[arg1_span].trim();
+                            let arg2_raw = source[arg2_span].trim();
+                            let arg1_fixed = fix_source_pass(arg1_raw, style).unwrap_or_else(|_| arg1_raw.to_string());
+                            let arg2_fixed = fix_source_pass(arg2_raw, style).unwrap_or_else(|_| arg2_raw.to_string());
+                            rewritten.push_str(canon_mod);
+                            rewritten.push_str(&source[sep_tok.span.clone()]);
+                            rewritten.push_str(canon_mem);
+                            rewritten.push('(');
+                            rewritten.push_str(arg2_fixed.trim());
+                            rewritten.push_str(", ");
+                            rewritten.push_str(arg1_fixed.trim());
+                            rewritten.push(')');
+                            edits += 1;
+                            cursor = tokens[close_idx].span.end;
+                            idx = close_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         let replacement = match (style, raw) {
             (Style::Erlang, "&&") => Some("andalso"),
             (Style::Erlang, "||") if !is_comp_bar => Some("orelse"),
@@ -139,6 +205,54 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
             .join("\n")
     })?;
     Ok((formatted, edits))
+}
+
+fn find_two_call_args(
+    source: &str,
+    tokens: &[celc_lexer::Token],
+    lparen_idx: usize,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
+    let lparen = tokens.get(lparen_idx)?;
+    if lparen.kind == Kind::Eof || &source[lparen.span.clone()] != "(" {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut comma_span: Option<std::ops::Range<usize>> = None;
+    let mut i = lparen_idx + 1;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.kind == Kind::Eof {
+            return None;
+        }
+        let s = &source[t.span.clone()];
+        match s {
+            "(" | "[" | "{" | "<<" => depth += 1,
+            ")" if depth == 0 => {
+                let comma = comma_span?;
+                return Some((lparen.span.end..comma.start, comma.end..t.span.start, i));
+            }
+            ")" | "]" | "}" | ">>" => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            "," if depth == 0 => {
+                if comma_span.is_some() {
+                    return None; // More than 2 arguments
+                }
+                comma_span = Some(t.span.clone());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn fix_source_pass(source: &str, style: Style) -> Result<String, String> {
+    let (fixed, _) = fix_source(source, style)?;
+    Ok(fixed)
 }
 
 fn collect_cer_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -312,5 +426,19 @@ mod tests {
         let (rust, _) = fix_source(&erl, Style::Rust).unwrap();
         assert!(rust.contains("a && b || false."));
         assert!(rust.contains("\"a && b\""));
+    }
+
+    #[test]
+    fn fix_source_migrates_all_deprecated_set_calls_including_swapped_args() {
+        let src = "module app.\nimport set.\nf(k: i64): bool ->\n    s: set::Set<i64> = set:insert(set:new(), k),\n    s2 = set:remove(s, 1),\n    set:size(s2) > 0 andalso set:contains(s2, k).\n";
+        let (fixed, edits) = fix_source(src, Style::Erlang).unwrap();
+        assert!(edits >= 6);
+        assert!(fixed.contains("import sets."));
+        assert!(fixed.contains("sets::Set<i64>"));
+        assert!(fixed.contains("sets:add_element(k, sets:new())"));
+        assert!(fixed.contains("sets:del_element(1, s)"));
+        assert!(fixed.contains("sets:size(s2)"));
+        assert!(fixed.contains("sets:is_element(k, s2)"));
+        assert!(!fixed.contains("set:"));
     }
 }

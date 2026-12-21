@@ -3,9 +3,9 @@
 use std::io::{self, Read, Write};
 use celc_lexer::MAX_SOURCE_BYTES;
 
-const USAGE: &str = "cel fmt FILE.cer|- [--style erlang|rust] [--check] [--write]\n\
+const USAGE: &str = "cel fmt FILE.cer|- [--style erlang|rust] [--pretty] [--max-width N] [--check] [--write]\n\
 Print formatted source to stdout; --check returns 1 when formatting differs; --write updates FILE in place.\n\
-Normalizes whitespace outside tokens and comments without moving source lines.";
+Default normalizes whitespace without moving source lines; --pretty re-indents blocks and wraps long lines.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Style {
@@ -56,6 +56,8 @@ pub(super) fn run(args: &[String]) -> i32 {
     let mut file: Option<&str> = None;
     let mut check = false;
     let mut write_in_place = false;
+    let mut pretty = false;
+    let mut max_width: usize = 100;
     let mut style = Style::Erlang;
     let mut i = 0usize;
     while i < args.len() {
@@ -67,6 +69,24 @@ pub(super) fn run(args: &[String]) -> i32 {
             "--write" | "-w" => {
                 write_in_place = true;
                 i += 1;
+            }
+            "--pretty" => {
+                pretty = true;
+                i += 1;
+            }
+            "--max-width" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("--max-width requires a positive integer\n{USAGE}");
+                    return 2;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n >= 40 => max_width = n,
+                    _ => {
+                        eprintln!("invalid --max-width `{val}` (expected integer >= 40)\n{USAGE}");
+                        return 2;
+                    }
+                }
+                i += 2;
             }
             "--style" => {
                 let Some(val) = args.get(i + 1) else {
@@ -122,7 +142,18 @@ pub(super) fn run(args: &[String]) -> i32 {
             .and_then(read_source)
     };
     let result = source.and_then(|source| {
-        format_source_with_style(&source, style).map(|formatted| (source, formatted))
+        let formatted = if pretty {
+            celc_parser::formatter::format_source_pretty(&source, max_width).map_err(|errors| {
+                errors
+                    .into_iter()
+                    .map(|e| format!("{}..{}: {}", e.span.start, e.span.end, e.message))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?
+        } else {
+            format_source_with_style(&source, style)?
+        };
+        Ok((source, formatted))
     });
     match result {
         Ok((source, formatted)) if check => {

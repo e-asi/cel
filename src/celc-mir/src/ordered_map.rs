@@ -2557,6 +2557,13 @@ fn hash_map_key(key: crate::sum_layout::MapKey<'_>) -> u64 {
             }
             mix64(h)
         }
+        MapKey::Record(fields) => {
+            let mut h = seed ^ (fields.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            for field in fields {
+                h = h.rotate_left(7).bitxor_mul(hash_map_key(field));
+            }
+            mix64(h)
+        }
     }
 }
 

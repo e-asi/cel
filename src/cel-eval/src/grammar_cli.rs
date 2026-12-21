@@ -152,7 +152,7 @@ pub(crate) fn render_textmate_json() -> String {
             },
             "types": {
                 "patterns": [
-                    { "name": "storage.type.primitive.cel", "match": "\\b(i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|bool|char|void|String|Binary|Atom|Vec|Map|Set|Option|Result|ActorRef|Pid|Port)\\b" },
+                    { "name": "storage.type.primitive.cel", "match": "\\b(i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|bool|char|void|String|Binary|Atom|Vec|Map|Set|Option|Result|ActorRef|RequestRef|Pid|Port)\\b" },
                     { "name": "entity.name.type.cel", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
                 ]
             },

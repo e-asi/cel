@@ -30,7 +30,7 @@ impl Prepared{
 }
 fn fail<T>(message:impl Into<String>)->Result<T>{Err(CodegenError(message.into()))}
 fn reserved(name:&str)->Result<()>{if name.starts_with(PREFIX){fail("reserved local Actor identifier")}else{Ok(())}}
-fn reserved_type(name:&str)->bool{matches!(name,"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"Ref"|"ActorExit"|"ActorExitSignal"|"SupervisionInfo"|"ChildInfo"|"NodeInfo"|"NodeMonitorRef"|"RemoteMonitorRef"|"NodeDown"|"RemoteActorDown")}
+fn reserved_type(name:&str)->bool{matches!(name,"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RequestRef"|"Ref"|"ActorExit"|"ActorExitSignal"|"SupervisionInfo"|"ChildInfo"|"NodeInfo"|"NodeMonitorRef"|"RemoteMonitorRef"|"NodeDown"|"RemoteActorDown")}
 pub fn actor_from_ref(name:&str)->Option<&str>{name.strip_prefix(REF_PREFIX)}
 pub fn reference_info(name:&str)->Option<(&'static str,&str)>{
  if name==REF_TYPE{return Some(("Ref",""));}
@@ -80,12 +80,23 @@ fn signature(name:String,params:Vec<Parameter>,output:Option<Type>)->Function{
  let body=if output.is_some(){vec![Statement::Return(Some(call))]}else{vec![Statement::Expr(call)]};
  Function{name,type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:true,public:false,message_id:None,params,output,body}
 }
+#[derive(Clone,Default)]
+struct LocalEnv{
+ actors:BTreeMap<String,String>,
+ requests:BTreeMap<String,Type>,
+ type_params:std::collections::BTreeSet<String>,
+}
 struct Rewrite{actors:BTreeMap<String,Actor>,trusted_operations:std::collections::BTreeSet<String>,trusted_types:std::collections::BTreeSet<String>}
 impl Rewrite{
  fn ty(&self,ty:&Type)->Result<Type>{
   if ty.arguments.is_empty()&&self.trusted_types.contains(&ty.name){return Ok(ty.clone());}
   reserved(&ty.name)?;
   if ty.name=="Ref"{if !ty.arguments.is_empty(){return fail("Ref takes no type parameters");}return Ok(plain(REF_TYPE));}
+  if ty.name=="RequestRef"{
+   let [payload]=ty.arguments.as_slice() else{return fail("RequestRef requires one response type");};
+   let _=self.ty(payload)?;
+   return Ok(plain(REF_TYPE));
+  }
   if ty.name=="NodeMonitorRef"{if !ty.arguments.is_empty(){return fail("NodeMonitorRef takes no type parameters");}return Ok(plain(NODE_MONITOR_TYPE));}
   if matches!(ty.name.as_str(),"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RemoteMonitorRef"){
    let [actor]=ty.arguments.as_slice() else{return fail("Actor capability requires one Actor type");};
@@ -108,14 +119,57 @@ impl Rewrite{
   }
   None
  }
- fn infer_expr_actor(&self,expr:&Expr,env:&BTreeMap<String,String>)->Option<String>{
+ fn request_payload_from_type(&self,ty:&Type)->Result<Option<Type>>{
+  if ty.name=="RequestRef"{
+   let [payload]=ty.arguments.as_slice() else{return fail("RequestRef requires one response type");};
+   return Ok(Some(self.ty(payload)?));
+  }
+  Ok(None)
+ }
+ fn infer_request_payload(&self,expr:&Expr,env:&LocalEnv)->Option<Type>{
+  match expr{
+   Expr::Group(inner)=>self.infer_request_payload(inner,env),
+   Expr::Unary{operator,operand} if matches!(operator.as_str(),"await"|"try")=>self.infer_request_payload(operand,env),
+   Expr::Variable(name)=>env.requests.get(name).cloned(),
+   Expr::Field{base,name}=>{
+    if let Expr::Variable(root)=base.as_ref(){
+     if root=="state"{return env.requests.get(&format!("state.{name}")).cloned();}
+    }
+    None
+   },
+   Expr::Call{callee,arguments}=>{
+    let op=celc_parser::runtime_primitives::direct_callee(callee)?;
+    if matches!(op,"request"|"try_request"|"remote_request"){
+     let [receiver,Expr::Call{callee:msg_callee,arguments:msg_args}]=arguments.as_slice() else{return None;};
+     let Expr::Variable(selector)=msg_callee.as_ref() else{return None;};
+     let (raw_actor,handler_name)=selector.rsplit_once("::")?;
+     let inferred_actor;
+     let actor=if raw_actor=="__cel_infer_actor__"{
+      inferred_actor=self.resolve_inferred_actor(receiver,handler_name,msg_args.len(),env).ok()?;
+      inferred_actor.as_str()
+     }else{raw_actor};
+     let decl=self.actors.get(actor)?;
+     let handler=decl.handlers.iter().find(|h|h.name==handler_name)?;
+     let output=handler.output.as_ref()?;
+     return self.ty(output).ok();
+    }
+    None
+   },
+   _=>None,
+  }
+ }
+ fn type_uses_param(ty:&Type,params:&std::collections::BTreeSet<String>)->bool{
+  if ty.arguments.is_empty()&&params.contains(&ty.name){return true;}
+  ty.arguments.iter().any(|arg|Self::type_uses_param(arg,params))
+ }
+ fn infer_expr_actor(&self,expr:&Expr,env:&LocalEnv)->Option<String>{
   match expr{
    Expr::Group(inner)=>self.infer_expr_actor(inner,env),
    Expr::Unary{operator,operand} if operator=="await"=>self.infer_expr_actor(operand,env),
-   Expr::Variable(name)=>env.get(name).cloned(),
+   Expr::Variable(name)=>env.actors.get(name).cloned(),
    Expr::Field{base,name}=>{
     if let Expr::Variable(root)=base.as_ref(){
-     if root=="state"{return env.get(&format!("state.{name}")).cloned();}
+     if root=="state"{return env.actors.get(&format!("state.{name}")).cloned();}
     }
     None
    },
@@ -140,7 +194,7 @@ impl Rewrite{
    _=>None,
   }
  }
- fn resolve_inferred_actor(&self,receiver:&Expr,handler_name:&str,arg_count:usize,env:&BTreeMap<String,String>)->Result<String>{
+ fn resolve_inferred_actor(&self,receiver:&Expr,handler_name:&str,arg_count:usize,env:&LocalEnv)->Result<String>{
   if let Some(actor)=self.infer_expr_actor(receiver,env){return Ok(actor);}
   let mut matches=Vec::new();
   for (actor_name,decl) in &self.actors{
@@ -152,21 +206,23 @@ impl Rewrite{
   fail(format!("cannot infer Actor type for `.{handler_name}(...)`; annotate `ActorRef<Actor>` or use `Actor::{handler_name}(...)`"))
  }
  fn function(&self,function:&Function)->Result<Function>{
-  self.function_with_env(function,&BTreeMap::new())
+  self.function_with_env(function,&LocalEnv::default())
  }
- fn function_with_env(&self,function:&Function,base_env:&BTreeMap<String,String>)->Result<Function>{
+ fn function_with_env(&self,function:&Function,base_env:&LocalEnv)->Result<Function>{
   reserved(&function.name)?;
   if function.type_params.iter().any(|name|reserved_type(name)||name.starts_with(PREFIX)){return fail("reserved local Actor type parameter");}
   let mut env=base_env.clone();
+  for tp in &function.type_params{env.type_params.insert(tp.clone());}
   for p in &function.params{
-   if let Some(actor)=self.actor_name_from_type(&p.ty){env.insert(p.name.clone(),actor);}
+   if let Some(actor)=self.actor_name_from_type(&p.ty){env.actors.insert(p.name.clone(),actor);}
+   if let Some(payload)=self.request_payload_from_type(&p.ty)?{env.requests.insert(p.name.clone(),payload);}
   }
   let mut result=function.clone();result.params=function.params.iter().map(|p|self.param(p)).collect::<Result<_>>()?;
   result.output=function.output.as_ref().map(|ty|self.ty(ty)).transpose()?;result.body=self.body_with_env(&function.body,&env)?;
   if result.body.iter().any(suspends){result.is_async=true;}Ok(result)
  }
- fn expr(&self,expr:&Expr)->Result<Expr>{self.expr_with_env(expr,&BTreeMap::new())}
- fn expr_with_env(&self,expr:&Expr,env:&BTreeMap<String,String>)->Result<Expr>{
+ fn expr(&self,expr:&Expr)->Result<Expr>{self.expr_with_env(expr,&LocalEnv::default())}
+ fn expr_with_env(&self,expr:&Expr,env:&LocalEnv)->Result<Expr>{
   if let Expr::Call{callee,arguments}=expr{
    if let Some(name)=celc_parser::runtime_primitives::direct_callee(callee){
     if !matches!(callee.as_ref(),Expr::Variable(_))&&(name=="receive_call"||operation(name).is_some()){
@@ -313,7 +369,13 @@ impl Rewrite{
         let (actor,handler)=selector.rsplit_once("::").ok_or_else(||CodegenError("receive schema must be Actor::Handler".into()))?;
         let declaration=self.actors.get(actor).ok_or_else(||CodegenError("receive schema names an unknown Actor".into()))?;
         let handler=declaration.handlers.iter().find(|candidate|candidate.name==handler).ok_or_else(||CodegenError("receive schema names an unknown Handler".into()))?;
-        if handler.output.is_none(){return fail("request/receive requires a value-returning Handler; use send for one-way messages");}
+        let Some(handler_output)=handler.output.as_ref() else{return fail("request/receive requires a value-returning Handler; use send for one-way messages");};
+        if let Some(expected_payload)=self.infer_request_payload(reference,env){
+         let actual_payload=self.ty(handler_output)?;
+         if !Self::type_uses_param(&expected_payload,&env.type_params)&&expected_payload!=actual_payload{
+          return fail(format!("RequestRef payload mismatch: expected {}, but {}::{} returns {}",expected_payload.name,actor,handler.name,actual_payload.name));
+         }
+        }
         (actor.into(),Some(handler.message_id.ok_or_else(||CodegenError("receive schema needs stable Handler ID".into()))?),selected,vec![self.expr_with_env(reference,env)?,self.expr_with_env(timeout,env)?])
        }else if selected==Kind::SuperviseStart{
         let [Expr::Call{callee,arguments},policy,limit,window,timeout]=arguments.as_slice() else{return fail("supervise_start expects Actor::Init(arguments), policy, limit, window and startup timeout");};
@@ -449,7 +511,7 @@ impl Rewrite{
    _=>expr.clone(),
   })
  }
- fn body_with_env(&self,body:&[Statement],env:&BTreeMap<String,String>)->Result<Vec<Statement>>{
+ fn body_with_env(&self,body:&[Statement],env:&LocalEnv)->Result<Vec<Statement>>{
   let mut local=env.clone();
   let mut out=Vec::with_capacity(body.len());
   for statement in body{
@@ -457,8 +519,16 @@ impl Rewrite{
     Statement::Let{name,ty,value}=>{
      reserved(name)?;
      let inferred=ty.as_ref().and_then(|t|self.actor_name_from_type(t)).or_else(||self.infer_expr_actor(value,&local));
+     let declared_req=ty.as_ref().map(|t|self.request_payload_from_type(t)).transpose()?.flatten();
+     let inferred_req=self.infer_request_payload(value,&local);
+     if let (Some(expected),Some(actual))=(&declared_req,&inferred_req){
+      if !Self::type_uses_param(expected,&local.type_params)&&expected!=actual{
+       return fail(format!("RequestRef payload mismatch: declared RequestRef<{}>, but request returns {}",expected.name,actual.name));
+      }
+     }
      let rewritten=Statement::Let{name:name.clone(),ty:ty.as_ref().map(|ty|self.ty(ty)).transpose()?,value:self.expr_with_env(value,&local)?};
-     if let Some(actor)=inferred{local.insert(name.clone(),actor);}
+     if let Some(actor)=inferred{local.actors.insert(name.clone(),actor);}
+     if let Some(req_ty)=declared_req.or(inferred_req){local.requests.insert(name.clone(),req_ty);}
      rewritten
     },
     Statement::Expr(value)=>Statement::Expr(self.expr_with_env(value,&local)?),
@@ -735,10 +805,11 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   },
   Item::Actor(actor)=>{
    reserved(&actor.name)?;actor.params=actor.params.iter().map(|p|rewrite.param(p)).collect::<Result<_>>()?;
-   let mut state_env=BTreeMap::new();
+   let mut state_env=LocalEnv::default();
    for field in &mut actor.state{
     reserved(&field.name)?;
-    if let Some(target)=rewrite.actor_name_from_type(&field.ty){state_env.insert(format!("state.{}",field.name),target);}
+    if let Some(target)=rewrite.actor_name_from_type(&field.ty){state_env.actors.insert(format!("state.{}",field.name),target);}
+    if let Some(req_ty)=rewrite.request_payload_from_type(&field.ty)?{state_env.requests.insert(format!("state.{}",field.name),req_ty);}
     field.ty=rewrite.ty(&field.ty)?;field.initial=rewrite.expr(&field.initial)?;
    }
    actor.handlers=actor.handlers.iter().map(|f|rewrite.function_with_env(f,&state_env)).collect::<Result<_>>()?;

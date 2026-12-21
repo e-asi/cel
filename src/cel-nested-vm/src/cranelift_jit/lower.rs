@@ -88,6 +88,7 @@ pub(super) struct RuntimeHelperIds {
     vec_pop: Option<FuncId>,
     vec_remove: Option<FuncId>,
     map_string_key: Option<FuncId>,
+    map_key_to_text: Option<FuncId>,
     map_new: Option<FuncId>,
     map_clone: Option<FuncId>,
     map_len: Option<FuncId>,
@@ -207,6 +208,7 @@ impl RuntimeHelperIds {
             vec_pop: None,
             vec_remove: None,
             map_string_key: None,
+            map_key_to_text: None,
             map_new: None,
             map_clone: None,
             map_len: None,
@@ -465,6 +467,10 @@ impl RuntimeHelperIds {
     fn id_map_string_key(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.map_string_key.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_string_key", &[ptr_ty, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_key_to_text(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_key_to_text.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_key_to_text", &[ptr_ty, types::I64], &[types::I64]))
     }
     fn id_map_new(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -777,6 +783,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     vec_pop: Option<FuncRef>,
     vec_remove: Option<FuncRef>,
     map_string_key: Option<FuncRef>,
+    map_key_to_text: Option<FuncRef>,
     map_new: Option<FuncRef>,
     map_clone: Option<FuncRef>,
     map_len: Option<FuncRef>,
@@ -896,6 +903,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             vec_pop: None,
             vec_remove: None,
             map_string_key: None,
+            map_key_to_text: None,
             map_new: None,
             map_clone: None,
             map_len: None,
@@ -1476,6 +1484,17 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_map_string_key(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.map_string_key(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_key_to_text(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_key_to_text { return r; }
+        let id = self.ids.id_map_key_to_text(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_key_to_text = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_key_to_text(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_key_to_text(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn map_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {

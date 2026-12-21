@@ -2141,6 +2141,7 @@ impl CompiledProgram {
                 "cel_jit_vec_remove" => Some(vec::jit_vec_remove as *const u8),
                 "cel_jit_map_new" => Some(map::jit_map_new as *const u8),
                 "cel_jit_map_string_key" => Some(map::jit_map_string_key as *const u8),
+                "cel_jit_map_key_to_text" => Some(map::jit_map_key_to_text as *const u8),
                 "cel_jit_map_clone" => Some(map::jit_map_clone as *const u8),
                 "cel_jit_map_len" => Some(map::jit_map_len as *const u8),
                 "cel_jit_map_at" => Some(map::jit_map_at as *const u8),
@@ -4113,21 +4114,44 @@ fn materialize_host_map(
 }
 
 fn encode_map_key(ctx: &mut JitContext, shape: &ValueShape, key: &Value, out: &mut Vec<u64>) -> Option<()> {
-    if let (ValueShape::HeapText, Value::Text(s)) = (shape, key) {
-        let handle = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
-        out.push(handle);
-        Some(())
-    } else {
-        encode_value(shape, key, out)
+    match (shape, key) {
+        (ValueShape::HeapText, Value::Text(s)) => {
+            let handle = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+            out.push(handle);
+            Some(())
+        }
+        (ValueShape::Struct { fields, .. }, Value::Record(values)) if fields.len() == values.len() => {
+            for ((_, fs), v) in fields.iter().zip(values.iter()) {
+                encode_map_key(ctx, fs, v, out)?;
+            }
+            Some(())
+        }
+        _ => encode_value(shape, key, out),
+    }
+}
+
+fn decode_map_key_with_len(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(Value, usize)> {
+    match shape {
+        ValueShape::HeapText => {
+            let id = usize::try_from(*slots.first()?).ok()?;
+            Some((Value::Text(ctx.map_strings.get_index(id)?.as_str().to_string()), 1))
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            let mut out = Vec::with_capacity(fields.len());
+            for (_, fs) in fields {
+                let (v, used) = decode_map_key_with_len(ctx, fs, &slots[cursor..])?;
+                cursor += used;
+                out.push(v);
+            }
+            Some((Value::Record(out), cursor))
+        }
+        _ => decode_entry_value(ctx, shape, slots),
     }
 }
 
 fn decode_map_key(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<Value> {
-    if *shape == ValueShape::HeapText {
-        let id = usize::try_from(*slots.first()?).ok()?;
-        return Some(Value::Text(ctx.map_strings.get_index(id)?.as_str().to_string()));
-    }
-    decode_entry_value(ctx, shape, slots).map(|(key, _)| key)
+    decode_map_key_with_len(ctx, shape, slots).map(|(key, _)| key)
 }
 
 fn decode_entry_value(

@@ -86,9 +86,9 @@ impl ScratchLayout {
         Ok(Self { value, arguments })
     }
 
-    // Map keys have exactly one scalar or interned string slot.
+    // Map keys may be scalar, interned string, or pure-value composite tuple/struct.
     pub(super) fn words(&self) -> usize {
-        self.arguments + 2 * self.value + 1
+        self.arguments + 3 * self.value
     }
 
     pub(super) fn split<'a>(&self, storage: &'a mut [u64]) -> [Slots<'a>; 4] {
