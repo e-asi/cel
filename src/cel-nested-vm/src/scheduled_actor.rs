@@ -1512,6 +1512,14 @@ impl ScheduledActor{
       self.env.trace.record(self.id,"complete",Some(handler));
       return Ok(Some(reply));
      }
+     if state.core.is_sync_local_handler(handler){
+      if let Ok(crate::async_actor::SyncLocalOutcome::Completed(res))=state.core.try_run_local_sync_with_host(handler,&arguments,defaults,4096,None){
+       self.env.trace.record(self.id,"admit",Some(handler));
+       if res.is_err(){self.close_failed_turn(&mut state);}
+       else{self.env.trace.record(self.id,"complete",Some(handler));}
+       return res;
+      }
+     }
     }
    }
   }
@@ -4292,8 +4300,13 @@ impl crate::owned_async::DirectSendHost for FastLeafSendHost<'_>{
   })
  }
 }
-const STAGED_BUCKETS:usize=32;
+const STAGED_BUCKETS_SHIFT:u32=5;
+const STAGED_BUCKETS:usize=1<<STAGED_BUCKETS_SHIFT;
 const STAGED_BUCKET_CAP:usize=32;
+#[inline]
+fn staged_bucket_idx(id:u64)->usize{
+ ((id.wrapping_mul(0x9e37_79b9_7f4a_7c15))>>(64-STAGED_BUCKETS_SHIFT)) as usize
+}
 struct StagedBucket{
  actor_id:u64,
  target:Option<Arc<ScheduledActor>>,
@@ -4302,9 +4315,12 @@ struct StagedBucket{
 struct StagedDirectBatch{
  buckets:Vec<StagedBucket>,
  total:usize,
+ pushes:u32,
+ evictions:u32,
+ bypass:bool,
 }
 impl StagedDirectBatch{
- fn new()->Self{Self{buckets:Vec::new(),total:0}}
+ fn new()->Self{Self{buckets:Vec::new(),total:0,pushes:0,evictions:0,bypass:false}}
  #[inline]
  fn is_empty(&self)->bool{self.total==0}
 }
@@ -4549,10 +4565,8 @@ impl<'a> InlineSendCtx<'a>{
    Err(_)=>Err(Fault::Cancelled),
   }
  }
- fn flush_staged(&self)->Result<(),Fault>{
-  if self.staged.borrow().is_empty(){return Ok(());}
-  let has_fast=self.ensure_fast_gate();
-  let mut staged=self.staged.borrow_mut();
+ fn flush_staged_inner(staged:&mut StagedDirectBatch,has_fast:bool)->Result<(),Fault>{
+  if staged.total==0{return Ok(());}
   staged.total=0;
   let mut first_err:Option<Fault>=None;
   for bucket in &mut staged.buckets{
@@ -4568,58 +4582,91 @@ impl<'a> InlineSendCtx<'a>{
   }
   if let Some(err)=first_err{Err(err)}else{Ok(())}
  }
+ fn flush_staged(&self)->Result<(),Fault>{
+  let mut staged=self.staged.borrow_mut();
+  staged.pushes=0;
+  staged.evictions=0;
+  staged.bypass=false;
+  if staged.total==0{return Ok(());}
+  drop(staged);
+  let has_fast=self.ensure_fast_gate();
+  let mut staged=self.staged.borrow_mut();
+  Self::flush_staged_inner(&mut staged,has_fast)
+ }
+ #[inline]
+ fn push_direct_bypass(target:&ScheduledActor,ingress:Ingress,has_fast:bool)->Result<(),Fault>{
+  let _temp_gate=if has_fast{None}else{Some(target.env.gate.admit(true)?)};
+  if target.env.trace.is_enabled(){
+   let h=match &ingress{
+    Ingress::SendScalars{handler,..}|Ingress::SendFlat{handler,..}|Ingress::SendU64{handler,..}=>Some(*handler),
+    _=>None,
+   };
+   target.env.trace.record(target.id,"send",h);
+  }
+  match target.direct_inbox.push(ingress){
+   Ok(())=>{target.schedule_inbox();Ok(())}
+   Err(_)=>Err(Fault::Cancelled),
+  }
+ }
  #[inline]
  fn stage_direct(&self,target:&ScheduledActor,ingress:Ingress)->Result<(),Fault>{
   let has_fast=self.ensure_fast_gate();
-  let idx=(target.id as usize)&(STAGED_BUCKETS-1);
   let mut staged=self.staged.borrow_mut();
+  if staged.bypass{
+   drop(staged);
+   return Self::push_direct_bypass(target,ingress,has_fast);
+  }
   if staged.buckets.is_empty(){
    staged.buckets=(0..STAGED_BUCKETS).map(|_|StagedBucket{actor_id:0,target:None,items:Vec::new()}).collect();
   }
-  let mut evict:Option<(Arc<ScheduledActor>,Vec<Ingress>)>=None;
+  let idx=staged_bucket_idx(target.id);
+  staged.pushes=staged.pushes.saturating_add(1);
+  let mut evicted=false;
   {
-   let StagedDirectBatch{buckets,total}=&mut *staged;
-   let bucket=&mut buckets[idx];
+   let s=&mut *staged;
+   let bucket=&mut s.buckets[idx];
    if bucket.actor_id!=0&&bucket.actor_id!=target.id{
+    evicted=true;
     let count=bucket.items.len();
-    *total=total.saturating_sub(count);
+    s.total=s.total.saturating_sub(count);
+    bucket.actor_id=0;
     if let Some(old_target)=bucket.target.take(){
-     let drained=std::mem::take(&mut bucket.items);
-     evict=Some((old_target,drained));
+     Self::flush_bucket_items(&old_target,&mut bucket.items,has_fast)?;
     }else{
      bucket.items.clear();
     }
-    bucket.actor_id=0;
-   }
-   if bucket.target.is_none(){
-    let Some(target_arc)=target.this.upgrade() else{return Err(Fault::Cancelled);};
-    bucket.actor_id=target.id;
-    bucket.target=Some(target_arc);
-    if bucket.items.capacity()<STAGED_BUCKET_CAP{
-     bucket.items.reserve(STAGED_BUCKET_CAP);
-    }
-   }
-   bucket.items.push(ingress);
-   *total+=1;
-   if bucket.items.len()>=STAGED_BUCKET_CAP{
-    let count=bucket.items.len();
-    *total=total.saturating_sub(count);
-    let flush_target=bucket.target.take();
-    bucket.actor_id=0;
-    let mut flush_items=std::mem::take(&mut bucket.items);
-    drop(staged);
-    if let Some((old_t,mut old_items))=evict{
-     Self::flush_bucket_items(&old_t,&mut old_items,has_fast)?;
-    }
-    if let Some(ft)=flush_target{
-     Self::flush_bucket_items(&ft,&mut flush_items,has_fast)?;
-    }
-    return Ok(());
    }
   }
-  drop(staged);
-  if let Some((old_t,mut old_items))=evict{
-   Self::flush_bucket_items(&old_t,&mut old_items,has_fast)?;
+  if evicted{
+   staged.evictions=staged.evictions.saturating_add(1);
+   if staged.evictions>=8&&staged.evictions.saturating_mul(2)>=staged.pushes{
+    Self::flush_staged_inner(&mut staged,has_fast)?;
+    staged.bypass=true;
+    drop(staged);
+    return Self::push_direct_bypass(target,ingress,has_fast);
+   }
+  }
+  let s=&mut *staged;
+  let bucket=&mut s.buckets[idx];
+  if bucket.target.is_none(){
+   let Some(target_arc)=target.this.upgrade() else{return Err(Fault::Cancelled);};
+   bucket.actor_id=target.id;
+   bucket.target=Some(target_arc);
+   if bucket.items.capacity()<STAGED_BUCKET_CAP{
+    bucket.items.reserve(STAGED_BUCKET_CAP);
+   }
+  }
+  bucket.items.push(ingress);
+  s.total+=1;
+  if bucket.items.len()>=STAGED_BUCKET_CAP{
+   let count=bucket.items.len();
+   s.total=s.total.saturating_sub(count);
+   bucket.actor_id=0;
+   if let Some(ft)=bucket.target.take(){
+    Self::flush_bucket_items(&ft,&mut bucket.items,has_fast)?;
+   }else{
+    bucket.items.clear();
+   }
   }
   Ok(())
  }
@@ -4803,26 +4850,36 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    return Ok(false);
   }
   let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(local,callee)?;
-  // Fast bucket hit: avoids ArcSwap directory lookup and Gate SeqCst atomic on multi-send turns.
+  // Fast bucket hit: avoids ArcSwap directory lookup, Arc::clone, and Gate SeqCst atomic on multi-send turns.
   {
-   let staged=self.staged.borrow();
-   if !staged.buckets.is_empty(){
-    let idx=(slot as usize)&(STAGED_BUCKETS-1);
-    let b=&staged.buckets[idx];
-    if b.actor_id==slot{
-     if let Some(cur)=b.target.as_ref(){
-      if cur.actor_type==target_type&&!cur.closed_atomic.load(Ordering::Acquire)&&cur.mailbox_quota.is_none()&&!cur.env.gate.is_active(){
-       let cur=Arc::clone(cur);
-       drop(staged);
-       let ingress=if let Some(value)=scalars.single_u64(){
-        Ingress::SendU64{handler,value}
-       }else{
-        Ingress::SendScalars{handler,meta:scalars.meta,values:scalars.values}
-       };
-       self.stage_direct(&cur,ingress)?;
-       return Ok(true);
+   let mut staged=self.staged.borrow_mut();
+   if !staged.bypass&&!staged.buckets.is_empty(){
+    let idx=staged_bucket_idx(slot);
+    let hit=staged.buckets[idx].actor_id==slot
+     &&staged.buckets[idx].target.as_ref().is_some_and(|cur|
+      cur.actor_type==target_type&&!cur.closed_atomic.load(Ordering::Acquire)&&cur.mailbox_quota.is_none()&&!cur.env.gate.is_active()
+     );
+    if hit{
+     let ingress=if let Some(value)=scalars.single_u64(){
+      Ingress::SendU64{handler,value}
+     }else{
+      Ingress::SendScalars{handler,meta:scalars.meta,values:scalars.values}
+     };
+     staged.pushes=staged.pushes.saturating_add(1);
+     staged.buckets[idx].items.push(ingress);
+     staged.total+=1;
+     if staged.buckets[idx].items.len()>=STAGED_BUCKET_CAP{
+      let count=staged.buckets[idx].items.len();
+      staged.total=staged.total.saturating_sub(count);
+      staged.buckets[idx].actor_id=0;
+      let has_fast=self.ensure_fast_gate();
+      if let Some(ft)=staged.buckets[idx].target.take(){
+       Self::flush_bucket_items(&ft,&mut staged.buckets[idx].items,has_fast)?;
+      }else{
+       staged.buckets[idx].items.clear();
       }
      }
+     return Ok(true);
     }
    }
   }
@@ -4865,19 +4922,29 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   }
   let (target_type,handler)=self.op_cache.borrow_mut().get_or_insert_with(||Box::new(InlineOpCache::empty())).resolve(local,callee)?;
   {
-   let staged=self.staged.borrow();
-   if !staged.buckets.is_empty(){
-    let idx=(slot as usize)&(STAGED_BUCKETS-1);
-    let b=&staged.buckets[idx];
-    if b.actor_id==slot{
-     if let Some(cur)=b.target.as_ref(){
-      if cur.actor_type==target_type&&!cur.closed_atomic.load(Ordering::Acquire)&&cur.mailbox_quota.is_none()&&!cur.env.gate.is_active(){
-       let cur=Arc::clone(cur);
-       drop(staged);
-       self.stage_direct(&cur,Ingress::SendFlat{handler,payload})?;
-       return Ok(None);
+   let mut staged=self.staged.borrow_mut();
+   if !staged.bypass&&!staged.buckets.is_empty(){
+    let idx=staged_bucket_idx(slot);
+    let hit=staged.buckets[idx].actor_id==slot
+     &&staged.buckets[idx].target.as_ref().is_some_and(|cur|
+      cur.actor_type==target_type&&!cur.closed_atomic.load(Ordering::Acquire)&&cur.mailbox_quota.is_none()&&!cur.env.gate.is_active()
+     );
+    if hit{
+     staged.pushes=staged.pushes.saturating_add(1);
+     staged.buckets[idx].items.push(Ingress::SendFlat{handler,payload});
+     staged.total+=1;
+     if staged.buckets[idx].items.len()>=STAGED_BUCKET_CAP{
+      let count=staged.buckets[idx].items.len();
+      staged.total=staged.total.saturating_sub(count);
+      staged.buckets[idx].actor_id=0;
+      let has_fast=self.ensure_fast_gate();
+      if let Some(ft)=staged.buckets[idx].target.take(){
+       Self::flush_bucket_items(&ft,&mut staged.buckets[idx].items,has_fast)?;
+      }else{
+       staged.buckets[idx].items.clear();
       }
      }
+     return Ok(None);
     }
    }
   }

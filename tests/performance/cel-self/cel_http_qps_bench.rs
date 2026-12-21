@@ -384,13 +384,13 @@ fn main() {
     };
 
     let launcher_plan = catalog.plans()["HttpLauncher"].clone();
-    let (start_id, start_shape) = find(&launcher_plan.contract().handlers, "Start");
+    let (start_id, _start_shape) = find(&launcher_plan.contract().handlers, "Start");
     let launcher = service
         .spawn(launcher_plan, Arc::clone(&image), 0)
         .expect("spawn launcher");
 
     let server_plan = catalog.plans()["HttpServer"].clone();
-    let (srv_listen_id, srv_listen_shape) = find(&server_plan.contract().handlers, "Listen");
+    let (srv_listen_id, _srv_listen_shape) = find(&server_plan.contract().handlers, "Listen");
     let srv_accept_timed_id = server_plan
         .contract()
         .handlers
@@ -401,26 +401,23 @@ fn main() {
     let (srv_stat_id, srv_stat_shape) = find(&server_plan.contract().handlers, "GetStat");
 
     let client_plan = catalog.plans()["HttpClient"].clone();
-    let (connect_id, connect_shape) = find(&client_plan.contract().handlers, "Connect");
+    let (connect_id, _connect_shape) = find(&client_plan.contract().handlers, "Connect");
     let (ka_id, ka_shape) = find(&client_plan.contract().handlers, "GetKeepAlive");
-    let (short_id, short_shape) = find(&client_plan.contract().handlers, "GetShort");
-    let (short_batch_id, short_batch_shape) = find(&client_plan.contract().handlers, "GetShortBatch");
-    let (short_timed_id, short_timed_shape) = find(&client_plan.contract().handlers, "GetShortTimed");
+    let (short_id, _short_shape) = find(&client_plan.contract().handlers, "GetShort");
+    let (short_batch_id, _short_batch_shape) = find(&client_plan.contract().handlers, "GetShortBatch");
+    let (short_timed_id, _short_timed_shape) = find(&client_plan.contract().handlers, "GetShortTimed");
     let (cli_stat_id, cli_stat_shape) = find(&client_plan.contract().handlers, "GetClientStat");
-    let (close_id, close_shape) = find(&client_plan.contract().handlers, "Close");
+    let (close_id, _close_shape) = find(&client_plan.contract().handlers, "Close");
 
     let ka_digest = expected_resp_digest(EXPECTED_KA_RESP);
     let close_digest = expected_resp_digest(EXPECTED_CLOSE_RESP);
 
     macro_rules! call_sync {
-        ($actor:expr, $hid:expr, $shape:expr, $args:expr $(,)?) => {{
-            let call = ($actor).try_call($hid, $args).expect("try_call");
-            let wire = call
-                .receiver()
-                .recv_timeout(Duration::from_secs(60))
-                .expect("recv timeout")
-                .expect("call failed");
-            celc_actor::nested_contract::decode_typed($shape, &wire).expect("decode")
+        ($actor:expr, $hid:expr, $_shape:expr, $args:expr $(,)?) => {{
+            ($actor)
+                .call_typed_sync($hid, $args, Duration::from_secs(60))
+                .expect("call_typed_sync failed")
+                .expect("expected reply value")
         }};
     }
 
@@ -785,7 +782,7 @@ fn main() {
         assert_eq!(sum, close_digest * (short_n as u64));
 
         // Wait briefly until all server-side HttpConn::ServeTimed messages are tallied
-        let get_u64 = |actor: &cel_nested_vm::scheduled_actor::ScheduledActor, hid, shape: &celc_mir::sum_layout::ValueShape, idx: u64| -> u64 {
+        let get_u64 = |actor: &cel_nested_vm::scheduled_actor::ScheduledActor, hid, _shape: &celc_mir::sum_layout::ValueShape, idx: u64| -> u64 {
             match call_sync!(actor, hid, shape, vec![Value::U64(idx)]) {
                 Value::U64(v) => v,
                 other => panic!("expected U64, got {other:?}"),

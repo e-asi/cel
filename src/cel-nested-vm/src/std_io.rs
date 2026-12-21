@@ -1781,6 +1781,54 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }
    }else if job.effect.request().callee==TRANSFER{
     let handle=job.socket_handle.unwrap();
+    let direct_transfer_res=if !sockets.contains(handle)&&!active.busy(handle)
+     &&!persistent.values().any(|j|j.socket_handle==Some(handle))
+     &&!replies.iter().any(|r|r.resource==Some(handle))
+     &&job.effect.submission_started()
+    {
+     if let (Some(direct),Some(caller),Some(target))=(
+      shared.direct_sockets.get(handle).filter(|d|!d.is_materialized()&&d.is_idle_for_transfer()),
+      job.effect.socket_owner().upgrade(),
+      job.target.as_ref().and_then(Weak::upgrade),
+     ){
+      if direct.owner_actor_id()!=caller.id(){
+       Some(Err("only the current socket controller may transfer ownership".into()))
+      }else if target.is_closed(){
+       Some(Err("socket target Actor is closed".into()))
+      }else{
+       direct.set_owner(target.id());
+       direct.fence();
+       if target.id()!=caller.id(){
+        caller.remove_owned_direct_socket(handle);
+        target.add_owned_direct_socket(handle);
+       }
+       let new_scoped=SocketOwner::for_effect(&job.effect,Arc::downgrade(&target));
+       if new_scoped.scope.is_some()||shard.has_scoped_direct.load(Ordering::Acquire){
+        let mut scoped=lock(&shard.scoped_direct);
+        if new_scoped.scope.is_some(){
+         scoped.insert(handle,new_scoped);
+         shard.has_scoped_direct.store(true,Ordering::Release);
+        }else{
+         scoped.remove(&handle);
+         if scoped.is_empty(){shard.has_scoped_direct.store(false,Ordering::Release);}
+        }
+       }
+       Some(Ok(Value::Bool(true)))
+      }
+     }else{None}
+    }else{None};
+    if let Some(result)=direct_transfer_res{
+     let transferred=result.is_ok();
+     if let Some(mut reply)=complete(job,result){
+      if transferred{reply.socket=Some(handle);}
+      replies.push_back(reply);
+     }else if transferred{
+      if let Some(direct)=shared.direct_sockets.take(handle){let _=direct.close_now();}
+      shard.direct_only_sockets.fetch_sub(1,Ordering::Relaxed);
+      shard.allocator.release(handle);
+     }
+     continue;
+    }
     materialize_direct_tcp(handle,&job.effect,&mut sockets,&mut owners,shard,&shared);
     let controller=owners.get(&handle).and_then(|owner|owner.actor.upgrade());
     let caller=job.effect.socket_owner().upgrade();let target=job.target.as_ref().and_then(Weak::upgrade);
