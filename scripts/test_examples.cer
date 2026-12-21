@@ -1,0 +1,541 @@
+//! 统一的 Cel 示例端到端验收脚本（纯 Cel + stdlib/std 自举实现）。
+//!
+//! 运行示例（在仓库根目录执行）：
+//!   PATH="$PWD/target/debug:$PATH" target/debug/cel run scripts/test_examples.cer \
+//!     --timeout-ms 300000 --allow-port target/debug/cel --allow-port target/debug/cel-noded
+//!
+//! 按套件筛选（在 `--` 之后传参）：
+//!   PATH="$PWD/target/debug:$PATH" target/debug/cel run scripts/test_examples.cer \
+//!     --timeout-ms 300000 --allow-port target/debug/cel --allow-port target/debug/cel-noded \
+//!     -- --only watch-rebuild,rust-nif,remote
+
+module main.
+
+import filelib;
+import filename;
+import fs;
+import io;
+import os;
+import port;
+import re;
+import string;
+import tcp;
+import time;
+
+export [main/0].
+
+struct SuiteStats { name: String, passed: i64, failed: i64, skipped: i64 }
+struct Config { cel_bin: String, noded_bin: String, only: String, keep_artifacts: bool }
+
+// ---------------------------------------------------------------------------
+// 通用辅助函数
+// ---------------------------------------------------------------------------
+
+vec_contains(items: Vec<String>, target: String): bool ->
+    n = len(items),
+    i: u64 = 0,
+    while i < n {
+        if string:eq(clone(items[i]), clone(target)) -> return true; end
+        i += 1;
+    },
+    false.
+
+path_ancestor(path: String, levels: u64): String ->
+    cur = path,
+    i: u64 = 0,
+    while i < levels {
+        cur = filename:dirname(cur);
+        i += 1;
+    },
+    cur.
+
+resolve_bin(debug_path: String, release_path: String, fallback: String): String ->
+    case fs:is_regular(clone(debug_path)) of
+        Ok(true) -> debug_path;
+        _ -> case fs:is_regular(clone(release_path)) of Ok(true) -> release_path; _ -> fallback end
+    end.
+
+parse_config(): Config ->
+    cel_bin = resolve_bin("target/debug/cel", "target/release/cel", "cel"),
+    noded_bin = resolve_bin("target/debug/cel-noded", "target/release/cel-noded", "cel-noded"),
+    only = "",
+    keep_artifacts = false,
+    raw = os:args(),
+    n = len(raw),
+    i: u64 = 0,
+    while i < n {
+        arg = clone(raw[i]);
+        if string:eq(clone(arg), "--only") andalso i + 1 < n -> only = clone(raw[i + 1]), i += 2
+        ; string:eq(clone(arg), "--cel") andalso i + 1 < n -> cel_bin = clone(raw[i + 1]), i += 2
+        ; string:eq(clone(arg), "--noded") andalso i + 1 < n -> noded_bin = clone(raw[i + 1]), i += 2
+        ; string:eq(clone(arg), "--keep-artifacts") -> keep_artifacts = true, i += 1
+        ; _ -> i += 1
+        end;
+    },
+    Config { cel_bin, noded_bin, only, keep_artifacts }.
+
+suite_enabled(only: String, name: String): bool ->
+    if string:is_empty(clone(only)) -> return true; end,
+    parts = string:split(only, ",", 'all'),
+    n = len(parts),
+    i: u64 = 0,
+    while i < n {
+        if string:eq(string:trim(clone(parts[i])), clone(name)) -> return true; end
+        i += 1;
+    },
+    false.
+
+first_line(stdout: String, stderr: String): String ->
+    raw = if string:is_empty(string:trim(clone(stderr))) -> string:trim(stdout) ; _ -> string:trim(stderr) end,
+    if string:is_empty(clone(raw)) -> return "(no output)"; end,
+    lines = string:split(raw, "\n", 'all'),
+    string:trim(clone(lines[0])).
+
+wait_for_tcp(addr: String, timeout_ms: u64): bool ->
+    deadline = time:monotonic_ms() + timeout_ms,
+    while time:monotonic_ms() < deadline {
+        case tcp:connect_timeout(clone(addr), 250) of
+            Ok(sock) -> _ = tcp:close(sock), return true;
+            Err(_) -> time:sleep_ms(100)
+        end;
+    },
+    false.
+
+log_pass(label: String, detail: String): void ->
+    if string:is_empty(clone(detail)) -> io:format("  [PASS] ~s~n", {label})
+    ; _ -> io:format("  [PASS] ~s (~s)~n", {label, detail})
+    end.
+
+log_fail(label: String, detail: String): void ->
+    io:format("  [FAIL] ~s: ~s~n", {label, detail}).
+
+log_skip(label: String, reason: String): void ->
+    io:format("  [SKIP] ~s: ~s~n", {label, reason}).
+
+// ---------------------------------------------------------------------------
+// 套件 1: starters
+// ---------------------------------------------------------------------------
+
+async run_starters(cel_bin: String): SuiteStats ->
+    passed: i64 = 0,
+    failed: i64 = 0,
+    case fs:list_dir("examples/starters") of
+        Err(msg) -> log_fail("examples/starters", msg), SuiteStats { name: "starters", passed: 0, failed: 1, skipped: 0 };
+        Ok(entries) ->
+            n = len(entries),
+            i: u64 = 0,
+            while i < n {
+                rel = filename:join("examples/starters", clone(entries[i]));
+                case fs:is_dir(clone(rel)) of
+                    Ok(true) ->
+                        case await port:run(clone(cel_bin), vec_from(["test", clone(rel)])) of
+                            Ok(r) ->
+                                if r.exit_code == 0 -> passed += 1, log_pass(rel, "")
+                                ; _ -> failed += 1, log_fail(rel, first_line(r.stdout, r.stderr))
+                                end;
+                            Err(e) -> failed += 1, log_fail(rel, e)
+                        end;
+                    _ -> _ = false
+                end;
+                i += 1;
+            },
+            SuiteStats { name: "starters", passed, failed, skipped: 0 }
+    end.
+
+// ---------------------------------------------------------------------------
+// 套件 2: standalone
+// ---------------------------------------------------------------------------
+
+is_excluded_top(top: String): bool ->
+    string:contains(
+        "|starters|cel-website|observer-lab|watch-rebuild|rust-nif|remote-ref|remote-monitor|remote-link|vm-actor-bridge|shell|http-service|json-service|json-service-project|service-lifecycle|tcp-service|",
+        string:concat(string:concat("|", top), "|")
+    ).
+
+extract_module_name(text: String): Option<String> ->
+    lines = string:split(text, "\n", 'all'),
+    n = len(lines),
+    i: u64 = 0,
+    while i < n {
+        trimmed = string:trim(clone(lines[i]));
+        if string:starts_with(clone(trimmed), "module ") ->
+            rest = string:trim(string:slice(clone(trimmed), 7, string:length(clone(trimmed)))),
+            rlen = string:length(clone(rest)),
+            if rlen > 1 andalso (string:ends_with(clone(rest), ".") orelse string:ends_with(clone(rest), ";")) ->
+                return Some(string:trim(string:slice(rest, 0, rlen - 1)))
+            ; _ -> _ = false
+            end
+        ; _ -> _ = false
+        end;
+        i += 1;
+    },
+    None.
+
+count_cer_in_dir(dir: String): i64 ->
+    case fs:list_dir(dir) of
+        Err(_) -> 0;
+        Ok(entries) ->
+            count: i64 = 0,
+            n = len(entries),
+            i: u64 = 0,
+            while i < n {
+                if string:ends_with(clone(entries[i]), ".cer") -> count += 1 ; _ -> _ = false end;
+                i += 1;
+            },
+            count
+    end.
+
+async run_standalone(cel_bin: String): SuiteStats ->
+    passed: i64 = 0,
+    failed: i64 = 0,
+    case filelib:wildcard("examples/**/*.cer") of
+        Err(msg) -> log_fail("standalone", msg), SuiteStats { name: "standalone", passed: 0, failed: 1, skipped: 0 };
+        Ok(files) ->
+            n = len(files),
+            i: u64 = 0,
+            while i < n {
+                rel = clone(files[i]);
+                parts = string:split(clone(rel), "/", 'all');
+                skip = false;
+                if len(parts) < 2 -> skip = true ; _ -> _ = false end;
+                if not skip andalso is_excluded_top(clone(parts[1])) -> skip = true ; _ -> _ = false end;
+                if not skip andalso vec_contains(clone(parts), "rejected") -> skip = true ; _ -> _ = false end;
+                if not skip andalso vec_contains(clone(parts), "guards")
+                    andalso not string:eq(clone(rel), "examples/native-checks/guards/string-capacity.cer") ->
+                    skip = true
+                ; _ -> _ = false
+                end;
+
+                if not skip ->
+                    case fs:read_text(clone(rel)) of
+                        Err(_) -> _ = false;
+                        Ok(text) ->
+                            has_main = case re:is_match(clone(text), "(?m)^\\s*(?:async\\s+)?main\\s*\\(\\s*\\)") of Ok(v) -> v; Err(_) -> false end,
+                            if has_main ->
+                                top_dir = filename:join("examples", clone(parts[1])),
+                                has_toml = case fs:is_regular(filename:join(clone(top_dir), "cel.toml")) of Ok(v) -> v; Err(_) -> false end,
+                                parent_dir = filename:dirname(clone(rel)),
+                                ok = false,
+                                via_fallback = false,
+                                err_msg = "",
+
+                                mod_opt = extract_module_name(text),
+                                case mod_opt of
+                                    Some(mod_name) ->
+                                        use_proj = has_toml orelse not string:eq(clone(parent_dir), clone(top_dir)) orelse count_cer_in_dir(clone(parent_dir)) > 1,
+                                        if use_proj ->
+                                            depth = len(string:split(clone(mod_name), ".", 'all')),
+                                            proj_dir = if has_toml -> clone(top_dir)
+                                            ; depth == 1 andalso string:eq(clone(parent_dir), filename:join(clone(top_dir), "src")) -> clone(top_dir)
+                                            ; depth > 1 -> path_ancestor(clone(rel), depth)
+                                            ; _ -> clone(parent_dir)
+                                            end,
+                                            case await port:run(clone(cel_bin), vec_from(["run-project", proj_dir, mod_name])) of
+                                                Ok(r1) ->
+                                                    if r1.exit_code == 0 -> ok = true
+                                                    ; _ ->
+                                                        err_msg = first_line(r1.stdout, r1.stderr),
+                                                        case await port:run(clone(cel_bin), vec_from(["run", clone(rel)])) of
+                                                            Ok(r2) -> if r2.exit_code == 0 -> ok = true, via_fallback = true ; _ -> _ = false end;
+                                                            Err(_) -> _ = false
+                                                        end
+                                                    end;
+                                                Err(e) -> err_msg = e
+                                            end
+                                        ; _ ->
+                                            case await port:run(clone(cel_bin), vec_from(["run", clone(rel)])) of
+                                                Ok(r0) -> if r0.exit_code == 0 -> ok = true ; _ -> err_msg = first_line(r0.stdout, r0.stderr) end;
+                                                Err(e) -> err_msg = e
+                                            end
+                                        end;
+                                    None ->
+                                        case await port:run(clone(cel_bin), vec_from(["run", clone(rel)])) of
+                                            Ok(r0) -> if r0.exit_code == 0 -> ok = true ; _ -> err_msg = first_line(r0.stdout, r0.stderr) end;
+                                            Err(e) -> err_msg = e
+                                        end
+                                end,
+
+                                if ok -> passed += 1, log_pass(rel, if via_fallback -> "via cel run" ; _ -> "" end)
+                                ; _ -> failed += 1, log_fail(rel, err_msg)
+                                end
+                            ; _ -> _ = false
+                            end
+                    end
+                ; _ -> _ = false
+                end;
+                i += 1;
+            },
+            SuiteStats { name: "standalone", passed, failed, skipped: 0 }
+    end.
+
+// ---------------------------------------------------------------------------
+// 套件 3: servers（长驻服务启动冒烟验证）
+// ---------------------------------------------------------------------------
+
+async check_server(cel_bin: String, label: String, args: Vec<String>): bool ->
+    case await port:open_line(cel_bin, args) of
+        Err(msg) -> log_fail(label, msg), false;
+        Ok(h) ->
+            time:sleep_ms(1500),
+            ok = case await port:exit_status(h) of
+                Ok(st) ->
+                    if string:eq(clone(st), "running") -> log_pass(clone(label), "running cleanly after 1.5s"), true
+                    ; string:eq(clone(st), "exit:0") -> log_pass(clone(label), "exited 0"), true
+                    ; _ -> log_fail(clone(label), string:concat("exited early: ", st)), false
+                    end;
+                Err(msg) -> log_fail(clone(label), msg), false
+            end,
+            _ = await port:close(h),
+            ok
+    end.
+
+async run_servers(cel_bin: String): SuiteStats ->
+    passed: i64 = 0,
+    failed: i64 = 0,
+    if await check_server(clone(cel_bin), "examples/http-service", vec_from(["run", "examples/http-service/main.cer"])) -> passed += 1 ; _ -> failed += 1 end,
+    if await check_server(clone(cel_bin), "examples/json-service", vec_from(["run", "examples/json-service/main.cer"])) -> passed += 1 ; _ -> failed += 1 end,
+    if await check_server(clone(cel_bin), "examples/json-service-project", vec_from(["run-project", "examples/json-service-project", "app"])) -> passed += 1 ; _ -> failed += 1 end,
+    if await check_server(clone(cel_bin), "examples/service-lifecycle", vec_from(["run-project", "examples/service-lifecycle", "app"])) -> passed += 1 ; _ -> failed += 1 end,
+    if await check_server(clone(cel_bin), "examples/tcp-service", vec_from(["run", "examples/tcp-service/main.cer"])) -> passed += 1 ; _ -> failed += 1 end,
+    SuiteStats { name: "servers", passed, failed, skipped: 0 }.
+
+// ---------------------------------------------------------------------------
+// 套件 4: negative（预期失败的守卫与拒绝用例）
+// ---------------------------------------------------------------------------
+
+async run_negative(cel_bin: String): SuiteStats ->
+    passed: i64 = 0,
+    failed: i64 = 0,
+
+    case filelib:wildcard("examples/native-checks/guards/*.cer") of
+        Ok(files) ->
+            n = len(files),
+            i: u64 = 0,
+            while i < n {
+                rel = clone(files[i]);
+                if not string:eq(clone(rel), "examples/native-checks/guards/string-capacity.cer") ->
+                    case await port:run(clone(cel_bin), vec_from(["run", clone(rel)])) of
+                        Ok(r) -> if r.exit_code != 0 -> passed += 1, log_pass(rel, "rejected as expected") ; _ -> failed += 1, log_fail(rel, "unexpectedly succeeded") end;
+                        Err(e) -> failed += 1, log_fail(rel, e)
+                    end
+                ; _ -> _ = false
+                end;
+                i += 1;
+            };
+        Err(_) -> _ = false
+    end,
+
+    patterns = vec_from([
+        "examples/remote-ref/rejected/*.cer",
+        "examples/remote-monitor/rejected/*.cer",
+        "examples/remote-link/rejected/*.cer"
+    ]),
+    pn = len(patterns),
+    pi: u64 = 0,
+    while pi < pn {
+        case filelib:wildcard(clone(patterns[pi])) of
+            Ok(files) ->
+                n = len(files),
+                i: u64 = 0,
+                while i < n {
+                    rel = clone(files[i]);
+                    cmd = vec_from(["run", clone(rel), "--node", "alpha@host-a", "--connect", "beta@host-b", "--cookie-env", "CEL_CHECK_UNSET", "--check"]);
+                    case await port:run(clone(cel_bin), cmd) of
+                        Ok(r) -> if r.exit_code != 0 -> passed += 1, log_pass(rel, "rejected as expected") ; _ -> failed += 1, log_fail(rel, "unexpectedly succeeded") end;
+                        Err(e) -> failed += 1, log_fail(rel, e)
+                    end;
+                    i += 1;
+                };
+            Err(_) -> _ = false
+        end;
+        pi += 1;
+    },
+    SuiteStats { name: "negative", passed, failed, skipped: 0 }.
+
+// ---------------------------------------------------------------------------
+// 套件 5 & 6: watch-rebuild / rust-nif
+// ---------------------------------------------------------------------------
+
+async run_watch_rebuild(cel_bin: String): SuiteStats ->
+    label = "examples/watch-rebuild/src/main.cer",
+    cmd = vec_from(["run-project", "examples/watch-rebuild/src", "main", "--allow-port", "cel"]),
+    case await port:run(cel_bin, cmd) of
+        Ok(r) ->
+            if r.exit_code == 0 -> log_pass(label, ""), SuiteStats { name: "watch-rebuild", passed: 1, failed: 0, skipped: 0 }
+            ; _ -> log_fail(label, first_line(r.stdout, r.stderr)), SuiteStats { name: "watch-rebuild", passed: 0, failed: 1, skipped: 0 }
+            end;
+        Err(e) -> log_fail(label, e), SuiteStats { name: "watch-rebuild", passed: 0, failed: 1, skipped: 0 }
+    end.
+
+async run_rust_nif(cel_bin: String, keep_artifacts: bool): SuiteStats ->
+    passed: i64 = 0,
+    failed: i64 = 0,
+    case await port:run_timeout(clone(cel_bin), vec_from(["compile", "examples/rust-nif"]), 180000) of
+        Ok(rc) ->
+            if rc.exit_code == 0 ->
+                passed += 1,
+                log_pass("examples/rust-nif (compile)", ""),
+                case await port:run(cel_bin, vec_from(["run-project", "examples/rust-nif", "main", "--json"])) of
+                    Ok(rr) ->
+                        if rr.exit_code == 0 andalso string:contains(clone(rr.stdout), "\"ucell\"") andalso string:contains(clone(rr.stdout), "\"42\"") ->
+                            passed += 1, log_pass("examples/rust-nif (run-project)", "[\"ucell\",\"42\"]")
+                        ; _ -> failed += 1, log_fail("examples/rust-nif (run-project)", first_line(rr.stdout, rr.stderr))
+                        end;
+                    Err(e) -> failed += 1, log_fail("examples/rust-nif (run-project)", e)
+                end
+            ; _ -> failed += 1, log_fail("examples/rust-nif (compile)", first_line(rc.stdout, rc.stderr))
+            end;
+        Err(e) -> failed += 1, log_fail("examples/rust-nif (compile)", e)
+    end,
+    if not keep_artifacts ->
+        _ = fs:remove_dir_all("examples/rust-nif/ebin"),
+        _ = fs:remove_dir_all("examples/rust-nif/native/fast_math/target")
+    ; _ -> _ = false
+    end,
+    SuiteStats { name: "rust-nif", passed, failed, skipped: 0 }.
+
+// ---------------------------------------------------------------------------
+// 套件 7: remote（cel-noded + cel serve-node 分布式全链路）
+// ---------------------------------------------------------------------------
+
+async run_remote(cel_bin: String, noded_bin: String): SuiteStats ->
+    passed: i64 = 0,
+    failed: i64 = 0,
+    skipped: i64 = 0,
+
+    noded_h = case await port:open_line(noded_bin, vec_from(["--listen", "127.0.0.1:45369"])) of
+        Ok(h) -> h;
+        Err(e) -> log_fail("cel-noded", e), return SuiteStats { name: "remote", passed: 0, failed: 1, skipped: 0 };
+    end,
+    if not wait_for_tcp("127.0.0.1:45369", 5000) ->
+        _ = await port:close(noded_h),
+        log_fail("cel-noded", "failed to listen on 127.0.0.1:45369"),
+        return SuiteStats { name: "remote", passed: 0, failed: 1, skipped: 0 };
+    end,
+
+    // 7.1 remote-ref
+    ref_srv = vec_from([
+        "serve-node", "examples/remote-ref/service.cer", "--actor", "Counter", "--export", "counter",
+        "--export-handler", "Add", "--export-handler", "Echo", "--export-handler", "Merge",
+        "--export-handler", "Total", "--export-handler", "Mirror",
+        "--node", "beta@127.0.0.1", "--accept", "alpha@127.0.0.1", "--local-dev"
+    ]),
+    case await port:open_line(clone(cel_bin), ref_srv) of
+        Err(e) -> failed += 1, log_fail("examples/remote-ref/service.cer", e);
+        Ok(srv) ->
+            time:sleep_ms(800),
+            clients = vec_from(["examples/remote-ref/client.cer", "examples/remote-ref/node-info.cer", "examples/remote-ref/flow-info.cer"]),
+            cn = len(clients),
+            i: u64 = 0,
+            while i < cn {
+                f = clone(clients[i]);
+                cmd = vec_from(["run", clone(f), "--node", "alpha@127.0.0.1", "--connect", "beta@127.0.0.1", "--local-dev", "--json"]);
+                case await port:run(clone(cel_bin), cmd) of
+                    Ok(r) -> if r.exit_code == 0 -> passed += 1, log_pass(f, "") ; _ -> failed += 1, log_fail(f, first_line(r.stdout, r.stderr)) end;
+                    Err(e) -> failed += 1, log_fail(f, e)
+                end;
+                i += 1;
+            },
+            _ = await port:close(srv)
+    end,
+    skipped += 1,
+    log_skip("examples/remote-ref/client-lan.cer", "dual-host LAN variant"),
+
+    // 7.2 remote-monitor (cancel + node)
+    mon_srv = vec_from(["serve-node", "examples/remote-monitor/service.cer", "--actor", "Worker", "--export", "worker", "--export-handler", "Ping", "--node", "beta@host-b", "--accept", "alpha@host-a", "--local-dev"]),
+    case await port:open_line(clone(cel_bin), mon_srv) of
+        Err(e) -> failed += 1, log_fail("examples/remote-monitor/service.cer", e);
+        Ok(srv) ->
+            time:sleep_ms(800),
+            clients = vec_from(["examples/remote-monitor/cancel.cer", "examples/remote-monitor/node.cer"]),
+            cn = len(clients),
+            i: u64 = 0,
+            while i < cn {
+                f = clone(clients[i]);
+                cmd = vec_from(["run", clone(f), "--node", "alpha@host-a", "--connect", "beta@host-b", "--local-dev", "--json"]);
+                case await port:run(clone(cel_bin), cmd) of
+                    Ok(r) -> if r.exit_code == 0 -> passed += 1, log_pass(f, "") ; _ -> failed += 1, log_fail(f, first_line(r.stdout, r.stderr)) end;
+                    Err(e) -> failed += 1, log_fail(f, e)
+                end;
+                i += 1;
+            },
+            _ = await port:close(srv)
+    end,
+
+    // 7.3 remote-monitor/client.cer (--max-requests 1)
+    mon_srv1 = vec_from(["serve-node", "examples/remote-monitor/service.cer", "--actor", "Worker", "--export", "worker", "--export-handler", "Ping", "--node", "beta@host-b", "--accept", "alpha@host-a", "--local-dev", "--max-requests", "1"]),
+    case await port:open_line(clone(cel_bin), mon_srv1) of
+        Err(e) -> failed += 1, log_fail("examples/remote-monitor/client.cer", e);
+        Ok(srv) ->
+            time:sleep_ms(800),
+            cmd = vec_from(["run", "examples/remote-monitor/client.cer", "--node", "alpha@host-a", "--connect", "beta@host-b", "--local-dev", "--json"]),
+            case await port:run(clone(cel_bin), cmd) of
+                Ok(r) -> if r.exit_code == 0 -> passed += 1, log_pass("examples/remote-monitor/client.cer", "") ; _ -> failed += 1, log_fail("examples/remote-monitor/client.cer", first_line(r.stdout, r.stderr)) end;
+                Err(e) -> failed += 1, log_fail("examples/remote-monitor/client.cer", e)
+            end,
+            _ = await port:close(srv)
+    end,
+
+    // 7.4 remote-link (target.cer + controller.cer via port:run_input)
+    link_srv = vec_from(["serve-node", "examples/remote-link/target.cer", "--actor", "Worker", "--export", "worker", "--export-handler", "Ping", "--node", "beta@host-b", "--accept", "alpha@host-a", "--local-dev", "--max-requests", "1"]),
+    case await port:open_line(clone(cel_bin), link_srv) of
+        Err(e) -> failed += 1, log_fail("examples/remote-link/controller.cer", e);
+        Ok(srv) ->
+            time:sleep_ms(800),
+            ctrl_cmd = vec_from(["serve", "examples/remote-link/controller.cer", "--actor", "Controller", "--node", "alpha@host-a", "--connect", "beta@host-b", "--local-dev"]),
+            case await port:run_input(cel_bin, ctrl_cmd, "Probe(\"beta@host-b\")\n", 30000) of
+                Ok(r) -> if r.exit_code == 0 -> passed += 1, log_pass("examples/remote-link/controller.cer", "") ; _ -> failed += 1, log_fail("examples/remote-link/controller.cer", first_line(r.stdout, r.stderr)) end;
+                Err(e) -> failed += 1, log_fail("examples/remote-link/controller.cer", e)
+            end,
+            _ = await port:close(srv)
+    end,
+
+    _ = await port:close(noded_h),
+    SuiteStats { name: "remote", passed, failed, skipped }.
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+async main(): Result<i64, String> ->
+    cfg = parse_config(),
+    io:format("Using cel: ~s~nUsing cel-noded: ~s~n", {clone(cfg.cel_bin), clone(cfg.noded_bin)}),
+
+    total_pass: i64 = 0,
+    total_fail: i64 = 0,
+    total_skip: i64 = 0,
+    summaries: Vec<SuiteStats> = vec_new(),
+
+    suites = vec_from(["starters", "standalone", "servers", "negative", "watch-rebuild", "rust-nif", "remote"]),
+    sn = len(suites),
+    si: u64 = 0,
+    while si < sn {
+        name = clone(suites[si]);
+        if suite_enabled(clone(cfg.only), clone(name)) ->
+            io:format("~n=== Suite: ~s ===~n", {clone(name)}),
+            s = if string:eq(clone(name), "starters") -> await run_starters(clone(cfg.cel_bin))
+            ; string:eq(clone(name), "standalone") -> await run_standalone(clone(cfg.cel_bin))
+            ; string:eq(clone(name), "servers") -> await run_servers(clone(cfg.cel_bin))
+            ; string:eq(clone(name), "negative") -> await run_negative(clone(cfg.cel_bin))
+            ; string:eq(clone(name), "watch-rebuild") -> await run_watch_rebuild(clone(cfg.cel_bin))
+            ; string:eq(clone(name), "rust-nif") -> await run_rust_nif(clone(cfg.cel_bin), cfg.keep_artifacts)
+            ; _ -> await run_remote(clone(cfg.cel_bin), clone(cfg.noded_bin))
+            end,
+            total_pass += s.passed, total_fail += s.failed, total_skip += s.skipped,
+            vec_push(summaries, s)
+        ; _ -> _ = false
+        end;
+        si += 1;
+    },
+
+    io:println("\n=== Summary ==="),
+    mn = len(summaries),
+    i: u64 = 0,
+    while i < mn {
+        s = clone(summaries[i]);
+        io:format("  ~s: ~B passed, ~B failed, ~B skipped~n", {s.name, s.passed, s.failed, s.skipped});
+        i += 1;
+    },
+    io:format("  TOTAL: ~B passed, ~B failed, ~B skipped~n", {total_pass, total_fail, total_skip}),
+
+    if total_fail > 0 -> Err("one or more example suites failed") ; _ -> Ok(0) end.

@@ -102,10 +102,12 @@ pub type ProtocolOp=(&'static str,&'static [(&'static str,&'static str)],&'stati
 pub const PORT_OPS:&[ProtocolOp]=&[
  ("open",&[("command","String"),("args","Vec<String>"),("framing","String")],"u64"),
  ("send",&[("port","u64"),("data","Binary")],"bool"),
+ ("close_stdin",&[("port","u64")],"bool"),
  ("recv",&[("port","u64")],"Binary"),
  ("exit_status",&[("port","u64")],"String"),
  ("os_pid",&[("port","u64")],"u64"),
  ("close",&[("port","u64")],"bool"),
+ ("run",&[("command","String"),("args","Vec<String>"),("stdin","String")],"Vec<String>"),
 ];
 pub const UDP_OPS:&[ProtocolOp]=&[
  ("open",&[("port","u64"),("ip","String")],"u64"),

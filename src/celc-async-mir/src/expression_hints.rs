@@ -61,7 +61,7 @@ impl<'a> Hints<'a>{
      "len"|"str_len"|"vec_capacity"=>Some(plain("u64")),
      "clone"|"vec_clone"=>arguments.first().and_then(|arg|self.ty(arg,expected)),
      "vec_pop"|"vec_remove"|"map_get"|"map_remove"=>{let receiver=arguments.first().and_then(|arg|self.ty(arg,None));child(receiver.as_ref(),usize::from(name.starts_with("map_"))).map(|value|Type{name:"Option".into(),arguments:vec![value]})},
-     "vec_from"=>arguments.first().and_then(|arg|child(self.ty(arg,None).as_ref(),0)).map(|element|Type{name:"Vec".into(),arguments:vec![element]}).or_else(||expected.cloned()),
+     "vec_from"=>arguments.first().and_then(|arg|match arg{ast::Expr::Array(items)=>items.first().and_then(|item|self.ty(item,None)),_=>child(self.ty(arg,None).as_ref(),0)}).map(|element|Type{name:"Vec".into(),arguments:vec![element]}).or_else(||expected.cloned()),
      "str_eq"|"str_contains"|"str_starts_with"|"str_ends_with"|"str_is_empty"|"vec_is_empty"|"map_is_empty"|"map_has"=>Some(plain("bool")),
      "str_concat"|"str_slice"|"str_clone"=>Some(plain("String")),
      "binary_new"|"binary_concat"|"binary_slice"=>Some(plain("Binary")),

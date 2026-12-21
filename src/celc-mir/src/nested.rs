@@ -1475,6 +1475,19 @@ impl<'program> Lower<'program>{
       let dest=self.reg(expected.clone())?;self.op(Op::VecNew{dest,capacity})?;return Ok(dest);
      }
      ("vec_from",[value])=>{
+      if let Expr::Array(items)=value{
+       let element=vector_element(expected)?.clone();
+       let cap=self.expr(&Expr::UnsignedInteger(items.len() as u64),&ValueShape::U64)?;
+       let mut cur=self.reg(expected.clone())?;
+       self.op(Op::VecNew{dest:cur,capacity:cap})?;
+       for item in items{
+        let elem_reg=self.expr(item,&element)?;
+        let next=self.reg(expected.clone())?;
+        self.op(Op::VecPush{dest:next,source:cur,value:elem_reg})?;
+        cur=next;
+       }
+       return Ok(cur);
+      }
       let source_kind=self.infer(value)?;
       if !matches!(source_kind,ValueShape::Array(_,_)|ValueShape::Slice(_)){
        return fail("vec_from requires an array or slice");
@@ -1803,6 +1816,12 @@ impl<'program> Lower<'program>{
      "vec_new"|"vec_with_capacity"=>return fail("Vec construction needs an explicit expected Vec<T> type"),
      "vec_from"=>{
       let [value]=arguments.as_slice() else{return fail("vec_from requires one argument");};
+      if let Expr::Array(items)=value{
+       let Some(first)=items.first() else{return fail("empty vec_from([]) needs an explicit expected Vec<T> type");};
+       let elem=self.infer(first)?;
+       let result=ValueShape::Vector(Box::new(elem));
+       vector_element(&result)?;return Ok(result);
+      }
       let source=self.infer(value)?;
       if !matches!(source,ValueShape::Array(_,_)|ValueShape::Slice(_)){return fail("vec_from requires an array or slice");}
       let result=ValueShape::Vector(Box::new(source.sequence_element().map_err(|e|Error(e.0))?.clone()));

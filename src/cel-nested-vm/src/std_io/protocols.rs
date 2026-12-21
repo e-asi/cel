@@ -1852,6 +1852,8 @@ impl ProtocolHub {
             "handshake_info" => "handshake_info",
             "exit_status" => "exit_status",
             "os_pid" => "os_pid",
+            "close_stdin" => "close_stdin",
+            "run" => "run",
             "request" => "request",
             "accept_request" => "accept_request",
             "read_request" => "read_request",
@@ -2264,6 +2266,10 @@ pub(super) fn admission_parts(
                 ("{String,u64,Binary}", other) => {
                     static SHAPE: OnceLock<ValueShape> = OnceLock::new();
                     other == SHAPE.get_or_init(|| ValueShape::tuple([ValueShape::HeapText, ValueShape::U64, ValueShape::Binary]))
+                }
+                ("Vec<String>", other) => {
+                    static SHAPE: OnceLock<ValueShape> = OnceLock::new();
+                    other == SHAPE.get_or_init(|| ValueShape::Vector(Box::new(ValueShape::HeapText)))
                 }
                 _ => false,
             }

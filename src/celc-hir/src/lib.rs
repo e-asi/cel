@@ -630,16 +630,35 @@ impl Context<'_>{
     }
    }
    "vec_from"=>{
-    let mut source=None;
-    for (index,argument) in arguments.iter().enumerate(){
-     let actual=self.resolve(argument);
-     if index==0{source=Some(actual);}
-    }
-    match source{
-     Some(Ty::Array(element,_)|Ty::Slice(element))=>Ty::Vec(element),
-     _=>{
-      self.diagnostics.push(err("TypeMismatch","vec_from requires an array or inline snapshot slice; use vec_clone for a Vec"));
+    if let [Expr::Array(values)]=arguments{
+     let mut element=match expected{Some(Ty::Vec(inner))=>Some(inner.as_ref().clone()),_=>None};
+     for value in values{
+      let actual=self.resolve_expected(value,element.as_ref());
+      if let Some(exp)=&element{
+       if !compatible(exp,&actual,value){
+        self.diagnostics.push(err("TypeMismatch",format!("vec_from element must have type `{exp}`, but got `{actual}`")));
+       }
+      }else{element=Some(actual);}
+     }
+     let element=element.unwrap_or_else(||{
+      self.diagnostics.push(err("VectorContext","empty vec_from([]) requires an expected Vec<T> element type"));
       Ty::Other("<error>".into())
+     });
+     let ty=Ty::Vec(Box::new(element));
+     self.sequence_type(&ty);self.reject_restricted_aggregate(&ty);
+     ty
+    }else{
+     let mut source=None;
+     for (index,argument) in arguments.iter().enumerate(){
+      let actual=self.resolve(argument);
+      if index==0{source=Some(actual);}
+     }
+     match source{
+      Some(Ty::Array(element,_)|Ty::Slice(element))=>Ty::Vec(element),
+      _=>{
+       self.diagnostics.push(err("TypeMismatch","vec_from requires an array or inline snapshot slice; use vec_clone for a Vec"));
+       Ty::Other("<error>".into())
+      }
      }
     }
    }

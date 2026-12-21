@@ -87,3 +87,26 @@ is_regular(path: String): Result<bool, String> -> std::fs::is_regular(path).
 
 /// 判断是否为目录，路径不存在时返回 false。
 is_dir(path: String): Result<bool, String> -> std::fs::is_dir(path).
+
+/// 判断路径（文件或目录）是否存在。
+exists(path: String): Result<bool, String> ->
+    if is_regular(clone(path))? -> return Ok(true); end,
+    is_dir(path).
+
+/// 递归删除文件或目录树（受 `--io-root` 沙箱约束）。路径不存在时返回 `Ok(false)`。
+remove_dir_all(path: String): Result<bool, String> ->
+    if is_dir(clone(path))? ->
+        entries = list_dir(clone(path))?,
+        n = len(entries),
+        i: u64 = 0,
+        while i < n {
+            child = str:concat(str:concat(clone(path), "/"), clone(entries[i]));
+            _ = remove_dir_all(child)?;
+            i += 1;
+        },
+        del_dir(path)
+    ; is_regular(clone(path))? ->
+        delete(path)
+    ; _ ->
+        Ok(false)
+    end.

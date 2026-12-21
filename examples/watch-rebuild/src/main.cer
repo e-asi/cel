@@ -6,12 +6,7 @@ import port;
 export [main/0].
 
 async main(): Result<Binary, String> ->
-    args: Vec<String> = vec_new(),
-    vec_push(args, "watch"),
-    vec_push(args, "examples/watch-rebuild/src"),
-    vec_push(args, "--once"),
-    vec_push(args, "--json"),
-    case await port:open_line("cel", args) of
+    case await port:open_line("cel", vec_from(["watch", "examples/watch-rebuild/src", "--once", "--json"])) of
         Ok(p) ->
             res = await port:recv_timeout(p, 5000),
             _ = await port:close(p),

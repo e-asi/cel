@@ -71,7 +71,7 @@ impl PortPolicy {
 struct PortHandle {
     os_pid: u32,
     framing: Framing,
-    stdin_tx: mpsc::Sender<Vec<u8>>,
+    stdin_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     stdout_rx: AsyncMutex<mpsc::Receiver<Result<Vec<u8>, String>>>,
     child: Arc<Mutex<Option<Child>>>,
     exit_status: Arc<Mutex<Option<String>>>,
@@ -333,7 +333,7 @@ pub(super) async fn run(
             let handle = PortHandle {
                 os_pid,
                 framing,
-                stdin_tx,
+                stdin_tx: Mutex::new(Some(stdin_tx)),
                 stdout_rx: AsyncMutex::new(stdout_rx),
                 child: child_arc,
                 exit_status,
@@ -349,12 +349,142 @@ pub(super) async fn run(
             if handle.framing == Framing::Packet2 && data.len() > u16::MAX as usize {
                 return Err("packet2 payload exceeds 65535 bytes".into());
             }
-            handle
+            let tx = handle
                 .stdin_tx
-                .send(data.to_vec())
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .ok_or_else(|| "port stdin closed".to_string())?;
+            tx.send(data.to_vec())
                 .await
                 .map_err(|_| "port stdin closed".to_string())?;
             Ok(Value::Bool(true))
+        }
+        ("close_stdin", [Value::U64(id)]) => {
+            let handle = cx.get::<PortHandle>(*id)?;
+            if let Ok(mut g) = handle.stdin_tx.lock() {
+                g.take();
+            }
+            Ok(Value::Bool(true))
+        }
+        ("run", [Value::Text(cmd), Value::Vector { elements, .. }, Value::Text(stdin_text)]) => {
+            policy.check_command(cmd)?;
+            let prev = policy.active_ports.fetch_add(1, Ordering::AcqRel);
+            if prev >= policy.max_ports {
+                policy.active_ports.fetch_sub(1, Ordering::AcqRel);
+                return Err(format!("max_ports limit ({}) exceeded", policy.max_ports));
+            }
+            let mut cmd_args = Vec::with_capacity(elements.len());
+            for el in elements {
+                let Value::Text(s) = el else {
+                    policy.active_ports.fetch_sub(1, Ordering::AcqRel);
+                    return Err("port args must be Vec<String>".into());
+                };
+                cmd_args.push(s.clone());
+            }
+
+            let mut command = Command::new(cmd);
+            command
+                .args(&cmd_args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let mut child = match command.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    policy.active_ports.fetch_sub(1, Ordering::AcqRel);
+                    return Err(format!("failed to spawn port `{cmd}`: {e}"));
+                }
+            };
+            let os_pid = child.id();
+            let child_stdin = child.stdin.take();
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
+            let stdin_bytes = stdin_text.as_bytes().to_vec();
+            let active_counter = policy.active_ports.clone();
+            let child_arc = Arc::new(Mutex::new(Some(child)));
+
+            // Drop guard guarantees the child process tree is killed if the outer future
+            // is cancelled (e.g. by `run_timeout`).
+            struct RunGuard {
+                os_pid: u32,
+                child: Arc<Mutex<Option<Child>>>,
+                active_counter: Arc<AtomicUsize>,
+            }
+            impl Drop for RunGuard {
+                fn drop(&mut self) {
+                    self.active_counter.fetch_sub(1, Ordering::AcqRel);
+                    let child = self.child.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut c) = child {
+                        kill_child_tree(&mut c);
+                    } else {
+                        kill_pid_tree(self.os_pid);
+                    }
+                }
+            }
+            let _guard = RunGuard {
+                os_pid,
+                child: child_arc.clone(),
+                active_counter,
+            };
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name(format!("cel-port-run-{os_pid}"))
+                .spawn(move || {
+                    if let Some(mut stdin) = child_stdin {
+                        if !stdin_bytes.is_empty() {
+                            let _ = stdin.write_all(&stdin_bytes);
+                        }
+                        // Dropping stdin sends EOF so interactive tools exit cleanly.
+                    }
+                    let err_thread = child_stderr.map(|mut err_pipe| {
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            let _ = err_pipe.read_to_end(&mut buf);
+                            String::from_utf8_lossy(&buf).into_owned()
+                        })
+                    });
+                    let stdout_str = if let Some(mut out_pipe) = child_stdout {
+                        let mut buf = Vec::new();
+                        let _ = out_pipe.read_to_end(&mut buf);
+                        String::from_utf8_lossy(&buf).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    let stderr_str = err_thread
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let exit_code = match child_arc.lock().ok().and_then(|mut g| g.take()) {
+                        Some(mut c) => c
+                            .wait()
+                            .ok()
+                            .and_then(|st| st.code())
+                            .map(i64::from)
+                            .unwrap_or(-1),
+                        None => -1,
+                    };
+                    let _ = tx.send((exit_code, stdout_str, stderr_str));
+                })
+                .map_err(|e| format!("port run thread spawn failed: {e}"))?;
+
+            let (exit_code, stdout_str, stderr_str) = rx
+                .await
+                .map_err(|_| "port run worker terminated unexpectedly".to_string())?;
+            Ok(Value::Vector {
+                elements: vec![
+                    Value::Text(exit_code.to_string()),
+                    Value::Text(stdout_str),
+                    Value::Text(stderr_str),
+                ]
+                .into(),
+                capacity: 3,
+            })
         }
         ("recv", [Value::U64(id)]) => {
             let handle = cx.get::<PortHandle>(*id)?;

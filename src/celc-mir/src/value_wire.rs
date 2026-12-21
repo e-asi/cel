@@ -1008,7 +1008,7 @@ fn constant(shape:&ValueShape,expr:&Expr,budget:&mut Budget,depth:usize)->Result
     let mut source=source;let mut source_depth=depth+1;
     loop{budget.visit(source_depth)?;if let Expr::Group(inner)=source{source=inner;source_depth+=1;}else{break;}}
     let Expr::Array(values)=source else{return fail("constant vec_from requires a literal array");};
-    validate_shape(&ValueShape::Array(child.clone(),values.len()))?;
+    validate_shape(&ValueShape::Vector(child.clone()))?;
     let elements=values.iter().map(|value|constant(child,value,budget,depth+1)).collect::<Result<Vec<_>>>()?;
     Value::Vector{capacity:elements.len(),elements:elements.into()}
    }
