@@ -1301,14 +1301,12 @@ impl ProtocolHub {
         let Some(Ok(pool)) = self.inline_tokio.get() else { return; };
         let idx = shard_idx % pool.shards.len();
         let shard = &pool.shards[idx];
-        let woke = if !shard.in_block_on.load(Ordering::Acquire) {
-            Self::poll_one_shard_nonblocking(shard).unwrap_or(false)
-        } else {
-            false
-        };
-        if !woke && !shard.in_block_on.load(Ordering::Acquire) {
-            if let Some(sched) = self.scheduler.get() {
-                sched.wake_idle_worker(idx);
+        if !shard.in_block_on.load(Ordering::Acquire) {
+            let _ = Self::poll_one_shard_nonblocking(shard);
+            if !shard.in_block_on.load(Ordering::Acquire) {
+                if let Some(sched) = self.scheduler.get() {
+                    sched.wake_idle_worker(idx);
+                }
             }
         }
     }
@@ -1701,7 +1699,7 @@ impl ProtocolHub {
             let out = http2::try_run_sync(&mut cx, op, args);
             if out.is_some() && op == "respond" {
                 if let Ok((_, shard_idx)) = self.protocol_runtime(shard_key) {
-                    self.try_pump_tokio_shard(shard_idx);
+                    self.notify_tokio_shard(shard_idx);
                 }
             }
             out
@@ -1728,7 +1726,11 @@ impl ProtocolHub {
                 }
             };
             if out.is_some() && matches!(op, "respond") {
-                self.try_pump_tokio_shard(shard_idx);
+                if module == "http2" {
+                    self.notify_tokio_shard(shard_idx);
+                } else {
+                    self.try_pump_tokio_shard(shard_idx);
+                }
             }
             out
         };
@@ -1788,7 +1790,7 @@ impl ProtocolHub {
         };
         match parked {
             Ok(ParkOutcome::Parked) => {
-                if op == "request" {
+                if op == "request" && module != "http2" {
                     self.try_pump_tokio_shard(shard_idx);
                 } else {
                     self.notify_tokio_shard(shard_idx);

@@ -1418,7 +1418,7 @@ impl ScheduledActor{
           return Ok(Call{invocation,cancel:None,actor:Weak::new(),isolated:self.isolated,scope:None,control:false});
          }
          if state.core.is_sync_local_handler(handler){
-          match state.core.try_inline_local_sync_wire_reply(handler,&arguments,defaults,1024,None){
+          match state.core.try_inline_local_sync_wire_reply(handler,&arguments,defaults,4096,None){
            Ok(Some((invocation,failed,yielded)))=>{
             self.env.trace.record(self.id,"admit",Some(handler));
             if failed{self.close_failed_turn(&mut state);}
@@ -1577,7 +1577,7 @@ impl ScheduledActor{
     return Ok(Call{invocation,cancel:None,actor:Weak::new(),isolated:self.isolated,scope:None,control:false});
    }
    if state.core.is_sync_local_handler(handler){
-    match state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,1024,None){
+    match state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,None){
      Ok(Some((invocation,failed,yielded)))=>{
       self.env.trace.record(self.id,"admit",Some(handler));
       if failed{self.close_failed_turn(&mut state);}
@@ -1597,7 +1597,7 @@ impl ScheduledActor{
     }
    }else if state.core.is_inline_host_eligible(handler){
     let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.cached_direct_tcp.take(),state.op_cache.take());
-    let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,1024,Some(&send_ctx));
+    let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,Some(&send_ctx));
     if send_ctx.created_resources.get(){state.owns_resources=true;}
     if let Some(last)=send_ctx.take_last_ref(){state.last_direct_ref=Some(last);}
     state.process_dict=send_ctx.take_process_dict();
@@ -2464,7 +2464,7 @@ impl ScheduledActor{
        let reference=cel_mailbox::Reference::fresh().map_err(|e|invalid(format!("request Ref: {e:?}")))?;
        let mut inserted_ref=false;
        let refs_check=self.direct_refs.get().map(|r|lock(r).check_entry_budget()).transpose();
-       if let Err(fault)=refs_check{return Err(fault);}
+       refs_check?;
        let outcome=target.try_admit_or_run_local_request(handler,LocalRequestPayload::Effect(&mut request.arguments),&cur_opts,||{
         let refs=self.direct_refs_box();
         let cancel=Arc::new(AtomicBool::new(false));
@@ -2607,6 +2607,14 @@ impl ScheduledActor{
     state.core.resume(request.ticket,None).map_err(|e|crate::async_actor::fault(&e))?;
     return Ok(());
    }
+  }
+  if request.callee==celc_async_mir::builtins::SHUTDOWN_REQUESTED{
+   if !request.arguments.is_empty()||request.result_shape.as_deref()!=Some(&celc_mir::sum_layout::ValueShape::Bool){
+    return Err(invalid("process operation signature mismatch"));
+   }
+   if state.core.current_deadline().is_some_and(|d|Instant::now()>=d){return Err(Fault::DeadlineExceeded);}
+   state.core.resume(request.ticket,Some(Value::Bool(self.env.process.requested()))).map_err(|e|crate::async_actor::fault(&e))?;
+   return Ok(());
   }
   if standard_io&&request.callee==celc_async_mir::builtins::TCP_READ{
    if let [Value::U64(handle),Value::U64(limit)]=request.arguments.as_slice(){
@@ -4341,6 +4349,7 @@ impl<'a> InlineSendCtx<'a>{
   self
  }
  #[inline]
+ #[allow(dead_code)]
  fn take_staged_nonempty(&self)->Option<Box<StagedDirectBatch>>{
   let mut staged=self.staged.borrow_mut();
   if staged.is_empty(){
@@ -5852,7 +5861,6 @@ impl ScheduledActor{
   let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
   let mut leaf_reported=false;
   let mut leaf_streak=0u32;
-  let mut yielded_only=false;
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
    let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
@@ -6023,9 +6031,7 @@ impl ScheduledActor{
    }else{
     state.core.poll_with_send_burst(slice,send_host,&mut burst)
    };
-   if !matches!(polled,Poll::Yielded){
-    if let Some(ctx)=&send_ctx{let _=ctx.flush_staged();}
-   }
+   if let Some(ctx)=&send_ctx{let _=ctx.flush_staged();}
    let charge_turn=|remaining:u64, used:u64|remaining.saturating_sub(used.saturating_sub(fuel_before).max(1));
    if !matches!(polled,Poll::Idle|Poll::Awaiting(_)){
     burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
@@ -6106,7 +6112,7 @@ impl ScheduledActor{
      // end-of-burst recheck needs to observe the producer's head.
     },
     Poll::Idle=>break,
-    Poll::Yielded=>{yielded_only=true;break;},
+    Poll::Yielded=>break,
    }
   }
   if let Some(ctx)=&send_ctx{
@@ -6122,11 +6128,6 @@ impl ScheduledActor{
   let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
   if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&(state.core.pending()>0||!inbox_empty);
-  if yielded_only&&again&&!state.stopping&&!state.closed{
-   if let Some(ctx)=&send_ctx{
-    state.staged_batch=ctx.take_staged_nonempty();
-   }
-  }
   state.core.finish_hot_state(again);
   if self.close_failed_turn(state){return (false,true,None);}
   let mut handoff=None;

@@ -66,6 +66,7 @@ impl Store {
         self.write_gen.fetch_add(1, Ordering::AcqRel);
         self.release_read_cache_if_present();
     }
+    #[allow(clippy::type_complexity)]
     fn commit_batch_locked(
         &self,
         direct: Option<(&[u8], Option<&[u8]>, bool)>, // (key_or_val, opt_val_for_put, is_append)

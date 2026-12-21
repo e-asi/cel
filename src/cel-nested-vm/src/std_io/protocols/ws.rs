@@ -158,10 +158,10 @@ pub(crate) struct Session {
     reader: Mutex<SplitStream<Stream>>,
     writer: Mutex<SplitSink<Stream, Message>>,
     handshake: Vec<Vec<u8>>,
-    /// Non-zero message fingerprint when `try_send_sync` enqueued a message via
-    /// `start_send` and `poll_flush` returned `Pending`; prevents dropping a
-    /// different subsequent message if the original send is cancelled.
-    pending_send_hash: std::sync::atomic::AtomicU64,
+    /// Exact message queued by `try_send_sync` via `start_send` when `poll_flush`
+    /// returned `Pending`, guarded by `has_pending_send` so the common path stays lock-free.
+    has_pending_send: std::sync::atomic::AtomicBool,
+    pending_send: std::sync::Mutex<Option<Message>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -345,7 +345,8 @@ impl Session {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             handshake,
-            pending_send_hash: std::sync::atomic::AtomicU64::new(0),
+            has_pending_send: std::sync::atomic::AtomicBool::new(false),
+            pending_send: std::sync::Mutex::new(None),
         }
     }
 
@@ -514,42 +515,16 @@ impl Session {
         })
     }
 
-    fn msg_fingerprint(message: &Message) -> u64 {
-        let (tag, bytes): (u64, &[u8]) = match message {
-            Message::Text(s) => (1, s.as_bytes()),
-            Message::Binary(b) => (2, b.as_ref()),
-            Message::Ping(b) => (9, b.as_ref()),
-            Message::Pong(b) => (10, b.as_ref()),
-            Message::Close(Some(f)) => (8, f.reason.as_bytes()),
-            Message::Close(None) => (8, &[]),
-            Message::Frame(_) => (15, &[]),
-        };
-        let mut h: u64 = 0xcbf29ce484222325 ^ tag;
-        h = h.wrapping_mul(0x100000001b3) ^ (bytes.len() as u64);
-        let sample = bytes.len().min(64);
-        for &b in &bytes[..sample] {
-            h = (h ^ (b as u64)).wrapping_mul(0x100000001b3);
-        }
-        if bytes.len() > 64 {
-            for &b in &bytes[bytes.len() - 32..] {
-                h = (h ^ (b as u64)).wrapping_mul(0x100000001b3);
-            }
-        }
-        if h == 0 { 1 } else { h }
-    }
-
     async fn send(&self, message: Message) -> Result<(), String> {
         let mut writer = self.writer.lock().await;
-        let fp = Self::msg_fingerprint(&message);
-        let pending = self.pending_send_hash.swap(0, Ordering::AcqRel);
-        if pending == fp {
-            writer.flush().await.map_err(error)
-        } else if pending != 0 {
+        if self.has_pending_send.swap(false, Ordering::AcqRel) {
+            let pending = self.pending_send.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if pending.as_ref() == Some(&message) {
+                return writer.flush().await.map_err(error);
+            }
             writer.flush().await.map_err(error)?;
-            writer.send(message).await.map_err(error)
-        } else {
-            writer.send(message).await.map_err(error)
         }
+        writer.send(message).await.map_err(error)
     }
 
     #[cfg(target_os = "linux")]
@@ -636,18 +611,18 @@ impl Session {
         let _guard = DirectSyncGuard::enter();
         let waker = Waker::noop();
         let mut tcx = TaskContext::from_waker(waker);
-        let fp = Self::msg_fingerprint(&message);
-        let pending = self.pending_send_hash.load(Ordering::Acquire);
-        if pending != 0 {
+        if self.has_pending_send.load(Ordering::Acquire) {
             match Pin::new(&mut *writer).poll_flush(&mut tcx) {
                 Poll::Ready(Ok(())) => {
-                    self.pending_send_hash.store(0, Ordering::Release);
-                    if pending == fp {
+                    let pending = self.pending_send.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    self.has_pending_send.store(false, Ordering::Release);
+                    if pending.as_ref() == Some(&message) {
                         return Some(Ok(()));
                     }
                 }
                 Poll::Ready(Err(e)) => {
-                    self.pending_send_hash.store(0, Ordering::Release);
+                    let _ = self.pending_send.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    self.has_pending_send.store(false, Ordering::Release);
                     return Some(Err(error(e)));
                 }
                 Poll::Pending => return None,
@@ -658,20 +633,16 @@ impl Session {
             Poll::Ready(Err(e)) => return Some(Err(error(e))),
             Poll::Ready(Ok(())) => {}
         }
+        let backup = message.clone();
         if let Err(e) = Pin::new(&mut *writer).start_send(message) {
             return Some(Err(error(e)));
         }
         match Pin::new(&mut *writer).poll_flush(&mut tcx) {
-            Poll::Ready(Ok(())) => {
-                self.pending_send_hash.store(0, Ordering::Release);
-                Some(Ok(()))
-            }
-            Poll::Ready(Err(e)) => {
-                self.pending_send_hash.store(0, Ordering::Release);
-                Some(Err(error(e)))
-            }
+            Poll::Ready(Ok(())) => Some(Ok(())),
+            Poll::Ready(Err(e)) => Some(Err(error(e))),
             Poll::Pending => {
-                self.pending_send_hash.store(fp, Ordering::Release);
+                *self.pending_send.lock().unwrap_or_else(|e| e.into_inner()) = Some(backup);
+                self.has_pending_send.store(true, Ordering::Release);
                 None
             }
         }
@@ -785,6 +756,9 @@ pub(super) fn try_run_sync(
             }
         }
         ("send", [Value::U64(id), Value::U64(opcode), Value::Bytes(body)]) => {
+            if body.len() > 64 * 1024 {
+                return None;
+            }
             let session = match get_session(cx, *id) {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),

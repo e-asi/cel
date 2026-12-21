@@ -48,7 +48,7 @@ impl Context{
    builtins::WAIT_SHUTDOWN=>None,_=>return Err(Fault::InvalidValue("unknown process operation".into())),
   };
   if !request.arguments.is_empty()||request.result_shape.as_deref()!=output.as_ref(){return Err(Fault::InvalidValue("process operation signature mismatch".into()));}
-  let clock=matches!(request.callee.as_str(),builtins::MONOTONIC_MS|builtins::MONOTONIC_US|builtins::MONOTONIC_NS|builtins::UNIX_MS);
+  let immediate=matches!(request.callee.as_str(),builtins::MONOTONIC_MS|builtins::MONOTONIC_US|builtins::MONOTONIC_NS|builtins::UNIX_MS|builtins::SHUTDOWN_REQUESTED|builtins::REQUEST_SHUTDOWN);
   let mut pending=crate::lock(&self.0.pending);
   if !effect.begin_submission(){return Err(Fault::Cancelled);}
   let value=match effect.request().callee.as_str(){
@@ -72,7 +72,7 @@ impl Context{
   match effect.encode_result(value){
    // Parked shutdown waits do not delay the clock, but already queued
    // replies keep their place when the reply budget is under pressure.
-   Ok(reply) if clock&&!pending.iter().any(|item|matches!(item,Pending::Ready(_)))=>publish(&mut pending,reply),
+   Ok(reply) if immediate&&!pending.iter().any(|item|matches!(item,Pending::Ready(_)))=>publish(&mut pending,reply),
    Ok(reply)=>pending.push_back(Pending::Ready(reply)),
    Err((fault,effect,_))=>{effect.fail(fault.clone());return Err(fault);},
   }

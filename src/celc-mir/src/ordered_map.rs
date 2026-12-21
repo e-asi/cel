@@ -763,6 +763,7 @@ enum PosChild {
 const POS_INLINE_CAP: usize = 4;
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum PosChildren {
     Inline {
         len: u8,

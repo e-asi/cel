@@ -213,7 +213,7 @@ impl DirectActiveHook {
                         break;
                     }
                     if cur_credit != u64::MAX {
-                        let prev = self.credit.fetch_update(
+                        let prev = self.credit.try_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
                             |c| if c == 0 || c == u64::MAX { None } else { Some(c - 1) },
@@ -310,7 +310,7 @@ impl sockets::DirectReadHook for DirectActiveHook {
                         break;
                     }
                     if cur_credit != u64::MAX {
-                        let prev = self.credit.fetch_update(
+                        let prev = self.credit.try_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
                             |c| if c == 0 || c == u64::MAX { None } else { Some(c - 1) },
