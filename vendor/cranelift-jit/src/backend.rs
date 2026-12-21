@@ -298,14 +298,24 @@ impl JITModule {
             cfg!(target_arch = "x86_64"),
             "PLT is currently only supported on x86_64"
         );
-        // jmp *got_ptr; ud2; ud2; ud2; ud2; ud2
-        let mut plt_val = [
-            0xff, 0x25, 0, 0, 0, 0, 0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b,
-        ];
         let what = got_ptr.as_ptr() as isize - 4;
         let at = plt_ptr as isize + 2;
-        plt_val[2..6].copy_from_slice(&i32::to_ne_bytes(i32::try_from(what - at).unwrap()));
-        std::ptr::write(plt_ptr, plt_val);
+        if let Ok(disp) = i32::try_from(what - at) {
+            // jmp *got_ptr(%rip); ud2; ud2; ud2; ud2; ud2
+            let mut plt_val = [
+                0xff, 0x25, 0, 0, 0, 0, 0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b, 0x0f, 0x0b,
+            ];
+            plt_val[2..6].copy_from_slice(&i32::to_ne_bytes(disp));
+            std::ptr::write(plt_ptr, plt_val);
+        } else {
+            // Distance exceeds ±2 GiB: use 64-bit indirect jump via caller-saved scratch r11.
+            // movabs r11, got_ptr; jmp qword ptr [r11]; ud2; int3
+            let mut plt_val = [
+                0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xff, 0x23, 0x0f, 0x0b, 0xcc,
+            ];
+            plt_val[2..10].copy_from_slice(&(got_ptr.as_ptr() as u64).to_ne_bytes());
+            std::ptr::write(plt_ptr, plt_val);
+        }
     }
 
     fn get_address(&self, name: &ModuleRelocTarget) -> *const u8 {
@@ -476,7 +486,7 @@ impl JITModule {
                 |name| self.get_address(name),
                 |name| self.get_got_address(name).as_ptr().cast(),
                 |name| self.get_plt_address(name),
-            );
+            )?;
         }
 
         for data in std::mem::take(&mut self.data_objects_to_finalize) {
@@ -489,7 +499,7 @@ impl JITModule {
                 |name| self.get_address(name),
                 |name| self.get_got_address(name).as_ptr().cast(),
                 |name| self.get_plt_address(name),
-            );
+            )?;
         }
 
         // Now that we're done patching, prepare the memory for execution!
@@ -523,11 +533,26 @@ impl JITModule {
             symbols: RefCell::new(builder.symbols),
             lookup_symbols: builder.lookup_symbols,
             libcall_names: builder.libcall_names,
-            memory: MemoryHandle {
-                code: Memory::new(branch_protection),
-                // Branch protection is not applicable to non-executable memory.
-                readonly: Memory::new(BranchProtection::None),
-                writable: Memory::new(BranchProtection::None),
+            memory: {
+                #[cfg(target_os = "windows")]
+                {
+                    let anchor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    MemoryHandle {
+                        code: Memory::new_with_anchor(branch_protection, anchor.clone()),
+                        // Branch protection is not applicable to non-executable memory.
+                        readonly: Memory::new_with_anchor(BranchProtection::None, anchor.clone()),
+                        writable: Memory::new_with_anchor(BranchProtection::None, anchor),
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    MemoryHandle {
+                        code: Memory::new(branch_protection),
+                        // Branch protection is not applicable to non-executable memory.
+                        readonly: Memory::new(BranchProtection::None),
+                        writable: Memory::new(BranchProtection::None),
+                    }
+                }
             },
             declarations: ModuleDeclarations::default(),
             function_got_entries: SecondaryMap::new(),
@@ -761,7 +786,7 @@ impl Module for JITModule {
                     },
                     |name| self.get_got_address(name).as_ptr().cast(),
                     |name| self.get_plt_address(name),
-                );
+                )?;
         } else {
             self.functions_to_finalize.push(id);
         }
@@ -833,7 +858,7 @@ impl Module for JITModule {
                     |name| unreachable!("non GOT or PLT relocation in function {} to {}", id, name),
                     |name| self.get_got_address(name).as_ptr().cast(),
                     |name| self.get_plt_address(name),
-                );
+                )?;
         } else {
             self.functions_to_finalize.push(id);
         }

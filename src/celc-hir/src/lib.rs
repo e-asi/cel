@@ -1894,7 +1894,7 @@ fn check_fn_locals(
  let total=f.body.len();
  for (index,stmt) in f.body.iter().enumerate(){
   let before=ctx.diagnostics.len();
-  let stmt_loc=spans.and_then(|s|s.statements.get(index).copied());
+  let stmt_loc=spans.and_then(|s|s.body_statements.get(index).or_else(||s.statements.get(index)).copied());
   if index+1==total&&f.output.is_some(){
    if let Statement::Expr(expr)=stmt{
     let expected=ctx.return_ty.clone();
@@ -2164,7 +2164,7 @@ fn infer_shell_profile(program:&Program,name:&str,allow_async:bool)->Result<(Opt
  };
  if !context.diagnostics.is_empty(){
   let fn_spans=program.spans.get(&function.name);
-  let tail_loc=fn_spans.and_then(|s|s.statements.last().copied());
+  let tail_loc=fn_spans.and_then(|s|s.body_statements.last().or_else(||s.statements.last()).copied());
   stamp_diagnostics(&mut context.diagnostics,fn_spans,tail_loc);
   return Err(context.diagnostics);
  }
@@ -2200,7 +2200,7 @@ fn infer_tail_profile(program:&Program,name:&str,allow_async:bool)->Result<Optio
  let result=tail.map(|expr|context.resolve(expr)).unwrap_or(Ty::Unit);
  if !context.diagnostics.is_empty(){
   let fn_spans=program.spans.get(&function.name);
-  let tail_loc=fn_spans.and_then(|s|s.statements.last().copied());
+  let tail_loc=fn_spans.and_then(|s|s.body_statements.last().or_else(||s.statements.last()).copied());
   stamp_diagnostics(&mut context.diagnostics,fn_spans,tail_loc);
   return Err(context.diagnostics);
  }

@@ -158,7 +158,7 @@ pub(crate) fn render_textmate_json() -> String {
             },
             "operators": {
                 "patterns": [
-                    { "name": "keyword.operator.cel", "match": "(->|=>|::|<<|>>|<=|>=|==|!=|\\|\\||&&|:=|\\+\\+|--|[+\\-*/%=<>!&|^~])" }
+                    { "name": "keyword.operator.cel", "match": "(\\|>>|=:=|=/=|\\.\\.=|\\|>|\\|\\||->|=>|::|:=|<<|>>|<-|<=|>=|==|!=|\\.\\.|\\?\\?|\\?=|\\+=|-=|\\*=|/=|%=|[+\\-*/%=<>!&|?])" }
                 ]
             }
         }
@@ -221,6 +221,15 @@ mod tests {
         for kw in CONTEXTUAL_KEYWORDS {
             assert!(ebnf.contains(kw), "EBNF missing contextual keyword {kw}");
             assert!(tm.contains(kw), "TextMate grammar missing contextual keyword {kw}");
+        }
+        let op_match = parsed["repository"]["operators"]["patterns"][0]["match"]
+            .as_str()
+            .expect("operators match regex");
+        for required in ["\\|>>", "\\|>", "=:=", "=/=", "\\.\\.=", "\\.\\.", "<-", "\\?\\?", "\\?=", "\\+=", "-=", "\\*=", "/=", "%="] {
+            assert!(op_match.contains(required), "TextMate operators regex missing {required}");
+        }
+        for forbidden in ["&&", "\\+\\+", "--", "^", "~"] {
+            assert!(!op_match.contains(forbidden), "TextMate operators regex should not contain {forbidden}");
         }
     }
 }

@@ -1,3 +1,4 @@
+//! test-env: CEL_LOG_LEVEL=warn
 // End-to-end test for #47: global log level (CEL_LOG_LEVEL / set_level) + JSON line logging.
 
 main(): Result<bool, String> ->

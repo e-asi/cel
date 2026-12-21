@@ -1,0 +1,58 @@
+// End-to-end tests for pipe-last operator `|>>` (data-last Erlang stdlib,
+// mixed `|>`/`|>>`, contextual literals, `?` propagation, and strict
+// left-to-right side-effect evaluation order).
+
+sub_args(a: i64, b: i64): i64 -> a - b.
+double(x: i64): i64 -> x * 2.
+
+parse_checked(offset: i64, x: i64): Result<i64, String> ->
+    if x >= 0 -> Ok(x + offset); _ -> Err("neg") end.
+
+test_pipe_last_erlang_lists_and_contextual_literal(): bool ->
+    xs = vec_from([1, 2, 3, 4]) |>> lists:filter(|x| x > 1) |>> lists:map(|x| x * 10),
+    assert(lists:length(xs) == 3),
+    assert(lists:sum(xs) == 90),
+    true.
+
+test_pipe_last_chained_map_updates(): bool ->
+    m0: Map<String, i64> = map_new(),
+    m1 = m0
+        |>> maps:put("a", 1)
+        |>> maps:put("b", 2)
+        |>> maps:put("a", 10)
+        |>> maps:remove("b"),
+    assert(maps:size(m1) == 1),
+    assert(maps:get("a", m1, -1) == 10),
+    true.
+
+test_pipe_first_and_pipe_last_mixed_and_try(): Result<bool, String> ->
+    // 5 |> sub_args(2) => sub_args(5, 2) == 3
+    // 3 |>> sub_args(10) => sub_args(10, 3) == 7
+    r = 5 |> sub_args(2) |>> sub_args(10),
+    assert(r == 7),
+    v = 4 |>> parse_checked(6)? |>> double(),
+    assert(v == 20),
+    Ok(true).
+
+bump_and_update(counter: u64, m: Map<String, i64>): Result<Map<String, i64>, String> ->
+    _ = atomic:fetch_add_i64(counter, 1)?,
+    Ok(maps:put("step", 1, m)).
+
+read_counter(counter: u64): i64 ->
+    case atomic:load_i64(counter) of
+        Ok(v) -> v;
+        Err(_) -> -1
+    end.
+
+test_pipe_last_strict_left_to_right_side_effect_order(): Result<bool, String> ->
+    c = atomic:new_i64(0)?,
+    m0: Map<String, i64> = map_new(),
+    // Strict left-to-right: `bump_and_update(c, m0)?` MUST run before
+    // `read_counter(c)` in the subsequent `|>> maps:put("seen", read_counter(c))`.
+    m1 = m0
+        |>> bump_and_update(c)?
+        |>> maps:put("seen", read_counter(c)),
+    _ = atomic:close(c)?,
+    assert(maps:get("step", m1, -1) == 1),
+    assert(maps:get("seen", m1, -1) == 1),
+    Ok(true).

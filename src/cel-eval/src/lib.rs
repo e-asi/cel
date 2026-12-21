@@ -98,7 +98,7 @@ impl Diagnostic{
  }
  pub(crate) fn from_hir(error:celc_hir::Diagnostic)->Self{
   let location=error.location.filter(|loc|loc.line>0).map(|loc|Location{
-   start:0,end:0,line:loc.line as usize,column:loc.column as usize,
+   start:loc.start as usize,end:loc.end as usize,line:loc.line as usize,column:loc.column as usize,
   });
   Self{stage:"type",severity:error.severity,code:error.code.into(),message:error.message,location}
  }

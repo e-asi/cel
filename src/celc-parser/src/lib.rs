@@ -78,13 +78,14 @@ pub fn starts_receive_block(tokens: &[Token]) -> bool {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
-pub struct SourceLoc{pub line:u32,pub column:u32}
+pub struct SourceLoc{pub line:u32,pub column:u32,pub start:u32,pub end:u32}
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
 pub struct FunctionSpans{
  pub file:String,
  pub decl:SourceLoc,
  pub calls:Vec<(String,SourceLoc)>,
  pub statements:Vec<SourceLoc>,
+ pub body_statements:Vec<SourceLoc>,
 }
 /// Handlers in different Actors can share a name and arity.
 pub fn actor_handler_span_key(actor:&str,handler:&str)->String{format!("{actor}::{handler}")}
@@ -362,11 +363,25 @@ impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
   Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,loop_stack:vec![],codec_impls:vec![],defer_cloned_nodes:0,pattern_cloned_nodes:0,repeat_nodes:0,repeat_bytes:0}
  }
- fn source_loc(&self,offset:usize)->Option<SourceLoc>{
-  if offset<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
-  let idx=self.macros.line_starts.partition_point(|&start|start<=offset).saturating_sub(1);
+ fn source_span(&self,start:usize,end:usize)->Option<SourceLoc>{
+  if start<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
+  let idx=self.macros.line_starts.partition_point(|&s|s<=start).saturating_sub(1);
   let line_start=self.macros.line_starts[idx];
-  Some(SourceLoc{line:(idx+1) as u32,column:(offset.saturating_sub(line_start)+1) as u32})
+  let rel_start=start.saturating_sub(self.macros.source_start);
+  let rel_end=end.max(start).saturating_sub(self.macros.source_start);
+  Some(SourceLoc{
+   line:(idx+1) as u32,
+   column:(start.saturating_sub(line_start)+1) as u32,
+   start:rel_start as u32,
+   end:rel_end as u32,
+  })
+ }
+ fn source_loc(&self,offset:usize)->Option<SourceLoc>{
+  self.source_span(offset,offset)
+ }
+ fn prev_token_end(&self,fallback:usize)->usize{
+  if self.pos==0{return fallback;}
+  self.tokens.get(self.pos-1).map_or(fallback,|t|t.span.end).max(fallback)
  }
  fn at(&self,s:&str)->bool{
   match &self.current().kind{Kind::Ident(v)=>v==s,Kind::Keyword(v)|Kind::Symbol(v)=>*v==s,_=>false}
@@ -635,19 +650,31 @@ impl Parser<'_>{
  fn block_tail_inner(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let close=if self.eat("begin"){"end"}else{self.expect("{")?;"}"};
   let mut statements=Vec::new();
+  let top_level=self.block_depth==1;
   while !self.at(close)&&!self.eof(){
    if self.starts_pattern_assignment(){
-    let loc=self.source_loc(self.current().span.start);
+    let stmt_start=self.current().span.start;
     let bindings=self.pattern_bindings()?;
-    if let (Some(loc),Some(spans))=(loc,&mut self.current_spans){
-     for _ in 0..bindings.len(){spans.statements.push(loc);}
+    let stmt_end=self.prev_token_end(stmt_start);
+    if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
+     for _ in 0..bindings.len(){
+      spans.statements.push(loc);
+      if top_level{spans.body_statements.push(loc);}
+     }
     }
     statements.extend(bindings);
     if !self.eat(";")&&!self.at(close){return self.fail("expected semicolon");}
     continue;
    }
+   let stmt_start=self.current().span.start;
    let is_branch=self.at("case")||self.at("if")||starts_receive_block(&self.tokens[self.pos..]);
    let statement=self.statement()?;
+   let stmt_end=self.prev_token_end(stmt_start);
+   if top_level{
+    if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
+     spans.body_statements.push(loc);
+    }
+   }
    statements.push(if is_branch{Self::branch_statement(statement,&tail,self.at(close))}else{statement});
   }
   self.expect(close)?;Ok(statements)
@@ -669,7 +696,8 @@ impl Parser<'_>{
   let on=actor.is_some();
   if on&&self.at("@"){return self.fail("Actor Handler IDs are assigned by the compiler");}
   let named_source=self.current().span.start>=self.macros.source_start;
-  let decl_loc=self.source_loc(self.current().span.start).unwrap_or_default();
+  let decl_span=self.current().span.clone();
+  let decl_loc=self.source_span(decl_span.start,decl_span.end).unwrap_or_default();
   let name=self.name()?;
   let mut type_params=Vec::new();
   let mut type_bounds=Vec::new();
@@ -715,7 +743,7 @@ impl Parser<'_>{
    else{BlockTail::Discard};
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),params.len())));
   let previous_spans=self.current_spans.replace(FunctionSpans{
-   file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
+   file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),body_statements:Vec::new(),
   });
   let body=if arrow_body{
    self.expect("->").and_then(|()|self.arrow_body(".",tail))
@@ -841,7 +869,7 @@ impl Parser<'_>{
   let mut arity:Option<usize>=None;
   let previous_function=std::mem::replace(&mut self.macros.function,named_source.then(||(name.clone(),1)));
   let previous_spans=self.current_spans.replace(FunctionSpans{
-   file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),
+   file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),body_statements:Vec::new(),
   });
   let res:Result<(),Diagnostic>=(||{
    loop{
@@ -1169,6 +1197,9 @@ impl Parser<'_>{
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   let mut body=Vec::new();
   loop{
+   let stmt_start=self.current().span.start;
+   let before_len=body.len();
+   let mut pushed_statement_span=false;
    if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
    else if self.starts_defer_statement(){body.push(self.parse_defer_arrow()?);}
    else if self.starts_return_statement(){
@@ -1179,6 +1210,7 @@ impl Parser<'_>{
      other=>Statement::Return(other),
     });
    }else if self.at("while")||self.at("for")||self.at("begin"){
+    pushed_statement_span=true;
     body.push(self.statement()?);
    }else if self.eat("break"){body.push(self.parse_loop_jump(true,false)?);}
    else if self.eat("continue"){body.push(self.parse_loop_jump(false,false)?);}
@@ -1190,6 +1222,16 @@ impl Parser<'_>{
      else{conditional.into_statement()}
     }else{Statement::Expr(self.expression(0)?)};
     body.push(if branch{Self::branch_statement(statement,&tail,self.at(close))}else{statement});
+   }
+   let added=body.len().saturating_sub(before_len);
+   let stmt_end=self.prev_token_end(stmt_start);
+   if added>0{
+    if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
+     for _ in 0..added{
+      if !pushed_statement_span{spans.statements.push(loc);}
+      spans.body_statements.push(loc);
+     }
+    }
    }
    if !self.eat(","){break;}
   }
@@ -1698,9 +1740,22 @@ impl Parser<'_>{
   ]}
  }
  fn statement(&mut self)->Result<Statement,Diagnostic>{
-  if let Some(loc)=self.source_loc(self.current().span.start){
-   if let Some(spans)=&mut self.current_spans{spans.statements.push(loc);}
+  let stmt_start=self.current().span.start;
+  let span_idx=if let (Some(loc),Some(spans))=(self.source_loc(stmt_start),&mut self.current_spans){
+   let idx=spans.statements.len();
+   spans.statements.push(loc);
+   Some(idx)
+  }else{None};
+  let result=self.statement_inner();
+  if let Some(idx)=span_idx{
+   let stmt_end=self.prev_token_end(stmt_start);
+   if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
+    if let Some(slot)=spans.statements.get_mut(idx){*slot=loc;}
+   }
   }
+  result
+ }
+ fn statement_inner(&mut self)->Result<Statement,Diagnostic>{
   if self.at("case")||starts_receive_block(&self.tokens[self.pos..]){
    let case=self.expression(0)?;
    self.eat(";");
@@ -1716,7 +1771,7 @@ impl Parser<'_>{
   if self.at("if"){
    let conditional=self.conditional()?;
    let suffix=matches!(self.current().kind,Kind::Symbol(
-    "?"|"??"|"("|"."|"["|"="|"+="|"-="|"*="|"/="|"%="|"=="|"!="|"<"|"<="|">"|">="|"+"|"-"|"*"|"/"|"%"|"|>")|Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr"));
+    "?"|"??"|"("|"."|"["|"="|"+="|"-="|"*="|"/="|"%="|"=="|"!="|"<"|"<="|">"|">="|"+"|"-"|"*"|"/"|"%"|"|>"|"|>>")|Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr"));
    if suffix {
     let value=conditional.into_value().ok_or_else(||Diagnostic{
      span:self.current().span.clone(),message:"an if expression requires a final _ branch or true condition".into(),
@@ -2238,7 +2293,7 @@ if !self.eat(","){break;}}
        Token{kind:Kind::Symbol("."),span:dot},Token{kind:Kind::Ident(_),span:field},..
       ]if dot.end==field.start);
       return dot_field||matches!(self.tokens.get(index+1).map(|next|&next.kind),Some(
-       Kind::Symbol("??"|"|>"|"=="|"!="|"<"|"<="|">"|">="|"+"|"*"|"/"|"%")|
+       Kind::Symbol("??"|"|>"|"|>>"|"=="|"!="|"<"|"<="|">"|">="|"+"|"*"|"/"|"%")|
        Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr")
       ));
      }
@@ -2318,7 +2373,8 @@ if !self.eat(","){break;}}
      }
     }
     if let Expr::Variable(name)=&lhs{
-     if let Some(loc)=self.source_loc(call_offset){
+     let call_end=self.prev_token_end(call_offset);
+     if let Some(loc)=self.source_span(call_offset,call_end){
       if let Some(spans)=&mut self.current_spans{spans.calls.push((name.clone(),loc));}
      }
     }
@@ -2348,7 +2404,7 @@ if !self.eat(","){break;}}
      "??"=>(2,2,*op),
      "=="|"!="|"=:="| "=/="=>(6,7,*op),
      "<"|"<="|">"|">="=>(8,9,*op),
-     "|>"=>(10,11,*op),
+     "|>"|"|>>"=>(10,11,*op),
      "+"|"-"=>(12,13,*op),
      "*"|"/"|"%"=>(14,15,*op),
      _=>break,
@@ -2371,17 +2427,56 @@ if !self.eat(","){break;}}
    }
    self.advance();
    let rhs=self.expression_context(r,followed_by_block)?;
-   lhs=if op=="|>"{self.pipe_call(lhs,rhs)?}else{Expr::Binary{operator:op.into(),left:Box::new(lhs),right:Box::new(rhs)}};
+   lhs=if op=="|>"||op=="|>>"{self.pipe_call(lhs,rhs,op=="|>>")?}else{Expr::Binary{operator:op.into(),left:Box::new(lhs),right:Box::new(rhs)}};
   }
   Ok(lhs)
  }
- fn pipe_call(&self,value:Expr,target:Expr)->Result<Expr,Diagnostic>{
+ fn pipe_expr_is_pure_literal(expr:&Expr)->bool{
+  match expr{
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)
+   |Expr::Boolean(_)|Expr::Atom(_)|Expr::Char(_)|Expr::String(_)=>true,
+   Expr::Group(inner)=>Self::pipe_expr_is_pure_literal(inner),
+   Expr::Unary{operator,operand} if matches!(operator.as_str(),"-"|"not"|"bnot")=>Self::pipe_expr_is_pure_literal(operand),
+   _=>false,
+  }
+ }
+ fn pipe_value_needs_direct_pass(value:&Expr)->bool{
+  match value{
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)
+   |Expr::Boolean(_)|Expr::Atom(_)|Expr::Char(_)|Expr::String(_)=>true,
+   Expr::Array(elems)=>elems.iter().all(Self::pipe_expr_is_pure_literal),
+   Expr::MapLiteral(entries)=>entries.iter().all(|(k,v)|Self::pipe_expr_is_pure_literal(k)&&Self::pipe_expr_is_pure_literal(v)),
+   Expr::Variable(name)=>name=="None",
+   Expr::Call{callee,..}=>matches!(callee.as_ref(),Expr::Variable(name) if matches!(name.as_str(),"Some"|"None"|"Ok"|"Err")),
+   Expr::Unary{operator,..}=>operator=="&",
+   Expr::Group(inner)=>Self::pipe_value_needs_direct_pass(inner),
+   _=>false,
+  }
+ }
+ fn pipe_call(&mut self,value:Expr,target:Expr,last:bool)->Result<Expr,Diagnostic>{
+  self.pipe_call_inner(value,target,last,false)
+ }
+ fn pipe_call_inner(&mut self,value:Expr,target:Expr,last:bool,try_wrap:bool)->Result<Expr,Diagnostic>{
+  let op=if last{"|>>"}else{"|>"};
+  let wrap_try=|expr:Expr|if try_wrap{Expr::Unary{operator:"try".into(),operand:Box::new(expr)}}else{expr};
   match target{
-   Expr::Call{callee,mut arguments}=>{arguments.insert(0,value);Ok(Expr::Call{callee,arguments})},
-   callee @ (Expr::Variable(_)|Expr::Field{..})=>Ok(Expr::Call{callee:Box::new(callee),arguments:vec![value]}),
-   Expr::Unary{operator,operand} if operator=="try"=>Ok(Expr::Unary{operator,operand:Box::new(self.pipe_call(value,*operand)?)}),
-   Expr::Group(inner)=>Ok(Expr::Group(Box::new(self.pipe_call(value,*inner)?))),
-   _=>self.fail("the right side of |> must be a function call or callable name"),
+   Expr::Call{callee,mut arguments}=>{
+    if !last||arguments.is_empty()||arguments.iter().all(Self::pipe_expr_is_pure_literal)||Self::pipe_value_needs_direct_pass(&value){
+     if last{arguments.push(value);}else{arguments.insert(0,value);}
+     Ok(wrap_try(Expr::Call{callee,arguments}))
+    }else{
+     let binding=format!("__cel_pipe_{}",self.next_sugar_id());
+     arguments.push(Expr::Variable(binding.clone()));
+     Ok(Self::wrap_expr_block(vec![
+      Statement::Let{name:binding,ty:None,value},
+      Statement::Expr(wrap_try(Expr::Call{callee,arguments})),
+     ]))
+    }
+   },
+   callee @ (Expr::Variable(_)|Expr::Field{..})=>Ok(wrap_try(Expr::Call{callee:Box::new(callee),arguments:vec![value]})),
+   Expr::Unary{operator,operand} if operator=="try"=>self.pipe_call_inner(value,*operand,last,true),
+   Expr::Group(inner)=>Ok(Expr::Group(Box::new(self.pipe_call_inner(value,*inner,last,try_wrap)?))),
+   _=>self.fail(format!("the right side of {op} must be a function call or callable name")),
   }
  }
  fn module_header(&mut self)->Result<Option<String>,Vec<Diagnostic>>{
@@ -3434,6 +3529,15 @@ mod tests{
   assert!(errors.iter().any(|e|e.message.contains("identical names")),"{errors:?}");
   let ok="fn f(x: Option<i64>) -> i64 { return maybe Some(a) ?= x, a else whole @ None -> case whole of None -> 7; Some(_) -> 0 end end; }";
   assert!(parse(ok).is_ok(),"maybe else alias pattern should parse");
+ }
+ #[test]
+ fn pipe_last_parses_chaining_try_grouping_if_suffix_and_rejects_non_callable(){
+  assert!(parse("f(xs: Vec<i64>): Vec<i64> -> xs |>> lists:filter(|x| x > 1) |>> lists:map(|x| x * 2).").is_ok());
+  assert!(parse("f(x: i64): i64 -> x |> add(1) |>> sub(10).").is_ok());
+  assert!(parse("f(x: i64): Result<i64, String> -> Ok(x |>> parse_ok(1)? |>> (double())).").is_ok());
+  assert!(parse("f(c: bool): i64 -> if c -> 1; _ -> 2 end |>> sub(10).").is_ok());
+  let err=parse("f(x: i64): i64 -> x |>> 2.").unwrap_err();
+  assert!(err.iter().any(|d|d.message.contains("|>>")),"{err:?}");
  }
 }
 

@@ -17,14 +17,32 @@ use celc_parser::{Item, MacroDefinitions, Type, TUPLE_TYPE};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::ensure_deps;
 
+const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--no-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
+
 struct TestArgs {
     target: PathBuf,
     filter: Option<String>,
     json: bool,
     allow_io: bool,
+    explicit_io: bool,
     exposed_env: std::collections::HashMap<String, String>,
     timeout_ms: Option<u64>,
     memory_bytes: Option<usize>,
+    mailbox_capacity: Option<usize>,
+}
+
+#[derive(Default)]
+struct FileDirectives {
+    allow_io: Option<bool>,
+    exposed_env: std::collections::HashMap<String, String>,
+    timeout_ms: Option<u64>,
+    memory_bytes: Option<usize>,
+    mailbox_capacity: Option<usize>,
+}
+
+enum ParsedCli {
+    Help,
+    Run(TestArgs),
 }
 
 struct CaseResult {
@@ -38,7 +56,11 @@ struct CaseResult {
 pub fn run(args: &[String]) -> i32 {
     let json_flag = args.iter().any(|a| a == "--json");
     let parsed = match parse_args(args) {
-        Ok(parsed) => parsed,
+        Ok(ParsedCli::Help) => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Ok(ParsedCli::Run(parsed)) => parsed,
         Err(msg) => {
             if json_flag {
                 println!(
@@ -54,14 +76,16 @@ pub fn run(args: &[String]) -> i32 {
     run_suite(parsed)
 }
 
-fn parse_args(args: &[String]) -> Result<TestArgs, String> {
+fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut target: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut json = false;
     let mut allow_io = true;
+    let mut explicit_io = false;
     let mut exposed_env = std::collections::HashMap::new();
     let mut timeout_ms = None;
     let mut memory_bytes = None;
+    let mut mailbox_capacity = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -71,10 +95,12 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
             }
             "--allow-io" => {
                 allow_io = true;
+                explicit_io = true;
                 i += 1;
             }
             "--no-io" => {
                 allow_io = false;
+                explicit_io = true;
                 i += 1;
             }
             "--allow-env" => {
@@ -103,6 +129,9 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
                     .ok_or("--timeout-ms requires an integer")?
                     .parse::<u64>()
                     .map_err(|_| "invalid --timeout-ms value")?;
+                if n == 0 {
+                    return Err("invalid --timeout-ms value".into());
+                }
                 timeout_ms = Some(n);
                 i += 1;
             }
@@ -113,14 +142,27 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
                     .ok_or("--memory-bytes requires an integer")?
                     .parse::<usize>()
                     .map_err(|_| "invalid --memory-bytes value")?;
+                if n == 0 {
+                    return Err("invalid --memory-bytes value".into());
+                }
                 memory_bytes = Some(n);
                 i += 1;
             }
+            "--mailbox-capacity" => {
+                i += 1;
+                let n = args
+                    .get(i)
+                    .ok_or("--mailbox-capacity requires an integer")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --mailbox-capacity value")?;
+                if n == 0 {
+                    return Err("invalid --mailbox-capacity value".into());
+                }
+                mailbox_capacity = Some(n);
+                i += 1;
+            }
             "--help" | "-h" => {
-                return Err(
-                    "usage: cel test [PATH] [--filter PATTERN] [--allow-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--json]"
-                        .into(),
-                );
+                return Ok(ParsedCli::Help);
             }
             flag if flag.starts_with('-') => return Err(format!("unknown option: {flag}")),
             positional => {
@@ -132,15 +174,118 @@ fn parse_args(args: &[String]) -> Result<TestArgs, String> {
             }
         }
     }
-    Ok(TestArgs {
+    Ok(ParsedCli::Run(TestArgs {
         target: target.unwrap_or_else(|| PathBuf::from(".")),
         filter,
         json,
         allow_io,
+        explicit_io,
         exposed_env,
         timeout_ms,
         memory_bytes,
-    })
+        mailbox_capacity,
+    }))
+}
+
+/// Parses leading `//! test-args: ...` and `//! test-env: KEY=VAL` directives
+/// embedded at the top of a `.cer` test file.
+fn parse_file_directives(source: &str) -> Result<FileDirectives, String> {
+    let mut directives = FileDirectives::default();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("//!") else {
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            break;
+        };
+        let rest = rest.trim();
+        if let Some(env_spec) = rest.strip_prefix("test-env:") {
+            let env_spec = env_spec.trim();
+            let Some((key, val)) = env_spec.split_once('=') else {
+                return Err(format!("invalid test-env directive (expected KEY=VAL): {env_spec}"));
+            };
+            let key = key.trim();
+            if key.is_empty() || key.contains([' ', '\t', '=', '\0']) {
+                return Err(format!("invalid test-env variable name: {key}"));
+            }
+            directives.exposed_env.insert(key.to_string(), val.to_string());
+        } else if let Some(args_spec) = rest.strip_prefix("test-args:") {
+            let tokens: Vec<&str> = args_spec.split_whitespace().collect();
+            let mut idx = 0usize;
+            while idx < tokens.len() {
+                match tokens[idx] {
+                    "--allow-io" => {
+                        directives.allow_io = Some(true);
+                        idx += 1;
+                    }
+                    "--no-io" => {
+                        directives.allow_io = Some(false);
+                        idx += 1;
+                    }
+                    "--allow-env" => {
+                        idx += 1;
+                        let name = tokens
+                            .get(idx)
+                            .ok_or("test-args: --allow-env requires a variable name")?;
+                        if name.is_empty() || name.contains(['=', '\0']) {
+                            return Err(format!("test-args: invalid env name: {name}"));
+                        }
+                        if let Ok(val) = std::env::var(name) {
+                            directives.exposed_env.insert((*name).to_string(), val);
+                        }
+                        idx += 1;
+                    }
+                    "--timeout-ms" => {
+                        idx += 1;
+                        let n = tokens
+                            .get(idx)
+                            .ok_or("test-args: --timeout-ms requires an integer")?
+                            .parse::<u64>()
+                            .map_err(|_| "test-args: invalid --timeout-ms value")?;
+                        if n == 0 {
+                            return Err("test-args: invalid --timeout-ms value".into());
+                        }
+                        directives.timeout_ms = Some(n);
+                        idx += 1;
+                    }
+                    "--memory-bytes" => {
+                        idx += 1;
+                        let n = tokens
+                            .get(idx)
+                            .ok_or("test-args: --memory-bytes requires an integer")?
+                            .parse::<usize>()
+                            .map_err(|_| "test-args: invalid --memory-bytes value")?;
+                        if n == 0 {
+                            return Err("test-args: invalid --memory-bytes value".into());
+                        }
+                        directives.memory_bytes = Some(n);
+                        idx += 1;
+                    }
+                    "--mailbox-capacity" => {
+                        idx += 1;
+                        let n = tokens
+                            .get(idx)
+                            .ok_or("test-args: --mailbox-capacity requires an integer")?
+                            .parse::<usize>()
+                            .map_err(|_| "test-args: invalid --mailbox-capacity value")?;
+                        if n == 0 {
+                            return Err("test-args: invalid --mailbox-capacity value".into());
+                        }
+                        directives.mailbox_capacity = Some(n);
+                        idx += 1;
+                    }
+                    other => {
+                        return Err(format!("test-args: unsupported option: {other}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(directives)
 }
 
 fn has_project_config(dir: &Path) -> bool {
@@ -317,11 +462,7 @@ fn run_suite(args: TestArgs) -> i32 {
         .map(collect_project_macros)
         .unwrap_or_default();
 
-    let mut base_options = Options::default();
-    if let Some(m) = args.memory_bytes {
-        base_options.max_memory_bytes = m;
-    }
-    let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(30_000));
+    let base_options = Options::default();
 
     // Run independent test files in parallel while preserving deterministic output order.
     let per_file: Vec<(Vec<CaseResult>, usize)> = std::thread::scope(|scope| {
@@ -330,7 +471,7 @@ fn run_suite(args: TestArgs) -> i32 {
         let handles: Vec<_> = files.chunks(chunk_size).map(|chunk| {
             scope.spawn(|| chunk.iter().map(|file| run_test_file(
                 file, project_modules.as_ref(), &project_macros, args.filter.as_deref(),
-                &base_options, timeout, args.allow_io, &args.exposed_env,
+                &base_options, &args,
             )).collect::<Vec<_>>())
         }).collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -410,9 +551,7 @@ fn run_test_file(
     project_macros: &MacroDefinitions,
     filter: Option<&str>,
     base_options: &Options,
-    timeout: Duration,
-    allow_io: bool,
-    exposed_env: &std::collections::HashMap<String, String>,
+    cli: &TestArgs,
 ) -> (Vec<CaseResult>, usize) {
     let mut results = Vec::new();
     let mut filtered_out = 0usize;
@@ -430,6 +569,35 @@ fn run_test_file(
             return (results, 0);
         }
     };
+
+    let directives = match parse_file_directives(&source) {
+        Ok(d) => d,
+        Err(msg) => {
+            results.push(CaseResult {
+                name: display_file,
+                ok: false,
+                duration_ms: 0,
+                backend: String::new(),
+                error: Some(format!("directive error: {msg}")),
+            });
+            return (results, 0);
+        }
+    };
+
+    let effective_allow_io = if cli.explicit_io {
+        cli.allow_io
+    } else {
+        directives.allow_io.unwrap_or(cli.allow_io)
+    };
+    let effective_timeout = Duration::from_millis(
+        cli.timeout_ms.or(directives.timeout_ms).unwrap_or(30_000),
+    );
+    let effective_memory_bytes = cli.memory_bytes.or(directives.memory_bytes);
+    let effective_mailbox_capacity = cli.mailbox_capacity.or(directives.mailbox_capacity);
+    let mut effective_env = directives.exposed_env;
+    for (k, v) in &cli.exposed_env {
+        effective_env.insert(k.clone(), v.clone());
+    }
 
     let parsed = match celc_parser::parse_module_file_with_macros(&source, file, project_macros) {
         Ok((p, _)) => p,
@@ -501,7 +669,8 @@ fn run_test_file(
     // Fast path: compile pure synchronous test files ONCE and invoke every test_*
     // entry directly on the shared Program (avoids re-parsing/re-linking stdlib).
     let shared_sync = if !has_actors
-        && exposed_env.is_empty()
+        && effective_env.is_empty()
+        && effective_mailbox_capacity.is_none()
         && selected.iter().all(|(_, _, is_async)| !*is_async)
     {
         let compile_res = if let Some(mods) = project_modules {
@@ -524,16 +693,22 @@ fn run_test_file(
     for (fn_name, output_ty, is_async) in selected {
         let full_name = format!("{display_file}::{fn_name}");
         let mut opts = base_options.clone();
-        opts.deadline = Some(Instant::now() + timeout);
+        if let Some(m) = effective_memory_bytes {
+            opts.max_memory_bytes = m;
+        }
+        opts.deadline = Some(Instant::now() + effective_timeout);
 
         let t0 = Instant::now();
         let outcome = if let Some(ref prepared) = shared_sync {
             prepared.run_entry(&fn_name, opts)
         } else {
             let mut runtime = Runtime::default();
-            if allow_io && (is_async || has_actors || !exposed_env.is_empty()) {
+            if let Some(cap) = effective_mailbox_capacity {
+                runtime.mailbox_capacity = cap;
+            }
+            if effective_allow_io {
                 runtime.io = Some(cel_nested_vm::std_io::Config {
-                    environment: exposed_env.clone(),
+                    environment: effective_env.clone(),
                     ..Default::default()
                 });
             }
@@ -902,5 +1077,87 @@ async fn main() -> i64 {
         assert_eq!(crate::cli::build_cli::run("check", &[src.join("util.cer").to_string_lossy().into_owned()]), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cel_test_help_exits_zero_and_parses_mailbox_capacity_and_directives() {
+        assert_eq!(run(&["--help".into()]), 0);
+        assert_eq!(run(&["-h".into()]), 0);
+        assert!(USAGE.contains("--no-io"));
+        assert!(USAGE.contains("--mailbox-capacity"));
+
+        let ParsedCli::Run(parsed) = parse_args(&[
+            "tests/stdlib".into(),
+            "--mailbox-capacity".into(),
+            "2".into(),
+            "--memory-bytes".into(),
+            "262144".into(),
+            "--no-io".into(),
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.mailbox_capacity, Some(2));
+        assert_eq!(parsed.memory_bytes, Some(262144));
+        assert!(!parsed.allow_io);
+        assert!(parsed.explicit_io);
+
+        let dir = parse_file_directives(
+            "// header comment\n//! test-args: --mailbox-capacity 2 --memory-bytes 262144\n//! test-env: CEL_LOG_LEVEL=warn\nmain(): i64 -> 0.\n",
+        )
+        .unwrap();
+        assert_eq!(dir.mailbox_capacity, Some(2));
+        assert_eq!(dir.memory_bytes, Some(262144));
+        assert_eq!(dir.exposed_env.get("CEL_LOG_LEVEL").map(String::as_str), Some("warn"));
+    }
+
+    #[test]
+    fn hir_type_diagnostics_report_nonzero_byte_spans_and_arrow_body_lines() {
+        let mut check_rt = Runtime::default();
+        check_rt.check_only = true;
+
+        // 1. Multi-line Rust-style function: TypeMismatch on line 4 (`return x + y;`)
+        let src_add = "fn main() -> i64 {\n    x: i64 = 1;\n    y: String = \"a\";\n    return x + y;\n}\n";
+        let Err(diags) = crate::evaluate_with_runtime(src_add, Mode::Program, Options::default(), check_rt.clone()) else {
+            panic!("expected TypeMismatch");
+        };
+        let loc = diags[0].location.as_ref().expect("location present");
+        assert_eq!((loc.line, loc.column), (4, 5));
+        assert!(loc.end > loc.start, "expected non-empty byte span: {loc:?}");
+        assert!(src_add[loc.start..loc.end].contains("return x + y"), "span slice: {:?}", &src_add[loc.start..loc.end]);
+
+        // 2. Multi-line Erlang arrow-body function: or-pattern branch mismatch on line 3 (not 1:1)
+        let src_case = "f(r: Result<i64, bool>): i64 ->\n    x = 1,\n    case r of\n        Ok(v) | Err(v) -> v\n    end.\n";
+        let Err(diags) = crate::evaluate_with_runtime(src_case, Mode::Program, Options::default(), check_rt.clone()) else {
+            panic!("expected TypeMismatch for or-pattern");
+        };
+        let loc = diags[0].location.as_ref().expect("location present");
+        assert_eq!(loc.line, 3, "expected case statement on line 3, got {loc:?}");
+        assert!(loc.end > loc.start, "expected non-empty byte span: {loc:?}");
+        assert!(src_case[loc.start..loc.end].starts_with("case r of"), "span slice: {:?}", &src_case[loc.start..loc.end]);
+
+        // 3. IndexOutOfBounds: non-zero byte span
+        let src_oob = "main(): i64 ->\n    xs = [1, 2],\n    xs[5].\n";
+        let Err(diags) = crate::evaluate_with_runtime(src_oob, Mode::Program, Options::default(), check_rt) else {
+            panic!("expected IndexOutOfBounds");
+        };
+        let loc = diags[0].location.as_ref().expect("location present");
+        assert_eq!(loc.line, 3);
+        assert!(loc.end > loc.start, "expected non-empty byte span: {loc:?}");
+        assert!(src_oob[loc.start..loc.end].contains("xs[5]"), "span slice: {:?}", &src_oob[loc.start..loc.end]);
+    }
+
+    #[test]
+    fn pipe_last_enforces_ownership_move_on_lhs() {
+        let mut check_rt = Runtime::default();
+        check_rt.check_only = true;
+        let src = "bump(): u64 -> 10.\ntake(k: u64, xs: Vec<i64>): u64 -> k + len(xs).\nmain(): u64 ->\n    xs = vec_from([1, 2, 3]),\n    a = xs |>> take(bump()),\n    a + len(xs).\n";
+        let Err(diags) = crate::evaluate_with_runtime(src, Mode::Program, Options::default(), check_rt) else {
+            panic!("expected ownership move error after `xs |>> take(bump())`");
+        };
+        assert!(
+            diags.iter().any(|d| d.stage == "ownership" || d.message.contains("moved")),
+            "unexpected diagnostics: {diags:?}"
+        );
     }
 }

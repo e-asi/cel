@@ -944,7 +944,7 @@ impl ServerState {
                             .into_iter()
                             .map(|d| {
                                 let range = match &d.location {
-                                    Some(loc) if loc.start < source.len() && loc.end >= loc.start => {
+                                    Some(loc) if loc.start < source.len() && loc.end > loc.start => {
                                         line_index.span_to_range(source, loc.start, loc.end.min(source.len()))
                                     }
                                     Some(loc) if loc.line > 0 => {

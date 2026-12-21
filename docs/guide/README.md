@@ -2,7 +2,7 @@
 
 ## 从源码构建工具
 
-在仓库根目录执行。Windows 使用 Rust 的 MSVC 工具链和可用的 MSVC 链接环境。Linux 使用 Rust 和系统链接器。构建独立 LLVM AOT 程序或显式启用原生段时，还需要 `clang`。用 `CEL_CLANG` 指定可执行文件路径。
+在仓库根目录执行。Windows 使用 Rust 的 MSVC 工具链和可用的 MSVC 链接环境。Linux 使用 Rust 和系统链接器。Cel 默认使用内置 Cranelift JIT 执行（原 LLVM AOT 命令 `build`/`build-project`/`emit-llvm` 已退役，交付请使用 `cel compile`、`cel pack` 或 `cel escriptize`）。
 
 ```powershell
 cargo build --locked -p cel -p cel-noded
@@ -29,7 +29,7 @@ Linux 在同一目录执行 `target/debug/cel --version` 和 `target/debug/cel r
 & $cel run my_app/dist/my_app.cps --json
 ```
 
-模板包含 `cel.config`、`src/main.cer` 和 `src/math.cer`。后者导出 `twice/1`，入口返回 42。受管运行把 42 放在语言结果中，进程成功时退出码为 0。直接运行独立 AOT 产物时，整数结果可以成为进程退出值，详见[构建与部署](../deployment/README.md)。
+模板包含 `cel.config`、`src/main.cer` 和 `src/math.cer`。后者导出 `twice/1`，入口返回 42。受管运行把 42 放在语言结果中，进程成功时退出码为 0。打包交付（`.cpl` 便携包 / `.cps` 脚本包）详见[构建与部署](../deployment/README.md)。
 
 ## 项目布局与配置
 
@@ -39,7 +39,7 @@ Linux 在同一目录执行 `target/debug/cel --version` 和 `target/debug/cel r
 | 应用名、版本与入口 | `app`、`vsn`、`entry` | 默认应用名来自目录，版本为 `0.1.0`，入口模块为 `main`。模块名与入口函数 `main/0` 是两层概念。 |
 | 源码 | `src_dirs` | 默认优先使用 `src/`，无该目录时使用根目录。跨模块调用由加载器链接。 |
 | 模块输出 | `out_dir`，默认为 `cbin/` | `compile` 写可校验的 `.ccm`。项目 `check` 也使用此目录保存成功检查缓存。 |
-| 交付输出 | `dist_dir`，默认为 `dist/` | 项目 AOT、便携包和脚本包的默认目录。 |
+| 交付输出 | `dist_dir`，默认为 `dist/` | 项目便携包（`.cpl`）和脚本包（`.cps`）的默认目录。 |
 | 脚本名 | `escript_name` | 控制 `escriptize` 的默认产物名。省略时使用应用名。 |
 | 依赖 | `deps` | 支持本地路径和 Git。Git 检出位于项目根的 `_build/deps/`，`cel.lock` 记录 URL 和提交。 |
 | 原生扩展 | `nifs` | 声明受信任的原生库及本地工程目录，由项目运行路径处理。 |
@@ -67,6 +67,6 @@ Git 依赖支持默认引用和指定 `branch`、`tag`、`rev`。日常构建应
 | 快速试表达式 | `cel eval "21 * 2" --json` | 结果是最后一个表达式。 |
 | 保留交互状态 | `cel shell` | 用 `help().` 查看会话指令，用 `quit().` 退出。 |
 | 检查格式 | `cel fmt FILE.cer --check` | 内容有差异时返回非零。普通格式化把结果写到 stdout。 |
-| 跑语言测试 | `cel test tests/stdlib --json` | 看 `passed`、`failed`、`filtered` 以及每项测试的后端与耗时。 |
+| 跑语言测试 | `cel test tests/stdlib --json` | 看 `passed`、`failed`、`filtered` 以及每项测试的后端与耗时；支持 `--no-io`、`--mailbox-capacity N` 及文件头内嵌 `//! test-args:` / `//! test-env:` 指令。 |
 
 用 [CLI 全量手册](cli.md) 查询每个子命令的参数、输出和适用范围。需要运行网络服务时，从 [Actor 与服务开发](../services/README.md) 继续。

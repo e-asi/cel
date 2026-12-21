@@ -1115,11 +1115,11 @@ mod tests {
     #[test]
     fn arrow_functions_and_pipes_wait_for_their_own_terminators() {
         for source in ["add(n: i64): i64 ->\n", "add(n: i64): i64 -> n + 1\n",
-            "1 |>\n", "1 |> add()\n", "fn (x) -> x * 2 end\n", "actor Counter version 2 {}\n"] {
+            "1 |>\n", "1 |> add()\n", "1 |>>\n", "1 |>> add()\n", "fn (x) -> x * 2 end\n", "actor Counter version 2 {}\n"] {
             assert!(needs_more_input(&tokenize(source).unwrap()), "{source}");
         }
         for source in ["add(n: i64): i64 -> n + 1.", "add(41).",
-            "1 |> add().", "fn (x) -> x * 2 end.", "actor Counter version 2 {}."] {
+            "1 |> add().", "1 |>> add().", "fn (x) -> x * 2 end.", "actor Counter version 2 {}."] {
             assert!(!needs_more_input(&tokenize(source).unwrap()), "{source}");
         }
     }

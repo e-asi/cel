@@ -1,4 +1,4 @@
-// End-to-end test for P0 syntax enhancements E1, E2, E3 (语法决议表 §6.2).
+// End-to-end test for P0 syntax enhancements E1 (inherent methods), E2 (non-String interpolation), E3 (multi-clause omitted return type).
 
 // E3: multi-clause omitted return type (subsequent clauses inherit `: i64` from clause 1)
 classify(0: i64): i64 -> 10;

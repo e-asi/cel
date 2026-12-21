@@ -8,7 +8,7 @@
 | [.cer 标准库](../../tests/stdlib/) | `cel test tests/stdlib --json` | 可运行语法、集合、编解码、共享资源、OTP 封装。 |
 | [系统原语](../../src/celc-project/tests/system_api_docs.rs) | `cargo test --locked -p celc-project --test system_api_docs` | 参考签名与注册表一致，宿主值 ABI 符号可查。 |
 | Windows 语言动态执行 | `pwsh -File tests/integration/dynamic-checks-windows.ps1` | 源程序、Shell、异步、Ref、常驻 Actor 和输出。 |
-| 原生编译／输出 | Windows 用 `tests/integration/compiler-native-windows.ps1`、`stdout-checks-windows.ps1`，Linux 使用对应 `*-linux.sh`。 | LLVM IR 发射、目标链接、原生退出值、stdout 和故障。 |
+| 打包与标准输出 | Windows 用 `tests/integration/stdout-checks-windows.ps1`，Linux 使用对应 `*-linux.sh`；交付物用 `cel compile` / `cel pack` / `cel escriptize`。 | Cranelift JIT 执行、便携包/脚本包校验、退出码、stdout 和故障（LLVM AOT 已退役）。 |
 | 升级和 ABI | [Windows 总门禁](../../tests/gate-windows.ps1)及 [CI](../../.github/workflows/runtime-s0.yml) | 原生和受管 Actor 入口、签名迁移、原生异步和检查点。 |
 | 网络服务 | [TCP 服务](../../examples/tcp-service/README.md) · [HTTP 服务](../../examples/http-service/README.md) · [协调版本场景](../../examples/publish-batch/README.md) | 实际连接、TLS、请求失败、进程关闭与协议兼容。 |
 

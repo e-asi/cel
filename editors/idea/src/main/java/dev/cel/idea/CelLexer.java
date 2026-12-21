@@ -137,34 +137,60 @@ final class CelLexer extends LexerBase {
             }
             tokenType = CelTokenTypes.IDENTIFIER;
         } else {
-            i += i + 1 < bufferEnd && isTwoCharOperator(c, buffer.charAt(i + 1)) ? 2 : 1;
+            i += multiCharOperatorLength(buffer, i, bufferEnd);
             tokenType = CelTokenTypes.PUNCTUATION;
         }
         tokenEnd = i;
     }
 
-    private static boolean isTwoCharOperator(char first, char second) {
-        switch (first) {
-            case '-':
-                return second == '>' || second == '-';
-            case '=':
-                return second == '>' || second == '=';
-            case ':':
-                return second == ':' || second == '=';
-            case '<':
-                return second == '<' || second == '=';
-            case '>':
-                return second == '>' || second == '=';
-            case '!':
-                return second == '=';
-            case '|':
-                return second == '|' || second == '>';
-            case '&':
-                return second == '&';
-            case '+':
-                return second == '+';
-            default:
-                return false;
+    private static int multiCharOperatorLength(CharSequence buf, int pos, int end) {
+        char c0 = buf.charAt(pos);
+        if (pos + 2 < end) {
+            char c1 = buf.charAt(pos + 1);
+            char c2 = buf.charAt(pos + 2);
+            if ((c0 == '|' && c1 == '>' && c2 == '>')
+                    || (c0 == '=' && c1 == ':' && c2 == '=')
+                    || (c0 == '=' && c1 == '/' && c2 == '=')
+                    || (c0 == '.' && c1 == '.' && c2 == '=')) {
+                return 3;
+            }
         }
+        if (pos + 1 < end) {
+            char c1 = buf.charAt(pos + 1);
+            switch (c0) {
+                case '=':
+                    return (c1 == '>' || c1 == '=') ? 2 : 1;
+                case '.':
+                    return (c1 == '.') ? 2 : 1;
+                case '-':
+                    return (c1 == '>' || c1 == '=') ? 2 : 1;
+                case '<':
+                    return (c1 == '-' || c1 == '<' || c1 == '=') ? 2 : 1;
+                case '>':
+                    return (c1 == '>' || c1 == '=') ? 2 : 1;
+                case ':':
+                    return (c1 == '=' || c1 == ':') ? 2 : 1;
+                case '!':
+                    return (c1 == '=') ? 2 : 1;
+                case '|':
+                    return (c1 == '|' || c1 == '>') ? 2 : 1;
+                case '+':
+                case '*':
+                case '/':
+                case '%':
+                    return (c1 == '=') ? 2 : 1;
+                case '?':
+                    if (c1 == '?') {
+                        return 2;
+                    }
+                    if (c1 == '=' && !(pos + 2 < end && buf.charAt(pos + 2) == '=')) {
+                        return 2;
+                    }
+                    return 1;
+                default:
+                    return 1;
+            }
+        }
+        return 1;
     }
 }

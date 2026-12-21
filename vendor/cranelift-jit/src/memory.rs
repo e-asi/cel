@@ -9,6 +9,11 @@ use std::ffi::c_void;
 use std::io;
 use std::mem;
 use std::ptr;
+#[cfg(target_os = "windows")]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use wasmtime_jit_icache_coherence as icache_coherence;
 
 /// A simple struct consisting of a pointer and length.
@@ -68,24 +73,105 @@ impl PtrLen {
     }
 
     #[cfg(target_os = "windows")]
-    fn with_size(size: usize) -> io::Result<Self> {
+    fn with_size_near(size: usize, anchor: &AtomicUsize) -> io::Result<Self> {
         use windows_sys::Win32::System::Memory::{
-            VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+            VirtualAlloc, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE,
+            MEM_RESERVE, PAGE_READWRITE,
         };
+
+        // Windows VirtualAlloc always reserves at 64 KiB granularity. Using at least 64 KiB
+        // avoids wasting virtual address space and dramatically reduces multi-chunk fragmentation
+        // within a single JITModule.
+        const WIN_ALLOC_GRANULARITY: usize = 64 * 1024;
+        // Keep all allocations in a JITModule within ±1 GiB of the module's first allocation so
+        // any two pointers (code <-> code, code <-> GOT/PLT, code <-> data) stay within ±2 GiB
+        // and always fit in x86_64 signed 32-bit PC-relative relocations.
+        const NEAR_RADIUS: usize = 0x3FFF_0000;
+        const MIN_USER_ADDR: usize = 0x10000;
+
+        let alloc_size = region::page::ceil(size.max(WIN_ALLOC_GRANULARITY) as *const ()) as usize;
+
+        let try_alloc_range = |range_start: usize, range_end: usize| -> Option<*mut u8> {
+            let mut cursor = range_start.max(MIN_USER_ADDR);
+            let mut probes = 0usize;
+            while cursor < range_end && probes < 8192 {
+                probes += 1;
+                let mut info = mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+                let queried = unsafe {
+                    VirtualQuery(
+                        cursor as *const c_void,
+                        info.as_mut_ptr(),
+                        mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if queried == 0 {
+                    break;
+                }
+                let info = unsafe { info.assume_init() };
+                let region_start = info.BaseAddress as usize;
+                let region_end = region_start.saturating_add(info.RegionSize);
+                if info.State == MEM_FREE {
+                    let aligned_start =
+                        (region_start.max(cursor).saturating_add(WIN_ALLOC_GRANULARITY - 1))
+                            & !(WIN_ALLOC_GRANULARITY - 1);
+                    if aligned_start < region_end
+                        && aligned_start < range_end
+                        && region_end - aligned_start >= alloc_size
+                        && aligned_start.saturating_add(alloc_size) <= range_end
+                    {
+                        let ptr = unsafe {
+                            VirtualAlloc(
+                                aligned_start as *mut c_void,
+                                alloc_size,
+                                MEM_COMMIT | MEM_RESERVE,
+                                PAGE_READWRITE,
+                            )
+                        };
+                        if !ptr.is_null() {
+                            return Some(ptr as *mut u8);
+                        }
+                        // Another thread may have claimed `aligned_start`; step by one
+                        // allocation granule instead of skipping the entire MEM_FREE region.
+                        cursor = aligned_start.saturating_add(WIN_ALLOC_GRANULARITY);
+                        continue;
+                    }
+                }
+                if region_end <= cursor {
+                    break;
+                }
+                cursor = region_end;
+            }
+            None
+        };
+
+        let anchor_addr = anchor.load(Ordering::Relaxed);
+        if anchor_addr != 0 {
+            let upper = anchor_addr.saturating_add(NEAR_RADIUS);
+            let lower = anchor_addr.saturating_sub(NEAR_RADIUS).max(MIN_USER_ADDR);
+            if let Some(ptr) = try_alloc_range(anchor_addr, upper)
+                .or_else(|| try_alloc_range(lower, anchor_addr))
+            {
+                return Ok(Self {
+                    ptr,
+                    len: alloc_size,
+                });
+            }
+        }
 
         // VirtualAlloc always rounds up to the next multiple of the page size
         let ptr = unsafe {
             VirtualAlloc(
                 ptr::null_mut(),
-                size,
+                alloc_size,
                 MEM_COMMIT | MEM_RESERVE,
                 PAGE_READWRITE,
             )
         };
         if !ptr.is_null() {
+            let _ = anchor.compare_exchange(0, ptr as usize, Ordering::Relaxed, Ordering::Relaxed);
             Ok(Self {
                 ptr: ptr as *mut u8,
-                len: region::page::ceil(size as *const ()) as usize,
+                len: alloc_size,
             })
         } else {
             Err(io::Error::last_os_error())
@@ -141,11 +227,14 @@ pub(crate) struct Memory {
     current: PtrLen,
     position: usize,
     branch_protection: BranchProtection,
+    #[cfg(target_os = "windows")]
+    anchor: Arc<AtomicUsize>,
 }
 
 unsafe impl Send for Memory {}
 
 impl Memory {
+    #[cfg(any(not(target_os = "windows"), test))]
     pub(crate) fn new(branch_protection: BranchProtection) -> Self {
         Self {
             allocations: Vec::new(),
@@ -153,6 +242,23 @@ impl Memory {
             current: PtrLen::new(),
             position: 0,
             branch_protection,
+            #[cfg(target_os = "windows")]
+            anchor: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn new_with_anchor(
+        branch_protection: BranchProtection,
+        anchor: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            allocations: Vec::new(),
+            already_protected: 0,
+            current: PtrLen::new(),
+            position: 0,
+            branch_protection,
+            anchor,
         }
     }
 
@@ -179,7 +285,14 @@ impl Memory {
         self.finish_current();
 
         // TODO: Allocate more at a time.
-        self.current = PtrLen::with_size(size)?;
+        #[cfg(target_os = "windows")]
+        {
+            self.current = PtrLen::with_size_near(size, &self.anchor)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.current = PtrLen::with_size(size)?;
+        }
         self.position = size;
 
         Ok(self.current.ptr)

@@ -23,16 +23,16 @@ main(): i64 -> 0."#;
     let (linked, instance) = celc_mir::monomorphize::nominal::actor_entry(&linked, &format!("{}<u64>", name("Generic"))).unwrap();
     let local = celc_actor::local_actor::prepare(&linked).unwrap();
     for (actor, line) in [(name("Alpha"), 4), (name("Beta"), 8), (instance, 12)] {
-        let expected = celc_parser::SourceLoc {
-            line,
-            column: source.lines().nth(line as usize - 1).unwrap().find("sleep_ms").unwrap() as u32 + 1,
-        };
+        let expected_col = source.lines().nth(line as usize - 1).unwrap().find("sleep_ms").unwrap() as u32 + 1;
         let (_, handlers) = celc_actor::async_actor::lower_programs(local.program(), &actor, 1, &[]).unwrap();
         let wait = handlers[&1].entry().segments().iter().find(|segment| {
             matches!(&segment.exit, celc_async_mir::owned::SegmentExit::Await {callee, ..} if callee == "std::time::sleep_ms")
         }).expect("timer await segment");
         assert_eq!(wait.function.file.as_deref(), Some("main.cer"));
-        assert_eq!(wait.await_loc, Some(expected));
+        let actual_loc = wait.await_loc.expect("await_loc present");
+        assert_eq!((actual_loc.line, actual_loc.column), (line, expected_col));
+        assert!(actual_loc.end > actual_loc.start, "expected non-empty byte span: {actual_loc:?}");
+        let expected = actual_loc;
         let (_, managed) = celc_actor::async_actor::lower_managed_programs(local.program(), &actor, 1).unwrap();
         let mut inline = Vec::new();
         for segment in managed[&1].entry().segments() {

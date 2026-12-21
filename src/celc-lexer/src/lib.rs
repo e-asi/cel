@@ -325,7 +325,7 @@ pub fn tokenize_into(input:&str,tokens:&mut Vec<Token>)->Result<(),Vec<LexError>
    let candidates:&'static [&'static str]=match c{
      '='=>&["=:=","=/=","=>","=="],'.'=>&["..=",".."],'-'=>&["->","-="],
      '<'=>&["<-","<<","<="],'>'=>&[">>",">="],':'=>&[":=","::"],
-     '!'=>&["!="],'|'=>&["||","|>"],'+'=>&["+="],'*'=>&["*="],
+     '!'=>&["!="],'|'=>&["||","|>>","|>"],'+'=>&["+="],'*'=>&["*="],
      '/'=>&["/="],'%'=>&["%="],'?'=>&["??","?="],_=>&[],
     };
     for &op in candidates{
@@ -492,5 +492,12 @@ mod tests{
   for bad in ["","\"unterminated","<<1,2","/* unterminated","0x_","b\"unterminated","'unterminated","\0\u{00ff}"]{
    let _=tokenize(bad);
   }
+ }
+
+ #[test]
+ fn tokenizes_pipe_last_without_conflicting_with_pipe_or_comprehension_or_binary(){
+  let toks=tokenize("a |> b |>> c || <<1, 2>> |>>d").unwrap();
+  let syms:Vec<&str>=toks.iter().filter_map(|t|match t.kind{Kind::Symbol(s)=>Some(s),_=>None}).collect();
+  assert_eq!(syms,vec!["|>","|>>","||","<<",",",">>","|>>"]);
  }
 }
