@@ -7,7 +7,7 @@ actor Worker {
         Some(value).
 
     Delayed(value: i64, delay: u64): Option<i64> ->
-        std::time::sleep_ms(delay),
+        time:sleep_ms(delay),
         Some(value).
 
     Add(value: i64): Option<i64> ->

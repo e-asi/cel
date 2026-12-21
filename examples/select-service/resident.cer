@@ -7,7 +7,7 @@ actor Summer {Sum(n:u64): u64 -> sum_work(n).}
 actor Probe {Ping(): u64 -> 7.}
 actor Decoder {
     Parse(text:String): Result<Json,String> ->
-        std::time::sleep_ms(0), std::json::parse(text).
+        time:sleep_ms(0), json:parse(text).
 }
 struct Decoded{document:Json,label:Option<String>}
 decode_reply(pending:Ref): Result<Json,String> ->
@@ -15,8 +15,8 @@ decode_reply(pending:Ref): Result<Json,String> ->
         Some(result) -> return result;
         None -> cancel_request(pending),return Err("decoder timeout");
     end.
-label(): String -> std::time::sleep_ms(0), "stored".
-maybe_document(value:Json): Option<Json> -> std::time::sleep_ms(0), Some(value).
+label(): String -> time:sleep_ms(0), "stored".
+maybe_document(value:Json): Option<Json> -> time:sleep_ms(0), Some(value).
 actor Store {
     state{values:Vec<Json>=vec_new()}
     Add(text:String): Result<Json,String> ->
@@ -26,12 +26,12 @@ actor Store {
         decoded:Decoded=Decoded{document:result?,label:Some(label())},
         case clone(decoded).label of Some(note) -> print(note); None -> begin end end,
         vec_push(state.values,decoded.document),
-        Ok(std::json::array(clone(state.values))).
-    Snapshot(): Json -> std::json::array(clone(state.values)).
+        Ok(json:array(clone(state.values))).
+    Snapshot(): Json -> json:array(clone(state.values)).
     Log(text:String): u64 -> size:u64=len(text), print(text), size.
     Lookup(index:u64): Option<String> ->
-        value:Json=std::json::at(std::json::array(clone(state.values)),index)?,
-        Some(std::json::stringify(maybe_document(value)?)).
+        value:Json=json:at(json:array(clone(state.values)),index)?,
+        Some(json:stringify(maybe_document(value)?)).
     Fair(n:u64): u64 ->
         summer:ActorRef<Summer>=spawn(Summer), probe:ActorRef<Probe>=spawn(Probe),
         print("start|"), fast:Ref=request(probe,Probe::Ping()), slow:Ref=request(summer,Summer::Sum(n)),
@@ -40,5 +40,5 @@ actor Store {
         case receive(fast,Probe::Ping,0) of Ok(reply) -> begin case reply of Some(value) -> assert(value==7); None -> assert(false) end end; Err(error) -> assert(false) end,
         total:u64=0,
         case receive(slow,Summer::Sum,10000) of Ok(reply) -> begin case reply of Some(value) -> total=value; None -> assert(false) end end; Err(error) -> assert(false) end,
-        stop(probe,Probe), stop(summer,Summer), vec_push(state.values,std::json::unsigned(total)), print("done"), total.
+        stop(probe,Probe), stop(summer,Summer), vec_push(state.values,json:uint(total)), print("done"), total.
 }

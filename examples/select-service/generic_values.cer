@@ -6,7 +6,7 @@ struct Task<T>{run:Fn<Result<T,String>>}
 task<T>(value:T): Result<Task<T>,String> ->
     cell:ActorRef<ValueCell<Versioned<T>>>=store(versioned(value,1))?,
     Ok(Task{run:fn[cell:ActorRef<ValueCell<Versioned<T>>>](): Result<T,String> ->
-        std::time::sleep_ms(0),
+        time:sleep_ms(0),
         item:Versioned<T>=snapshot(cell)?,
         Ok(item.value)
     end}).

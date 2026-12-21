@@ -47,6 +47,7 @@ fn main() {
         crud_program(name)
     };
     let ast = celc_parser::parse(&program).unwrap();
+    let ast = celc_project::link_standard_imports(ast).unwrap();
     let prepared = celc_actor::local_actor::prepare(&ast).unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     let catalog = Arc::new(Catalog::compile_managed(&prepared, image.clone()).unwrap());
@@ -171,7 +172,7 @@ fn crud_program(name: &str) -> String {
     let mut program = format!(
         "fn do_Open(n:u64)->Result<bool,String>{{ t=M::new({init})?; assert(M::register_name(t,\"bench\")?); return Ok(true); }} "
     );
-    program.push_str("fn do_Check(n:u64)->Result<bool,String>{ t=case M::whereis(\"bench\")? of Some(h)->h; None->0 end; assert(M::len(t)?==n); return Ok(true); } ");
+    program.push_str("fn do_Check(n:u64)->Result<bool,String>{ t=case M::lookup_name(\"bench\")? of Some(h)->h; None->0 end; assert(M::size(t)?==n); return Ok(true); } ");
     let phases = [
         ("Insert", insert),
         ("Read", get),
@@ -185,7 +186,7 @@ fn crud_program(name: &str) -> String {
         } else {
             ""
         };
-        program.push_str(&format!("fn do_{phase}(a:u64,b:u64)->Result<u64,String>{{ t=case M::whereis(\"bench\")? of Some(h)->h; None->0 end; i:u64=a; while i<b {{ j=i+16777217; k=<<i:64/big>>; {grouped} {body} i+=1; }} return Ok(i-a); }} "));
+        program.push_str(&format!("fn do_{phase}(a:u64,b:u64)->Result<u64,String>{{ t=case M::lookup_name(\"bench\")? of Some(h)->h; None->0 end; i:u64=a; while i<b {{ j=i+16777217; k=<<i:64/big>>; {grouped} {body} i+=1; }} return Ok(i-a); }} "));
     }
     program.push_str(" actor Rows { ");
     for (phase, _) in phases {
@@ -195,5 +196,5 @@ fn crud_program(name: &str) -> String {
         program.push_str(&format!("on {phase}(n:u64)->bool{{ r=case do_{phase}(n) of Ok(v)->v; Err(_)->false end; assert(r); return r; }} "));
     }
     program.push('}');
-    program.replace("M::", &format!("std::{module}::"))
+    program.replace("M::", &format!("{module}:"))
 }

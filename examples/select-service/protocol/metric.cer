@@ -6,7 +6,7 @@ trait Metric{
     checked(value:Self): Result<u64,String> -> Metric::metric(value).
 }
 impl Metric for u64{
-    metric(value:Self): Result<u64,String> -> std::time::sleep_ms(0), Ok(value).
+    metric(value:Self): Result<u64,String> -> time:sleep_ms(0), Ok(value).
 }
 impl<T:Metric> Metric for Heap<List<T>>{
     metric(value:Self): Result<u64,String> ->

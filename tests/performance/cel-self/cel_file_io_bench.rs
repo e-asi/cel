@@ -21,31 +21,7 @@ use celc_mir::sum_layout::Value;
 #[global_allocator]
 static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAllocator;
 
-const FS_BENCH_SOURCE: &str = r#"
-actor FsWorker {
-    state {}
-    async on RoundTrip(path: String, payload: Binary, iters: u64, max_bytes: u64) -> Result<i64, String> {
-        total: i64 = 0;
-        i: u64 = 0;
-        plen = len(payload);
-        while i < iters {
-            _ = (await std::fs::write(clone(path), clone(payload)))?;
-            data = (await std::fs::read(clone(path), max_bytes))?;
-            if len(data) != plen -> begin
-                return Err("fs length mismatch");
-            end end
-            if std::binary::starts_with(clone(data), clone(payload)) == false -> begin
-                return Err("fs content mismatch");
-            end end
-            head = std::binary::read_i64(clone(data), 0, 32, true);
-            tail = std::binary::read_i64(data, plen - 4, 32, true);
-            total += head + tail;
-            i += 1;
-        }
-        return Ok(total);
-    }
-}
-"#;
+const FS_BENCH_SOURCE: &str = include_str!("cel_file_io_bench.cer");
 
 fn unwrap_ok_i64(v: Value) -> i64 {
     match v {
@@ -96,7 +72,8 @@ fn main() {
 
     let root_dir = temp_bench_dir();
     let parsed = celc_parser::parse(FS_BENCH_SOURCE).expect("parse fs bench");
-    let prepared = celc_actor::local_actor::prepare(&parsed).expect("prepare fs bench");
+    let linked = celc_project::link_standard_imports(parsed).expect("link stdlib for fs bench");
+    let prepared = celc_actor::local_actor::prepare(&linked).expect("prepare fs bench");
     let image = Arc::new(CodeImage::new(1, [4; 32], 1, ()));
     let catalog =
         Arc::new(Catalog::compile(&prepared, Arc::clone(&image)).expect("compile fs catalog"));

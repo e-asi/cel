@@ -15,6 +15,7 @@ static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAlloca
 
 fn prepare(source: &str) -> Program {
     let ast = celc_parser::parse(source).unwrap();
+    let ast = celc_project::link_standard_imports(ast).unwrap();
     Program::new(celc_mir::nested::lower(&ast).unwrap()).unwrap()
 }
 
@@ -124,9 +125,9 @@ fn main() {
             return v;
         }
         fn json_builtin(n: u64) -> u64 {
-            j = std::json::null(); count: u64 = 0; i: u64 = 0;
+            j = json:null(); count: u64 = 0; i: u64 = 0;
             while i < n {
-                if std::json::is_null(j) -> begin count += 1; end end
+                if json:is_null(j) -> begin count += 1; end end
                 i += 1;
             }
             return count;

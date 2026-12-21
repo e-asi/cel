@@ -1,28 +1,28 @@
 actor Client {
     Run(host:String,port:u64,lines:bool): Result<Json,String> ->
         addresses:Vec<String>=vec_new(),
-        case std::net::resolve(host,port) of Ok(values) -> addresses=values; Err(error) -> return Err(error); end,
+        case dns:resolve(host,port) of Ok(values) -> addresses=values; Err(error) -> return Err(error); end,
         socket:u64=0,
         for address in addresses {
-            case std::net::tcp_connect(address) of Ok(value) -> begin socket=value;break; end; Err(error) -> begin end end
+            case tcp:connect(address) of Ok(value) -> begin socket=value;break; end; Err(error) -> begin end end
         },
         if socket==0  ->  return Err("no resolved address connected");  end,
         fields:Map<String,Json>=map_new(),
-        map_put(fields,"add",std::json::unsigned(1)),
-        tags:Vec<Json>=vec_new(), vec_push(tags,std::json::string("你好")), vec_push(tags,std::json::boolean(true)),
-        map_put(fields,"echo",std::json::array(tags)),
-        packet:Binary=std::text::encode_utf8(std::json::stringify(std::json::object(fields))),
+        map_put(fields,"add",json:uint(1)),
+        tags:Vec<Json>=vec_new(), vec_push(tags,json:str("你好")), vec_push(tags,json:bool(true)),
+        map_put(fields,"echo",json:array(tags)),
+        packet:Binary=binary:from_utf8(json:stringify(json:object(fields))),
         written:Result<u64,String>=Ok(0),
-        if lines  ->  written=std::net::tcp_write_line(socket,packet) ;
-          _ ->  written=std::net::tcp_write_frame(socket,packet)  end,
-        case written of Ok(count) -> begin end; Err(error) -> std::net::tcp_close(socket),return Err(error); end,
+        if lines  ->  written=tcp:send_packet(socket, tcp::Packet::Line, packet) ;
+          _ ->  written=tcp:send_packet(socket, tcp::Packet::Packet4, packet)  end,
+        case written of Ok(count) -> begin end; Err(error) -> tcp:close(socket),return Err(error); end,
         received:Result<Option<Binary>,String>=Ok(None),
-        if lines  ->  received=std::net::tcp_read_line(socket,8192) ;
-          _ ->  received=std::net::tcp_read_frame(socket,8192)  end,
-        std::net::tcp_close(socket),
+        if lines  ->  received=tcp:recv_packet(socket, tcp::Packet::Line, 8192) ;
+          _ ->  received=tcp:recv_packet(socket, tcp::Packet::Packet4, 8192)  end,
+        tcp:close(socket),
         case received of
             Ok(value) -> begin case value of
-                Some(bytes) -> begin case std::text::decode_utf8(bytes) of Ok(text) -> return std::json::parse(text); Err(error) -> return Err(error); end end;
+                Some(bytes) -> begin case binary:to_utf8(bytes) of Ok(text) -> return json:parse(text); Err(error) -> return Err(error); end end;
                 None -> return Err("EOF before reply");
             end end;
             Err(error) -> return Err(error);

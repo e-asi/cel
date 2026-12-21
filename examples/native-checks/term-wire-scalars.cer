@@ -1,10 +1,10 @@
 check(value: term::Term, expected: Binary, name: atom): Result<bool, String> ->
     wire = term:term_to_binary(clone(value))?,
-    if len(wire) != len(expected) orelse not std::binary::starts_with(clone(wire), expected) -> return Ok(false); end,
+    if len(wire) != len(expected) orelse not binary:starts_with(clone(wire), expected) -> return Ok(false); end,
     restored = term:binary_to_term(clone(wire))?,
     if term:tag(clone(restored)) != name -> return Ok(false); end,
     again = term:term_to_binary(restored)?,
-    Ok(len(wire) == len(again) andalso std::binary::starts_with(wire, again)).
+    Ok(len(wire) == len(again) andalso binary:starts_with(wire, again)).
 
 extended(): Result<bool, String> ->
     assert(check(term:i8(-128), <<85,67,84,1,11,128>>, 'i8')?),

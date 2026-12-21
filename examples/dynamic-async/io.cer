@@ -1,3 +1,3 @@
 main(): Result<String,String> ->
-    text:Result<String,String>=std::fs::read_text("message.txt",4096),
+    text:Result<String,String>=fs:read_text_limited("message.txt",4096),
     text.

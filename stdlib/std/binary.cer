@@ -147,3 +147,7 @@ match(subject: Binary, pattern: Binary): Option<{u64, u64}> ->
     n = len(pattern),
     if n == 0 -> return None; end,
     case find(subject, pattern) of Some(pos) -> Some({pos, n}); None -> None end.
+
+/// 按字节偏移、位宽（8/16/32/64）和字节序读取有符号整数。
+read_i64(bytes: Binary, offset: u64, bits: u64, little_endian: bool): i64 ->
+    std::binary::read_i64(bytes, offset, bits, little_endian).

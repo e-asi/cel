@@ -2,5 +2,5 @@ module app.helper;
 decorate(text:String): String -> str_concat(text,"!").
 prepare(text:String): String ->
     print("prepare;"),
-    std::time::sleep_ms(1),
+    time:sleep_ms(1),
     decorate(text).

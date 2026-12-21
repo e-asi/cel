@@ -1,0 +1,51 @@
+//! Multi-protocol benchmark workload (tcp_1mb.cer) written against `stdlib/std`.
+
+actor TcpSink {
+    async on Serve(listener: u64, rounds: u64, chunk_size: u64) -> Result<u64, String> {
+        sock = tcp:accept(listener)?;
+        _ = tcp:set_nodelay(sock, true);
+        total: u64 = 0;
+        target: u64 = rounds * chunk_size;
+        while total < target {
+            data = tcp:recv(sock, 65536)?;
+            n = len(data);
+            if n == 0 -> begin break; end end
+            total += n;
+        }
+        _ = tcp:write(sock, <<"OK">>);
+        _ = tcp:close(sock);
+        return Ok(total);
+    }
+}
+async fn main() -> Result<u64, String> {
+    listener = tcp:listen("127.0.0.1:0")?;
+    addr = tcp:sockname(listener)?;
+    rounds: u64 = 64;
+    chunk_size: u64 = 1048576;
+    sink = await spawn(TcpSink);
+    pending = await request(sink, TcpSink::Serve(listener, rounds, chunk_size));
+    client = tcp:connect(addr)?;
+    _ = tcp:set_nodelay(client, true);
+    payload = <<65>>;
+    while len(payload) < chunk_size {
+        payload = (binary:concat(clone(payload), payload))?;
+    }
+    t0 = time:monotonic_ns();
+    i: u64 = 0;
+    while i < rounds {
+        _ = (tcp:write(client, clone(payload)))?;
+        i += 1;
+    }
+    ack = tcp:recv_exact(client, 2)?;
+    assert(len(ack) == 2);
+    elapsed_ns = time:monotonic_ns() - t0;
+    _ = tcp:close(client);
+    res = (await receive(pending, TcpSink::Serve, 10000))?;
+    case res of
+        Some(Ok(got)) -> begin assert(got == rounds * chunk_size); end;
+        _ -> begin return Err("sink mismatch"); end
+    end
+    _ = tcp:close(listener);
+    await stop(sink, TcpSink);
+    return Ok(elapsed_ns);
+}

@@ -5,7 +5,7 @@ actor Counter {
         print("add;").
     Get(): u64 -> state.total.
     Slow(value:u64): u64 ->
-        std::time::sleep_ms(1),
+        time:sleep_ms(1),
         state.total+=value,
         state.total.
 }

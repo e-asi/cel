@@ -1,36 +1,36 @@
 // HTTP/1.1 protocol library smoke: parse a request, emit a response.
 main(): i64 ->
-    wire: Binary = std::text::encode_utf8("POST /counter/inc HTTP/1.1\r\nHost: demo\r\nContent-Length: 2\r\n\r\nhi"),
-    request: Json = std::json::null(),
-    case std::http::parse_request(wire) of
+    wire: Binary = binary:from_utf8("POST /counter/inc HTTP/1.1\r\nHost: demo\r\nContent-Length: 2\r\n\r\nhi"),
+    request: Json = json:null(),
+    case http:parse_request(wire) of
         Ok(value) -> request = value;
         Err(error) -> return 1;
     end,
-    method: String = std::config::string(clone(request), "method", ""),
-    target: String = std::config::string(clone(request), "target", ""),
+    method: String = config:string(clone(request), "method", ""),
+    target: String = config:string(clone(request), "target", ""),
     host: String = "",
-    case std::http::header(clone(request), "HOST") of
+    case http:header(clone(request), "HOST") of
         Some(value) -> host = value;
         None -> return 2;
     end,
-    payload: Binary = std::text::encode_utf8(""),
-    case std::binary::hex_decode(std::config::string(clone(request), "body", "")) of
+    payload: Binary = binary:from_utf8(""),
+    case binary:from_hex(config:string(clone(request), "body", "")) of
         Ok(value) -> payload = value;
         Err(error) -> return 3;
     end,
-    assert(str_eq(std::binary::hex_encode(clone(payload)), "6869")),
-    headers: Json = std::json::null(),
-    case std::json::parse("{\"Content-Type\":\"application/json\"}") of
+    assert(str_eq(binary:to_hex(clone(payload)), "6869")),
+    headers: Json = json:null(),
+    case json:parse("{\"Content-Type\":\"application/json\"}") of
         Ok(value) -> headers = value;
         Err(error) -> return 4;
     end,
-    response: Binary = std::text::encode_utf8(""),
-    case std::http::build_response(200, headers, payload) of
+    response: Binary = binary:from_utf8(""),
+    case http:build_response(200, headers, payload) of
         Ok(value) -> response = value;
         Err(error) -> return 5;
     end,
     text: String = "",
-    case std::text::decode_utf8(response) of
+    case binary:to_utf8(response) of
         Ok(value) -> text = value;
         Err(error) -> return 6;
     end,

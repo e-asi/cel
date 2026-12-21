@@ -14,106 +14,7 @@ use celc_mir::sum_layout::Value;
 #[global_allocator]
 static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAllocator;
 
-const TCP_BENCH_SOURCE: &str = r#"
-actor EchoConn {
-    state {}
-    async on Serve(sock: u64) {
-        _ = await std::net::tcp_set_nodelay(sock, true);
-        while true {
-            case await std::net::tcp_read(sock, 64) of
-                Ok(data) -> begin
-                    if len(data) == 0 -> begin
-                        _ = await std::net::tcp_close(sock);
-                        return;
-                    end end
-                    case await std::net::tcp_write(sock, data) of
-                        Ok(_) -> begin end;
-                        Err(_) -> begin
-                            _ = await std::net::tcp_close(sock);
-                            return;
-                        end
-                    end
-                end;
-                Err(_) -> begin
-                    _ = await std::net::tcp_close(sock);
-                    return;
-                end
-            end
-        }
-    }
-}
-
-actor EchoServer {
-    state { listener: u64 = 0; }
-    async on Listen() -> Result<String, String> {
-        listener = (await std::net::tcp_listen("127.0.0.1:0"))?;
-        state.listener = listener;
-        return await std::net::tcp_local_addr(listener);
-    }
-    async on AcceptN(count: u64) {
-        i: u64 = 0;
-        while i < count {
-            case await std::net::tcp_accept(state.listener) of
-                Ok(conn) -> begin
-                    worker = spawn(EchoConn);
-                    _ = await controlling_process(worker, EchoConn, conn);
-                    send(worker, EchoConn::Serve(conn));
-                end;
-                Err(_) -> begin
-                    return;
-                end
-            end
-            i += 1;
-        }
-        _ = await std::net::tcp_close(state.listener);
-    }
-}
-
-actor ServerLauncher {
-    state {}
-    async on Start(expected_conns: u64) -> Result<String, String> {
-        srv = spawn(EchoServer);
-        addr = (call(srv, EchoServer::Listen()))?;
-        send(srv, EchoServer::AcceptN(expected_conns));
-        return Ok(addr);
-    }
-}
-
-actor ClientConn {
-    state { sock: u64 = 0; }
-    async on Connect(addr: String) -> Result<u64, String> {
-        sock = (await std::net::tcp_connect(addr))?;
-        _ = (await std::net::tcp_set_nodelay(sock, true))?;
-        state.sock = sock;
-        return Ok(1);
-    }
-    async on Ping(iters: u64) -> Result<i64, String> {
-        payload = <<"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n">>;
-        total: i64 = 0;
-        i: u64 = 0;
-        while i < iters {
-            _ = (await std::net::tcp_write(state.sock, clone(payload)))?;
-            buf = (await std::net::tcp_read(state.sock, 64))?;
-            if len(buf) == 0 -> begin return Err("unexpected eof"); end end
-            while len(buf) < 64 {
-                chunk = (await std::net::tcp_read(state.sock, 64 - len(buf)))?;
-                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end
-                buf = (std::binary::concat(buf, chunk))?;
-            }
-            if std::binary::starts_with(clone(buf), clone(payload)) == false -> begin return Err("echo payload mismatch"); end end
-            head = std::binary::read_i64(clone(buf), 0, 32, true);
-            tail = std::binary::read_i64(buf, 60, 32, true);
-            total += head + tail;
-            i += 1;
-        }
-        return Ok(total);
-    }
-    async on Close() -> u64 {
-        _ = await std::net::tcp_close(state.sock);
-        return 1;
-    }
-}
-"#;
+const TCP_BENCH_SOURCE: &str = include_str!("tcp_steady_cel.cer");
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -152,7 +53,8 @@ fn main() {
     let conc_iters: u64 = if quick { 250 } else { 1_000 };
 
     let parsed = celc_parser::parse(TCP_BENCH_SOURCE).expect("parse tcp bench");
-    let prepared = celc_actor::local_actor::prepare(&parsed).expect("prepare tcp bench");
+    let linked = celc_project::link_standard_imports(parsed).expect("link stdlib for tcp bench");
+    let prepared = celc_actor::local_actor::prepare(&linked).expect("prepare tcp bench");
     let image = Arc::new(CodeImage::new(1, [3; 32], 1, ()));
     let catalog = Arc::new(Catalog::compile(&prepared, Arc::clone(&image)).expect("compile tcp catalog"));
 

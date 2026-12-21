@@ -3,26 +3,26 @@ import domain.counter;
 
 failure(message:String): Binary ->
     fields:Map<String,Json>=map_new(),
-    map_put(fields,"error",std::json::string(message)),
-    std::text::encode_utf8(std::json::stringify(std::json::object(fields))).
+    map_put(fields,"error",json:str(message)),
+    binary:from_utf8(json:stringify(json:object(fields))).
 respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     text:String="",
-    case std::text::decode_utf8(packet) of
+    case binary:to_utf8(packet) of
         Ok(value) -> text=value;
         Err(error) -> return failure(error);
     end,
-    document:Json=std::json::null(),
-    case std::json::parse(text) of
+    document:Json=json:null(),
+    case json:parse(text) of
         Ok(value) -> document=value;
         Err(error) -> return failure(error);
     end,
     // Admit a bounded delay to demonstrate an in-flight request draining.
-    case std::json::get(document,"delay_ms") of
-        Some(value) -> begin case std::json::as_u64(value) of Some(ms) -> begin if ms<=2000 -> std::time::sleep_ms(ms) end end; None -> begin end end end; None -> begin end
+    case json:get(document,"delay_ms") of
+        Some(value) -> begin case json:as_u64(value) of Some(ms) -> begin if ms<=2000 -> time:sleep_ms(ms) end end; None -> begin end end end; None -> begin end
     end,
     delta:u64=0,
-    case std::json::get(document,"add") of
-        Some(value) -> begin case std::json::as_u64(value) of
+    case json:get(document,"add") of
+        Some(value) -> begin case json:as_u64(value) of
             Some(number) -> delta=number;
             None -> return failure("add must be an unsigned integer");
         end end;
@@ -31,9 +31,9 @@ respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     if delta>1000000  ->  return failure("add exceeds request limit");  end,
     total:u64=call(counter,Counter::Add(delta,clone(document))),
     fields:Map<String,Json>=map_new(),
-    map_put(fields,"total",std::json::unsigned(total)),
-    case std::json::get(document,"echo") of
+    map_put(fields,"total",json:uint(total)),
+    case json:get(document,"echo") of
         Some(value) -> map_put(fields,"echo",value);
-        None -> map_put(fields,"echo",std::json::null())
+        None -> map_put(fields,"echo",json:null())
     end,
-    std::text::encode_utf8(std::json::stringify(std::json::object(fields))).
+    binary:from_utf8(json:stringify(json:object(fields))).

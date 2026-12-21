@@ -9,7 +9,7 @@ actor Creator{
     Create(counter:u64): Actions ->
         Actions{
             add:fn[counter:u64](delta:u64): Result<u64,String> ->
-                std::time::sleep_ms(0),
+                time:sleep_ms(0),
                 increment(counter,delta)
             end,
             read:fn[counter:u64](): Result<u64,String> -> counter_value(counter) end

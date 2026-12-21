@@ -2,7 +2,7 @@ module app.async_math;
 import app.model;
 
 delayed_twice(value:i64): i64 ->
-    std::time::sleep_ms(1),
+    time:sleep_ms(1),
     value*2.
 
 relay(value:i64): i64 ->
@@ -10,7 +10,7 @@ relay(value:i64): i64 ->
     answer+1.
 
 delayed_counter(counter:Counter): Counter ->
-    std::time::sleep_ms(1),
+    time:sleep_ms(1),
     counter.value += 1,
     counter.
 

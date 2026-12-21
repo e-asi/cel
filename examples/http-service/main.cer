@@ -1,10 +1,10 @@
 // Frozen 1.0 reference service. Functions and handlers suspend implicitly on request/receive.
 remaining(deadline:u64): Result<u64,String> ->
-    now=std::time::monotonic_ms(),
+    now=time:monotonic_ms(),
     if now>=deadline -> return Err("request deadline elapsed"); end,
     Ok(deadline-now).
 read_line(socket:u64,limit:u64,deadline:u64): Result<Binary,String> ->
-    case std::net::tcp_read_until_or_shutdown_timeout(socket,<<13,10>>,limit,remaining(deadline)?)? of
+    case tcp:recv_until_or_shutdown_timeout(socket,<<13,10>>,limit,remaining(deadline)?)? of
         Some(line) -> return Ok(line); None -> return Err("incomplete chunked body");
     end.
 read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
@@ -12,7 +12,7 @@ read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
     parts:Vec<Binary>=vec_new(), batch:Binary=<<>>, wire_bytes:u64=0, decoded:u64=0, chunks:u64=0, done:bool=false,
     while not done{
         header=read_line(socket,256,deadline)?;
-        size=std::http::chunk_size(clone(header))?;
+        size=http:chunk_size(clone(header))?;
         wire_bytes+=len(header);
         if wire_bytes>98304 -> return Err("chunked wire budget exceeded"); end
         binary_extend(batch,header);
@@ -30,8 +30,8 @@ read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
          end; _ -> begin
             chunks+=1;if chunks>1048576 orelse size>1048576-decoded -> return Err("chunked body exceeds limits"); end
             decoded+=size;
-            data=std::net::tcp_read_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
-            tail=std::net::tcp_read_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
+            data=tcp:recv_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
+            tail=tcp:recv_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
             if tail[0]!=13 orelse tail[1]!=10 -> return Err("chunk data needs CRLF"); end
             wire_bytes+=len(data)+len(tail);
             if wire_bytes>1572864 -> return Err("chunked wire budget exceeded"); end
@@ -40,25 +40,25 @@ read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
          end end
     },
     if len(batch)>0 -> vec_push(parts,batch) end,
-    wire=std::binary::concat_parts(parts)?,
-    std::http::decode_chunked(wire,1048576).
+    wire=binary:concat_parts(parts)?,
+    http:decode_chunked(wire,1048576).
 response(status:u64,kind:String,body:Binary,close:bool): Result<Binary,String> ->
     policy:String="keep-alive", if close -> policy="close" end,
-    headers:Map<String,Json>=#{"Content-Type"=>std::json::string(kind),"Connection"=>std::json::string(policy)},
-    std::http::build_response(status,std::json::object(headers),body).
+    headers:Map<String,Json>=#{"Content-Type"=>json:str(kind),"Connection"=>json:str(policy)},
+    http:build_response(status,json:object(headers),body).
 text_response(status:u64,text:String,close:bool): Result<Binary,String> ->
-    response(status,"text/plain; charset=utf-8",std::text::encode_utf8(text),close).
+    response(status,"text/plain; charset=utf-8",binary:from_utf8(text),close).
 json_response(status:u64,value:Json,close:bool): Result<Binary,String> ->
-    response(status,"application/json; charset=utf-8",std::text::encode_utf8(std::json::stringify(value)),close).
+    response(status,"application/json; charset=utf-8",binary:from_utf8(json:stringify(value)),close).
 actor Records{
     state{last:Option<Json>=None;requests:u64=0;}
     Handle(method:String,target:String,body:Binary,close:bool): Result<Binary,String> ->
         state.requests+=1,
         if str_eq(target,"/record") -> begin
             if str_eq(method,"PUT") -> begin
-                parsed=std::text::decode_utf8(body);
+                parsed=binary:to_utf8(body);
                 case parsed of
-                    Ok(text) -> begin case std::json::parse(text) of
+                    Ok(text) -> begin case json:parse(text) of
                         Ok(value) -> reply=json_response(200,clone(value),close)?,state.last=Some(value),return Ok(reply);
                         Err(error) -> return text_response(400,"invalid JSON\n",close);
                     end end; Err(error) -> return text_response(400,"invalid UTF-8\n",close);
@@ -80,15 +80,15 @@ actor Records{
          end end,
         if not str_eq(method,"GET") -> return text_response(405,"method not allowed\n",close); end,
         if str_eq(target,"/") -> return text_response(200,"cel http service\n",close); end,
-        if str_eq(target,"/health") -> return json_response(200,std::json::object(#{"ok"=>std::json::boolean(true)}),close); end,
+        if str_eq(target,"/health") -> return json_response(200,json:object(#{"ok"=>json:bool(true)}),close); end,
         if str_eq(target,"/stats") -> begin
             present:bool=false;case clone(state.last) of Some(value) -> present=true; None -> begin end end
-            return json_response(200,std::json::object(#{"requests"=>std::json::unsigned(state.requests),"record"=>std::json::boolean(present)}),close);
+            return json_response(200,json:object(#{"requests"=>json:uint(state.requests),"record"=>json:bool(present)}),close);
          end end,
         text_response(404,"not found\n",close).
 }
 send_close(socket:u64,status:u64,text:String,write_ms:u64): Result<bool,String> ->
-    std::net::tcp_write_timeout(socket,text_response(status,text,true)?,write_ms)?,
+    tcp:write_timeout(socket,text_response(status,text,true)?,write_ms)?,
     Ok(false).
 // Resolve remote references for each request. Connection generations and
 // contract revisions must never turn a stale reference into a new delivery.
@@ -108,64 +108,64 @@ record_reply(attempt:Result<Ref,String>,deadline:u64): Result<Binary,String> ->
         end; Err(error) -> return Err(error);
     end.
 serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64): Result<bool,String> ->
-    deadline=std::time::monotonic_ms()+request_ms,
+    deadline=time:monotonic_ms()+request_ms,
     head:Binary=<<>>,
-    case std::net::tcp_read_until_or_shutdown_timeout(socket,<<13,10,13,10>>,262144,remaining(deadline)?)? of
+    case tcp:recv_until_or_shutdown_timeout(socket,<<13,10,13,10>>,262144,remaining(deadline)?)? of
         Some(bytes) -> head=bytes; None -> return Ok(false);
     end,
-    message:Json=std::json::null(),
-    case std::http::parse_head(head) of Ok(value) -> message=value; Err(error) -> return send_close(socket,400,"bad request\n",write_ms); end,
-    method=std::config::string(clone(message),"method",""),
-    target=std::config::string(clone(message),"target",""),
-    keep=std::config::boolean(clone(message),"keep_alive",false)?,
+    message:Json=json:null(),
+    case http:parse_head(head) of Ok(value) -> message=value; Err(error) -> return send_close(socket,400,"bad request\n",write_ms); end,
+    method=config:string(clone(message),"method",""),
+    target=config:string(clone(message),"target",""),
+    keep=config:boolean(clone(message),"keep_alive",false)?,
     length:u64=0,
-    case std::json::get(clone(message),"content_length") of Some(field) -> begin case std::json::as_u64(field) of Some(n) -> length=n; None -> begin end end end; None -> begin end end,
+    case json:get(clone(message),"content_length") of Some(field) -> begin case json:as_u64(field) of Some(n) -> length=n; None -> begin end end end; None -> begin end end,
     if length>1048576 -> return send_close(socket,413,"request body is too large\n",write_ms); end,
-    case std::http::header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms); end end; None -> begin end end,
+    case http:header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms); end end; None -> begin end end,
     body:Binary=<<>>,
-    encoding=std::config::string(message,"transfer_encoding",""),
+    encoding=config:string(message,"transfer_encoding",""),
     if not str_eq(encoding,"") -> begin
         case read_chunked(socket,deadline) of Ok(bytes) -> body=bytes; Err(error) -> return send_close(socket,400,"malformed request body\n",write_ms); end
      end; _ -> begin
-        if length>0 -> body=std::net::tcp_read_exact_or_shutdown_timeout(socket,length,remaining(deadline)?)? end
+        if length>0 -> body=tcp:recv_exact_or_shutdown_timeout(socket,length,remaining(deadline)?)? end
      end end,
     stop=str_eq(method,"POST") andalso str_eq(target,"/shutdown"),
     // Process control must survive an unavailable or incompatible backend.
     if stop -> 
-        std::net::tcp_write_timeout(socket,text_response(200,"shutting down\n",true)?,write_ms)?,
-        std::process::request_shutdown(),return Ok(false);
+        tcp:write_timeout(socket,text_response(200,"shutting down\n",true)?,write_ms)?,
+        application:request_shutdown(),return Ok(false);
      end,
     remaining(deadline)?,
     reply:Binary=<<>>,
     case record_reply(record_request(records,node,export,method,target,body,not keep orelse stop),deadline) of
         Ok(bytes) -> reply=bytes; Err(error) -> return send_close(socket,503,"records unavailable\n",write_ms);
     end,
-    std::net::tcp_write_timeout(socket,reply,write_ms)?,
+    tcp:write_timeout(socket,reply,write_ms)?,
     Ok(keep andalso not stop).
 actor Conn{
     Serve(socket:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64) ->
         open:bool=true,
-        while open andalso not std::process::shutdown_requested(){
+        while open andalso not application:is_shutdown_requested(){
             case serve_one(socket,records,clone(node),clone(export),request_ms,write_ms) of Ok(keep) -> open=keep; Err(error) -> open=false end
         },
-        std::net::tcp_close(socket).
+        tcp:close(socket).
 }
 actor Worker{
     Run(listener:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64): Result<u64,String> ->
         count:u64=0,
-        while not std::process::shutdown_requested(){
+        while not application:is_shutdown_requested(){
             socket:u64=0;
-            case std::net::tcp_accept_or_shutdown(listener) of Ok(value) -> socket=value; Err(error) -> begin
-                if std::process::shutdown_requested() -> return Ok(count); end
-                std::process::request_shutdown();return Err(str_concat("accept failed: ",error));
+            case tcp:accept_or_shutdown(listener) of Ok(value) -> socket=value; Err(error) -> begin
+                if application:is_shutdown_requested() -> return Ok(count); end
+                application:request_shutdown();return Err(str_concat("accept failed: ",error));
             end end
             conn=spawn_scoped(Conn);
             case controlling_process(conn,Conn,socket) of
                 Ok(transferred) -> begin
                     if transferred -> send(conn,Conn::Serve(socket,records,clone(node),clone(export),request_ms,write_ms)),count+=1;
-                    _ -> std::net::tcp_close(socket),stop(conn,Conn) end
+                    _ -> tcp:close(socket),stop(conn,Conn) end
                 end;
-                Err(error) -> std::net::tcp_close(socket),stop(conn,Conn)
+                Err(error) -> tcp:close(socket),stop(conn,Conn)
             end
         },
         Ok(count).
@@ -173,8 +173,8 @@ actor Worker{
 actor Server{
     Run(address:String,secure:bool,certificate:String,key:String,workers:u64,request_ms:u64,write_ms:u64,node:String,export:String): Result<u64,String> ->
         listener:u64=0,
-        if secure -> listener=std::net::tls_listen(address,certificate,key)?; _ -> listener=std::net::tcp_listen(address)? end,
-        print(std::net::tcp_local_addr(listener)?),
+        if secure -> listener=tls:listen(address,certificate,key)?; _ -> listener=tcp:listen(address)? end,
+        print(tcp:sockname(listener)?),
         supervision(Server,"one_for_one",16,10000),
         records=spawn_scoped(Records), pool:Vec<ActorRef<Worker>>=vec_new(), requests:Vec<Ref>=vec_new(), members:Vec<ChildRef<Worker>>=vec_new(), index:u64=0,
         while index<workers{
@@ -185,21 +185,21 @@ actor Server{
         while waiting{
             case wait_any_or_shutdown(clone(requests),60000) of
                 Ok(value) -> begin case value of Some(worker_index) -> begin
-                    if std::process::shutdown_requested() -> waiting=false; _ -> begin
+                    if application:is_shutdown_requested() -> waiting=false; _ -> begin
                         case child_ready(members[worker_index],Worker,2000) of
                             Ok(ready) -> begin case ready of Some(replacement) -> begin
                                 receive(requests[worker_index],Worker::Run,0);
                                 pool[worker_index]=replacement;
                                 requests[worker_index]=request(replacement,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms));
-                            end; None -> std::process::request_shutdown(),waiting=false end end;
-                            Err(error) -> std::process::request_shutdown(),waiting=false
+                            end; None -> application:request_shutdown(),waiting=false end end;
+                            Err(error) -> application:request_shutdown(),waiting=false
                         end
                      end end
-                end; None -> waiting=not std::process::shutdown_requested() end end;
-                Err(error) -> std::process::request_shutdown(),waiting=false
+                end; None -> waiting=not application:is_shutdown_requested() end end;
+                Err(error) -> application:request_shutdown(),waiting=false
             end
         },
-        supervision_drain(Server), std::net::tcp_close(listener),
+        supervision_drain(Server), tcp:close(listener),
         failure:String="",
         for pending in requests{
             case receive(pending,Worker::Run,5000) of
@@ -211,28 +211,28 @@ actor Server{
         if len(failure)>0 -> return Err(failure); end, Ok(0).
 }
 setting(config:Json,name:String,fallback:String,max:u64): Result<u64,String> ->
-    text=std::config::string(config,clone(name),fallback),
-    parsed:Json=std::json::null(),
-    case std::json::parse(text) of Ok(value) -> parsed=value; Err(error) -> return Err(str_concat("invalid service setting: ",name)); end,
-    case std::json::as_u64(parsed) of Some(n) -> begin if n>0 andalso n<=max -> return Ok(n); end end; None -> begin end end,
+    text=config:string(config,clone(name),fallback),
+    parsed:Json=json:null(),
+    case json:parse(text) of Ok(value) -> parsed=value; Err(error) -> return Err(str_concat("invalid service setting: ",name)); end,
+    case json:as_u64(parsed) of Some(n) -> begin if n>0 andalso n<=max -> return Ok(n); end end; None -> begin end end,
     Err(str_concat("invalid service setting: ",name)).
 run(): Result<u64,String> ->
-    path:String="examples/http-service/service.conf", args=std::env::args(),
+    path:String="examples/http-service/service.conf", args=os:args(),
     if len(args)>1 -> return Err("expected at most one configuration path"); end, if len(args)==1 -> path=clone(args[0]) end,
-    config=std::config::parse(std::fs::read_text(path,4096)?)?,
-    host=std::config::string(clone(config),"server.host","127.0.0.1"),
-    port=std::config::string(clone(config),"server.port","4050"),
+    config=config:parse(fs:read_text_limited(path,4096)?)?,
+    host=config:string(clone(config),"server.host","127.0.0.1"),
+    port=config:string(clone(config),"server.port","4050"),
     address=str_concat(str_concat(host,":"),port),
     workers=setting(clone(config),"service.workers","2",256)?,
     request_ms=setting(clone(config),"service.request_ms","5000",60000)?,
     write_ms=setting(clone(config),"service.write_ms","1000",5000)?,
-    secure=std::config::boolean(clone(config),"server.tls",false)?,
-    node=std::config::string(clone(config),"records.node",""),
-    export=std::config::string(clone(config),"records.export","records"),
+    secure=config:boolean(clone(config),"server.tls",false)?,
+    node=config:string(clone(config),"records.node",""),
+    export=config:string(clone(config),"records.export","records"),
     certificate:String="", key:String="",
     if secure -> 
-        certificate=std::fs::read_text(std::config::required(clone(config),"server.cert")?,65536)?,
-        key=std::fs::read_text(std::config::required(config,"server.key")?,65536)?
+        certificate=fs:read_text_limited(config:required(clone(config),"server.cert")?,65536)?,
+        key=fs:read_text_limited(config:required(config,"server.key")?,65536)?
      end,
     server=spawn(Server), pending=request(server,Server::Run(address,secure,certificate,key,workers,request_ms,write_ms,node,export)),
     waiting:bool=true, result:Result<u64,String>=Ok(0),

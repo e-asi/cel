@@ -11,14 +11,14 @@ actor Worker {
         accepted:u64=0,
         while connections==0 orelse accepted<connections {
             socket:u64=0;
-            case std::net::tcp_accept(listener) of
+            case tcp:accept(listener) of
                 Ok(value) -> socket=value;
                 Err(error) -> print(error),return;
             end
             accepted+=1;
             while true {
                 packet:Binary=<<>>;
-                case std::net::tcp_read(socket,1) of
+                case tcp:recv(socket,1) of
                     Ok(bytes) -> packet=bytes;
                     Err(error) -> begin print(error);break; end
                 end
@@ -31,19 +31,19 @@ actor Worker {
                     total=total/256;
                     index+=1;
                 }
-                case std::net::tcp_write(socket,reply) of
+                case tcp:write(socket,reply) of
                     Ok(written) -> state.requests+=1;
                     Err(error) -> begin print(error);break; end
                 end
             }
-            std::net::tcp_close(socket);
+            tcp:close(socket);
         }.
     Done(): u64 -> state.requests.
 }
 actor Server {
     Run(address:String,connections_per_worker:u64): Result<u64,String> ->
         listener:u64=0,
-        case std::net::tcp_listen(address) of
+        case tcp:listen(address) of
             Ok(value) -> listener=value;
             Err(error) -> return Err(error);
         end,
@@ -60,7 +60,7 @@ actor Server {
             call(worker,Worker::Done());
             stop(worker,Worker);
         },
-        std::net::tcp_close(listener),
+        tcp:close(listener),
         total:u64=call(counter,Counter::Total()),
         stop(counter,Counter),
         Ok(total).

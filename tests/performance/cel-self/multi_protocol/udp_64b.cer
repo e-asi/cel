@@ -1,0 +1,39 @@
+//! Multi-protocol benchmark workload (udp_64b.cer) written against `stdlib/std`.
+
+actor UdpEcho {
+    async on Serve(sock: u64, count: u64) -> Result<u64, String> {
+        i: u64 = 0;
+        while i < count {
+            {from_ip, from_port, data} = udp:recv(sock, 16384)?;
+            _ = udp:send(sock, from_ip, from_port, data)?;
+            i += 1;
+        }
+        return Ok(i);
+    }
+}
+async fn main() -> Result<u64, String> {
+    srv_sock = udp:open(0, "127.0.0.1")?;
+    {srv_ip, srv_port} = udp:sockname(srv_sock)?;
+    cli_sock = udp:open(0, "127.0.0.1")?;
+    count: u64 = 2000;
+    srv = await spawn(UdpEcho);
+    pending = await request(srv, UdpEcho::Serve(srv_sock, count));
+    payload = <<71>>;
+    while len(payload) < 64 {
+        payload = (binary:concat(clone(payload), payload))?;
+    }
+    t0 = time:monotonic_ns();
+    i: u64 = 0;
+    while i < count {
+        _ = (udp:send(cli_sock, clone(srv_ip), srv_port, clone(payload)))?;
+        {_, _, data} = udp:recv(cli_sock, 16384)?;
+        assert(len(data) == 64);
+        i += 1;
+    }
+    elapsed_ns = time:monotonic_ns() - t0;
+    _ = (await receive(pending, UdpEcho::Serve, 10000))?;
+    _ = udp:close(cli_sock);
+    _ = udp:close(srv_sock);
+    await stop(srv, UdpEcho);
+    return Ok(elapsed_ns);
+}

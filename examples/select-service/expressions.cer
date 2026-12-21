@@ -1,7 +1,7 @@
 struct Boxed{values:Vec<u64>,count:u64,note:Option<String>}
-number(label:String,n:u64): Result<u64,String> -> print(label), std::time::sleep_ms(0), Ok(n).
-text(): String -> print("a"), std::time::sleep_ms(0), "text".
-boxed(): Boxed -> std::time::sleep_ms(0), n:u64=9, Boxed{values:vec_from([n]),count:1,note:None}.
+number(label:String,n:u64): Result<u64,String> -> print(label), time:sleep_ms(0), Ok(n).
+text(): String -> print("a"), time:sleep_ms(0), "text".
+boxed(): Boxed -> time:sleep_ms(0), n:u64=9, Boxed{values:vec_from([n]),count:1,note:None}.
 main(): Result<u64,String> ->
     zero:u64=0,
     box:Boxed=Boxed{values:vec_from([zero]),count:1,note:Some(text())},
@@ -9,6 +9,6 @@ main(): Result<u64,String> ->
     vec_push(box.values,number("d",3)?),
     box.count=number("e",4)?,
     other:u64=boxed().values[number("f",0)?],
-    fields:Map<String,Json>=#{text()=>std::json::unsigned(number("g",5)?)},
+    fields:Map<String,Json>=#{text()=>json:uint(number("g",5)?)},
     bytes:Binary=<<number("h",65)?,number("i",66)?>>,
     Ok(box.values[0]+box.values[1]+box.count+other+len(fields)+len(bytes)).

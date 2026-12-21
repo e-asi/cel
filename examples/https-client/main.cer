@@ -11,12 +11,12 @@ build_request(server_name: String, target: String): Binary ->
     text = str_concat(text, " HTTP/1.1\r\nHost: "),
     text = str_concat(text, server_name),
     text = str_concat(text, "\r\nConnection: close\r\n\r\n"),
-    std::text::encode_utf8(text).
+    binary:from_utf8(text).
 
 status_of(response: Json): u64 ->
-    case std::json::get(response, "status") of
+    case json:get(response, "status") of
         Some(value) -> begin
-            case std::json::as_u64(value) of
+            case json:as_u64(value) of
                 Some(number) -> return number;
                 None -> return 0;
             end
@@ -25,9 +25,9 @@ status_of(response: Json): u64 ->
     end.
 
 length_of(response: Json): u64 ->
-    case std::json::get(response, "content_length") of
+    case json:get(response, "content_length") of
         Some(value) -> begin
-            case std::json::as_u64(value) of
+            case json:as_u64(value) of
                 Some(number) -> return number;
                 None -> return 0;
             end
@@ -38,22 +38,22 @@ length_of(response: Json): u64 ->
 // One request on one TLS connection, closed once the response is complete.
 fetch(address: String, server_name: String, ca_path: String, target: String): Result<String,String> ->
     ca: String = "",
-    case std::fs::read_text(ca_path, 65536) of
+    case fs:read_text_limited(ca_path, 65536) of
         Ok(value) -> ca = value;
         Err(error) -> return Err(error);
     end,
     payload: Binary = build_request(str_clone(server_name), target),
     socket: u64 = 0,
-    case std::net::tls_connect_with_ca(address, server_name, ca) of
+    case tls:connect_with_ca(address, server_name, ca) of
         Ok(value) -> socket = value;
         Err(error) -> return Err(error);
     end,
-    case std::net::tcp_write(socket, payload) of
+    case tcp:write(socket, payload) of
         Ok(written) -> begin end;
         Err(error) -> return Err(error);
     end,
     head: Binary = <<>>,
-    case std::net::tcp_read_until(socket, <<13, 10, 13, 10>>, 16384) of
+    case tcp:recv_until(socket, <<13, 10, 13, 10>>, 16384) of
         Ok(value) -> begin
             case value of
                 Some(bytes) -> head = bytes;
@@ -62,26 +62,26 @@ fetch(address: String, server_name: String, ca_path: String, target: String): Re
         end;
         Err(error) -> return Err(error);
     end,
-    response: Json = std::json::null(),
-    case std::http::parse_response_head(head) of
+    response: Json = json:null(),
+    case http:parse_response_head(head) of
         Ok(value) -> response = value;
         Err(error) -> return Err(error);
     end,
     status: u64 = status_of(clone(response)),
     if status != 200  -> 
-        std::net::tcp_close(socket),
+        tcp:close(socket),
         return Err("unexpected status");
      end,
     length: u64 = length_of(response),
     body: Binary = <<>>,
     if length > 0  -> begin
-        case std::net::tcp_read_exact(socket, length) of
+        case tcp:recv_exact(socket, length) of
             Ok(value) -> body = value;
             Err(error) -> return Err(error);
         end
      end end,
-    std::net::tcp_close(socket),
-    std::text::decode_utf8(body).
+    tcp:close(socket),
+    binary:to_utf8(body).
 
 main(): Result<u64,String> ->
     ca_path: String = "examples/http-service/tls/ca.pem",

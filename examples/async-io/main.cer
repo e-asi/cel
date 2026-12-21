@@ -1,23 +1,23 @@
 actor IoService {
     state { operations:u64=0 }
     SaveText(path:String,text:String): Result<u64,String> ->
-        written:Result<u64,String>=std::fs::write_text(path,text),
+        written:Result<u64,String>=fs:write_text(path,text),
         state.operations+=1,
         written.
     LoadText(path:String): Result<String,String> ->
-        loaded:Result<String,String>=std::fs::read_text(path,4096),
+        loaded:Result<String,String>=fs:read_text_limited(path,4096),
         state.operations+=1,
         loaded.
     Exchange(address:String,request:Binary): Result<Binary,String> ->
-        response:Result<Binary,String>=std::net::tcp_exchange(address,request,4096),
+        response:Result<Binary,String>=tcp:exchange(address,request,4096),
         state.operations+=1,
         response.
     SaveBytes(path:String,bytes:Binary): Result<u64,String> ->
-        written:Result<u64,String>=std::fs::write(path,bytes),
+        written:Result<u64,String>=fs:write(path,bytes),
         state.operations+=1,
         written.
     LoadBytes(path:String): Result<Binary,String> ->
-        loaded:Result<Binary,String>=std::fs::read(path,4096),
+        loaded:Result<Binary,String>=fs:read_limited(path,4096),
         state.operations+=1,
         loaded.
 }

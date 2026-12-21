@@ -1,9 +1,9 @@
 ready(value:i64): bool ->
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     value<3.
 
 load(): Vec<i64> ->
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     vec_from([1,2,3]).
 
 actor Counter {

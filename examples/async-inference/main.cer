@@ -3,7 +3,7 @@ struct Message { text:String }
 
 advance(value:u64): u64 ->
     next=value+1,
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     next.
 
 prepare(value:u64): Result<Message,String> ->
@@ -15,7 +15,7 @@ prepare(value:u64): Result<Message,String> ->
 main(): Result<Message,String> ->
     seed:u64=4,
     answer=prepare(seed),
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     answer.
 
 actor Counter {

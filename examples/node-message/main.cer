@@ -12,28 +12,28 @@ uint_message(message: Option<term::Term>): Result<u64, String> ->
 
 actor Receiver {
     Run(address: String): Result<u64, String> ->
-        listener = std::net::tcp_listen(address)?,
-        socket = std::net::tcp_accept(listener)?,
+        listener = tcp:listen(address)?,
+        socket = tcp:accept(listener)?,
         first = uint_message(node_message:recv_term(socket, 1024)?)?,
         second = uint_message(node_message:recv_term(socket, 1024)?)?,
-        std::net::tcp_close(socket)?,
-        std::net::tcp_close(listener)?,
+        tcp:close(socket)?,
+        tcp:close(listener)?,
         Ok(first + second).
 }
 
 actor Sender {
     Run(address: String, value: u64): Result<u64, String> ->
-        socket = std::net::tcp_connect(address)?,
+        socket = tcp:connect(address)?,
         node_message:send_term(socket, term:uint(value))?,
         node_message:send_term(socket, term:uint(value + 1))?,
-        std::net::tcp_close(socket)?,
+        tcp:close(socket)?,
         Ok(2).
 }
 
 actor Echo {
     Run(address: String, batch: u64): Result<u64, String> ->
-        listener = std::net::tcp_listen(address)?,
-        socket = std::net::tcp_accept(listener)?,
+        listener = tcp:listen(address)?,
+        socket = tcp:accept(listener)?,
         count:u64 = 0,
         while true {
             case node_message:recv_batch(socket, 524288, batch)? of
@@ -44,7 +44,7 @@ actor Echo {
                 None -> begin break; end
             end
         },
-        std::net::tcp_close(socket)?,
-        std::net::tcp_close(listener)?,
+        tcp:close(socket)?,
+        tcp:close(listener)?,
         Ok(count).
 }

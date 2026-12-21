@@ -1167,7 +1167,7 @@ fn measure(kind: String, size: u64, rounds: u64) -> Result<Vec<Phase>, String> {
 }
 
 fn main() -> Result<Vec<Phase>, String> {
-    args = std::env::args();
+    args = os:args();
     if len(args) == 0 -> begin return measure("vector", 8, 2); end end
     if len(args) != 3 -> begin return Err("expected DATA_STRUCTURE REPETITIONS SIZE"); end end
     rounds = measure_args:number(clone(args[1]), 10000)?;

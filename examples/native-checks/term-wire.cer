@@ -19,5 +19,5 @@ roundtrip(): Result<bool, String> ->
     restored = term:binary_to_term_with_atoms(clone(wire), allowed)?,
     again = term:term_to_binary(restored)?,
     Ok(case term:binary_to_term(<<85, 67, 84, 1, 0, 0>>) of
-        Ok(_) -> false; Err(_) -> len(wire) == len(again) andalso std::binary::starts_with(wire, again) end).
+        Ok(_) -> false; Err(_) -> len(wire) == len(again) andalso binary:starts_with(wire, again) end).
 main(): i64 -> case roundtrip() of Ok(true) -> 0; _ -> 1 end.

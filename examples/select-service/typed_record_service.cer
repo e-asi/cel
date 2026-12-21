@@ -5,7 +5,7 @@ import service.typed_records;
 
 main(): Result<String,String> ->
     text:String="{\"name\":\"demo\",\"count\":3}",
-    args=std::env::args(), if len(args)>0 -> text=clone(args[0]) end,
+    args=os:args(), if len(args)>0 -> text=clone(args[0]) end,
     records=spawn(Records::<JsonRecordCodec>),
     configure=request(records,Records::<JsonRecordCodec>::Configure(JsonRecordCodec{limit:100})),
     case receive(configure,Records::<JsonRecordCodec>::Configure,1000)? of

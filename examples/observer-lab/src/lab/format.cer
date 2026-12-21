@@ -1,4 +1,4 @@
 module lab.format;
 
 number(value: u64): String ->
-    std::json::stringify(std::json::unsigned(value)).
+    json:stringify(json:uint(value)).

@@ -1,6 +1,6 @@
 mark(label:String,value:i64): i64 -> print(label), value.
 pair(a:i64,b:i64): i64 -> a*10+b.
-number(label:String,value:i64): i64 -> print(label), std::time::sleep_ms(0), value.
+number(label:String,value:i64): i64 -> print(label), time:sleep_ms(0), value.
 main(): i64 ->
  value=mark("a",2)+number("b",3)*number("c",4),
  value+=number("d",1),

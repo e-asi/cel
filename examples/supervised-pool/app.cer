@@ -3,28 +3,28 @@ import net.pool;
 import net.connection;
 
 main(): Result<u64,String> ->
-    args:Vec<String>=std::env::args(),
+    args:Vec<String>=os:args(),
     if len(args)!=1 -> return Err("pass echo peer IP:port after --"); end,
     pool:ActorRef<Pool>=spawn(Pool),
     case call(pool,Pool::Init(clone(args)[0],2,500,30)) of Ok(value) -> begin end; Err(error) -> return Err(error); end,
     case call(pool,Pool::Checkout()) of Ok(first) -> begin
     case call(pool,Pool::Checkout()) of Ok(second) -> begin
     case call(pool,Pool::Checkout()) of Ok(lease) -> assert(false); Err(error) -> assert(str_contains(error,"exhausted")) end
-    a:Ref=make_ref();case try_request(first.worker,Connection::Exchange(first.token,std::text::encode_utf8("slow"),1000)) of Ok(value) -> a=value; Err(error) -> return Err(error); end
-    b:Ref=make_ref();case try_request(second.worker,Connection::Exchange(second.token,std::text::encode_utf8("fast"),1000)) of Ok(value) -> b=value; Err(error) -> return Err(error); end
+    a:Ref=make_ref();case try_request(first.worker,Connection::Exchange(first.token,binary:from_utf8("slow"),1000)) of Ok(value) -> a=value; Err(error) -> return Err(error); end
+    b:Ref=make_ref();case try_request(second.worker,Connection::Exchange(second.token,binary:from_utf8("fast"),1000)) of Ok(value) -> b=value; Err(error) -> return Err(error); end
     refs:Vec<Ref>=vec_from([a,b]);winner:u64=99;
     case wait_any(refs,2000) of Ok(value) -> begin case value of Some(index) -> winner=index; None -> assert(false) end end; Err(error) -> return Err(error); end
     assert(winner==1);
-    case receive(b,Connection::Exchange,0) of Ok(value) -> begin case value of Some(reply) -> begin case reply of Ok(bytes) -> assert(str_eq(std::binary::hex_encode(bytes),"66617374")); Err(error) -> return Err(error); end end; None -> assert(false) end end; Err(error) -> return Err(error); end
+    case receive(b,Connection::Exchange,0) of Ok(value) -> begin case value of Some(reply) -> begin case reply of Ok(bytes) -> assert(str_eq(binary:to_hex(bytes),"66617374")); Err(error) -> return Err(error); end end; None -> assert(false) end end; Err(error) -> return Err(error); end
     case receive(a,Connection::Exchange,2000) of Ok(value) -> begin case value of Some(reply) -> begin case reply of Ok(bytes) -> begin end; Err(error) -> return Err(error); end end; None -> assert(false) end end; Err(error) -> return Err(error); end
     case call(pool,Pool::Checkin(first)) of Ok(value) -> begin end; Err(error) -> return Err(error); end
     case call(pool,Pool::Checkin(second)) of Ok(value) -> begin end; Err(error) -> return Err(error); end
     case call(pool,Pool::Checkin(first)) of Ok(changed) -> assert(false); Err(error) -> assert(str_contains(error,"stale")) end
-    case call(first.worker,Connection::Exchange(first.token,std::text::encode_utf8("stale"),100)) of
+    case call(first.worker,Connection::Exchange(first.token,binary:from_utf8("stale"),100)) of
         Ok(bytes) -> assert(false); Err(error) -> assert(str_contains(error,"stale"))
     end
     // Evict only unleased children; checkout later lazily builds fresh ones.
-    std::time::sleep_ms(50);assert(call(pool,Pool::ReapIdle())==2);
+    time:sleep_ms(50);assert(call(pool,Pool::ReapIdle())==2);
     case call(pool,Pool::Checkout()) of Ok(before) -> begin
     crash:Ref=make_ref();case try_request(before.worker,Connection::Crash(0)) of Ok(value) -> crash=value; Err(error) -> return Err(error); end
     case receive(crash,Connection::Crash,1000) of Ok(value) -> assert(false); Err(error) -> begin end end
@@ -33,13 +33,13 @@ main(): Result<u64,String> ->
     // The old worker address is fenced after restart, without faulting caller.
     case try_request(before.worker,Connection::Crash(1)) of Ok(reply) -> assert(false); Err(error) -> begin end end
     // Operation timeout invalidates this stream; the next grant reconnects.
-    case call(after.worker,Connection::Exchange(after.token,std::text::encode_utf8("late"),20)) of
+    case call(after.worker,Connection::Exchange(after.token,binary:from_utf8("late"),20)) of
         Ok(bytes) -> assert(false); Err(error) -> begin end
     end
     case call(pool,Pool::Checkin(after)) of Ok(value) -> begin end; Err(error) -> return Err(error); end
     case call(pool,Pool::Checkout()) of Ok(final) -> begin
-    case call(final.worker,Connection::Exchange(final.token,std::text::encode_utf8("fresh"),500)) of
-        Ok(bytes) -> assert(str_eq(std::binary::hex_encode(bytes),"6672657368")); Err(error) -> return Err(error);
+    case call(final.worker,Connection::Exchange(final.token,binary:from_utf8("fresh"),500)) of
+        Ok(bytes) -> assert(str_eq(binary:to_hex(bytes),"6672657368")); Err(error) -> return Err(error);
     end
     assert(call(pool,Pool::Drain())==1);
     case call(pool,Pool::Checkout()) of Ok(lease) -> assert(false); Err(error) -> begin end end

@@ -185,9 +185,10 @@ impl<'a> Loader<'a>{
    if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
    Cow::Owned(source)
   };
+  let is_std_mod = standard_module(module).is_some();
   self.visiting.insert(module.into());
   for macro_mod in discovery::scan_macro_module_refs(&source) {
-   if macro_mod != module && self.module_exists(&macro_mod)? {
+   if macro_mod != module && (!is_std_mod || canonical_standard_name(&macro_mod).is_some()) && self.module_exists(&macro_mod)? {
     self.visit(&macro_mod)?;
    }
   }
@@ -266,9 +267,10 @@ impl<'a> Loader<'a>{
   }
   let mut seen=HashSet::new();
   parsed.imports.retain(|name|seen.insert(name.clone()));
+  let is_std_mod = standard_module(module).is_some();
   for candidate in discovery::referenced_modules(&parsed) {
    let resolved=resolve(&candidate)?;
-   if resolved != module && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
+   if resolved != module && (!is_std_mod || standard_module(&resolved).is_some()) && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
     parsed.imports.push(resolved);
    }
   }
@@ -327,7 +329,7 @@ fn builtin(name:&str)->bool{
 // Actor type operands are syntax, not ordinary variable arguments. Keep their
 // positions explicit so a local value sharing a type name is never rewritten.
 fn actor_operand(name:&str)->Option<usize>{Some(match name{
- "spawn"|"self"|"supervise"|"supervision"|"supervision_backoff"|"supervision_drain"|"stop_children"|"trap_exit"|"receive_exit"|"supervision_info"|
+ "spawn"|"spawn_scoped"|"self"|"supervise"|"supervision"|"supervision_backoff"|"supervision_drain"|"stop_children"|"trap_exit"|"receive_exit"|"supervision_info"|
  "whereis"|"remote"|"remote_spawn"|"remote_group_members"|"receive_remote_exit"=>0,
  "stop"|"exit"|"monitor"|"down"|"demonitor"|"link"|"unlink"|"child"|"unsupervise"|
  "child_info"|"child_ready"|"child_status"|"set_child_shutdown"|"terminate_child"|"restart_child"|

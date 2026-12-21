@@ -1,9 +1,9 @@
 checked(label:String,n:u64): Result<u64,String> ->
-    print(label), std::time::sleep_ms(0), Ok(n+1).
+    print(label), time:sleep_ms(0), Ok(n+1).
 keep(n:u64): Result<bool,String> ->
-    std::time::sleep_ms(0), Ok(n!=2).
+    time:sleep_ms(0), Ok(n!=2).
 source(): Result<Map<String,u64>,String> ->
-    std::time::sleep_ms(0), Ok(#{"a"=>1,"b"=>2,"c"=>3}).
+    time:sleep_ms(0), Ok(#{"a"=>1,"b"=>2,"c"=>3}).
 main(): Result<u64,String> ->
     step:Fn<String,u64,Result<u64,String>>=fn_ref(checked),
     numbers:[u64;3]=[1,2,3],

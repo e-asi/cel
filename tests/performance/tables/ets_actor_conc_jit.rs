@@ -52,6 +52,7 @@ fn main() {
 
     let program = include_str!("ets_actor_conc_jit.cer");
     let ast = celc_parser::parse(program).expect("parse ets_actor_conc_jit.cer");
+    let ast = celc_project::link_standard_imports(ast).expect("link stdlib");
     let prepared = celc_actor::local_actor::prepare(&ast).expect("prepare actor");
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     let catalog = Arc::new(Catalog::compile_managed(&prepared, image.clone()).expect("compile"));

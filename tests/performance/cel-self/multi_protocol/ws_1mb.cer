@@ -1,0 +1,49 @@
+//! Multi-protocol benchmark workload (ws_1mb.cer) written against `stdlib/std`.
+
+import std_ws;
+actor WsBigSink {
+    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
+        session = std_ws:accept_timeout(listener, 5000)?;
+        total: u64 = 0;
+        i: u64 = 0;
+        while i < count {
+            frame = std_ws:recv(session)?;
+            total += len(frame[1]);
+            i += 1;
+        }
+        std_ws:send_message(session, 2, <<"OK">>)?;
+        _ = std_ws:close(session)?;
+        return Ok(total);
+    }
+}
+async fn main() -> Result<u64, String> {
+    listener = std_ws:listen_timeout("127.0.0.1:0", "", "", 5000)?;
+    addr = std_ws:local_addr(listener)?;
+    count: u64 = 32;
+    chunk: u64 = 1048576;
+    srv = await spawn(WsBigSink);
+    pending = await request(srv, WsBigSink::Serve(listener, count));
+    client = std_ws:connect_timeout(addr, "ws://localhost/up", "", 5000)?;
+    payload = <<70>>;
+    while len(payload) < chunk {
+        payload = (binary:concat(clone(payload), payload))?;
+    }
+    t0 = time:monotonic_ns();
+    i: u64 = 0;
+    while i < count {
+        std_ws:send_message(client, 2, clone(payload))?;
+        i += 1;
+    }
+    ack = std_ws:recv(client)?;
+    assert(len(ack[1]) == 2);
+    elapsed_ns = time:monotonic_ns() - t0;
+    _ = std_ws:close(client)?;
+    res = (await receive(pending, WsBigSink::Serve, 10000))?;
+    case res of
+        Some(Ok(got)) -> begin assert(got == count * chunk); end;
+        _ -> begin return Err("ws 1mb mismatch"); end
+    end
+    _ = std_ws:close(listener)?;
+    await stop(srv, WsBigSink);
+    return Ok(elapsed_ns);
+}

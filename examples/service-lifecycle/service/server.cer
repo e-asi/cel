@@ -13,12 +13,12 @@ actor Server {
     Start(address:String,lines:bool): Result<bool,String> ->
         case state.listener of Some(value) -> return Err("service already started"); None -> begin end end,
         listener:u64=0,
-        case std::net::tcp_listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
+        case tcp:listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
         counter:ActorRef<Counter>=spawn(Counter),
         acceptor:ActorRef<Acceptor>=spawn(Acceptor),
         case controlling_process(acceptor,Acceptor,listener) of
             Ok(changed) -> begin end; Err(error) -> 
-                std::net::tcp_close(listener),
+                tcp:close(listener),
                 stop(acceptor,Acceptor),stop(counter,Counter),return Err(error);
            
         end,
@@ -30,7 +30,7 @@ actor Server {
     Stop(): u64 ->
         // First stop admission, then wait at mailbox barriers. No Actor is
         // killed while its current request is still running.
-        case state.listener of Some(listener) -> std::net::tcp_close(listener),state.listener=None; None -> begin end end,
+        case state.listener of Some(listener) -> tcp:close(listener),state.listener=None; None -> begin end end,
         case clone(state.acceptor) of Some(acceptor) -> call(acceptor,Acceptor::Done()),stop(acceptor,Acceptor),state.acceptor=None; None -> begin end end,
         for worker in state.workers{call(worker,Worker::Done());stop(worker,Worker);},
         vec_clear(state.workers),

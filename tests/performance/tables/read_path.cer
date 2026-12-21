@@ -2,7 +2,7 @@ fn fill(t:u64,a:u64,b:u64)->Result<u64,String>{
     i:u64=a;
     while i<b {
         k=<<i:64/big>>;
-        assert(std::table::put(t,clone(k),k)?);
+        assert(table:put(t,clone(k),k)?);
         i+=1;
     }
     return Ok(i-a);
@@ -10,7 +10,7 @@ fn fill(t:u64,a:u64,b:u64)->Result<u64,String>{
 fn prepared_get(t:u64,keys:Vec<Binary>)->Result<u64,String>{
     i:u64=0;
     while i<len(keys) {
-        hit=case std::table::get(t,clone(keys[i]))? of Some(_) -> true; None -> false end;
+        hit=case table:get(t,clone(keys[i]))? of Some(_) -> true; None -> false end;
         assert(hit);
         i+=1;
     }
@@ -20,7 +20,7 @@ fn get(t:u64,a:u64,b:u64,delta:u64)->Result<u64,String>{
     i:u64=a;
     while i<b {
         k=<<i:64/big>>;
-        case std::table::get(t,k)? of
+        case table:get(t,k)? of
             Some(v) -> begin <<word:64/big>> = v; assert(word==i+delta); end;
             None -> begin return Err("missing"); end
         end;
@@ -32,14 +32,14 @@ fn update(t:u64,a:u64,b:u64)->Result<u64,String>{
     i:u64=a;
     while i<b {
         j=i+16777217;
-        assert(std::table::put(t,<<i:64/big>>,<<j:64/big>>)?);
+        assert(table:put(t,<<i:64/big>>,<<j:64/big>>)?);
         i+=1;
     }
     return Ok(i-a);
 }
 actor Rows {
-    on Open()->u64 { return case std::table::new() of Ok(t)->t; Err(_)->0 end; }
-    on Size(t:u64)->u64 { return case std::table::len(t) of Ok(n)->n; Err(_)->0 end; }
+    on Open()->u64 { return case table:new() of Ok(t)->t; Err(_)->0 end; }
+    on Size(t:u64)->u64 { return case table:size(t) of Ok(n)->n; Err(_)->0 end; }
     on Fill(t:u64,a:u64,b:u64)->u64 { return case fill(t,a,b) of Ok(n)->n; Err(_)->0 end; }
     on Ping()->u64 { return 1; }
     on Codec(a:u64,b:u64)->u64 {

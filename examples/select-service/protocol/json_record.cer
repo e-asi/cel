@@ -12,22 +12,22 @@ impl Validate for Record{
 impl Encode for Record{
     encode(value:Self): String ->
         fields:Map<String,Json>=map_new(),
-        map_put(fields,"name",std::json::string(value.name)),
-        map_put(fields,"count",std::json::unsigned(value.count)),
-        std::json::stringify(std::json::object(fields)).
+        map_put(fields,"name",json:str(value.name)),
+        map_put(fields,"count",json:uint(value.count)),
+        json:stringify(json:object(fields)).
 }
 impl Decode for JsonRecordCodec{
     type Item=Record;
     decode(codec:Self,text:String): Result<Self::Item,String> ->
-        std::time::sleep_ms(0),
-        document=std::json::parse(text)?,
+        time:sleep_ms(0),
+        document=json:parse(text)?,
         name:String="", count:u64=0,
-        case std::json::get(clone(document),"name") of
-            Some(field) -> begin case std::json::as_string(field) of Some(label) -> name=label; None -> return Err("name must be text"); end end;
+        case json:get(clone(document),"name") of
+            Some(field) -> begin case json:as_str(field) of Some(label) -> name=label; None -> return Err("name must be text"); end end;
             None -> return Err("name required");
         end,
-        case std::json::get(document,"count") of
-            Some(field) -> begin case std::json::as_u64(field) of Some(n) -> count=n; None -> return Err("count must be unsigned"); end end;
+        case json:get(document,"count") of
+            Some(field) -> begin case json:as_u64(field) of Some(n) -> count=n; None -> return Err("count must be unsigned"); end end;
             None -> return Err("count required");
         end,
         if count>codec.limit -> return Err("count limit exceeded"); end,

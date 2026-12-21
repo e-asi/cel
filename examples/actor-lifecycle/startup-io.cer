@@ -1,7 +1,7 @@
 actor Document {
     state { text:String="" }
     Init(path:String): Result<bool,String> ->
-        content=std::fs::read_text(path,4096),
+        content=fs:read_text_limited(path,4096),
         case content of
             Ok(text) -> state.text=text,return Ok(true);
             Err(error) -> return Err(error);

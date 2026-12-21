@@ -6,8 +6,8 @@ actor Worker {
     Run(socket:u64,counter:ActorRef<Counter>,lines:bool) ->
         while true {
             incoming:Result<Option<Binary>,String>=Ok(None);
-            if lines  ->  incoming=std::net::tcp_read_line_or_shutdown(socket,4096) ;
-              _ ->  incoming=std::net::tcp_read_frame_or_shutdown(socket,4096)  end
+            if lines  ->  incoming=tcp:recv_packet_or_shutdown(socket, tcp::Packet::Line, 4096) ;
+              _ ->  incoming=tcp:recv_packet_or_shutdown(socket, tcp::Packet::Packet4, 4096)  end
             packet:Binary=<<>>;
             case incoming of
                 Ok(value) -> begin case value of Some(bytes) -> packet=bytes; None -> begin break; end end end;
@@ -17,10 +17,10 @@ actor Worker {
             // ordinary write finish before the next read observes shutdown.
             reply:Binary=protocol::json::respond(packet,counter);
             sent:Result<u64,String>=Ok(0);
-            if lines  -> sent=std::net::tcp_write_line(socket,reply);
-              _ -> sent=std::net::tcp_write_frame(socket,reply) end
+            if lines  -> sent=tcp:send_packet(socket, tcp::Packet::Line, reply);
+              _ -> sent=tcp:send_packet(socket, tcp::Packet::Packet4, reply) end
             case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
         },
-        std::net::tcp_close(socket).
+        tcp:close(socket).
     Done() -> return.
 }

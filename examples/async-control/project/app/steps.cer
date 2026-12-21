@@ -2,5 +2,5 @@ module app.steps;
 
 advance(value:i64): i64 ->
     if value<0  ->  return value;  end,
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     value+1.

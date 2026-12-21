@@ -6,7 +6,7 @@ actor Counter {
         state.total.
     Get(): u64 -> state.total.
     Delayed(value:u64): u64 ->
-        std::time::sleep_ms(1),
+        time:sleep_ms(1),
         state.total+=value,
         state.total.
     Identity(): ActorRef<Counter> ->

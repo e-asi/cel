@@ -3,7 +3,7 @@ import service.shared_values;
 
 struct Item{label:String,count:u64}
 enum Status{Item(Item),Empty}
-render(value:u64): String -> std::time::sleep_ms(0), std::json::stringify(std::json::unsigned(value)).
+render(value:u64): String -> time:sleep_ms(0), json:stringify(json:uint(value)).
 main(): Result<String,String> ->
     count:ActorRef<ValueCell<u64>>=store(7)?,
     mapped:ActorRef<ValueCell<String>>=map_payload(count,fn_ref(render))?,

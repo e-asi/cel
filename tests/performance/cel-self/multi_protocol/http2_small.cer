@@ -1,0 +1,40 @@
+//! Multi-protocol benchmark workload (http2_small.cer) written against `stdlib/std`.
+
+import std_http2;
+actor H2Server {
+    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
+        session = std_http2:accept_timeout(listener, 5000)?;
+        i: u64 = 0;
+        while i < count {
+            stream = std_http2:accept_request_timeout(session, 5000)?;
+            req = std_http2:read_request(stream)?;
+            headers: Vec<Binary> = vec_new();
+            _ = std_http2:respond_timeout(stream, 200, headers, clone(req[2]), 5000)?;
+            i += 1;
+        }
+        _ = std_http2:close(session)?;
+        return Ok(i);
+    }
+}
+async fn main() -> Result<u64, String> {
+    listener = std_http2:listen("127.0.0.1:0", "", "")?;
+    addr = std_http2:local_addr(listener)?;
+    count: u64 = 500;
+    srv = await spawn(H2Server);
+    pending = await request(srv, H2Server::Serve(listener, count));
+    client = std_http2:connect_timeout(addr, "", "", 5000)?;
+    t0 = time:monotonic_ns();
+    i: u64 = 0;
+    while i < count {
+        fields: Vec<Binary> = vec_new();
+        reply = std_http2:send_request(client, "GET", "http://localhost/ping", fields, <<>>)?;
+        assert(len(reply) >= 2);
+        i += 1;
+    }
+    elapsed_ns = time:monotonic_ns() - t0;
+    _ = std_http2:close(client)?;
+    _ = (await receive(pending, H2Server::Serve, 10000))?;
+    _ = std_http2:close(listener)?;
+    await stop(srv, H2Server);
+    return Ok(elapsed_ns);
+}

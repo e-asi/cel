@@ -5,22 +5,22 @@ actor Counter {
 }
 failure(message:String): Binary ->
     fields:Map<String,Json>=map_new(),
-    map_put(fields,"error",std::json::string(message)),
-    std::text::encode_utf8(std::json::stringify(std::json::object(fields))).
+    map_put(fields,"error",json:str(message)),
+    binary:from_utf8(json:stringify(json:object(fields))).
 respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     text:String="",
-    case std::text::decode_utf8(packet) of
+    case binary:to_utf8(packet) of
         Ok(value) -> text=value;
         Err(error) -> return failure(error);
     end,
-    document:Json=std::json::null(),
-    case std::json::parse(text) of
+    document:Json=json:null(),
+    case json:parse(text) of
         Ok(value) -> document=value;
         Err(error) -> return failure(error);
     end,
     delta:u64=0,
-    case std::json::get(document,"add") of
-        Some(value) -> begin case std::json::as_u64(value) of
+    case json:get(document,"add") of
+        Some(value) -> begin case json:as_u64(value) of
             Some(number) -> delta=number;
             None -> return failure("add must be an unsigned integer");
         end end;
@@ -29,25 +29,25 @@ respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     if delta>1000000  ->  return failure("add exceeds request limit");  end,
     total:u64=call(counter,Counter::Add(delta,clone(document))),
     fields:Map<String,Json>=map_new(),
-    map_put(fields,"total",std::json::unsigned(total)),
-    case std::json::get(document,"echo") of
+    map_put(fields,"total",json:uint(total)),
+    case json:get(document,"echo") of
         Some(value) -> map_put(fields,"echo",value);
-        None -> map_put(fields,"echo",std::json::null())
+        None -> map_put(fields,"echo",json:null())
     end,
-    std::text::encode_utf8(std::json::stringify(std::json::object(fields))).
+    binary:from_utf8(json:stringify(json:object(fields))).
 actor Worker {
     Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) ->
         accepted:u64=0,
         while connections==0 orelse accepted<connections {
             socket:u64=0;
-            case std::net::tcp_accept(listener) of
+            case tcp:accept(listener) of
                 Ok(value) -> socket=value; Err(error) -> return;
             end
             accepted+=1;
             while true {
                 incoming:Result<Option<Binary>,String>=Ok(None);
-                if lines  ->  incoming=std::net::tcp_read_line(socket,4096) ;
-                  _ ->  incoming=std::net::tcp_read_frame(socket,4096)  end
+                if lines  ->  incoming=tcp:recv_packet(socket, tcp::Packet::Line, 4096) ;
+                  _ ->  incoming=tcp:recv_packet(socket, tcp::Packet::Packet4, 4096)  end
                 packet:Binary=<<>>;
                 case incoming of
                     Ok(value) -> begin case value of Some(bytes) -> packet=bytes; None -> begin break; end end end;
@@ -55,18 +55,18 @@ actor Worker {
                 end
                 reply:Binary=respond(packet,counter);
                 sent:Result<u64,String>=Ok(0);
-                if lines  ->  sent=std::net::tcp_write_line(socket,reply) ;
-                  _ ->  sent=std::net::tcp_write_frame(socket,reply)  end
+                if lines  ->  sent=tcp:send_packet(socket, tcp::Packet::Line, reply) ;
+                  _ ->  sent=tcp:send_packet(socket, tcp::Packet::Packet4, reply)  end
                 case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
             }
-            std::net::tcp_close(socket);
+            tcp:close(socket);
         }.
     Done() -> return.
 }
 actor Server {
     Run(address:String,connections:u64,lines:bool): Result<u64,String> ->
         listener:u64=0,
-        case std::net::tcp_listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
+        case tcp:listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
         counter:ActorRef<Counter>=spawn(Counter),
         workers:Vec<ActorRef<Worker>>=vec_new(),
         index:u64=0,
@@ -75,7 +75,7 @@ actor Server {
             send(worker,Worker::Run(listener,counter,connections,lines));index+=1;
         },
         for worker in workers {call(worker,Worker::Done());stop(worker,Worker);},
-        std::net::tcp_close(listener),
+        tcp:close(listener),
         total:u64=call(counter,Counter::Total()), stop(counter,Counter),
         Ok(total).
 }

@@ -1,15 +1,15 @@
 actor Client {
     Run(address:String): Result<Binary,String> ->
         socket:u64=0,
-        case std::net::tcp_connect(address) of
+        case tcp:connect(address) of
             Ok(value) -> socket=value;
             Err(error) -> return Err(error);
         end,
-        case std::net::tcp_write(socket,<<1>>) of
+        case tcp:write(socket,<<1>>) of
             Ok(count) -> begin end;
-            Err(error) -> std::net::tcp_close(socket),return Err(error);
+            Err(error) -> tcp:close(socket),return Err(error);
         end,
-        response:Result<Binary,String>=std::net::tcp_read_exact(socket,8),
-        std::net::tcp_close(socket),
+        response:Result<Binary,String>=tcp:recv_exact(socket,8),
+        tcp:close(socket),
         response.
 }

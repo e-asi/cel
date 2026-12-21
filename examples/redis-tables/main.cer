@@ -16,7 +16,7 @@ main(): u64 ->
     _ = cache_table:put(cache, <<"cfg:a">>, <<"1">>),
     _ = cache_table:put(cache, <<"cfg:b">>, <<"2">>),
     _ = cache_table:put(cache, <<"cfg:c">>, <<"3">>),
-    std::time::sleep_ms(30),
+    time:sleep_ms(30),
     assert(case cache_table:get(cache, <<"otp:1">>) of Ok(None) -> true; _ -> false end),
     _ = cache_table:put(cache, <<"cfg:d">>, <<"4">>),
     _ = cache_table:put(cache, <<"cfg:e">>, <<"5">>),

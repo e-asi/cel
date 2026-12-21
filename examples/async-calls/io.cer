@@ -1,6 +1,6 @@
 load(path:String): Result<String,String> ->
     print("load;"),
-    result:Result<String,String>=std::fs::read_text(path,4096),
+    result:Result<String,String>=fs:read_text_limited(path,4096),
     result.
 main(): Result<String,String> ->
     result:Result<String,String>=load("message.txt"),

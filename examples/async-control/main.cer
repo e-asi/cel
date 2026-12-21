@@ -1,6 +1,6 @@
 step(value:i64): i64 ->
     if value<0  ->  return value;  end,
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     value+1.
 
 choose(flag:bool): i64 ->
@@ -29,7 +29,7 @@ main(): String ->
     extra=sum(vec_from([1,2])),
     if total+extra>0  -> 
         label="branch",
-        std::time::sleep_ms(0),
+        time:sleep_ms(0),
         return str_concat(label,"!");
      end,
     "zero".

@@ -2,14 +2,14 @@ module protocol.transform;
 export [parse/1, encode/1, parser/0, configured_encode/2].
 
 parse(text:String): Result<Json,String> ->
-    std::time::sleep_ms(0),
-    std::json::parse(text).
+    time:sleep_ms(0),
+    json:parse(text).
 encode(document:Json): Binary ->
-    std::time::sleep_ms(0),
-    std::text::encode_utf8(std::json::stringify(document)).
+    time:sleep_ms(0),
+    binary:from_utf8(json:stringify(document)).
 parser(): Fn<String,Result<Json,String>> ->
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     fn_ref(parse).
 configured_encode(prefix:String,document:Json): Binary ->
-    std::time::sleep_ms(0),
-    std::text::encode_utf8(str_concat(prefix,std::json::stringify(document))).
+    time:sleep_ms(0),
+    binary:from_utf8(str_concat(prefix,json:stringify(document))).

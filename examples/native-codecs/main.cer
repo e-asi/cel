@@ -1,48 +1,48 @@
 // Exercises all text/JSON primitives in an LLVM executable.
 roundtrip(text:String): Result<String,String> ->
-    bytes:Binary=std::text::encode_utf8(text),
-    hex:String=std::binary::hex_encode(bytes),
-    case std::binary::hex_decode(hex) of
-        Ok(decoded) -> return std::text::decode_utf8(decoded);
+    bytes:Binary=binary:from_utf8(text),
+    hex:String=binary:to_hex(bytes),
+    case binary:from_hex(hex) of
+        Ok(decoded) -> return binary:to_utf8(decoded);
         Err(error) -> return Err(error);
     end.
 main(): u64 ->
     text:String="你好 🌍\n",
     case roundtrip(clone(text)) of Ok(value) -> assert(str_eq(value,text)); Err(error) -> assert(false) end,
-    assert(str_eq(std::binary::hex_encode(std::text::encode_utf8("")),"")),
-    case std::text::decode_utf8(<<255>>) of Ok(value) -> assert(false); Err(error) -> assert(str_contains(error,"UTF-8")) end,
-    case std::binary::hex_decode("abc") of Ok(value) -> assert(false); Err(error) -> begin end end,
-    case std::binary::hex_decode("zz") of Ok(value) -> assert(false); Err(error) -> begin end end,
+    assert(str_eq(binary:to_hex(binary:from_utf8("")),"")),
+    case binary:to_utf8(<<255>>) of Ok(value) -> assert(false); Err(error) -> assert(str_contains(error,"UTF-8")) end,
+    case binary:from_hex("abc") of Ok(value) -> assert(false); Err(error) -> begin end end,
+    case binary:from_hex("zz") of Ok(value) -> assert(false); Err(error) -> begin end end,
     values:Vec<Json>=vec_new(),
-    vec_push(values,std::json::null()),
-    vec_push(values,std::json::boolean(true)),
-    vec_push(values,std::json::integer(-42)),
-    vec_push(values,std::json::unsigned(18446744073709551615)),
-    vec_push(values,std::json::string(text)),
-    array:Json=std::json::array(values),
-    case std::json::len(array) of Some(n) -> assert(n==5); None -> assert(false) end,
-    case std::json::at(array,0) of Some(v) -> assert(std::json::is_null(v)); None -> assert(false) end,
-    case std::json::at(array,1) of Some(v) -> begin case std::json::as_bool(v) of Some(b) -> assert(b); None -> assert(false) end end; None -> assert(false) end,
-    case std::json::at(array,2) of Some(v) -> begin case std::json::as_i64(v) of Some(n) -> assert(n == -42); None -> assert(false) end end; None -> assert(false) end,
-    case std::json::at(array,3) of Some(v) -> begin case std::json::as_u64(v) of Some(n) -> assert(n==18446744073709551615); None -> assert(false) end end; None -> assert(false) end,
-    case std::json::at(array,4) of Some(v) -> begin case std::json::as_string(v) of Some(s) -> assert(str_eq(s,text)); None -> assert(false) end end; None -> assert(false) end,
-    case std::json::at(array,99) of Some(v) -> assert(false); None -> begin end end,
-    case std::json::as_string(std::json::null()) of Some(v) -> assert(false); None -> begin end end,
-    case std::json::len(std::json::integer(1)) of Some(v) -> assert(false); None -> begin end end,
+    vec_push(values,json:null()),
+    vec_push(values,json:bool(true)),
+    vec_push(values,json:int(-42)),
+    vec_push(values,json:uint(18446744073709551615)),
+    vec_push(values,json:str(text)),
+    array:Json=json:array(values),
+    case json:size(array) of Some(n) -> assert(n==5); None -> assert(false) end,
+    case json:at(array,0) of Some(v) -> assert(json:is_null(v)); None -> assert(false) end,
+    case json:at(array,1) of Some(v) -> begin case json:as_bool(v) of Some(b) -> assert(b); None -> assert(false) end end; None -> assert(false) end,
+    case json:at(array,2) of Some(v) -> begin case json:as_i64(v) of Some(n) -> assert(n == -42); None -> assert(false) end end; None -> assert(false) end,
+    case json:at(array,3) of Some(v) -> begin case json:as_u64(v) of Some(n) -> assert(n==18446744073709551615); None -> assert(false) end end; None -> assert(false) end,
+    case json:at(array,4) of Some(v) -> begin case json:as_str(v) of Some(s) -> assert(str_eq(s,text)); None -> assert(false) end end; None -> assert(false) end,
+    case json:at(array,99) of Some(v) -> assert(false); None -> begin end end,
+    case json:as_str(json:null()) of Some(v) -> assert(false); None -> begin end end,
+    case json:size(json:int(1)) of Some(v) -> assert(false); None -> begin end end,
     fields:Map<String,Json>=map_new(),
     map_put(fields,"array",clone(array)),
-    map_put(fields,"$serde_json::private::Number",std::json::string("1")),
-    object:Json=std::json::object(fields),
-    case std::json::get(object,"array") of Some(v) -> assert(str_eq(std::json::stringify(v),std::json::stringify(array))); None -> assert(false) end,
-    case std::json::get(object,"missing") of Some(v) -> assert(false); None -> begin end end,
+    map_put(fields,"$serde_json::private::Number",json:str("1")),
+    object:Json=json:object(fields),
+    case json:get(object,"array") of Some(v) -> assert(str_eq(json:stringify(v),json:stringify(array))); None -> assert(false) end,
+    case json:get(object,"missing") of Some(v) -> assert(false); None -> begin end end,
     exact:String="123456789012345678901234567890.01234567890123456789",
-    case std::json::parse(exact) of Ok(v) -> assert(str_eq(std::json::stringify(v),exact)); Err(error) -> assert(false) end,
-    case std::json::parse("{\"a\":1,\"\\u0061\":2}") of Ok(v) -> assert(false); Err(error) -> assert(str_contains(error,"duplicate")) end,
-    case std::json::parse("true false") of Ok(v) -> assert(false); Err(error) -> begin end end,
+    case json:parse(exact) of Ok(v) -> assert(str_eq(json:stringify(v),exact)); Err(error) -> assert(false) end,
+    case json:parse("{\"a\":1,\"\\u0061\":2}") of Ok(v) -> assert(false); Err(error) -> assert(str_contains(error,"duplicate")) end,
+    case json:parse("true false") of Ok(v) -> assert(false); Err(error) -> begin end end,
     index:u64=0,
     while index<32 {
-        case std::json::parse(std::json::stringify(object)) of
-            Ok(value) -> assert(str_eq(std::json::stringify(value),std::json::stringify(object)));
+        case json:parse(json:stringify(object)) of
+            Ok(value) -> assert(str_eq(json:stringify(value),json:stringify(object)));
             Err(error) -> assert(false)
         end
         index+=1;

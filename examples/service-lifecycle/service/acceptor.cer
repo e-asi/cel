@@ -7,14 +7,14 @@ actor Acceptor {
         next:u64=0,
         while true {
             socket:u64=0;
-            case std::net::tcp_accept_or_shutdown(listener) of
+            case tcp:accept_or_shutdown(listener) of
                 Ok(value) -> socket=value; Err(error) -> begin break; end
             end
             worker:ActorRef<Worker>=workers[next];
             next=(next+1)%len(workers);
             case controlling_process(worker,Worker,socket) of
                 Ok(changed) -> send(worker,Worker::Run(socket,counter,lines));
-                Err(error) -> std::net::tcp_close(socket)
+                Err(error) -> tcp:close(socket)
             end
         }.
     Done() -> return.

@@ -160,8 +160,8 @@ resize(lab: ActorRef<ObserverLab>, resource: atom, count: u64): Result<String, S
     Ok("${label}: ${n}").
 
 read_number(input: Json, key: String): Result<u64, String> ->
-    case std::json::get(input, clone(key)) of
-        Some(value) -> case std::json::as_u64(value) of
+    case json:get(input, clone(key)) of
+        Some(value) -> case json:as_u64(value) of
             Some(number) -> return Ok(number);
             None -> return Err("expected unsigned integer: ${key}");
         end;
@@ -169,9 +169,9 @@ read_number(input: Json, key: String): Result<u64, String> ->
     end.
 
 command(lab: ActorRef<ObserverLab>, input: Json): Result<String, String> ->
-    case std::json::get(clone(input), "op") of
+    case json:get(clone(input), "op") of
         Some(value) -> begin
-            case std::json::as_string(value) of
+            case json:as_str(value) of
                 Some(op) -> if
                     str_eq(clone(op), "status") -> return call(lab, ObserverLab::Status());
                     str_eq(clone(op), "actors") -> return resize(lab, 'actors', read_number(input, "count")?);
@@ -195,8 +195,8 @@ command(lab: ActorRef<ObserverLab>, input: Json): Result<String, String> ->
     end.
 
 frame_command(lab: ActorRef<ObserverLab>, frame: Binary): Result<String, String> ->
-    decoded = std::text::decode_utf8(frame)?,
-    command(lab, std::json::parse(decoded)?).
+    decoded = binary:to_utf8(frame)?,
+    command(lab, json:parse(decoded)?).
 
 actor Console {
     state { lab: Option<ActorRef<ObserverLab>> = None }
@@ -204,35 +204,35 @@ actor Console {
     Start(socket: u64, lab: ActorRef<ObserverLab>, nonce: String): Result<bool, String> ->
         state.lab = Some(lab),
         // Active, length-prefixed delivery keeps idle reads outside Actor wait deadlines.
-        std::net::tcp_set_active(socket, 2, 0, 4, 2048)?,
+        tcp:active(socket, tcp::ActivePacket::Packet4, 2048)?,
         send(lab, ObserverLab::Load(true)),
-        std::net::tcp_write_frame_timeout(socket, std::text::encode_utf8(nonce), 2000)?,
+        tcp:send_packet_timeout(socket, tcp::Packet::Packet4, binary:from_utf8(nonce), 2000)?,
         Ok(true).
 
     TcpEvent(socket: u64, kind: u64, frame: Binary) ->
         if kind != 0 -> begin
-            std::process::request_shutdown();
+            application:request_shutdown();
             return;
         end end,
         case state.lab of
             Some(lab) -> begin
                 result = frame_command(lab, frame);
                 reply = case result of Ok(text) -> "+${text}"; Err(error) -> "-${error}" end;
-                case std::net::tcp_write_frame_timeout(socket, std::text::encode_utf8(reply), 2000) of
+                case tcp:send_packet_timeout(socket, tcp::Packet::Packet4, binary:from_utf8(reply), 2000) of
                     Ok(bytes) -> begin end;
-                    Err(error) -> std::process::request_shutdown()
+                    Err(error) -> application:request_shutdown()
                 end
             end;
-            None -> std::process::request_shutdown()
+            None -> application:request_shutdown()
         end.
 }
 
 main(): Result<u64, String> ->
-    args = std::env::args(),
+    args = os:args(),
     if len(args) != 2 -> return Err("start with launch.mjs"); end,
     address = clone(args)[0],
     if not str_starts_with(clone(address), "127.0.0.1:") -> return Err("expected a loopback console"); end,
-    socket = std::net::tcp_connect_timeout(address, 5000)?,
+    socket = tcp:connect_timeout(address, 5000)?,
     // Long-lived subscriptions and child specifications belong to the service,
     // so start them without inheriting a synchronous Actor call's deadline.
     names: Vec<String> = vec_new(),
@@ -253,5 +253,5 @@ main(): Result<u64, String> ->
     console = spawn(Console),
     controlling_process(console, Console, socket)?,
     send(console, Console::Start(socket, lab, clone(args)[1])),
-    std::process::wait_shutdown(),
+    application:wait_shutdown(),
     Ok(0).

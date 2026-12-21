@@ -9,13 +9,13 @@ actor Connection {
     }
     Init(address:String,timeout:u64): Result<bool,String> ->
         state.address=address, state.connect_ms=timeout,
-        case std::net::tcp_connect_timeout(clone(state.address),timeout) of
+        case tcp:connect_timeout(clone(state.address),timeout) of
             Ok(socket) -> state.socket=Some(socket),return Ok(true); Err(error) -> return Err(error);
         end.
     Grant(token:u64): Result<bool,String> ->
         if state.lease!=0 -> return Err("connection is leased"); end,
         case state.socket of Some(socket) -> begin end; None -> begin
-            case std::net::tcp_connect_timeout(clone(state.address),state.connect_ms) of
+            case tcp:connect_timeout(clone(state.address),state.connect_ms) of
                 Ok(socket) -> state.socket=Some(socket); Err(error) -> return Err(error);
             end
         end end,
@@ -24,14 +24,14 @@ actor Connection {
         if token==0 orelse state.lease!=token -> return Err("stale connection lease"); end,
         socket:u64=0,
         case state.socket of Some(value) -> socket=value; None -> return Err("connection is closed"); end,
-        case std::net::tcp_write_frame_timeout(socket,packet,timeout) of
-            Ok(count) -> begin end; Err(error) -> std::net::tcp_close(socket),state.socket=None,return Err(error);
+        case tcp:send_packet_timeout(socket, tcp::Packet::Packet4, packet, timeout) of
+            Ok(count) -> begin end; Err(error) -> tcp:close(socket),state.socket=None,return Err(error);
         end,
-        case std::net::tcp_read_frame_timeout(socket,4096,timeout) of
+        case tcp:recv_packet_timeout(socket, tcp::Packet::Packet4, 4096, timeout) of
             Ok(value) -> begin case value of Some(bytes) -> return Ok(bytes); None -> begin end end end;
-            Err(error) -> std::net::tcp_close(socket),state.socket=None,return Err(error);
+            Err(error) -> tcp:close(socket),state.socket=None,return Err(error);
         end,
-        std::net::tcp_close(socket), state.socket=None, Err("peer closed").
+        tcp:close(socket), state.socket=None, Err("peer closed").
     Release(token:u64): bool ->
         if state.lease!=token -> return false; end, state.lease=0, true.
     // Deliberate failure entry used only by this development example.

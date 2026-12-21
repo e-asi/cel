@@ -4,7 +4,7 @@ actor TcpReader {
     state { received: u64 = 0 }
 
     Start(socket: u64): Result<bool, String> ->
-        std::net::tcp_set_active(socket, 2, 0, 0, 4096).
+        tcp:active(socket, tcp::ActivePacket::Raw, 4096).
 
     TcpEvent(socket: u64, kind: u64, data: Binary) ->
         if kind == 0 -> begin state.received += len(data); end end.
@@ -20,13 +20,13 @@ actor SampleNetwork {
     }
 
     Init(reader: ActorRef<TcpReader>): Result<{String, u64}, String> ->
-        state.listener = std::net::tcp_listen("127.0.0.1:0")?,
-        state.address = std::net::tcp_local_addr(state.listener)?,
-        state.active = std::net::tcp_connect_timeout(clone(state.address), 1500)?,
-        accepted = std::net::tcp_accept_timeout(state.listener, 1500)?,
+        state.listener = tcp:listen("127.0.0.1:0")?,
+        state.address = tcp:sockname(state.listener)?,
+        state.active = tcp:connect_timeout(clone(state.address), 1500)?,
+        accepted = tcp:accept_timeout(state.listener, 1500)?,
         controlling_process(reader, TcpReader, accepted)?,
-        state.ws_listener = std::ws::listen("127.0.0.1:0", "", "")?,
-        address = std::ws::local_addr(state.ws_listener)?,
+        state.ws_listener = ws:listen("127.0.0.1:0", "", "")?,
+        address = ws:local_addr(state.ws_listener)?,
         Ok({address, accepted}).
 
     Resize(count: u64): Result<u64, String> ->
@@ -36,20 +36,20 @@ actor SampleNetwork {
                     current > count + 32 -> current - 32;
                     _ -> count end,
         while len(state.pairs) < target {
-            left = std::net::tcp_connect_timeout(clone(state.address), 1500)?;
-            case std::net::tcp_accept_timeout(state.listener, 1500) of
+            left = tcp:connect_timeout(clone(state.address), 1500)?;
+            case tcp:accept_timeout(state.listener, 1500) of
                 Ok(right) -> vec_push(state.pairs, {left, right});
-                Err(error) -> std::net::tcp_close(left)?, return Err(error);
+                Err(error) -> tcp:close(left)?, return Err(error);
             end
         },
         while len(state.pairs) > target {
             case vec_pop(state.pairs) of
-                Some({left, right}) -> std::net::tcp_close(left)?, std::net::tcp_close(right)?;
+                Some({left, right}) -> tcp:close(left)?, tcp:close(right)?;
                 None -> return Err("TCP pair missing");
             end
         },
         Ok(len(state.pairs)).
 
     Pulse(): Result<u64, String> ->
-        std::net::tcp_write_timeout(state.active, <<"observer-lab">>, 1500).
+        tcp:write_timeout(state.active, <<"observer-lab">>, 1500).
 }

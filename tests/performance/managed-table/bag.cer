@@ -19,7 +19,7 @@ fn census(t:u64,k:u64,expected:u64)->Result<bool,String>{
 }
 actor Rows {
     on Open()->u64 {return case BAG::new() of Ok(t)->t; Err(_)->0 end;}
-    on Size(t:u64)->u64 {return case BAG::len(t) of Ok(n)->n; Err(_)->0 end;}
+    on Size(t:u64)->u64 {return case BAG::size(t) of Ok(n)->n; Err(_)->0 end;}
     on Seed(t:u64,a:u64,b:u64)->bool {
         i:u64=a;
         while i<b {

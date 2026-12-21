@@ -1,0 +1,41 @@
+//! Multi-protocol benchmark workload (http3_small.cer) written against `stdlib/std`.
+
+actor H3Server {
+    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
+        session = std_http3:accept_timeout(listener, 5000)?;
+        i: u64 = 0;
+        while i < count {
+            req_id = std_http3:accept_request_timeout(session, 5000)?;
+            msg: Vec<Binary> = std_http3:read_request(req_id)?;
+            fields: Vec<Binary> = vec_new();
+            std_http3:respond(req_id, 200, fields, clone(msg[2]))?;
+            i += 1;
+        }
+        return Ok(i);
+    }
+}
+async fn main() -> Result<u64, String> {
+    cert = fs:read_text_limited("cert.pem", 65536)?;
+    key = fs:read_text_limited("key.pem", 65536)?;
+    ca = fs:read_text_limited("ca.pem", 65536)?;
+    listener = std_http3:listen("127.0.0.1:0", cert, key)?;
+    addr = std_http3:local_addr(listener)?;
+    count: u64 = 300;
+    srv = await spawn(H3Server);
+    pending = await request(srv, H3Server::Serve(listener, count));
+    client = std_http3:connect_timeout(addr, "localhost", ca, 5000)?;
+    t0 = time:monotonic_ns();
+    i: u64 = 0;
+    while i < count {
+        fields: Vec<Binary> = vec_new();
+        reply: Vec<Binary> = std_http3:send_request_timeout(client, "GET", "https://localhost/ping", fields, <<>>, 5000)?;
+        assert(len(reply) >= 2);
+        i += 1;
+    }
+    elapsed_ns = time:monotonic_ns() - t0;
+    _ = std_http3:close(client)?;
+    _ = (await receive(pending, H3Server::Serve, 10000))?;
+    _ = std_http3:close(listener)?;
+    await stop(srv, H3Server);
+    return Ok(elapsed_ns);
+}

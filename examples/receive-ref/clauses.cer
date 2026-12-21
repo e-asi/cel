@@ -1,6 +1,6 @@
 actor Worker {
     Double(n: i64): i64 ->
-        std::time::sleep_ms(30),
+        time:sleep_ms(30),
         n * 2.
 }
 

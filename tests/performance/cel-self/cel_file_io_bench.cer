@@ -1,0 +1,25 @@
+//! Steady-state in-process file I/O benchmark actor (`cel_file_io_bench`) written against `stdlib/std`.
+
+actor FsWorker {
+    state {}
+    async on RoundTrip(path: String, payload: Binary, iters: u64, max_bytes: u64) -> Result<i64, String> {
+        total: i64 = 0;
+        i: u64 = 0;
+        plen = len(payload);
+        while i < iters {
+            _ = fs:write(clone(path), clone(payload))?;
+            data = fs:read_limited(clone(path), max_bytes)?;
+            if len(data) != plen -> begin
+                return Err("fs length mismatch");
+            end end
+            if binary:starts_with(clone(data), clone(payload)) == false -> begin
+                return Err("fs content mismatch");
+            end end
+            head = binary:read_i64(clone(data), 0, 32, true);
+            tail = binary:read_i64(data, plen - 4, 32, true);
+            total += head + tail;
+            i += 1;
+        }
+        return Ok(total);
+    }
+}

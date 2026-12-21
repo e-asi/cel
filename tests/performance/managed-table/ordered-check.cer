@@ -1,10 +1,10 @@
     on Order(t:u64,n:u64)->bool {
-        assert(case std::ordered_set_table::first(t) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==0 end; _->false end);
-        assert(case std::ordered_set_table::last(t) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==n-1 end; _->false end);
+        assert(case ordered_set_table:first(t) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==0 end; _->false end);
+        assert(case ordered_set_table:last(t) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==n-1 end; _->false end);
         i:u64=0;
         while i+1<n {
-            assert(case std::ordered_set_table::next(t,<<i:64/big>>) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==i+1 end; _->false end);
+            assert(case ordered_set_table:next(t,<<i:64/big>>) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==i+1 end; _->false end);
             i+=1;
         }
-        return case std::ordered_set_table::next(t,<<i:64/big>>) of Ok(None)->true; _->false end;
+        return case ordered_set_table:next(t,<<i:64/big>>) of Ok(None)->true; _->false end;
     }

@@ -13,8 +13,8 @@ actor BatchStore{
         // Collect successfully before publishing the batch to Actor state.
         documents:Vec<Json>=parse_all(route.decode,texts)?,
         vec_extend(state.documents,documents),
-        Ok(std::json::array(clone(state.documents))).
-    Snapshot(): Json -> std::json::array(clone(state.documents)).
+        Ok(json:array(clone(state.documents))).
+    Snapshot(): Json -> json:array(clone(state.documents)).
     Export(): Binary ->
         snapshot:Vec<Json>=clone(state.documents),
         <<byte||document<-snapshot,<<byte>><=state.render(document)>>.

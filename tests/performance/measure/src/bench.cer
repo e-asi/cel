@@ -130,7 +130,7 @@ fn run(case_name: String, rounds: u64, size: u64) -> Result<std_ut_tc::Stats, St
 }
 
 fn main() -> Result<std_ut_tc::Stats, String> {
-    args = std::env::args();
+    args = os:args();
     if len(args) == 0 -> begin return run("vector", 4, 8); end end
     if len(args) != 3 -> begin return Err("expected CASE REPETITIONS SIZE"); end end
     return run(clone(args[0]), measure_args:number(clone(args[1]), 10000)?, measure_args:number(clone(args[2]), 65536)?);

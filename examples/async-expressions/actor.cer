@@ -1,5 +1,5 @@
 add(a:i64,b:i64): i64 -> a+b.
-number(value:i64): i64 -> std::time::sleep_ms(0), value.
+number(value:i64): i64 -> time:sleep_ms(0), value.
 actor Counter{
  state{total:i64=0}
  Add(): i64 ->

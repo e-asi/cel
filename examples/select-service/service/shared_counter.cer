@@ -2,14 +2,14 @@ module service.shared_counter;
 export [new_counter/1, increment/2, counter_value/1, close_counter/1].
 
 new_counter(initial: u64): Result<u64, String> ->
-    std::atomic::new_u64(initial).
+    atomic:new_u64(initial).
 
 increment(counter: u64, delta: u64): Result<u64, String> ->
-    previous = std::atomic::fetch_add_u64(counter, delta)?,
+    previous = atomic:fetch_add_u64(counter, delta)?,
     Ok(previous + delta).
 
 counter_value(counter: u64): Result<u64, String> ->
-    std::atomic::load_u64(counter).
+    atomic:load_u64(counter).
 
 close_counter(counter: u64): Result<bool, String> ->
-    std::atomic::close(counter).
+    atomic:close(counter).

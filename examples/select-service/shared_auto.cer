@@ -1,23 +1,23 @@
 // A table can outlive its creator when a live actor is designated as its heir.
 actor Maker {
     Create(heir: u64): Result<u64, String> ->
-        table = std::table::new(1, 128)?,
-        assert(std::table::put(table, <<"value">>, <<7>>)?),
-        assert(std::table::set_heir(table, heir)?),
+        table = table:new(1, 128)?,
+        assert(table:put(table, <<"value">>, <<7>>)?),
+        assert(table:set_heir(table, heir)?),
         Ok(table).
 
-    Scratch(value: u64): Result<u64, String> -> std::atomic::new_u64(value).
+    Scratch(value: u64): Result<u64, String> -> atomic:new_u64(value).
 }
 
 read_value(table: u64): Result<u64, String> ->
-    case std::table::get(table, <<"value">>)? of
+    case table:get(table, <<"value">>)? of
         Some(bytes) -> Ok(bytes[0]);
         None -> Err("missing value")
     end.
 
 actor Holder {
     state { table: Option<u64> = None }
-    Id(): Result<u64, String> -> std::table::self_id().
+    Id(): Result<u64, String> -> table:self_id().
     Put(table: u64) -> state.table = Some(table).
     Read(): Result<u64, String> ->
         case state.table of
@@ -37,7 +37,7 @@ inherited_table(second: ActorRef<Holder>): Result<u64, String> ->
         Some(reply) -> reply?;
         None -> return Err("create timeout");
     end,
-    case std::table::owner_id(table)? == heir of
+    case table:owner_id(table)? == heir of
         true -> Ok(table);
         false -> Err("table was not inherited")
     end.
@@ -49,7 +49,7 @@ retire_scratch(value: u64): Result<bool, String> ->
     result = call(maker, Maker::Scratch(value)),
     stop(maker, Maker),
     handle = result?,
-    case std::atomic::load_u64(handle) of
+    case atomic:load_u64(handle) of
         Err(reason) -> Ok(true);
         Ok(unexpected) -> Err("atomic survived its owner")
     end.
@@ -96,13 +96,13 @@ actor Root {
         handle = state.table,
         state.table = None,
         case handle of
-            Some(table) -> case std::table::owner_id(table) of Err(reason) -> true; Ok(owner) -> false end;
+            Some(table) -> case table:owner_id(table) of Err(reason) -> true; Ok(owner) -> false end;
             None -> false
         end.
 
     Orphan(): Result<bool, String> -> retire_scratch(1).
     Fail(): Result<bool, String> -> assert(retire_scratch(2)?), assert(false), Ok(true).
-    Expire(): Result<bool, String> -> assert(retire_scratch(3)?), std::time::sleep_ms(1000), Ok(true).
+    Expire(): Result<bool, String> -> assert(retire_scratch(3)?), time:sleep_ms(1000), Ok(true).
     Reject(): Result<bool, String> -> assert(retire_scratch(4)?), Err("rejected").
     Sweep(count: u64): Result<u64, String> ->
         i: u64 = 0,

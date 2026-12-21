@@ -30,11 +30,11 @@ actor SampleWorker {
     Init(name: String): Result<bool, String> ->
         state.name = clone(name),
         assert(register(self(SampleWorker), SampleWorker, name)),
-        std::process_dict::put(<<"scenario">>, <<"observer-lab">>)?,
-        std::process_dict::put(<<"encoding">>, <<0, 255, 128, 1>>)?,
+        process_dict:put(<<"scenario">>, <<"observer-lab">>)?,
+        process_dict:put(<<"encoding">>, <<0, 255, 128, 1>>)?,
         Ok(true).
 
-    Id(): Result<u64, String> -> std::table::self_id().
+    Id(): Result<u64, String> -> table:self_id().
 
     Work(amount: u64) ->
         state.total += amount,
@@ -47,7 +47,7 @@ actor SampleWorker {
             send(worker, SampleWorker::Work(1));
             i += 1;
         },
-        std::time::sleep_ms(milliseconds).
+        time:sleep_ms(milliseconds).
 
     Crash(divisor: u64): u64 -> 42 / divisor.
 }
@@ -103,10 +103,10 @@ actor DemoSupervisor {
 
 actor LoadDriver {
     Run(supervisor: ActorRef<DemoSupervisor>, network: ActorRef<SampleNetwork>) ->
-        while not std::process::shutdown_requested() {
+        while not application:is_shutdown_requested() {
             worker = call(supervisor, DemoSupervisor::Worker());
             send(worker, SampleWorker::Work(1));
             call(network, SampleNetwork::Pulse());
-            std::time::sleep_ms(900);
+            time:sleep_ms(900);
         }.
 }

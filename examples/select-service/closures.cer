@@ -1,7 +1,7 @@
 module closures.
 import service.batch;
 
-identity<T>(value:T): T -> std::time::sleep_ms(0), value.
+identity<T>(value:T): T -> time:sleep_ms(0), value.
 apply<T>(callback:Fn<T,T>,value:T): T -> callback(value).
 main(): Result<String,String> ->
     store:ActorRef<BatchStore>=spawn(BatchStore),
@@ -13,6 +13,6 @@ main(): Result<String,String> ->
     exported:Ref=request(store,BatchStore::Export()),
     result=receive(exported,BatchStore::Export,1000), stop(store,BatchStore),
     case result? of
-        Some(bytes) -> text:String=std::text::decode_utf8(bytes)?,return Ok(apply(fn_ref(identity),text));
+        Some(bytes) -> text:String=binary:to_utf8(bytes)?,return Ok(apply(fn_ref(identity),text));
         None -> return Err("export timeout");
     end.

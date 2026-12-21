@@ -1,11 +1,11 @@
 ready(value:i64): bool ->
     print_i64(value),
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     value<3.
 
 load(): Vec<i64> ->
     print("load"),
-    std::time::sleep_ms(0),
+    time:sleep_ms(0),
     vec_from([1,2,3]).
 
 main(): i64 ->

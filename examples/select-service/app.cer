@@ -1,7 +1,7 @@
 module app.
 import service.session;
-open(address:String): Result<u64,String> -> std::net::tcp_listen(address).
-give_up(): Result<u64,String> -> std::time::sleep_ms(1000), Err("listener startup timed out").
+open(address:String): Result<u64,String> -> tcp:listen(address).
+give_up(): Result<u64,String> -> time:sleep_ms(1000), Err("listener startup timed out").
 serve(session:ActorRef<Session>,listener:u64): Result<u64,String> ->
     pending:Ref=request(session,Session::Serve(listener)),
     case receive(pending,Session::Serve,5000) of
@@ -9,13 +9,13 @@ serve(session:ActorRef<Session>,listener:u64): Result<u64,String> ->
         Err(error) -> return Err(error);
     end.
 main(): Result<u64,String> ->
-    args:Vec<String>=std::env::args(), if len(args)!=1 -> return Err("pass listener IP:port after --"); end,
+    args:Vec<String>=os:args(), if len(args)!=1 -> return Err("pass listener IP:port after --"); end,
     listener:u64=0,
     // The winner's new listener must survive cleanup of its scoped task.
     case select(open(clone(args)[0]),give_up()) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
     session:ActorRef<Session>=spawn(Session), index:u64=0, handled:u64=0,
     while index<2{
-        case serve(session,listener) of Ok(count) -> handled+=count; Err(error) -> std::net::tcp_close(listener),return Err(error); end
+        case serve(session,listener) of Ok(count) -> handled+=count; Err(error) -> tcp:close(listener),return Err(error); end
         index+=1;
     },
     count:Ref=request(session,Session::Count()),
@@ -23,4 +23,4 @@ main(): Result<u64,String> ->
     case select(refs,1000) of Ok(ready) -> begin case ready of Some(chosen) -> assert(chosen==0); None -> assert(false) end end; Err(error) -> assert(false) end,
     case receive(count,Session::Count,0) of Ok(reply) -> begin case reply of Some(total) -> assert(total==1); None -> assert(false) end end; Err(error) -> assert(false) end,
     print("select service complete"),
-    stop(session,Session), std::net::tcp_close(listener), Ok(handled).
+    stop(session,Session), tcp:close(listener), Ok(handled).

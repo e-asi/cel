@@ -50,7 +50,7 @@ fn sample(n: u64, count: u64, retain: bool) -> Sample {
 }
 
 fn main() -> Result<Sample,String> {
-    args = std::env::args();
+    args = os:args();
     if len(args) != 3 -> return Err("expected unique|retained SIZE UPDATES"); end
     mode = clone(args[0]);
     if mode != "unique" andalso mode != "retained" -> return Err("unknown mode"); end

@@ -43,11 +43,11 @@ impl Kind {
                     .trim_end()
                     .strip_suffix('}')
                     .unwrap()
-                    .replace("std::table::", "std::ordered_set_table::"),
+                    .replace("table:", "ordered_set_table:"),
                 include_str!("ordered-check.cer")
             ),
             Self::Bag | Self::DuplicateBag => {
-                include_str!("bag.cer").replace("BAG::", &format!("std::{}_table::", self.name()))
+                include_str!("bag.cer").replace("BAG::", &format!("{}_table:", self.name()))
             }
         }
     }
@@ -189,6 +189,7 @@ fn run(
     let quick = window_ms.is_none();
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
     let ast = celc_parser::parse(&kind.source()).expect("parse");
+    let ast = celc_project::link_standard_imports(ast).expect("link stdlib");
     let prepared = celc_actor::local_actor::prepare(&ast).expect("prepare");
     let catalog =
         Arc::new(Catalog::compile_managed(&prepared, image.clone()).expect("compile managed"));

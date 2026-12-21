@@ -8,7 +8,7 @@ struct Player {
 fn fill_rows(t: u64, n: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < n {
-        assert(std::ets::insert_u64_4(t, i, i, i % 8, 1)?);
+        assert(ets:insert_u64_4(t, i, i, i % 8, 1)?);
         i += 1;
     }
     return Ok(i);
@@ -18,7 +18,7 @@ fn lookup_elem_loop(t: u64, n: u64) -> Result<u64, String> {
     i: u64 = 0;
     acc: u64 = 0;
     while i < n {
-        case std::ets::lookup_element_u64(t, i, #Player.score)? of
+        case ets:lookup_element_u64(t, i, #Player.score)? of
             Some(v) -> begin acc += v; end;
             None -> begin return Err("missing"); end
         end;
@@ -31,7 +31,7 @@ fn update_counter_loop(t: u64, n: u64, modulo: u64) -> Result<i64, String> {
     i: u64 = 0;
     last: i64 = 0;
     while i < n {
-        last = std::ets::update_counter_u64(t, i % modulo, #Player.score, 1)?;
+        last = ets:update_counter_u64(t, i % modulo, #Player.score, 1)?;
         i += 1;
     }
     return Ok(last);
@@ -40,7 +40,7 @@ fn update_counter_loop(t: u64, n: u64, modulo: u64) -> Result<i64, String> {
 fn update_elem_loop(t: u64, n: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < n {
-        assert(std::ets::update_element_u64(t, i, #Player.kills, i + 1)?);
+        assert(ets:update_element_u64(t, i, #Player.kills, i + 1)?);
         i += 1;
     }
     return Ok(i);
@@ -50,7 +50,7 @@ fn member_loop(t: u64, n: u64) -> Result<u64, String> {
     i: u64 = 0;
     hits: u64 = 0;
     while i < n {
-        case std::ets::member_u64(t, i)? of
+        case ets:member_u64(t, i)? of
             true -> begin hits += 1; end;
             false -> begin end
         end;
@@ -61,9 +61,9 @@ fn member_loop(t: u64, n: u64) -> Result<u64, String> {
 
 actor EtsBench {
     on Open() -> u64 {
-        return case std::ets::new_set("u64,i64,u64,u64", #Player.id) of
+        return case ets:new_set("u64,i64,u64,u64", #Player.id) of
             Ok(t) -> begin
-                _ = std::ets::set_access(t, "public");
+                _ = ets:set_access(t, "public");
                 t
             end;
             Err(_) -> 0
@@ -85,9 +85,9 @@ actor EtsBench {
         return case member_loop(t, n) of Ok(c) -> c; Err(_) -> 0 end;
     }
     on SelectCount(t: u64) -> u64 {
-        return case std::ets::select_count_filter(t, "1 >= 50000") of Ok(c) -> c; Err(_) -> 0 end;
+        return case ets:select_count_filter(t, "1 >= 50000") of Ok(c) -> c; Err(_) -> 0 end;
     }
     on Size(t: u64) -> u64 {
-        return case std::ets::len(t) of Ok(c) -> c; Err(_) -> 0 end;
+        return case ets:len(t) of Ok(c) -> c; Err(_) -> 0 end;
     }
 }
