@@ -389,9 +389,21 @@ impl DirectPoller{
  pub(crate) fn deregister_fd(&self,fd:std::os::fd::RawFd,handle:u64){
   let _=unsafe{libc::epoll_ctl(self.shard_for(handle).epfd,libc::EPOLL_CTL_DEL,fd,std::ptr::null_mut())};
  }
- pub(crate) fn register(&self,stream:&TcpStream,handle:u64){
+ pub(crate) fn register(&self,stream:&mut TcpStream,handle:u64){
   use std::os::fd::AsRawFd;
   self.register_fd(stream.as_raw_fd(),handle,false);
+ }
+ pub(crate) fn register_with_write(&self,stream:&mut TcpStream,handle:u64){
+  use std::os::fd::AsRawFd;
+  self.register_fd(stream.as_raw_fd(),handle,true);
+ }
+ pub(crate) fn register_listener(&self,listener:&mut TcpListener,handle:u64){
+  use std::os::fd::AsRawFd;
+  self.register_fd(listener.as_raw_fd(),handle,false);
+ }
+ pub(crate) fn deregister_listener(&self,listener:&mut TcpListener,handle:u64){
+  use std::os::fd::AsRawFd;
+  self.deregister_fd(listener.as_raw_fd(),handle);
  }
  pub(crate) fn set_write_interest(&self,fd:std::os::fd::RawFd,handle:u64,enabled:bool){
   let mut events=(libc::EPOLLIN|libc::EPOLLRDHUP|libc::EPOLLET) as u32;
@@ -399,7 +411,7 @@ impl DirectPoller{
   let mut ev=libc::epoll_event{events,u64:handle};
   let _=unsafe{libc::epoll_ctl(self.shard_for(handle).epfd,libc::EPOLL_CTL_MOD,fd,&mut ev)};
  }
- pub(crate) fn deregister(&self,stream:&TcpStream,handle:u64){
+ pub(crate) fn deregister(&self,stream:&mut TcpStream,handle:u64){
   use std::os::fd::AsRawFd;
   self.deregister_fd(stream.as_raw_fd(),handle);
  }
@@ -499,8 +511,142 @@ impl DirectPoller{
  }
 }
 #[cfg(not(target_os="linux"))]
+#[repr(align(64))]
+struct DirectPollerShard{
+ poll:Mutex<(Poll,Events)>,
+ registry:mio::Registry,
+ waker:mio::Waker,
+ armed_readers:std::sync::atomic::AtomicUsize,
+ polling:AtomicBool,
+ parked_in_poll:AtomicBool,
+ parked_worker:std::sync::atomic::AtomicUsize,
+ wake_signaled:AtomicBool,
+ has_deadlines:AtomicBool,
+ next_deadline_ns:AtomicU64,
+ /// Dedicated per-shard I/O timing wheel (strictly isolated from the business
+ /// `WaitRegistry` timing wheel; reuses `cel_timer::wheel::HierarchicalWheel`).
+ deadlines:Mutex<HierarchicalWheel<u64>>,
+}
+#[cfg(not(target_os="linux"))]
+impl DirectPollerShard{
+ fn new()->io::Result<Self>{
+  let poll=Poll::new()?;
+  let registry=poll.registry().try_clone()?;
+  let waker=mio::Waker::new(poll.registry(),Token(0))?;
+  Ok(Self{
+   poll:Mutex::new((poll,Events::with_capacity(256))),
+   registry,
+   waker,
+   armed_readers:std::sync::atomic::AtomicUsize::new(0),
+   polling:AtomicBool::new(false),
+   parked_in_poll:AtomicBool::new(false),
+   parked_worker:std::sync::atomic::AtomicUsize::new(usize::MAX),
+   wake_signaled:AtomicBool::new(false),
+   has_deadlines:AtomicBool::new(false),
+   next_deadline_ns:AtomicU64::new(0),
+   deadlines:Mutex::new(HierarchicalWheel::new()),
+  })
+ }
+ #[inline]
+ fn clamp_timeout_ms(&self,timeout_ms:i32)->i32{
+  if timeout_ms==0{return 0;}
+  let next_ns=self.next_deadline_ns.load(Ordering::Acquire);
+  if next_ns==0{return timeout_ms;}
+  let now_ns=instant_to_rel_ns(Instant::now());
+  let dl_ms=if next_ns<=now_ns{0}else{
+   let rem_ns=next_ns-now_ns;
+   let ms=rem_ns.div_ceil(1_000_000);
+   ms.min(i32::MAX as u64) as i32
+  };
+  if timeout_ms<0{dl_ms}else{timeout_ms.min(dl_ms)}
+ }
+ #[inline]
+ fn sync_next_deadline(&self,wheel:&HierarchicalWheel<u64>){
+  match wheel.next_due(){
+   Some(at)=>{
+    self.next_deadline_ns.store(instant_to_rel_ns(at),Ordering::Release);
+    self.has_deadlines.store(true,Ordering::Release);
+   }
+   None=>{
+    self.next_deadline_ns.store(0,Ordering::Release);
+    self.has_deadlines.store(false,Ordering::Release);
+   }
+  }
+ }
+ fn wake(&self){
+  if self.parked_in_poll.load(Ordering::SeqCst)&&!self.wake_signaled.swap(true,Ordering::AcqRel){
+   let _=self.waker.wake();
+  }
+ }
+ #[inline]
+ fn decode_event(ev:&mio::event::Event)->DirectPollEvent{
+  let err=ev.is_error();
+  DirectPollEvent{
+   handle:ev.token().0 as u64,
+   readable:ev.is_readable()||ev.is_read_closed()||err,
+   writable:ev.is_writable()||ev.is_write_closed()||err,
+  }
+ }
+ fn poll_nonblocking_events_uninit(&self,out:&mut [std::mem::MaybeUninit<DirectPollEvent>])->usize{
+  if out.is_empty()||self.armed_readers.load(Ordering::Acquire)==0{return 0;}
+  if self.polling.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err(){return 0;}
+  let mut wrote=0usize;
+  let mut saw_wake=false;
+  {
+   let mut guard=lock_direct(&self.poll);
+   let (poll,events)=&mut *guard;
+   if poll.poll(events,Some(Duration::ZERO)).is_ok(){
+    for ev in events.iter(){
+     if ev.token()==Token(0){saw_wake=true;}
+     else if wrote<out.len(){
+      out[wrote].write(Self::decode_event(ev));
+      wrote+=1;
+     }
+    }
+   }
+  }
+  if saw_wake{self.wake_signaled.store(false,Ordering::Release);}
+  self.polling.store(false,Ordering::Release);
+  wrote
+ }
+ fn poll_blocking_events_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<DirectPollEvent>],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+  if out.is_empty()||self.armed_readers.load(Ordering::Acquire)==0{return None;}
+  if self.polling.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err(){return None;}
+  self.parked_worker.store(worker_index,Ordering::Release);
+  self.parked_in_poll.store(true,Ordering::SeqCst);
+  if self.armed_readers.load(Ordering::SeqCst)==0||!should_park(){
+   self.parked_in_poll.store(false,Ordering::Release);
+   self.polling.store(false,Ordering::Release);
+   return None;
+  }
+  let wait_ms=self.clamp_timeout_ms(timeout_ms);
+  let timeout=if wait_ms<0{None}else{Some(Duration::from_millis(wait_ms as u64))};
+  let mut wrote=0usize;
+  let mut saw_wake=false;
+  {
+   let mut guard=lock_direct(&self.poll);
+   let (poll,events)=&mut *guard;
+   if poll.poll(events,timeout).is_ok(){
+    for ev in events.iter(){
+     if ev.token()==Token(0){saw_wake=true;}
+     else if wrote<out.len(){
+      out[wrote].write(Self::decode_event(ev));
+      wrote+=1;
+     }
+    }
+   }
+  }
+  self.parked_in_poll.store(false,Ordering::Release);
+  if saw_wake||self.wake_signaled.load(Ordering::Acquire){
+   self.wake_signaled.store(false,Ordering::Release);
+  }
+  self.polling.store(false,Ordering::Release);
+  Some(wrote)
+ }
+}
+#[cfg(not(target_os="linux"))]
 pub struct DirectPoller{
- shards:Box<[Mutex<HierarchicalWheel<u64>>]>,
+ shards:Box<[DirectPollerShard]>,
  shard_mask:usize,
 }
 #[cfg(not(target_os="linux"))]
@@ -508,34 +654,135 @@ impl DirectPoller{
  pub fn new()->io::Result<Self>{Self::with_shards(1)}
  pub fn with_shards(shards:usize)->io::Result<Self>{
   let count=shards.next_power_of_two().clamp(1,16);
-  let list=(0..count).map(|_|Mutex::new(HierarchicalWheel::new())).collect::<Vec<_>>().into_boxed_slice();
-  Ok(Self{shards:list,shard_mask:count-1})
+  let mut list=Vec::with_capacity(count);
+  for _ in 0..count{list.push(DirectPollerShard::new()?);}
+  Ok(Self{shards:list.into_boxed_slice(),shard_mask:count-1})
  }
  #[inline]
  pub fn shard_count(&self)->usize{self.shards.len()}
- pub(crate) fn register(&self,_stream:&TcpStream,_handle:u64){}
- pub(crate) fn deregister(&self,_stream:&TcpStream,_handle:u64){}
- pub(crate) fn inc_armed(&self,_handle:u64){}
- pub(crate) fn dec_armed(&self,_handle:u64){}
- pub(crate) fn schedule_deadline(&self,handle:u64,deadline:Instant)->u64{
-  lock_direct(&self.shards[(handle as usize)&self.shard_mask]).insert(deadline,handle).raw()
+ #[inline]
+ fn shard_for(&self,handle:u64)->&DirectPollerShard{
+  &self.shards[(handle as usize)&self.shard_mask]
  }
- pub(crate) fn cancel_deadline(&self,handle:u64,timer_raw:u64){
-  if let Some(timer)=TimerHandle::from_raw(timer_raw){
-   let _=lock_direct(&self.shards[(handle as usize)&self.shard_mask]).remove(timer);
+ pub(crate) fn register(&self,stream:&mut TcpStream,handle:u64){
+  let _=self.shard_for(handle).registry.register(stream,Token(handle as usize),Interest::READABLE);
+ }
+ pub(crate) fn register_with_write(&self,stream:&mut TcpStream,handle:u64){
+  let _=self.shard_for(handle).registry.register(stream,Token(handle as usize),Interest::READABLE.add(Interest::WRITABLE));
+ }
+ pub(crate) fn set_write_interest(&self,stream:&mut TcpStream,handle:u64,enabled:bool){
+  let interest=if enabled{Interest::READABLE.add(Interest::WRITABLE)}else{Interest::READABLE};
+  let _=self.shard_for(handle).registry.reregister(stream,Token(handle as usize),interest);
+ }
+ pub(crate) fn deregister(&self,stream:&mut TcpStream,handle:u64){
+  let _=self.shard_for(handle).registry.deregister(stream);
+ }
+ pub(crate) fn register_listener(&self,listener:&mut TcpListener,handle:u64){
+  let _=self.shard_for(handle).registry.register(listener,Token(handle as usize),Interest::READABLE);
+ }
+ pub(crate) fn deregister_listener(&self,listener:&mut TcpListener,handle:u64){
+  let _=self.shard_for(handle).registry.deregister(listener);
+ }
+ pub(crate) fn register_udp(&self,socket:&mut mio::net::UdpSocket,handle:u64){
+  let _=self.shard_for(handle).registry.register(socket,Token(handle as usize),Interest::READABLE);
+ }
+ pub(crate) fn deregister_udp(&self,socket:&mut mio::net::UdpSocket,handle:u64){
+  let _=self.shard_for(handle).registry.deregister(socket);
+ }
+ #[inline]
+ pub(crate) fn inc_armed(&self,handle:u64){self.shard_for(handle).armed_readers.fetch_add(1,Ordering::Release);}
+ #[inline]
+ pub(crate) fn dec_armed(&self,handle:u64){self.shard_for(handle).armed_readers.fetch_sub(1,Ordering::Relaxed);}
+ /// Insert an I/O deadline into this socket's dedicated per-shard timing wheel in O(1).
+ pub(crate) fn schedule_deadline(&self,handle:u64,deadline:Instant)->u64{
+  let shard=self.shard_for(handle);
+  let mut guard=lock_direct(&shard.deadlines);
+  let prev_ns=shard.next_deadline_ns.load(Ordering::Acquire);
+  let timer=guard.insert(deadline,handle);
+  shard.sync_next_deadline(&guard);
+  let new_ns=shard.next_deadline_ns.load(Ordering::Acquire);
+  drop(guard);
+  if new_ns!=0&&(prev_ns==0||new_ns<prev_ns){
+   shard.wake();
   }
+  timer.raw()
+ }
+ /// Cancel a previously scheduled I/O deadline in O(1) using its `TimerHandle`.
+ pub(crate) fn cancel_deadline(&self,handle:u64,timer_raw:u64){
+  let Some(timer)=TimerHandle::from_raw(timer_raw) else{return;};
+  let shard=self.shard_for(handle);
+  let mut guard=lock_direct(&shard.deadlines);
+  let _=guard.remove(timer);
+  shard.sync_next_deadline(&guard);
  }
  pub fn drain_expired_deadlines(&self,shard_idx:usize,now:Instant,out:&mut Vec<u64>){
-  let mut guard=lock_direct(&self.shards[shard_idx&self.shard_mask]);
+  let shard=&self.shards[shard_idx&self.shard_mask];
+  if !shard.has_deadlines.load(Ordering::Acquire){return;}
+  let mut guard=lock_direct(&shard.deadlines);
   guard.expire_due(now,usize::MAX,out);
+  shard.sync_next_deadline(&guard);
  }
- pub fn wake(&self){}
- pub fn wake_worker(&self,_worker_index:usize){}
- pub fn poll_home_nonblocking_events_uninit(&self,_worker_index:usize,_out:&mut [std::mem::MaybeUninit<DirectPollEvent>])->usize{0}
- pub fn poll_nonblocking_events_uninit(&self,_worker_index:usize,_out:&mut [std::mem::MaybeUninit<DirectPollEvent>])->usize{0}
- pub fn poll_blocking_events_uninit(&self,_worker_index:usize,_out:&mut [std::mem::MaybeUninit<DirectPollEvent>],_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<usize>{None}
- pub fn poll_nonblocking(&self,_worker_index:usize,_out:&mut [u64])->usize{0}
- pub fn poll_blocking(&self,_worker_index:usize,_out:&mut [u64],_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<usize>{None}
+ pub fn wake(&self){
+  for shard in self.shards.iter(){shard.wake();}
+ }
+ pub fn wake_worker(&self,worker_index:usize){
+  let home=worker_index&self.shard_mask;
+  let s=&self.shards[home];
+  if s.parked_in_poll.load(Ordering::SeqCst)&&s.parked_worker.load(Ordering::Acquire)==worker_index{
+   s.wake();
+   return;
+  }
+  for offset in 1..self.shards.len(){
+   let shard=&self.shards[(home+offset)&self.shard_mask];
+   if shard.parked_in_poll.load(Ordering::SeqCst)&&shard.parked_worker.load(Ordering::Acquire)==worker_index{
+    shard.wake();
+    return;
+   }
+  }
+ }
+ /// Non-blocking poll of `worker_index`'s home shard only (O(1), preserves worker affinity).
+ pub fn poll_home_nonblocking_events_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<DirectPollEvent>])->usize{
+  if out.is_empty(){return 0;}
+  self.shards[worker_index&self.shard_mask].poll_nonblocking_events_uninit(out)
+ }
+ /// Non-blocking poll biased to `worker_index`'s home shard, then helping peers.
+ pub fn poll_nonblocking_events_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<DirectPollEvent>])->usize{
+  if out.is_empty(){return 0;}
+  let home=worker_index&self.shard_mask;
+  let n=self.shards[home].poll_nonblocking_events_uninit(out);
+  if n>0||self.shards.len()==1{return n;}
+  for offset in 1..self.shards.len(){
+   let idx=(home+offset)&self.shard_mask;
+   let n=self.shards[idx].poll_nonblocking_events_uninit(out);
+   if n>0{return n;}
+  }
+  0
+ }
+ /// Blocking poll biased to `worker_index`'s home shard, falling back to any peer shard with armed waiters.
+ pub fn poll_blocking_events_uninit(&self,worker_index:usize,out:&mut [std::mem::MaybeUninit<DirectPollEvent>],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+  if out.is_empty(){return None;}
+  let home=worker_index&self.shard_mask;
+  if let Some(n)=self.shards[home].poll_blocking_events_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
+  for offset in 1..self.shards.len(){
+   let idx=(home+offset)&self.shard_mask;
+   if let Some(n)=self.shards[idx].poll_blocking_events_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
+  }
+  None
+ }
+ pub fn poll_nonblocking(&self,worker_index:usize,out:&mut [u64])->usize{
+  let mut evs=[std::mem::MaybeUninit::<DirectPollEvent>::uninit();256];
+  let cap=out.len().min(evs.len());
+  let n=self.poll_nonblocking_events_uninit(worker_index,&mut evs[..cap]);
+  for i in 0..n{out[i]=unsafe{evs[i].assume_init().handle};}
+  n
+ }
+ pub fn poll_blocking(&self,worker_index:usize,out:&mut [u64],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+  let mut evs=[std::mem::MaybeUninit::<DirectPollEvent>::uninit();256];
+  let cap=out.len().min(evs.len());
+  let n=self.poll_blocking_events_uninit(worker_index,&mut evs[..cap],timeout_ms,should_park)?;
+  for i in 0..n{out[i]=unsafe{evs[i].assume_init().handle};}
+  Some(n)
+ }
 }
 struct DirectClosedQueue{
  has_closed:AtomicBool,
@@ -668,10 +915,8 @@ impl DirectStream{
  fn wants_read(&self)->bool{match self{Self::Plain(_)=>false,Self::Tls(t)=>t.wants_read()}}
  #[inline]
  fn wants_write(&self)->bool{match self{Self::Plain(_)=>false,Self::Tls(t)=>t.wants_write()}}
- #[cfg(target_os="linux")]
  #[inline]
  fn write_nonblocking(&mut self,buf:&[u8])->io::Result<usize>{match self{Self::Plain(s)=>s.write(buf),Self::Tls(t)=>t.write_nonblocking(buf)}}
- #[cfg(target_os="linux")]
  #[inline]
  fn flush_nonblocking(&mut self)->io::Result<()>{match self{Self::Plain(s)=>s.flush(),Self::Tls(t)=>t.flush_nonblocking()}}
  #[inline]
@@ -883,8 +1128,8 @@ impl Drop for DirectTcp{
    if let Some(poller)=&self.poller{poller.dec_armed(handle);}
   }
   if let Ok(mut state)=self.inner.lock(){
-   if let Some(stream)=state.stream.take(){
-    if let Some(poller)=&self.poller{poller.deregister(stream.transport(),handle);}
+   if let Some(mut stream)=state.stream.take(){
+    if let Some(poller)=&self.poller{poller.deregister(stream.tcp(),handle);}
     drop(stream);
    }
   }
@@ -952,13 +1197,71 @@ impl DirectTcp{
   if state.stream.as_ref().is_some_and(DirectStream::is_tls){bits|=FLAG_IS_TLS;}
   self.flags.store(bits,Ordering::Release);
  }
- #[cfg(target_os="linux")]
  #[inline]
  fn arm_epollout(&self,handle:u64){
   if !self.epollout_armed.load(Ordering::Relaxed)&&!self.epollout_armed.swap(true,Ordering::AcqRel){
+   #[cfg(target_os="linux")]
    if let Some(fd)=self.acquire_io_ref(){
     if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,true);}
     self.release_io_ref();
+   }
+   #[cfg(not(target_os="linux"))]
+   {
+    let mut state=lock_direct(&self.inner);
+    if let (Some(poller),Some(stream))=(&self.poller,state.stream.as_mut()){
+     poller.set_write_interest(stream.tcp(),handle,true);
+    }
+   }
+  }
+ }
+ #[inline]
+ fn arm_epollout_locked(&self,state:&mut DirectTcpState,handle:u64){
+  if !self.epollout_armed.load(Ordering::Relaxed)&&!self.epollout_armed.swap(true,Ordering::AcqRel){
+   #[cfg(target_os="linux")]
+   {
+    let _=state;
+    if let Some(fd)=self.acquire_io_ref(){
+     if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,true);}
+     self.release_io_ref();
+    }
+   }
+   #[cfg(not(target_os="linux"))]
+   if let (Some(poller),Some(stream))=(&self.poller,state.stream.as_mut()){
+    poller.set_write_interest(stream.tcp(),handle,true);
+   }
+  }
+ }
+ #[inline]
+ fn disarm_epollout(&self,handle:u64){
+  if self.epollout_armed.load(Ordering::Relaxed)&&self.epollout_armed.swap(false,Ordering::AcqRel){
+   #[cfg(target_os="linux")]
+   if let Some(fd)=self.acquire_io_ref(){
+    if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
+    self.release_io_ref();
+   }
+   #[cfg(not(target_os="linux"))]
+   {
+    let mut state=lock_direct(&self.inner);
+    if let (Some(poller),Some(stream))=(&self.poller,state.stream.as_mut()){
+     poller.set_write_interest(stream.tcp(),handle,false);
+    }
+   }
+  }
+ }
+ #[inline]
+ fn disarm_epollout_locked(&self,state:&mut DirectTcpState,handle:u64){
+  if self.epollout_armed.load(Ordering::Relaxed)&&self.epollout_armed.swap(false,Ordering::AcqRel){
+   #[cfg(target_os="linux")]
+   {
+    let _=state;
+    if let Some(fd)=self.acquire_io_ref(){
+     if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
+     self.release_io_ref();
+    }
+   }
+   #[cfg(not(target_os="linux"))]
+   if let (Some(poller),Some(stream))=(&self.poller,state.stream.as_mut()){
+    poller.set_write_interest(stream.tcp(),handle,false);
    }
   }
  }
@@ -1004,6 +1307,13 @@ impl DirectTcp{
   if self.hook_actor_id.load(Ordering::Acquire)==actor_id{return;}
   self.hook_binding.store(Some(Arc::new(DirectHookBinding{actor_id,hook:make_hook()})));
   self.hook_actor_id.store(actor_id,Ordering::Release);
+ }
+ /// Clear any cached read/write wakeup hook so a mode switch (e.g. passive <-> active)
+ /// installs its new hook instead of reusing a stale binding for the same `actor_id`.
+ #[inline]
+ pub fn clear_hook(&self){
+  self.hook_actor_id.store(0,Ordering::Release);
+  self.hook_binding.store(None);
  }
  #[inline]
  fn fire_armed_hook(&self,ticket:DirectReadTicket,timed_out:bool,readable:bool){
@@ -1096,6 +1406,8 @@ impl DirectTcp{
  }
  #[inline]
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
+ #[inline]
+ pub fn is_tls(&self)->bool{(self.flags.load(Ordering::Acquire)&FLAG_IS_TLS)!=0}
  pub fn poison_and_close_write(&self){
   let handle=self.handle.load(Ordering::Acquire);
   self.closed.store(true,Ordering::Release);
@@ -1108,8 +1420,8 @@ impl DirectTcp{
    state.partial_write_pending=false;
    state.write_poisoned=true;
    self.sync_flags(&state);
-   if let Some(stream)=state.stream.take(){
-    if let Some(poller)=&self.poller{poller.deregister(stream.transport(),handle);}
+   if let Some(mut stream)=state.stream.take(){
+    if let Some(poller)=&self.poller{poller.deregister(stream.tcp(),handle);}
     let _=stream.shutdown(std::net::Shutdown::Both);
     drop(stream);
    }
@@ -1177,13 +1489,7 @@ impl DirectTcp{
   if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
    if let Some(poller)=&self.poller{poller.dec_armed(handle);}
   }
-  #[cfg(target_os="linux")]
-  if self.epollout_armed.load(Ordering::Relaxed)&&self.epollout_armed.swap(false,Ordering::AcqRel){
-   if let Some(fd)=self.acquire_io_ref(){
-    if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
-    self.release_io_ref();
-   }
-  }
+  self.disarm_epollout(handle);
  }
  /// Lock-free wakeup of an armed direct writer on `EPOLLOUT` (or fallback/close).
  pub fn wake_direct_writer(&self,writable:bool,timed_out:bool)->bool{
@@ -1377,11 +1683,12 @@ impl DirectTcp{
     }
     Ok(Progress::Blocked)=>{
      let wants_write=state.stream.as_ref().is_some_and(DirectStream::wants_write);
-     if wants_write{self.tls_read_wants_write.store(true,Ordering::Release);}
+     if wants_write{
+      self.tls_read_wants_write.store(true,Ordering::Release);
+      self.arm_epollout_locked(&mut state,handle);
+     }
      self.sync_flags(&state);
      drop(state);
-     #[cfg(target_os="linux")]
-     if wants_write{self.arm_epollout(handle);}
      return DirectModeReadArm::Armed;
     }
    }
@@ -1396,13 +1703,14 @@ impl DirectTcp{
    Ok(Progress::Blocked)=>{
     if self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::SeqCst).is_ok(){
      let wants_write=state.stream.as_ref().is_some_and(DirectStream::wants_write);
-     if wants_write{self.tls_read_wants_write.store(true,Ordering::Release);}
+     if wants_write{
+      self.tls_read_wants_write.store(true,Ordering::Release);
+      self.arm_epollout_locked(&mut state,handle);
+     }
      poller.inc_armed(handle);
      if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,deadline_ns);}
      self.sync_flags(&state);
      drop(state);
-     #[cfg(target_os="linux")]
-     if wants_write{self.arm_epollout(handle);}
      DirectModeReadArm::Armed
     }else{
      self.sync_flags(&state);
@@ -1546,11 +1854,107 @@ impl DirectTcp{
   }
   #[cfg(not(target_os="linux"))]
   {
-   let _=(actor_id,bytes,ticket,make_hook,on_before_arm);
-   DirectWriteArm::Fallback{written:offset}
+   const WRITE_BLOCKED:u8=FLAG_REACTOR_WRITE_BUSY|FLAG_PARTIAL_WRITE_PENDING|FLAG_WRITE_POISONED;
+   let f=self.flags.load(Ordering::Acquire);
+   if (f&WRITE_BLOCKED)!=0
+    ||self.write_armed_state.load(Ordering::Acquire)==READ_ARMED
+    ||self.poller.is_none(){
+    return DirectWriteArm::Fallback{written:offset};
+   }
+   if (f&FLAG_IS_TLS)!=0{
+    return self.try_write_tls_or_arm(actor_id,bytes,offset,ticket,make_hook,on_before_arm);
+   }
+   let Ok(mut state)=self.inner.try_lock() else{return DirectWriteArm::Fallback{written:offset};};
+   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+    ||!self.direct_enabled.load(Ordering::Acquire)
+    ||self.closed.load(Ordering::Acquire)
+    ||state.reactor_write_busy
+    ||state.partial_write_pending
+    ||state.write_poisoned
+    ||self.write_armed_state.load(Ordering::Acquire)==READ_ARMED
+    ||state.stream.is_none()
+   {
+    return DirectWriteArm::Fallback{written:offset};
+   }
+   let mut make_hook=Some(make_hook);
+   let mut on_before_arm=Some(on_before_arm);
+   let mut cached_deadline:Option<Instant>=None;
+   let handle=self.handle.load(Ordering::Acquire);
+   let turn_limit=(offset.saturating_add(DIRECT_WRITE_TURN_BYTES)).min(bytes.len());
+   let mut calls=0usize;
+   while offset<turn_limit&&calls<32{
+    if self.write_armed_state.load(Ordering::Relaxed)==READ_READY{
+     let _=self.write_armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+    }
+    let stream=state.stream.as_mut().unwrap();
+    match stream.write(&bytes[offset..turn_limit]){
+     Ok(0)=>return DirectWriteArm::Fallback{written:offset},
+     Ok(n)=>{
+      offset+=n;
+      calls+=1;
+      if offset==bytes.len(){
+       self.disarm_epollout_locked(&mut state,handle);
+       return DirectWriteArm::Complete(bytes.len() as u64);
+      }
+     }
+     Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+      if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+      if let Some(arm)=on_before_arm.take(){cached_deadline=arm();}
+      let deadline=cached_deadline;
+      self.write_invocation.store(ticket.invocation,Ordering::Relaxed);
+      self.write_ordinal.store(ticket.ordinal,Ordering::Relaxed);
+      let dl_ns=deadline.map_or(0,instant_to_rel_ns);
+      self.write_deadline_ns.store(dl_ns,Ordering::Relaxed);
+      if let Some(poller)=&self.poller{poller.inc_armed(handle);}
+      match self.write_armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::SeqCst){
+       Ok(_)=>{
+        if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
+        self.arm_epollout_locked(&mut state,handle);
+        let stream=state.stream.as_mut().unwrap();
+        match stream.write(&bytes[offset..turn_limit]){
+         Ok(n) if n>0=>{
+          if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+           if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+          }
+          offset+=n;
+          calls+=1;
+          if offset==bytes.len(){
+           self.disarm_epollout_locked(&mut state,handle);
+           return DirectWriteArm::Complete(bytes.len() as u64);
+          }
+          continue;
+         }
+         Err(rerr) if rerr.kind()==io::ErrorKind::WouldBlock=>{
+          return DirectWriteArm::Armed{written:offset};
+         }
+         Err(rerr) if rerr.kind()==io::ErrorKind::Interrupted=>{
+          if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+           if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+          }
+          continue;
+         }
+         _=>{
+          if self.write_armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+           if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+          }
+          return DirectWriteArm::Fallback{written:offset};
+         }
+        }
+       }
+       Err(_)=>{
+        if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        return DirectWriteArm::Fallback{written:offset};
+       }
+      }
+     }
+     Err(_)=>return DirectWriteArm::Fallback{written:offset},
+    }
+   }
+   if offset==bytes.len(){DirectWriteArm::Complete(bytes.len() as u64)}
+   else{DirectWriteArm::More{written:offset}}
   }
  }
- #[cfg(target_os="linux")]
  fn try_write_tls_or_arm<F,A>(&self,actor_id:u64,bytes:&[u8],mut offset:usize,ticket:DirectReadTicket,make_hook:F,on_before_arm:A)->DirectWriteArm
  where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>
  {
@@ -1590,7 +1994,7 @@ impl DirectTcp{
    match self.write_armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::SeqCst){
     Ok(_)=>{
      if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
-     if wants_write||!wants_read{self.arm_epollout(handle);}
+     if wants_write||!wants_read{self.arm_epollout_locked(state,handle);}
      // Dekker edge-triggered double-check: if kernel send buffer drained between
      // WouldBlock and READ_ARMED/EPOLLOUT, retry flush once so an EPOLLOUT edge
      // can never be missed.
@@ -1664,18 +2068,10 @@ impl DirectTcp{
    match stream.flush_nonblocking(){
     Ok(())=>{
      self.tls_flush_pending.store(false,Ordering::Release);
-     drop(state);
-     #[cfg(target_os="linux")]
-     if offset==bytes.len()
-      &&!self.tls_read_wants_write.load(Ordering::Acquire)
-      &&self.epollout_armed.load(Ordering::Relaxed)
-      &&self.epollout_armed.swap(false,Ordering::AcqRel)
-     {
-      if let (Some(poller),Some(fd))=(&self.poller,self.acquire_io_ref()){
-       poller.set_write_interest(fd,handle,false);
-       self.release_io_ref();
-      }
+     if offset==bytes.len()&&!self.tls_read_wants_write.load(Ordering::Acquire){
+      self.disarm_epollout_locked(&mut state,handle);
      }
+     drop(state);
      if offset==bytes.len(){
       return DirectWriteArm::Complete(bytes.len() as u64);
      }
@@ -1829,10 +2225,11 @@ impl DirectTcp{
      match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::AcqRel,Ordering::Acquire){
       Ok(_)=>{
        let wants_write=state.stream.as_ref().is_some_and(DirectStream::wants_write);
-       if wants_write{self.tls_read_wants_write.store(true,Ordering::Release);}
+       if wants_write{
+        self.tls_read_wants_write.store(true,Ordering::Release);
+        self.arm_epollout_locked(&mut state,handle);
+       }
        drop(state);
-       #[cfg(target_os="linux")]
-       if wants_write{self.arm_epollout(handle);}
        if let Some(dl)=armed_deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
        return DirectReadArmWith::Armed;
       }
@@ -2176,9 +2573,9 @@ impl DirectTcp{
  /// Construct a connected direct-only TCP stream already registered on `DirectPoller`
  /// without going through a `Reactor` thread.
  pub fn from_accepted_direct(stream:DirectAcceptedStream,handle:u64,owner_actor_id:u64,slot:SocketSlot,poller:Arc<DirectPoller>)->Arc<Self>{
-  let stream=stream.0;
+  let mut stream=stream.0;
   let _=stream.set_nodelay(true);
-  poller.register(stream.transport(),handle);
+  poller.register(stream.tcp(),handle);
   let direct=Self::new_stream(stream,true,DirectClosedQueue::new(),Some(poller));
   direct.handle.store(handle,Ordering::Release);
   direct.owner_actor_id.store(owner_actor_id,Ordering::Release);
@@ -2201,8 +2598,8 @@ impl DirectTcp{
    state.reactor_write_busy=false;
    state.partial_write_pending=false;
    self.sync_flags(&state);
-   if let Some(stream)=state.stream.take(){
-    if let Some(poller)=&self.poller{poller.deregister(stream.transport(),handle);}
+   if let Some(mut stream)=state.stream.take(){
+    if let Some(poller)=&self.poller{poller.deregister(stream.tcp(),handle);}
     let _=stream.shutdown(std::net::Shutdown::Both);
     drop(stream);
    }
@@ -2219,8 +2616,7 @@ impl DirectTcp{
   let x=(a^b) as usize;
   x^(x>>4)^(x>>8)
  }
- /// Start a non-blocking TCP connect directly on `DirectPoller` (Linux).
- #[cfg(target_os="linux")]
+ /// Start a non-blocking TCP connect directly on `DirectPoller`.
  pub fn start_direct_connect<F>(
   addr:SocketAddr,
   handle:u64,
@@ -2235,10 +2631,9 @@ impl DirectTcp{
  {
   Self::start_direct_connect_sharded(addr,owner_actor_id,slot,poller,deadline,ticket,make_hook,|_|handle)
  }
- /// Start a non-blocking TCP connect directly on `DirectPoller` (Linux), allocating
+ /// Start a non-blocking TCP connect directly on `DirectPoller`, allocating
  /// the socket handle after `connect()` assigns the local ephemeral port so both
- /// endpoints of a same-host connection map to the same epoll shard.
- #[cfg(target_os="linux")]
+ /// endpoints of a same-host connection map to the same poller shard.
  pub fn start_direct_connect_sharded<F,A>(
   addr:SocketAddr,
   owner_actor_id:u64,
@@ -2251,7 +2646,6 @@ impl DirectTcp{
  )->DirectConnectArm
  where F:FnOnce()->Arc<dyn DirectReadHook>, A:FnOnce(Option<usize>)->u64
  {
-  use std::os::fd::AsRawFd;
   let mut stream=match TcpStream::connect(addr){
    Ok(s)=>s,
    Err(e)=>return DirectConnectArm::Err(e),
@@ -2260,7 +2654,7 @@ impl DirectTcp{
   let handle=alloc_handle(hint);
   match connect_progress(&mut stream){
    Ok(Progress::Complete(_))=>{
-    poller.register(&stream,handle);
+    poller.register(&mut stream,handle);
     let direct=Self::new(stream,true,DirectClosedQueue::new(),Some(poller));
     direct.handle.store(handle,Ordering::Release);
     direct.owner_actor_id.store(owner_actor_id,Ordering::Release);
@@ -2270,7 +2664,6 @@ impl DirectTcp{
    Err(e)=>return DirectConnectArm::Err(e),
    Ok(Progress::Blocked|Progress::More)=>{}
   }
-  let fd=stream.as_raw_fd();
   let direct=Self::new(stream,false,DirectClosedQueue::new(),Some(Arc::clone(&poller)));
   direct.handle.store(handle,Ordering::Release);
   direct.owner_actor_id.store(owner_actor_id,Ordering::Release);
@@ -2283,9 +2676,12 @@ impl DirectTcp{
   direct.epollout_armed.store(true,Ordering::Release);
   direct.write_armed_state.store(READ_ARMED,Ordering::SeqCst);
   poller.inc_armed(handle);
-  poller.register_fd(fd,handle,true);
+  {
+   let mut state=lock_direct(&direct.inner);
+   if let Some(s)=state.stream.as_mut(){poller.register_with_write(s.tcp(),handle);}
+  }
   if let Some(dl)=deadline{direct.ensure_wheel_deadline(handle,dl,dl_ns);}
-  // SeqCst Dekker double-check: connection may have completed before EPOLL_CTL_ADD.
+  // SeqCst Dekker double-check: connection may have completed before poller register.
   std::sync::atomic::fence(Ordering::SeqCst);
   let recheck={
    let mut state=lock_direct(&direct.inner);
@@ -2308,38 +2704,7 @@ impl DirectTcp{
    Ok(Progress::Blocked|Progress::More)=>DirectConnectArm::Armed(direct),
   }
  }
- #[cfg(not(target_os="linux"))]
- pub fn start_direct_connect<F>(
-  _addr:SocketAddr,
-  _handle:u64,
-  _owner_actor_id:u64,
-  _slot:SocketSlot,
-  _poller:Arc<DirectPoller>,
-  _deadline:Option<Instant>,
-  _ticket:DirectReadTicket,
-  _make_hook:F,
- )->DirectConnectArm
- where F:FnOnce()->Arc<dyn DirectReadHook>
- {
-  DirectConnectArm::Err(io::Error::new(io::ErrorKind::Unsupported,"direct connect requires linux"))
- }
- #[cfg(not(target_os="linux"))]
- pub fn start_direct_connect_sharded<F,A>(
-  _addr:SocketAddr,
-  _owner_actor_id:u64,
-  _slot:SocketSlot,
-  _poller:Arc<DirectPoller>,
-  _deadline:Option<Instant>,
-  _ticket:DirectReadTicket,
-  _make_hook:F,
-  _alloc_handle:A,
- )->DirectConnectArm
- where F:FnOnce()->Arc<dyn DirectReadHook>, A:FnOnce(Option<usize>)->u64
- {
-  DirectConnectArm::Err(io::Error::new(io::ErrorKind::Unsupported,"direct connect requires linux"))
- }
- /// Start a non-blocking TLS connect directly on `DirectPoller` (Linux).
- #[cfg(target_os="linux")]
+ /// Start a non-blocking TLS connect directly on `DirectPoller`.
  pub fn start_direct_connect_tls<F>(
   addr:SocketAddr,
   server_name:&str,
@@ -2354,7 +2719,6 @@ impl DirectTcp{
  )->DirectConnectArm
  where F:FnOnce()->Arc<dyn DirectReadHook>
  {
-  use std::os::fd::AsRawFd;
   let config=match ca{
    Some(pem)=>cel_tls::client_config_with_ca(pem.as_bytes()),
    None=>cel_tls::client_config_public(),
@@ -2368,7 +2732,7 @@ impl DirectTcp{
   let mut stream=DirectStream::Tls(Box::new(session));
   match connect_progress_stream(&mut stream){
    Ok(Progress::Complete(_))=>{
-    poller.register(stream.transport(),handle);
+    poller.register(stream.tcp(),handle);
     let direct=Self::new_stream(stream,true,DirectClosedQueue::new(),Some(poller));
     direct.handle.store(handle,Ordering::Release);
     direct.owner_actor_id.store(owner_actor_id,Ordering::Release);
@@ -2378,7 +2742,6 @@ impl DirectTcp{
    Err(e)=>return DirectConnectArm::Err(e),
    Ok(Progress::Blocked|Progress::More)=>{}
   }
-  let fd=stream.as_raw_fd();
   let wants_read=stream.wants_read();
   let direct=Self::new_stream(stream,false,DirectClosedQueue::new(),Some(Arc::clone(&poller)));
   direct.handle.store(handle,Ordering::Release);
@@ -2393,7 +2756,10 @@ impl DirectTcp{
   direct.epollout_armed.store(true,Ordering::Release);
   direct.write_armed_state.store(READ_ARMED,Ordering::SeqCst);
   poller.inc_armed(handle);
-  poller.register_fd(fd,handle,true);
+  {
+   let mut state=lock_direct(&direct.inner);
+   if let Some(s)=state.stream.as_mut(){poller.register_with_write(s.tcp(),handle);}
+  }
   if let Some(dl)=deadline{direct.ensure_wheel_deadline(handle,dl,dl_ns);}
   std::sync::atomic::fence(Ordering::SeqCst);
   let recheck={
@@ -2423,25 +2789,7 @@ impl DirectTcp{
    Ok(Progress::Blocked|Progress::More)=>DirectConnectArm::Armed(direct),
   }
  }
- #[cfg(not(target_os="linux"))]
- pub fn start_direct_connect_tls<F>(
-  _addr:SocketAddr,
-  _server_name:&str,
-  _ca:Option<&str>,
-  _handle:u64,
-  _owner_actor_id:u64,
-  _slot:SocketSlot,
-  _poller:Arc<DirectPoller>,
-  _deadline:Option<Instant>,
-  _ticket:DirectReadTicket,
-  _make_hook:F,
- )->DirectConnectArm
- where F:FnOnce()->Arc<dyn DirectReadHook>
- {
-  DirectConnectArm::Err(io::Error::new(io::ErrorKind::Unsupported,"direct connect requires linux"))
- }
- /// Resume a pending direct TCP connect after `EPOLLOUT` wakeup.
- #[cfg(target_os="linux")]
+ /// Resume a pending direct TCP connect after write-readiness wakeup.
  pub fn resume_direct_connect(&self,deadline:Option<Instant>,ticket:DirectReadTicket)->DirectConnectResume{
   let handle=self.handle.load(Ordering::Acquire);
   if self.closed.load(Ordering::Acquire){return DirectConnectResume::Err(closed());}
@@ -2459,12 +2807,7 @@ impl DirectTcp{
   match check{
    Ok(Progress::Complete(_))=>{
     self.cancel_direct_writer();
-    if self.epollout_armed.swap(false,Ordering::AcqRel){
-     if let Some(fd)=self.acquire_io_ref(){
-      if let Some(poller)=&self.poller{poller.set_write_interest(fd,handle,false);}
-      self.release_io_ref();
-     }
-    }
+    self.disarm_epollout(handle);
     self.direct_enabled.store(true,Ordering::Release);
     DirectConnectResume::Connected
    }
@@ -2505,10 +2848,6 @@ impl DirectTcp{
     }
    }
   }
- }
- #[cfg(not(target_os="linux"))]
- pub fn resume_direct_connect(&self,_deadline:Option<Instant>,_ticket:DirectReadTicket)->DirectConnectResume{
-  DirectConnectResume::Err(io::Error::new(io::ErrorKind::Unsupported,"direct connect requires linux"))
  }
  /// Snapshot socket metadata for observer queries on direct-only TCP streams.
  pub fn observer_socket(&self)->Option<SocketInfo>{
@@ -2580,11 +2919,9 @@ impl Drop for DirectListener{
   if self.armed_state.swap(READ_IDLE,Ordering::AcqRel)==READ_ARMED{
    if let Some(poller)=&self.poller{poller.dec_armed(handle);}
   }
-  #[cfg(target_os="linux")]
   if let Ok(mut guard)=self.inner.lock(){
-   if let Some(listener)=guard.take(){
-    use std::os::fd::AsRawFd;
-    if let Some(poller)=&self.poller{poller.deregister_fd(listener.as_raw_fd(),handle);}
+   if let Some(mut listener)=guard.take(){
+    if let Some(poller)=&self.poller{poller.deregister_listener(&mut listener,handle);}
     drop(listener);
    }
   }
@@ -2677,6 +3014,13 @@ impl DirectListener{
   self.hook_binding.store(Some(Arc::new(DirectHookBinding{actor_id,hook:make_hook()})));
   self.hook_actor_id.store(actor_id,Ordering::Release);
  }
+ /// Clear any cached read/write wakeup hook so a mode switch (e.g. passive <-> active)
+ /// installs its new hook instead of reusing a stale binding for the same `actor_id`.
+ #[inline]
+ pub fn clear_hook(&self){
+  self.hook_actor_id.store(0,Ordering::Release);
+  self.hook_binding.store(None);
+ }
  #[inline]
  fn fire_hook(&self,ticket:DirectReadTicket,timed_out:bool,readable:bool){
   let guard=self.hook_binding.load();
@@ -2712,11 +3056,7 @@ impl DirectListener{
   {
    let mut guard=lock_direct(&self.inner);
    if let Some(mut listener)=guard.take(){
-    #[cfg(target_os="linux")]
-    if let Some(poller)=&self.poller{
-     use std::os::fd::AsRawFd;
-     poller.deregister_fd(listener.as_raw_fd(),handle);
-    }
+    if let Some(poller)=&self.poller{poller.deregister_listener(&mut listener,handle);}
     if mio_registered{let _=registry.deregister(&mut listener);}
     drop(listener);
    }
@@ -2807,7 +3147,22 @@ impl DirectListener{
   self.release_io_ref();
   res
  }
- #[cfg(target_os="linux")]
+ #[cfg(not(target_os="linux"))]
+ fn try_accept_raw(&self)->io::Result<Option<TcpStream>>{
+  let guard=lock_direct(&self.inner);
+  let Some(listener)=guard.as_ref() else{return Err(closed());};
+  loop{
+   match listener.accept(){
+    Ok((stream,_))=>{
+     let _=stream.set_nodelay(true);
+     return Ok(Some(stream));
+    }
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(None),
+    Err(e)=>return Err(e),
+   }
+  }
+ }
  pub fn try_accept_or_arm<F>(&self,actor_id:u64,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectAcceptArm
  where F:FnOnce()->Arc<dyn DirectReadHook>
  {
@@ -2894,12 +3249,6 @@ impl DirectListener{
     Err(e)=>return DirectAcceptArm::Err(e),
    }
   }
- }
- #[cfg(not(target_os="linux"))]
- pub fn try_accept_or_arm<F>(&self,_actor_id:u64,_deadline:Option<Instant>,_ticket:DirectReadTicket,_make_hook:F)->DirectAcceptArm
- where F:FnOnce()->Arc<dyn DirectReadHook>
- {
-  DirectAcceptArm::Fallback
  }
 }
 const HANDLE_PAGE_SHIFT:usize=12;
@@ -3113,6 +3462,13 @@ impl DirectFdWaiter{
   self.hook_binding.store(Some(Arc::new(DirectHookBinding{actor_id,hook:make_hook()})));
   self.hook_actor_id.store(actor_id,Ordering::Release);
  }
+ /// Clear any cached read/write wakeup hook so a mode switch (e.g. passive <-> active)
+ /// installs its new hook instead of reusing a stale binding for the same `actor_id`.
+ #[inline]
+ pub fn clear_hook(&self){
+  self.hook_actor_id.store(0,Ordering::Release);
+  self.hook_binding.store(None);
+ }
  #[inline]
  fn fire_hook(&self,ticket:DirectReadTicket,timed_out:bool,readable:bool){
   let guard=self.hook_binding.load();
@@ -3266,7 +3622,10 @@ pub struct DirectUdp{
  hook_actor_id:AtomicU64,
  hook_binding:ArcSwapOption<DirectHookBinding>,
  poller:Arc<DirectPoller>,
+ #[cfg(target_os="linux")]
  socket:std::net::UdpSocket,
+ #[cfg(not(target_os="linux"))]
+ socket:std::sync::RwLock<Option<mio::net::UdpSocket>>,
 }
 impl Drop for DirectUdp{
  fn drop(&mut self){
@@ -3284,6 +3643,12 @@ impl DirectUdp{
    use std::os::fd::AsRawFd;
    poller.register_fd(socket.as_raw_fd(),handle,false);
   }
+  #[cfg(not(target_os="linux"))]
+  let socket={
+   let mut mio_sock=mio::net::UdpSocket::from_std(socket);
+   poller.register_udp(&mut mio_sock,handle);
+   std::sync::RwLock::new(Some(mio_sock))
+  };
   Ok(Arc::new(Self{
    handle,
    closed:AtomicBool::new(false),
@@ -3303,16 +3668,33 @@ impl DirectUdp{
  #[inline]
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
  #[inline]
- pub fn local_addr(&self)->io::Result<SocketAddr>{self.socket.local_addr()}
+ pub fn local_addr(&self)->io::Result<SocketAddr>{
+  #[cfg(target_os="linux")]
+  {self.socket.local_addr()}
+  #[cfg(not(target_os="linux"))]
+  {
+   let guard=self.socket.read().unwrap_or_else(|e|e.into_inner());
+   guard.as_ref().ok_or_else(closed)?.local_addr()
+  }
+ }
  #[inline]
  pub fn try_clone_socket(&self)->io::Result<std::net::UdpSocket>{
   if self.closed.load(Ordering::Acquire){return Err(closed());}
-  self.socket.try_clone()
+  #[cfg(target_os="linux")]
+  {self.socket.try_clone()}
+  #[cfg(not(target_os="linux"))]
+  {Err(io::Error::new(io::ErrorKind::Unsupported,"try_clone_socket not supported on non-linux"))}
  }
  #[inline]
  pub fn try_send_to(&self,data:&[u8],target:SocketAddr)->io::Result<usize>{
   if self.closed.load(Ordering::Acquire){return Err(closed());}
-  self.socket.send_to(data,target)
+  #[cfg(target_os="linux")]
+  {self.socket.send_to(data,target)}
+  #[cfg(not(target_os="linux"))]
+  {
+   let guard=self.socket.read().unwrap_or_else(|e|e.into_inner());
+   guard.as_ref().ok_or_else(closed)?.send_to(data,target)
+  }
  }
  #[inline]
  pub fn try_recv_from_with<R,C:FnOnce(&[u8])->R>(&self,limit:usize,consume:C)->io::Result<Result<(SocketAddr,R),String>>{
@@ -3320,7 +3702,13 @@ impl DirectUdp{
   let cap=limit.min(65535)+1;
   DIRECT_READ_SCRATCH.with(|cell|{
    let mut scratch=cell.borrow_mut();
+   #[cfg(target_os="linux")]
    let (size,from)=self.socket.recv_from(&mut scratch[..cap])?;
+   #[cfg(not(target_os="linux"))]
+   let (size,from)={
+    let guard=self.socket.read().unwrap_or_else(|e|e.into_inner());
+    guard.as_ref().ok_or_else(closed)?.recv_from(&mut scratch[..cap])?
+   };
    if size>limit{
     Ok(Err("datagram exceeds receive limit".into()))
    }else{
@@ -3342,6 +3730,13 @@ impl DirectUdp{
   self.hook_binding.store(Some(Arc::new(DirectHookBinding{actor_id,hook:make_hook()})));
   self.hook_actor_id.store(actor_id,Ordering::Release);
  }
+ /// Clear any cached read/write wakeup hook so a mode switch (e.g. passive <-> active)
+ /// installs its new hook instead of reusing a stale binding for the same `actor_id`.
+ #[inline]
+ pub fn clear_hook(&self){
+  self.hook_actor_id.store(0,Ordering::Release);
+  self.hook_binding.store(None);
+ }
  #[inline]
  fn fire_hook(&self,ticket:DirectReadTicket,timed_out:bool,readable:bool){
   let guard=self.hook_binding.load();
@@ -3358,6 +3753,14 @@ impl DirectUdp{
   {
    use std::os::fd::AsRawFd;
    self.poller.deregister_fd(self.socket.as_raw_fd(),self.handle);
+  }
+  #[cfg(not(target_os="linux"))]
+  {
+   let mut guard=self.socket.write().unwrap_or_else(|e|e.into_inner());
+   if let Some(mut sock)=guard.take(){
+    self.poller.deregister_udp(&mut sock,self.handle);
+    drop(sock);
+   }
   }
   let _=self.wake_direct_reader(false,false);
  }
@@ -3432,12 +3835,6 @@ impl DirectUdp{
  )->DirectUdpRecvArm<R>
  where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>,C:FnOnce(&[u8])->R
  {
-  #[cfg(not(target_os="linux"))]
-  {
-   let _=(actor_id,limit,ticket,make_hook,on_before_arm,consume);
-   return DirectUdpRecvArm::Fallback;
-  }
-  #[cfg(target_os="linux")]
   if actor_id==0||limit==0||limit>65535||self.closed.load(Ordering::Acquire){
    return DirectUdpRecvArm::Fallback;
   }
@@ -3455,7 +3852,13 @@ impl DirectUdp{
    }
    let attempt:io::Result<Result<(SocketAddr,R),String>>=DIRECT_READ_SCRATCH.with(|cell|{
     let mut scratch=cell.borrow_mut();
+    #[cfg(target_os="linux")]
     let (size,from)=self.socket.recv_from(&mut scratch[..cap])?;
+    #[cfg(not(target_os="linux"))]
+    let (size,from)={
+     let guard=self.socket.read().unwrap_or_else(|e|e.into_inner());
+     guard.as_ref().ok_or_else(closed)?.recv_from(&mut scratch[..cap])?
+    };
     if size>limit{
      Ok(Err("datagram exceeds receive limit".into()))
     }else{
@@ -3671,15 +4074,10 @@ impl Reactor{
     listener.handle.store(handle,Ordering::Release);
     let mut guard=lock_direct(&listener.inner);
     let Some(socket)=guard.as_mut() else{return Err(closed());};
-    #[cfg(target_os="linux")]
     let use_direct=listener.poller.is_some()&&listener.direct_enabled.load(Ordering::Acquire);
-    #[cfg(not(target_os="linux"))]
-    let use_direct=false;
     if use_direct{
-     #[cfg(target_os="linux")]
      if let Some(poller)=&listener.poller{
-      use std::os::fd::AsRawFd;
-      poller.register_fd(socket.as_raw_fd(),handle,false);
+      poller.register_listener(socket,handle);
      }
      mio_registered=false;
     }else{
@@ -3692,12 +4090,13 @@ impl Reactor{
     let mut state=lock_direct(&direct.inner);
     let Some(stream)=state.stream.as_mut() else{return Err(closed());};
     let _=stream.set_nodelay(true);
-    if cfg!(target_os="linux")&&direct.poller.is_some()&&direct.direct_enabled.load(Ordering::Acquire){
-     if let Some(poller)=&direct.poller{poller.register(stream.transport(),handle);}
+    if direct.poller.is_some()&&direct.direct_enabled.load(Ordering::Acquire){
+     if let Some(poller)=&direct.poller{poller.register(stream.tcp(),handle);}
      mio_registered=false;
     }else{
      self.poll.registry().register(stream.tcp(),token,Interest::READABLE.add(Interest::WRITABLE))?;
-     if let Some(poller)=&direct.poller{poller.register(stream.transport(),handle);}
+     #[cfg(target_os="linux")]
+     if let Some(poller)=&direct.poller{poller.register(stream.tcp(),handle);}
     }
    },
    Socket::Tls(session)=>{let _=session.tcp().set_nodelay(true);self.poll.registry().register(session.tcp(),token,Interest::READABLE.add(Interest::WRITABLE))?;},
@@ -3754,12 +4153,12 @@ impl Reactor{
   if deadline.is_some_and(|at|at<=Instant::now()){return Err(io::Error::new(io::ErrorKind::TimedOut,"socket deadline elapsed"));}
   match request{
    Request::Listen(address)=>{
-    let listener=DirectListener::new(TcpListener::bind(address)?,cfg!(target_os="linux")&&self.direct_poller.is_some(),self.slots.clone(),self.direct_poller.clone());
+    let listener=DirectListener::new(TcpListener::bind(address)?,self.direct_poller.is_some(),self.slots.clone(),self.direct_poller.clone());
     let handle=self.insert(Socket::Listener(listener),None)?;self.done(id,Ok(Value::Handle(handle)));
    },
    Request::TlsListen(address,certificate,key)=>{
     let config=cel_tls::server_config(certificate.as_bytes(),key.as_bytes()).map_err(io::Error::other)?;
-    let listener=DirectListener::new_tls(TcpListener::bind(address)?,Some(Arc::clone(&config)),cfg!(target_os="linux")&&self.direct_poller.is_some(),self.slots.clone(),self.direct_poller.clone());
+    let listener=DirectListener::new_tls(TcpListener::bind(address)?,Some(Arc::clone(&config)),self.direct_poller.is_some(),self.slots.clone(),self.direct_poller.clone());
     let handle=self.insert(Socket::Listener(listener),Some(config))?;self.done(id,Ok(Value::Handle(handle)));
    },
    Request::Close(handle)=>{let existed=self.close(handle);self.done(id,Ok(Value::Closed(existed)));},
@@ -3859,6 +4258,11 @@ impl Reactor{
        if !state.partial_write_pending||state.write_poisoned||state.stream.is_none(){return Err(closed());}
        if !resource.mio_registered{
         if let Some(stream)=state.stream.as_mut(){
+         #[cfg(not(target_os="linux"))]
+         {
+          direct.set_direct_enabled(false);
+          if let Some(poller)=&direct.poller{poller.deregister(stream.tcp(),handle);}
+         }
          self.poll.registry().register(stream.tcp(),resource.token,Interest::READABLE.add(Interest::WRITABLE))?;
          resource.mio_registered=true;
         }
@@ -3883,6 +4287,8 @@ impl Reactor{
        listener.set_direct_enabled(false);
        let mut guard=lock_direct(&listener.inner);
        if let Some(socket)=guard.as_mut(){
+        #[cfg(not(target_os="linux"))]
+        if let Some(poller)=&listener.poller{poller.deregister_listener(socket,handle);}
         self.poll.registry().register(socket,resource.token,Interest::READABLE)?;
         resource.mio_registered=true;
        }
@@ -3904,6 +4310,11 @@ impl Reactor{
       if state.partial_write_pending{return Err(invalid("wrong socket kind or operation direction already busy"));}
       if !resource.mio_registered{
        if let Some(stream)=state.stream.as_mut(){
+        #[cfg(not(target_os="linux"))]
+        {
+         direct.set_direct_enabled(false);
+         if let Some(poller)=&direct.poller{poller.deregister(stream.tcp(),handle);}
+        }
         self.poll.registry().register(stream.tcp(),resource.token,Interest::READABLE.add(Interest::WRITABLE))?;
         resource.mio_registered=true;
        }
@@ -3937,6 +4348,11 @@ impl Reactor{
       if state.stream.is_none(){return Err(closed());}
       if !resource.mio_registered{
        if let Some(stream)=state.stream.as_mut(){
+        #[cfg(not(target_os="linux"))]
+        {
+         direct.set_direct_enabled(false);
+         if let Some(poller)=&direct.poller{poller.deregister(stream.tcp(),handle);}
+        }
         self.poll.registry().register(stream.tcp(),resource.token,Interest::READABLE.add(Interest::WRITABLE))?;
         resource.mio_registered=true;
        }
@@ -4022,7 +4438,7 @@ impl Reactor{
      state.partial_write_pending=false;
      direct.sync_flags(&state);
      if let Some(mut stream)=state.stream.take(){
-      if let Some(poller)=&direct.poller{poller.deregister(stream.transport(),handle);}
+      if let Some(poller)=&direct.poller{poller.deregister(stream.tcp(),handle);}
       if mio_registered{let _=registry.deregister(stream.tcp());}
       let _=stream.shutdown(std::net::Shutdown::Both);
       drop(stream);
@@ -4184,8 +4600,12 @@ impl Reactor{
        Ok(Progress::Complete(_))=>{
         self.connecting.remove(&handle);
         direct.direct_enabled.store(true,Ordering::Release);
-        if cfg!(target_os="linux")&&direct.poller.is_some()&&resource.mio_registered&&resource.read.is_none()&&resource.write_queue.is_empty(){
-         if let Some(stream)=state.stream.as_mut(){let _=self.poll.registry().deregister(stream.tcp());}
+        if direct.poller.is_some()&&resource.mio_registered&&resource.read.is_none()&&resource.write_queue.is_empty(){
+         if let Some(stream)=state.stream.as_mut(){
+          let _=self.poll.registry().deregister(stream.tcp());
+          #[cfg(not(target_os="linux"))]
+          if let Some(poller)=&direct.poller{poller.register(stream.tcp(),handle);}
+         }
          resource.mio_registered=false;
         }
         self.done(pending.id,Ok(Value::Handle(handle)));
@@ -4962,8 +5382,8 @@ mod btreeset_deadline_tests {
         direct.handle.store(handle, Ordering::Release);
         direct.set_owner(7);
         {
-            let guard = lock_direct(&direct.inner);
-            poller.register(guard.stream.as_ref().unwrap().transport(), handle);
+            let mut guard = lock_direct(&direct.inner);
+            poller.register(guard.stream.as_mut().unwrap().tcp(), handle);
         }
         let wakes = Arc::new(AtomicUsize::new(0));
         let hook_wakes = Arc::clone(&wakes);

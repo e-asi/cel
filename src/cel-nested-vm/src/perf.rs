@@ -60,6 +60,11 @@ pub mod request {
         ENABLED.store(true, Ordering::Relaxed);
     }
 
+    #[inline(always)]
+    pub(crate) fn is_enabled() -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
     #[cfg(windows)]
     pub fn enable_scheduler() {
         enable();

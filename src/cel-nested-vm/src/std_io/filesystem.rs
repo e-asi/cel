@@ -38,6 +38,15 @@ pub(super) fn relative<'a>(root: &Path, name: &'a str, mutate: bool) -> io::Resu
     Ok(path)
 }
 
+pub(super) fn root_dir(shared: &Shared) -> io::Result<&Dir> {
+    if let Some(dir) = shared.root_dir.get() {
+        return Ok(dir);
+    }
+    let dir = Dir::open_ambient_dir(&shared.config.root, cap_std::ambient_authority())?;
+    let _ = shared.root_dir.set(dir);
+    Ok(shared.root_dir.get().expect("cached root dir"))
+}
+
 pub(super) fn run(
     shared: &Shared,
     op: &str,
@@ -48,9 +57,9 @@ pub(super) fn run(
 ) -> io::Result<Value> {
     use builtins::*;
     let root = &shared.config.root;
-    let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let dir = root_dir(shared)?;
     if op == FS_WILDCARD {
-        return wildcard(shared, &dir, name, cancel, deadline);
+        return wildcard(shared, dir, name, cancel, deadline);
     }
     let path = relative(
         root,
@@ -134,7 +143,7 @@ pub(super) fn run(
                     let Some(Value::Text(dest)) = dest else {
                         return Err(input("missing destination"));
                     };
-                    dir.rename(path, &dir, relative(root, &dest, true)?)?;
+                    dir.rename(path, dir, relative(root, &dest, true)?)?;
                 }
                 _ => return Err(input("unknown directory operation")),
             }
@@ -214,7 +223,7 @@ impl Files {
         if let (FILE_OPEN, [Value::Text(name), Value::Atom(mode)]) = (op, args) {
             let root = &shared.config.root;
             let path = relative(root, name, true)?;
-            let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+            let dir = root_dir(shared)?;
             let mut options = cap_std::fs::OpenOptions::new();
             match mode.as_str() {
                 "read" => options.read(true),

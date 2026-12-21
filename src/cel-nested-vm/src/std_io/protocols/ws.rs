@@ -400,7 +400,6 @@ impl Session {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn try_send_inline(
         &self,
         opcode: u64,

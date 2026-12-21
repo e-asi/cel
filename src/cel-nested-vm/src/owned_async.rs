@@ -345,8 +345,12 @@ pub(crate) trait DirectSendHost{
   Ok(TcpConnectInlineOutcome::Fallback)
  }
  fn dns_resolve_inline(&self,_host:&str,_port:u64)->Option<Result<String,Fault>>{None}
+ fn dns_resolve_inline_buf(&self,_host:&str,_port:u64,_out:&mut [u8;64])->Option<Result<usize,Fault>>{None}
  fn store_get_inline(&self,_handle:u64,_key:&[u8])->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{None}
  fn store_read_inline(&self,_handle:u64,_seq:u64)->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{None}
+ fn store_put_inline(&self,_handle:u64,_key:&[u8],_value:&[u8])->Option<Result<Result<bool,String>,Fault>>{None}
+ fn store_append_inline(&self,_handle:u64,_value:&[u8])->Option<Result<Result<u64,String>,Fault>>{None}
+ fn store_remove_inline(&self,_handle:u64,_key:&[u8])->Option<Result<Result<bool,String>,Fault>>{None}
  fn udp_send_inline(&self,_handle:u64,_ip:&str,_port:u64,_data:&[u8])->Result<UdpSendInlineOutcome,Fault>{
   Ok(UdpSendInlineOutcome::Fallback)
  }
@@ -836,6 +840,9 @@ impl HelperJit{
          |celc_async_mir::builtins::DNS_RESOLVE
          |celc_async_mir::builtins::STORE_GET
          |celc_async_mir::builtins::STORE_READ
+         |celc_async_mir::builtins::STORE_PUT
+         |celc_async_mir::builtins::STORE_APPEND
+         |celc_async_mir::builtins::STORE_REMOVE
          |celc_async_mir::builtins::UDP_SEND
          |celc_async_mir::builtins::UDP_RECV
          |celc_async_mir::builtins::WS_SEND
@@ -2675,6 +2682,81 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
        let val=match res?{
         Ok(Some(bytes))=>Value::Ok(Box::new(Value::Some(Box::new(Value::Bytes(bytes))))),
         Ok(None)=>Value::Ok(Box::new(Value::None)),
+        Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+       };
+       let machine=self.machine();
+       machine.store(dest,val)?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::STORE_PUT{
+    if let &[h,k,v]=args{
+     let valid={
+      let machine=self.frame.machine.as_ref().expect("active async segment");
+      matches!((machine.read_ref(h),machine.read_ref(k),machine.read_ref(v)),(Ok(Value::U64(_)),Ok(Value::Bytes(_)),Ok(Value::Bytes(_))))
+       && matches!(machine.function.kinds.get(dest.0),Some(ValueShape::Result(ok,err)) if **ok==ValueShape::Bool&&**err==ValueShape::HeapText)
+     };
+     if valid{
+      let outcome={
+       let machine=self.frame.machine.as_ref().expect("active async segment");
+       let (Ok(Value::U64(handle)),Ok(Value::Bytes(key)),Ok(Value::Bytes(val)))=(machine.read_ref(h),machine.read_ref(k),machine.read_ref(v)) else{unreachable!()};
+       host.store_put_inline(*handle,key.as_ref(),val.as_ref())
+      };
+      if let Some(res)=outcome{
+       let val=match res?{
+        Ok(ok)=>Value::Ok(Box::new(Value::Bool(ok))),
+        Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+       };
+       let machine=self.machine();
+       machine.store(dest,val)?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::STORE_APPEND{
+    if let &[h,v]=args{
+     let valid={
+      let machine=self.frame.machine.as_ref().expect("active async segment");
+      matches!((machine.read_ref(h),machine.read_ref(v)),(Ok(Value::U64(_)),Ok(Value::Bytes(_))))
+       && matches!(machine.function.kinds.get(dest.0),Some(ValueShape::Result(ok,err)) if **ok==ValueShape::U64&&**err==ValueShape::HeapText)
+     };
+     if valid{
+      let outcome={
+       let machine=self.frame.machine.as_ref().expect("active async segment");
+       let (Ok(Value::U64(handle)),Ok(Value::Bytes(val)))=(machine.read_ref(h),machine.read_ref(v)) else{unreachable!()};
+       host.store_append_inline(*handle,val.as_ref())
+      };
+      if let Some(res)=outcome{
+       let val=match res?{
+        Ok(seq)=>Value::Ok(Box::new(Value::U64(seq))),
+        Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
+       };
+       let machine=self.machine();
+       machine.store(dest,val)?;
+       machine.cursor.next_op+=1;
+       return Ok(true);
+      }
+     }
+    }
+   }else if name==celc_async_mir::builtins::STORE_REMOVE{
+    if let &[h,k]=args{
+     let valid={
+      let machine=self.frame.machine.as_ref().expect("active async segment");
+      matches!((machine.read_ref(h),machine.read_ref(k)),(Ok(Value::U64(_)),Ok(Value::Bytes(_))))
+       && matches!(machine.function.kinds.get(dest.0),Some(ValueShape::Result(ok,err)) if **ok==ValueShape::Bool&&**err==ValueShape::HeapText)
+     };
+     if valid{
+      let outcome={
+       let machine=self.frame.machine.as_ref().expect("active async segment");
+       let (Ok(Value::U64(handle)),Ok(Value::Bytes(key)))=(machine.read_ref(h),machine.read_ref(k)) else{unreachable!()};
+       host.store_remove_inline(*handle,key.as_ref())
+      };
+      if let Some(res)=outcome{
+       let val=match res?{
+        Ok(existed)=>Value::Ok(Box::new(Value::Bool(existed))),
         Err(msg)=>Value::Err(Box::new(Value::Text(msg))),
        };
        let machine=self.machine();

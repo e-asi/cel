@@ -9,7 +9,6 @@
 //! out; registry backpressure never re-executes an operation.
 mod active;
 mod protocols;
-#[cfg(target_os = "linux")]
 pub(crate) use protocols::DirectWsSession;
 pub(crate) use protocols::{DirectProtoSlot, ProtocolInlineOutcome};
 use std::collections::{BTreeMap,HashMap,VecDeque};
@@ -352,6 +351,7 @@ struct ShardHandle{
 struct Shared{
  stores:store::Stores,
  file_pool:std::sync::OnceLock<EffectExecutor>,
+ root_dir:std::sync::OnceLock<cap_std::fs::Dir>,
  files:filesystem::Files,
  shards:Box<[ShardHandle]>,
  protocols:Arc<protocols::ProtocolHub>,
@@ -556,17 +556,14 @@ impl Handle{
   }
   shard.allocator.release(handle);
  }
- #[cfg(target_os = "linux")]
  #[inline]
  pub(crate) fn lookup_direct_udp(&self, handle: u64) -> Option<Arc<sockets::DirectUdp>> {
   self.shared.protocols.lookup_direct_udp(handle)
  }
- #[cfg(target_os = "linux")]
  #[inline]
  pub(crate) fn lookup_direct_ws(&self, handle: u64, actor_id: u64) -> Option<Arc<DirectWsSession>> {
   self.shared.protocols.lookup_direct_ws(handle, actor_id)
  }
- #[cfg(target_os = "linux")]
  #[inline]
  pub(crate) fn close_protocol_handle(&self, handle: u64, module: &'static str, actor_id: u64) {
   self.shared.protocols.close_protocol_handle(handle, module, actor_id);
@@ -672,16 +669,69 @@ impl Handle{
   Some(Ok(Value::Ok(Box::new(Value::Vector{elements:vec![Value::Text(addr)].into(),capacity:1}))))
  }
  pub(crate) fn try_dns_resolve_inline_raw(&self,host:&str,port:u64)->Option<Result<String,Fault>>{
+  let mut buf=[0u8;64];
+  match self.try_dns_resolve_inline_buf(host,port,&mut buf)?{
+   Ok(n)=>Some(Ok(unsafe{std::str::from_utf8_unchecked(&buf[..n])}.to_owned())),
+   Err(fault)=>Some(Err(fault)),
+  }
+ }
+ pub(crate) fn try_dns_resolve_inline_buf(&self,host:&str,port:u64,out:&mut [u8;64])->Option<Result<usize,Fault>>{
   if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
-  if host.is_empty()||host.len()>253||!host.is_ascii()
-   ||host.bytes().any(|b|b.is_ascii_control()||b==b' '||b==b'\0')
-   ||port==0||port>65535
-  {
+  if host.is_empty()||host.len()>253||port==0||port>65535{
+   return None;
+  }
+  let bytes=host.as_bytes();
+  // Fast zero-alloc IPv4 literal path (e.g. "127.0.0.1"): canonical dotted-quad
+  // with no leading zeros can be copied verbatim + ':' + decimal port.
+  if bytes.len()<=15&&bytes[0].is_ascii_digit(){
+   let mut octets=0u8;
+   let mut val=0u16;
+   let mut digits=0u8;
+   let mut leading_zero=false;
+   let mut ok=true;
+   for &b in bytes{
+    if b==b'.'{
+     if digits==0||octets>=3{ok=false;break;}
+     octets+=1;val=0;digits=0;leading_zero=false;
+    }else if b.is_ascii_digit(){
+     if digits==1&&leading_zero{ok=false;break;}
+     if digits==0&&b==b'0'{leading_zero=true;}
+     val=val*10+(b-b'0') as u16;
+     digits+=1;
+     if val>255||digits>3{ok=false;break;}
+    }else{
+     ok=false;break;
+    }
+   }
+   if ok&&octets==3&&digits>0{
+    self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+    let mut pos=bytes.len();
+    out[..pos].copy_from_slice(bytes);
+    out[pos]=b':';
+    pos+=1;
+    let mut p=port as u16;
+    let mut pbuf=[0u8;5];
+    let mut plen=0usize;
+    while p>0{
+     pbuf[plen]=b'0'+(p%10) as u8;
+     p/=10;
+     plen+=1;
+    }
+    for i in 0..plen{
+     out[pos+i]=pbuf[plen-1-i];
+    }
+    return Some(Ok(pos+plen));
+   }
+  }
+  if !host.is_ascii()||bytes.iter().any(|&b|b.is_ascii_control()||b==b' '||b==b'\0'){
    return None;
   }
   let ip=host.parse::<std::net::IpAddr>().ok()?;
   self.shared.submitted.fetch_add(1,Ordering::Relaxed);
-  Some(Ok(SocketAddr::new(ip,port as u16).to_string()))
+  use std::io::Write;
+  let mut cursor=std::io::Cursor::new(&mut out[..]);
+  write!(cursor,"{}",SocketAddr::new(ip,port as u16)).ok()?;
+  Some(Ok(cursor.position() as usize))
  }
  pub(crate) fn try_store_get_inline_raw(
   &self,
@@ -701,6 +751,40 @@ impl Handle{
  )->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{
   if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
   let res=self.shared.stores.try_read_seq_inline_raw(&self.shared,handle,seq);
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  Some(Ok(res))
+ }
+ pub(crate) fn try_store_put_inline_raw(
+  &self,
+  handle:u64,
+  key:&[u8],
+  value:&[u8],
+ )->Option<Result<Result<bool,String>,Fault>>{
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  if key.len().saturating_add(value.len())>self.shared.config.max_bytes{return None;}
+  let res=self.shared.stores.try_put_inline_raw(handle,key,value);
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  Some(Ok(res))
+ }
+ pub(crate) fn try_store_append_inline_raw(
+  &self,
+  handle:u64,
+  value:&[u8],
+ )->Option<Result<Result<u64,String>,Fault>>{
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  if value.len()>self.shared.config.max_bytes{return None;}
+  let res=self.shared.stores.try_append_inline_raw(handle,value);
+  self.shared.submitted.fetch_add(1,Ordering::Relaxed);
+  Some(Ok(res))
+ }
+ pub(crate) fn try_store_remove_inline_raw(
+  &self,
+  handle:u64,
+  key:&[u8],
+ )->Option<Result<Result<bool,String>,Fault>>{
+  if self.shared.closed.load(Ordering::Acquire){return Some(Err(Fault::Cancelled));}
+  if key.len()>self.shared.config.max_bytes{return None;}
+  let res=self.shared.stores.try_remove_inline_raw(handle,key);
   self.shared.submitted.fetch_add(1,Ordering::Relaxed);
   Some(Ok(res))
  }
@@ -1006,7 +1090,6 @@ impl DirectIdlePoll{
   let mut woken=false;
   for slot in &events[..n]{
    let ev=unsafe{slot.assume_init()};
-   #[cfg(target_os="linux")]
    if (ev.handle&(1u64<<63))!=0{
     if ev.readable&&self.protocols.wake_direct_protocol(ev.handle){
      woken=true;
@@ -1111,7 +1194,7 @@ impl Driver{
    query_receivers.push(queries);
   }
   let protocols=Arc::new(protocols::ProtocolHub::new(slots.clone(),Arc::clone(&direct_poller),workers));
-  let shared=Arc::new(Shared{stores:Default::default(),file_pool:std::sync::OnceLock::new(),files:filesystem::Files::for_workers(workers),shards:shard_handles.into_boxed_slice(),protocols,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
+  let shared=Arc::new(Shared{stores:Default::default(),file_pool:std::sync::OnceLock::new(),root_dir:std::sync::OnceLock::new(),files:filesystem::Files::for_workers(workers),shards:shard_handles.into_boxed_slice(),protocols,next_shard:AtomicUsize::new(0),next_accept_shard:AtomicUsize::new(0),closed:AtomicBool::new(false),
    budget:Budget::new(workers),slots,direct_poller:Arc::clone(&direct_poller),direct_sockets:Arc::new(DirectSocketTable::new(shard_count)),config,process,submitted:AtomicU64::new(0),delivered:AtomicU64::new(0),discarded:AtomicU64::new(0),has_retiring_budget:AtomicBool::new(false),retiring_budget:Mutex::new(vec![])});
   let handle=Handle{shared:Arc::clone(&shared)};
   let mut threads=Vec::with_capacity(shard_count);
@@ -1555,7 +1638,6 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
    expired_direct.clear();
    direct_poller.drain_expired_deadlines(shard_idx, now, &mut expired_direct);
    for &handle in &expired_direct{
-    #[cfg(target_os="linux")]
     if (handle&(1u64<<63))!=0{
      shared.protocols.expire_direct_protocol(handle,now);
      continue;
@@ -1684,12 +1766,19 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     }
    }else if job.effect.request().callee==builtins::TCP_ACTIVE{
     if !job.effect.begin_submission(){continue;}
-    if let Some(handle)=job.socket_handle{materialize_direct_tcp(handle,&job.effect,&mut sockets,&mut owners,shard,&shared);}
-    let result=active.configure(&job.effect,owners.map(),&mut sockets,&shared.config);
-    if let Some(handle)=job.socket_handle{
-     if let Some(direct)=sockets.direct_tcp(handle){direct.set_direct_enabled(!active.busy(handle));direct.fence();}
+    if let Some(result)=active.try_configure_direct(&job.effect,&shared){
+     if let Some(reply)=complete(job,result){replies.push_back(reply);}
+    }else{
+     if let Some(handle)=job.socket_handle{
+      active.remove_direct(handle);
+      materialize_direct_tcp(handle,&job.effect,&mut sockets,&mut owners,shard,&shared);
+     }
+     let result=active.configure(&job.effect,owners.map(),&mut sockets,&shared.config);
+     if let Some(handle)=job.socket_handle{
+      if let Some(direct)=sockets.direct_tcp(handle){direct.set_direct_enabled(!active.busy(handle));direct.fence();}
+     }
+     if let Some(reply)=complete(job,result){replies.push_back(reply);}
     }
-    if let Some(reply)=complete(job,result){replies.push_back(reply);}
    }else if job.effect.request().callee==TRANSFER{
     let handle=job.socket_handle.unwrap();
     materialize_direct_tcp(handle,&job.effect,&mut sockets,&mut owners,shard,&shared);

@@ -175,7 +175,7 @@ const POINTS: &[TablePoint] = &[
 ];
 
 
-const PACKET4_POINTS: [(&str, &str); 21] = [
+const PACKET4_POINTS: [(&str, &str); 24] = [
     ("std::net::tcp_read_frames", "__cel_owned_async_tcp_read_frames"),
     ("std::net::tcp_write_frames", "__cel_owned_async_tcp_write_frames"),
     ("std::net::tcp_read", "__cel_owned_async_tcp_read"),
@@ -186,6 +186,9 @@ const PACKET4_POINTS: [(&str, &str); 21] = [
     ("std::net::resolve", "__cel_owned_async_dns_resolve"),
     ("std::store::get", "__cel_owned_async_store_get"),
     ("std::store::read", "__cel_owned_async_store_read"),
+    ("std::store::put", "__cel_owned_async_store_put"),
+    ("std::store::append", "__cel_owned_async_store_append"),
+    ("std::store::remove", "__cel_owned_async_store_remove"),
     ("std::udp::send", "__cel_owned_async_udp_send"),
     ("std::udp::recv", "__cel_owned_async_udp_recv"),
     ("std::ws::send", "__cel_owned_async_ws_send"),

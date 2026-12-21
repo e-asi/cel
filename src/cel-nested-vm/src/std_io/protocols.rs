@@ -9,7 +9,6 @@ mod http_fields;
 mod port;
 mod udp;
 mod ws;
-#[cfg(target_os = "linux")]
 pub(crate) type DirectWsSession = ws::Session;
 
 type FastU64Set = HashSet<u64, std::hash::BuildHasherDefault<FastU64Hasher>>;
@@ -539,7 +538,6 @@ impl Context {
         self.tick.as_ref().map(|t| t.subscribe())
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn direct_poller(&self) -> Option<Arc<sockets::DirectPoller>> {
         self.direct_poller.clone()
     }
@@ -1061,7 +1059,6 @@ impl ProtocolHub {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
     pub(super) fn lookup_direct_udp(&self, id: u64) -> Option<Arc<sockets::DirectUdp>> {
         self.table
@@ -1075,37 +1072,46 @@ impl ProtocolHub {
             .map(|entry| Arc::clone(&entry.0))
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
     pub(super) fn lookup_direct_ws(&self, id: u64, actor_id: u64) -> Option<Arc<ws::Session>> {
-        self.table
+        let map = self
+            .table
             .shard(id)
             .entries
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .filter(|entry| {
-                entry.module == "ws"
-                    && entry
-                        .owner
-                        .as_ref()
-                        .is_some_and(|o| o.actor_id == actor_id)
-            })
-            .and_then(|entry| entry.payload.clone().downcast::<ws::WsEntry>().ok())
-            .map(|entry| Arc::clone(&entry.0))
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(&id).filter(|entry| {
+            entry.module == "ws"
+                && entry
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.actor_id == actor_id)
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            entry
+                .payload
+                .clone()
+                .downcast::<ws::WsEntry>()
+                .ok()
+                .map(|entry| Arc::clone(&entry.0))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            entry.payload.clone().downcast::<ws::Session>().ok()
+        }
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
     pub(super) fn close_protocol_handle(&self, id: u64, module: &'static str, actor_id: u64) {
         self.table.close_if_owned(id, module, actor_id);
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
     pub(super) fn wake_direct_protocol(&self, id: u64) -> bool {
         enum Target {
             Udp(Arc<sockets::DirectUdp>),
+            #[cfg(target_os = "linux")]
             Ws(Arc<ws::Session>),
         }
         let target = {
@@ -1122,6 +1128,7 @@ impl ProtocolHub {
                     .downcast::<udp::UdpEntry>()
                     .ok()
                     .map(|e| Target::Udp(Arc::clone(&e.0))),
+                #[cfg(target_os = "linux")]
                 "ws" => entry
                     .payload
                     .clone()
@@ -1133,16 +1140,17 @@ impl ProtocolHub {
         };
         match target {
             Some(Target::Udp(u)) => u.wake_direct_reader(true, false),
+            #[cfg(target_os = "linux")]
             Some(Target::Ws(s)) => s.wake_direct_reader(true, false),
             None => false,
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
     pub(super) fn expire_direct_protocol(&self, id: u64, now: Instant) {
         enum Target {
             Udp(Arc<sockets::DirectUdp>),
+            #[cfg(target_os = "linux")]
             Ws(Arc<ws::Session>),
         }
         let target = {
@@ -1159,6 +1167,7 @@ impl ProtocolHub {
                     .downcast::<udp::UdpEntry>()
                     .ok()
                     .map(|e| Target::Udp(Arc::clone(&e.0))),
+                #[cfg(target_os = "linux")]
                 "ws" => entry
                     .payload
                     .clone()
@@ -1170,6 +1179,7 @@ impl ProtocolHub {
         };
         match target {
             Some(Target::Udp(u)) => u.expire_direct_io(now),
+            #[cfg(target_os = "linux")]
             Some(Target::Ws(s)) => s.expire_direct_io(now),
             None => {}
         }
@@ -1280,6 +1290,23 @@ impl ProtocolHub {
         let Some(Ok(pool)) = self.inline_tokio.get() else { return; };
         let idx = shard_idx % pool.shards.len();
         if !pool.shards[idx].in_block_on.load(Ordering::Acquire) {
+            if let Some(sched) = self.scheduler.get() {
+                sched.wake_idle_worker(idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_pump_tokio_shard(&self, shard_idx: usize) {
+        let Some(Ok(pool)) = self.inline_tokio.get() else { return; };
+        let idx = shard_idx % pool.shards.len();
+        let shard = &pool.shards[idx];
+        let woke = if !shard.in_block_on.load(Ordering::Acquire) {
+            Self::poll_one_shard_nonblocking(shard).unwrap_or(false)
+        } else {
+            false
+        };
+        if !woke && !shard.in_block_on.load(Ordering::Acquire) {
             if let Some(sched) = self.scheduler.get() {
                 sched.wake_idle_worker(idx);
             }
@@ -1668,13 +1695,13 @@ impl ProtocolHub {
                 [Value::U64(id)] => cx.close(*id).map(Value::Bool),
                 _ => Err("close requires a handle".into()),
             })
-        } else if cfg!(target_os = "linux") && module == "udp" {
+        } else if module == "udp" {
             udp::try_run_sync(&mut cx, op, args)
         } else if module == "http2" && matches!(op, "accept_request" | "read_request" | "respond") {
             let out = http2::try_run_sync(&mut cx, op, args);
             if out.is_some() && op == "respond" {
                 if let Ok((_, shard_idx)) = self.protocol_runtime(shard_key) {
-                    self.notify_tokio_shard(shard_idx);
+                    self.try_pump_tokio_shard(shard_idx);
                 }
             }
             out
@@ -1690,16 +1717,18 @@ impl ProtocolHub {
                 return ProtocolInlineOutcome::Fallback;
             };
             cx.set_proto_shard(shard_idx);
-            let _guard = runtime.enter();
-            let out = match module {
-                "udp" => udp::try_run_sync(&mut cx, op, args),
-                "http2" => http2::try_run_sync(&mut cx, op, args),
-                "http3" => http3::try_run_sync(&mut cx, op, args),
-                "ws" => ws::try_run_sync(&mut cx, op, args),
-                _ => None,
+            let out = {
+                let _guard = runtime.enter();
+                match module {
+                    "udp" => udp::try_run_sync(&mut cx, op, args),
+                    "http2" => http2::try_run_sync(&mut cx, op, args),
+                    "http3" => http3::try_run_sync(&mut cx, op, args),
+                    "ws" => ws::try_run_sync(&mut cx, op, args),
+                    _ => None,
+                }
             };
             if out.is_some() && matches!(op, "respond") {
-                self.notify_tokio_shard(shard_idx);
+                self.try_pump_tokio_shard(shard_idx);
             }
             out
         };
@@ -1759,7 +1788,11 @@ impl ProtocolHub {
         };
         match parked {
             Ok(ParkOutcome::Parked) => {
-                self.notify_tokio_shard(shard_idx);
+                if op == "request" {
+                    self.try_pump_tokio_shard(shard_idx);
+                } else {
+                    self.notify_tokio_shard(shard_idx);
+                }
                 ProtocolInlineOutcome::Parked(slot)
             }
             Ok(ParkOutcome::Immediate(res)) => {

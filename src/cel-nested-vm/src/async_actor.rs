@@ -1026,14 +1026,27 @@ impl Actor{
  pub(crate) fn try_inline_scalar_wire_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
   ->Option<Invocation>{
   let out_shape=self.plan.signature(handler)?.output.clone()?;
+  #[cfg(feature="actor-profile")]
+  let mut timing=crate::perf::request::enqueued().map(|mut t|{
+   t.dequeued=Some(t.enqueued);
+   t.dequeued_on_caller=true;
+   t
+  });
+  #[cfg(feature="actor-profile")]
+  let (val,stats)=crate::perf::request::poll(timing.as_deref_mut(),||self.try_inline_scalar_reply(handler,args,opts))?;
+  #[cfg(not(feature="actor-profile"))]
   let (val,stats)=self.try_inline_scalar_reply(handler,args,opts)?;
+  #[cfg(feature="actor-profile")]
+  if let Some(t)=&mut timing{t.handler_done=Some(std::time::Instant::now());}
   let wire=encode_typed_with_digest(&out_shape,self.plan.output_wire_digest(handler),&val).ok()?;
   self.record_unreported_stats();
+  #[cfg(feature="actor-profile")]
+  if let Some(t)=&mut timing{t.reply_ready=Some(std::time::Instant::now());}
   let report=CallReport{
    stats,
    output:Vec::new(),
    #[cfg(feature="actor-profile")]
-   timing:None,
+   timing,
   };
   Some(Invocation::completed(wire,report))
  }
@@ -1050,22 +1063,50 @@ impl Actor{
   let eligible=self.plan.sync_local_handlers.contains(&handler)
    ||(send_host.is_some()&&self.is_inline_host_eligible(handler));
   if !eligible||!self.can_fast_direct(){return Ok(None);}
-  match self.try_run_local_sync_with_host(handler,args,opts,budget,send_host)?{
+  #[cfg(feature="actor-profile")]
+  let mut timing=crate::perf::request::enqueued().map(|mut t|{
+   t.dequeued=Some(t.enqueued);
+   t.dequeued_on_caller=true;
+   t
+  });
+  #[cfg(feature="actor-profile")]
+  let outcome=crate::perf::request::poll(timing.as_deref_mut(),||self.try_run_local_sync_with_host(handler,args,opts,budget,send_host))?;
+  #[cfg(not(feature="actor-profile"))]
+  let outcome=self.try_run_local_sync_with_host(handler,args,opts,budget,send_host)?;
+  match outcome{
    SyncLocalOutcome::Completed(Ok(reply_opt))=>{
+    #[cfg(feature="actor-profile")]
+    if let Some(t)=&mut timing{t.handler_done=Some(std::time::Instant::now());}
     let out_shape=self.plan.signature(handler).and_then(|s|s.output.as_ref());
     let wire=match (out_shape,reply_opt){
      (Some(shape),Some(val))=>match encode_typed_with_digest(shape,self.plan.output_wire_digest(handler),&val){
       Ok(w)=>w,
-      Err(e)=>return Ok(Some((Invocation::failed(invalid(e.0),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None}),true,false))),
+      Err(e)=>{
+       #[cfg(feature="actor-profile")]
+       if let Some(t)=&mut timing{t.reply_ready=Some(std::time::Instant::now());}
+       return Ok(Some((Invocation::failed(invalid(e.0),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing}),true,false)));
+      }
      },
      (None,None)=>WireValue::Record(Default::default()),
-     _=>return Ok(Some((Invocation::failed(invalid("async Actor reply mismatch"),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None}),true,false))),
+     _=>{
+      #[cfg(feature="actor-profile")]
+      if let Some(t)=&mut timing{t.reply_ready=Some(std::time::Instant::now());}
+      return Ok(Some((Invocation::failed(invalid("async Actor reply mismatch"),CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing}),true,false)));
+     }
     };
-    let report=CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None};
+    #[cfg(feature="actor-profile")]
+    if let Some(t)=&mut timing{t.reply_ready=Some(std::time::Instant::now());}
+    let report=CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing};
     Ok(Some((Invocation::completed(wire,report),false,false)))
    }
    SyncLocalOutcome::Completed(Err(fault))=>{
-    let report=CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing:None};
+    #[cfg(feature="actor-profile")]
+    if let Some(t)=&mut timing{
+     let now=std::time::Instant::now();
+     t.handler_done=Some(now);
+     t.reply_ready=Some(now);
+    }
+    let report=CallReport{stats:self.last_stats,output:Vec::new(),#[cfg(feature="actor-profile")] timing};
     Ok(Some((Invocation::failed(fault,report),true,false)))
    }
    SyncLocalOutcome::Yielded{handler_id,frame,revision,reservation}=>{
@@ -1074,7 +1115,7 @@ impl Actor{
     self.current=Some(Box::new(Active{
      call:VmActorCall::new(handler_id,Vec::new(),sender),
      frame,revision,original:None,failure:None,report:Some(Arc::clone(&report)),turn:None,log_offset:0,_reservation:reservation,
-     #[cfg(feature="actor-profile")] timing:None,
+     #[cfg(feature="actor-profile")] timing,
     }));
     self.flush_hot_state();
     Ok(Some((Invocation{receiver,report:InvocationReport::Shared(report)},false,true)))

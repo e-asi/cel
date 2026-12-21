@@ -230,6 +230,84 @@ impl EntryTree {
     }
 
     #[inline]
+    fn set_cow(&mut self, index: usize, entry: Entry) -> Option<Entry> {
+        if index >= self.len {
+            return None;
+        }
+        let mut node: &mut EntryNode = &mut self.root;
+        let mut shift = self.shift;
+        loop {
+            match node {
+                EntryNode::Leaf(leaf) => {
+                    let slot_idx = index & RADIX_MASK;
+                    if let Some(leaf_mut) = Arc::get_mut(leaf) {
+                        return leaf_mut.items[slot_idx].replace(entry);
+                    }
+                    let old_leaf = leaf.as_ref();
+                    let len = old_leaf.len as usize;
+                    let mut items = std::array::from_fn(|_| None);
+                    for i in 0..len {
+                        if i != slot_idx {
+                            items[i] = old_leaf.items[i].clone();
+                        }
+                    }
+                    let old = old_leaf.items[slot_idx].clone();
+                    items[slot_idx] = Some(entry);
+                    *leaf = Arc::new(LeafNode { len: old_leaf.len, items });
+                    return old;
+                }
+                EntryNode::Branch(branch) => {
+                    let sub = (index >> shift) & RADIX_MASK;
+                    let branch_mut = Arc::make_mut(branch);
+                    node = branch_mut.children[sub].as_mut()?;
+                    shift -= RADIX_BITS;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn set_cow_discard(&mut self, index: usize, entry: Entry) {
+        if index >= self.len {
+            return;
+        }
+        let mut node: &mut EntryNode = &mut self.root;
+        let mut shift = self.shift;
+        loop {
+            match node {
+                EntryNode::Leaf(leaf) => {
+                    let slot_idx = index & RADIX_MASK;
+                    if let Some(leaf_mut) = Arc::get_mut(leaf) {
+                        leaf_mut.items[slot_idx] = Some(entry);
+                        return;
+                    }
+                    let old_leaf = leaf.as_ref();
+                    let len = old_leaf.len as usize;
+                    let mut items = std::array::from_fn(|_| None);
+                    for i in 0..len {
+                        if i != slot_idx {
+                            items[i] = old_leaf.items[i].clone();
+                        }
+                    }
+                    items[slot_idx] = Some(entry);
+                    *leaf = Arc::new(LeafNode { len: old_leaf.len, items });
+                    return;
+                }
+                EntryNode::Branch(branch) => {
+                    let sub = (index >> shift) & RADIX_MASK;
+                    let branch_mut = Arc::make_mut(branch);
+                    if let Some(child) = branch_mut.children[sub].as_mut() {
+                        node = child;
+                        shift -= RADIX_BITS;
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn get_mut(&mut self, index: usize) -> Option<&mut Option<Entry>> {
         if index >= self.len {
             return None;
@@ -1712,12 +1790,17 @@ impl OrderedMap {
                     return;
                 }
                 let (position, _, _) = arc.probe(&key);
+                if let Some(pos) = position {
+                    // Existing-key overwrite on a shared map: the key set and order
+                    // are unchanged, so zero-copy share `Arc<Index>` and path-copy only
+                    // O(log_8 N) nodes in `EntryTree` without entering `Delta`/`Overlay`.
+                    let mut inner = (**arc).clone();
+                    inner.entries.set_cow_discard(pos, (key, value));
+                    *arc = Arc::new(inner);
+                    return;
+                }
                 let base = Arc::clone(arc);
-                let head = if let Some(pos) = position {
-                    DeltaNode::root(pos as u32, (key, value))
-                } else {
-                    DeltaNode::root_insert(base.entries.len() as u32, (key, value))
-                };
+                let head = DeltaNode::root_insert(base.entries.len() as u32, (key, value));
                 self.repr = Some(MapRepr::Delta {
                     base,
                     head: Arc::new(head),
@@ -1857,15 +1940,13 @@ impl OrderedMap {
                     return inner.put_probed_returning_old(key, value, position, slot);
                 }
                 let (position, _, _) = arc.probe(&key);
-                let base = Arc::clone(arc);
                 if let Some(pos) = position {
-                    let old = base.entry_at(pos).unwrap().1.clone();
-                    self.repr = Some(MapRepr::Delta {
-                        base,
-                        head: Arc::new(DeltaNode::root(pos as u32, (key, value))),
-                    });
-                    return Some(old);
+                    let mut inner = (**arc).clone();
+                    let old = inner.entries.set_cow(pos, (key, value)).map(|(_, v)| v);
+                    *arc = Arc::new(inner);
+                    return old;
                 }
+                let base = Arc::clone(arc);
                 let head = DeltaNode::root_insert(base.entries.len() as u32, (key, value));
                 self.repr = Some(MapRepr::Delta {
                     base,

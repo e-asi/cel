@@ -3,7 +3,6 @@
 //! redb when reopening a database after an unclean process exit.
 use super::*;
 use arc_swap::ArcSwapOption;
-use cap_std::fs::Dir;
 use celc_mir::sum_layout::SharedBytes;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 use std::sync::RwLock;
@@ -16,12 +15,27 @@ struct CachedReadTxn {
     gen: u64,
     txn: ReadTransaction,
 }
+enum PendingWriteOp {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Remove { key: Vec<u8> },
+    Append { value: Vec<u8> },
+}
+enum PendingWriteReply {
+    Bool(bool),
+    Seq(u64),
+}
+struct PendingWrite {
+    op: PendingWriteOp,
+    result: Arc<Mutex<Option<Result<PendingWriteReply, String>>>>,
+}
 struct Store {
     db: Database,
     log: bool,
     write_gen: AtomicU64,
     next_log_seq: AtomicU64,
     cached_read: ArcSwapOption<CachedReadTxn>,
+    commit_lock: Mutex<()>,
+    write_queue: Mutex<Vec<PendingWrite>>,
 }
 impl Store {
     #[inline]
@@ -42,9 +56,157 @@ impl Store {
         Ok(fresh)
     }
     #[inline]
-    fn invalidate_read_cache(&self) {
+    fn release_read_cache_if_present(&self) {
+        if self.cached_read.load().is_some() {
+            self.cached_read.store(None);
+        }
+    }
+    #[inline]
+    fn bump_write_gen(&self) {
         self.write_gen.fetch_add(1, Ordering::AcqRel);
-        self.cached_read.store(None);
+        self.release_read_cache_if_present();
+    }
+    fn commit_batch_locked(
+        &self,
+        direct: Option<(&[u8], Option<&[u8]>, bool)>, // (key_or_val, opt_val_for_put, is_append)
+        batch: Vec<PendingWrite>,
+    ) -> Result<Option<PendingWriteReply>, String> {
+        // Release any cached read transaction before committing so redb can
+        // immediately reclaim freed pages without MVCC pinning.
+        self.release_read_cache_if_present();
+        let txn = match self.db.begin_write() {
+            Ok(t) => t,
+            Err(e) => {
+                let err = e.to_string();
+                for item in batch {
+                    *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err.clone()));
+                }
+                return Err(err);
+            }
+        };
+        let mut direct_reply: Option<PendingWriteReply> = None;
+        let mut batch_replies: Vec<PendingWriteReply> = Vec::with_capacity(batch.len());
+        let mut next_seq_update: Option<u64> = None;
+        let exec_res: Result<(), String> = (|| {
+            if self.log {
+                let mut table = txn.open_table(LOG).map_err(|e| e.to_string())?;
+                let mut seq = self.next_log_seq.load(Ordering::Acquire);
+                if let Some((val, _, true)) = direct {
+                    let next = seq.checked_add(1).ok_or_else(|| "log index exhausted".to_string())?;
+                    table.insert(seq, val).map_err(|e| e.to_string())?;
+                    direct_reply = Some(PendingWriteReply::Seq(seq));
+                    seq = next;
+                }
+                for item in &batch {
+                    let PendingWriteOp::Append { value } = &item.op else {
+                        return Err("operation does not match store type".to_string());
+                    };
+                    let next = seq.checked_add(1).ok_or_else(|| "log index exhausted".to_string())?;
+                    table.insert(seq, value.as_slice()).map_err(|e| e.to_string())?;
+                    batch_replies.push(PendingWriteReply::Seq(seq));
+                    seq = next;
+                }
+                next_seq_update = Some(seq);
+            } else {
+                let mut table = txn.open_table(ROWS).map_err(|e| e.to_string())?;
+                if let Some((key, opt_val, false)) = direct {
+                    if let Some(val) = opt_val {
+                        table.insert(key, val).map_err(|e| e.to_string())?;
+                        direct_reply = Some(PendingWriteReply::Bool(true));
+                    } else {
+                        let existed = table.remove(key).map_err(|e| e.to_string())?.is_some();
+                        direct_reply = Some(PendingWriteReply::Bool(existed));
+                    }
+                }
+                for item in &batch {
+                    match &item.op {
+                        PendingWriteOp::Put { key, value } => {
+                            table
+                                .insert(key.as_slice(), value.as_slice())
+                                .map_err(|e| e.to_string())?;
+                            batch_replies.push(PendingWriteReply::Bool(true));
+                        }
+                        PendingWriteOp::Remove { key } => {
+                            let existed = table
+                                .remove(key.as_slice())
+                                .map_err(|e| e.to_string())?
+                                .is_some();
+                            batch_replies.push(PendingWriteReply::Bool(existed));
+                        }
+                        PendingWriteOp::Append { .. } => {
+                            return Err("operation does not match store type".to_string());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = exec_res {
+            for item in batch {
+                *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err.clone()));
+            }
+            return Err(err);
+        }
+        if let Err(e) = txn.commit() {
+            let err = e.to_string();
+            for item in batch {
+                *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err.clone()));
+            }
+            return Err(err);
+        }
+        if let Some(next) = next_seq_update {
+            self.next_log_seq.store(next, Ordering::Release);
+        }
+        self.bump_write_gen();
+        for (item, rep) in batch.into_iter().zip(batch_replies) {
+            *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(rep));
+        }
+        Ok(direct_reply)
+    }
+    fn execute_write_group_commit(
+        &self,
+        direct: (&[u8], Option<&[u8]>, bool),
+        make_pending: impl FnOnce() -> PendingWriteOp,
+    ) -> Result<PendingWriteReply, String> {
+        // Fast path: uncontended single writer avoids all queue/Arc allocations.
+        if let Ok(_guard) = self.commit_lock.try_lock() {
+            let queued = {
+                let mut q = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *q)
+                }
+            };
+            return self
+                .commit_batch_locked(Some(direct), queued)
+                .map(|r| r.expect("direct write reply"));
+        }
+        // Contended path: enqueue into write_queue, then acquire commit_lock as
+        // either a follower (already committed by the previous leader) or the next leader.
+        let slot = Arc::new(Mutex::new(None));
+        {
+            let mut q = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(PendingWrite {
+                op: make_pending(),
+                result: Arc::clone(&slot),
+            });
+        }
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(done) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return done;
+        }
+        let batch = {
+            let mut q = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        let _ = self.commit_batch_locked(None, batch);
+        let res = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| Err("group commit batch missing result".to_string()));
+        res
     }
 }
 
@@ -68,7 +230,7 @@ impl Stores {
         let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let root = &shared.config.root;
         let path = filesystem::relative(root, name, true)?;
-        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let dir = filesystem::root_dir(shared)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         if dir.metadata(path).is_ok_and(|m| !m.is_file()) {
@@ -126,6 +288,8 @@ impl Stores {
                 write_gen: AtomicU64::new(0),
                 next_log_seq: AtomicU64::new(initial_log_seq),
                 cached_read: ArcSwapOption::empty(),
+                commit_lock: Mutex::new(()),
+                write_queue: Mutex::new(Vec::new()),
             }),
         );
         Ok(Value::U64(id))
@@ -212,6 +376,66 @@ impl Stores {
             None => Ok(None),
         }
     }
+    pub(super) fn try_put_inline_raw(
+        &self,
+        id: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<bool, String> {
+        let store = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "closed store handle".to_string())?;
+        if store.log {
+            return Err("operation does not match store type".into());
+        }
+        match store.execute_write_group_commit((key, Some(value), false), || PendingWriteOp::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        })? {
+            PendingWriteReply::Bool(ok) => Ok(ok),
+            PendingWriteReply::Seq(_) => Err("store reply type mismatch".into()),
+        }
+    }
+    pub(super) fn try_remove_inline_raw(&self, id: u64, key: &[u8]) -> Result<bool, String> {
+        let store = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "closed store handle".to_string())?;
+        if store.log {
+            return Err("operation does not match store type".into());
+        }
+        match store.execute_write_group_commit((key, None, false), || PendingWriteOp::Remove {
+            key: key.to_vec(),
+        })? {
+            PendingWriteReply::Bool(ok) => Ok(ok),
+            PendingWriteReply::Seq(_) => Err("store reply type mismatch".into()),
+        }
+    }
+    pub(super) fn try_append_inline_raw(&self, id: u64, value: &[u8]) -> Result<u64, String> {
+        let store = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "closed store handle".to_string())?;
+        if !store.log {
+            return Err("operation does not match store type".into());
+        }
+        match store.execute_write_group_commit((value, None, true), || PendingWriteOp::Append {
+            value: value.to_vec(),
+        })? {
+            PendingWriteReply::Seq(seq) => Ok(seq),
+            PendingWriteReply::Bool(_) => Err("store reply type mismatch".into()),
+        }
+    }
     pub(super) fn execute(&self, shared: &Shared, op: &str, args: &[Value]) -> io::Result<Value> {
         self.run(shared, op, args)
             .map_err(|e| io::Error::other(e.to_string()))
@@ -264,38 +488,50 @@ impl Stores {
                 let cached = store.get_read_txn()?;
                 reply(cached.txn.open_table(LOG)?.get(*index)?)
             }
-            _ => {
-                // Release any cached read transaction before committing so redb can
-                // immediately reclaim freed pages without MVCC pinning.
-                store.invalidate_read_cache();
-                let txn = store.db.begin_write()?;
-                let mut appended_next: Option<u64> = None;
-                let result = match (store.log, op, rest) {
-                    (false, STORE_PUT, [Value::Bytes(key), Value::Bytes(value)]) => {
-                        txn.open_table(ROWS)?.insert(key.as_ref(), value.as_ref())?;
-                        Value::Bool(true)
-                    }
-                    (false, STORE_REMOVE, [Value::Bytes(key)]) => {
-                        Value::Bool(txn.open_table(ROWS)?.remove(key.as_ref())?.is_some())
-                    }
-                    (true, STORE_APPEND, [Value::Bytes(value)]) => {
-                        let mut table = txn.open_table(LOG)?;
-                        let index = store.next_log_seq.load(Ordering::Acquire);
-                        let next = index.checked_add(1).ok_or("log index exhausted")?;
-                        table.insert(index, value.as_ref())?;
-                        appended_next = Some(next);
-                        Value::U64(index)
-                    }
-                    (_, STORE_SYNC, []) => Value::Bool(true),
-                    _ => return Err("operation does not match store type".into()),
-                };
-                txn.commit()?;
-                if let Some(next) = appended_next {
-                    store.next_log_seq.store(next, Ordering::Release);
+            (false, STORE_PUT, [Value::Bytes(key), Value::Bytes(value)]) => {
+                match store.execute_write_group_commit(
+                    (key.as_ref(), Some(value.as_ref()), false),
+                    || PendingWriteOp::Put {
+                        key: key.as_ref().to_vec(),
+                        value: value.as_ref().to_vec(),
+                    },
+                ) {
+                    Ok(PendingWriteReply::Bool(ok)) => Ok(Value::Bool(ok)),
+                    Ok(_) => Err("store reply type mismatch".into()),
+                    Err(e) => Err(e.into()),
                 }
-                store.invalidate_read_cache();
-                Ok(result)
             }
+            (false, STORE_REMOVE, [Value::Bytes(key)]) => {
+                match store.execute_write_group_commit((key.as_ref(), None, false), || {
+                    PendingWriteOp::Remove {
+                        key: key.as_ref().to_vec(),
+                    }
+                }) {
+                    Ok(PendingWriteReply::Bool(existed)) => Ok(Value::Bool(existed)),
+                    Ok(_) => Err("store reply type mismatch".into()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            (true, STORE_APPEND, [Value::Bytes(value)]) => {
+                match store.execute_write_group_commit((value.as_ref(), None, true), || {
+                    PendingWriteOp::Append {
+                        value: value.as_ref().to_vec(),
+                    }
+                }) {
+                    Ok(PendingWriteReply::Seq(seq)) => Ok(Value::U64(seq)),
+                    Ok(_) => Err("store reply type mismatch".into()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            (_, STORE_SYNC, []) => {
+                let _guard = store.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                store.release_read_cache_if_present();
+                let txn = store.db.begin_write()?;
+                txn.commit()?;
+                store.bump_write_gen();
+                Ok(Value::Bool(true))
+            }
+            _ => Err("operation does not match store type".into()),
         }
     }
 }

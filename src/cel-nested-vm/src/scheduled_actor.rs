@@ -467,7 +467,7 @@ impl Owner{
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),direct_read_token:std::sync::atomic::AtomicU64::new(0),direct_read_ready:std::sync::atomic::AtomicU8::new(DIRECT_READ_WAIT),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),has_pg:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
-   state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,cached_direct_tcp:None,owned_direct_sockets:None,op_cache:None,scheduled:false,wait:None,direct_receive:None,direct_tcp_read:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
+   state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,cached_direct_tcp:None,owned_direct_sockets:None,op_cache:None,staged_batch:None,scheduled:false,wait:None,direct_receive:None,direct_tcp_read:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
   let actor=self.build_actor(plan,image,capacity,fail_stop,isolated)?;
@@ -970,7 +970,6 @@ struct DirectTcpAcceptWait{
  listener:Arc<cel_net::sockets::DirectListener>,
  observes_shutdown:bool,
 }
-#[cfg(target_os="linux")]
 struct DirectUdpRecvWait{
  udp:Arc<cel_net::sockets::DirectUdp>,
  limit:usize,
@@ -988,7 +987,6 @@ fn ws_recv_result_shape()->&'static ValueShape{
   Box::new(ValueShape::HeapText),
  ))
 }
-#[cfg(target_os="linux")]
 fn ws_send_result_shape()->&'static ValueShape{
  static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
  SHAPE.get_or_init(||ValueShape::Result(
@@ -996,7 +994,6 @@ fn ws_send_result_shape()->&'static ValueShape{
   Box::new(ValueShape::HeapText),
  ))
 }
-#[cfg(target_os="linux")]
 fn udp_recv_result_shape()->&'static ValueShape{
  static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
  SHAPE.get_or_init(||ValueShape::Result(
@@ -1004,7 +1001,6 @@ fn udp_recv_result_shape()->&'static ValueShape{
   Box::new(ValueShape::HeapText),
  ))
 }
-#[cfg(target_os="linux")]
 fn udp_send_result_shape()->&'static ValueShape{
  static SHAPE:std::sync::OnceLock<ValueShape>=std::sync::OnceLock::new();
  SHAPE.get_or_init(||ValueShape::Result(
@@ -1019,7 +1015,6 @@ enum DirectTcpReadKind{
  Connect(Arc<cel_net::sockets::DirectTcp>),
  Accept(Box<DirectTcpAcceptWait>),
  Protocol(Arc<crate::std_io::DirectProtoSlot>),
- #[cfg(target_os="linux")]
  UdpRecv(Box<DirectUdpRecvWait>),
  #[cfg(target_os="linux")]
  WsRecv(Box<DirectWsRecvWait>),
@@ -1031,7 +1026,7 @@ struct DirectTcpReadWait{
  kind:DirectTcpReadKind,
 }
 #[allow(clippy::box_collection)]
-struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,owned_direct_sockets:Option<Box<Vec<u64>>>,op_cache:Option<Box<InlineOpCache>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<DirectTcpReadWait>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,owned_direct_sockets:Option<Box<Vec<u64>>>,op_cache:Option<Box<InlineOpCache>>,staged_batch:Option<Box<StagedDirectBatch>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<DirectTcpReadWait>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 fn adaptive_shards() -> usize {
  let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
  if cores <= 1 { 1 } else { cores.saturating_mul(2).next_power_of_two().clamp(2, 256) }
@@ -1042,6 +1037,135 @@ impl<T> std::ops::Deref for CachePadded<T>{
  type Target=T;
  #[inline]
  fn deref(&self)->&T{&self.0}
+}
+
+const COMP_EMPTY:u8=0;
+const COMP_WAITING:u8=1;
+const COMP_READY:u8=2;
+struct CompletionSlot{
+ state:std::sync::atomic::AtomicU8,
+ waiter:Mutex<Option<std::thread::Thread>>,
+ result:std::cell::UnsafeCell<Option<Result<Option<Value>,Fault>>>,
+}
+unsafe impl Send for CompletionSlot{}
+unsafe impl Sync for CompletionSlot{}
+thread_local!{
+ static COMPLETION_SLOT_POOL:std::cell::RefCell<Option<Arc<CompletionSlot>>>=const{std::cell::RefCell::new(None)};
+}
+impl CompletionSlot{
+ #[inline]
+ fn acquire()->Arc<Self>{
+  COMPLETION_SLOT_POOL.with(|cell|{
+   if let Some(slot)=cell.borrow_mut().take(){
+    if Arc::strong_count(&slot)==1{
+     slot.state.store(COMP_EMPTY,Ordering::Relaxed);
+     *lock(&slot.waiter)=None;
+     unsafe{*slot.result.get()=None;}
+     return slot;
+    }
+   }
+   Arc::new(Self{
+    state:std::sync::atomic::AtomicU8::new(COMP_EMPTY),
+    waiter:Mutex::new(None),
+    result:std::cell::UnsafeCell::new(None),
+   })
+  })
+ }
+ #[inline]
+ fn release(slot:Arc<Self>){
+  if Arc::strong_count(&slot)==1{
+   let _=COMPLETION_SLOT_POOL.try_with(|cell|{
+    let mut guard=cell.borrow_mut();
+    if guard.is_none(){*guard=Some(slot);}
+   });
+  }
+ }
+ #[inline]
+ fn complete(&self,res:Result<Option<Value>,Fault>){
+  unsafe{*self.result.get()=Some(res);}
+  let prev=self.state.swap(COMP_READY,Ordering::AcqRel);
+  if prev==COMP_WAITING{
+   if let Some(t)=lock(&self.waiter).take(){
+    t.unpark();
+   }
+  }
+ }
+ fn wait_timeout(&self,timeout:Duration)->Option<Result<Option<Value>,Fault>>{
+  for _ in 0..16{
+   if self.state.load(Ordering::Acquire)==COMP_READY{
+    return unsafe{(*self.result.get()).take()};
+   }
+   std::hint::spin_loop();
+  }
+  let deadline=Instant::now()+timeout;
+  {
+   let mut w=lock(&self.waiter);
+   *w=Some(std::thread::current());
+  }
+  if self.state.compare_exchange(COMP_EMPTY,COMP_WAITING,Ordering::AcqRel,Ordering::Acquire).is_err(){
+   return unsafe{(*self.result.get()).take()};
+  }
+  loop{
+   if self.state.load(Ordering::Acquire)==COMP_READY{
+    return unsafe{(*self.result.get()).take()};
+   }
+   let now=Instant::now();
+   if now>=deadline{
+    *lock(&self.waiter)=None;
+    if self.state.load(Ordering::Acquire)==COMP_READY{
+     return unsafe{(*self.result.get()).take()};
+    }
+    return None;
+   }
+   std::thread::park_timeout(deadline-now);
+  }
+ }
+}
+
+thread_local!{
+ static UDP_LAST_SEND_IP:std::cell::RefCell<([u8;48],u8,std::net::IpAddr)>=const{
+  std::cell::RefCell::new(([0u8;48],0,std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)))
+ };
+ static UDP_LAST_RECV_IP:std::cell::RefCell<Option<(std::net::IpAddr,String)>>=const{
+  std::cell::RefCell::new(None)
+ };
+}
+#[inline]
+fn parse_udp_ip_cached(ip:&str)->Result<std::net::IpAddr,std::net::AddrParseError>{
+ let bytes=ip.as_bytes();
+ if bytes.len()<=48{
+  if let Ok(Some(addr))=UDP_LAST_SEND_IP.try_with(|cell|{
+   let guard=cell.borrow();
+   let len=guard.1 as usize;
+   (len==bytes.len()&&&guard.0[..len]==bytes).then_some(guard.2)
+  }){
+   return Ok(addr);
+  }
+ }
+ let parsed=ip.parse::<std::net::IpAddr>()?;
+ if bytes.len()<=48{
+  let _=UDP_LAST_SEND_IP.try_with(|cell|{
+   let mut guard=cell.borrow_mut();
+   guard.0[..bytes.len()].copy_from_slice(bytes);
+   guard.1=bytes.len() as u8;
+   guard.2=parsed;
+  });
+ }
+ Ok(parsed)
+}
+#[inline]
+fn format_udp_ip_cached(ip:std::net::IpAddr)->String{
+ if let Ok(Some(s))=UDP_LAST_RECV_IP.try_with(|cell|{
+  let guard=cell.borrow();
+  guard.as_ref().and_then(|(cached,text)|(*cached==ip).then(||text.clone()))
+ }){
+  return s;
+ }
+ let text=ip.to_string();
+ let _=UDP_LAST_RECV_IP.try_with(|cell|{
+  *cell.borrow_mut()=Some((ip,text.clone()));
+ });
+ text
 }
 pub struct ScheduledActor{
  id:u64,owner:Weak<Owner>,this:Weak<Self>,env:Arc<ActorEnv>,
@@ -1268,7 +1392,11 @@ impl ScheduledActor{
  pub fn statistics(&self)->crate::eval::Stats{lock(&self.state).core.statistics()}
  pub fn try_call(&self,handler:u32,arguments:Vec<Value>)->Result<Call,Rejected>{
   let defaults=self.env.defaults.as_ref();
-  if defaults.shared.is_none()&&defaults.deadline.is_none()&&defaults.cancel.is_none(){
+  #[cfg(feature="actor-profile")]
+  let profile_req=crate::perf::request::is_enabled();
+  #[cfg(not(feature="actor-profile"))]
+  let profile_req=false;
+  if !profile_req&&defaults.shared.is_none()&&defaults.deadline.is_none()&&defaults.cancel.is_none(){
    if self.mailbox_quota.is_none(){
     let _gate=match self.env.gate.admit(false){Ok(gate)=>gate,Err(fault)=>return Err(Rejected{fault,arguments})};
     return self.admit_ordered_host(handler,arguments,defaults);
@@ -1290,7 +1418,7 @@ impl ScheduledActor{
           return Ok(Call{invocation,cancel:None,actor:Weak::new(),isolated:self.isolated,scope:None,control:false});
          }
          if state.core.is_sync_local_handler(handler){
-          match state.core.try_inline_local_sync_wire_reply(handler,&arguments,defaults,4096,None){
+          match state.core.try_inline_local_sync_wire_reply(handler,&arguments,defaults,1024,None){
            Ok(Some((invocation,failed,yielded)))=>{
             self.env.trace.record(self.id,"admit",Some(handler));
             if failed{self.close_failed_turn(&mut state);}
@@ -1361,6 +1489,58 @@ impl ScheduledActor{
   self.env.trace.record(self.id,"complete",Some(handler));
   Some(completed)
  }
+ /// Synchronous typed in-process host call backed by a TLS-pooled one-shot
+ /// `CompletionSlot` (zero `mpsc::channel`, zero `Mutex<CallReport>`, zero
+ /// `WireValue` encode/decode). Executes inline when the target Actor is idle
+ /// and parks on the pooled slot via `thread::park_timeout` when busy.
+ pub fn call_typed_sync(&self,handler:u32,arguments:Vec<Value>,timeout:Duration)->Result<Option<Value>,Fault>{
+  let _gate=self.env.gate.admit(false)?;
+  let defaults=self.env.defaults.as_ref();
+  // Fast inline path for idle, unscheduled actors (zero slot / zero wakeup).
+  if defaults.shared.is_none()&&defaults.deadline.is_none()&&defaults.cancel.is_none(){
+   if let Ok(mut state)=self.state.try_lock(){
+    if !state.closed&&!state.stopping&&state.ready&&!state.scheduled
+     &&state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()
+     &&!self.scheduled_atomic.load(Ordering::Acquire)
+     &&!self.env.process.requested()
+     &&!self.env.gate.pauses_shell_type(self.actor_type)
+     &&!self.env.gate.pause_release_mailbox.load(Ordering::Acquire)
+     &&unsafe{self.direct_inbox.is_empty_consumer()}
+    {
+     if let Some((reply,_))=state.core.try_inline_scalar_reply(handler,&arguments,defaults){
+      self.env.trace.record(self.id,"admit",Some(handler));
+      self.env.trace.record(self.id,"complete",Some(handler));
+      return Ok(Some(reply));
+     }
+    }
+   }
+  }
+  let slot=CompletionSlot::acquire();
+  let slot_cb=Arc::clone(&slot);
+  let mut options=defaults.clone();
+  let cancel=Arc::new(AtomicBool::new(false));
+  options.cancel=Some(Arc::clone(&cancel));
+  {
+   let mut state=self.lock_and_fold_directs();
+   if state.closed||state.stopping{return Err(Fault::Cancelled);}
+   if !state.ready{return Err(invalid("Actor initialization has not completed"));}
+   state.core.try_call_callback(handler,arguments,options,Box::new(move|res|{
+    slot_cb.complete(res);
+   })).map_err(|r|r.fault)?;
+   self.env.trace.record(self.id,"admit",Some(handler));
+   self.schedule(&mut state);
+  }
+  match slot.wait_timeout(timeout){
+   Some(res)=>{
+    CompletionSlot::release(slot);
+    res
+   }
+   None=>{
+    cancel.store(true,Ordering::Release);
+    Err(Fault::DeadlineExceeded)
+   }
+  }
+ }
  pub(crate) fn try_startup(&self,handler:u32,arguments:Vec<Value>,mut options:Options)->Result<Call,Rejected>{
   self.admit_call(handler,arguments,&mut options,true,0)
  }
@@ -1382,7 +1562,11 @@ impl ScheduledActor{
    return Err(Rejected{fault:if state.closed||state.stopping{Fault::Cancelled}else{invalid("Actor initialization has not completed")},arguments});
   }
   let pending=!unsafe{self.direct_inbox.is_empty_consumer()};
-  if !pending&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()
+  #[cfg(feature="actor-profile")]
+  let profile_req=crate::perf::request::is_enabled();
+  #[cfg(not(feature="actor-profile"))]
+  let profile_req=false;
+  if !profile_req&&!pending&&!state.scheduled&&state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()
    &&!self.env.process.requested()
    &&!self.scheduled_atomic.load(Ordering::Acquire)
    &&!self.env.gate.pauses_shell_type(self.actor_type)
@@ -1393,7 +1577,7 @@ impl ScheduledActor{
     return Ok(Call{invocation,cancel:None,actor:Weak::new(),isolated:self.isolated,scope:None,control:false});
    }
    if state.core.is_sync_local_handler(handler){
-    match state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,None){
+    match state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,1024,None){
      Ok(Some((invocation,failed,yielded)))=>{
       self.env.trace.record(self.id,"admit",Some(handler));
       if failed{self.close_failed_turn(&mut state);}
@@ -1413,7 +1597,7 @@ impl ScheduledActor{
     }
    }else if state.core.is_inline_host_eligible(handler){
     let send_ctx=InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.cached_direct_tcp.take(),state.op_cache.take());
-    let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,4096,Some(&send_ctx));
+    let inline_res=state.core.try_inline_local_sync_wire_reply(handler,&arguments,options,1024,Some(&send_ctx));
     if send_ctx.created_resources.get(){state.owns_resources=true;}
     if let Some(last)=send_ctx.take_last_ref(){state.last_direct_ref=Some(last);}
     state.process_dict=send_ctx.take_process_dict();
@@ -1763,7 +1947,6 @@ impl ScheduledActor{
     DirectTcpReadKind::Protocol(proto_slot)=>{
      proto_slot.cancel();
     }
-    #[cfg(target_os="linux")]
     DirectTcpReadKind::UdpRecv(udp_wait)=>{
      udp_wait.udp.cancel_direct_reader();
     }
@@ -1801,6 +1984,14 @@ impl ScheduledActor{
   state.cached_table=None;
  state.cached_direct_tcp=None;
   state.op_cache=None;
+  if let Some(mut staged)=state.staged_batch.take(){
+   let has_fast=self.env.gate.try_fast_ticket();
+   for bucket in &mut staged.buckets{
+    if let Some(target)=bucket.target.take(){
+     let _=InlineSendCtx::flush_bucket_items(&target,&mut bucket.items,has_fast.is_some());
+    }
+   }
+  }
   state.flat_pending.drain();
   self.flat_recycle.drain();
   // Retire published messages immediately, including their reservations.
@@ -2639,7 +2830,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&request.callee==celc_async_mir::builtins::TCP_SET_NODELAY{
    if let [Value::U64(handle),Value::Bool(enabled)]=request.arguments.as_slice(){
     if let Some(celc_mir::sum_layout::ValueShape::Result(ok,err))=request.result_shape.as_deref(){
@@ -2731,7 +2921,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&matches!(request.callee.as_str(),celc_async_mir::builtins::TCP_ACCEPT|celc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN){
    if let ([Value::U64(handle)],Some(celc_mir::sum_layout::ValueShape::Result(ok,err)))=(request.arguments.as_slice(),request.result_shape.as_deref()){
     if **ok==celc_mir::sum_layout::ValueShape::U64&&**err==celc_mir::sum_layout::ValueShape::HeapText{
@@ -2791,7 +2980,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&request.callee==celc_async_mir::builtins::TCP_CONNECT{
    if let ([Value::Text(address)],Some(celc_mir::sum_layout::ValueShape::Result(ok,err)))=(request.arguments.as_slice(),request.result_shape.as_deref()){
     if **ok==celc_mir::sum_layout::ValueShape::U64&&**err==celc_mir::sum_layout::ValueShape::HeapText&&address.len()<=128&&!address.contains('\0'){
@@ -2837,7 +3025,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&(request.callee==celc_async_mir::builtins::TLS_CONNECT||request.callee==celc_async_mir::builtins::TLS_CONNECT_CA){
    let parsed=match (request.callee.as_str(),request.arguments.as_slice()){
     (celc_async_mir::builtins::TLS_CONNECT,[Value::Text(address),Value::Text(name)])
@@ -2890,7 +3077,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&request.callee=="std::udp::send"{
    if let Some(io)=self.env.io.as_ref(){
     if !io.is_closed(){
@@ -2930,7 +3116,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&request.callee=="std::udp::recv"{
    if let Some(io)=self.env.io.as_ref(){
     if !io.is_closed(){
@@ -3009,7 +3194,6 @@ impl ScheduledActor{
     }
    }
   }
-  #[cfg(target_os="linux")]
   if standard_io&&request.callee=="std::ws::send"{
    if let Some(io)=self.env.io.as_ref(){
     if !io.is_closed(){
@@ -3652,7 +3836,6 @@ impl ScheduledActor{
      }
      return true;
     }
-    #[cfg(target_os="linux")]
     DirectTcpReadKind::UdpRecv(udp_wait)=>{
      if ready==DIRECT_READ_TIMED_OUT{
       state.core.abort_current(Fault::DeadlineExceeded);
@@ -4102,7 +4285,7 @@ impl crate::owned_async::DirectSendHost for FastLeafSendHost<'_>{
  }
 }
 const STAGED_BUCKETS:usize=32;
-const STAGED_BUCKET_CAP:usize=16;
+const STAGED_BUCKET_CAP:usize=32;
 struct StagedBucket{
  actor_id:u64,
  target:Option<Arc<ScheduledActor>>,
@@ -4150,6 +4333,22 @@ impl<'a> InlineSendCtx<'a>{
  }
  #[inline]
  fn with_handoff(mut self,allow:bool,owner:Option<&'a Arc<Owner>>)->Self{self.allow_handoff=allow;self.borrowed_owner=owner;self}
+ #[inline]
+ fn with_staged(self,staged:Option<Box<StagedDirectBatch>>)->Self{
+  if let Some(batch)=staged{
+   *self.staged.borrow_mut() = *batch;
+  }
+  self
+ }
+ #[inline]
+ fn take_staged_nonempty(&self)->Option<Box<StagedDirectBatch>>{
+  let mut staged=self.staged.borrow_mut();
+  if staged.is_empty(){
+   None
+  }else{
+   Some(Box::new(std::mem::replace(&mut *staged,StagedDirectBatch::new())))
+  }
+ }
  #[inline]
  fn materialize_handoff_msg(&self){
   if let Some(pending)=self.handoff_target.borrow_mut().as_mut(){
@@ -5109,62 +5308,57 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   direct.set_nodelay_direct(enabled).ok().map(|()|true)
  }
  fn tcp_connect_or_arm_inline(&self,addr:&str,ticket:AwaitTicket,frame_deadline:Option<Instant>)->Result<crate::owned_async::TcpConnectInlineOutcome,Fault>{
-  #[cfg(not(target_os="linux"))]
-  {
-   let _=(addr,ticket,frame_deadline);
+  if self.scope.borrow().is_some()||addr.len()>128||addr.contains('\0'){
    return Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback);
   }
-  #[cfg(target_os="linux")]
-  {
-   if self.scope.borrow().is_some()||addr.len()>128||addr.contains('\0'){
-    return Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback);
+  let Ok(sock_addr)=addr.parse::<std::net::SocketAddr>() else{
+   return Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback);
+  };
+  let Some(io)=self.actor.env.io.as_ref() else{
+   return Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback);
+  };
+  let now=Instant::now();
+  let timeout=now.checked_add(self.actor.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
+  let deadline=frame_deadline.map_or(timeout,|at|at.min(timeout));
+  if now>=deadline{return Err(Fault::DeadlineExceeded);}
+  let connect_ticket=to_direct_read_ticket(ticket);
+  self.actor.arm_direct_read_ticket(connect_ticket);
+  match io.start_direct_connect(sock_addr,self.actor.id,Some(deadline),connect_ticket,||Arc::new(ActorDirectReadHook(self.actor.this.clone()))){
+   Ok(crate::std_io::DirectConnectStart::Connected(new_handle,direct))=>{
+    self.actor.clear_direct_read_ticket();
+    self.actor.mark_used_io();
+    if let Some(actor_arc)=self.actor.this.upgrade(){
+     io.finish_direct_connect_owner(new_handle,&actor_arc,None);
+     self.new_direct_sockets.borrow_mut().push(new_handle);
+     *self.direct_tcp.borrow_mut()=Some((new_handle,direct));
+     Ok(crate::owned_async::TcpConnectInlineOutcome::Immediate(new_handle))
+    }else{
+     io.abort_direct_connect(new_handle,&direct);
+     Err(Fault::Cancelled)
+    }
    }
-   let Ok(sock_addr)=addr.parse::<std::net::SocketAddr>() else{
-    return Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback);
-   };
-   let Some(io)=self.actor.env.io.as_ref() else{
-    return Ok(crate::owned_async::TcpConnectInlineOutcome::Fallback);
-   };
-   let now=Instant::now();
-   let timeout=now.checked_add(self.actor.env.timeout).ok_or_else(||invalid("await timeout overflow"))?;
-   let deadline=frame_deadline.map_or(timeout,|at|at.min(timeout));
-   if now>=deadline{return Err(Fault::DeadlineExceeded);}
-   let connect_ticket=to_direct_read_ticket(ticket);
-   self.actor.arm_direct_read_ticket(connect_ticket);
-   match io.start_direct_connect(sock_addr,self.actor.id,Some(deadline),connect_ticket,||Arc::new(ActorDirectReadHook(self.actor.this.clone()))){
-    Ok(crate::std_io::DirectConnectStart::Connected(new_handle,direct))=>{
-     self.actor.clear_direct_read_ticket();
-     self.actor.mark_used_io();
-     if let Some(actor_arc)=self.actor.this.upgrade(){
-      io.finish_direct_connect_owner(new_handle,&actor_arc,None);
-      self.new_direct_sockets.borrow_mut().push(new_handle);
-      *self.direct_tcp.borrow_mut()=Some((new_handle,direct));
-      Ok(crate::owned_async::TcpConnectInlineOutcome::Immediate(new_handle))
-     }else{
-      io.abort_direct_connect(new_handle,&direct);
-      Err(Fault::Cancelled)
-     }
-    }
-    Ok(crate::std_io::DirectConnectStart::Armed(new_handle,direct))=>{
-     self.actor.mark_used_io();
-     *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
-      await_ticket:ticket,
-      handle:new_handle,
-      deadline:Some(deadline),
-      kind:DirectTcpReadKind::Connect(direct),
-     });
-     Ok(crate::owned_async::TcpConnectInlineOutcome::Armed)
-    }
-    Err(err)=>{
-     self.actor.clear_direct_read_ticket();
-     self.actor.mark_used_io();
-     Ok(crate::owned_async::TcpConnectInlineOutcome::Err(err.to_string().chars().take(1024).collect()))
-    }
+   Ok(crate::std_io::DirectConnectStart::Armed(new_handle,direct))=>{
+    self.actor.mark_used_io();
+    *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
+     await_ticket:ticket,
+     handle:new_handle,
+     deadline:Some(deadline),
+     kind:DirectTcpReadKind::Connect(direct),
+    });
+    Ok(crate::owned_async::TcpConnectInlineOutcome::Armed)
+   }
+   Err(err)=>{
+    self.actor.clear_direct_read_ticket();
+    self.actor.mark_used_io();
+    Ok(crate::owned_async::TcpConnectInlineOutcome::Err(err.to_string().chars().take(1024).collect()))
    }
   }
  }
  fn dns_resolve_inline(&self,host:&str,port:u64)->Option<Result<String,Fault>>{
   self.actor.env.io.as_ref()?.try_dns_resolve_inline_raw(host,port)
+ }
+ fn dns_resolve_inline_buf(&self,host:&str,port:u64,out:&mut [u8;64])->Option<Result<usize,Fault>>{
+  self.actor.env.io.as_ref()?.try_dns_resolve_inline_buf(host,port,out)
  }
  fn store_get_inline(&self,handle:u64,key:&[u8])->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{
   self.actor.env.io.as_ref()?.try_store_get_inline_raw(handle,key)
@@ -5172,167 +5366,155 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
  fn store_read_inline(&self,handle:u64,seq:u64)->Option<Result<Result<Option<celc_mir::sum_layout::SharedBytes>,String>,Fault>>{
   self.actor.env.io.as_ref()?.try_store_read_seq_inline_raw(handle,seq)
  }
+ fn store_put_inline(&self,handle:u64,key:&[u8],value:&[u8])->Option<Result<Result<bool,String>,Fault>>{
+  if self.scope.borrow().is_some(){return None;}
+  self.actor.env.io.as_ref()?.try_store_put_inline_raw(handle,key,value)
+ }
+ fn store_append_inline(&self,handle:u64,value:&[u8])->Option<Result<Result<u64,String>,Fault>>{
+  if self.scope.borrow().is_some(){return None;}
+  self.actor.env.io.as_ref()?.try_store_append_inline_raw(handle,value)
+ }
+ fn store_remove_inline(&self,handle:u64,key:&[u8])->Option<Result<Result<bool,String>,Fault>>{
+  if self.scope.borrow().is_some(){return None;}
+  self.actor.env.io.as_ref()?.try_store_remove_inline_raw(handle,key)
+ }
  fn udp_send_inline(&self,handle:u64,ip:&str,port:u64,data:&[u8])->Result<crate::owned_async::UdpSendInlineOutcome,Fault>{
-  #[cfg(not(target_os="linux"))]
-  {
-   let _=(handle,ip,port,data);
+  if self.scope.borrow().is_some(){
    return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
   }
-  #[cfg(target_os="linux")]
-  {
-   if self.scope.borrow().is_some(){
-    return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
+  let Some(io)=self.actor.env.io.as_ref() else{
+   return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
+  };
+  if io.is_closed()||data.len()>io.max_bytes(){
+   return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
+  }
+  let Some(udp)=io.lookup_direct_udp(handle) else{
+   return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
+  };
+  let target=match (parse_udp_ip_cached(ip),u16::try_from(port)){
+   (Ok(addr),Ok(p))=>Ok(std::net::SocketAddr::new(addr,p)),
+   (Err(_),_)=>Err("expected numeric IP address".to_string()),
+   (_,Err(_))=>Err("port outside 0..65535".to_string()),
+  };
+  match target{
+   Err(msg)=>{
+    self.actor.mark_used_io();
+    Ok(crate::owned_async::UdpSendInlineOutcome::Err(msg))
    }
-   let Some(io)=self.actor.env.io.as_ref() else{
-    return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
-   };
-   if io.is_closed()||data.len()>io.max_bytes(){
-    return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
-   }
-   let Some(udp)=io.lookup_direct_udp(handle) else{
-    return Ok(crate::owned_async::UdpSendInlineOutcome::Fallback);
-   };
-   let target=match (ip.parse::<std::net::IpAddr>(),u16::try_from(port)){
-    (Ok(addr),Ok(p))=>Ok(std::net::SocketAddr::new(addr,p)),
-    (Err(_),_)=>Err("expected numeric IP address".to_string()),
-    (_,Err(_))=>Err("port outside 0..65535".to_string()),
-   };
-   match target{
-    Err(msg)=>{
+   Ok(addr)=>match udp.try_send_to(data,addr){
+    Ok(n)=>{
      self.actor.mark_used_io();
-     Ok(crate::owned_async::UdpSendInlineOutcome::Err(msg))
+     Ok(crate::owned_async::UdpSendInlineOutcome::Immediate(n as u64))
     }
-    Ok(addr)=>match udp.try_send_to(data,addr){
-     Ok(n)=>{
-      self.actor.mark_used_io();
-      Ok(crate::owned_async::UdpSendInlineOutcome::Immediate(n as u64))
-     }
-     Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>Ok(crate::owned_async::UdpSendInlineOutcome::Fallback),
-     Err(e)=>{
-      self.actor.mark_used_io();
-      Ok(crate::owned_async::UdpSendInlineOutcome::Err(e.to_string()))
-     }
-    },
-   }
+    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>Ok(crate::owned_async::UdpSendInlineOutcome::Fallback),
+    Err(e)=>{
+     self.actor.mark_used_io();
+     Ok(crate::owned_async::UdpSendInlineOutcome::Err(e.to_string()))
+    }
+   },
   }
  }
  fn udp_recv_or_arm_inline(&self,handle:u64,requested:u64,ticket:AwaitTicket,frame_deadline:Option<Instant>)->Result<crate::owned_async::UdpRecvInlineOutcome,Fault>{
-  #[cfg(not(target_os="linux"))]
-  {
-   let _=(handle,requested,ticket,frame_deadline);
+  if self.scope.borrow().is_some(){
    return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
   }
-  #[cfg(target_os="linux")]
-  {
-   if self.scope.borrow().is_some(){
-    return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
-   }
-   let Some(io)=self.actor.env.io.as_ref() else{
-    return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
-   };
-   if io.is_closed(){
-    return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
-   }
-   if let Some(d)=frame_deadline{
-    if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
-   }
-   let cap=io.max_bytes().min(65535);
-   let limit=if requested==0{
-    cap
-   }else{
-    match usize::try_from(requested).ok().filter(|n|*n<=cap){
-     Some(n)=>n,
-     None=>{
-      self.actor.mark_used_io();
-      return Ok(crate::owned_async::UdpRecvInlineOutcome::Err("UDP receive limit exceeds byte budget".to_string()));
-     }
-    }
-   };
-   let Some(udp)=io.lookup_direct_udp(handle) else{
-    return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
-   };
-   let read_ticket=to_direct_read_ticket(ticket);
-   let timeout_dur=self.actor.env.timeout;
-   let mut ticket_armed=false;
-   let mut armed_deadline:Option<Instant>=None;
-   match udp.try_recv_or_arm_with(
-    self.actor.id,
-    limit,
-    read_ticket,
-    ||Arc::new(ActorDirectReadHook(self.actor.this.clone())),
-    ||{
-     ticket_armed=true;
-     self.actor.arm_direct_read_ticket(read_ticket);
-     let now=Instant::now();
-     let dl=now.checked_add(timeout_dur).map(|t|frame_deadline.map_or(t,|at|at.min(t))).or(frame_deadline);
-     armed_deadline=dl;
-     dl
-    },
-    celc_mir::sum_layout::SharedBytes::from_slice_pooled,
-   ){
-    cel_net::sockets::DirectUdpRecvArm::Immediate{from,bytes}=>{
-     if ticket_armed{self.actor.clear_direct_read_ticket();}
+  let Some(io)=self.actor.env.io.as_ref() else{
+   return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
+  };
+  if io.is_closed(){
+   return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
+  }
+  if let Some(d)=frame_deadline{
+   if Instant::now()>=d{return Err(Fault::DeadlineExceeded);}
+  }
+  let cap=io.max_bytes().min(65535);
+  let limit=if requested==0{
+   cap
+  }else{
+   match usize::try_from(requested).ok().filter(|n|*n<=cap){
+    Some(n)=>n,
+    None=>{
      self.actor.mark_used_io();
-     Ok(crate::owned_async::UdpRecvInlineOutcome::Immediate{
-      from_ip:from.ip().to_string(),
-      from_port:from.port().into(),
-      bytes,
-     })
+     return Ok(crate::owned_async::UdpRecvInlineOutcome::Err("UDP receive limit exceeds byte budget".to_string()));
     }
-    cel_net::sockets::DirectUdpRecvArm::Err(msg)=>{
-     if ticket_armed{self.actor.clear_direct_read_ticket();}
-     self.actor.mark_used_io();
-     Ok(crate::owned_async::UdpRecvInlineOutcome::Err(msg))
-    }
-    cel_net::sockets::DirectUdpRecvArm::Armed=>{
-     self.actor.mark_used_io();
-     *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
-      await_ticket:ticket,
-      handle,
-      deadline:armed_deadline,
-      kind:DirectTcpReadKind::UdpRecv(Box::new(DirectUdpRecvWait{udp,limit,requested})),
-     });
-     Ok(crate::owned_async::UdpRecvInlineOutcome::Armed)
-    }
-    cel_net::sockets::DirectUdpRecvArm::Fallback=>{
-     if ticket_armed{self.actor.clear_direct_read_ticket();}
-     Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback)
-    }
+   }
+  };
+  let Some(udp)=io.lookup_direct_udp(handle) else{
+   return Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback);
+  };
+  let read_ticket=to_direct_read_ticket(ticket);
+  let timeout_dur=self.actor.env.timeout;
+  let mut ticket_armed=false;
+  let mut armed_deadline:Option<Instant>=None;
+  match udp.try_recv_or_arm_with(
+   self.actor.id,
+   limit,
+   read_ticket,
+   ||Arc::new(ActorDirectReadHook(self.actor.this.clone())),
+   ||{
+    ticket_armed=true;
+    self.actor.arm_direct_read_ticket(read_ticket);
+    let now=Instant::now();
+    let dl=now.checked_add(timeout_dur).map(|t|frame_deadline.map_or(t,|at|at.min(t))).or(frame_deadline);
+    armed_deadline=dl;
+    dl
+   },
+   celc_mir::sum_layout::SharedBytes::from_slice_pooled,
+  ){
+   cel_net::sockets::DirectUdpRecvArm::Immediate{from,bytes}=>{
+    if ticket_armed{self.actor.clear_direct_read_ticket();}
+    self.actor.mark_used_io();
+    Ok(crate::owned_async::UdpRecvInlineOutcome::Immediate{
+     from_ip:format_udp_ip_cached(from.ip()),
+     from_port:from.port().into(),
+     bytes,
+    })
+   }
+   cel_net::sockets::DirectUdpRecvArm::Err(msg)=>{
+    if ticket_armed{self.actor.clear_direct_read_ticket();}
+    self.actor.mark_used_io();
+    Ok(crate::owned_async::UdpRecvInlineOutcome::Err(msg))
+   }
+   cel_net::sockets::DirectUdpRecvArm::Armed=>{
+    self.actor.mark_used_io();
+    *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{
+     await_ticket:ticket,
+     handle,
+     deadline:armed_deadline,
+     kind:DirectTcpReadKind::UdpRecv(Box::new(DirectUdpRecvWait{udp,limit,requested})),
+    });
+    Ok(crate::owned_async::UdpRecvInlineOutcome::Armed)
+   }
+   cel_net::sockets::DirectUdpRecvArm::Fallback=>{
+    if ticket_armed{self.actor.clear_direct_read_ticket();}
+    Ok(crate::owned_async::UdpRecvInlineOutcome::Fallback)
    }
   }
  }
  fn ws_send_inline(&self,handle:u64,opcode:u64,body:&celc_mir::sum_layout::SharedBytes)->Result<crate::owned_async::WsSendInlineOutcome,Fault>{
-  #[cfg(not(target_os="linux"))]
-  {
-   let _=(handle,opcode,body);
+  if self.scope.borrow().is_some(){
    return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
   }
-  #[cfg(target_os="linux")]
-  {
-   if self.scope.borrow().is_some(){
-    return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
+  let Some(io)=self.actor.env.io.as_ref() else{
+   return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
+  };
+  if io.is_closed()||body.len()>io.max_bytes(){
+   return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
+  }
+  let Some(session)=io.lookup_direct_ws(handle,self.actor.id) else{
+   return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
+  };
+  match session.try_send_inline(opcode,body.clone(),io.max_bytes()){
+   Some(Ok(()))=>{
+    self.actor.mark_used_io();
+    Ok(crate::owned_async::WsSendInlineOutcome::Immediate(true))
    }
-   let Some(io)=self.actor.env.io.as_ref() else{
-    return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
-   };
-   if io.is_closed()||body.len()>io.max_bytes(){
-    return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
+   Some(Err(msg))=>{
+    io.close_protocol_handle(handle,"ws",self.actor.id);
+    self.actor.mark_used_io();
+    Ok(crate::owned_async::WsSendInlineOutcome::Err(msg))
    }
-   let Some(session)=io.lookup_direct_ws(handle,self.actor.id) else{
-    return Ok(crate::owned_async::WsSendInlineOutcome::Fallback);
-   };
-   match session.try_send_inline(opcode,body.clone(),io.max_bytes()){
-    Some(Ok(()))=>{
-     self.actor.mark_used_io();
-     Ok(crate::owned_async::WsSendInlineOutcome::Immediate(true))
-    }
-    Some(Err(msg))=>{
-     io.close_protocol_handle(handle,"ws",self.actor.id);
-     self.actor.mark_used_io();
-     Ok(crate::owned_async::WsSendInlineOutcome::Err(msg))
-    }
-    None=>Ok(crate::owned_async::WsSendInlineOutcome::Fallback),
-   }
+   None=>Ok(crate::owned_async::WsSendInlineOutcome::Fallback),
   }
  }
  fn ws_recv_or_arm_inline(&self,handle:u64,ticket:AwaitTicket,frame_deadline:Option<Instant>)->Result<crate::owned_async::WsRecvInlineOutcome,Fault>{
@@ -5657,7 +5839,7 @@ impl ScheduledActor{
   }
   if self.close_failed_turn(state){return (false,true,None);}
   let slice=budget as u32;
-  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.cached_direct_tcp.take(),state.op_cache.take()).with_handoff(allow_handoff,cached_owner));
+  let send_ctx=Some(InlineSendCtx::new(self,state.core.plan_uses_wait_any(),state.core.current_lifetime(),state.last_direct_ref.take(),state.process_dict.take(),state.cached_table.take(),state.cached_direct_tcp.take(),state.op_cache.take()).with_handoff(allow_handoff,cached_owner).with_staged(state.staged_batch.take()));
   let send_host=send_ctx.as_ref().map(|c|c as &dyn crate::owned_async::DirectSendHost);
   let mut burst:Option<Box<crate::async_actor::FastBurst>>=state.core.take_cached_burst();
   let mut notify_local=false;
@@ -5670,6 +5852,7 @@ impl ScheduledActor{
   let mut burst_remaining=(slice as u64).saturating_mul(multiplier);
   let mut leaf_reported=false;
   let mut leaf_streak=0u32;
+  let mut yielded_only=false;
   for _ in 0..max_turns{
    if burst_remaining==0{break;}
    let slice=slice.min(burst_remaining.min(u64::from(u32::MAX)) as u32);
@@ -5840,7 +6023,9 @@ impl ScheduledActor{
    }else{
     state.core.poll_with_send_burst(slice,send_host,&mut burst)
    };
-   if let Some(ctx)=&send_ctx{let _=ctx.flush_staged();}
+   if !matches!(polled,Poll::Yielded){
+    if let Some(ctx)=&send_ctx{let _=ctx.flush_staged();}
+   }
    let charge_turn=|remaining:u64, used:u64|remaining.saturating_sub(used.saturating_sub(fuel_before).max(1));
    if !matches!(polled,Poll::Idle|Poll::Awaiting(_)){
     burst_remaining=charge_turn(burst_remaining,state.core.statistics().fuel_used);
@@ -5920,7 +6105,8 @@ impl ScheduledActor{
      // The next poll already attempts to take an inbox message. Only the
      // end-of-burst recheck needs to observe the producer's head.
     },
-    Poll::Idle|Poll::Yielded=>break,
+    Poll::Idle=>break,
+    Poll::Yielded=>{yielded_only=true;break;},
    }
   }
   if let Some(ctx)=&send_ctx{
@@ -5936,6 +6122,11 @@ impl ScheduledActor{
   let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
   if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&(state.core.pending()>0||!inbox_empty);
+  if yielded_only&&again&&!state.stopping&&!state.closed{
+   if let Some(ctx)=&send_ctx{
+    state.staged_batch=ctx.take_staged_nonempty();
+   }
+  }
   state.core.finish_hot_state(again);
   if self.close_failed_turn(state){return (false,true,None);}
   let mut handoff=None;

@@ -100,19 +100,31 @@ pub(crate) struct AlignedAtomicUsize(pub(crate) AtomicUsize);
 pub(crate) struct AlignedShard<T>(pub(crate) RwLock<T>);
 
 const READER_STRIPES: usize = 32;
+const WRITER_BIT: usize = 1;
+const WAITER_UNIT: usize = 2;
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+static SPIN_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 thread_local! {
-    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::SeqCst) & (READER_STRIPES - 1);
+    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::AcqRel) & (READER_STRIPES - 1);
 }
 #[inline(always)]
 fn thread_stripe() -> usize {
     THREAD_STRIPE.try_with(|&s| s).unwrap_or(0)
 }
+#[inline(always)]
+fn spin_limit() -> u32 {
+    *SPIN_LIMIT.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        if cpus <= 2 { 8 } else { 64 }
+    })
+}
 
 pub(crate) struct StripedRwLock<T> {
     readers: [AlignedAtomicUsize; READER_STRIPES],
-    writer: std::sync::atomic::AtomicBool,
-    waiters: AtomicUsize,
+    /// Bit 0: writer active (`WRITER_BIT`); upper bits: blocked waiter count (`WAITER_UNIT`).
+    /// Packing both in one atomic word lets `StripedWriteGuard::drop` clear the writer bit and
+    /// observe waiters in a single `AcqRel` RMW without a second `SeqCst` store-load fence.
+    state: AtomicUsize,
     wait_mu: std::sync::Mutex<()>,
     wait_cv: std::sync::Condvar,
     write_mutex: std::sync::Mutex<()>,
@@ -139,7 +151,7 @@ impl<T> Drop for StripedReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         let prev = self.lock.readers[self.slot].0.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.lock.waiters.load(Ordering::SeqCst) != 0 {
+        if prev == 1 && (self.lock.state.load(Ordering::SeqCst) & !WRITER_BIT) != 0 {
             let _g = self.lock.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
             self.lock.wait_cv.notify_all();
         }
@@ -169,8 +181,8 @@ impl<T> std::ops::DerefMut for StripedWriteGuard<'_, T> {
 impl<T> Drop for StripedWriteGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.lock.writer.store(false, Ordering::SeqCst);
-        if self.lock.waiters.load(Ordering::SeqCst) != 0 {
+        let prev = self.lock.state.fetch_and(!WRITER_BIT, Ordering::AcqRel);
+        if (prev & !WRITER_BIT) != 0 {
             let _g = self.lock.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
             self.lock.wait_cv.notify_all();
         }
@@ -181,8 +193,7 @@ impl<T> StripedRwLock<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
             readers: [const { AlignedAtomicUsize(AtomicUsize::new(0)) }; READER_STRIPES],
-            writer: std::sync::atomic::AtomicBool::new(false),
-            waiters: AtomicUsize::new(0),
+            state: AtomicUsize::new(0),
             wait_mu: std::sync::Mutex::new(()),
             wait_cv: std::sync::Condvar::new(),
             write_mutex: std::sync::Mutex::new(()),
@@ -192,7 +203,7 @@ impl<T> StripedRwLock<T> {
 
     #[cold]
     fn wait_event(&self, mut still_blocked: impl FnMut() -> bool) {
-        self.waiters.fetch_add(1, Ordering::SeqCst);
+        self.state.fetch_add(WAITER_UNIT, Ordering::SeqCst);
         let mut g = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
         if still_blocked() {
             let (ng, _) = self
@@ -202,50 +213,65 @@ impl<T> StripedRwLock<T> {
             g = ng;
         }
         drop(g);
-        self.waiters.fetch_sub(1, Ordering::Release);
+        self.state.fetch_sub(WAITER_UNIT, Ordering::Release);
     }
 
-    /// Fast non-reentrant striped read lock (zero per-op TLS re-entrancy bookkeeping).
-    #[inline(always)]
-    pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
-        let slot = thread_stripe();
+    #[cold]
+    fn read_contended(&self, slot: usize) -> StripedReadGuard<'_, T> {
+        let prev = self.readers[slot].0.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && (self.state.load(Ordering::SeqCst) & !WRITER_BIT) != 0 {
+            let _g = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
+            self.wait_cv.notify_all();
+        }
+        let max_spins = spin_limit();
         let mut spins = 0u32;
         loop {
-            while self.writer.load(Ordering::Acquire) {
-                if spins < 64 {
+            while (self.state.load(Ordering::Acquire) & WRITER_BIT) != 0 {
+                if spins < max_spins {
                     std::hint::spin_loop();
-                } else if spins < 80 {
+                } else if spins < max_spins + 16 {
                     std::thread::yield_now();
                 } else {
-                    self.wait_event(|| self.writer.load(Ordering::Acquire));
+                    self.wait_event(|| (self.state.load(Ordering::Acquire) & WRITER_BIT) != 0);
                 }
                 spins = spins.saturating_add(1);
             }
             self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
-            if !self.writer.load(Ordering::SeqCst) {
+            if (self.state.load(Ordering::SeqCst) & WRITER_BIT) == 0 {
                 return StripedReadGuard { lock: self, slot };
             }
             let prev = self.readers[slot].0.fetch_sub(1, Ordering::SeqCst);
-            if prev == 1 && self.waiters.load(Ordering::SeqCst) != 0 {
+            if prev == 1 && (self.state.load(Ordering::SeqCst) & !WRITER_BIT) != 0 {
                 let _g = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
                 self.wait_cv.notify_all();
             }
         }
     }
 
+    /// Fast non-reentrant striped read lock (zero per-op TLS re-entrancy bookkeeping).
+    #[inline(always)]
+    pub(crate) fn read(&self) -> StripedReadGuard<'_, T> {
+        let slot = thread_stripe();
+        self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
+        if (self.state.load(Ordering::SeqCst) & WRITER_BIT) == 0 {
+            return StripedReadGuard { lock: self, slot };
+        }
+        self.read_contended(slot)
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn try_read(&self) -> Option<StripedReadGuard<'_, T>> {
-        if self.writer.load(Ordering::Acquire) {
+        if (self.state.load(Ordering::Acquire) & WRITER_BIT) != 0 {
             return None;
         }
         let slot = thread_stripe();
         self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
-        if !self.writer.load(Ordering::SeqCst) {
+        if (self.state.load(Ordering::SeqCst) & WRITER_BIT) == 0 {
             return Some(StripedReadGuard { lock: self, slot });
         }
         let prev = self.readers[slot].0.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.waiters.load(Ordering::SeqCst) != 0 {
+        if prev == 1 && (self.state.load(Ordering::SeqCst) & !WRITER_BIT) != 0 {
             let _g = self.wait_mu.lock().unwrap_or_else(|p| p.into_inner());
             self.wait_cv.notify_all();
         }
@@ -255,14 +281,15 @@ impl<T> StripedRwLock<T> {
     #[inline]
     pub(crate) fn write(&self) -> StripedWriteGuard<'_, T> {
         let guard = self.write_mutex.lock().unwrap_or_else(|p| p.into_inner());
-        self.writer.store(true, Ordering::SeqCst);
-        let limit = NEXT_STRIPE.load(Ordering::SeqCst).min(READER_STRIPES).max(1);
+        self.state.fetch_or(WRITER_BIT, Ordering::SeqCst);
+        let limit = NEXT_STRIPE.load(Ordering::Acquire).clamp(1, READER_STRIPES);
+        let max_spins = spin_limit();
         let mut spins = 0u32;
         for r in &self.readers[..limit] {
             while r.0.load(Ordering::SeqCst) != 0 {
-                if spins < 64 {
+                if spins < max_spins {
                     std::hint::spin_loop();
-                } else if spins < 80 {
+                } else if spins < max_spins + 16 {
                     std::thread::yield_now();
                 } else {
                     self.wait_event(|| r.0.load(Ordering::SeqCst) != 0);

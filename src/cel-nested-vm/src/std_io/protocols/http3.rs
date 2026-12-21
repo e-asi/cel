@@ -712,7 +712,7 @@ pub(super) fn try_park_request_waiter_ref(
             .uri(uri)
             .body(())
             .map_err(error)?;
-        *head.headers_mut() = http_fields::headers(fields.clone())?;
+        *head.headers_mut() = http_fields::headers_ref(fields)?;
         if body.len() > limit {
             return Err("HTTP/3 body exceeds byte limit".into());
         }
@@ -1100,7 +1100,7 @@ pub(super) fn try_run_sync(
                     .status(u16::try_from(*status).map_err(error)?)
                     .body(())
                     .map_err(error)?;
-                *head.headers_mut() = http_fields::headers(fields.clone())?;
+                *head.headers_mut() = http_fields::headers_ref(fields)?;
                 if head.status().is_informational() {
                     return Err("respond requires a final status".into());
                 }

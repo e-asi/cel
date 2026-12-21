@@ -1056,7 +1056,7 @@ impl Incoming {
             &head.method,
             &head.uri,
             &head.headers,
-            Vec::new(),
+            SharedBytes::default(),
         )))
     }
 
@@ -1510,7 +1510,7 @@ fn try_start_request_ref(
     if body.len() > limit {
         return Err(Err("HTTP/2 request body exceeds the byte limit".into()));
     }
-    let headers = match http_fields::headers(headers.clone()) {
+    let headers = match http_fields::headers_ref(headers) {
         Ok(h) => h,
         Err(e) => return Err(Err(e)),
     };
@@ -1713,7 +1713,7 @@ pub(super) fn try_run_sync(
             if status.is_informational() {
                 return Some(Err("HTTP/2 response requires a final status".into()));
             }
-            let headers = match http_fields::headers(headers.clone()) {
+            let headers = match http_fields::headers_ref(headers) {
                 Ok(h) => h,
                 Err(e) => return Some(Err(e)),
             };

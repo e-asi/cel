@@ -4,24 +4,10 @@ use super::{Context, Value};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(not(target_os = "linux"))]
-use std::cell::RefCell;
-#[cfg(not(target_os = "linux"))]
-use tokio::net::UdpSocket;
 
-#[cfg(not(target_os = "linux"))]
-thread_local! {
-    /// Per-thread 64 KiB + 1 byte datagram scratch buffer so UDP receives never
-    /// allocate 64 KiB on the heap while parked or for small datagrams.
-    static UDP_SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0u8; 65536].into_boxed_slice());
-}
-
-#[cfg(target_os = "linux")]
 pub(super) struct UdpEntry(pub(super) Arc<cel_net::sockets::DirectUdp>);
 
-#[cfg(target_os = "linux")]
 impl Drop for UdpEntry {
     fn drop(&mut self) {
         self.0.close_now();
@@ -52,7 +38,6 @@ fn resolve_recv_limit(cx: &Context, requested: u64) -> Result<usize, String> {
 /// Non-blocking synchronous fast path executed directly on the calling Cel
 /// worker thread. Returns `None` only when the operation must yield
 /// (e.g. `WouldBlock` on `send`/`recv`).
-#[cfg(target_os = "linux")]
 pub(super) fn try_run_sync(
     cx: &mut Context,
     op: &str,
@@ -124,7 +109,6 @@ pub(super) fn try_run_sync(
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<Value, String> {
     match (op, args.as_slice()) {
         ("open", [Value::U64(port), Value::Text(ip)]) => {
@@ -166,15 +150,23 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
                             spins += 1;
                             tokio::task::yield_now().await;
                         } else {
-                            let sock = match async_sock.as_ref() {
-                                Some(s) => s,
-                                None => {
-                                    let std_sock = entry.0.try_clone_socket().map_err(|e| e.to_string())?;
-                                    let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
-                                    async_sock.insert(s)
-                                }
-                            };
-                            sock.writable().await.map_err(|e| e.to_string())?;
+                            #[cfg(target_os = "linux")]
+                            {
+                                let sock = match async_sock.as_ref() {
+                                    Some(s) => s,
+                                    None => {
+                                        let std_sock = entry.0.try_clone_socket().map_err(|e| e.to_string())?;
+                                        let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
+                                        async_sock.insert(s)
+                                    }
+                                };
+                                sock.writable().await.map_err(|e| e.to_string())?;
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let _ = &mut async_sock;
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
                         }
                     }
                     Err(e) => return Err(e.to_string()),
@@ -207,149 +199,26 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
                             spins += 1;
                             tokio::task::yield_now().await;
                         } else {
-                            let sock = match async_sock.as_ref() {
-                                Some(s) => s,
-                                None => {
-                                    let std_sock = entry.0.try_clone_socket().map_err(|e| e.to_string())?;
-                                    let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
-                                    async_sock.insert(s)
-                                }
-                            };
-                            sock.readable().await.map_err(|e| e.to_string())?;
+                            #[cfg(target_os = "linux")]
+                            {
+                                let sock = match async_sock.as_ref() {
+                                    Some(s) => s,
+                                    None => {
+                                        let std_sock = entry.0.try_clone_socket().map_err(|e| e.to_string())?;
+                                        let s = tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
+                                        async_sock.insert(s)
+                                    }
+                                };
+                                sock.readable().await.map_err(|e| e.to_string())?;
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let _ = &mut async_sock;
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
                         }
                     }
                     Err(e) => return Err(e.to_string()),
-                }
-            }
-        }
-        _ => Err("invalid UDP operation".into()),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn try_run_sync(
-    cx: &mut Context,
-    op: &str,
-    args: &[Value],
-) -> Option<Result<Value, String>> {
-    match (op, args) {
-        ("open", [Value::U64(port), Value::Text(ip)]) => Some((|| {
-            let std_sock = std::net::UdpSocket::bind(address(ip, *port)?)
-                .map_err(|e| e.to_string())?;
-            std_sock.set_nonblocking(true).map_err(|e| e.to_string())?;
-            let socket = UdpSocket::from_std(std_sock).map_err(|e| e.to_string())?;
-            cx.insert(socket)
-        })()),
-        ("local_addr", [Value::U64(id)]) => Some((|| {
-            let addr = cx
-                .get::<UdpSocket>(*id)?
-                .local_addr()
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Record(vec![
-                Value::Text(addr.ip().to_string()),
-                Value::U64(addr.port().into()),
-            ]))
-        })()),
-        ("send", [Value::U64(id), Value::Text(ip), Value::U64(port), Value::Bytes(data)]) => {
-            let socket = match cx.get::<UdpSocket>(*id) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            let target = match address(ip, *port) {
-                Ok(a) => a,
-                Err(e) => return Some(Err(e)),
-            };
-            match socket.try_send_to(data, target) {
-                Ok(size) => Some(Ok(Value::U64(size as u64))),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => None,
-                Err(e) => Some(Err(e.to_string())),
-            }
-        }
-        ("recv", [Value::U64(id), Value::U64(requested)]) => {
-            let socket = match cx.get::<UdpSocket>(*id) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            let limit = match resolve_recv_limit(cx, *requested) {
-                Ok(n) => n,
-                Err(e) => return Some(Err(e)),
-            };
-            let res = UDP_SCRATCH.with(|cell| {
-                let mut buf = cell.borrow_mut();
-                match socket.try_recv_from(&mut buf[..limit + 1]) {
-                    Ok((size, from)) => {
-                        if size > limit {
-                            Some(Err("datagram exceeds receive limit".into()))
-                        } else {
-                            Some(Ok(Value::Record(vec![
-                                Value::Text(from.ip().to_string()),
-                                Value::U64(from.port().into()),
-                                Value::bytes(buf[..size].to_vec()),
-                            ])))
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => None,
-                    Err(e) => Some(Err(e.to_string())),
-                }
-            });
-            res
-        }
-        _ => None,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<Value, String> {
-    match (op, args.as_slice()) {
-        ("open", [Value::U64(port), Value::Text(ip)]) => {
-            let socket = UdpSocket::bind(address(ip, *port)?)
-                .await
-                .map_err(|e| e.to_string())?;
-            cx.insert(socket)
-        }
-        ("local_addr", [Value::U64(id)]) => {
-            let addr = cx
-                .get::<UdpSocket>(*id)?
-                .local_addr()
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Record(vec![
-                Value::Text(addr.ip().to_string()),
-                Value::U64(addr.port().into()),
-            ]))
-        }
-        ("send", [Value::U64(id), Value::Text(ip), Value::U64(port), Value::Bytes(data)]) => {
-            let size = cx
-                .get::<UdpSocket>(*id)?
-                .send_to(data, address(ip, *port)?)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(Value::U64(size as u64))
-        }
-        ("recv", [Value::U64(id), Value::U64(requested)]) => {
-            let socket = cx.get::<UdpSocket>(*id)?;
-            let limit = resolve_recv_limit(cx, *requested)?;
-            loop {
-                socket.readable().await.map_err(|e| e.to_string())?;
-                let attempt = UDP_SCRATCH.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    match socket.try_recv_from(&mut buf[..limit + 1]) {
-                        Ok((size, from)) => {
-                            if size > limit {
-                                Some(Err("datagram exceeds receive limit".into()))
-                            } else {
-                                Some(Ok(Value::Record(vec![
-                                    Value::Text(from.ip().to_string()),
-                                    Value::U64(from.port().into()),
-                                    Value::bytes(buf[..size].to_vec()),
-                                ])))
-                            }
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => None,
-                        Err(e) => Some(Err(e.to_string())),
-                    }
-                });
-                if let Some(result) = attempt {
-                    return result;
                 }
             }
         }
