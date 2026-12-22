@@ -142,7 +142,7 @@ fn emit_jsonl(
 fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
     let waves: usize = if quick { 27 } else { 35 };
     let per_wave: usize = 10_000;
-    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64)->u64{state.v=x;return state.v;}}").unwrap();
+    let parsed = celc_parser::parse(include_str!("leaf_ping.cer")).unwrap();
     let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
 
@@ -197,7 +197,7 @@ fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
 
 fn run_mass_exit_case(label: &str, count: usize, workers: usize, with_pg: bool) {
     // Both with_pg and no_pg use identical Service::attach_local + compile_managed construction (P-11);
-    // only whether actors[0] invokes std::pg::join differs.
+    // only whether actors[0] invokes pg:join differs.
     let src = include_str!("leaf_pg.cer");
     let parsed = celc_parser::parse(src).unwrap();
     let mut linked = celc_project::link_standard_imports(parsed).unwrap();
@@ -273,7 +273,7 @@ fn bench_actor_mass_exit_reap(quick: bool, workers: usize) {
 fn bench_actor_idle_reclaim_rss(quick: bool, workers: usize) {
     let count: usize = if quick { 512 } else { 4_000 };
     let msgs_per_actor: usize = 64;
-    let parsed = celc_parser::parse("actor Leaf{state{v:u64=0;}on Ping(x:u64,s:String)->u64{state.v=x;return state.v;}}").unwrap();
+    let parsed = celc_parser::parse(include_str!("leaf_ping_str.cer")).unwrap();
     let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [3; 32], 1, ()));
 

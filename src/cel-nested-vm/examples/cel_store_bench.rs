@@ -1,12 +1,12 @@
-//! Persistent store (`dets` / `disk_log` backend via `std::store::*`) benchmark
+//! Persistent store (`dets:` / `disk_log:` via `cel_store_bench.cer`) benchmark
 //! with same-host native `redb` baseline (`cel_store_bench`).
 //!
 //! Scenarios:
-//!   - `dets_put_seq`: 200 durable 256 B `std::store::put` commits
-//!   - `dets_get_seq`: 5,000 sequential 256 B `std::store::get` reads
-//!   - `dets_get_conc_4w`: 4 concurrent Cel actors × 2,000 `std::store::get` reads (8,000 total)
-//!   - `disk_log_append_seq`: 200 durable 256 B `std::store::append` commits
-//!   - `disk_log_read_seq`: 5,000 sequential 256 B `std::store::read` reads
+//!   - `dets_put_seq`: 200 durable 256 B `dets:insert` commits
+//!   - `dets_get_seq`: 5,000 sequential 256 B `dets:lookup` reads
+//!   - `dets_get_conc_4w`: 4 concurrent Cel actors × 2,000 `dets:lookup` reads (8,000 total)
+//!   - `disk_log_append_seq`: 200 durable 256 B `disk_log:log` commits
+//!   - `disk_log_read_seq`: 5,000 sequential 256 B `disk_log:read` reads
 use std::{
     fs,
     path::PathBuf,

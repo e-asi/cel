@@ -1,9 +1,9 @@
-//! DNS (`std::net::resolve`) and HTTP/1.1 client (`http_client` short-conn & keep-alive)
+//! DNS (`dns:`) and HTTP/1.1 client (`tcp:` short-conn & keep-alive via `cel_dns_http_client_bench.cer`)
 //! benchmark with same-host native Rust baselines (`cel_dns_http_client_bench`).
 //!
 //! Scenarios:
-//!   - `dns_resolve_ip`: 5,000 × `std::net::resolve("127.0.0.1", 8080)` vs native `ToSocketAddrs`
-//!   - `dns_resolve_localhost`: 2,000 × `std::net::resolve("localhost", 8080)` vs native `ToSocketAddrs`
+//!   - `dns_resolve_ip`: 5,000 × `dns:resolve("127.0.0.1", 8080)` vs native `ToSocketAddrs`
+//!   - `dns_resolve_localhost`: 2,000 × `dns:resolve("localhost", 8080)` vs native `ToSocketAddrs`
 //!   - `http_client_short_127`: 500 × short-conn HTTP/1.1 GET (resolve + connect + write + read + close)
 //!   - `http_client_keepalive_127`: 2,000 × persistent HTTP/1.1 GET over single DirectTcp connection
 use std::{

@@ -116,30 +116,7 @@ fn cancellation(program: &Program) {
 
 fn main() {
     let program = prepare(include_str!("four-language/kernels.cer"));
-    let local = prepare(
-        r#"
-        fn leaf(value: u64) -> u64 { return (value * 3 + 1) % 1000003; }
-        fn called(n: u64, seed: u64) -> u64 {
-            v = seed; i: u64 = 0;
-            while i < n { v = leaf(v); i += 1; }
-            return v;
-        }
-        fn json_builtin(n: u64) -> u64 {
-            j = json:null(); count: u64 = 0; i: u64 = 0;
-            while i < n {
-                if json:is_null(j) -> begin count += 1; end end
-                i += 1;
-            }
-            return count;
-        }
-        fn cancel_loop(n: u64) -> u64 {
-            print_bool(true);
-            count: u64 = 0; i: u64 = 0;
-            while i < n { count = (count + i) % 1000003; i += 1; }
-            return count;
-        }
-        "#,
-    );
+    let local = prepare(include_str!("vm_control.cer"));
     println!("case,plain_us,cancel_flag_us,deadline_us,fuel,steps,logical_peak_bytes");
     for (entry, size) in [
         ("integer_branch", 8192),

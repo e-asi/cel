@@ -252,9 +252,11 @@ function network() {
 }
 
 function distributed() {
+    const cel = ensureCelBin();
     buildExamples('distributed-build', ['cel-distributed'], ['rpc_bench', 'cel_dist_rpc_bench']);
     run('rpc-cel', example('rpc_bench'), timed);
     run('cel-dist-rpc', example('cel_dist_rpc_bench'), quick ? ['--quick'] : []);
+    run('cel-dist-rpc-cer', cel, ['run', script('cel-self/cel_dist_rpc_bench.cer')]);
 }
 
 function containers() {
@@ -276,11 +278,13 @@ function containers() {
 }
 
 function tables() {
+    const cel = ensureCelBin();
     buildExamples('tables-build', ['cel-table'], ['ets_row_bench', 'ets_table_bench', 'redis_table_bench']);
     const tableDir = stamp('tables');
     run('ets-row-bench', example('ets_row_bench'), [], 900_000, tableDir);
     run('ets-table-bench', example('ets_table_bench'), [], 900_000, tableDir);
     run('redis-table-bench', example('redis_table_bench'), [], 900_000, tableDir);
+    run('ets-redis-cer', cel, ['run', script('tables/ets_redis_bench.cer')], 900_000, tableDir);
     if (hasPwsh) {
         const driver = '& ' + psLiteral(script('ets-comparison-windows.ps1'));
         const counts = quick ? '1024' : '100000,1000000,10000000';
@@ -292,8 +296,10 @@ function tables() {
 }
 
 function timers() {
+    const cel = ensureCelBin();
     buildExamples('timers-build', ['cel-eval', 'cel-timer'],
         ['million_timer_bench', 'timer_scale', 't26b_per_worker_bench']);
+    run('timer-scale-cel-cer', cel, ['run', script('timers/timer_scale_cel.cer')]);
     const count = quick ? 1024 : 1000000;
     if (process.platform === 'linux' || process.platform === 'win32') {
         const beam = compileBeam('timers-beam', ['timer_compare']);
@@ -349,6 +355,7 @@ function scale() {
 }
 
 function celSelf() {
+    const cel = ensureCelBin();
     buildExamples('cel-self-eval-build', ['cel-eval'], [
         'cel_frontend_bench',
         'cel_file_io_bench',
@@ -375,7 +382,9 @@ function celSelf() {
         run('cel-dns-http-client', example('cel_dns_http_client_bench'), [], 900_000, logDir),
         run('cel-store', example('cel_store_bench'), [], 900_000, logDir),
         run('cel-dist-rpc', example('cel_dist_rpc_bench'), args, 900_000, logDir),
+        run('cel-dist-rpc-cer', cel, ['run', script('cel-self/cel_dist_rpc_bench.cer')], 900_000, logDir),
         run('cel-codec', example('cel_codec_bench'), [], 900_000, logDir),
+        run('cel-codec-cer', cel, ['run', script('cel-self/cel_codec_bench.cer')], 900_000, logDir),
         run('cel-wire', example('wire_bench'), [], 900_000, logDir),
     ];
     const merged = outs.map(f => fs.readFileSync(f, 'utf8').trim()).filter(Boolean).join('\n') + '\n';

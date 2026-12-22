@@ -15,7 +15,7 @@ fn sample(n: u64, count: u64, retain: bool) -> Sample {
     while i < n { maps:put(m, i, i); i += 1; }
     i = 0;
     sum: u64 = 0;
-    start = std_time:monotonic_ns();
+    start = time:monotonic_ns();
     while i < count {
         k = i % n;
         v = i + n + 1;
@@ -34,7 +34,7 @@ fn sample(n: u64, count: u64, retain: bool) -> Sample {
         sum += old + required(maps:get(m, k));
         i += 1;
     }
-    elapsed = std_time:monotonic_ns() - start;
+    elapsed = time:monotonic_ns() - start;
     extra: u64 = 0;
     if count > n -> begin extra = count - n; end end
     assert(sum == count * (count - 1) + count * (n + 1) + extra);

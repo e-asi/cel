@@ -1,6 +1,6 @@
 //! Cel-only steady-state in-process file I/O benchmark (`cel_file_io_bench`).
 //!
-//! Measures `std::fs::write` + `std::fs::read` inside Cel actors without CLI cold-start overhead:
+//! Measures `fs:write` + `fs:read` (via `cel_file_io_bench.cer`) inside Cel actors without CLI cold-start overhead:
 //!   - `fs_seq_64k`: sequential 64 KiB write+read roundtrips (MB/s, ops/s, P50/P99)
 //!   - `fs_conc_8workers_4k`: 8 concurrent Cel actors doing 4 KiB write+read roundtrips (per-request P50/P99)
 use std::{
