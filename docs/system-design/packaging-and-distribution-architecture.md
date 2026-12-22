@@ -177,10 +177,16 @@ cel-<version>-<os>-<arch>/
      2. **调试符号不带源码（`--debug-info` 开启 `LOCL` 段）**：额外保留寄存器及可恢复帧槽位到局部变量名的映射，供崩溃转储与调试器检视帧状态，仍不包含 `.cer` 源码正文。
      3. **显式内嵌压缩源码（仅 `--embed-source` 或 `--debug-info=full` 开启 `SRCT` 段）**：写入 zlib/deflate 压缩的 UTF-8 `.cer` 源码，供本地开发、测试联调环境直接从单包渲染带 `^^^^` 指示符的报错源码片段，以及支持 Web `Observer` / `cel shell` 在线点开模块查看源码与行覆盖率。
    - **交付打包自动剥离 `SRCT` 保险**：`cel pack`、`cel escriptize`、`cel bundle-exe`、`cel release` 在组装交付产物（`.cpl` / `.cps` / 独立可执行文件 / `.cpr`）时，**即便本地 `cbin/*.ccm` 缓存中带有 `SRCT` 源码段，打包器也默认自动剔除 `SRCT` 段并重算模块摘要**（除非打包命令自身也显式传入 `--embed-source`），从机制上彻底杜绝本地调试缓存导致生产包误泄源码。
-3. **统一 `.cpr` 签名模型，终结双套签名口径**：
+3. **私有符号默认擦除匿名化与旁路 `symbols.map`（零性能损耗防逆向）**：
+   - 鉴于 `celc-mir` 底层寄存器（`Reg(usize)`）、基本块（`Block(usize)`）与结构体字段读写指令（`Op::Field { index: usize }` / `Op::WithField`）本就采用纯数字下标，写出 `CCM2` 前默认执行一次轻量**私有符号擦除 Pass**：
+     - **私有函数名索引化**：凡未列入模块 `export [...]` 的私有函数及泛型单态化内部特化实例，一律从字符串调用收敛为模块内连续 `FuncId(u32)` 下标（`STRT` 表不写入私有函数名；线上堆栈帧显示为 `<module>:$f<id> (<file>:<line>)`）。
+     - **纯内部类型 `ValueShape` 匿名化**：通过静态边界可达性分析，凡不出现在公开导出签名、不属于 Actor `state` 热更 `Schema`、且不参与跨节点 Wire / `term_to_binary` / JSON 字段名反射编解码的内部 `Struct`/`Enum`，全部清空类型名与字段名字符串，仅保留物理槽位形状列表。
+     - **性能与体积收益**：Cranelift JIT 编译后的机器码运行期 **0 损耗**；模块冷加载阶段省去约 30% 的短字符串反序列化分配，且模块内函数解析由 `HashMap<String, _>` 变为数组 `O(1)` 直取。
+     - **旁路 `symbols.map` 离线还原**：支持 `cel compile --emit-symbol-map`（`cel release` 默认自动归档至构建机本地 `_build/releases/snapshots/<counter>/symbols.map`，**绝不打入交付包**），记录 `(module, $f<id>) -> 原始函数名/单态化签名`，供研发团队离线还原线上脱敏堆栈（开发调试如需在包内保留私有函数名，可显式传 `--keep-private-names`）。
+4. **统一 `.cpr` 签名模型，终结双套签名口径**：
    - 废止 `src/cel-cli/src/main.rs` 中旧 `cel bundle sign` 将 `.so`/`.dll` 视为 `kind = 1` 原生 Actor 可执行体的遗留约定。
    - 所有生产签名包统一使用 `.cpr` 扩展名（底层复用 `cel-arb` Ed25519 信封格式）：常规开发发布使用 `cel release` 自动完成增量编译、Actor Schema / `code_change` 兼容性静态审计、持久化计数器递增与签名；高级离线签名流水线使用 `cel bundle sign` 对已生成的确定性构建目录离线签名，两者产出完全同构的 `.cpr` 格式。
-4. **含原生 NIF 扩展项目的边界**：
+5. **含原生 NIF 扩展项目的边界**：
    - 纯 Cel 项目产出的 `.cpl` / `.cps` / `.cpr` 100% 跨平台（OS/CPU 无关，加载后由目标机 `cel` 内置的 Cranelift JIT 生成本地机器码）。
    - 若项目在 `cel.config` 中声明了平台原生 NIF 动态库（`nifs`），打包器须在包头 `target_abi` 字段写入精确的 Target Triple（如 `x86_64-unknown-linux-gnu`），拒绝跨架构混用。
 
@@ -198,16 +204,16 @@ cel-<version>-<os>-<arch>/
 | `4..6` | `format_major` | `u16` | 容器主版本号（当前为 `2`，不兼容变更时递增） |
 | `6..8` | `format_minor` | `u16` | 容器次版本号（当前为 `0`，向后兼容新增可选段时递增） |
 | `8..12` | `compiler_abi` | `u32` | Typed MIR / 标准库内建符号 ABI 版本号，不匹配时明确报版本错误 |
-| `12..16` | `flags` | `u32` | `bit 0`: `HAS_LINE_TABLE`（默认置 1，`--strip-debug` 置 0）；`bit 1`: `HAS_DEBUG_LOCALS`（`--debug-info`）；`bit 2`: `HAS_EMBEDDED_SOURCE`（`--embed-source`）；`bit 3`: `DETERMINISTIC`（默认置 1）；`bit 4`: `HAS_ACTORS` |
+| `12..16` | `flags` | `u32` | `bit 0`: `HAS_LINE_TABLE`（默认置 1，`--strip-debug` 置 0）；`bit 1`: `HAS_DEBUG_LOCALS`（`--debug-info`）；`bit 2`: `HAS_EMBEDDED_SOURCE`（`--embed-source`）；`bit 3`: `DETERMINISTIC`（默认置 1）；`bit 4`: `HAS_ACTORS`；`bit 5`: `PRIVATE_SYMBOLS_STRIPPED`（默认置 1，`--keep-private-names` 置 0） |
 | `16..20` | `section_count` | `u32` | 分段目录条目数（标准构建为 5 段，全量调试最高 7 段） |
 | `20..24` | `module_name_id` | `u32` | 模块名在 `STRT` 字符串表中的索引 |
 | `24..32` | `source_digest64` | `u64` | 原始源码与宏依赖闭包的 64 位指纹（仅用于本地增量编译命中判定） |
 
 紧随文件头的是 `section_count` 个 16 字节的 `SectionEntry { tag: [u8; 4], flags: u32, offset: u32, len: u32 }`：
-- **`STRT`（String & Atom Table，必选）**：模块内引用的去重 UTF-8 标识符、Atom 字面量与导出名表。
+- **`STRT`（String & Atom Table，必选）**：仅存放 `export` 导出符号、跨模块外部调用目标名、Atom 字面量及跨边界序列化/Actor `Schema` 必需的字段名（默认已剔除全部模块私有函数名与纯内部 Struct 字段名）。
 - **`SIGN`（Export & Schema Summary，必选）**：导出的函数签名（名称、元数、参数与返回 `ValueShape`）、公开名义类型定义、Actor `Schema`（`actor_type_id`、`state_version`、Handler ID 与消息契约）。跨模块增量类型检查（`cel check`）与 `cel lsp` 补全只需 `mmap` 读取 `SIGN` 段，无需反序列化函数体 `TMIR`。
 - **`CNST`（Constant Pool，必选）**：大整数、浮点数、二进制字面量（`<<...>>`）与静态查找表常量池。
-- **`TMIR`（Typed MIR Body，必选）**：已完成单态化模板记录、借用检查、`Adopt`/`Retain` 引用计数规划及异步状态机切点分析的紧凑二进制 MIR 指令流。运行时加载后直接喂给 Cranelift JIT 编译执行。
+- **`TMIR`（Typed MIR Body，必选）**：已完成单态化模板记录、借用检查、`Adopt`/`Retain` 引用计数规划、异步状态机切点分析及**私有符号擦除**的紧凑二进制 MIR 指令流（模块内调用直接编码为 `FuncId(u32)` 数组下标，结构体字段访问编码为槽位 `index: u32`，纯内部 `ValueShape` 仅保留匿名物理布局）。运行时加载后 `O(1)` 绑定函数表并直接喂给 Cranelift JIT 编译执行。
 - **`LINE`（Line Mapping，默认开启，`--strip-debug` 可剥离）**：采用前缀差分（Delta-Encoded）编码指令偏移到源文件名相对标识及行列号的映射，体积通常不足源码的 8%，不携带任何源码字符。
 - **`LOCL`（Local Slot Symbols，可选，`--debug-info` 开启）**：记录寄存器与可恢复帧槽位的局部变量名与类型调试元数据，不含源码正文。
 - **`SRCT`（Compressed Source Text，可选，仅 `--embed-source` / `--debug-info=full` 开启）**：存放 4 字节未压缩长度 + zlib 压缩后的原始 UTF-8 `.cer` 源码字节流。所有下游交付打包器（`pack` / `escriptize` / `bundle-exe` / `release`）默认执行无损段裁剪：若未显式透传 `--embed-source`，在封装时直接移除 `SRCT` 段目录项与数据块、清除 `flags` 的 `HAS_EMBEDDED_SOURCE` 位并重新计算末尾 SHA-256，无需重新编译 `TMIR`。
@@ -302,7 +308,7 @@ cel-<version>-<os>-<arch>/
 
 ### P1：预编译二进制产物实质化（`CCM2` + `std/*.ccm` 预编译内嵌）
 
-1. 在 `celc-mir` 与 `celc-project` 中实现确定性二进制序列化/反序列化，落地 **§5.1 `CCM2`**（`STRT` / `SIGN` / `CNST` / `TMIR` / `LINE` / `LOCL` / `SRCT` + SHA-256 及打包自动剥离 `SRCT` 机制）。
+1. 在 `celc-mir` 与 `celc-project` 中实现私有符号擦除 Pass（内部函数转 `FuncId(u32)`、纯内部 `ValueShape` 字段名擦除与旁路 `symbols.map` 输出）及确定性二进制序列化/反序列化，落地 **§5.1 `CCM2`**（`STRT` / `SIGN` / `CNST` / `TMIR` / `LINE` / `LOCL` / `SRCT` + SHA-256 及打包自动剥离 `SRCT` 机制）。
 2. 将 `cel(.exe)` 内嵌的 `stdlib/std/*.cer` 由明文字符串 `include_str!` 升级为构建期预编译的 `std/*.ccm`（`CCM2` 二进制表），彻底消除运行期重复解析核心标准库的开销。
 3. 将 `cel compile`、`cel pack`、`cel escriptize`、`cel release` 默认输出切换至 `CCM2` / `CPL2` / `CPS2` / `cel-bytecode-v2`（加载器保留对 `CCM1` / `CPL1` / `CPS1` / `cel-source-v1` 的只读兼容）。
 
