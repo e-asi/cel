@@ -72,45 +72,45 @@ actor Controller {
 
     Load(definition: Definition): Result<bool,String> ->
         name = clone(definition.app.name),
-        if maps:has(state.catalog,clone(name)) -> return Err("application already loaded"); end,
+        if maps:has(state.catalog,clone(name)) -> return Err("application already loaded") end,
         maps:put(state.catalog,name,definition), Ok(true).
 
     Ensure(name: String): Result<Vec<String>,String> ->
         order = launch_order(name,clone(state.catalog),clone(state.running))?,
         started: Vec<String> = vec:new(),
         for item in order {
-            def = maps:fetch(clone(state.catalog),clone(item))?;
-            run = clone(def.launch);
-            outcome = run();
+            def = maps:fetch(clone(state.catalog),clone(item))?,
+            run = clone(def.launch),
+            outcome = run(),
             case outcome of
                 Ok(true) -> maps:put(state.running,clone(item),clone(def.app.version)), vec:push(started,item);
                 _ ->
                     reason = case outcome of Err(error) -> error; _ -> "application refused to start" end,
                     while len(started)>0 {
-                        old = vec:pop(started) ?? "";
-                        previous = maps:fetch(clone(state.catalog),clone(old))?;
-                        halt = clone(previous.shutdown);
+                        old = vec:pop(started) ?? "",
+                        previous = maps:fetch(clone(state.catalog),clone(old))?,
+                        halt = clone(previous.shutdown),
                         case halt() of
                             Ok(true) -> _ = maps:remove(state.running,old);
-                            _ -> return Err(string:concat(reason,string:concat("; rollback failed for ",old)));
+                            _ -> return Err(string:concat(reason,string:concat("; rollback failed for ",old)))
                         end
                     },
-                    return Err(reason);
+                    return Err(reason)
             end
         }, Ok(started).
 
     List(): Vec<{String,String}> -> maps:to_list(clone(state.running)).
 
     Halt(name: String): Result<bool,String> ->
-        if not maps:has(state.running,clone(name)) -> return Ok(false); end,
+        if not maps:has(state.running,clone(name)) -> return Ok(false) end,
         for other in maps:keys(clone(state.running)) {
-            def = maps:fetch(clone(state.catalog),other)?;
-            if lists:member(def.dependencies,clone(name)) -> return Err("application is required by a running dependent"); end
+            def = maps:fetch(clone(state.catalog),other)?,
+            if lists:member(def.dependencies,clone(name)) -> return Err("application is required by a running dependent") end
         },
         def = maps:fetch(clone(state.catalog),clone(name))?,
         halt = clone(def.shutdown),
         closed = halt()?,
-        if not closed -> return Ok(false); end,
+        if not closed -> return Ok(false) end,
         _ = maps:remove(state.running,name), Ok(true).
 }
 
@@ -119,7 +119,7 @@ launch_order(name: String, catalog: Map<String,Definition>, running: Map<String,
     stack: Vec<{String,bool}> = vec:new(), vec:push(stack,{name,false}),
     visited: Map<String,bool> = maps:new(), order: Vec<String> = vec:new(),
     while len(stack)>0 {
-        {item,finished} = vec:pop(stack) ?? {"",false};
+        {item,finished} = vec:pop(stack) ?? {"",false},
         if finished ->
             maps:put(visited,clone(item),true), vec:push(order,item);
            not maps:has(running,clone(item)) ->
@@ -130,7 +130,7 @@ launch_order(name: String, catalog: Map<String,Definition>, running: Map<String,
                     def = maps:fetch(clone(catalog),clone(item))?,
                     maps:put(visited,clone(item),false), vec:push(stack,{item,true}),
                     deps = def.dependencies, vec_reverse(deps),
-                    for dependency in deps { vec:push(stack,{dependency,false}); }
+                    for dependency in deps { vec:push(stack,{dependency,false}) }
             end
         end
     }, Ok(order).
@@ -141,7 +141,7 @@ controller(): Result<ActorRef<Controller>,String> ->
         None -> {}
     end,
     candidate = spawn(Controller),
-    if register(candidate,Controller,"cel.application") -> return Ok(candidate); end,
+    if register(candidate,Controller,"cel.application") -> return Ok(candidate) end,
     stop(candidate,Controller),
     case whereis(Controller,"cel.application") of
         Some(found) -> Ok(found); None -> Err("application controller unavailable")

@@ -18,7 +18,7 @@ postpone<S,E>(event: E, machine: Machine<S,E>): Machine<S,E> ->
 /// 改变状态，取消旧定时器并使已排队的旧超时失效。相同状态保留推迟队列和计时器。
 next_state<S,E>(next: S, machine: Machine<S,E>): Machine<S,E> ->
     same = case {clone(next), clone(machine.phase)} of {phase,phase} -> true; _ -> false end,
-    if same -> return machine; end,
+    if same -> return machine end,
     case machine.timer of Some(id) -> _ = cancel_timer(id); None -> {} end,
     machine.phase = next, machine.timer = None, machine.generation += 1,
     delayed = clone(machine.deferred), vec_reverse(delayed),

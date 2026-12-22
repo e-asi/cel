@@ -7,9 +7,9 @@ get_value<K, V>(list: Vec<{K, V}>, key: K, default_val: V): V ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
-        if k == key -> return v; end
-        i += 1;
+        {k, v} = clone(list[i]),
+        if k == key -> return v end,
+        i += 1
     },
     default_val.
 
@@ -18,9 +18,9 @@ lookup<K, V>(list: Vec<{K, V}>, key: K): Option<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
-        if k == key -> return Some({k, v}); end
-        i += 1;
+        {k, v} = clone(list[i]),
+        if k == key -> return Some({k, v}) end,
+        i += 1
     },
     None.
 
@@ -30,9 +30,9 @@ lookup_all<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
-        if k == key -> vec:push(out, {k, v}) end
-        i += 1;
+        {k, v} = clone(list[i]),
+        if k == key -> vec:push(out, {k, v}) end,
+        i += 1
     },
     out.
 
@@ -42,9 +42,9 @@ get_all_values<K, V>(list: Vec<{K, V}>, key: K): Vec<V> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
-        if k == key -> vec:push(out, v) end
-        i += 1;
+        {k, v} = clone(list[i]),
+        if k == key -> vec:push(out, v) end,
+        i += 1
     },
     out.
 
@@ -54,19 +54,19 @@ get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, _} = clone(list[i]);
-        found = false;
-        m = len(out);
-        j: u64 = 0;
+        {k, _} = clone(list[i]),
+        found = false,
+        m = len(out),
+        j: u64 = 0,
         while j < m {
             if out[j] == k -> begin
                 found = true;
                 break;
-            end end
-            j += 1;
-        }
-        if not found -> vec:push(out, k) end
-        i += 1;
+            end end,
+            j += 1
+        },
+        if not found -> vec:push(out, k) end,
+        i += 1
     },
     out.
 
@@ -75,9 +75,9 @@ is_defined<K, V>(list: Vec<{K, V}>, key: K): bool ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, _} = clone(list[i]);
-        if k == key -> return true; end
-        i += 1;
+        {k, _} = clone(list[i]),
+        if k == key -> return true end,
+        i += 1
     },
     false.
 
@@ -87,9 +87,9 @@ delete<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
-        if k != key -> vec:push(out, {k, v}) end
-        i += 1;
+        {k, v} = clone(list[i]),
+        if k != key -> vec:push(out, {k, v}) end,
+        i += 1
     },
     out.
 
@@ -101,7 +101,7 @@ get_value<K, V>(xs: Vec<{K, V}>, key: K): Option<V> ->
 to_map<K, V>(xs: Vec<{K, V}>): Map<K, V> ->
     out: Map<K, V> = maps:new(),
     for entry in xs {
-        {key, value} = entry;
+        {key, value} = entry,
         if not maps:has(out, clone(key)) -> maps:put(out, key, value) end
     },
     out.

@@ -10,9 +10,9 @@ main(): Result<String,String> ->
     records=spawn(InheritedGateway::<Traced<JsonRecordCodec>>),
     configure=request(records,InheritedGateway::<Traced<JsonRecordCodec>>::Configure(Traced{inner:JsonRecordCodec{limit:100}})),
     case receive(configure,InheritedGateway::<Traced<JsonRecordCodec>>::Configure,1000)? of
-        Some(done) -> assert(done); None -> stop(records,InheritedGateway::<Traced<JsonRecordCodec>>),return Err("configure timeout");
+        Some(done) -> assert(done); None -> stop(records,InheritedGateway::<Traced<JsonRecordCodec>>),return Err("configure timeout")
     end,
     pending=request(records,InheritedGateway::<Traced<JsonRecordCodec>>::Handle(text)),
     reply=receive(pending,InheritedGateway::<Traced<JsonRecordCodec>>::Handle,1000),
     stop(records,InheritedGateway::<Traced<JsonRecordCodec>>),
-    case reply? of Some(value) -> return value; None -> return Err("handle timeout"); end.
+    case reply? of Some(value) -> return value; None -> return Err("handle timeout") end.

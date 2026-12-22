@@ -137,19 +137,19 @@ rebalance_path<K, V>(nodes: Vec<Node<K, V>>, path: Vec<u64>, dirs: Vec<bool>, ch
     cur = child,
     i = len(path),
     while i > 0 {
-        i -= 1;
-        parent = path[i];
-        go_left = dirs[i];
-        pn = clone(nodes[parent]);
+        i -= 1,
+        parent = path[i],
+        go_left = dirs[i],
+        pn = clone(nodes[parent]),
         updated_pn = if go_left ->
             Node { key: pn.key, value: pn.value, left: cur, right: pn.right, height: pn.height };
         _ ->
             Node { key: pn.key, value: pn.value, left: pn.left, right: cur, height: pn.height }
-        end;
-        nodes[parent] = updated_pn;
-        {nodes2, balanced} = balance_node(nodes, parent);
-        nodes = nodes2;
-        cur = balanced;
+        end,
+        nodes[parent] = updated_pn,
+        {nodes2, balanced} = balance_node(nodes, parent),
+        nodes = nodes2,
+        cur = balanced
     },
     {nodes, cur}.
 
@@ -157,9 +157,9 @@ rebalance_path<K, V>(nodes: Vec<Node<K, V>>, path: Vec<u64>, dirs: Vec<bool>, ch
 lookup<K, V>(tree: Tree<K, V>, key: K): Option<V> ->
     cur = tree.root,
     while cur != nil_idx() {
-        n = clone(tree.nodes[cur]);
-        if key == n.key -> return Some(n.value); end;
-        if key < n.key -> cur = n.left; _ -> cur = n.right end;
+        n = clone(tree.nodes[cur]),
+        if key == n.key -> return Some(n.value) end,
+        if key < n.key -> cur = n.left; _ -> cur = n.right end
     },
     None.
 
@@ -175,19 +175,19 @@ enter<K, V>(tree: Tree<K, V>, key: K, value: V): Tree<K, V> ->
     dirs: Vec<bool> = vec:new(),
     cur = tree.root,
     while cur != nil_idx() {
-        n = clone(nodes[cur]);
+        n = clone(nodes[cur]),
         if key == n.key ->
             nodes[cur] = Node { key, value, left: n.left, right: n.right, height: n.height },
-            return Tree { nodes, root: tree.root, count: tree.count };
-        end;
-        vec:push(path, cur);
+            return Tree { nodes, root: tree.root, count: tree.count }
+        end,
+        vec:push(path, cur),
         if key < n.key ->
             vec:push(dirs, true),
             cur = n.left;
         _ ->
             vec:push(dirs, false),
             cur = n.right
-        end;
+        end
     },
     new_idx = len(nodes),
     vec:push(nodes, Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 }),
@@ -202,21 +202,21 @@ delete<K, V>(tree: Tree<K, V>, key: K): Result<Tree<K, V>, String> ->
     cur = tree.root,
     found: bool = false,
     while cur != nil_idx() {
-        n = clone(nodes[cur]);
+        n = clone(nodes[cur]),
         if key == n.key ->
             found = true,
-            break;
-        end;
-        vec:push(path, cur);
+            break
+        end,
+        vec:push(path, cur),
         if key < n.key ->
             vec:push(dirs, true),
             cur = n.left;
         _ ->
             vec:push(dirs, false),
             cur = n.right
-        end;
+        end
     },
-    if not found -> return Err("missing tree key"); end,
+    if not found -> return Err("missing tree key") end,
     target = clone(nodes[cur]),
     replacement: u64 = nil_idx(),
     if target.left == nil_idx() ->
@@ -228,9 +228,9 @@ delete<K, V>(tree: Tree<K, V>, key: K): Result<Tree<K, V>, String> ->
         vec:push(dirs, false),
         succ = target.right,
         while nodes[succ].left != nil_idx() {
-            vec:push(path, succ);
-            vec:push(dirs, true);
-            succ = nodes[succ].left;
+            vec:push(path, succ),
+            vec:push(dirs, true),
+            succ = nodes[succ].left
         },
         sn = clone(nodes[succ]),
         nodes[cur] = Node {
@@ -250,8 +250,8 @@ iterator<K, V>(tree: Tree<K, V>): Iterator<K, V> ->
     stack: Vec<u64> = vec:new(),
     cur = tree.root,
     while cur != nil_idx() {
-        vec:push(stack, cur);
-        cur = tree.nodes[cur].left;
+        vec:push(stack, cur),
+        cur = tree.nodes[cur].left
     },
     Iterator { nodes: tree.nodes, stack }.
 
@@ -263,8 +263,8 @@ next<K, V>(it: Iterator<K, V>): Option<{K, V, Iterator<K, V>}> ->
             n = clone(it.nodes[idx]),
             cur = n.right,
             while cur != nil_idx() {
-                vec:push(it.stack, cur);
-                cur = it.nodes[cur].left;
+                vec:push(it.stack, cur),
+                cur = it.nodes[cur].left
             },
             Some({n.key, n.value, it})
     end.

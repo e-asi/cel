@@ -52,25 +52,25 @@ chunks(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String
     metadata = std::http::max_header_bytes(),
     left = limit,
     while true {
-        size_line = line(socket, metadata, start, timeout)?;
-        metadata -= len(size_line);
-        n = http:chunk_size(clone(size_line))?;
-        vec:push(parts, size_line);
-        if n == 0 -> break; end
-        if n > left -> return Err("HTTP body exceeds limit"); end
-        left -= n;
-        vec:push(parts, tcp:recv_exact_timeout(socket, n, remaining(start, timeout)?)?);
-        crlf = tcp:recv_exact_timeout(socket, 2, remaining(start, timeout)?)?;
-        if not crypto:hash_equals(crlf, <<13,10>>) -> return Err("invalid chunk terminator"); end
-        vec:push(parts, crlf);
+        size_line = line(socket, metadata, start, timeout)?,
+        metadata -= len(size_line),
+        n = http:chunk_size(clone(size_line))?,
+        vec:push(parts, size_line),
+        if n == 0 -> break end,
+        if n > left -> return Err("HTTP body exceeds limit") end,
+        left -= n,
+        vec:push(parts, tcp:recv_exact_timeout(socket, n, remaining(start, timeout)?)?),
+        crlf = tcp:recv_exact_timeout(socket, 2, remaining(start, timeout)?)?,
+        if not crypto:hash_equals(crlf, <<13,10>>) -> return Err("invalid chunk terminator") end,
+        vec:push(parts, crlf)
     },
     trailer_limit = std::http::max_header_bytes(),
     while true {
-        trailer = line(socket, trailer_limit, start, timeout)?;
-        trailer_limit -= len(trailer);
-        last = crypto:hash_equals(clone(trailer), <<13,10>>);
-        vec:push(parts, trailer);
-        if last -> break; end
+        trailer = line(socket, trailer_limit, start, timeout)?,
+        trailer_limit -= len(trailer),
+        last = crypto:hash_equals(clone(trailer), <<13,10>>),
+        vec:push(parts, trailer),
+        if last -> break end
     },
     http:decode_chunked(binary:concat_parts(parts)?, limit).
 
@@ -79,10 +79,10 @@ body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: 
         Some(te) -> {
             te_low = string:lowercase(te);
             if string:contains(clone(te_low), "chunked") ->
-                return chunks(socket, limit, start, timeout);
+                return chunks(socket, limit, start, timeout)
             end;
             if string:trim(te_low) != "identity" ->
-                return Err("unsupported Transfer-Encoding");
+                return Err("unsupported Transfer-Encoding")
             end;
         };
         None -> {}
@@ -90,18 +90,18 @@ body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: 
     if option:is_some(http:header(clone(head), "content-length")) ->
         length = json:get(head, "content_length") ?? json:null(),
         n = json:as_u64(length) ?? 0,
-        return fixed_body(socket, n, limit, start, timeout);
+        return fixed_body(socket, n, limit, start, timeout)
     end,
-    if not until_eof -> return Ok(<<>>); end,
+    if not until_eof -> return Ok(<<>>) end,
     parts: Vec<Binary> = vec:new(),
     left = limit,
     while true {
-        budget = if left < 16384 -> left + 1; _ -> 16384 end;
-        part = tcp:recv_timeout(socket, budget, remaining(start, timeout)?)?;
-        if len(part) == 0 -> break; end
-        if len(part) > left -> return Err("HTTP body exceeds limit"); end
-        left -= len(part);
-        vec:push(parts, part);
+        budget = if left < 16384 -> left + 1; _ -> 16384 end,
+        part = tcp:recv_timeout(socket, budget, remaining(start, timeout)?)?,
+        if len(part) == 0 -> break end,
+        if len(part) > left -> return Err("HTTP body exceeds limit") end,
+        left -= len(part),
+        vec:push(parts, part)
     },
     binary:concat_parts(parts).
 
@@ -131,6 +131,6 @@ recv_response(socket: u64, method: String, max_body: u64, timeout_ms: u64): Resu
     end.
 
 fixed_body(socket: u64, n: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String> ->
-    if n > limit -> return Err("HTTP body exceeds limit"); end,
-    if n == 0 -> return Ok(<<>>); end,
+    if n > limit -> return Err("HTTP body exceeds limit") end,
+    if n == 0 -> return Ok(<<>>) end,
     tcp:recv_exact_timeout(socket, n, remaining(start, timeout)?).

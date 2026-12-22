@@ -30,22 +30,22 @@ actor SampleNetwork {
         Ok({address, accepted}).
 
     Resize(count: u64): Result<u64, String> ->
-        if count > 256 -> return Err("idle TCP pairs must be at most 256"); end,
+        if count > 256 -> return Err("idle TCP pairs must be at most 256") end,
         current = len(state.pairs),
         target = if count > current + 32 -> current + 32;
                     current > count + 32 -> current - 32;
                     _ -> count end,
         while len(state.pairs) < target {
-            left = tcp:connect_timeout(clone(state.address), 1500)?;
+            left = tcp:connect_timeout(clone(state.address), 1500)?,
             case tcp:accept_timeout(state.listener, 1500) of
                 Ok(right) -> vec_push(state.pairs, {left, right});
-                Err(error) -> tcp:close(left)?, return Err(error);
+                Err(error) -> tcp:close(left)?, return Err(error)
             end
         },
         while len(state.pairs) > target {
             case vec_pop(state.pairs) of
                 Some({left, right}) -> tcp:close(left)?, tcp:close(right)?;
-                None -> return Err("TCP pair missing");
+                None -> return Err("TCP pair missing")
             end
         },
         Ok(len(state.pairs)).

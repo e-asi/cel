@@ -197,12 +197,12 @@ fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
         fn batch(n:u64)->u64 {
             v:Vec<Pair> = vec_new(); count:u64 = 0; i:u64 = 0;
             while i<n {
-                vec_push(v,Pair{x:i,y:1});
+                vec_push(v,Pair{x:i,y:1}),
                 if len(v)==16 -> begin
-                    for p in v { count += p.y; }
+                    for p in v { count += p.y }
                     v=vec_new(); count += vec_capacity(v);
-                end end
-                i+=1;
+                end end,
+                i+=1
             }
             return count+len(v);
         }
@@ -212,7 +212,7 @@ fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
         }
         fn snapshot()->u64 {
             v:Vec<u64> = vec_new(); vec_push(v,2); vec_push(v,3); total:u64=0;
-            for x in v { v[1]=7; total+=x; }
+            for x in v { v[1]=7, total+=x }
             return total+v[1];
         }
         fn bytes(b:Binary,i:i64)->u64 {
@@ -220,7 +220,7 @@ fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
         }
         fn empty_binaries(n:u64)->u64 {
             i:u64=0; b:Binary=<<>>;
-            while i<n { b=<<>>; i+=1; }
+            while i<n { b=<<>>, i+=1 }
             return len(b);
         }
     "#);
@@ -256,9 +256,9 @@ fn mixed_width_heap_cells_keep_stable_payloads_as_the_arena_grows() {
             small:Heap<u64>=heap_new(7)?;
             i:u64=0; total:u64=0;
             while i<n {
-                other:Owned<Wide>=own_new(Wide{a:i,b:2,c:3,d:4,e:5,f:i})?;
-                value:Wide=own_unbox(other)?;
-                total+=value.f; i+=1;
+                other:Owned<Wide>=own_new(Wide{a:i,b:2,c:3,d:4,e:5,f:i})?,
+                value:Wide=own_unbox(other)?,
+                total+=value.f, i+=1
             }
             x:Wide=heap_unbox(first)?; y:Wide=heap_unbox(first)?;
             return Ok(total+x.a+y.f+heap_unbox(small)?);
@@ -307,7 +307,7 @@ fn wide_records_cross_host_and_internal_calls_and_collection_scratch() {
 fn exporting_a_vec_checks_the_host_result_memory_budget() {
     let program = build_program("fn build()->Vec<u64> {
         v:Vec<u64>=vec_new(); i:u64=0;
-        while i<512 {vec_push(v,i); i+=1;}
+        while i<512 {vec_push(v,i), i+=1}
         print_bool(true); return v;
     }");
     let run = |opts| program.run_with_engine("build", &[], opts, Engine::CraneliftJit);
@@ -432,10 +432,10 @@ fn packed_push_length_survives_growth_clear_and_a_live_alias() {
         fn collect(n:u64)->u64 {
             v:Vec<Pair>=vec_new(); i:u64=0; total:u64=0;
             while i<n {
-                vec_push(v,Pair{a:i,b:7});
-                total+=len(v);
-                if len(v)==9 -> begin v=vec_new(); end end
-                i+=1;
+                vec_push(v,Pair{a:i,b:7}),
+                total+=len(v),
+                if len(v)==9 -> begin v=vec_new(); end end,
+                i+=1
             }
             snapshot=v;
             vec_push(v,Pair{a:1,b:2});
@@ -443,7 +443,7 @@ fn packed_push_length_survives_growth_clear_and_a_live_alias() {
         }
         fn grow(n:u64)->u64 {
             v:Vec<Pair>=vec_new(); i:u64=0;
-            while i<n { vec_push(v,Pair{a:i,b:1}); i=len(v); }
+            while i<n { vec_push(v,Pair{a:i,b:1}), i=len(v) }
             return i;
         }
     "#);
@@ -518,8 +518,8 @@ fn inlined_result_loop_admits_frames_only_when_called() {
                 _ -> begin
                     row=Row{value:total,enabled:enabled};
                     total=case score(row) of Ok(v)->v; Err(v)->v+2 end;
-                end end
-                i+=1;
+                end end,
+                i+=1
             }
             return total;
         }
@@ -856,8 +856,8 @@ fn loops_recursion_and_mutual_recursion_match_mir() {
             i: u64 = 0;
             total: u64 = seed;
             while i < n {
-                total += i;
-                i += 1;
+                total += i,
+                i += 1
             }
             return total;
         }
@@ -990,8 +990,8 @@ fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                acc += i;
-                i += 1;
+                acc += i,
+                i += 1
             }
             return acc;
         }
@@ -1201,8 +1201,8 @@ fn tiered_hot_call_and_fuel_promotion_works() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                acc += i;
-                i += 1;
+                acc += i,
+                i += 1
             }
             return acc;
         }
@@ -1235,8 +1235,8 @@ fn tiered_hot_call_and_fuel_promotion_works() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                acc += i;
-                i += 1;
+                acc += i,
+                i += 1
             }
             return acc;
         }
@@ -1274,20 +1274,20 @@ fn binary_operations_and_bitmix_match_mir() {
             data: Binary = <<>>;
             i: u64 = 0;
             while i < n {
-                v = (i * 2654435761 + seed * 40503) % 65536;
-                binary_push(data, v bsr 8);
-                binary_push(data, v band 255);
-                h = (h bxor v) * 16777619;
-                h = h band 4294967295;
-                h = (h bsl 7) bor (h bsr 25);
-                h = h band 4294967295;
-                i += 1;
+                v = (i * 2654435761 + seed * 40503) % 65536,
+                binary_push(data, v bsr 8),
+                binary_push(data, v band 255),
+                h = (h bxor v) * 16777619,
+                h = h band 4294967295,
+                h = (h bsl 7) bor (h bsr 25),
+                h = h band 4294967295,
+                i += 1
             }
             total: u64 = mix(len(data), h);
             i = 0;
             while i < len(data) {
-                total = mix(total, data[i] * 31 + (total bsr 3));
-                i += 1;
+                total = mix(total, data[i] * 31 + (total bsr 3)),
+                i += 1
             }
             return total;
         }
@@ -1316,19 +1316,19 @@ fn midpoint_arithmetic_requires_the_range_guard_and_keeps_index_faults() {
         fn search(n:u64, bound:u64, needle:u64)->u64 {
             values:Vec<u64>=vec_new();
             i:u64=0;
-            while i<n { vec_push(values,i*2); i+=1; }
+            while i<n { vec_push(values,i*2), i+=1 }
             rounds:u64=0;
             result:u64=0;
             while rounds<n {
-                lo:u64=0;
-                hi=bound;
+                lo:u64=0,
+                hi=bound,
                 while lo<hi {
-                    mid=lo+(hi-lo)/2;
+                    mid=lo+(hi-lo)/2,
                     if values[mid]<needle -> begin lo=mid+1; end;
                     _ -> begin hi=mid; end end
-                }
-                result+=lo;
-                rounds+=1;
+                },
+                result+=lo,
+                rounds+=1
             }
             return result;
         }
@@ -1366,7 +1366,7 @@ fn sequence_views_and_paired_appends_preserve_snapshots_and_first_fault() {
         fn grow(n:u64)->u64 {
             a:Vec<u64>=vec_new(); vec_push(a,3);
             old=clone(a); bound=len(a); i:u64=0;
-            while i<n { vec_push(a,i); i+=1; }
+            while i<n { vec_push(a,i), i+=1 }
             return a[bound]+old[0]+a[n];
         }
         fn bytes(a:u64,b:u64)->Binary {
@@ -1382,8 +1382,8 @@ fn sequence_views_and_paired_appends_preserve_snapshots_and_first_fault() {
         fn words(n:u64)->String {
             text:String=""; i:u64=0;
             while i<n {
-                text=str_concat(text,"中"); text=str_concat(text,"");
-                text=str_concat(text,"abcdefgh"); text=str_concat(text,"é"); i+=1;
+                text=str_concat(text,"中"), text=str_concat(text,""),
+                text=str_concat(text,"abcdefgh"), text=str_concat(text,"é"), i+=1
             }
             copy=clone(text); text=str_concat(text,"!");
             return str_concat(text,copy);
@@ -1423,23 +1423,23 @@ fn vec_scalar_and_struct_operations_match_mir() {
             v: Vec<u64> = vec_new();
             i: u64 = 0;
             while i < n {
-                val = (i * 73 + seed) % 97;
-                pos = len(v);
-                while pos > 0 andalso v[pos - 1] > val { pos -= 1; }
-                vec_insert(v, pos, val);
-                i += 1;
+                val = (i * 73 + seed) % 97,
+                pos = len(v),
+                while pos > 0 andalso v[pos - 1] > val { pos -= 1 },
+                vec_insert(v, pos, val),
+                i += 1
             }
             v[0] = v[0] + 10;
             total: u64 = 0;
-            for x in v { total = total * 33 + x; }
+            for x in v { total = total * 33 + x }
             return total;
         }
         fn vec_of_records(n: u64) -> u64 {
             rows: Vec<Row> = vec_new();
             i: u64 = 0;
             while i < n {
-                vec_push(rows, Row { x: i * 3, y: i + 1, enabled: i % 2 == 0 });
-                i += 1;
+                vec_push(rows, Row { x: i * 3, y: i + 1, enabled: i % 2 == 0 }),
+                i += 1
             }
             total: u64 = 0;
             for r in rows {
@@ -1532,8 +1532,8 @@ fn map_scalar_and_struct_operations_match_mir() {
             m: Map<u64, u64> = #{};
             i: u64 = 0;
             while i < n {
-                map_put(m, i, i * 3 + seed);
-                i += 1;
+                map_put(m, i, i * 3 + seed),
+                i += 1
             }
             removed = case map_remove(m, 2) of Some(v) -> v; None -> 0 end;
             got = case map_get(m, 3) of Some(v) -> v; None -> 0 end;
@@ -1563,8 +1563,8 @@ fn string_operations_match_mir() {
             i: u64 = 0;
             while i < n {
                 if i % 3 == 0 -> begin text = str_concat(text, "xyz:tag!"); end;
-                   _ -> begin text = str_concat(text, "abc|def,"); end end
-                i += 1;
+                   _ -> begin text = str_concat(text, "abc|def,"); end end,
+                i += 1
             }
             at: u64 = case str_find(text, "tag!") of Some(idx) -> idx + 1; None -> 0 end;
             has: bool = str_contains(text, "xyz");
@@ -1593,7 +1593,7 @@ fn print_builtins_and_entry_collection_codecs_match_mir() {
         }
         fn double_vec(v: Vec<u64>) -> Vec<u64> {
             out: Vec<u64> = vec_new();
-            for x in v { vec_push(out, x * 2); }
+            for x in v { vec_push(out, x * 2) }
             return out;
         }
         fn print_and_trap(x: u64) -> u64 {
@@ -1776,8 +1776,8 @@ fn owned_async_first_quantum_resumes_without_replay_and_preserves_fault_output()
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                acc += i;
-                i += 1;
+                acc += i,
+                i += 1
             }
             if n == 0 -> begin
                 print("zero");
@@ -1840,8 +1840,8 @@ fn bench_owned_async_compiled_quantum_throughput() {
             i: u64 = 0;
             acc: u64 = seed;
             while i < n {
-                acc = (acc * 33 + (i % 19)) % 1000000007;
-                i += 1;
+                acc = (acc * 33 + (i % 19)) % 1000000007,
+                i += 1
             }
             return acc;
         }
@@ -1915,7 +1915,7 @@ fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
             arr: [i64; 4] = [7; 4],
             sum = 0,
             for i in 0..n begin
-                if i == 2 -> continue; end
+                if i == 2 -> continue end
                 sum += i;
             end,
             inc = 0,
@@ -2562,9 +2562,9 @@ fn phi_copy_read_only_vec_loop_uses_bounded_memory() {
             total: u64 = 0;
             i: u64 = 0;
             while i < 16384 {
-                choice: Vec<u64> = if flag -> a; _ -> b end;
-                total += len(choice) + len(a) + len(b);
-                i += 1;
+                choice: Vec<u64> = if flag -> a; _ -> b end,
+                total += len(choice) + len(a) + len(b),
+                i += 1
             }
             return total;
         }
@@ -2593,9 +2593,9 @@ fn phi_copy_arrays_share_reads_and_detach_on_element_updates() {
             total: u64 = 0;
             i: u64 = 0;
             while i < n {
-                choice: [u64; 4] = if flag -> a; _ -> b end;
-                total += first(choice);
-                i += 1;
+                choice: [u64; 4] = if flag -> a; _ -> b end,
+                total += first(choice),
+                i += 1
             }
             return total;
         }
@@ -3023,28 +3023,28 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
         fn vec_crud_once(size: u64) -> u64 {
             v: Vec<u64> = vec_new();
             i: u64 = 0;
-            while i < size { vec_push(v, i + 1); i += 1; }
+            while i < size { vec_push(v, i + 1), i += 1 }
 
             reading = clone(v);
             i = 0;
             read_sum: u64 = 0;
-            while i < size { read_sum += reading[i]; i += 1; }
+            while i < size { read_sum += reading[i], i += 1 }
 
             i = 0;
-            while i < size { v[i] = i + 2; i += 1; }
+            while i < size { v[i] = i + 2, i += 1 }
 
             walking = clone(v);
             walk_sum: u64 = 0;
-            for x in walking { walk_sum += x; }
+            for x in walking { walk_sum += x }
 
-            while len(v) > 0 { _ = vec_pop(v); }
+            while len(v) > 0 { _ = vec_pop(v) }
             return read_sum + walk_sum;
         }
 
         fn map_crud_once(size: u64) -> u64 {
             m: Map<u64, u64> = map_new();
             i: u64 = 1;
-            while i <= size { map_put(m, i, i); i += 1; }
+            while i <= size { map_put(m, i, i), i += 1 }
 
             reading = clone(m);
             i = 1;
@@ -3053,19 +3053,19 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
                 case map_get(reading, i) of
                     Some(v) -> read_sum += v;
                     None -> begin end
-                end;
-                i += 1;
+                end,
+                i += 1
             }
 
             i = 1;
-            while i <= size { map_put(m, i, i + 1); i += 1; }
+            while i <= size { map_put(m, i, i + 1), i += 1 }
 
             walking = clone(m);
             walk_sum: u64 = 0;
-            for v in [val || _ := val <- walking] { walk_sum += v; }
+            for v in [val || _ := val <- walking] { walk_sum += v }
 
             i = 1;
-            while i <= size { map_remove(m, i); i += 1; }
+            while i <= size { map_remove(m, i), i += 1 }
             return read_sum + walk_sum + len(m);
         }
 
@@ -3073,8 +3073,8 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
             acc: u64 = 0;
             r: u64 = 0;
             while r < reps {
-                acc += vec_crud_once(size);
-                r += 1;
+                acc += vec_crud_once(size),
+                r += 1
             }
             return acc;
         }
@@ -3083,8 +3083,8 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
             acc: u64 = 0;
             r: u64 = 0;
             while r < reps {
-                acc += map_crud_once(size);
-                r += 1;
+                acc += map_crud_once(size),
+                r += 1
             }
             return acc;
         }
@@ -3972,8 +3972,8 @@ fn text_fast_armed_clone_and_same_source_concat_match_mir() {
             s: String = "";
             i: u64 = 0;
             while i < 8 {
-                s = str_concat(s, "abcd");
-                i += 1;
+                s = str_concat(s, "abcd"),
+                i += 1
             }
             c = clone(s);
             s = str_concat(s, "_ORIG");
@@ -4017,7 +4017,7 @@ fn vec_slice_head_tail_and_cow_isolation_match_mir() {
                     _ -> begin
                         break;
                     end
-                end;
+                end
             }
             return acc;
         }
@@ -4026,8 +4026,8 @@ fn vec_slice_head_tail_and_cow_isolation_match_mir() {
             xs: Vec<u64> = vec_new();
             i: u64 = 1;
             while i <= 10000 {
-                vec_push(xs, i);
-                i += 1;
+                vec_push(xs, i),
+                i += 1
             }
             return sum_list_match(xs);
         }
@@ -4118,8 +4118,8 @@ fn vec_slice_head_tail_and_cow_isolation_match_mir() {
             xs: Vec<u64> = vec_new();
             i: u64 = 0;
             while i < 256 {
-                vec_push(xs, i);
-                i += 1;
+                vec_push(xs, i),
+                i += 1
             }
             sub = xs[0..256];
             // Detaching sub requires 256 * 8 = 2048 B
@@ -4153,10 +4153,10 @@ fn unrolled_loop_cloned_invariant_overflow_and_vec_capacity_validation() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                x = clone(inv);
-                z = x + x;
-                acc = (acc + (z band 255)) band 65535;
-                i += 1;
+                x = clone(inv),
+                z = x + x,
+                acc = (acc + (z band 255)) band 65535,
+                i += 1
             }
             return acc;
         }
@@ -4164,7 +4164,7 @@ fn unrolled_loop_cloned_invariant_overflow_and_vec_capacity_validation() {
         fn sum_vec(xs: Vec<u64>) -> u64 {
             total: u64 = 0;
             for x in xs {
-                total = (total + (x band 255)) band 65535;
+                total = (total + (x band 255)) band 65535
             }
             return total;
         }
@@ -4196,9 +4196,9 @@ fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                q: u64 = if d != 0 -> (i + 10) / d; _ -> 0 end;
-                acc = (acc + (q band 255)) band 65535;
-                i += 1;
+                q: u64 = if d != 0 -> (i + 10) / d; _ -> 0 end,
+                acc = (acc + (q band 255)) band 65535,
+                i += 1
             }
             return acc;
         }
@@ -4211,9 +4211,9 @@ fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                z = double_u64(inv);
-                acc = (acc + (z band 255)) band 65535;
-                i += 1;
+                z = double_u64(inv),
+                acc = (acc + (z band 255)) band 65535,
+                i += 1
             }
             return acc;
         }
@@ -4222,9 +4222,9 @@ fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
             buf: Binary = <<>>;
             i: u64 = 0;
             while i < n {
-                b = inv / 100000;
-                binary_push(buf, b);
-                i += 1;
+                b = inv / 100000,
+                binary_push(buf, b),
+                i += 1
             }
             return buf;
         }
@@ -4262,12 +4262,12 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
             i: u64 = 0;
             acc: u64 = 17;
             while i < n {
-                c = clone(inv);
-                t = mix_leaf(c, i);
-                v: u64 = if (i band mask) == 0 andalso d != 0 -> (t + i) / d; _ -> t + 1 end;
-                w: u64 = if (i band 1) == 0 orelse (v band 3) == 0 -> v + 5; _ -> v band 1023 end;
-                acc = ((acc * 5 + w) band 1048575);
-                i += 1;
+                c = clone(inv),
+                t = mix_leaf(c, i),
+                v: u64 = if (i band mask) == 0 andalso d != 0 -> (t + i) / d; _ -> t + 1 end,
+                w: u64 = if (i band 1) == 0 orelse (v band 3) == 0 -> v + 5; _ -> v band 1023 end,
+                acc = ((acc * 5 + w) band 1048575),
+                i += 1
             }
             return acc;
         }
@@ -4276,15 +4276,15 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
             buf: Binary = <<>>;
             i: u64 = 0;
             while i < n {
-                b = ((i * 7 + seed) band 255);
-                binary_push(buf, b);
-                i += 1;
+                b = ((i * 7 + seed) band 255),
+                binary_push(buf, b),
+                i += 1
             }
             j: u64 = 0;
             total: u64 = 0;
             while j < len(buf) {
-                total = (total + buf[j] * (j + 1)) band 1048575;
-                j += 1;
+                total = (total + buf[j] * (j + 1)) band 1048575,
+                j += 1
             }
             return total;
         }
@@ -4292,7 +4292,7 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
         fn backward_scan_vec(xs: Vec<u64>, key: u64) -> u64 {
             pos: u64 = len(xs);
             while pos > 0 andalso xs[pos - 1] > key {
-                pos -= 1;
+                pos -= 1
             }
             return pos;
         }
@@ -4301,8 +4301,8 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
             out: String = "";
             i: u64 = 0;
             while i < n {
-                out = if (i band mask) == 0 -> str_concat(out, "abcd"); _ -> str_concat(out, "WXYZ") end;
-                i += 1;
+                out = if (i band mask) == 0 -> str_concat(out, "abcd"); _ -> str_concat(out, "WXYZ") end,
+                i += 1
             }
             return out;
         }
@@ -4365,8 +4365,8 @@ fn unrolled_f64_affine_vec_loop_matches_mir_and_traps() {
             sum: f64 = 0.0;
             k: u64 = 0;
             while k < n {
-                sum = sum + a[row * n + k] * b[k * n + col];
-                k += 1;
+                sum = sum + a[row * n + k] * b[k * n + col],
+                k += 1
             }
             return sum;
         }
@@ -4411,10 +4411,10 @@ fn loop_arena_rewind_bounds_memory_for_temporary_binaries_and_texts() {
             i: u64 = 0;
             acc: u64 = 0;
             while i < n {
-                b = <<prefix/binary, prefix/binary, prefix/binary>>;
-                s = str_concat(clone(base), clone(base));
-                acc += len(b) + len(s);
-                i += 1;
+                b = <<prefix/binary, prefix/binary, prefix/binary>>,
+                s = str_concat(clone(base), clone(base)),
+                acc += len(b) + len(s),
+                i += 1
             }
             return acc;
         }

@@ -677,9 +677,9 @@ mod tests {
     #[test]
     fn reverse_scan_preserves_bounds_comparison_and_fuel_across_refills() {
         let source = "fn scan(xs:Vec<i64>,p:u64,key:i64)->u64 {
-               while p>0 andalso xs[p-1]>=key {p-=1;} return p;}
+               while p>0 andalso xs[p-1]>=key {p-=1} return p;}
             fn control(xs:Vec<i64>,p:u64,key:i64)->u64 {
-               while p>0 andalso key<=xs[p-1] {p-=1;} return p;}";
+               while p>0 andalso key<=xs[p-1] {p-=1} return p;}";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let n = 20_000;
         let xs = Value::Vector { elements: (0..n).map(|i| Value::I64(i as i64 - 10_000)).collect(), capacity: n };
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn ordinary_fuel_matches_for_real_heap_and_native_frames() {
         let source = "fn sum(n:u64)->u64 { if n==0 -> begin return 0; end end return n+sum(n-1); }
-            fn loop_sum(n:u64)->u64 {i:u64=0; a:u64=0; while i<n { a+=i; i+=1; } return a;}";
+            fn loop_sum(n:u64)->u64 {i:u64=0; a:u64=0; while i<n { a+=i, i+=1 } return a;}";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for name in ["sum", "loop_sum"] {
             program.prepare_jit(name).unwrap();
@@ -721,7 +721,7 @@ mod tests {
     fn loops_only_share_a_reduction_with_an_unconditional_guest_call() {
         let source = r#"
             fn step(i:u64)->u64 { return i+1; }
-            fn covered(n:u64)->u64 { i:u64=0; while i<n { i=step(i); } return i; }
+            fn covered(n:u64)->u64 { i:u64=0; while i<n { i=step(i) } return i; }
             fn optional(n:u64,call:bool)->u64 {
                 i:u64=0; while i<n {
                     if call -> begin i=step(i); end; _ -> begin i+=1; end end
@@ -826,8 +826,8 @@ mod tests {
                 i: u64 = 0;
                 acc: u64 = 0;
                 while i < n {
-                    acc = acc + i;
-                    i = i + 1;
+                    acc = acc + i,
+                    i = i + 1
                 }
                 return acc;
             }
@@ -871,8 +871,8 @@ mod tests {
                 i: u64 = 0;
                 acc: u64 = 0;
                 while i < n {
-                    acc = acc + i;
-                    i = i + 1;
+                    acc = acc + i,
+                    i = i + 1
                 }
                 print_u64(acc);
                 return acc;
@@ -920,8 +920,8 @@ mod tests {
                 i: u64 = 0;
                 acc: u64 = 0;
                 while i < n {
-                    acc = acc + i;
-                    i = i + 1;
+                    acc = acc + i,
+                    i = i + 1
                 }
                 if trigger -> begin
                     return cold_helper(acc);
@@ -970,8 +970,8 @@ mod tests {
                 i: u64 = 0;
                 acc: u64 = 0;
                 while i < n {
-                    acc = acc + i;
-                    i = i + 1;
+                    acc = acc + i,
+                    i = i + 1
                 }
                 return acc;
             }
@@ -1004,8 +1004,8 @@ mod tests {
                 i: u64 = 0;
                 acc: u64 = 0;
                 while i < n {
-                    acc = acc + data[i % 4] + i;
-                    i = i + 1;
+                    acc = acc + data[i % 4] + i,
+                    i = i + 1
                 }
                 return acc + len(trace) - len(trace);
             }
@@ -1046,9 +1046,9 @@ mod tests {
                 i: u64 = 0;
                 acc: u64 = 0;
                 while i < n {
-                    d: u64 = n - 1 - i;
-                    acc = acc + (100 / d);
-                    i = i + 1;
+                    d: u64 = n - 1 - i,
+                    acc = acc + (100 / d),
+                    i = i + 1
                 }
                 return acc + len(trace) - len(trace);
             }
@@ -1098,14 +1098,14 @@ mod tests {
                 trace: String = std::debug::stacktrace();
                 i: u64 = 0;
                 while i < 64 {
-                    print("0123456789abcdef");
-                    i = i + 1;
+                    print("0123456789abcdef"),
+                    i = i + 1
                 }
                 v: Vec<u64> = vec_new();
                 j: u64 = 0;
                 while j < n {
-                    vec_push(v, j);
-                    j = j + 1;
+                    vec_push(v, j),
+                    j = j + 1
                 }
                 return len(v) + len(trace) - len(trace);
             }
@@ -1155,9 +1155,9 @@ mod tests {
                 acc: i64 = 0;
                 i: i64 = 0;
                 while i < n {
-                    if i == 2 -> begin print("two:"); end end
-                    acc = acc + i * 3;
-                    i = i + 1;
+                    if i == 2 -> begin print("two:"); end end,
+                    acc = acc + i * 3,
+                    i = i + 1
                 }
                 print("done");
                 return acc;

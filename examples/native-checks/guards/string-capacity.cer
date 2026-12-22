@@ -2,8 +2,8 @@ grow(count:i64): String ->
     text:String="x",
     i:i64=0,
     while i<count {
-        text=str_concat(text,text);
-        i+=1;
+        text=str_concat(text,text),
+        i+=1
     },
     text.
 main(): i64 ->

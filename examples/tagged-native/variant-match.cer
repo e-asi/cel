@@ -7,13 +7,13 @@ double(value:i64): i64 ->
 upgrade(input:Result<i64,bool>): Result<i64,bool> ->
     case input of
         Ok(value) -> return Ok(double(value));
-        Err(reason) -> return Err(reason);
+        Err(reason) -> return Err(reason)
     end.
 
 normalize(input:Option<i64>): Option<i64> ->
     case input of
         Some(value) -> return Some(value + 1);
-        None -> return Some(0);
+        None -> return Some(0)
     end.
 
 main(): Result<i64,bool> ->

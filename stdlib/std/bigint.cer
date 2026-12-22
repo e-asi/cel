@@ -10,14 +10,14 @@ from_u64(value: u64): BigInt ->
     digits: Vec<u64> = vec:new(),
     remaining = value,
     while remaining > 0 {
-        vec:push(digits, remaining % 10);
-        remaining = remaining / 10;
+        vec:push(digits, remaining % 10),
+        remaining = remaining / 10
     },
     BigInt { negative: false, digits }.
 
 normalized(negative: bool, digits: Vec<u64>): BigInt ->
     while len(digits) > 0 andalso digits[len(digits) - 1] == 0 {
-        vec:pop(digits);
+        vec:pop(digits)
     },
     BigInt { negative: negative andalso len(digits) > 0, digits }.
 
@@ -30,14 +30,14 @@ parse(text: String): Result<BigInt, String> ->
         negative = bytes[0] == 45,
         start = 1
      end,
-    if len(bytes) == start -> return Err("expected a signed decimal integer"); end,
+    if len(bytes) == start -> return Err("expected a signed decimal integer") end,
     digits: Vec<u64> = vec:new(),
     index = len(bytes),
     while index > start {
-        index = index - 1;
-        byte = bytes[index];
-        if byte < 48 orelse byte > 57 -> return Err("invalid decimal digit"); end
-        vec:push(digits, byte - 48);
+        index = index - 1,
+        byte = bytes[index],
+        if byte < 48 orelse byte > 57 -> return Err("invalid decimal digit") end,
+        vec:push(digits, byte - 48)
     },
     Ok(normalized(negative, digits)).
 
@@ -48,24 +48,24 @@ format(value: BigInt): Result<String, String> ->
     index = len(value.digits),
     if index == 0 -> binary:push(bytes, 48) end,
     while index > 0 {
-        index = index - 1;
-        binary:push(bytes, 48 + value.digits[index]);
+        index = index - 1,
+        binary:push(bytes, 48 + value.digits[index])
     },
     std::text::decode_utf8(bytes).
 
 compare_magnitude(left: Vec<u64>, right: Vec<u64>): i64 ->
-    if len(left) < len(right) -> return -1; len(left) > len(right) -> return 1; end,
+    if len(left) < len(right) -> return -1; len(left) > len(right) -> return 1 end,
     index = len(left),
     while index > 0 {
-        index = index - 1;
-        if left[index] < right[index] -> return -1; left[index] > right[index] -> return 1; end
+        index = index - 1,
+        if left[index] < right[index] -> return -1; left[index] > right[index] -> return 1 end
     },
     0.
 
 /// 比较两个 `BigInt`，返回 `-1`（小于）、`0`（相等）或 `1`（大于）。
 compare(left: BigInt, right: BigInt): i64 ->
     negative = left.negative,
-    if left.negative != right.negative -> return if left.negative -> -1; _ -> 1 end; end,
+    if left.negative != right.negative -> return if left.negative -> -1; _ -> 1 end end,
     order = compare_magnitude(left.digits, right.digits),
     if negative -> -order; _ -> order end.
 
@@ -74,12 +74,12 @@ add_magnitude(left: Vec<u64>, right: Vec<u64>): Vec<u64> ->
     index: u64 = 0,
     carry: u64 = 0,
     while index < len(left) orelse index < len(right) {
-        a = if index < len(left) -> left[index]; _ -> 0 end;
-        b = if index < len(right) -> right[index]; _ -> 0 end;
-        sum = a + b + carry;
-        vec:push(digits, sum % 10);
-        carry = sum / 10;
-        index = index + 1;
+        a = if index < len(left) -> left[index]; _ -> 0 end,
+        b = if index < len(right) -> right[index]; _ -> 0 end,
+        sum = a + b + carry,
+        vec:push(digits, sum % 10),
+        carry = sum / 10,
+        index = index + 1
     },
     if carry > 0 -> vec:push(digits, carry) end,
     digits.
@@ -89,8 +89,8 @@ subtract_magnitude(left: Vec<u64>, right: Vec<u64>): Vec<u64> ->
     index: u64 = 0,
     borrow: u64 = 0,
     while index < len(left) {
-        a = left[index];
-        b = (if index < len(right) -> right[index]; _ -> 0 end) + borrow;
+        a = left[index],
+        b = (if index < len(right) -> right[index]; _ -> 0 end) + borrow,
         if a < b ->
             vec:push(digits, a + 10 - b),
             borrow = 1
@@ -98,15 +98,15 @@ subtract_magnitude(left: Vec<u64>, right: Vec<u64>): Vec<u64> ->
         _ ->
             vec:push(digits, a - b),
             borrow = 0
-         end
-        index = index + 1;
+         end,
+        index = index + 1
     },
     digits.
 
 /// 计算两个 `BigInt` 之和。
 add(left: BigInt, right: BigInt): BigInt ->
     if left.negative == right.negative ->
-        return normalized(left.negative, add_magnitude(left.digits, right.digits));
+        return normalized(left.negative, add_magnitude(left.digits, right.digits))
     end,
     order = compare_magnitude(clone(left.digits), clone(right.digits)),
     if order >= 0 ->
@@ -123,54 +123,54 @@ subtract(left: BigInt, right: BigInt): BigInt ->
 /// 计算两个 `BigInt` 之积。
 multiply(left: BigInt, right: BigInt): BigInt ->
     digits: Vec<u64> = vec:new(),
-    if len(left.digits) == 0 orelse len(right.digits) == 0 -> return from_u64(0); end,
+    if len(left.digits) == 0 orelse len(right.digits) == 0 -> return from_u64(0) end,
     slots = len(left.digits) + len(right.digits),
-    while len(digits) < slots { vec:push(digits, 0); },
+    while len(digits) < slots { vec:push(digits, 0) },
     i: u64 = 0,
     while i < len(left.digits) {
-        j: u64 = 0;
-        carry: u64 = 0;
+        j: u64 = 0,
+        carry: u64 = 0,
         while j < len(right.digits) {
-            sum = digits[i + j] + left.digits[i] * right.digits[j] + carry;
-            digits[i + j] = sum % 10;
-            carry = sum / 10;
-            j = j + 1;
-        }
-        digits[i + j] = carry;
-        i = i + 1;
+            sum = digits[i + j] + left.digits[i] * right.digits[j] + carry,
+            digits[i + j] = sum % 10,
+            carry = sum / 10,
+            j = j + 1
+        },
+        digits[i + j] = carry,
+        i = i + 1
     },
     normalized(left.negative != right.negative, digits).
 
 /// 十进制左移 `places` 位（等价于乘以 `10^places`）。
 shift_decimal(value: BigInt, places: u64): BigInt ->
-    if len(value.digits) == 0 orelse places == 0 -> return value; end,
+    if len(value.digits) == 0 orelse places == 0 -> return value end,
     digits: Vec<u64> = vec:new(),
-    while len(digits) < places { vec:push(digits, 0); },
+    while len(digits) < places { vec:push(digits, 0) },
     negative = value.negative,
     vec_extend(digits, value.digits),
     BigInt { negative, digits }.
 
 /// 带余除法，返回 `Ok({商, 余数})`（商朝零截断，除数为零返回 `Err`）。
 divmod(numerator: BigInt, denominator: BigInt): Result<{BigInt, BigInt}, String> ->
-    if len(denominator.digits) == 0 -> return Err("division by zero"); end,
+    if len(denominator.digits) == 0 -> return Err("division by zero") end,
     numerator_negative = numerator.negative,
     quotient_negative = numerator_negative != denominator.negative,
     quotient: Vec<u64> = vec:new(),
     remainder: Vec<u64> = vec:new(),
     index = len(numerator.digits),
     while index > 0 {
-        index = index - 1;
-        extended: Vec<u64> = vec:new();
-        vec:push(extended, numerator.digits[index]);
-        vec_extend(extended, remainder);
-        remainder = normalized(false, extended).digits;
+        index = index - 1,
+        extended: Vec<u64> = vec:new(),
+        vec:push(extended, numerator.digits[index]),
+        vec_extend(extended, remainder),
+        remainder = normalized(false, extended).digits,
 
-        digit: u64 = 0;
+        digit: u64 = 0,
         while compare_magnitude(clone(remainder), clone(denominator.digits)) >= 0 {
-            remainder = normalized(false, subtract_magnitude(remainder, clone(denominator.digits))).digits;
-            digit = digit + 1;
-        }
-        vec:push(quotient, digit);
+            remainder = normalized(false, subtract_magnitude(remainder, clone(denominator.digits))).digits,
+            digit = digit + 1
+        },
+        vec:push(quotient, digit)
     },
     vec_reverse(quotient),
     Ok({normalized(quotient_negative, quotient), normalized(numerator_negative, remainder)}).

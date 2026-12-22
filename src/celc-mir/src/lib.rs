@@ -913,13 +913,13 @@ mod loop_control_regressions{
    fn main()->i64{
     outer:i64=0;
     while outer<4{
-     inner:i64=0;
+     inner:i64=0,
      while inner<3{
-      inner+=1;
-      if inner==2 -> begin continue; end end
+      inner+=1,
+      if inner==2 -> begin continue; end end,
       if inner==3 -> begin break; end end
-     }
-     outer+=1;
+     },
+     outer+=1,
      if outer==3 -> begin break; end end
     }
     return outer;
@@ -1039,7 +1039,7 @@ mod tests{
  }
  #[test]
  fn lowers_if_while_with_budget(){
-  let ast=parse("fn main()->i64 { n:i64 = 0; while n < 3 { n += 1; } if n == 3  -> begin  return n;  end;   _ -> begin  return 0;  end end  }").unwrap();
+  let ast=parse("fn main()->i64 { n:i64 = 0; while n < 3 { n += 1 } if n == 3  -> begin  return n;  end;   _ -> begin  return 0;  end end  }").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let mir=lower_function(f).unwrap();
   assert!(mir.blocks.iter().any(|b|b.instructions.iter().any(

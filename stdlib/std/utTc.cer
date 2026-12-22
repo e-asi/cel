@@ -43,9 +43,9 @@ fn samples(iterations: u64, job: Fn<Result<u64, String>>) -> Result<Vec<u64>, St
     durations: Vec<u64> = vec_with_capacity(iterations);
     i: u64 = 0;
     while i < iterations {
-        sample: Timed<u64> = tc(clone(job))?;
-        vec_push(durations, sample.elapsed_ns);
-        i += 1;
+        sample: Timed<u64> = tc(clone(job))?,
+        vec_push(durations, sample.elapsed_ns),
+        i += 1
     }
     return Ok(durations);
 }
@@ -61,26 +61,26 @@ fn tc(iterations: u64, warmup: u64, job: Fn<Result<u64, String>>) -> Result<Stat
 }
 
 fn stop_workers(workers: Vec<ActorRef<MeasureWorker>>) -> void {
-    for worker in workers { stop(worker, MeasureWorker); }
+    for worker in workers { stop(worker, MeasureWorker) }
 }
 
 /// 并发采样的墙钟窗口从发出第一条请求到收齐回复，单条耗时由执行回调的 Actor 采集。
 fn tc_parallel(workers: u64, iterations: u64, timeout_ms: u64, job: Fn<Result<u64, String>>) -> Result<Stats, String> {
     if workers == 0 orelse iterations == 0 orelse timeout_ms == 0 -> begin return Err("parallel benchmark settings must be positive"); end end
     pool: Vec<ActorRef<MeasureWorker>> = vec_with_capacity(workers);
-    while len(pool) < workers { vec_push(pool, spawn(MeasureWorker)); }
-    defer { stop_workers(clone(pool)); }
+    while len(pool) < workers { vec_push(pool, spawn(MeasureWorker)) }
+    defer { stop_workers(clone(pool)) }
     pending: Vec<Ref> = vec_with_capacity(workers);
     durations: Vec<u64> = vec_with_capacity(workers * iterations);
     start = time:monotonic_ns();
-    for worker in clone(pool) { vec_push(pending, request(worker, MeasureWorker::Run(iterations, clone(job)))); }
+    for worker in clone(pool) { vec_push(pending, request(worker, MeasureWorker::Run(iterations, clone(job)))) }
     for ticket in pending {
-        elapsed_ms = (time:monotonic_ns() - start) / 1000000;
-        if elapsed_ms >= timeout_ms -> begin return Err("parallel benchmark timed out"); end end
+        elapsed_ms = (time:monotonic_ns() - start) / 1000000,
+        if elapsed_ms >= timeout_ms -> begin return Err("parallel benchmark timed out"); end end,
         case receive(ticket, MeasureWorker::Run, timeout_ms - elapsed_ms)? of
-            Some(result) -> begin for ns in result? { vec_push(durations, ns); } end;
+            Some(result) -> begin for ns in result? { vec_push(durations, ns) } end;
             None -> begin return Err("parallel benchmark timed out"); end
-        end;
+        end
     }
     wall = time:monotonic_ns() - start;
     return summarize(durations, wall);
@@ -98,8 +98,8 @@ fn summarize(durations: Vec<u64>, wall: u64) -> Result<Stats, String> {
     if count == 0 -> begin return Err("no timing samples"); end end
     sum: u64 = 0;
     for ns in clone(durations) {
-        if ns > 18446744073709551615 - sum -> begin return Err("sample duration sum exceeds u64"); end end
-        sum += ns;
+        if ns > 18446744073709551615 - sum -> begin return Err("sample duration sum exceeds u64"); end end,
+        sum += ns
     }
     sorted = lists:sort(durations);
     rate: Option<u64> = None;

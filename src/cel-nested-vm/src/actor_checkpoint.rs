@@ -196,8 +196,8 @@ mod tests{
     }
     on Advance(value:u64)->Option<Result<u64,bool>>{
      while state.count<value{
-      state.count+=1;
-      state.last=Some(Ok(state.count));
+      state.count+=1,
+      state.last=Some(Ok(state.count))
      }
      return state.last;
     }

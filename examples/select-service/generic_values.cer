@@ -16,5 +16,5 @@ main(): Result<String,String> ->
     copied:Versioned<Vec<String>>=snapshot(cell)?, vec_push(copied.value,"two"),
     original:Versioned<Vec<String>>=snapshot(cell)?, assert(len(original.value)==1), assert(len(copied.value)==2), close_value(cell),
     missing:Lookup<String>=Lookup::<String>::Missing,
-    case missing of Lookup::Missing -> begin end; Lookup::Found(item) -> return Err(item.value); end,
+    case missing of Lookup::Missing -> begin end; Lookup::Found(item) -> return Err(item.value) end,
     job:Task<String>=task("job")?, callback=job.run, callback().

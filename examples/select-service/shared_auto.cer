@@ -35,7 +35,7 @@ inherited_table(second: ActorRef<Holder>): Result<u64, String> ->
     stop(maker, Maker),
     table: u64 = case result? of
         Some(reply) -> reply?;
-        None -> return Err("create timeout");
+        None -> return Err("create timeout")
     end,
     case table:owner_id(table)? == heir of
         true -> Ok(table);
@@ -66,7 +66,7 @@ actor Root {
         second = spawn(Holder),
         table: u64 = case inherited_table(second) of
             Ok(handle) -> handle;
-            Err(reason) -> stop(second, Holder), return Err(reason);
+            Err(reason) -> stop(second, Holder), return Err(reason)
         end,
         first = spawn(Holder),
         call(first, Holder::Put(table)),
@@ -89,7 +89,7 @@ actor Root {
         end.
 
     StopSecond(): bool ->
-        case state.second of Some(second) -> stop(second, Holder); None -> return false; end,
+        case state.second of Some(second) -> stop(second, Holder); None -> return false end,
         case state.first of Some(first) -> stop(first, Holder); None -> begin end end,
         state.first = None,
         state.second = None,
@@ -107,8 +107,8 @@ actor Root {
     Sweep(count: u64): Result<u64, String> ->
         i: u64 = 0,
         while i < count {
-            assert(retire_scratch(i)?);
-            i += 1;
+            assert(retire_scratch(i)?),
+            i += 1
         },
         Ok(i).
 }

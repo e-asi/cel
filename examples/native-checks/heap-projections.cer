@@ -3,7 +3,7 @@ struct Row { text: String }
 project(row: Row): String -> row.text.
 
 make_row(text: String): Result<Row, String> ->
-    if len(text) == 0 -> return Err(text); end,
+    if len(text) == 0 -> return Err(text) end,
     Ok(Row { text: text }).
 
 read_twice(text: String): Result<String, String> ->

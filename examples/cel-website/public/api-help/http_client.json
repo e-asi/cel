@@ -5,8 +5,8 @@
       "en": "Fetch a complete response with GET. The default body limit is 512 KiB and the end-to-end timeout is 5000 ms."
     },
     "example": {
-      "source": "actor LocalServer {\n    Serve(listener: u64): Result<u64, String> ->\n        peer = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(peer); },\n        _ = http1:recv_request(peer, 4096, 2000)?,\n        http1:send_response(peer, 200, json:object(#{}), <<\"Hello Cel\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    server = spawn(LocalServer),\n    defer { stop(server, LocalServer); },\n    send(server, LocalServer::Serve(listener)),\n    url = \"http://${address}/hello\",\n    response = http_client:request(url)?,\n    binary:to_utf8(response.body).\n",
-      "previousDefault": "1jn7kos",
+      "source": "actor LocalServer {\n    Serve(listener: u64): Result<u64, String> ->\n        peer = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(peer) },\n        _ = http1:recv_request(peer, 4096, 2000)?,\n        http1:send_response(peer, 200, json:object(#{}), <<\"Hello Cel\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(LocalServer),\n    defer { stop(server, LocalServer) },\n    send(server, LocalServer::Serve(listener)),\n    url = \"http://${address}/hello\",\n    response = http_client:request(url)?,\n    binary:to_utf8(response.body).\n",
+      "previousDefault": "twg1ud",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -20,8 +20,8 @@
       "en": "Send one HTTP/1.1 request and return the final parsed response head and raw body. A 3xx response is returned to the caller to handle redirection."
     },
     "example": {
-      "source": "actor LocalServer {\n    Serve(listener: u64): Result<u64, String> ->\n        peer = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(peer); },\n        _ = http1:recv_request(peer, 4096, 2000)?,\n        http1:send_response(peer, 200, json:object(#{}), <<\"Hello Cel\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    server = spawn(LocalServer),\n    defer { stop(server, LocalServer); },\n    send(server, LocalServer::Serve(listener)),\n    url = \"http://${address}/hello\",\n    response = http_client:request(\"POST\", url, json:object(#{}), <<\"Hello\">>)?,\n    binary:to_utf8(response.body).\n",
-      "previousDefault": "1sd8s77",
+      "source": "actor LocalServer {\n    Serve(listener: u64): Result<u64, String> ->\n        peer = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(peer) },\n        _ = http1:recv_request(peer, 4096, 2000)?,\n        http1:send_response(peer, 200, json:object(#{}), <<\"Hello Cel\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(LocalServer),\n    defer { stop(server, LocalServer) },\n    send(server, LocalServer::Serve(listener)),\n    url = \"http://${address}/hello\",\n    response = http_client:request(\"POST\", url, json:object(#{}), <<\"Hello\">>)?,\n    binary:to_utf8(response.body).\n",
+      "previousDefault": "nutqig",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

@@ -17,29 +17,29 @@ fn fp_matmul_hash(n: u64, seed: u64) -> u64 {
     vb: f64 = 0.5;
     i: u64 = 0;
     while i < size {
-        if (i + seed) % 2 == 0 -> begin va = va + 0.125; end; _ -> begin va = va + 0.25; end end
-        if va >= 8.0 -> begin va = va - 8.0; end end
-        if (i + seed) % 3 == 0 -> begin vb = vb + 0.25; end; _ -> begin vb = vb + 0.125; end end
-        if vb >= 8.0 -> begin vb = vb - 8.0; end end
-        vec:push(a, va);
-        vec:push(b, vb);
-        i += 1;
+        if (i + seed) % 2 == 0 -> begin va = va + 0.125; end; _ -> begin va = va + 0.25; end end,
+        if va >= 8.0 -> begin va = va - 8.0; end end,
+        if (i + seed) % 3 == 0 -> begin vb = vb + 0.25; end; _ -> begin vb = vb + 0.125; end end,
+        if vb >= 8.0 -> begin vb = vb - 8.0; end end,
+        vec:push(a, va),
+        vec:push(b, vb),
+        i += 1
     }
     hits: u64 = 0;
     r: u64 = 0;
     while r < n {
-        c: u64 = 0;
+        c: u64 = 0,
         while c < n {
-            sum: f64 = 0.0;
-            k: u64 = 0;
+            sum: f64 = 0.0,
+            k: u64 = 0,
             while k < n {
-                sum = sum + a[r * n + k] * b[k * n + c];
-                k += 1;
-            }
-            if sum > 300.0 -> begin hits += 1; end end
-            c += 1;
-        }
-        r += 1;
+                sum = sum + a[r * n + k] * b[k * n + c],
+                k += 1
+            },
+            if sum > 300.0 -> begin hits += 1; end end,
+            c += 1
+        },
+        r += 1
     }
     return hits;
 }
@@ -51,13 +51,13 @@ fn resp_parser(n: u64, seed: u64) -> u64 {
     total: u64 = seed % 1000000007;
     iter: u64 = 0;
     while iter < n {
-        pos: u64 = 0;
+        pos: u64 = 0,
         if pos < flen andalso frame[pos] == 42 -> begin
             pos += 1;
             argc: u64 = 0;
             while pos < flen andalso frame[pos] != 13 {
-                argc = argc * 10 + (frame[pos] - 48);
-                pos += 1;
+                argc = argc * 10 + (frame[pos] - 48),
+                pos += 1
             }
             pos += 2;
             arg_i: u64 = 0;
@@ -66,22 +66,22 @@ fn resp_parser(n: u64, seed: u64) -> u64 {
                     pos += 1;
                     blen: u64 = 0;
                     while pos < flen andalso frame[pos] != 13 {
-                        blen = blen * 10 + (frame[pos] - 48);
-                        pos += 1;
+                        blen = blen * 10 + (frame[pos] - 48),
+                        pos += 1
                     }
                     pos += 2;
                     bi: u64 = 0;
                     while bi < blen andalso pos < flen {
-                        total = mix(total, frame[pos]);
-                        pos += 1;
-                        bi += 1;
+                        total = mix(total, frame[pos]),
+                        pos += 1,
+                        bi += 1
                     }
                     pos += 2;
-                end end
-                arg_i += 1;
+                end end,
+                arg_i += 1
             }
-        end end
-        iter += 1;
+        end end,
+        iter += 1
     }
     return total;
 }
@@ -90,24 +90,24 @@ fn large_map_cow_iter(n: u64, seed: u64) -> u64 {
     m: Map<u64, u64> = maps:new();
     i: u64 = 0;
     while i < n {
-        maps:put(m, i, (i * 13 + seed) % 65521);
-        i += 1;
+        maps:put(m, i, (i * 13 + seed) % 65521),
+        i += 1
     }
     snap = clone(m);
     j: u64 = 0;
     while j < n {
-        k = (j * 29 + seed) % n;
-        prev = maps:get(m, k) ?? 0;
-        maps:put(m, k, (prev + j + 7) % 65521);
-        j += 1;
+        k = (j * 29 + seed) % n,
+        prev = maps:get(m, k) ?? 0,
+        maps:put(m, k, (prev + j + 7) % 65521),
+        j += 1
     }
     total: u64 = 0;
     q: u64 = 0;
     while q < n {
-        v1 = maps:get(snap, q) ?? 0;
-        v2 = maps:get(m, q) ?? 0;
-        total = mix(total, (v1 + v2) % 65521);
-        q += 1;
+        v1 = maps:get(snap, q) ?? 0,
+        v2 = maps:get(m, q) ?? 0,
+        total = mix(total, (v1 + v2) % 65521),
+        q += 1
     }
     return total;
 }
@@ -116,21 +116,21 @@ fn large_binary_chunk_concat(n: u64, seed: u64) -> u64 {
     buf: Binary = <<>>;
     i: u64 = 0;
     while i < n {
-        b0 = (i + seed) band 255;
-        b1 = (i * 3 + seed) band 255;
-        b2 = (i * 7 + seed) band 255;
-        b3 = (i * 11 + seed) band 255;
-        binary:push(buf, b0);
-        binary:push(buf, b1);
-        binary:push(buf, b2);
-        binary:push(buf, b3);
-        i += 1;
+        b0 = (i + seed) band 255,
+        b1 = (i * 3 + seed) band 255,
+        b2 = (i * 7 + seed) band 255,
+        b3 = (i * 11 + seed) band 255,
+        binary:push(buf, b0),
+        binary:push(buf, b1),
+        binary:push(buf, b2),
+        binary:push(buf, b3),
+        i += 1
     }
     total: u64 = len(buf);
     idx: u64 = 0;
     while idx < len(buf) {
-        total = mix(total, buf[idx]);
-        idx += 1;
+        total = mix(total, buf[idx]),
+        idx += 1
     }
     return total;
 }
@@ -140,20 +140,20 @@ fn codecs_zlib_roundtrip(n: u64, seed: u64) -> Result<u64, String> {
     big: Binary = <<>>;
     k: u64 = 0;
     while k < 16 {
-        j: u64 = 0;
+        j: u64 = 0,
         while j < len(raw) {
-            binary:push(big, raw[j]);
-            j += 1;
-        }
-        k += 1;
+            binary:push(big, raw[j]),
+            j += 1
+        },
+        k += 1
     }
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        z = zlib:compress(clone(big))?;
-        uz = zlib:uncompress(z)?;
-        total = mix(total, zlib:crc32(uz));
-        i += 1;
+        z = zlib:compress(clone(big))?,
+        uz = zlib:uncompress(z)?,
+        total = mix(total, zlib:crc32(uz)),
+        i += 1
     }
     return Ok(total);
 }
@@ -164,10 +164,10 @@ fn codecs_crypto_sha256(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        d = crypto:sha256(clone(msg))?;
-        mac = crypto:hmac_sha256(clone(key), clone(msg))?;
-        total = mix(total, d[0] + mac[0]);
-        i += 1;
+        d = crypto:sha256(clone(msg))?,
+        mac = crypto:hmac_sha256(clone(key), clone(msg))?,
+        total = mix(total, d[0] + mac[0]),
+        i += 1
     }
     return Ok(total);
 }
@@ -177,9 +177,9 @@ fn codecs_re_match(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        rep = re:replace_all(clone(subj), "[0-9]+", "N")?;
-        total = mix(total, len(rep));
-        i += 1;
+        rep = re:replace_all(clone(subj), "[0-9]+", "N")?,
+        total = mix(total, len(rep)),
+        i += 1
     }
     return Ok(total);
 }
@@ -189,10 +189,10 @@ fn codecs_json_parse(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        doc = json:parse(clone(payload))?;
-        ks = json:keys(doc);
-        total = mix(total, if option:is_some(ks) -> 1; _ -> 0 end);
-        i += 1;
+        doc = json:parse(clone(payload))?,
+        ks = json:keys(doc),
+        total = mix(total, if option:is_some(ks) -> 1; _ -> 0 end),
+        i += 1
     }
     return Ok(total);
 }

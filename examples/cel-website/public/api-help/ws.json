@@ -5,8 +5,8 @@
       "en": "Listen on the supplied address for WebSocket connections."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = ws:listen(\"127.0.0.1:0\", \"\", \"\")?,\n    defer { _ = ws:close(listener); },\n    ws:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "1yev334",
+      "source": "main(): Result<String, String> ->\n    listener = ws:listen(\"127.0.0.1:0\", \"\", \"\")?,\n    defer { _ = ws:close(listener) },\n    ws:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "1nq3j7b",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -20,8 +20,8 @@
       "en": "Listen on the supplied address for WebSocket connections. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    ws:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "1n0syeq",
+      "source": "main(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    ws:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "gvleuh",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -35,8 +35,8 @@
       "en": "Return the listener’s bound address and actual port."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    ws:local_addr(listener).\n",
-      "previousDefault": "1gs65uk",
+      "source": "main(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    ws:local_addr(listener).\n",
+      "previousDefault": "m5wso7",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -50,8 +50,8 @@
       "en": "Return the listener’s bound address and actual port. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    ws:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "1n0syeq",
+      "source": "main(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    ws:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "gvleuh",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -65,8 +65,8 @@
       "en": "Connect and complete the ws or wss upgrade handshake."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect(address, uri, \"\")?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "2dp6d3",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect(address, uri, \"\")?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "p2019a",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -80,8 +80,8 @@
       "en": "Connect and complete the ws or wss upgrade handshake. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "1juqss1",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "1hnhhns",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -95,8 +95,8 @@
       "en": "Accept a connection and complete the server-side WebSocket handshake."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept(listener)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "1of25uv",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept(listener)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "1vnj8xq",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -110,8 +110,8 @@
       "en": "Accept a connection and complete the server-side WebSocket handshake. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "1juqss1",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "1hnhhns",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -125,8 +125,8 @@
       "en": "Receive a message as a single-byte opcode and its payload."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv(session)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv(session)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "1hfc6g1",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv(session)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv(session)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "8hi8wg",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -140,8 +140,8 @@
       "en": "Receive a message as a single-byte opcode and its payload. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "1juqss1",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "1hnhhns",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -155,8 +155,8 @@
       "en": "Send a text, binary, close, Ping or Pong message using the specified opcode."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message(session, 2, message[1]).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message(session, 2, <<\"hi\">>)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "w70fdl",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message(session, 2, message[1]).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message(session, 2, <<\"hi\">>)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "1wy0sms",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -170,8 +170,8 @@
       "en": "Send a text, binary, close, Ping or Pong message using the specified opcode. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "1juqss1",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "1hnhhns",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -215,8 +215,8 @@
       "en": "Connect and negotiate a subprotocol from the offered list."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols_timeout(listener, lists:duplicate(1, \"demo.v1\"), 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols(address, uri, \"\", lists:duplicate(1, \"demo.v1\"))?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "etafap",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols_timeout(listener, lists:duplicate(1, \"demo.v1\"), 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols(address, uri, \"\", lists:duplicate(1, \"demo.v1\"))?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "7rqly0",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -230,8 +230,8 @@
       "en": "Connect and negotiate a subprotocol from the offered list. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols_timeout(listener, lists:duplicate(1, \"demo.v1\"), 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols_timeout(address, uri, \"\", lists:duplicate(1, \"demo.v1\"), 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "dg2h13",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols_timeout(listener, lists:duplicate(1, \"demo.v1\"), 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols_timeout(address, uri, \"\", lists:duplicate(1, \"demo.v1\"), 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "a30ai6",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -245,8 +245,8 @@
       "en": "Accept the connection and negotiate a subprotocol in server preference order."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols(listener, lists:duplicate(1, \"demo.v1\"))?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols_timeout(address, uri, \"\", lists:duplicate(1, \"demo.v1\"), 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "pp0to9",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols(listener, lists:duplicate(1, \"demo.v1\"))?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols_timeout(address, uri, \"\", lists:duplicate(1, \"demo.v1\"), 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "119iahs",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -260,8 +260,8 @@
       "en": "Accept the connection and negotiate a subprotocol in server preference order. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols_timeout(listener, lists:duplicate(1, \"demo.v1\"), 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols_timeout(address, uri, \"\", lists:duplicate(1, \"demo.v1\"), 2000)?,\n    defer { _ = ws:close(session); },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
-      "previousDefault": "dg2h13",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_protocols_timeout(listener, lists:duplicate(1, \"demo.v1\"), 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_protocols_timeout(address, uri, \"\", lists:duplicate(1, \"demo.v1\"), 2000)?,\n    defer { _ = ws:close(session) },\n    _ = ws:send_message_timeout(session, 2, <<\"hi\">>, 2000)?,\n    message = ws:recv_timeout(session, 2000)?,\n    binary:to_utf8(message[1]).\n",
+      "previousDefault": "a30ai6",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -275,8 +275,8 @@
       "en": "Read the request target, selected subprotocol and peer handshake headers."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<Vec<Binary>, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    ws:handshake_info(session).\n",
-      "previousDefault": "wayv8",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<Vec<Binary>, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    ws:handshake_info(session).\n",
+      "previousDefault": "1p09fub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -290,8 +290,8 @@
       "en": "Read the request target, selected subprotocol and peer handshake headers. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<Vec<Binary>, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener); },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session); },\n    ws:handshake_info_timeout(session, 2000).\n",
-      "previousDefault": "12q3cbm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = ws:accept_timeout(listener, 2000)?,\n        message = ws:recv_timeout(session, 2000)?,\n        ws:send_message_timeout(session, 2, message[1], 2000).\n}\n\nmain(): Result<Vec<Binary>, String> ->\n    listener = ws:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = ws:close(listener) },\n    address = ws:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    uri = \"ws://${address}/echo\",\n    session = ws:connect_timeout(address, uri, \"\", 2000)?,\n    defer { _ = ws:close(session) },\n    ws:handshake_info_timeout(session, 2000).\n",
+      "previousDefault": "1w1y5md",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

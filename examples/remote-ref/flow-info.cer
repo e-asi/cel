@@ -20,5 +20,5 @@ main(): Option<FlowSnapshot> ->
                 reply_send_frames:peer.reply_credit_frames,reply_held_frames:peer.reply_inflight_frames
             })
        ;
-        None -> return None;
+        None -> return None
     end.

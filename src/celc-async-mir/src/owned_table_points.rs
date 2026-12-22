@@ -527,13 +527,13 @@ mod tests {
         let source = ast::parse(r#"async fn entry(t:u64, n:u64)->Result<u64,String>{
             i:u64=0;
             while i<n {
-                key=<<i:64/big>>;
-                assert((await std::table::put(t,clone(key),clone(key)))?);
-                v=(await std::table::get(t,key))?;
+                key=<<i:64/big>>,
+                assert((await std::table::put(t,clone(key),clone(key)))?),
+                v=(await std::table::get(t,key))?,
                 case v of Some(bytes)->begin assert(len(bytes)==8); end;
-                    None->begin return Err("missing"); end end;
-                assert((await std::table::remove(t,<<i:64/big>>))?);
-                i+=1;
+                    None->begin return Err("missing"); end end,
+                assert((await std::table::remove(t,<<i:64/big>>))?),
+                i+=1
             }
             return Ok(i);
         }"#).unwrap();
@@ -556,8 +556,8 @@ mod tests {
             t=case (await std::table::whereis("bench"))? of Some(h)->h; None->0 end;
             i:u64=a;
             while i<b {
-                assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?);
-                i+=1;
+                assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?),
+                i+=1
             }
             return Ok(i-a);
         }"#).unwrap();
@@ -577,18 +577,18 @@ mod tests {
         let source = ast::parse(r#"
             async fn close_all(handles:Vec<u64>) {
                 i:u64=0;
-                while i<len(handles) { _ = await std::atomic::close(handles[i]); i+=1; }
+                while i<len(handles) { _ = await std::atomic::close(handles[i]), i+=1 }
             }
             async fn entry(handles:Vec<u64>)->Result<u64,String> {
-                defer { await close_all(clone(handles)); }
+                defer { await close_all(clone(handles)) }
                 i:u64=0;
                 while i<len(handles) {
-                    (await std::atomic::store_u64(handles[i],i+1))?;
-                    i+=1;
+                    (await std::atomic::store_u64(handles[i],i+1))?,
+                    i+=1
                 }
                 sum:u64=0;
                 i=0;
-                while i<len(handles) { sum += (await std::atomic::load_u64(handles[i]))?; i+=1; }
+                while i<len(handles) { sum += (await std::atomic::load_u64(handles[i]))?, i+=1 }
                 return Ok(sum);
             }
         "#).unwrap();
@@ -628,9 +628,9 @@ mod tests {
             async fn get_batch(t:u64, a:u64, b:u64)->Result<u64,String>{
                 i:u64=a;
                 while i<b {
-                    v=(await std::table::get(t,<<i:64/big>>))?;
-                    case v of Some(_)->begin end; None->begin return Err("missing"); end end;
-                    i+=1;
+                    v=(await std::table::get(t,<<i:64/big>>))?,
+                    case v of Some(_)->begin end; None->begin return Err("missing"); end end,
+                    i+=1
                 }
                 return Ok(i-a);
             }

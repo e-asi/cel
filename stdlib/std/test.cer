@@ -104,16 +104,16 @@ fn for_all_i64(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64,
     rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end;
     i: i64 = 0;
     while i < trials {
-        rng = ((rng * 1103515245) + 12345) % 2147483647;
-        pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end;
-        sample: i64 = min_val + (pos % span);
+        rng = ((rng * 1103515245) + 12345) % 2147483647,
+        pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end,
+        sample: i64 = min_val + (pos % span),
         if not prop(sample) ->
             return Err(format_failure(
                 msg,
                 io_lib:format("property failed at trial ~p/~p (rng=~p, counterexample=~p)", [i + 1, trials, rng, sample])
-            ));
-        end;
-        i = i + 1;
+            ))
+        end,
+        i = i + 1
     }
     return Ok(true);
 }
@@ -126,17 +126,17 @@ fn shrink_i64(failing: i64, min_val: i64, prop: Fn<i64, bool>) -> i64 {
     hi: i64 = failing;
     steps: i64 = 0;
     while steps < 64 andalso lo != hi {
-        mid: i64 = lo + ((hi - lo) / 2);
+        mid: i64 = lo + ((hi - lo) / 2),
         if mid == lo orelse mid == hi ->
-            break;
-        end;
+            break
+        end,
         if not prop(mid) ->
             best = mid,
             hi = mid;
         _ ->
             lo = mid
-        end;
-        steps = steps + 1;
+        end,
+        steps = steps + 1
     }
     if not prop(lo) ->
         best = lo
@@ -154,9 +154,9 @@ fn for_all_i64_shrink(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: 
     rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end;
     i: i64 = 0;
     while i < trials {
-        rng = ((rng * 1103515245) + 12345) % 2147483647;
-        pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end;
-        sample: i64 = min_val + (pos % span);
+        rng = ((rng * 1103515245) + 12345) % 2147483647,
+        pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end,
+        sample: i64 = min_val + (pos % span),
         if not prop(sample) ->
             target: i64 = if min_val <= 0 andalso sample >= 0 -> 0; _ -> min_val end,
             best: i64 = sample,
@@ -164,23 +164,23 @@ fn for_all_i64_shrink(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: 
             hi: i64 = sample,
             steps: i64 = 0,
             while steps < 64 andalso lo != hi {
-                mid: i64 = lo + ((hi - lo) / 2);
-                if mid == lo orelse mid == hi -> break; end;
+                mid: i64 = lo + ((hi - lo) / 2),
+                if mid == lo orelse mid == hi -> break end,
                 if not prop(mid) ->
                     best = mid,
                     hi = mid;
                 _ ->
                     lo = mid
-                end;
-                steps = steps + 1;
+                end,
+                steps = steps + 1
             },
             if not prop(lo) -> best = lo; _ -> best = best end,
             return Err(format_failure(
                 msg,
                 io_lib:format("property failed at trial ~p/~p (original=~p, shrunk=~p)", [i + 1, trials, sample, best])
-            ));
-        end;
-        i = i + 1;
+            ))
+        end,
+        i = i + 1
     }
     return Ok(true);
 }
@@ -188,22 +188,22 @@ fn for_all_i64_shrink(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: 
 /// 快照比对断言：逐行对比文本并在首个差异行给出结构化 diff。
 fn assert_snapshot(actual: String, expected: String, name: String) -> Result<bool, String> {
     if actual == expected ->
-        return Ok(true);
+        return Ok(true)
     end;
     a_lines: Vec<String> = std::text::split(actual, "\n", 'all');
     e_lines: Vec<String> = std::text::split(expected, "\n", 'all');
     max_len: u64 = if len(a_lines) > len(e_lines) -> len(a_lines); _ -> len(e_lines) end;
     idx: u64 = 0;
     while idx < max_len {
-        a_line: String = if idx < len(a_lines) -> clone(a_lines[idx]); _ -> "<EOF>" end;
-        e_line: String = if idx < len(e_lines) -> clone(e_lines[idx]); _ -> "<EOF>" end;
+        a_line: String = if idx < len(a_lines) -> clone(a_lines[idx]); _ -> "<EOF>" end,
+        e_line: String = if idx < len(e_lines) -> clone(e_lines[idx]); _ -> "<EOF>" end,
         if a_line != e_line ->
             return Err(format_failure(
                 "snapshot mismatch: ${name}",
                 "first diff at line ${idx + 1}\n  expected: ${e_line}\n  actual:   ${a_line}"
-            ));
-        end;
-        idx += 1;
+            ))
+        end,
+        idx += 1
     }
     return Err(format_failure("snapshot mismatch: ${name}", "content differs"));
 }

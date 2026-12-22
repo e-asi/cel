@@ -2,7 +2,7 @@
 actor Worker {
     state { total:u64=0 }
     Init(start:u64): Result<bool,String> ->
-        if start>1000000  ->  return Err("initial value exceeds limit");  end,
+        if start>1000000  ->  return Err("initial value exceeds limit")  end,
         state.total=start,
         Ok(true).
     Add(value:u64): u64 -> state.total+=value, state.total.
@@ -13,13 +13,13 @@ targets(result:Result<RemoteRef<Worker>,String>): Vec<RemoteRef<Worker>> ->
     case result of Ok(target) -> vec_push(out,target); Err(reason) -> print(reason) end,
     out.
 members(result:Result<Vec<RemoteRef<Worker>>,String>): Vec<RemoteRef<Worker>> ->
-    case result of Ok(found) -> return found; Err(reason) -> print(reason),return vec_new(); end.
+    case result of Ok(found) -> return found; Err(reason) -> print(reason),return vec_new() end.
 actor Controller {
     state { workers:Vec<RemoteRef<Worker>>=vec_new() }
     Launch(peer:String,release:String,start:u64): Result<Option<u64>,String> ->
         created=remote_spawn_start(Worker::Init(start),peer,"worker",release),
         found=targets(created),
-        if len(found)==0  ->  return Err("creation failed");  end,
+        if len(found)==0  ->  return Err("creation failed")  end,
         worker:RemoteRef<Worker>=found[0],
         vec_push(state.workers,worker),
         joined=remote_group_join(worker,Worker,"workers"),
@@ -28,20 +28,20 @@ actor Controller {
     Plain(peer:String,release:String): u64 ->
         created=remote_spawn(Worker,peer,"plain",release),
         found=targets(created),
-        for worker in found { vec_push(state.workers,worker); },
+        for worker in found { vec_push(state.workers,worker) },
         len(found).
     Discover(peer:String): u64 ->
         result=remote_group_members(Worker,clone(peer),"$spawn:worker"),
         state.workers=members(result),
         defaults=remote_group_members(Worker,peer,"$spawn:plain"),
         plain=members(defaults),
-        for worker in plain { vec_push(state.workers,worker); },
+        for worker in plain { vec_push(state.workers,worker) },
         len(state.workers).
     StopAll(): u64 ->
         count=len(state.workers),
         for worker in state.workers {
-            left=remote_group_leave(worker,Worker,"workers");
-            stopped=remote_stop(worker,Worker);
+            left=remote_group_leave(worker,Worker,"workers"),
+            stopped=remote_stop(worker,Worker)
         },
         state.workers=vec_new(),
         count.

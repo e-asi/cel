@@ -14,21 +14,21 @@ empty(): Option<Result<u64,bool>> ->
 empty_status(): i64 ->
     case empty() of
         Some(inner) -> return 45;
-        None -> return 0;
+        None -> return 0
     end.
 main(): i64 ->
-    if inferred()!=7  -> return 47; end,
-    if empty_status()!=0  -> return 46; end,
+    if inferred()!=7  -> return 47 end,
+    if empty_status()!=0  -> return 46 end,
     case forward(18446744073709551615) of
         Some(inner) -> begin
             case inner of
                 Ok(number) -> begin
-                    if number!=18446744073709551615  -> return 41; end
-                    if difference(12)!=5  -> return 42; end
+                    if number!=18446744073709551615  -> return 41 end
+                    if difference(12)!=5  -> return 42 end
                     return 0;
                 end;
-                Err(reason) -> return 43;
+                Err(reason) -> return 43
             end
         end;
-        None -> return 44;
+        None -> return 44
     end.

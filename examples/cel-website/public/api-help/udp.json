@@ -5,8 +5,8 @@
       "en": "Bind the local address and port and return a socket handle in this runtime domain."
     },
     "example": {
-      "source": "main(): Result<{String,u64},String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket); },\n    udp:sockname(socket).\n",
-      "previousDefault": "w9i6gs",
+      "source": "main(): Result<{String,u64},String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket) },\n    udp:sockname(socket).\n",
+      "previousDefault": "jchwyl",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -20,8 +20,8 @@
       "en": "Return the socket’s actual local address and port."
     },
     "example": {
-      "source": "main(): Result<{String,u64},String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket); },\n    udp:sockname(socket).\n",
-      "previousDefault": "w9i6gs",
+      "source": "main(): Result<{String,u64},String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket) },\n    udp:sockname(socket).\n",
+      "previousDefault": "jchwyl",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -35,8 +35,8 @@
       "en": "Send one datagram and return the byte count. An empty Binary sends a zero-byte datagram."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket); },\n    {ip, port} = udp:sockname(socket)?,\n    udp:send(socket, ip, port, <<\"hello\">>).\n",
-      "previousDefault": "uo5j7d",
+      "source": "main(): Result<u64, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket) },\n    {ip, port} = udp:sockname(socket)?,\n    udp:send(socket, ip, port, <<\"hello\">>).\n",
+      "previousDefault": "am3cag",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -50,8 +50,8 @@
       "en": "Read one datagram and return its sender address, port and payload. A zero limit uses the runtime bound. Oversized datagrams are discarded with Err and the timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<{String, u64, Binary}, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket); },\n    {ip, port} = udp:sockname(socket)?,\n    _ = udp:send(socket, ip, port, <<\"hello\">>)?,\n    udp:recv(socket, 64, 1000).\n",
-      "previousDefault": "1s36nov",
+      "source": "main(): Result<{String, u64, Binary}, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket) },\n    {ip, port} = udp:sockname(socket)?,\n    _ = udp:send(socket, ip, port, <<\"hello\">>)?,\n    udp:recv(socket, 64, 1000).\n",
+      "previousDefault": "iuge34",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

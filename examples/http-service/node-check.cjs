@@ -91,8 +91,8 @@ main(): Result<bool,String> ->
    Ok(reconnected) -> begin pending=remote_request(reconnected,Records::Handle("GET","/record",<<>>,true));
     case receive(pending,Records::Handle,2000) of Ok(reply) -> begin case reply of Some(value) -> begin assert(str_contains(std::text::decode_utf8(value?)?,"remote-record"));return Ok(true); end; None -> begin cancel_request(pending); end end end; Err(error) -> begin cancel_request(pending); end end
    end; Err(error) -> begin end
-  end
-  std::time::sleep_ms(50);attempts+=1;
+  end,
+  std::time::sleep_ms(50),attempts+=1
  },
  Err("reimport never recovered").
 `);

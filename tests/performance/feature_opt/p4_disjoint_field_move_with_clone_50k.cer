@@ -4,9 +4,9 @@ fn main() -> i64 {
     acc: u64 = 0;
     i = 0;
     while i < 50000 {
-        p = Pair { left: "hello_world_payload_left", right: "hello_world_payload_right" };
-        acc = acc + take_len(clone(p.left)) + take_len(clone(p.right));
-        i = i + 1;
+        p = Pair { left: "hello_world_payload_left", right: "hello_world_payload_right" },
+        acc = acc + take_len(clone(p.left)) + take_len(clone(p.right)),
+        i = i + 1
     }
     if acc == 2450000 -> begin return 2450000; end end;
     return 0;

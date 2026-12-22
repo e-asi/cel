@@ -35,8 +35,8 @@
       "en": "Create a set, ordered_set, bag or duplicate_bag with the specified row schema and zero-based key column."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new(\"ordered_set\", \"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
-      "previousDefault": "1pywm0s",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new(\"ordered_set\", \"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:len(t).\n",
+      "previousDefault": "yw4y9h",
       "execution": "online"
     }
   },
@@ -46,8 +46,8 @@
       "en": "Create a sharded set table without an explicit capacity limit. The primary key column is zero-based."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
-      "previousDefault": "5ei8mr",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:len(t).\n",
+      "previousDefault": "1py9ru4",
       "execution": "online"
     }
   },
@@ -57,8 +57,8 @@
       "en": "Create a partitioned ordered set with one row per key. The primary key column is zero-based."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
-      "previousDefault": "hnzds1",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:len(t).\n",
+      "previousDefault": "14b32fe",
       "execution": "online"
     }
   },
@@ -68,8 +68,8 @@
       "en": "Create a bag that can hold multiple distinct rows for one key and deduplicates identical rows."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
-      "previousDefault": "1j7jh25",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:len(t).\n",
+      "previousDefault": "b6otlq",
       "execution": "online"
     }
   },
@@ -79,8 +79,8 @@
       "en": "Create a bag in which identical rows can appear more than once under the same key."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_duplicate_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
-      "previousDefault": "1l2ii3j",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_duplicate_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:len(t).\n",
+      "previousDefault": "fj95lc",
       "execution": "online"
     }
   },
@@ -90,8 +90,8 @@
       "en": "Create a row table whose composite primary key is a tuple of the specified columns."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    column: u64 = 0,\n    t = ets:new_tuple_key(\"ordered_set\", \"u64,u64\", lists:duplicate(1, column))?,\n    defer { _ = ets:close(t); },\n    ets:len(t).\n",
-      "previousDefault": "bl9yzc",
+      "source": "main(): Result<u64, String> ->\n    column: u64 = 0,\n    t = ets:new_tuple_key(\"ordered_set\", \"u64,u64\", lists:duplicate(1, column))?,\n    defer { _ = ets:close(t) },\n    ets:len(t).\n",
+      "previousDefault": "jvhwy1",
       "execution": "online"
     }
   },
@@ -112,8 +112,8 @@
       "en": "Return the current number of rows."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:len(t).\n",
-      "previousDefault": "xy73le",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:len(t).\n",
+      "previousDefault": "cpwx9j",
       "execution": "online"
     }
   },
@@ -123,8 +123,8 @@
       "en": "Return the current logical payload size in bytes."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:used_bytes(t).\n",
-      "previousDefault": "1w3witk",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:used_bytes(t).\n",
+      "previousDefault": "nhhu6f",
       "execution": "online"
     }
   },
@@ -134,8 +134,8 @@
       "en": "Remove all entries and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:clear(t).\n",
-      "previousDefault": "1p5m5z0",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:clear(t).\n",
+      "previousDefault": "2agh29",
       "execution": "online"
     }
   },
@@ -145,8 +145,8 @@
       "en": "Remove every row, keep the table handle and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete_all_objects(t).\n",
-      "previousDefault": "1ozgxj7",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete_all_objects(t).\n",
+      "previousDefault": "qn2y9w",
       "execution": "online"
     }
   },
@@ -156,8 +156,8 @@
       "en": "Set access to public, protected or private. Only the owner can change the mode."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:set_access(t, \"private\").\n",
-      "previousDefault": "141uj4p",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:set_access(t, \"private\").\n",
+      "previousDefault": "18iq0ls",
       "execution": "online"
     }
   },
@@ -167,8 +167,8 @@
       "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:register_name(t, \"scoreboard\").\n",
-      "previousDefault": "mv2xfo",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "2nk7bh",
       "execution": "online"
     }
   },
@@ -178,8 +178,8 @@
       "en": "Find a named ETS table in the current runtime domain. Return None when the name is unregistered."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:register_name(t, \"scoreboard\")?,\n    ets:whereis(\"scoreboard\").\n",
-      "previousDefault": "izhwzg",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    _ = ets:register_name(t, \"scoreboard\")?,\n    ets:whereis(\"scoreboard\").\n",
+      "previousDefault": "1hfmv9h",
       "execution": "online"
     }
   },
@@ -200,8 +200,8 @@
       "en": "Return the domain-local ID of the actor that currently owns the table."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:owner_id(t).\n",
-      "previousDefault": "1oub2a1",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:owner_id(t).\n",
+      "previousDefault": "ju547w",
       "execution": "online"
     }
   },
@@ -211,8 +211,8 @@
       "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ets:self_id().\n    Close(t: u64): Result<bool, String> -> ets:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    id = call(peer, Recipient::Id())?,\n    defer { _ = ets:close(t); },\n    ets:set_heir(t, id).\n",
-      "previousDefault": "nlqzss",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ets:self_id().\n    Close(t: u64): Result<bool, String> -> ets:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    id = call(peer, Recipient::Id())?,\n    defer { _ = ets:close(t) },\n    ets:set_heir(t, id).\n",
+      "previousDefault": "1uip23g",
       "execution": "online"
     }
   },
@@ -222,8 +222,8 @@
       "en": "Transfer ownership immediately to another live actor in this runtime domain."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ets:self_id().\n    Close(t: u64): Result<bool, String> -> ets:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    id = call(peer, Recipient::Id())?,\n    _ = ets:give_away(t, id)?,\n    call(peer, Recipient::Close(t)).\n",
-      "previousDefault": "1btcd4u",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ets:self_id().\n    Close(t: u64): Result<bool, String> -> ets:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    id = call(peer, Recipient::Id())?,\n    _ = ets:give_away(t, id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "12outxz",
       "execution": "online"
     }
   },
@@ -233,8 +233,8 @@
       "en": "Set or release a table fixation for safe iteration using the fix flag."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:safe_fixtable(t, true).\n",
-      "previousDefault": "xo91tw",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:safe_fixtable(t, true).\n",
+      "previousDefault": "10u04lx",
       "execution": "online"
     }
   },
@@ -244,8 +244,8 @@
       "en": "Insert the complete row according to the table kind. In a set an existing key is replaced."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert(t, row).\n",
-      "previousDefault": "1l9c2c3",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert(t, row).\n",
+      "previousDefault": "neg3bk",
       "execution": "online"
     }
   },
@@ -255,8 +255,8 @@
       "en": "Insert a complete row only when its primary key is absent."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert_new(t, row).\n",
-      "previousDefault": "nq81y2",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert_new(t, row).\n",
+      "previousDefault": "1v1pzhl",
       "execution": "online"
     }
   },
@@ -266,8 +266,8 @@
       "en": "Insert the supplied complete rows and return the number inserted."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert_many(t, lists:duplicate(1, row)).\n",
-      "previousDefault": "1r1lq76",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:insert_many(t, lists:duplicate(1, row)).\n",
+      "previousDefault": "1ymolt9",
       "execution": "online"
     }
   },
@@ -277,8 +277,8 @@
       "en": "Look up the complete row or bag of rows by primary key. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup(t, term:uint(1)).\n",
-      "previousDefault": "nzdxkr",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup(t, term:uint(1)).\n",
+      "previousDefault": "cf7gtg",
       "execution": "online"
     }
   },
@@ -288,8 +288,8 @@
       "en": "Read the version and complete row together as a Term. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_versioned(t, term:uint(1)).\n",
-      "previousDefault": "l5keh9",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_versioned(t, term:uint(1)).\n",
+      "previousDefault": "k2otna",
       "execution": "online"
     }
   },
@@ -299,8 +299,8 @@
       "en": "Read the version and complete row together in a typed VersionedRow."
     },
     "example": {
-      "source": "main(): Result<Option<ets::VersionedRow>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_versioned_row(t, term:uint(1)).\n",
-      "previousDefault": "1bon4o5",
+      "source": "main(): Result<Option<ets::VersionedRow>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_versioned_row(t, term:uint(1)).\n",
+      "previousDefault": "j1yd3g",
       "execution": "online"
     }
   },
@@ -310,8 +310,8 @@
       "en": "Read a single column by primary key and zero-based column index."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_element(t, term:uint(1), 1).\n",
-      "previousDefault": "1vv3set",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:lookup_element(t, term:uint(1), 1).\n",
+      "previousDefault": "buw484",
       "execution": "online"
     }
   },
@@ -321,8 +321,8 @@
       "en": "Check whether the primary key exists without copying a row."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:member(t, term:uint(1)).\n",
-      "previousDefault": "lnwep2",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:member(t, term:uint(1)).\n",
+      "previousDefault": "ru6jzr",
       "execution": "online"
     }
   },
@@ -332,8 +332,8 @@
       "en": "Count all rows with this primary key."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:count(t, term:uint(1)).\n",
-      "previousDefault": "1n783lg",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_bag(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:count(t, term:uint(1)).\n",
+      "previousDefault": "1mienyh",
       "execution": "online"
     }
   },
@@ -343,8 +343,8 @@
       "en": "Update a non-key column of the row identified by the primary key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_element(t, term:uint(1), 1, term:uint(20)).\n",
-      "previousDefault": "1ro3vli",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_element(t, term:uint(1), 1, term:uint(20)).\n",
+      "previousDefault": "xnkblf",
       "execution": "online"
     }
   },
@@ -354,8 +354,8 @@
       "en": "Atomically add a signed delta to an integer counter column and return its updated value."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_counter(t, term:uint(1), 1, 2).\n",
-      "previousDefault": "odsaxa",
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_counter(t, term:uint(1), 1, 2).\n",
+      "previousDefault": "17a5l7t",
       "execution": "online"
     }
   },
@@ -365,8 +365,8 @@
       "en": "Add delta to an integer column, resetting it to set_value if the threshold is crossed in the direction of the update."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_counter_capped(t, term:uint(1), 1, 2, 100, 0).\n",
-      "previousDefault": "agsd1x",
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:update_counter_capped(t, term:uint(1), 1, 2, 100, 0).\n",
+      "previousDefault": "y0x5sg",
       "execution": "online"
     }
   },
@@ -376,8 +376,8 @@
       "en": "Update an integer counter, creating the missing row from default_row before applying the delta."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:update_counter_default(t, term:uint(1), 1, 2, row).\n",
-      "previousDefault": "ys9la8",
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:update_counter_default(t, term:uint(1), 1, 2, row).\n",
+      "previousDefault": "106yz9p",
       "execution": "online"
     }
   },
@@ -387,8 +387,8 @@
       "en": "Replace the complete row only if its stored version still matches the supplied version."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> { return Err(\"missing row\"); } end,\n    ets:compare_exchange(t, current.version, row).\n",
-      "previousDefault": "18mu4qr",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> { return Err(\"missing row\"); } end,\n    ets:compare_exchange(t, current.version, row).\n",
+      "previousDefault": "hvzna0",
       "execution": "online"
     }
   },
@@ -398,8 +398,8 @@
       "en": "Atomically read and remove the record or records for the primary key."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:take(t, term:uint(1)).\n",
-      "previousDefault": "1qrhbgs",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:take(t, term:uint(1)).\n",
+      "previousDefault": "17xjjxn",
       "execution": "online"
     }
   },
@@ -409,8 +409,8 @@
       "en": "Delete records with this primary key and report whether a record was removed."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete(t, term:uint(1)).\n",
-      "previousDefault": "1ltvx75",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete(t, term:uint(1)).\n",
+      "previousDefault": "1m65zn8",
       "execution": "online"
     }
   },
@@ -420,8 +420,8 @@
       "en": "Delete records matching the complete row object."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete_object(t, row).\n",
-      "previousDefault": "12z5dyd",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:delete_object(t, row).\n",
+      "previousDefault": "17rbfw0",
       "execution": "online"
     }
   },
@@ -431,8 +431,8 @@
       "en": "Read the first record. An ordered_set visits keys in ascending order."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:first(t).\n",
-      "previousDefault": "1t8yvrx",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:first(t).\n",
+      "previousDefault": "8kvhwo",
       "execution": "online"
     }
   },
@@ -442,8 +442,8 @@
       "en": "Read the last record. An ordered_set visits keys in ascending order."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:last(t).\n",
-      "previousDefault": "1gcre7f",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:last(t).\n",
+      "previousDefault": "mfn9w",
       "execution": "online"
     }
   },
@@ -453,8 +453,8 @@
       "en": "Read the next record after the supplied key."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:next(t, term:uint(1)).\n",
-      "previousDefault": "1d2piny",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:next(t, term:uint(1)).\n",
+      "previousDefault": "vf0qyh",
       "execution": "online"
     }
   },
@@ -464,8 +464,8 @@
       "en": "Read the previous record before the supplied key."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:prev(t, term:uint(1)).\n",
-      "previousDefault": "1slht2e",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:prev(t, term:uint(1)).\n",
+      "previousDefault": "1un3951",
       "execution": "online"
     }
   },
@@ -475,8 +475,8 @@
       "en": "Read up to limit ordered records in the inclusive key range."
     },
     "example": {
-      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:range(t, term:uint(1), term:uint(3), 2).\n",
-      "previousDefault": "8lye3x",
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:range(t, term:uint(1), term:uint(3), 2).\n",
+      "previousDefault": "19253l0",
       "execution": "online"
     }
   },
@@ -486,8 +486,8 @@
       "en": "Remove all records in the inclusive key range and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:remove_range(t, term:uint(1), term:uint(3)).\n",
-      "previousDefault": "2e45j",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:remove_range(t, term:uint(1), term:uint(3)).\n",
+      "previousDefault": "14309ko",
       "execution": "online"
     }
   },
@@ -497,8 +497,8 @@
       "en": "Collect the complete rows of the table in a vector."
     },
     "example": {
-      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:tab2list(t).\n",
-      "previousDefault": "1y13qj1",
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:tab2list(t).\n",
+      "previousDefault": "9k4qpw",
       "execution": "online"
     }
   },
@@ -508,8 +508,8 @@
       "en": "Insert a four-column scalar row with a u64 key directly, without constructing a Term row."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    ets:insert_u64_4(t, 1, 10, 20, 30).\n",
-      "previousDefault": "qois1e",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    ets:insert_u64_4(t, 1, 10, 20, 30).\n",
+      "previousDefault": "1t6pg9f",
       "execution": "online"
     }
   },
@@ -519,8 +519,8 @@
       "en": "Look up a scalar column by u64 key and zero-based column index without boxing a Term."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:lookup_element_u64(t, 1, 1).\n",
-      "previousDefault": "azlmro",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:lookup_element_u64(t, 1, 1).\n",
+      "previousDefault": "14rnn4t",
       "execution": "online"
     }
   },
@@ -530,8 +530,8 @@
       "en": "Atomically add delta to a counter column addressed by a u64 key and return the updated count."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:update_counter_u64(t, 1, 1, 2).\n",
-      "previousDefault": "pujckc",
+      "source": "main(): Result<i64, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:update_counter_u64(t, 1, 1, 2).\n",
+      "previousDefault": "62ig99",
       "execution": "online"
     }
   },
@@ -541,8 +541,8 @@
       "en": "Update the scalar column directly using a u64 key and value."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:update_element_u64(t, 1, 1, 20).\n",
-      "previousDefault": "1qn5hsz",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:update_element_u64(t, 1, 1, 20).\n",
+      "previousDefault": "vrqbxa",
       "execution": "online"
     }
   },
@@ -552,8 +552,8 @@
       "en": "Check for a u64 primary key directly, without constructing a Term key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:member_u64(t, 1).\n",
-      "previousDefault": "16f61cy",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:member_u64(t, 1).\n",
+      "previousDefault": "1unsmx1",
       "execution": "online"
     }
   },
@@ -563,8 +563,8 @@
       "en": "Delete records by u64 primary key directly and report whether a record was removed."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:delete_u64(t, 1).\n",
-      "previousDefault": "1qrajf",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    _ = ets:insert_u64_4(t, 1, 10, 20, 30)?,\n    ets:delete_u64(t, 1).\n",
+      "previousDefault": "1vety24",
       "execution": "online"
     }
   },
@@ -574,8 +574,8 @@
       "en": "Evaluate the filter under shard read locks and return at most limit matching rows."
     },
     "example": {
-      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_filter(t, \"col1 >= 10\", 2).\n",
-      "previousDefault": "1jy6844",
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_filter(t, \"col1 >= 10\", 2).\n",
+      "previousDefault": "1ev8k7h",
       "execution": "online"
     }
   },
@@ -585,8 +585,8 @@
       "en": "Read one page of matching rows from the cursor. None in the continuation field means the scan finished."
     },
     "example": {
-      "source": "main(): Result<ets::SelectPage, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_page(t, \"col1 >= 10\", 2, 0).\n",
-      "previousDefault": "1g5m5vk",
+      "source": "main(): Result<ets::SelectPage, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_page(t, \"col1 >= 10\", 2, 0).\n",
+      "previousDefault": "1s1cyeh",
       "execution": "online"
     }
   },
@@ -596,8 +596,8 @@
       "en": "Count matching rows in the shards without copying rows out."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_count_filter(t, \"col1 >= 10\").\n",
-      "previousDefault": "1mxgk9t",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_count_filter(t, \"col1 >= 10\").\n",
+      "previousDefault": "1h7tf28",
       "execution": "online"
     }
   },
@@ -607,8 +607,8 @@
       "en": "Delete rows matching the filter and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_delete_filter(t, \"col1 >= 10\").\n",
-      "previousDefault": "1tyfekz",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_delete_filter(t, \"col1 >= 10\").\n",
+      "previousDefault": "qab7zo",
       "execution": "online"
     }
   },
@@ -618,8 +618,8 @@
       "en": "Accumulate complete rows from first to last in tab2list order. A closed or unreadable table returns Err."
     },
     "example": {
-      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldl(fn_ref(count_row), initial, t).\n",
-      "previousDefault": "eslwzj",
+      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldl(fn_ref(count_row), initial, t).\n",
+      "previousDefault": "885nrg",
       "execution": "online"
     }
   },
@@ -629,8 +629,8 @@
       "en": "Accumulate complete rows in reverse tab2list order. An empty table returns the initial value."
     },
     "example": {
-      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldr(fn_ref(count_row), initial, t).\n",
-      "previousDefault": "srx5lp",
+      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldr(fn_ref(count_row), initial, t).\n",
+      "previousDefault": "somory",
       "execution": "online"
     }
   },
@@ -640,8 +640,8 @@
       "en": "Read current size, logical payload bytes and owner ID using the table’s ordinary access permissions."
     },
     "example": {
-      "source": "main(): Result<ets::Info, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:info(t).\n",
-      "previousDefault": "1uwr892",
+      "source": "main(): Result<ets::Info, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:info(t).\n",
+      "previousDefault": "z2wc1n",
       "execution": "online"
     }
   },
@@ -651,8 +651,8 @@
       "en": "Read size, used_bytes or owner individually. An unknown item returns Err."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:info(t, 'size').\n",
-      "previousDefault": "mleyn4",
+      "source": "main(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:info(t, 'size').\n",
+      "previousDefault": "1iwu0jn",
       "execution": "online"
     }
   },
@@ -662,8 +662,8 @@
       "en": "Return every row matching the filter expression. A single asterisk matches any row."
     },
     "example": {
-      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_rows(t, \"col1 >= 10\").\n",
-      "previousDefault": "b1zrd",
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_rows(t, \"col1 >= 10\").\n",
+      "previousDefault": "5fde2m",
       "execution": "online"
     }
   },
@@ -673,8 +673,8 @@
       "en": "Read the first page of matching rows. A zero page size returns Err."
     },
     "example": {
-      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_rows(t, \"col1 >= 10\", 2).\n",
-      "previousDefault": "rfka9o",
+      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:select_rows(t, \"col1 >= 10\", 2).\n",
+      "previousDefault": "vowzyb",
       "execution": "online"
     }
   },
@@ -684,8 +684,8 @@
       "en": "Resume the same query from its continuation. Concurrent updates remain visible according to select_page semantics."
     },
     "example": {
-      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    next_row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(2))?, term:uint(20))?,\n    _ = ets:insert(t, next_row)?,\n    first = ets:select_rows(t, \"col1 >= 10\", 1)?,\n    cursor = case first.next of Some(next) -> next; None -> { return Err(\"missing next page\"); } end,\n    ets:select_rows(cursor).\n",
-      "previousDefault": "tmw3gm",
+      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    next_row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(2))?, term:uint(20))?,\n    _ = ets:insert(t, next_row)?,\n    first = ets:select_rows(t, \"col1 >= 10\", 1)?,\n    cursor = case first.next of Some(next) -> next; None -> { return Err(\"missing next page\"); } end,\n    ets:select_rows(cursor).\n",
+      "previousDefault": "o1nd8p",
       "execution": "online"
     }
   },
@@ -695,8 +695,8 @@
       "en": "Collect rows whose nested tuple, list or map matches the pattern. The _ atom matches any value, and repeated variable atoms require equal values."
     },
     "example": {
-      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t); },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:match_object(t, row).\n",
-      "previousDefault": "li47iz",
+      "source": "main(): Result<Vec<term::Term>, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    ets:match_object(t, row).\n",
+      "previousDefault": "10vqrl4",
       "execution": "online"
     }
   },

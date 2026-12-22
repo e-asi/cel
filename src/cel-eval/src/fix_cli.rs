@@ -191,6 +191,11 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
     }
     rewritten.push_str(&source[cursor..]);
 
+    if let Ok(Some(migrated)) = celc_parser::migrate_source_or_snippet_punctuation(&rewritten) {
+        rewritten = migrated;
+        edits += 1;
+    }
+
     let formatted = format_source_with_style(&rewritten, style)?;
     if formatted != rewritten {
         edits += 1;
@@ -439,5 +444,16 @@ mod tests {
         assert!(fixed.contains("sets:size(s2)"));
         assert!(fixed.contains("sets:is_element(s2, k)"));
         assert!(!fixed.contains("set:"));
+    }
+
+    #[test]
+    fn fix_source_migrates_loop_defer_and_final_branch_punctuation() {
+        let src = "f(): i64 ->\n    defer { _ = 1; },\n    i = 0,\n    while i < 3 {\n        i += 1;\n        if i == 2 -> return i; end\n    },\n    i.\n";
+        let (fixed, edits) = fix_source(src, Style::Erlang).unwrap();
+        assert!(edits >= 1);
+        assert!(fixed.contains("defer { _ = 1 },"));
+        assert!(fixed.contains("i += 1,"));
+        assert!(fixed.contains("if i == 2 -> return i end"));
+        assert!(celc_parser::parse(&fixed).is_ok(), "{fixed}");
     }
 }

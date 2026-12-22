@@ -3,11 +3,11 @@ actor Client {
         socket:u64=0,
         case tcp:connect(address) of
             Ok(value) -> socket=value;
-            Err(error) -> return Err(error);
+            Err(error) -> return Err(error)
         end,
         case tcp:write(socket,<<1>>) of
             Ok(count) -> begin end;
-            Err(error) -> tcp:close(socket),return Err(error);
+            Err(error) -> tcp:close(socket),return Err(error)
         end,
         response:Result<Binary,String>=tcp:recv_exact(socket,8),
         tcp:close(socket),

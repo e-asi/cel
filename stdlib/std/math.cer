@@ -50,9 +50,9 @@ pow<T: Integer>(base: T, exp: u64): T ->
     b: T = base,
     e: u64 = exp,
     while e > 0 {
-        result = if (e % 2) == 1 -> result * b; _ -> result end;
-        e = e / 2;
-        b = if e > 0 -> b * b; _ -> b end;
+        result = if (e % 2) == 1 -> result * b; _ -> result end,
+        e = e / 2,
+        b = if e > 0 -> b * b; _ -> b end
     },
     result.
 
@@ -62,10 +62,10 @@ gcd<T: Integer>(a: T, b: T): T ->
     y: T = b,
     while y != 0 {
         // 最小有符号整数对 -1 取余会溢出，此时最大公约数已知为 1。
-        if y < 0 andalso y + 1 == 0 -> return 1; end
-        r: T = x % y;
-        x = y;
-        y = r;
+        if y < 0 andalso y + 1 == 0 -> return 1 end,
+        r: T = x % y,
+        x = y,
+        y = r
     },
     abs(x).
 

@@ -1,40 +1,40 @@
 // Frozen 1.0 reference service. Functions and handlers suspend implicitly on request/receive.
 remaining(deadline:u64): Result<u64,String> ->
     now=time:monotonic_ms(),
-    if now>=deadline -> return Err("request deadline elapsed"); end,
+    if now>=deadline -> return Err("request deadline elapsed") end,
     Ok(deadline-now).
 read_line(socket:u64,limit:u64,deadline:u64): Result<Binary,String> ->
     case tcp:recv_until_or_shutdown_timeout(socket,<<13,10>>,limit,remaining(deadline)?)? of
-        Some(line) -> return Ok(line); None -> return Err("incomplete chunked body");
+        Some(line) -> return Ok(line); None -> return Err("incomplete chunked body")
     end.
 read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
     // Batch small fragments so each suspension carries a bounded number of parts.
     parts:Vec<Binary>=vec_new(), batch:Binary=<<>>, wire_bytes:u64=0, decoded:u64=0, chunks:u64=0, done:bool=false,
     while not done{
-        header=read_line(socket,256,deadline)?;
-        size=http:chunk_size(clone(header))?;
-        wire_bytes+=len(header);
-        if wire_bytes>98304 -> return Err("chunked wire budget exceeded"); end
-        binary_extend(batch,header);
+        header=read_line(socket,256,deadline)?,
+        size=http:chunk_size(clone(header))?,
+        wire_bytes+=len(header),
+        if wire_bytes>98304 -> return Err("chunked wire budget exceeded") end,
+        binary_extend(batch,header),
         if size==0 -> begin
             trailers:u64=0;blank:bool=false;
             while not blank{
-                line=read_line(socket,16384,deadline)?;
-                blank=len(line)==2;wire_bytes+=len(line);
-                if wire_bytes>1572864 -> return Err("chunked wire budget exceeded"); end
-                binary_extend(batch,line);
-                if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end
-                if not blank -> begin trailers+=1;if trailers>1024 -> return Err("too many chunk trailers"); end  end end
+                line=read_line(socket,16384,deadline)?,
+                blank=len(line)==2,wire_bytes+=len(line),
+                if wire_bytes>1572864 -> return Err("chunked wire budget exceeded") end,
+                binary_extend(batch,line),
+                if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end,
+                if not blank -> begin trailers+=1;if trailers>1024 -> return Err("too many chunk trailers") end  end end
             }
             done=true;
          end; _ -> begin
-            chunks+=1;if chunks>1048576 orelse size>1048576-decoded -> return Err("chunked body exceeds limits"); end
+            chunks+=1;if chunks>1048576 orelse size>1048576-decoded -> return Err("chunked body exceeds limits") end
             decoded+=size;
             data=tcp:recv_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
             tail=tcp:recv_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
-            if tail[0]!=13 orelse tail[1]!=10 -> return Err("chunk data needs CRLF"); end
+            if tail[0]!=13 orelse tail[1]!=10 -> return Err("chunk data needs CRLF") end
             wire_bytes+=len(data)+len(tail);
-            if wire_bytes>1572864 -> return Err("chunked wire budget exceeded"); end
+            if wire_bytes>1572864 -> return Err("chunked wire budget exceeded") end
             binary_extend(batch,data);binary_extend(batch,tail);
             if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end
          end end
@@ -60,27 +60,27 @@ actor Records{
                 case parsed of
                     Ok(text) -> begin case json:parse(text) of
                         Ok(value) -> reply=json_response(200,clone(value),close)?,state.last=Some(value),return Ok(reply);
-                        Err(error) -> return text_response(400,"invalid JSON\n",close);
-                    end end; Err(error) -> return text_response(400,"invalid UTF-8\n",close);
+                        Err(error) -> return text_response(400,"invalid JSON\n",close)
+                    end end; Err(error) -> return text_response(400,"invalid UTF-8\n",close)
                 end
              end end
             if str_eq(method,"GET") -> begin
-                case clone(state.last) of Some(value) -> return json_response(200,value,close); None -> return text_response(404,"no record\n",close); end
+                case clone(state.last) of Some(value) -> return json_response(200,value,close); None -> return text_response(404,"no record\n",close) end
              end end
-            if str_eq(method,"DELETE") -> state.last=None,return text_response(200,"cleared\n",close); end
+            if str_eq(method,"DELETE") -> state.last=None,return text_response(200,"cleared\n",close) end
             return text_response(405,"method not allowed\n",close);
          end end,
         if str_eq(target,"/echo") -> begin
-            if str_eq(method,"POST") -> return response(200,"application/octet-stream",body,close); end
+            if str_eq(method,"POST") -> return response(200,"application/octet-stream",body,close) end
             return text_response(405,"method not allowed\n",close);
          end end,
         if str_eq(target,"/shutdown") -> begin
-            if str_eq(method,"POST") -> return text_response(200,"shutting down\n",true); end
+            if str_eq(method,"POST") -> return text_response(200,"shutting down\n",true) end
             return text_response(405,"method not allowed\n",close);
          end end,
-        if not str_eq(method,"GET") -> return text_response(405,"method not allowed\n",close); end,
-        if str_eq(target,"/") -> return text_response(200,"cel http service\n",close); end,
-        if str_eq(target,"/health") -> return json_response(200,json:object(#{"ok"=>json:bool(true)}),close); end,
+        if not str_eq(method,"GET") -> return text_response(405,"method not allowed\n",close) end,
+        if str_eq(target,"/") -> return text_response(200,"cel http service\n",close) end,
+        if str_eq(target,"/health") -> return json_response(200,json:object(#{"ok"=>json:bool(true)}),close) end,
         if str_eq(target,"/stats") -> begin
             present:bool=false;case clone(state.last) of Some(value) -> present=true; None -> begin end end
             return json_response(200,json:object(#{"requests"=>json:uint(state.requests),"record"=>json:bool(present)}),close);
@@ -93,39 +93,39 @@ send_close(socket:u64,status:u64,text:String,write_ms:u64): Result<bool,String> 
 // Resolve remote references for each request. Connection generations and
 // contract revisions must never turn a stale reference into a new delivery.
 record_request(records:ActorRef<Records>,node:String,export:String,method:String,target:String,body:Binary,close:bool): Result<Ref,String> ->
-    if len(node)==0 -> return Ok(request(records,Records::Handle(method,target,body,close))); end,
+    if len(node)==0 -> return Ok(request(records,Records::Handle(method,target,body,close))) end,
     remote_records=remote(Records,node,export)?,
     Ok(remote_request(remote_records,Records::Handle(method,target,body,close))).
 record_reply(attempt:Result<Ref,String>,deadline:u64): Result<Binary,String> ->
     case attempt of
         Ok(pending) -> begin
             wait_ms:u64=0;
-            case remaining(deadline) of Ok(ms) -> wait_ms=ms; Err(error) -> cancel_request(pending),return Err(error); end
+            case remaining(deadline) of Ok(ms) -> wait_ms=ms; Err(error) -> cancel_request(pending),return Err(error) end
             case receive(pending,Records::Handle,wait_ms) of
-                Ok(result) -> begin case result of Some(value) -> return value; None -> cancel_request(pending),return Err("record handler timed out"); end end;
-                Err(error) -> cancel_request(pending),return Err(error);
+                Ok(result) -> begin case result of Some(value) -> return value; None -> cancel_request(pending),return Err("record handler timed out") end end;
+                Err(error) -> cancel_request(pending),return Err(error)
             end
-        end; Err(error) -> return Err(error);
+        end; Err(error) -> return Err(error)
     end.
 serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64): Result<bool,String> ->
     deadline=time:monotonic_ms()+request_ms,
     head:Binary=<<>>,
     case tcp:recv_until_or_shutdown_timeout(socket,<<13,10,13,10>>,262144,remaining(deadline)?)? of
-        Some(bytes) -> head=bytes; None -> return Ok(false);
+        Some(bytes) -> head=bytes; None -> return Ok(false)
     end,
     message:Json=json:null(),
-    case http:parse_head(head) of Ok(value) -> message=value; Err(error) -> return send_close(socket,400,"bad request\n",write_ms); end,
+    case http:parse_head(head) of Ok(value) -> message=value; Err(error) -> return send_close(socket,400,"bad request\n",write_ms) end,
     method=config:string(clone(message),"method",""),
     target=config:string(clone(message),"target",""),
     keep=config:boolean(clone(message),"keep_alive",false)?,
     length:u64=0,
     case json:get(clone(message),"content_length") of Some(field) -> begin case json:as_u64(field) of Some(n) -> length=n; None -> begin end end end; None -> begin end end,
-    if length>1048576 -> return send_close(socket,413,"request body is too large\n",write_ms); end,
-    case http:header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms); end end; None -> begin end end,
+    if length>1048576 -> return send_close(socket,413,"request body is too large\n",write_ms) end,
+    case http:header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms) end end; None -> begin end end,
     body:Binary=<<>>,
     encoding=config:string(message,"transfer_encoding",""),
     if not str_eq(encoding,"") -> begin
-        case read_chunked(socket,deadline) of Ok(bytes) -> body=bytes; Err(error) -> return send_close(socket,400,"malformed request body\n",write_ms); end
+        case read_chunked(socket,deadline) of Ok(bytes) -> body=bytes; Err(error) -> return send_close(socket,400,"malformed request body\n",write_ms) end
      end; _ -> begin
         if length>0 -> body=tcp:recv_exact_or_shutdown_timeout(socket,length,remaining(deadline)?)? end
      end end,
@@ -133,12 +133,12 @@ serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request
     // Process control must survive an unavailable or incompatible backend.
     if stop -> 
         tcp:write_timeout(socket,text_response(200,"shutting down\n",true)?,write_ms)?,
-        application:request_shutdown(),return Ok(false);
+        application:request_shutdown(),return Ok(false)
      end,
     remaining(deadline)?,
     reply:Binary=<<>>,
     case record_reply(record_request(records,node,export,method,target,body,not keep orelse stop),deadline) of
-        Ok(bytes) -> reply=bytes; Err(error) -> return send_close(socket,503,"records unavailable\n",write_ms);
+        Ok(bytes) -> reply=bytes; Err(error) -> return send_close(socket,503,"records unavailable\n",write_ms)
     end,
     tcp:write_timeout(socket,reply,write_ms)?,
     Ok(keep andalso not stop).
@@ -154,12 +154,12 @@ actor Worker{
     Run(listener:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64): Result<u64,String> ->
         count:u64=0,
         while not application:is_shutdown_requested(){
-            socket:u64=0;
+            socket:u64=0,
             case tcp:accept_or_shutdown(listener) of Ok(value) -> socket=value; Err(error) -> begin
-                if application:is_shutdown_requested() -> return Ok(count); end
+                if application:is_shutdown_requested() -> return Ok(count) end
                 application:request_shutdown();return Err(str_concat("accept failed: ",error));
-            end end
-            conn=spawn_scoped(Conn);
+            end end,
+            conn=spawn_scoped(Conn),
             case controlling_process(conn,Conn,socket) of
                 Ok(transferred) -> begin
                     if transferred -> send(conn,Conn::Serve(socket,records,clone(node),clone(export),request_ms,write_ms)),count+=1;
@@ -178,8 +178,8 @@ actor Server{
         supervision(Server,"one_for_one",16,10000),
         records=spawn_scoped(Records), pool:Vec<ActorRef<Worker>>=vec_new(), requests:Vec<Ref>=vec_new(), members:Vec<ChildRef<Worker>>=vec_new(), index:u64=0,
         while index<workers{
-            spec=supervise(Worker,"transient",8,10000);worker=child(spec,Worker);vec_push(members,spec);vec_push(pool,worker);
-            vec_push(requests,request(worker,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms)));index+=1;
+            spec=supervise(Worker,"transient",8,10000),worker=child(spec,Worker),vec_push(members,spec),vec_push(pool,worker),
+            vec_push(requests,request(worker,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms))),index+=1
         },
         waiting:bool=true,
         while waiting{
@@ -207,18 +207,18 @@ actor Server{
                 Err(error) -> failure=error
             end
         },
-        for worker in pool{stop(worker,Worker);},for spec in members{unsupervise(spec,Worker);},stop(records,Records),
-        if len(failure)>0 -> return Err(failure); end, Ok(0).
+        for worker in pool{stop(worker,Worker)},for spec in members{unsupervise(spec,Worker)},stop(records,Records),
+        if len(failure)>0 -> return Err(failure) end, Ok(0).
 }
 setting(config:Json,name:String,fallback:String,max:u64): Result<u64,String> ->
     text=config:string(config,clone(name),fallback),
     parsed:Json=json:null(),
-    case json:parse(text) of Ok(value) -> parsed=value; Err(error) -> return Err(str_concat("invalid service setting: ",name)); end,
-    case json:as_u64(parsed) of Some(n) -> begin if n>0 andalso n<=max -> return Ok(n); end end; None -> begin end end,
+    case json:parse(text) of Ok(value) -> parsed=value; Err(error) -> return Err(str_concat("invalid service setting: ",name)) end,
+    case json:as_u64(parsed) of Some(n) -> begin if n>0 andalso n<=max -> return Ok(n) end end; None -> begin end end,
     Err(str_concat("invalid service setting: ",name)).
 run(): Result<u64,String> ->
     path:String="examples/http-service/service.conf", args=os:args(),
-    if len(args)>1 -> return Err("expected at most one configuration path"); end, if len(args)==1 -> path=clone(args[0]) end,
+    if len(args)>1 -> return Err("expected at most one configuration path") end, if len(args)==1 -> path=clone(args[0]) end,
     config=config:parse(fs:read_text_limited(path,4096)?)?,
     host=config:string(clone(config),"server.host","127.0.0.1"),
     port=config:string(clone(config),"server.port","4050"),
@@ -244,4 +244,4 @@ run(): Result<u64,String> ->
     },
     stop(server,Server), result.
 main(): u64 ->
-    case run() of Ok(code) -> return code; Err(error) -> print(str_concat("service failed: ",error)),assert(false),return 1; end.
+    case run() of Ok(code) -> return code; Err(error) -> print(str_concat("service failed: ",error)),assert(false),return 1 end.

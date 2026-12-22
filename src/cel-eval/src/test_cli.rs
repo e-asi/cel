@@ -1055,8 +1055,8 @@ actor Worker {
         i: i64 = 0;
         acc: i64 = 0;
         while i < steps {
-            acc = acc + 1;
-            i = i + 1;
+            acc = acc + 1,
+            i = i + 1
         }
         return state.count * 10000 + acc;
     }

@@ -4,7 +4,7 @@ roundtrip(text:String): Result<String,String> ->
     hex:String=binary:to_hex(bytes),
     case binary:from_hex(hex) of
         Ok(decoded) -> return binary:to_utf8(decoded);
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end.
 main(): u64 ->
     text:String="你好 🌍\n",
@@ -44,8 +44,8 @@ main(): u64 ->
         case json:parse(json:stringify(object)) of
             Ok(value) -> assert(str_eq(json:stringify(value),json:stringify(object)));
             Err(error) -> assert(false)
-        end
-        index+=1;
+        end,
+        index+=1
     },
     print("native codecs ok"),
     0.

@@ -1,12 +1,12 @@
 actor Client {
     Run(host:String,port:u64,lines:bool): Result<Json,String> ->
         addresses:Vec<String>=vec_new(),
-        case dns:resolve(host,port) of Ok(values) -> addresses=values; Err(error) -> return Err(error); end,
+        case dns:resolve(host,port) of Ok(values) -> addresses=values; Err(error) -> return Err(error) end,
         socket:u64=0,
         for address in addresses {
             case tcp:connect(address) of Ok(value) -> begin socket=value;break; end; Err(error) -> begin end end
         },
-        if socket==0  ->  return Err("no resolved address connected");  end,
+        if socket==0  ->  return Err("no resolved address connected")  end,
         fields:Map<String,Json>=map_new(),
         map_put(fields,"add",json:uint(1)),
         tags:Vec<Json>=vec_new(), vec_push(tags,json:str("你好")), vec_push(tags,json:bool(true)),
@@ -15,16 +15,16 @@ actor Client {
         written:Result<u64,String>=Ok(0),
         if lines  ->  written=tcp:send_packet(socket, tcp::Packet::Line, packet) ;
           _ ->  written=tcp:send_packet(socket, tcp::Packet::Packet4, packet)  end,
-        case written of Ok(count) -> begin end; Err(error) -> tcp:close(socket),return Err(error); end,
+        case written of Ok(count) -> begin end; Err(error) -> tcp:close(socket),return Err(error) end,
         received:Result<Option<Binary>,String>=Ok(None),
         if lines  ->  received=tcp:recv_packet(socket, tcp::Packet::Line, 8192) ;
           _ ->  received=tcp:recv_packet(socket, tcp::Packet::Packet4, 8192)  end,
         tcp:close(socket),
         case received of
             Ok(value) -> begin case value of
-                Some(bytes) -> begin case binary:to_utf8(bytes) of Ok(text) -> return json:parse(text); Err(error) -> return Err(error); end end;
-                None -> return Err("EOF before reply");
+                Some(bytes) -> begin case binary:to_utf8(bytes) of Ok(text) -> return json:parse(text); Err(error) -> return Err(error) end end;
+                None -> return Err("EOF before reply")
             end end;
-            Err(error) -> return Err(error);
+            Err(error) -> return Err(error)
         end.
 }

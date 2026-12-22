@@ -243,8 +243,10 @@ impl<'a> SnapshotLoader<'a> {
             Cow::Owned(source)
         };
         self.source_bytes += source.len();
-        (self.validate_source)(&source)
-            .map_err(|error| Error(format!("module {module}: {error}")))?;
+        if matches!(source, Cow::Owned(_)) {
+            (self.validate_source)(&source)
+                .map_err(|error| Error(format!("module {module}: {error}")))?;
+        }
         let (mut program,macros) = self.parse_module(module,&source,&target)?;
         let bundled_alias = matches!(source, Cow::Borrowed(_))
             && program.module.as_deref().and_then(canonical_standard_name) == Some(module);

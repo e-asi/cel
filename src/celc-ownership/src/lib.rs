@@ -1570,10 +1570,10 @@ mod tests{
     n:i64=0;
     while n<2{
      while n<3{
-      consume(value);
-      n+=1;
-     }
-     n+=1;
+      consume(value),
+      n+=1
+     },
+     n+=1
     }
    }
   "#).unwrap();
@@ -1669,10 +1669,10 @@ mod tests{
       {temporary:String="short";r=&temporary;}
       consume(r);}"#,
    r#"fn main(){source:String="outer";r=&source;
-      while true{temporary:String="short";r=&temporary;break;}
+      while true{temporary:String="short",r=&temporary,break}
       consume(r);}"#,
    r#"fn main(){source:String="outer";r=&source;i:i64=0;
-      while i<3{temporary:String="short";r=&temporary;i+=1;continue;}
+      while i<3{temporary:String="short",r=&temporary,i+=1,continue}
       consume(r);}"#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
@@ -1700,9 +1700,9 @@ mod tests{
  fn a_value_consumed_in_one_iteration_is_unavailable_in_the_next(){
   for source in [
    r#"fn main(){value:String="hello";i:i64=0;
-      while i<4{consume(value);i+=1;}}"#,
+      while i<4{consume(value),i+=1}}"#,
    r#"fn main(){value:String="hello";i:i64=0;
-      while i<4{consume(value);i+=1;continue;}}"#,
+      while i<4{consume(value),i+=1,continue}}"#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="UseAfterMove"),
@@ -1716,9 +1716,9 @@ mod tests{
     value:String="start";
     i:i64=0;
     while i<4{
-     value="new";
-     consume(value);
-     i+=1;
+     value="new",
+     consume(value),
+     i+=1
     }
    }
   "#;
@@ -1750,8 +1750,8 @@ mod tests{
     two:String="second";
     r=&one;
     while flag{
-     r=&two;
-     break;
+     r=&two,
+     break
     }
     moved=two;
    }
@@ -1918,8 +1918,8 @@ mod tests{
  fn unreachable_statements_after_return_break_continue_are_not_scanned(){
   for source in [
    r#"fn main(){value:String="hello";return;print(value);print(value);}"#,
-   r#"fn main(){value:String="hello";while true{break;print(value);print(value);}}"#,
-   r#"fn main(){value:String="hello";while true{continue;print(value);print(value);}}"#,
+   r#"fn main(){value:String="hello";while true{break,print(value),print(value)}}"#,
+   r#"fn main(){value:String="hello";while true{continue,print(value),print(value)}}"#,
   ]{
    assert!(!check(&parse(source).unwrap()).iter().any(|d|
     d.code=="UseAfterMove"),"{source}");
@@ -1929,13 +1929,13 @@ mod tests{
  fn break_and_continue_moves_propagate_to_loop_successor(){
   // print is read-only; an ordinary call still consumes a String.
   for source in [
-   r#"fn main(){value:String="hello";while true{consume(value);break;}print(value);}"#,
-   r#"fn main(){value:String="hello";while true{consume(value);continue;}print(value);}"#,
+   r#"fn main(){value:String="hello";while true{consume(value),break}print(value);}"#,
+   r#"fn main(){value:String="hello";while true{consume(value),continue}print(value);}"#,
    r#"fn main(flag:bool){value:String="hello";while true{
        if flag -> begin consume(value);break; end; _ -> begin continue; end end
       }print(value);}"#,
    r#"fn main(){value:String="hello";while true{
-       while true{consume(value);break;}break;
+       while true{consume(value),break},break
       }print(value);}"#,
   ]{
    let source=format!("fn consume(value:String){{}}{source}");
@@ -2010,7 +2010,7 @@ mod tests{
    async fn get()->Vec<String>{return vec_new();}
    async fn main(flag:bool){
     values=await get();
-    while flag{item=vec_remove(values,0);moved=item;print(item);}
+    while flag{item=vec_remove(values,0),moved=item,print(item)}
    }
   "#).unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
@@ -2105,8 +2105,8 @@ mod tests{
     acc=0;
     i=0;
     while i<10{
-     acc=acc+case m of #{k:=v}->v;_->0 end;
-     i=i+1;
+     acc=acc+case m of #{k:=v}->v;_->0 end,
+     i=i+1
     }
     return acc;
    }

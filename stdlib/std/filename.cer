@@ -16,15 +16,15 @@ trim_trailing_seps(path: String): String ->
     min_len: u64 = if is_drive_root_prefix(clone(bytes), n) -> 3; _ -> 1 end,
     end_pos = n,
     while end_pos > min_len andalso is_sep(bytes[end_pos - 1]) {
-        end_pos -= 1;
+        end_pos -= 1
     },
     string:slice(path, 0, end_pos).
 
 /// 拼接两段路径（若 `b` 为绝对路径则返回 `b`），对应 Erlang `filename:join/2`。
 join(a: String, b: String): String ->
-    if string:is_empty(clone(a)) -> return b; end,
-    if string:is_empty(clone(b)) -> return a; end,
-    if string:eq(pathtype(clone(b)), "absolute") -> return b; end,
+    if string:is_empty(clone(a)) -> return b end,
+    if string:is_empty(clone(b)) -> return a end,
+    if string:eq(pathtype(clone(b)), "absolute") -> return b end,
     ab = std::text::encode_utf8(clone(a)),
     last_b = ab[len(ab) - 1],
     if is_sep(last_b) -> string:concat(a, b);
@@ -34,12 +34,12 @@ join(a: String, b: String): String ->
 /// 依次拼接路径片段列表，对应 Erlang `filename:join/1`。
 join_list(parts: Vec<String>): String ->
     n = len(parts),
-    if n == 0 -> return ""; end,
+    if n == 0 -> return "" end,
     acc = clone(parts[0]),
     i: u64 = 1,
     while i < n {
-        acc = join(acc, clone(parts[i]));
-        i += 1;
+        acc = join(acc, clone(parts[i])),
+        i += 1
     },
     acc.
 
@@ -48,13 +48,13 @@ basename(path: String): String ->
     trimmed = trim_trailing_seps(path),
     bytes = std::text::encode_utf8(clone(trimmed)),
     n = len(bytes),
-    if n == 0 -> return ""; end,
-    if n == 1 andalso is_sep(bytes[0]) -> return ""; end,
-    if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return ""; end,
+    if n == 0 -> return "" end,
+    if n == 1 andalso is_sep(bytes[0]) -> return "" end,
+    if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return "" end,
     i = n,
     while i > 0 {
-        if is_sep(bytes[i - 1]) -> return string:slice(trimmed, i, n); end
-        i -= 1;
+        if is_sep(bytes[i - 1]) -> return string:slice(trimmed, i, n) end,
+        i -= 1
     },
     trimmed.
 
@@ -63,26 +63,26 @@ dirname(path: String): String ->
     trimmed = trim_trailing_seps(path),
     bytes = std::text::encode_utf8(clone(trimmed)),
     n = len(bytes),
-    if n == 0 -> return "."; end,
-    if n == 1 andalso is_sep(bytes[0]) -> return trimmed; end,
-    if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return trimmed; end,
+    if n == 0 -> return "." end,
+    if n == 1 andalso is_sep(bytes[0]) -> return trimmed end,
+    if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return trimmed end,
     i = n,
     while i > 0 {
-        if is_sep(bytes[i - 1]) -> return trim_trailing_seps(string:slice(trimmed, 0, i)); end
-        i -= 1;
+        if is_sep(bytes[i - 1]) -> return trim_trailing_seps(string:slice(trimmed, 0, i)) end,
+        i -= 1
     },
     ".".
 
 /// 返回扩展名（含前导 `.`），无扩展名返回 `""`，对应 Erlang `filename:extension/1`。
 extension(path: String): String ->
     base = basename(path),
-    if base == "." orelse base == ".." -> return ""; end,
+    if base == "." orelse base == ".." -> return "" end,
     bytes = std::text::encode_utf8(clone(base)),
     n = len(bytes),
     i = n,
     while i > 1 {
-        if bytes[i - 1] == 46 -> return string:slice(base, i - 1, n); end
-        i -= 1;
+        if bytes[i - 1] == 46 -> return string:slice(base, i - 1, n) end,
+        i -= 1
     },
     "".
 
@@ -90,7 +90,7 @@ extension(path: String): String ->
 rootname(path: String): String ->
     bytes = std::text::encode_utf8(clone(path)),
     n = len(bytes),
-    if n == 0 orelse is_sep(bytes[n - 1]) -> return path; end,
+    if n == 0 orelse is_sep(bytes[n - 1]) -> return path end,
     ext = extension(clone(path)),
     ext_len = string:len(ext),
     if ext_len == 0 -> path;
@@ -102,18 +102,18 @@ split(path: String): Vec<String> ->
     out: Vec<String> = vec:new(),
     bytes = std::text::encode_utf8(clone(path)),
     n = len(bytes),
-    if n == 0 -> return out; end,
+    if n == 0 -> return out end,
     i: u64 = 0,
     if is_sep(bytes[0]) ->
         vec:push(out, "/"),
         i = 1,
-        while i < n andalso is_sep(bytes[i]) { i += 1; }
+        while i < n andalso is_sep(bytes[i]) { i += 1 }
      end,
     start = i,
     while i < n {
         if is_sep(bytes[i]) -> begin
             if i > start -> vec:push(out, string:slice(clone(path), start, i)) end
-            while i < n andalso is_sep(bytes[i]) { i += 1; }
+            while i < n andalso is_sep(bytes[i]) { i += 1 }
             start = i;
         end; _ ->
             i += 1
@@ -126,8 +126,8 @@ split(path: String): Vec<String> ->
 pathtype(path: String): String ->
     bytes = std::text::encode_utf8(path),
     n = len(bytes),
-    if n >= 1 andalso is_sep(bytes[0]) -> return "absolute"; end,
-    if n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]) -> return "absolute"; end,
+    if n >= 1 andalso is_sep(bytes[0]) -> return "absolute" end,
+    if n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]) -> return "absolute" end,
     "relative".
 
 /// 将相对路径转换为配置 I/O 根目录下的宿主绝对路径，可用于显示。越出根目录返回 Err。

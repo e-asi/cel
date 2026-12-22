@@ -22,7 +22,7 @@ fn native_checkpoint_keeps_size_reporting_and_execution_after_registry_drop(){
 fn native_checkpoint_resume_late_actor_runs_while_another_actor_never_finishes(){
  use std::time::{Duration,Instant};
  use crate::{async_actor::Plan,scheduled_actor::{Service,Config as ServiceConfig}};
- let ast=celc_parser::parse(r#"fn spin()->u64{n:u64=0;while true{n+=1;}return n;}
+ let ast=celc_parser::parse(r#"fn spin()->u64{n:u64=0;while true{n+=1}return n;}
  actor Busy{on Run()->u64{return spin();}on Ping()->u64{return 8;}}
  actor Probe{on Ping()->u64{return 7;}}"#).unwrap();
  let busy=Plan::compile(&ast,"Busy",1).unwrap();let probe=Plan::compile(&ast,"Probe",1).unwrap();
@@ -49,7 +49,7 @@ fn native_checkpoint_resume_preserves_helpers_owned_phis_output_and_cancel(){
   fields:Map<String,Json>=map_new();map_put(fields,"key",std::json::string("temporary"));removed:Option<Json>=map_remove(fields,"key");assert(len(fields)==0);
   case removed of Some(value) -> begin assert(str_eq(std::json::stringify(value),"\"temporary\"")); end; None -> begin assert(false); end end
   i:u64=0;total:u64=0;tag:String=text;
-  while i<n{if i%2==0 -> begin tag=clone(tag); end; _ -> begin tag=str_concat(str_slice(tag,0,len(tag)),""); end end total+=i;i+=1;}
+  while i<n{if i%2==0 -> begin tag=clone(tag); end; _ -> begin tag=str_concat(str_slice(tag,0,len(tag)),""); end end, total+=i,i+=1}
   return str_concat(tag,std::json::stringify(std::json::unsigned(total)));
  }
  fn recurse(depth:u64,n:u64,text:String)->String{if depth==0 -> begin return work(n,text); end end return str_concat(recurse(depth-1,n,text),"");}

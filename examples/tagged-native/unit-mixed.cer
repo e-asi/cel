@@ -7,7 +7,7 @@ module examples.tagged_unit_mixed;
 inspect(value:Result<i64,bool>): void ->
     case value of
         Ok(n) -> return;
-        Err(reason) -> return;
+        Err(reason) -> return
     end.
 
 arithmetic(base:i64): i64 ->
@@ -16,7 +16,7 @@ arithmetic(base:i64): i64 ->
 no_result() ->
     count:i64 = 1,
     if count > 0  -> 
-        return;
+        return
      end.
 
 main(): Result<i64,bool> ->

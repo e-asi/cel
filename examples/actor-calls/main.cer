@@ -1,5 +1,5 @@
 sum(value:u64): u64 ->
-    if value==0  ->  return 0;  end,
+    if value==0  ->  return 0  end,
     value+sum(value-1).
 decorate(text:String): String -> str_concat(text,"!").
 actor Counter {

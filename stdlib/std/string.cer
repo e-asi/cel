@@ -7,15 +7,15 @@ length(s: String): u64 -> string:len(s).
 
 /// 将字符串重复拼接 `count` 次。
 repeat(s: String, count: u64): String ->
-    if count == 0 orelse string:is_empty(clone(s)) -> return ""; end,
+    if count == 0 orelse string:is_empty(clone(s)) -> return "" end,
     out = "",
     base = s,
     rem = count,
     while rem > 0 {
         if rem % 2 == 1 ->
             out = string:concat(out, clone(base))
-        end
-        rem = rem / 2;
+        end,
+        rem = rem / 2,
         if rem > 0 ->
             base = string:concat(clone(base), base)
         end
@@ -25,16 +25,16 @@ repeat(s: String, count: u64): String ->
 /// 使用分隔符 `sep` 连接字符串向量中的所有元素。
 join(parts: Vec<String>, sep: String): String ->
     n = len(parts),
-    if n == 0 -> return ""; end,
-    if n == 1 -> return clone(parts[0]); end,
+    if n == 0 -> return "" end,
+    if n == 1 -> return clone(parts[0]) end,
     chunks: Vec<Binary> = vec:new(),
     sep_bin = std::text::encode_utf8(sep),
     has_sep = len(sep_bin) > 0,
     i: u64 = 0,
     while i < n {
-        if i > 0 andalso has_sep -> vec:push(chunks, clone(sep_bin)) end
-        vec:push(chunks, std::text::encode_utf8(clone(parts[i])));
-        i += 1;
+        if i > 0 andalso has_sep -> vec:push(chunks, clone(sep_bin)) end,
+        vec:push(chunks, std::text::encode_utf8(clone(parts[i]))),
+        i += 1
     },
     case std::binary::concat_parts(chunks) of
         Ok(joined) ->

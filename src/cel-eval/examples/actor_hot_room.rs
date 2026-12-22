@@ -39,7 +39,7 @@ actor Room {
 actor Sender {
     on Blast(target: ActorRef<Room>, count: u64) -> u64 {
         i: u64 = 0;
-        while i < count { send(target, Room::Push(1)); i += 1; }
+        while i < count { send(target, Room::Push(1)), i += 1 }
         return count;
     }
     on Mark(target: ActorRef<Room>, counter: u64, expected: u64) -> u64 {

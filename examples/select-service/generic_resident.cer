@@ -34,7 +34,7 @@ actor Root {
         end.
 
     Read(): Result<String, String> ->
-        holder = case state.holder of Some(ref_value) -> ref_value; None -> return Err("missing"); end,
+        holder = case state.holder of Some(ref_value) -> ref_value; None -> return Err("missing") end,
         pending = request(holder, Holder::<String>::Read()),
         case receive(pending, Holder::<String>::Read, 1000)? of
             Some(result) -> result;

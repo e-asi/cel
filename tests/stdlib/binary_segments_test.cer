@@ -79,7 +79,7 @@ test_binary_varlen_sticky_packet_stream(): bool ->
                 cur = rest;
             };
             <<>> -> done = true;
-            _ -> return false;
+            _ -> return false
         end
     },
     // 半包/截断包（声明长度 10 但实际只有 3 字节）必须安全落入 _ 分支

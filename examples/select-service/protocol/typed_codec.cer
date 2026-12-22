@@ -12,7 +12,7 @@ trait Decode{
     decode(codec:Self,text:String): Result<Self::Item,String>;
     checked(codec:Self,text:String): Result<Self::Item,String> ->
         value=Decode::decode(codec,text)?,
-        if not Validate::validate(clone(value))? -> return Err("validation rejected"); end,
+        if not Validate::validate(clone(value))? -> return Err("validation rejected") end,
         Ok(value).
 }
 trait CodecInfo{

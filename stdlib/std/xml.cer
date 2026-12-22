@@ -28,10 +28,10 @@ element_with_attrs(tag: String, attrs: Vec<{String, String}>, body: String): Str
     attr_buf: String = "",
     i: u64 = 0,
     while i < len(attrs) {
-        {k, v} = clone(attrs[i]);
-        ev = escape(v);
-        attr_buf = string:concat(attr_buf, " ${k}=\"${ev}\"");
-        i += 1;
+        {k, v} = clone(attrs[i]),
+        ev = escape(v),
+        attr_buf = string:concat(attr_buf, " ${k}=\"${ev}\""),
+        i += 1
     },
     safe_body = escape(body),
     "<${tag}${attr_buf}>${safe_body}</${tag}>".

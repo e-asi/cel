@@ -594,7 +594,7 @@ fn assignment_declares_once_and_updates_visible_bindings() {
             n: u64 = initial;
             begin n = n + 10; block_local = 0; end
             if true -> n: u64 = n + 10 end
-            for step in [1, 2] { loop_local = step; n += 1; }
+            for step in [1, 2] { loop_local = step, n += 1 }
             {n, other}: {u64, u64} = {n, 7};
             n
         }
@@ -1012,7 +1012,7 @@ fn ordinary_actor_reports_include_direct_handler_fuel_and_steps() {
     let source = |count| format!(r#"
         actor Worker {{
             state {{ total:u64=0; }}
-            on Work(n:u64) {{ i:u64=0; while i<n {{ state.total+=1; i+=1; }} }}
+            on Work(n:u64) {{ i:u64=0; while i<n {{ state.total+=1, i+=1 }} }}
             on Total()->u64 {{ return state.total; }}
         }}
         fn main()->u64 {{
@@ -1066,27 +1066,27 @@ fn atomic_u64_points_preserve_values_and_host_errors() {
 fn atomic_loop_defer_closes_handles_on_success_and_propagated_error() {
     let source = r#"
         fn close_all(handles: Vec<u64>, progress: u64) -> void {
-            for handle in handles { _ = std::atomic::close(handle); }
+            for handle in handles { _ = std::atomic::close(handle) }
             _ = std::atomic::fetch_add_u64(progress, 1);
         }
         fn write_all(handles: Vec<u64>, progress: u64) -> Result<u64,String> {
-            defer { close_all(clone(handles), progress); }
+            defer { close_all(clone(handles), progress) }
             i: u64 = 0;
             while i < len(handles) {
-                _ = std::atomic::store_u64(handles[i], i + 1)?;
-                _ = std::atomic::fetch_add_u64(progress, 10);
-                i += 1;
+                _ = std::atomic::store_u64(handles[i], i + 1)?,
+                _ = std::atomic::fetch_add_u64(progress, 10),
+                i += 1
             }
             return Ok(i);
         }
         fn read_all(handles: Vec<u64>, progress: u64) -> Result<u64,String> {
-            defer { close_all(clone(handles), progress); }
+            defer { close_all(clone(handles), progress) }
             i: u64 = 0;
             sum: u64 = 0;
             while i < len(handles) {
-                sum += std::atomic::load_u64(handles[i])?;
-                _ = std::atomic::fetch_add_u64(progress, 10);
-                i += 1;
+                sum += std::atomic::load_u64(handles[i])?,
+                _ = std::atomic::fetch_add_u64(progress, 10),
+                i += 1
             }
             return Ok(sum);
         }
@@ -1134,7 +1134,7 @@ fn t33_bounded_native_helper_enforces_exact_fuel_and_competing_actor_progress() 
         fn spin(n: u64) -> u64 {
             i: u64 = 0;
             acc: u64 = 0;
-            while i < n { acc += (i % 8); i += 1; }
+            while i < n { acc += (i % 8), i += 1 }
             return acc;
         }
         actor Heavy {
@@ -1450,8 +1450,8 @@ fn main() -> Result<u64, String> {
     xs: std_list::List<u64> = std_list:new();
     i: u64 = 0;
     while i < 2048 {
-        xs = std_list:cons(i, xs)?;
-        i += 1;
+        xs = std_list:cons(i, xs)?,
+        i += 1
     }
     sum: u64 = 0;
     while true {
@@ -1463,8 +1463,8 @@ fn main() -> Result<u64, String> {
     q: queue::Queue<u64> = queue:new();
     j: u64 = 0;
     while j < 512 {
-        q = queue:in_back(q, j);
-        j += 1;
+        q = queue:in_back(q, j),
+        j += 1
     }
     s = ordsets:from_list(vec_from([5, 1, 3, 1, 9, 7]));
     return Ok(sum + queue:size(q) + ordsets:size(s));

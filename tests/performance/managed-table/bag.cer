@@ -3,16 +3,16 @@ fn census(t:u64,k:u64,expected:u64)->Result<bool,String>{
     remaining:u64=expected;
     i:u64=0;
     while i<len(values){
-        bytes=clone(values[i]);
-        <<word:64/big>> = bytes;
-        tag=word%4294967296;
-        assert(word/4294967296==k andalso tag<=9);
-        unit:u64=1;
-        j:u64=0;
-        while j<tag {unit*=4; j+=1;}
-        assert((remaining/unit)%4!=0);
-        remaining-=unit;
-        i+=1;
+        bytes=clone(values[i]),
+        <<word:64/big>> = bytes,
+        tag=word%4294967296,
+        assert(word/4294967296==k andalso tag<=9),
+        unit:u64=1,
+        j:u64=0,
+        while j<tag {unit*=4, j+=1},
+        assert((remaining/unit)%4!=0),
+        remaining-=unit,
+        i+=1
     }
     return Ok(remaining==0);
 }
@@ -22,11 +22,11 @@ actor Rows {
     on Seed(t:u64,a:u64,b:u64)->bool {
         i:u64=a;
         while i<b {
-            base=i*4294967296;
-            other=base+9;
-            assert(case bag_table:insert(t,<<i:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->false end);
-            assert(case bag_table:insert(t,<<i:64/big>>,<<other:64/big>>) of Ok(v)->v; Err(_)->false end);
-            i+=1;
+            base=i*4294967296,
+            other=base+9,
+            assert(case bag_table:insert(t,<<i:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->false end),
+            assert(case bag_table:insert(t,<<i:64/big>>,<<other:64/big>>) of Ok(v)->v; Err(_)->false end),
+            i+=1
         }
         return true;
     }

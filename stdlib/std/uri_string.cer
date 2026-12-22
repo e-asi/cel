@@ -31,15 +31,15 @@ percent_encode(text: String): String ->
     out = binary:new(),
     i: u64 = 0,
     while i < n {
-        b = bytes[i];
+        b = bytes[i],
         if is_unreserved(b) ->
             binary:push(out, b)
         ; _ -> begin
             binary:push(out, 37);
             binary:push(out, hex_byte(b / 16));
             binary:push(out, hex_byte(b % 16));
-        end end
-        i += 1;
+        end end,
+        i += 1
     },
     case std::text::decode_utf8(out) of
         Ok(s) -> s;
@@ -53,9 +53,9 @@ percent_decode(text: String): Result<String, String> ->
     out = binary:new(),
     i: u64 = 0,
     while i < n {
-        b = bytes[i];
+        b = bytes[i],
         if b == 37 -> begin
-            if i + 2 >= n -> return Err("truncated percent escape"); end
+            if i + 2 >= n -> return Err("truncated percent escape") end
             h1 = from_hex_byte(bytes[i + 1]);
             h2 = from_hex_byte(bytes[i + 2]);
             case h1 of
@@ -193,18 +193,18 @@ recompose(parts: Map<String, String>): String ->
 /// 将 `{Key, Value}` 列表编码为查询字符串，对应 Erlang `uri_string:compose_query/1`。
 compose_query(params: Vec<{String, String}>): String ->
     n = len(params),
-    if n == 0 -> return ""; end,
+    if n == 0 -> return "" end,
     chunks: Vec<Binary> = vec:new(),
     amp = std::text::encode_utf8("&"),
     eq = std::text::encode_utf8("="),
     i: u64 = 0,
     while i < n {
-        if i > 0 -> vec:push(chunks, clone(amp)) end
-        {k, v} = clone(params[i]);
-        vec:push(chunks, std::text::encode_utf8(percent_encode(k)));
-        vec:push(chunks, clone(eq));
-        vec:push(chunks, std::text::encode_utf8(percent_encode(v)));
-        i += 1;
+        if i > 0 -> vec:push(chunks, clone(amp)) end,
+        {k, v} = clone(params[i]),
+        vec:push(chunks, std::text::encode_utf8(percent_encode(k))),
+        vec:push(chunks, clone(eq)),
+        vec:push(chunks, std::text::encode_utf8(percent_encode(v))),
+        i += 1
     },
     case std::binary::concat_parts(chunks) of
         Ok(joined) ->
@@ -220,9 +220,9 @@ percent_decode_binary(bytes: Binary): Result<String, String> ->
     out = binary:new(),
     i: u64 = 0,
     while i < n {
-        b = bytes[i];
+        b = bytes[i],
         if b == 37 -> begin
-            if i + 2 >= n -> return Err("truncated percent escape"); end
+            if i + 2 >= n -> return Err("truncated percent escape") end
             h1 = from_hex_byte(bytes[i + 1]);
             h2 = from_hex_byte(bytes[i + 2]);
             case h1 of
@@ -246,7 +246,7 @@ percent_decode_binary(bytes: Binary): Result<String, String> ->
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->
     out: Vec<{String, String}> = vec:new(),
-    if string:is_empty(clone(query)) -> return Ok(out); end,
+    if string:is_empty(clone(query)) -> return Ok(out) end,
     bytes = std::text::encode_utf8(query),
     n = len(bytes),
     kbuf = binary:new(),
@@ -254,8 +254,8 @@ dissect_query(query: String): Result<Vec<{String, String}>, String> ->
     in_val = false,
     i: u64 = 0,
     while i <= n {
-        is_end = i == n;
-        if not is_end -> is_end = bytes[i] == 38 end
+        is_end = i == n,
+        if not is_end -> is_end = bytes[i] == 38 end,
         if is_end -> begin
             k = percent_decode_binary(kbuf)?;
             v = if in_val -> percent_decode_binary(vbuf)?; _ -> "" end;
@@ -272,8 +272,8 @@ dissect_query(query: String): Result<Vec<{String, String}>, String> ->
             ; _ ->
                 binary:push(kbuf, b)
             end
-        end end
-        i += 1;
+        end end,
+        i += 1
     },
     Ok(out).
 

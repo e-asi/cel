@@ -3,13 +3,13 @@ struct Document { title:String }
 
 count_values<T>(values:Vec<T>): u64 ->
     count:u64=0,
-    for _ in values { count+=1; },
+    for _ in values { count+=1 },
     count.
 sum_window(values:[i64]): i64 ->
     total:i64=0,
     for value in values {
-        if value<0  -> begin  continue;  end end
-        total+=value;
+        if value<0  -> begin  continue;  end end,
+        total+=value,
         if total>=100  -> begin  break;  end end
     },
     total.
@@ -18,10 +18,10 @@ main(): i64 ->
     visited:u64=0,
     total:i64=0,
     for value in source {
-        total+=value;
-        visited+=1;
+        total+=value,
+        visited+=1,
         // The original collection can change while its snapshot is read.
-        vec_push(source,99);
+        vec_push(source,99)
     },
     print_i64(total),
     print("; visited="),
@@ -37,19 +37,19 @@ main(): i64 ->
     vec_push(docs,Document{title:"second"}),
     titles:Vec<String>=vec_new(),
     for doc in docs {
-        str_push(doc.title," snapshot");
-        vec_push(titles,doc.title);
+        str_push(doc.title," snapshot"),
+        vec_push(titles,doc.title)
     },
     print(docs[0].title),
     print("; "),
-    for title in titles { print(title);print("; "); },
+    for title in titles { print(title),print("; ") },
     print("\n"),
 
     pairs:i64=0,
     for left in [1,2] {
         for right in [3,4] {
-            if right==3  -> begin  continue;  end end
-            pairs+=left*right;
+            if right==3  -> begin  continue;  end end,
+            pairs+=left*right
         }
     },
     print_i64(pairs),
@@ -59,7 +59,7 @@ main(): i64 ->
     print_i64(sum_window(values[1..])),
     print("\n"),
     count:u64=0,
-    for _ in values { count+=1; },
+    for _ in values { count+=1 },
     print_u64(count),
     print("\n"),
     0.

@@ -10,8 +10,8 @@ actor Worker0 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -32,8 +32,8 @@ actor Worker1 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -54,8 +54,8 @@ actor Worker2 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -76,8 +76,8 @@ actor Worker3 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -98,8 +98,8 @@ actor Worker4 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -120,8 +120,8 @@ actor Worker5 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -142,8 +142,8 @@ actor Worker6 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;
@@ -164,8 +164,8 @@ actor Worker7 {
                 total = mix(total, x + i * 7);
             end; true -> begin
                 total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
+            end end,
+            i += 1
         }
         state.acc = total;
         state.count += 1;

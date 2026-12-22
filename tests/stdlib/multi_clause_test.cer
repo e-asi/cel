@@ -94,7 +94,7 @@ fn walk_list_triples(xs: std_list::List<i64>) -> i64 {
                 cur = rest;
             end;
             [] -> begin return acc; end
-        end;
+        end
     }
     return acc;
 }
@@ -110,7 +110,7 @@ fn parse_tlv_isolated(stream: Binary) -> u64 {
             end;
             <<>> -> begin return acc; end;
             _ -> begin return acc; end
-        end;
+        end
     }
     return acc;
 }
@@ -136,8 +136,8 @@ fn test_multi_element_list_prefix_direct_scan() -> bool {
         case std_list:cons(j, xs) of
             Ok(next) -> begin xs = next; end;
             Err(_) -> begin return false; end
-        end;
-        j -= 1;
+        end,
+        j -= 1
     }
     // [1,2,3] -> 1+4+9=14; [4,5,6] -> 4+10+18=32; [7] -> 7; total = 53
     return walk_list_triples(xs) == 53;

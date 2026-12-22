@@ -24,7 +24,7 @@ main(): Result<Option<Vec<String>>,String> ->
     print(local),
     lookup=remote(Counter,"beta@127.0.0.1","counter"),
     found=targets(lookup),
-    if len(found)==0  ->  return Err("remote lookup failed");  end,
+    if len(found)==0  ->  return Err("remote lookup failed")  end,
     counter:RemoteRef<Counter>=found[0],
     added=remote_request(counter,Counter::Add(7)),
     total=receive(added,Counter::Add,1000),

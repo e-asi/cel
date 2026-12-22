@@ -16,18 +16,18 @@ actor Pool {
         idle_ms:u64=1000
     }
     Init(address:String,capacity:u64,connect_ms:u64,idle_ms:u64): Result<bool,String> ->
-        if state.closing orelse len(state.slots)!=0 -> return Err("pool already initialized or closing"); end,
-        if capacity==0 orelse capacity>16 orelse connect_ms==0 orelse connect_ms>2000 orelse idle_ms==0 -> return Err("invalid pool bounds"); end,
+        if state.closing orelse len(state.slots)!=0 -> return Err("pool already initialized or closing") end,
+        if capacity==0 orelse capacity>16 orelse connect_ms==0 orelse connect_ms>2000 orelse idle_ms==0 -> return Err("invalid pool bounds") end,
         supervision(Pool,"one_for_one",16,10000),
         supervision_backoff(Pool,5,100,0,1000),
         identity:Ref=make_ref(), state.identity=Some(identity), state.address=address, state.connect_ms=connect_ms, state.idle_ms=idle_ms,
         index:u64=0,
         while index<capacity{
-            empty:Option<ChildRef<Connection>>=None;vec_push(state.slots,empty);vec_push(state.busy,false);vec_push(state.tokens,0);vec_push(state.touched,0);index+=1;
+            empty:Option<ChildRef<Connection>>=None,vec_push(state.slots,empty),vec_push(state.busy,false),vec_push(state.tokens,0),vec_push(state.touched,0),index+=1
         },
         Ok(true).
     Checkout(): Result<Lease,String> ->
-        if state.closing -> return Err("pool is draining"); end,
+        if state.closing -> return Err("pool is draining") end,
         index:u64=0,
         while index<len(state.slots){
             if not state.busy[index] -> begin
@@ -39,7 +39,7 @@ actor Pool {
                 case spec of Some(child) -> begin
                     worker:Option<ActorRef<Connection>>=None;
                     case child_ready(child,Connection,3500) of
-                        Ok(value) -> worker=value; Err(error) -> unsupervise(child,Connection),empty:Option<ChildRef<Connection>>=None,state.slots[index]=empty,return Err(error);
+                        Ok(value) -> worker=value; Err(error) -> unsupervise(child,Connection),empty:Option<ChildRef<Connection>>=None,state.slots[index]=empty,return Err(error)
                     end
                     case worker of Some(target) -> begin
                         token:u64=state.next;state.next+=1;
@@ -47,28 +47,28 @@ actor Pool {
                             Ok(reply) -> begin case receive(reply,Connection::Grant,3500) of
                                 Ok(value) -> begin case value of Some(granted) -> begin case granted of
                                     Ok(changed) -> begin state.busy[index]=true;state.tokens[index]=token;
-                                        case state.identity of Some(identity) -> return Ok(Lease{pool:identity,index:index,token:token,worker:target}); None -> return Err("pool is uninitialized"); end
-                                    end; Err(error) -> return Err(error);
-                                end end; None -> cancel_request(reply),return Err("lease grant timed out"); end end;
-                                Err(error) -> return Err(error);
-                            end end; Err(error) -> return Err(error);
+                                        case state.identity of Some(identity) -> return Ok(Lease{pool:identity,index:index,token:token,worker:target}); None -> return Err("pool is uninitialized") end
+                                    end; Err(error) -> return Err(error)
+                                end end; None -> cancel_request(reply),return Err("lease grant timed out") end end;
+                                Err(error) -> return Err(error)
+                            end end; Err(error) -> return Err(error)
                         end
-                    end; None -> return Err("connection is recovering"); end
-                end; None -> return Err("missing child specification"); end
-             end end
-            index+=1;
+                    end; None -> return Err("connection is recovering") end
+                end; None -> return Err("missing child specification") end
+             end end,
+            index+=1
         },
         Err("pool exhausted").
     Checkin(lease:Lease): Result<bool,String> ->
         index:u64=lease.index,
-        if index>=len(state.slots) -> return Err("invalid lease index"); end,
-        case state.identity of Some(identity) -> begin if not ref_eq(identity,lease.pool) -> return Err("lease belongs to another pool"); end end; None -> return Err("pool is uninitialized"); end,
-        if not state.busy[index] orelse state.tokens[index]!=lease.token -> return Err("stale lease"); end,
+        if index>=len(state.slots) -> return Err("invalid lease index") end,
+        case state.identity of Some(identity) -> begin if not ref_eq(identity,lease.pool) -> return Err("lease belongs to another pool") end end; None -> return Err("pool is uninitialized") end,
+        if not state.busy[index] orelse state.tokens[index]!=lease.token -> return Err("stale lease") end,
         case state.slots[index] of Some(child) -> begin
             case child_status(child,Connection) of Some(worker) -> begin
                 case try_request(worker,Connection::Release(lease.token)) of
                     Ok(reply) -> begin case receive(reply,Connection::Release,3500) of
-                        Ok(value) -> begin case value of Some(released) -> begin end; None -> cancel_request(reply),return Err("release timed out"); end end;
+                        Ok(value) -> begin case value of Some(released) -> begin end; None -> cancel_request(reply),return Err("release timed out") end end;
                         Err(error) -> begin end
                     end end; Err(error) -> begin end
                 end
@@ -80,16 +80,16 @@ actor Pool {
         while index<len(state.slots){
             if not state.busy[index] andalso now-state.touched[index]>=state.idle_ms -> begin
                 case state.slots[index] of Some(child) -> unsupervise(child,Connection),empty:Option<ChildRef<Connection>>=None,state.slots[index]=empty,count+=1; None -> begin end end
-             end end
-            index+=1;
+             end end,
+            index+=1
         },
         count.
     Drain(): u64 ->
         state.closing=true, supervision_drain(Pool),
         count:u64=0, for busy in state.busy{if busy -> count+=1 end },count.
     Close(): Result<bool,String> ->
-        if not state.closing -> return Err("drain pool before closing"); end,
-        for busy in state.busy{if busy -> return Err("pool still has checked-out leases"); end },
+        if not state.closing -> return Err("drain pool before closing") end,
+        for busy in state.busy{if busy -> return Err("pool still has checked-out leases") end },
         for slot in state.slots{case slot of Some(child) -> unsupervise(child,Connection); None -> begin end end},
         vec_clear(state.slots), Ok(true).
 }

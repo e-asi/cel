@@ -22,8 +22,8 @@ fn atomic_cells_share_an_identity_across_actor_messages() {
             on Count(counter: u64) -> Result<bool, String> {
                 i: u64 = 0;
                 while i < 8 {
-                    std_atomic:fetch_add_u64(counter, 1)?;
-                    i = i + 1;
+                    std_atomic:fetch_add_u64(counter, 1)?,
+                    i = i + 1
                 }
                 return Ok(true);
             }

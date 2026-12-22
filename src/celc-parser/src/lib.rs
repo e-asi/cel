@@ -637,6 +637,73 @@ impl Parser<'_>{
   if self.constants.contains_key(name){return self.fail(format!("binding {name} conflicts with a constant"));}
   Ok(())
  }
+ pub(crate) fn is_migrating()->bool{
+  MIGRATE_EDITS.with(|cell|cell.borrow().is_some())
+ }
+ fn record_migration_edit(&self,span:std::ops::Range<usize>,replacement:&'static str){
+  if self.macros.expanding()||self.macros.has_spellings()||span.start<self.macros.source_start{return;}
+  let Some(slice)=self.macros.source.get(span.clone())else{return;};
+  if span.start<span.end&&!matches!(slice,";"|",")&&!slice.bytes().all(|b|matches!(b,b';'|b' '|b'\t'|b'\r'|b'\n')){
+   return;
+  }
+  let start=span.start-self.macros.source_start;
+  let end=span.end.saturating_sub(self.macros.source_start);
+  MIGRATE_EDITS.with(|cell|{
+   if let Some(edits)=cell.borrow_mut().as_mut(){edits.push((start..end,replacement));}
+  });
+ }
+ fn token_matches(tok:&Token,s:&str)->bool{
+  match &tok.kind{Kind::Ident(v)=>v==s,Kind::Keyword(v)|Kind::Symbol(v)=>*v==s,_=>false}
+ }
+ fn only_semis_before(&self,close:&str)->bool{
+  let mut idx=self.pos;
+  let mut saw=false;
+  while let Some(tok)=self.tokens.get(idx){
+   if matches!(tok.kind,Kind::Symbol(";")){saw=true;idx+=1;}
+   else{return saw&&Self::token_matches(tok,close);}
+  }
+  false
+ }
+ pub(crate) fn eat_migrated_trailing_semi_before(&mut self,close:&str){
+  if !Self::is_migrating()||!self.only_semis_before(close){return;}
+  let start=self.current().span.start;
+  let mut end=self.current().span.end;
+  self.advance();
+  while self.at(";"){
+   end=self.current().span.end;
+   self.advance();
+  }
+  self.record_migration_edit(start..end,"");
+ }
+ fn has_if_expression_suffix(&self)->bool{
+  let dot_field=matches!(&self.tokens[self.pos..],[
+   Token{kind:Kind::Symbol("."),span:dot},Token{kind:Kind::Ident(_),span:field},..
+  ]if dot.end==field.start);
+  dot_field||matches!(self.current().kind,Kind::Symbol(
+   "?"|"??"|"("|"["|"="|"+="|"-="|"*="|"/="|"%="|"=="|"!="|"<"|"<="|">"|">="|"+"|"-"|"*"|"/"|"%"|"|>"|"|>>"
+  )|Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr"))
+ }
+ fn parse_inline_return(&mut self)->Result<Statement,Diagnostic>{
+  self.advance();
+  let no_value=self.at(",")||self.at(";")||self.at("end")||self.at("after")||self.at("}")||self.at(".")||self.at(")");
+  let value=if no_value{None}else{Some(self.expression(0)?)};
+  Ok(match value{
+   Some(Expr::Case{scrutinee,arms})=>Self::lower_case(*scrutinee,arms,true),
+   other=>Statement::Return(other),
+  })
+ }
+ pub(crate) fn comma_brace_block(&mut self)->Result<Vec<Statement>,Diagnostic>{
+  if self.block_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("block nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
+  self.expect("{")?;
+  if self.eat("}"){return Ok(Vec::new());}
+  self.block_depth+=1;
+  let result=self.arrow_body("}",BlockTail::Discard);
+  self.block_depth-=1;
+  result
+ }
+ fn loop_body(&mut self)->Result<Vec<Statement>,Diagnostic>{
+  if self.at("begin"){self.block()}else{self.comma_brace_block()}
+ }
  fn block(&mut self)->Result<Vec<Statement>,Diagnostic>{
   self.block_tail(BlockTail::Discard)
  }
@@ -1195,6 +1262,8 @@ impl Parser<'_>{
   Ok(Function{name,type_params,type_bounds,where_clause,is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
+  let top_level=self.block_depth==0;
+  let migrating_brace=close=="}"&&Self::is_migrating();
   let mut body=Vec::new();
   loop{
    let stmt_start=self.current().span.start;
@@ -1204,7 +1273,7 @@ impl Parser<'_>{
    else if self.starts_defer_statement(){body.push(self.parse_defer_arrow()?);}
    else if self.starts_return_statement(){
     self.advance();
-    let value=if self.at(",")||self.at(close){None}else{Some(self.expression(0)?)};
+    let value=if self.at(",")||self.at(close)||(migrating_brace&&self.at(";")){None}else{Some(self.expression(0)?)};
     body.push(match value{
      Some(Expr::Case{scrutinee,arms})=>Self::lower_case(*scrutinee,arms,true),
      other=>Statement::Return(other),
@@ -1218,10 +1287,17 @@ impl Parser<'_>{
     let branch=self.at("case")||self.at("if")||starts_receive_block(&self.tokens[self.pos..]);
     let statement=if self.at("if"){
      let conditional=self.conditional()?;
-     if !self.at(",")&&conditional.has_value(){Statement::Expr(self.expression_tail(conditional.into_value().unwrap(),0,false)?)}
-     else{conditional.into_statement()}
+     if self.has_if_expression_suffix(){
+      let value=conditional.into_value().ok_or_else(||Diagnostic{
+       span:self.current().span.clone(),message:"an if expression requires a final _ branch or true condition".into(),
+      })?;
+      Statement::Expr(self.expression_tail(value,0,false)?)
+     }else if (self.at(close)||(migrating_brace&&self.only_semis_before(close)))&&conditional.has_value(){
+      Statement::Expr(conditional.into_value().unwrap())
+     }else{conditional.into_statement()}
     }else{Statement::Expr(self.expression(0)?)};
-    body.push(if branch{Self::branch_statement(statement,&tail,self.at(close))}else{statement});
+    let at_close=self.at(close)||(migrating_brace&&self.only_semis_before(close));
+    body.push(if branch{Self::branch_statement(statement,&tail,at_close)}else{statement});
    }
    let added=body.len().saturating_sub(before_len);
    let stmt_end=self.prev_token_end(stmt_start);
@@ -1229,11 +1305,53 @@ impl Parser<'_>{
     if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
      for _ in 0..added{
       if !pushed_statement_span{spans.statements.push(loc);}
-      spans.body_statements.push(loc);
+      if top_level{spans.body_statements.push(loc);}
      }
     }
    }
-   if !self.eat(","){break;}
+   if migrating_brace{
+    if self.at(","){
+     let comma_span=self.current().span.clone();
+     self.advance();
+     if self.at("}"){
+      self.record_migration_edit(comma_span,"");
+      break;
+     }
+     continue;
+    }
+    if self.at(";"){
+     let first_start=self.current().span.start;
+     let mut last_end=self.current().span.end;
+     self.advance();
+     while self.at(";"){
+      last_end=self.current().span.end;
+      self.advance();
+     }
+     if self.at("}"){
+      self.record_migration_edit(first_start..last_end,"");
+      break;
+     }
+     self.record_migration_edit(first_start..last_end,",");
+     continue;
+    }
+    if self.at("}")||self.eof(){break;}
+    let prev_ends_compound=self.pos>0&&matches!(self.tokens[self.pos-1].kind,Kind::Keyword("end")|Kind::Symbol("}"));
+    if prev_ends_compound{
+     self.record_migration_edit(stmt_end..stmt_end,",");
+     continue;
+    }
+    break;
+   }
+   if self.eat(","){
+    if self.at(close){
+     return self.fail(format!("unexpected trailing ',' before '{close}'"));
+    }
+    continue;
+   }
+   if close=="}"&&self.at(";"){
+    return self.fail("statements inside `{ ... }` use `,` as separator and omit trailing `;` before `}`");
+   }
+   break;
   }
   self.expect(close)?;
   if matches!(tail,BlockTail::Return)&&matches!(body.last(),Some(Statement::Expr(_)))&&body.last().is_some_and(|s|!Self::is_defer_marker(s)){
@@ -1496,7 +1614,7 @@ impl Parser<'_>{
    let alt_snapshot=if alt_count>1&&!binding_list.is_empty(){Some(alternatives.clone())}else{None};
    let mut iter=alternatives.into_iter();
    let (first_pat,first_alias)=iter.next().expect("at least one case pattern");
-   let (mut first_arm,control)=self.pattern_branch(first_pat,true)?;
+   let mut first_arm=self.pattern_branch(first_pat,true)?;
    if let Some(alts)=alt_snapshot{
     or_type_checks.push((alts,binding_list));
    }
@@ -1560,8 +1678,10 @@ impl Parser<'_>{
     }
     arms.push(extra_arm);
    }
+   self.eat_migrated_trailing_semi_before("end");
    if self.eat("end"){break;}
-   if !control{self.expect(";")?;}
+   self.expect(";")?;
+   if self.at("end"){return self.fail("unexpected trailing ';' before 'end'");}
   }
   let needs_whole=has_alias||!or_type_checks.is_empty()||has_or_guard;
   let mut prefix_stmts:Vec<Statement>=Vec::new();
@@ -1608,30 +1728,34 @@ impl Parser<'_>{
   let mut arms=Vec::new();
   let on_error=loop{
    let (pattern,alias)=self.receive_reply_pattern()?;
-   let (mut arm,control)=self.pattern_branch(pattern,false)?;
+   let mut arm=self.pattern_branch(pattern,false)?;
    let handles_reply=arm.is_catch_all();
    if let Some(alias)=alias{
     arm.bind_reply(alias,&reply);
     has_alias=true;
    }
    arms.push(arm);
-   let separator=self.eat(";");
+   self.eat_migrated_trailing_semi_before("after");
    if self.at("after"){break None;}
-   if !control&&!separator{return self.fail("expected ; or an after clause following receive reply branch");}
+   if !self.eat(";"){return self.fail("expected ; or an after clause following receive reply branch");}
+   if self.at("after"){return self.fail("unexpected trailing ';' before 'after'");}
    // A final Err after an unconditional binding handles request failure.
    // In the reply clauses themselves Err can match a Result payload.
    if handles_reply&&self.at("Err"){
     let pattern=self.shallow_variant_pattern()?;
     self.expect("->")?;
-    let (body,_)=self.branch_body(false)?;
-    self.eat(";");
+    let body=self.branch_body(false)?;
+    self.eat_migrated_trailing_semi_before("after");
+    if self.at(";"){return self.fail("unexpected trailing ';' before 'after'");}
     break Some(MatchArm{pattern,body});
    }
   };
   self.expect("after")?;
   let timeout=self.expression(0)?;
   self.expect("->")?;
-  let (on_timeout,_)=self.branch_body(false)?;
+  let on_timeout=self.branch_body(false)?;
+  self.eat_migrated_trailing_semi_before("end");
+  if self.at(";"){return self.fail("unexpected trailing ';' before 'end'");}
   self.expect("end")?;
   let call=if let Some(selector)=selector{
    Expr::Call{callee:Box::new(Expr::Variable("receive".into())),arguments:vec![reference,selector,timeout]}
@@ -1661,39 +1785,51 @@ impl Parser<'_>{
    Ok(match_reply(Expr::Unary{operator:"try".into(),operand:Box::new(call)}))
   }
  }
- fn pattern_branch(&mut self,pattern:list_patterns::CasePattern,braces:bool)->Result<(list_patterns::CaseArm,bool),Diagnostic>{
+ fn pattern_branch(&mut self,pattern:list_patterns::CasePattern,braces:bool)->Result<list_patterns::CaseArm,Diagnostic>{
   let guard=if self.eat("when"){Some(self.expression(0)?)}else{None};
   self.expect("->")?;
-  let (body,control)=self.branch_body(braces)?;
-  Ok((list_patterns::CaseArm{pattern,guard,body},control))
+  let body=self.branch_body(braces)?;
+  Ok(list_patterns::CaseArm{pattern,guard,body})
  }
- fn branch_body(&mut self,braces:bool)->Result<(Vec<Statement>,bool),Diagnostic>{
-  let mut control=self.starts_return_statement()||self.at("break")||self.at("continue");
-  let body=if braces&&self.at("{")&&!self.starts_tuple_statement()&&!self.starts_pattern_assignment()||self.at("begin"){
-   self.block_tail(BlockTail::Value)?
-  }else if control{
-   vec![self.statement()?]
-  }else{
-   let mut expressions=Vec::new();
-   loop{
-    if self.at("while")||self.at("for"){
-     expressions.push(self.statement()?);
-    }else if self.starts_defer_statement(){
-     expressions.push(self.parse_defer_arrow()?);
-    }else if self.starts_return_statement()||self.at("break")||self.at("continue"){
-     expressions.push(self.statement()?);
-     control=true;
-     break;
-    }else if self.starts_pattern_assignment(){
-     expressions.extend(self.pattern_bindings()?);
+ fn branch_body(&mut self,braces:bool)->Result<Vec<Statement>,Diagnostic>{
+  if braces&&self.at("{")&&!self.starts_tuple_statement()&&!self.starts_pattern_assignment()||self.at("begin"){
+   return self.block_tail(BlockTail::Value);
+  }
+  let mut expressions=Vec::new();
+  loop{
+   if self.at("while")||self.at("for"){
+    expressions.push(self.statement()?);
+   }else if self.starts_defer_statement(){
+    expressions.push(self.parse_defer_arrow()?);
+   }else if self.starts_return_statement(){
+    expressions.push(self.parse_inline_return()?);
+    break;
+   }else if self.eat("break"){
+    expressions.push(self.parse_loop_jump(true,false)?);
+    break;
+   }else if self.eat("continue"){
+    expressions.push(self.parse_loop_jump(false,false)?);
+    break;
+   }else if self.starts_pattern_assignment(){
+    expressions.extend(self.pattern_bindings()?);
+   }else if self.at("if"){
+    let conditional=self.conditional()?;
+    if self.has_if_expression_suffix(){
+     let value=conditional.into_value().ok_or_else(||Diagnostic{
+      span:self.current().span.clone(),message:"an if expression requires a final _ branch or true condition".into(),
+     })?;
+     expressions.push(Statement::Expr(self.expression_tail(value,0,false)?));
+    }else if !self.at(",")&&conditional.has_value(){
+     expressions.push(Statement::Expr(conditional.into_value().unwrap()));
     }else{
-     expressions.push(Statement::Expr(self.expression(0)?));
+     expressions.push(conditional.into_statement());
     }
-    if !self.eat(","){break;}
+   }else{
+    expressions.push(Statement::Expr(self.expression(0)?));
    }
-   expressions
-  };
-  Ok((body,control))
+   if !self.eat(","){break;}
+  }
+  Ok(expressions)
  }
  fn branch_statement(statement:Statement,tail:&BlockTail,last:bool)->Statement{
   match statement{
@@ -1718,10 +1854,10 @@ impl Parser<'_>{
   self.expect("if")?;
   let mut tests=Vec::new();
   loop {
-   
    let condition=if self.eat("_"){None}else{Some(self.expression(0)?)};
    self.expect("->")?;
-   let (body,control)=self.branch_body(false)?;
+   let body=self.branch_body(false)?;
+   self.eat_migrated_trailing_semi_before("end");
    let finished=self.eat("end");
    match condition {
     None if !finished=>return self.fail("the _ branch must be last in if"),
@@ -1730,7 +1866,8 @@ impl Parser<'_>{
     None=>unreachable!(),
    }
    if finished{return Ok(Conditional{tests,fallback:None});}
-   if !control{self.expect(";")?;}
+   self.expect(";")?;
+   if self.at("end"){return self.fail("unexpected trailing ';' before 'end'");}
   }
  }
  fn if_value(condition:Expr,then_body:Vec<Statement>,else_body:Vec<Statement>)->Expr{
@@ -1790,7 +1927,7 @@ impl Parser<'_>{
    let label=self.eat_loop_label(false)?;
    let condition=self.expression_context(0,true)?;
    self.push_loop_frame(label)?;
-   let body=self.block();
+   let body=self.loop_body();
    let frame=self.loop_stack.pop().unwrap();
    let body=body?;
    return Ok(self.wrap_loop_frame(Statement::While{condition,body},frame));
@@ -1806,7 +1943,7 @@ impl Parser<'_>{
      let end=self.expression_context(0,true)?;
      let step=if self.eat("by"){Some(self.expression_context(0,true)?)}else{None};
      self.push_loop_frame(label)?;
-     let body=self.block();
+     let body=self.loop_body();
      let frame=self.loop_stack.pop().unwrap();
      let body=body?;
      let loop_stmt=if let Some(step)=step{
@@ -1816,7 +1953,7 @@ impl Parser<'_>{
     }
    }
    self.push_loop_frame(label)?;
-   let body=self.block();
+   let body=self.loop_body();
    let frame=self.loop_stack.pop().unwrap();
    let body=body?;
    let loop_stmt=if let Some(tmp)=moved_tmp{
@@ -1863,7 +2000,8 @@ impl Parser<'_>{
  }
  fn parse_loop_jump(&mut self,is_break:bool,require_semi:bool)->Result<Statement,Diagnostic>{
   let label=if let Kind::Ident(name)=&self.current().kind{
-   let lbl=name.clone();self.advance();Some(lbl)
+   let is_receive_after=name=="after"&&!self.loop_stack.iter().any(|f|f.label.as_deref()==Some("after"));
+   if is_receive_after{None}else{let lbl=name.clone();self.advance();Some(lbl)}
   }else{None};
   if require_semi{self.expect(";")?;}
   let Some(lbl)=label else{
@@ -2106,10 +2244,25 @@ impl Parser<'_>{
    if self.starts_defer_statement(){
     statements.push(self.parse_defer_arrow()?);
     if !self.eat(",")&&!self.eat(";")&&!self.at(close){return self.fail("expected separator after defer");}
-   }else if self.at("while")||self.at("for")||self.starts_return_statement()||self.at("break")||self.at("continue"){
+   }else if self.at("while")||self.at("for"){
     statements.push(self.statement()?);
     self.eat(",");
     self.eat(";");
+   }else if self.starts_return_statement(){
+    statements.push(self.parse_inline_return()?);
+    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
+     return self.fail(format!("expected ',' or ';' or '{close}'"));
+    }
+   }else if self.eat("break"){
+    statements.push(self.parse_loop_jump(true,false)?);
+    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
+     return self.fail(format!("expected ',' or ';' or '{close}'"));
+    }
+   }else if self.eat("continue"){
+    statements.push(self.parse_loop_jump(false,false)?);
+    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
+     return self.fail(format!("expected ',' or ';' or '{close}'"));
+    }
    }else if self.starts_pattern_assignment(){
     statements.extend(self.pattern_bindings()?);
     if !self.eat(",")&&!self.eat(";")&&!self.at(close){
@@ -2819,6 +2972,183 @@ fn parse_shell_tokens(
  }else{ReplySelectors::new()};
  Ok((program,parser.macros.definitions,selectors))
 }
+std::thread_local!{
+ static MIGRATE_EDITS:std::cell::RefCell<Option<Vec<(std::ops::Range<usize>,&'static str)>>>=const{std::cell::RefCell::new(None)};
+}
+fn apply_migration_edits(source:&str,mut edits:Vec<(std::ops::Range<usize>,&'static str)>)->Option<String>{
+ edits.retain(|(span,_)|span.start<=span.end&&span.end<=source.len());
+ if edits.is_empty(){return None;}
+ edits.sort_by(|a,b|a.0.start.cmp(&b.0.start).then_with(||a.0.end.cmp(&b.0.end)));
+ edits.dedup();
+ let mut deduped:Vec<(std::ops::Range<usize>,&'static str)>=Vec::with_capacity(edits.len());
+ for edit in edits{
+  if let Some(prev)=deduped.last(){
+   if edit.0.start<prev.0.end{continue;}
+  }
+  deduped.push(edit);
+ }
+ let mut out=source.to_owned();
+ for (span,rep) in deduped.into_iter().rev(){
+  out.replace_range(span,rep);
+ }
+ (out!=source).then_some(out)
+}
+/// Migrate legacy `;` inside `while`/`for`/`defer` `{ ... }` blocks to strict `,`
+/// (with no trailing separator before `}`), and strip legacy trailing `;` before
+/// `end`/`after` on `if`/`case`/`receive`/`maybe else` branches.
+///
+/// Verifies that the migrated source parses cleanly under the strict grammar and
+/// yields an AST identical to the pre-migration program.
+pub fn migrate_block_and_branch_punctuation(source:&str)->Result<Option<String>,Vec<Diagnostic>>{
+ migrate_with_wrapper(source,0,false,"","")
+}
+/// Migrate either a full `.cer` module/program or a Shell/eval snippet.
+pub fn collect_source_or_snippet_migration_edits(
+ source:&str,
+)->Result<Vec<(std::ops::Range<usize>,&'static str)>,Vec<Diagnostic>>{
+ if let Ok((_,edits))=migrate_edits_with_wrapper(source,0,false,"",""){
+  return Ok(edits);
+ }
+ let actor_prefix="actor __CelMigrateActor {
+";
+ if let Ok((_,edits))=migrate_edits_with_wrapper(source,actor_prefix.len(),false,actor_prefix,"
+}"){
+  return Ok(edits);
+ }
+ let ends_dot=tokenize(source).ok().is_some_and(|t|matches!(
+  t.as_slice(),[..,Token{kind:Kind::Symbol("."),..},Token{kind:Kind::Eof,..}]
+ ));
+ if ends_dot{
+  let prefix="fn __cel_migrate_entry() ->
+";
+  if let Ok((_,edits))=migrate_edits_with_wrapper(source,prefix.len(),true,prefix,""){
+   return Ok(edits);
+  }
+ }
+ let prefix="fn __cel_migrate_entry(){
+";
+ migrate_edits_with_wrapper(source,prefix.len(),true,prefix,"
+}").map(|(_,edits)|edits)
+}
+pub fn migrate_source_or_snippet_punctuation(source:&str)->Result<Option<String>,Vec<Diagnostic>>{
+ if let Ok((res,_))=migrate_edits_with_wrapper(source,0,false,"",""){
+  return Ok(res);
+ }
+ let actor_prefix="actor __CelMigrateActor {
+";
+ if let Ok((res,_))=migrate_edits_with_wrapper(source,actor_prefix.len(),false,actor_prefix,"
+}"){
+  return Ok(res);
+ }
+ let ends_dot=tokenize(source).ok().is_some_and(|t|matches!(
+  t.as_slice(),[..,Token{kind:Kind::Symbol("."),..},Token{kind:Kind::Eof,..}]
+ ));
+ if ends_dot{
+  let prefix="fn __cel_migrate_entry() ->
+";
+  if let Ok((res,_))=migrate_edits_with_wrapper(source,prefix.len(),true,prefix,""){
+   return Ok(res);
+  }
+ }
+ let prefix="fn __cel_migrate_entry(){
+";
+ migrate_edits_with_wrapper(source,prefix.len(),true,prefix,"
+}").map(|(res,_)|res)
+}
+fn strip_span_temp_ids(debug_repr:&str)->String{
+ let bytes=debug_repr.as_bytes();
+ let mut out=String::with_capacity(debug_repr.len());
+ let mut i=0usize;
+ while i<bytes.len(){
+  if debug_repr[i..].starts_with("__cel_"){
+   let start=i;
+   i+=6;
+   while i<bytes.len()&&(bytes[i].is_ascii_alphanumeric()||bytes[i]==b'_'){
+    i+=1;
+   }
+   let ident=&debug_repr[start..i];
+   if ident.starts_with("__cel_lambda_"){
+    out.push_str("__cel_lambda_#");
+   }else{
+    let mut clean=String::with_capacity(ident.len());
+    for (idx,seg) in ident.split('_').enumerate(){
+     if idx>0{clean.push('_');}
+     if !seg.is_empty()&&seg.bytes().all(|b|b.is_ascii_digit()){
+      clean.push('#');
+     }else{
+      clean.push_str(seg);
+     }
+    }
+    out.push_str(&clean);
+   }
+  }else{
+   let ch=debug_repr[i..].chars().next().unwrap();
+   out.push(ch);
+   i+=ch.len_utf8();
+  }
+ }
+ out
+}
+fn normalize_migration_edits(
+ source:&str,mut edits:Vec<(std::ops::Range<usize>,&'static str)>,
+)->Vec<(std::ops::Range<usize>,&'static str)>{
+ edits.retain(|(span,_)|span.start<=span.end&&span.end<=source.len());
+ edits.sort_by(|a,b|a.0.start.cmp(&b.0.start).then_with(||a.0.end.cmp(&b.0.end)));
+ edits.dedup();
+ let mut deduped:Vec<(std::ops::Range<usize>,&'static str)>=Vec::with_capacity(edits.len());
+ for edit in edits{
+  if let Some(prev)=deduped.last(){
+   if edit.0.start<prev.0.end{continue;}
+  }
+  deduped.push(edit);
+ }
+ deduped
+}
+fn migrate_with_wrapper(
+ source:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
+)->Result<Option<String>,Vec<Diagnostic>>{
+ migrate_edits_with_wrapper(source,offset,snippet,prefix,suffix).map(|(res,_)|res)
+}
+fn migrate_edits_with_wrapper(
+ source:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
+)->Result<(Option<String>,Vec<(std::ops::Range<usize>,&'static str)>),Vec<Diagnostic>>{
+ let wrapped=if prefix.is_empty()&&suffix.is_empty(){
+  std::borrow::Cow::Borrowed(source)
+ }else{
+  std::borrow::Cow::Owned(format!("{prefix}{source}{suffix}"))
+ };
+ struct ResetGuard;
+ impl Drop for ResetGuard{
+  fn drop(&mut self){MIGRATE_EDITS.with(|c|*c.borrow_mut()=None);}
+ }
+ let _guard=ResetGuard;
+ MIGRATE_EDITS.with(|c|*c.borrow_mut()=Some(Vec::new()));
+ let ctx=SourceContext{file:"<migrate>",synthetic_prefix_bytes:offset,snippet};
+ let (old_ast,_)=parse_source(&wrapped,ctx,&[],&MacroDefinitions::default())?;
+ let raw_edits=MIGRATE_EDITS.with(|c|c.borrow_mut().take()).unwrap_or_default();
+ let edits=normalize_migration_edits(source,raw_edits);
+ let Some(migrated)=apply_migration_edits(source,edits.clone())else{
+  return Ok((None,Vec::new()));
+ };
+ let rewrapped=if prefix.is_empty()&&suffix.is_empty(){
+  std::borrow::Cow::Borrowed(migrated.as_str())
+ }else{
+  std::borrow::Cow::Owned(format!("{prefix}{migrated}{suffix}"))
+ };
+ let strict_ctx=SourceContext{file:"<migrate>",synthetic_prefix_bytes:offset,snippet};
+ let (mut new_ast,_)=parse_source(&rewrapped,strict_ctx,&[],&MacroDefinitions::default())?;
+ let mut old_clean=old_ast;
+ old_clean.spans.clear();
+ new_ast.spans.clear();
+ if old_clean!=new_ast{
+  let a=strip_span_temp_ids(&format!("{old_clean:?}"));
+  let b=strip_span_temp_ids(&format!("{new_ast:?}"));
+  if a!=b{
+   return Err(vec![Diagnostic{span:0..source.len(),message:"migrated AST diverged from pre-migration AST".into()}]);
+  }
+ }
+ Ok((Some(migrated),edits))
+}
 /// Bounded standalone type selector for concrete Actor entry points.
 pub fn parse_type(source:&str)->Result<Type,Vec<Diagnostic>>{
  let tokens=tokenize(source).map_err(|errors|errors.into_iter().map(|e|Diagnostic{span:e.span,message:e.message}).collect::<Vec<_>>())?;
@@ -3010,7 +3340,7 @@ mod tests{
   let ast=parse(r#"
    fn run(flag:bool,value:Choice){
     if flag -> begin  end end
-    while flag{break;}
+    while flag{break}
     case value of Choice::Empty -> begin end; Choice::Value(point) -> begin end end
    }
    actor Worker{state{count:i64=0} Run(){if true -> begin  end end  return;}}
@@ -3120,7 +3450,7 @@ mod tests{
  }
  #[test]
  fn arrow_and_legacy_bodies_lower_nested_branch_returns_consistently(){
-  let branches="case v of Some(inner) -> begin case inner of Ok(n) -> return n; Err(_) -> return 1; end end; None -> return 0; end";
+  let branches="case v of Some(inner) -> begin case inner of Ok(n) -> return n; Err(_) -> return 1 end end; None -> return 0 end";
   let modern=parse(&format!("value(v:Option<Result<i64,bool>>): i64 -> {branches}.")).unwrap();
   let legacy=parse(&format!("fn value(v:Option<Result<i64,bool>>) -> i64 {{ {branches} }}")).unwrap();
   assert_eq!(modern.items,legacy.items);
@@ -3362,8 +3692,8 @@ mod tests{
    fn main()->i64{
     i:i64=0;
     while i<10{
-     i+=1;
-     if i==3 -> begin continue; end end
+     i+=1,
+     if i==3 -> begin continue; end end,
      if i==9 -> begin break; end end
     }
     return i;
@@ -3387,10 +3717,10 @@ mod tests{
    struct Gate { open: bool }
    main(): u64 ->
     while running { n: u64 = 0 },
-    while i < limit { value: Option<Option<u64>>=Some(Some(42)); },
-    while not ready { n: u64 = 0; break; },
-    for item in items { n: u64 = item; },
-    while Gate { open: ready = false }.open { n: u64 = 0; },
+    while i < limit { value: Option<Option<u64>>=Some(Some(42)) },
+    while not ready { n: u64 = 0, break },
+    for item in items { n: u64 = item },
+    while Gate { open: ready = false }.open { n: u64 = 0 },
     42.
   "#).unwrap();
   let Item::Function(main)=&parsed.items[0] else{panic!("main")};
@@ -3431,7 +3761,7 @@ mod tests{
    "f(xs: Vec<i64>): Vec<i64> -> [begin a = o + 1, a + 2 end || o <- xs].",
    "f(m: Map<String, i64>): Map<String, i64> -> #{k => (a = v + 1, a * 2) || k := v <- m}.",
    "f(x: i64): i64 -> g((a = x + 1, a * 2)).",
-   "f(n: i64): i64 -> out = 0, if n > 0 -> while out < n { out += 1; } end, out.",
+   "f(n: i64): i64 -> out = 0, if n > 0 -> while out < n { out += 1 } end, out.",
    "f(n: i64): i64 -> if n > 0 -> a = n + 1, return a; _ -> 0 end.",
   ]{
    assert!(parse(source).is_ok(),"rejected {source}");
@@ -3478,9 +3808,9 @@ mod tests{
  #[test]
  fn stepped_ranges_parse_without_changing_unit_stride(){
   for source in [
-   "f(): i64 -> total = 0, for i in 0..10 by 2 { total += i; }, total.",
-   "f(start: i64, stop: i64, step: i64): i64 -> total = 0, for i in start..=stop by step { total += i; }, total.",
-   "f(): i64 -> total = 0, for i in 0..10 { total += i; }, total.",
+   "f(): i64 -> total = 0, for i in 0..10 by 2 { total += i }, total.",
+   "f(start: i64, stop: i64, step: i64): i64 -> total = 0, for i in start..=stop by step { total += i }, total.",
+   "f(): i64 -> total = 0, for i in 0..10 { total += i }, total.",
   ]{assert!(parse(source).is_ok(),"{source}");}
  }
  #[test]
@@ -3551,5 +3881,82 @@ mod large_repeat_tests{
   assert!(parse("fn f(){a=[7;18446744073709551615];}").is_err());
   let count=ast_budget::MAX_AST_NODES+1;
   assert!(parse(&format!("fn f(){{a=[7;{count}];}}")).is_err());
+ }
+}
+
+#[cfg(test)]
+mod strict_block_and_branch_punctuation_tests {
+ use super::*;
+
+ #[test]
+ fn comma_brace_blocks_enforce_commas_and_no_trailing_separator() {
+  let valid = [
+   "f(): i64 -> i = 0, total = 0, while i < 10 { i += 1, if i == 3 -> break end, total += i }, total.",
+   "f(xs: Vec<i64>): i64 -> total = 0, for x in xs { y = x * 2, if y == 0 -> continue end, total += y }, total.",
+   "f(): i64 -> acc = 0, for i in 0..=8 by 2 { acc += i }, acc.",
+   "f(): void -> defer { _ = 1, _ = 2 }, _ = 3.",
+   "f(): i64 -> i = 0, while i < 3 begin i += 1; end, i.",
+   "f(xs: Vec<i64>): void -> while false {}, for _ in xs {}, defer {}.",
+  ];
+  for src in valid {
+   assert!(parse(src).is_ok(), "expected valid syntax: {src}");
+  }
+
+  let invalid = [
+   "f(): void -> i = 0, while i < 10 { i += 1; }.",
+   "f(): void -> i = 0, while i < 10 { i += 1, }.",
+   "f(): void -> i = 0, while i < 10 { i += 1; i += 2 }.",
+   "f(xs: Vec<i64>): void -> total = 0, for x in xs { total += x; }.",
+   "f(xs: Vec<i64>): void -> total = 0, for x in xs { total += x, }.",
+   "f(): void -> total = 0, for i in 0..4 { total += i; }.",
+   "f(): void -> total = 0, for i in 0..4 { total += i, }.",
+   "f(): void -> defer { _ = 1; }.",
+   "f(): void -> defer { _ = 1, }.",
+  ];
+  for src in invalid {
+   assert!(parse(src).is_err(), "expected strict rejection: {src}");
+  }
+ }
+
+ #[test]
+ fn branch_bodies_reject_trailing_semicolon_even_on_jumps() {
+  let valid = [
+   "f(x: i64): i64 -> if x < 0 -> return -1; x > 0 -> return 1; _ -> 0 end.",
+   "f(x: i64): void -> if x == 0 -> return end.",
+   "f(): i64 -> i = 0, while i < 5 { i += 1, if i == 2 -> continue; i == 4 -> break end }, i.",
+   "f(x: Option<i64>): i64 -> case x of Some(v) -> return v; None -> 0 end.",
+   "f(x: Option<i64>): i64 -> case x of Some(v) -> v; None -> return 0 end.",
+   "f(x: Option<i64>): i64 -> maybe Some(v) ?= x, v else None -> return -1 end.",
+   "f(kind: u64) -> if kind == 0 -> print(\"ok\") end.",
+  ];
+  for src in valid {
+   assert!(parse(src).is_ok(), "expected valid branch syntax: {src}");
+  }
+
+  let invalid = [
+   "f(x: i64): i64 -> if x < 0 -> return -1; end, 0.",
+   "f(): void -> while true { if true -> break; end }.",
+   "f(): void -> while true { if true -> continue; end }.",
+   "f(x: Option<i64>): i64 -> case x of Some(v) -> v; None -> return 0; end.",
+   "f(x: Option<i64>): i64 -> maybe Some(v) ?= x, v else None -> return 0; end.",
+   "f(x: i64): i64 -> if x > 0 -> 1; _ -> 0; end.",
+  ];
+  for src in invalid {
+   assert!(parse(src).is_err(), "expected trailing ';' before end rejection: {src}");
+  }
+ }
+
+ #[test]
+ fn migrator_rewrites_legacy_loops_defers_and_branch_jumps_idempotently() {
+  let legacy = "f(xs: Vec<i64>): i64 ->\n    defer { _ = 1; },\n    total = 0,\n    i = 0,\n    while i < 5 {\n        i += 1;\n        if i == 2 -> continue; end\n        total += i;\n    },\n    for x in xs {\n        if x < 0 -> return -1; end\n        total += x;\n    },\n    case Some(total) of\n        Some(v) -> v;\n        None -> return 0;\n    end.\n";
+  let migrated = migrate_block_and_branch_punctuation(legacy)
+   .expect("legacy source must migrate cleanly")
+   .expect("legacy source must produce edits");
+  assert!(parse(&migrated).is_ok(), "migrated source must parse strictly:\n{migrated}");
+  assert_eq!(migrate_block_and_branch_punctuation(&migrated), Ok(None));
+  assert!(migrated.contains("defer { _ = 1 },"));
+  assert!(migrated.contains("if i == 2 -> continue end,"));
+  assert!(migrated.contains("if x < 0 -> return -1 end,"));
+  assert!(migrated.contains("None -> return 0\n    end."));
  }
 }

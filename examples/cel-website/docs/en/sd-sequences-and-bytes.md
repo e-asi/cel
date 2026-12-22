@@ -21,7 +21,7 @@ Each `Vec<T>` is a `u64` index into `JitContext::vecs`, storing flattened `u64` 
 ### 3.3 Sequence View Reuse and Capacity Hints
 
 - **`index_views` ([sequence_views.rs](../../src/cel-nested-vm/src/cranelift_jit/sequence_views.rs))**: reuses a previously loaded `(ptr, len)` view across read-only CFG regions without intervening mutations.
-- **`capacity_hints` ([counted_vectors.rs](../../src/celc-llvm/src/counted_vectors.rs))**: detects private `while i < n { vec:push(v, ...); i += 1 }` loops in LLVM AOT and injects capacity `n` into `Op::VecNew`.
+- **`capacity_hints` ([counted_vectors.rs](../../src/celc-llvm/src/counted_vectors.rs))**: detects private `while i < n { vec:push(v, ...), i += 1 }` loops in LLVM AOT and injects capacity `n` into `Op::VecNew`.
 - **Loop fusion & private Vec reuse**: non-escaping intermediate vectors can be fused or reset in place via `simplify_cfg.rs` and `private_vec.rs`.
 
 ## 4. `String`: Tagged Handles and Zero-Copy Text Paths

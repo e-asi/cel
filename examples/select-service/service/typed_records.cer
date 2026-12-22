@@ -12,12 +12,12 @@ actor Records<C:Decode+CodecInfo>{
                 case decoded of Decoded::Item(value) -> 
                     response=Encode::encode(clone(value)),
                     state.last=Some(value),
-                    return Ok(response);
+                    return Ok(response)
                 end
-            end; None -> return Err("codec not configured");
+            end; None -> return Err("codec not configured")
         end.
     Snapshot(): Option<C::Item> -> clone(state.last).
     Json(): Result<String,String> ->
-        case clone(state.last) of Some(value) -> return Ok(Encode::encode(value)); None -> return Err("no record"); end.
+        case clone(state.last) of Some(value) -> return Ok(Encode::encode(value)); None -> return Err("no record") end.
     Clear(): bool -> state.last=None, true.
 }

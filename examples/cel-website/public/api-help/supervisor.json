@@ -19,8 +19,58 @@
   },
   "struct ChildSpec": {
     "description": {
-      "zh": "子进程声明规格（`ChildSpec`）。",
+      "zh": "子进程声明规格（`ChildSpec`）。`shutdown_ms` 默认 `5000` 毫秒，`0` 表示立即强杀（brutal kill）。",
       "en": "A child identifier, restart policy and restart limit."
+    }
+  },
+  "supervisor:configure/2": {
+    "description": {
+      "zh": "按 `SupFlags` 配置当前监督器的重启策略与熔断窗口。",
+      "en": "Configures the current supervisor actor with a restart strategy and intensity window before starting children."
+    },
+    "example": {
+      "source": "actor Sup {\n    Run(): bool ->\n        supervisor:configure(Sup, supervisor:default_flags()),\n        supervisor:info(Sup).configured.\n}\n\nmain(): bool ->\n    sup = spawn(Sup),\n    configured = call(sup, Sup::Run()),\n    stop(sup, Sup),\n    configured.",
+      "execution": "online"
+    }
+  },
+  "supervisor:start_child/2": {
+    "description": {
+      "zh": "按 `ChildSpec`（含 `restart`、`max_restarts`、`window_ms`、`shutdown_ms`）启动单个子 Actor。适合一个监督器下挂多种不同类型子 Actor 的异构监督树。",
+      "en": "Starts a single supervised child actor from a ChildSpec and returns its typed ChildRef."
+    },
+    "example": {
+      "source": "actor Worker { Ping(): u64 -> 7. }\n\nactor Sup {\n    Run(): u64 ->\n        supervisor:configure(Sup, supervisor:default_flags()),\n        slot = supervisor:start_child(Worker, supervisor:permanent_child(\"w0\")),\n        answer = call(child(slot, Worker), Worker::Ping()),\n        _ = supervisor:stop(Sup),\n        answer.\n}\n\nmain(): u64 ->\n    sup = spawn(Sup),\n    answer = call(sup, Sup::Run()),\n    stop(sup, Sup),\n    answer.",
+      "execution": "online"
+    }
+  },
+  "supervisor:start/4": {
+    "description": {
+      "zh": "先按 `flags` 配置监督组，再按 `specs`（可直接传 `[spec1, spec2, ...]` 或 `Vec<ChildSpec>`）的声明顺序依次启动全部子 Actor。任一子项崩溃时按 `flags.strategy` 重启；超过 `max_restarts / max_seconds` 熔断阈值时，监督器自身异常退出并向上层抛错。",
+      "en": "Configures the supervisor and starts a sequence of homogeneous child actors in declaration order."
+    },
+    "example": {
+      "source": "actor Worker { Ping(): u64 -> 1. }\n\nactor Sup {\n    Run(): u64 ->\n        slots = supervisor:start(Sup, supervisor:default_flags(), Worker, [supervisor:permanent_child(\"w0\"), supervisor:permanent_child(\"w1\")]),\n        count = len(slots),\n        _ = supervisor:stop(Sup),\n        count.\n}\n\nmain(): u64 ->\n    sup = spawn(Sup),\n    count = call(sup, Sup::Run()),\n    stop(sup, Sup),\n    count.",
+      "execution": "online"
+    }
+  },
+  "supervisor:stop/1": {
+    "description": {
+      "zh": "将监督器置为 draining（不再触发重启），并按**创建逆序**优雅停止并解除托管所有子 Actor（先封邮箱拦新消息，等待当前在途消息完成，超过各自 `shutdown_ms` 则强杀；`shutdown_ms == 0` 立即强杀）。返回停止的子项数量。",
+      "en": "Places the supervisor into draining mode and stops all managed children in reverse creation order."
+    },
+    "example": {
+      "source": "actor Worker { Ping(): u64 -> 1. }\n\nactor Sup {\n    Run(): u64 ->\n        _ = supervisor:start(Sup, supervisor:default_flags(), Worker, [supervisor:permanent_child(\"w0\")]),\n        supervisor:stop(Sup).\n}\n\nmain(): u64 ->\n    sup = spawn(Sup),\n    stopped = call(sup, Sup::Run()),\n    stop(sup, Sup),\n    stopped.",
+      "execution": "online"
+    }
+  },
+  "supervisor:info/1": {
+    "description": {
+      "zh": "返回当前监督器的运行时快照 `SupervisionInfo`，包含 11 个字段：\n- `configured: bool`：是否已配置监督组\n- `strategy: String`：`\"one_for_one\"` / `\"one_for_all\"` / `\"rest_for_one\"`\n- `max_restarts: u64`、`window_ms: u64`、`recent_restarts: u64`：熔断上限、窗口与窗口内已重启次数\n- `children: u64`、`running: u64`、`starting: u64`、`backoff: u64`：子项总数及各阶段数量\n- `failures: u64`、`next_retry_ms: u64`：累计失败次数与下一次退避重试剩余毫秒数",
+      "en": "Returns a SupervisionInfo snapshot of strategy, restart budget, child phases and failure counters."
+    },
+    "example": {
+      "source": "actor Worker { Ping(): u64 -> 1. }\n\nactor Sup {\n    Run(): u64 ->\n        _ = supervisor:start(Sup, supervisor:default_flags(), Worker, [supervisor:permanent_child(\"w0\")]),\n        snapshot = supervisor:info(Sup),\n        _ = supervisor:stop(Sup),\n        snapshot.running.\n}\n\nmain(): u64 ->\n    sup = spawn(Sup),\n    running = call(sup, Sup::Run()),\n    stop(sup, Sup),\n    running.",
+      "execution": "online"
     }
   },
   "supervisor:strategy_name/1": {
@@ -75,11 +125,51 @@
   },
   "supervisor:child_spec/2": {
     "description": {
-      "zh": "构造自定义子进程规格（默认 5 秒窗口内最多重启 3 次）。",
+      "zh": "构造自定义子进程规格（默认 5 秒窗口内最多重启 3 次，优雅停机超时 `5000` 毫秒）。",
       "en": "Creates a named child specification with a chosen restart policy."
     },
     "example": {
       "source": "main(): supervisor::ChildSpec ->\n    supervisor:child_spec(\"worker\", supervisor::Restart::Permanent).",
+      "execution": "online"
+    }
+  },
+  "supervisor:with_shutdown/2": {
+    "description": {
+      "zh": "设置子进程优雅停机超时毫秒数（`0` 表示立即强杀）。",
+      "en": "Returns a ChildSpec with an updated graceful shutdown timeout in milliseconds (0 for immediate kill)."
+    },
+    "example": {
+      "source": "main(): supervisor::ChildSpec ->\n    supervisor:with_shutdown(supervisor:permanent_child(\"worker\"), 1000).",
+      "execution": "online"
+    }
+  },
+  "supervisor:brutal_kill/0": {
+    "description": {
+      "zh": "返回立即强杀（brutal kill）对应的 `shutdown_ms` 常量 `0`。",
+      "en": "Returns the 0-millisecond shutdown constant for immediate child termination."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    supervisor:brutal_kill().",
+      "execution": "online"
+    }
+  },
+  "supervisor:with_intensity/3": {
+    "description": {
+      "zh": "设置单个子进程的重启熔断阈值（`window_ms` 毫秒内最多重启 `max_restarts` 次）。",
+      "en": "Returns a ChildSpec with an updated per-child restart limit and window in milliseconds."
+    },
+    "example": {
+      "source": "main(): supervisor::ChildSpec ->\n    supervisor:with_intensity(supervisor:transient_child(\"worker\"), 2, 5000).",
+      "execution": "online"
+    }
+  },
+  "supervisor:worker_pool/6": {
+    "description": {
+      "zh": "批量构造 `count` 个同规格 Worker 子进程列表（ID 为 `prefix + 0..count-1`），可直接传入 `supervisor:start`。",
+      "en": "Builds a vector of numbered ChildSpec entries sharing the same restart and shutdown policy."
+    },
+    "example": {
+      "source": "main(): Vec<supervisor::ChildSpec> ->\n    supervisor:worker_pool(\"w-\", 2, supervisor::Restart::Permanent, 3, 5000, 1000).",
       "execution": "online"
     }
   },

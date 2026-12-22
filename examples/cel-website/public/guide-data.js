@@ -153,9 +153,9 @@ main(): Vec<u64> ->
 wait_for_fire(alarm: ActorRef<Alarm>): Result<Vec<u64>, String> ->
     deadline = timer:deadline_ms(3000),
     while not timer:is_expired(deadline) {
-        fired = call(alarm, Alarm::Fired());
-        if len(fired) > 0 -> return Ok(fired); end
-        timer:sleep(10);
+        fired = call(alarm, Alarm::Fired()),
+        if len(fired) > 0 -> return Ok(fired) end,
+        timer:sleep(10)
     },
     Err("alarm did not fire before the deadline").
 
@@ -388,8 +388,8 @@ main(): String ->
             source: `main(): i64 ->
     total: i64 = 0,
     for minute in 0..=10 by 5 {
-        io:println_i64(minute);
-        total += minute;
+        io:println_i64(minute),
+        total += minute
     },
     total.`
         },
@@ -507,7 +507,7 @@ main(): i64 ->
     io:println_u64(len(readings)),
     total: i64 = 0,
     for n in move readings {
-        total += n;
+        total += n
     },
     total.`
         },

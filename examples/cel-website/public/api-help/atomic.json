@@ -5,8 +5,8 @@
       "en": "Create a sequentially consistent bool atomic with the supplied initial value and return its domain-local handle."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_bool(cell).\n",
-      "previousDefault": "11e09lw",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell) },\n    atomic:load_bool(cell).\n",
+      "previousDefault": "13qrwqv",
       "execution": "online"
     }
   },
@@ -16,8 +16,8 @@
       "en": "Read the current bool value atomically."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_bool(cell).\n",
-      "previousDefault": "11e09lw",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell) },\n    atomic:load_bool(cell).\n",
+      "previousDefault": "13qrwqv",
       "execution": "online"
     }
   },
@@ -27,8 +27,8 @@
       "en": "Store the new bool value atomically and return true on success."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:store_bool(cell, true).\n",
-      "previousDefault": "10894rz",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell) },\n    atomic:store_bool(cell, true).\n",
+      "previousDefault": "lpfq7a",
       "execution": "online"
     }
   },
@@ -38,8 +38,8 @@
       "en": "Store the new bool value atomically and return the previous value."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:exchange_bool(cell, true).\n",
-      "previousDefault": "1qz90qr",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell) },\n    atomic:exchange_bool(cell, true).\n",
+      "previousDefault": "tgpr20",
       "execution": "online"
     }
   },
@@ -49,8 +49,8 @@
       "en": "Store the new bool value only if the current value equals expected. Return whether the exchange succeeded."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell); },\n    atomic:compare_exchange_bool(cell, false, true).\n",
-      "previousDefault": "6ued5e",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_bool(false)?,\n    defer { _ = atomic:close(cell) },\n    atomic:compare_exchange_bool(cell, false, true).\n",
+      "previousDefault": "2xyelr",
       "execution": "online"
     }
   },
@@ -60,8 +60,8 @@
       "en": "Create a sequentially consistent i64 atomic with the supplied initial value and return its domain-local handle."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_i64(cell).\n",
-      "previousDefault": "10u9s79",
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:load_i64(cell).\n",
+      "previousDefault": "hjkdv4",
       "execution": "online"
     }
   },
@@ -71,8 +71,8 @@
       "en": "Read the current i64 value atomically."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_i64(cell).\n",
-      "previousDefault": "10u9s79",
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:load_i64(cell).\n",
+      "previousDefault": "hjkdv4",
       "execution": "online"
     }
   },
@@ -82,8 +82,8 @@
       "en": "Store the new i64 value atomically and return true on success."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:store_i64(cell, 12).\n",
-      "previousDefault": "avvs0k",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:store_i64(cell, 12).\n",
+      "previousDefault": "bw5zrh",
       "execution": "online"
     }
   },
@@ -93,8 +93,8 @@
       "en": "Store the new i64 value atomically and return the previous value."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:exchange_i64(cell, 12).\n",
-      "previousDefault": "msf3c1",
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:exchange_i64(cell, 12).\n",
+      "previousDefault": "1ktrym0",
       "execution": "online"
     }
   },
@@ -104,8 +104,8 @@
       "en": "Store the new i64 value only if the current value equals expected. Return whether the exchange succeeded."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:compare_exchange_i64(cell, 10, 12).\n",
-      "previousDefault": "poh34t",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:compare_exchange_i64(cell, 10, 12).\n",
+      "previousDefault": "15isypi",
       "execution": "online"
     }
   },
@@ -115,8 +115,8 @@
       "en": "Atomically add delta and return the previous i64 value. Overflow returns Err and preserves the value."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_add_i64(cell, 2).\n",
-      "previousDefault": "19njuq3",
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:fetch_add_i64(cell, 2).\n",
+      "previousDefault": "1x6o7w6",
       "execution": "online"
     }
   },
@@ -126,8 +126,8 @@
       "en": "Atomically subtract delta and return the previous i64 value. Overflow returns Err and preserves the value."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_sub_i64(cell, 2).\n",
-      "previousDefault": "7n2eng",
+      "source": "main(): Result<i64, String> ->\n    cell = atomic:new_i64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:fetch_sub_i64(cell, 2).\n",
+      "previousDefault": "16lc02t",
       "execution": "online"
     }
   },
@@ -137,8 +137,8 @@
       "en": "Create a sequentially consistent u64 atomic with the supplied initial value and return its domain-local handle."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_u64(cell).\n",
-      "previousDefault": "16asv9d",
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:load_u64(cell).\n",
+      "previousDefault": "qwlhz8",
       "execution": "online"
     }
   },
@@ -148,8 +148,8 @@
       "en": "Read the current u64 value atomically."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:load_u64(cell).\n",
-      "previousDefault": "16asv9d",
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:load_u64(cell).\n",
+      "previousDefault": "qwlhz8",
       "execution": "online"
     }
   },
@@ -159,8 +159,8 @@
       "en": "Store the new u64 value atomically and return true on success."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:store_u64(cell, 12).\n",
-      "previousDefault": "154r4to",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:store_u64(cell, 12).\n",
+      "previousDefault": "zpm8np",
       "execution": "online"
     }
   },
@@ -170,8 +170,8 @@
       "en": "Store the new u64 value atomically and return the previous value."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:exchange_u64(cell, 12).\n",
-      "previousDefault": "2k1rlh",
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:exchange_u64(cell, 12).\n",
+      "previousDefault": "1szs2zo",
       "execution": "online"
     }
   },
@@ -181,8 +181,8 @@
       "en": "Store the new u64 value only if the current value equals expected. Return whether the exchange succeeded."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:compare_exchange_u64(cell, 10, 12).\n",
-      "previousDefault": "1w1n4fp",
+      "source": "main(): Result<bool, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:compare_exchange_u64(cell, 10, 12).\n",
+      "previousDefault": "r9e9dq",
       "execution": "online"
     }
   },
@@ -192,8 +192,8 @@
       "en": "Atomically add delta and return the previous u64 value. Overflow returns Err and preserves the value."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_add_u64(cell, 2).\n",
-      "previousDefault": "1cjn49b",
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:fetch_add_u64(cell, 2).\n",
+      "previousDefault": "1wyg7ne",
       "execution": "online"
     }
   },
@@ -203,8 +203,8 @@
       "en": "Atomically subtract delta and return the previous u64 value. Overflow returns Err and preserves the value."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell); },\n    atomic:fetch_sub_u64(cell, 2).\n",
-      "previousDefault": "b2gekw",
+      "source": "main(): Result<u64, String> ->\n    cell = atomic:new_u64(10)?,\n    defer { _ = atomic:close(cell) },\n    atomic:fetch_sub_u64(cell, 2).\n",
+      "previousDefault": "1r65dep",
       "execution": "online"
     }
   },

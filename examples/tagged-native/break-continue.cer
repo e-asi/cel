@@ -6,14 +6,14 @@ last_before_break(limit:i64): Option<i64> ->
     last:Option<i64>=None(),
 
     while n<limit{
-        n+=1;
+        n+=1,
         if n==2 -> begin
             continue;
-         end end
+         end end,
         if n>=7 -> begin
             break;
-         end end
-        last=Some(n);
+         end end,
+        last=Some(n)
     },
     last.
 
@@ -21,18 +21,18 @@ nested(): Result<i64,bool> ->
     outer:i64=0,
     total:i64=0,
     while outer<4{
-        inner:i64=0;
+        inner:i64=0,
         while inner<6{
-            inner+=1;
+            inner+=1,
             if inner==2 -> begin
                 continue;
-             end end
+             end end,
             if inner==5 -> begin
                 break;
-             end end
-            total+=inner;
-        }
-        outer+=1;
+             end end,
+            total+=inner
+        },
+        outer+=1,
         if total>=30 -> begin
             break;
          end end

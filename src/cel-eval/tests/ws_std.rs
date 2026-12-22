@@ -187,9 +187,9 @@ actor WsEcho {
         session = std_ws:accept_timeout(listener, 5000)?;
         i: u64 = 0;
         while i < count {
-            frame = std_ws:recv(session)?;
-            std_ws:send_message(session, 2, frame[1])?;
-            i += 1;
+            frame = std_ws:recv(session)?,
+            std_ws:send_message(session, 2, frame[1])?,
+            i += 1
         }
         _ = std_ws:close(session)?;
         return Ok(i);
@@ -204,14 +204,14 @@ async fn main() -> Result<u64, String> {
     client = std_ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?;
     payload = <<69>>;
     while len(payload) < 64 {
-        payload = (std::binary::concat(clone(payload), payload))?;
+        payload = (std::binary::concat(clone(payload), payload))?
     }
     i: u64 = 0;
     while i < count {
-        std_ws:send_message(client, 2, clone(payload))?;
-        reply = std_ws:recv(client)?;
-        assert(len(reply[1]) == 64);
-        i += 1;
+        std_ws:send_message(client, 2, clone(payload))?,
+        reply = std_ws:recv(client)?,
+        assert(len(reply[1]) == 64),
+        i += 1
     }
     _ = std_ws:close(client)?;
     res = (await receive(pending, WsEcho::Serve, 10000))?;

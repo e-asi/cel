@@ -6,13 +6,13 @@ test_gb_trees_avl_rotations_delete_and_sorted_iter(): Result<bool, String> ->
     // Ascending insert triggers RR rotations; descending triggers LL; interleaved triggers LR/RL
     i: i64 = 1,
     while i <= 100 {
-        t = gb_trees:enter(t, i, i * 10);
-        i += 1;
+        t = gb_trees:enter(t, i, i * 10),
+        i += 1
     },
     j: i64 = 200,
     while j > 100 {
-        t = gb_trees:enter(t, j, j * 10);
-        j -= 1;
+        t = gb_trees:enter(t, j, j * 10),
+        j -= 1
     },
     assert(gb_trees:size(clone(t)) == 200),
     assert((gb_trees:lookup(clone(t), 1) ?? -1) == 10),
@@ -26,8 +26,8 @@ test_gb_trees_avl_rotations_delete_and_sorted_iter(): Result<bool, String> ->
     // Delete every even key (exercises leaf, 1-child, 2-child, and root deletions + rebalancing)
     d: i64 = 2,
     while d <= 200 {
-        t = gb_trees:delete(t, d)?;
-        d += 2;
+        t = gb_trees:delete(t, d)?,
+        d += 2
     },
     assert(gb_trees:size(clone(t)) == 100),
     assert((gb_trees:lookup(clone(t), 50) ?? -1) == -1),
@@ -46,7 +46,7 @@ test_gb_trees_avl_rotations_delete_and_sorted_iter(): Result<bool, String> ->
                 expected_key = expected_key + 2,
                 count = count + 1,
                 it = next_it
-        end;
+        end
     },
     assert(count == 100),
     Ok(true).

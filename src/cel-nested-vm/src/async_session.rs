@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn structured_loops_preserve_state_and_do_not_grow_parent_depth() {
         let graph = program("async fn step(n:i64)->i64{await std::time::sleep_ms(0);return n+1;} \
-            async fn entry(n:i64)->i64{total=0;while n<5{n+=1;if n==2 -> begin continue; end end next=await step(n);total+=next;if total>10 -> begin break; end end }return total;}", &["n"]);
+            async fn entry(n:i64)->i64{total=0;while n<5{n+=1,if n==2 -> begin continue; end end, next=await step(n),total+=next,if total>10 -> begin break; end end }return total;}", &["n"]);
         let returned = graph.run(&[Value::I64(0)], Options::default());
         assert_eq!(returned.outcome.error, None);
         assert_eq!(returned.outcome.reply, Some(Value::I64(11)));
@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn for_await_reads_snapshot_and_early_return_skips_unselected_output() {
         let graph = program("async fn entry()->u64{texts:Vec<String>=vec_new();vec_push(texts,\"a\");vec_push(texts,\"bb\");count:u64=0; \
-            for text in texts{await std::time::sleep_ms(0);count+=len(text);vec_clear(texts);}if count==3 -> begin return count; end end print(\"wrong\");await std::time::sleep_ms(0);return 0;}", &[]);
+            for text in texts{await std::time::sleep_ms(0),count+=len(text),vec_clear(texts)}if count==3 -> begin return count; end end print(\"wrong\");await std::time::sleep_ms(0);return 0;}", &[]);
         let returned = graph.run(&[], Options::default());
         assert_eq!(returned.outcome.error, None);
         assert_eq!(returned.outcome.reply, Some(Value::U64(3)));
@@ -439,7 +439,7 @@ mod tests {
     }
     #[test]
     fn infinite_async_loop_is_bounded_by_cancellation() {
-        let graph = program("async fn entry(value:i64){while true{await std::time::sleep_ms(0);value+=1;}}", &["value"]);
+        let graph = program("async fn entry(value:i64){while true{await std::time::sleep_ms(0),value+=1}}", &["value"]);
         let cancel = Arc::new(AtomicBool::new(false));
         let trigger = Arc::clone(&cancel);
         let thread = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(20)); trigger.store(true, Ordering::Release); });

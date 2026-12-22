@@ -17,9 +17,9 @@ actor StoreWorker {
             row = term:tuple_push(
                 term:tuple_push(term:empty_tuple(), term:bin(clone(keys[i])))?,
                 term:bin(clone(payload)),
-            )?;
-            _ = dets:insert(clone(table), row)?;
-            i += 1;
+            )?,
+            _ = dets:insert(clone(table), row)?,
+            i += 1
         }
         return Ok(n);
     }
@@ -36,8 +36,8 @@ actor StoreWorker {
                     end;
                 end;
                 None -> begin return Err("missing key"); end
-            end
-            i += 1;
+            end,
+            i += 1
         }
         return Ok(total);
     }
@@ -53,8 +53,8 @@ actor StoreWorker {
         i: u64 = 0;
         last: u64 = 0;
         while i < count {
-            last = disk_log:log(clone(logfile), term:bin(clone(payload)))?;
-            i += 1;
+            last = disk_log:log(clone(logfile), term:bin(clone(payload)))?,
+            i += 1
         }
         return Ok(last + 1);
     }
@@ -66,8 +66,8 @@ actor StoreWorker {
             case disk_log:read(clone(logfile), i % entries)? of
                 Some(entry) -> begin case term:as_bin(entry) of Some(b) -> begin total += len(b); end; None -> begin return Err("expected binary"); end end; end;
                 None -> begin return Err("missing log entry"); end
-            end
-            i += 1;
+            end,
+            i += 1
         }
         return Ok(total);
     }

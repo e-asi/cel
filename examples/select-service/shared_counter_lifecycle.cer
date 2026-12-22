@@ -9,5 +9,5 @@ main(): Result<u64,String> ->
     assert(close_counter(counter)?),
     case read() of
         Ok(unexpected) -> return Err("closed alias unexpectedly succeeded");
-        Err(error) -> return Ok(value);
+        Err(error) -> return Ok(value)
     end.

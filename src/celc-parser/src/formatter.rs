@@ -221,7 +221,7 @@ mod tests{
     }
     #[test]
     fn pretty_formatter_indents_blocks_arrow_bodies_and_wraps_long_pipes(){
-        let src="fn demo(x: i64) -> i64 {\nif x > 0 ->\nreturn x;\n_ ->\nreturn 0;\nend\n}\n";
+        let src="fn demo(x: i64) -> i64 {\nif x > 0 ->\nreturn x;\n_ ->\nreturn 0\nend\n}\n";
         let pretty=format_source_pretty(src,80).unwrap();
         assert!(pretty.contains("    if x > 0 ->\n"),"{pretty}");
         assert!(pretty.contains("        return x;\n"),"{pretty}");

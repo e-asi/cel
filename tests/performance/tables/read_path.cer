@@ -1,39 +1,39 @@
 fn fill(t:u64,a:u64,b:u64)->Result<u64,String>{
     i:u64=a;
     while i<b {
-        k=<<i:64/big>>;
-        assert(table:put(t,clone(k),k)?);
-        i+=1;
+        k=<<i:64/big>>,
+        assert(table:put(t,clone(k),k)?),
+        i+=1
     }
     return Ok(i-a);
 }
 fn prepared_get(t:u64,keys:Vec<Binary>)->Result<u64,String>{
     i:u64=0;
     while i<len(keys) {
-        hit=case table:get(t,clone(keys[i]))? of Some(_) -> true; None -> false end;
-        assert(hit);
-        i+=1;
+        hit=case table:get(t,clone(keys[i]))? of Some(_) -> true; None -> false end,
+        assert(hit),
+        i+=1
     }
     return Ok(i);
 }
 fn get(t:u64,a:u64,b:u64,delta:u64)->Result<u64,String>{
     i:u64=a;
     while i<b {
-        k=<<i:64/big>>;
+        k=<<i:64/big>>,
         case table:get(t,k)? of
             Some(v) -> begin <<word:64/big>> = v; assert(word==i+delta); end;
             None -> begin return Err("missing"); end
-        end;
-        i+=1;
+        end,
+        i+=1
     }
     return Ok(i-a);
 }
 fn update(t:u64,a:u64,b:u64)->Result<u64,String>{
     i:u64=a;
     while i<b {
-        j=i+16777217;
-        assert(table:put(t,<<i:64/big>>,<<j:64/big>>)?);
-        i+=1;
+        j=i+16777217,
+        assert(table:put(t,<<i:64/big>>,<<j:64/big>>)?),
+        i+=1
     }
     return Ok(i-a);
 }
@@ -45,10 +45,10 @@ actor Rows {
     on Codec(a:u64,b:u64)->u64 {
         i:u64=a;
         while i<b {
-            k=<<i:64/big>>;
-            <<word:64/big>> = k;
-            assert(word==i);
-            i+=1;
+            k=<<i:64/big>>,
+            <<word:64/big>> = k,
+            assert(word==i),
+            i+=1
         }
         return i-a;
     }

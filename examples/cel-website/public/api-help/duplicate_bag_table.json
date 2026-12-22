@@ -5,8 +5,8 @@
       "en": "Create an actor-owned table that grows on demand within available memory."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new()?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:size(t).\n",
-      "previousDefault": "1o2qcsf",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new()?,\n    defer { _ = duplicate_bag_table:close(t) },\n    duplicate_bag_table:size(t).\n",
+      "previousDefault": "txu8ok",
       "execution": "online"
     }
   },
@@ -16,8 +16,8 @@
       "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:size(t).\n",
-      "previousDefault": "hjh751",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    duplicate_bag_table:size(t).\n",
+      "previousDefault": "12pb7u2",
       "execution": "online"
     }
   },
@@ -38,8 +38,8 @@
       "en": "Return the current number of entries."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:size(t).\n",
-      "previousDefault": "pavs0g",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:size(t).\n",
+      "previousDefault": "ruv0pd",
       "execution": "online"
     }
   },
@@ -49,8 +49,8 @@
       "en": "Return the number of logical bytes occupied by the stored keys and values."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:used_bytes(t).\n",
-      "previousDefault": "1bwazf8",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:used_bytes(t).\n",
+      "previousDefault": "gxjt4h",
       "execution": "online"
     }
   },
@@ -60,8 +60,8 @@
       "en": "Remove all entries and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:clear(t).\n",
-      "previousDefault": "1esjo6o",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:clear(t).\n",
+      "previousDefault": "1q5xniv",
       "execution": "online"
     }
   },
@@ -71,8 +71,8 @@
       "en": "Set access to public, protected or private. Only the owner can change the mode."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:set_access(t, \"private\").\n",
-      "previousDefault": "kc5u41",
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    duplicate_bag_table:set_access(t, \"private\").\n",
+      "previousDefault": "xkruna",
       "execution": "online"
     }
   },
@@ -82,8 +82,8 @@
       "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:register_name(t, \"scoreboard\").\n",
-      "previousDefault": "1d2g1do",
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    duplicate_bag_table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "106itbz",
       "execution": "online"
     }
   },
@@ -93,8 +93,8 @@
       "en": "Look up a registered table of this kind in the current runtime domain."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:register_name(t, \"scoreboard\")?,\n    duplicate_bag_table:lookup_name(\"scoreboard\").\n",
-      "previousDefault": "16hef24",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:register_name(t, \"scoreboard\")?,\n    duplicate_bag_table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "1shj5rn",
       "execution": "online"
     }
   },
@@ -104,8 +104,8 @@
       "en": "Append a key and value pair. Identical pairs may occur more than once."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "1h3eo9o",
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "5oticj",
       "execution": "online"
     }
   },
@@ -115,8 +115,8 @@
       "en": "Read snapshots of all values under the key, including duplicates."
     },
     "example": {
-      "source": "main(): Result<Vec<Binary>, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:lookup(t, <<\"score\">>).\n",
-      "previousDefault": "1ni1i59",
+      "source": "main(): Result<Vec<Binary>, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:lookup(t, <<\"score\">>).\n",
+      "previousDefault": "1jusl2i",
       "execution": "online"
     }
   },
@@ -126,8 +126,8 @@
       "en": "Test whether the exact key and value pair exists."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:contains(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "1fld0u1",
+      "source": "main(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:contains(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "1n30ji0",
       "execution": "online"
     }
   },
@@ -137,8 +137,8 @@
       "en": "Count every value under the key, including duplicates."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:count(t, <<\"score\">>).\n",
-      "previousDefault": "atbpkq",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:count(t, <<\"score\">>).\n",
+      "previousDefault": "39lcw3",
       "execution": "online"
     }
   },
@@ -148,8 +148,8 @@
       "en": "Remove the key and all of its values. Return the number of entries removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:delete_key(t, <<\"score\">>).\n",
-      "previousDefault": "9fwbpi",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:delete_key(t, <<\"score\">>).\n",
+      "previousDefault": "c25vup",
       "execution": "online"
     }
   },
@@ -159,8 +159,8 @@
       "en": "Remove every occurrence of the matching key and value pair and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:delete_object(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "awor6o",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    _ = duplicate_bag_table:insert(t, <<\"score\">>, <<\"gold\">>)?,\n    duplicate_bag_table:delete_object(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "kwyhsd",
       "execution": "online"
     }
   },
@@ -181,8 +181,8 @@
       "en": "Return the domain-local ID of the actor that currently owns the table."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    duplicate_bag_table:owner_id(t).\n",
-      "previousDefault": "lbwipx",
+      "source": "main(): Result<u64, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    duplicate_bag_table:owner_id(t).\n",
+      "previousDefault": "30njy6",
       "execution": "online"
     }
   },
@@ -192,8 +192,8 @@
       "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> duplicate_bag_table:self_id().\n    Close(t: u64): Result<bool, String> -> duplicate_bag_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    duplicate_bag_table:set_heir(t, peer_id).\n",
-      "previousDefault": "1rvs03c",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> duplicate_bag_table:self_id().\n    Close(t: u64): Result<bool, String> -> duplicate_bag_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    defer { _ = duplicate_bag_table:close(t) },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    duplicate_bag_table:set_heir(t, peer_id).\n",
+      "previousDefault": "1wygb5e",
       "execution": "online"
     }
   },
@@ -203,8 +203,8 @@
       "en": "Transfer ownership immediately to another live actor in this runtime domain."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> duplicate_bag_table:self_id().\n    Close(t: u64): Result<bool, String> -> duplicate_bag_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = duplicate_bag_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
-      "previousDefault": "yduka5",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> duplicate_bag_table:self_id().\n    Close(t: u64): Result<bool, String> -> duplicate_bag_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = duplicate_bag_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = duplicate_bag_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "1n1daq8",
       "execution": "online"
     }
   }

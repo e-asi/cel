@@ -161,7 +161,7 @@ fn suspending_expression_try_conditions_short_circuit_and_continue_recheck(){
  let result=run(r#"fn flag(label:String,value:bool)->Result<bool,String>{print(label);std::time::sleep_ms(0);return Ok(value);}
  fn bound(n:u64)->Result<bool,String>{std::time::sleep_ms(0);return Ok(n<3);}
  fn main()->Result<u64,String>{n:u64=0;ok:bool=flag("a",false)?andalso flag("b",true)?;if not ok orelse flag("c",true)? -> begin n+=1; end end
- while bound(n)?{n+=1;if n==2 -> begin continue; end end }return Ok(n);}"#);
+ while bound(n)?{n+=1,if n==2 -> begin continue; end end }return Ok(n);}"#);
  assert_eq!(result.error,None);assert_eq!(result.reply,Some(Value::Ok(Box::new(Value::U64(3)))));assert_eq!(result.output,b"a");
 }
 #[test]

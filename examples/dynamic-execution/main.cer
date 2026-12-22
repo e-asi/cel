@@ -2,7 +2,7 @@
 keep<T>(value:T): T -> value.
 
 factorial(value:u64): u64 ->
-    if value<=1  ->  return 1;  end,
+    if value<=1  ->  return 1  end,
     value*factorial(value-1).
 
 struct Document { title:String, tags:Vec<String>, bytes:Binary }

@@ -43,12 +43,12 @@ actor Library {
         count=len(state.documents),
         index:u64=0,
         while index<count {
-            str_push(state.documents[index].title,suffix);
-            index+=1;
+            str_push(state.documents[index].title,suffix),
+            index+=1
         },
         total:u64=0,
         for document in state.documents {
-            total+=len(document.bytes);
+            total+=len(document.bytes)
         },
         total.
 

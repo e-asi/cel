@@ -19,11 +19,11 @@ actor Manager{{on Run(counter:u64)->Result<bool,String>{{
  spec=supervise_start(Worker::Init("{address}",counter),"transient",8,10000,1000);
  worker=ready(spec)?;previous=socket(worker)?;i:u64=0;
  while i<4{{
-  failed=request(worker,Worker::Crash(0));case receive(failed,Worker::Crash,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin end end
-  worker=ready(spec)?;current=socket(worker)?;assert(current!=previous);
-  case std::net::tcp_local_addr(previous) of Ok(value) -> begin assert(false); end; Err(error) -> begin end end
-  assert(str_eq(std::net::tcp_local_addr(current)?,"{address}"));previous=current;i+=1;
-  info=child_info(spec,Worker);assert(info.failures==i);
+  failed=request(worker,Worker::Crash(0)),case receive(failed,Worker::Crash,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin end end,
+  worker=ready(spec)?,current=socket(worker)?,assert(current!=previous),
+  case std::net::tcp_local_addr(previous) of Ok(value) -> begin assert(false); end; Err(error) -> begin end end,
+  assert(str_eq(std::net::tcp_local_addr(current)?,"{address}")),previous=current,i+=1,
+  info=child_info(spec,Worker),assert(info.failures==i)
  }}
  assert(std::atomic::load_u64(counter)?==5);terminate_child(spec,Worker);
  waiting:bool=true;while waiting{{case child_status(spec,Worker) of Some(value) -> begin std::time::sleep_ms(1); end; None -> begin waiting=false; end end}}
@@ -46,8 +46,8 @@ fn frozen_recovery_service_request_expiry_retires_ready_supervision_and_specs(){
  actor Caller{{on Run(counter:u64)->Result<bool,String>{{spec=supervise_start(Worker::Init("{address}",counter),"permanent",4,10000,500);
  case child_ready(spec,Worker,500)? of Some(worker) -> begin end; None -> begin return Err("not ready"); end end std::time::sleep_ms(5000);return Ok(true);}}}}
  actor Manager{{on Run(counter:u64)->Result<bool,String>{{caller=spawn(Caller);i:u64=0;
- while i<4{{pending=request(caller,Caller::Run(counter));case receive(pending,Caller::Run,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end
-  bound:bool=false;while not bound{{case std::net::tcp_listen("{address}") of Ok(listener) -> begin std::net::tcp_close(listener);bound=true; end; Err(error) -> begin std::time::sleep_ms(1); end end}}i+=1;
+ while i<4{{pending=request(caller,Caller::Run(counter)),case receive(pending,Caller::Run,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end,
+  bound:bool=false,while not bound{{case std::net::tcp_listen("{address}") of Ok(listener) -> begin std::net::tcp_close(listener);bound=true; end; Err(error) -> begin std::time::sleep_ms(1); end end}},i+=1
  }}assert(std::atomic::load_u64(counter)?==4);stop(caller,Caller);return Ok(true);}}}}
  fn main()->Result<bool,String>{{counter:u64=std::atomic::new_u64(0)?;manager=spawn(Manager);pending=request(manager,Manager::Run(counter));case receive(pending,Manager::Run,10000)? of Some(value) -> begin stop(manager,Manager);return value; end; None -> begin return Err("timeout"); end end}}
  "#);
@@ -58,8 +58,8 @@ fn frozen_recovery_service_request_expiry_retires_ready_supervision_and_specs(){
 }
 #[test]
 fn frozen_recovery_startup_attempts_have_private_finite_budgets(){
- let source=r#"actor Worker{on Init(counter:u64)->Result<bool,String>{n=std::atomic::fetch_add_u64(counter,1)?;i:u64=0;while i<100{i+=1;}if n<4 -> begin return Err("retry"); end end return Ok(true);}
- on Burn()->Result<bool,String>{i:u64=0;while true{i+=1;}return Ok(true);}}
+ let source=r#"actor Worker{on Init(counter:u64)->Result<bool,String>{n=std::atomic::fetch_add_u64(counter,1)?;i:u64=0;while i<100{i+=1}if n<4 -> begin return Err("retry"); end end return Ok(true);}
+ on Burn()->Result<bool,String>{i:u64=0;while true{i+=1}return Ok(true);}}
  actor Manager{on Run(counter:u64)->Result<bool,String>{
  good=supervise_start(Worker::Init(counter),"transient",8,10000,1000);case child_ready(good,Worker,3000)? of Some(worker) -> begin end; None -> begin return Err("retry failed"); end end assert(std::atomic::load_u64(counter)?==5);
  bad=supervise_start(Worker::Burn(),"temporary",1,10000,100);case child_ready(bad,Worker,3000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end

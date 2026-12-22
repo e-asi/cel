@@ -5,11 +5,11 @@ actor H2Server {
         session = http2:accept_timeout(listener, 5000)?;
         i: u64 = 0;
         while i < count {
-            stream = http2:accept_request_timeout(session, 5000)?;
-            req = http2:read_request(stream)?;
-            headers: Vec<Binary> = vec:new();
-            _ = http2:respond_timeout(stream, 200, headers, clone(req[2]), 5000)?;
-            i += 1;
+            stream = http2:accept_request_timeout(session, 5000)?,
+            req = http2:read_request(stream)?,
+            headers: Vec<Binary> = vec:new(),
+            _ = http2:respond_timeout(stream, 200, headers, clone(req[2]), 5000)?,
+            i += 1
         }
         _ = http2:close(session)?;
         return Ok(i);
@@ -25,10 +25,10 @@ async fn main() -> Result<u64, String> {
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < count {
-        fields: Vec<Binary> = vec:new();
-        reply = http2:send_request(client, "GET", "http://localhost/ping", fields, <<>>)?;
-        assert(len(reply) >= 2);
-        i += 1;
+        fields: Vec<Binary> = vec:new(),
+        reply = http2:send_request(client, "GET", "http://localhost/ping", fields, <<>>)?,
+        assert(len(reply) >= 2),
+        i += 1
     }
     elapsed_ns = time:monotonic_ns() - t0;
     _ = http2:close(client)?;

@@ -76,13 +76,13 @@ main(): i64 ->
     xs = [10, 20, 30],
     borrow_sum = 0,
     for x in &xs {
-        borrow_sum = borrow_sum + x;
+        borrow_sum = borrow_sum + x
     },
     doubled = [x * 2 || x <- &xs],
     assert(len(xs) == 3 andalso len(doubled) == 3),
     move_sum = 0,
     for x in move xs {
-        move_sum = move_sum + x;
+        move_sum = move_sum + x
     },
     assert(borrow_sum == 60 andalso move_sum == 60),
 

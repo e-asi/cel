@@ -40,8 +40,8 @@ fn bench_p0_internal_send_burst(workers: usize) {
         on Blast(target: ActorRef<Sink>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                send(target, Sink::Push(1));
-                i += 1;
+                send(target, Sink::Push(1)),
+                i += 1
             }
             return count;
         }
@@ -236,8 +236,8 @@ fn bench_p2_table_owner_crash_storm(workers: usize) {
             tbl = std::table::new(256, 65536)?;
             i: u64 = 0;
             while i < 64 {
-                assert(std::table::put(tbl, <<i>>, <<"payload-data-0123456789">>)?) ;
-                i += 1;
+                assert(std::table::put(tbl, <<i>>, <<"payload-data-0123456789">>)?) ,
+                i += 1
             }
             state.t = tbl;
             return Ok(true);

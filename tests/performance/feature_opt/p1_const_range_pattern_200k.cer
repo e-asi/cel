@@ -5,14 +5,14 @@ fn main() -> i64 {
     acc = 0;
     i = 0;
     while i < 200000 {
-        n = i % 50;
+        n = i % 50,
         acc = acc + case n of
             SPECIAL -> 3;
             LOW..=HIGH -> 2;
             0..LOW -> 1;
             _ -> 0
-        end;
-        i = i + 1;
+        end,
+        i = i + 1
     }
     return acc;
 }

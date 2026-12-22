@@ -47,7 +47,7 @@ Arithmetic uses compatible widths and signs. `band`, `bor`, `bxor`, `bnot`, `bsl
 
 ### Punctuation, expression blocks, and pipelines
 
-In an arrow body, separate sequential expressions with commas and end the declaration with a period. Semicolons separate alternative clauses. A parenthesized expression block such as `(x = 21, x * 2)` yields its last value and keeps new bindings local. `value |> f(arg)` is equivalent to `f(value, arg)`. Chains associate left to right, including calls with no extra arguments written as `f()`.
+In an arrow body, inside branch bodies, and inside `while`, `for`, and `defer { ... }` blocks, separate sequential statements with commas—omitting any trailing punctuation before `}`. End top-level arrow declarations with a period. Semicolons separate parallel clauses or branches in multi-clause functions, `if`, `case`, `receive`, and `maybe ... else`, and are never placed after the final branch before `end` or `after` (even after `return`, `break`, or `continue`). A parenthesized expression block such as `(x = 21, x * 2)` yields its last value and keeps new bindings local. `value |> f(arg)` is equivalent to `f(value, arg)`. Chains associate left to right, including calls with no extra arguments written as `f()`.
 
 ### Checked conversion, optional chaining, and propagation
 
@@ -163,7 +163,7 @@ Patterns can inspect payloads in `Some(pattern)`, `Ok(pattern)`, `Err(pattern)`,
 
 ### Blocks, loops, and early returns
 
-Use `begin ... end` for a block, `while` for a condition-driven loop, and `for` for iteration. The final expression of a value block determines the result. `return` exits the function or handler. `break` exits the loop and `continue` advances it. New block bindings are local.
+Use `while cond { stmt1, stmt2 }` for a condition-driven loop, `for x in items { stmt1, stmt2 }` for iteration, and `begin ... end` for a traditional semicolon block. Inside `while`, `for`, and `defer { ... }` blocks, separate statements with commas and omit any trailing separator before `}`. `return` exits the function or handler, `break` exits the loop, and `continue` advances it (without a trailing semicolon before `end`, as in `if done -> break end`). New block bindings are local.
 
 ### Dynamic strides, reverse loops, and failed bindings
 
@@ -294,7 +294,7 @@ The result is `42`. Use unguarded coverage for each required constructor and res
 
 ### Defer cleanup
 
-`defer { cleanup(); }` registers cleanup for scope exit. Registered actions run in reverse order along supported normal, explicit, and `?` return paths. Cleanup may have multiple statements, but cannot return from the outer function or break out of an outer loop. See the [effects contract](语义契约.md#evaluation-order-effects-and-suspension) for cancellation behavior.
+`defer { cleanup() }` (or multi-statement `defer { cleanup_a(), cleanup_b() }`) registers cleanup for scope exit. Registered actions run in reverse order along supported normal, explicit, and `?` return paths. Cleanup may have multiple statements, but cannot return from the outer function or break out of an outer loop. See the [effects contract](语义契约.md#evaluation-order-effects-and-suspension) for cancellation behavior.
 
 ## Ownership and error propagation
 

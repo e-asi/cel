@@ -25,9 +25,9 @@ fn binary_match(n: u64, seed: u64) -> u64 {
             1 -> decode_packet(bad_tag);
             2 -> decode_packet(second);
             _ -> decode_packet(bad_length)
-        end;
-        total += value;
-        i += 1;
+        end,
+        total += value,
+        i += 1
     }
     return total;
 }
@@ -36,8 +36,8 @@ fn digest_bytes(data: Binary) -> u64 {
     total: u64 = len(data);
     i: u64 = 0;
     while i < len(data) {
-        total = mix(total, data[i]);
-        i += 1;
+        total = mix(total, data[i]),
+        i += 1
     }
     return total;
 }
@@ -46,9 +46,9 @@ fn binary_construct(n: u64, seed: u64) -> u64 {
     i: u64 = 0;
     total: u64 = 0;
     while i < n {
-        data = packet((i * 257 + seed) band 65535);
-        total = mix(total, digest_bytes(data));
-        i += 1;
+        data = packet((i * 257 + seed) band 65535),
+        total = mix(total, digest_bytes(data)),
+        i += 1
     }
     return total;
 }
@@ -57,9 +57,9 @@ fn binary_append_byte(n: u64, seed: u64) -> u64 {
     data: Binary = <<>>;
     i: u64 = 0;
     while i < n {
-        byte = (i + seed) band 255;
-        data = <<data/binary, byte>>;
-        i += 1;
+        byte = (i + seed) band 255,
+        data = <<data/binary, byte>>,
+        i += 1
     }
     return digest_bytes(data);
 }
@@ -68,10 +68,10 @@ fn binary_append_chunk(n: u64, seed: u64) -> u64 {
     data: Binary = <<>>;
     i: u64 = 0;
     while i < n {
-        word = (i * 257 + seed) band 65535;
-        other = word bxor 65535;
-        data = <<data/binary, word:16/little, other:16/big>>;
-        i += 1;
+        word = (i * 257 + seed) band 65535,
+        other = word bxor 65535,
+        data = <<data/binary, word:16/little, other:16/big>>,
+        i += 1
     }
     return digest_bytes(data);
 }

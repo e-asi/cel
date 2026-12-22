@@ -4,8 +4,8 @@ build(): Vec<i64> ->
     values:Vec<i64>=vec_with_capacity(4),
     i:i64=0,
     while i<20 {
-        vec_push(values,i*2);
-        i+=1;
+        vec_push(values,i*2),
+        i+=1
     },
     vec_insert(values,1,99),
     values.
@@ -13,8 +13,8 @@ long_text(): String ->
     text:String="cel",
     i:i64=0,
     while i<8 {
-        text=text+text;
-        i+=1;
+        text=text+text,
+        i+=1
     },
     text.
 main(): i64 ->

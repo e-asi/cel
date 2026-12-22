@@ -5,18 +5,18 @@ give_up(): Result<u64,String> -> time:sleep_ms(1000), Err("listener startup time
 serve(session:ActorRef<Session>,listener:u64): Result<u64,String> ->
     pending:Ref=request(session,Session::Serve(listener)),
     case receive(pending,Session::Serve,5000) of
-        Ok(reply) -> begin case reply of Some(result) -> return result; None -> cancel_request(pending),return Err("session receive timeout"); end end;
-        Err(error) -> return Err(error);
+        Ok(reply) -> begin case reply of Some(result) -> return result; None -> cancel_request(pending),return Err("session receive timeout") end end;
+        Err(error) -> return Err(error)
     end.
 main(): Result<u64,String> ->
-    args:Vec<String>=os:args(), if len(args)!=1 -> return Err("pass listener IP:port after --"); end,
+    args:Vec<String>=os:args(), if len(args)!=1 -> return Err("pass listener IP:port after --") end,
     listener:u64=0,
     // The winner's new listener must survive cleanup of its scoped task.
-    case select(open(clone(args)[0]),give_up()) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
+    case select(open(clone(args)[0]),give_up()) of Ok(value) -> listener=value; Err(error) -> return Err(error) end,
     session:ActorRef<Session>=spawn(Session), index:u64=0, handled:u64=0,
     while index<2{
-        case serve(session,listener) of Ok(count) -> handled+=count; Err(error) -> tcp:close(listener),return Err(error); end
-        index+=1;
+        case serve(session,listener) of Ok(count) -> handled+=count; Err(error) -> tcp:close(listener),return Err(error) end,
+        index+=1
     },
     count:Ref=request(session,Session::Count()),
     refs:Vec<Ref>=vec_from([count]),

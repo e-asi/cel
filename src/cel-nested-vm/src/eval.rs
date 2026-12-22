@@ -1705,7 +1705,7 @@ mod vector_tests{
    fn entry(n: u64, value: u64) -> u64 {
     report(value);
     i: u64 = 0;
-    while i < n { i += 1; }
+    while i < n { i += 1 }
     j = std::json::null();
     if std::json::is_null(j) -> begin return next(value + i); end end
     return 0;
@@ -1890,7 +1890,7 @@ mod vector_tests{
   let mut program=compile(r#"
    fn find(values: Vec<u64>, start: u64, x: u64) -> u64 {
     pos = start;
-    while pos > 0 andalso values[pos - 1] > x { pos -= 1; }
+    while pos > 0 andalso values[pos - 1] > x { pos -= 1 }
     return pos;
    }
   "#);
@@ -2110,10 +2110,10 @@ mod vector_tests{
     y = b;
     i: u64 = 0;
     while i < rounds {
-     old = x;
-     x = y;
-     y = old;
-     i += 1;
+     old = x,
+     x = y,
+     y = old,
+     i += 1
     }
     return x * 10.0 + y;
    }
@@ -2121,8 +2121,8 @@ mod vector_tests{
     i: u64 = 0;
     hits: u64 = 0;
     while i < n {
-     if i % 2 == 0 -> begin hits += 1; end end
-     i += 1;
+     if i % 2 == 0 -> begin hits += 1; end end,
+     i += 1
     }
     return hits == (n + 1) / 2 andalso a == b;
    }
@@ -2227,7 +2227,7 @@ mod session_tests{
   let program=SessionProgram::new(plan(r#"
    fn grow(xs:Vec<u64>,n:u64)->Vec<u64>{
     i:u64=0;
-    while i<n{ vec_push(xs,i);i+=1; }
+    while i<n{ vec_push(xs,i),i+=1 }
     return xs;
    }
    fn entry(xs:Vec<u64>,n:u64)->u64{

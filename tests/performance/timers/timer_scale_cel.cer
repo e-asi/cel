@@ -14,9 +14,9 @@ actor TimerBench {
         i: u64 = 0;
         cancelled: u64 = 0;
         while i < count {
-            tref = await send_after(60000, me, TimerBench::Tick(1));
-            if await cancel_timer(tref) -> begin cancelled += 1; end end;
-            i += 1;
+            tref = await send_after(60000, me, TimerBench::Tick(1)),
+            if await cancel_timer(tref) -> begin cancelled += 1; end end,
+            i += 1
         }
         elapsed = time:monotonic_ns() - t0;
         assert(cancelled == count);
@@ -27,8 +27,8 @@ actor TimerBench {
         me = await self(TimerBench);
         i: u64 = 0;
         while i < count {
-            _ = await send_after(delay_ms, me, TimerBench::Tick(1));
-            i += 1;
+            _ = await send_after(delay_ms, me, TimerBench::Tick(1)),
+            i += 1
         }
         return count;
     }

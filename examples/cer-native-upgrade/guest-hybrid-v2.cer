@@ -5,7 +5,7 @@ actor Checkpoint version 2 {
     state { reserved, touched: bool = false, enabled: bool = false }
     Set(value: u64): u64 -> state.enabled = value > 0, value + 100.
     Read(): u64 ->
-        if state.enabled -> return 100; end,
+        if state.enabled -> return 100 end,
         0.
     async ReadLater(extra: u64): u64 ->
         next = extra,

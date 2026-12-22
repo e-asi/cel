@@ -8,5 +8,5 @@ main(): bool ->
     accepted=flag("a",true) andalso not flag("b",false),
     if accepted orelse flag("skip2",false)  -> begin  end end,
     count=0,
-    while count<2 andalso flag("c",true) { count+=1;continue; },
+    while count<2 andalso flag("c",true) { count+=1,continue },
     flag("d",false) orelse flag("e",true).

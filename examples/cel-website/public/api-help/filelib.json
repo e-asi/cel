@@ -5,8 +5,8 @@
       "en": "Create all missing parent directories for the given filename. Existing parents are accepted."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:del_dir(clone(path)); },\n    filelib:ensure_dir(filename:join(clone(path), \"notes.txt\")).\n",
-      "previousDefault": "12pzi1n",
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:del_dir(clone(path)) },\n    filelib:ensure_dir(filename:join(clone(path), \"notes.txt\")).\n",
+      "previousDefault": "43kvel",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -20,8 +20,8 @@
       "en": "Check whether the path names a regular file. A missing path returns false."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    _ = fs:write_text(clone(path), \"hello\\n\")?,\n    filelib:is_regular(clone(path)).\n",
-      "previousDefault": "1b0304d",
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    _ = fs:write_text(clone(path), \"hello\\n\")?,\n    filelib:is_regular(clone(path)).\n",
+      "previousDefault": "5onxm9",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -35,8 +35,8 @@
       "en": "Check whether the path names a directory. A missing path returns false."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    _ = fs:make_dir(clone(path))?,\n    defer { _ = fs:del_dir(clone(path)); },\n    filelib:is_dir(clone(path)).\n",
-      "previousDefault": "1q62r8d",
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    _ = fs:make_dir(clone(path))?,\n    defer { _ = fs:del_dir(clone(path)) },\n    filelib:is_dir(clone(path)).\n",
+      "previousDefault": "1ud7p5b",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -50,8 +50,8 @@
       "en": "List matching paths in sorted order. Use / between components, *, ? and character classes within components, and ** across directories."
     },
     "example": {
-      "source": "main(): Result<Vec<String>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    _ = fs:write_text(clone(path), \"hello\\n\")?,\n    filelib:wildcard(filename:join(clone(folder), \"*.txt\")).\n",
-      "previousDefault": "1061lci",
+      "source": "main(): Result<Vec<String>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    _ = fs:write_text(clone(path), \"hello\\n\")?,\n    filelib:wildcard(filename:join(clone(folder), \"*.txt\")).\n",
+      "previousDefault": "1snxmdu",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",

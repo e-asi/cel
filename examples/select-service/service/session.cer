@@ -10,7 +10,7 @@ process(socket:u64,input:Result<Option<Binary>,String>,count:u64): Result<Option
             tcp:send_packet_timeout(socket, tcp::Packet::Packet4, reply, 1000)?,
             return Ok(Some(document))
        ;
-        None -> return Ok(None);
+        None -> return Ok(None)
     end.
 actor Session {
     state{total:u64=0 last:Option<Json>=None}
@@ -25,7 +25,7 @@ actor Session {
                 tcp:close(socket);
                 case result? of
                     Some(document) -> state.total+=1,state.last=Some(document),return Ok(1);
-                    None -> return Ok(0);
+                    None -> return Ok(0)
                 end
             end
         end.

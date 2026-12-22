@@ -3,7 +3,7 @@ import service.shared_documents;
 
 created(pending:Ref): Result<Fn<Result<Document,String>>,String> ->
     case receive(pending,DocumentMaker::Create,1000)? of
-        Some(result) -> return result; None -> return Err("create timeout");
+        Some(result) -> return result; None -> return Err("create timeout")
     end.
 main(): Result<String,String> ->
     maker=spawn(DocumentMaker),
@@ -11,9 +11,9 @@ main(): Result<String,String> ->
     callback:Fn<Result<Document,String>>=created(pending)?,
     holder=spawn(DocumentHolder),
     stored=request(holder,DocumentHolder::Put(callback)),
-    case receive(stored,DocumentHolder::Put,1000)? of Some(done) -> assert(done); None -> return Err("store timeout"); end,
+    case receive(stored,DocumentHolder::Put,1000)? of Some(done) -> assert(done); None -> return Err("store timeout") end,
     stop(maker,DocumentMaker),
     reading=request(holder,DocumentHolder::Read()),
     result=receive(reading,DocumentHolder::Read,1000),
     stop(holder,DocumentHolder),
-    case result? of Some(document) -> value:Document=document?,assert(value.revision==1),return Ok(value.title); None -> return Err("read timeout"); end.
+    case result? of Some(document) -> value:Document=document?,assert(value.revision==1),return Ok(value.title); None -> return Err("read timeout") end.

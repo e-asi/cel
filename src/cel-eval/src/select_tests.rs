@@ -77,7 +77,7 @@ fn select_legacy_call_shorthand_preserves_result_values_and_requires_common_type
 #[test]
 fn select_repeated_owned_results_cancel_losers_without_ref_budget_leaks(){
  let source=r#"fn pick(ms:u64,text:String)->String{std::time::sleep_ms(ms);return text;}
- fn main()->u64{n:u64=0;while n<16{value:String=select(pick(10000,"late"),pick(0,"ready"));assert(str_eq(value,"ready"));n+=1;}return n;}"#;
+ fn main()->u64{n:u64=0;while n<16{value:String=select(pick(10000,"late"),pick(0,"ready")),assert(str_eq(value,"ready")),n+=1}return n;}"#;
  let result=evaluate(source,Mode::Program,Options::default()).unwrap();assert_eq!(result.outcome.error,None);assert_eq!(result.outcome.reply,Some(Value::U64(16)));
 }
 #[test]

@@ -8,13 +8,13 @@ workflow(seed:String): String ->
     values:Vec<String>=[str_concat(seed, "-") || n <- [1, 2], n > 0],
     combined:String="",
     for item in values {
-        str_push(combined, item);
+        str_push(combined, item)
     },
     first:String=enrich(combined),
     count:i64=0,
     while count < 2 {
-        str_push(first, "x");
-        count += 1;
+        str_push(first, "x"),
+        count += 1
     },
     second:String=enrich(first),
     append(second, seed).

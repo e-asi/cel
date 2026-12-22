@@ -11,6 +11,6 @@ main(): Result<u64,String> ->
     mapped:Map<String,u64>=#{key=>step("m",value)?||key:=value<-source()?,keep(value)?},
     bytes:Binary=<<step("b",byte)?,byte || <<byte>><=<<65,66>>>>,
     again:u64=0,
-    while len([step("c",item)?||item<-numbers,again<1])>0{again+=1;continue;},
+    while len([step("c",item)?||item<-numbers,again<1])>0{again+=1,continue},
     [step("d",item)?||item<-numbers,false],
     Ok(lists[0][0]+lists[1][1]+len(mapped)+bytes[0]+bytes[3]+again).

@@ -9,9 +9,9 @@ main(): Result<String,String> ->
     records=spawn(Records::<JsonRecordCodec>),
     configure=request(records,Records::<JsonRecordCodec>::Configure(JsonRecordCodec{limit:100})),
     case receive(configure,Records::<JsonRecordCodec>::Configure,1000)? of
-        Some(done) -> assert(done); None -> stop(records,Records::<JsonRecordCodec>),return Err("configure timeout");
+        Some(done) -> assert(done); None -> stop(records,Records::<JsonRecordCodec>),return Err("configure timeout")
     end,
     pending=request(records,Records::<JsonRecordCodec>::Handle(text)),
     reply=receive(pending,Records::<JsonRecordCodec>::Handle,1000),
     stop(records,Records::<JsonRecordCodec>),
-    case reply? of Some(value) -> return value; None -> return Err("handle timeout"); end.
+    case reply? of Some(value) -> return value; None -> return Err("handle timeout") end.

@@ -23,44 +23,44 @@ next_u64(st: State): {u64, State} ->
 
 /// 无偏拒绝采样：返回 `[0, span - 1]` 内的均匀随机整数（`span >= 1`）。
 uniform_below(span: u64, st: State): {u64, State} ->
-    if span <= 1 -> return {0, st}; end,
+    if span <= 1 -> return {0, st} end,
     max_u64: u64 = 18446744073709551615,
     rem = ((max_u64 - span) + 1) % span,
     one: u64 = 1,
     cur = if st.seed == 0 -> State { seed: one }; _ -> st end,
     out: u64 = 0,
     while true {
-        {raw, next} = next_u64(cur);
-        cur = next;
+        {raw, next} = next_u64(cur),
+        cur = next,
         if raw >= rem ->
             begin
                 out = raw % span;
                 break;
             end
-        end;
+        end
     },
     {out, cur}.
 
 /// 返回闭区间 `[1, n]` 内的随机整数（`n == 0` 返回 0），对应 Erlang `rand:uniform_s/2`。
 uniform_n(n: u64, st: State): {u64, State} ->
-    if n == 0 -> return {0, st}; end,
+    if n == 0 -> return {0, st} end,
     {v, next} = uniform_below(n, st),
     {v + 1, next}.
 
 /// 返回闭区间 `[lo, hi]` 内的无符号随机整数（若 `lo >= hi` 返回 `lo`）。
 uniform_range(lo: u64, hi: u64, st: State): {u64, State} ->
-    if lo >= hi -> return {lo, st}; end,
+    if lo >= hi -> return {lo, st} end,
     diff = hi - lo,
     max_u64: u64 = 18446744073709551615,
-    if diff == max_u64 -> return next_u64(st); end,
+    if diff == max_u64 -> return next_u64(st) end,
     span = diff + 1,
     {v, next} = uniform_below(span, st),
     {lo + v, next}.
 
 /// 以 `percent`%（0..=100）的概率返回 `true`，适合游戏掉落/暴击判定。
 chance(percent: u64, st: State): {bool, State} ->
-    if percent == 0 -> return {false, st}; end,
-    if percent >= 100 -> return {true, st}; end,
+    if percent == 0 -> return {false, st} end,
+    if percent >= 100 -> return {true, st} end,
     {roll, next} = uniform_n(100, st),
     {roll <= percent, next}.
 
@@ -69,21 +69,21 @@ shuffle<T>(xs: Vec<T>, st: State): {Vec<T>, State} ->
     out = clone(xs),
     cur = st,
     n = len(out),
-    if n <= 1 -> return {out, cur}; end,
+    if n <= 1 -> return {out, cur} end,
     i = n - 1,
     while i > 0 {
-        {j, next} = uniform_below(i + 1, cur);
-        cur = next;
-        tmp = clone(out[i]);
-        out[i] = clone(out[j]);
-        out[j] = tmp;
-        i -= 1;
+        {j, next} = uniform_below(i + 1, cur),
+        cur = next,
+        tmp = clone(out[i]),
+        out[i] = clone(out[j]),
+        out[j] = tmp,
+        i -= 1
     },
     {out, cur}.
 
 /// 从序列中随机抽取一个元素，空序列返回 `None`。
 pick<T>(xs: Vec<T>, st: State): {Option<T>, State} ->
     n = len(xs),
-    if n == 0 -> return {None, st}; end,
+    if n == 0 -> return {None, st} end,
     {idx, next} = uniform_below(n, st),
     {Some(clone(xs[idx])), next}.

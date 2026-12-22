@@ -4,7 +4,7 @@ available(flag:bool): Option<i64> ->
     if flag  -> 
         return Some(8)
     ;   _ -> 
-        return None();
+        return None()
      end.
 main(): Option<i64> ->
     value:i64 = available(true)?,

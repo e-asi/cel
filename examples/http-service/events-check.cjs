@@ -14,7 +14,7 @@ f5_pending(): Result<Binary,String> -> print("turn-start\\n"), std::time::sleep_
 f5_unicode(): Result<Binary,String> -> print("${unicode}"), text_response(200,"unicode",false).
 `;
  const withHelpers=replaceOnce(initial, 'actor Records{', helpers+'actor Records{');
- const source=replaceOnce(withHelpers, 'state.requests+=1,', 'state.requests+=1, if str_eq(target,"/__f5_fail") -> return f5_pending(); end, if str_eq(target,"/__f5_unicode") -> return f5_unicode(); end,');
+ const source=replaceOnce(withHelpers, 'state.requests+=1,', 'state.requests+=1, if str_eq(target,"/__f5_fail") -> return f5_pending() end, if str_eq(target,"/__f5_unicode") -> return f5_unicode() end,');
  const fixture=path.join(work,name+'.cer');fs.writeFileSync(fixture,source);const p=await port(),server=start(name,config(name,p,5000),native,['--service-status-ms','60000'],fixture);let client;
  try{
   client=await connect(server,p);assert.equal((await client.request('PUT','/record','{"kept":"after-failure"}')).status,200);

@@ -13593,7 +13593,7 @@ mod fusion_regression_tests {
                             row = (await std::ordered_set_table::next(table, key))?;
                         end;
                         None -> begin return Ok(sum); end
-                    end;
+                    end
                 }
                 return Ok(sum);
             }
@@ -13624,7 +13624,7 @@ mod fusion_regression_tests {
                             row = (await std::ordered_set_table::prev(table, key))?;
                         end;
                         None -> begin return Ok(sum); end
-                    end;
+                    end
                 }
                 return Ok(sum);
             }
@@ -13647,8 +13647,8 @@ mod fusion_regression_tests {
             fn sum_rows(rows: Vec<{Binary, Binary}>) -> Result<u64, String> {
                 sum: u64 = 0;
                 for row in rows {
-                    {_, bytes} = row;
-                    sum += __cel_mod_bench__decode_value(bytes)?;
+                    {_, bytes} = row,
+                    sum += __cel_mod_bench__decode_value(bytes)?
                 }
                 return Ok(sum);
             }

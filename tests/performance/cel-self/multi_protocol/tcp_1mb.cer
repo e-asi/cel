@@ -7,10 +7,10 @@ actor TcpSink {
         total: u64 = 0;
         target: u64 = rounds * chunk_size;
         while total < target {
-            data = tcp:recv(sock, 65536)?;
-            n = len(data);
-            if n == 0 -> begin break; end end
-            total += n;
+            data = tcp:recv(sock, 65536)?,
+            n = len(data),
+            if n == 0 -> begin break; end end,
+            total += n
         }
         _ = tcp:write(sock, <<"OK">>);
         _ = tcp:close(sock);
@@ -28,13 +28,13 @@ async fn main() -> Result<u64, String> {
     _ = tcp:set_nodelay(client, true);
     payload = <<65>>;
     while len(payload) < chunk_size {
-        payload = (binary:concat(clone(payload), payload))?;
+        payload = (binary:concat(clone(payload), payload))?
     }
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < rounds {
-        _ = (tcp:write(client, clone(payload)))?;
-        i += 1;
+        _ = (tcp:write(client, clone(payload)))?,
+        i += 1
     }
     ack = tcp:recv_exact(client, 2)?;
     assert(len(ack) == 2);

@@ -6,24 +6,24 @@ export [main/0].
 fn vector_cycle(size: u64) -> Result<u64, String> {
     items: Vec<u64> = vec:with_capacity(size);
     i: u64 = 0;
-    while i < size { vec:push(items, i); i += 1; }
+    while i < size { vec:push(items, i), i += 1 }
     i = 0;
     total: u64 = 0;
-    while i < size { total += items[i]; i += 1; }
+    while i < size { total += items[i], i += 1 }
     return Ok(total);
 }
 
 fn map_cycle(size: u64) -> Result<u64, String> {
     items: Map<u64, u64> = maps:new();
     i: u64 = 0;
-    while i < size { maps:put(items, i, i); i += 1; }
+    while i < size { maps:put(items, i, i), i += 1 }
     i = 0;
     total: u64 = 0;
     while i < size {
-        total += maps:get_or(clone(items), i, 0);
-        maps:put(items, i, i + 1);
-        maps:remove(items, i);
-        i += 1;
+        total += maps:get_or(clone(items), i, 0),
+        maps:put(items, i, i + 1),
+        maps:remove(items, i),
+        i += 1
     }
     return Ok(total);
 }
@@ -31,12 +31,12 @@ fn map_cycle(size: u64) -> Result<u64, String> {
 fn queue_cycle(size: u64) -> Result<u64, String> {
     queue: queue::Queue<u64> = queue:new();
     i: u64 = 0;
-    while i < size { queue = queue:push(queue, i); i += 1; }
+    while i < size { queue = queue:push(queue, i), i += 1 }
     total: u64 = 0;
     while not queue:is_empty(clone(queue)) {
-        {next, item} = queue:pop(queue);
-        queue = next;
-        total += case item of Some(value) -> value; None -> 0 end;
+        {next, item} = queue:pop(queue),
+        queue = next,
+        total += case item of Some(value) -> value; None -> 0 end
     }
     return Ok(total);
 }
@@ -44,12 +44,12 @@ fn queue_cycle(size: u64) -> Result<u64, String> {
 fn set_cycle(size: u64) -> Result<u64, String> {
     items: sets::Set<u64> = sets:new();
     i: u64 = 0;
-    while i < size { items = sets:add_element(items, i); i += 1; }
+    while i < size { items = sets:add_element(items, i), i += 1 }
     i = 0;
     while i < size {
-        assert(sets:is_element(clone(items), i));
-        items = sets:del_element(items, i);
-        i += 1;
+        assert(sets:is_element(clone(items), i)),
+        items = sets:del_element(items, i),
+        i += 1
     }
     return Ok(i);
 }
@@ -57,29 +57,29 @@ fn set_cycle(size: u64) -> Result<u64, String> {
 fn table_cycle(table: u64, size: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < size {
-        bytes = <<i:64/big>>;
-        table:put(table, clone(bytes), clone(bytes))?;
-        assert(case table:get(table, clone(bytes))? of Some(value) -> len(value) == 8; None -> false end);
-        table:put(table, clone(bytes), <<(i + 1):64/big>>)?;
-        table:remove(table, bytes)?;
-        i += 1;
+        bytes = <<i:64/big>>,
+        table:put(table, clone(bytes), clone(bytes))?,
+        assert(case table:get(table, clone(bytes))? of Some(value) -> len(value) == 8; None -> false end),
+        table:put(table, clone(bytes), <<(i + 1):64/big>>)?,
+        table:remove(table, bytes)?,
+        i += 1
     }
     return Ok(i);
 }
 
 fn atomic_cycle(counter: u64, size: u64) -> Result<u64, String> {
     i: u64 = 0;
-    while i < size { atomic:fetch_add_u64(counter, 1)?; i += 1; }
+    while i < size { atomic:fetch_add_u64(counter, 1)?, i += 1 }
     return Ok(i);
 }
 
 fn lock_cycle(pool: glock::LockPool, size: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < size {
-        key = <<i:64/big>>;
-        assert(glock:try_lock(clone(pool), clone(key))?);
-        assert(glock:release(clone(pool), key)?);
-        i += 1;
+        key = <<i:64/big>>,
+        assert(glock:try_lock(clone(pool), clone(key))?),
+        assert(glock:release(clone(pool), key)?),
+        i += 1
     }
     return Ok(i);
 }
@@ -87,14 +87,14 @@ fn lock_cycle(pool: glock::LockPool, size: u64) -> Result<u64, String> {
 fn lock_batch(pool: glock::LockPool, size: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < size {
-        first = <<i:64/big>>;
-        keys: Vec<Binary> = vec:with_capacity(3);
-        vec:push(keys, clone(first));
-        vec:push(keys, <<(i + 1):64/big>>);
-        vec:push(keys, first);
-        assert(glock:try_lock_many(clone(pool), clone(keys))?);
-        assert(glock:release_many(clone(pool), keys)?);
-        i += 1;
+        first = <<i:64/big>>,
+        keys: Vec<Binary> = vec:with_capacity(3),
+        vec:push(keys, clone(first)),
+        vec:push(keys, <<(i + 1):64/big>>),
+        vec:push(keys, first),
+        assert(glock:try_lock_many(clone(pool), clone(keys))?),
+        assert(glock:release_many(clone(pool), keys)?),
+        i += 1
     }
     return Ok(i);
 }
@@ -107,22 +107,22 @@ fn run(case_name: String, rounds: u64, size: u64) -> Result<utTc::Stats, String>
         "queue" -> begin return utTc:tc(rounds, 4, fn_ref(queue_cycle, size)); end;
         "table" -> begin
             table = table:new()?;
-            defer { _ = table:close(table); }
+            defer { _ = table:close(table) }
             return utTc:tc(rounds, 4, fn_ref(table_cycle, table, size));
         end;
         "atomic" -> begin
             counter = atomic:new_u64(0)?;
-            defer { _ = atomic:close(counter); }
+            defer { _ = atomic:close(counter) }
             return utTc:tc(rounds, 4, fn_ref(atomic_cycle, counter, size));
         end;
         "glock" -> begin
             pool = glock:new(64)?;
-            defer { _ = glock:close(clone(pool)); }
+            defer { _ = glock:close(clone(pool)) }
             return utTc:tc(rounds, 4, fn_ref(lock_cycle, clone(pool), size));
         end;
         "glock_batch" -> begin
             pool = glock:new(64)?;
-            defer { _ = glock:close(clone(pool)); }
+            defer { _ = glock:close(clone(pool)) }
             return utTc:tc(rounds, 4, fn_ref(lock_batch, clone(pool), size));
         end;
         _ -> begin return Err("unknown benchmark case"); end

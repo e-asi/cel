@@ -7,7 +7,7 @@ main(): Result<String,String> ->
     documents=open_repository("document",document)?,
     numbers:ActorRef<Repository<u64>>=open_repository("count",7)?,
     number:Lookup<u64>=lookup(numbers,"count")?,
-    case number of Lookup::Found(item) -> assert(item.value==7),assert(item.revision==1); Lookup::Missing -> return Err("missing count"); end,
+    case number of Lookup::Found(item) -> assert(item.value==7),assert(item.revision==1); Lookup::Missing -> return Err("missing count") end,
     response:Lookup<Json>=lookup(documents,"document")?,
     close_repository(numbers), close_repository(documents),
-    case response of Lookup::Found(item) -> return Ok(json:stringify(item.value)); Lookup::Missing -> return Err("missing document"); end.
+    case response of Lookup::Found(item) -> return Ok(json:stringify(item.value)); Lookup::Missing -> return Err("missing document") end.

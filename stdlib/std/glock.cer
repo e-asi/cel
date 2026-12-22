@@ -25,7 +25,7 @@ fn new(stripes: u64) -> Result<LockPool, String> {
         case mutex:new() of
             Ok(handle) -> vec_push(slots, handle);
             Err(error) -> begin _ = close(LockPool { slots: slots }); return Err(error); end
-        end;
+        end
     }
     return Ok(LockPool { slots: slots });
 }
@@ -47,8 +47,8 @@ fn slot(pool: LockPool, bytes: Binary) -> Result<u64, String> {
     i: u64 = 0;
     n = len(bytes);
     while i < n {
-        hash = ((hash bxor bytes[i]) * 16777619) band 4294967295;
-        i += 1;
+        hash = ((hash bxor bytes[i]) * 16777619) band 4294967295,
+        i += 1
     }
     return Ok(pool.slots[hash % count]);
 }
@@ -97,7 +97,7 @@ fn holder(pool: LockPool, bytes: Binary) -> Result<Option<u64>, String> {
 /// 按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。
 fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String> {
     owners: Vec<Option<u64>> = vec_with_capacity(len(keys));
-    for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?); }
+    for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?) }
     return Ok(owners);
 }
 
@@ -107,22 +107,22 @@ fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
     if count == 0 -> begin return Err("empty lock pool"); end end
     handles: Vec<u64> = vec_with_capacity(len(keys));
     for bytes in keys {
-        hash: u64 = 2166136261;
-        i: u64 = 0;
-        n = len(bytes);
+        hash: u64 = 2166136261,
+        i: u64 = 0,
+        n = len(bytes),
         while i < n {
-            hash = ((hash bxor bytes[i]) * 16777619) band 4294967295;
-            i += 1;
-        }
-        handle = slots[hash % count];
-        j = len(handles);
-        dup = false;
+            hash = ((hash bxor bytes[i]) * 16777619) band 4294967295,
+            i += 1
+        },
+        handle = slots[hash % count],
+        j = len(handles),
+        dup = false,
         while j > 0 {
-            prev = handles[j - 1];
-            if prev == handle -> begin dup = true; break; end end
-            if prev < handle -> begin break; end end
-            j -= 1;
-        }
+            prev = handles[j - 1],
+            if prev == handle -> begin dup = true; break; end end,
+            if prev < handle -> begin break; end end,
+            j -= 1
+        },
         if not dup -> begin
             if j == len(handles) -> begin
                 vec_push(handles, handle);
@@ -138,11 +138,11 @@ fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
     left = count;
     failure: Option<String> = None;
     while left > 0 {
-        left -= 1;
+        left -= 1,
         case mutex:unlock(handles[left]) of
             Ok(_) -> _ = 0;
             Err(error) -> failure = Some(error)
-        end;
+        end
     }
     return case failure of None -> Ok(true); Some(error) -> Err(error) end;
 }
@@ -150,12 +150,12 @@ fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
 fn try_slots(handles: Vec<u64>) -> Result<Option<u64>, String> {
     i: u64 = 0;
     while i < len(handles) {
-        handle = handles[i];
+        handle = handles[i],
         case mutex:try_lock(handle) of
             Ok(true) -> i += 1;
             Ok(false) -> begin release_prefix(handles, i)?; return Ok(Some(handle)); end;
             Err(error) -> begin _ = release_prefix(handles, i); return Err(error); end
-        end;
+        end
     }
     return Ok(None);
 }
@@ -176,7 +176,7 @@ fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
                 mutex:unlock(handle)?;
                 if time:monotonic_ms() - start >= timeout_ms -> begin return Ok(false); end end
             end
-        end;
+        end
     }
     return Ok(false);
 }
@@ -211,13 +211,13 @@ fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>) -
 fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
     handle = slot(pool, bytes)?;
     if not mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout"); end end
-    defer { _ = mutex:unlock(handle); }
+    defer { _ = mutex:unlock(handle) }
     return action();
 }
 
 fn apply_many<T>(handles: Vec<u64>, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
     if not acquire(clone(handles), timeout_ms)? -> begin return Err("lock timeout"); end end
-    defer { _ = release_prefix(clone(handles), len(handles)); }
+    defer { _ = release_prefix(clone(handles), len(handles)) }
     return action();
 }
 
@@ -240,8 +240,8 @@ fn read_all(reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> {
                 Some(bytes) -> Some(bytes);
                 None -> item.fallback
             end
-        end;
-        vec_push(out, value);
+        end,
+        vec_push(out, value)
     }
     return Ok(out);
 }
@@ -265,13 +265,13 @@ fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
     table = clone(target).table;
     bytes = target.bytes;
     for item in reads {
-        this_table = clone(item.target).table;
-        this_bytes = item.target.bytes;
+        this_table = clone(item.target).table,
+        this_bytes = item.target.bytes,
         same_table = case {table, this_table} of
             {Some(a), Some(b)} -> a == b;
             {None, None} -> true;
             _ -> false
-        end;
+        end,
         if same_table andalso len(this_bytes) == len(bytes)
             andalso binary:starts_with(this_bytes, clone(bytes)) -> begin return true; end end
     }
@@ -288,16 +288,16 @@ fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>
                 if not write_allowed(clone(reads), write.target) -> begin return Err("transaction write requires a locked key"); end end
             }
             for write in writes {
-                target = clone(write.target);
-                table_id = clone(target).table;
-                bytes = target.bytes;
+                target = clone(write.target),
+                table_id = clone(target).table,
+                bytes = target.bytes,
                 case table_id of
                     None -> _ = 0;
                     Some(table) -> case write.value of
                         None -> _ = table:remove(table, bytes)?;
                         Some(value_bytes) -> _ = table:put(table, bytes, value_bytes)?
                     end
-                end;
+                end
             }
             return Ok(value);
         end

@@ -7,9 +7,9 @@ bench_json_parse(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     acc: u64 = 0,
     while i < iters {
-        doc = json:parse(clone(payload))?;
-        acc += string:len(json:stringify(doc));
-        i += 1;
+        doc = json:parse(clone(payload))?,
+        acc += string:len(json:stringify(doc)),
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(acc > 0),
@@ -22,12 +22,12 @@ bench_regex_run(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     hits: u64 = 0,
     while i < iters {
-        m = re:run(clone(text), clone(pat), 0)?;
+        m = re:run(clone(text), clone(pat), 0)?,
         case m of
             Some(_) -> begin hits += 1; end;
             None -> begin end
-        end
-        i += 1;
+        end,
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(hits == iters),
@@ -39,10 +39,10 @@ bench_zlib_roundtrip(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        z = zlib:compress(clone(chunk))?;
-        back = zlib:uncompress(z)?;
-        total += len(back);
-        i += 1;
+        z = zlib:compress(clone(chunk))?,
+        back = zlib:uncompress(z)?,
+        total += len(back),
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(total == iters * len(chunk)),
@@ -54,9 +54,9 @@ bench_crypto_sha256(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        d = crypto:sha256(clone(msg))?;
-        total += len(d);
-        i += 1;
+        d = crypto:sha256(clone(msg))?,
+        total += len(d),
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(total == iters * 32),
@@ -71,10 +71,10 @@ bench_crypto_aead(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        {ct, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(iv), clone(msg), clone(aad))?;
-        pt = crypto:aes_256_gcm_decrypt(clone(key), clone(iv), ct, clone(aad), tag)?;
-        total += len(pt);
-        i += 1;
+        {ct, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(iv), clone(msg), clone(aad))?,
+        pt = crypto:aes_256_gcm_decrypt(clone(key), clone(iv), ct, clone(aad), tag)?,
+        total += len(pt),
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(total == iters * len(msg)),
@@ -86,10 +86,10 @@ bench_base64_roundtrip(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        enc = base64:encode(clone(raw));
-        dec = base64:decode(enc)?;
-        total += len(dec);
-        i += 1;
+        enc = base64:encode(clone(raw)),
+        dec = base64:decode(enc)?,
+        total += len(dec),
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(total == iters * len(raw)),
@@ -101,10 +101,10 @@ bench_maps_ops(iters: u64): u64 ->
     i: u64 = 0,
     sum: u64 = 0,
     while i < iters {
-        k = i % 1024;
-        maps:put(m, k, i);
-        sum += maps:get(m, k) ?? 0;
-        i += 1;
+        k = i % 1024,
+        maps:put(m, k, i),
+        sum += maps:get(m, k) ?? 0,
+        i += 1
     },
     elapsed = time:monotonic_ns() - t0,
     assert(sum > 0),

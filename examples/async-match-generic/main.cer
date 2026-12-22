@@ -19,13 +19,13 @@ main(): i64 ->
     print(document.title),
     bytes = echo(<<1, 2>>),
     table = echo(#{1 => 2}),
-    if len(bytes) != 2 orelse len(table) != 1 -> return -2; end,
+    if len(bytes) != 2 orelse len(table) != 1 -> return -2 end,
     result: Result<Vec<i64>, String> = Ok(vec_from([2, 3])),
     case echo(result) of
         Ok(items) -> begin
             total = 0;
             for item in items {
-                total += echo(item);
+                total += echo(item)
             }
             twice(total)
         end;

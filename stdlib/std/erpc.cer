@@ -9,7 +9,7 @@ actor Endpoint {
     state { exports: Vec<{atom,atom,u64}> = vec:new(), atoms: Vec<atom> = vec:new(), ready: bool = false }
 
     Init(exports: Vec<{atom,atom,u64}>, atoms: Vec<atom>): bool ->
-        if state.ready -> return false; end,
+        if state.ready -> return false end,
         state.exports = exports, state.atoms = atoms,
         state.ready = register(self(Endpoint), Endpoint, "cel.erpc"),
         state.ready.
@@ -17,7 +17,7 @@ actor Endpoint {
     Invoke(mod_name: atom, fun_name: atom, args: Vec<Binary>): Result<Binary,String> ->
         allowed = false,
         for entry in clone(state.exports) {
-            {m,f,n} = entry;
+            {m,f,n} = entry,
             if m == mod_name andalso f == fun_name andalso n == len(args) -> allowed = true end
         },
         mod_text = binary:to_utf8(term:atom_to_binary(mod_name))?,
@@ -27,9 +27,9 @@ actor Endpoint {
             key = io_lib:format("~s:~s/~B",[clone(mod_text),fun_text,len(args)]),
             allowed = lists:member(std::env::args(),key)
         end,
-        if not allowed -> return Err("function is not exported by this RPC endpoint"); end,
+        if not allowed -> return Err("function is not exported by this RPC endpoint") end,
         values: Vec<Term> = vec:new(),
-        for arg in args { vec:push(values, term:binary_to_term_with_atoms(arg,clone(state.atoms))?); },
+        for arg in args { vec:push(values, term:binary_to_term_with_atoms(arg,clone(state.atoms))?) },
         if not code:is_loaded(clone(mod_text))? -> _ = code:ensure_loaded(mod_text)? end,
         result = code:apply(mod_name,fun_name,values)?,
         term:term_to_binary(result).
@@ -43,7 +43,7 @@ start(exports: Vec<{atom,atom,u64}>, allowed_atoms: Vec<atom>): Result<ActorRef<
 
 encode(args: Vec<Term>): Result<Vec<Binary>,String> ->
     values: Vec<Binary> = vec:new(),
-    for arg in args { vec:push(values,term:term_to_binary(arg)?); }, Ok(values).
+    for arg in args { vec:push(values,term:term_to_binary(arg)?) }, Ok(values).
 
 /// 在已连接节点调用允许的函数。返回传输错误、远端错误或超时，超时后取消本地等待。
 /// 返回的自定义 atom 需要使用原始字节入口 call_bytes/5 后显式解码。
@@ -57,13 +57,13 @@ multicall(nodes: Vec<String>, mod_name: atom, fun_name: atom, args: Vec<Term>, t
     refs: Vec<Result<Ref,String>> = vec:new(),
     start = time:monotonic_ms(),
     for name in nodes {
-        attempt = dispatch(name,mod_name,fun_name,clone(encoded));
-        vec:push(refs,attempt);
+        attempt = dispatch(name,mod_name,fun_name,clone(encoded)),
+        vec:push(refs,attempt)
     },
     replies: Vec<Result<Term,String>> = vec:new(),
     for pending in refs {
-        answer = collect(pending,start,timeout_ms);
-        vec:push(replies,answer);
+        answer = collect(pending,start,timeout_ms),
+        vec:push(replies,answer)
     },
     Ok(replies).
 
@@ -75,10 +75,10 @@ dispatch(node: String, m: atom, f: atom, args: Vec<Binary>): Result<Ref,String> 
     if node == distributed:self_node() ->
         case whereis(Endpoint,"cel.erpc") of
             Some(local) -> return try_request(local,Endpoint::Invoke(m,f,args));
-            None -> return Err("RPC endpoint is not registered");
+            None -> return Err("RPC endpoint is not registered")
         end
     end,
-    if not distributed:is_connected(clone(node)) -> return Err("RPC node is not connected"); end,
+    if not distributed:is_connected(clone(node)) -> return Err("RPC node is not connected") end,
     endpoint = remote(Endpoint,node,"cel.erpc")?,
     Ok(remote_request(endpoint, Endpoint::Invoke(m,f,args))).
 

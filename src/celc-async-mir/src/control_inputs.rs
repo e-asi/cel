@@ -236,7 +236,7 @@ mod tests {
     fn awaited_inputs_keep_type_ownership_and_expression_guards() {
         for source in [
             "async fn bad()->i64{1} async fn entry(){if await bad() -> begin  end end }",
-            "fn sync()->bool{true} async fn entry(){while await sync(){break;}}",
+            "fn sync()->bool{true} async fn entry(){while await sync(){break}}",
             "async fn bad()->bool{true} async fn entry(){for item in await bad(){}}",
             "async fn yes()->bool{true} async fn entry(){__cel_async_control_input0=true;if await yes() -> begin  end end }",
             "async fn take(value:String)->bool{true} async fn entry()->String{text=\"moved\";if await take(text) -> begin  end end return text;}",

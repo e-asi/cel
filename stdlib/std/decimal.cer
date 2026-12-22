@@ -14,19 +14,19 @@ parse(text: String): Result<Decimal, String> ->
     scale: u64 = 0,
     index: u64 = 0,
     while index < len(bytes) {
-        byte = bytes[index];
+        byte = bytes[index],
         if byte == 46 -> begin
-            if point -> return Err("decimal contains more than one point"); end
+            if point -> return Err("decimal contains more than one point") end
             point = true;
         end;
         _ -> begin
-            if index > 0 andalso (byte == 43 orelse byte == 45) -> return Err("misplaced decimal sign"); end
+            if index > 0 andalso (byte == 43 orelse byte == 45) -> return Err("misplaced decimal sign") end
             binary:push(digits, byte);
             if point -> scale = scale + 1 end
-        end end
-        index = index + 1;
+        end end,
+        index = index + 1
     },
-    if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096"); end,
+    if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096") end,
     integer = std::text::decode_utf8(digits)?,
     coefficient = bigint:parse(integer)?,
     Ok(Decimal { coefficient, scale }).
@@ -35,7 +35,7 @@ parse(text: String): Result<Decimal, String> ->
 format(value: Decimal): Result<String, String> ->
     scale = value.scale,
     integer = bigint:format(value.coefficient)?,
-    if scale == 0 -> return Ok(integer); end,
+    if scale == 0 -> return Ok(integer) end,
     digits = std::text::encode_utf8(integer),
     bytes = binary:new(),
     index: u64 = 0,
@@ -49,16 +49,16 @@ format(value: Decimal): Result<String, String> ->
         binary:push(bytes, 46),
         zeros = scale - count,
         while zeros > 0 {
-            binary:push(bytes, 48);
-            zeros = zeros - 1;
+            binary:push(bytes, 48),
+            zeros = zeros - 1
         }
      end,
     while index < len(digits) {
         if count > scale andalso len(digits) - index == scale ->
             binary:push(bytes, 46)
-        end
-        binary:push(bytes, digits[index]);
-        index = index + 1;
+        end,
+        binary:push(bytes, digits[index]),
+        index = index + 1
     },
     std::text::decode_utf8(bytes).
 
@@ -88,7 +88,7 @@ subtract(left: Decimal, right: Decimal): Decimal ->
 /// 精确乘法，结果刻度为两者刻度之和（超过 4096 返回 `Err`）。
 multiply(left: Decimal, right: Decimal): Result<Decimal, String> ->
     scale = left.scale + right.scale,
-    if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096"); end,
+    if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096") end,
     Ok(Decimal { coefficient: bigint:multiply(left.coefficient, right.coefficient), scale }).
 
 /// 比较两个 `Decimal`，返回 `-1`、`0` 或 `1`。
@@ -98,7 +98,7 @@ compare(left: Decimal, right: Decimal): i64 ->
 
 /// 按指定刻度做除法并执行银行家舍入（四舍六入五成双）。
 divide(left: Decimal, right: Decimal, scale: u64): Result<Decimal, String> ->
-    if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096"); end,
+    if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096") end,
     difference = right.scale + scale,
     left_scale = left.scale,
     a = left.coefficient,

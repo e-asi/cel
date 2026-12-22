@@ -5,13 +5,13 @@ main(): Result<String,String> ->
     store:ActorRef<BatchStore>=spawn(BatchStore),
     input:Vec<String>=vec_new(), vec_push(input,"{\"name\":\"你好\"}"), vec_push(input,"7"),
     added:Ref=request(store,BatchStore::Add(input)),
-    case receive(added,BatchStore::Add,1000)? of Some(result) -> result?; None -> return Err("batch timeout"); end,
+    case receive(added,BatchStore::Add,1000)? of Some(result) -> result?; None -> return Err("batch timeout") end,
     broken:Vec<String>=vec_new(), vec_push(broken,"99"), vec_push(broken,"{"),
     rejected:Ref=request(store,BatchStore::Add(broken)),
-    case receive(rejected,BatchStore::Add,1000)? of Some(result) -> begin case result of Ok(value) -> assert(false); Err(error) -> print("rejected|") end end; None -> return Err("batch timeout"); end,
+    case receive(rejected,BatchStore::Add,1000)? of Some(result) -> begin case result of Ok(value) -> assert(false); Err(error) -> print("rejected|") end end; None -> return Err("batch timeout") end,
     snapshot:Ref=request(store,BatchStore::Snapshot()),
-    case receive(snapshot,BatchStore::Snapshot,1000)? of Some(value) -> print(json:stringify(value)); None -> return Err("snapshot timeout"); end,
+    case receive(snapshot,BatchStore::Snapshot,1000)? of Some(value) -> print(json:stringify(value)); None -> return Err("snapshot timeout") end,
     exported:Ref=request(store,BatchStore::Export()),
     result=receive(exported,BatchStore::Export,1000),
     stop(store,BatchStore),
-    case result? of Some(bytes) -> return binary:to_utf8(bytes); None -> return Err("export timeout"); end.
+    case result? of Some(bytes) -> return binary:to_utf8(bytes); None -> return Err("export timeout") end.

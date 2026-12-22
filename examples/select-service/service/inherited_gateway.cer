@@ -14,11 +14,11 @@ actor InheritedGateway<C:ServiceCodec>{
             case accepted of Accepted::Record(record) -> 
                 response=Encode::encode(clone(record.value)),
                 state.last=Some(record.value),
-                return Ok(response);
+                return Ok(response)
             end
-        end; None -> return Err("codec not configured"); end.
+        end; None -> return Err("codec not configured") end.
     Snapshot(): Option<Record> -> clone(state.last).
     Count(): Result<u64,String> ->
-        case clone(state.last) of Some(value) -> return Ok(value.count); None -> return Err("no record"); end.
+        case clone(state.last) of Some(value) -> return Ok(value.count); None -> return Err("no record") end.
     Clear(): bool -> state.last=None, true.
 }

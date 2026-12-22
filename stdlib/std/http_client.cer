@@ -13,10 +13,10 @@ perform(method: String, url: String, headers: Json, data: Binary): Result<http1:
     start = time:monotonic_ms(),
     parts = uri_string:parse(uri_string:normalize(url)?),
     scheme = maps:get(parts, "scheme") ?? "",
-    if scheme != "http" andalso scheme != "https" -> return Err("expected http or https"); end,
-    if maps:has(parts, "userinfo") -> return Err("URL userinfo is unsupported"); end,
+    if scheme != "http" andalso scheme != "https" -> return Err("expected http or https") end,
+    if maps:has(parts, "userinfo") -> return Err("URL userinfo is unsupported") end,
     host = maps:get(parts, "host") ?? "",
-    if string:is_empty(clone(host)) -> return Err("URL needs a host"); end,
+    if string:is_empty(clone(host)) -> return Err("URL needs a host") end,
     default_port: u64 = if scheme == "https" -> 443; _ -> 80 end,
     port = case maps:get(parts, "port") of
         None -> default_port;
@@ -26,20 +26,20 @@ perform(method: String, url: String, headers: Json, data: Binary): Result<http1:
     dns_name = if string:starts_with(clone(host), "[") -> string:slice(clone(host), 1, string:len(clone(host))-1); _ -> clone(host) end,
     addresses = dns:resolve_timeout(clone(dns_name), port, left(start)?)?,
     socket = connect(addresses, dns_name, scheme == "https", start)?,
-    defer { _ = tcp:close(socket); },
+    defer { _ = tcp:close(socket) },
     raw_path = maps:get(parts, "path") ?? "/",
     path = if raw_path == "" -> "/"; _ -> raw_path end,
     target = case maps:get(parts, "query") of Some(query) -> string:concat(path, string:concat("?", query)); None -> path end,
     _ = http1:send_request(socket, clone(method), target, host_header, headers, data, left(start)?)?,
     while true {
-        packet = http1:recv_response(socket, clone(method), 524288, left(start)?)?;
+        packet = http1:recv_response(socket, clone(method), 524288, left(start)?)?,
         case packet of
             Some(msg) -> {
                 status = json:as_u64(json:get(clone(msg.head), "status") ?? json:null()) ?? 0;
-                if status == 101 orelse status >= 200 -> return Ok(msg); end
+                if status == 101 orelse status >= 200 -> return Ok(msg) end
             };
-            None -> return Err("EOF before final response");
-        end;
+            None -> return Err("EOF before final response")
+        end
     },
     Err("EOF before final response").
 
@@ -50,13 +50,13 @@ left(start: u64): Result<u64, String> ->
 connect(addresses: Vec<String>, host: String, secure: bool, start: u64): Result<u64, String> ->
     reason = "no resolved addresses",
     for address in addresses {
-        timeout = left(start)?;
-        attempt = if secure -> tls:connect_timeout(address, clone(host), timeout); _ -> tcp:connect_timeout(address, timeout) end;
-        case attempt of Ok(socket) -> return Ok(socket); Err(e) -> reason = e end;
+        timeout = left(start)?,
+        attempt = if secure -> tls:connect_timeout(address, clone(host), timeout); _ -> tcp:connect_timeout(address, timeout) end,
+        case attempt of Ok(socket) -> return Ok(socket); Err(e) -> reason = e end
     },
     Err(reason).
 
 parse_port(raw: String): Result<u64, String> ->
     parsed = binary:binary_to_integer(binary:from_utf8(raw))?,
-    if parsed <= 0 orelse parsed > 65535 -> return Err("invalid URL port"); end,
+    if parsed <= 0 orelse parsed > 65535 -> return Err("invalid URL port") end,
     Ok(json:as_u64(json:int(parsed)) ?? 0).

@@ -14,7 +14,7 @@ actor MemWorker {
         buf: Vec<u64> = vec_new(),
         i: u64 = 0,
         while i < 200000 {
-            vec_push(buf, i);
+            vec_push(buf, i),
             i += 1
         },
         len(buf).

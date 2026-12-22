@@ -5,8 +5,8 @@
       "en": "Open a TLS listener using a PEM certificate chain and private key. Accept connections with tcp:accept."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen(\"127.0.0.1:0\", cert, key)?,\n    defer { _ = tcp:close(listener); },\n    tcp:sockname(listener).\n",
-      "previousDefault": "1iefvom",
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen(\"127.0.0.1:0\", cert, key)?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname(listener).\n",
+      "previousDefault": "bnlctl",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -20,8 +20,8 @@
       "en": "Open a TLS listener using a PEM certificate chain and private key. Accept connections with tcp:accept. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener); },\n    tcp:sockname(listener).\n",
-      "previousDefault": "19sbxw8",
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname(listener).\n",
+      "previousDefault": "1icg22j",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -35,8 +35,8 @@
       "en": "Establish TLS using the built-in public trust roots and verify the certificate against server_name."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket); },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    case tls:connect(address, \"localhost\") of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err(\"unexpected trusted certificate\"); } end.\n",
-      "previousDefault": "g0af6d",
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    case tls:connect(address, \"localhost\") of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err(\"unexpected trusted certificate\"); } end.\n",
+      "previousDefault": "6zhwk0",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。 本例演示公共信任根拒绝这张私有测试证书，返回校验原因。",
@@ -50,8 +50,8 @@
       "en": "Establish TLS using the built-in public trust roots and verify the certificate against server_name. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket); },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    case tls:connect_timeout(address, \"localhost\", 2000) of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err(\"unexpected trusted certificate\"); } end.\n",
-      "previousDefault": "1cghqrv",
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    case tls:connect_timeout(address, \"localhost\", 2000) of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err(\"unexpected trusted certificate\"); } end.\n",
+      "previousDefault": "1vuiemi",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。 本例演示公共信任根拒绝这张私有测试证书，返回校验原因。",
@@ -65,8 +65,8 @@
       "en": "Verify the server against the supplied PEM CA and server name when opening a TLS connection."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket); },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_with_ca(address, \"localhost\", ca)?,\n    defer { _ = tcp:close(socket); },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
-      "previousDefault": "ckph5n",
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_with_ca(address, \"localhost\", ca)?,\n    defer { _ = tcp:close(socket) },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
+      "previousDefault": "1tau63x",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -80,8 +80,8 @@
       "en": "Verify the server against the supplied PEM CA and server name when opening a TLS connection. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket); },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_with_ca_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = tcp:close(socket); },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
-      "previousDefault": "pj3py9",
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_with_ca_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = tcp:close(socket) },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
+      "previousDefault": "1oi65s7",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",

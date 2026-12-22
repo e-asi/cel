@@ -5,8 +5,8 @@
       "en": "Create an actor-owned table that grows on demand within available memory."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new()?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:size(t).\n",
-      "previousDefault": "x3xhpp",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new()?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:size(t).\n",
+      "previousDefault": "lxtnoy",
       "execution": "online"
     }
   },
@@ -16,8 +16,8 @@
       "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:size(t).\n",
-      "previousDefault": "avyrlb",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:size(t).\n",
+      "previousDefault": "sm581g",
       "execution": "online"
     }
   },
@@ -38,8 +38,8 @@
       "en": "Return the current number of entries."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:size(t).\n",
-      "previousDefault": "1c8e1dm",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:size(t).\n",
+      "previousDefault": "1r3g5u9",
       "execution": "online"
     }
   },
@@ -49,8 +49,8 @@
       "en": "Return the number of logical bytes occupied by the stored keys and values."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:used_bytes(t).\n",
-      "previousDefault": "4t3kke",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:used_bytes(t).\n",
+      "previousDefault": "jx9m5t",
       "execution": "online"
     }
   },
@@ -60,8 +60,8 @@
       "en": "Remove all entries and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:clear(t).\n",
-      "previousDefault": "1hmbezy",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:clear(t).\n",
+      "previousDefault": "13jzijb",
       "execution": "online"
     }
   },
@@ -71,8 +71,8 @@
       "en": "Set access to public, protected or private. Only the owner can change the mode."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:set_access(t, \"private\").\n",
-      "previousDefault": "17nj93j",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:set_access(t, \"private\").\n",
+      "previousDefault": "7jata0",
       "execution": "online"
     }
   },
@@ -82,8 +82,8 @@
       "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:register_name(t, \"scoreboard\").\n",
-      "previousDefault": "1x1z5na",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "l78yad",
       "execution": "online"
     }
   },
@@ -93,8 +93,8 @@
       "en": "Look up a registered table of this kind in the current runtime domain."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:register_name(t, \"scoreboard\")?,\n    ordered_set_table:lookup_name(\"scoreboard\").\n",
-      "previousDefault": "1l1gvtk",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:register_name(t, \"scoreboard\")?,\n    ordered_set_table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "wyjm73",
       "execution": "online"
     }
   },
@@ -104,8 +104,8 @@
       "en": "Read an independent snapshot of the value bytes. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:get(t, <<\"score\">>).\n",
-      "previousDefault": "1hzt20g",
+      "source": "main(): Result<Option<Binary>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:get(t, <<\"score\">>).\n",
+      "previousDefault": "13hwv2x",
       "execution": "online"
     }
   },
@@ -115,8 +115,8 @@
       "en": "Read the entry version and its value bytes together in one snapshot."
     },
     "example": {
-      "source": "main(): Result<Option<{u64, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:get_versioned(t, <<\"score\">>).\n",
-      "previousDefault": "1ioogd3",
+      "source": "main(): Result<Option<{u64, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:get_versioned(t, <<\"score\">>).\n",
+      "previousDefault": "i4xzcs",
       "execution": "online"
     }
   },
@@ -126,8 +126,8 @@
       "en": "Insert a new key or replace its value. A successful write returns true."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "1ignuq",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "1uhdjuj",
       "execution": "online"
     }
   },
@@ -137,8 +137,8 @@
       "en": "Insert only when the key is missing. An existing key returns false."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:put_if_absent(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "1p0j4ec",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:put_if_absent(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "10ohxop",
       "execution": "online"
     }
   },
@@ -148,8 +148,8 @@
       "en": "Replace the value only if its version matches. A missing key or a changed version returns false."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = ordered_set_table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    ordered_set_table:compare_exchange(t, <<\"score\">>, version, <<\"gold\">>).\n",
-      "previousDefault": "10d65p7",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = ordered_set_table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    ordered_set_table:compare_exchange(t, <<\"score\">>, version, <<\"gold\">>).\n",
+      "previousDefault": "lyl12",
       "execution": "online"
     }
   },
@@ -159,8 +159,8 @@
       "en": "Remove the key and return whether an entry was removed."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:remove(t, <<\"score\">>).\n",
-      "previousDefault": "pf5zva",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:remove(t, <<\"score\">>).\n",
+      "previousDefault": "vf7jil",
       "execution": "online"
     }
   },
@@ -170,8 +170,8 @@
       "en": "Remove the entry only if it still has the supplied version."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = ordered_set_table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    ordered_set_table:remove_if_version(t, <<\"score\">>, version).\n",
-      "previousDefault": "1l7wcib",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = ordered_set_table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    ordered_set_table:remove_if_version(t, <<\"score\">>, version).\n",
+      "previousDefault": "nala70",
       "execution": "online"
     }
   },
@@ -181,8 +181,8 @@
       "en": "Create an i64 counter if the key is missing. An existing entry keeps its value."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:init_counter(t, <<\"score\">>, 0).\n",
-      "previousDefault": "wwukqe",
+      "source": "main(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:init_counter(t, <<\"score\">>, 0).\n",
+      "previousDefault": "15ejog7",
       "execution": "online"
     }
   },
@@ -192,8 +192,8 @@
       "en": "Read the signed counter. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<i64>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:init_counter(t, <<\"score\">>, 3)?,\n    ordered_set_table:get_counter(t, <<\"score\">>).\n",
-      "previousDefault": "gou4wm",
+      "source": "main(): Result<Option<i64>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:init_counter(t, <<\"score\">>, 3)?,\n    ordered_set_table:get_counter(t, <<\"score\">>).\n",
+      "previousDefault": "16h12cf",
       "execution": "online"
     }
   },
@@ -203,8 +203,8 @@
       "en": "Atomically add delta to an existing eight-byte big-endian i64 and return the new value. A missing key, wrong width or overflow returns Err."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:init_counter(t, <<\"score\">>, 3)?,\n    ordered_set_table:update_counter(t, <<\"score\">>, 1).\n",
-      "previousDefault": "1a7hl6t",
+      "source": "main(): Result<i64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:init_counter(t, <<\"score\">>, 3)?,\n    ordered_set_table:update_counter(t, <<\"score\">>, 1).\n",
+      "previousDefault": "lfomey",
       "execution": "online"
     }
   },
@@ -214,8 +214,8 @@
       "en": "Return the key and value pair with the lexicographically smallest key."
     },
     "example": {
-      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:first(t).\n",
-      "previousDefault": "cv2waf",
+      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:first(t).\n",
+      "previousDefault": "12mxqr2",
       "execution": "online"
     }
   },
@@ -225,8 +225,8 @@
       "en": "Return the key and value pair with the lexicographically largest key."
     },
     "example": {
-      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:last(t).\n",
-      "previousDefault": "1k9n47l",
+      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:last(t).\n",
+      "previousDefault": "357x6e",
       "execution": "online"
     }
   },
@@ -236,8 +236,8 @@
       "en": "Return the pair with the smallest key strictly greater than the supplied key."
     },
     "example": {
-      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:next(t, <<\"score\">>).\n",
-      "previousDefault": "fyosja",
+      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:next(t, <<\"score\">>).\n",
+      "previousDefault": "sfnahr",
       "execution": "online"
     }
   },
@@ -247,8 +247,8 @@
       "en": "Return the pair with the largest key strictly less than the supplied key."
     },
     "example": {
-      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:prev(t, <<\"score\">>).\n",
-      "previousDefault": "7mdj5u",
+      "source": "main(): Result<Option<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:prev(t, <<\"score\">>).\n",
+      "previousDefault": "99ckn",
       "execution": "online"
     }
   },
@@ -258,8 +258,8 @@
       "en": "Read pairs in the inclusive key range, up to the requested limit. A response is bounded to 256 entries and 512 KiB."
     },
     "example": {
-      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:range(t, <<0>>, <<255>>, 8).\n",
-      "previousDefault": "7vris5",
+      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:range(t, <<0>>, <<255>>, 8).\n",
+      "previousDefault": "vda3tc",
       "execution": "online"
     }
   },
@@ -269,8 +269,8 @@
       "en": "Read up to limit pairs whose keys start with the prefix. A response is bounded to 256 entries and 512 KiB."
     },
     "example": {
-      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:prefix(t, <<\"s\">>, 8).\n",
-      "previousDefault": "1nvbirj",
+      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:prefix(t, <<\"s\">>, 8).\n",
+      "previousDefault": "1ccw8ia",
       "execution": "online"
     }
   },
@@ -280,8 +280,8 @@
       "en": "Delete every entry in the inclusive key range and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:remove_range(t, <<0>>, <<255>>).\n",
-      "previousDefault": "13m5xwz",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    _ = ordered_set_table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    ordered_set_table:remove_range(t, <<0>>, <<255>>).\n",
+      "previousDefault": "ljc36o",
       "execution": "online"
     }
   },
@@ -302,8 +302,8 @@
       "en": "Return the domain-local ID of the actor that currently owns the table."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    ordered_set_table:owner_id(t).\n",
-      "previousDefault": "x87gy3",
+      "source": "main(): Result<u64, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    ordered_set_table:owner_id(t).\n",
+      "previousDefault": "19tc3lo",
       "execution": "online"
     }
   },
@@ -313,8 +313,8 @@
       "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ordered_set_table:self_id().\n    Close(t: u64): Result<bool, String> -> ordered_set_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    ordered_set_table:set_heir(t, peer_id).\n",
-      "previousDefault": "ee23gm",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ordered_set_table:self_id().\n    Close(t: u64): Result<bool, String> -> ordered_set_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    defer { _ = ordered_set_table:close(t) },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    ordered_set_table:set_heir(t, peer_id).\n",
+      "previousDefault": "1qbhwxg",
       "execution": "online"
     }
   },
@@ -324,8 +324,8 @@
       "en": "Transfer ownership immediately to another live actor in this runtime domain."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ordered_set_table:self_id().\n    Close(t: u64): Result<bool, String> -> ordered_set_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = ordered_set_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
-      "previousDefault": "r1timt",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> ordered_set_table:self_id().\n    Close(t: u64): Result<bool, String> -> ordered_set_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = ordered_set_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = ordered_set_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "qzgujc",
       "execution": "online"
     }
   }

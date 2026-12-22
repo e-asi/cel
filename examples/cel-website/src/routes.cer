@@ -210,12 +210,12 @@ serve_connection(socket: u64, cache: u64, runner_url: String): Result<u64, Strin
     count: u64 = 0,
     keep: bool = true,
     while keep andalso count < 100 {
-        timeout_ms: u64 = if count == 0 -> 5000; _ -> 15000 end;
+        timeout_ms: u64 = if count == 0 -> 5000; _ -> 15000 end,
         keep = case serve_one(socket, cache, clone(runner_url), timeout_ms, count + 1 < 100) of
             Ok(next) -> next;
             Err(_) -> false
-        end;
-        count += 1;
+        end,
+        count += 1
     },
     Ok(count).
 
@@ -244,7 +244,7 @@ extract_modern_headers(parts: Vec<Binary>): {String, String, String} ->
         name = case binary:to_utf8(clone(parts[i])) of
             Ok(s) -> string:lower_ascii(s);
             Err(_) -> ""
-        end;
+        end,
         if name == "accept-encoding" ->
             accept_encoding = case binary:to_utf8(clone(parts[i + 1])) of
                 Ok(v) -> string:lower_ascii(v);
@@ -261,8 +261,8 @@ extract_modern_headers(parts: Vec<Binary>): {String, String, String} ->
                 Err(_) -> ""
             end;
            _ -> _ = false
-        end;
-        i += 2;
+        end,
+        i += 2
     },
     {accept_encoding, content_type, if_none_match}.
 

@@ -125,8 +125,27 @@ export function runtimeExample(mod, key, signature) {
   if (mod === 'supervisor') {
     if (name === 'which_children' || name === 'count_children') return simple('sys:self_id()?');
     if (name === 'window_ms') return simple('supervisor:default_flags()');
+    if (name === 'configure') return program('bool', ['sup = spawn(Sup)', 'configured = call(sup, Sup::Run())', 'stop(sup, Sup)', 'configured'], {
+      prelude: 'actor Sup {\n    Run(): bool ->\n        supervisor:configure(Sup, supervisor:default_flags()),\n        supervisor:info(Sup).configured.\n}'
+    });
+    if (name === 'start_child') return program('u64', ['sup = spawn(Sup)', 'answer = call(sup, Sup::Run())', 'stop(sup, Sup)', 'answer'], {
+      prelude: 'actor Worker { Ping(): u64 -> 7. }\n\nactor Sup {\n    Run(): u64 ->\n        supervisor:configure(Sup, supervisor:default_flags()),\n        slot = supervisor:start_child(Worker, supervisor:permanent_child("w0")),\n        answer = call(child(slot, Worker), Worker::Ping()),\n        _ = supervisor:stop(Sup),\n        answer.\n}'
+    });
+    if (name === 'start') return program('u64', ['sup = spawn(Sup)', 'count = call(sup, Sup::Run())', 'stop(sup, Sup)', 'count'], {
+      prelude: 'actor Worker { Ping(): u64 -> 1. }\n\nactor Sup {\n    Run(): u64 ->\n        slots = supervisor:start(Sup, supervisor:default_flags(), Worker, [supervisor:permanent_child("w0"), supervisor:permanent_child("w1")]),\n        count = len(slots),\n        _ = supervisor:stop(Sup),\n        count.\n}'
+    });
+    if (name === 'stop') return program('u64', ['sup = spawn(Sup)', 'stopped = call(sup, Sup::Run())', 'stop(sup, Sup)', 'stopped'], {
+      prelude: 'actor Worker { Ping(): u64 -> 1. }\n\nactor Sup {\n    Run(): u64 ->\n        _ = supervisor:start(Sup, supervisor:default_flags(), Worker, [supervisor:permanent_child("w0")]),\n        supervisor:stop(Sup).\n}'
+    });
+    if (name === 'info') return program('u64', ['sup = spawn(Sup)', 'running = call(sup, Sup::Run())', 'stop(sup, Sup)', 'running'], {
+      prelude: 'actor Worker { Ping(): u64 -> 1. }\n\nactor Sup {\n    Run(): u64 ->\n        _ = supervisor:start(Sup, supervisor:default_flags(), Worker, [supervisor:permanent_child("w0")]),\n        snapshot = supervisor:info(Sup),\n        _ = supervisor:stop(Sup),\n        snapshot.running.\n}'
+    });
+    if (name === 'worker_pool') return simple('"w-", 2, supervisor::Restart::Permanent, 3, 5000, 1000', 'Vec<supervisor::ChildSpec>');
     const args = { strategy_name:'supervisor::Strategy::OneForOne',restart_name:'supervisor::Restart::Transient',
-      flags:'supervisor::Strategy::OneForOne, 3, 5', default_flags:'', child_spec:'"worker", supervisor::Restart::Permanent' };
+      flags:'supervisor::Strategy::OneForOne, 3, 5', default_flags:'', brutal_kill:'',
+      child_spec:'"worker", supervisor::Restart::Permanent',
+      with_shutdown:'supervisor:permanent_child("worker"), 1000',
+      with_intensity:'supervisor:transient_child("worker"), 2, 5000' };
     return simple(args[name] ?? '"worker"', ['ChildSpec','SupFlags'].includes(declared) ? 'supervisor::'+declared : declared);
   }
   if (mod === 'gen_server') {
@@ -155,9 +174,9 @@ export function runtimeExample(mod, key, signature) {
     return program('Result<Term,String>',[...setup, 'reply = erpc:call(' + args + ')?','stop(server, erpc::Endpoint)','Ok(reply)'],{note:localNode});
   }
   if (mod === 'node_message') {
-    const setup = ['listener = tcp:listen("127.0.0.1:0")?', 'defer { _ = tcp:close(listener); }',
-      'sender = tcp:connect(tcp:sockname(listener)?)?', 'defer { _ = tcp:close(sender); }',
-      'receiver = tcp:accept(listener)?', 'defer { _ = tcp:close(receiver); }'];
+    const setup = ['listener = tcp:listen("127.0.0.1:0")?', 'defer { _ = tcp:close(listener) }',
+      'sender = tcp:connect(tcp:sockname(listener)?)?', 'defer { _ = tcp:close(sender) }',
+      'receiver = tcp:accept(listener)?', 'defer { _ = tcp:close(receiver) }'];
     const sending = name.startsWith('send');
     const batch = name.includes('batch'), term = name.includes('term'), bounded = name.endsWith('timeout');
     const send = batch ? 'send_batch' : term ? 'send_term' : 'send_binary';

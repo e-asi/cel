@@ -48,9 +48,9 @@ fn main() -> Result<u64, String> {
     total: u64 = 0;
     i: u64 = 0;
     while i < 40 {
-        c = build(32)?;
-        total += sum(c)?;
-        i += 1;
+        c = build(32)?,
+        total += sum(c)?,
+        i += 1
     }
     return Ok(total);
 }
@@ -195,8 +195,8 @@ fn build(n: u64) -> Result<Heap<Chain>, String> {
     acc: Heap<Chain> = heap_new(Chain::End)?;
     i: u64 = 1;
     while i <= n {
-        acc = heap_new(Chain::Link(ChainNode { value: i, next: acc }))?;
-        i = i + 1;
+        acc = heap_new(Chain::Link(ChainNode { value: i, next: acc }))?,
+        i = i + 1
     }
     return Ok(acc);
 }

@@ -5,12 +5,12 @@ use celc_mir::sum_layout::Value;
 fn runtime()->Runtime{Runtime{service:Some(ServiceConfig::default()),..Default::default()}}
 fn options()->Options{Options{deadline:Some(Instant::now()+Duration::from_secs(8)),..Default::default()}}
 const REPEATED:&str=r#"
-actor Work{on Count(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}}
+actor Work{on Count(n:u64)->u64{i:u64=0;while i<n{i+=1}return i;}}
 fn main()->u64{
  worker=spawn(Work);i:u64=0;
- while i<40{pending=request(worker,Work::Count(100));
-  case receive(pending,Work::Count,1000) of Ok(value) -> begin case value of Some(n) -> begin assert(n==100); end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end
-  i+=1;
+ while i<40{pending=request(worker,Work::Count(100)),
+  case receive(pending,Work::Count,1000) of Ok(value) -> begin case value of Some(n) -> begin assert(n==100); end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end,
+  i+=1
  }
  stop(worker,Work);return i;
 }"#;
@@ -33,8 +33,8 @@ fn frozen_service_shared_last_use_survives_request_reply_handoff(){
  assert_eq!(result.outcome.reply,Some(Value::Ok(Box::new(Value::Text("kept".into())))));
 }
 const ISOLATION:&str=r#"actor Work{
- on Burn()->u64{n:u64=0;while true{n+=1;}return n;}
- on Yielding()->u64{i:u64=0;while i<1000{std::time::sleep_ms(5);j:u64=0;while j<25{j+=1;}i+=1;}return i;}
+ on Burn()->u64{n:u64=0;while true{n+=1}return n;}
+ on Yielding()->u64{i:u64=0;while i<1000{std::time::sleep_ms(5),j:u64=0,while j<25{j+=1},i+=1}return i;}
  on Ping()->u64{return 7;}}
  fn main()->bool{work=spawn(Work);
  burn=request(work,Work::Burn());case receive(burn,Work::Burn,2000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end
@@ -49,7 +49,7 @@ fn frozen_service_cpu_exhaustion_and_yielding_request_do_not_poison_next_request
 }
 #[test]
 fn frozen_service_control_cpu_loop_is_still_bounded_and_selectors_checked(){
- let result=evaluate_with_runtime("fn main()->u64{n:u64=0;while true{n+=1;}return n;}",Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_millis(50)),..Default::default()},runtime()).unwrap();
+ let result=evaluate_with_runtime("fn main()->u64{n:u64=0;while true{n+=1}return n;}",Mode::Program,Options{deadline:Some(Instant::now()+Duration::from_millis(50)),..Default::default()},runtime()).unwrap();
  assert!(result.outcome.error.is_some());
  let mut config=runtime();config.check_only=true;config.service.as_mut().unwrap().control_handlers.push("Typo::Run".into());
  let error=evaluate_with_runtime(REPEATED,Mode::Program,options(),config).err().unwrap();
@@ -103,10 +103,10 @@ fn frozen_service_queue_time_counts_against_request_deadline(){
 #[test]
 fn frozen_service_failed_request_releases_shared_roots_and_successful_reply_retains_them(){
  let source=r#"actor Work{
- on Fail()->Result<bool,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"tmp">>,<<"temporary">>) ?);n:u64=0;while true{n+=1;}return Ok(false);}
+ on Fail()->Result<bool,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"tmp">>,<<"temporary">>) ?);n:u64=0;while true{n+=1}return Ok(false);}
  on Make()->Result<u64,String>{t=std::table::new(4,512)?;assert(std::table::put(t,<<"k">>,<<"retained">>) ?);return Ok(t);}}
  fn main()->Result<bool,String>{work=spawn(Work);i:u64=0;
- while i<5{failed=request(work,Work::Fail());case receive(failed,Work::Fail,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end i+=1;}
+ while i<5{failed=request(work,Work::Fail()),case receive(failed,Work::Fail,1000) of Ok(value) -> begin assert(false); end; Err(error) -> begin assert(str_contains(error,"DeadlineExceeded")); end end, i+=1}
  pending=request(work,Work::Make());
  case receive(pending,Work::Make,1000)? of Some(reply) -> begin t:u64=reply?;std::time::sleep_ms(30);case std::table::get(t,<<"k">>) ? of Some(v) -> begin assert(len(v)==8); end; None -> begin assert(false); end end end; None -> begin assert(false); end end
  stop(work,Work);return Ok(true);}"#;

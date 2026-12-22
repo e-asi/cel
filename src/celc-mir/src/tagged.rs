@@ -1833,12 +1833,12 @@ mod tests{
     outer:i64=0;
     total:i64=0;
     while outer<3{
-     inner:i64=0;
+     inner:i64=0,
      while inner<2{
-      total+=outer+inner;
-      inner+=1;
-     }
-     outer+=1;
+      total+=outer+inner,
+      inner+=1
+     },
+     outer+=1
     }
     return total;
    }
@@ -1956,8 +1956,8 @@ mod tests{
      case state of
       Some(v) -> begin state=None(); end;
       None -> begin state=Some(3); end
-     end
-     i+=1;
+     end,
+     i+=1
     }
     case state of
      Some(n) -> begin return Some(n); end;
@@ -1975,8 +1975,8 @@ mod tests{
     n:i64=2;
     latest:Option<i64>=None();
     while n<10{
-     n+=1;
-     latest=Some(n);
+     n+=1,
+     latest=Some(n),
      if n>=5 -> begin break; end end
     }
     return latest;
@@ -1999,10 +1999,10 @@ mod tests{
     i:i64=0;
     sum:i64=0;
     while i<8{
-     i+=1;
-     if i==2 -> begin continue; end end
-     if i==5 -> begin continue; end end
-     sum+=i;
+     i+=1,
+     if i==2 -> begin continue; end end,
+     if i==5 -> begin continue; end end,
+     sum+=i
     }
     return sum;
    }
@@ -2019,14 +2019,14 @@ mod tests{
     outer:i64=0;
     sum:i64=0;
     while outer<3{
-     inner:i64=0;
+     inner:i64=0,
      while inner<5{
-      inner+=1;
-      if inner==2 -> begin continue; end end
-      if inner==4 -> begin break; end end
-      sum+=inner;
-     }
-     outer+=1;
+      inner+=1,
+      if inner==2 -> begin continue; end end,
+      if inner==4 -> begin break; end end,
+      sum+=inner
+     },
+     outer+=1
     }
     return sum;
    }
@@ -2049,8 +2049,8 @@ mod tests{
     i:i64=0;
     value:Option<i64>=None();
     while i<3{
-     i+=1;
-     value=Some(i);
+     i+=1,
+     value=Some(i)
     }
     return value;
    }
@@ -2072,7 +2072,7 @@ mod tests{
    fn main()->Result<i64,bool>{
     i:i64=0;
     while i<3{
-     return Ok(i);
+     return Ok(i)
     }
     return Ok(i);
    }
@@ -2089,7 +2089,7 @@ mod tests{
    fn main()->Result<i64,bool>{
     n:i64=0;
     while (n<6) andalso check(n)?{
-     n+=1;
+     n+=1
     }
     return Ok(n);
    }
@@ -2111,12 +2111,12 @@ mod tests{
   let good=parse(r#"
    fn main()->i64{
     x:i64=7;
-    while false{x+=1;}
+    while false{x+=1}
     return x;
    }
   "#).unwrap();
   assert!(lower(&good).is_ok());
-  let bad=parse("fn main()->i64{while 1{return 4;}return 5;}").unwrap();
+  let bad=parse("fn main()->i64{while 1{return 4}return 5;}").unwrap();
   assert!(lower(&bad).is_err());
  }
  #[test]

@@ -16,11 +16,11 @@ actor Counter {
 
     Advance(limit:u64): Option<Result<u64,bool>> ->
         while state.step<limit {
-            state.step+=1;
+            state.step+=1,
             if state.step==3  -> begin
                 continue;
-             end end
-            state.latest=Some(Ok(state.step*2));
+             end end,
+            state.latest=Some(Ok(state.step*2)),
             if state.step==9  -> begin
                 break;
              end end

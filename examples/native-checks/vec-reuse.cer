@@ -9,14 +9,14 @@ private_batches(n: u64): u64 ->
     i: u64 = 0,
     sum: u64 = 0,
     while i < n {
-        vec_push(batch, i);
+        vec_push(batch, i),
         if len(batch) == 4 -> begin
-            for value in batch { sum += value; }
+            for value in batch { sum += value }
             batch = vec_new();
-        end end
-        i += 1;
+        end end,
+        i += 1
     },
-    for value in batch { sum += value; },
+    for value in batch { sum += value },
     sum.
 
 new_capacity(): u64 ->
@@ -34,31 +34,31 @@ main(): i64 ->
     original = clone(left),
     round: u64 = 0,
     while round < 5 {
-        temp = left;
-        left = right;
-        right = temp;
-        if round % 2 == 0 -> vec_push(left, "z") end
-        round += 1;
+        temp = left,
+        left = right,
+        right = temp,
+        if round % 2 == 0 -> vec_push(left, "z") end,
+        round += 1
     },
     assert(len(left) == 4 andalso left[0] == "b" andalso left[3] == "z"),
     assert(len(right) == 1 andalso right[0] == "a" andalso len(original) == 1),
     assert(private_batches(10) == 45 andalso new_capacity() == 0),
     items: Vec<String> = vec_with_capacity(3),
     for ignored in [1, 2, 3] {
-        vec_push(items, "first");
+        vec_push(items, "first")
     },
-    if vec_capacity(items) != 3 -> return 1; end,
+    if vec_capacity(items) != 3 -> return 1 end,
     saved = Saved {items: clone(items)},
     previous = clone(items),
     vec_push(items, "fourth"),
-    if len(saved.items) != 3 orelse len(previous) != 3 orelse vec_capacity(items) != 4 -> return 2; end,
+    if len(saved.items) != 3 orelse len(previous) != 3 orelse vec_capacity(items) != 4 -> return 2 end,
     result = append(clone(items)),
-    if len(items) != 4 orelse len(result) != 5 orelse result[4] != "caller" -> return 3; end,
+    if len(items) != 4 orelse len(result) != 5 orelse result[4] != "caller" -> return 3 end,
     for ignored in [1, 2, 3, 4, 5, 6, 7, 8] {
-        vec_push(items, "later");
+        vec_push(items, "later")
     },
     if vec_capacity(items) != 12 orelse items[0] != "first" orelse items[3] != "fourth" orelse items[11] != "later"
-        orelse saved.items[2] != "first" orelse previous[0] != "first" orelse result[4] != "caller" -> return 4; end,
+        orelse saved.items[2] != "first" orelse previous[0] != "first" orelse result[4] != "caller" -> return 4 end,
     before_insert = clone(items),
     vec_insert(items, 0, "front"),
     vec_insert(items, 4, "middle"),

@@ -85,8 +85,8 @@ fn active_raw_line_and_packet4_deliver_data_or_a_framing_error() {
             assert(call(receiver,Receiver::Open("ADDRESS",PACKET))?);
             result=call(receiver,Receiver::Status());
             while result==0 {
-                std::time::sleep_ms(1);
-                result=call(receiver,Receiver::Status());
+                std::time::sleep_ms(1),
+                result=call(receiver,Receiver::Status())
             }
             stop(receiver,Receiver);
             return Ok(result);

@@ -5,8 +5,8 @@
       "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:size(t).\n",
-      "previousDefault": "7xtq07",
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    cache_table:size(t).\n",
+      "previousDefault": "1278j3k",
       "execution": "online"
     }
   },
@@ -27,8 +27,8 @@
       "en": "Return the current number of entries."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:size(t).\n",
-      "previousDefault": "1hzf75j",
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:size(t).\n",
+      "previousDefault": "hpe4ka",
       "execution": "online"
     }
   },
@@ -38,8 +38,8 @@
       "en": "Return the number of logical bytes occupied by the stored keys and values."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:used_bytes(t).\n",
-      "previousDefault": "2gzinb",
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:used_bytes(t).\n",
+      "previousDefault": "68oqim",
       "execution": "online"
     }
   },
@@ -49,8 +49,8 @@
       "en": "Remove all entries and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:clear(t).\n",
-      "previousDefault": "1cgk3pd",
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:clear(t).\n",
+      "previousDefault": "e4tln2",
       "execution": "online"
     }
   },
@@ -60,8 +60,8 @@
       "en": "Set access to public, protected or private. Only the owner can change the mode."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:set_access(t, \"private\").\n",
-      "previousDefault": "19dcxe3",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    cache_table:set_access(t, \"private\").\n",
+      "previousDefault": "16v35m4",
       "execution": "online"
     }
   },
@@ -71,8 +71,8 @@
       "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:register_name(t, \"scoreboard\").\n",
-      "previousDefault": "1r5l996",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    cache_table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "yp4pwh",
       "execution": "online"
     }
   },
@@ -82,8 +82,8 @@
       "en": "Look up a registered table of this kind in the current runtime domain."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:register_name(t, \"scoreboard\")?,\n    cache_table:lookup_name(\"scoreboard\").\n",
-      "previousDefault": "ofjfa0",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:register_name(t, \"scoreboard\")?,\n    cache_table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "ggos1z",
       "execution": "online"
     }
   },
@@ -104,8 +104,8 @@
       "en": "Return the domain-local ID of the actor that currently owns the table."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:owner_id(t).\n",
-      "previousDefault": "1l1agcj",
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    cache_table:owner_id(t).\n",
+      "previousDefault": "q4x0hs",
       "execution": "online"
     }
   },
@@ -115,8 +115,8 @@
       "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> cache_table:self_id().\n    Close(t: u64): Result<bool, String> -> cache_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    cache_table:set_heir(t, peer_id).\n",
-      "previousDefault": "39iouy",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> cache_table:self_id().\n    Close(t: u64): Result<bool, String> -> cache_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    cache_table:set_heir(t, peer_id).\n",
+      "previousDefault": "1lu8ag4",
       "execution": "online"
     }
   },
@@ -126,8 +126,8 @@
       "en": "Transfer ownership immediately to another live actor in this runtime domain."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> cache_table:self_id().\n    Close(t: u64): Result<bool, String> -> cache_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = cache_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
-      "previousDefault": "81nj9l",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> cache_table:self_id().\n    Close(t: u64): Result<bool, String> -> cache_table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = cache_table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "1uupqq0",
       "execution": "online"
     }
   },
@@ -137,8 +137,8 @@
       "en": "Store the value without an expiry. At capacity the cache can evict entries using sampled recency."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:put(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "usqyfa",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    cache_table:put(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "1gfl3b",
       "execution": "online"
     }
   },
@@ -148,8 +148,8 @@
       "en": "Store the value with a time to live in milliseconds."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000).\n",
-      "previousDefault": "12clo1v",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000).\n",
+      "previousDefault": "qulyjg",
       "execution": "online"
     }
   },
@@ -159,8 +159,8 @@
       "en": "Read a live cached value. Missing and expired entries return None."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:get(t, <<\"score\">>).\n",
-      "previousDefault": "1w7ff8r",
+      "source": "main(): Result<Option<Binary>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:get(t, <<\"score\">>).\n",
+      "previousDefault": "gsa3vc",
       "execution": "online"
     }
   },
@@ -170,8 +170,8 @@
       "en": "Read remaining lifetime in milliseconds. Some(0) denotes a persistent entry. Missing and expired entries return None."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:ttl(t, <<\"score\">>).\n",
-      "previousDefault": "e162a7",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:ttl(t, <<\"score\">>).\n",
+      "previousDefault": "q1x7kw",
       "execution": "online"
     }
   },
@@ -181,8 +181,8 @@
       "en": "Clear the expiry on a live entry and return whether the key was live."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:persist(t, <<\"score\">>).\n",
-      "previousDefault": "e4u2mj",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:persist(t, <<\"score\">>).\n",
+      "previousDefault": "38yhyo",
       "execution": "online"
     }
   },
@@ -192,8 +192,8 @@
       "en": "Refresh the recency of a live entry for eviction purposes."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:touch(t, <<\"score\">>).\n",
-      "previousDefault": "1lni9ts",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:touch(t, <<\"score\">>).\n",
+      "previousDefault": "1jgnjuv",
       "execution": "online"
     }
   },
@@ -203,8 +203,8 @@
       "en": "Remove the cached key and report whether it was removed."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:remove(t, <<\"score\">>).\n",
-      "previousDefault": "1gn7zyb",
+      "source": "main(): Result<bool, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:remove(t, <<\"score\">>).\n",
+      "previousDefault": "12q81g6",
       "execution": "online"
     }
   },
@@ -214,8 +214,8 @@
       "en": "Evict expired entries within the supplied work budget and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:evict_expired(t, 4).\n",
-      "previousDefault": "cfl81f",
+      "source": "main(): Result<u64, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:evict_expired(t, 4).\n",
+      "previousDefault": "3m0awy",
       "execution": "online"
     }
   },
@@ -225,8 +225,8 @@
       "en": "Return the cumulative counts of hits, misses, evictions and expirations, in that order."
     },
     "example": {
-      "source": "main(): Result<{u64, u64, u64, u64}, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t); },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:stats(t).\n",
-      "previousDefault": "1b94axo",
+      "source": "main(): Result<{u64, u64, u64, u64}, String> ->\n    t = cache_table:new(32, 4096)?,\n    defer { _ = cache_table:close(t) },\n    _ = cache_table:put_ex(t, <<\"score\">>, <<\"gold\">>, 1000)?,\n    cache_table:stats(t).\n",
+      "previousDefault": "1x7baz5",
       "execution": "online"
     }
   }

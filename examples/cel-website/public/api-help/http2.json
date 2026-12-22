@@ -5,8 +5,8 @@
       "en": "Listen on the given address for HTTP/2 sessions over plain TCP or TLS."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = http2:listen(\"127.0.0.1:0\", \"\", \"\")?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "btlhsk",
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen(\"127.0.0.1:0\", \"\", \"\")?,\n    defer { _ = http2:close(listener) },\n    http2:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "1i7nbzl",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -20,8 +20,8 @@
       "en": "Listen on the given address for HTTP/2 sessions over plain TCP or TLS. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "19nhtde",
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    http2:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "1kxxl9z",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -35,8 +35,8 @@
       "en": "Return the listener’s bound address and actual port."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr(listener).\n",
-      "previousDefault": "8wss0s",
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    http2:local_addr(listener).\n",
+      "previousDefault": "1l8y03d",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -50,8 +50,8 @@
       "en": "Return the listener’s bound address and actual port. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    http2:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "19nhtde",
+      "source": "main(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    http2:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "1kxxl9z",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -65,8 +65,8 @@
       "en": "Establish a client session and return its handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect(address, \"\", \"\")?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "6cw0e4",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect(address, \"\", \"\")?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "18cfdcp",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -80,8 +80,8 @@
       "en": "Establish a client session and return its handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "4wu8n6",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1c9lnub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -95,8 +95,8 @@
       "en": "Accept a connection and return its server-side session handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept(listener)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "10epomo",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept(listener)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "skuk2x",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -110,8 +110,8 @@
       "en": "Accept a connection and return its server-side session handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "4wu8n6",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1c9lnub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -125,8 +125,8 @@
       "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "sxlvrc",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1xpfw3d",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -140,8 +140,8 @@
       "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "4wu8n6",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1c9lnub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -155,8 +155,8 @@
       "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request(session)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "n5934c",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request(session)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "12wb1sd",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -170,8 +170,8 @@
       "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "4wu8n6",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1c9lnub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -185,8 +185,8 @@
       "en": "Read the request method, URI, body and header name and value pairs from the request handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request(stream)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "i51lng",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request(stream)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "n8yp7h",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -200,8 +200,8 @@
       "en": "Read the request method, URI, body and header name and value pairs from the request handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "4wu8n6",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1c9lnub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -215,8 +215,8 @@
       "en": "Send the status, headers and body, then release the request handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond(stream, 200, lists:duplicate(0, <<0>>), request_data[2]).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "11vc1yo",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond(stream, 200, lists:duplicate(0, <<0>>), request_data[2]).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "j5jyuh",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -230,8 +230,8 @@
       "en": "Send the status, headers and body, then release the request handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener); },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session); },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "4wu8n6",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http2:accept_timeout(listener, 2000)?,\n        stream = http2:accept_request_timeout(session, 2000)?,\n        request_data = http2:read_request_timeout(stream, 2000)?,\n        http2:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    listener = http2:listen_timeout(\"127.0.0.1:0\", \"\", \"\", 2000)?,\n    defer { _ = http2:close(listener) },\n    address = http2:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    session = http2:connect_timeout(address, \"\", \"\", 2000)?,\n    defer { _ = http2:close(session) },\n    reply = http2:send_request_timeout(session, \"POST\", \"http://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1c9lnub",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

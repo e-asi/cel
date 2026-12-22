@@ -149,8 +149,10 @@ impl Parser<'_> {
     }
     fn parse_defer_impl(&mut self,semicolon:bool)->Result<Statement,Diagnostic>{
         self.advance(); // consume defer
-        let mut body = if self.at("{") || self.at("begin") {
+        let mut body = if self.at("begin") {
             self.block()?
+        } else if self.at("{") {
+            self.comma_brace_block()?
         } else {
             let expr = self.expression(0)?;
             if semicolon&&!self.eat(";") && !self.at("}") && !self.at("end") {
@@ -740,7 +742,7 @@ mod cleanup_tests{
     }
     #[test]
     fn cleanup_local_loop_can_break(){
-        assert!(parse("f(): i64 -> defer begin while true { break; } end, 2.").is_ok());
+        assert!(parse("f(): i64 -> defer begin while true { break } end, 2.").is_ok());
     }
     #[test]
     fn try_with_active_defer_requires_explicit_option_or_result_return(){

@@ -17,7 +17,7 @@ normal_lifo(counter: u64): u64 ->
 early_return(counter: u64, stop_early: bool): u64 ->
     defer record(counter, 1),
     if stop_early ->
-        return 7;
+        return 7
     end,
     defer record(counter, 2),
     9.
@@ -40,10 +40,10 @@ loop_defers(counter: u64): u64 ->
     defer record(counter, 9),
     i: u64 = 0,
     while i < 3 {
-        i += 1;
-        defer record(counter, i);
-        if i == 1 -> continue; end;
-        if i == 2 -> break; end
+        i += 1,
+        defer record(counter, i),
+        if i == 1 -> continue end,
+        if i == 2 -> break end
     },
     i.
 

@@ -1310,7 +1310,7 @@ mod maybe_boundary_tests{
         assert_eq!(after.outcome.reply, Some(celc_mir::sum_layout::Value::U64(2)));
 
         // Also verify Ctrl+C BREAK interrupts a CPU-bound infinite loop promptly.
-        session.submit("fn spin_forever() -> u64 { i: u64 = 0; while true { i += 1; } return i; }").unwrap();
+        session.submit("fn spin_forever() -> u64 { i: u64 = 0; while true { i += 1 } return i; }").unwrap();
         let started_loop = std::time::Instant::now();
         let sent_ctrl_c = AtomicBool::new(false);
         let mut break_out = Vec::new();

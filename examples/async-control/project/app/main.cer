@@ -4,7 +4,7 @@ import app.steps;
 main(): i64 ->
     total=0,
     for item in [1,2,3] {
-        next=advance(item);
-        total+=next;
+        next=advance(item),
+        total+=next
     },
     total.

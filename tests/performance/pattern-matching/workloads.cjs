@@ -11,10 +11,10 @@ function buildWorkloads(counts) {
     acc: i64 = 0;
     i: i64 = 0;
     while i < n {
-        x = (x * 5 + 1) band 65535;
-        slot = x bsr 5;
-        acc += ${cel};
-        i += 1;
+        x = (x * 5 + 1) band 65535,
+        slot = x bsr 5,
+        acc += ${cel},
+        i += 1
     }
     return acc;
 }`);

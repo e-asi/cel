@@ -11,11 +11,11 @@ actor Counter {
     Run(): i64 ->
         count=0,
         while ready(count) {
-            count+=1;
-            if count==2  -> begin  continue;  end end
-            state.total+=count;
+            count+=1,
+            if count==2  -> begin  continue;  end end,
+            state.total+=count
         },
         if ready(0)  ->  state.total+=10  end,
-        for value in load() { state.total+=value; },
+        for value in load() { state.total+=value },
         state.total.
 }

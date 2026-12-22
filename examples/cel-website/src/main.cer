@@ -21,7 +21,7 @@ actor Acceptor {
                     _ = tcp:close(socket);
                 Err(_) ->
                     if application:is_shutdown_requested() -> running = false; _ -> _ = false end
-            end;
+            end
         }.
     Done() -> return.
 }
@@ -37,7 +37,7 @@ actor H2StreamWorker {
                     _ = routes:serve_h2_request(req, cache, clone(runner_url), clone(alt_svc));
                 Err(_) ->
                     alive = false
-            end;
+            end
         }.
     Done() -> return.
 }
@@ -52,16 +52,16 @@ actor H2Acceptor {
                 Ok(session) ->
                     workers: Vec<ActorRef<H2StreamWorker>> = [spawn(H2StreamWorker) || index <- lists:seq(1, 4)],
                     for worker in clone(workers) {
-                        send(worker, H2StreamWorker::Serve(session, cache, clone(runner_url), clone(alt_svc)));
+                        send(worker, H2StreamWorker::Serve(session, cache, clone(runner_url), clone(alt_svc)))
                     },
                     for worker in workers {
-                        call(worker, H2StreamWorker::Done());
-                        stop(worker, H2StreamWorker);
+                        call(worker, H2StreamWorker::Done()),
+                        stop(worker, H2StreamWorker)
                     },
                     _ = http2:close(session);
                 Err(_) ->
                     if application:is_shutdown_requested() -> running = false; _ -> _ = false end
-            end;
+            end
         }.
     Done() -> return.
 }
@@ -76,7 +76,7 @@ actor H3StreamWorker {
                     _ = routes:serve_h3_request(req, cache, clone(runner_url));
                 Err(_) ->
                     alive = false
-            end;
+            end
         }.
     Done() -> return.
 }
@@ -90,16 +90,16 @@ actor H3Acceptor {
                 Ok(session) ->
                     workers: Vec<ActorRef<H3StreamWorker>> = [spawn(H3StreamWorker) || index <- lists:seq(1, 4)],
                     for worker in clone(workers) {
-                        send(worker, H3StreamWorker::Serve(session, cache, clone(runner_url)));
+                        send(worker, H3StreamWorker::Serve(session, cache, clone(runner_url)))
                     },
                     for worker in workers {
-                        call(worker, H3StreamWorker::Done());
-                        stop(worker, H3StreamWorker);
+                        call(worker, H3StreamWorker::Done()),
+                        stop(worker, H3StreamWorker)
                     },
                     _ = http3:close(session);
                 Err(_) ->
                     if application:is_shutdown_requested() -> running = false; _ -> _ = false end
-            end;
+            end
         }.
     Done() -> return.
 }
@@ -117,12 +117,12 @@ run_http1_only(address: String, runner_url: String): Result<u64, String> ->
     listener = tcp:listen(address)?,
     workers: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 64)],
     for worker in clone(workers) {
-        send(worker, Acceptor::Listen(listener, cache, clone(runner_url)));
+        send(worker, Acceptor::Listen(listener, cache, clone(runner_url)))
     },
     application:wait_shutdown(),
     for worker in workers {
-        call(worker, Acceptor::Done());
-        stop(worker, Acceptor);
+        call(worker, Acceptor::Done()),
+        stop(worker, Acceptor)
     },
     _ = tcp:close(listener)?,
     _ = table:close(cache),
@@ -140,18 +140,18 @@ run_modern_https(address: String, http_address: String, runner_url: String, tls_
     h3_listener = http3:listen(address, tls_cert, tls_key)?,
     h2_acceptors: Vec<ActorRef<H2Acceptor>> = [spawn(H2Acceptor) || index <- lists:seq(1, 32)],
     for acc in clone(h2_acceptors) {
-        send(acc, H2Acceptor::Listen(h2_listener, cache, clone(runner_url), clone(alt_svc)));
+        send(acc, H2Acceptor::Listen(h2_listener, cache, clone(runner_url), clone(alt_svc)))
     },
     h3_acceptors: Vec<ActorRef<H3Acceptor>> = [spawn(H3Acceptor) || index <- lists:seq(1, 32)],
     for acc in clone(h3_acceptors) {
-        send(acc, H3Acceptor::Listen(h3_listener, cache, clone(runner_url)));
+        send(acc, H3Acceptor::Listen(h3_listener, cache, clone(runner_url)))
     },
     extra_http = open_extra_http(http_address)?,
     http_acceptors: Vec<ActorRef<Acceptor>> = case clone(extra_http) of
         Some(http_listener) ->
             ws: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 32)],
             for worker in clone(ws) {
-                send(worker, Acceptor::Listen(http_listener, cache, clone(runner_url)));
+                send(worker, Acceptor::Listen(http_listener, cache, clone(runner_url)))
             },
             ws;
         None ->
@@ -166,16 +166,16 @@ run_modern_https(address: String, http_address: String, runner_url: String, tls_
         None -> _ = true
     end,
     for acc in h2_acceptors {
-        call(acc, H2Acceptor::Done());
-        stop(acc, H2Acceptor);
+        call(acc, H2Acceptor::Done()),
+        stop(acc, H2Acceptor)
     },
     for acc in h3_acceptors {
-        call(acc, H3Acceptor::Done());
-        stop(acc, H3Acceptor);
+        call(acc, H3Acceptor::Done()),
+        stop(acc, H3Acceptor)
     },
     for acc in http_acceptors {
-        call(acc, Acceptor::Done());
-        stop(acc, Acceptor);
+        call(acc, Acceptor::Done()),
+        stop(acc, Acceptor)
     },
     _ = table:close(cache),
     Ok(0).

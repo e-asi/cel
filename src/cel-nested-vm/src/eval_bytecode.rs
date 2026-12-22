@@ -2439,8 +2439,8 @@ mod tests {
                 total: u64 = 0;
                 i: u64 = 0;
                 while i < 40 {
-                    total = mix(total, i * 7 + 3);
-                    i += 1;
+                    total = mix(total, i * 7 + 3),
+                    i += 1
                 }
                 print_u64(total);
                 return total;
@@ -2460,14 +2460,14 @@ mod tests {
                 a: f64 = 0.5;
                 i: u64 = 0;
                 while i < 32 {
-                    a = a * 1.5 + 0.25;
-                    i += 1;
+                    a = a * 1.5 + 0.25,
+                    i += 1
                 }
                 n: i64 = -100;
                 i = 0;
                 while i < 8 {
-                    n = n * 3 + 7;
-                    i += 1;
+                    n = n * 3 + 7,
+                    i += 1
                 }
                 if a > 1.0 -> begin return 1; end end
                 return 0;
@@ -2487,8 +2487,8 @@ mod tests {
                 total: u64 = 0;
                 i: u64 = 0;
                 while i < 9 {
-                    total += size(Point { x: i, y: i * 2 });
-                    i += 1;
+                    total += size(Point { x: i, y: i * 2 }),
+                    i += 1
                 }
                 return total;
             }
@@ -2507,15 +2507,15 @@ mod tests {
                 values: Vec<u64> = vec_new();
                 i: u64 = 0;
                 while i < 16 {
-                    vec_push(values, i * 3 + 1);
-                    i += 1;
+                    vec_push(values, i * 3 + 1),
+                    i += 1
                 }
                 total: u64 = 0;
                 j: u64 = 0;
                 n: u64 = len(values);
                 while j < n {
-                    total = total * 2 + values[j];
-                    j += 1;
+                    total = total * 2 + values[j],
+                    j += 1
                 }
                 return total + n;
             }
@@ -2557,8 +2557,8 @@ mod tests {
                 total: u64 = 0;
                 i: u64 = 0;
                 while i < 10 {
-                    total += case check(i) of Ok(value) -> value; Err(code) -> code end;
-                    i += 1;
+                    total += case check(i) of Ok(value) -> value; Err(code) -> code end,
+                    i += 1
                 }
                 return total;
             }
@@ -2596,22 +2596,22 @@ mod tests {
             r#"
             fn find(values: Vec<u64>, start: u64, x: u64) -> u64 {
                 pos = start;
-                while pos > 0 andalso values[pos - 1] > x { pos -= 1; }
+                while pos > 0 andalso values[pos - 1] > x { pos -= 1 }
                 return pos;
             }
             fn build(n: u64) -> u64 {
                 values: Vec<u64> = vec_new();
                 i: u64 = 0;
-                while i < n { vec_push(values, i * 3); i += 1; }
+                while i < n { vec_push(values, i * 3), i += 1 }
                 total: u64 = 0;
                 i = 0;
-                while i < len(values) { total = (total * 31 + values[i]) % 1000003; i += 1; }
+                while i < len(values) { total = (total * 31 + values[i]) % 1000003, i += 1 }
                 return total + len(values);
             }
             fn main() -> u64 {
                 values: Vec<u64> = vec_new();
                 i: u64 = 0;
-                while i < 8 { vec_push(values, i); i += 1; }
+                while i < 8 { vec_push(values, i), i += 1 }
                 return find(values, 6, 2) + build(5);
             }
             "#,
@@ -2697,7 +2697,7 @@ mod tests {
             fn grow(n: u64) -> u64 {
                 points: Vec<Point> = vec_new();
                 i: u64 = 0;
-                while i < n { vec_push(points, Point { x: i }); i += 1; }
+                while i < n { vec_push(points, Point { x: i }), i += 1 }
                 return len(points);
             }
             "#,
@@ -2719,7 +2719,7 @@ mod tests {
             r#"
             fn main() -> u64 {
                 i: u64 = 0;
-                while i < 1000000 { i += 1; }
+                while i < 1000000 { i += 1 }
                 return i;
             }
             "#,

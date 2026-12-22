@@ -19,7 +19,7 @@ main(): Result<String, String> ->
     env_name = os:getenv("CEL_ENV", "dev")?,
     as_json = if len(args) >= 1 -> clone(args)[0] == "--json"; _ -> false end,
     if len(args) >= 1 andalso clone(args)[0] == "--fail" ->
-        return Err("forced_cli_error");
+        return Err("forced_cli_error")
     end,
     total = summarize(lists:seq(1, 3)),
     Ok(format_output(env_name, total, as_json)).

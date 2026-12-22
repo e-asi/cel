@@ -1,7 +1,7 @@
 // Local resident Actor: compile once, keep Owned state across requests.
 sum_work(n:u64): u64 ->
     i:u64=0, total:u64=0,
-    while i<n{total+=i;i+=1;},
+    while i<n{total+=i,i+=1},
     total.
 actor Summer {Sum(n:u64): u64 -> sum_work(n).}
 actor Probe {Ping(): u64 -> 7.}
@@ -13,7 +13,7 @@ struct Decoded{document:Json,label:Option<String>}
 decode_reply(pending:Ref): Result<Json,String> ->
     case receive(pending,Decoder::Parse,1000)? of
         Some(result) -> return result;
-        None -> cancel_request(pending),return Err("decoder timeout");
+        None -> cancel_request(pending),return Err("decoder timeout")
     end.
 label(): String -> time:sleep_ms(0), "stored".
 maybe_document(value:Json): Option<Json> -> time:sleep_ms(0), Some(value).

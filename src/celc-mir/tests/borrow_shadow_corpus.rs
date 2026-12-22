@@ -94,8 +94,8 @@ main() -> u64 {
     v: Vec<i64> = vec_new();
     i: i64 = 0;
     while i < 5 {
-        vec_push(v, i);
-        i = i + 1;
+        vec_push(v, i),
+        i = i + 1
     }
     s: String = "hello";
     s2: String = clone(s);
@@ -172,8 +172,8 @@ main(n: i64) -> u64 {
     i: i64 = 0;
     acc: u64 = 0;
     while i < n {
-        acc += consume(s);
-        i += 1;
+        acc += consume(s),
+        i += 1
     }
     return acc;
 }

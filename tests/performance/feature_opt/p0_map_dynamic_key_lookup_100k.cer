@@ -5,9 +5,9 @@ fn main() -> i64 {
     acc = 0;
     i = 0;
     while i < 100000 {
-        k = string:concat(p1, p2);
-        acc = acc + case maps:get(m, k) of Some(v) -> v; None -> 0 end;
-        i = i + 1;
+        k = string:concat(p1, p2),
+        acc = acc + case maps:get(m, k) of Some(v) -> v; None -> 0 end,
+        i = i + 1
     }
     return acc;
 }

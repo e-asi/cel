@@ -8,7 +8,7 @@ struct Table { handle: u64, keypos: u64 }
 
 /// 建立或重开磁盘 Set。已有文件的主键下标须与创建时一致。
 open_file(path: String, keypos: u64): Result<Table, String> ->
-    if keypos == 0 -> return Err("keypos starts at one"); end,
+    if keypos == 0 -> return Err("keypos starts at one") end,
     handle = std::store::open(path, 'set', keypos)?,
     Ok(Table { handle, keypos }).
 

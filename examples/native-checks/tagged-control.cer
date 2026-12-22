@@ -6,19 +6,19 @@ collect(): Option<i64> ->
     total:i64=0,
     latest:Option<i64>=None(),
     while n<8{
-        n+=1;
-        if n==2 -> begin continue; end end
-        if n==6 -> begin break; end end
-        total+=n;
-        latest=Some(total);
+        n+=1,
+        if n==2 -> begin continue; end end,
+        if n==6 -> begin break; end end,
+        total+=n,
+        latest=Some(total)
     },
     latest.
 main(): i64 ->
-    if both(false) -> return 21; end,
-    if not either(true) -> return 22; end,
+    if both(false) -> return 21 end,
+    if not either(true) -> return 22 end,
     answer:i64=0,
     case collect() of
         Some(value) -> answer=value;
-        None -> return 23;
+        None -> return 23
     end,
     answer-13.

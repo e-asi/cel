@@ -4,7 +4,7 @@ actor Worker {
         state.total=seed,
         me=self(Worker),
         registered=register(me,Worker,name),
-        if not registered  ->  return Err("worker name already exists");  end,
+        if not registered  ->  return Err("worker name already exists")  end,
         Ok(true).
     Add(value:u64): u64 -> state.total+=value, state.total.
     Crash(divisor:u64): u64 -> state.total/divisor.

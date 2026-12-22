@@ -8,8 +8,8 @@ actor Manager{
  Add(value:i64): i64 ->
   case clone(state.target) of
    Some(target) -> return call(target,Counter::Add(value));
-   None -> target:ActorRef<Counter>=spawn(Counter),state.target=Some(target),return call(target,Counter::Add(value));
+   None -> target:ActorRef<Counter>=spawn(Counter),state.target=Some(target),return call(target,Counter::Add(value))
   end.
  Total(): i64 ->
-  case clone(state.target) of Some(target) -> return call(target,Counter::Total()); None -> return 0; end.
+  case clone(state.target) of Some(target) -> return call(target,Counter::Total()); None -> return 0 end.
 }

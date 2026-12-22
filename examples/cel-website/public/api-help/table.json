@@ -5,8 +5,8 @@
       "en": "Create an actor-owned table that grows on demand within available memory."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    table:size(t).\n",
-      "previousDefault": "b110wo",
+      "source": "main(): Result<u64, String> ->\n    t = table:new()?,\n    defer { _ = table:close(t) },\n    table:size(t).\n",
+      "previousDefault": "10fa5n7",
       "execution": "online"
     }
   },
@@ -16,8 +16,8 @@
       "en": "Create an actor-owned table with limits on the number of entries and total key and value bytes."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:size(t).\n",
-      "previousDefault": "nuelcm",
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:size(t).\n",
+      "previousDefault": "w5sohl",
       "execution": "online"
     }
   },
@@ -38,8 +38,8 @@
       "en": "Read an independent snapshot of the value bytes. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get(t, <<\"score\">>).\n",
-      "previousDefault": "jdzfnq",
+      "source": "main(): Result<Option<Binary>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get(t, <<\"score\">>).\n",
+      "previousDefault": "naiehv",
       "execution": "online"
     }
   },
@@ -49,8 +49,8 @@
       "en": "Read the entry version and its value bytes together in one snapshot."
     },
     "example": {
-      "source": "main(): Result<Option<{u64, Binary}>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get_versioned(t, <<\"score\">>).\n",
-      "previousDefault": "1t9y90h",
+      "source": "main(): Result<Option<{u64, Binary}>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get_versioned(t, <<\"score\">>).\n",
+      "previousDefault": "m301de",
       "execution": "online"
     }
   },
@@ -60,8 +60,8 @@
       "en": "Insert a new key or replace its value. A successful write returns true."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "11w50gz",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "1unfvfq",
       "execution": "online"
     }
   },
@@ -71,8 +71,8 @@
       "en": "Insert only when the key is missing. An existing key returns false."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_if_absent(t, <<\"score\">>, <<\"gold\">>).\n",
-      "previousDefault": "biaw1d",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_if_absent(t, <<\"score\">>, <<\"gold\">>).\n",
+      "previousDefault": "k6ijvc",
       "execution": "online"
     }
   },
@@ -82,8 +82,8 @@
       "en": "Replace the value only if its version matches. A missing key or a changed version returns false."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    table:compare_exchange(t, <<\"score\">>, version, <<\"gold\">>).\n",
-      "previousDefault": "15hikkg",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    table:compare_exchange(t, <<\"score\">>, version, <<\"gold\">>).\n",
+      "previousDefault": "16zpiyd",
       "execution": "online"
     }
   },
@@ -93,8 +93,8 @@
       "en": "Remove the key and return whether an entry was removed."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:remove(t, <<\"score\">>).\n",
-      "previousDefault": "zmp0pk",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:remove(t, <<\"score\">>).\n",
+      "previousDefault": "6qlyoz",
       "execution": "online"
     }
   },
@@ -104,8 +104,8 @@
       "en": "Remove the entry only if it still has the supplied version."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    table:remove_if_version(t, <<\"score\">>, version).\n",
-      "previousDefault": "1gle2j6",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    {version, _} = table:get_versioned(t, <<\"score\">>)? ?? {0, <<>>},\n    table:remove_if_version(t, <<\"score\">>, version).\n",
+      "previousDefault": "2dhcnt",
       "execution": "online"
     }
   },
@@ -115,8 +115,8 @@
       "en": "Create an i64 counter if the key is missing. An existing entry keeps its value."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:init_counter(t, <<\"score\">>, 0).\n",
-      "previousDefault": "6wvnwv",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:init_counter(t, <<\"score\">>, 0).\n",
+      "previousDefault": "1n160ca",
       "execution": "online"
     }
   },
@@ -126,8 +126,8 @@
       "en": "Read the signed counter. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<i64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:init_counter(t, <<\"score\">>, 3)?,\n    table:get_counter(t, <<\"score\">>).\n",
-      "previousDefault": "fi7g3k",
+      "source": "main(): Result<Option<i64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:init_counter(t, <<\"score\">>, 3)?,\n    table:get_counter(t, <<\"score\">>).\n",
+      "previousDefault": "12o2fn1",
       "execution": "online"
     }
   },
@@ -137,8 +137,8 @@
       "en": "Atomically add delta to an existing eight-byte big-endian i64 and return the new value. A missing key, wrong width or overflow returns Err."
     },
     "example": {
-      "source": "main(): Result<i64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:init_counter(t, <<\"score\">>, 3)?,\n    table:update_counter(t, <<\"score\">>, 1).\n",
-      "previousDefault": "1qdik7z",
+      "source": "main(): Result<i64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:init_counter(t, <<\"score\">>, 3)?,\n    table:update_counter(t, <<\"score\">>, 1).\n",
+      "previousDefault": "1g23uhc",
       "execution": "online"
     }
   },
@@ -148,8 +148,8 @@
       "en": "Read an independent value snapshot for each key, preserving input order and missing entries."
     },
     "example": {
-      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get_many(t, lists:duplicate(1, <<\"score\">>)).\n",
-      "previousDefault": "ftc05i",
+      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:get_many(t, lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "rgrv15",
       "execution": "online"
     }
   },
@@ -159,8 +159,8 @@
       "en": "Write in input order and return the length of the committed prefix. Reaching a table quota stops the batch."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_many(t, lists:duplicate(1, <<\"score\">>), lists:duplicate(1, <<\"gold\">>)).\n",
-      "previousDefault": "lnfpd6",
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_many(t, lists:duplicate(1, <<\"score\">>), lists:duplicate(1, <<\"gold\">>)).\n",
+      "previousDefault": "1kdy3eb",
       "execution": "online"
     }
   },
@@ -181,8 +181,8 @@
       "en": "Encode a complete Term and replace the target entry in one write."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_term(t, <<\"score\">>, term:str(\"gold\")).\n",
-      "previousDefault": "70f2o0",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_term(t, <<\"score\">>, term:str(\"gold\")).\n",
+      "previousDefault": "k5d8qf",
       "execution": "online"
     }
   },
@@ -192,8 +192,8 @@
       "en": "Decode the stored Term using the decoder’s default set of allowed atoms."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_term(t, <<\"score\">>, term:str(\"gold\"))?,\n    table:get_term(t, <<\"score\">>).\n",
-      "previousDefault": "1urrtjf",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_term(t, <<\"score\">>, term:str(\"gold\"))?,\n    table:get_term(t, <<\"score\">>).\n",
+      "previousDefault": "1mjkrkg",
       "execution": "online"
     }
   },
@@ -203,8 +203,8 @@
       "en": "Decode the stored Term with the supplied additional application atoms allowed."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_term(t, <<\"score\">>, term:str(\"gold\"))?,\n    table:get_term_with_atoms(t, <<\"score\">>, lists:duplicate(1, 'gold')).\n",
-      "previousDefault": "16754vz",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_term(t, <<\"score\">>, term:str(\"gold\"))?,\n    table:get_term_with_atoms(t, <<\"score\">>, lists:duplicate(1, 'gold')).\n",
+      "previousDefault": "um1e9q",
       "execution": "online"
     }
   },
@@ -214,8 +214,8 @@
       "en": "Return the current number of entries."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:size(t).\n",
-      "previousDefault": "1av8z1k",
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:size(t).\n",
+      "previousDefault": "153gpk3",
       "execution": "online"
     }
   },
@@ -225,8 +225,8 @@
       "en": "Return the number of logical bytes occupied by the stored keys and values."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:used_bytes(t).\n",
-      "previousDefault": "dhvgto",
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:used_bytes(t).\n",
+      "previousDefault": "866r6j",
       "execution": "online"
     }
   },
@@ -236,8 +236,8 @@
       "en": "Remove all entries and return the number removed."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:clear(t).\n",
-      "previousDefault": "5889go",
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:clear(t).\n",
+      "previousDefault": "1f84afx",
       "execution": "online"
     }
   },
@@ -247,8 +247,8 @@
       "en": "Scan a bounded page of entries using a shard cursor. Start with cursor 0. A returned cursor of 0 means the scan finished."
     },
     "example": {
-      "source": "main(): Result<{u64, Vec<{Binary, Binary}>}, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:scan(t, 0, 8).\n",
-      "previousDefault": "1l6p7e6",
+      "source": "main(): Result<{u64, Vec<{Binary, Binary}>}, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    table:scan(t, 0, 8).\n",
+      "previousDefault": "oesg3x",
       "execution": "online"
     }
   },
@@ -258,8 +258,8 @@
       "en": "Set access to public, protected or private. Only the owner can change the mode."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:set_access(t, \"private\").\n",
-      "previousDefault": "ks7hw0",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:set_access(t, \"private\").\n",
+      "previousDefault": "1lchomj",
       "execution": "online"
     }
   },
@@ -269,8 +269,8 @@
       "en": "Register a domain-local name of 1 to 128 bytes. Return false if that name is taken."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:register_name(t, \"scoreboard\").\n",
-      "previousDefault": "1gkqaj1",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:register_name(t, \"scoreboard\").\n",
+      "previousDefault": "qsyuwq",
       "execution": "online"
     }
   },
@@ -280,8 +280,8 @@
       "en": "Look up a registered table of this kind in the current runtime domain."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:register_name(t, \"scoreboard\")?,\n    table:lookup_name(\"scoreboard\").\n",
-      "previousDefault": "w7ch90",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:register_name(t, \"scoreboard\")?,\n    table:lookup_name(\"scoreboard\").\n",
+      "previousDefault": "1qylipv",
       "execution": "online"
     }
   },
@@ -302,8 +302,8 @@
       "en": "Return the domain-local ID of the actor that currently owns the table."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:owner_id(t).\n",
-      "previousDefault": "namlb6",
+      "source": "main(): Result<u64, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:owner_id(t).\n",
+      "previousDefault": "1unmf3l",
       "execution": "online"
     }
   },
@@ -313,8 +313,8 @@
       "en": "Name the actor that will inherit the table when the owner exits. Pass 0 to clear the heir."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> table:self_id().\n    Close(t: u64): Result<bool, String> -> table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    table:set_heir(t, peer_id).\n",
-      "previousDefault": "1vu3wkd",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> table:self_id().\n    Close(t: u64): Result<bool, String> -> table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    table:set_heir(t, peer_id).\n",
+      "previousDefault": "14r8zo3",
       "execution": "online"
     }
   },
@@ -324,8 +324,8 @@
       "en": "Transfer ownership immediately to another live actor in this runtime domain."
     },
     "example": {
-      "source": "actor Recipient {\n    Id(): Result<u64, String> -> table:self_id().\n    Close(t: u64): Result<bool, String> -> table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient); },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
-      "previousDefault": "18lhrad",
+      "source": "actor Recipient {\n    Id(): Result<u64, String> -> table:self_id().\n    Close(t: u64): Result<bool, String> -> table:close(t).\n}\n\nmain(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    peer = spawn(Recipient),\n    defer { stop(peer, Recipient) },\n    peer_id = call(peer, Recipient::Id())?,\n    _ = table:give_away(t, peer_id)?,\n    call(peer, Recipient::Close(t)).\n",
+      "previousDefault": "182xww2",
       "execution": "online"
     }
   },
@@ -346,8 +346,8 @@
       "en": "Store a UTF-8 string under a UTF-8 string key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_str(t, \"score\", \"gold\").\n",
-      "previousDefault": "co1gwn",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_str(t, \"score\", \"gold\").\n",
+      "previousDefault": "d27iae",
       "execution": "online"
     }
   },
@@ -357,8 +357,8 @@
       "en": "Read a UTF-8 string by UTF-8 string key. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<String>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_str(t, \"score\", \"gold\")?,\n    table:get_str(t, \"score\").\n",
-      "previousDefault": "11ay57u",
+      "source": "main(): Result<Option<String>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_str(t, \"score\", \"gold\")?,\n    table:get_str(t, \"score\").\n",
+      "previousDefault": "sf0uyn",
       "execution": "online"
     }
   },
@@ -368,8 +368,8 @@
       "en": "Remove the entry identified by a UTF-8 string key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_str(t, \"score\", \"gold\")?,\n    table:remove_str(t, \"score\").\n",
-      "previousDefault": "9b7sa8",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_str(t, \"score\", \"gold\")?,\n    table:remove_str(t, \"score\").\n",
+      "previousDefault": "132vc8n",
       "execution": "online"
     }
   },
@@ -379,8 +379,8 @@
       "en": "Store an eight-byte big-endian u64 under a UTF-8 string key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_u64(t, \"score\", 42).\n",
-      "previousDefault": "1wfdjc5",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_u64(t, \"score\", 42).\n",
+      "previousDefault": "1vz0w8g",
       "execution": "online"
     }
   },
@@ -390,8 +390,8 @@
       "en": "Read an eight-byte big-endian u64 by UTF-8 string key. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_u64(t, \"score\", 42)?,\n    table:get_u64(t, \"score\").\n",
-      "previousDefault": "y8q94i",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_u64(t, \"score\", 42)?,\n    table:get_u64(t, \"score\").\n",
+      "previousDefault": "12cm0az",
       "execution": "online"
     }
   },
@@ -401,8 +401,8 @@
       "en": "Store an eight-byte big-endian i64 under a UTF-8 string key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_i64(t, \"score\", 42).\n",
-      "previousDefault": "1hlbrwp",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_i64(t, \"score\", 42).\n",
+      "previousDefault": "1swious",
       "execution": "online"
     }
   },
@@ -412,8 +412,8 @@
       "en": "Read an eight-byte big-endian i64 by UTF-8 string key. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<i64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_i64(t, \"score\", 42)?,\n    table:get_i64(t, \"score\").\n",
-      "previousDefault": "18oxoyu",
+      "source": "main(): Result<Option<i64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_i64(t, \"score\", 42)?,\n    table:get_i64(t, \"score\").\n",
+      "previousDefault": "h7hdhr",
       "execution": "online"
     }
   },
@@ -423,8 +423,8 @@
       "en": "Store a one-byte boolean under a UTF-8 string key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_bool(t, \"score\", true).\n",
-      "previousDefault": "twxlb0",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_bool(t, \"score\", true).\n",
+      "previousDefault": "igu8wb",
       "execution": "online"
     }
   },
@@ -434,8 +434,8 @@
       "en": "Read a one-byte boolean by UTF-8 string key. A missing key returns None."
     },
     "example": {
-      "source": "main(): Result<Option<bool>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_bool(t, \"score\", true)?,\n    table:get_bool(t, \"score\").\n",
-      "previousDefault": "s8j75d",
+      "source": "main(): Result<Option<bool>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_bool(t, \"score\", true)?,\n    table:get_bool(t, \"score\").\n",
+      "previousDefault": "1ldcov6",
       "execution": "online"
     }
   },
@@ -445,8 +445,8 @@
       "en": "Store a u64 value with an eight-byte big-endian u64 key. The JIT can fuse this operation."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_u64_by_u64(t, 7, 42).\n",
-      "previousDefault": "18iltbm",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_u64_by_u64(t, 7, 42).\n",
+      "previousDefault": "4h7kdl",
       "execution": "online"
     }
   },
@@ -456,8 +456,8 @@
       "en": "Read a u64 value by its eight-byte big-endian u64 key. The JIT can fuse this operation."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_u64_by_u64(t, 7, 42)?,\n    table:get_u64_by_u64(t, 7).\n",
-      "previousDefault": "ow5kxw",
+      "source": "main(): Result<Option<u64>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_u64_by_u64(t, 7, 42)?,\n    table:get_u64_by_u64(t, 7).\n",
+      "previousDefault": "q7055",
       "execution": "online"
     }
   },
@@ -467,8 +467,8 @@
       "en": "Store a UTF-8 string under an eight-byte big-endian u64 key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    table:put_str_by_u64(t, 7, \"gold\").\n",
-      "previousDefault": "17gfut8",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    table:put_str_by_u64(t, 7, \"gold\").\n",
+      "previousDefault": "1n3gexf",
       "execution": "online"
     }
   },
@@ -478,8 +478,8 @@
       "en": "Read a UTF-8 string by its eight-byte big-endian u64 key."
     },
     "example": {
-      "source": "main(): Result<Option<String>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_str_by_u64(t, 7, \"gold\")?,\n    table:get_str_by_u64(t, 7).\n",
-      "previousDefault": "xi6rek",
+      "source": "main(): Result<Option<String>, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_str_by_u64(t, 7, \"gold\")?,\n    table:get_str_by_u64(t, 7).\n",
+      "previousDefault": "gpgw9h",
       "execution": "online"
     }
   },
@@ -489,8 +489,8 @@
       "en": "Remove the entry identified by an eight-byte big-endian u64 key."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t); },\n    _ = table:put_u64_by_u64(t, 7, 42)?,\n    table:remove_u64(t, 7).\n",
-      "previousDefault": "1cmtoji",
+      "source": "main(): Result<bool, String> ->\n    t = table:new(32, 4096)?,\n    defer { _ = table:close(t) },\n    _ = table:put_u64_by_u64(t, 7, 42)?,\n    table:remove_u64(t, 7).\n",
+      "previousDefault": "1mo2ydr",
       "execution": "online"
     }
   }

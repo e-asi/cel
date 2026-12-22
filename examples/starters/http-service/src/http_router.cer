@@ -58,18 +58,18 @@ async fn serve(addr: String, max_requests: u64) -> Result<u64, String> {
     metrics: ActorRef<Metrics> = await spawn(Metrics);
     handled: u64 = 0;
     while max_requests == 0 orelse handled < max_requests {
-        socket = tcp:accept(listener)?;
-        _ = logger:set_trace_context("http-req", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true);
-        raw = tcp:recv(socket, 1024)?;
-        req_text = binary:to_utf8(raw)?;
-        path = extract_path(req_text);
-        metrics_body = await call(metrics, Metrics::Render());
-        {status, ctype, body} = route(path, metrics_body);
-        _ = await call(metrics, Metrics::Record(status));
-        wire = build_http_reply(status, ctype, body)?;
-        _ = tcp:write(socket, wire)?;
-        _ = tcp:close(socket);
-        handled = handled + 1;
+        socket = tcp:accept(listener)?,
+        _ = logger:set_trace_context("http-req", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true),
+        raw = tcp:recv(socket, 1024)?,
+        req_text = binary:to_utf8(raw)?,
+        path = extract_path(req_text),
+        metrics_body = await call(metrics, Metrics::Render()),
+        {status, ctype, body} = route(path, metrics_body),
+        _ = await call(metrics, Metrics::Record(status)),
+        wire = build_http_reply(status, ctype, body)?,
+        _ = tcp:write(socket, wire)?,
+        _ = tcp:close(socket),
+        handled = handled + 1
     }
     _ = tcp:close(listener);
     return Ok(handled);

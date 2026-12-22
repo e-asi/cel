@@ -41,9 +41,9 @@ pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
             while i < keep {
                 case vec:pop(src) of
                     Some(v) -> vec:push(back, v);
-                    None -> break;
-                end;
-                i += 1;
+                    None -> break
+                end,
+                i += 1
             },
             vec_reverse(back),
             vec_reverse(src),
@@ -87,9 +87,9 @@ out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
             while i < keep {
                 case vec:pop(src) of
                     Some(v) -> vec:push(front, v);
-                    None -> break;
-                end;
-                i += 1;
+                    None -> break
+                end,
+                i += 1
             },
             vec_reverse(front),
             vec_reverse(src),
@@ -104,15 +104,15 @@ out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
 /// 查看队首元素但不弹出，对应 Erlang `queue:peek/1`。
 peek<T>(q: Queue<T>): Option<T> ->
     no = len(q.outgoing),
-    if no > 0 -> return Some(clone(q.outgoing[no - 1])); end,
-    if len(q.incoming) > 0 -> return Some(clone(q.incoming[0])); end,
+    if no > 0 -> return Some(clone(q.outgoing[no - 1])) end,
+    if len(q.incoming) > 0 -> return Some(clone(q.incoming[0])) end,
     None.
 
 /// 查看队尾元素但不弹出，对应 Erlang `queue:peek_r/1`。
 peek_r<T>(q: Queue<T>): Option<T> ->
     ni = len(q.incoming),
-    if ni > 0 -> return Some(clone(q.incoming[ni - 1])); end,
-    if len(q.outgoing) > 0 -> return Some(clone(q.outgoing[0])); end,
+    if ni > 0 -> return Some(clone(q.incoming[ni - 1])) end,
+    if len(q.outgoing) > 0 -> return Some(clone(q.outgoing[0])) end,
     None.
 
 /// 反转队列，对应 Erlang `queue:reverse/1`。
@@ -151,14 +151,14 @@ member<T>(q: Queue<T>, item: T): bool ->
     no = len(q.outgoing),
     i: u64 = 0,
     while i < no {
-        if q.outgoing[i] == item -> return true; end
-        i += 1;
+        if q.outgoing[i] == item -> return true end,
+        i += 1
     },
     ni = len(q.incoming),
     j: u64 = 0,
     while j < ni {
-        if q.incoming[j] == item -> return true; end
-        j += 1;
+        if q.incoming[j] == item -> return true end,
+        j += 1
     },
     false.
 
@@ -168,6 +168,6 @@ fold<T, A>(q: Queue<T>, initial: A, f: Fn<A, T, A>): A ->
 
 /// 按出队顺序拆成两队，n 大于长度时返回 Err。
 split<T>(q: Queue<T>, n: u64): Result<{Queue<T>, Queue<T>}, String> ->
-    if n > len(q.incoming) + len(q.outgoing) -> return Err("queue split index out of bounds"); end,
+    if n > len(q.incoming) + len(q.outgoing) -> return Err("queue split index out of bounds") end,
     {a, b} = lists:split(to_list(q), n),
     Ok({from_list(a), from_list(b)}).

@@ -17,24 +17,24 @@ main(): i64 ->
     text = str_concat(text, "x"),
     binary_push(bytes, 0),
     for byte in [1, 2, 3, 4, 5, 6, 7, 8] {
-        items[1] = clone(items[0]);
-        text = str_concat(text, "\0");
-        binary_push(bytes, byte);
+        items[1] = clone(items[0]),
+        text = str_concat(text, "\0"),
+        binary_push(bytes, byte)
     },
     text = str_concat(text, text),
 
     if snapshot.items[0] != "first" orelse snapshot.text != "你好"
         orelse len(snapshot.bytes) != 1 orelse snapshot.bytes[0] != 255 ->
-        return 1;
+        return 1
     end,
     if vec_capacity(items) != 3 orelse items[0] != "second" orelse items[1] != "second" ->
-        return 2;
+        return 2
     end,
     if len(text) != 30 orelse text[0..7] != "你好x" orelse text[15..22] != "你好x"
         orelse text[29..] != "\0" ->
-        return 3;
+        return 3
     end,
     if len(bytes) != 10 orelse bytes[0] != 255 orelse bytes[1] != 0 orelse bytes[9] != 8 ->
-        return 4;
+        return 4
     end,
     0.

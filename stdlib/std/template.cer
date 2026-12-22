@@ -28,7 +28,7 @@ render(tpl: String, vars: Map<String, String>): String ->
                         end,
                         rem = string:slice(after_open, close_pos + 2, len(after_open))
                 end
-        end;
+        end
     },
     out.
 
@@ -51,12 +51,12 @@ render_strict(tpl: String, vars: Map<String, String>): Result<String, String> ->
                         if len(key) > 0 andalso string:slice(key, 0, 1) != "!" ->
                             case maps:get(vars, clone(key)) of
                                 Some(val) -> out = string:concat(out, val);
-                                None -> return Err("missing template key: ${key}");
+                                None -> return Err("missing template key: ${key}")
                             end;
                         _ -> out = out
                         end,
                         rem = string:slice(after_open, close_pos + 2, len(after_open))
                 end
-        end;
+        end
     },
     Ok(out).

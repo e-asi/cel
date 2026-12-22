@@ -101,6 +101,7 @@ pub(super) struct State<'a> {
 
 impl State<'_> {
     pub fn expanding(&self) -> bool { self.depth != 0 }
+    pub fn has_spellings(&self) -> bool { self.spellings.is_some() }
 }
 
 pub fn starts_definition(tokens: &[Token]) -> bool {
@@ -438,6 +439,9 @@ impl Parser<'_> {
             return self.system_macro(&name, &call);
         }
         let Some(definition) = self.macros.definitions.0.get(&(name.clone(), arity)).cloned() else {
+            if qualified_remote && super::Parser::is_migrating() {
+                return Ok(super::Expr::Integer(0));
+            }
             let suffix = arity.map_or_else(String::new, |count| format!("/{count}"));
             return Err(span_error(call, format!("undefined macro ?{name}{suffix}")));
         };

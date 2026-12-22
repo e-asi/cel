@@ -45,10 +45,10 @@ fn run_set_ops() -> Result<bool, String> {
     total: u64 = 0;
     done: bool = false;
     while not done {
-        page = std_table:scan(t, cursor, 2)?;
-        {next_c, items} = page;
-        total += len(items);
-        cursor = next_c;
+        page = std_table:scan(t, cursor, 2)?,
+        {next_c, items} = page,
+        total += len(items),
+        cursor = next_c,
         if cursor == 0 -> begin done = true; end end
     }
     assert(total == 3);

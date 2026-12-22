@@ -27,12 +27,12 @@ test_if_direct_loops_without_begin(): bool ->
     sum = 0,
     i = 1,
     if true -> while i <= 5 {
-        sum += i;
-        i += 1;
+        sum += i,
+        i += 1
     } end,
     total = 0,
     if sum == 15 -> for n in 1..=4 {
-        total += n;
+        total += n
     } end,
     sum == 15 andalso total == 10.
 

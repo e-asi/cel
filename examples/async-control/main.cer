@@ -1,5 +1,5 @@
 step(value:i64): i64 ->
-    if value<0  ->  return value;  end,
+    if value<0  ->  return value  end,
     time:sleep_ms(0),
     value+1.
 
@@ -9,17 +9,17 @@ choose(flag:bool): i64 ->
         return value
     ;   _ -> 
         value=step(7),
-        return value;
+        return value
      end.
 
 accumulate(limit:i64): i64 ->
     count=0,
     total=0,
     while count<limit {
-        count+=1;
-        if count==2  -> begin  continue;  end end
-        value=choose(count<3);
-        total+=value;
+        count+=1,
+        if count==2  -> begin  continue;  end end,
+        value=choose(count<3),
+        total+=value,
         if total>10  -> begin  break;  end end
     },
     total.
@@ -30,22 +30,22 @@ main(): String ->
     if total+extra>0  -> 
         label="branch",
         time:sleep_ms(0),
-        return str_concat(label,"!");
+        return str_concat(label,"!")
      end,
     "zero".
 
 sum(values:Vec<i64>): i64 ->
     total=0,
     for value in values {
-        next=step(value);
-        total+=next;
+        next=step(value),
+        total+=next
     },
     total.
 
 actor Counter {
     state { total:i64=0 }
     Run(limit:i64): i64 ->
-        if limit<0  ->  return state.total;  end,
+        if limit<0  ->  return state.total  end,
         before=state.total,
         next=accumulate(limit),
         state.total=before+next,

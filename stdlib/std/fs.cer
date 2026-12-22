@@ -90,7 +90,7 @@ is_dir(path: String): Result<bool, String> -> std::fs::is_dir(path).
 
 /// 判断路径（文件或目录）是否存在。
 exists(path: String): Result<bool, String> ->
-    if is_regular(clone(path))? -> return Ok(true); end,
+    if is_regular(clone(path))? -> return Ok(true) end,
     is_dir(path).
 
 /// 递归删除文件或目录树（受 `--io-root` 沙箱约束）。路径不存在时返回 `Ok(false)`。
@@ -100,9 +100,9 @@ remove_dir_all(path: String): Result<bool, String> ->
         n = len(entries),
         i: u64 = 0,
         while i < n {
-            child = string:concat(string:concat(clone(path), "/"), clone(entries[i]));
-            _ = remove_dir_all(child)?;
-            i += 1;
+            child = string:concat(string:concat(clone(path), "/"), clone(entries[i])),
+            _ = remove_dir_all(child)?,
+            i += 1
         },
         del_dir(path)
     ; is_regular(clone(path))? ->

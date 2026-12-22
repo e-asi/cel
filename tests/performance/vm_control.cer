@@ -8,8 +8,8 @@ fn called(n: u64, seed: u64) -> u64 {
     v = seed;
     i: u64 = 0;
     while i < n {
-        v = leaf(v);
-        i += 1;
+        v = leaf(v),
+        i += 1
     }
     return v;
 }
@@ -19,8 +19,8 @@ fn json_builtin(n: u64) -> u64 {
     count: u64 = 0;
     i: u64 = 0;
     while i < n {
-        if json:is_null(j) -> begin count += 1; end end
-        i += 1;
+        if json:is_null(j) -> begin count += 1; end end,
+        i += 1
     }
     return count;
 }
@@ -30,8 +30,8 @@ fn cancel_loop(n: u64) -> u64 {
     count: u64 = 0;
     i: u64 = 0;
     while i < n {
-        count = (count + i) % 1000003;
-        i += 1;
+        count = (count + i) % 1000003,
+        i += 1
     }
     return count;
 }

@@ -418,7 +418,7 @@ pub(super) fn poll(f: &mut Frame, budget: u32, host: Option<&dyn DirectSendHost>
 #[cfg(test)]
 #[test]
 fn fused_send_loop_preserves_prefix_across_yield_fuel_and_cancel() {
-    let source = "actor Receiver{ on Push(v:u64){} } actor Sender{ on Blast(target:ActorRef<Receiver>,count:u64)->u64{i:u64=0;while i<count{send(target,Receiver::Push(3));i+=1;}return count;} }";
+    let source = "actor Receiver{ on Push(v:u64){} } actor Sender{ on Blast(target:ActorRef<Receiver>,count:u64)->u64{i:u64=0;while i<count{send(target,Receiver::Push(3)),i+=1}return count;} }";
     let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
     let catalog = crate::local_actor::Catalog::compile(&ast, Arc::clone(&image)).unwrap();
@@ -478,7 +478,7 @@ fn fused_send_falls_back_for_shared_fuel_and_preserves_host_errors() {
     use celc_mir::sum_layout::Value;
     let source = "actor Receiver{on Push(v:u64){}}
  actor Sender{on Blast(target:ActorRef<Receiver>,count:u64)->u64{
-  i:u64=0;while i<count{send(target,Receiver::Push(3));i+=1;}return count;
+  i:u64=0;while i<count{send(target,Receiver::Push(3)),i+=1}return count;
  }}";
     let prepared = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));

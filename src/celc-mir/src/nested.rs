@@ -3819,7 +3819,7 @@ mod tests{
      value=Outer{inner:Inner{count:9,active:false},tag:8};
      end end
     n:u64=0;
-    while n<2{value.inner.count+=1;n+=1;}
+    while n<2{value.inner.count+=1,n+=1}
     return Choice::Point(value);
    }
    fn inspect(value:Choice)->u64{
@@ -3994,7 +3994,7 @@ mod tests{
     defer clean(20),
     defer clean(30),
     if flag -> current = 1, return current;
-       _ -> current = 2, return current;
+       _ -> current = 2, return current
     end.
   "#).unwrap();
   let captures=HashMap::from([("update".into(),vec!["current".into()])]);
@@ -4200,9 +4200,9 @@ mod tests{
     counter:u64=0;
     value:Option<Result<u64,bool>>=None();
     while counter<limit{
-     counter+=1;
-     if counter==2 -> begin continue; end end
-     value=Some(Ok(counter));
+     counter+=1,
+     if counter==2 -> begin continue; end end,
+     value=Some(Ok(counter)),
      if counter==5 -> begin break; end end
     }
     return value;
@@ -4225,8 +4225,8 @@ mod tests{
    fn run(limit:u64)->Option<Result<u64,bool>>{
     index:u64=0;
     while index<limit andalso index<10{
-     if index==4 -> begin return Some(Err(true)); end end
-     index+=1;
+     if index==4 -> begin return Some(Err(true)); end end,
+     index+=1
     }
     return Some(Ok(index));
    }

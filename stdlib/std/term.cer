@@ -336,16 +336,16 @@ flatten_container(term: Term): Result<Vec<WireToken>, String> ->
             vec:push(tokens, token(10, len(entries)));
             pairs: Vec<{atom, Heap<Term>}> = [{key, child} || key := child <- entries];
             for pair in pairs {
-                {key, boxed} = pair;
-                vec:push(tokens, base_token({5, 0, 0, 0.0, key, "", <<>>}));
-                item: Term = heap_unbox(boxed)?;
+                {key, boxed} = pair,
+                vec:push(tokens, base_token({5, 0, 0, 0.0, key, "", <<>>})),
+                item: Term = heap_unbox(boxed)?,
                 case split_term(item) of
                     WireNode::Scalar(t) -> vec:push(tokens, t);
                     WireNode::Container(container) -> {
                         sub = flatten_container(container)?;
                         vec_extend(tokens, sub);
                     }
-                end;
+                end
             }
             Ok(tokens)
         };
@@ -356,14 +356,14 @@ flatten_sequence(kind: u64, items: Vec<Heap<Term>>): Result<Vec<WireToken>, Stri
     tokens: Vec<WireToken> = vec:new(),
     vec:push(tokens, token(kind, len(items))),
     for child in items {
-        item: Term = heap_unbox(child)?;
+        item: Term = heap_unbox(child)?,
         case split_term(item) of
             WireNode::Scalar(t) -> vec:push(tokens, t);
             WireNode::Container(container) -> {
                 sub = flatten_container(container)?;
                 vec_extend(tokens, sub);
             }
-        end;
+        end
     },
     Ok(tokens).
 

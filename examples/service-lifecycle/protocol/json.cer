@@ -9,12 +9,12 @@ respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     text:String="",
     case binary:to_utf8(packet) of
         Ok(value) -> text=value;
-        Err(error) -> return failure(error);
+        Err(error) -> return failure(error)
     end,
     document:Json=json:null(),
     case json:parse(text) of
         Ok(value) -> document=value;
-        Err(error) -> return failure(error);
+        Err(error) -> return failure(error)
     end,
     // Admit a bounded delay to demonstrate an in-flight request draining.
     case json:get(document,"delay_ms") of
@@ -24,11 +24,11 @@ respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     case json:get(document,"add") of
         Some(value) -> begin case json:as_u64(value) of
             Some(number) -> delta=number;
-            None -> return failure("add must be an unsigned integer");
+            None -> return failure("add must be an unsigned integer")
         end end;
-        None -> return failure("missing add");
+        None -> return failure("missing add")
     end,
-    if delta>1000000  ->  return failure("add exceeds request limit");  end,
+    if delta>1000000  ->  return failure("add exceeds request limit")  end,
     total:u64=call(counter,Counter::Add(delta,clone(document))),
     fields:Map<String,Json>=map_new(),
     map_put(fields,"total",json:uint(total)),

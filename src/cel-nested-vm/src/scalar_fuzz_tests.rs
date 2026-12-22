@@ -41,7 +41,7 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
          }\n\
          fn slow_bump(k: u64) -> u64 {\n\
              j: u64 = 0; t: u64 = 1;\n\
-             while j < k { t += j + 1; j += 1; }\n\
+             while j < k { t += j + 1, j += 1 }\n\
              return t;\n\
          }\n\
          async fn entry(n: u64, seed: u64) -> u64 {\n",
@@ -63,30 +63,31 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
     let init_items = 2 + rng.range(4);
     out.push_str(&format!(
         "  while i < {init_items} {{\n\
-             vec_push(v, i * 3 + 1);\n\
-             vec_push(rows, Row {{ a: i + 1, b: i * 2 + 1, flag: i % 2 == 0 }});\n\
-             map_put(m, i, i * 5 + 2);\n\
-             i += 1;\n\
+             vec_push(v, i * 3 + 1),\n\
+             vec_push(rows, Row {{ a: i + 1, b: i * 2 + 1, flag: i % 2 == 0 }}),\n\
+             map_put(m, i, i * 5 + 2),\n\
+             i += 1\n\
            }}\n\
            i = 0;\n\
            while i < n {{\n"
     ));
 
     let stmt_count = 3 + rng.range(6);
+    let mut loop_stmts: Vec<String> = Vec::new();
     for _ in 0..stmt_count {
-        let emit_stmt = |rng: &mut Rng, buf: &mut String| {
+        let emit_stmt = |rng: &mut Rng, buf: &mut Vec<String>| {
             let key_mod = 3 + rng.range(13);
             match rng.range(13) {
                 // 0: Scalar arithmetic + signed i64 + inline scalar leaf
                 0 => {
-                    buf.push_str("    si = si + 2 - (si % 3);\n");
-                    buf.push_str("    acc = (acc + mix(acc, i)) % 1000000007;\n");
+                    buf.push("    si = si + 2 - (si % 3)".to_string());
+                    buf.push("    acc = (acc + mix(acc, i)) % 1000000007".to_string());
                 }
                 // 1: Vec<u64> push + index on updated vec
                 1 => {
-                    buf.push_str("    vec_push(v, (i + acc) % 97);\n");
+                    buf.push("    vec_push(v, (i + acc) % 97)".to_string());
                     if rng.chance(1, 2) {
-                        buf.push_str("    acc = (acc + v[len(v) - 1]) % 1000000007;\n");
+                        buf.push("    acc = (acc + v[len(v) - 1]) % 1000000007".to_string());
                     }
                 }
                 // 2: Vec<u64> insert (at front, middle, or end) + read back
@@ -96,83 +97,71 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
                         1 => "len(v)",
                         _ => "i % len(v)",
                     };
-                    buf.push_str(&format!("    vec_insert(v, {pos}, (i * 7 + 1) % 89);\n"));
+                    buf.push(format!("    vec_insert(v, {pos}, (i * 7 + 1) % 89)"));
                     if rng.chance(2, 3) {
-                        buf.push_str("    acc = (acc + v[i % len(v)]) % 1000000007;\n");
+                        buf.push("    acc = (acc + v[i % len(v)]) % 1000000007".to_string());
                     }
                 }
                 // 3: Vec<u64> WithIndex + capacity/len read
                 3 => {
-                    buf.push_str("    v[i % len(v)] = (acc + i) % 101;\n");
-                    buf.push_str("    acc = (acc + v[0] + len(v) + vec_capacity(v)) % 1000000007;\n");
+                    buf.push("    v[i % len(v)] = (acc + i) % 101".to_string());
+                    buf.push("    acc = (acc + v[0] + len(v) + vec_capacity(v)) % 1000000007".to_string());
                 }
                 // 4: Flat Row construction + Vec<Row> push
                 4 => {
-                    buf.push_str(
-                        "    built = Row { a: (i + 1) % 53, b: (acc % 41) + 1, flag: (i + acc) % 2 == 0 };\n\
-                         vec_push(rows, built);\n",
-                    );
+                    buf.push("    built = Row { a: (i + 1) % 53, b: (acc % 41) + 1, flag: (i + acc) % 2 == 0 }".to_string());
+                    buf.push("    vec_push(rows, built)".to_string());
                     if rng.chance(1, 2) {
-                        buf.push_str("    acc = (acc + unwrap_res(classify(built))) % 1000000007;\n");
+                        buf.push("    acc = (acc + unwrap_res(classify(built))) % 1000000007".to_string());
                     }
                 }
                 // 5: Vec<Row> row projection + field reads + aggregate leaf
                 5 => {
-                    buf.push_str("    row = rows[i % len(rows)];\n");
+                    buf.push("    row = rows[i % len(rows)]".to_string());
                     if rng.chance(1, 2) {
-                        buf.push_str("    acc = (acc + row.a + row.b + unwrap_res(classify(row))) % 1000000007;\n");
+                        buf.push("    acc = (acc + row.a + row.b + unwrap_res(classify(row))) % 1000000007".to_string());
                     } else {
-                        buf.push_str(
-                            "    acc = (acc + case classify(row) of Ok(x) -> x; Err(e) -> e + 2 end) % 1000000007;\n",
-                        );
+                        buf.push("    acc = (acc + case classify(row) of Ok(x) -> x; Err(e) -> e + 2 end) % 1000000007".to_string());
                     }
                 }
                 // 6: MapPut + Len(m)
                 6 => {
-                    buf.push_str(&format!(
-                        "    map_put(m, (i + seed) % {key_mod}, (acc + i) % 251);\n\
-                         acc = (acc + len(m)) % 1000000007;\n"
-                    ));
+                    buf.push(format!("    map_put(m, (i + seed) % {key_mod}, (acc + i) % 251)"));
+                    buf.push("    acc = (acc + len(m)) % 1000000007".to_string());
                 }
                 // 7: MapGet consumed by inline Option leaf
                 7 => {
-                    buf.push_str(&format!(
-                        "    acc = (acc + opt_or(map_get(m, (i + 1) % {key_mod}))) % 1000000007;\n"
-                    ));
+                    buf.push(format!("    acc = (acc + opt_or(map_get(m, (i + 1) % {key_mod}))) % 1000000007"));
                 }
                 // 8: MapGet consumed by direct case
                 8 => {
-                    buf.push_str(&format!(
-                        "    acc = (acc + case map_get(m, i % {key_mod}) of Some(x) -> x; None -> 11 end) % 1000000007;\n"
-                    ));
+                    buf.push(format!("    acc = (acc + case map_get(m, i % {key_mod}) of Some(x) -> x; None -> 11 end) % 1000000007"));
                 }
                 // 9: MapRemove consumed by direct case + Len(m)
                 9 => {
-                    buf.push_str(&format!(
-                        "    acc = (acc + case map_remove(m, (i + 2) % {key_mod}) of Some(x) -> x; None -> 13 end + len(m)) % 1000000007;\n"
-                    ));
+                    buf.push(format!("    acc = (acc + case map_remove(m, (i + 2) % {key_mod}) of Some(x) -> x; None -> 13 end + len(m)) % 1000000007"));
                 }
                 // 10: Managed non-inline helper call (tests ViewCache preservation across calls)
                 10 => {
-                    buf.push_str("    acc = (acc + slow_bump(i % 4)) % 1000000007;\n");
+                    buf.push("    acc = (acc + slow_bump(i % 4)) % 1000000007".to_string());
                 }
                 // 11: Row projection pushed into rows (tests RecordTarget managed push guard)
                 11 => {
-                    buf.push_str("    proj = rows[i % len(rows)];\n");
-                    buf.push_str("    vec_push(rows, proj);\n");
-                    buf.push_str("    acc = (acc + proj.a) % 1000000007;\n");
+                    buf.push("    proj = rows[i % len(rows)]".to_string());
+                    buf.push("    vec_push(rows, proj)".to_string());
+                    buf.push("    acc = (acc + proj.a) % 1000000007".to_string());
                 }
                 // 12: Optional fault injection (division by zero or OOB)
                 _ => {
                     if allow_faults && rng.chance(1, 2) {
                         if rng.chance(1, 2) {
                             let trigger = 4 + rng.range(12);
-                            buf.push_str(&format!("    acc = (acc + 100 / ({trigger} - i)) % 1000000007;\n"));
+                            buf.push(format!("    acc = (acc + 100 / ({trigger} - i)) % 1000000007"));
                         } else {
-                            buf.push_str("    if i == 7 -> begin acc += v[len(v) + 5]; end end\n");
+                            buf.push("    if i == 7 -> acc += v[len(v) + 5] end".to_string());
                         }
                     } else {
-                        buf.push_str("    acc = (acc + mix(len(v), len(m))) % 1000000007;\n");
+                        buf.push("    acc = (acc + mix(len(v), len(m))) % 1000000007".to_string());
                     }
                 }
             }
@@ -180,27 +169,33 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
 
         if rng.chance(1, 3) {
             let m = 2 + rng.range(4);
-            out.push_str(&format!("    if (i + acc) % {m} == 0 -> begin\n"));
-            emit_stmt(&mut rng, &mut out);
+            let mut then_stmts = Vec::new();
+            emit_stmt(&mut rng, &mut then_stmts);
+            let then_body = then_stmts.join(",\n");
             if rng.chance(1, 2) {
-                out.push_str("    end; _ -> begin\n");
-                emit_stmt(&mut rng, &mut out);
+                let mut else_stmts = Vec::new();
+                emit_stmt(&mut rng, &mut else_stmts);
+                let else_body = else_stmts.join(",\n");
+                loop_stmts.push(format!("    if (i + acc) % {m} == 0 ->\n{then_body};\n    _ ->\n{else_body}\n    end"));
+            } else {
+                loop_stmts.push(format!("    if (i + acc) % {m} == 0 ->\n{then_body}\n    end"));
             }
-            out.push_str("    end end\n");
         } else {
-            emit_stmt(&mut rng, &mut out);
+            emit_stmt(&mut rng, &mut loop_stmts);
         }
     }
 
-    out.push_str("    i += 1;\n  }\n");
+    loop_stmts.push("    i += 1".to_string());
+    out.push_str(&loop_stmts.join(",\n"));
+    out.push_str("\n  }\n");
 
     // Optional post-loop read-only phase to exercise live_reads transition and cached views.
     if rng.chance(2, 3) {
         out.push_str(
             "  i = 0;\n\
              while i < n {\n\
-               acc = (acc + v[i % len(v)] + rows[i % len(rows)].a + len(m)) % 1000000007;\n\
-               i += 1;\n\
+               acc = (acc + v[i % len(v)] + rows[i % len(rows)].a + len(m)) % 1000000007,\n\
+               i += 1\n\
              }\n",
         );
     }

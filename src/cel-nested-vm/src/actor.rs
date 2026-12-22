@@ -860,9 +860,9 @@ mod tests{
     }
     on Advance(limit:u64)->Option<Result<u64,bool>>{
      while state.count<limit{
-      state.count+=1;
-      if state.count==2 -> begin continue; end end
-      state.latest=Some(Ok(state.count));
+      state.count+=1,
+      if state.count==2 -> begin continue; end end,
+      state.latest=Some(Ok(state.count)),
       if state.count==6 -> begin break; end end
      }
      return state.latest;

@@ -6,24 +6,24 @@ actor ShutdownTimer {
 }
 main(): Result<u64,String> ->
     arguments:Vec<String>=os:args(),
-    if len(arguments)>3 -> return Err("usage: ADDRESS [length|line] [stop-after-ms]"); end,
+    if len(arguments)>3 -> return Err("usage: ADDRESS [length|line] [stop-after-ms]") end,
     address:String="127.0.0.1:4051",
     lines:bool=false,
     stop_after:u64=0,
     if len(arguments)>0 -> address=clone(arguments)[0] end,
     if len(arguments)>1 -> begin
         if str_eq(clone(arguments)[1],"line") -> lines=true;
-         _ -> begin if not str_eq(clone(arguments)[1],"length") -> return Err("protocol must be length or line"); end  end end
+         _ -> begin if not str_eq(clone(arguments)[1],"length") -> return Err("protocol must be length or line") end  end end
      end end,
     if len(arguments)>2 -> begin
         case json:parse(clone(arguments)[2]) of
-            Ok(value) -> begin case json:as_u64(value) of Some(ms) -> stop_after=ms; None -> return Err("stop-after-ms must be an unsigned integer"); end end;
-            Err(error) -> return Err(error);
+            Ok(value) -> begin case json:as_u64(value) of Some(ms) -> stop_after=ms; None -> return Err("stop-after-ms must be an unsigned integer") end end;
+            Err(error) -> return Err(error)
         end
-        if stop_after>600000 -> return Err("stop-after-ms exceeds 10 minutes"); end
+        if stop_after>600000 -> return Err("stop-after-ms exceeds 10 minutes") end
      end end,
     server:ActorRef<Server>=spawn(Server),
-    case call(server,Server::Start(address,lines)) of Ok(started) -> begin end; Err(error) -> return Err(error); end,
+    case call(server,Server::Start(address,lines)) of Ok(started) -> begin end; Err(error) -> return Err(error) end,
     timer:Option<ActorRef<ShutdownTimer>>=None,
     if stop_after>0 -> 
         clock:ActorRef<ShutdownTimer>=spawn(ShutdownTimer),timer=Some(clock),

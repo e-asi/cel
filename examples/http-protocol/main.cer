@@ -4,35 +4,35 @@ main(): i64 ->
     request: Json = json:null(),
     case http:parse_request(wire) of
         Ok(value) -> request = value;
-        Err(error) -> return 1;
+        Err(error) -> return 1
     end,
     method: String = config:string(clone(request), "method", ""),
     target: String = config:string(clone(request), "target", ""),
     host: String = "",
     case http:header(clone(request), "HOST") of
         Some(value) -> host = value;
-        None -> return 2;
+        None -> return 2
     end,
     payload: Binary = binary:from_utf8(""),
     case binary:from_hex(config:string(clone(request), "body", "")) of
         Ok(value) -> payload = value;
-        Err(error) -> return 3;
+        Err(error) -> return 3
     end,
     assert(str_eq(binary:to_hex(clone(payload)), "6869")),
     headers: Json = json:null(),
     case json:parse("{\"Content-Type\":\"application/json\"}") of
         Ok(value) -> headers = value;
-        Err(error) -> return 4;
+        Err(error) -> return 4
     end,
     response: Binary = binary:from_utf8(""),
     case http:build_response(200, headers, payload) of
         Ok(value) -> response = value;
-        Err(error) -> return 5;
+        Err(error) -> return 5
     end,
     text: String = "",
     case binary:to_utf8(response) of
         Ok(value) -> text = value;
-        Err(error) -> return 6;
+        Err(error) -> return 6
     end,
     assert(str_eq(method, "POST")),
     assert(str_eq(target, "/counter/inc")),

@@ -6,5 +6,5 @@ enum List<T>{End,Next(Link<T>)}
 heap_list<T>(values:Vec<T>): Result<Heap<List<T>>,String> ->
     nodes:Heap<List<T>>=heap_new(List::End)?,
     index:u64=len(values),
-    while index>0{index-=1;nodes=heap_new(List::Next(Link{head:clone(values[index]),tail:nodes}))?;},
+    while index>0{index-=1,nodes=heap_new(List::Next(Link{head:clone(values[index]),tail:nodes}))?},
     Ok(nodes).

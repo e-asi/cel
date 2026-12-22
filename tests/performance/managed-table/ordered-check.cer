@@ -3,8 +3,8 @@
         assert(case ordered_set_table:last(t) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==n-1 end; _->false end);
         i:u64=0;
         while i+1<n {
-            assert(case ordered_set_table:next(t,<<i:64/big>>) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==i+1 end; _->false end);
-            i+=1;
+            assert(case ordered_set_table:next(t,<<i:64/big>>) of Ok(Some(p))->begin {k,_}=p; <<word:64/big>> = k; word==i+1 end; _->false end),
+            i+=1
         }
         return case ordered_set_table:next(t,<<i:64/big>>) of Ok(None)->true; _->false end;
     }

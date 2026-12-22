@@ -4,8 +4,8 @@ actor LoadTarget {
             x: u64 = v;
             i: u64 = 0;
             while i < iters {
-                x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7);
-                i += 1;
+                x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7),
+                i += 1
             }
             state.acc = state.acc bxor x;
             return x;

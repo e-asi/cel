@@ -11,8 +11,8 @@
       "en": "Write the HTTP/1.1 request and body and return the byte count. The write timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000).\n",
-      "previousDefault": "1tkrv8i",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000).\n",
+      "previousDefault": "t665pt",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -26,8 +26,8 @@
       "en": "Write the HTTP/1.1 response and body and return the byte count. The write timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000).\n",
-      "previousDefault": "1mkbenu",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000).\n",
+      "previousDefault": "ktb5cf",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -37,12 +37,12 @@
   },
   "http1:recv_request_head/2": {
     "description": {
-      "zh": "读取并解析请求头（与 `UCELL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_request_head_limited`）。正常 EOF 返回 Ok(None)。",
+      "zh": "读取并解析请求头（与 `CEL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_request_head_limited`）。正常 EOF 返回 Ok(None)。",
       "en": "Read and parse the request head under the configured header limit (256 KiB by default). A clean EOF returns Ok(None)."
     },
     "example": {
-      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_request_head(peer, 1000).\n",
-      "previousDefault": "1o52z92",
+      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_request_head(peer, 1000).\n",
+      "previousDefault": "13y8wo1",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -56,8 +56,8 @@
       "en": "Read and parse a request head with the same max_bytes limit at both stages. A clean EOF returns Ok(None)."
     },
     "example": {
-      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_request_head_limited(peer, 4096, 1000).\n",
-      "previousDefault": "2fnbae",
+      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_request_head_limited(peer, 4096, 1000).\n",
+      "previousDefault": "1jebcsx",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -67,12 +67,12 @@
   },
   "http1:recv_response_head/2": {
     "description": {
-      "zh": "读取并解析响应头（与 `UCELL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_response_head_limited`）。正常 EOF 返回 Ok(None)。",
+      "zh": "读取并解析响应头（与 `CEL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_response_head_limited`）。正常 EOF 返回 Ok(None)。",
       "en": "Read and parse the response head under the configured header limit (256 KiB by default). A clean EOF returns Ok(None)."
     },
     "example": {
-      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_response_head(client, 1000).\n",
-      "previousDefault": "1qs10v9",
+      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_response_head(client, 1000).\n",
+      "previousDefault": "1c9xsse",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -86,8 +86,8 @@
       "en": "Read and parse a response head with the same max_bytes limit at both stages. A clean EOF returns Ok(None)."
     },
     "example": {
-      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_response_head_limited(client, 4096, 1000).\n",
-      "previousDefault": "1lf06hh",
+      "source": "main(): Result<Option<Json>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_response_head_limited(client, 4096, 1000).\n",
+      "previousDefault": "qx87om",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -101,8 +101,8 @@
       "en": "Read one request with the given body limit in bytes and timeout in milliseconds. An unframed request has an empty body, leaving the next message on the connection."
     },
     "example": {
-      "source": "main(): Result<Option<http1::Message>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_request(peer, 4096, 1000).\n",
-      "previousDefault": "nit3g2",
+      "source": "main(): Result<Option<http1::Message>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = http1:send_request(client, \"POST\", \"/hello\", address, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_request(peer, 4096, 1000).\n",
+      "previousDefault": "1m4plxv",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -116,8 +116,8 @@
       "en": "Read one response within the body limit and timeout. The original method determines HEAD and CONNECT handling. Informational responses can be read individually."
     },
     "example": {
-      "source": "main(): Result<Option<http1::Message>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_response(client, \"POST\", 4096, 1000).\n",
-      "previousDefault": "1bropxf",
+      "source": "main(): Result<Option<http1::Message>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = http1:send_response(peer, 200, json:object(#{}), <<\"hello\">>, 1000)?,\n    http1:recv_response(client, \"POST\", 4096, 1000).\n",
+      "previousDefault": "1v85qyy",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

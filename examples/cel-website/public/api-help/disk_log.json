@@ -11,8 +11,8 @@
       "en": "Create or reopen the log inside the I/O root, recovering previously committed records."
     },
     "example": {
-      "source": "main(): Result<bool,String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    disk_log:sync(handle).\n",
-      "previousDefault": "1kfu7n0",
+      "source": "main(): Result<bool,String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)) },\n    disk_log:sync(handle).\n",
+      "previousDefault": "1xqq7kj",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -26,8 +26,8 @@
       "en": "Append one Term and return its zero-based record number."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    disk_log:log(clone(handle), term:str(\"hello\")).\n",
-      "previousDefault": "nqk5e4",
+      "source": "main(): Result<u64, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)) },\n    disk_log:log(clone(handle), term:str(\"hello\")).\n",
+      "previousDefault": "6m3xrj",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -41,8 +41,8 @@
       "en": "Read the record by its zero-based number. A missing record returns None."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    _ = disk_log:log(clone(handle), term:str(\"hello\"))?,\n    disk_log:read(clone(handle), 0).\n",
-      "previousDefault": "nmswz9",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)) },\n    _ = disk_log:log(clone(handle), term:str(\"hello\"))?,\n    disk_log:read(clone(handle), 0).\n",
+      "previousDefault": "so96ke",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -56,8 +56,8 @@
       "en": "Read the record and allow additional atoms during decoding, as in term:binary_to_term_with_atoms."
     },
     "example": {
-      "source": "main(): Result<Option<term::Term>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    _ = disk_log:log(clone(handle), term:str(\"hello\"))?,\n    disk_log:read(clone(handle), 0, lists:duplicate(1, 'score')).\n",
-      "previousDefault": "1y9z2f1",
+      "source": "main(): Result<Option<term::Term>, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)) },\n    _ = disk_log:log(clone(handle), term:str(\"hello\"))?,\n    disk_log:read(clone(handle), 0, lists:duplicate(1, 'score')).\n",
+      "previousDefault": "10v7jmw",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -71,8 +71,8 @@
       "en": "Wait for committed records to reach durable storage."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)); },\n    disk_log:sync(clone(handle)).\n",
-      "previousDefault": "8ggbke",
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    handle = disk_log:open(clone(path))?,\n    defer { _ = disk_log:close(clone(handle)) },\n    disk_log:sync(clone(handle)).\n",
+      "previousDefault": "1chs9iv",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
@@ -86,8 +86,8 @@
       "en": "Close the log and release its handle."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)); },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)); },\n    handle = disk_log:open(clone(path))?,\n    disk_log:close(clone(handle)).\n",
-      "previousDefault": "1gvfkr5",
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    handle = disk_log:open(clone(path))?,\n    disk_log:close(clone(handle)).\n",
+      "previousDefault": "3vlmo5",
       "execution": "local",
       "note": {
         "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",

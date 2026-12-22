@@ -633,8 +633,8 @@ mod tests {
                  i: u64 = 0;
                  hits: u64 = 0;
                  while i < n {
-                     if is_elem(i, clone(s)) -> begin hits += 1; end end
-                     i += 1;
+                     if is_elem(i, clone(s)) -> begin hits += 1; end end,
+                     i += 1
                  }
                  return hits;
              }",
@@ -662,10 +662,10 @@ mod tests {
                  i: u64 = 0;
                  sum: u64 = 0;
                  while i < n {
-                     out = pop(q);
-                     q = out.q;
-                     case out.v of Some(v) -> begin sum += v; end; None -> begin end end;
-                     i += 1;
+                     out = pop(q),
+                     q = out.q,
+                     case out.v of Some(v) -> begin sum += v; end; None -> begin end end,
+                     i += 1
                  }
                  return sum;
              }",
@@ -689,8 +689,8 @@ mod tests {
                  i: u64 = 0;
                  sum: u64 = 0;
                  while i < n {
-                     case peek(clone(q)) of Some(v) -> begin sum += v; end; None -> begin end end;
-                     i += 1;
+                     case peek(clone(q)) of Some(v) -> begin sum += v; end; None -> begin end end,
+                     i += 1
                  }
                  return sum;
              }",

@@ -69,7 +69,7 @@
 
 ### Step C：被动 `tcp_read` 的水位感知栈卸载与 Stackless Cranelift Segment
 
-为兼容业务侧习惯编写命令式 `while open { data = tcp_read(sock)?; ... }` 的代码，消除第 2,049 条连接的断层：
+为兼容业务侧习惯编写命令式 `while open { data = tcp_read(sock)?, ... }` 的代码，消除第 2,049 条连接的断层：
 1. **短等待快路径保留，长等待自动卸栈**：
    * `tcp_read` 首选非阻塞直读（命中率最高，如 `tcp-steady` 64 并发跑在零挂起快路径上，吞吐零损失）；
    * 若返回 `WouldBlock`：当全局活跃 `IoFiber` 数 `< HIGH_WATERMARK (1024)` 时可短暂保留栈帧以换取最低唤醒延迟；当活跃挂起数 `≥ HIGH_WATERMARK` 时，不申请长期驻留的 `NativeFiberSession` 栈，而是走到 **Stackless Cranelift Segment** 挂起路径。

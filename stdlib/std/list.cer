@@ -45,7 +45,7 @@ scan_pattern_prefix<T>(list: List<T>, limit: u64): {List<T>, Vec<T>} ->
             List::Cons(link) -> {
                 if len(heads) + 1 == limit ->
                     vec:push(heads, link.head),
-                    return {list, heads};
+                    return {list, heads}
                  end
                 next = read_pattern_tail(clone(link.tail));
                 vec:push(heads, link.head);
@@ -62,8 +62,8 @@ skip_pattern_prefix<T>(list: List<T>, count: u64): List<T> ->
         case rest of
             List::Empty -> return List::Empty;
             List::Cons(link) -> rest = read_pattern_tail(link.tail)
-        end
-        remaining = remaining - 1;
+        end,
+        remaining = remaining - 1
     },
     rest.
 
@@ -102,7 +102,7 @@ build_literal_link<T>(head: T, tail: List<T>): List<T> ->
 from_vec<T>(xs: Vec<T>): Result<List<T>, String> ->
     acc: List<T> = new(),
     i = len(xs),
-    while i > 0 { i -= 1; acc = cons(clone(xs[i]), acc)?; },
+    while i > 0 { i -= 1, acc = cons(clone(xs[i]), acc)? },
     Ok(acc).
 
 /// 按链接顺序生成向量，传播堆节点读取错误。
@@ -112,8 +112,8 @@ to_vec<T>(xs: List<T>): Result<Vec<T>, String> ->
     while true {
         case uncons(rest)? of
             Some({x, tail}) -> vec:push(out, x), rest = tail;
-            None -> return Ok(out);
-        end;
+            None -> return Ok(out)
+        end
     },
     Ok(out).
 
@@ -124,8 +124,8 @@ foldl<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String> ->
     while true {
         case uncons(rest)? of
             Some({x, tail}) -> acc = f(acc, x), rest = tail;
-            None -> return Ok(acc);
-        end;
+            None -> return Ok(acc)
+        end
     },
     Ok(acc).
 

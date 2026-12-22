@@ -5,8 +5,8 @@
       "en": "Listen on the given address for HTTP/3 sessions over QUIC and TLS."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen(\"127.0.0.1:0\", cert, key)?,\n    defer { _ = http3:close(listener); },\n    http3:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "1exuy50",
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen(\"127.0.0.1:0\", cert, key)?,\n    defer { _ = http3:close(listener) },\n    http3:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "13satnz",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -20,8 +20,8 @@
       "en": "Listen on the given address for HTTP/3 sessions over QUIC and TLS. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    http3:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "ncpvqm",
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    http3:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "1h5s969",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -35,8 +35,8 @@
       "en": "Return the listener’s bound address and actual port."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    http3:local_addr(listener).\n",
-      "previousDefault": "14bcp6g",
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    http3:local_addr(listener).\n",
+      "previousDefault": "1vwo9wf",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -50,8 +50,8 @@
       "en": "Return the listener’s bound address and actual port. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    http3:local_addr_timeout(listener, 2000).\n",
-      "previousDefault": "ncpvqm",
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    http3:local_addr_timeout(listener, 2000).\n",
+      "previousDefault": "1h5s969",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -65,8 +65,8 @@
       "en": "Establish a client session and return its handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect(address, \"localhost\", ca)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "161dmlw",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect(address, \"localhost\", ca)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1r8l4l",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -80,8 +80,8 @@
       "en": "Establish a client session and return its handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "wo4rnm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1nuc77v",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -95,8 +95,8 @@
       "en": "Accept a connection and return its server-side session handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept(listener)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "1nazoz8",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept(listener)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "cnklm5",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -110,8 +110,8 @@
       "en": "Accept a connection and return its server-side session handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "wo4rnm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1nuc77v",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -125,8 +125,8 @@
       "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "1xye68k",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "swkejx",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -140,8 +140,8 @@
       "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "wo4rnm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1nuc77v",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -155,8 +155,8 @@
       "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request(session)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "13alkw",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request(session)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "12md5o1",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -170,8 +170,8 @@
       "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "wo4rnm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1nuc77v",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -185,8 +185,8 @@
       "en": "Read the request method, URI, body and header name and value pairs from the request handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request(stream)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "1sgjri0",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request(stream)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1j3adft",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -200,8 +200,8 @@
       "en": "Read the request method, URI, body and header name and value pairs from the request handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "wo4rnm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1nuc77v",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -215,8 +215,8 @@
       "en": "Send the status, headers and body, then release the request handle."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond(stream, 200, lists:duplicate(0, <<0>>), request_data[2]).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "12fkjbs",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond(stream, 200, lists:duplicate(0, <<0>>), request_data[2]).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "11p3otl",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
@@ -230,8 +230,8 @@
       "en": "Send the status, headers and body, then release the request handle. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener); },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server); },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session); },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
-      "previousDefault": "wo4rnm",
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1nuc77v",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",

@@ -102,8 +102,8 @@ worker_pool(prefix: String, count: u64, restart: Restart, max_restarts: u64, win
             max_restarts,
             window_ms,
             shutdown_ms
-        };
-        vec_push(out, spec);
+        },
+        vec_push(out, spec),
         i += 1
     },
     out.

@@ -5,15 +5,15 @@ import service.worker;
 actor Server {
     Run(address:String,connections:u64,lines:bool): Result<u64,String> ->
         listener:u64=0,
-        case tcp:listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
+        case tcp:listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error) end,
         counter:ActorRef<Counter>=spawn(domain::counter::Counter),
         workers:Vec<ActorRef<Worker>>=vec_new(),
         index:u64=0,
         while index<2 {
-            worker:ActorRef<Worker>=spawn(Worker);vec_push(workers,worker);
-            send(worker,Worker::Run(listener,counter,connections,lines));index+=1;
+            worker:ActorRef<Worker>=spawn(Worker),vec_push(workers,worker),
+            send(worker,Worker::Run(listener,counter,connections,lines)),index+=1
         },
-        for worker in workers {call(worker,Worker::Done());stop(worker,Worker);},
+        for worker in workers {call(worker,Worker::Done()),stop(worker,Worker)},
         tcp:close(listener),
         total:u64=call(counter,domain::counter::Counter::Total()), stop(counter,Counter),
         Ok(total).

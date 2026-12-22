@@ -25,7 +25,7 @@ self_pid(): Result<{String,u64,u64},String> -> std::pg::self_pid().
 impl Members for {String,u64,u64} {
     ids(value: Self): Result<Vec<u64>,String> ->
         {name,epoch,id}=value, {here,instance,_}=self_pid()?,
-        if name!=here orelse epoch!=instance -> return Err("expected a local pg member"); end,
+        if name!=here orelse epoch!=instance -> return Err("expected a local pg member") end,
         xs:Vec<u64>=vec:new(), vec:push(xs,id), Ok(xs).
 }
 
@@ -33,9 +33,9 @@ impl Members for Vec<{String,u64,u64}> {
     ids(value: Self): Result<Vec<u64>,String> ->
         {here,instance,_}=self_pid()?, xs:Vec<u64>=vec:new(),
         for entry in value {
-            {name,epoch,id}=entry;
-            if name!=here orelse epoch!=instance -> return Err("expected local pg members"); end
-            vec:push(xs,id);
+            {name,epoch,id}=entry,
+            if name!=here orelse epoch!=instance -> return Err("expected local pg members") end,
+            vec:push(xs,id)
         }, Ok(xs).
 }
 

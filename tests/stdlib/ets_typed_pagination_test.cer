@@ -12,9 +12,9 @@ main(): Result<u64, String> -> begin
     t = ets:new_ordered_set("u64,u64", 0)?;
     i: u64 = 1;
     while i <= 12 {
-        row = make_row(i, i * 10)?;
-        ets:insert(t, row)?;
-        i += 1;
+        row = make_row(i, i * 10)?,
+        ets:insert(t, row)?,
+        i += 1
     }
 
     // 1. Typed versioned lookup + CAS
@@ -36,9 +36,9 @@ main(): Result<u64, String> -> begin
     cursor: u64 = 0;
     done: bool = false;
     while not done {
-        page = ets:select_page(t, "col1 >= 50", 3, cursor)?;
-        pages += 1;
-        count += len(page.rows);
+        page = ets:select_page(t, "col1 >= 50", 3, cursor)?,
+        pages += 1,
+        count += len(page.rows),
         case page.continuation of
             Some(next) -> begin cursor = next; end;
             None -> begin done = true; end

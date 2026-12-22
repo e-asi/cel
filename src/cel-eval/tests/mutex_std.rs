@@ -69,9 +69,9 @@ fn cancelling_a_parked_holder_releases_the_mutex_for_another_turn() {
             seen=std_atomic:load_bool(ready)?;
             attempts:u64=0;
             while not seen andalso attempts<2000 {
-                std::time::sleep_ms(1);
-                seen=std_atomic:load_bool(ready)?;
-                attempts+=1;
+                std::time::sleep_ms(1),
+                seen=std_atomic:load_bool(ready)?,
+                attempts+=1
             }
             assert(seen);
             assert(not std_mutex:try_lock(m)?);

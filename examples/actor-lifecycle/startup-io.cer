@@ -4,7 +4,7 @@ actor Document {
         content=fs:read_text_limited(path,4096),
         case content of
             Ok(text) -> state.text=text,return Ok(true);
-            Err(error) -> return Err(error);
+            Err(error) -> return Err(error)
         end.
     Read(): String -> state.text.
 }

@@ -19,7 +19,7 @@ actor CounterServer {
            ;
             gen_server::CallReply::Stop({_, reply_val, new_state}) ->
                 state.count = new_state,
-                return reply_val;
+                return reply_val
            
         end.
 
@@ -80,10 +80,10 @@ main(): Result<String, String> ->
     added_res = call(sup, DemoSupervisor::CallAdd(42)),
     added_val = case added_res of
         Ok(v) -> v;
-        Err(reason) -> return Err(reason);
+        Err(reason) -> return Err(reason)
     end,
     recovered_count = call(sup, DemoSupervisor::CrashAndRecover()),
-    if shutting_down -> return Err("unexpected shutdown"); end,
-    if added_val != 42 -> return Err("counter add mismatch"); end,
-    if recovered_count != 0 -> return Err("restarted worker state should reset to 0"); end,
+    if shutting_down -> return Err("unexpected shutdown") end,
+    if added_val != 42 -> return Err("counter add mismatch") end,
+    if recovered_count != 0 -> return Err("restarted worker state should reset to 0") end,
     Ok("otp_ok:mode=${mode},strategy=${strategy}").

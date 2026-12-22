@@ -7,10 +7,10 @@ strip_comment(line: String): String ->
     n = len(line),
     i: u64 = 0,
     while i < n {
-        c = string:slice(line, i, i + 1);
-        if c == "\"" -> in_quote = not in_quote end;
-        if c == "#" andalso not in_quote -> return string:slice(line, 0, i); end;
-        i += 1;
+        c = string:slice(line, i, i + 1),
+        if c == "\"" -> in_quote = not in_quote end,
+        if c == "#" andalso not in_quote -> return string:slice(line, 0, i) end,
+        i += 1
     },
     line.
 
@@ -29,7 +29,7 @@ parse(text: String): Result<Map<String, String>, String> ->
     lines = string:split(text, "\n", 'all'),
     i: u64 = 0,
     while i < len(lines) {
-        clean = string:trim(strip_comment(clone(lines[i])));
+        clean = string:trim(strip_comment(clone(lines[i]))),
         if len(clean) > 0 ->
             if string:slice(clean, 0, 1) == "[" ->
                 if string:slice(clean, len(clean) - 1, len(clean)) != "]" ->
@@ -48,8 +48,8 @@ parse(text: String): Result<Map<String, String>, String> ->
                         maps:put(out, full_k, raw_v)
                 end
             end
-        end;
-        i += 1;
+        end,
+        i += 1
     },
     Ok(out).
 
@@ -63,11 +63,11 @@ stringify(doc: Map<String, String>): String ->
     keys = maps:keys(clone(doc)),
     i: u64 = 0,
     while i < len(keys) {
-        k = clone(keys[i]);
-        v = maps:get_or(clone(doc), clone(k), "");
-        if i > 0 -> out = string:concat(out, "\n") end;
-        escaped = string:replace(v, "\"", "\\\"", 'all');
-        out = string:concat(out, "${k} = \"${escaped}\"");
-        i += 1;
+        k = clone(keys[i]),
+        v = maps:get_or(clone(doc), clone(k), ""),
+        if i > 0 -> out = string:concat(out, "\n") end,
+        escaped = string:replace(v, "\"", "\\\"", 'all'),
+        out = string:concat(out, "${k} = \"${escaped}\""),
+        i += 1
     },
     out.

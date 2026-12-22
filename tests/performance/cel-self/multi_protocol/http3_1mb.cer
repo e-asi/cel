@@ -6,12 +6,12 @@ actor H3BigServer {
         total: u64 = 0;
         i: u64 = 0;
         while i < count {
-            req_id = http3:accept_request_timeout(session, 5000)?;
-            msg: Vec<Binary> = http3:read_request(req_id)?;
-            total += len(msg[2]);
-            fields: Vec<Binary> = vec:new();
-            http3:respond(req_id, 200, fields, <<"ok">>)?;
-            i += 1;
+            req_id = http3:accept_request_timeout(session, 5000)?,
+            msg: Vec<Binary> = http3:read_request(req_id)?,
+            total += len(msg[2]),
+            fields: Vec<Binary> = vec:new(),
+            http3:respond(req_id, 200, fields, <<"ok">>)?,
+            i += 1
         }
         return Ok(total);
     }
@@ -29,15 +29,15 @@ async fn main() -> Result<u64, String> {
     client = http3:connect_timeout(addr, "localhost", ca, 5000)?;
     payload = <<68>>;
     while len(payload) < chunk {
-        payload = (binary:concat(clone(payload), payload))?;
+        payload = (binary:concat(clone(payload), payload))?
     }
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < count {
-        fields: Vec<Binary> = vec:new();
-        reply: Vec<Binary> = http3:send_request_timeout(client, "POST", "https://localhost/up", fields, clone(payload), 10000)?;
-        assert(len(reply) >= 2);
-        i += 1;
+        fields: Vec<Binary> = vec:new(),
+        reply: Vec<Binary> = http3:send_request_timeout(client, "POST", "https://localhost/up", fields, clone(payload), 10000)?,
+        assert(len(reply) >= 2),
+        i += 1
     }
     elapsed_ns = time:monotonic_ns() - t0;
     _ = http3:close(client)?;

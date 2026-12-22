@@ -35,13 +35,13 @@ bool_to_string(b: bool): String -> to_string(b).
 /// 将完整整数字符串解析为 `i64`（若存在尾部非数字字符则返回 `Err`）。
 string_to_integer(s: String): Result<i64, String> ->
     {n, rest} = string:to_integer(s)?,
-    if rest.len() > 0 -> return Err(str_concat("trailing characters in integer: ", rest)); end,
+    if rest.len() > 0 -> return Err(str_concat("trailing characters in integer: ", rest)) end,
     Ok(n).
 
 /// 将完整浮点数字符串解析为 `f64`（若存在尾部非数字字符则返回 `Err`）。
 string_to_float(s: String): Result<f64, String> ->
     {x, rest} = string:to_float(s)?,
-    if rest.len() > 0 -> return Err(str_concat("trailing characters in float: ", rest)); end,
+    if rest.len() > 0 -> return Err(str_concat("trailing characters in float: ", rest)) end,
     Ok(x).
 
 /// 返回两个 `i64` 中的较大值。

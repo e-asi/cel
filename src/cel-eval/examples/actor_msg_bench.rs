@@ -118,8 +118,8 @@ fn main() {
         on Run(target: ActorRef<OrderBook>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                send(target, OrderBook::Order(i, 100, 2));
-                i += 1;
+                send(target, OrderBook::Order(i, 100, 2)),
+                i += 1
             }
             return count;
         }
@@ -143,9 +143,9 @@ fn main() {
         on Run(target: ActorRef<FeedSink>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                t = Tick { seq: i, price: 4200, qty: 3 };
-                send(target, FeedSink::OnTick(t));
-                i += 1;
+                t = Tick { seq: i, price: 4200, qty: 3 },
+                send(target, FeedSink::OnTick(t)),
+                i += 1
             }
             return count;
         }
@@ -168,9 +168,9 @@ fn main() {
         on Run(target: ActorRef<AuditSink>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                ev = Event { id: i, tag: "order.fill", delta: 5 };
-                send(target, AuditSink::Record(ev));
-                i += 1;
+                ev = Event { id: i, tag: "order.fill", delta: 5 },
+                send(target, AuditSink::Record(ev)),
+                i += 1
             }
             return count;
         }
@@ -194,9 +194,9 @@ fn main() {
         on Run(target: ActorRef<FilterSink>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                ev = Event { id: i, tag: "order.fill", delta: 5 };
-                send(target, FilterSink::Record(ev));
-                i += 1;
+                ev = Event { id: i, tag: "order.fill", delta: 5 },
+                send(target, FilterSink::Record(ev)),
+                i += 1
             }
             return count;
         }
@@ -223,12 +223,12 @@ fn main() {
         on Run(target: ActorRef<MapSink>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                m: Map<atom, Term> = map_new();
-                map_put(m, 'id', Term::Int(1));
-                map_put(m, 'tag', Term::Str("order.fill"));
-                map_put(m, 'delta', Term::Int(5));
-                send(target, MapSink::OnMap(m));
-                i += 1;
+                m: Map<atom, Term> = map_new(),
+                map_put(m, 'id', Term::Int(1)),
+                map_put(m, 'tag', Term::Str("order.fill")),
+                map_put(m, 'delta', Term::Int(5)),
+                send(target, MapSink::OnMap(m)),
+                i += 1
             }
             return count;
         }
@@ -255,12 +255,12 @@ fn main() {
         on Run(target: ActorRef<ListSink>, count: u64) -> u64 {
             i: u64 = 0;
             while i < count {
-                xs: Vec<Term> = vec_new();
-                vec_push(xs, Term::Int(1));
-                vec_push(xs, Term::Str("order.fill"));
-                vec_push(xs, Term::Int(5));
-                send(target, ListSink::OnList(xs));
-                i += 1;
+                xs: Vec<Term> = vec_new(),
+                vec_push(xs, Term::Int(1)),
+                vec_push(xs, Term::Str("order.fill")),
+                vec_push(xs, Term::Int(5)),
+                send(target, ListSink::OnList(xs)),
+                i += 1
             }
             return count;
         }

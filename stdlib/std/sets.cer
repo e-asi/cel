@@ -38,8 +38,8 @@ from_list<T>(xs: Vec<T>): Set<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        maps:put(entries, clone(xs[i]), true);
-        i += 1;
+        maps:put(entries, clone(xs[i]), true),
+        i += 1
     },
     Set { entries }.
 
@@ -49,8 +49,8 @@ union<T>(a: Set<T>, b: Set<T>): Set<T> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        maps:put(a.entries, clone(ks[i]), true);
-        i += 1;
+        maps:put(a.entries, clone(ks[i]), true),
+        i += 1
     },
     a.
 
@@ -60,9 +60,9 @@ intersection_iter<T>(small: Set<T>, large: Set<T>): Set<T> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        k = clone(ks[i]);
-        if maps:has(large.entries, clone(k)) -> maps:put(entries, k, true) end
-        i += 1;
+        k = clone(ks[i]),
+        if maps:has(large.entries, clone(k)) -> maps:put(entries, k, true) end,
+        i += 1
     },
     Set { entries }.
 
@@ -78,20 +78,20 @@ subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        maps:remove(a.entries, clone(ks[i]));
-        i += 1;
+        maps:remove(a.entries, clone(ks[i])),
+        i += 1
     },
     a.
 
 /// 判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
 is_subset<T>(a: Set<T>, b: Set<T>): bool ->
-    if len(a.entries) > len(b.entries) -> return false; end,
+    if len(a.entries) > len(b.entries) -> return false end,
     ks = [k || k := _ <- a.entries],
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if not maps:has(b.entries, clone(ks[i])) -> return false; end
-        i += 1;
+        if not maps:has(b.entries, clone(ks[i])) -> return false end,
+        i += 1
     },
     true.
 
@@ -100,8 +100,8 @@ disjoint_iter<T>(small: Set<T>, large: Set<T>): bool ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if maps:has(large.entries, clone(ks[i])) -> return false; end
-        i += 1;
+        if maps:has(large.entries, clone(ks[i])) -> return false end,
+        i += 1
     },
     true.
 

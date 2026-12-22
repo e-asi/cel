@@ -499,7 +499,7 @@ mod tests {
 
  #[test]
  fn control_verifier_rejects_corrupted_targets_and_projections(){
-  let ast=ast::parse("async fn entry(flag:bool,value:i64)->i64{if flag -> begin await std::time::sleep_ms(0); end end while value<4{await std::time::sleep_ms(0);value+=1;}return value;}").unwrap();
+  let ast=ast::parse("async fn entry(flag:bool,value:i64)->i64{if flag -> begin await std::time::sleep_ms(0); end end while value<4{await std::time::sleep_ms(0),value+=1}return value;}").unwrap();
   let valid=lower(&ast,"entry").unwrap();
   let mut bad=valid.clone();
   let branch=bad.segments.iter_mut().find(|segment|matches!(segment.exit,SegmentExit::Branch{..})).unwrap();

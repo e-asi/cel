@@ -1072,9 +1072,9 @@ mod tests{
    fn advance(counter:u64,latest:Option<Result<u64,bool>>,limit:u64)
       ->Option<Result<u64,bool>>{
     while counter<limit{
-     counter+=1;
-     if counter==2 -> begin continue; end end
-     latest=Some(Ok(counter));
+     counter+=1,
+     if counter==2 -> begin continue; end end,
+     latest=Some(Ok(counter)),
      if counter==6 -> begin break; end end
     }
     return latest;

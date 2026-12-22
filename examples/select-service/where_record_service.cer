@@ -10,9 +10,9 @@ main(): Result<String,String> ->
     records=spawn(Gateway::<Strict<JsonRecordCodec>>),
     configure=request(records,Gateway::<Strict<JsonRecordCodec>>::Configure(Strict{inner:JsonRecordCodec{limit:100}})),
     case receive(configure,Gateway::<Strict<JsonRecordCodec>>::Configure,1000)? of
-        Some(done) -> assert(done); None -> stop(records,Gateway::<Strict<JsonRecordCodec>>),return Err("configure timeout");
+        Some(done) -> assert(done); None -> stop(records,Gateway::<Strict<JsonRecordCodec>>),return Err("configure timeout")
     end,
     pending=request(records,Gateway::<Strict<JsonRecordCodec>>::Handle(text)),
     reply=receive(pending,Gateway::<Strict<JsonRecordCodec>>::Handle,1000),
     stop(records,Gateway::<Strict<JsonRecordCodec>>),
-    case reply? of Some(value) -> return value; None -> return Err("handle timeout"); end.
+    case reply? of Some(value) -> return value; None -> return Err("handle timeout") end.

@@ -7,10 +7,10 @@ fn number(text: String, maximum: u64) -> Result<u64, String> {
     value: u64 = 0;
     i: u64 = 0;
     while i < len(bytes) {
-        digit = bytes[i];
-        if digit < 48 orelse digit > 57 -> begin return Err("expected a positive integer"); end end
-        value = value * 10 + digit - 48;
-        i += 1;
+        digit = bytes[i],
+        if digit < 48 orelse digit > 57 -> begin return Err("expected a positive integer"); end end,
+        value = value * 10 + digit - 48,
+        i += 1
     }
     if value == 0 orelse value > maximum -> begin return Err("benchmark setting out of range"); end end
     return Ok(value);

@@ -33,8 +33,8 @@ fn p1_sparse_const_table_checks_empty_slot_before_hit() {
             acc: i64 = 0;
             i: i64 = 0;
             while i < 200 {
-                acc = acc + lookup(sentinel);
-                i = i + 1;
+                acc = acc + lookup(sentinel),
+                i = i + 1
             }
             return acc;
         }
@@ -178,7 +178,7 @@ fn p2_const_bool_short_circuit_and_generic_array_33() {
         }
         fn main() -> i64 {
             v = first([42; 33]);
-            if (not A) andalso B -> return v; end
+            if (not A) andalso B -> return v end
             return 0;
         }
         "#,

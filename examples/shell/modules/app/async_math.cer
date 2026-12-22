@@ -17,7 +17,7 @@ delayed_counter(counter:Counter): Counter ->
 sum_steps(values:Vec<i64>): i64 ->
     total=0,
     for value in values {
-        next=delayed_twice(value);
-        total+=next;
+        next=delayed_twice(value),
+        total+=next
     },
     total.

@@ -132,7 +132,7 @@ fn ownership_tracks_loop_backedges_and_branch_reinitialization() {
            fn main() {
              value: String = "hello";
              i: i64 = 0;
-             while i < 4 { consume(value); i += 1; }
+             while i < 4 { consume(value), i += 1 }
            }"#,
         "UseAfterMove",
     );
@@ -163,7 +163,7 @@ fn ownership_for_loop_move_vs_borrow_on_vec() {
     assert_ownership_error(
         r#"fn main() {
              values: Vec<i64> = vec_from([1, 2, 3]);
-             for x in move values { print(x); }
+             for x in move values { print(x) }
              print(values);
            }"#,
         "UseAfterMove",
@@ -172,7 +172,7 @@ fn ownership_for_loop_move_vs_borrow_on_vec() {
         r#"fn consume(values: Vec<i64>) {}
            fn main() {
              values: Vec<i64> = vec_from([1, 2, 3]);
-             for x in &values { print(x); }
+             for x in &values { print(x) }
              consume(values);
            }"#,
     );
@@ -475,11 +475,11 @@ fn runtime_binary_clone_slices_and_large_append_do_not_alias() {
             big = <<>>;
             i: u64 = 0;
             while i < 16384 {
-                binary:push(big, 65);
-                binary:push(big, 66);
-                binary:push(big, 67);
-                binary:push(big, 68);
-                i += 1;
+                binary:push(big, 65),
+                binary:push(big, 66),
+                binary:push(big, 67),
+                binary:push(big, 68),
+                i += 1
             }
             assert(len(big) == 65536);
             big_copy = clone(big);
@@ -647,8 +647,8 @@ fn actor_large_message_crossing_flat_msg_limits_preserves_fidelity_and_isolation
                 nums: Vec<u64> = vec_new();
                 i: u64 = 0;
                 while i < 40 {
-                    vec_push(nums, i);
-                    i += 1;
+                    vec_push(nums, i),
+                    i += 1
                 }
                 env = Envelope {
                     t1: "alpha", t2: "beta", t3: "gamma", t4: "delta", t5: "epsilon", t6: "zeta",
@@ -851,8 +851,8 @@ fn owned_clone_unbox_loop_reclaims_every_cell_and_reuses_capacity() {
             total: u64 = 0;
             i: u64 = 0;
             while i < 200 {
-                total += round(i)?;
-                i += 1;
+                total += round(i)?,
+                i += 1
             }
             return Ok(total);
         }
@@ -1083,8 +1083,8 @@ fn mixed_actor_pipeline_keeps_snapshots_independent_and_reclaims_cells() {
             on Submit(items: Vec<u64>, cell: Owned<u64>) -> Result<u64, String> {
                 i: u64 = 0;
                 while i < len(items) {
-                    vec_push(state.received, items[i]);
-                    i += 1;
+                    vec_push(state.received, items[i]),
+                    i += 1
                 }
                 state.held = Some(cell);
                 return Ok(len(state.received));
@@ -1155,8 +1155,8 @@ fn mixed_many_worker_lifecycles_do_not_leak_or_alias_payloads() {
                 total: u64 = 0;
                 i: u64 = 0;
                 while i < len(state.data) {
-                    total += state.data[i];
-                    i += 1;
+                    total += state.data[i],
+                    i += 1
                 }
                 return Ok(total);
             }
@@ -1169,14 +1169,14 @@ fn mixed_many_worker_lifecycles_do_not_leak_or_alias_payloads() {
                 total: u64 = 0;
                 i: u64 = 0;
                 while i < 16 {
-                    w = spawn(Worker);
-                    cell: Owned<u64> = own_new(i)?;
-                    n = call(w, Worker::Put(clone(base), cell))?;
-                    s = call(w, Worker::Total())?;
-                    assert(n == 2 andalso s == 7);
-                    stop(w, Worker);
-                    total += s;
-                    i += 1;
+                    w = spawn(Worker),
+                    cell: Owned<u64> = own_new(i)?,
+                    n = call(w, Worker::Put(clone(base), cell))?,
+                    s = call(w, Worker::Total())?,
+                    assert(n == 2 andalso s == 7),
+                    stop(w, Worker),
+                    total += s,
+                    i += 1
                 }
                 vec_push(base, 99);
                 assert(len(base) == 3 andalso base[2] == 99);
@@ -1250,8 +1250,8 @@ fn mixed_async_handler_with_await_preserves_ownership_and_results() {
                 std::time::sleep_ms(5);
                 i: u64 = 0;
                 while i < len(copy) {
-                    vec_push(state.stored, copy[i]);
-                    i += 1;
+                    vec_push(state.stored, copy[i]),
+                    i += 1
                 }
                 vec_push(data, 77);
                 assert(len(data) == 3 andalso len(copy) == 2);
@@ -1301,7 +1301,7 @@ fn ownership_for_loop_move_and_borrow_on_map() {
             maps:put(m, "a", 1);
             total: u64 = 0;
             for entry in move m {
-                total += 1;
+                total += 1
             }
             return len(m);
         }
@@ -1317,7 +1317,7 @@ fn ownership_for_loop_move_and_borrow_on_map() {
             maps:put(m, "a", 1);
             total: u64 = 0;
             for entry in &m {
-                total += 1;
+                total += 1
             }
             return total + consume(m);
         }
@@ -1647,10 +1647,10 @@ fn concurrent_multithread_owned_alloc_reclaim_exact_delta() {
             total: u64 = 0;
             i: u64 = 0;
             while i < 16 {
-                c: Owned<u64> = own_new(i + 1)?;
-                d: Owned<u64> = clone(c);
-                total += own_unbox(c)? + own_unbox(d)?;
-                i += 1;
+                c: Owned<u64> = own_new(i + 1)?,
+                d: Owned<u64> = clone(c),
+                total += own_unbox(c)? + own_unbox(d)?,
+                i += 1
             }
             return Ok(total);
         }

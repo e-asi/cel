@@ -26,9 +26,9 @@ actor Root {
     on Fill(count:u64)->Result<u64,String>{
         i:u64=0;
         while i<count {
-            key=<<i/256,i%256>>;
-            assert(std::table::put_if_absent(state.table,key,<<i%256,i/256>>)?);
-            i+=1;
+            key=<<i/256,i%256>>,
+            assert(std::table::put_if_absent(state.table,key,<<i%256,i/256>>)?),
+            i+=1
         }
         return Ok(i);
     }
@@ -38,8 +38,8 @@ actor Root {
             case std::table::get(state.table,<<i/256,i%256>>)? of
                 Some(value) -> begin assert(len(value)==2);assert(value[0]==i%256);assert(value[1]==i/256); end;
                 None -> begin return Err("missing row"); end
-            end
-            i+=1;
+            end,
+            i+=1
         }
         return Ok(i);
     }

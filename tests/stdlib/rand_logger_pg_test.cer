@@ -45,11 +45,11 @@ test_pg_process_groups(): Result<bool,String> ->
     deadline = time:monotonic_ms()+2000,
     groups = pg:which_groups('rooms')?,
     while len(groups)>0 andalso time:monotonic_ms()<deadline {
-        time:sleep_ms(5);
-        groups = pg:which_groups('rooms')?;
+        time:sleep_ms(5),
+        groups = pg:which_groups('rooms')?
     },
     changes: u64 = 0,
-    while option:is_some(pg:poll(watch)?) { changes += 1; },
+    while option:is_some(pg:poll(watch)?) { changes += 1 },
     _ = pg:demonitor(watch)?,
     Ok(len(initial)==0 andalso joined==2 andalso remaining==1 andalso len(groups)==0 andalso changes==4).
 

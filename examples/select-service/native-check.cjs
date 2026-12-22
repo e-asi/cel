@@ -12,7 +12,7 @@ const cases=[
  case receive(failed,Store::Fail,1000) of Ok(result) -> begin assert(false); end; Err(error) -> begin end end,
  another=spawn(Store), large=request(another,Store::Big()), case receive(large,Store::Big,1000) of Ok(result) -> begin assert(false); end; Err(error) -> begin end end,
  stop(another,Store), std::json::stringify(value).`,['--memory-bytes','200000'],0,'["first"]'],
- ['fuel',`work(n:u64): u64 -> done:u64=0, while done<n{done+=1;},done. main(): u64 -> std::time::sleep_ms(0), work(10000000).`,[],1,'E_FUEL'],
+ ['fuel',`work(n:u64): u64 -> done:u64=0, while done<n{done+=1},done. main(): u64 -> std::time::sleep_ms(0), work(10000000).`,[],1,'E_FUEL'],
  ['depth',`rec(n:u64): u64 -> if n==0 -> begin return 0; end end, rec(n-1). main(): u64 -> std::time::sleep_ms(0), rec(100).`,['--max-depth','8'],1,'E_DEPTH'],
  ['native-check-only',`main() -> print("captured by native profile").`,['--check'],0,undefined],
  ['output',`log() -> print("你好\\0"), print_i64(-9223372036854775807-1), print("|"), print_u64(18446744073709551615), print_bool(true), print_bool(false).

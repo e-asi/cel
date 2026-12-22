@@ -5,7 +5,7 @@ import service.shared_counter;
 finish(pending:Ref): Result<u64,String> ->
     case receive(pending,Worker::Run,3000)? of
         Some(result) -> return result;
-        None -> cancel_request(pending),return Err("worker timeout");
+        None -> cancel_request(pending),return Err("worker timeout")
     end.
 main(): Result<u64,String> ->
     counter = new_counter(0)?,
@@ -24,7 +24,7 @@ main(): Result<u64,String> ->
             stop(first,Worker);stop(second,Worker);
             assert(count_a+count_b==7);assert(total==7);
             assert(close_counter(counter)?);
-            case read() of Ok(value) -> return Err("closed counter unexpectedly readable"); Err(error) -> print("shared callbacks complete"),return Ok(total); end
+            case read() of Ok(value) -> return Err("closed counter unexpectedly readable"); Err(error) -> print("shared callbacks complete"),return Ok(total) end
         end;
-        None -> cancel_request(pending),return Err("creator timeout");
+        None -> cancel_request(pending),return Err("creator timeout")
     end.

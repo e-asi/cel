@@ -99,7 +99,7 @@ longest_common_prefix(a: Binary, b: Binary): u64 ->
     limit = if len(a) <= len(b) -> len(a); _ -> len(b) end,
     i: u64 = 0,
     while i < limit andalso a[i] == b[i] {
-        i += 1;
+        i += 1
     },
     i.
 
@@ -110,7 +110,7 @@ longest_common_suffix(a: Binary, b: Binary): u64 ->
     limit = if na <= nb -> na; _ -> nb end,
     i: u64 = 0,
     while i < limit andalso a[na - 1 - i] == b[nb - 1 - i] {
-        i += 1;
+        i += 1
     },
     i.
 
@@ -145,7 +145,7 @@ decode_unsigned(value: Binary, order: atom): Result<u64, String> ->
 /// 返回首个非空模式的字节偏移和长度。空模式或未命中均返回 None。
 match(subject: Binary, pattern: Binary): Option<{u64, u64}> ->
     n = len(pattern),
-    if n == 0 -> return None; end,
+    if n == 0 -> return None end,
     case find(subject, pattern) of Some(pos) -> Some({pos, n}); None -> None end.
 
 /// 按字节偏移、位宽（8/16/32/64）和字节序读取有符号整数。

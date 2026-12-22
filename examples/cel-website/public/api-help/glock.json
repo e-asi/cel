@@ -35,8 +35,8 @@
       "en": "Allocate a positive number of mutex stripes from a long-lived actor. Pass the same pool to all cooperating actors."
     },
     "example": {
-      "source": "main(): Result<u64,String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:slot(clone(pool), <<\"score\">>).\n",
-      "previousDefault": "k9xj4r",
+      "source": "main(): Result<u64,String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:slot(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "gve6ni",
       "execution": "online"
     }
   },
@@ -57,8 +57,8 @@
       "en": "Return the mutex handle for the key’s stripe. Equal bytes always select the same stripe and distinct keys can collide."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:slot(clone(pool), <<\"score\">>).\n",
-      "previousDefault": "1kpie83",
+      "source": "main(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:slot(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "1112gm",
       "execution": "online"
     }
   },
@@ -79,8 +79,8 @@
       "en": "Combine a table handle and key bytes into a table-specific lock target."
     },
     "example": {
-      "source": "main(): Result<glock::LockKey, String> ->\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    Ok(glock:table_key(t, <<\"score\">>)).\n",
-      "previousDefault": "1i0cloz",
+      "source": "main(): Result<glock::LockKey, String> ->\n    t = table:new()?,\n    defer { _ = table:close(t) },\n    Ok(glock:table_key(t, <<\"score\">>)).\n",
+      "previousDefault": "17iohm2",
       "execution": "online"
     }
   },
@@ -90,8 +90,8 @@
       "en": "Try once to acquire the key’s stripe for the current turn."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:try_lock(clone(pool), <<\"score\">>).\n",
-      "previousDefault": "1bkwskb",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:try_lock(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "t23jro",
       "execution": "online"
     }
   },
@@ -101,8 +101,8 @@
       "en": "Wait up to 5000 ms to acquire the key’s stripe."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock(clone(pool), <<\"score\">>).\n",
-      "previousDefault": "m9z76p",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "1ejdm4m",
       "execution": "online"
     }
   },
@@ -112,8 +112,8 @@
       "en": "Wait up to timeout_ms milliseconds to acquire the key’s stripe. Return false if it times out."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_timeout(clone(pool), <<\"score\">>, 100).\n",
-      "previousDefault": "d4tbw0",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_timeout(clone(pool), <<\"score\">>, 100).\n",
+      "previousDefault": "10eeyk5",
       "execution": "online"
     }
   },
@@ -123,8 +123,8 @@
       "en": "Release the key’s stripe held by the current turn."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:release(clone(pool), <<\"score\">>).\n",
-      "previousDefault": "13l1swv",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:release(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "15zy4gc",
       "execution": "online"
     }
   },
@@ -134,8 +134,8 @@
       "en": "Return the ID of the actor holding this key’s stripe, or None when it is free."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:holder(clone(pool), <<\"score\">>).\n",
-      "previousDefault": "1h9krzy",
+      "source": "main(): Result<Option<u64>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:holder(clone(pool), <<\"score\">>).\n",
+      "previousDefault": "brt48v",
       "execution": "online"
     }
   },
@@ -145,8 +145,8 @@
       "en": "Return the optional holder ID for every input key, preserving input order."
     },
     "example": {
-      "source": "main(): Result<Vec<Option<u64>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:holders(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
-      "previousDefault": "18o9jc1",
+      "source": "main(): Result<Vec<Option<u64>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:holders(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "17szigu",
       "execution": "online"
     }
   },
@@ -156,8 +156,8 @@
       "en": "Try to acquire all distinct stripes for the keys. Release any partial acquisition if a stripe is busy."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:try_lock_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
-      "previousDefault": "1cf977b",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:try_lock_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "xqai5u",
       "execution": "online"
     }
   },
@@ -167,8 +167,8 @@
       "en": "Acquire all distinct stripes within one timeout budget in milliseconds. Release partial acquisitions before retrying."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_many(clone(pool), lists:duplicate(1, <<\"score\">>), 100).\n",
-      "previousDefault": "h43hco",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_many(clone(pool), lists:duplicate(1, <<\"score\">>), 100).\n",
+      "previousDefault": "15sj6m7",
       "execution": "online"
     }
   },
@@ -178,8 +178,8 @@
       "en": "Try to acquire all distinct stripes within 5000 ms. Partial acquisitions are released before waiting."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
-      "previousDefault": "1i7bdi9",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "w2zyd4",
       "execution": "online"
     }
   },
@@ -189,8 +189,8 @@
       "en": "Release the distinct stripes corresponding to the supplied keys in reverse acquisition order."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:release_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
-      "previousDefault": "ckfapn",
+      "source": "main(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    _ = glock:lock(clone(pool), <<\"score\">>)?,\n    glock:release_many(clone(pool), lists:duplicate(1, <<\"score\">>)).\n",
+      "previousDefault": "1a02q3e",
       "execution": "online"
     }
   },
@@ -200,8 +200,8 @@
       "en": "Wait up to 5000 ms for the stripe, run the callback and release the stripe on exit."
     },
     "example": {
-      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply(clone(pool), <<\"score\">>, fn_ref(compute)).\n",
-      "previousDefault": "13sc13r",
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_apply(clone(pool), <<\"score\">>, fn_ref(compute)).\n",
+      "previousDefault": "1gmoimc",
       "execution": "online"
     }
   },
@@ -211,8 +211,8 @@
       "en": "Wait up to timeout_ms milliseconds for the stripe, run the callback and release the stripe on exit."
     },
     "example": {
-      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply(clone(pool), <<\"score\">>, fn_ref(compute), 100).\n",
-      "previousDefault": "1s8sv76",
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_apply(clone(pool), <<\"score\">>, fn_ref(compute), 100).\n",
+      "previousDefault": "hsv523",
       "execution": "online"
     }
   },
@@ -222,8 +222,8 @@
       "en": "Acquire the distinct stripes within timeout_ms milliseconds and run the callback while holding them."
     },
     "example": {
-      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply_many(clone(pool), lists:duplicate(1, <<\"score\">>), fn_ref(compute), 100).\n",
-      "previousDefault": "zlt0xe",
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_apply_many(clone(pool), lists:duplicate(1, <<\"score\">>), fn_ref(compute), 100).\n",
+      "previousDefault": "sblm91",
       "execution": "online"
     }
   },
@@ -233,8 +233,8 @@
       "en": "Acquire the distinct stripes within 5000 ms, run the callback and release them on exit."
     },
     "example": {
-      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    glock:lock_apply_many(clone(pool), lists:duplicate(1, <<\"score\">>), fn_ref(compute)).\n",
-      "previousDefault": "19h2efr",
+      "source": "compute(): Result<u64, String> -> Ok(42).\n\nmain(): Result<u64, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    glock:lock_apply_many(clone(pool), lists:duplicate(1, <<\"score\">>), fn_ref(compute)).\n",
+      "previousDefault": "1v1ybxu",
       "execution": "online"
     }
   },
@@ -244,8 +244,8 @@
       "en": "Wait up to timeout_ms milliseconds for the keys, then read their optional byte values and fallbacks."
     },
     "example": {
-      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:lock_get(clone(pool), reads, 100).\n",
-      "previousDefault": "1ht9k42",
+      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    t = table:new()?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:lock_get(clone(pool), reads, 100).\n",
+      "previousDefault": "lo4msg",
       "execution": "online"
     }
   },
@@ -255,8 +255,8 @@
       "en": "Wait up to 5000 ms for the keys and read the optional byte values together, using each supplied fallback when needed."
     },
     "example": {
-      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:lock_get(clone(pool), reads).\n",
-      "previousDefault": "19rpsfr",
+      "source": "main(): Result<Vec<Option<Binary>>, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    t = table:new()?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:lock_get(clone(pool), reads).\n",
+      "previousDefault": "yhmnft",
       "execution": "online"
     }
   },
@@ -266,8 +266,8 @@
       "en": "Wait up to timeout_ms milliseconds for the read keys, then apply the callback’s writes in order. A failed write can follow earlier completed writes."
     },
     "example": {
-      "source": "compute(values: Vec<Option<Binary>>): Result<glock::Txn<bool>, String> ->\n    Ok(glock::Txn::Keep(option:is_some(values[0]))).\n\nmain(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:txn(clone(pool), reads, fn_ref(compute), 100).\n",
-      "previousDefault": "1wzq5xq",
+      "source": "compute(values: Vec<Option<Binary>>): Result<glock::Txn<bool>, String> ->\n    Ok(glock::Txn::Keep(option:is_some(values[0]))).\n\nmain(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    t = table:new()?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:txn(clone(pool), reads, fn_ref(compute), 100).\n",
+      "previousDefault": "1gyd8lk",
       "execution": "online"
     }
   },
@@ -277,8 +277,8 @@
       "en": "Wait up to 5000 ms for the read keys, pass their snapshots to the callback and apply its writes to locked targets in order."
     },
     "example": {
-      "source": "compute(values: Vec<Option<Binary>>): Result<glock::Txn<bool>, String> ->\n    Ok(glock::Txn::Keep(option:is_some(values[0]))).\n\nmain(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)); },\n    t = table:new()?,\n    defer { _ = table:close(t); },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:txn(clone(pool), reads, fn_ref(compute)).\n",
-      "previousDefault": "1gguy83",
+      "source": "compute(values: Vec<Option<Binary>>): Result<glock::Txn<bool>, String> ->\n    Ok(glock::Txn::Keep(option:is_some(values[0]))).\n\nmain(): Result<bool, String> ->\n    pool = glock:new(4)?,\n    defer { _ = glock:close(clone(pool)) },\n    t = table:new()?,\n    defer { _ = table:close(t) },\n    _ = table:put(t, <<\"score\">>, <<\"gold\">>)?,\n    row = glock::LockRead { target: glock:table_key(t, <<\"score\">>), fallback: None },\n    reads = lists:duplicate(1, row),\n    glock:txn(clone(pool), reads, fn_ref(compute)).\n",
+      "previousDefault": "1tmrp75",
       "execution": "online"
     }
   }

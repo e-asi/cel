@@ -23,10 +23,10 @@ actor Inbox {
             Some(inner) -> begin
                 case inner of
                     Ok(number) -> return Some(Ok(number));
-                    Err(reason) -> return Some(Err(reason));
+                    Err(reason) -> return Some(Err(reason))
                 end
             end;
-            None -> return state.last;
+            None -> return state.last
         end.
 
     Enabled(flag:bool): bool ->

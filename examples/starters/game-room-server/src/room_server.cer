@@ -89,7 +89,7 @@ async fn run_supervised_crash_recovery() -> Result<String, String> {
     res = await call(sup, RoomSupervisor::StartAndVerify());
     case res of
         Ok({score_a, _, reconn_ok}) -> return Ok("room_a_score=${score_a},reconnect=${reconn_ok}");
-        Err(e) -> return Err(e);
+        Err(e) -> return Err(e)
     end;
 }
 

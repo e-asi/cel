@@ -5,9 +5,9 @@ actor WsEcho {
         session = ws:accept_timeout(listener, 5000)?;
         i: u64 = 0;
         while i < count {
-            frame = ws:recv(session)?;
-            ws:send_message(session, 2, frame[1])?;
-            i += 1;
+            frame = ws:recv(session)?,
+            ws:send_message(session, 2, frame[1])?,
+            i += 1
         }
         _ = ws:close(session)?;
         return Ok(i);
@@ -22,15 +22,15 @@ async fn main() -> Result<u64, String> {
     client = ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?;
     payload = <<69>>;
     while len(payload) < 64 {
-        payload = (binary:concat(clone(payload), payload))?;
+        payload = (binary:concat(clone(payload), payload))?
     }
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < count {
-        ws:send_message(client, 2, clone(payload))?;
-        reply = ws:recv(client)?;
-        assert(len(reply[1]) == 64);
-        i += 1;
+        ws:send_message(client, 2, clone(payload))?,
+        reply = ws:recv(client)?,
+        assert(len(reply[1]) == 64),
+        i += 1
     }
     elapsed_ns = time:monotonic_ns() - t0;
     _ = ws:close(client)?;

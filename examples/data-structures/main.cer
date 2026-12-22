@@ -47,7 +47,7 @@ main(): Result<String, String> ->
             rest = list:uncons(tail)?,
             assert(case rest of None -> true; Some(_) -> false end)
        ;
-        None -> return Err("expected a list element");
+        None -> return Err("expected a list element")
     end,
 
     empty_tree: tree::Tree<u64> = tree:new(),
@@ -62,7 +62,7 @@ main(): Result<String, String> ->
             assert(tree:size(left)? == 1),
             assert(tree:size(right)? == 0)
        ;
-        None -> return Err("expected a tree node");
+        None -> return Err("expected a tree node")
     end,
 
     negative = bigint:parse("-340282366920938463463374607431768211456")?,

@@ -38,8 +38,8 @@ fn bench_p1_preemption_p99(workers: usize) {
             x: u64 = seed;
             i: u64 = 0;
             while i < iters {
-                x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7);
-                i += 1;
+                x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7),
+                i += 1
             }
             state.acc = state.acc bxor x;
             return x;
@@ -157,12 +157,12 @@ fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
             total: u64 = 0;
             i: u64 = 0;
             while i < rounds {
-                pending = request(target, Receiver::Ingest(clone(buf)));
+                pending = request(target, Receiver::Ingest(clone(buf))),
                 case receive(pending, Receiver::Ingest, 5000)? of
                     Some(v) -> begin total += v; end;
                     None -> begin return Err("timeout"); end
-                end
-                i += 1;
+                end,
+                i += 1
             }
             return Ok(total);
         }

@@ -15,7 +15,7 @@ fs.writeFileSync(path.join(work,'package/cel.toml'),'name = "http-online-fixture
 let source=fs.readFileSync(path.join(__dirname,'main.cer'),'utf8');
 if(liveEvents){
  source=replaceOnce(source, 'actor Records{', 'f5_fault(): Result<Binary,String> -> print("release-failure\\n"), std::time::sleep_ms(10), assert(false), Err("unreachable").\nactor Records{');
- source=replaceOnce(source, 'state.requests+=1,', 'state.requests+=1, if str_eq(target,"/__f5_fail") -> return f5_fault(); end,');
+ source=replaceOnce(source, 'state.requests+=1,', 'state.requests+=1, if str_eq(target,"/__f5_fail") -> return f5_fault() end,');
 }
 const schema=replaceOnce(source, 'requests:u64=0;', 'requests:u64=0;published:u64=2;');
 const next=replaceOnce(schema, '"ok"=>std::json::boolean(true)', '"ok"=>std::json::boolean(true),"version"=>std::json::unsigned(state.published)');

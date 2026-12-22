@@ -4,14 +4,14 @@
     "group": "语句",
     "title": "break",
     "detail": "while 内提前跳出",
-    "source": "fn main() -> u64 {\n    i: u64 = 0;\n    while i < 10 {\n        if i == 3 -> begin break; end end\n        i += 1;\n    }\n    return i;\n}"
+    "source": "fn main() -> u64 {\n    i: u64 = 0;\n    while i < 10 {\n        if i == 3 -> begin break; end end,\n        i += 1\n    }\n    return i;\n}"
   },
   {
     "id": "02",
     "group": "语句",
     "title": "continue",
     "detail": "while 内跳过本轮回合",
-    "source": "fn main() -> u64 {\n    total: u64 = 0;\n    i: u64 = 0;\n    while i < 10 {\n        i += 1;\n        if i % 2 == 0 -> begin continue; end end\n        total += i;\n    }\n    return total;\n}"
+    "source": "fn main() -> u64 {\n    total: u64 = 0;\n    i: u64 = 0;\n    while i < 10 {\n        i += 1,\n        if i % 2 == 0 -> begin continue; end end,\n        total += i\n    }\n    return total;\n}"
   },
   {
     "id": "03",
@@ -46,7 +46,7 @@
     "group": "语句",
     "title": "for 范围迭代",
     "detail": "for i in 0..n",
-    "source": "fn main() -> u64 {\n    total: u64 = 0;\n    for i in 0..10 { total += i; }\n    return total;\n}"
+    "source": "fn main() -> u64 {\n    total: u64 = 0;\n    for i in 0..10 { total += i }\n    return total;\n}"
   },
   {
     "id": "08",
@@ -558,7 +558,7 @@
     "group": "补充",
     "title": "while 花括号歧义",
     "detail": "循环条件末尾的名字后紧接字段形状",
-    "source": "main():u64 -> running=true, count:u64=0, while running { item:u64=42; count=item; running=false; }, count."
+    "source": "main():u64 -> running=true, count:u64=0, while running { item:u64=42, count=item, running=false }, count."
   },
   {
     "id": "81",

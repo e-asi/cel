@@ -144,14 +144,14 @@ fn ref_cancel_request_prevents_mailbox_accumulation_and_reclaims_capacity(){
   // Mailbox capacity is 4; loop 24 times cancelling both in-flight and arrived replies.
   i:u64=0;
   while i<24 {
-   p1=await request(w,Worker::Slow(i));
-   assert(await cancel_request(p1));
-   assert(not await cancel_request(p1));
-   p2=await request(w,Worker::Fast(i));
-   await std::time::sleep_ms(5);
-   assert(await cancel_request(p2));
-   assert(not await cancel_request(p2));
-   i+=1;
+   p1=await request(w,Worker::Slow(i)),
+   assert(await cancel_request(p1)),
+   assert(not await cancel_request(p1)),
+   p2=await request(w,Worker::Fast(i)),
+   await std::time::sleep_ms(5),
+   assert(await cancel_request(p2)),
+   assert(not await cancel_request(p2)),
+   i+=1
   }
   final_ref=await request(w,Worker::Fast(41));
   got:u64=0;
@@ -175,8 +175,8 @@ fn ref_receiver_exit_reclaims_unconsumed_reply_capacity(){
   async on Fill(echo:ActorRef<Echo>)->bool{
    i:u64=0;
    while i<8 {
-    _unused=await request(echo,Echo::Ping(i));
-    i+=1;
+    _unused=await request(echo,Echo::Ping(i)),
+    i+=1
    }
    await std::time::sleep_ms(20);
    return true;
@@ -186,14 +186,14 @@ fn ref_receiver_exit_reclaims_unconsumed_reply_capacity(){
   echo=await spawn(Echo);
   round:u64=0;
   while round<6 {
-   leaker=await spawn(Leaker);
-   done=await request(leaker,Leaker::Fill(echo));
+   leaker=await spawn(Leaker),
+   done=await request(leaker,Leaker::Fill(echo)),
    case await receive(done,Leaker::Fill,2000) of
     Ok(response) -> begin case response of Some(ok) -> begin assert(ok); end; None -> begin assert(false); end end end;
     Err(_) -> begin assert(false); end
-   end
-   await stop(leaker,Leaker);
-   round+=1;
+   end,
+   await stop(leaker,Leaker),
+   round+=1
   }
   check=await request(echo,Echo::Ping(77));
   got:u64=0;
@@ -221,9 +221,9 @@ fn ref_high_concurrency_small_requests_exceed_old_8_request_limit(){
   // Previously 1 MiB pessimistic reservation capped the entire VM at 8 in-flight requests.
   i:u64=0;
   while i<48 {
-   r=await request(echo,Echo::Add(i));
-   vec_push(refs,r);
-   i+=1;
+   r=await request(echo,Echo::Add(i)),
+   vec_push(refs,r),
+   i+=1
   }
   total:u64=0;
   j:u64=0;
@@ -231,8 +231,8 @@ fn ref_high_concurrency_small_requests_exceed_old_8_request_limit(){
    case await receive(refs[j],Echo::Add,2000) of
     Ok(response) -> begin case response of Some(v) -> begin total+=v; end; None -> begin assert(false); end end end;
     Err(_) -> begin assert(false); end
-   end
-   j+=1;
+   end,
+   j+=1
   }
   await stop(echo,Echo);
   return total;

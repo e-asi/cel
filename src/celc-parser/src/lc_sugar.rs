@@ -154,7 +154,7 @@ impl Parser<'_> {
                 }
                 let mut iter = alternatives.into_iter();
                 let (first_pat, first_alias) = iter.next().expect("at least one else pattern");
-                let (first_arm, control) = self.pattern_branch(first_pat, true)?;
+                let first_arm = self.pattern_branch(first_pat, true)?;
                 self.charge_pattern_expansion(&first_arm.body, first_arm.guard.as_ref(), iter.len())?;
                 let first=else_arms.len();
                 else_arms.push((first_arm, first_alias));
@@ -165,11 +165,13 @@ impl Parser<'_> {
                     };
                     else_arms.push((arm,extra_alias));
                 }
+                self.eat_migrated_trailing_semi_before("end");
                 if self.at("end") {
                     break;
                 }
-                if !control {
-                    self.expect(";")?;
+                self.expect(";")?;
+                if self.at("end") {
+                    return self.fail("unexpected trailing ';' before 'end'");
                 }
             }
         }

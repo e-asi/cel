@@ -54,7 +54,7 @@ fn shell_keeps_awaited_inputs_private_and_commits_only_successful_submissions(){
   "async fn values()->Vec<i64>{print(\"load\");await std::time::sleep_ms(0);return vec_from([1,2,3]);}"]{
   assert!(shell.submit(source).unwrap().outcome.error.is_none());
  }
- let execution=shell.submit("while await ready(count){count+=1;if count==2 -> begin continue; end end total+=count;}if await ready(0) -> begin total+=10; end end for item in await values(){total+=item;}total").unwrap();
+ let execution=shell.submit("while await ready(count){count+=1,if count==2 -> begin continue; end end, total+=count}if await ready(0) -> begin total+=10; end end for item in await values(){total+=item}total").unwrap();
  assert_eq!(execution.outcome.error,None);assert_eq!(execution.outcome.reply,Some(Value::I64(20)));assert_eq!(execution.outcome.output,b"01230load");
  assert_eq!(shell.bindings().into_iter().map(|(name,_)|name.to_owned()).collect::<Vec<_>>(),vec!["count","total"]);
  shell.submit("async fn fail(value:i64)->bool{print(\"fail\");return value/(value-value)==0;}").unwrap();
@@ -71,9 +71,9 @@ fn resident_actor_accepts_awaited_conditions_and_iterables_across_calls(){
   state{total:i64=0}
   on Run()->i64{
    count=0;
-   while await ready(count){count+=1;if count==2 -> begin continue; end end state.total+=count;}
+   while await ready(count){count+=1,if count==2 -> begin continue; end end, state.total+=count}
    if await ready(0) -> begin state.total+=10; end end
-   for value in await values(){state.total+=value;}
+   for value in await values(){state.total+=value}
    return state.total;
   }
  }"#;

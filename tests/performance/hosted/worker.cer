@@ -6,14 +6,14 @@ actor Worker {
         total: u64 = 0;
         i: u64 = 0;
         while i < n {
-            x = (x * 48271 + 1) % 65521;
-            tag = x % 4;
+            x = (x * 48271 + 1) % 65521,
+            tag = x % 4,
             if tag == 0 -> begin total += x; end;
                 tag == 1 -> begin total += x + 1; end;
                 tag == 2 -> begin total += x / 3; end;
                 _ -> begin total += x + 7; end
-            end
-            i += 1;
+            end,
+            i += 1
         }
         state.completed += 1;
         return total;

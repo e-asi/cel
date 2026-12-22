@@ -13,5 +13,5 @@ twice(value:i64): i64 -> value*2.
 read(reading:Reading): i64 ->
     case reading of
         Reading::Missing -> return 0;
-        Reading::Count(counter) -> return counter.value;
+        Reading::Count(counter) -> return counter.value
     end.

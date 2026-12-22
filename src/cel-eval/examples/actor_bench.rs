@@ -35,8 +35,8 @@ fn relay(target:ActorRef<Counter>,count:u64)->u64 {
     remaining:u64=count;
     last:u64=0;
     while remaining>0 {
-        last=call(target,Counter::Add(1));
-        remaining-=1;
+        last=call(target,Counter::Add(1)),
+        remaining-=1
     }
     return last;
 }
@@ -49,7 +49,7 @@ actor Caller {
     on Run(count:u64)->u64 {
         case clone(state.target) of
             Some(target) -> return relay(target,count);
-            None -> return 0;
+            None -> return 0
         end
     }
 }

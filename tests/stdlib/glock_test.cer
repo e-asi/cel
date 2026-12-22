@@ -62,7 +62,7 @@ fn test_grant_after_fault_and_holder_snapshot() -> Result<bool, String> {
     pending = request(owner, Contender::Hold(clone(pool), <<0>>, ready, 200));
     start = std_time:monotonic_ms();
     while (not std_atomic:load_bool(ready)?) andalso std_time:monotonic_ms() - start < 1000 {
-        std_time:sleep_ms(1);
+        std_time:sleep_ms(1)
     }
     assert(std_atomic:load_bool(ready)?);
     assert(case std_glock:holder(clone(pool), <<0>>)? of Some(_) -> true; None -> false end);

@@ -107,9 +107,9 @@ quit().
 running = true.
 total: u64 = 0.
 while running {
-    n: u64 = 0;
-    total += n + 42;
-    running = false;
+    n: u64 = 0,
+    total += n + 42,
+    running = false
 }.
 total.
 quit().

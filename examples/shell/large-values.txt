@@ -8,9 +8,9 @@ full[31].
 original[31].
 window[31].
 index:i64=0.
-while index<4 { full[index]+=1; index+=1; }.
+while index<4 { full[index]+=1, index+=1 }.
 full.
-sum(values:[i64]): i64 -> total:i64=0, for value in values { total+=value; }, return total.
+sum(values:[i64]): i64 -> total:i64=0, for value in values { total+=value }, return total.
 sum(window).
 title:String="retained".
 str_push(title," values").

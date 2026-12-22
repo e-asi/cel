@@ -29,7 +29,7 @@ fn async_match_generic_payloads_and_loop_transfers_follow_selected_arms(){
  async fn entry()->i64{
   event=await echo(Event::Data("kept"));count=0;total=0;
   case event of Event::Data(text) -> begin saved_text=await echo(text);print(saved_text); end; Event::Empty -> begin await std::time::sleep_ms(0); end end
-  while count<4{count+=1;case count of 1 -> begin await std::time::sleep_ms(0);continue; end; 3 -> begin await std::time::sleep_ms(0);break; end; _ -> begin total+=await echo(count); end end}
+  while count<4{count+=1,case count of 1 -> begin await std::time::sleep_ms(0);continue; end; 3 -> begin await std::time::sleep_ms(0);break; end; _ -> begin total+=await echo(count); end end}
   result:Result<Vec<i64>,String>=Ok(vec_from([2,3]));
   case await echo(result) of Ok(values) -> begin saved=await echo(values);if len(saved)==2 -> begin return total+2; end end return -2; end; Err(message) -> begin print(message);return -1; end end
  }"#;
@@ -80,7 +80,7 @@ fn async_composition_preserves_short_circuit_order_and_loop_rechecks(){
   accepted=false andalso await flag("skip1",true);
   accepted=await flag("a",true) andalso not await flag("b",false);
   if accepted orelse await flag("skip2",false) -> begin  end end
-  count=0;while count<2 andalso await flag("c",true){count+=1;continue;}
+  count=0;while count<2 andalso await flag("c",true){count+=1,continue}
   return await flag("d",false) orelse await flag("e",true);
  }"#;
  for slice in [1,32]{
@@ -99,9 +99,9 @@ fn awaited_inputs_repeat_conditions_and_evaluate_iterables_once(){
  async fn values()->Vec<i64>{print("load");await std::time::sleep_ms(0);return vec_from([1,2,3]);}
  async fn entry()->i64{
   count=0;total=0;
-  while await ready(count){count+=1;if count==2 -> begin continue; end end total+=count;}
+  while await ready(count){count+=1,if count==2 -> begin continue; end end, total+=count}
   if await ready(0) -> begin total+=10; end; _ -> begin total=100; end end
-  for value in await values(){total+=value;}
+  for value in await values(){total+=value}
   return total;
  }"#;
  for slice in [1,32]{
@@ -191,9 +191,9 @@ fn parallel_phi_rotations_survive_small_and_large_merge_sets(){
  for count in [2,6]{
   let names=(0..count).map(|index|format!("x{index}")).collect::<Vec<_>>();
   let declarations=names.iter().enumerate().map(|(index,name)|format!("{name}:i64={};",index+1)).collect::<String>();
-  let assignments=(0..count-1).map(|index|format!("{}={};",names[index],names[index+1])).collect::<String>();
+  let assignments=(0..count-1).map(|index|format!("{}={},",names[index],names[index+1])).collect::<String>();
   let result=names.iter().enumerate().map(|(index,name)|format!("{name}*{}",10i64.pow(index as u32))).collect::<Vec<_>>().join("+");
-  let source=format!("async fn entry()->i64{{{declarations}i:i64=0;while i<3{{saved:i64=x0;{assignments}{}=saved;i+=1;}}return {result};}}",names.last().unwrap());
+  let source=format!("async fn entry()->i64{{{declarations}i:i64=0;while i<3{{saved:i64=x0,{assignments}{}=saved,i+=1}}return {result};}}",names.last().unwrap());
   let mut values=(1..=count as i64).collect::<Vec<_>>();values.rotate_left(3%count);
   let expected=values.iter().enumerate().map(|(index,value)|value*10i64.pow(index as u32)).sum();
   let mut execution=frame(&source,&[],Options::default());
@@ -247,14 +247,14 @@ fn drive(frame:&mut Frame)->(Poll,usize){
 }
 #[test]
 fn branch_loop_and_early_return_follow_exact_edges(){
-    let mut frame=frame("async fn entry(value:i64)->i64{if value<0 -> begin return value; end end while value<4{value+=1;if value==2 -> begin continue; end end await std::time::sleep_ms(0);if value==3 -> begin break; end end }return value;}",&[Value::I64(0)],Options::default());
+    let mut frame=frame("async fn entry(value:i64)->i64{if value<0 -> begin return value; end end while value<4{value+=1,if value==2 -> begin continue; end end, await std::time::sleep_ms(0),if value==3 -> begin break; end end }return value;}",&[Value::I64(0)],Options::default());
     let (result,waits)=drive(&mut frame);
     assert_eq!(result,Poll::Complete(Some(Value::I64(3))));assert_eq!(waits,2);
     assert_eq!(frame.stats.max_depth,1);
 }
 #[test]
 fn loop_wait_generations_reject_previous_ticket(){
-    let mut frame=frame("async fn entry(value:i64)->i64{while value<2{await std::time::sleep_ms(0);value+=1;}return value;}",&[Value::I64(0)],Options::default());
+    let mut frame=frame("async fn entry(value:i64)->i64{while value<2{await std::time::sleep_ms(0),value+=1}return value;}",&[Value::I64(0)],Options::default());
     fn waiting(frame:&mut Frame)->AwaitRequest{
         for _ in 0..100{match frame.poll(32){Poll::Yielded=>{},Poll::Awaiting(_)=>return frame.take_request().unwrap(),other=>panic!("expected wait, got {other:?}")}}
         panic!("missing wait")
@@ -332,7 +332,7 @@ fn an_ordinary_call_after_await_keeps_its_guest_fuel_across_slices() {
 
 #[test]
 fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
- let source="async fn entry(n:u64,seed:u64)->u64{i:u64=0;total:u64=seed;while i<n{total+=i;i+=1;}return total;}";
+ let source="async fn entry(n:u64,seed:u64)->u64{i:u64=0;total:u64=seed;while i<n{total+=i,i+=1}return total;}";
  let ast=celc_parser::parse(source).unwrap();
  let exe=Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast,"entry").unwrap())).unwrap();
  let image=Arc::new(CodeImage::new(1,[0;32],1,()));
@@ -370,8 +370,8 @@ fn cooperative_word_loops_match_single_step_costs_and_precise_faults(){
 fn scalar_batches_match_the_single_step_jit_at_every_yield() {
     let source = "async fn entry(n:u64,seed:u64)->u64 {
         i:u64=0; acc:u64=seed; while i<n {
-          if i%2==0 -> begin acc+=i; end; _ -> begin acc+=2; end end
-          i+=1;
+          if i%2==0 -> begin acc+=i; end; _ -> begin acc+=2; end end,
+          i+=1
         } return acc; }";
     check_scalar_yields(source, 25, &[1, u64::MAX-25],
         &[1, 2, 3, 7, 16, 31, 256]);
@@ -382,11 +382,11 @@ fn funded_nested_loops_preserve_each_resume_and_fault_prefix() {
     // Two headers, unequal branch lengths, and both forward and backward Phis.
     let source = "async fn entry(n:u64,seed:u64)->u64 {
         i:u64=0; acc:u64=seed; while i<n {
-            j:u64=0; while j<4 {
-                if j%2==0 -> begin acc+=1; end; _ -> begin acc+=j*2; end end
-                j+=1;
-            }
-            i+=1;
+            j:u64=0, while j<4 {
+                if j%2==0 -> begin acc+=1; end; _ -> begin acc+=j*2; end end,
+                j+=1
+            },
+            i+=1
         } return acc; }";
     check_scalar_yields(source, 40, &[7, u64::MAX-175],
         &[7, 31, 32, 63, 256, 257, 16_384]);
@@ -435,7 +435,7 @@ fn check_scalar_yields(source: &str, n: u64, cases: &[u64], slices: &[u32]) {
 #[test]
 fn scalar_resume_revalidates_the_file_after_mutable_access() {
     let mut frame = frame(
-        "async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}",
+        "async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1}return i;}",
         &[Value::U64(8192)], Options::default(),
     );
     frame.set_strict_audit(true);
@@ -459,9 +459,9 @@ fn scalar_resume_revalidates_the_file_after_mutable_access() {
 fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
     let source = "async fn entry(n:u64,seed:i64)->i64 {
         i:u64=0; acc:i64=seed; flag=false; while i<n {
-            if i==17 -> begin flag=true; end end
-            if flag -> begin acc-=3; end; _ -> begin acc+=2; end end
-            i+=1;
+            if i==17 -> begin flag=true; end end,
+            if flag -> begin acc-=3; end; _ -> begin acc+=2; end end,
+            i+=1
         } return acc; }";
     for slice in [1, 7, 256] {
         let args = [Value::U64(33), Value::I64(-41)];
@@ -501,7 +501,7 @@ fn partial_scalar_phi_edges_preserve_signed_and_boolean_registers_at_yield() {
 fn funded_scalar_block_observes_cancellation_before_charging_entry() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut frame = frame(
-        "async fn entry(n:u64)->u64{i:u64=0; total:u64=0; while i<n{total+=i; i+=1;}return total;}",
+        "async fn entry(n:u64)->u64{i:u64=0; total:u64=0; while i<n{total+=i, i+=1}return total;}",
         &[Value::U64(8192)],
         Options { cancel: Some(cancel.clone()), ..Default::default() },
     );
@@ -526,7 +526,7 @@ fn funded_scalar_block_observes_cancellation_before_charging_entry() {
 
 #[test]
 fn cooperative_word_loop_observes_shared_cancellation_while_running(){
- let source="async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1;}return i;}";
+ let source="async fn entry(n:u64)->u64{i:u64=0;while i<n{i+=1}return i;}";
  let cancel=Arc::new(AtomicBool::new(false));let ledger=Arc::new(SharedBudget::new(64));
  let mut f=frame(source,&[Value::U64(u64::MAX)],Options{cancel:Some(cancel.clone()),shared:Some(ledger.clone()),..Default::default()});
  let polls=Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -543,9 +543,9 @@ fn cooperative_word_loop_observes_shared_cancellation_while_running(){
 #[test]
 fn mixed_frame_word_loop_preserves_live_text_and_large_register_sets() {
     // The additions force the same block to write across two initialization masks.
-    let adds = "total+=1;".repeat(40);
+    let adds = "total+=1,".repeat(40);
     let source = format!("async fn entry(n:u64,text:String)->u64{{
-        i:u64=0; total:u64=0; while i<n{{{adds}i+=1;}} return total+len(text);}}");
+        i:u64=0; total:u64=0; while i<n{{{adds}i+=1}} return total+len(text);}}");
     let ast = celc_parser::parse(&source).unwrap();
     let executable = Executable::prepare(Arc::new(
         celc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
@@ -696,8 +696,8 @@ fn async_call_charges_combined_small_array_arguments() {
 #[test]
 fn fast_path_gate_keeps_hot_ordinary_and_async_loops_on_compiled_fast_paths() {
     // 1. Ordinary hot functions (scalar loop, array/binary/vec) must stay on `native-stack`.
-    let ordinary_src = "fn sum_loop(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=acc+i*3+1;i=i+1;}return acc;}
-        fn array_sum(a:[u64;4])->u64{i:u64=0;acc:u64=0;while i<4{acc=acc+a[i];i=i+1;}return acc;}";
+    let ordinary_src = "fn sum_loop(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=acc+i*3+1,i=i+1}return acc;}
+        fn array_sum(a:[u64;4])->u64{i:u64=0;acc:u64=0;while i<4{acc=acc+a[i],i=i+1}return acc;}";
     let ast = celc_parser::parse(ordinary_src).unwrap();
     let program = crate::eval::Program::new(nested::lower(&ast).unwrap()).unwrap();
     let out = program.run("sum_loop", &[Value::U64(100)], crate::eval::Options::default());
@@ -711,7 +711,7 @@ fn fast_path_gate_keeps_hot_ordinary_and_async_loops_on_compiled_fast_paths() {
     assert_eq!(out2.stats.jit_frames, "native-stack");
 
     // 2. Async scalar loop must compile a `scalar::Kernel`.
-    let async_scalar_src = "async fn entry(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=(acc+i)%65521;i=i+1;}return acc;}";
+    let async_scalar_src = "async fn entry(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=(acc+i)%65521,i=i+1}return acc;}";
     let mut f = frame(async_scalar_src, &[Value::U64(200)], Options::default());
     let pin = f.machine.as_mut().unwrap().take_jit_body().unwrap();
     assert!(
@@ -722,7 +722,7 @@ fn fast_path_gate_keeps_hot_ordinary_and_async_loops_on_compiled_fast_paths() {
     f.machine.as_mut().unwrap().keep_jit_body(pin);
 
     // 3. Async array-index loop now ALSO compiles a `scalar::Kernel`.
-    let async_index_src = "async fn entry(a:[u64;4])->u64{i:u64=0;acc:u64=0;while i<4{acc=acc+a[i];i=i+1;}return acc;}";
+    let async_index_src = "async fn entry(a:[u64;4])->u64{i:u64=0;acc:u64=0;while i<4{acc=acc+a[i],i=i+1}return acc;}";
     let mut f_idx = frame(
         async_index_src,
         &[Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)])],
@@ -738,7 +738,7 @@ fn fast_path_gate_keeps_hot_ordinary_and_async_loops_on_compiled_fast_paths() {
 
     // 4. Diagnostic helpers accurately explain why call-containing loops skip `scalar::Kernel`.
     let async_call_src = "fn bump(x:u64)->u64{return x+1;}
-        async fn entry(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=bump(acc);i=i+1;}return acc;}";
+        async fn entry(n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc=bump(acc),i=i+1}return acc;}";
     let mut f_call = frame(async_call_src, &[Value::U64(5)], Options::default());
     let pin_call = f_call.machine.as_mut().unwrap().take_jit_body().unwrap();
     let reasons = crate::resumable_jit::explain_scalar_skip(&pin_call.0);
@@ -787,8 +787,8 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     let narrow_src = "async fn entry(n:u32)->u32{
         i:u32=0; acc:u32=1;
         while i<n {
-            acc = (acc bxor (i bsl 1)) + ((bnot i) band 15);
-            i = i + 1;
+            acc = (acc bxor (i bsl 1)) + ((bnot i) band 15),
+            i = i + 1
         }
         return acc;
     }";
@@ -799,9 +799,9 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     let f64_src = "async fn entry(n:u64)->f64{
         i:u64=0; acc:f64=0.5;
         while i<n {
-            acc = acc + 1.25;
-            if acc > 10.0 -> begin acc = (acc % 7.5) + (-0.25); end end
-            i = i + 1;
+            acc = acc + 1.25,
+            if acc > 10.0 -> begin acc = (acc % 7.5) + (-0.25); end end,
+            i = i + 1
         }
         return acc;
     }";
@@ -811,9 +811,9 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     let f32_src = "async fn entry(n:u64)->f32{
         i:u64=0; acc:f32=1.0;
         while i<n {
-            acc = acc + 0.5;
-            if acc == 5.0 -> begin acc = 1.5; end end
-            i = i + 1;
+            acc = acc + 0.5,
+            if acc == 5.0 -> begin acc = 1.5; end end,
+            i = i + 1
         }
         return acc;
     }";
@@ -824,8 +824,8 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     let bin_src = "async fn entry(data:Binary)->u64{
         n:u64=len(data); i:u64=0; acc:u64=0;
         while i<n {
-            acc = (acc * 31 + data[i]) % 65521;
-            i = i + 1;
+            acc = (acc * 31 + data[i]) % 65521,
+            i = i + 1
         }
         return acc;
     }";
@@ -837,7 +837,7 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     // 4. Read-only Array & Vec Len + Index loops.
     let arr_src = "async fn entry(a:[u64;4])->u64{
         n:u64=len(a); i:u64=0; acc:u64=0;
-        while i<n { acc = acc + a[i]; i = i + 1; }
+        while i<n { acc = acc + a[i], i = i + 1 }
         return acc;
     }";
     let arr_out = run_slices(
@@ -851,7 +851,7 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     let struct_src = "struct Cfg{step:u64,modulus:u64}
         async fn entry(c:Cfg, n:u64)->u64{
             i:u64=0; acc:u64=0;
-            while i<n { acc = (acc + c.step) % c.modulus; i = i + 1; }
+            while i<n { acc = (acc + c.step) % c.modulus, i = i + 1 }
             return acc;
         }";
     let struct_out = run_slices(
@@ -865,9 +865,9 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     let char_src = "async fn entry(cs:[char;4], target:char)->u64{
         i:u64=0; count:u64=0;
         while i<4 {
-            c:char = cs[i];
-            if c >= target -> begin count = count + 1; end end
-            i = i + 1;
+            c:char = cs[i],
+            if c >= target -> begin count = count + 1; end end,
+            i = i + 1
         }
         return count;
     }";
@@ -884,7 +884,7 @@ fn scalar_kernel_extended_types_and_readonly_views_match_across_slices() {
     // 7. Out-of-bounds Binary index cleanly side-exits and raises exact InvalidValue fault.
     let oob_src = "async fn entry(data:Binary)->u64{
         i:u64=0; acc:u64=0;
-        while i<10 { acc = acc + data[i]; i = i + 1; }
+        while i<10 { acc = acc + data[i], i = i + 1 }
         return acc;
     }";
     let mut f_oob = frame(oob_src, &[Value::Bytes(vec![1, 2, 3].into())], Options::default());
@@ -936,7 +936,7 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
     // 1. Fixed-index Vec<u64> loop (512 iterations) must actually execute Op::Index inside scalar::Kernel.
     let vec_src = "async fn entry(a:Vec<u64>, n:u64)->u64{
         i:u64=0; acc:u64=0;
-        while i<n { acc = acc + a[0]; i = i + 1; }
+        while i<n { acc = acc + a[0], i = i + 1 }
         return acc;
     }";
     let vec_512 = Value::Vector {
@@ -958,7 +958,7 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
     // 2. Fixed-array [u64; 4] loop (512 iterations) must actually execute Op::Index inside scalar::Kernel.
     let arr_src = "async fn entry(a:[u64;4], n:u64)->u64{
         i:u64=0; acc:u64=0;
-        while i<n { acc = acc + a[i % 4]; i = i + 1; }
+        while i<n { acc = acc + a[i % 4], i = i + 1 }
         return acc;
     }";
     let arr_arg = Value::Array(vec![Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4)]);
@@ -976,10 +976,10 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
     let nested_src = "async fn entry(a:Vec<u64>, n:u64)->u64{
         i:u64=0; acc:u64=0;
         while i<n {
-            i += 1;
-            if i % 4 != 0 -> begin continue; end end
-            j:u64=0;
-            while j<3 { acc += a[0]; b:Vec<u64>=vec_new(); vec_push(b,acc); j+=1; }
+            i += 1,
+            if i % 4 != 0 -> begin continue; end end,
+            j:u64=0,
+            while j<3 { acc += a[0], b:Vec<u64>=vec_new(), vec_push(b,acc), j+=1 }
         }
         return acc;
     }";
@@ -991,13 +991,13 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
     assert_eq!(f_4096, f_gen, "poll(4096) fuel drifted from generic JIT");
 
     // 4. Same-loop Vec read + ordinary scalar helper call must scan the Vec at most ONCE (O(N), not O(N^2)).
-    let same_loop_src = "fn bump(x:u64)->u64{i:u64=0;while i<2{i+=1;}return x+i-1;}
+    let same_loop_src = "fn bump(x:u64)->u64{i:u64=0;while i<2{i+=1}return x+i-1;}
         async fn entry(a:Vec<u64>, n:u64)->u64{
             i:u64=0; acc:u64=0;
             while i<n {
-                acc = acc + a[0];
-                if i % 2 == 0 -> begin acc = bump(acc); b:Vec<u64>=vec_new(); vec_push(b,acc); end end
-                i = i + 1;
+                acc = acc + a[0],
+                if i % 2 == 0 -> begin acc = bump(acc); b:Vec<u64>=vec_new(); vec_push(b,acc); end end,
+                i = i + 1
             }
             return acc;
         }";
@@ -1023,9 +1023,9 @@ fn readonly_container_loops_enter_scalar_kernel_and_skip_redundant_vec_scans() {
     let untaken_src = "async fn entry(a:Vec<u64>, n:u64)->u64{
         i:u64=0; acc:u64=0;
         while i<n {
-            if i > len(a) -> begin acc = acc + a[0]; end end
-            acc = acc + 1;
-            i = i + 1;
+            if i > len(a) -> begin acc = acc + a[0]; end end,
+            acc = acc + 1,
+            i = i + 1
         }
         return acc;
     }";
@@ -1114,7 +1114,7 @@ fn compare_frames_metered(mut fast: Frame, mut reference: Frame, slice: u32) -> 
 fn scalar_shared_budget_and_deadline_policy_checks_match_reference() {
     use crate::resumable_jit::scalar_test_counters as hits;
 
-    let source = "async fn entry(n:u64)->u64{i:u64=0;x:u64=3;while i<n{x=x+i;i+=1;}return x;}";
+    let source = "async fn entry(n:u64)->u64{i:u64=0;x:u64=3;while i<n{x=x+i,i+=1}return x;}";
     let program = celc_async_mir::owned::lower_program(&celc_parser::parse(source).unwrap(), "entry").unwrap();
     let executable = Executable::prepare(Arc::new(program)).unwrap();
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
@@ -1194,9 +1194,9 @@ fn scalar_send_loop_resumes_dynamic_payloads_and_preserves_the_effect_prefix() {
           on Blast(target:ActorRef<Receiver>,n:u64,label:String)->u64 {
             i:u64=0;
             while i<n {
-              if i%2==0 -> begin state.total+=i; end end
-              send(target,Receiver::Push(state.total,clone(label)));
-              i+=1;
+              if i%2==0 -> begin state.total+=i; end end,
+              send(target,Receiver::Push(state.total,clone(label))),
+              i+=1
             }
             return state.total;
           }
@@ -1262,9 +1262,9 @@ fn scalar_inline_sends_preserve_metering_payload_order_and_fault_cursor() {
           on Blast(target:ActorRef<Receiver>,n:i64)->i64 {
             i:i64=0;
             while i<n {
-              send(target,Receiver::Push(i-7));
-              send(target,Receiver::Marker());
-              i+=1;
+              send(target,Receiver::Push(i-7)),
+              send(target,Receiver::Marker()),
+              i+=1
             }
             return i;
           }
@@ -1362,12 +1362,12 @@ fn scalar_handoff_after_local_waits_preserves_tickets_and_effect_order() {
             i:u64=0;
             total:u64=0;
             while i<count {
-              pending=request(target,Receiver::Read(i));
+              pending=request(target,Receiver::Read(i)),
               case receive(pending,Receiver::Read,5000)? of
                 Some(value) -> begin total+=value+bytes[i]; end;
                 None -> begin return Err("timeout"); end
-              end
-              i+=1;
+              end,
+              i+=1
             }
             return Ok(total);
           }
@@ -1461,7 +1461,7 @@ fn scalar_handoff_after_local_waits_preserves_tickets_and_effect_order() {
 fn scalar_leaf_slices_faults_and_frame_limits() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let source = "fn mix(x:u64,i:u64)->u64{return (x*33+i)%1000000007;}
-        async fn entry(n:u64)->u64{i:u64=0;x:u64=7;while i<n{x=mix(x,i);i+=1;}return x;}";
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=7;while i<n{x=mix(x,i),i+=1}return x;}";
     let expected = (0..64).fold(7, |a, i| (a * 33 + i) % 1000000007);
     for slice in [1, 2, 7, 4096] {
         hits::reset();
@@ -1474,7 +1474,7 @@ fn scalar_leaf_slices_faults_and_frame_limits() {
         }
     }
     let bad = "fn div(x:u64,i:u64)->u64{return x/(13-i);}
-        async fn entry(n:u64)->u64{i:u64=0;x:u64=64;while i<n{x=div(x,i);i+=1;}return x;}";
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=64;while i<n{x=div(x,i),i+=1}return x;}";
     for slice in [1, 7, 4096] {
         assert_eq!(
             compare_kernel(bad, &[Value::U64(16)], Options::default(), slice),
@@ -1560,7 +1560,7 @@ fn scalar_record_append_preserves_budget_at_commit_boundaries() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let src = "struct Pair{a:u64,b:u64} async fn entry(n:u64)->u64{
         rows:Vec<Pair>=vec_with_capacity(n);i:u64=0;while i<n{
-        row=Pair{a:i,b:i};vec_push(rows,row);i+=1;}return rows[n-1].b;}";
+        row=Pair{a:i,b:i},vec_push(rows,row),i+=1}return rows[n-1].b;}";
     let ast = celc_parser::parse(src).unwrap();
     let exe = Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
     let image = Arc::new(CodeImage::new(1,[0;32],1,()));
@@ -1661,7 +1661,7 @@ fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let src = "fn present(x:Option<u64>)->u64{return case x of Some(v)->v+1;None->0 end;}
         async fn entry(m:Map<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{
-        s+=present(map_get(m,i));i+=1;}return s;}";
+        s+=present(map_get(m,i)),i+=1}return s;}";
     let ast = celc_parser::parse(src).unwrap();
     let exe = Executable::prepare(Arc::new(
         celc_async_mir::owned::lower_program(&ast, "entry").unwrap(),
@@ -1746,7 +1746,7 @@ fn scalar_map_get_exposes_the_option_on_yield_and_replays_faults() {
 fn scalar_vec_insert_checks_indices_and_preserves_shifted_values() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let src="async fn entry(n:u64,offset:i64)->u64{a:Vec<u64>=vec_with_capacity(n);i:u64=0;
-        while i<n{pos:i64=0;if i>11 -> begin pos=offset;end end if i%2==0 -> begin vec_insert(a,len(a),i);end; _ -> begin vec_insert(a,pos,i);end end i+=1;}
+        while i<n{pos:i64=0,if i>11 -> begin pos=offset;end end, if i%2==0 -> begin vec_insert(a,len(a),i);end; _ -> begin vec_insert(a,pos,i);end end, i+=1}
         return a[0]*100+a[n-1];}";
     for slice in [1, 7, 4096] {
         let args = [Value::U64(32), Value::I64(0)];
@@ -1777,7 +1777,7 @@ fn scalar_map_get_replays_wrong_variant_at_the_caller_extract() {
     // Replace the None arm's constant with a typed but invalid Some extraction.
     // The first miss follows warm Some(0) lookups in the same window.
     let src = "async fn entry(m:Map<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{
-        s+=case map_get(m,i) of Some(v)->v;None->71 end;i+=1;}return s;}";
+        s+=case map_get(m,i) of Some(v)->v;None->71 end,i+=1}return s;}";
     let build = || {
         let mut map = celc_mir::ordered_map::OrderedMap::default();
         for i in 0..16 {
@@ -1848,7 +1848,7 @@ fn scalar_original_records_scan_keeps_reductions_and_continuations() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let kernels = include_str!("../../../tests/performance/four-language/kernels.cer");
     let (helpers, _) = kernels.split_once("fn records_result").unwrap();
-    let scan = "fn scan(rows:Vec<Record>)->u64{total:u64=0;for row in rows{total=mix(total,outcome(normalize(row)));}return total;}
+    let scan = "fn scan(rows:Vec<Record>)->u64{total:u64=0;for row in rows{total=mix(total,outcome(normalize(row)))}return total;}
                 async fn entry(rows:Vec<Record>)->u64{return scan(rows);}";
     let ast = celc_parser::parse(&format!("{helpers}{scan}")).unwrap();
     let program = celc_async_mir::owned::lower_program(&ast, "entry").unwrap();
@@ -1899,7 +1899,7 @@ fn aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant() {
         fn normalize(row:Row)->Result<u64,u64>{if row.enabled -> begin return Ok(row.x);end end return Err(row.x);}
         fn outcome(r:Result<u64,u64>)->u64{return case r of Ok(x)->x;Err(y)->y+1 end;}
         async fn entry(row:Row,n:u64)->u64{i:u64=0;x:u64=0;while i<n{
-          if i<4 -> begin x+=row.x;end end if i>=4 -> begin x+=outcome(normalize(row));end end i+=1;
+          if i<4 -> begin x+=row.x;end end, if i>=4 -> begin x+=outcome(normalize(row));end end, i+=1
         }return x;}";
     let args = [Value::Record(vec![Value::U64(3),Value::Bool(false)]),Value::U64(32)];
     assert_eq!(compare_kernel(src, &args, Options::default(), 4096), Poll::Complete(Some(Value::U64(124))));
@@ -1907,7 +1907,7 @@ fn aggregate_leaf_reads_unprojected_records_and_replays_wrong_variant() {
     // Switch variant only after several hot calls have committed in the same window.
     let src = "struct Row{i:u64} fn wrap(r:Row)->Result<u64,u64>{if r.i<8 -> begin return Ok(r.i);end end return Err(r.i);}
         fn outcome(r:Result<u64,u64>)->u64{return case r of Ok(x)->x;Err(y)->y end;}
-        async fn entry(rows:Vec<Row>)->u64{x:u64=0;for row in rows{x+=outcome(wrap(row));}return x;}";
+        async fn entry(rows:Vec<Row>)->u64{x:u64=0;for row in rows{x+=outcome(wrap(row))}return x;}";
     let direct = src.replace("outcome(wrap(row))", "case wrap(row) of Ok(v)->v;Err(e)->e end");
     let force_ok = |f: &mut nested::Function| {
         for op in f.blocks.iter_mut().flat_map(|b| &mut b.operations) {
@@ -1950,8 +1950,8 @@ fn result_phi_charges_the_selected_input_independently_of_frame_size() {
     ] {
         let src = format!("async fn entry(pad:Binary,a:Result<{ty},{ty}>,b:Result<{ty},{ty}>,left:bool,n:u64)->u64{{
             i:u64=0; total:u64=0; while i<n {{
-                selected:Result<{ty},{ty}>=clone(a); if left -> begin selected=clone(b); end end
-                total+=case selected of Ok(v)->{arm};Err(v)->{arm} end;i+=1;
+                selected:Result<{ty},{ty}>=clone(a), if left -> selected=clone(b) end,
+                total+=case selected of Ok(v)->{arm};Err(v)->{arm} end,i+=1
             }} return total+len(pad);}}");
         let ast = celc_parser::parse(&src).unwrap();
         let program = celc_async_mir::owned::lower_program(&ast, "entry").unwrap();
@@ -1978,7 +1978,7 @@ fn result_phi_charges_the_selected_input_independently_of_frame_size() {
 #[test]
 fn scalar_index_and_invariant_vector_phi_keep_fixed_iteration_fuel() {
     let src = "async fn entry(xs:Vec<u64>,n:u64)->u64{i:u64=0;x:u64=0;
-        while i<n{x+=xs[0];i+=1;}return x;}";
+        while i<n{x+=xs[0],i+=1}return x;}";
     let run = |len, n| {
         let mut f = frame(src, &[Value::Vector { elements: vec![Value::U64(1); len].into(), capacity: len },
                                 Value::U64(n)], Options::default());
@@ -2036,7 +2036,7 @@ fn scalar_controlled_leaves_replay_shared_exhaustion_and_arithmetic_faults() {
     let src = "fn leaf(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,j:u64)->u64{
         return a + 64 / j;
     } async fn entry(n:u64,stop:u64)->u64{i:u64=0;x:u64=0;
-        while i<n{x=leaf(x,i,i,i,i,i,i,i,stop-i);i+=1;} return x;}";
+        while i<n{x=leaf(x,i,i,i,i,i,i,i,stop-i),i+=1} return x;}";
     let ast = celc_parser::parse(src).unwrap();
     let exe = Executable::prepare(Arc::new(celc_async_mir::owned::lower_program(&ast, "entry").unwrap())).unwrap();
     let image = Arc::new(CodeImage::new(1, [0;32], 1, ()));
@@ -2077,7 +2077,7 @@ fn scalar_record_projection_and_sum_views() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let src = "struct Row { x:u64, y:u64 }
         async fn entry(rows:Vec<Row>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{
-        row=rows[i%3];acc+=row.x+row.y;i+=1;}return acc;}";
+        row=rows[i%3],acc+=row.x+row.y,i+=1}return acc;}";
     let rows = Value::Vector {
         elements: (1..=3)
             .map(|i| Value::Record(vec![Value::U64(i), Value::U64(i * 2)]))
@@ -2092,7 +2092,7 @@ fn scalar_record_projection_and_sum_views() {
         );
         assert!(hits::ROWS.get() >= 55, "row projections {}", hits::ROWS.get());
     }
-    let sums = "async fn entry(x:Option<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=case x of Some(v)->v;None->1 end;i+=1;}return acc;}";
+    let sums = "async fn entry(x:Option<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=case x of Some(v)->v;None->1 end,i+=1}return acc;}";
     for (v, result) in [(Value::Some(Box::new(Value::U64(7))), 420), (Value::None, 60)] {
         hits::reset();
         assert_eq!(
@@ -2108,15 +2108,15 @@ fn scalar_owned_collection_updates_and_capacity() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let bodies = [
         (
-            "a:Vec<u64>=vec_with_capacity(n);while i<n{vec_push(a,i);i+=1;}return vec_capacity(a)+a[n-1];",
+            "a:Vec<u64>=vec_with_capacity(n);while i<n{vec_push(a,i),i+=1}return vec_capacity(a)+a[n-1];",
             119,
         ),
         (
-            "b:Binary=<<>>;while i<n{binary_push(b,i);i+=1;}return b[n-1];",
+            "b:Binary=<<>>;while i<n{binary_push(b,i),i+=1}return b[n-1];",
             59,
         ),
         (
-            "a:Vec<u64>=vec_from([i,i]);while i<n{a[i%2]=i;i+=1;}return a[0]+a[1];",
+            "a:Vec<u64>=vec_from([i,i]);while i<n{a[i%2]=i,i+=1}return a[0]+a[1];",
             117,
         ),
     ];
@@ -2136,7 +2136,7 @@ fn scalar_owned_collection_updates_and_capacity() {
 #[test]
 fn owned_scalar_index_updates_charge_linear_work() {
     let ast = celc_parser::parse(
-        "async fn entry(a:Vec<u64>)->u64{i:u64=0;size=len(a);while i<size{a[i]=i+2;i+=1;}return a[size-1];}",
+        "async fn entry(a:Vec<u64>)->u64{i:u64=0;size=len(a);while i<size{a[i]=i+2,i+=1}return a[size-1];}",
     ).unwrap();
     let plan = celc_async_mir::owned::lower_managed_program(&ast, "entry").unwrap();
     let executable = Executable::prepare(Arc::new(plan)).unwrap();
@@ -2165,7 +2165,7 @@ fn owned_scalar_index_updates_charge_linear_work() {
 #[test]
 fn sibling_helper_invocations_validate_their_own_parameters() {
     use crate::resumable_jit::scalar_test_counters as hits;
-    let source = "fn calc(a:Vec<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=a[0];i+=1;}return acc;}
+    let source = "fn calc(a:Vec<u64>,n:u64)->u64{i:u64=0;acc:u64=0;while i<n{acc+=a[0],i+=1}return acc;}
         async fn entry(a:Vec<u64>,b:Vec<u64>,n:u64)->u64{x=calc(a,n);return x+calc(b,n);}";
     let args = vec![
         Value::Vector {
@@ -2235,9 +2235,9 @@ fn native_helper_jit_executes_pure_helpers_without_frame_switch() {
         fn sum_vec(n: u64) -> u64 {
             v: Vec<u64> = vec_new();
             i: u64 = 1;
-            while i <= n { vec_push(v, i); i += 1; }
+            while i <= n { vec_push(v, i), i += 1 }
             acc: u64 = 0;
-            for x in v { acc += x; }
+            for x in v { acc += x }
             return acc;
         }
         async fn entry(n: u64) -> u64 {
@@ -2300,18 +2300,18 @@ fn acyclic_print_async_segment_runs_on_native_stack_with_low_quantum_and_output_
 #[test]
 fn collection_aliases_and_failed_updates_match_the_generic_checkpoint() {
     let src = "async fn entry(n:u64)->u64{i:u64=0;a:Vec<u64>=vec_from([n,n]);total:u64=0;
-        while i<n{old=clone(a);a[i%2]=i;total+=old[i%2];i+=1;}return total;}";
+        while i<n{old=clone(a),a[i%2]=i,total+=old[i%2],i+=1}return total;}";
     assert!(matches!(
         compare_kernel(src, &[Value::U64(32)], Options::default(), 7),
         Poll::Complete(_)
     ));
     let bad =
-        "async fn entry(n:u64)->u64{i:u64=0;b:Binary=<<>>;while i<n{binary_push(b,i);i+=1;}return len(b);}";
+        "async fn entry(n:u64)->u64{i:u64=0;b:Binary=<<>>;while i<n{binary_push(b,i),i+=1}return len(b);}";
     assert!(matches!(
         compare_kernel(bad, &[Value::U64(260)], Options::default(), 7),
         Poll::Failed(Error::Machine(Fault::InvalidValue(_)))
     ));
-    let bad = "async fn entry(n:u64)->u64{i:u64=0;a:Vec<u64>=vec_from([n,n]);while i<n{a[i]=i;i+=1;}return len(a);}";
+    let bad = "async fn entry(n:u64)->u64{i:u64=0;a:Vec<u64>=vec_from([n,n]);while i<n{a[i]=i,i+=1}return len(a);}";
     assert!(matches!(
         compare_kernel(bad, &[Value::U64(4)], Options::default(), 1),
         Poll::Failed(Error::Machine(Fault::InvalidValue(_)))
@@ -2321,7 +2321,7 @@ fn collection_aliases_and_failed_updates_match_the_generic_checkpoint() {
 #[test]
 fn scalar_capacity_reads_logical_reservation_and_leaf_respects_memory_pressure() {
     use crate::resumable_jit::scalar_test_counters as hits;
-    let src = "async fn entry(a:Vec<u64>,n:u64)->u64{i:u64=0;total:u64=0;while i<n{total+=vec_capacity(a);i+=1;}return total;}";
+    let src = "async fn entry(a:Vec<u64>,n:u64)->u64{i:u64=0;total:u64=0;while i<n{total+=vec_capacity(a),i+=1}return total;}";
     hits::reset();
     assert_eq!(
         compare_kernel(
@@ -2340,7 +2340,7 @@ fn scalar_capacity_reads_logical_reservation_and_leaf_respects_memory_pressure()
     );
     assert!(hits::READS.get() >= 25);
     let src = "fn compute(x:u64)->u64{return (x+1)*3%47;}
-        async fn entry(n:u64)->u64{i:u64=0;x:u64=1;while i<n{x=compute(x);i+=1;}return x;}";
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=1;while i<n{x=compute(x),i+=1}return x;}";
     let args = [Value::U64(32)];
     let mut oracle = frame(src, &args, Options::default());
     oracle.generic_jit_only = true;
@@ -2375,7 +2375,7 @@ fn scalar_capacity_reads_logical_reservation_and_leaf_respects_memory_pressure()
 #[test]
 fn scalar_extract_preserves_wrong_variant_at_the_original_operation() {
     let src = "async fn entry(x:Result<u64,u64>,n:u64)->u64{i:u64=0;total:u64=0;
-        while i<n{total+=case x of Ok(v)->v;Err(e)->e end;i+=1;}return total;}";
+        while i<n{total+=case x of Ok(v)->v;Err(e)->e end,i+=1}return total;}";
     let args = [Value::Ok(Box::new(Value::U64(3))), Value::U64(25)];
     let build = || {
         let mut execution = frame(src, &args, Options::default());
@@ -2410,7 +2410,7 @@ fn scalar_extract_preserves_wrong_variant_at_the_original_operation() {
 #[test]
 fn scalar_leaf_prices_large_argument_lists_at_the_call_site() {
     let src = "fn f(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,j:u64)->u64{return a+j;}
-        async fn entry(n:u64)->u64{i:u64=0;x:u64=0;while i<n{x=f(x,i,i,i,i,i,i,i,i);i+=1;}return x;}";
+        async fn entry(n:u64)->u64{i:u64=0;x:u64=0;while i<n{x=f(x,i,i,i,i,i,i,i,i),i+=1}return x;}";
     for slice in [1, 8, 64] {
         assert_eq!(
             compare_kernel(src, &[Value::U64(20)], Options::default(), slice),
@@ -2423,7 +2423,7 @@ fn scalar_leaf_prices_large_argument_lists_at_the_call_site() {
 fn scalar_checkpoint_prices_aggregate_elements_before_updating_the_vector() {
     let src = "struct Row { a:u64, b:u64 } async fn entry(r:Row,n:u64)->u64{
         i:u64=0;rows:Vec<Row>=vec_with_capacity(n);
-        while i<n{vec_push(rows,r);i+=1;}rows[0]=r;return rows[n-1].a+len(rows);}";
+        while i<n{vec_push(rows,r),i+=1}rows[0]=r;return rows[n-1].a+len(rows);}";
     let args = [Value::Record(vec![Value::U64(9), Value::U64(4)]), Value::U64(40)];
     for slice in [1, 7, 4096] {
         assert_eq!(
@@ -2437,9 +2437,9 @@ fn scalar_checkpoint_prices_aggregate_elements_before_updating_the_vector() {
 #[test]
 fn scalar_named_enum_and_result_select_only_the_active_payload() {
     let cases = [
-        ("enum Pair{L(u64),R(u64)} async fn entry(x:Pair,n:u64)->u64{i:u64=0;s:u64=0;while i<n{s+=case x of Pair::L(a)->a;Pair::R(b)->b+1 end;i+=1;}return s;}",
+        ("enum Pair{L(u64),R(u64)} async fn entry(x:Pair,n:u64)->u64{i:u64=0;s:u64=0;while i<n{s+=case x of Pair::L(a)->a;Pair::R(b)->b+1 end,i+=1}return s;}",
          Value::Variant{tag:1,payload:Some(Box::new(Value::U64(3)))}),
-        ("async fn entry(x:Result<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{s+=case x of Ok(a)->a;Err(b)->b+1 end;i+=1;}return s;}",
+        ("async fn entry(x:Result<u64,u64>,n:u64)->u64{i:u64=0;s:u64=0;while i<n{s+=case x of Ok(a)->a;Err(b)->b+1 end,i+=1}return s;}",
          Value::Err(Box::new(Value::U64(3)))),
     ];
     for (guest, input) in cases {
@@ -2451,13 +2451,13 @@ fn scalar_named_enum_and_result_select_only_the_active_payload() {
 fn word_map_updates_preserve_removed_values_and_control_boundaries() {
     let src = "async fn entry(n:u64)->u64{
         m:Map<u64,u64>=#{}; i:u64=0;
-        while i<n {map_put(m,i,i+1); i+=1;}
+        while i<n {map_put(m,i,i+1), i+=1}
         saved=clone(m); i=0; total:u64=0;
         while i<n {
-            map_put(m,i,i+10);
-            x=case map_remove(m,i) of Some(v)->v; None->0 end;
-            y=case map_remove(m,i) of Some(v)->v; None->1 end;
-            total+=x+y; i+=1;
+            map_put(m,i,i+10),
+            x=case map_remove(m,i) of Some(v)->v; None->0 end,
+            y=case map_remove(m,i) of Some(v)->v; None->1 end,
+            total+=x+y, i+=1
         }
         return total+len(m)+len(saved);
     }";
@@ -2527,11 +2527,11 @@ fn map_lengths_and_remove_case_share_native_writes() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let src = "async fn entry(n:u64)->u64{
         m:Map<u64,u64>=#{}; i:u64=0; t:u64=0;
-        while i<n {t+=len(m);map_put(m,i,i+1);t+=len(m);i+=1;}
+        while i<n {t+=len(m),map_put(m,i,i+1),t+=len(m),i+=1}
         i=0;while i<n {
-            t+=case map_remove(m,i) of Some(v)->v;None->0 end;
-            t+=case map_remove(m,i) of Some(v)->v;None->1 end;
-            i+=1;
+            t+=case map_remove(m,i) of Some(v)->v;None->0 end,
+            t+=case map_remove(m,i) of Some(v)->v;None->1 end,
+            i+=1
         }return t+len(m);}";
     for slice in [1, 2, 7, 4096] {
         let args = [Value::U64(64)];
@@ -2555,9 +2555,9 @@ fn vec_write_destination_indexes_keep_the_read_only_path() {
     use crate::resumable_jit::scalar_test_counters as hits;
     let prefix = "async fn entry(n:u64)->u64{v:Vec<u64>=vec_with_capacity(n);i:u64=0;t:u64=0;";
     for (body, result, scans) in [
-        ("while i<n{vec_insert(v,i,i);t+=v[i];i+=1;}", 2016, 0),
-        ("while i<n{vec_insert(v,i,i);if i%2==0 -> begin t+=v[i];end end i+=1;}", 992, 0),
-        ("while i<n{vec_insert(v,i,i);i+=1;}i=0;while i<8*n{t+=v[i%n];i+=1;}", 16128, 1),
+        ("while i<n{vec_insert(v,i,i),t+=v[i],i+=1}", 2016, 0),
+        ("while i<n{vec_insert(v,i,i),if i%2==0 -> begin t+=v[i];end end, i+=1}", 992, 0),
+        ("while i<n{vec_insert(v,i,i),i+=1}i=0;while i<8*n{t+=v[i%n],i+=1}", 16128, 1),
     ] {
         let source = format!("{prefix}{body}return t;}}");
         for slice in [1, 7, 4096] {
@@ -2645,9 +2645,9 @@ async fn entry(n: u64, dump: bool) -> u64 {
     while i < n {
         if dump andalso i == 5 -> begin
             print(std::debug::stacktrace());
-        end end
-        acc += bump(i);
-        i += 1;
+        end end,
+        acc += bump(i),
+        i += 1
     }
     return acc;
 }";
@@ -2768,8 +2768,8 @@ fn table_write_loop_with_native_jit(rows: u64, options: Options) -> Frame {
         async fn entry(t:u64, n:u64)->Result<u64,String> {
             i:u64=0;
             while i<n {
-                assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?);
-                i+=1;
+                assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?),
+                i+=1
             }
             return Ok(i);
         }
@@ -2877,9 +2877,9 @@ fn managed_table_point_loop_yields_and_writes_once() {
     let source=r#"async fn entry()->u64{
         i:u64=0;
         while i<8{
-            reply=await std::table::put(7,<<i:8>>,<<i:8>>);
-            case reply of Ok(ok)->begin assert(ok); end; Err(_)->begin return 0; end end
-            i+=1;
+            reply=await std::table::put(7,<<i:8>>,<<i:8>>),
+            case reply of Ok(ok)->begin assert(ok); end; Err(_)->begin return 0; end end,
+            i+=1
         }
         return i;
     }"#;
@@ -2995,9 +2995,9 @@ fn cross_backend_actor_parity_return_error_output_and_yield() {
             acc: u64 = 0;
             i: u64 = 0;
             while i < n {
-                if i == 10 -> begin print("mid:"); end end
-                acc = acc + i;
-                i = i + 1;
+                if i == 10 -> begin print("mid:"); end end,
+                acc = acc + i,
+                i = i + 1
             }
             print("end");
             return acc;
@@ -3079,8 +3079,8 @@ fn default_4096_poll_budget_yields_on_long_loop_instead_of_running_to_completion
             i: u64 = 0;
             acc: u64 = 0;
             while i < 100000 {
-                acc += i;
-                i += 1;
+                acc += i,
+                i += 1
             }
             return acc;
         }"#,
@@ -3126,15 +3126,15 @@ fn native_fiber_work_stealing_migration_quantum_64_preserves_exact_results() {
         v:Vec<u64>=vec_with_capacity(n);
         i:u64=0;
         while i<n {
-            vec_push(v,i);
-            map_put(m,i,i*3);
-            i+=1;
+            vec_push(v,i),
+            map_put(m,i,i*3),
+            i+=1
         }
         acc:u64=0;
         j:u64=0;
         while j<n {
-            acc+=v[j];
-            j+=1;
+            acc+=v[j],
+            j+=1
         }
         return acc + len(m);
     }";
@@ -3188,7 +3188,7 @@ fn native_fiber_cancel_and_drop_unwind_cleanly() {
     let source = "async fn entry(n:u64)->u64{
         v:Vec<u64>=vec_with_capacity(n);
         i:u64=0;
-        while i<n { vec_push(v,i); i+=1; }
+        while i<n { vec_push(v,i), i+=1 }
         return len(v);
     }";
     for idx in 0..64u64 {
@@ -3210,8 +3210,8 @@ fn w3_native_stack_binary_push_and_handle_equality() {
         b:Binary=<<>>;
         i:u64=0;
         while i<n {
-            binary_push(b,i%256);
-            i+=1;
+            binary_push(b,i%256),
+            i+=1
         }
         return len(b) + b[n-1];
     }";
@@ -3254,7 +3254,7 @@ fn w3_native_stack_binary_push_and_handle_equality() {
 fn native_fiber_runs_with_shared_budget_and_enforces_output_limit() {
     let source = "async fn entry(n:u64)->u64{
         i:u64=0; acc:u64=0;
-        while i<n { acc = acc + i; i += 1; }
+        while i<n { acc = acc + i, i += 1 }
         return acc;
     }";
     let shared = Arc::new(SharedBudget::service_control(4096));
@@ -3283,7 +3283,7 @@ fn native_fiber_runs_with_shared_budget_and_enforces_output_limit() {
     // Shared output quota is still enforced on native fibers.
     let print_src = "async fn entry(n:u64)->u64{
         i:u64=0;
-        while i<n { print_u64(i); i += 1; }
+        while i<n { print_u64(i), i += 1 }
         return i;
     }";
     let tiny_shared = Arc::new(SharedBudget::service_control(16));
@@ -3309,7 +3309,7 @@ fn native_fiber_runs_with_shared_budget_and_enforces_output_limit() {
 fn reset_reusable_clears_suspended_native_fiber() {
     let source = "async fn entry(n:u64)->u64{
         i:u64=0; acc:u64=0;
-        while i<n { acc = acc + 1; i += 1; }
+        while i<n { acc = acc + 1, i += 1 }
         return acc;
     }";
     let opts = Options::default();
@@ -3334,13 +3334,13 @@ fn native_fiber_flushes_shared_output_on_yield_and_preserves_output_on_cancel() 
     let source_a = "async fn entry(n:u64)->u64{
         print(\"AAAA\");
         i:u64=0; acc:u64=0;
-        while i<n { acc = acc + i; i += 1; }
+        while i<n { acc = acc + i, i += 1 }
         return acc;
     }";
     let source_b = "async fn entry(n:u64)->u64{
         print(\"BBBB\");
         i:u64=0; acc:u64=0;
-        while i<n { acc = acc + i; i += 1; }
+        while i<n { acc = acc + i, i += 1 }
         return acc;
     }";
     // 1. Shared 6-byte output budget: A prints 4 bytes ("AAAA") and yields;
@@ -3397,7 +3397,7 @@ fn funded_diamond_if_else_match_mir() {
         b: u64 = 0;
         i: u64 = 0;
         while i < n {
-            x = (x * 48271 + 1) % 65521;
+            x = (x * 48271 + 1) % 65521,
             if x % 2 == 0 -> begin
                 t1: u64 = x + 3;
                 a += t1;
@@ -3408,8 +3408,8 @@ fn funded_diamond_if_else_match_mir() {
                 a += t2;
                 b += 2;
             end
-            end
-            i += 1;
+            end,
+            i += 1
         }
         return a + b;
     }";
@@ -3457,8 +3457,8 @@ fn funded_diamond_overflow_bail_matches_fault() {
                 _ -> begin
                 acc = acc + 1;
             end
-            end
-            i += 1;
+            end,
+            i += 1
         }
         return acc;
     }";
@@ -3490,14 +3490,14 @@ fn funded_diamond_nested_taken_mask() {
         total: u64 = 0;
         i: u64 = 0;
         while i < n {
-            x = (x * 48271 + 1) % 65521;
-            tag: u64 = x % 4;
+            x = (x * 48271 + 1) % 65521,
+            tag: u64 = x % 4,
             if tag == 0 -> begin total += x; end;
                 tag == 1 -> begin total += x + 1; end;
                 tag == 2 -> begin total += x / 3; end;
                 _ -> begin total += x + 7; end
-            end
-            i += 1;
+            end,
+            i += 1
         }
         return total;
     }";

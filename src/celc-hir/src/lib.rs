@@ -2840,7 +2840,7 @@ mod tests{
   let rejected=[
    "fn f(b:bool)->i64 { if b  -> begin  return 1;  end end  }",
    "fn f(v:i64)->i64 { case v of 1 -> begin return 1; end; _ -> begin x=2; end end }",
-   "fn f(b:bool)->i64 { while b { return 1; } }",
+   "fn f(b:bool)->i64 { while b { return 1 } }",
    "fn f()->i64 { n:i64=3; }",
   ];
   for source in rejected{
@@ -2906,9 +2906,9 @@ mod tests{
    fn main()->i64{
     x:i64=0;
     while x<5{
-     if x==1 -> begin continue; end end
-     while x<3{break;}
-     break;
+     if x==1 -> begin continue; end end,
+     while x<3{break},
+     break
     }
     return 1;
    }
@@ -3012,7 +3012,7 @@ mod tests{
   let ast=parse(r#"async fn entry(flag:bool)->i64{
    answer=0;
    if flag -> begin local=1;answer=local; end; _ -> begin local="text";print(local); end end
-   for item in [1,2]{nested=item+1;answer+=nested;}
+   for item in [1,2]{nested=item+1,answer+=nested}
    return answer;
   }"#).unwrap();
   let inferred=infer_async_body(&ast,"entry").unwrap();

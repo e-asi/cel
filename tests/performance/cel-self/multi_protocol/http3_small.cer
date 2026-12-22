@@ -5,11 +5,11 @@ actor H3Server {
         session = http3:accept_timeout(listener, 5000)?;
         i: u64 = 0;
         while i < count {
-            req_id = http3:accept_request_timeout(session, 5000)?;
-            msg: Vec<Binary> = http3:read_request(req_id)?;
-            fields: Vec<Binary> = vec:new();
-            http3:respond(req_id, 200, fields, clone(msg[2]))?;
-            i += 1;
+            req_id = http3:accept_request_timeout(session, 5000)?,
+            msg: Vec<Binary> = http3:read_request(req_id)?,
+            fields: Vec<Binary> = vec:new(),
+            http3:respond(req_id, 200, fields, clone(msg[2]))?,
+            i += 1
         }
         return Ok(i);
     }
@@ -27,10 +27,10 @@ async fn main() -> Result<u64, String> {
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < count {
-        fields: Vec<Binary> = vec:new();
-        reply: Vec<Binary> = http3:send_request_timeout(client, "GET", "https://localhost/ping", fields, <<>>, 5000)?;
-        assert(len(reply) >= 2);
-        i += 1;
+        fields: Vec<Binary> = vec:new(),
+        reply: Vec<Binary> = http3:send_request_timeout(client, "GET", "https://localhost/ping", fields, <<>>, 5000)?,
+        assert(len(reply) >= 2),
+        i += 1
     }
     elapsed_ns = time:monotonic_ns() - t0;
     _ = http3:close(client)?;

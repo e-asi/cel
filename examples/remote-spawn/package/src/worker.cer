@@ -1,7 +1,7 @@
 actor Worker {
     state { total:u64=0 }
     Init(start:u64): Result<bool,String> ->
-        if start>1000000  ->  return Err("initial value exceeds limit");  end,
+        if start>1000000  ->  return Err("initial value exceeds limit")  end,
         state.total=start,
         Ok(true).
     Add(value:u64): u64 -> state.total+=value, state.total.

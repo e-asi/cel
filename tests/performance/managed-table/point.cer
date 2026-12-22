@@ -4,9 +4,9 @@ actor Rows {
     on Seed(t:u64,a:u64,b:u64)->bool {
         i:u64=a;
         while i<b {
-            v=i*4294967296;
-            assert(case table:put(t,<<i:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->false end);
-            i+=1;
+            v=i*4294967296,
+            assert(case table:put(t,<<i:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->false end),
+            i+=1
         }
         return true;
     }

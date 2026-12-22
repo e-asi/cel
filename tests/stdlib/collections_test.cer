@@ -98,14 +98,14 @@ test_merge_sort_odd_length_and_duplicates(): bool ->
     values: Vec<u64> = vec:new(),
     i: u64 = 0,
     while i < 65 {
-        vec:push(values, (64 - i) % 7);
-        i += 1;
+        vec:push(values, (64 - i) % 7),
+        i += 1
     },
     sorted = lists:sort(clone(values)),
     i = 1,
     while i < len(sorted) {
-        if sorted[i - 1] > sorted[i] -> begin return false; end end
-        i += 1;
+        if sorted[i - 1] > sorted[i] -> begin return false; end end,
+        i += 1
     },
     len(sorted) == 65 andalso len(lists:usort(values)) == 7 andalso sorted[0] == 0 andalso sorted[64] == 6.
 

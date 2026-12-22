@@ -159,8 +159,8 @@ main(): i64 -> delay({'retry', 3}).`
     remaining = 17,
     boxes = 0,
     while remaining >= 5 {
-        remaining -= 5;
-        boxes += 1;
+        remaining -= 5,
+        boxes += 1
     },
     {boxes, remaining}.`,
           expected: "{3, 2}"

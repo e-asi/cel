@@ -6,8 +6,8 @@ collect(limit:i64): Option<i64> ->
     i:i64=0,
     last:Option<i64>=None(),
     while i<limit{
-        i+=1;
-        last=Some(i);
+        i+=1,
+        last=Some(i)
     },
     last.
 
@@ -19,15 +19,15 @@ nested(): Result<i64,bool> ->
     outer:i64=0,
     sum:i64=0,
     while outer<3{
-        inner:i64=0;
+        inner:i64=0,
         while inner<2{
-            sum+=outer+inner;
-            inner+=1;
-        }
-        outer+=1;
+            sum+=outer+inner,
+            inner+=1
+        },
+        outer+=1
     },
     while (sum<20) andalso below_limit(sum){
-        sum+=1;
+        sum+=1
     },
     Ok(sum).
 

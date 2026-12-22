@@ -19,31 +19,31 @@ measure(event:Event): i64 ->
 wrapped_score(value:Option<Point>): i64 ->
     case value of
         Some(point) -> return point.x;
-        None -> return -1;
+        None -> return -1
     end.
 result_score(value:Result<Point,Event>): i64 ->
     case value of
         Ok(point) -> return point.x;
-        Err(event) -> return measure(event);
+        Err(event) -> return measure(event)
     end.
 main(): i64 ->
     point:Point=make(4),
     saved:Point=point,
     point.x+=3,
-    if saved.x!=4 orelse point.x!=7  -> return 51; end,
+    if saved.x!=4 orelse point.x!=7  -> return 51 end,
     pair:Pair=Pair{right:point,left:saved},
     pair.left.x=8,
     i:i64=0,
     while i<3 {
-        pair.right.x+=1;
-        i+=1;
+        pair.right.x+=1,
+        i+=1
     },
-    if pair.left.x!=8 orelse pair.right.x!=10  -> return 52; end,
-    if pair.left.y!=18446744073709551615 orelse not pair.right.active  -> return 53; end,
-    if measure(Event::Move(pair.left))!=8  -> return 54; end,
-    if measure(Event::Count(18446744073709551615))!=3  -> return 55; end,
-    if measure(Event::Failed(true))!=5 orelse measure(Event::Idle)!=1  -> return 56; end,
-    if wrapped_score(wrap(saved))!=4  -> return 57; end,
-    if result_score(Ok(pair.right))!=10  -> return 58; end,
-    if result_score(Err(Event::Failed(false)))!=6  -> return 59; end,
+    if pair.left.x!=8 orelse pair.right.x!=10  -> return 52 end,
+    if pair.left.y!=18446744073709551615 orelse not pair.right.active  -> return 53 end,
+    if measure(Event::Move(pair.left))!=8  -> return 54 end,
+    if measure(Event::Count(18446744073709551615))!=3  -> return 55 end,
+    if measure(Event::Failed(true))!=5 orelse measure(Event::Idle)!=1  -> return 56 end,
+    if wrapped_score(wrap(saved))!=4  -> return 57 end,
+    if result_score(Ok(pair.right))!=10  -> return 58 end,
+    if result_score(Err(Event::Failed(false)))!=6  -> return 59 end,
     0.

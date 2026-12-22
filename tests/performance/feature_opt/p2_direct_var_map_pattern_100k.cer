@@ -4,8 +4,8 @@ fn main() -> i64 {
     acc = 0;
     i = 0;
     while i < 100000 {
-        acc = acc + case m of #{k := v} -> v; _ -> 0 end;
-        i = i + 1;
+        acc = acc + case m of #{k := v} -> v; _ -> 0 end,
+        i = i + 1
     }
     return acc;
 }

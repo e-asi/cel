@@ -28,8 +28,8 @@ contains<T>(xs: Vec<T>, target: T): bool ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if xs[i] == target -> return true; end
-        i += 1;
+        if xs[i] == target -> return true end,
+        i += 1
     },
     false.
 
@@ -38,8 +38,8 @@ index_of<T>(xs: Vec<T>, target: T): Option<u64> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if xs[i] == target -> return Some(i); end
-        i += 1;
+        if xs[i] == target -> return Some(i) end,
+        i += 1
     },
     None.
 
@@ -47,12 +47,12 @@ index_of<T>(xs: Vec<T>, target: T): Option<u64> ->
 slice<T>(xs: Vec<T>, start: u64, stop: u64): Vec<T> ->
     out: Vec<T> = vec:new(),
     n = len(xs),
-    if start >= n orelse start >= stop -> return out; end,
+    if start >= n orelse start >= stop -> return out end,
     end_idx = if stop > n -> n ; _ -> stop end,
     i: u64 = start,
     while i < end_idx {
-        vec:push(out, clone(xs[i]));
-        i += 1;
+        vec:push(out, clone(xs[i])),
+        i += 1
     },
     out.
 
@@ -70,8 +70,8 @@ repeat<T>(value: T, count: u64): Vec<T> ->
     out: Vec<T> = vec:new(),
     i: u64 = 0,
     while i < count {
-        vec:push(out, clone(value));
-        i += 1;
+        vec:push(out, clone(value)),
+        i += 1
     },
     out.
 
@@ -86,13 +86,13 @@ flatten<T>(xss: Vec<Vec<T>>): Vec<T> ->
     outer = len(xss),
     i: u64 = 0,
     while i < outer {
-        inner = len(xss[i]);
-        j: u64 = 0;
+        inner = len(xss[i]),
+        j: u64 = 0,
         while j < inner {
-            vec:push(out, clone(xss[i][j]));
-            j += 1;
-        }
-        i += 1;
+            vec:push(out, clone(xss[i][j])),
+            j += 1
+        },
+        i += 1
     },
     out.
 
@@ -102,12 +102,12 @@ dedup<T>(xs: Vec<T>): Vec<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        item = clone(xs[i]);
+        item = clone(xs[i]),
         if not contains(clone(out), clone(item)) ->
             vec:push(out, item)
         ; _ -> _ = false
-        end;
-        i += 1;
+        end,
+        i += 1
     },
     out.
 
@@ -119,8 +119,8 @@ zip<A, B>(a: Vec<A>, b: Vec<B>): Vec<{A, B}> ->
     n = if na < nb -> na ; _ -> nb end,
     i: u64 = 0,
     while i < n {
-        vec:push(out, {clone(a[i]), clone(b[i])});
-        i += 1;
+        vec:push(out, {clone(a[i]), clone(b[i])}),
+        i += 1
     },
     out.
 
@@ -130,8 +130,8 @@ enumerate<T>(xs: Vec<T>): Vec<{u64, T}> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        vec:push(out, {i, clone(xs[i])});
-        i += 1;
+        vec:push(out, {i, clone(xs[i])}),
+        i += 1
     },
     out.
 
@@ -141,8 +141,8 @@ map<T, U>(xs: Vec<T>, f: Fn<T, U>): Vec<U> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        vec:push(out, f(clone(xs[i])));
-        i += 1;
+        vec:push(out, f(clone(xs[i]))),
+        i += 1
     },
     out.
 
@@ -152,9 +152,9 @@ filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        item = clone(xs[i]);
-        if pred(clone(item)) -> vec:push(out, item) ; _ -> _ = false end;
-        i += 1;
+        item = clone(xs[i]),
+        if pred(clone(item)) -> vec:push(out, item) ; _ -> _ = false end,
+        i += 1
     },
     out.
 
@@ -164,8 +164,8 @@ fold<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        acc = f(acc, clone(xs[i]));
-        i += 1;
+        acc = f(acc, clone(xs[i])),
+        i += 1
     },
     acc.
 
@@ -174,9 +174,9 @@ find<T>(xs: Vec<T>, pred: Fn<T, bool>): Option<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        item = clone(xs[i]);
-        if pred(clone(item)) -> return Some(item); end
-        i += 1;
+        item = clone(xs[i]),
+        if pred(clone(item)) -> return Some(item) end,
+        i += 1
     },
     None.
 
@@ -185,8 +185,8 @@ any<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if pred(clone(xs[i])) -> return true; end
-        i += 1;
+        if pred(clone(xs[i])) -> return true end,
+        i += 1
     },
     false.
 
@@ -195,7 +195,7 @@ all<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if not pred(clone(xs[i])) -> return false; end
-        i += 1;
+        if not pred(clone(xs[i])) -> return false end,
+        i += 1
     },
     true.

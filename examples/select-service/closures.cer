@@ -6,13 +6,13 @@ apply<T>(callback:Fn<T,T>,value:T): T -> callback(value).
 main(): Result<String,String> ->
     store:ActorRef<BatchStore>=spawn(BatchStore),
     configured:Ref=request(store,BatchStore::Configure("item:")),
-    case receive(configured,BatchStore::Configure,1000)? of Some(done) -> assert(done); None -> return Err("configure timeout"); end,
+    case receive(configured,BatchStore::Configure,1000)? of Some(done) -> assert(done); None -> return Err("configure timeout") end,
     texts:Vec<String>=vec_new(), vec_push(texts,"7"), vec_push(texts,"{\"ok\":true}"),
     added:Ref=request(store,BatchStore::Add(texts)),
-    case receive(added,BatchStore::Add,1000)? of Some(result) -> result?; None -> return Err("add timeout"); end,
+    case receive(added,BatchStore::Add,1000)? of Some(result) -> result?; None -> return Err("add timeout") end,
     exported:Ref=request(store,BatchStore::Export()),
     result=receive(exported,BatchStore::Export,1000), stop(store,BatchStore),
     case result? of
         Some(bytes) -> text:String=binary:to_utf8(bytes)?,return Ok(apply(fn_ref(identity),text));
-        None -> return Err("export timeout");
+        None -> return Err("export timeout")
     end.

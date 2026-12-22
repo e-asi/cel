@@ -24,7 +24,7 @@ fn heap_trait_recursive_generic_list_builds_and_unboxes_beyond_inline_depth() {
  enum List<T>{Empty,Next(Link<T>)}
  fn main()->Result<u64,String>{
   nodes:Heap<List<u64>>=heap_new(List::Empty)?;i:u64=0;
-  while i<80{nodes=heap_new(List::Next(Link{head:i,tail:nodes}))?;i+=1;}
+  while i<80{nodes=heap_new(List::Next(Link{head:i,tail:nodes}))?,i+=1}
   sum:u64=0;done:bool=false;
   while not done{case heap_unbox(nodes)? of List::Empty -> begin done=true;nodes=heap_new(List::Empty)?; end; List::Next(link) -> begin sum+=link.head;nodes=link.tail; end end}
   return Ok(sum);

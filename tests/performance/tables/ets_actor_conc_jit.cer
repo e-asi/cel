@@ -8,8 +8,8 @@ struct Player {
 fn fill_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
     i: u64 = start;
     while i < stop {
-        assert(ets:insert_u64_4(t, i, i, i % 8, 1)?);
-        i += 1;
+        assert(ets:insert_u64_4(t, i, i, i % 8, 1)?),
+        i += 1
     }
     return Ok(stop - start);
 }
@@ -21,8 +21,8 @@ fn lookup_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
         case ets:lookup_element_u64(t, i, #Player.score)? of
             Some(v) -> begin acc += v; end;
             None -> begin return Err("missing"); end
-        end;
-        i += 1;
+        end,
+        i += 1
     }
     return Ok(acc);
 }
@@ -30,8 +30,8 @@ fn lookup_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
 fn update_elem_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
     i: u64 = start;
     while i < stop {
-        assert(ets:update_element_u64(t, i, #Player.kills, i + 1)?);
-        i += 1;
+        assert(ets:update_element_u64(t, i, #Player.kills, i + 1)?),
+        i += 1
     }
     return Ok(stop - start);
 }
@@ -40,8 +40,8 @@ fn same_key_counter(t: u64, key: u64, n: u64) -> Result<u64, String> {
     i: u64 = 0;
     last: i64 = 0;
     while i < n {
-        last = ets:update_counter_u64(t, key, #Player.score, 1)?;
-        i += 1;
+        last = ets:update_counter_u64(t, key, #Player.score, 1)?,
+        i += 1
     }
     return Ok(n);
 }
@@ -53,8 +53,8 @@ fn same_key_read(t: u64, key: u64, n: u64) -> Result<u64, String> {
         case ets:lookup_element_u64(t, key, #Player.score)? of
             Some(v) -> begin acc += v; end;
             None -> begin return Err("missing"); end
-        end;
-        i += 1;
+        end,
+        i += 1
     }
     return Ok(n);
 }

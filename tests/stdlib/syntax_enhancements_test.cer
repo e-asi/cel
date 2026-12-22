@@ -96,13 +96,13 @@ test_lc11_borrow_and_move_traversal(): bool ->
     xs = [10, 20, 30],
     sum_borrow = 0,
     for x in &xs {
-        sum_borrow = sum_borrow + x;
+        sum_borrow = sum_borrow + x
     },
     doubled = [x * 2 || x <- &xs],
     alive_len = len(xs),
     sum_move = 0,
     for x in move xs {
-        sum_move = sum_move + x;
+        sum_move = sum_move + x
     },
     ys = [1, 2, 3],
     bumped = [y + 10 || y <- move ys],
@@ -139,9 +139,9 @@ fn configure_conn(host: i64, port: i64 = 8080, timeout: i64 = 5) -> i64 {
 }
 
 fn defer_early_return(flag: bool) -> i64 {
-    defer { _ = 1; }
+    defer { _ = 1 }
     if flag -> begin
-        defer { _ = 2; }
+        defer { _ = 2 }
         return 42;
     end end
     return 7;

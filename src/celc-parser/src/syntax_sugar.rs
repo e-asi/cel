@@ -299,8 +299,8 @@ mod sugar_tests {
     #[test]
     fn range_for_evaluates_start_before_end() {
         for src in [
-            "fn f() { for i in first()..second() { x = i; } }",
-            "fn f() { for i in first()..=second() { x = i; } }",
+            "fn f() { for i in first()..second() { x = i } }",
+            "fn f() { for i in first()..=second() { x = i } }",
         ] {
             let program = parse(src).expect("parse range for");
             let Item::Function(func) = &program.items[0] else { panic!("expected fn") };

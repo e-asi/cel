@@ -736,10 +736,10 @@ mod tests{
     on Run(limit:i64)->i64 {
      i:i64=0;
      while i<limit{
-      i+=1;
-      if i==2 -> begin continue; end end
-      if i==5 -> begin break; end end
-      state.total+=i;
+      i+=1,
+      if i==2 -> begin continue; end end,
+      if i==5 -> begin break; end end,
+      state.total+=i
      }
      return state.total;
     }

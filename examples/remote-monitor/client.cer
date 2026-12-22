@@ -18,5 +18,5 @@ observe(target:RemoteRef<Worker>): Option<RemoteActorDown> ->
 main(): Option<RemoteActorDown> ->
     lookup=remote(Worker,"beta@host-b","worker"),
     found=targets(lookup),
-    if len(found)==0  ->  return None;  end,
+    if len(found)==0  ->  return None  end,
     observe(found[0]).

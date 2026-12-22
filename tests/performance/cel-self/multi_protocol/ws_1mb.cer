@@ -6,9 +6,9 @@ actor WsBigSink {
         total: u64 = 0;
         i: u64 = 0;
         while i < count {
-            frame = ws:recv(session)?;
-            total += len(frame[1]);
-            i += 1;
+            frame = ws:recv(session)?,
+            total += len(frame[1]),
+            i += 1
         }
         ws:send_message(session, 2, <<"OK">>)?;
         _ = ws:close(session)?;
@@ -25,13 +25,13 @@ async fn main() -> Result<u64, String> {
     client = ws:connect_timeout(addr, "ws://localhost/up", "", 5000)?;
     payload = <<70>>;
     while len(payload) < chunk {
-        payload = (binary:concat(clone(payload), payload))?;
+        payload = (binary:concat(clone(payload), payload))?
     }
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < count {
-        ws:send_message(client, 2, clone(payload))?;
-        i += 1;
+        ws:send_message(client, 2, clone(payload))?,
+        i += 1
     }
     ack = ws:recv(client)?;
     assert(len(ack[1]) == 2);

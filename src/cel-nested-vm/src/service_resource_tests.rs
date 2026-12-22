@@ -353,8 +353,8 @@ fn mutual_concurrent_direct_requests_never_deadlock_workers(){
   on BlastRequests(peer: ActorRef<Peer>, rounds: u64) -> u64 {
    i: u64 = 0;
    while i < rounds {
-    _p = request(peer, Peer::Echo(i));
-    i += 1;
+    _p = request(peer, Peer::Echo(i)),
+    i += 1
    }
    return rounds;
   }
@@ -446,8 +446,8 @@ fn fast_burst_yielding_across_slices_commits_state_without_panic(){
    i: u64 = 0;
    acc: u64 = 0;
    while i < iters {
-    acc += 1;
-    i += 1;
+    acc += 1,
+    i += 1
    }
    state.total += acc;
   }

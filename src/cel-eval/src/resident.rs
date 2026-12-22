@@ -333,7 +333,7 @@ actor Counter {
  on Add() -> u64 { state.total+=1; return state.total; }
  on Work(count:u64) -> u64 {
   i:u64=0;
-  while i<count { state.total+=1; i+=1; }
+  while i<count { state.total+=1, i+=1 }
   return state.total;
  }
  on Later() -> u64 { std::time::sleep_ms(1); state.total+=1; return state.total; }
@@ -345,7 +345,7 @@ actor Caller {
   a:u64=call c.Add();
   b:u64=call c.Work(1000);
   d:u64=call c.Later();
-  if a!=6 orelse b!=1006 -> return 0; end
+  if a!=6 orelse b!=1006 -> return 0 end
   return d;
  }
 }"#;
@@ -356,7 +356,7 @@ actor Caller {
  }
  #[test]
  fn first_slice_commits_once_and_long_or_waiting_turns_resume_normally(){
-  let source="actor Counter { state { total:u64=0 } on Add(value:u64)->u64 { state.total+=value;return state.total; } on Work(value:u64)->u64 { i:u64=0;while i<value { state.total+=1;i+=1; } return state.total; } on Later()->u64 { await std::time::sleep_ms(1);state.total+=1;return state.total; } }";
+  let source="actor Counter { state { total:u64=0 } on Add(value:u64)->u64 { state.total+=value;return state.total; } on Work(value:u64)->u64 { i:u64=0;while i<value { state.total+=1,i+=1 } return state.total; } on Later()->u64 { await std::time::sleep_ms(1);state.total+=1;return state.total; } }";
   let mut session=Plan::compile(source,"Counter",Config::default()).unwrap().start().unwrap();
   for (handler,args,expected) in [(1,vec![Value::U64(1)],1),(2,vec![Value::U64(100)],101),(3,vec![],102),(1,vec![Value::U64(1)],103)]{
    let result=session.request_values(handler,args,Instant::now()+Duration::from_secs(5)).unwrap();

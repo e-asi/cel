@@ -16,7 +16,7 @@ is_element<T>(s: Vec<T>, elem: T): bool ->
     lo: u64 = 0,
     hi: u64 = len(s),
     while lo < hi {
-        mid = lo + (hi - lo) / 2;
+        mid = lo + (hi - lo) / 2,
         if s[mid] == elem -> return true;
            s[mid] < elem -> lo = mid + 1;
            _ -> hi = mid
@@ -29,12 +29,12 @@ add_element<T>(s: Vec<T>, elem: T): Vec<T> ->
     n = len(s),
     if n > 0 andalso s[n - 1] < elem ->
         vec:push(s, elem),
-        return s;
+        return s
     end,
     lo: u64 = 0,
     hi: u64 = n,
     while lo < hi {
-        mid = lo + (hi - lo) / 2;
+        mid = lo + (hi - lo) / 2,
         if s[mid] == elem -> return s;
            s[mid] < elem -> lo = mid + 1;
            _ -> hi = mid
@@ -49,16 +49,16 @@ add_element<T>(s: Vec<T>, elem: T): Vec<T> ->
 del_element<T>(s: Vec<T>, elem: T): Vec<T> ->
     n = len(s),
     if n > 0 andalso s[0] == elem ->
-        return s[1..n];
+        return s[1..n]
     end,
     if n > 0 andalso s[n - 1] == elem ->
         _ = vec:pop(s),
-        return s;
+        return s
     end,
     lo: u64 = 0,
     hi: u64 = n,
     while lo < hi {
-        mid = lo + (hi - lo) / 2;
+        mid = lo + (hi - lo) / 2,
         if s[mid] == elem ->
             _ = vec_remove(s, mid),
             return s;
@@ -72,15 +72,15 @@ del_element<T>(s: Vec<T>, elem: T): Vec<T> ->
 /// 已升序输入走 O(N) 线性去重；乱序/降序输入走 O(N log N) 自底向上归并排序后一次去重。
 from_list<T>(xs: Vec<T>): Vec<T> ->
     n = len(xs),
-    if n == 0 -> return vec:new(); end,
+    if n == 0 -> return vec:new() end,
     sorted_already = true,
     i: u64 = 1,
     while i < n {
         if xs[i] < xs[i - 1] ->
             sorted_already = false,
-            break;
-        end
-        i += 1;
+            break
+        end,
+        i += 1
     },
     if sorted_already ->
         out: Vec<T> = vec:new(),
@@ -88,44 +88,44 @@ from_list<T>(xs: Vec<T>): Vec<T> ->
         while j < n {
             if j == 0 orelse xs[j] != xs[j - 1] ->
                 vec:push(out, clone(xs[j]))
-            end
-            j += 1;
+            end,
+            j += 1
         },
-        return out;
+        return out
     end,
     work = xs,
     if n > 16 ->
         width: u64 = 1,
         while width < n {
-            merged: Vec<T> = vec:new();
-            lo: u64 = 0;
+            merged: Vec<T> = vec:new(),
+            lo: u64 = 0,
             while lo < n {
-                mid = if width < n - lo -> lo + width; _ -> n end;
-                hi = if width < n - mid -> mid + width; _ -> n end;
-                left = lo;
-                right = mid;
+                mid = if width < n - lo -> lo + width; _ -> n end,
+                hi = if width < n - mid -> mid + width; _ -> n end,
+                left = lo,
+                right = mid,
                 while left < mid orelse right < hi {
                     if right < hi andalso (left == mid orelse work[left] > work[right]) ->
                         vec:push(merged, clone(work[right])), right += 1;
                         _ -> vec:push(merged, clone(work[left])), left += 1
                     end
-                }
-                lo = hi;
-            }
-            work = merged;
-            width = if width < n - width -> width + width; _ -> n end;
+                },
+                lo = hi
+            },
+            work = merged,
+            width = if width < n - width -> width + width; _ -> n end
         };
        _ ->
         k: u64 = 1,
         while k < n {
-            key = clone(work[k]);
-            pos: u64 = k;
+            key = clone(work[k]),
+            pos: u64 = k,
             while pos > 0 andalso work[pos - 1] > key {
-                work[pos] = clone(work[pos - 1]);
-                pos -= 1;
-            }
-            work[pos] = key;
-            k += 1;
+                work[pos] = clone(work[pos - 1]),
+                pos -= 1
+            },
+            work[pos] = key,
+            k += 1
         }
     end,
     out: Vec<T> = vec:new(),
@@ -133,8 +133,8 @@ from_list<T>(xs: Vec<T>): Vec<T> ->
     while m < n {
         if m == 0 orelse work[m] != work[m - 1] ->
             vec:push(out, clone(work[m]))
-        end
-        m += 1;
+        end,
+        m += 1
     },
     out.
 
@@ -161,8 +161,8 @@ union<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
             j += 1
          end
     },
-    while i < na { vec:push(out, clone(a[i])); i += 1; },
-    while j < nb { vec:push(out, clone(b[j])); j += 1; },
+    while i < na { vec:push(out, clone(a[i])), i += 1 },
+    while j < nb { vec:push(out, clone(b[j])), j += 1 },
     out.
 
 /// 线性归并求交集，对应 Erlang `ordsets:intersection/2`。
@@ -202,7 +202,7 @@ subtract<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
             j += 1
          end
     },
-    while i < na { vec:push(out, clone(a[i])); i += 1; },
+    while i < na { vec:push(out, clone(a[i])), i += 1 },
     out.
 
 /// 判断 `a` 是否为 `b` 的子集，对应 Erlang `ordsets:is_subset/2`。
@@ -228,7 +228,7 @@ is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool ->
     while i < na andalso j < nb {
         if a[i] < b[j] -> i += 1;
            b[j] < a[i] -> j += 1;
-           _ -> return false;
+           _ -> return false
         end
     },
     true.

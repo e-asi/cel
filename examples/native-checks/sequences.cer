@@ -9,8 +9,8 @@ sum(values:[i64]): i64 ->
     total:i64=0,
     i:u64=0,
     while i<len(values) {
-        total+=values[i];
-        i+=1;
+        total+=values[i],
+        i+=1
     },
     total.
 main(): i64 ->
@@ -19,17 +19,17 @@ main(): i64 ->
     view=source[1..3],
     source[1]=99,
     view[0]=11,
-    if saved[1]!=3 orelse source[1]!=99 orelse view[0]!=11  -> return 61; end,
-    if sum(window())!=8 orelse sum(view)!=16  -> return 62; end,
-    if len(source[..])!=4 orelse len(source[2..])!=2 orelse len(source[..2])!=2  -> return 63; end,
-    if len(source[2..2])!=0  -> return 64; end,
+    if saved[1]!=3 orelse source[1]!=99 orelse view[0]!=11  -> return 61 end,
+    if sum(window())!=8 orelse sum(view)!=16  -> return 62 end,
+    if len(source[..])!=4 orelse len(source[2..])!=2 orelse len(source[..2])!=2  -> return 63 end,
+    if len(source[2..2])!=0  -> return 64 end,
     empty:[i64;0]=[],
-    if len(empty)!=0 orelse len(empty[..])!=0  -> return 65; end,
+    if len(empty)!=0 orelse len(empty[..])!=0  -> return 65 end,
     grid=Grid{rows:[[1,2],[3,4]],ready:true},
     grid.rows[1][0]+=6,
-    if grid.rows[1][0]!=9 orelse grid.rows[0][1]!=2  -> return 66; end,
+    if grid.rows[1][0]!=9 orelse grid.rows[0][1]!=2  -> return 66 end,
     unsigned:[u64;2]=[id(7),id(9)],
-    if first(unsigned)!=7  -> return 67; end,
+    if first(unsigned)!=7  -> return 67 end,
     last:i64=3,
-    if source[last]!=7  -> return 68; end,
+    if source[last]!=7  -> return 68 end,
     0.

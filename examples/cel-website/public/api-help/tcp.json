@@ -17,8 +17,8 @@
       "en": "Bind and listen on the local address. With port 0 the operating system chooses the port."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    tcp:sockname(listener).\n",
-      "previousDefault": "19nxt69",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname(listener).\n",
+      "previousDefault": "tml0r0",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -32,8 +32,8 @@
       "en": "Bind and listen on the local address. With port 0 the operating system chooses the port. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen_timeout(\"127.0.0.1:0\", 1000)?,\n    defer { _ = tcp:close(listener); },\n    tcp:sockname(listener).\n",
-      "previousDefault": "1osc9ew",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen_timeout(\"127.0.0.1:0\", 1000)?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname(listener).\n",
+      "previousDefault": "1lvrm8b",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -47,8 +47,8 @@
       "en": "Connect to a numeric IP address and port. Resolve a hostname with dns:resolve first."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect(clone(address))?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "qph22m",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect(clone(address))?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "3uzb2d",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -62,8 +62,8 @@
       "en": "Connect to a numeric IP address and port. Resolve a hostname with dns:resolve first. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "1szdd6h",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "1d9pd6e",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -77,8 +77,8 @@
       "en": "Wait for a connection. Multiple actors can accept on the same listener."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept(listener)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "1mr3vm0",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept(listener)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "7vo5vt",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -92,8 +92,8 @@
       "en": "Wait for a connection. Multiple actors can accept on the same listener. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "1szdd6h",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "1d9pd6e",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -107,8 +107,8 @@
       "en": "Wait for a connection and finish waiting when service shutdown starts."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_or_shutdown(listener)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "zwn5vd",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_or_shutdown(listener)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "1u5imym",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -122,8 +122,8 @@
       "en": "Wait for a connection and finish waiting when service shutdown starts. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_or_shutdown_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "1gklpqk",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_or_shutdown_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "123r0pp",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -137,8 +137,8 @@
       "en": "Read up to the byte limit. An empty Binary marks the peer’s end of stream."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv(peer, 64).\n",
-      "previousDefault": "41ggzn",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv(peer, 64).\n",
+      "previousDefault": "q8wml2",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -152,8 +152,8 @@
       "en": "Read up to the byte limit. An empty Binary marks the peer’s end of stream. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_timeout(peer, 64, 1000).\n",
-      "previousDefault": "150jo2w",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_timeout(peer, 64, 1000).\n",
+      "previousDefault": "1m9lojh",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -167,8 +167,8 @@
       "en": "Read exactly the requested number of bytes. An early EOF returns Err."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact(peer, 6).\n",
-      "previousDefault": "jrsudr",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact(peer, 6).\n",
+      "previousDefault": "1pgeqdc",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -182,8 +182,8 @@
       "en": "Read exactly the requested number of bytes. An early EOF returns Err. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact_timeout(peer, 6, 1000).\n",
-      "previousDefault": "h41luc",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact_timeout(peer, 6, 1000).\n",
+      "previousDefault": "4406ov",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -197,8 +197,8 @@
       "en": "Read exactly the requested number of bytes. An early EOF or service shutdown returns Err."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact_or_shutdown(peer, 6).\n",
-      "previousDefault": "1ndcj3y",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact_or_shutdown(peer, 6).\n",
+      "previousDefault": "1699v5d",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -212,8 +212,8 @@
       "en": "Read exactly the requested number of bytes. An early EOF or service shutdown returns Err. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact_or_shutdown_timeout(peer, 6, 1000).\n",
-      "previousDefault": "1yz9h1",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_exact_or_shutdown_timeout(peer, 6, 1000).\n",
+      "previousDefault": "1t29go6",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -227,8 +227,8 @@
       "en": "Send the raw bytes and return the payload length."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:write(peer, <<\"hello\">>).\n",
-      "previousDefault": "1861ajd",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:write(peer, <<\"hello\">>).\n",
+      "previousDefault": "7x8k9a",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -242,8 +242,8 @@
       "en": "Send the raw bytes and return the payload length. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:write_timeout(peer, <<\"hello\">>, 1000).\n",
-      "previousDefault": "17ej5ji",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:write_timeout(peer, <<\"hello\">>, 1000).\n",
+      "previousDefault": "mnnbil",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -257,8 +257,8 @@
       "en": "Read through the delimiter and include it in the returned bytes."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until(peer, <<10>>, 64).\n",
-      "previousDefault": "2kwgue",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until(peer, <<10>>, 64).\n",
+      "previousDefault": "qezghh",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -272,8 +272,8 @@
       "en": "Read through the delimiter and include it in the returned bytes. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until_timeout(peer, <<10>>, 64, 1000).\n",
-      "previousDefault": "17upbn5",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until_timeout(peer, <<10>>, 64, 1000).\n",
+      "previousDefault": "1122n2",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -287,8 +287,8 @@
       "en": "Read through the delimiter. A clean EOF or service shutdown returns Ok(None)."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until_or_shutdown(peer, <<10>>, 64).\n",
-      "previousDefault": "14lsfh9",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until_or_shutdown(peer, <<10>>, 64).\n",
+      "previousDefault": "1a19p0m",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -302,8 +302,8 @@
       "en": "Read through the delimiter. A clean EOF or service shutdown returns Ok(None). The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until_or_shutdown_timeout(peer, <<10>>, 64, 1000).\n",
-      "previousDefault": "1mscxme",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_until_or_shutdown_timeout(peer, <<10>>, 64, 1000).\n",
+      "previousDefault": "147oc29",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -347,8 +347,8 @@
       "en": "Read the local address and port."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    tcp:sockname(listener).\n",
-      "previousDefault": "19nxt69",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname(listener).\n",
+      "previousDefault": "tml0r0",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -362,8 +362,8 @@
       "en": "Read the local address and port. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    tcp:sockname_timeout(listener, 1000).\n",
-      "previousDefault": "lx6b6e",
+      "source": "main(): Result<String,String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname_timeout(listener, 1000).\n",
+      "previousDefault": "2cue4r",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -377,8 +377,8 @@
       "en": "Read the remote endpoint address and port."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername(peer).\n",
-      "previousDefault": "w2ddxx",
+      "source": "main(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername(peer).\n",
+      "previousDefault": "pvq7e",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -392,8 +392,8 @@
       "en": "Read the remote endpoint address and port. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:peername_timeout(peer, 1000).\n",
-      "previousDefault": "rwrv36",
+      "source": "main(): Result<String, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:peername_timeout(peer, 1000).\n",
+      "previousDefault": "1m39ibd",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -407,8 +407,8 @@
       "en": "Read a single framed packet. Clean EOF returns Ok(None), while a zero-length frame returns Ok(Some(<<>>))."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet(peer, tcp::Packet::Line, 64).\n",
-      "previousDefault": "1lqo22o",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet(peer, tcp::Packet::Line, 64).\n",
+      "previousDefault": "1qdqlot",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -422,8 +422,8 @@
       "en": "Read a single framed packet. Clean EOF returns Ok(None), while a zero-length frame returns Ok(Some(<<>>)). The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet_timeout(peer, tcp::Packet::Line, 64, 1000).\n",
-      "previousDefault": "1c76cw3",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet_timeout(peer, tcp::Packet::Line, 64, 1000).\n",
+      "previousDefault": "16almiu",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -437,8 +437,8 @@
       "en": "Read one frame. A clean EOF or service shutdown returns Ok(None)."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet_or_shutdown(peer, tcp::Packet::Line, 64).\n",
-      "previousDefault": "n3a3j1",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet_or_shutdown(peer, tcp::Packet::Line, 64).\n",
+      "previousDefault": "1kc00zs",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -452,8 +452,8 @@
       "en": "Read one frame. A clean EOF or service shutdown returns Ok(None). The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet_or_shutdown_timeout(peer, tcp::Packet::Line, 64, 1000).\n",
-      "previousDefault": "ikmb6e",
+      "source": "main(): Result<Option<Binary>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:send_packet(client, tcp::Packet::Line, <<\"hello\">>)?,\n    tcp:recv_packet_or_shutdown_timeout(peer, tcp::Packet::Line, 64, 1000).\n",
+      "previousDefault": "1rp660r",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -467,8 +467,8 @@
       "en": "Send a framed packet and return its payload length. Packet2 permits up to 65535 payload bytes. A Line payload must be free of LF."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:send_packet(peer, tcp::Packet::Line, <<\"hello\">>).\n",
-      "previousDefault": "10ie0e0",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:send_packet(peer, tcp::Packet::Line, <<\"hello\">>).\n",
+      "previousDefault": "1am079t",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -482,8 +482,8 @@
       "en": "Send a framed packet and return its payload length. Packet2 permits up to 65535 payload bytes. A Line payload must be free of LF. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:send_packet_timeout(peer, tcp::Packet::Line, <<\"hello\">>, 1000).\n",
-      "previousDefault": "1q6nyv7",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:send_packet_timeout(peer, tcp::Packet::Line, <<\"hello\">>, 1000).\n",
+      "previousDefault": "z9ardm",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -497,8 +497,8 @@
       "en": "Read the TCP_NODELAY setting of the connected TCP or TLS socket."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:nodelay(peer).\n",
-      "previousDefault": "1jwgoe7",
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:nodelay(peer).\n",
+      "previousDefault": "19ww3js",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -512,8 +512,8 @@
       "en": "Read the TCP_NODELAY setting of the connected TCP or TLS socket. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:nodelay_timeout(peer, 1000).\n",
-      "previousDefault": "z530k",
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:nodelay_timeout(peer, 1000).\n",
+      "previousDefault": "1meit7j",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -527,8 +527,8 @@
       "en": "Set TCP_NODELAY on a connected TCP or TLS socket. Success returns Ok(true)."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:set_nodelay(peer, true).\n",
-      "previousDefault": "1fs03u4",
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:set_nodelay(peer, true).\n",
+      "previousDefault": "l13p5b",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -542,8 +542,8 @@
       "en": "Set TCP_NODELAY on a connected TCP or TLS socket. Success returns Ok(true). The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:set_nodelay_timeout(peer, true, 1000).\n",
-      "previousDefault": "112gsj7",
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:set_nodelay_timeout(peer, true, 1000).\n",
+      "previousDefault": "1vchl44",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -557,8 +557,8 @@
       "en": "Read raw bytes. A clean EOF yields an empty Binary and service shutdown yields Err."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_or_shutdown(peer, 64).\n",
-      "previousDefault": "tooo60",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_or_shutdown(peer, 64).\n",
+      "previousDefault": "ium9l",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -572,8 +572,8 @@
       "en": "Read raw bytes. A clean EOF yields an empty Binary and service shutdown yields Err. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_or_shutdown_timeout(peer, 64, 1000).\n",
-      "previousDefault": "l4p593",
+      "source": "main(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(client, <<\"hello\", 10>>)?,\n    tcp:recv_or_shutdown_timeout(peer, 64, 1000).\n",
+      "previousDefault": "1a0169i",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -587,8 +587,8 @@
       "en": "Deliver packets continuously to the controlling actor’s TcpEvent handler."
     },
     "example": {
-      "source": "actor Reader {\n    state { count: u64 = 0 }\n    Open(address: String): Result<bool, String> ->\n        socket = tcp:connect_timeout(address, 1000)?,\n        tcp:active(socket, tcp::ActivePacket::Line, 64).\n    TcpEvent(socket: u64, kind: u64, data: Binary) ->\n        state.count += if kind == 0 -> 1; _ -> 0 end.\n    Count(): u64 -> state.count.\n}\n\nmain(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    reader = spawn(Reader),\n    defer { stop(reader, Reader); },\n    enabled = call(reader, Reader::Open(address))?,\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(peer, <<\"hello\", 10>>)?,\n    deadline = timer:deadline_ms(1000),\n    while call(reader, Reader::Count()) == 0 andalso not timer:is_expired(deadline) { timer:sleep(1); },\n    Ok(enabled andalso call(reader, Reader::Count()) == 1).\n",
-      "previousDefault": "jehjh1",
+      "source": "actor Reader {\n    state { count: u64 = 0 }\n    Open(address: String): Result<bool, String> ->\n        socket = tcp:connect_timeout(address, 1000)?,\n        tcp:active(socket, tcp::ActivePacket::Line, 64).\n    TcpEvent(socket: u64, kind: u64, data: Binary) ->\n        state.count += if kind == 0 -> 1; _ -> 0 end.\n    Count(): u64 -> state.count.\n}\n\nmain(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    reader = spawn(Reader),\n    defer { stop(reader, Reader) },\n    enabled = call(reader, Reader::Open(address))?,\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(peer, <<\"hello\", 10>>)?,\n    deadline = timer:deadline_ms(1000),\n    while call(reader, Reader::Count()) == 0 andalso not timer:is_expired(deadline) { timer:sleep(1) },\n    Ok(enabled andalso call(reader, Reader::Count()) == 1).\n",
+      "previousDefault": "naob7p",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -602,8 +602,8 @@
       "en": "Deliver one data message and return to passive mode."
     },
     "example": {
-      "source": "actor Reader {\n    state { count: u64 = 0 }\n    Open(address: String): Result<bool, String> ->\n        socket = tcp:connect_timeout(address, 1000)?,\n        tcp:active_once(socket, tcp::ActivePacket::Line, 64).\n    TcpEvent(socket: u64, kind: u64, data: Binary) ->\n        state.count += if kind == 0 -> 1; _ -> 0 end.\n    Count(): u64 -> state.count.\n}\n\nmain(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    reader = spawn(Reader),\n    defer { stop(reader, Reader); },\n    enabled = call(reader, Reader::Open(address))?,\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(peer, <<\"hello\", 10>>)?,\n    deadline = timer:deadline_ms(1000),\n    while call(reader, Reader::Count()) == 0 andalso not timer:is_expired(deadline) { timer:sleep(1); },\n    Ok(enabled andalso call(reader, Reader::Count()) == 1).\n",
-      "previousDefault": "13qm31",
+      "source": "actor Reader {\n    state { count: u64 = 0 }\n    Open(address: String): Result<bool, String> ->\n        socket = tcp:connect_timeout(address, 1000)?,\n        tcp:active_once(socket, tcp::ActivePacket::Line, 64).\n    TcpEvent(socket: u64, kind: u64, data: Binary) ->\n        state.count += if kind == 0 -> 1; _ -> 0 end.\n    Count(): u64 -> state.count.\n}\n\nmain(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    reader = spawn(Reader),\n    defer { stop(reader, Reader) },\n    enabled = call(reader, Reader::Open(address))?,\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(peer, <<\"hello\", 10>>)?,\n    deadline = timer:deadline_ms(1000),\n    while call(reader, Reader::Count()) == 0 andalso not timer:is_expired(deadline) { timer:sleep(1) },\n    Ok(enabled andalso call(reader, Reader::Count()) == 1).\n",
+      "previousDefault": "fmqsyl",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -617,8 +617,8 @@
       "en": "Set a delivery quota from 1 to 32767 packets. TcpEvent receives a notification when the quota is exhausted."
     },
     "example": {
-      "source": "actor Reader {\n    state { count: u64 = 0 }\n    Open(address: String): Result<bool, String> ->\n        socket = tcp:connect_timeout(address, 1000)?,\n        tcp:active_n(socket, 1, tcp::ActivePacket::Line, 64).\n    TcpEvent(socket: u64, kind: u64, data: Binary) ->\n        state.count += if kind == 0 -> 1; _ -> 0 end.\n    Count(): u64 -> state.count.\n}\n\nmain(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    reader = spawn(Reader),\n    defer { stop(reader, Reader); },\n    enabled = call(reader, Reader::Open(address))?,\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:write(peer, <<\"hello\", 10>>)?,\n    deadline = timer:deadline_ms(1000),\n    while call(reader, Reader::Count()) == 0 andalso not timer:is_expired(deadline) { timer:sleep(1); },\n    Ok(enabled andalso call(reader, Reader::Count()) == 1).\n",
-      "previousDefault": "1lyrfz9",
+      "source": "actor Reader {\n    state { count: u64 = 0 }\n    Open(address: String): Result<bool, String> ->\n        socket = tcp:connect_timeout(address, 1000)?,\n        tcp:active_n(socket, 1, tcp::ActivePacket::Line, 64).\n    TcpEvent(socket: u64, kind: u64, data: Binary) ->\n        state.count += if kind == 0 -> 1; _ -> 0 end.\n    Count(): u64 -> state.count.\n}\n\nmain(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    reader = spawn(Reader),\n    defer { stop(reader, Reader) },\n    enabled = call(reader, Reader::Open(address))?,\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:write(peer, <<\"hello\", 10>>)?,\n    deadline = timer:deadline_ms(1000),\n    while call(reader, Reader::Count()) == 0 andalso not timer:is_expired(deadline) { timer:sleep(1) },\n    Ok(enabled andalso call(reader, Reader::Count()) == 1).\n",
+      "previousDefault": "qw5gph",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -632,8 +632,8 @@
       "en": "Stop active reads and retain an in-progress partial packet. Completed events are delivered before passive reads or transfer of control can resume."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:passive(peer).\n",
-      "previousDefault": "tk0ijo",
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:passive(peer).\n",
+      "previousDefault": "n0zp9f",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -647,8 +647,8 @@
       "en": "Write all segments in order and return their combined byte count."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:write_vectored(peer, lists:duplicate(1, <<\"hello\">>)).\n",
-      "previousDefault": "16b4rfm",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:write_vectored(peer, lists:duplicate(1, <<\"hello\">>)).\n",
+      "previousDefault": "15tjjf",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -662,8 +662,8 @@
       "en": "Write all segments in order and return their combined byte count. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:write_vectored_timeout(peer, lists:duplicate(1, <<\"hello\">>), 1000).\n",
-      "previousDefault": "40f7s9",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:write_vectored_timeout(peer, lists:duplicate(1, <<\"hello\">>), 1000).\n",
+      "previousDefault": "qzhjsw",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -677,8 +677,8 @@
       "en": "Read a batch of frames with four-byte big-endian lengths. A clean EOF returns None."
     },
     "example": {
-      "source": "main(): Result<Option<Vec<Binary>>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:send_frames(client, lists:duplicate(1, <<\"hello\">>))?,\n    tcp:recv_frames(peer, 64, 1).\n",
-      "previousDefault": "8r92oj",
+      "source": "main(): Result<Option<Vec<Binary>>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:send_frames(client, lists:duplicate(1, <<\"hello\">>))?,\n    tcp:recv_frames(peer, 64, 1).\n",
+      "previousDefault": "17vnbpc",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -692,8 +692,8 @@
       "en": "Read a batch of frames with four-byte big-endian lengths. A clean EOF returns None. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<Option<Vec<Binary>>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    _ = tcp:send_frames(client, lists:duplicate(1, <<\"hello\">>))?,\n    tcp:recv_frames_timeout(peer, 64, 1, 1000).\n",
-      "previousDefault": "h5lmfw",
+      "source": "main(): Result<Option<Vec<Binary>>, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    _ = tcp:send_frames(client, lists:duplicate(1, <<\"hello\">>))?,\n    tcp:recv_frames_timeout(peer, 64, 1, 1000).\n",
+      "previousDefault": "bsztd7",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -707,8 +707,8 @@
       "en": "Send a batch of frames, each prefixed by a four-byte big-endian length."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:send_frames(peer, lists:duplicate(1, <<\"hello\">>)).\n",
-      "previousDefault": "aj8usp",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:send_frames(peer, lists:duplicate(1, <<\"hello\">>)).\n",
+      "previousDefault": "g32q8q",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
@@ -722,8 +722,8 @@
       "en": "Send a batch of frames, each prefixed by a four-byte big-endian length. The timeout is in milliseconds."
     },
     "example": {
-      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener); },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client); },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer); },\n    tcp:send_frames_timeout(peer, lists:duplicate(1, <<\"hello\">>), 1000).\n",
-      "previousDefault": "1urery",
+      "source": "main(): Result<u64, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    tcp:send_frames_timeout(peer, lists:duplicate(1, <<\"hello\">>), 1000).\n",
+      "previousDefault": "1cu90b5",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

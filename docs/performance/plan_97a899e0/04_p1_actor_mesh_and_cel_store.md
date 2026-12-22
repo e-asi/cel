@@ -16,12 +16,12 @@
 检查 `MeshSender::Blast` 源码（`cel_worker.rs:136-147`）：
 ```cel
 while r <= rounds {          // rounds = 500
-    i: u64 = 0;
+    i: u64 = 0,
     while i < k {            // k = 32 (轮询向 32 个不同 MeshNode 发送 1 条消息)
-        send(targets[i], MeshNode::Msg(r));
-        i += 1;
-    }
-    r += 1;
+        send(targets[i], MeshNode::Msg(r)),
+        i += 1
+    },
+    r += 1
 }
 ```
 1. **核心根因 A：单量子抢占击穿了 `StagedDirectBatch` 的攒批窗口（导致 32 倍唤醒风暴）**
@@ -30,7 +30,7 @@ while r <= rounds {          // rounds = 500
    * 此时每个目标 `MeshNode` 的桶里**只有 1~2 条消息**！Flush 操作对全部 32 个 `MeshNode` 逐一执行 `direct_inbox.push` + `scheduled_atomic.compare_exchange` + `scheduler.enqueue`；
    * 紧接着 Worker 调度执行这 32 个 `MeshNode`，每个 `MeshNode` 醒来发现邮箱里只有 1~2 条消息（`run_u64_batch` 的 256 批量循环只跑了 `processed = 1~2` 就排空退出！），随后释放锁并重新睡眠，下一轮又被再次 `compare_exchange` + `enqueue` 唤醒！512K 消息退化成了 **数十万次单条入队/唤醒/抢锁乒乓**。
 2. **核心根因 B：计时窗口包含拓扑创建/销毁 + `1 ms` 睡眠轮询尾延迟**
-   * `MeshRunner::Run`（`cel_worker.rs:152-182`）在每次计时内执行 65 次 `spawn` + 32 次同步 `call(Init)` + **`while call(latch, Count()) < 32 { std::time::sleep_ms(1); }`** + 65 次 `stop`。`sleep_ms(1)` 轮询不仅引入 ~0.5–1.5 ms 固定采样延迟，还在双核 VM 上反复挂起/唤醒定时器。
+   * `MeshRunner::Run`（`cel_worker.rs:152-182`）在每次计时内执行 65 次 `spawn` + 32 次同步 `call(Init)` + **`while call(latch, Count()) < 32 { std::time::sleep_ms(1) }`** + 65 次 `stop`。`sleep_ms(1)` 轮询不仅引入 ~0.5–1.5 ms 固定采样延迟，还在双核 VM 上反复挂起/唤醒定时器。
 3. **核心根因 C：跨 Worker 全局/共享队列锁争用**
    * 32 个 `MeshSender` 与 32 个 `MeshNode` 在 2 个 Worker 间频繁互相唤醒，缺少 Go 调度器式的每 Worker `runnext` 单槽 LIFO 快路径与批量本地出队。
 

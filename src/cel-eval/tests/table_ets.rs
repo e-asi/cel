@@ -50,10 +50,10 @@ fn set_table_scan_clear_named_and_access_control() {
         total:u64=0;
         done:bool=false;
         while not done {
-            page=std_table:scan(t,cursor,2)?;
-            {next_cursor,items}=page;
-            total+=len(items);
-            cursor=next_cursor;
+            page=std_table:scan(t,cursor,2)?,
+            {next_cursor,items}=page,
+            total+=len(items),
+            cursor=next_cursor,
             if cursor==0 -> begin done=true; end end
         }
         assert(total==3);

@@ -20,7 +20,7 @@ actor Inbox {
         if active  -> 
             return state.last
         ;   _ -> 
-            return Some(Err(false));
+            return Some(Err(false))
          end.
 
     Clear(): Option<Result<u64,bool>> ->

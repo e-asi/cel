@@ -10,33 +10,33 @@ actor Worker {
     Run(listener:u64,counter:ActorRef<Counter>,connections:u64) ->
         accepted:u64=0,
         while connections==0 orelse accepted<connections {
-            socket:u64=0;
+            socket:u64=0,
             case tcp:accept(listener) of
                 Ok(value) -> socket=value;
-                Err(error) -> print(error),return;
-            end
-            accepted+=1;
+                Err(error) -> print(error),return
+            end,
+            accepted+=1,
             while true {
-                packet:Binary=<<>>;
+                packet:Binary=<<>>,
                 case tcp:recv(socket,1) of
                     Ok(bytes) -> packet=bytes;
                     Err(error) -> begin print(error);break; end
-                end
-                if len(packet)==0  -> begin  break;  end end
-                total:u64=call(counter,Counter::Add(packet[0]));
-                reply:Binary=<<>>;
-                index:u64=0;
+                end,
+                if len(packet)==0  -> begin  break;  end end,
+                total:u64=call(counter,Counter::Add(packet[0])),
+                reply:Binary=<<>>,
+                index:u64=0,
                 while index<8 {
-                    binary_push(reply,total%256);
-                    total=total/256;
-                    index+=1;
-                }
+                    binary_push(reply,total%256),
+                    total=total/256,
+                    index+=1
+                },
                 case tcp:write(socket,reply) of
                     Ok(written) -> state.requests+=1;
                     Err(error) -> begin print(error);break; end
                 end
-            }
-            tcp:close(socket);
+            },
+            tcp:close(socket)
         }.
     Done(): u64 -> state.requests.
 }
@@ -45,20 +45,20 @@ actor Server {
         listener:u64=0,
         case tcp:listen(address) of
             Ok(value) -> listener=value;
-            Err(error) -> return Err(error);
+            Err(error) -> return Err(error)
         end,
         counter:ActorRef<Counter>=spawn(Counter),
         workers:Vec<ActorRef<Worker>>=vec_new(),
         index:u64=0,
         while index<2 {
-            worker:ActorRef<Worker>=spawn(Worker);
-            vec_push(workers,worker);
-            send(worker,Worker::Run(listener,counter,connections_per_worker));
-            index+=1;
+            worker:ActorRef<Worker>=spawn(Worker),
+            vec_push(workers,worker),
+            send(worker,Worker::Run(listener,counter,connections_per_worker)),
+            index+=1
         },
         for worker in workers {
-            call(worker,Worker::Done());
-            stop(worker,Worker);
+            call(worker,Worker::Done()),
+            stop(worker,Worker)
         },
         tcp:close(listener),
         total:u64=call(counter,Counter::Total()),

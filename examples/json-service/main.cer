@@ -11,22 +11,22 @@ respond(packet:Binary,counter:ActorRef<Counter>): Binary ->
     text:String="",
     case binary:to_utf8(packet) of
         Ok(value) -> text=value;
-        Err(error) -> return failure(error);
+        Err(error) -> return failure(error)
     end,
     document:Json=json:null(),
     case json:parse(text) of
         Ok(value) -> document=value;
-        Err(error) -> return failure(error);
+        Err(error) -> return failure(error)
     end,
     delta:u64=0,
     case json:get(document,"add") of
         Some(value) -> begin case json:as_u64(value) of
             Some(number) -> delta=number;
-            None -> return failure("add must be an unsigned integer");
+            None -> return failure("add must be an unsigned integer")
         end end;
-        None -> return failure("missing add");
+        None -> return failure("missing add")
     end,
-    if delta>1000000  ->  return failure("add exceeds request limit");  end,
+    if delta>1000000  ->  return failure("add exceeds request limit")  end,
     total:u64=call(counter,Counter::Add(delta,clone(document))),
     fields:Map<String,Json>=map_new(),
     map_put(fields,"total",json:uint(total)),
@@ -39,42 +39,42 @@ actor Worker {
     Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) ->
         accepted:u64=0,
         while connections==0 orelse accepted<connections {
-            socket:u64=0;
+            socket:u64=0,
             case tcp:accept(listener) of
-                Ok(value) -> socket=value; Err(error) -> return;
-            end
-            accepted+=1;
+                Ok(value) -> socket=value; Err(error) -> return
+            end,
+            accepted+=1,
             while true {
-                incoming:Result<Option<Binary>,String>=Ok(None);
+                incoming:Result<Option<Binary>,String>=Ok(None),
                 if lines  ->  incoming=tcp:recv_packet(socket, tcp::Packet::Line, 4096) ;
-                  _ ->  incoming=tcp:recv_packet(socket, tcp::Packet::Packet4, 4096)  end
-                packet:Binary=<<>>;
+                  _ ->  incoming=tcp:recv_packet(socket, tcp::Packet::Packet4, 4096)  end,
+                packet:Binary=<<>>,
                 case incoming of
                     Ok(value) -> begin case value of Some(bytes) -> packet=bytes; None -> begin break; end end end;
                     Err(error) -> begin break; end
-                end
-                reply:Binary=respond(packet,counter);
-                sent:Result<u64,String>=Ok(0);
+                end,
+                reply:Binary=respond(packet,counter),
+                sent:Result<u64,String>=Ok(0),
                 if lines  ->  sent=tcp:send_packet(socket, tcp::Packet::Line, reply) ;
-                  _ ->  sent=tcp:send_packet(socket, tcp::Packet::Packet4, reply)  end
+                  _ ->  sent=tcp:send_packet(socket, tcp::Packet::Packet4, reply)  end,
                 case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
-            }
-            tcp:close(socket);
+            },
+            tcp:close(socket)
         }.
     Done() -> return.
 }
 actor Server {
     Run(address:String,connections:u64,lines:bool): Result<u64,String> ->
         listener:u64=0,
-        case tcp:listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error); end,
+        case tcp:listen(address) of Ok(value) -> listener=value; Err(error) -> return Err(error) end,
         counter:ActorRef<Counter>=spawn(Counter),
         workers:Vec<ActorRef<Worker>>=vec_new(),
         index:u64=0,
         while index<2 {
-            worker:ActorRef<Worker>=spawn(Worker);vec_push(workers,worker);
-            send(worker,Worker::Run(listener,counter,connections,lines));index+=1;
+            worker:ActorRef<Worker>=spawn(Worker),vec_push(workers,worker),
+            send(worker,Worker::Run(listener,counter,connections,lines)),index+=1
         },
-        for worker in workers {call(worker,Worker::Done());stop(worker,Worker);},
+        for worker in workers {call(worker,Worker::Done()),stop(worker,Worker)},
         tcp:close(listener),
         total:u64=call(counter,Counter::Total()), stop(counter,Counter),
         Ok(total).

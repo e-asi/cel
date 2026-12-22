@@ -3,5 +3,5 @@ document(text:String): Result<Json,String> ->
     bytes:Binary=binary:from_utf8(text),
     case binary:to_utf8(bytes) of
         Ok(decoded) -> return json:parse(decoded);
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end.

@@ -6,12 +6,12 @@ actor H2BigServer {
         total: u64 = 0;
         i: u64 = 0;
         while i < count {
-            stream = http2:accept_request_timeout(session, 5000)?;
-            req = http2:read_request(stream)?;
-            total += len(req[2]);
-            headers: Vec<Binary> = vec:new();
-            _ = http2:respond_timeout(stream, 200, headers, <<"ok">>, 5000)?;
-            i += 1;
+            stream = http2:accept_request_timeout(session, 5000)?,
+            req = http2:read_request(stream)?,
+            total += len(req[2]),
+            headers: Vec<Binary> = vec:new(),
+            _ = http2:respond_timeout(stream, 200, headers, <<"ok">>, 5000)?,
+            i += 1
         }
         _ = http2:close(session)?;
         return Ok(total);
@@ -27,12 +27,12 @@ async fn main() -> Result<u64, String> {
     client = http2:connect_timeout(addr, "", "", 5000)?;
     payload = <<67>>;
     while len(payload) < chunk {
-        payload = (binary:concat(clone(payload), payload))?;
+        payload = (binary:concat(clone(payload), payload))?
     }
     t0 = time:monotonic_ns();
     i: u64 = 0;
     while i < count {
-        fields: Vec<Binary> = vec:new();
+        fields: Vec<Binary> = vec:new(),
         case http2:send_request(client, "POST", "http://localhost/up", fields, clone(payload)) of
             Ok(reply) -> begin assert(len(reply) >= 2); end;
             Err(ce) -> begin
@@ -43,8 +43,8 @@ async fn main() -> Result<u64, String> {
                     None -> begin return Err(ce); end
                 end
             end
-        end
-        i += 1;
+        end,
+        i += 1
     }
     elapsed_ns = time:monotonic_ns() - t0;
     _ = http2:close(client)?;

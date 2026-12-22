@@ -18,10 +18,10 @@ status_of(response: Json): u64 ->
         Some(value) -> begin
             case json:as_u64(value) of
                 Some(number) -> return number;
-                None -> return 0;
+                None -> return 0
             end
         end;
-        None -> return 0;
+        None -> return 0
     end.
 
 length_of(response: Json): u64 ->
@@ -29,10 +29,10 @@ length_of(response: Json): u64 ->
         Some(value) -> begin
             case json:as_u64(value) of
                 Some(number) -> return number;
-                None -> return 0;
+                None -> return 0
             end
         end;
-        None -> return 0;
+        None -> return 0
     end.
 
 // One request on one TLS connection, closed once the response is complete.
@@ -40,44 +40,44 @@ fetch(address: String, server_name: String, ca_path: String, target: String): Re
     ca: String = "",
     case fs:read_text_limited(ca_path, 65536) of
         Ok(value) -> ca = value;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     payload: Binary = build_request(str_clone(server_name), target),
     socket: u64 = 0,
     case tls:connect_with_ca(address, server_name, ca) of
         Ok(value) -> socket = value;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     case tcp:write(socket, payload) of
         Ok(written) -> begin end;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     head: Binary = <<>>,
     case tcp:recv_until(socket, <<13, 10, 13, 10>>, 16384) of
         Ok(value) -> begin
             case value of
                 Some(bytes) -> head = bytes;
-                None -> return Err("connection closed before the response head");
+                None -> return Err("connection closed before the response head")
             end
         end;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     response: Json = json:null(),
     case http:parse_response_head(head) of
         Ok(value) -> response = value;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     status: u64 = status_of(clone(response)),
     if status != 200  -> 
         tcp:close(socket),
-        return Err("unexpected status");
+        return Err("unexpected status")
      end,
     length: u64 = length_of(response),
     body: Binary = <<>>,
     if length > 0  -> begin
         case tcp:recv_exact(socket, length) of
             Ok(value) -> body = value;
-            Err(error) -> return Err(error);
+            Err(error) -> return Err(error)
         end
      end end,
     tcp:close(socket),
@@ -88,20 +88,20 @@ main(): Result<u64,String> ->
     first: String = "",
     case fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/") of
         Ok(value) -> first = value;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     print(first),
     if not str_eq(first, "cel http service\n")  -> 
-        return Err("root body did not match the served text");
+        return Err("root body did not match the served text")
      end,
     second: String = "",
     case fetch("127.0.0.1:4050", "localhost", str_clone(ca_path), "/health") of
         Ok(value) -> second = value;
-        Err(error) -> return Err(error);
+        Err(error) -> return Err(error)
     end,
     print(second),
     if not str_eq(second, "{\"ok\":true}\n")  -> 
-        return Err("health body did not match the served text");
+        return Err("health body did not match the served text")
      end,
     // A name the certificate was not issued for must be rejected. That is what
     // proves the two successful requests above were genuinely verified.
@@ -111,7 +111,7 @@ main(): Result<u64,String> ->
         Err(error) -> rejected = true
     end,
     if not rejected  -> 
-        return Err("a certificate for another name was accepted");
+        return Err("a certificate for another name was accepted")
      end,
     print("certificate mismatch rejected"),
     Ok(0).

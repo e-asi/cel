@@ -12,7 +12,7 @@ safe_square(x:i64): Result<i64,bool> ->
         1 -> return Ok(1);
         _ -> 
             number:i64 = square(x),
-            return Ok(number);
+            return Ok(number)
        
     end.
 
@@ -20,5 +20,5 @@ main(): Result<i64,bool> ->
     base:i64 = safe_square(3)?,
     case base of
         9 -> return Ok(base);
-        _ -> return Err(true);
+        _ -> return Err(true)
     end.

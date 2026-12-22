@@ -4,27 +4,27 @@ main(): u64 ->
     running = true,
     total: u64 = 0,
     while running {
-        n: u64 = 0;
-        total += n;
-        running = false;
+        n: u64 = 0,
+        total += n,
+        running = false
     },
     i: u64 = 0,
     limit: u64 = 1,
     while i < limit {
-        wrapped: Option<Option<u64>>=Some(Some(40));
-        value: Option<u64>=wrapped ?? None;
-        total += value ?? 0;
-        i += 1;
+        wrapped: Option<Option<u64>>=Some(Some(40)),
+        value: Option<u64>=wrapped ?? None,
+        total += value ?? 0,
+        i += 1
     },
     items: [u64; 1] = [2],
     for item in items {
-        n: u64 = item;
-        total += n;
+        n: u64 = item,
+        total += n
     },
     while Gate { open: limit >= 1 }.open {
-        n: u64 = 0;
-        total += n;
-        break;
+        n: u64 = 0,
+        total += n,
+        break
     },
     print_u64(total),
     total.

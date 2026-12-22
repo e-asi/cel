@@ -10,5 +10,5 @@ forward(value:Option<Result<Document,String>>): Option<Result<Document,String>> 
     value.
 title_bytes(values:Vec<Document>): u64 ->
     total:u64=0,
-    for doc in values { total+=len(doc.title); },
+    for doc in values { total+=len(doc.title) },
     total.

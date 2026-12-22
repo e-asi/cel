@@ -10,8 +10,8 @@ async fn main() -> i64 {
     i = 0;
     last = 0;
     while i < 5000 {
-        last = await call(c, Counter::Add(1));
-        i = i + 1;
+        last = await call(c, Counter::Add(1)),
+        i = i + 1
     }
     return last;
 }

@@ -75,17 +75,17 @@ async fn serve(addr: String, max_frames: u64) -> Result<u64, String> {
     socket = tcp:accept(listener)?;
     handled: u64 = 0;
     while handled < max_frames {
-        hdr = tcp:recv(socket, 4)?;
-        if len(hdr) < 4 -> break; end;
-        body_len = (hdr[0] * 16777216) + (hdr[1] * 65536) + (hdr[2] * 256) + hdr[3];
-        body = tcp:recv(socket, body_len)?;
-        full = binary:concat(hdr, body)?;
-        {op, payload} = decode_frame(full)?;
-        allowed = await call(limiter, RateLimiter::Allow());
-        reply_text = if allowed -> handle_frame(op, payload); _ -> "ERR:RATE_LIMITED" end;
-        reply_wire = encode_frame("RES", reply_text)?;
-        _ = tcp:write(socket, reply_wire)?;
-        handled = handled + 1;
+        hdr = tcp:recv(socket, 4)?,
+        if len(hdr) < 4 -> break end,
+        body_len = (hdr[0] * 16777216) + (hdr[1] * 65536) + (hdr[2] * 256) + hdr[3],
+        body = tcp:recv(socket, body_len)?,
+        full = binary:concat(hdr, body)?,
+        {op, payload} = decode_frame(full)?,
+        allowed = await call(limiter, RateLimiter::Allow()),
+        reply_text = if allowed -> handle_frame(op, payload); _ -> "ERR:RATE_LIMITED" end,
+        reply_wire = encode_frame("RES", reply_text)?,
+        _ = tcp:write(socket, reply_wire)?,
+        handled = handled + 1
     }
     _ = tcp:close(socket);
     _ = tcp:close(listener);

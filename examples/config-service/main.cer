@@ -4,32 +4,32 @@ main(): i64 ->
     defaults: Json = json:null(),
     case config:parse("[server]\nport=8080\nhost=0.0.0.0\n[log]\nlevel=info\n") of
         Ok(value) -> defaults = value;
-        Err(error) -> return 1;
+        Err(error) -> return 1
     end,
     overlay: Json = json:null(),
     case config:parse("# production\n[server]\nport=9090\n") of
         Ok(value) -> overlay = value;
-        Err(error) -> return 2;
+        Err(error) -> return 2
     end,
     config: Json = json:null(),
     case config:merge(defaults, overlay) of
         Ok(value) -> config = value;
-        Err(error) -> return 3;
+        Err(error) -> return 3
     end,
     port: i64 = 0,
     case config:integer(clone(config), "server.port", 0) of
         Ok(value) -> port = value;
-        Err(error) -> return 4;
+        Err(error) -> return 4
     end,
     host: String = "",
     case config:required(clone(config), "server.host") of
         Ok(value) -> host = value;
-        Err(error) -> return 5;
+        Err(error) -> return 5
     end,
     debug: bool = false,
     case config:boolean(clone(config), "log.debug", false) of
         Ok(value) -> debug = value;
-        Err(error) -> return 6;
+        Err(error) -> return 6
     end,
     level: String = config:string(clone(config), "log.level", "warn"),
     direct: String = config:string(clone(config), "server.missing", "fallback"),
@@ -40,7 +40,7 @@ main(): i64 ->
     assert(debug == false),
     case config:get(clone(config), "server.port") of
         Some(value) -> begin end;
-        None -> return 7;
+        None -> return 7
     end,
     case config:get(clone(config), "server.absent") of
         Some(value) -> return 8;

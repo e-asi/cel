@@ -2085,7 +2085,7 @@ mod tests{
     fn value(flag:bool)->u64{ \
      if flag -> begin id(1); end; _ -> begin id(2); end end  \
      {id(3);} \
-     while false{id(4);} \
+     while false{id(4)} \
      case flag of true -> begin id(5); end; false -> begin id(6); end end \
      id(7) \
     }"
@@ -2109,7 +2109,7 @@ mod tests{
  #[test]
  fn templates_used_only_in_while_condition_are_not_dropped(){
   let source="fn id<T>(x:T)->T{return x;} \
-    fn main()->i64{n:i64=0;while id(false){n+=1;}return n;}";
+    fn main()->i64{n:i64=0;while id(false){n+=1}return n;}";
   let output=specialize(&parse(source).unwrap()).unwrap();
   assert!(output.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__cel_mono_id__bool"

@@ -5,8 +5,8 @@
       "en": "Create an unlocked mutex owned by the calling actor. Its exit closes the mutex."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:try_lock(lock).\n",
-      "previousDefault": "yi99qb",
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock) },\n    mutex:try_lock(lock).\n",
+      "previousDefault": "rih0jo",
       "execution": "online"
     }
   },
@@ -16,8 +16,8 @@
       "en": "Try once. Return true when acquired or false when another turn holds the mutex or waiters are queued."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:try_lock(lock).\n",
-      "previousDefault": "yi99qb",
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock) },\n    mutex:try_lock(lock).\n",
+      "previousDefault": "rih0jo",
       "execution": "online"
     }
   },
@@ -27,8 +27,8 @@
       "en": "Wait up to timeout_ms milliseconds. Return false on timeout. A zero timeout makes one immediate attempt."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:lock_timeout(lock, 50).\n",
-      "previousDefault": "icqttm",
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock) },\n    mutex:lock_timeout(lock, 50).\n",
+      "previousDefault": "kdi0yh",
       "execution": "online"
     }
   },
@@ -38,8 +38,8 @@
       "en": "Release the mutex held by the current handler turn and wake the first waiter. Other turns receive Err."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    _ = mutex:try_lock(lock)?,\n    mutex:unlock(lock).\n",
-      "previousDefault": "llyt2i",
+      "source": "main(): Result<bool, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock) },\n    _ = mutex:try_lock(lock)?,\n    mutex:unlock(lock).\n",
+      "previousDefault": "451emv",
       "execution": "online"
     }
   },
@@ -49,8 +49,8 @@
       "en": "Return the holder actor’s domain-local ID. An idle mutex or a departed holder returns None."
     },
     "example": {
-      "source": "main(): Result<Option<u64>, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock); },\n    mutex:holder(lock).\n",
-      "previousDefault": "1fy8a24",
+      "source": "main(): Result<Option<u64>, String> ->\n    lock = mutex:new()?,\n    defer { _ = mutex:close(lock) },\n    mutex:holder(lock).\n",
+      "previousDefault": "1p7gd9v",
       "execution": "online"
     }
   },

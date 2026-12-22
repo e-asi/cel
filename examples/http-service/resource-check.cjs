@@ -18,7 +18,7 @@ async function main(){
         assert(std::table::put(scratch, <<1>>, std::text::encode_utf8(clone(method)))?),
         case std::table::get(scratch, <<1>>)? of
             Some(saved) -> assert(str_eq(std::text::decode_utf8(saved)?, method));
-            None -> return Err("missing request method");
+            None -> return Err("missing request method")
         end,
         assert(std::table::close(scratch)?),
         case std::table::get(scratch, <<1>>) of

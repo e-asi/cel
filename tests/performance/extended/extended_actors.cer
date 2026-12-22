@@ -57,15 +57,15 @@ actor RingRunner {
         prev = first;
         i: u64 = 1;
         while i < num_actors {
-            cur = spawn(RingNode);
-            send(prev, RingNode::Wire(cur, latch, hops));
-            prev = cur;
-            i += 1;
+            cur = spawn(RingNode),
+            send(prev, RingNode::Wire(cur, latch, hops)),
+            prev = cur,
+            i += 1
         }
         send(prev, RingNode::Wire(first, latch, hops));
         send(first, RingNode::Token(0));
         while call(latch, RingLatch::Check()) == 0 {
-            time:sleep_ms(1);
+            time:sleep_ms(1)
         }
         res = call(latch, RingLatch::Val());
         send(first, RingNode::Shutdown(num_actors));
@@ -118,12 +118,12 @@ actor MeshSender {
         k = len(targets);
         r: u64 = 1;
         while r <= rounds {
-            i: u64 = 0;
+            i: u64 = 0,
             while i < k {
-                send(targets[i], MeshNode::Msg(r));
-                i += 1;
-            }
-            r += 1;
+                send(targets[i], MeshNode::Msg(r)),
+                i += 1
+            },
+            r += 1
         }
     }
 }
@@ -137,26 +137,26 @@ actor MeshRunner {
         expected = k * rounds;
         i: u64 = 0;
         while i < k {
-            n = spawn(MeshNode);
-            _ = call(n, MeshNode::Init(expected, latch));
-            vec:push(nodes, n);
-            vec:push(senders, spawn(MeshSender));
-            i += 1;
+            n = spawn(MeshNode),
+            _ = call(n, MeshNode::Init(expected, latch)),
+            vec:push(nodes, n),
+            vec:push(senders, spawn(MeshSender)),
+            i += 1
         }
         s: u64 = 0;
         while s < k {
-            send(senders[s], MeshSender::Blast(clone(nodes), rounds));
-            s += 1;
+            send(senders[s], MeshSender::Blast(clone(nodes), rounds)),
+            s += 1
         }
         while call(latch, MeshLatch::Count()) < k {
-            time:sleep_ms(1);
+            time:sleep_ms(1)
         }
         total = call(latch, MeshLatch::Sum());
         c: u64 = 0;
         while c < k {
-            stop(nodes[c], MeshNode);
-            stop(senders[c], MeshSender);
-            c += 1;
+            stop(nodes[c], MeshNode),
+            stop(senders[c], MeshSender),
+            c += 1
         }
         stop(latch, MeshLatch);
         return total;

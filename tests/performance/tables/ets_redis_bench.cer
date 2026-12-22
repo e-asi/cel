@@ -6,15 +6,15 @@ bench_ets_set(n: u64): Result<u64, String> ->
     t0 = time:monotonic_ns(),
     i: u64 = 0,
     while i < n {
-        row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(i))?, term:uint(i * 3))?;
-        _ = ets:insert(t, row)?;
-        i += 1;
+        row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(i))?, term:uint(i * 3))?,
+        _ = ets:insert(t, row)?,
+        i += 1
     },
     i = 0,
     hits: u64 = 0,
     while i < n {
-        case ets:lookup(t, term:uint(i))? of Some(_) -> begin hits += 1; end; None -> begin end end;
-        i += 1;
+        case ets:lookup(t, term:uint(i))? of Some(_) -> begin hits += 1; end; None -> begin end end,
+        i += 1
     },
     _ = ets:close(t)?,
     elapsed = time:monotonic_ns() - t0,
@@ -26,8 +26,8 @@ bench_table_kv(n: u64): Result<u64, String> ->
     t0 = time:monotonic_ns(),
     i: u64 = 0,
     while i < n {
-        _ = table:put(t, <<i:64/big>>, <<i:64/big>>)?;
-        i += 1;
+        _ = table:put(t, <<i:64/big>>, <<i:64/big>>)?,
+        i += 1
     },
     i = 0,
     hits: u64 = 0,
@@ -35,8 +35,8 @@ bench_table_kv(n: u64): Result<u64, String> ->
         case table:get(t, <<i:64/big>>)? of
             Some(_) -> begin hits += 1; end;
             None -> begin end
-        end
-        i += 1;
+        end,
+        i += 1
     },
     _ = table:close(t)?,
     elapsed = time:monotonic_ns() - t0,
@@ -49,9 +49,9 @@ bench_cache_and_zset(n: u64): Result<u64, String> ->
     t0 = time:monotonic_ns(),
     i: u64 = 0,
     while i < n {
-        _ = cache_table:put_ex(c, <<i:64/big>>, <<i:64/big>>, 60000)?;
-        _ = zset_table:zadd(z, <<i:64/big>>, 1.0)?;
-        i += 1;
+        _ = cache_table:put_ex(c, <<i:64/big>>, <<i:64/big>>, 60000)?,
+        _ = zset_table:zadd(z, <<i:64/big>>, 1.0)?,
+        i += 1
     },
     sz = zset_table:zcard(z)?,
     _ = cache_table:close(c)?,

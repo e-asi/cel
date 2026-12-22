@@ -41,7 +41,7 @@ test_integer_range_boundaries(): bool ->
 review_step_count(start: i64, stop: i64, stride: i64): i64 ->
     count = 0,
     for i in start..=stop by stride {
-        count = count + 1;
+        count = count + 1
     },
     count.
 
@@ -55,7 +55,7 @@ test_stepped_signed_boundaries(): bool ->
 review_unsigned_step_count(start: u64, stop: u64, stride: u64): i64 ->
     count = 0,
     for i in start..=stop by stride {
-        count = count + 1;
+        count = count + 1
     },
     count.
 
@@ -74,8 +74,8 @@ test_early_binding(): bool ->
 review_stride(start: i64, stop: i64, stride: i64): i64 ->
     total = 0,
     for n in start..=stop by stride {
-        if n == 3 -> continue; end
-        total += n;
+        if n == 3 -> continue end,
+        total += n
     },
     total.
 
@@ -89,11 +89,11 @@ test_stepped_range_extremes(): bool ->
     low: i64 = -9223372036854775808,
     high: i64 = 9223372036854775807,
     count = 0,
-    for n in 0..=low by low { count += 1; },
-    for n in (high - 1)..=high by 2 { count += 1; },
+    for n in 0..=low by low { count += 1 },
+    for n in (high - 1)..=high by 2 { count += 1 },
     max_unsigned: u64 = 18446744073709551615,
     start_unsigned: u64 = max_unsigned - 1,
-    for n in start_unsigned..=max_unsigned by 2 { count += 1; },
+    for n in start_unsigned..=max_unsigned by 2 { count += 1 },
     count == 4.
 
 review_extract(value: Option<i64>): i64 ->

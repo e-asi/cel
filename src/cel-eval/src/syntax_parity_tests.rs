@@ -68,7 +68,7 @@ actor RangeActor {
     state { total: i64 = 0 }
     on Run() -> i64 {
         for i in start_bound()..end_bound() {
-            state.total += i;
+            state.total += i
         }
         return state.total;
     }
@@ -197,7 +197,7 @@ fn main(): i64 ->
     factor: i64 = 10,
     total: i64 = 0,
     for v in [x * factor || x <- items] {
-        factor = factor + 100;
+        factor = factor + 100,
         total = total + v
     },
     total.
@@ -345,20 +345,20 @@ fn main() -> i64 {
     xs = [10, 20, 30];
     sum_borrow = 0;
     for x in &xs {
-        sum_borrow = sum_borrow + x;
+        sum_borrow = sum_borrow + x
     }
     doubled = [x * 2 || x <- &xs];
     // `xs` must remain usable after `&xs` borrow traversals.
     assert(len(xs) == 3 andalso len(doubled) == 3);
     sum_move = 0;
     for x in move xs {
-        sum_move = sum_move + x;
+        sum_move = sum_move + x
     }
     ys = [1, 2, 3];
     bumped = [y + 10 || y <- move ys];
     sum_bumped = 0;
     for z in &bumped {
-        sum_bumped = sum_bumped + z;
+        sum_bumped = sum_bumped + z
     }
     assert(len(bumped) == 3);
     return sum_borrow + sum_move + sum_bumped;
@@ -381,7 +381,7 @@ fn main() -> i64 {
     xs: Vec<i64> = [1, 2, 3];
     total = 0;
     for x in move xs {
-        total = total + x;
+        total = total + x
     }
     return total + len(xs);
 }
@@ -520,10 +520,10 @@ fn main() -> i64 {
     // Loop break & continue defers
     acc = 0;
     for i in 0..4 {
-        defer print("L");
-        if i == 1 -> continue; end
-        if i == 2 -> break; end
-        acc = acc + i + 10;
+        defer print("L"),
+        if i == 1 -> continue end,
+        if i == 2 -> break end,
+        acc = acc + i + 10
     }
     return a + b + acc;
 }
@@ -711,8 +711,8 @@ fn syn_checked_comprehension_keeps_eager_overflow() {
 fn main() -> i64 {
     items = [1, 9223372036854775807];
     for v in [x * 2 || x <- items] {
-        print_i64(v);
-        break;
+        print_i64(v),
+        break
     }
     return 0;
 }
@@ -738,8 +738,8 @@ fn main() -> i64 {
     i: i64 = 0;
     total: i64 = 0;
     while i < 3 {
-        total += invariant;
-        i += 1;
+        total += invariant,
+        i += 1
     }
     return total + invariant;
 }
@@ -860,7 +860,7 @@ fn syn_range_proven_arithmetic_keeps_comprehension_fusion(){
 fn main()->i64{
     items=[1,2,3,4];
     sum=0;
-    for v in [x/2 || x<-items, x>0]{sum+=v;}
+    for v in [x/2 || x<-items, x>0]{sum+=v}
     return sum;
 }
 "#;
@@ -879,7 +879,7 @@ fn syn_defer_terminal_cleanup_is_shared(){
 fn work(flag:bool)->i64{
     defer print("A");
     defer print("B");
-    if flag -> return 1; end
+    if flag -> return 1 end
     return 2;
 }
 fn main()->i64{a=work(true);b=work(false);return a+b;}
@@ -950,7 +950,7 @@ fn tail_lookup(n: i64, k: i64) -> i64 {
             _ -> 99
         end;
     _ ->
-        return tail_lookup(n - 1, k);
+        return tail_lookup(n - 1, k)
     end;
 }
 

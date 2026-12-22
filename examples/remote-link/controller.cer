@@ -21,7 +21,7 @@ actor Controller {
         previous=trap_exit(Controller,true),
         lookup=remote(Worker,node,"worker"),
         found=targets(lookup),
-        if len(found)==0  ->  return false;  end,
+        if len(found)==0  ->  return false  end,
         state.target=Some(found[0]),
         link_remote(found[0],Worker).
     Poll(timeout:u64): Option<RemoteActorDown> ->
@@ -29,13 +29,13 @@ actor Controller {
     Unlink(): bool ->
         found=saved(state.target),
         state.target=None,
-        if len(found)==0  ->  return false;  end,
+        if len(found)==0  ->  return false  end,
         unlink_remote(found[0],Worker).
     Probe(node:String): Option<RemoteActorDown> ->
         previous=trap_exit(Controller,true),
         lookup=remote(Worker,node,"worker"),
         found=targets(lookup),
-        if len(found)==0  ->  return None;  end,
+        if len(found)==0  ->  return None  end,
         state.target=Some(found[0]),
         linked=link_remote(found[0],Worker),
         reference=remote_request(found[0],Worker::Ping(7)),

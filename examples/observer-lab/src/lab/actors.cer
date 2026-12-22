@@ -10,7 +10,7 @@ actor IdlePool {
     state { members: Vec<ActorRef<IdleActor>> = vec_new() }
 
     Resize(count: u64): u64 ->
-        while len(state.members) < count { vec_push(state.members, spawn(IdleActor)); },
+        while len(state.members) < count { vec_push(state.members, spawn(IdleActor)) },
         while len(state.members) > count {
             case vec_pop(state.members) of
                 Some(worker) -> stop(worker, IdleActor);
@@ -44,8 +44,8 @@ actor SampleWorker {
         worker = self(SampleWorker),
         i: u64 = 0,
         while i < pending {
-            send(worker, SampleWorker::Work(1));
-            i += 1;
+            send(worker, SampleWorker::Work(1)),
+            i += 1
         },
         time:sleep_ms(milliseconds).
 
@@ -74,11 +74,11 @@ actor DemoSupervisor {
         end end,
         i: u64 = 0,
         while i < count {
-            slot = number(i);
-            spec = supervise_start(SampleWorker::Init("${name}.worker.${slot}"), "permanent", 12, 10000, 3000);
-            child_ready(spec, SampleWorker, 4000)?;
-            vec_push(state.workers, spec);
-            i += 1;
+            slot = number(i),
+            spec = supervise_start(SampleWorker::Init("${name}.worker.${slot}"), "permanent", 12, 10000, 3000),
+            child_ready(spec, SampleWorker, 4000)?,
+            vec_push(state.workers, spec),
+            i += 1
         },
         Ok(true).
 
@@ -97,16 +97,16 @@ actor DemoSupervisor {
                 after_id = number(call(fresh, SampleWorker::Id())?);
                 return Ok("Actor ${before} -> ${after_id}");
             end;
-            None -> return Err("worker did not restart");
+            None -> return Err("worker did not restart")
         end.
 }
 
 actor LoadDriver {
     Run(supervisor: ActorRef<DemoSupervisor>, network: ActorRef<SampleNetwork>) ->
         while not application:is_shutdown_requested() {
-            worker = call(supervisor, DemoSupervisor::Worker());
-            send(worker, SampleWorker::Work(1));
-            call(network, SampleNetwork::Pulse());
-            time:sleep_ms(900);
+            worker = call(supervisor, DemoSupervisor::Worker()),
+            send(worker, SampleWorker::Work(1)),
+            call(network, SampleNetwork::Pulse()),
+            time:sleep_ms(900)
         }.
 }

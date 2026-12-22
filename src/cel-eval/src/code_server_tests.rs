@@ -290,13 +290,13 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
             n = case std_term:size(clone(list)) of Some(sz) -> sz; None -> 0 end;
             i: u64 = 0;
             while i < n {
-                entry = case std_term:at(clone(list), i) of Ok(Some(v)) -> v; _ -> std_term:nil() end;
-                k = case std_term:at(clone(entry), 0) of Ok(Some(v)) -> std_term:as_atom(v); _ -> None end;
-                matched = case k of Some(a) -> a == key; None -> false end;
+                entry = case std_term:at(clone(list), i) of Ok(Some(v)) -> v; _ -> std_term:nil() end,
+                k = case std_term:at(clone(entry), 0) of Ok(Some(v)) -> std_term:as_atom(v); _ -> None end,
+                matched = case k of Some(a) -> a == key; None -> false end,
                 if matched ->
-                    return case std_term:at(entry, 1) of Ok(v) -> v; Err(_) -> None end;
-                end
-                i = i + 1;
+                    return case std_term:at(entry, 1) of Ok(v) -> v; Err(_) -> None end
+                end,
+                i = i + 1
             }
             return None;
         }
@@ -540,7 +540,7 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
             rc = std_code:apply('dyn_m', 'dbl', args);
             c = rc?;
             val = case std_term:as_int(c) of Some(v) -> v; None -> -1 end;
-            if has -> return Ok(val); end
+            if has -> return Ok(val) end
             return Err("missing export");
         }
     "#;
@@ -571,7 +571,7 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
         max_memory_bytes: 1,
         ..Default::default()
     };
-    let loop_expr = "i = 0; while i < 10000 { i = i + 1; } i";
+    let loop_expr = "i = 0; while i < 10000 { i = i + 1 } i";
     assert!(s
         .request("std::code::eval", &[text(loop_expr)], tight, None)
         .is_err());
@@ -595,7 +595,7 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
                  pub fn greet(who: String, tag: atom) -> String { return who; }
                  pub fn sum_list(xs: Vec<i64>) -> i64 {
                      total: i64 = 0;
-                     for x in xs { total = total + x; }
+                     for x in xs { total = total + x }
                      return total;
                  }"
             ))?;
@@ -604,13 +604,13 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
             total: i64 = 0;
             i: i64 = 0;
             while i < 50 {
-                args: Vec<Term> = vec_new();
-                vec_push(args, std_term:int(i));
-                vec_push(args, std_term:int(1));
-                t = (std_code:apply('fast_m', 'add', args))?;
-                v = case std_term:as_int(t) of Some(x) -> x; None -> -100000 end;
-                total = total + v;
-                i = i + 1;
+                args: Vec<Term> = vec_new(),
+                vec_push(args, std_term:int(i)),
+                vec_push(args, std_term:int(1)),
+                t = (std_code:apply('fast_m', 'add', args))?,
+                v = case std_term:as_int(t) of Some(x) -> x; None -> -100000 end,
+                total = total + v,
+                i = i + 1
             }
 
             // String + atom round-trip.
@@ -619,7 +619,7 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
             vec_push(gargs, std_term:atom('ok'));
             gt = (std_code:apply('fast_m', 'greet', gargs))?;
             gs = case std_term:as_str(gt) of Some(s) -> s; None -> "" end;
-            if gs != "ucell" -> return Err("bad str"); end
+            if gs != "ucell" -> return Err("bad str") end
 
             // List<Heap<Term>> -> Vec<i64> round-trip.
             lst = std_term:empty_list();
@@ -637,7 +637,7 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
             vec_push(bad_args, std_term:int(1));
             bad_res = std_code:apply('fast_m', 'add', bad_args);
             bad_ok: bool = case bad_res of Ok(_) -> true; Err(_) -> false end;
-            if bad_ok -> return Err("expected type mismatch"); end
+            if bad_ok -> return Err("expected type mismatch") end
 
             // Hot-reload updates the fast-path snapshot immediately.
             _ = (await std_code:load_source(
@@ -683,8 +683,8 @@ fn apply_sync_fn_list_literal_sugar_and_std_alias() {
                     b2 = std::code::apply('std.filename', 'basename', ["/a/b/c.cer"])?;
                     s1 = case std_term:as_str(b1) of Some(s) -> s; None -> "" end;
                     s2 = case std_term:as_str(b2) of Some(s) -> s; None -> "" end;
-                    if s1 != "c.cer" -> return Err("basename mismatch 1"); end
-                    if s2 != "c.cer" -> return Err("basename mismatch 2"); end
+                    if s1 != "c.cer" -> return Err("basename mismatch 1") end
+                    if s2 != "c.cer" -> return Err("basename mismatch 2") end
                     return Ok(v1 + v2);
                 }
             "#.into(),
@@ -742,8 +742,8 @@ fn apply_loaded_target_shares_actor_fuel_and_stays_fair_on_single_worker() {
                      i: i64 = 0;
                      acc: i64 = 0;
                      while i < n {
-                         acc = acc + (i % 7);
-                         i = i + 1;
+                         acc = acc + (i % 7),
+                         i = i + 1
                      }
                      return acc;
                  }"
@@ -764,7 +764,7 @@ fn apply_loaded_target_shares_actor_fuel_and_stays_fair_on_single_worker() {
             spin_opt = receive(f_spin, Spinner::Run, 10000)?;
             spin_ms = std::time::monotonic_ms() - t0;
             spin_ok = case spin_opt of Some(Ok(_)) -> true; _ -> false end;
-            if not spin_ok -> return Err("spin failed"); end
+            if not spin_ok -> return Err("spin failed") end
 
             out: Vec<u64> = vec_new();
             vec_push(out, timer_ms);
@@ -806,23 +806,23 @@ fn apply_p1_helper_isolation_fault_boundary_aliases_and_json_compat() {
                 async fn main() -> Result<i64, String> {
                     // Warm up caller's own bump so caller HelperJit compiles `bump`.
                     caller_v = bump(4);
-                    if caller_v != 1004 -> return Err("caller bump mismatch"); end
+                    if caller_v != 1004 -> return Err("caller bump mismatch") end
 
                     // P1-1: Auto-load call AND preloaded call must both invoke target's bump (+1 -> 5, NOT 1004).
                     r1 = (std_code:apply('target_mod', 'entry', [4]))?;
                     v1: i64 = case std_term:as_int(r1) of Some(x) -> x; None -> -1 end;
                     r2 = (std_code:apply('target_mod', 'entry', [4]))?;
                     v2: i64 = case std_term:as_int(r2) of Some(x) -> x; None -> -1 end;
-                    if v1 != 5 -> return Err("first-load helper wrong"); end
-                    if v2 != 5 -> return Err("preloaded helper wrong"); end
+                    if v1 != 5 -> return Err("first-load helper wrong") end
+                    if v2 != 5 -> return Err("preloaded helper wrong") end
 
                     // P1-2: Arithmetic fault must be catchable as Err on BOTH first load and preloaded call.
                     f1 = std_code:apply('fault_mod', 'quot', [0]);
                     f1_caught: bool = case f1 of Err(_) -> true; Ok(_) -> false end;
                     f2 = std_code:apply('fault_mod', 'quot', [0]);
                     f2_caught: bool = case f2 of Err(_) -> true; Ok(_) -> false end;
-                    if not f1_caught -> return Err("first-load fault not caught"); end
-                    if not f2_caught -> return Err("preloaded fault not caught"); end
+                    if not f1_caught -> return Err("first-load fault not caught") end
+                    if not f2_caught -> return Err("preloaded fault not caught") end
 
                     // P1-3: User module `math` must NOT be clobbered by loading `std.math` (either order).
                     m1 = (std_code:apply('math', 'marker', []))?;
@@ -830,18 +830,18 @@ fn apply_p1_helper_isolation_fault_boundary_aliases_and_json_compat() {
                     _sm = (std_code:apply('std.math', 'abs_f64', [std_term:float(-9.0)]))?;
                     m2 = (std_code:apply('math', 'marker', []))?;
                     mv2: i64 = case std_term:as_int(m2) of Some(x) -> x; None -> -1 end;
-                    if mv1 != 37 -> return Err("user math before std.math wrong"); end
-                    if mv2 != 37 -> return Err("user math clobbered after std.math"); end
+                    if mv1 != 37 -> return Err("user math before std.math wrong") end
+                    if mv2 != 37 -> return Err("user math clobbered after std.math") end
 
                     // P1-3b: `std_filename` alias must work on fast path.
                     fn_res = (std_code:apply('std_filename', 'basename', [std_term:str("/a/b/c.txt")]))?;
                     fn_s: String = case std_term:as_str(fn_res) of Some(s) -> s; None -> "" end;
-                    if fn_s != "c.txt" -> return Err("std_filename alias failed"); end
+                    if fn_s != "c.txt" -> return Err("std_filename alias failed") end
 
                     // P2-4: Business function returning Json must decode to native Term::Int(42), not __encoded_json Map.
                     jt = (std_code:apply('json_mod', 'answer', []))?;
                     jv: i64 = case std_term:as_int(jt) of Some(x) -> x; None -> -1 end;
-                    if jv != 42 -> return Err("Json return did not decode to Term::Int(42)"); end
+                    if jv != 42 -> return Err("Json return did not decode to Term::Int(42)") end
 
                     return Ok(v1 + v2 + mv2 + jv);
                 }

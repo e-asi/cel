@@ -56,10 +56,10 @@ test_hash_stream(): Result<bool, String> ->
     algs: Vec<String> = vec:new(),
     vec:push(algs, "sha1"), vec:push(algs, "sha256"), vec:push(algs, "sha384"), vec:push(algs, "sha512"),
     for alg in algs {
-        h = crypto:hash_update(crypto:hash_init(clone(alg))?, <<1,2>>)?;
-        left = crypto:hash_final(clone(h))?;
-        right = crypto:hash_final(crypto:hash_update(h, <<3>> )?)?;
-        if not crypto:hash_equals(left, crypto:hash(clone(alg), <<1,2>>)?) orelse not crypto:hash_equals(right, crypto:hash(alg, <<1,2,3>>)?) -> return Ok(false); end
+        h = crypto:hash_update(crypto:hash_init(clone(alg))?, <<1,2>>)?,
+        left = crypto:hash_final(clone(h))?,
+        right = crypto:hash_final(crypto:hash_update(h, <<3>> )?)?,
+        if not crypto:hash_equals(left, crypto:hash(clone(alg), <<1,2>>)?) orelse not crypto:hash_equals(right, crypto:hash(alg, <<1,2,3>>)?) -> return Ok(false) end
     },
     Ok(true).
 

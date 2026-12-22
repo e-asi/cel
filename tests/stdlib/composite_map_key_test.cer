@@ -33,7 +33,7 @@ test_tuple_composite_map_keys(): bool ->
     // Iteration via maps:values reconstructs values cleanly
     sum: i64 = 0,
     for v in maps:values(m1) {
-        sum += v;
+        sum += v
     },
     assert(sum == 1299),
     true.
@@ -51,7 +51,7 @@ test_struct_and_nested_composite_map_keys(): bool ->
     // Verify keys iteration preserves String fields cleanly
     seen_get: i64 = 0,
     for k in maps:keys(routes) {
-        if k.method == "GET" -> seen_get += 1; _ -> seen_get += 0 end;
+        if k.method == "GET" -> seen_get += 1; _ -> seen_get += 0 end
     },
     assert(seen_get == 2),
 

@@ -18,13 +18,13 @@ concat<T>(xss: Vec<Vec<T>>): Vec<T> ->
     outer = len(xss),
     i: u64 = 0,
     while i < outer {
-        inner = len(xss[i]);
-        j: u64 = 0;
+        inner = len(xss[i]),
+        j: u64 = 0,
         while j < inner {
-            vec:push(out, clone(xss[i][j]));
-            j += 1;
-        }
-        i += 1;
+            vec:push(out, clone(xss[i][j])),
+            j += 1
+        },
+        i += 1
     },
     out.
 
@@ -33,8 +33,8 @@ member<T>(xs: Vec<T>, elem: T): bool ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if xs[i] == elem -> return true; end
-        i += 1;
+        if xs[i] == elem -> return true end,
+        i += 1
     },
     false.
 
@@ -50,8 +50,8 @@ nthtail<T>(xs: Vec<T>, n: u64): Vec<T> ->
     total = len(xs),
     i: u64 = n,
     while i < total {
-        vec:push(out, clone(xs[i]));
-        i += 1;
+        vec:push(out, clone(xs[i])),
+        i += 1
     },
     out.
 
@@ -59,13 +59,13 @@ nthtail<T>(xs: Vec<T>, n: u64): Vec<T> ->
 sublist<T>(xs: Vec<T>, start: u64, count: u64): Vec<T> ->
     out: Vec<T> = vec:new(),
     total = len(xs),
-    if start == 0 orelse start > total orelse count == 0 -> return out; end,
+    if start == 0 orelse start > total orelse count == 0 -> return out end,
     i: u64 = start - 1,
     taken: u64 = 0,
     while i < total andalso taken < count {
-        vec:push(out, clone(xs[i]));
-        i += 1;
-        taken += 1;
+        vec:push(out, clone(xs[i])),
+        i += 1,
+        taken += 1
     },
     out.
 
@@ -76,7 +76,7 @@ last<T>(xs: Vec<T>): Option<T> ->
 
 /// 去掉最后一个元素，对应 Erlang `lists:droplast/1`。
 droplast<T>(xs: Vec<T>): Vec<T> ->
-    if len(xs) == 0 -> return xs; end,
+    if len(xs) == 0 -> return xs end,
     _ = vec:pop(xs),
     xs.
 
@@ -85,8 +85,8 @@ duplicate<T>(n: u64, elem: T): Vec<T> ->
     out: Vec<T> = vec:new(),
     i: u64 = 0,
     while i < n {
-        vec:push(out, clone(elem));
-        i += 1;
+        vec:push(out, clone(elem)),
+        i += 1
     },
     out.
 
@@ -95,30 +95,30 @@ seq(from: i64, to: i64): Vec<i64> ->
     out: Vec<i64> = vec:new(),
     cur: i64 = from,
     while cur <= to {
-        vec:push(out, cur);
-        if cur == to -> break; end;
-        cur += 1;
+        vec:push(out, cur),
+        if cur == to -> break end,
+        cur += 1
     },
     out.
 
 /// 按步长 `incr` 生成整数序列，对应 Erlang `lists:seq/3`。
 seq_step(from: i64, to: i64, incr: i64): Vec<i64> ->
     out: Vec<i64> = vec:new(),
-    if incr == 0 -> return out; end,
+    if incr == 0 -> return out end,
     cur: i64 = from,
     if incr > 0 ->
         max_bound: i64 = 9223372036854775807 - incr,
         while cur <= to {
-            vec:push(out, cur);
-            if cur > max_bound -> break; end;
-            cur += incr;
+            vec:push(out, cur),
+            if cur > max_bound -> break end,
+            cur += incr
         }
     ; _ ->
         min_bound: i64 = -9223372036854775808 - incr,
         while cur >= to {
-            vec:push(out, cur);
-            if cur < min_bound -> break; end;
-            cur += incr;
+            vec:push(out, cur),
+            if cur < min_bound -> break end,
+            cur += incr
         }
      end,
     out.
@@ -129,32 +129,32 @@ sum(xs: Vec<i64>): i64 ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        acc += xs[i];
-        i += 1;
+        acc += xs[i],
+        i += 1
     },
     acc.
 
 /// 返回序列中的最大值，空序列返回 `None`，对应 Erlang `lists:max/1`。
 max<T>(xs: Vec<T>): Option<T> ->
     n = len(xs),
-    if n == 0 -> return None; end,
+    if n == 0 -> return None end,
     best = clone(xs[0]),
     i: u64 = 1,
     while i < n {
-        if xs[i] > best -> best = clone(xs[i]) end
-        i += 1;
+        if xs[i] > best -> best = clone(xs[i]) end,
+        i += 1
     },
     Some(best).
 
 /// 返回序列中的最小值，空序列返回 `None`，对应 Erlang `lists:min/1`。
 min<T>(xs: Vec<T>): Option<T> ->
     n = len(xs),
-    if n == 0 -> return None; end,
+    if n == 0 -> return None end,
     best = clone(xs[0]),
     i: u64 = 1,
     while i < n {
-        if xs[i] < best -> best = clone(xs[i]) end
-        i += 1;
+        if xs[i] < best -> best = clone(xs[i]) end,
+        i += 1
     },
     Some(best).
 
@@ -169,8 +169,8 @@ delete<T>(xs: Vec<T>, elem: T): Vec<T> ->
             removed = true
         ; _ ->
             vec:push(out, clone(xs[i]))
-         end
-        i += 1;
+         end,
+        i += 1
     },
     out.
 
@@ -180,8 +180,8 @@ zip<A, B>(a: Vec<A>, b: Vec<B>): Vec<{A, B}> ->
     n = if len(a) <= len(b) -> len(a); _ -> len(b) end,
     i: u64 = 0,
     while i < n {
-        vec:push(out, {clone(a[i]), clone(b[i])});
-        i += 1;
+        vec:push(out, {clone(a[i]), clone(b[i])}),
+        i += 1
     },
     out.
 
@@ -192,10 +192,10 @@ unzip<A, B>(pairs: Vec<{A, B}>): {Vec<A>, Vec<B>} ->
     n = len(pairs),
     i: u64 = 0,
     while i < n {
-        {x, y} = clone(pairs[i]);
-        vec:push(left, x);
-        vec:push(right, y);
-        i += 1;
+        {x, y} = clone(pairs[i]),
+        vec:push(left, x),
+        vec:push(right, y),
+        i += 1
     },
     {left, right}.
 
@@ -206,36 +206,36 @@ sort<T>(xs: Vec<T>): Vec<T> ->
     if n > 16 ->
         width: u64 = 1,
         while width < n {
-            merged: Vec<T> = vec:new();
-            lo: u64 = 0;
+            merged: Vec<T> = vec:new(),
+            lo: u64 = 0,
             while lo < n {
-                mid = if width < n - lo -> lo + width; _ -> n end;
-                hi = if width < n - mid -> mid + width; _ -> n end;
-                left = lo;
-                right = mid;
+                mid = if width < n - lo -> lo + width; _ -> n end,
+                hi = if width < n - mid -> mid + width; _ -> n end,
+                left = lo,
+                right = mid,
                 while left < mid orelse right < hi {
                     if right < hi andalso (left == mid orelse out[left] > out[right]) ->
                         vec:push(merged, clone(out[right])), right += 1;
                         _ -> vec:push(merged, clone(out[left])), left += 1
                     end
-                }
-                lo = hi;
-            }
-            out = merged;
-            width = if width < n - width -> width + width; _ -> n end;
+                },
+                lo = hi
+            },
+            out = merged,
+            width = if width < n - width -> width + width; _ -> n end
         },
-        return out;
+        return out
     end,
     i: u64 = 1,
     while i < n {
-        key = clone(out[i]);
-        j: u64 = i;
+        key = clone(out[i]),
+        j: u64 = i,
         while j > 0 andalso out[j - 1] > key {
-            out[j] = clone(out[j - 1]);
-            j -= 1;
-        }
-        out[j] = key;
-        i += 1;
+            out[j] = clone(out[j - 1]),
+            j -= 1
+        },
+        out[j] = key,
+        i += 1
     },
     out.
 
@@ -248,8 +248,8 @@ usort<T>(xs: Vec<T>): Vec<T> ->
     while i < n {
         if i == 0 orelse sorted[i] != sorted[i - 1] ->
             vec:push(out, clone(sorted[i]))
-         end
-        i += 1;
+         end,
+        i += 1
     },
     out.
 
@@ -259,20 +259,20 @@ uniq<T>(xs: Vec<T>): Vec<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        found = false;
-        m = len(out);
-        j: u64 = 0;
+        found = false,
+        m = len(out),
+        j: u64 = 0,
         while j < m {
             if out[j] == xs[i] -> begin
                 found = true;
                 break;
-            end end
-            j += 1;
-        }
+            end end,
+            j += 1
+        },
         if not found ->
             vec:push(out, clone(xs[i]))
-        end
-        i += 1;
+        end,
+        i += 1
     },
     out.
 
@@ -282,8 +282,8 @@ enumerate<T>(xs: Vec<T>): Vec<{u64, T}> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        vec:push(out, {i + 1, clone(xs[i])});
-        i += 1;
+        vec:push(out, {i + 1, clone(xs[i])}),
+        i += 1
     },
     out.
 
@@ -293,9 +293,9 @@ join<T>(xs: Vec<T>, sep: T): Vec<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if i > 0 -> vec:push(out, clone(sep)) end
-        vec:push(out, clone(xs[i]));
-        i += 1;
+        if i > 0 -> vec:push(out, clone(sep)) end,
+        vec:push(out, clone(xs[i])),
+        i += 1
     },
     out.
 
@@ -308,19 +308,19 @@ split<T>(xs: Vec<T>, n: u64): {Vec<T>, Vec<T>} ->
     while i < total {
         if i < n -> vec:push(left, clone(xs[i]));
            _ -> vec:push(right, clone(xs[i]))
-        end
-        i += 1;
+        end,
+        i += 1
     },
     {left, right}.
 
 /// 判断 `pref` 是否为 `xs` 的前缀，对应 Erlang `lists:prefix/2`。
 prefix<T>(xs: Vec<T>, pref: Vec<T>): bool ->
     np = len(pref),
-    if np > len(xs) -> return false; end,
+    if np > len(xs) -> return false end,
     i: u64 = 0,
     while i < np {
-        if pref[i] != xs[i] -> return false; end
-        i += 1;
+        if pref[i] != xs[i] -> return false end,
+        i += 1
     },
     true.
 
@@ -328,12 +328,12 @@ prefix<T>(xs: Vec<T>, pref: Vec<T>): bool ->
 suffix<T>(xs: Vec<T>, suff: Vec<T>): bool ->
     ns = len(suff),
     nx = len(xs),
-    if ns > nx -> return false; end,
+    if ns > nx -> return false end,
     off = nx - ns,
     i: u64 = 0,
     while i < ns {
-        if suff[i] != xs[off + i] -> return false; end
-        i += 1;
+        if suff[i] != xs[off + i] -> return false end,
+        i += 1
     },
     true.
 
@@ -342,9 +342,9 @@ keyfind<K, V>(list: Vec<{K, V}>, key: K): Option<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
-        if k == key -> return Some({k, v}); end
-        i += 1;
+        {k, v} = clone(list[i]),
+        if k == key -> return Some({k, v}) end,
+        i += 1
     },
     None.
 
@@ -362,13 +362,13 @@ keydelete<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
+        {k, v} = clone(list[i]),
         if (not removed) andalso k == key ->
             removed = true
         ; _ ->
             vec:push(out, {k, v})
-         end
-        i += 1;
+         end,
+        i += 1
     },
     out.
 
@@ -379,21 +379,21 @@ keyreplace<K, V>(list: Vec<{K, V}>, key: K, replacement: {K, V}): Vec<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]);
+        {k, v} = clone(list[i]),
         if (not replaced) andalso k == key ->
             vec:push(out, clone(replacement)),
             replaced = true
         ; _ ->
             vec:push(out, {k, v})
-         end
-        i += 1;
+         end,
+        i += 1
     },
     out.
 
 /// 从左到右转换向量元素，结果保持输入顺序。
 map<A, B>(xs: Vec<A>, f: Fn<A, B>): Vec<B> ->
     out: Vec<B> = vec_with_capacity(len(xs)),
-    for x in xs { vec:push(out, f(x)); },
+    for x in xs { vec:push(out, f(x)) },
     out.
 
 /// 保留使谓词为真的元素。
@@ -405,28 +405,28 @@ filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
 /// 从左到右折叠，回调接收元素和累加值。空输入返回初值。
 foldl<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     acc = initial,
-    for x in xs { acc = f(acc, x); },
+    for x in xs { acc = f(acc, x) },
     acc.
 
 /// 从右到左折叠，回调接收 `(acc, elem)`（与 `vec:fold` 一致）。
 foldr<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     acc = initial,
     i = len(xs),
-    while i > 0 { i -= 1; acc = f(acc, clone(xs[i])); },
+    while i > 0 { i -= 1, acc = f(acc, clone(xs[i])) },
     acc.
 
 /// 按输入顺序调用副作用回调。
 foreach<T>(xs: Vec<T>, f: Fn<T, void>): void ->
-    for x in xs { f(x); }.
+    for x in xs { f(x) }.
 
 /// 遇到首个满足谓词的元素就返回 true，空输入返回 false。
 any<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
-    for x in xs { if pred(x) -> return true; end },
+    for x in xs { if pred(x) -> return true end },
     false.
 
 /// 遇到首个不满足谓词的元素就返回 false，空输入返回 true。
 all<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
-    for x in xs { if not pred(x) -> return false; end },
+    for x in xs { if not pred(x) -> return false end },
     true.
 
 /// 返回满足和不满足谓词的两个向量，各自保留原顺序。
@@ -439,30 +439,30 @@ partition<T>(xs: Vec<T>, pred: Fn<T, bool>): {Vec<T>, Vec<T>} ->
 /// 拼接每个输入经回调产生的向量。
 flatmap<A, B>(xs: Vec<A>, f: Fn<A, Vec<B>>): Vec<B> ->
     out: Vec<B> = vec:new(),
-    for x in xs { vec_extend(out, f(x)); },
+    for x in xs { vec_extend(out, f(x)) },
     out.
 
 /// 回调返回 Some(y) 时保留 y，返回 None 时跳过该项。
 filtermap<A, B>(xs: Vec<A>, f: Fn<A, Option<B>>): Vec<B> ->
     out: Vec<B> = vec:new(),
-    for x in xs { case f(x) of Some(y) -> vec:push(out, y); None -> {} end; },
+    for x in xs { case f(x) of Some(y) -> vec:push(out, y); None -> {} end },
     out.
 
 /// 返回首个匹配元素，空向量或全部失配返回 None。
 search<T>(xs: Vec<T>, pred: Fn<T, bool>): Option<T> ->
-    for x in xs { if pred(clone(x)) -> return Some(x); end },
+    for x in xs { if pred(clone(x)) -> return Some(x) end },
     None.
 
 /// 取连续满足谓词的前缀，首个失配处停止。
 takewhile<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     out: Vec<T> = vec:new(),
-    for x in xs { if not pred(clone(x)) -> break; end vec:push(out, x); },
+    for x in xs { if not pred(clone(x)) -> break end, vec:push(out, x) },
     out.
 
 /// 跳过满足谓词的前缀，保留从首个失配处开始的所有元素。
 dropwhile<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     i: u64 = 0,
-    while i < len(xs) { if not pred(clone(xs[i])) -> break; end i += 1; },
+    while i < len(xs) { if not pred(clone(xs[i])) -> break end, i += 1 },
     nthtail(xs, i).
 
 /// 按比较函数稳定排序。before(a,b) 在 a 应排在 b 前面或两者相等时返回 true。
@@ -470,23 +470,23 @@ sort<T>(xs: Vec<T>, before: Fn<T, T, bool>): Vec<T> ->
     n = len(xs),
     width: u64 = 1,
     while width < n {
-        out: Vec<T> = vec_with_capacity(n);
-        left: u64 = 0;
+        out: Vec<T> = vec_with_capacity(n),
+        left: u64 = 0,
         while left < n {
-            mid = left + math:min(width, n - left);
-            stop = mid + math:min(width, n - mid);
-            a = left;
-            b = mid;
+            mid = left + math:min(width, n - left),
+            stop = mid + math:min(width, n - mid),
+            a = left,
+            b = mid,
             while a < mid orelse b < stop {
                 if b == stop orelse (a < mid andalso before(clone(xs[a]), clone(xs[b]))) ->
                     vec:push(out, clone(xs[a])), a += 1;
                    _ -> vec:push(out, clone(xs[b])), b += 1
                 end
-            }
-            left = stop;
-        }
-        xs = out;
-        width += math:min(width, n - width);
+            },
+            left = stop
+        },
+        xs = out,
+        width += math:min(width, n - width)
     },
     xs.
 

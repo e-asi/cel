@@ -290,7 +290,7 @@ fn main() {
         actor PacketProc {
             on Sum(p: Packet) -> u64 {
                 acc: u64 = p.id;
-                for x in p.items { acc += x; }
+                for x in p.items { acc += x }
                 return acc;
             }
         }

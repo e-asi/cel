@@ -42,9 +42,9 @@ from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V> ->
     n = len(pairs),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(pairs[i]);
-        maps:put(out, k, v);
-        i += 1;
+        {k, v} = clone(pairs[i]),
+        maps:put(out, k, v),
+        i += 1
     },
     out.
 
@@ -54,9 +54,9 @@ merge<K, V>(m: Map<K, V>, other: Map<K, V>): Map<K, V> ->
     n = len(entries),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(entries[i]);
-        maps:put(m, k, v);
-        i += 1;
+        {k, v} = clone(entries[i]),
+        maps:put(m, k, v),
+        i += 1
     },
     m.
 
@@ -66,12 +66,12 @@ with<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        k = clone(ks[i]);
+        k = clone(ks[i]),
         case maps:get(m, clone(k)) of
             Some(v) -> maps:put(out, k, v);
             None -> {}
-        end
-        i += 1;
+        end,
+        i += 1
     },
     out.
 
@@ -80,14 +80,14 @@ without<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        _ = maps:remove(m, clone(ks[i]));
-        i += 1;
+        _ = maps:remove(m, clone(ks[i])),
+        i += 1
     },
     m.
 
 /// 只更新已有键，缺键时返回 `Err`。
 update<K, V>(m: Map<K, V>, key: K, value: V): Result<Map<K, V>, String> ->
-    if not maps:has(m, clone(key)) -> return Err("missing map key"); end,
+    if not maps:has(m, clone(key)) -> return Err("missing map key") end,
     maps:put(m, key, value),
     Ok(m).
 
@@ -110,23 +110,23 @@ update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>, initial: V): Map<K, V> ->
 /// 原地合并两张表到 `left`，仅在键冲突时调用 `f(key, left_val, right_val)`。
 merge_with<K, V>(left: Map<K, V>, right: Map<K, V>, f: Fn<K, V, V, V>): Map<K, V> ->
     for entry in to_list(right) {
-        {k, v} = entry;
-        merged = case maps:get(left, clone(k)) of Some(old) -> f(clone(k), old, v); None -> v end;
-        maps:put(left, k, merged);
+        {k, v} = entry,
+        merged = case maps:get(left, clone(k)) of Some(old) -> f(clone(k), old, v); None -> v end,
+        maps:put(left, k, merged)
     },
     left.
 
 /// 用 `f(key, value)` 转换值并构造新 Map，保留所有键。
 map<K, V, U>(m: Map<K, V>, f: Fn<K, V, U>): Map<K, U> ->
     out: Map<K, U> = maps:new(),
-    for entry in to_list(m) { {k, v} = entry; maps:put(out, clone(k), f(k, v)); },
+    for entry in to_list(m) { {k, v} = entry, maps:put(out, clone(k), f(k, v)) },
     out.
 
 /// 保留 `f(key, value)` 为真的条目并构造新 Map。
 filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V> ->
     out: Map<K, V> = maps:new(),
     for entry in to_list(m) {
-        {k, v} = entry;
+        {k, v} = entry,
         if f(clone(k), clone(v)) -> maps:put(out, k, v) end
     },
     out.
@@ -134,7 +134,7 @@ filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V> ->
 /// 按插入顺序折叠，回调签名为 `f(acc, key, value) -> next_acc`（与 `vec:fold` 一致）。
 fold<K, V, A>(m: Map<K, V>, initial: A, f: Fn<A, K, V, A>): A ->
     acc = initial,
-    for entry in to_list(m) { {k, v} = entry; acc = f(acc, k, v); },
+    for entry in to_list(m) { {k, v} = entry, acc = f(acc, k, v) },
     acc.
 
 /// 迭代器持有创建时的键值快照。迭代过程中不依赖原 Map 的生命周期。
