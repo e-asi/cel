@@ -69,6 +69,7 @@ fn is_inlinable_builtin_call(name: &str) -> bool {
         || crate::heap_codec::is_builtin(name)
         || celc_parser::runtime_primitives::is_builtin(name)
         || name.starts_with("std::")
+        || (name.starts_with("__cel_owned_async_") && name != "__cel_owned_async_sleep_ms")
 }
 
 fn is_acyclic_and_fully_reachable(f: &Function) -> bool {

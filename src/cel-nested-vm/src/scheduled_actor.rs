@@ -1203,7 +1203,7 @@ pub struct LocalCall{
  control:bool,
 }
 impl LocalCall{
- pub fn receiver(&self)->&mpsc::Receiver<Result<Option<Value>,Fault>>{&self.invocation.receiver}
+ pub fn receiver(&self)->&crate::ReplySlot<Result<Option<Value>,Fault>>{&self.invocation.receiver}
  pub fn report(&self)->crate::async_actor::CallReport{self.invocation.report()}
  pub(crate) fn service_control(&self)->bool{self.control}
  pub(crate) fn finish_scope(&self){
@@ -1226,7 +1226,7 @@ pub struct Call{
  control:bool,
 }
 impl Call{
- pub fn receiver(&self)->&mpsc::Receiver<Result<WireValue,Fault>>{&self.invocation.receiver}
+ pub fn receiver(&self)->&crate::ReplySlot<Result<WireValue,Fault>>{&self.invocation.receiver}
  pub fn into_receiver(self)->ReplyReceiver{ReplyReceiver{receiver:self.invocation.receiver}}
  /// Stable per-call data, published before its terminal reply. Later mailbox
  /// turns cannot replace this invocation's output or execution statistics.
@@ -1247,13 +1247,13 @@ impl Call{
   }
  }
 }
-pub struct ReplyReceiver{receiver:mpsc::Receiver<Result<WireValue,Fault>>}
+pub struct ReplyReceiver{receiver:crate::ReplySlot<Result<WireValue,Fault>>}
 impl ReplyReceiver{
  pub fn recv(&self)->Result<Result<WireValue,Fault>,mpsc::RecvError>{self.receiver.recv()}
  pub fn recv_timeout(&self,timeout:Duration)->Result<Result<WireValue,Fault>,mpsc::RecvTimeoutError>{self.receiver.recv_timeout(timeout)}
  pub fn try_recv(&self)->Result<Result<WireValue,Fault>,mpsc::TryRecvError>{self.receiver.try_recv()}
- pub fn iter(&self)->mpsc::Iter<'_,Result<WireValue,Fault>>{self.receiver.iter()}
- pub fn try_iter(&self)->mpsc::TryIter<'_,Result<WireValue,Fault>>{self.receiver.try_iter()}
+ pub fn iter(&self)->crate::completion_slot::ReplyIter<'_,Result<WireValue,Fault>>{self.receiver.iter()}
+ pub fn try_iter(&self)->crate::completion_slot::ReplyTryIter<'_,Result<WireValue,Fault>>{self.receiver.try_iter()}
 }
 // Registry notifications enqueue only this weak, generation-fenced proxy.
 // The Actor itself owns exactly one queued/running token, including yields.
@@ -5707,10 +5707,37 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   if let Some(d)=frame_deadline{
    if now>=d{return Err(Fault::DeadlineExceeded);}
   }
+  let (proto_callee,proto_args,timeout_ms)=if celc_async_mir::builtins::protocol_signature(callee).is_some(){
+   (callee,args,None)
+  }else if let Some(base)=celc_async_mir::builtins::timeout_base(callee){
+   if celc_async_mir::builtins::protocol_signature(base).is_some(){
+    if let Some(Value::U64(ms))=args.last(){
+     if *ms>0{
+      (base,&args[..args.len()-1],Some(*ms))
+     }else{
+      return Ok(crate::owned_async::ProtocolDirectOutcome::Fallback);
+     }
+    }else{
+     return Ok(crate::owned_async::ProtocolDirectOutcome::Fallback);
+    }
+   }else{
+    return Ok(crate::owned_async::ProtocolDirectOutcome::Fallback);
+   }
+  }else{
+   return Ok(crate::owned_async::ProtocolDirectOutcome::Fallback);
+  };
   let Some(actor_arc)=self.actor.this.upgrade() else{
    return Ok(crate::owned_async::ProtocolDirectOutcome::Fallback);
   };
-  let (deadline,deadline_is_fault)=if matches!(callee,"std::http2::accept_request"|"std::http3::accept_request"){
+  let (deadline,deadline_is_fault)=if let Some(ms)=timeout_ms{
+   let op_d=now.checked_add(Duration::from_millis(ms));
+   match (frame_deadline,op_d){
+    (Some(a),Some(o))=>(Some(a.min(o)),a<=o),
+    (Some(a),None)=>(Some(a),true),
+    (None,Some(o))=>(Some(o),false),
+    (None,None)=>(None,false),
+   }
+  }else if matches!(proto_callee,"std::http2::accept_request"|"std::http3::accept_request"){
    (frame_deadline,frame_deadline.is_some())
   }else{
    let def_d=now.checked_add(self.actor.env.timeout);
@@ -5725,8 +5752,8 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   let read_ticket=to_direct_read_ticket(ticket);
   let mut armed=false;
   let outcome=io.try_protocol_inline_or_park(
-   callee,
-   args,
+   proto_callee,
+   proto_args,
    result_shape,
    &actor_arc,
    None,

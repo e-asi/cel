@@ -2,7 +2,7 @@
 //! request gets a fresh budget inherited by its descendant Actor messages.
 //! Only a quiescent group advances to the next request; failed requests cancel
 //! their own frames while retaining previously committed Actor state.
-use std::sync::{Arc,atomic::Ordering,mpsc::{Receiver,RecvTimeoutError,TryRecvError}};
+use std::sync::{Arc,atomic::Ordering,mpsc::{RecvTimeoutError,TryRecvError}};
 use std::time::{Duration,Instant};
 use cel_code_lifetime::CodeImage;
 use cel_nested_vm::{async_actor::{CallReport,Plan as ActorPlan},local_actor::Catalog,scheduled_actor::{Call,LocalCall,Service,Config as ServiceConfig,ScheduledActor},owned_async};
@@ -32,7 +32,7 @@ impl RequestCall{
  }
  fn receive(&self,shape:Option<&ValueShape>,deadline:Instant)
   ->std::result::Result<std::result::Result<Option<Value>,cel_nested_vm::eval::Error>,RecvTimeoutError>{
-  fn receive<T>(receiver:&Receiver<T>,deadline:Instant)->std::result::Result<T,RecvTimeoutError>{
+  fn receive<T>(receiver:&cel_nested_vm::ReplySlot<T>,deadline:Instant)->std::result::Result<T,RecvTimeoutError>{
    match receiver.try_recv(){
     Ok(reply)=>Ok(reply),
     Err(TryRecvError::Empty)=>receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10))),

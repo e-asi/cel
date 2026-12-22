@@ -737,6 +737,45 @@ impl HelperJit{
       if HelperKind::TablePoint>helper_meta[i].kind{helper_meta[i].kind=HelperKind::TablePoint;}
      }else if is_print(name){
       helper_meta[i].has_print=true;
+     }else if let Some(p4)=celc_async_mir::owned::inline_packet4_callee(name){
+      if matches!(
+       p4,
+        celc_async_mir::builtins::TCP_READ
+         |celc_async_mir::builtins::TCP_WRITE
+         |celc_async_mir::builtins::TCP_CLOSE
+         |celc_async_mir::builtins::TCP_SET_NODELAY
+         |celc_async_mir::builtins::TCP_CONNECT
+         |celc_async_mir::builtins::DNS_RESOLVE
+         |celc_async_mir::builtins::STORE_GET
+         |celc_async_mir::builtins::STORE_READ
+         |celc_async_mir::builtins::STORE_PUT
+         |celc_async_mir::builtins::STORE_APPEND
+         |celc_async_mir::builtins::STORE_REMOVE
+         |celc_async_mir::builtins::UDP_SEND
+         |celc_async_mir::builtins::UDP_RECV
+         |celc_async_mir::builtins::WS_SEND
+         |celc_async_mir::builtins::WS_RECV
+         |celc_async_mir::builtins::HTTP2_REQUEST
+         |celc_async_mir::builtins::HTTP2_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST
+         |celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP2_READ_REQUEST
+         |celc_async_mir::builtins::HTTP2_READ_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP2_RESPOND
+         |celc_async_mir::builtins::HTTP2_RESPOND_TIMEOUT
+         |celc_async_mir::builtins::HTTP3_REQUEST
+         |celc_async_mir::builtins::HTTP3_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST
+         |celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP3_READ_REQUEST
+         |celc_async_mir::builtins::HTTP3_READ_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP3_RESPOND
+         |celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
+      ){
+       if HelperKind::DirectTcpIo>helper_meta[i].kind{helper_meta[i].kind=HelperKind::DirectTcpIo;}
+      }else{
+       helper_meta[i].kind=HelperKind::Ineligible;
+      }
      }else if func.const_table(name).is_some()
       || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
       || celc_mir::heap_codec::is_builtin(name)
@@ -848,11 +887,21 @@ impl HelperJit{
          |celc_async_mir::builtins::WS_SEND
          |celc_async_mir::builtins::WS_RECV
          |celc_async_mir::builtins::HTTP2_REQUEST
+         |celc_async_mir::builtins::HTTP2_REQUEST_TIMEOUT
          |celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST
+         |celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP2_READ_REQUEST
+         |celc_async_mir::builtins::HTTP2_READ_REQUEST_TIMEOUT
          |celc_async_mir::builtins::HTTP2_RESPOND
+         |celc_async_mir::builtins::HTTP2_RESPOND_TIMEOUT
          |celc_async_mir::builtins::HTTP3_REQUEST
+         |celc_async_mir::builtins::HTTP3_REQUEST_TIMEOUT
          |celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST
+         |celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST_TIMEOUT
+         |celc_async_mir::builtins::HTTP3_READ_REQUEST
+         |celc_async_mir::builtins::HTTP3_READ_REQUEST_TIMEOUT
          |celc_async_mir::builtins::HTTP3_RESPOND
+         |celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
        ){
         if HelperKind::DirectTcpIo>kind{kind=HelperKind::DirectTcpIo;}
        }else{

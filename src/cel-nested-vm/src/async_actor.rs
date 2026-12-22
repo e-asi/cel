@@ -2,7 +2,7 @@
 //! exclusive turn; subsequent messages stay in a bounded queue. No background
 //! scheduler/effect thread, native image or network request is started here.
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
-use std::sync::{Arc,Mutex,OnceLock,mpsc};
+use std::sync::{Arc,Mutex,OnceLock};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::time::Instant;
 use cel_code_lifetime::CodeImage;
@@ -177,7 +177,7 @@ pub(crate) fn validate_local_value(shape:&celc_mir::sum_layout::ValueShape,value
  shape.validate_verified_value(value).map_err(|e|invalid(e.0))
 }
 enum InvocationReport{Ready(CallReport),Shared(Arc<Mutex<CallReport>>)}
-pub struct Invocation{pub receiver:mpsc::Receiver<Result<WireValue,Fault>>,report:InvocationReport}
+pub struct Invocation{pub receiver:crate::ReplySlot<Result<WireValue,Fault>>,report:InvocationReport}
 impl Invocation{
  pub fn report(&self)->CallReport{
   match &self.report{
@@ -186,17 +186,13 @@ impl Invocation{
   }
  }
  pub(crate) fn completed(wire:WireValue,report:CallReport)->Self{
-  let (tx,receiver)=mpsc::channel();
-  let _=tx.send(Ok(wire));
-  Self{receiver,report:InvocationReport::Ready(report)}
+  Self{receiver:crate::ReplySlot::ready(Ok(wire)),report:InvocationReport::Ready(report)}
  }
  pub(crate) fn failed(fault:Fault,report:CallReport)->Self{
-  let (tx,receiver)=mpsc::channel();
-  let _=tx.send(Err(fault));
-  Self{receiver,report:InvocationReport::Ready(report)}
+  Self{receiver:crate::ReplySlot::ready(Err(fault)),report:InvocationReport::Ready(report)}
  }
 }
-pub(crate) struct LocalInvocation{pub receiver:mpsc::Receiver<Result<Option<Value>,Fault>>,report:Arc<Mutex<CallReport>>}
+pub(crate) struct LocalInvocation{pub receiver:crate::ReplySlot<Result<Option<Value>,Fault>>,report:Arc<Mutex<CallReport>>}
 impl LocalInvocation{pub fn report(&self)->CallReport{crate::lock(&self.report).clone()}}
 // One atomic reservation covers both direct and ordinary admission. The
 // existing nested-VM capacity includes an active turn; bytes only count
@@ -876,10 +872,10 @@ impl Actor{
    self.cancel_current()
   }else{false}
  }
- pub fn try_call(&mut self,handler:u32,arguments:Vec<Value>)->Result<mpsc::Receiver<Result<WireValue,Fault>>,Rejected>{
+ pub fn try_call(&mut self,handler:u32,arguments:Vec<Value>)->Result<crate::ReplySlot<Result<WireValue,Fault>>,Rejected>{
   self.try_call_with_options(handler,arguments,self.options.as_ref().clone())
  }
- pub fn try_call_with_options(&mut self,handler:u32,arguments:Vec<Value>,options:owned_async::Options)->Result<mpsc::Receiver<Result<WireValue,Fault>>,Rejected>{
+ pub fn try_call_with_options(&mut self,handler:u32,arguments:Vec<Value>,options:owned_async::Options)->Result<crate::ReplySlot<Result<WireValue,Fault>>,Rejected>{
   self.try_call_reported(handler,arguments,options).map(|invocation|invocation.receiver)
  }
  pub fn try_call_reported(&mut self,handler:u32,arguments:Vec<Value>,options:owned_async::Options)->Result<Invocation,Rejected>{
@@ -910,9 +906,13 @@ impl Actor{
   let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
    Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
   };
-  let (sender,receiver)=mpsc::channel();
-  let report=Arc::new(Mutex::new(CallReport::default()));
-  let call=VmActorCall::new(handler,arguments,sender);
+  let (sender,receiver)=crate::ReplySlot::pair();
+  #[cfg(feature="actor-profile")]
+  let init_report=CallReport{timing:crate::perf::request::enqueued(),..CallReport::default()};
+  #[cfg(not(feature="actor-profile"))]
+  let init_report=CallReport::default();
+  let report=Arc::new(Mutex::new(init_report));
+  let call=VmActorCall::new_slot(handler,arguments,sender);
   #[cfg(windows)]
   let call={let mut call=call;call.reply.note_caller_cpu();call};
   Ok((Invocation{receiver,report:InvocationReport::Shared(Arc::clone(&report))},Queued{
@@ -921,8 +921,11 @@ impl Actor{
  }
  pub(crate) fn queue_reported(&mut self,queued:Queued){
   #[cfg(feature="actor-profile")]
-  if let Some(timing)=crate::perf::request::enqueued(){
-   if let Some(report)=&queued.report{crate::lock(report).timing=Some(timing);}
+  if let Some(report)=&queued.report{
+   let mut guard=crate::lock(report);
+   if guard.timing.is_none(){
+    guard.timing=crate::perf::request::enqueued();
+   }
   }
   self.push_queued(queued);
  }
@@ -950,9 +953,9 @@ impl Actor{
   let reservation=match self.mailbox_quota.as_ref().map(|q|q.reserve(bytes)).transpose(){
    Ok(reservation)=>reservation,Err(fault)=>return Err(Rejected{fault,arguments}),
   };
-  let (sender,receiver)=mpsc::channel();
+  let (sender,receiver)=crate::ReplySlot::pair();
   let report=Arc::new(Mutex::new(CallReport::default()));
-  self.push_queued(Queued{call:VmActorCall::local(handler,arguments,sender),direct_args:None,bytes,options,report:Some(Arc::clone(&report)),reservation});
+  self.push_queued(Queued{call:VmActorCall::local_slot(handler,arguments,sender),direct_args:None,bytes,options,report:Some(Arc::clone(&report)),reservation});
   Ok(LocalInvocation{receiver,report})
  }
  /// Zero-copy local Actor-to-Actor call with direct completion callback (no
@@ -1110,10 +1113,10 @@ impl Actor{
     Ok(Some((Invocation::failed(fault,report),true,false)))
    }
    SyncLocalOutcome::Yielded{handler_id,frame,revision,reservation}=>{
-    let (sender,receiver)=mpsc::channel();
+    let (sender,receiver)=crate::ReplySlot::pair();
     let report=Arc::new(Mutex::new(CallReport::default()));
     self.current=Some(Box::new(Active{
-     call:VmActorCall::new(handler_id,Vec::new(),sender),
+     call:VmActorCall::new_slot(handler_id,Vec::new(),sender),
      frame,revision,original:None,failure:None,report:Some(Arc::clone(&report)),turn:None,log_offset:0,_reservation:reservation,
      #[cfg(feature="actor-profile")] timing,
     }));
@@ -1782,7 +1785,7 @@ impl Actor{
   if self.current.is_none(){
    let Some(mut queued)=self.pop_queued() else{return Poll::Idle;};
    #[cfg(feature="actor-profile")]
-   let timing={
+   let mut timing={
     let mut timing=queued.report.as_ref().and_then(|report|crate::lock(report).timing.take());
     if let Some(timing)=&mut timing{
      timing.dequeued=Some(std::time::Instant::now());
@@ -1826,7 +1829,18 @@ impl Actor{
      if let Some((reply_opt,stats))=outcome{
       self.last_stats=stats;
       if let Some(report)=&queued.report{
-       *crate::lock(report)=CallReport{stats,..CallReport::default()};
+       #[cfg(feature="actor-profile")]
+       if let Some(t)=&mut timing{
+        let now=std::time::Instant::now();
+        t.handler_done=Some(now);
+        t.reply_ready=Some(now);
+       }
+       *crate::lock(report)=CallReport{
+        stats,
+        #[cfg(feature="actor-profile")]
+        timing,
+        ..CallReport::default()
+       };
       }else{
        self.record_unreported_stats();
       }
@@ -2326,7 +2340,7 @@ mod prepared_tests{
  #[test]
  fn rejected_frame_restores_arguments_and_leaves_state_uncommitted(){
   let mut actor=Actor::new(plan(0,1),Arc::new(CodeImage::new(1,[1;32],1,())),8,owned_async::Options::default()).unwrap();
-  let (sender,_receiver)=mpsc::channel();
+  let (sender,_receiver)=std::sync::mpsc::channel();
   let request=VmActorCall::new(1,vec![Value::U64(3)],sender);
   let options=owned_async::Options{max_memory_bytes:0,..Default::default()};
   match actor.start(request,options,Some(Arc::new(Mutex::new(CallReport::default())))){
@@ -2558,4 +2572,32 @@ mod cancel_index_tests {
         assert!(idx.by_budget.is_empty());
     }
 
+}
+
+#[cfg(all(test, feature = "actor-profile"))]
+#[test]
+fn scalar_leaf_prepare_reported_populates_request_timing() {
+    let _guard = crate::perf::request::enable();
+    let ast = celc_parser::parse(
+        "actor Counter { state { n: u64 = 0; } on Inc(v: u64) -> u64 { state.n += v; return state.n; } }",
+    )
+    .unwrap();
+    let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
+    let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
+    let mut actor = Actor::new(plan, image, 8, owned_async::Options::default()).unwrap();
+    let inv = actor
+        .try_call_reported(1, vec![Value::U64(5)], owned_async::Options::default())
+        .unwrap();
+    assert!(matches!(
+        actor.poll(64),
+        Poll::Finished {
+            committed: true,
+            ..
+        }
+    ));
+    let snap = inv.report();
+    assert!(
+        snap.timing.is_some(),
+        "scalar leaf fast path must preserve request timing under actor-profile"
+    );
 }

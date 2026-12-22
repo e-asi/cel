@@ -101,6 +101,7 @@ impl ReceiverState {
 struct DirectActiveHook {
     handle: u64,
     actor_id: u64,
+    self_weak: std::sync::OnceLock<Weak<DirectActiveHook>>,
     direct: Weak<sockets::DirectTcp>,
     actor: Weak<ScheduledActor>,
     handler: AtomicU32,
@@ -109,6 +110,9 @@ struct DirectActiveHook {
     credit: AtomicU64,
     emit_passive_notice: AtomicBool,
     draining: AtomicBool,
+    /// Lazily populated only when `actor.try_send_direct` hits mailbox backpressure,
+    /// ensuring zero bytes consumed from the kernel fd are ever dropped (0 B in steady state).
+    pending_chunk: std::sync::Mutex<Option<celc_mir::sum_layout::SharedBytes>>,
 }
 
 impl DirectActiveHook {
@@ -122,9 +126,10 @@ impl DirectActiveHook {
         credit: u64,
         emit_passive_notice: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let arc = Arc::new(Self {
             handle,
             actor_id,
+            self_weak: std::sync::OnceLock::new(),
             direct: Arc::downgrade(direct),
             actor: Arc::downgrade(actor),
             handler: AtomicU32::new(handler),
@@ -132,7 +137,10 @@ impl DirectActiveHook {
             credit: AtomicU64::new(credit),
             emit_passive_notice: AtomicBool::new(emit_passive_notice),
             draining: AtomicBool::new(false),
-        })
+            pending_chunk: std::sync::Mutex::new(None),
+        });
+        let _ = arc.self_weak.set(Arc::downgrade(&arc));
+        arc
     }
 
     fn reconfigure(&self, handler: u32, limit: usize, credit: u64, emit_passive_notice: bool) {
@@ -145,21 +153,65 @@ impl DirectActiveHook {
 
     fn is_active(&self) -> bool {
         self.credit.load(Ordering::Acquire) != 0
+            || self
+                .pending_chunk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     fn stop(&self) {
         self.credit.store(0, Ordering::Release);
+        let stashed = self
+            .pending_chunk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(direct) = self.direct.upgrade() {
             direct.cancel_direct_reader();
             direct.clear_hook();
+            if let Some(bytes) = stashed {
+                direct.stash_unread(bytes.as_ref());
+            }
+        }
+    }
+
+    fn consume_credit_after_delivery(&self, cur_credit: u64, actor: &ScheduledActor, handler: u32) -> bool {
+        if cur_credit == u64::MAX {
+            return true;
+        }
+        let prev = self.credit.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |c| if c == 0 || c == u64::MAX { None } else { Some(c - 1) },
+        );
+        match prev {
+            Ok(p) if p <= 1 => {
+                if self.emit_passive_notice.load(Ordering::Acquire) {
+                    let notice = crate::owned_async::DirectArgs::Many(vec![
+                        Value::U64(self.handle),
+                        Value::U64(1),
+                        Value::Bytes(Default::default()),
+                    ]);
+                    let _ = actor.try_send_direct(handler, notice, None);
+                }
+                false
+            }
+            Err(_) => false,
+            Ok(_) => true,
         }
     }
 
     fn drive(self: &Arc<Self>) {
+        self.drive_bounded(usize::MAX);
+    }
+
+    fn drive_bounded(self: &Arc<Self>, max_chunks: usize) {
         if self.draining.swap(true, Ordering::AcqRel) {
             return;
         }
-        loop {
+        let mut chunks = 0usize;
+        while chunks < max_chunks {
             let cur_credit = self.credit.load(Ordering::Acquire);
             if cur_credit == 0 {
                 break;
@@ -177,21 +229,48 @@ impl DirectActiveHook {
                 break;
             };
             let handler = self.handler.load(Ordering::Acquire);
+
+            // 1. Flush any backpressured chunk stashed from a previous full-mailbox attempt.
+            let stashed = self
+                .pending_chunk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(bytes) = stashed {
+                let args = crate::owned_async::DirectArgs::Many(vec![
+                    Value::U64(self.handle),
+                    Value::U64(0),
+                    Value::Bytes(bytes.clone()),
+                ]);
+                if actor.try_send_direct(handler, args, None).is_err() {
+                    *self
+                        .pending_chunk
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    break;
+                }
+                chunks += 1;
+                if !self.consume_credit_after_delivery(cur_credit, &actor, handler) {
+                    break;
+                }
+                continue;
+            }
+
+            // 2. Read directly into thread-local 64 KiB scratch buffer (zero per-socket buffer).
             let limit = self.limit.load(Ordering::Acquire).max(1);
             let ticket = sockets::DirectReadTicket {
                 invocation: self.handle,
                 ordinal: 1,
             };
             let hook_clone = Arc::clone(self);
-            match direct.try_read_or_arm_with(
+            match direct.try_read_or_arm_active(
                 self.actor_id,
                 limit,
                 ticket,
                 move || hook_clone as Arc<dyn sockets::DirectReadHook>,
-                || None,
                 celc_mir::sum_layout::SharedBytes::from_slice_pooled,
             ) {
-                sockets::DirectReadArmWith::Immediate(bytes) => {
+                sockets::DirectReadActiveOutcome::Immediate(bytes) => {
                     if bytes.is_empty() {
                         self.credit.store(0, Ordering::Release);
                         let args = crate::owned_async::DirectArgs::Many(vec![
@@ -205,37 +284,36 @@ impl DirectActiveHook {
                     let args = crate::owned_async::DirectArgs::Many(vec![
                         Value::U64(self.handle),
                         Value::U64(0),
-                        Value::Bytes(bytes),
+                        Value::Bytes(bytes.clone()),
                     ]);
                     if actor.try_send_direct(handler, args, None).is_err() {
-                        // Mailbox backpressure or actor closed: stop arming so TCP
-                        // receive window naturally applies backpressure.
+                        // Mailbox backpressure: stash the read chunk so zero bytes are lost,
+                        // and leave `READ_ARMED` disarmed so TCP window applies backpressure.
+                        *self
+                            .pending_chunk
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(bytes);
                         break;
                     }
-                    if cur_credit != u64::MAX {
-                        let prev = self.credit.try_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |c| if c == 0 || c == u64::MAX { None } else { Some(c - 1) },
-                        );
-                        match prev {
-                            Ok(p) if p <= 1 => {
-                                if self.emit_passive_notice.load(Ordering::Acquire) {
-                                    let notice = crate::owned_async::DirectArgs::Many(vec![
-                                        Value::U64(self.handle),
-                                        Value::U64(1),
-                                        Value::Bytes(Default::default()),
-                                    ]);
-                                    let _ = actor.try_send_direct(handler, notice, None);
-                                }
-                                break;
-                            }
-                            Err(_) => break,
-                            Ok(_) => {}
-                        }
+                    chunks += 1;
+                    if !self.consume_credit_after_delivery(cur_credit, &actor, handler) {
+                        break;
                     }
                 }
-                sockets::DirectReadArmWith::Armed | sockets::DirectReadArmWith::Fallback => break,
+                sockets::DirectReadActiveOutcome::IoError(err) => {
+                    self.credit.store(0, Ordering::Release);
+                    let err_bytes =
+                        celc_mir::sum_layout::SharedBytes::from_slice_pooled(err.as_bytes());
+                    let args = crate::owned_async::DirectArgs::Many(vec![
+                        Value::U64(self.handle),
+                        Value::U64(3),
+                        Value::Bytes(err_bytes),
+                    ]);
+                    let _ = actor.try_send_direct(handler, args, None);
+                    break;
+                }
+                sockets::DirectReadActiveOutcome::Armed
+                | sockets::DirectReadActiveOutcome::Fallback => break,
             }
         }
         self.draining.store(false, Ordering::Release);
@@ -247,95 +325,9 @@ impl sockets::DirectReadHook for DirectActiveHook {
         if !readable || self.credit.load(Ordering::Acquire) == 0 {
             return;
         }
-        // Re-upgrade self via DirectTcp's hook is unnecessary: drive directly using
-        // a temporary Arc-free path? We only need `self` to re-arm; fetch the Arc
-        // stored in the shard or drive once on the poller thread.
-        let Some(direct) = self.direct.upgrade() else {
-            self.credit.store(0, Ordering::Release);
-            return;
-        };
-        if direct.is_closed() || direct.is_materialized() {
-            self.credit.store(0, Ordering::Release);
-            return;
+        if let Some(arc) = self.self_weak.get().and_then(Weak::upgrade) {
+            arc.drive_bounded(16);
         }
-        let Some(actor) = self.actor.upgrade().filter(|a| !a.is_closed()) else {
-            self.credit.store(0, Ordering::Release);
-            return;
-        };
-        if self.draining.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        for _ in 0..16 {
-            let cur_credit = self.credit.load(Ordering::Acquire);
-            if cur_credit == 0 || direct.is_closed() || direct.is_materialized() || actor.is_closed() {
-                break;
-            }
-            let handler = self.handler.load(Ordering::Acquire);
-            let limit = self.limit.load(Ordering::Acquire).max(1);
-            let ticket = sockets::DirectReadTicket {
-                invocation: self.handle,
-                ordinal: 1,
-            };
-            // Hook is already installed on `direct` via `ensure_hook` for `self.actor_id`;
-            // closure is never invoked because `direct.hook_actor_id == self.actor_id`.
-            struct NoopHook;
-            impl sockets::DirectReadHook for NoopHook {
-                fn on_direct_read(&self, _: sockets::DirectReadTicket, _: bool, _: bool) {}
-            }
-            match direct.try_read_or_arm_with(
-                self.actor_id,
-                limit,
-                ticket,
-                || Arc::new(NoopHook) as Arc<dyn sockets::DirectReadHook>,
-                || None,
-                celc_mir::sum_layout::SharedBytes::from_slice_pooled,
-            ) {
-                sockets::DirectReadArmWith::Immediate(bytes) => {
-                    if bytes.is_empty() {
-                        self.credit.store(0, Ordering::Release);
-                        let args = crate::owned_async::DirectArgs::Many(vec![
-                            Value::U64(self.handle),
-                            Value::U64(2),
-                            Value::Bytes(Default::default()),
-                        ]);
-                        let _ = actor.try_send_direct(handler, args, None);
-                        break;
-                    }
-                    let args = crate::owned_async::DirectArgs::Many(vec![
-                        Value::U64(self.handle),
-                        Value::U64(0),
-                        Value::Bytes(bytes),
-                    ]);
-                    if actor.try_send_direct(handler, args, None).is_err() {
-                        break;
-                    }
-                    if cur_credit != u64::MAX {
-                        let prev = self.credit.try_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |c| if c == 0 || c == u64::MAX { None } else { Some(c - 1) },
-                        );
-                        match prev {
-                            Ok(p) if p <= 1 => {
-                                if self.emit_passive_notice.load(Ordering::Acquire) {
-                                    let notice = crate::owned_async::DirectArgs::Many(vec![
-                                        Value::U64(self.handle),
-                                        Value::U64(1),
-                                        Value::Bytes(Default::default()),
-                                    ]);
-                                    let _ = actor.try_send_direct(handler, notice, None);
-                                }
-                                break;
-                            }
-                            Err(_) => break,
-                            Ok(_) => {}
-                        }
-                    }
-                }
-                sockets::DirectReadArmWith::Armed | sockets::DirectReadArmWith::Fallback => break,
-            }
-        }
-        self.draining.store(false, Ordering::Release);
     }
 }
 

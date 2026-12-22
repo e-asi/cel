@@ -1118,7 +1118,8 @@ pub(super) fn try_run_sync(
                 Ok(h) => h,
                 Err(e) => return Some(Err(e)),
             };
-            let res = try_respond_sync(&incoming, head, Bytes::from_owner(body.clone()))?;
+            let payload = if body.is_empty() { Bytes::new() } else { Bytes::from_owner(body.clone()) };
+            let res = try_respond_sync(&incoming, head, payload)?;
             if let Err(e) = cx.close(*id) {
                 return Some(Err(e));
             }

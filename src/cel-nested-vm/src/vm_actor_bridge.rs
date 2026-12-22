@@ -18,15 +18,16 @@ type DirectCallback = Box<dyn FnOnce(Result<Option<Value>,Fault>) + Send>;
 
 enum ReplyChannel{
     Wire(mpsc::Sender<Result<WireValue,Fault>>),
-    Local(mpsc::Sender<Result<Option<Value>,Fault>>),
+    WireSlot(crate::completion_slot::OneShotSender<Result<WireValue,Fault>>),
+    LocalSlot(crate::completion_slot::OneShotSender<Result<Option<Value>,Fault>>),
     Callback(std::cell::Cell<Option<DirectCallback>>),
     Discard,
 }
 impl std::fmt::Debug for ReplyChannel{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
         match self{
-            Self::Wire(_)=>f.write_str("Wire"),
-            Self::Local(_)=>f.write_str("Local"),
+            Self::Wire(_)|Self::WireSlot(_)=>f.write_str("Wire"),
+            Self::LocalSlot(_)=>f.write_str("Local"),
             Self::Callback(_)=>f.write_str("Callback"),
             Self::Discard=>f.write_str("Discard"),
         }
@@ -50,8 +51,12 @@ impl VmActorReply{
         Self{sender:ReplyChannel::Discard,completed:std::cell::Cell::new(true),
             #[cfg(windows)] caller_cpu:None}
     }
-    pub(crate) fn local(sender:mpsc::Sender<Result<Option<Value>,Fault>>)->Self{
-        Self{sender:ReplyChannel::Local(sender),completed:std::cell::Cell::new(false),
+    pub(crate) fn wire_slot(sender:crate::completion_slot::OneShotSender<Result<WireValue,Fault>>)->Self{
+        Self{sender:ReplyChannel::WireSlot(sender),completed:std::cell::Cell::new(false),
+            #[cfg(windows)] caller_cpu:None}
+    }
+    pub(crate) fn local_slot(sender:crate::completion_slot::OneShotSender<Result<Option<Value>,Fault>>)->Self{
+        Self{sender:ReplyChannel::LocalSlot(sender),completed:std::cell::Cell::new(false),
             #[cfg(windows)] caller_cpu:None}
     }
     pub(crate) fn callback(f:impl FnOnce(Result<Option<Value>,Fault>)+Send+'static)->Self{
@@ -63,7 +68,7 @@ impl VmActorReply{
         self.caller_cpu=Some(cel_scheduler::current_cpu());
     }
     pub(crate) fn is_local(&self)->bool{
-        matches!(self.sender,ReplyChannel::Local(_)|ReplyChannel::Callback(_))
+        matches!(self.sender,ReplyChannel::LocalSlot(_)|ReplyChannel::Callback(_))
     }
     pub(crate) fn is_callback(&self)->bool{
         matches!(self.sender,ReplyChannel::Callback(_))
@@ -74,7 +79,7 @@ impl VmActorReply{
     pub(crate) fn send_local(&self,value:Result<Option<Value>,Fault>){
         if self.completed.replace(true){return;}
         match &self.sender{
-            ReplyChannel::Local(sender)=>{let _=sender.send(value);},
+            ReplyChannel::LocalSlot(sender)=>{let _=sender.send_ref(value);},
             ReplyChannel::Callback(cb)=>{if let Some(f)=cb.take(){f(value);}},
             _=>{},
         }
@@ -83,7 +88,8 @@ impl VmActorReply{
         if self.completed.replace(true){return;}
         match &self.sender{
             ReplyChannel::Wire(sender)=>{let _=sender.send(Err(fault));},
-            ReplyChannel::Local(sender)=>{let _=sender.send(Err(fault));},
+            ReplyChannel::WireSlot(sender)=>{let _=sender.send_ref(Err(fault));},
+            ReplyChannel::LocalSlot(sender)=>{let _=sender.send_ref(Err(fault));},
             ReplyChannel::Callback(cb)=>{if let Some(f)=cb.take(){f(Err(fault));}},
             ReplyChannel::Discard=>{},
         }
@@ -103,8 +109,17 @@ impl VmActorReply{
                 if notify&&sent.is_ok(){cel_scheduler::host_reply_sent_on_caller_cpu();}
                 sent
             },
-            ReplyChannel::Local(sender)=>{
-                if let Err(fault)=value{let _=sender.send(Err(fault));}
+            ReplyChannel::WireSlot(sender)=>{
+                #[cfg(windows)]
+                let notify=self.caller_cpu.is_some_and(|cpu|cpu==cel_scheduler::current_cpu());
+                #[cfg(not(windows))]
+                let notify=true;
+                let sent=sender.send_ref(value);
+                if notify&&sent.is_ok(){cel_scheduler::host_reply_sent_on_caller_cpu();}
+                sent
+            },
+            ReplyChannel::LocalSlot(sender)=>{
+                if let Err(fault)=value{let _=sender.send_ref(Err(fault));}
                 Ok(())
             },
             ReplyChannel::Callback(cb)=>{
@@ -118,9 +133,10 @@ impl VmActorReply{
 impl Drop for VmActorReply{
     fn drop(&mut self){
         if !self.completed.replace(true){
-            match &self.sender{
+            match &mut self.sender{
                 ReplyChannel::Wire(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
-                ReplyChannel::Local(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
+                ReplyChannel::WireSlot(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
+                ReplyChannel::LocalSlot(sender)=>{let _=sender.send(Err(Fault::Cancelled));},
                 ReplyChannel::Callback(cb)=>{if let Some(f)=cb.take(){f(Err(Fault::Cancelled));}},
                 ReplyChannel::Discard=>{},
             }
@@ -145,12 +161,18 @@ impl VmActorCall{
     )->Self{
         Self{handler_id,arguments,reply:reply.into()}
     }
-    /// Local Actor-to-Actor call delivering `Option<Value>` directly without wire round-trip.
-    pub(crate) fn local(
+    pub(crate) fn new_slot(
         handler_id:u32,arguments:Vec<Value>,
-        reply:mpsc::Sender<Result<Option<Value>,Fault>>,
+        reply:crate::completion_slot::OneShotSender<Result<WireValue,Fault>>,
     )->Self{
-        Self{handler_id,arguments,reply:VmActorReply::local(reply)}
+        Self{handler_id,arguments,reply:VmActorReply::wire_slot(reply)}
+    }
+    /// Local Actor-to-Actor call delivering `Option<Value>` directly without wire round-trip.
+    pub(crate) fn local_slot(
+        handler_id:u32,arguments:Vec<Value>,
+        reply:crate::completion_slot::OneShotSender<Result<Option<Value>,Fault>>,
+    )->Self{
+        Self{handler_id,arguments,reply:VmActorReply::local_slot(reply)}
     }
     /// Local Actor-to-Actor call delivering `Option<Value>` directly via a completion callback.
     pub(crate) fn local_callback(

@@ -1028,6 +1028,12 @@ pub enum DirectReadArmWith<R>{
  Armed,
  Fallback,
 }
+pub enum DirectReadActiveOutcome<R>{
+ Immediate(R),
+ Armed,
+ IoError(String),
+ Fallback,
+}
 pub enum DirectReadArm{
  /// Read completed immediately with `bytes` (empty on EOF).
  Immediate(Vec<u8>),
@@ -2247,6 +2253,143 @@ impl DirectTcp{
    }
   }
  }
+ /// Push unread bytes back to the front of `DirectTcp`'s internal buffer when
+ /// transitioning an active socket with a backpressured chunk back to passive mode.
+ pub fn stash_unread(&self,prefix:&[u8]){
+  if prefix.is_empty(){return;}
+  let mut state=lock_direct(&self.inner);
+  state.buffer.push_front_slice(prefix);
+  self.sync_flags(&state);
+ }
+ /// Active-mode non-blocking read or readiness arming on `DirectPoller`.
+ /// Distinguishes hard kernel I/O errors (`IoError`) from busy/closed `Fallback`
+ /// so `TcpEvent(socket, 3, err_bytes)` is never silently dropped.
+ pub fn try_read_or_arm_active<R,F,C>(&self,actor_id:u64,limit:usize,ticket:DirectReadTicket,make_hook:F,consume:C)->DirectReadActiveOutcome<R>
+ where F:FnOnce()->Arc<dyn DirectReadHook>,C:FnOnce(&[u8])->R
+ {
+  if limit==0||limit>MAX_BYTES||actor_id==0{return DirectReadActiveOutcome::Fallback;}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return DirectReadActiveOutcome::Fallback;}
+  let mut make_hook=Some(make_hook);
+  let mut consume=Some(consume);
+  #[cfg(target_os="linux")]
+  {
+   let f=self.flags.load(Ordering::Acquire);
+   if (f&(FLAG_REACTOR_READ_BUSY|FLAG_BUFFER_NON_EMPTY|FLAG_IS_TLS))==0{
+    if let Some(fd)=self.acquire_io_ref(){
+     let f2=self.flags.load(Ordering::Acquire);
+     if self.owner_actor_id.load(Ordering::Acquire)==actor_id
+      &&self.direct_enabled.load(Ordering::Acquire)
+      &&!self.closed.load(Ordering::Acquire)
+      &&(f2&(FLAG_REACTOR_READ_BUSY|FLAG_BUFFER_NON_EMPTY|FLAG_IS_TLS))==0
+      &&self.armed_state.load(Ordering::Acquire)!=READ_ARMED
+     {
+      let read_cap=limit.min(65536);
+      let handle=self.handle.load(Ordering::Acquire);
+      loop{
+       if self.armed_state.load(Ordering::Relaxed)==READ_READY{
+        let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+       }
+       let res:Result<R,io::Error>=DIRECT_READ_SCRATCH.with(|cell|{
+        let mut scratch=cell.borrow_mut();
+        let n=unsafe{libc::recv(fd,scratch.as_mut_ptr() as *mut libc::c_void,read_cap,libc::MSG_DONTWAIT)};
+        if n>=0{
+         Ok(consume.take().unwrap()(&scratch[..n as usize]))
+        }else{
+         Err(io::Error::last_os_error())
+        }
+       });
+       match res{
+        Ok(out)=>{
+         self.release_io_ref();
+         return DirectReadActiveOutcome::Immediate(out);
+        }
+        Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+        Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+         if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+         self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
+         self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
+         self.armed_deadline_ns.store(0,Ordering::Relaxed);
+         if let Some(poller)=&self.poller{poller.inc_armed(handle);}
+         match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::AcqRel,Ordering::Acquire){
+          Ok(_)=>{
+           self.release_io_ref();
+           return DirectReadActiveOutcome::Armed;
+          }
+          Err(READ_READY)=>{
+           if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+           continue;
+          }
+          Err(_)=>{
+           if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+           self.release_io_ref();
+           return DirectReadActiveOutcome::Fallback;
+          }
+         }
+        }
+        Err(e)=>{
+         self.release_io_ref();
+         return DirectReadActiveOutcome::IoError(e.to_string());
+        }
+       }
+      }
+     }
+     self.release_io_ref();
+    }
+   }
+  }
+  let Ok(mut state)=self.inner.try_lock() else{return DirectReadActiveOutcome::Fallback;};
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire)
+   ||state.reactor_read_busy
+   ||self.armed_state.load(Ordering::Acquire)==READ_ARMED{return DirectReadActiveOutcome::Fallback;}
+  if state.stream.is_none(){return DirectReadActiveOutcome::Fallback;}
+  if !state.buffer.is_empty(){
+   let count=limit.min(state.buffer.len()).min(TURN_BYTES);
+   let out=consume.take().unwrap()(&state.buffer.as_slice()[..count]);
+   state.buffer.consume(count);
+   self.sync_flags(&state);
+   return DirectReadActiveOutcome::Immediate(out);
+  }
+  let read_cap=limit.min(65536);
+  let handle=self.handle.load(Ordering::Acquire);
+  loop{
+   let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+   let res:io::Result<R>=DIRECT_READ_SCRATCH.with(|cell|{
+    let mut scratch=cell.borrow_mut();
+    let stream=state.stream.as_mut().unwrap();
+    let filled=stream.read_nonblocking(&mut scratch[..read_cap])?;
+    Ok(consume.take().unwrap()(&scratch[..filled]))
+   });
+   match res{
+    Ok(out)=>return DirectReadActiveOutcome::Immediate(out),
+    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+     state.buffer.shrink_if_empty();
+     self.sync_flags(&state);
+     if let Some(mk)=make_hook.take(){self.ensure_hook(actor_id,mk);}
+     self.armed_invocation.store(ticket.invocation,Ordering::Relaxed);
+     self.armed_ordinal.store(ticket.ordinal,Ordering::Relaxed);
+     self.armed_deadline_ns.store(0,Ordering::Relaxed);
+     if let Some(poller)=&self.poller{poller.inc_armed(handle);}
+     match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::AcqRel,Ordering::Acquire){
+      Ok(_)=>return DirectReadActiveOutcome::Armed,
+      Err(READ_READY)=>{
+       if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+       continue;
+      }
+      Err(_)=>{
+       if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+       return DirectReadActiveOutcome::Fallback;
+      }
+     }
+    }
+    Err(e)=>return DirectReadActiveOutcome::IoError(e.to_string()),
+   }
+  }
+ }
  /// Try a non-blocking raw read; if `WouldBlock`, atomically arm a reusable
  /// direct-read hook with zero per-call heap allocations.
  pub fn try_read_or_arm<F>(&self,actor_id:u64,limit:usize,deadline:Option<Instant>,ticket:DirectReadTicket,make_hook:F)->DirectReadArm
@@ -3272,10 +3415,11 @@ pub struct HandleAllocator{
  next_pages:Box<[OnceLock<Box<[AtomicU32]>>]>,
 }
 static NEXT_HANDLE_EPOCH:AtomicU64=AtomicU64::new(0);
+const HANDLE_GEN_MASK_38:u64=0x3F_FFFF_FFFF;
 #[inline]
 fn next_handle_gen_seed()->u64{
- let epoch=NEXT_HANDLE_EPOCH.fetch_add(1,Ordering::Relaxed)&0xF_FFFF;
- ((epoch<<20)|1)&0xFF_FFFF_FFFF
+ let epoch=NEXT_HANDLE_EPOCH.fetch_add(1,Ordering::Relaxed)&0x3_FFFF;
+ ((epoch<<20)|1)&HANDLE_GEN_MASK_38
 }
 impl HandleAllocator{
  pub fn new(shard:u8)->Arc<Self>{
@@ -3328,7 +3472,7 @@ impl HandleAllocator{
  pub fn alloc(&self)->u64{
   let local_slot=self.pop_free_slot().unwrap_or_else(||self.alloc_fresh_slot());
   let gen=loop{
-   let g=self.handle_gen.fetch_add(1,Ordering::Relaxed)&0xFF_FFFF_FFFF;
+   let g=self.handle_gen.fetch_add(1,Ordering::Relaxed)&HANDLE_GEN_MASK_38;
    if g!=0{break g;}
   };
   (gen<<24)|((local_slot as u64)<<4)|u64::from(self.shard)
@@ -4061,7 +4205,7 @@ impl Reactor{
     }else{DIRECT_SLOT_OVERFLOW as u32}
    });
    let gen=self.handle_gen;
-   self.handle_gen=self.handle_gen.wrapping_add(1)&0xFF_FFFF_FFFF;
+   self.handle_gen=self.handle_gen.wrapping_add(1)&HANDLE_GEN_MASK_38;
    if self.handle_gen==0{self.handle_gen=1;}
    (gen<<24)|((local_slot as u64)<<4)|u64::from(shard)
   }else{

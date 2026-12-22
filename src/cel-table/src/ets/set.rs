@@ -67,18 +67,15 @@ impl SetShard {
     }
 
     #[inline(always)]
-    fn alloc_version_from(next_version: &AtomicU64) -> u64 {
+    fn alloc_version_mut(&mut self) -> u64 {
+        let slot = self.next_version.get_mut();
         loop {
-            let e = next_version.fetch_add(1, Ordering::Relaxed);
+            let e = *slot;
+            *slot = e.wrapping_add(1);
             if e != 0 {
                 return (e << 32) | 2;
             }
         }
-    }
-
-    #[inline(always)]
-    fn alloc_version(&self) -> u64 {
-        Self::alloc_version_from(&self.next_version)
     }
 
     fn sweep_tombstones(&mut self) {
@@ -369,7 +366,7 @@ impl EtsSet {
             shard.adjust_bytes(old_bytes, INLINE_FIXED_BYTES);
             return Some(true);
         }
-        let version = shard.alloc_version();
+        let version = shard.alloc_version_mut();
         shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
         shard.live += 1;
         shard.approx_bytes = shard.approx_bytes.saturating_add(INLINE_FIXED_BYTES);
@@ -397,7 +394,7 @@ impl EtsSet {
             shard.adjust_bytes(old_bytes, new_bytes);
             return true;
         }
-        let version = shard.alloc_version();
+        let version = shard.alloc_version_mut();
         let entry = RowEntry::new(h, version, row);
         shard.table.insert_unique(h, entry, |e| e.hash);
         shard.live += 1;
@@ -425,7 +422,7 @@ impl EtsSet {
             shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
             return true;
         }
-        let version = shard.alloc_version();
+        let version = shard.alloc_version_mut();
         shard.table.insert_unique(h, RowEntry::new(h, version, row), |e| e.hash);
         shard.live += 1;
         shard.approx_bytes = shard.approx_bytes.saturating_add(new_bytes);
@@ -695,7 +692,7 @@ impl EtsSet {
             results.push(row.apply_counter(schema, op)?);
         }
         let new_bytes = row.approx_bytes() as u64;
-        let version = shard.alloc_version();
+        let version = shard.alloc_version_mut();
         if let Some(tomb) =
             shard.table.find_mut(h, |e| e.hash == h && e.row.key_eq_row(schema, &row))
         {

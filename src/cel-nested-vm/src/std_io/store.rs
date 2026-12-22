@@ -26,7 +26,12 @@ enum PendingWriteReply {
 }
 struct PendingWrite {
     op: PendingWriteOp,
-    result: Arc<Mutex<Option<Result<PendingWriteReply, String>>>>,
+    result: Arc<crate::OneShotSlot<Result<PendingWriteReply, String>>>,
+}
+#[derive(Default)]
+struct WriteQueue {
+    items: Vec<PendingWrite>,
+    has_next_leader: bool,
 }
 struct Store {
     db: Database,
@@ -35,7 +40,7 @@ struct Store {
     next_log_seq: AtomicU64,
     cached_read: ArcSwapOption<CachedReadTxn>,
     commit_lock: Mutex<()>,
-    write_queue: Mutex<Vec<PendingWrite>>,
+    write_queue: Mutex<WriteQueue>,
 }
 impl Store {
     #[inline]
@@ -80,7 +85,7 @@ impl Store {
             Err(e) => {
                 let err = e.to_string();
                 for item in batch {
-                    *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err.clone()));
+                    let _ = item.result.complete(Err(err.clone()));
                 }
                 return Err(err);
             }
@@ -144,14 +149,14 @@ impl Store {
         })();
         if let Err(err) = exec_res {
             for item in batch {
-                *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err.clone()));
+                let _ = item.result.complete(Err(err.clone()));
             }
             return Err(err);
         }
         if let Err(e) = txn.commit() {
             let err = e.to_string();
             for item in batch {
-                *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err.clone()));
+                let _ = item.result.complete(Err(err.clone()));
             }
             return Err(err);
         }
@@ -160,7 +165,7 @@ impl Store {
         }
         self.bump_write_gen();
         for (item, rep) in batch.into_iter().zip(batch_replies) {
-            *item.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(rep));
+            let _ = item.result.complete(Ok(rep));
         }
         Ok(direct_reply)
     }
@@ -173,41 +178,49 @@ impl Store {
         if let Ok(_guard) = self.commit_lock.try_lock() {
             let queued = {
                 let mut q = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.is_empty() {
+                if q.items.is_empty() {
                     Vec::new()
                 } else {
-                    std::mem::take(&mut *q)
+                    std::mem::take(&mut q.items)
                 }
             };
             return self
                 .commit_batch_locked(Some(direct), queued)
                 .map(|r| r.expect("direct write reply"));
         }
-        // Contended path: enqueue into write_queue, then acquire commit_lock as
-        // either a follower (already committed by the previous leader) or the next leader.
-        let slot = Arc::new(Mutex::new(None));
-        {
+        // Contended path: enqueue into write_queue. Elect at most ONE next leader
+        // to wait on `commit_lock`; all other followers park directly on their own
+        // `OneShotSlot` and wake in parallel without a `commit_lock` convoy.
+        let slot = Arc::new(crate::OneShotSlot::new());
+        let is_next_leader = {
             let mut q = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.push(PendingWrite {
+            q.items.push(PendingWrite {
                 op: make_pending(),
                 result: Arc::clone(&slot),
             });
+            if !q.has_next_leader {
+                q.has_next_leader = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !is_next_leader {
+            return slot
+                .recv()
+                .unwrap_or_else(|_| Err("group commit leader disconnected".to_string()));
         }
         let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(done) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return done;
-        }
         let batch = {
             let mut q = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *q)
+            q.has_next_leader = false;
+            std::mem::take(&mut q.items)
         };
-        let _ = self.commit_batch_locked(None, batch);
-        let res = slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_else(|| Err("group commit batch missing result".to_string()));
-        res
+        if !batch.is_empty() {
+            let _ = self.commit_batch_locked(None, batch);
+        }
+        slot.recv()
+            .unwrap_or_else(|_| Err("group commit batch missing result".to_string()))
     }
 }
 
@@ -290,7 +303,7 @@ impl Stores {
                 next_log_seq: AtomicU64::new(initial_log_seq),
                 cached_read: ArcSwapOption::empty(),
                 commit_lock: Mutex::new(()),
-                write_queue: Mutex::new(Vec::new()),
+                write_queue: Mutex::new(WriteQueue::default()),
             }),
         );
         Ok(Value::U64(id))
@@ -534,5 +547,77 @@ impl Stores {
             }
             _ => Err("operation does not match store type".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod group_commit_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn concurrent_group_commit_preserves_durability_and_distinct_sequences() {
+        let tmp = std::env::temp_dir().join(format!("cel_store_gc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = Config {
+            root: tmp.clone(),
+            ..Config::default()
+        };
+        let driver = Driver::start(cfg, crate::process::Context::default(), 2).unwrap();
+        let shared = Arc::clone(&driver.handle.shared);
+
+        let Value::U64(set_id) = shared.stores.open(&shared, "kv.db", false, 1).unwrap() else {
+            panic!("expected store handle");
+        };
+        let Value::U64(log_id) = shared.stores.open(&shared, "log.db", true, 1).unwrap() else {
+            panic!("expected log handle");
+        };
+
+        let threads = 8usize;
+        let ops_per_thread = 12usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let s = Arc::clone(&shared);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut seqs = Vec::with_capacity(ops_per_thread);
+                for i in 0..ops_per_thread {
+                    let k = format!("k_{t}_{i}");
+                    let v = format!("v_{t}_{i}");
+                    assert!(s
+                        .stores
+                        .try_put_inline_raw(set_id, k.as_bytes(), v.as_bytes())
+                        .unwrap());
+                    let seq = s.stores.try_append_inline_raw(log_id, v.as_bytes()).unwrap();
+                    seqs.push(seq);
+                }
+                seqs
+            }));
+        }
+
+        let mut all_seqs = HashSet::new();
+        for h in handles {
+            for seq in h.join().unwrap() {
+                assert!(all_seqs.insert(seq), "duplicate sequence {seq}");
+            }
+        }
+        assert_eq!(all_seqs.len(), threads * ops_per_thread);
+
+        for t in 0..threads {
+            for i in 0..ops_per_thread {
+                let k = format!("k_{t}_{i}");
+                let v = format!("v_{t}_{i}");
+                let got = shared
+                    .stores
+                    .try_get_inline_raw(&shared, set_id, k.as_bytes())
+                    .unwrap()
+                    .expect("durable key missing");
+                assert_eq!(got.as_ref(), v.as_bytes());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

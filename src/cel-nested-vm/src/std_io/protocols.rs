@@ -15,9 +15,202 @@ type FastU64Set = HashSet<u64, std::hash::BuildHasherDefault<FastU64Hasher>>;
 type FastU64Map<V> = HashMap<u64, V, std::hash::BuildHasherDefault<FastU64Hasher>>;
 type ChildSet = Arc<std::sync::Mutex<FastU64Set>>;
 
+const PROTO_CHUNK_SHIFT: usize = 8;
+const PROTO_CHUNK_SIZE: usize = 1 << PROTO_CHUNK_SHIFT; // 256 slots per lazy chunk
+const PROTO_CHUNK_MASK: usize = PROTO_CHUNK_SIZE - 1;
+const PROTO_GEN_MASK: u32 = 0xFF_FFFF; // 24-bit non-zero generation in bits [61:38]
+const PROTO_SLOT_MASK: u64 = 0x3FFF_FFFF; // 30-bit local slot index in bits [37:8]
+
+struct ProtocolSlabSlot {
+    id: u64,
+    gen: u32,
+    reserved: bool,
+    next_free: u32,
+    entry: Option<Entry>,
+}
+
+#[derive(Default)]
+struct ProtocolSlab {
+    chunks: Vec<Box<[ProtocolSlabSlot; PROTO_CHUNK_SIZE]>>,
+    free_head: Option<u32>,
+    len: usize,
+}
+
+impl ProtocolSlab {
+    #[inline]
+    fn decode(id: u64) -> Option<(usize, u32)> {
+        if (id & (1u64 << 63)) == 0 || (id & TRANSIENT_BIT) != 0 {
+            return None;
+        }
+        let slot = ((id >> 8) & PROTO_SLOT_MASK) as usize;
+        let gen = ((id >> 38) as u32) & PROTO_GEN_MASK;
+        if gen == 0 {
+            return None;
+        }
+        Some((slot, gen))
+    }
+
+    fn alloc_chunk(&mut self) {
+        let base = (self.chunks.len() * PROTO_CHUNK_SIZE) as u32;
+        let prev_head = self.free_head;
+        let chunk_vec: Vec<ProtocolSlabSlot> = (0..PROTO_CHUNK_SIZE)
+            .map(|i| {
+                let idx = base + (i as u32);
+                let next_free = if i + 1 < PROTO_CHUNK_SIZE {
+                    idx + 1
+                } else {
+                    prev_head.unwrap_or(u32::MAX)
+                };
+                ProtocolSlabSlot {
+                    id: 0,
+                    gen: 0,
+                    reserved: false,
+                    next_free,
+                    entry: None,
+                }
+            })
+            .collect();
+        let boxed: Box<[ProtocolSlabSlot; PROTO_CHUNK_SIZE]> = chunk_vec
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("protocol slab chunk size");
+        self.chunks.push(boxed);
+        self.free_head = Some(base);
+    }
+
+    fn reserve_id(&mut self, shard_idx: usize) -> u64 {
+        if self.free_head.is_none() {
+            self.alloc_chunk();
+        }
+        let local_slot = self.free_head.take().expect("free slot");
+        let slot_usize = local_slot as usize;
+        let slot = &mut self.chunks[slot_usize >> PROTO_CHUNK_SHIFT][slot_usize & PROTO_CHUNK_MASK];
+        self.free_head = (slot.next_free != u32::MAX).then_some(slot.next_free);
+        let mut next_gen = slot.gen.wrapping_add(1) & PROTO_GEN_MASK;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        slot.gen = next_gen;
+        slot.reserved = true;
+        slot.entry = None;
+        let id = (1u64 << 63)
+            | ((next_gen as u64) << 38)
+            | ((local_slot as u64) << 8)
+            | ((shard_idx as u64) & 0xFF);
+        slot.id = id;
+        id
+    }
+
+    fn cancel_reserved(&mut self, id: u64) {
+        let Some((local_slot, gen)) = Self::decode(id) else {
+            return;
+        };
+        let Some(chunk) = self.chunks.get_mut(local_slot >> PROTO_CHUNK_SHIFT) else {
+            return;
+        };
+        let slot = &mut chunk[local_slot & PROTO_CHUNK_MASK];
+        if slot.gen == gen && slot.reserved && slot.entry.is_none() {
+            slot.reserved = false;
+            slot.id = 0;
+            slot.next_free = self.free_head.unwrap_or(u32::MAX);
+            self.free_head = Some(local_slot as u32);
+        }
+    }
+
+    fn insert(&mut self, id: u64, entry: Entry) {
+        let (local_slot, gen) = Self::decode(id).expect("valid reserved protocol slab id");
+        let slot = &mut self.chunks[local_slot >> PROTO_CHUNK_SHIFT][local_slot & PROTO_CHUNK_MASK];
+        debug_assert!(slot.gen == gen && slot.reserved && slot.entry.is_none());
+        slot.reserved = false;
+        slot.id = id;
+        if slot.entry.replace(entry).is_none() {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: &u64) -> Option<&Entry> {
+        let (local_slot, gen) = Self::decode(*id)?;
+        let chunk = self.chunks.get(local_slot >> PROTO_CHUNK_SHIFT)?;
+        let slot = &chunk[local_slot & PROTO_CHUNK_MASK];
+        if slot.gen == gen && slot.id == *id {
+            slot.entry.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: &u64) -> Option<&mut Entry> {
+        let (local_slot, gen) = Self::decode(*id)?;
+        let chunk = self.chunks.get_mut(local_slot >> PROTO_CHUNK_SHIFT)?;
+        let slot = &mut chunk[local_slot & PROTO_CHUNK_MASK];
+        if slot.gen == gen && slot.id == *id {
+            slot.entry.as_mut()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, id: &u64) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<Entry> {
+        let (local_slot, gen) = Self::decode(*id)?;
+        let chunk = self.chunks.get_mut(local_slot >> PROTO_CHUNK_SHIFT)?;
+        let slot = &mut chunk[local_slot & PROTO_CHUNK_MASK];
+        if slot.gen != gen || slot.id != *id {
+            return None;
+        }
+        let removed = slot.entry.take()?;
+        self.len -= 1;
+        slot.id = 0;
+        slot.reserved = false;
+        slot.next_free = self.free_head.unwrap_or(u32::MAX);
+        self.free_head = Some(local_slot as u32);
+        Some(removed)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Entry)> {
+        self.chunks.iter().flat_map(|chunk| {
+            chunk
+                .iter()
+                .filter_map(|slot| slot.entry.as_ref().map(|e| (&slot.id, e)))
+        })
+    }
+
+    fn drain(&mut self) -> Vec<(u64, Entry)> {
+        let mut out = Vec::with_capacity(self.len);
+        for (c_idx, chunk) in self.chunks.iter_mut().enumerate() {
+            let base = (c_idx * PROTO_CHUNK_SIZE) as u32;
+            for (s_idx, slot) in chunk.iter_mut().enumerate() {
+                if let Some(entry) = slot.entry.take() {
+                    let id = slot.id;
+                    slot.id = 0;
+                    slot.reserved = false;
+                    let local_slot = base + (s_idx as u32);
+                    slot.next_free = self.free_head.unwrap_or(u32::MAX);
+                    self.free_head = Some(local_slot);
+                    out.push((id, entry));
+                }
+            }
+        }
+        self.len = 0;
+        out
+    }
+}
+
 #[repr(align(64))]
 struct ProtocolShard {
-    entries: std::sync::RwLock<FastU64Map<Entry>>,
+    entries: std::sync::RwLock<ProtocolSlab>,
 }
 
 const TRANSIENT_BIT: u64 = 1u64 << 62;
@@ -68,7 +261,7 @@ impl ProtocolTable {
         let count = socket_shards_for_workers(workers);
         let shards = (0..count)
             .map(|_| ProtocolShard {
-                entries: std::sync::RwLock::new(HashMap::default()),
+                entries: std::sync::RwLock::new(ProtocolSlab::default()),
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -121,8 +314,7 @@ impl ProtocolTable {
 
     #[inline]
     fn shard(&self, id: u64) -> &ProtocolShard {
-        let h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        &self.shards[((h ^ (h >> 32)) as usize) & self.shard_mask]
+        &self.shards[(id as usize) & self.shard_mask]
     }
 
     #[inline]
@@ -133,8 +325,12 @@ impl ProtocolTable {
 
     #[inline]
     fn alloc_id(&self) -> u64 {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed) & TRANSIENT_SEQ_MASK;
-        seq | (1u64 << 63)
+        let shard_idx = (self.next_id.fetch_add(1, Ordering::Relaxed) as usize) & self.shard_mask;
+        self.shards[shard_idx]
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve_id(shard_idx)
     }
 
     #[cfg(test)]
@@ -443,7 +639,7 @@ impl ProtocolTable {
             let entries: Vec<Entry> = {
                 let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
                 let removed = map.len();
-                let drained = map.drain().map(|(_, e)| e).collect();
+                let drained = map.drain().into_iter().map(|(_, e)| e).collect();
                 if removed != 0 {
                     self.count.fetch_sub(removed, Ordering::Relaxed);
                 }
@@ -505,12 +701,13 @@ struct Entry {
 pub(super) struct Context {
     table: Resources,
     module: &'static str,
-    owner: Option<Arc<SocketOwner>>,
+    owner: Option<SocketOwner>,
     parent: Option<u64>,
     slots: sockets::SocketSlots,
     direct_poller: Option<Arc<sockets::DirectPoller>>,
     tick: Option<tokio::sync::watch::Sender<u64>>,
     bytes: usize,
+    created_first: Option<u64>,
     created: Vec<u64>,
     owner_only: bool,
     proto_shard: usize,
@@ -588,7 +785,7 @@ impl Context {
                     self.table.count.fetch_add(1, Ordering::Relaxed);
                     self.table.transient_active.fetch_add(1, Ordering::AcqRel);
                     drop(guard);
-                    self.created.push(id);
+                    self.record_created(id);
                     return Ok(Value::U64(id));
                 }
             }
@@ -623,13 +820,24 @@ impl Context {
         };
 
         let id = self.table.alloc_id();
-        let value = build(id)?;
+        let value = match build(id) {
+            Ok(v) => v,
+            Err(err) => {
+                self.table
+                    .shard(id)
+                    .entries
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel_reserved(id);
+                return Err(err);
+            }
+        };
         let actor_id = self.owner.as_ref().map_or(0, |o| o.actor_id);
         let is_scoped = self.owner.as_ref().is_some_and(|o| o.scope.is_some());
         let entry = Entry {
             _slot: slot,
             module: self.module,
-            owner: self.owner.clone(),
+            owner: self.owner.clone().map(Arc::new),
             payload: Arc::new(value),
             parent: self.parent,
             children: OnceLock::new(),
@@ -668,7 +876,7 @@ impl Context {
                 return Err("parent session closed".into());
             }
         }
-        self.created.push(id);
+        self.record_created(id);
         Ok(Value::U64(id))
     }
 
@@ -755,19 +963,33 @@ impl Context {
             direct_poller: sockets::DirectPoller::new().ok().map(Arc::new),
             tick: None,
             bytes: limit,
+            created_first: None,
             created: vec![],
             owner_only: false,
             proto_shard: 0,
         }
     }
 
+    #[inline]
+    fn record_created(&mut self, id: u64) {
+        if self.created_first.is_none() {
+            self.created_first = Some(id);
+        } else {
+            self.created.push(id);
+        }
+    }
+
     pub(super) fn publish(&mut self) {
+        self.created_first = None;
         self.created.clear();
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
+        if let Some(id) = self.created_first.take() {
+            self.table.remove_entry(id);
+        }
         for id in self.created.drain(..) {
             self.table.remove_entry(id);
         }
@@ -1520,12 +1742,13 @@ impl ProtocolHub {
         Context {
             table: self.table.clone(),
             module: "",
-            owner: Some(owner),
+            owner: Some((*owner).clone()),
             parent: None,
             slots: self.slots.clone(),
             direct_poller: Some(Arc::clone(&self.direct_poller)),
             tick: Some(self.tick.clone()),
             bytes: 0,
+            created_first: None,
             created: adopted,
             owner_only: false,
             proto_shard: 0,
@@ -1666,10 +1889,11 @@ impl ProtocolHub {
         } else {
             0
         };
+        let need_poller_tick = !matches!(module, "http2" | "http3");
         let mut cx = Context {
             table: self.table.clone(),
             module,
-            owner: Some(Arc::new(owner)),
+            owner: Some(owner),
             parent: if op == "accept_request" {
                 match args.first() {
                     Some(Value::U64(h)) => Some(*h),
@@ -1679,10 +1903,11 @@ impl ProtocolHub {
                 None
             },
             slots: self.slots.clone(),
-            direct_poller: Some(Arc::clone(&self.direct_poller)),
-            tick: Some(self.tick.clone()),
+            direct_poller: if need_poller_tick { Some(Arc::clone(&self.direct_poller)) } else { None },
+            tick: if need_poller_tick { Some(self.tick.clone()) } else { None },
             bytes: max_bytes,
-            created: vec![],
+            created_first: None,
+            created: Vec::new(),
             owner_only,
             proto_shard: shard_key,
         };
@@ -1879,10 +2104,10 @@ impl ProtocolHub {
             (module, op_str),
             ("ws", "recv" | "send") | (_, "read_request" | "respond")
         );
-        let owner = Arc::new(SocketOwner::for_effect(
+        let owner = SocketOwner::for_effect(
             &job.effect,
             job.effect.socket_owner(),
-        ));
+        );
         let shard_key = self.resolve_shard_key(&args, matches!(op_str, "listen" | "connect"));
         let mut cx = Context {
             table: self.table.clone(),
@@ -1900,7 +2125,8 @@ impl ProtocolHub {
             direct_poller: Some(Arc::clone(&self.direct_poller)),
             tick: Some(self.tick.clone()),
             bytes: shared.config.max_bytes,
-            created: vec![],
+            created_first: None,
+            created: Vec::new(),
             owner_only,
             proto_shard: shard_key,
         };
@@ -2349,6 +2575,7 @@ mod tests {
             direct_poller: None,
             tick: None,
             bytes: 4096,
+            created_first: None,
             created: vec![],
             owner_only: false,
             proto_shard: 0,
@@ -2375,6 +2602,7 @@ mod tests {
             direct_poller: None,
             tick: None,
             bytes: 4096,
+            created_first: None,
             created: vec![],
             owner_only: false,
             proto_shard: 0,
@@ -2449,6 +2677,7 @@ mod tests {
             direct_poller: None,
             tick: None,
             bytes: 4096,
+            created_first: None,
             created: vec![],
             owner_only: false,
             proto_shard: 0,
@@ -2468,6 +2697,7 @@ mod tests {
                 direct_poller: None,
                 tick: None,
                 bytes: 4096,
+                created_first: None,
                 created: vec![],
                 owner_only: false,
                 proto_shard: 0,
@@ -2517,16 +2747,17 @@ mod tests {
     fn insert_transient_rejects_closed_parent() {
         let table = Arc::new(ProtocolTable::default());
         let slots = sockets::SocketSlots::new(64);
-        let owner = Arc::new(SocketOwner { actor: std::sync::Weak::new(), actor_id: 42, scope: None });
+        let owner = SocketOwner { actor: std::sync::Weak::new(), actor_id: 42, scope: None };
         let mut parent_ctx = Context {
             table: Arc::clone(&table),
             module: "http2",
-            owner: Some(Arc::clone(&owner)),
+            owner: Some(owner.clone()),
             parent: None,
             slots: slots.clone(),
             direct_poller: None,
             tick: None,
             bytes: 4096,
+            created_first: None,
             created: vec![],
             owner_only: false,
             proto_shard: 0,
@@ -2546,6 +2777,7 @@ mod tests {
             direct_poller: None,
             tick: None,
             bytes: 4096,
+            created_first: None,
             created: vec![],
             owner_only: false,
             proto_shard: 0,

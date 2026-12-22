@@ -506,11 +506,21 @@ pub(super) fn recognizes(name: &str) -> bool {
                     | celc_async_mir::builtins::WS_SEND
                     | celc_async_mir::builtins::WS_RECV
                     | celc_async_mir::builtins::HTTP2_REQUEST
+                    | celc_async_mir::builtins::HTTP2_REQUEST_TIMEOUT
                     | celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST
+                    | celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST_TIMEOUT
+                    | celc_async_mir::builtins::HTTP2_READ_REQUEST
+                    | celc_async_mir::builtins::HTTP2_READ_REQUEST_TIMEOUT
                     | celc_async_mir::builtins::HTTP2_RESPOND
+                    | celc_async_mir::builtins::HTTP2_RESPOND_TIMEOUT
                     | celc_async_mir::builtins::HTTP3_REQUEST
+                    | celc_async_mir::builtins::HTTP3_REQUEST_TIMEOUT
                     | celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST
+                    | celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST_TIMEOUT
+                    | celc_async_mir::builtins::HTTP3_READ_REQUEST
+                    | celc_async_mir::builtins::HTTP3_READ_REQUEST_TIMEOUT
                     | celc_async_mir::builtins::HTTP3_RESPOND
+                    | celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
             )
         )
         || celc_mir::const_table::is_const_table(name)
@@ -673,11 +683,21 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
         matches!(
             *c,
             celc_async_mir::builtins::HTTP2_REQUEST
+                | celc_async_mir::builtins::HTTP2_REQUEST_TIMEOUT
                 | celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST
+                | celc_async_mir::builtins::HTTP2_ACCEPT_REQUEST_TIMEOUT
+                | celc_async_mir::builtins::HTTP2_READ_REQUEST
+                | celc_async_mir::builtins::HTTP2_READ_REQUEST_TIMEOUT
                 | celc_async_mir::builtins::HTTP2_RESPOND
+                | celc_async_mir::builtins::HTTP2_RESPOND_TIMEOUT
                 | celc_async_mir::builtins::HTTP3_REQUEST
+                | celc_async_mir::builtins::HTTP3_REQUEST_TIMEOUT
                 | celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST
+                | celc_async_mir::builtins::HTTP3_ACCEPT_REQUEST_TIMEOUT
+                | celc_async_mir::builtins::HTTP3_READ_REQUEST
+                | celc_async_mir::builtins::HTTP3_READ_REQUEST_TIMEOUT
                 | celc_async_mir::builtins::HTTP3_RESPOND
+                | celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
         )
     }) {
         Target::DirectProtocol { callee }
@@ -3869,19 +3889,37 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
         return FAULT_INVALID_VALUE as u8;
     };
     ctx.slice_fuel -= 1;
-    let mut args = Vec::with_capacity(call.arguments.len());
-    for (shape, range) in &call.arguments {
-        let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
-            return FAULT_INVALID_VALUE as u8;
-        };
-        args.push(value);
+    const EMPTY_ARG: celc_mir::sum_layout::Value = celc_mir::sum_layout::Value::Bool(false);
+    let mut stack_args = [EMPTY_ARG; 6];
+    let mut heap_args = Vec::new();
+    let argc = call.arguments.len();
+    if argc <= stack_args.len() {
+        for (i, (shape, range)) in call.arguments.iter().enumerate() {
+            let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            stack_args[i] = value;
+        }
+    } else {
+        heap_args.reserve(argc);
+        for (shape, range) in &call.arguments {
+            let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            heap_args.push(value);
+        }
     }
+    let args_slice: &[celc_mir::sum_layout::Value] = if argc <= stack_args.len() {
+        &stack_args[..argc]
+    } else {
+        heap_args.as_slice()
+    };
     let Some(ticket) = next_io_ticket(ctx) else {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
     };
     let deadline = ctx.has_deadline.then_some(ctx.deadline);
-    match host.protocol_inline_or_park(callee, &args, Some(result_shape_ref), ticket, deadline) {
+    match host.protocol_inline_or_park(callee, args_slice, Some(result_shape_ref), ticket, deadline) {
         Ok(crate::owned_async::ProtocolDirectOutcome::Ready(val)) => {
             finish_generic_value_reply(ctx, result_shape_ref, val)
         }
@@ -3904,7 +3942,11 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
                 super::fiber::FiberYieldKind::FallbackAwait {
                     ticket,
                     callee,
-                    args,
+                    args: if argc <= stack_args.len() {
+                        stack_args.into_iter().take(argc).collect()
+                    } else {
+                        heap_args
+                    },
                     result_shape,
                     partial_write: None,
                 },

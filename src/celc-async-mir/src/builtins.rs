@@ -8,11 +8,21 @@ pub const UDP_RECV:&str="std::udp::recv";
 pub const WS_SEND:&str="std::ws::send";
 pub const WS_RECV:&str="std::ws::recv";
 pub const HTTP2_REQUEST:&str="std::http2::request";
+pub const HTTP2_REQUEST_TIMEOUT:&str="std::http2::request_timeout";
 pub const HTTP2_ACCEPT_REQUEST:&str="std::http2::accept_request";
+pub const HTTP2_ACCEPT_REQUEST_TIMEOUT:&str="std::http2::accept_request_timeout";
+pub const HTTP2_READ_REQUEST:&str="std::http2::read_request";
+pub const HTTP2_READ_REQUEST_TIMEOUT:&str="std::http2::read_request_timeout";
 pub const HTTP2_RESPOND:&str="std::http2::respond";
+pub const HTTP2_RESPOND_TIMEOUT:&str="std::http2::respond_timeout";
 pub const HTTP3_REQUEST:&str="std::http3::request";
+pub const HTTP3_REQUEST_TIMEOUT:&str="std::http3::request_timeout";
 pub const HTTP3_ACCEPT_REQUEST:&str="std::http3::accept_request";
+pub const HTTP3_ACCEPT_REQUEST_TIMEOUT:&str="std::http3::accept_request_timeout";
+pub const HTTP3_READ_REQUEST:&str="std::http3::read_request";
+pub const HTTP3_READ_REQUEST_TIMEOUT:&str="std::http3::read_request_timeout";
 pub const HTTP3_RESPOND:&str="std::http3::respond";
+pub const HTTP3_RESPOND_TIMEOUT:&str="std::http3::respond_timeout";
 fn ty(name:&str)->Type{
  signature_type(name,"Term")
 }

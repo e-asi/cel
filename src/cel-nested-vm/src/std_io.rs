@@ -133,53 +133,107 @@ const SOCKET_PAGE_SIZE:usize=1<<SOCKET_PAGE_SHIFT;
 const SOCKET_PAGE_MASK:usize=SOCKET_PAGE_SIZE-1;
 const SOCKET_PAGE_COUNT:usize=1024;
 type SocketPage=Box<[arc_swap::ArcSwapOption<sockets::DirectTcp>;SOCKET_PAGE_SIZE]>;
+type ListenerPage=Box<[arc_swap::ArcSwapOption<sockets::DirectListener>;SOCKET_PAGE_SIZE]>;
 #[repr(align(64))]
 struct DirectSocketShard{
  pages:Box<[std::sync::OnceLock<SocketPage>]>,
  overflow:RwLock<HashMap<u64,Arc<sockets::DirectTcp>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+ listener_pages:Box<[std::sync::OnceLock<ListenerPage>]>,
+ listener_overflow:RwLock<HashMap<u64,Arc<sockets::DirectListener>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
 }
 impl DirectSocketShard{
  fn new()->Self{
   let pages=(0..SOCKET_PAGE_COUNT).map(|_|std::sync::OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
-  Self{pages,overflow:RwLock::new(HashMap::default())}
+  let listener_pages=(0..SOCKET_PAGE_COUNT).map(|_|std::sync::OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
+  Self{pages,overflow:RwLock::new(HashMap::default()),listener_pages,listener_overflow:RwLock::new(HashMap::default())}
  }
  fn alloc_page()->SocketPage{
   let mut v=Vec::with_capacity(SOCKET_PAGE_SIZE);
   for _ in 0..SOCKET_PAGE_SIZE{v.push(arc_swap::ArcSwapOption::empty());}
   v.into_boxed_slice().try_into().ok().expect("socket page length")
  }
+ fn alloc_listener_page()->ListenerPage{
+  let mut v=Vec::with_capacity(SOCKET_PAGE_SIZE);
+  for _ in 0..SOCKET_PAGE_SIZE{v.push(arc_swap::ArcSwapOption::empty());}
+  v.into_boxed_slice().try_into().ok().expect("listener page length")
+ }
 }
 struct DirectSocketTable{
  shards:Box<[DirectSocketShard]>,
- has_listeners:AtomicBool,
- listeners:RwLock<HashMap<u64,Arc<sockets::DirectListener>,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+ listener_count:AtomicUsize,
 }
 impl DirectSocketTable{
  fn new(shard_count:usize)->Self{
   let count=shard_count.clamp(1,16);
   let shards=(0..count).map(|_|DirectSocketShard::new()).collect::<Vec<_>>().into_boxed_slice();
-  Self{shards,has_listeners:AtomicBool::new(false),listeners:RwLock::new(HashMap::default())}
+  Self{shards,listener_count:AtomicUsize::new(0)}
  }
  fn insert_listener(&self,handle:u64,listener:Arc<sockets::DirectListener>){
-  self.listeners.write().unwrap_or_else(|p|p.into_inner()).insert(handle,listener);
-  self.has_listeners.store(true,Ordering::Release);
+  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let replaced=if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   let page=shard.listener_pages[slot>>SOCKET_PAGE_SHIFT].get_or_init(DirectSocketShard::alloc_listener_page);
+   page[slot&SOCKET_PAGE_MASK].swap(Some(listener)).is_some()
+  }else{
+   shard.listener_overflow.write().unwrap_or_else(|p|p.into_inner()).insert(handle,listener).is_some()
+  };
+  if !replaced{self.listener_count.fetch_add(1,Ordering::Release);}
  }
  #[inline]
  fn get_listener(&self,handle:u64)->Option<Arc<sockets::DirectListener>>{
-  if !self.has_listeners.load(Ordering::Acquire){return None;}
-  self.listeners.read().unwrap_or_else(|p|p.into_inner()).get(&handle).cloned()
+  if self.listener_count.load(Ordering::Acquire)==0{return None;}
+  let shard=self.shards.get((handle as usize)&0xF)?;
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   let page=shard.listener_pages[slot>>SOCKET_PAGE_SHIFT].get()?;
+   let guard=page[slot&SOCKET_PAGE_MASK].load();
+   let listener=guard.as_ref()?;
+   if listener.handle()==handle{return Some(Arc::clone(listener));}
+   return None;
+  }
+  shard.listener_overflow.read().unwrap_or_else(|p|p.into_inner()).get(&handle).cloned()
  }
  fn remove_listener(&self,handle:u64){
-  if !self.has_listeners.load(Ordering::Acquire){return;}
-  let mut guard=self.listeners.write().unwrap_or_else(|p|p.into_inner());
-  guard.remove(&handle);
-  if guard.is_empty(){self.has_listeners.store(false,Ordering::Release);}
+  if self.listener_count.load(Ordering::Acquire)==0{return;}
+  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
+  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let mut removed=false;
+  if slot<sockets::DIRECT_SLOT_OVERFLOW{
+   if let Some(page)=shard.listener_pages[slot>>SOCKET_PAGE_SHIFT].get(){
+    let cell=&page[slot&SOCKET_PAGE_MASK];
+    loop{
+     let cur=cell.load();
+     let Some(listener)=cur.as_ref() else{break;};
+     if listener.handle()!=handle{break;}
+     let prev=cell.compare_and_swap(&cur,None);
+     if prev.as_ref().is_some_and(|p|Arc::ptr_eq(p,listener)){
+      removed=true;
+      break;
+     }
+    }
+   }
+  }else{
+   removed=shard.listener_overflow.write().unwrap_or_else(|p|p.into_inner()).remove(&handle).is_some();
+  }
+  if removed{self.listener_count.fetch_sub(1,Ordering::AcqRel);}
  }
  fn wake_all_listeners_for_shutdown(&self){
-  if !self.has_listeners.load(Ordering::Acquire){return;}
-  let list:Vec<Arc<sockets::DirectListener>>=self.listeners.read().unwrap_or_else(|p|p.into_inner()).values().cloned().collect();
-  for listener in list{
-   let _=listener.wake_direct_acceptor(false,false);
+  if self.listener_count.load(Ordering::Acquire)==0{return;}
+  for shard in self.shards.iter(){
+   for cell in shard.listener_pages.iter(){
+    if let Some(page)=cell.get(){
+     for slot in page.iter(){
+      let guard=slot.load();
+      if let Some(listener)=guard.as_ref(){
+       let _=listener.wake_direct_acceptor(false,false);
+      }
+     }
+    }
+   }
+   let list:Vec<Arc<sockets::DirectListener>>=shard.listener_overflow.read().unwrap_or_else(|p|p.into_inner()).values().cloned().collect();
+   for listener in list{
+    let _=listener.wake_direct_acceptor(false,false);
+   }
   }
  }
  fn take(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
@@ -314,9 +368,14 @@ impl DirectSocketTable{
     }
    }
    shard.overflow.write().unwrap_or_else(|p|p.into_inner()).clear();
+   for cell in shard.listener_pages.iter(){
+    if let Some(page)=cell.get(){
+     for slot in page.iter(){slot.store(None);}
+    }
+   }
+   shard.listener_overflow.write().unwrap_or_else(|p|p.into_inner()).clear();
   }
-  self.listeners.write().unwrap_or_else(|p|p.into_inner()).clear();
-  self.has_listeners.store(false,Ordering::Release);
+  self.listener_count.store(0,Ordering::Release);
  }
 }
 fn reactor_shards_for_workers(workers:usize)->usize{
@@ -334,6 +393,50 @@ enum ShardMsg{
  AdoptScoped{source_actor:Arc<ScheduledActor>,target_owner:SocketOwner,reply:Sender<Vec<u64>>},
 }
 struct PendingAdopt{job:Job,handles:Vec<u64>,protocol:Option<protocols::Context>,rx:Receiver<Vec<u64>>,remaining:usize}
+#[derive(Default)]
+struct ScopedDirectTable{
+ by_handle:HashMap<u64,SocketOwner,std::hash::BuildHasherDefault<FastU64Hasher>>,
+ by_actor:HashMap<u64,std::collections::HashSet<u64,std::hash::BuildHasherDefault<FastU64Hasher>>,std::hash::BuildHasherDefault<FastU64Hasher>>,
+}
+impl ScopedDirectTable{
+ #[inline]
+ fn is_empty(&self)->bool{self.by_handle.is_empty()}
+ fn insert(&mut self,handle:u64,owner:SocketOwner){
+  if let Some(prev)=self.by_handle.insert(handle,owner.clone()){
+   if prev.actor_id!=0&&prev.actor_id!=owner.actor_id{
+    if let Some(set)=self.by_actor.get_mut(&prev.actor_id){
+     set.remove(&handle);
+     if set.is_empty(){self.by_actor.remove(&prev.actor_id);}
+    }
+   }
+  }
+  if owner.actor_id!=0{
+   self.by_actor.entry(owner.actor_id).or_default().insert(handle);
+  }
+ }
+ fn remove(&mut self,handle:&u64)->Option<SocketOwner>{
+  let removed=self.by_handle.remove(handle)?;
+  if removed.actor_id!=0{
+   if let Some(set)=self.by_actor.get_mut(&removed.actor_id){
+    set.remove(handle);
+    if set.is_empty(){self.by_actor.remove(&removed.actor_id);}
+   }
+  }
+  Some(removed)
+ }
+ fn take_actor_handles(&mut self,actor_id:u64)->Vec<u64>{
+  let Some(set)=self.by_actor.remove(&actor_id) else{return Vec::new();};
+  let mut out=Vec::with_capacity(set.len());
+  for h in set{
+   if self.by_handle.remove(&h).is_some(){out.push(h);}
+  }
+  out
+ }
+ #[inline]
+ fn iter(&self)->std::collections::hash_map::Iter<'_,u64,SocketOwner>{
+  self.by_handle.iter()
+ }
+}
 struct ShardHandle{
  sender:tokio::sync::mpsc::UnboundedSender<ShardMsg>,
  observer:SyncSender<ObserverQuery>,
@@ -344,7 +447,7 @@ struct ShardHandle{
  retiring:Mutex<Vec<Arc<RetireFence>>>,
  allocator:Arc<sockets::HandleAllocator>,
  has_scoped_direct:AtomicBool,
- scoped_direct:Mutex<HashMap<u64,SocketOwner,std::hash::BuildHasherDefault<FastU64Hasher>>>,
+ scoped_direct:Mutex<ScopedDirectTable>,
  direct_only_sockets:AtomicUsize,
  sockets:AtomicUsize,
 }
@@ -1187,7 +1290,7 @@ impl Driver{
    shard_handles.push(ShardHandle{
     sender,observer,waker,io_sleeping:AtomicBool::new(false),
     abandoned:Mutex::new(vec![]),has_retiring:AtomicBool::new(false),retiring:Mutex::new(vec![]),
-    allocator,has_scoped_direct:AtomicBool::new(false),scoped_direct:Mutex::new(HashMap::default()),direct_only_sockets:AtomicUsize::new(0),sockets:AtomicUsize::new(0),
+    allocator,has_scoped_direct:AtomicBool::new(false),scoped_direct:Mutex::new(ScopedDirectTable::default()),direct_only_sockets:AtomicUsize::new(0),sockets:AtomicUsize::new(0),
    });
    reactors.push(reactor);
    receivers.push(receiver);
@@ -2128,12 +2231,12 @@ fn run(shared:Arc<Shared>,shard_idx:usize,mut receiver:tokio::sync::mpsc::Unboun
     let id=fence.actor_id;
     if shard_idx==0{shared.protocols.retire(id);}
     let handles=owners.take_actor_handles(id);
-    for handle in handles{active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);shared.direct_sockets.remove_listener(handle);}
+    for handle in handles{active.remove_direct(handle);active.check_scope(handle,Instant::now(),true);sockets.close(handle);owners.remove(handle);shared.direct_sockets.remove(handle);shared.direct_sockets.remove_listener(handle);}
     if shard.has_scoped_direct.load(Ordering::Acquire){
      let mut scoped=lock(&shard.scoped_direct);
-     let scoped_handles:Vec<u64>=scoped.iter().filter(|(_,ow)|ow.actor_id==id).map(|(&h,_)|h).collect();
+     let scoped_handles=scoped.take_actor_handles(id);
      for handle in scoped_handles{
-      scoped.remove(&handle);
+      active.remove_direct(handle);
       if let Some(direct)=shared.direct_sockets.take(handle){
        if !direct.is_materialized(){
         direct.close_now();

@@ -10,6 +10,8 @@
 // argument-count lint is allowed for this crate only.
 #![allow(clippy::too_many_arguments)]
 pub mod actor;
+pub mod completion_slot;
+pub use completion_slot::{OneShotSender, OneShotSlot, ReplySlot};
 pub mod perf;
 pub mod vm_actor_bridge;
 pub mod vm_actor_cooperative;
