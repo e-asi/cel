@@ -9,7 +9,7 @@ Cel 全栈统一采用 **受管 VM（内置 Cranelift 原生栈与可恢复帧 J
 | 交付目标 | 构建/执行命令 | 产出物与内容现状 | 目标机运行依赖 |
 | --- | --- | --- | --- |
 | 本地开发与服务配置验证 | `cel run FILE.cer`<br>`cel run-project DIR ENTRY` | 直接读取项目 `.cer` 模块与 `cel.config`，按需链接内嵌标准库并由 Cranelift JIT 执行 | `cel`（若项目声明了平台原生 NIF，则需对应平台动态库加载条件） |
-| 项目增量模块产物 | `cel compile [DIR]` | `cbin/*.ccm`：保存单模块版本化结构、接口/编译元数据与校验和（当前 `CCM1` 过渡态携带校验源码，目标规范演进为 `CCM2` 预编译二进制 Typed MIR） | 供 `cel` 模块搜索路径（`-pa` / `-pz` / `CEL_CODE_PATH`）加载与增量检查 |
+| 项目增量模块产物 | `cel compile [DIR]` | `cbin/*.ccm`：`CCM2` 预编译二进制模块（默认擦除私有符号、不含明文源码，附带 SHA-256 完整性摘要） | 供 `cel` 模块搜索路径（`-pa` / `-pz` / `CEL_CODE_PATH`）加载与增量检查 |
 | 跨平台便携库/应用包 | `cel pack [DIR]` | `dist/<app>.cpl`：单文件跨平台包，带魔数、入口清单与完整性校验 | 目标环境安装兼容版本的 `cel`，执行 `cel run app.cpl` |
 | 轻量可执行脚本包 | `cel escriptize [DIR]` | `dist/<name>.cps`：类 Erlang `escript`，Unix 带 `#!/usr/bin/env cel` 与可执行权限，Windows 生成配套 `.cmd` 启动器 | 目标环境 `PATH` 中包含 `cel`（也可显式执行 `cel run app.cps`） |
 | 受信任的生产发布与热更新 | `cel release [DIR]`（或 `cel upgrade`）<br>`cel publish serve / apply` | `dist/<app>-v<vsn>-r<counter>.cpr`：Ed25519 签名的 `cel-arb` 发布包，绑定单调反重放计数器、导出清单 `spawn-entries.txt` 与 Actor `code_change` 状态迁移契约 | 目标节点安装 `cel` 并配置信任公钥与最低计数器门槛，无需外部 C 编译器 |

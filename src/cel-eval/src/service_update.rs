@@ -23,11 +23,9 @@ impl Watch{
   let schema=current.image.state_schema.checked_add(1).ok_or_else(||error("E_PUBLISH_VERSION","schema exhausted"))?;
   catalog.add_signed_schema(bytes,&self.keys,&selected,&config,schema)?;
   let entry=catalog.take(self.config.allow.first().unwrap()).ok_or_else(||error("E_PUBLISH_ENTRY","signed service entry is missing"))?;
-  crate::check_source(&entry.source)?;
-  let context=celc_parser::SourceContext{file:&entry.source_file,synthetic_prefix_bytes:0,snippet:false};
-  let (ast,_)=celc_parser::parse_source(&entry.source,context,&[],&Default::default())
-    .map_err(|errors|error("E_PARSE",errors.into_iter().map(|e|e.message).collect::<Vec<_>>().join("; ")))?;
-  let ast=celc_project::link_standard_imports(ast).map_err(|e|error("E_LINK",e.0))?;
+  let (ast,_)=self.runtime.code_path.directories(self.runtime.code_root.as_deref())
+    .and_then(|paths|celc_project::link_code_image_with_ccm(entry.program,paths,Some(&entry.ccm_modules)))
+    .map_err(|e|error("E_LINK",e.0))?;
   let image=Arc::new(cel_code_lifetime::CodeImage::new(entry.counter,entry.release,schema,()));
   let mut runtime=self.runtime.clone();
   if !entry.io{runtime.io=None;}

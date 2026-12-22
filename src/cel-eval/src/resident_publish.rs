@@ -118,9 +118,8 @@ mod native_tests{
 
   let key=ed25519_dalek::SigningKey::from_bytes(&[94;32]);
   let trusted=HashMap::from([("publisher".into(),key.verifying_key())]);
-  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:1,entries:std::collections::BTreeMap::from([
-   (crate::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:b"CEL-SOURCE-SPAWN-1\nroot|src/root.cer|Root|1|Create,Read|no-io|-\n".to_vec()}),
-   ("src/root.cer".into(),cel_arb::Entry{kind:2,bytes:next.into_bytes()})])};
+  let entries=crate::spawn::build_bytecode_bundle_entries(&[("src/root.cer",&next)],Some(b"CEL-SOURCE-SPAWN-1\nroot|src/root.cer|Root|1|Create,Read|no-io|-\n")).unwrap();
+  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:crate::spawn::ABI_MAJOR,entries};
   let bytes=cel_arb::sign(&bundle,&key,"publisher",2).unwrap();
   let candidate=session.prepare_signed_publication(&bytes,&trusted,"root",1).unwrap();
   let _report=session.publish_signed(candidate).unwrap();
@@ -162,9 +161,8 @@ mod native_tests{
   "#,common,"}"].concat();
   let key=ed25519_dalek::SigningKey::from_bytes(&[93;32]);
   let trusted=HashMap::from([("publisher".into(),key.verifying_key())]);
-  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:1,entries:BTreeMap::from([
-   (crate::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:b"CEL-SOURCE-SPAWN-1\ncounter|src/counter.cer|Counter|2|Add,Total,Queue,Take|no-io|-\n".to_vec()}),
-   ("src/counter.cer".into(),cel_arb::Entry{kind:2,bytes:next.into_bytes()})])};
+  let entries=crate::spawn::build_bytecode_bundle_entries(&[("src/counter.cer",&next)],Some(b"CEL-SOURCE-SPAWN-1\ncounter|src/counter.cer|Counter|2|Add,Total,Queue,Take|no-io|-\n")).unwrap();
+  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:crate::spawn::ABI_MAJOR,entries};
   let bytes=cel_arb::sign(&bundle,&key,"publisher",2).unwrap();
   let mut pool=Plan::compile(&old,"Counter",config).unwrap().start_pool().unwrap();
   let first=pool.spawn().unwrap();let second=pool.spawn().unwrap();
@@ -194,9 +192,8 @@ mod native_tests{
   let mut session=Plan::compile(include_str!("../../../examples/signed-hot-update/v1.cer"),"Counter",config).unwrap().start().unwrap();let old=Arc::downgrade(&session.plan.image);
   assert_eq!(session.request("Add(5)").unwrap().outcome.reply,Some(Value::I64(5)));
   let key=ed25519_dalek::SigningKey::from_bytes(&[92;32]);let trusted=HashMap::from([("publisher".into(),key.verifying_key())]);
-  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:1,entries:BTreeMap::from([
-   (crate::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:include_bytes!("../../../examples/signed-hot-update/package/metadata/spawn-entries.txt").to_vec()}),
-   ("src/counter.cer".into(),cel_arb::Entry{kind:2,bytes:include_bytes!("../../../examples/signed-hot-update/package/src/counter.cer").to_vec()})])};
+  let entries=crate::spawn::build_bytecode_bundle_entries(&[("src/counter.cer",include_str!("../../../examples/signed-hot-update/package/src/counter.cer"))],Some(include_bytes!("../../../examples/signed-hot-update/package/metadata/spawn-entries.txt"))).unwrap();
+  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:crate::spawn::ABI_MAJOR,entries};
   let bytes=cel_arb::sign(&bundle,&key,"publisher",2).unwrap();let candidate=session.prepare_signed_publication(&bytes,&trusted,"counter",1).unwrap();let report=session.publish_signed(candidate).unwrap();assert_eq!(report.release_counter,2);
   assert_eq!(session.request("Add(1)").unwrap().outcome.reply,Some(Value::I64(106)));assert_eq!(session.request("Label()").unwrap().outcome.reply,Some(Value::Text("kept".into())));
   assert!(old.upgrade().is_none());assert!(session.prepare_signed_publication(&bytes,&trusted,"counter",1).is_err());

@@ -255,7 +255,6 @@ impl<'a> Loader<'a>{
    }
   }
   let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
-  let mut artifact_info=None;
   let source: Cow<'_, str> = if let Some(src) = self.in_memory.and_then(|m| m.get(module)) {
    target = PathBuf::from(format!("{module}.cer"));
    Cow::Borrowed(src.as_str())
@@ -272,11 +271,7 @@ impl<'a> Loader<'a>{
      let info = (!decoded.sign.artifact_info_json.is_empty()).then_some(decoded.sign.artifact_info_json);
      return self.add_module(module, decoded.program, info.as_deref());
     }
-    code_path::LoadedDiskModule::Source { source, artifact_info: info } => {
-     artifact_info=info;
-     if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
-     Cow::Owned(source)
-    }
+    code_path::LoadedDiskModule::Source(source) => Cow::Owned(source),
    }
   };
   let is_std_mod = is_standard_module(module);
@@ -309,7 +304,7 @@ impl<'a> Loader<'a>{
     ));
    }
   }
-  self.add_module(module,parsed,artifact_info.as_deref())
+  self.add_module(module,parsed,None)
  }
  fn resolve<'n>(&self, name: &'n str) -> Result<&'n str> {
   let in_pkg = self.in_memory.is_some_and(|sources|sources.contains_key(name))

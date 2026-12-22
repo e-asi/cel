@@ -14,9 +14,8 @@ fn publication_package(source:&str,counter:u64)->(Vec<u8>,HashMap<String,Verifyi
 }
 fn signed_publication_package(source:&str,counter:u64,descriptor:&[u8])->(Vec<u8>,HashMap<String,VerifyingKey>){
  let key=SigningKey::from_bytes(&[82;32]);
- let entries=BTreeMap::from([(DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:descriptor.to_vec()}),
- ("src/counter.cer".into(),cel_arb::Entry{kind:2,bytes:source.as_bytes().to_vec()})]);
- let bundle=cel_arb::Bundle{manifest:b"publication fixture".to_vec(),target:TARGET.into(),abi_major:1,entries};
+ let entries=build_bytecode_bundle_entries(&[("src/counter.cer",source)],Some(descriptor)).unwrap();
+ let bundle=cel_arb::Bundle{manifest:b"publication fixture".to_vec(),target:TARGET.into(),abi_major:ABI_MAJOR,entries};
  (cel_arb::sign(&bundle,&key,"publisher",counter).unwrap(),HashMap::from([("publisher".into(),key.verifying_key())]))
 }
 fn publication_source()->String{PUBLISH_OLD.replace("state.total+=value;","state.total+=value+100;").replace("label:String=\"kept\"","label:String=\"changed\" added:String=\"new field\"")}
@@ -84,7 +83,7 @@ fn signed_group_publication_switches_every_factory_instance_and_future_spawns(){
  let payload=host.contract(first.address).unwrap().encode_message(2,serial,&[Value::U64(999)]).unwrap();
  let queued=a.handle().request(&first,reference,2,payload,TIME).unwrap();let incoming=b.receive_timeout(TIME).unwrap().unwrap();
  let(key,trusted,options)=package();let verified=cel_arb::verify(&key,&trusted,1).unwrap();let mut bundle=verified.bundle().clone();
- bundle.entries.get_mut("src/worker.cer").unwrap().bytes=WORKER.replace("state.total+=value;","state.total+=value+100;").into_bytes();
+ bundle.entries.get_mut("modules/worker.ccm").unwrap().bytes=encode_source_ccm2("src/worker.cer",&WORKER.replace("state.total+=value;","state.total+=value+100;")).unwrap().1;
  let bytes=cel_arb::sign(&bundle,&SigningKey::from_bytes(&[81;32]),"fixture",8).unwrap();
  let candidate=host.prepare_entry_publication(&bytes,&trusted,"worker",options.minimum_counter).unwrap();
  let report=host.publish_entry(candidate,&node).unwrap();assert_eq!(report.actors,2);assert_eq!(report.bindings.len(),2);
@@ -201,10 +200,8 @@ actor Worker {
 fn package()->(Vec<u8>,HashMap<String,VerifyingKey>,Options){
  // Fixed key only signs this in-memory test fixture.
  let key=SigningKey::from_bytes(&[81;32]);
- let entries=BTreeMap::from([
- (DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:b"CEL-SOURCE-SPAWN-1\nworker|src/worker.cer|Worker|2|Add,Total|no-io|Init\nother|src/worker.cer|Worker|2|Add,Total|no-io|Init\nplain|src/worker.cer|Worker|2|Add,Total|no-io|-\n".to_vec()}),
- ("src/worker.cer".into(),cel_arb::Entry{kind:2,bytes:WORKER.as_bytes().to_vec()})]);
- let bundle=cel_arb::Bundle{manifest:b"test fixture".to_vec(),target:TARGET.into(),abi_major:1,entries};
+ let entries=build_bytecode_bundle_entries(&[("src/worker.cer",WORKER)],Some(b"CEL-SOURCE-SPAWN-1\nworker|src/worker.cer|Worker|2|Add,Total|no-io|Init\nother|src/worker.cer|Worker|2|Add,Total|no-io|Init\nplain|src/worker.cer|Worker|2|Add,Total|no-io|-\n")).unwrap();
+ let bundle=cel_arb::Bundle{manifest:b"test fixture".to_vec(),target:TARGET.into(),abi_major:ABI_MAJOR,entries};
  let bytes=cel_arb::sign(&bundle,&key,"fixture",7).unwrap();
  let options=Options{allow:BTreeSet::from(["worker".into(),"other".into(),"plain".into()]),capacity:4,..Default::default()};
  (bytes,HashMap::from([("fixture".into(),key.verifying_key())]),options)
@@ -311,6 +308,9 @@ fn signed_catalog_rejects_tampering_unknown_signer_and_counter_rollback(){
  let mut corrupt=bytes.clone();*corrupt.last_mut().unwrap()^=1;
  assert!(load(&corrupt,&trusted,&options).is_err());assert!(load(&bytes,&HashMap::new(),&options).is_err());
  options.minimum_counter=8;assert!(load(&bytes,&trusted,&options).is_err());
+ let legacy_bundle=cel_arb::Bundle{manifest:vec![],target:"cel-source-v1".into(),abi_major:1,entries:BTreeMap::from([(DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:b"CEL-SOURCE-SPAWN-1\nworker|src/worker.cer|Worker|2|Add,Total|no-io|Init\n".to_vec()}),("src/worker.cer".into(),cel_arb::Entry{kind:2,bytes:WORKER.as_bytes().to_vec()})])};
+ let legacy_signed=cel_arb::sign(&legacy_bundle,&SigningKey::from_bytes(&[81;32]),"fixture",9).unwrap();
+ options.minimum_counter=1;assert!(load(&legacy_signed,&trusted,&options).is_err());
 }
 #[test]
 fn source_spawn_stop_and_group_operations_run_through_the_factory(){

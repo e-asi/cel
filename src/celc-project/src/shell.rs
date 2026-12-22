@@ -237,9 +237,9 @@ impl<'a> SnapshotLoader<'a> {
             self.visiting.insert(module.into());
             (decoded.program.clone(), decoded.sign.exported_macros.clone())
         } else {
-            let mut target = code_path::which(self.directories, module)?
+            let target = code_path::which(self.directories, module)?
                 .ok_or_else(|| Error(format!("cannot stat module {module}: not found on code path")))?;
-            compiled = target.extension().is_some_and(|ext| ext == "ccm" || ext == "ucm");
+            compiled = target.extension().is_some_and(|ext| ext == "ccm");
             match code_path::read_loaded_module(&target, module, u64::MAX, self.directories)? {
                 code_path::LoadedDiskModule::Precompiled(decoded) => {
                     self.visiting.insert(module.into());
@@ -249,9 +249,7 @@ impl<'a> SnapshotLoader<'a> {
                     }
                     (decoded.program, decoded.sign.exported_macros)
                 }
-                code_path::LoadedDiskModule::Source { source, artifact_info: info } => {
-                    artifact_info = info;
-                    if compiled { target.set_extension("cer"); }
+                code_path::LoadedDiskModule::Source(source) => {
                     self.source_bytes += source.len();
                     (self.validate_source)(&source)
                         .map_err(|error| Error(format!("module {module}: {error}")))?;
@@ -292,30 +290,26 @@ impl<'a> SnapshotLoader<'a> {
 /// For `CCM2` modules, reads the `SIGN` summary in O(1) without decoding `TMIR`.
 pub fn module_exports(directories: &[PathBuf], module: &str, limit: u64) -> Result<Vec<String>> {
     let Some(path) = code_path::which(directories, module)? else { return Ok(Vec::new()); };
-    let compiled = path.extension().is_some_and(|ext| ext == "ucm" || ext == "ccm");
-    if compiled {
-        if let Ok(raw) = std::fs::read(&path) {
-            if celc_parser::ccm_codec::is_ccm2_bytes(&raw) {
-                let (_, sign) = celc_parser::ccm_codec::peek_ccm2_summary(&raw, Some(module))
-                    .map_err(Error)?;
-                let mut names: Vec<String> = sign.exports.into_iter().map(|(n, _, _)| n).collect();
-                names.sort_unstable();
-                names.dedup();
-                return Ok(names);
-            }
-        }
+    if path.extension().is_some_and(|ext| ext == "ccm") {
+        let raw = std::fs::read(&path).map_err(|e| Error(format!("cannot read {}: {e}", path.display())))?;
+        let (_, sign) = celc_parser::ccm_codec::peek_ccm2_summary(&raw, Some(module))
+            .map_err(Error)?;
+        let mut names: Vec<String> = sign.exports.into_iter().map(|(n, _, _)| n).collect();
+        names.sort_unstable();
+        names.dedup();
+        return Ok(names);
     }
     match code_path::read_loaded_module(&path, module, limit, directories)? {
         code_path::LoadedDiskModule::Precompiled(decoded) => {
             Ok(source_function_names(module, &decoded.program))
         }
-        code_path::LoadedDiskModule::Source { source, .. } => {
+        code_path::LoadedDiskModule::Source(source) => {
             let validate = |s: &str| {
                 if s.len() as u64 > limit { Err("module exceeds source size limit".to_owned()) } else { Ok(()) }
             };
             let mut loader = SnapshotLoader::new(directories, &validate, None);
-            let (program, _) = loader.parse_module(module, &source, &path.with_extension("cer"))?;
-            if program.module.as_deref() != Some(module) && !(compiled && program.module.is_none()) {
+            let (program, _) = loader.parse_module(module, &source, &path)?;
+            if program.module.as_deref() != Some(module) {
                 return Ok(Vec::new());
             }
             Ok(source_function_names(module, &program))

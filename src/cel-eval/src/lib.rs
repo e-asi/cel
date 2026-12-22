@@ -372,7 +372,7 @@ pub fn build_prelinked_exec_image(
  Ok(Some(celc_project::bundle::PrelinkedImage::SyncMir(bytes)))
 }
 
-/// Evaluate an already-loaded `.cpl` / `.cps` (`CPL2`/`CPS2` or `CELX1` or legacy `CPL1`) package.
+/// Evaluate an already-loaded `.cpl` / `.cps` (`CPL2` / `CPS2` / `CELX1`) package.
 pub fn evaluate_loaded_package_with_runtime(
  pkg: celc_project::bundle::LoadedPackage,
  options: Options,
@@ -404,18 +404,15 @@ pub fn evaluate_loaded_package_with_runtime(
    celc_project::bundle::PrelinkedImage::SyncMir(_) => {}
   }
  }
- if !pkg.ccm_modules.is_empty() {
-  let ccm_arc = std::sync::Arc::new(pkg.ccm_modules);
-  let (ast, names) = celc_project::load_ccm_memory_image(&ccm_arc, &pkg.meta.entry, false)
-   .map_err(|error| vec![Diagnostic::new("link", "E_LINK", error.0)])?;
-  runtime.package_ccm_modules = Some(ccm_arc);
-  runtime.code_modules = names.into();
-  return dispatch(ast, Mode::Program, options, runtime);
- }
- eval_package_modules(std::sync::Arc::new(pkg.modules), &pkg.meta.entry, options, runtime)
+ let ccm_arc = std::sync::Arc::new(pkg.ccm_modules);
+ let (ast, names) = celc_project::load_ccm_memory_image(&ccm_arc, &pkg.meta.entry, false)
+  .map_err(|error| vec![Diagnostic::new("link", "E_LINK", error.0)])?;
+ runtime.package_ccm_modules = Some(ccm_arc);
+ runtime.code_modules = names.into();
+ dispatch(ast, Mode::Program, options, runtime)
 }
 
-/// Evaluate a self-contained single-file `.cpl` / `.cps` (or legacy `.ucp`) package directly in the VM.
+/// Evaluate a self-contained single-file `.cpl` / `.cps` package directly in the VM.
 pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runtime:Runtime)->Result<Execution>{
  let pkg=celc_project::bundle::load_package(path).map_err(|error|vec![Diagnostic::new("package","E_PACKAGE",error)])?;
  evaluate_loaded_package_with_runtime(pkg,options,runtime)

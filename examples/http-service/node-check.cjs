@@ -34,7 +34,7 @@ const next=replaceOnce(health, 'state.requests+=1,', 'state.requests+=1, if str_
 const initial=path.join(work,'initial.cer'),updated=path.join(work,'updated.cer'),bundle=path.join(work,'next.arb');fs.writeFileSync(initial,source);fs.writeFileSync(updated,next);
 fs.writeFileSync(path.join(work,'package/cel.toml'),'name = "http-node-fixture"\nversion = "2.0.0"\n');
 fs.writeFileSync(path.join(work,'package/metadata/spawn-entries.txt'),'CEL-SOURCE-SPAWN-1\nrecords|src/main.cer|Records|1|Handle|no-io|-\n');
-function sign(text,counter){fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const tmp=path.join(work,'complete.arb');checked(['bundle','sign',path.join(work,'package'),'cel-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),tmp]);fs.renameSync(tmp,bundle);}
+function sign(text,counter){fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const tmp=path.join(work,'complete.arb');checked(['bundle','sign',path.join(work,'package'),'cel-bytecode-v2',path.join(work,'fixture.seed'),'fixture-only',String(counter),tmp]);fs.renameSync(tmp,bundle);}
 async function main(){
  const discovery=await port(),listener=await port(),httpPort=await port();
  proxy=net.createServer(incoming=>{if(blocked){incoming.destroy();return;}const outgoing=net.connect(listener,'127.0.0.1');for(const s of [incoming,outgoing]){sockets.add(s);s.on('error',()=>{});s.on('close',()=>sockets.delete(s));}incoming.on('close',()=>outgoing.destroy());outgoing.on('close',()=>incoming.destroy());incoming.pipe(outgoing).pipe(incoming);});

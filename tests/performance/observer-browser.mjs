@@ -25,7 +25,7 @@ const start=(exe,args,stdio)=>{
   return proc;
 };
 try {
-  const project=join(workspace,'app'),bundle=join(workspace,'sample.ucp');
+  const project=join(workspace,'app'),bundle=join(workspace,'sample.cpl');
   mkdirSync(join(project,'src'),{recursive:true});
   writeFileSync(join(project,'cel.config'),'{app,sample}.\n{entry,main}.\n{src_dirs,["src"]}.\n');
   writeFileSync(join(project,'src','main.cer'),`module main;

@@ -174,7 +174,7 @@ pub fn module_candidates(directories: &[PathBuf], prefix: &str) -> Vec<String> {
                 let filename = entry.file_name();
                 if let Some(name) = filename
                     .to_str()
-                    .and_then(|n| n.strip_suffix(".ccm").or_else(|| n.strip_suffix(".ucm")))
+                    .and_then(|n| n.strip_suffix(".ccm"))
                 {
                     if name.starts_with(prefix) && super::valid_module(name) {
                         names.insert(name.to_owned());
@@ -196,7 +196,6 @@ pub fn which(directories: &[PathBuf], module: &str) -> Result<Option<PathBuf>> {
         for target in [
             dir.join(format!("{module}.ccm")),
             filename(dir, module)?,
-            dir.join(format!("{module}.ucm")),
         ] {
             match fs::symlink_metadata(&target) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -218,10 +217,7 @@ pub fn which(directories: &[PathBuf], module: &str) -> Result<Option<PathBuf>> {
 
 pub(super) enum LoadedDiskModule {
     Precompiled(celc_parser::ccm_codec::DecodedCcm2),
-    Source {
-        source: String,
-        artifact_info: Option<String>,
-    },
+    Source(String),
 }
 
 pub(super) fn read_loaded_module(
@@ -242,7 +238,7 @@ pub(super) fn read_loaded_module(
             "invalid file or module attempts to escape code path: {module}"
         )));
     }
-    if actual.extension().is_some_and(|ext| ext == "ccm" || ext == "ucm") {
+    if actual.extension().is_some_and(|ext| ext == "ccm") {
         let max_pkg_bytes = limit.saturating_mul(4).saturating_add(256 * 1024);
         let mut raw = Vec::new();
         fs::File::open(&actual)
@@ -251,15 +247,8 @@ pub(super) fn read_loaded_module(
         if raw.len() as u64 > max_pkg_bytes {
             return Err(Error(format!("module {module} package exceeds size limit")));
         }
-        if celc_parser::ccm_codec::is_ccm2_bytes(&raw) {
-            let decoded = celc_parser::ccm_codec::decode_ccm2(&raw, Some(module)).map_err(Error)?;
-            return Ok(LoadedDiskModule::Precompiled(decoded));
-        }
-        let (source, info) = super::bundle::decode_legacy_ucm(&raw, module, limit).map_err(Error)?;
-        return Ok(LoadedDiskModule::Source {
-            source,
-            artifact_info: info,
-        });
+        let decoded = celc_parser::ccm_codec::decode_ccm2(&raw, Some(module)).map_err(Error)?;
+        return Ok(LoadedDiskModule::Precompiled(decoded));
     }
     if meta.len() > limit {
         return Err(Error(format!(
@@ -277,10 +266,7 @@ pub(super) fn read_loaded_module(
             limit / 1024
         )));
     }
-    Ok(LoadedDiskModule::Source {
-        source,
-        artifact_info: None,
-    })
+    Ok(LoadedDiskModule::Source(source))
 }
 
 /// Map a compiled `.../lib/<feature>/cbin/<mod>.ccm` (or project `.../cbin/<mod>.ccm`)
@@ -288,7 +274,7 @@ pub(super) fn read_loaded_module(
 pub fn resolve_companion_source(compiled_path: &Path, module: &str) -> Option<PathBuf> {
     if !compiled_path
         .extension()
-        .is_some_and(|ext| ext == "ccm" || ext == "ucm")
+        .is_some_and(|ext| ext == "ccm")
     {
         return Some(compiled_path.to_path_buf());
     }

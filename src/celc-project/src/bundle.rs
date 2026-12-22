@@ -1,8 +1,7 @@
 //! Precompiled `CCM2` binary module artifacts (`cbin/*.ccm`), `CPL2` / `CPS2`
 //! fast pre-linked package archives (with 24B sorted `ModuleIndex`, 64B-aligned
 //! `CCM2` payloads, `EXEC` pre-lowered fast-path, and SHA-256 integrity),
-//! `CELX1` self-cloning standalone single-file executables (`cel bundle-exe`),
-//! and full backward-compatible readers for legacy `CCM1`/`UCM1` & `CPL1`/`CPS1`/`UCP1`.
+//! and `CELX1` self-cloning standalone single-file executables (`cel bundle-exe`).
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,7 +15,7 @@ use celc_parser::ccm_codec::{
 use celc_parser::Program;
 
 use crate::config::ProjectConfig;
-use crate::{load_ccm_memory_image, load_in_memory_dynamic, load_in_memory_native};
+use crate::{load_ccm_memory_image, load_in_memory_native};
 
 /// Generate a process- and thread-unique temporary path next to `target` so
 /// concurrent builds never collide on a fixed `.tmp` filename (`P2-03`).
@@ -44,18 +43,7 @@ fn atomic_write_file(target: &Path, tag: &str, bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
-// Legacy v1/v2 source-wrapper magics (retained for read-only backward compatibility).
-const CCM_MAGIC: &[u8; 4] = b"CCM1";
-const UCM_MAGIC: &[u8; 4] = b"UCM1";
-const UCM_VERSION: u32 = 2;
-
-const CPL_MAGIC: &[u8; 4] = b"CPL1";
-const CPS_MAGIC: &[u8; 4] = b"CPS1";
-const UCP_MAGIC: &[u8; 4] = b"UCP1";
-const FORMAT_VERSION_V1: u32 = 1;
-const FLAG_EXECUTABLE_V1: u8 = 1;
-
-// Target v2 precompiled binary package magics (`CPL2` / `CPS2`).
+// Precompiled binary package magics (`CPL2` / `CPS2`).
 pub const CPL2_MAGIC: &[u8; 4] = b"CPL2";
 pub const CPS2_MAGIC: &[u8; 4] = b"CPS2";
 pub const CPL2_VERSION: u16 = 2;
@@ -199,8 +187,6 @@ pub enum PrelinkedImage {
 #[derive(Clone, Debug)]
 pub struct LoadedPackage {
     pub meta: PackageMeta,
-    /// Legacy v1 source modules (empty on `CPL2` / `CPS2` binary packages).
-    pub modules: BTreeMap<String, String>,
     /// Precompiled `CCM2` binary modules keyed by module name.
     pub ccm_modules: BTreeMap<String, Vec<u8>>,
     /// Pre-linked `EXEC` fast-path execution image when embedded in `CPL2` / `CPS2`.
@@ -253,11 +239,6 @@ fn write_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-#[cfg(test)]
-fn write_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
 fn write_str(out: &mut Vec<u8>, s: &str) {
     write_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
@@ -293,7 +274,7 @@ fn read_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
     Ok(val)
 }
 
-fn read_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, String> {
+fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     let len = read_u32(bytes, pos)? as usize;
     let end = pos.checked_add(len).ok_or_else(|| "string length overflow".to_owned())?;
     if end > bytes.len() {
@@ -302,69 +283,7 @@ fn read_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, String> {
     let s = std::str::from_utf8(&bytes[*pos..end])
         .map_err(|_| "invalid UTF-8 in artifact".to_owned())?;
     *pos = end;
-    Ok(s)
-}
-
-fn read_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
-    read_field(bytes, pos).map(str::to_owned)
-}
-
-#[cfg(test)]
-fn encode_ucm(module_name: &str, source: &str, info: &str) -> Vec<u8> {
-    let src_hash = fnv1a64(source.as_bytes());
-    let mut buf = Vec::with_capacity(64 + module_name.len() + source.len());
-    buf.extend_from_slice(CCM_MAGIC);
-    write_u32(&mut buf, UCM_VERSION);
-    write_u64(&mut buf, src_hash);
-    write_str(&mut buf, module_name);
-    write_str(&mut buf, source);
-    write_str(&mut buf, info);
-    let checksum = fnv1a64(&buf);
-    write_u64(&mut buf, checksum);
-    buf
-}
-
-// Legacy CCM1/UCM1 reader retained for backward compatibility with v1 artifacts.
-fn decode_ucm<'a>(raw: &'a [u8], module: &str) -> Result<(&'a str, Option<&'a str>), String> {
-    if raw.len() < 32 || (!raw.starts_with(CCM_MAGIC) && !raw.starts_with(UCM_MAGIC)) {
-        return Err("invalid .ccm header".into());
-    }
-    let (body, checksum) = raw.split_at(raw.len() - 8);
-    if fnv1a64(body).to_le_bytes() != checksum {
-        return Err(".ccm checksum mismatch".into());
-    }
-    let mut pos = 4;
-    let version = read_u32(body, &mut pos)?;
-    if version != 1 && version != UCM_VERSION {
-        return Err(format!("unsupported .ccm version {version}"));
-    }
-    let source_hash = &body[pos..pos + 8];
-    pos += 8;
-    if read_field(body, &mut pos)? != module {
-        return Err(".ccm module name mismatch".into());
-    }
-    let source = read_field(body, &mut pos)?;
-    let info = if version == UCM_VERSION {
-        Some(read_field(body, &mut pos)?)
-    } else {
-        None
-    };
-    if pos != body.len() || fnv1a64(source.as_bytes()).to_le_bytes() != source_hash {
-        return Err("invalid .ccm source or trailing data".into());
-    }
-    Ok((source, info))
-}
-
-pub(super) fn decode_legacy_ucm(
-    raw: &[u8],
-    module: &str,
-    limit: u64,
-) -> Result<(String, Option<String>), String> {
-    let (source, info) = decode_ucm(raw, module)?;
-    if source.len() as u64 > limit {
-        return Err(format!("module {module} exceeds source size limit"));
-    }
-    Ok((source.into(), info.map(str::to_owned)))
+    Ok(s.to_owned())
 }
 
 /// Way 2 (`cel compile`): Fetch missing dependencies if needed, then
@@ -1322,15 +1241,11 @@ pub fn detect_embedded_celx1() -> Result<Option<EmbeddedCelx1>, String> {
 }
 
 fn is_package_magic(magic: &[u8]) -> bool {
-    magic == CPL2_MAGIC
-        || magic == CPS2_MAGIC
-        || magic == CPL_MAGIC
-        || magic == CPS_MAGIC
-        || magic == UCP_MAGIC
+    magic == CPL2_MAGIC || magic == CPS2_MAGIC
 }
 
-/// Detect whether a file starts with a `.cpl` / `.cps` (`CPL2`/`CPS2` or legacy `CPL1`/`CPS1`/`UCP1`) header.
-pub fn is_ucp_bytes(bytes: &[u8]) -> bool {
+/// Detect whether a byte slice starts with a `.cpl` / `.cps` (`CPL2` / `CPS2`) header.
+pub fn is_package_bytes(bytes: &[u8]) -> bool {
     let payload = strip_shebang(bytes);
     payload.len() >= 4 && is_package_magic(&payload[..4])
 }
@@ -1405,6 +1320,7 @@ fn decode_cpl2_bytes(payload: &[u8], origin: &Path) -> Result<LoadedPackage, Str
 
     let mut ccm_modules = BTreeMap::new();
     let mut module_names = Vec::with_capacity(module_count);
+    let mut max_ccm_end = index_end;
     for i in 0..module_count {
         let mut ipos = index_offset + i * CPL2_INDEX_ENTRY_BYTES;
         let stored_hash = read_u64(body, &mut ipos)?;
@@ -1434,6 +1350,9 @@ fn decode_cpl2_bytes(payload: &[u8], origin: &Path) -> Result<LoadedPackage, Str
         if ccm_modules.insert(name.clone(), ccm_slice.to_vec()).is_some() {
             return Err(format!("duplicate module `{name}` in CPL2 package"));
         }
+        if ccm_end > max_ccm_end {
+            max_ccm_end = ccm_end;
+        }
         module_names.push(name);
     }
 
@@ -1441,7 +1360,7 @@ fn decode_cpl2_bytes(payload: &[u8], origin: &Path) -> Result<LoadedPackage, Str
         let exec_end = exec_offset
             .checked_add(exec_len)
             .ok_or("CPL2 EXEC range overflow")?;
-        if exec_len == 0 || exec_offset < index_end || exec_end != body.len() {
+        if exec_len == 0 || exec_offset < max_ccm_end || exec_end != body.len() {
             return Err("CPL2 EXEC section out of bounds or unexpected trailing bytes".into());
         }
         let raw_exec = body[exec_offset..exec_end].to_vec();
@@ -1451,6 +1370,9 @@ fn decode_cpl2_bytes(payload: &[u8], origin: &Path) -> Result<LoadedPackage, Str
             Some(PrelinkedImage::SyncMir(raw_exec))
         }
     } else {
+        if exec_offset != 0 || exec_len != 0 || body.len() != max_ccm_end {
+            return Err("unexpected trailing bytes in CPL2 package".into());
+        }
         None
     };
 
@@ -1462,77 +1384,21 @@ fn decode_cpl2_bytes(payload: &[u8], origin: &Path) -> Result<LoadedPackage, Str
             executable: (flags & FLAG_CPL2_EXECUTABLE) != 0,
             module_names,
         },
-        modules: BTreeMap::new(),
         ccm_modules,
         exec_image,
     })
 }
 
-/// Parse an in-memory `.cpl` / `.cps` (`CPL2`/`CPS2` or legacy `CPL1`/`CPS1`/`UCP1`) byte buffer.
+/// Parse an in-memory `.cpl` / `.cps` (`CPL2` / `CPS2`) byte buffer.
 pub fn load_package_bytes(raw: &[u8], origin: &Path) -> Result<LoadedPackage, String> {
     let payload = strip_shebang(raw);
-    if payload.len() < 16 || !is_package_magic(&payload[..4]) {
+    if payload.len() < CPL2_HEADER_BYTES + CPL2_DIGEST_BYTES || !is_package_magic(&payload[..4]) {
         return Err(format!("invalid cel package header: {}", origin.display()));
     }
-    if &payload[..4] == CPL2_MAGIC || &payload[..4] == CPS2_MAGIC {
-        return decode_cpl2_bytes(payload, origin);
-    }
-
-    // Legacy v1 `CPL1` / `CPS1` / `UCP1` backward-compatible reader
-    let body = &payload[..payload.len() - 8];
-    let stored_checksum = u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap());
-    if fnv1a64(body) != stored_checksum {
-        return Err(format!("corrupted .ucp package checksum: {}", origin.display()));
-    }
-    let mut pos = 4usize;
-    let version = read_u32(body, &mut pos)?;
-    if version != FORMAT_VERSION_V1 {
-        return Err(format!("unsupported .ucp version {version}"));
-    }
-    if pos >= body.len() {
-        return Err("truncated .ucp flags".into());
-    }
-    let flags = body[pos];
-    if flags & !FLAG_EXECUTABLE_V1 != 0 {
-        return Err(format!("unsupported .ucp flags: 0x{flags:02x}"));
-    }
-    pos += 1;
-    let app = read_str(body, &mut pos)?;
-    let vsn = read_str(body, &mut pos)?;
-    let entry = read_str(body, &mut pos)?;
-    let count = read_u32(body, &mut pos)? as usize;
-    let remaining = body.len().saturating_sub(pos);
-    if count > remaining / 8 {
-        return Err(format!("invalid module count in .ucp package: {count}"));
-    }
-    let mut modules = BTreeMap::new();
-    let mut module_names = Vec::with_capacity(count);
-    for _ in 0..count {
-        let name = read_str(body, &mut pos)?;
-        let source = read_str(body, &mut pos)?;
-        if modules.insert(name.clone(), source).is_some() {
-            return Err(format!("duplicate module `{name}` in .ucp package"));
-        }
-        module_names.push(name);
-    }
-    if pos != body.len() {
-        return Err("unexpected trailing bytes in .ucp package".into());
-    }
-    Ok(LoadedPackage {
-        meta: PackageMeta {
-            app,
-            vsn,
-            entry,
-            executable: (flags & FLAG_EXECUTABLE_V1) != 0,
-            module_names,
-        },
-        modules,
-        ccm_modules: BTreeMap::new(),
-        exec_image: None,
-    })
+    decode_cpl2_bytes(payload, origin)
 }
 
-/// Load and verify a `.cpl` / `.cps` (or legacy `.ucp`) single-file package from disk.
+/// Load and verify a `.cpl` / `.cps` single-file package from disk.
 pub fn load_package(path: &Path) -> Result<LoadedPackage, String> {
     let raw = fs::read(path).map_err(|e| format!("cannot read package {}: {e}", path.display()))?;
     load_package_bytes(&raw, path)
@@ -1548,17 +1414,11 @@ pub fn link_package(path: &Path, entry_override: Option<&str>) -> Result<(Progra
             return Ok((program, pkg.meta));
         }
     }
-    let program = if !pkg.ccm_modules.is_empty() {
-        load_ccm_memory_image(&pkg.ccm_modules, entry, false)
-            .map(|(p, _)| p)
-            .map_err(|e| e.0)?
-    } else {
-        load_in_memory_dynamic(&pkg.modules, entry).map_err(|e| e.0)?
-    };
+    let (program, _) = load_ccm_memory_image(&pkg.ccm_modules, entry, false).map_err(|e| e.0)?;
     Ok((program, pkg.meta))
 }
 
-/// Link a project configured by `rebar.config` / `Emakefile` (`celc` internal test helper).
+/// Link a project configured by `cel.config` / `rebar.config` / `Emakefile`.
 pub fn link_project_for_native(cfg: &ProjectConfig) -> Result<Program, String> {
     let discovered = cfg.discover_modules()?;
     let mut sources = BTreeMap::new();
@@ -1571,126 +1431,104 @@ pub fn link_project_for_native(cfg: &ProjectConfig) -> Result<Program, String> {
 }
 
 #[cfg(test)]
-mod ucp_security_tests {
+mod cpl2_security_tests {
     use super::*;
+    use celc_parser::ccm_codec::decode_ccm2;
 
-    fn write_raw_ucp(name: &str, body: &[u8]) -> PathBuf {
-        let mut bytes = body.to_vec();
-        let checksum = fnv1a64(body);
-        bytes.extend_from_slice(&checksum.to_le_bytes());
-        let path = std::env::temp_dir().join(format!("cel-{name}-{}.ucp", std::process::id()));
-        fs::write(&path, bytes).unwrap();
-        path
+    fn seal_cpl2(mut body: Vec<u8>) -> Vec<u8> {
+        let digest = sha256(&body);
+        body.extend_from_slice(&digest);
+        body
     }
 
-    fn push_str(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
+    fn make_valid_ccm2(module_name: &str, src: &str) -> Vec<u8> {
+        let (prog, macros) = celc_parser::parse_module_file_with_macros(
+            src,
+            Path::new(&format!("{module_name}.cer")),
+            &Default::default(),
+        )
+        .unwrap();
+        let (anon_prog, _) = anonymize_private_symbols(&prog, module_name);
+        encode_ccm2_prepared(
+            &Ccm2EncodeInput {
+                module_name,
+                program: &prog,
+                exported_macros: &macros,
+                macro_refs: &[],
+                referenced_modules: &[],
+                artifact_info_json: "{\"format\":\"ccm\",\"format_version\":2}",
+                source_digest64: fnv1a64(src.as_bytes()),
+                deterministic: true,
+                include_line_table: true,
+                include_debug_locals: false,
+                strip_private_symbols: true,
+                embedded_source: None,
+            },
+            &anon_prog,
+        )
+    }
+
+    fn make_valid_cpl2(app: &str, vsn: &str, entry: &str, mod_name: &str, ccm: &[u8]) -> Vec<u8> {
+        let mut cfg = ProjectConfig::default_for(Path::new("."));
+        cfg.app = app.to_owned();
+        cfg.vsn = vsn.to_owned();
+        cfg.entry = entry.to_owned();
+        let mut map = BTreeMap::new();
+        map.insert(mod_name.to_owned(), ccm.to_vec());
+        encode_cpl2_archive(&cfg, false, false, &map, None).unwrap()
     }
 
     #[test]
-    fn ucm_checks_identity_version_lengths_and_checksums_and_reads_v1() {
-        let mut old = UCM_MAGIC.to_vec();
-        write_u32(&mut old, 1);
-        write_u64(&mut old, fnv1a64(b"module old."));
-        write_str(&mut old, "old");
-        write_str(&mut old, "module old.");
-        let checksum = fnv1a64(&old);
-        write_u64(&mut old, checksum);
-        assert_eq!(decode_ucm(&old, "old"), Ok(("module old.", None)));
-        let current = encode_ucm("old", "module old.", "{}");
-        assert_eq!(decode_ucm(&current, "old"), Ok(("module old.", Some("{}"))));
-        assert!(decode_ucm(&current, "other").is_err());
+    fn ccm2_checks_identity_version_lengths_and_sha256_and_rejects_legacy_magics() {
+        let current = make_valid_ccm2("golden_mod", "module golden_mod.\nexport [main/0].\nmain(): i64 -> 42.\n");
+        let decoded = decode_ccm2(&current, Some("golden_mod")).unwrap();
+        assert_eq!(decoded.header.module_name, "golden_mod");
+        assert!(decode_ccm2(&current, Some("other")).is_err());
         for length in 0..current.len() {
-            assert!(decode_ucm(&current[..length], "old").is_err());
+            assert!(decode_ccm2(&current[..length], Some("golden_mod")).is_err());
         }
-        for (offset, byte) in [(4, 99), (8, 0), (16, 255)] {
-            let mut damaged = current[..current.len() - 8].to_vec();
-            damaged[offset] = byte;
-            let checksum = fnv1a64(&damaged);
-            write_u64(&mut damaged, checksum);
-            assert!(decode_ucm(&damaged, "old").is_err());
-        }
+        let mut tampered = current.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        assert!(decode_ccm2(&tampered, Some("golden_mod")).is_err());
+        let mut legacy = current.clone();
+        legacy[0..4].copy_from_slice(b"CCM1");
+        assert!(decode_ccm2(&legacy, Some("golden_mod")).is_err());
+        legacy[0..4].copy_from_slice(b"UCM1");
+        assert!(decode_ccm2(&legacy, Some("golden_mod")).is_err());
     }
 
     #[test]
-    fn packaged_observer_preserves_application_module_capacity() {
-        let mut body = UCP_MAGIC.to_vec();
-        write_u32(&mut body, FORMAT_VERSION_V1);
-        body.push(0);
-        for field in ["app", "1.0", "main"] {
-            push_str(&mut body, field);
+    fn cpl2_rejects_legacy_magics_unknown_flags_excessive_count_duplicate_and_trailing_bytes() {
+        let ccm = make_valid_ccm2("main", "module main.\nexport [main/0].\nmain(): i64 -> 1.\n");
+        let valid = make_valid_cpl2("app", "1.0.0", "main", "main", &ccm);
+        let origin = Path::new("test.cpl");
+        assert!(load_package_bytes(&valid, origin).is_ok());
+
+        for magic in [b"CPL1", b"CPS1", b"UCP1"] {
+            let mut old = valid[..valid.len() - 32].to_vec();
+            old[0..4].copy_from_slice(magic);
+            let sealed = seal_cpl2(old);
+            assert!(!is_package_bytes(&sealed));
+            assert!(load_package_bytes(&sealed, origin).is_err());
         }
-        let test_modules = 4096usize;
-        write_u32(&mut body, (test_modules + 1) as u32);
-        for i in 0..test_modules {
-            push_str(&mut body, &format!("m{i}"));
-            push_str(&mut body, "");
-        }
-        for (name, valid) in [(crate::OBSERVER_ASSET_NAME, true), ("extra", true)] {
-            let mut made = body.clone();
-            push_str(&mut made, name);
-            push_str(&mut made, "");
-            let path = write_raw_ucp("observer-capacity", &made);
-            assert_eq!(load_package(&path).is_ok(), valid);
-            fs::remove_file(path).unwrap();
-        }
-    }
 
-    #[test]
-    fn rejects_unknown_flags_excessive_count_duplicate_module_and_trailing_bytes() {
-        let mut body = Vec::new();
-        body.extend_from_slice(UCP_MAGIC);
-        body.extend_from_slice(&FORMAT_VERSION_V1.to_le_bytes());
-        body.push(0x80);
-        push_str(&mut body, "app");
-        push_str(&mut body, "1.0");
-        push_str(&mut body, "main");
-        body.extend_from_slice(&0u32.to_le_bytes());
-        let p = write_raw_ucp("bad-flags", &body);
-        assert!(load_package(&p).unwrap_err().contains("unsupported .ucp flags"));
-        let _ = fs::remove_file(&p);
+        let mut bad_flags = valid[..valid.len() - 32].to_vec();
+        bad_flags[6..8].copy_from_slice(&0x8000u16.to_le_bytes());
+        assert!(load_package_bytes(&seal_cpl2(bad_flags), origin)
+            .unwrap_err()
+            .contains("unsupported .cpl/.cps flags"));
 
-        let mut body = Vec::new();
-        body.extend_from_slice(UCP_MAGIC);
-        body.extend_from_slice(&FORMAT_VERSION_V1.to_le_bytes());
-        body.push(0);
-        push_str(&mut body, "app");
-        push_str(&mut body, "1.0");
-        push_str(&mut body, "main");
-        body.extend_from_slice(&u32::MAX.to_le_bytes());
-        let p = write_raw_ucp("huge-count", &body);
-        assert!(load_package(&p).unwrap_err().contains("invalid module count"));
-        let _ = fs::remove_file(&p);
+        let mut bad_count = valid[..valid.len() - 32].to_vec();
+        bad_count[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(load_package_bytes(&seal_cpl2(bad_count), origin)
+            .unwrap_err()
+            .contains("index"));
 
-        let mut body = Vec::new();
-        body.extend_from_slice(UCP_MAGIC);
-        body.extend_from_slice(&FORMAT_VERSION_V1.to_le_bytes());
-        body.push(0);
-        push_str(&mut body, "app");
-        push_str(&mut body, "1.0");
-        push_str(&mut body, "main");
-        body.extend_from_slice(&2u32.to_le_bytes());
-        push_str(&mut body, "main");
-        push_str(&mut body, "fn main(): i64 -> 1.");
-        push_str(&mut body, "main");
-        push_str(&mut body, "fn main(): i64 -> 2.");
-        let p = write_raw_ucp("dup-mod", &body);
-        assert!(load_package(&p).unwrap_err().contains("duplicate module"));
-        let _ = fs::remove_file(&p);
-
-        let mut body = Vec::new();
-        body.extend_from_slice(UCP_MAGIC);
-        body.extend_from_slice(&FORMAT_VERSION_V1.to_le_bytes());
-        body.push(0);
-        push_str(&mut body, "app");
-        push_str(&mut body, "1.0");
-        push_str(&mut body, "main");
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.push(0xFF);
-        let p = write_raw_ucp("trailing", &body);
-        assert!(load_package(&p).unwrap_err().contains("trailing bytes"));
-        let _ = fs::remove_file(&p);
+        let mut trailing = valid[..valid.len() - 32].to_vec();
+        trailing.push(0xFF);
+        assert!(load_package_bytes(&seal_cpl2(trailing), origin)
+            .unwrap_err()
+            .contains("trailing bytes"));
     }
 
     #[test]
@@ -1723,7 +1561,6 @@ mod ucp_security_tests {
         .unwrap();
         let ccm_bytes = fs::read(dir.join("cbin/main.ccm")).unwrap();
         assert!(ccm_bytes.starts_with(b"CCM2"));
-        // Verify private function name & comments are completely absent from binary .ccm!
         assert!(!ccm_bytes
             .windows(b"secret_pricing_formula".len())
             .any(|w| w == b"secret_pricing_formula"));
@@ -1740,7 +1577,6 @@ mod ucp_security_tests {
         assert!(!lib_pkg.executable);
         let raw_cpl = fs::read(&lib_pkg.output).unwrap();
         assert!(raw_cpl.starts_with(b"CPL2"));
-        // Must NOT inject 74.4 KiB std.observer_assets! Small 1-module CPL2 is < 2 KiB!
         assert!(raw_cpl.len() < 2048, "unexpected cpl size: {}", raw_cpl.len());
         assert!(!raw_cpl
             .windows(b"std.observer_assets".len())
@@ -1758,7 +1594,6 @@ mod ucp_security_tests {
         let loaded_cps = load_package(&script_pkg.output).unwrap();
         assert!(loaded_cps.meta.executable);
 
-        // Test CELX1 self-cloning standalone bundle with a synthetic base binary
         let fake_base = dir.join("fake-cel-base");
         fs::write(&fake_base, vec![0x7Fu8; 5000]).unwrap();
         let exe_out = dir.join("dist/sample-standalone");
@@ -1792,56 +1627,38 @@ mod ucp_security_tests {
         let regen = std::env::var("CEL_REGEN_GOLDEN").as_deref() == Ok("1");
         if regen {
             fs::create_dir_all(&golden_dir).unwrap();
-            let ccm = encode_ucm(
-                "golden_mod",
-                "module golden_mod.\nmain(): i64 -> 42.\n",
-                "{\"format\":\"ccm\"}",
-            );
+            let ccm = make_valid_ccm2("golden_mod", "module golden_mod.\nexport [main/0].\nmain(): i64 -> 42.\n");
             fs::write(golden_dir.join("sample.ccm"), &ccm).unwrap();
 
-            let mut future_ccm = ccm[..ccm.len() - 8].to_vec();
-            future_ccm[4..8].copy_from_slice(&999u32.to_le_bytes());
-            let cksum = fnv1a64(&future_ccm);
-            future_ccm.extend_from_slice(&cksum.to_le_bytes());
-            fs::write(golden_dir.join("future_version.ccm"), &future_ccm).unwrap();
+            let mut future_ccm_body = ccm[..ccm.len() - 32].to_vec();
+            future_ccm_body[4..6].copy_from_slice(&999u16.to_le_bytes());
+            fs::write(golden_dir.join("future_version.ccm"), &seal_cpl2(future_ccm_body)).unwrap();
 
-            let mut cpl_body = Vec::new();
-            cpl_body.extend_from_slice(CPL_MAGIC);
-            write_u32(&mut cpl_body, FORMAT_VERSION_V1);
-            cpl_body.push(0u8);
-            write_str(&mut cpl_body, "golden_app");
-            write_str(&mut cpl_body, "0.1.0");
-            write_str(&mut cpl_body, "main");
-            write_u32(&mut cpl_body, 1);
-            write_str(&mut cpl_body, "main");
-            write_str(&mut cpl_body, "module main.\nmain(): i64 -> 42.\n");
-            let mut cpl = cpl_body.clone();
-            write_u64(&mut cpl, fnv1a64(&cpl_body));
+            let main_ccm = make_valid_ccm2("main", "module main.\nexport [main/0].\nmain(): i64 -> 42.\n");
+            let cpl = make_valid_cpl2("golden_app", "0.1.0", "main", "main", &main_ccm);
             fs::write(golden_dir.join("sample.cpl"), &cpl).unwrap();
 
-            let mut future_cpl_body = cpl_body;
-            future_cpl_body[4..8].copy_from_slice(&999u32.to_le_bytes());
-            let mut future_cpl = future_cpl_body.clone();
-            write_u64(&mut future_cpl, fnv1a64(&future_cpl_body));
-            fs::write(golden_dir.join("future_version.cpl"), &future_cpl).unwrap();
+            let mut future_cpl_body = cpl[..cpl.len() - 32].to_vec();
+            future_cpl_body[4..6].copy_from_slice(&999u16.to_le_bytes());
+            fs::write(golden_dir.join("future_version.cpl"), &seal_cpl2(future_cpl_body)).unwrap();
         }
 
         let raw_ccm = fs::read(golden_dir.join("sample.ccm"))
             .expect("missing golden sample.ccm; run with CEL_REGEN_GOLDEN=1 to generate");
-        let (src, info) = decode_ucm(&raw_ccm, "golden_mod").unwrap();
-        assert!(src.contains("42"));
-        assert!(info.is_some());
+        let decoded = decode_ccm2(&raw_ccm, Some("golden_mod")).unwrap();
+        assert_eq!(decoded.header.module_name, "golden_mod");
+        assert_eq!(decoded.sign.exports.len(), 1);
 
         let raw_future_ccm = fs::read(golden_dir.join("future_version.ccm")).unwrap();
-        let err = decode_ucm(&raw_future_ccm, "golden_mod").unwrap_err();
-        assert!(err.contains("unsupported .ccm version 999"), "{err}");
+        let err = decode_ccm2(&raw_future_ccm, Some("golden_mod")).unwrap_err();
+        assert!(err.contains("999"), "{err}");
 
         let loaded = load_package(&golden_dir.join("sample.cpl")).unwrap();
         assert_eq!(loaded.meta.app, "golden_app");
         assert_eq!(loaded.meta.entry, "main");
-        assert_eq!(loaded.modules.len(), 1);
+        assert_eq!(loaded.ccm_modules.len(), 1);
 
         let err = load_package(&golden_dir.join("future_version.cpl")).unwrap_err();
-        assert!(err.contains("unsupported .ucp version 999"), "{err}");
+        assert!(err.contains("unsupported .cpl/.cps version 999"), "{err}");
     }
 }

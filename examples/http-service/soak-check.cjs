@@ -46,7 +46,7 @@ function request(method,target,body='',expected=200){check();return new Promise(
 async function openPort(){const server=net.createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const value=server.address().port;await new Promise(r=>server.close(r));return value;}
 async function sign(text,counter){
  fs.writeFileSync(path.join(work,'package/src/main.cer'),text);const file=path.join(work,'complete.arb');
- const result=spawnSync(signer,['bundle','sign',path.join(work,'package'),'cel-source-v1',path.join(work,'fixture.seed'),'fixture-only',String(counter),file],{cwd:root,windowsHide:true,encoding:'utf8',timeout:15000});assert.equal(result.status,0,result.stdout+result.stderr);fs.renameSync(file,bundle);
+ const result=spawnSync(signer,['bundle','sign',path.join(work,'package'),'cel-bytecode-v2',path.join(work,'fixture.seed'),'fixture-only',String(counter),file],{cwd:root,windowsHide:true,encoding:'utf8',timeout:15000});assert.equal(result.status,0,result.stdout+result.stderr);fs.renameSync(file,bundle);
 }
 async function round(){
  const index=++sequence,record={kept:'through-continuous-updates',sequence:index,data:'x'.repeat(index%2?4096:16384)};

@@ -7,7 +7,7 @@ package 是可签名资源目录；worker 有 Init，plain 使用相同 Actor �
 使用部署者自己的 Ed25519 私钥/公钥；不要把私钥放进待签名 package。工具接受 raw32 或 hex64 key 文件。输出路径必须尚不存在：
 
 ```powershell
-cel bundle sign examples/remote-spawn/package cel-source-v1 E:/keys/release.seed release-2026 7 E:/releases/workers-7.arb
+cel bundle sign examples/remote-spawn/package cel-bytecode-v2 E:/keys/release.seed release-2026 7 E:/releases/workers-7.arb
 cel bundle verify E:/releases/workers-7.arb release-2026 E:/keys/release.pub 7
 ```
 

@@ -44,12 +44,12 @@ fn key_bytes(file:&Path)->Result<[u8;32],String>{
  else{decode_hex(std::str::from_utf8(&bytes).map_err(|e|e.to_string())?.trim())?};
  material.as_slice().try_into().map_err(|_|"key must be 32 bytes".into())
 }
-fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),String>{
+fn files(dir:&Path,root:&Path,compile_bytecode:bool,output:&mut BTreeMap<String,Entry>)->Result<(),String>{
  for item in fs::read_dir(dir).map_err(|e|e.to_string())?{
   let item=item.map_err(|e|e.to_string())?;
   let meta=fs::symlink_metadata(item.path()).map_err(|e|e.to_string())?;
   if meta.file_type().is_symlink(){return Err(format!("symlink forbidden: {:?}",item.path()));}
-  if meta.is_dir(){files(&item.path(),root,output)?;continue;}
+  if meta.is_dir(){files(&item.path(),root,compile_bytecode,output)?;continue;}
   if !meta.is_file(){return Err("non-regular file in package".into());}
   let relative=item.path().strip_prefix(root).map_err(|e|e.to_string())?.to_path_buf();
   if relative==*"cel.toml"{continue;}
@@ -57,6 +57,13 @@ fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),Str
    .collect::<Vec<_>>().join("/");
   let path=item.path();
   let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
+  if compile_bytecode && ext=="cer"{
+   let src=fs::read_to_string(&path).map_err(|e|e.to_string())?;
+   let (mod_name,ccm_bytes)=cel_eval::spawn::encode_source_ccm2(&name,&src)?;
+   let ccm_key=format!("modules/{mod_name}.ccm");
+   if output.insert(ccm_key,Entry{kind:2,bytes:ccm_bytes}).is_some(){return Err("duplicate compiled module path".into());}
+   continue;
+  }
   let kind=match ext{"so"|"dll"=>1,"schema"=>3,_=>2};
   let bytes=fs::read(&path).map_err(|e|e.to_string())?;
   if output.insert(name,Entry{kind,bytes}).is_some(){return Err("duplicate path".into());}
@@ -65,6 +72,10 @@ fn files(dir:&Path,root:&Path,output:&mut BTreeMap<String,Entry>)->Result<(),Str
 }
 fn pack(args:&[String])->Result<(),String>{
  if args.len()!=8{return Err(usage());}
+ let target=&args[3];
+ if target=="cel-source-v1"{
+  return Err("cel-source-v1 has been retired; use `cel-bytecode-v2` (or `cel release`)".into());
+ }
  let root:std::path::PathBuf=Path::new(&args[2]).components().collect();
  let root_meta=fs::symlink_metadata(&root).map_err(|e|e.to_string())?;
  if root_meta.file_type().is_symlink()||!root_meta.is_dir(){
@@ -78,9 +89,11 @@ fn pack(args:&[String])->Result<(),String>{
  let manifest=fs::read(&manifest_path).map_err(|e|e.to_string())?;
  let signing=SigningKey::from_bytes(&key_bytes(Path::new(&args[4]))?);
  let counter=args[6].parse::<u64>().map_err(|e|e.to_string())?;
+ let is_bytecode=target==cel_eval::spawn::TARGET;
+ let abi_major=if is_bytecode{cel_eval::spawn::ABI_MAJOR}else{1};
  let mut entries=BTreeMap::new();
- files(&root,&root,&mut entries)?;
- let bundle=Bundle{manifest,target:args[3].clone(),abi_major:1,entries};
+ files(&root,&root,is_bytecode,&mut entries)?;
+ let bundle=Bundle{manifest,target:target.clone(),abi_major,entries};
  let contents=sign(&bundle,&signing,&args[5],counter).map_err(|e|format!("{e:?}"))?;
  // Never overwrite an existing release artifact.
  let mut output=fs::OpenOptions::new().write(true).create_new(true)

@@ -37,7 +37,7 @@ Worker 池由 Server 按 transient / one_for_one 监督。运行时异常后，�
 
 使用部署者自己的密钥与递增 counter 签名，再启动监听该包的服务：
 
-    cel bundle sign PATH_TO_PACKAGE cel-source-v1 E:/keys/publisher.seed publisher 2 E:/releases/http-next.arb
+    cel bundle sign PATH_TO_PACKAGE cel-bytecode-v2 E:/keys/publisher.seed publisher 2 E:/releases/http-next.arb
     cel run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --upgrade-bundle E:/releases/http-next.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry http --upgrade-min-counter 2
 
 追加 --native-segments target/http-native 即使用 LLVM 原生执行与在线更新。原有配置参数仍放在命令末尾的 -- 之后。发布包可在启动后放入；先写完整临时包，再替换监听路径。内容改变时尝试一次，验签、兼容性或编译失败保留当前服务，不对同一失败内容反复编译。单文件 run --service 支持此监听；run-project 暂不接该监听。初始化与启动配置不会重新执行。

@@ -1,6 +1,6 @@
 //! Finite FUNCTIONAL demo: one coordinator, two TCP participants, three VMs.
 //! All endpoints are ephemeral loopback; the fixed signer is TEST-ONLY.
-use std::{collections::{BTreeMap,BTreeSet,HashMap},net::{TcpListener,TcpStream},sync::Arc,thread,time::{Duration,Instant}};
+use std::{collections::{BTreeSet,HashMap},net::{TcpListener,TcpStream},sync::Arc,thread,time::{Duration,Instant}};
 use ed25519_dalek::SigningKey;
 use cel_distributed::{NodeId,node::{NodeIdentity,NodeName},manager::PeerLease,cookie::Cookie,transport::{PeerConnection,PeerOptions,TransportPolicy},rpc::{Endpoint,Handle,Incoming,IncomingKind,Answer,Binding},release::{Coordinator,CoordinatorPhase,Command,Action,Phase,Reference}};
 use cel_eval::{resident::{self,CohortMember,PublicationGroup},release_agent::ReleaseAgent};
@@ -44,9 +44,8 @@ fn main(){
  let old=delayed(include_str!("../../../examples/group-hot-update/v1.cer"));
  let next=delayed(include_str!("../../../examples/group-hot-update/package/src/main.cer"));
  let key=SigningKey::from_bytes(&[86;32]);let keys=HashMap::from([("fixture-only".into(),key.verifying_key())]);
- let bundle=cel_arb::Bundle{manifest:b"functional release fixture".to_vec(),target:cel_eval::spawn::TARGET.into(),abi_major:1,entries:BTreeMap::from([
-  (cel_eval::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:include_bytes!("../../../examples/group-hot-update/package/metadata/spawn-entries.txt").to_vec()}),
-  ("src/main.cer".into(),cel_arb::Entry{kind:2,bytes:next.into_bytes()})])};
+ let entries=cel_eval::spawn::build_bytecode_bundle_entries(&[("src/main.cer",&next)],Some(include_bytes!("../../../examples/group-hot-update/package/metadata/spawn-entries.txt"))).unwrap();
+ let bundle=cel_arb::Bundle{manifest:b"functional release fixture".to_vec(),target:cel_eval::spawn::TARGET.into(),abi_major:cel_eval::spawn::ABI_MAJOR,entries};
  let bytes=cel_arb::sign(&bundle,&key,"fixture-only",7).unwrap();let release=cel_arb::verify(&bytes,&keys,7).unwrap().release_id();
  // A valid Cookie peer has no release permission until separately authorized.
  let probe=Command{transaction:Reference::fresh().unwrap(),release,action:Action::Prepare,drain_ms:2000};

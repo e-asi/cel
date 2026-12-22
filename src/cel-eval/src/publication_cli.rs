@@ -81,14 +81,13 @@ mod tests{
  }
  #[test]
  fn signed_publication_watch_deduplicates_failures_and_accepts_replaced_bytes(){
-  use std::{collections::BTreeMap,fs};
+  use std::fs;
   let root=std::env::temp_dir().join(format!("cel-publish-watch-{}-{}",std::process::id(),cel_mailbox::Reference::fresh().unwrap().parts()[2]));
   fs::create_dir(&root).unwrap();let bundle_path=root.join("next.arb");let key_path=root.join("publisher.pub");
   let key=ed25519_dalek::SigningKey::from_bytes(&[84;32]);fs::write(&key_path,key.verifying_key().as_bytes()).unwrap();
   let source=include_str!("../../../examples/signed-hot-update/package/src/counter.cer");
-  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:1,entries:BTreeMap::from([
-   (crate::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:include_bytes!("../../../examples/signed-hot-update/package/metadata/spawn-entries.txt").to_vec()}),
-   ("src/counter.cer".into(),cel_arb::Entry{kind:2,bytes:source.as_bytes().to_vec()})])};
+  let entries=crate::spawn::build_bytecode_bundle_entries(&[("src/counter.cer",source)],Some(include_bytes!("../../../examples/signed-hot-update/package/metadata/spawn-entries.txt"))).unwrap();
+  let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:crate::spawn::ABI_MAJOR,entries};
   let options=crate::spawn::Options{bundles:vec![bundle_path.clone()],trusted:vec![("publisher".into(),key_path.clone())],allow:["counter".into()].into_iter().collect(),..Default::default()};
   let mut watch=Watch::new(Some(options)).unwrap().unwrap();
   let mut session=crate::resident::Plan::compile(include_str!("../../../examples/signed-hot-update/v1.cer"),"Counter",crate::resident::Config::default()).unwrap().start().unwrap();

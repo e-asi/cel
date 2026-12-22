@@ -12,7 +12,7 @@
 | 单文件长驻服务监听候选 | `cel run FILE --service ...` 加签名候选参数，按文件变化检查和提交。条件见 [CLI](../guide/cli.md#节点准入与签名扩展选项)。 |
 | 发布到多入口和多个节点 | `cel publish serve NODE.conf` 与 `cel publish apply BATCH.conf`。用 `publish request` 发已知契约的测试请求。 |
 
-源码标准发布目标是 `cel-source-v1`。将信任公钥分发给运行端，私钥由发布端保管。生产包的入口描述通常来自 `metadata/spawn-entries.txt`。每个入口明确源码路径、Actor、可导出 Handler、实例容量及 I/O 许可。不同宿主入口对 initializer、I/O 及实例数有附加约束。[签名源码模板](../../examples/signed-hot-update/package/metadata/spawn-entries.txt) · [低层签名参数](../guide/cli.md#bundle-sign-与-bundle-verify)
+标准预编译发布目标是 `cel-bytecode-v2`（`abi_major = 2`，携带剥离源码与擦除私有符号的 `modules/*.ccm` 二进制模块）。将信任公钥分发给运行端，私钥由发布端保管。生产包的入口描述通常来自 `metadata/spawn-entries.txt`。每个入口明确源码路径、Actor、可导出 Handler、实例容量及 I/O 许可。不同宿主入口对 initializer、I/O 及实例数有附加约束。[签名源码模板](../../examples/signed-hot-update/package/metadata/spawn-entries.txt) · [低层签名参数](../guide/cli.md#bundle-sign-与-bundle-verify)
 
 ## 状态兼容和提交
 

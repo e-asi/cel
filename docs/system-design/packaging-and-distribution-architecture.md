@@ -203,11 +203,11 @@ cel-<version>-<os>-<arch>/
 
 ### 5.1 单模块预编译格式 `CCM2`（`.ccm`）
 
-`CCM2` 既用于业务项目的 `cbin/*.ccm`、发行包外置功能库的 `lib/<feature>/cbin/*.ccm`，也作为 `cel(.exe)` 内部静态嵌入 `std/*.ccm` 的统一二进制格式。它采用固定 32 字节文件头 + 分段目录表（Section Table）+ 尾部 32 字节 SHA-256 校验摘要设计，同时兼容加载器通过前 4 字节魔数分流识别历史 `CCM1`/`UCM1`。
+`CCM2` 既用于业务项目的 `cbin/*.ccm`、发行包外置功能库的 `lib/<feature>/cbin/*.ccm`，也作为 `cel(.exe)` 内部静态嵌入 `std/*.ccm` 的统一二进制格式。它采用固定 32 字节文件头 + 分段目录表（Section Table）+ 尾部 32 字节 SHA-256 校验摘要设计（不保留任何旧版明文包装格式兼容分支）。
 
 | 字节偏移 | 字段名 | 类型 | 说明 |
 | ---: | :--- | :--- | :--- |
-| `0..4` | `magic` | `[u8; 4]` | 固定魔数 `b"CCM2"`（旧明文缓存格式为 `b"CCM1"` / `b"UCM1"`） |
+| `0..4` | `magic` | `[u8; 4]` | 固定魔数 `b"CCM2"` |
 | `4..6` | `format_major` | `u16` | 容器主版本号（当前为 `2`，不兼容变更时递增） |
 | `6..8` | `format_minor` | `u16` | 容器次版本号（当前为 `0`，向后兼容新增可选段时递增） |
 | `8..12` | `compiler_abi` | `u32` | Typed MIR / 标准库内建符号 ABI 版本号，不匹配时明确报版本错误 |
@@ -227,13 +227,13 @@ cel-<version>-<os>-<arch>/
 - **`LOCL`（Local Slot Symbols，可选，`--debug-info` 开启）**：记录寄存器与可恢复帧槽位的局部变量名与类型调试元数据，不含源码正文。
 - **`SRCT`（Compressed Source Text，可选，仅 `--embed-source` / `--debug-info=full` 开启）**：存放 4 字节未压缩长度 + zlib 压缩后的原始 UTF-8 `.cer` 源码字节流。所有下游交付打包器（`pack` / `escriptize` / `bundle-exe` / `release`）默认执行无损段裁剪：若未显式透传 `--embed-source`，在封装时直接移除 `SRCT` 段目录项与数据块、清除 `flags` 的 `HAS_EMBEDDED_SOURCE` 位并重新计算末尾 SHA-256，无需重新编译 `TMIR`。
 
-文件末尾 32 字节为覆盖 `0..file_len-32` 全部字节的 **SHA-256 完整性摘要**（替代 `CCM1` 中抗碰撞较弱的 64 位 FNV-1a）。
+文件末尾 32 字节为覆盖 `0..file_len-32` 全部字节的 **SHA-256 完整性摘要**。
 
 ### 5.2 多模块归档容器 `CPL2` / `CPS2`（`.cpl` 与 `.cps`）
 
 `.cps` 与 `.cpl` 共享完全相同的二进制主体，唯一区别是 `.cps` 在文件起始处带有 `#!/usr/bin/env cel\n`（19 字节）Shebang 行且 `flags` 置 `FLAG_EXECUTABLE = 1`。
 
-相较于 `CPL1` 必须从头到尾顺序 `read_str` 分配全部字符串入堆，`CPL2` 引入**定长模块偏移目录（Module Directory）**，使运行时可通过 `mmap` 直接按需定位入口模块与被调用模块：
+`CPL2` 采用**定长模块偏移目录（Module Directory）** + **预链接 `EXEC` 执行镜像**设计，使运行时既能零重链接直达 JIT 执行，也能按需二分定位任意单模块：
 
 ```text
 +-------------------------------------------------------------------+
@@ -300,11 +300,11 @@ cel-<version>-<os>-<arch>/
 
 | 条目路径 | Entry `kind` | 规范内容 |
 | :--- | :---: | :--- |
-| `(Bundle Header)` | — | `target = "cel-bytecode-v2"`（兼容过渡期 `"cel-source-v1"`）、`abi_major = 2`、`key_id`、单调递增 `release_counter`、Ed25519 签名 |
+| `(Bundle Header)` | — | `target = "cel-bytecode-v2"`、`abi_major = 2`、`key_id`、单调递增 `release_counter`、Ed25519 签名 |
 | `manifest` | — | `app`、`vsn`、`entry`、`counter`、`compiler_abi` |
 | `metadata/spawn-entries.txt` | `2` | 显式声明允许导出的 Actor、Handler 白名单、实例池容量上限与 I/O 权限（无此清单拒绝作为 Actor 服务发布） |
 | `metadata/actor-schemas.bin` | `2` | 各导出 Actor 的 `Schema` 版本、字段布局哈希与 `code_change(from_vsn -> to_vsn)` 迁移入口索引 |
-| `modules/<module>.ccm` | `2` | 确定性编译且剥离 `SRCT` 的项目模块及按需引用的非内嵌功能库 `CCM2` 镜像（过渡期 `cel-source-v1` 为 `<module>.cer`） |
+| `modules/<module>.ccm` | `2` | 确定性编译且剥离 `SRCT` 的项目模块及按需引用的非内嵌功能库 `CCM2` 镜像 |
 | `nifs/<target>/<name>.so\|.dll` | `1` | **仅限显式启用 NIF 的平台特定包**：受同一 Ed25519 根签名保护的原生 NIF 扩展库（不再用于普通 Cel Actor 代码） |
 
 ## 6. 分阶段整改与工程落地路线图
@@ -327,7 +327,7 @@ cel-<version>-<os>-<arch>/
 
 1. 在 `celc-mir` 与 `celc-project` 中实现私有符号擦除 Pass（内部函数转 `FuncId(u32)`、纯内部 `ValueShape` 字段名擦除与旁路 `symbols.map` 输出）及确定性二进制序列化/反序列化，落地 **§5.1 `CCM2`**（`STRT` / `SIGN` / `CNST` / `TMIR` / `LINE` / `LOCL` / `SRCT` + SHA-256 及打包自动剥离 `SRCT` 机制）。
 2. 将 `cel(.exe)` 内嵌的 `stdlib/std/*.cer` 由明文字符串 `include_str!` 升级为构建期预编译的 `std/*.ccm`（`CCM2` 二进制表），彻底消除运行期重复解析核心标准库的开销。
-3. 将 `cel compile`、`cel pack`、`cel escriptize`、`cel release` 默认输出切换至 `CCM2` / `CPL2` / `CPS2` / `cel-bytecode-v2`（加载器保留对 `CCM1` / `CPL1` / `CPS1` / `cel-source-v1` 的只读兼容）。
+3. 将 `cel compile`、`cel pack`、`cel escriptize`、`cel release`、`cel bundle sign` 全面统一至 `CCM2` / `CPL2` / `CPS2` / `cel-bytecode-v2`，彻底移除所有旧版明文包装兼容分支。
 
 ### P2：单一 `cel` 自克隆独立可执行打包（`cel bundle-exe`）
 

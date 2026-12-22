@@ -8,9 +8,9 @@
 
 | 文件 | 格式 | 验证测试 |
 |---|---|---|
-| `sample.ccm` / `future_version.ccm` | `CCM1`（v2）模块产物 | `celc-project::bundle::tests::compat_golden_ccm_and_cpl` |
-| `sample.cpl` / `future_version.cpl` | `CPL1`（v1）项目包 | `celc-project::bundle::tests::compat_golden_ccm_and_cpl` |
-| `sample.cpr` / `future_version.cpr` | `ARBBNDL1`（v1）签名发布包 | `cel-arb` `tests/compat_golden.rs` |
+| `sample.ccm` / `future_version.ccm` | `CCM2` 预编译二进制模块产物 | `celc-project::bundle::cpl2_security_tests::compat_golden_ccm_and_cpl` |
+| `sample.cpl` / `future_version.cpl` | `CPL2` 预链接二进制项目包 | `celc-project::bundle::cpl2_security_tests::compat_golden_ccm_and_cpl` |
+| `sample.cpr` / `future_version.cpr` | `ARBBNDL1`（`cel-bytecode-v2`）签名发布包 | `cel-arb` `tests/compat_golden.rs` |
 | `celact06_ping.bin` / `celact06_future_version.bin` | `CELACT06`（v1）Actor RPC 帧 | `cel-distributed::rpc_wire::tests::compat_golden_celact06` |
 
 ## 规则

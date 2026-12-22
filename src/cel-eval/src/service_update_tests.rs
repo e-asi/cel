@@ -1,12 +1,11 @@
 use super::*;
-use std::{collections::BTreeMap,fs,io::{Read,Write},net::{TcpListener,TcpStream},path::PathBuf};
+use std::{fs,io::{Read,Write},net::{TcpListener,TcpStream},path::PathBuf};
 use cel_nested_vm::{owned_async,scheduled_actor::Config};
 const PUBLICATION_WAIT:Duration=Duration::from_secs(25);
 fn root()->PathBuf{PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()}
 fn signed(source:&str,key:&ed25519_dalek::SigningKey,counter:u64)->Vec<u8>{
- let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:1,entries:BTreeMap::from([
-  (crate::spawn::DESCRIPTOR.into(),cel_arb::Entry{kind:2,bytes:b"CEL-SOURCE-SPAWN-1\nhttp|src/main.cer|Server|1|Run|io|-\n".to_vec()}),
-  ("src/main.cer".into(),cel_arb::Entry{kind:2,bytes:source.as_bytes().to_vec()})])};cel_arb::sign(&bundle,key,"publisher",counter).unwrap()
+ let entries=crate::spawn::build_bytecode_bundle_entries(&[("src/main.cer",source)],Some(b"CEL-SOURCE-SPAWN-1\nhttp|src/main.cer|Server|1|Run|io|-\n")).unwrap();
+ let bundle=cel_arb::Bundle{manifest:vec![],target:crate::spawn::TARGET.into(),abi_major:crate::spawn::ABI_MAJOR,entries};cel_arb::sign(&bundle,key,"publisher",counter).unwrap()
 }
 fn request(address:&str,method:&str,target:&str,body:&str)->String{
  let until=Instant::now()+Duration::from_secs(3);let mut socket=loop{match TcpStream::connect(address){Ok(socket)=>break socket,Err(e)=>{assert!(Instant::now()<until,"connect: {e}");std::thread::sleep(Duration::from_millis(5));}}};

@@ -31,7 +31,7 @@ cel run - [运行选项] [-- APP_ARGS...]
 cel run FILE.cer --actor ActorName --handler HandlerName [--arg CONSTANT]... [运行选项]
 ```
 
-源码入口通常是零参数 `main()`。运行时自动识别挂起并由内置 Cranelift JIT（`native-stack` 或 `resumable`）编译执行。文件参数为 `-` 时，从 stdin 读取完整 UTF-8 程序。便携包（`.cpl`）与脚本包（`.cps`）使用包内入口和模块，读取时也兼容识别历史 `.ucp`。单次 Actor 调用从新状态开始，Handler 也可用数字 ID，参数按 Cel 常量解析。使用 `--check` 只检查入口而不启动 VM。
+源码入口通常是零参数 `main()`。运行时自动识别挂起并由内置 Cranelift JIT（`native-stack` 或 `resumable`）编译执行。文件参数为 `-` 时，从 stdin 读取完整 UTF-8 程序。便携包（`.cpl`）与脚本包（`.cps`）使用包内预编译 `CCM2` 模块与预链接执行镜像。单次 Actor 调用从新状态开始，Handler 也可用数字 ID，参数按 Cel 常量解析。使用 `--check` 只检查入口而不启动 VM。
 
 ```powershell
 cel run examples/hello-stdout/main.cer --json

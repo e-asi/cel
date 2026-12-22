@@ -80,7 +80,7 @@ export async function startLab(cel = debugCel) {
   await mkdir(scratch, { recursive: true });
   const work = await mkdtemp(join(scratch, 'observer-lab-'));
   const project = join(work, 'app');
-  const bundle = join(work, 'lab.ucp');
+  const bundle = join(work, 'lab.cpl');
   const nonce = randomBytes(24).toString('hex');
   const server = createServer();
   const connections = new Set();

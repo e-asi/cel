@@ -404,7 +404,7 @@ fn read_program_file(path:&Path)->std::result::Result<Option<String>,String>{
  if build_cli::has_package_extension(path){return Ok(None);}
  let file=std::fs::File::open(path).map_err(|error|error.to_string())?;
  let bytes=read_source_bytes(file)?;
- let is_package=celc_project::bundle::is_ucp_bytes;
+ let is_package=celc_project::bundle::is_package_bytes;
  if is_package(&bytes){return Ok(None);}
  // A long shebang can put the magic outside the source-sized prefix.
  if bytes.len()>MAX_SOURCE_BYTES && bytes.starts_with(b"#!")

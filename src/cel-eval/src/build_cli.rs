@@ -536,7 +536,7 @@ fn run_pack(args: &[String], executable: bool, json: bool) -> i32 {
 pub(super) fn has_package_extension(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("cpl" | "cps" | "ucp")
+        Some("cpl" | "cps")
     )
 }
 

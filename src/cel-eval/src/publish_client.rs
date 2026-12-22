@@ -3,7 +3,7 @@ use std::net::TcpStream;
 fn verified(config:&config::Common)->Result<[u8;32]>{
  let bytes=crate::spawn::bounded_file(&config.bundle,2*1024*1024).map_err(diagnostics)?;let keys=crate::spawn::trusted_keys(&config.trusted).map_err(diagnostics)?;
  let verified=cel_arb::verify(&bytes,&keys,config.minimum).map_err(|error|format!("publication signature verification failed: {error:?}"))?;
- let bundle=verified.bundle();if bundle.target!=crate::spawn::TARGET||bundle.abi_major!=1||bundle.entries.values().any(|entry|entry.kind!=2)||!bundle.entries.contains_key(crate::spawn::DESCRIPTOR){return Err("publication requires a signed resource-only source package".into());}Ok(verified.release_id())
+ let bundle=verified.bundle();if bundle.target!=crate::spawn::TARGET||bundle.abi_major!=crate::spawn::ABI_MAJOR||bundle.entries.values().any(|entry|!matches!(entry.kind,1|2))||!bundle.entries.contains_key(crate::spawn::DESCRIPTOR){return Err("publication requires a signed cel-bytecode-v2 package".into());}Ok(verified.release_id())
 }
 fn connect(batch:&config::Batch,selected:Option<&NodeName>)->Result<(NodeManager,rpc::Endpoint)>{
  let manager=manager(&batch.common,None)?;let mut leases=vec![];let until=Instant::now()+batch.common.setup;

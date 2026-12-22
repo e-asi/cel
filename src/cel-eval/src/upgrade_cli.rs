@@ -3,7 +3,7 @@
 //! 2. Checks Actor `code_change` compatibility against previous release snapshot
 //!    (or `--from OLD_DIR_OR_FILE`).
 //! 3. Auto-advances monotonic anti-replay counter via durable `CounterStore`.
-//! 4. Signs a verified `cel-source-v1` Ed25519 `.arb` bundle (supports `--key`
+//! 4. Signs a verified `cel-bytecode-v2` Ed25519 `.arb` bundle (supports `--key`
 //!    or `--dev-key` for local development).
 //! 5. Optionally pushes the signed bundle to running nodes via `--batch BATCH.conf`.
 use std::collections::{BTreeMap, HashMap};
@@ -353,14 +353,9 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
         for source in crate::spawn::deployment_sources(&metadata)
             .map_err(|e| format!("invalid deployment descriptor: {e:?}"))?
         {
-            if entries.contains_key(&source) {
-                continue;
+            if !entries.contains_key(&source) && !source_paths.contains_key(&source) {
+                return Err(format!("deployment source {source} is outside the project's module set"));
             }
-            let target_key = source_paths
-                .get(&source)
-                .ok_or_else(|| format!("deployment source {source} is outside the project's module set"))?;
-            let bytes = entries[target_key].bytes.clone();
-            entries.insert(source, Entry { kind: 2, bytes });
         }
         entries.insert(crate::spawn::DESCRIPTOR.into(), Entry { kind: 2, bytes: metadata });
     } else if opts.batch.is_some() || !actor_schemas_summary.is_empty() {
@@ -400,7 +395,7 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    // 4. Sign a `cel-source-v1` Ed25519 ARB bundle and self-verify it.
+    // 4. Sign a `cel-bytecode-v2` Ed25519 ARB bundle and self-verify it.
     let (signing_key, pub_path) = load_or_create_signing_key(&release_dir, &opts)?;
     let manifest = format!(
         "app = \"{}\"\nvsn = \"{}\"\nentry = \"{}\"\ncounter = {}\ncompiler_abi = {}\n",
@@ -409,8 +404,8 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
     .into_bytes();
     let bundle = Bundle {
         manifest,
-        target: crate::spawn::TARGET_BYTECODE_V2.to_owned(),
-        abi_major: crate::spawn::ABI_BYTECODE_V2,
+        target: crate::spawn::TARGET.to_owned(),
+        abi_major: crate::spawn::ABI_MAJOR,
         entries,
     };
     let signed_bytes = sign(&bundle, &signing_key, &opts.key_id, counter)

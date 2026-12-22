@@ -16,13 +16,13 @@ fn compat_golden_arb_cpr() {
         fs::create_dir_all(&golden_dir).unwrap();
         let mut entries = BTreeMap::new();
         entries.insert(
-            "metadata/stackless-source.cer".to_string(),
-            Entry { kind: 2, bytes: b"module main.\nmain(): i64 -> 42.\n".to_vec() },
+            "modules/main.ccm".to_string(),
+            Entry { kind: 2, bytes: b"CCM2\x02\x00".to_vec() },
         );
         let bundle = Bundle {
-            manifest: b"{\"format\":\"cel-source-v1\"}".to_vec(),
-            target: "cel-vm-v1".to_string(),
-            abi_major: 1,
+            manifest: b"{\"format\":\"cel-bytecode-v2\"}".to_vec(),
+            target: "cel-bytecode-v2".to_string(),
+            abi_major: 2,
             entries,
         };
         let signed = sign(&bundle, &signing_key, "golden-key-1", 1).unwrap();
@@ -36,8 +36,8 @@ fn compat_golden_arb_cpr() {
     let raw = fs::read(golden_dir.join("sample.cpr"))
         .expect("missing golden sample.cpr; run with CEL_REGEN_GOLDEN=1 to generate");
     let verified = verify(&raw, &trusted, 1).unwrap();
-    assert_eq!(verified.bundle().target, "cel-vm-v1");
-    assert_eq!(verified.bundle().abi_major, 1);
+    assert_eq!(verified.bundle().target, "cel-bytecode-v2");
+    assert_eq!(verified.bundle().abi_major, 2);
     assert_eq!(verified.key_id(), "golden-key-1");
     assert_eq!(verified.release_counter(), 1);
 

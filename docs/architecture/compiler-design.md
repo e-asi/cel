@@ -42,9 +42,9 @@ flowchart LR
 
 | 产物 | 生产与读取 | 兼容与安全边界 |
 | --- | --- | --- |
-| `.ccm` | `cel compile` 生成在 `cbin/` 下。当前 `CCM1` v2 记录模块身份、已验证源码、导出元数据与 FNV-1a 校验（目标架构演进为 `CCM2` 预编译二进制 Typed MIR，不再默认携带明文源码）。 | 源内容与编译选项参与缓存命中；读取器向下识别历史 `UCM1` 魔数。 |
+| `.ccm` | `cel compile` 生成在 `cbin/` 下。采用 `CCM2` 预编译二进制模块格式（`STRT`/`SIGN`/`CNST`/`TMIR`/`LINE` + SHA-256），默认擦除私有符号且不携带明文源码。 | 源内容与编译选项参与增量缓存命中校验。 |
 | 项目检查缓存 | `cel check DIR` 在 `cbin/.check-cache.json` 记录已通过模块的传递依赖指纹。 | 传递闭包未变化时直接跳过重复类型检查；要求全量独立重验时加 `--force`。 |
-| `.cpl`、`.cps` | `cel pack` 与 `cel escriptize` 打包入口清单与项目模块归档（`.cps` 带 `#!/usr/bin/env cel` 头与平台启动器）。目标 VM 在读包时校验完整性并链接 JIT 执行。 | 内部格式带魔数、版本和完整性校验，兼容读取历史 `.ucp`。完整性校验仅防传输损坏，跨信任域发布须走 `.cpr` 签名包。 |
+| `.cpl`、`.cps` | `cel pack` 与 `cel escriptize` 生成的 `CPL2` / `CPS2` 二进制归档（含定长模块索引、64B 对齐 `CCM2` 与预链接 `EXEC` 快路径镜像）。 | 末尾带 32 字节 SHA-256 完整性校验；跨信任域发布与热更新须走 `cel-bytecode-v2` `.cpr` 签名包。 |
 | `.cpr` 签名发布包 | `cel release`（或 `cel upgrade`、`cel bundle sign`）输出 Ed25519 签名的 `cel-arb` 发布包。 | 宿主核验信任公钥签名、内容摘要、目标类型、单调反重放计数器与 `spawn-entries.txt` / Actor `code_change` 契约后才允许装入或切换。 |
 
 详细的当前打包实现见 [模块与包实现](../../src/celc-project/src/bundle.rs) 和 [部署手册](../deployment/README.md)。相同源码在不同帧执行方式下的共同语义见 [后端契约](执行器共同约束与后端契约.md)。

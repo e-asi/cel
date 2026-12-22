@@ -7,7 +7,7 @@
 生产包使用部署者自己的密钥签名：
 
 ```powershell
-cel bundle sign examples/signed-hot-update/package cel-source-v1 E:/keys/publisher.seed publisher 7 E:/releases/counter-7.arb
+cel bundle sign examples/signed-hot-update/package cel-bytecode-v2 E:/keys/publisher.seed publisher 7 E:/releases/counter-7.arb
 cel serve examples/signed-hot-update/v1.cer --actor Counter --upgrade-bundle E:/releases/counter-7.arb --upgrade-trust publisher=E:/keys/publisher.pub --upgrade-entry counter --upgrade-min-counter 7
 ```
 
