@@ -317,7 +317,15 @@ mod tests {
         assert!(candidates("map:conta").is_empty());
         assert_eq!(
             candidates("vec:"),
-            ["vec:from", "vec:len", "vec:new", "vec:pop", "vec:push"]
+            [
+                "vec:all", "vec:any", "vec:capacity", "vec:clear", "vec:concat",
+                "vec:contains", "vec:dedup", "vec:drop", "vec:enumerate", "vec:extend",
+                "vec:filter", "vec:find", "vec:first", "vec:flatten", "vec:fold",
+                "vec:from", "vec:get", "vec:index_of", "vec:insert", "vec:is_empty",
+                "vec:last", "vec:len", "vec:map", "vec:new", "vec:pop", "vec:push",
+                "vec:repeat", "vec:reverse", "vec:slice", "vec:swap", "vec:take",
+                "vec:truncate", "vec:with_capacity", "vec:zip",
+            ]
         );
         assert!(candidates("load(\"std.ma").contains(&"std.math".into()));
         assert!(candidates("load(\"ma").contains(&"math".into()));

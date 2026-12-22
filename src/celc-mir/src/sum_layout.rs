@@ -49,6 +49,7 @@ enum ByteStorage {
     Pooled(Arc<Vec<u8>>),
     Word(Arc<FrozenBytes<[u8; 8]>>),
     Snapshot(Arc<FrozenBytes<Arc<[u8]>>>),
+    Owner(Arc<FrozenBytes<OwnedBytes>>),
     BatchSlice { batch: Arc<SharedBatch>, index: u32 },
 }
 
@@ -129,6 +130,14 @@ struct SharedBatch {
 
 // Existing users can retain an Arc<Vec<u8>>. Build that representation only
 // when asked, and share it between every clone of the same frozen payload.
+struct OwnedBytes(Box<dyn AsRef<[u8]> + Send + Sync>);
+impl AsRef<[u8]> for OwnedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+
 struct FrozenBytes<T> {
     data: T,
     vector: OnceLock<Arc<Vec<u8>>>,
@@ -166,6 +175,13 @@ impl SharedBytes {
         Self::from_arc(Arc::new(v))
     }
     #[inline] pub fn from_arc(v: Arc<Vec<u8>>) -> Self { Self(ByteStorage::Vector(v)) }
+    /// Wrap an arbitrary owned byte buffer (such as `bytes::Bytes`) without copying.
+    #[inline] pub fn from_owner<T: AsRef<[u8]> + Send + Sync + 'static>(owner: T) -> Self {
+        if owner.as_ref().is_empty() {
+            return Self(ByteStorage::Empty);
+        }
+        Self(ByteStorage::Owner(FrozenBytes::new(OwnedBytes(Box::new(owner)))))
+    }
     /// Copy `slice` into a recycled thread-local `Arc<Vec<u8>>` when possible
     /// (zero heap allocations in steady state, bounded per-worker memory).
     #[inline] pub fn from_slice_pooled(slice: &[u8]) -> Self {
@@ -271,6 +287,7 @@ impl SharedBytes {
             ByteStorage::Vector(v) | ByteStorage::Pooled(v) => v.as_slice(),
             ByteStorage::Word(v) => &v.data,
             ByteStorage::Snapshot(v) => &v.data,
+            ByteStorage::Owner(v) => v.data.as_ref(),
             ByteStorage::BatchSlice { batch, index } => {
                 let (start, len, _) = &batch.slices[*index as usize];
                 let s = *start as usize;
@@ -287,6 +304,7 @@ impl SharedBytes {
             ByteStorage::Vector(v) | ByteStorage::Pooled(v) => v.capacity(),
             ByteStorage::Word(_) => 8,
             ByteStorage::Snapshot(v) => v.data.len(),
+            ByteStorage::Owner(v) => v.data.as_ref().len(),
             ByteStorage::BatchSlice { batch, index } => batch.slices[*index as usize].1 as usize,
         }
     }
@@ -302,6 +320,7 @@ impl SharedBytes {
             ByteStorage::Vector(_) | ByteStorage::Pooled(_) => None,
             ByteStorage::Word(v) => Some(v.writable_vector()),
             ByteStorage::Snapshot(v) => Some(v.writable_vector()),
+            ByteStorage::Owner(v) => Some(v.writable_vector()),
             ByteStorage::BatchSlice { batch, index } => {
                 let (start, len, cell) = &batch.slices[*index as usize];
                 Some(cell.get().cloned().unwrap_or_else(|| {
@@ -327,6 +346,7 @@ impl SharedBytes {
             ByteStorage::Vector(v) | ByteStorage::Pooled(v) => Arc::unwrap_or_clone(v),
             ByteStorage::Word(v) => v.into_vec(),
             ByteStorage::Snapshot(v) => v.into_vec(),
+            ByteStorage::Owner(v) => v.into_vec(),
             ByteStorage::BatchSlice { batch, index } => {
                 let (start, len, _) = &batch.slices[index as usize];
                 let s = *start as usize;
@@ -345,6 +365,7 @@ impl SharedBytes {
             ByteStorage::Vector(v) | ByteStorage::Pooled(v) => v,
             ByteStorage::Word(v) => v.as_arc(),
             ByteStorage::Snapshot(v) => v.as_arc(),
+            ByteStorage::Owner(v) => v.as_arc(),
             ByteStorage::BatchSlice { batch, index } => {
                 let (start, len, cell) = &batch.slices[*index as usize];
                 cell.get_or_init(|| {

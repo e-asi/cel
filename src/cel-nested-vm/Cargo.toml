@@ -62,3 +62,4 @@ mimalloc.workspace = true
 
 [dev-dependencies]
 cel-lifecycle = { path = "../cel-lifecycle" }
+celc-project = { path = "../celc-project" }

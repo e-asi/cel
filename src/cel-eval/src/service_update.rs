@@ -27,6 +27,7 @@ impl Watch{
   let context=celc_parser::SourceContext{file:&entry.source_file,synthetic_prefix_bytes:0,snippet:false};
   let (ast,_)=celc_parser::parse_source(&entry.source,context,&[],&Default::default())
     .map_err(|errors|error("E_PARSE",errors.into_iter().map(|e|e.message).collect::<Vec<_>>().join("; ")))?;
+  let ast=celc_project::link_standard_imports(ast).map_err(|e|error("E_LINK",e.0))?;
   let image=Arc::new(cel_code_lifetime::CodeImage::new(entry.counter,entry.release,schema,()));
   let mut runtime=self.runtime.clone();
   if !entry.io{runtime.io=None;}

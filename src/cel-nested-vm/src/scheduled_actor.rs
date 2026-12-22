@@ -1091,11 +1091,19 @@ impl CompletionSlot{
   }
  }
  fn wait_timeout(&self,timeout:Duration)->Option<Result<Option<Value>,Fault>>{
-  for _ in 0..16{
+  for _ in 0..64{
    if self.state.load(Ordering::Acquire)==COMP_READY{
     return unsafe{(*self.result.get()).take()};
    }
    std::hint::spin_loop();
+  }
+  if !timeout.is_zero(){
+   for _ in 0..4{
+    std::thread::yield_now();
+    if self.state.load(Ordering::Acquire)==COMP_READY{
+     return unsafe{(*self.result.get()).take()};
+    }
+   }
   }
   let deadline=Instant::now()+timeout;
   {
@@ -4300,8 +4308,9 @@ impl crate::owned_async::DirectSendHost for FastLeafSendHost<'_>{
   })
  }
 }
-const STAGED_BUCKETS_SHIFT:u32=5;
+const STAGED_BUCKETS_SHIFT:u32=7;
 const STAGED_BUCKETS:usize=1<<STAGED_BUCKETS_SHIFT;
+const STAGED_BUCKETS_MASK:usize=STAGED_BUCKETS-1;
 const STAGED_BUCKET_CAP:usize=32;
 #[inline]
 fn staged_bucket_idx(id:u64)->usize{
@@ -4619,7 +4628,22 @@ impl<'a> InlineSendCtx<'a>{
   if staged.buckets.is_empty(){
    staged.buckets=(0..STAGED_BUCKETS).map(|_|StagedBucket{actor_id:0,target:None,items:Vec::new()}).collect();
   }
-  let idx=staged_bucket_idx(target.id);
+  let idx0=staged_bucket_idx(target.id);
+  let idx1=(idx0+1)&STAGED_BUCKETS_MASK;
+  let idx={
+   let b=&staged.buckets;
+   if b[idx0].actor_id==target.id{
+    idx0
+   }else if b[idx1].actor_id==target.id{
+    idx1
+   }else if b[idx0].actor_id==0{
+    idx0
+   }else if b[idx1].actor_id==0{
+    idx1
+   }else{
+    idx0
+   }
+  };
   staged.pushes=staged.pushes.saturating_add(1);
   let mut evicted=false;
   {
@@ -4854,7 +4878,9 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   {
    let mut staged=self.staged.borrow_mut();
    if !staged.bypass&&!staged.buckets.is_empty(){
-    let idx=staged_bucket_idx(slot);
+    let idx0=staged_bucket_idx(slot);
+    let idx1=(idx0+1)&STAGED_BUCKETS_MASK;
+    let idx=if staged.buckets[idx0].actor_id==slot{idx0}else{idx1};
     let hit=staged.buckets[idx].actor_id==slot
      &&staged.buckets[idx].target.as_ref().is_some_and(|cur|
       cur.actor_type==target_type&&!cur.closed_atomic.load(Ordering::Acquire)&&cur.mailbox_quota.is_none()&&!cur.env.gate.is_active()
@@ -5090,6 +5116,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
   direct.try_write_frames_partial(self.actor.id,&slices[..frames.len()],max_bytes)
  }
  fn call_inline(&self,callee:&str,receiver:&Value,args:&mut crate::owned_async::DirectArgs,options:&Options)->Result<crate::owned_async::InlineOpOutcome,Fault>{
+  self.materialize_handoff_msg();
   self.flush_staged()?;
   use crate::owned_async::InlineOpOutcome;
   let Some(local)=self.local else{return Ok(InlineOpOutcome::Suspend);};

@@ -64,6 +64,13 @@ fn is_inlinable_module_helper(name: &str) -> bool {
     name.starts_with("__cel_mod_") || name.starts_with("__cel_mono___cel_mod_")
 }
 
+fn is_inlinable_builtin_call(name: &str) -> bool {
+    crate::codecs::is_builtin(name)
+        || crate::heap_codec::is_builtin(name)
+        || celc_parser::runtime_primitives::is_builtin(name)
+        || name.starts_with("std::")
+}
+
 fn is_acyclic_and_fully_reachable(f: &Function) -> bool {
     let n = f.blocks.len();
     let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = visited
@@ -122,14 +129,12 @@ fn eligible_callee(f: &Function) -> Option<CalleePlan> {
     }
     let touches_container = f.signature.parameters.iter().any(contains_heap_container)
         || f.signature.result.as_ref().is_some_and(contains_heap_container);
-    if !touches_container {
-        return None;
-    }
     if !is_acyclic_and_fully_reachable(f) {
         return None;
     }
 
     let mut total_ops = 0usize;
+    let mut has_builtin_call = false;
     let mut returns = Vec::new();
     for block in &f.blocks {
         total_ops += block.operations.len();
@@ -138,7 +143,9 @@ fn eligible_callee(f: &Function) -> Option<CalleePlan> {
         }
         for op in &block.operations {
             match op {
-                Op::Call { name, .. } if crate::codecs::is_builtin(name) => {}
+                Op::Call { name, .. } if is_inlinable_builtin_call(name) => {
+                    has_builtin_call = true;
+                }
                 Op::Call { .. } | Op::CallUnit { .. } => return None,
                 _ => {}
             }
@@ -150,6 +157,13 @@ fn eligible_callee(f: &Function) -> Option<CalleePlan> {
         }
     }
     if total_ops == 0 || returns.is_empty() {
+        return None;
+    }
+    // Preserve pure scalar/flat-record leaf helpers for resumable_jit's inline leaf
+    // specialization, while allowing thin single-block wrappers over runtime/std
+    // primitives (e.g. tcp:recv, tcp:write, time:monotonic_ns) to inline at zero cost.
+    let is_thin_builtin_wrapper = has_builtin_call && f.blocks.len() == 1 && total_ops <= 8;
+    if !touches_container && !is_thin_builtin_wrapper {
         return None;
     }
 
@@ -683,5 +697,53 @@ mod tests {
         .unwrap();
         let mut functions = nested::lower(&ast).unwrap();
         mangle_helper_and_inline(&mut functions, "peek", "__cel_mod_3_std_5_queue__peek");
+    }
+
+    #[test]
+    fn inlines_thin_stdlib_runtime_primitive_wrapper() {
+        let ast = celc_parser::parse(
+            "fn prim_recv(sock: u64, n: u64) -> Result<Binary, String> {
+                 if sock == n -> begin return Ok(<<>>); end end
+                 return Err(\"e\");
+             }
+             fn prim_mono() -> u64 {
+                 return 42;
+             }
+             fn recv_wrap(sock: u64, n: u64) -> Result<Binary, String> {
+                 return prim_recv(sock, n);
+             }
+             fn mono_wrap() -> u64 {
+                 return prim_mono();
+             }
+             fn caller(sock: u64) -> u64 {
+                 t0 = mono_wrap();
+                 case recv_wrap(sock, 64) of
+                     Ok(b) -> begin return len(b) + t0; end;
+                     Err(_) -> begin return t0; end
+                 end
+             }",
+        )
+        .unwrap();
+        let mut functions = nested::lower(&ast).unwrap();
+        for f in &mut functions {
+            if f.name == "prim_recv" {
+                f.name = "std::net::tcp_read".to_string();
+            } else if f.name == "prim_mono" {
+                f.name = "std::time::monotonic_ns".to_string();
+            }
+            for b in &mut f.blocks {
+                for op in &mut b.operations {
+                    if let Op::Call { name, .. } = op {
+                        if name == "prim_recv" {
+                            *name = "std::net::tcp_read".to_string();
+                        } else if name == "prim_mono" {
+                            *name = "std::time::monotonic_ns".to_string();
+                        }
+                    }
+                }
+            }
+        }
+        mangle_helper_and_inline(&mut functions, "recv_wrap", "__cel_mod_3_std_3_tcp__recv");
+        mangle_helper_and_inline(&mut functions, "mono_wrap", "__cel_mod_3_std_4_time__monotonic_ns");
     }
 }

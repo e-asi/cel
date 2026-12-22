@@ -381,7 +381,7 @@ pub(crate) enum WsSendInlineOutcome{
 }
 pub(crate) enum WsRecvInlineOutcome{
  #[allow(dead_code)]
- Immediate{opcode:u8,body:Vec<u8>},
+ Immediate{opcode:u8,body:celc_mir::sum_layout::SharedBytes},
  #[allow(dead_code)]
  Armed,
  #[allow(dead_code)]
@@ -2892,7 +2892,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
        WsRecvInlineOutcome::Immediate{opcode,body}=>{
         let machine=self.machine();
         machine.store_ok(dest,Value::Vector{
-         elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body.into())].into(),
+         elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body)].into(),
          capacity:2,
         })?;
         machine.cursor.next_op+=1;

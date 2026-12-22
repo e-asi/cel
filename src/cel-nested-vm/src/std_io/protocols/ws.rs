@@ -388,7 +388,7 @@ impl Session {
         ticket: cel_net::sockets::DirectReadTicket,
         make_hook: F,
         on_before_arm: A,
-    ) -> cel_net::sockets::DirectFdArm<Result<(u8, Vec<u8>), String>>
+    ) -> cel_net::sockets::DirectFdArm<Result<(u8, SharedBytes), String>>
     where
         F: FnOnce() -> Arc<dyn cel_net::sockets::DirectReadHook>,
         A: FnOnce() -> Option<std::time::Instant>,
@@ -486,7 +486,7 @@ impl Session {
         Ok(Self::new(stream, info, #[cfg(target_os = "linux")] raw_fd))
     }
 
-    async fn recv(&self) -> Result<(u8, Vec<u8>), String> {
+    async fn recv(&self) -> Result<(u8, SharedBytes), String> {
         let mut reader = self.reader.lock().await;
         let message = reader
             .next()
@@ -499,18 +499,18 @@ impl Session {
             self.writer.lock().await.flush().await.map_err(error)?;
         }
         Ok(match message {
-            Message::Text(s) => (1, Bytes::from(s).into()),
-            Message::Binary(b) => (2, b.into()),
+            Message::Text(s) => (1, SharedBytes::from_owner(Bytes::from(s))),
+            Message::Binary(b) => (2, SharedBytes::from_owner(b)),
             Message::Close(frame) => {
                 let mut bytes = Vec::new();
                 if let Some(frame) = frame {
                     bytes.extend_from_slice(&u16::from(frame.code).to_be_bytes());
                     bytes.extend_from_slice(frame.reason.as_bytes());
                 }
-                (8, bytes)
+                (8, SharedBytes::from_vec(bytes))
             }
-            Message::Ping(b) => (9, b.into()),
-            Message::Pong(b) => (10, b.into()),
+            Message::Ping(b) => (9, SharedBytes::from_owner(b)),
+            Message::Pong(b) => (10, SharedBytes::from_owner(b)),
             Message::Frame(_) => return Err("unexpected raw WebSocket frame".into()),
         })
     }
@@ -528,7 +528,7 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
-    fn try_recv_direct(&self) -> cel_net::sockets::DirectFdTry<Result<(u8, Vec<u8>), String>> {
+    fn try_recv_direct(&self) -> cel_net::sockets::DirectFdTry<Result<(u8, SharedBytes), String>> {
         let Ok(mut reader) = self.reader.try_lock() else {
             return cel_net::sockets::DirectFdTry::Fallback;
         };
@@ -550,25 +550,25 @@ impl Session {
                     }
                 }
                 cel_net::sockets::DirectFdTry::Ready(match message {
-                    Message::Text(s) => Ok((1, Bytes::from(s).into())),
-                    Message::Binary(b) => Ok((2, b.into())),
+                    Message::Text(s) => Ok((1, SharedBytes::from_owner(Bytes::from(s)))),
+                    Message::Binary(b) => Ok((2, SharedBytes::from_owner(b))),
                     Message::Close(frame) => {
                         let mut bytes = Vec::new();
                         if let Some(frame) = frame {
                             bytes.extend_from_slice(&u16::from(frame.code).to_be_bytes());
                             bytes.extend_from_slice(frame.reason.as_bytes());
                         }
-                        Ok((8, bytes))
+                        Ok((8, SharedBytes::from_vec(bytes)))
                     }
-                    Message::Ping(b) => Ok((9, b.into())),
-                    Message::Pong(b) => Ok((10, b.into())),
+                    Message::Ping(b) => Ok((9, SharedBytes::from_owner(b))),
+                    Message::Pong(b) => Ok((10, SharedBytes::from_owner(b))),
                     Message::Frame(_) => Err("unexpected raw WebSocket frame".into()),
                 })
             }
         }
     }
 
-    fn try_recv_sync(&self) -> Option<Result<(u8, Vec<u8>), String>> {
+    fn try_recv_sync(&self) -> Option<Result<(u8, SharedBytes), String>> {
         let mut reader = self.reader.try_lock().ok()?;
         #[cfg(target_os = "linux")]
         let _guard = DirectSyncGuard::enter();
@@ -587,18 +587,18 @@ impl Session {
                     }
                 }
                 Some(match message {
-                    Message::Text(s) => Ok((1, Bytes::from(s).into())),
-                    Message::Binary(b) => Ok((2, b.into())),
+                    Message::Text(s) => Ok((1, SharedBytes::from_owner(Bytes::from(s)))),
+                    Message::Binary(b) => Ok((2, SharedBytes::from_owner(b))),
                     Message::Close(frame) => {
                         let mut bytes = Vec::new();
                         if let Some(frame) = frame {
                             bytes.extend_from_slice(&u16::from(frame.code).to_be_bytes());
                             bytes.extend_from_slice(frame.reason.as_bytes());
                         }
-                        Ok((8, bytes))
+                        Ok((8, SharedBytes::from_vec(bytes)))
                     }
-                    Message::Ping(b) => Ok((9, b.into())),
-                    Message::Pong(b) => Ok((10, b.into())),
+                    Message::Ping(b) => Ok((9, SharedBytes::from_owner(b))),
+                    Message::Pong(b) => Ok((10, SharedBytes::from_owner(b))),
                     Message::Frame(_) => Err("unexpected raw WebSocket frame".into()),
                 })
             }
@@ -745,7 +745,7 @@ pub(super) fn try_run_sync(
                         }
                     }
                     Some(Ok(Value::Vector {
-                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body.into())].into(),
+                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body)].into(),
                         capacity: 2,
                     }))
                 }
@@ -834,7 +834,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, mut args: Vec<Value>) -> Res
                         cx.close(*id)?;
                     }
                     Ok(Value::Vector {
-                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body.into())].into(),
+                        elements: vec![Value::Bytes(vec![opcode].into()), Value::Bytes(body)].into(),
                         capacity: 2,
                     })
                 }
@@ -913,14 +913,14 @@ mod tests {
             // UTF-8 code point split across continuation frames, interleaved with a Ping.
             masked_frame(&mut peer, 0x01, &[0xe7]).await;
             masked_frame(&mut peer, 0x89, b"p").await;
-            assert_eq!(session.recv().await.unwrap(), (9, vec![b'p']));
+            assert_eq!(session.recv().await.unwrap(), (9, SharedBytes::from_vec(vec![b'p'])));
             let mut pong = [0; 3];
             peer.read_exact(&mut pong).await.unwrap();
             assert_eq!(pong, [0x8a, 1, b'p']);
             masked_frame(&mut peer, 0x80, &[0x8c, 0xab]).await;
-            assert_eq!(session.recv().await.unwrap(), (1, "猫".as_bytes().to_vec()));
+            assert_eq!(session.recv().await.unwrap(), (1, SharedBytes::from_vec("猫".as_bytes().to_vec())));
             masked_frame(&mut peer, 0x88, &[3, 232]).await;
-            assert_eq!(session.recv().await.unwrap(), (8, vec![3, 232]));
+            assert_eq!(session.recv().await.unwrap(), (8, SharedBytes::from_vec(vec![3, 232])));
             let mut close = [0; 4];
             peer.read_exact(&mut close).await.unwrap();
             assert_eq!(close, [0x88, 2, 3, 232]);
@@ -959,12 +959,12 @@ mod tests {
                 async {
                     let (kind, data) = server.recv().await.unwrap();
                     server
-                        .send(outgoing(kind.into(), data.into(), 2048).unwrap())
+                        .send(outgoing(kind.into(), data, 2048).unwrap())
                         .await
                         .unwrap();
                 }
             );
-            assert_eq!(echo.unwrap(), (2, vec![0, 255]));
+            assert_eq!(echo.unwrap(), (2, SharedBytes::from_vec(vec![0, 255])));
             let (bad_client, bad_server) = tokio::join!(
                 Session::connect(&address, "wss://wrong.example/path", CA, 2048, &[]),
                 listener.accept(2048, &[])

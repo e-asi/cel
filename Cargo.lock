@@ -478,6 +478,7 @@ dependencies = [
  "celc-continuation",
  "celc-mir",
  "celc-parser",
+ "celc-project",
  "corosensei",
  "cranelift-codegen",
  "cranelift-frontend",

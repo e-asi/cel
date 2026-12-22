@@ -115,7 +115,8 @@ fn frozen_recovery_upgrade_preserves_live_socket_shared_state_then_restart_uses_
 fn reference_http_recovers_workers(_native:bool){
  use std::io::{Read,Write};
  let source=include_str!("../../../examples/http-service/main.cer");
- let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
+ let linked=celc_project::link_standard_imports(celc_parser::parse(source).unwrap()).unwrap();
+ let ast=celc_actor::local_actor::prepare(&linked).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,image).unwrap());
  let policy=ServicePolicy{control_handlers:[(catalog.plans()["Server"].contract().actor_type_id,1),(catalog.plans()["Worker"].contract().actor_type_id,1)].into_iter().collect(),request_timeout:Duration::from_secs(2)};
