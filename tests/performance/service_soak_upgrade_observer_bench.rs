@@ -37,15 +37,7 @@ fn compile_catalog(source: &str) -> (Arc<Catalog>, Arc<CodeImage>) {
 }
 
 fn run_observer_ab(workers: usize, duration_ms: u64, observer_on: bool) -> (f64, f64, f64, usize) {
-    let source = r#"
-    actor Worker {
-        state { hits: u64 = 0; }
-        on Handle(v: u64) -> u64 {
-            state.hits += 1;
-            return state.hits + v;
-        }
-    }
-    "#;
+    let source = include_str!("service_soak_upgrade_observer_bench.cer");
     let (catalog, image) = compile_catalog(source);
     let mut vm = Vm::new(workers, 256).expect("vm");
     let service = Service::attach_local(

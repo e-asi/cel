@@ -1,0 +1,74 @@
+//! Persistent store (`dets:` and `disk_log:`) benchmark workload written against `stdlib/std`.
+
+actor StoreWorker {
+    state {}
+    async on OpenDets(name: String, keypos: u64) -> Result<u64, String> {
+        table = dets:open_file(name, keypos)?;
+        return Ok(table.handle);
+    }
+    async on CloseDets(handle: u64) -> Result<bool, String> {
+        return dets:close(dets::Table { handle: handle, keypos: 1 });
+    }
+    async on DetsPut(handle: u64, keys: Vec<Binary>, payload: Binary) -> Result<u64, String> {
+        table = dets::Table { handle: handle, keypos: 1 };
+        n = len(keys);
+        i: u64 = 0;
+        while i < n {
+            row = term:tuple_push(
+                term:tuple_push(term:empty_tuple(), term:bin(clone(keys[i])))?,
+                term:bin(clone(payload)),
+            )?;
+            _ = dets:insert(clone(table), row)?;
+            i += 1;
+        }
+        return Ok(n);
+    }
+    async on DetsGet(handle: u64, key: Binary, iters: u64) -> Result<u64, String> {
+        table = dets::Table { handle: handle, keypos: 1 };
+        i: u64 = 0;
+        total: u64 = 0;
+        while i < iters {
+            case dets:lookup(clone(table), term:bin(clone(key)))? of
+                Some(row) -> begin
+                    case term:at(row, 1)? of
+                        Some(val) -> begin case term:as_bin(val) of Some(b) -> begin total += len(b); end; None -> begin return Err("expected binary"); end end; end;
+                        None -> begin return Err("missing payload field"); end
+                    end;
+                end;
+                None -> begin return Err("missing key"); end
+            end
+            i += 1;
+        }
+        return Ok(total);
+    }
+    async on OpenLog(name: String) -> Result<u64, String> {
+        logfile = disk_log:open(name)?;
+        return Ok(logfile.handle);
+    }
+    async on CloseLog(handle: u64) -> Result<bool, String> {
+        return disk_log:close(disk_log::Log { handle: handle });
+    }
+    async on LogAppend(handle: u64, count: u64, payload: Binary) -> Result<u64, String> {
+        logfile = disk_log::Log { handle: handle };
+        i: u64 = 0;
+        last: u64 = 0;
+        while i < count {
+            last = disk_log:log(clone(logfile), term:bin(clone(payload)))?;
+            i += 1;
+        }
+        return Ok(last + 1);
+    }
+    async on LogRead(handle: u64, entries: u64, iters: u64) -> Result<u64, String> {
+        logfile = disk_log::Log { handle: handle };
+        i: u64 = 0;
+        total: u64 = 0;
+        while i < iters {
+            case disk_log:read(clone(logfile), i % entries)? of
+                Some(entry) -> begin case term:as_bin(entry) of Some(b) -> begin total += len(b); end; None -> begin return Err("expected binary"); end end; end;
+                None -> begin return Err("missing log entry"); end
+            end
+            i += 1;
+        }
+        return Ok(total);
+    }
+}

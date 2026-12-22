@@ -1,0 +1,11 @@
+fn id<T>(x: T) -> T { return x; }
+fn main() -> i64 {
+    f = fn_ref(id::<i64>);
+    acc = 0;
+    i = 0;
+    while i < 100000 {
+        acc = acc + id::<i64>(1) + f(2);
+        i = i + 1;
+    }
+    return acc;
+}

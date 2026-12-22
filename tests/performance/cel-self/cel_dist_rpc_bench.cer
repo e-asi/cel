@@ -1,0 +1,28 @@
+//! End-to-end Cel RPC benchmark written strictly against `stdlib/std`
+//! (`erpc:`, `distributed:`, `code:`, `term:`, `vec:`, `time:`).
+
+main(): Result<u64, String> ->
+    exports: Vec<{atom, atom, u64}> = vec:new(),
+    vec:push(exports, {'rpc_bench_mod', 'add', 2}),
+    server = erpc:start(exports, vec:new())?,
+    _ = code:load_source(
+        "rpc_bench_mod",
+        "module rpc_bench_mod. export [add/2]. add(a: i64, b: i64): i64 -> a + b.",
+    )?,
+    here = distributed:self_node(),
+    iters: u64 = 200,
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    acc: i64 = 0,
+    while i < iters {
+        args: Vec<Term> = vec:new();
+        vec:push(args, term:int(17));
+        vec:push(args, term:int(25));
+        res = erpc:call(clone(here), 'rpc_bench_mod', 'add', args, 5000)?;
+        acc += term:as_int(res) ?? 0;
+        i += 1;
+    },
+    elapsed_ns = time:monotonic_ns() - t0,
+    stop(server, erpc::Endpoint),
+    assert(acc == 200 * 42),
+    Ok(elapsed_ns).

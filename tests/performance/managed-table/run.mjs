@@ -43,12 +43,12 @@ const topo=run('scoped',['topology']);const cores=new Set();
 for(const i of cpus){const c=topo.cpus.find(c=>c.cpu===i);assert(c.eligible&&c.llc===prior.llc);cores.add(c.group+'/'+c.core);}
 assert.equal(cores.size,8);assert.deepEqual(run('strong',['topology']).cpus.map(c=>c.core),topo.cpus.map(c=>c.core));
 for(const v of ['strong','scoped'])assert.equal(sha(path.join(build,v+'.exe')),buildInfo.binaries[v].sha256);
-for(const n of ['measure.rs','point.cer','bag.cer','ordered-check.cer','workers.rs','main.rs'])
+for(const n of ['measure.rs','point.cer','bag.cer','duplicate_bag.cer','ordered-check.cer','workers.rs','main.rs'])
     assert.equal(sha(path.join(build,'source/tests/performance/managed-table',n)),sha(path.join(here,n)));
 const manifest={table,build:buildInfo,started:new Date().toISOString(),cpu:prior.cpu,os:os.version()+' '+os.release(),topology:topo,cpus,
     warmups_ms:[20,20,20,20],window_ms:240,min_requests:10000,initial_pairs:8,extra_pairs:8,repeat_rule:'repeat cells whose initial paired ns/request range crosses 1.05 or P99 ratio range crosses 1.10',
     gates:{single_core_request_ns_lt:80,eight_core_read_ratio_gt:5,ns_per_request_ratio_max:1.05,p99_ratio_max:1.10},native_actor_jit:'0',
-    runner_sha256:Object.fromEntries(['run.mjs','stats.mjs','summarize.mjs','by-operation.mjs','build.mjs','point.cer','bag.cer','ordered-check.cer','measure.rs','workers.rs','main.rs'].map(n=>[n,sha(path.join(here,n))]))};
+    runner_sha256:Object.fromEntries(['run.mjs','stats.mjs','summarize.mjs','by-operation.mjs','build.mjs','point.cer','bag.cer','duplicate_bag.cer','ordered-check.cer','measure.rs','workers.rs','main.rs'].map(n=>[n,sha(path.join(here,n))]))};
 const save=()=>fs.writeFileSync(path.join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
 const cases=[];for(const cores of [1,2,4,8])for(const layout of ['hot','uniform'])for(const pct of [0,10,50,100])cases.push({cores,layout,pct});
 save();const rows=[],raw=path.join(out,'histograms.ndjson.gz');

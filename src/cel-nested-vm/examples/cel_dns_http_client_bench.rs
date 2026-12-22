@@ -31,50 +31,7 @@ const HTTP_RESP: &[u8] =
 const HTTP_RESP_CLOSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
 
-const CEL_BENCH_SOURCE: &str = r#"
-actor NetClientBench {
-    state {}
-    async on ResolveLoop(host: String, port: u64, iters: u64) -> Result<u64, String> {
-        i: u64 = 0;
-        total: u64 = 0;
-        while i < iters {
-            addrs = (await std::net::resolve(clone(host), port))?;
-            total += len(addrs);
-            i += 1;
-        }
-        return Ok(total);
-    }
-    async on HttpShortLoop(host: String, port: u64, req: Binary, iters: u64) -> Result<u64, String> {
-        i: u64 = 0;
-        total: u64 = 0;
-        while i < iters {
-            addrs = (await std::net::resolve(clone(host), port))?;
-            sock = (await std::net::tcp_connect(clone(addrs[0])))?;
-            _ = (await std::net::tcp_write(sock, clone(req)))?;
-            resp = (await std::net::tcp_read(sock, 4096))?;
-            total += len(resp);
-            _ = await std::net::tcp_close(sock);
-            i += 1;
-        }
-        return Ok(total);
-    }
-    async on HttpKeepAliveLoop(host: String, port: u64, req: Binary, iters: u64) -> Result<u64, String> {
-        addrs = (await std::net::resolve(clone(host), port))?;
-        sock = (await std::net::tcp_connect(clone(addrs[0])))?;
-        _ = await std::net::tcp_set_nodelay(sock, true);
-        i: u64 = 0;
-        total: u64 = 0;
-        while i < iters {
-            _ = (await std::net::tcp_write(sock, clone(req)))?;
-            resp = (await std::net::tcp_read(sock, 4096))?;
-            total += len(resp);
-            i += 1;
-        }
-        _ = await std::net::tcp_close(sock);
-        return Ok(total);
-    }
-}
-"#;
+const CEL_BENCH_SOURCE: &str = include_str!("cel_dns_http_client_bench.cer");
 
 fn spawn_http1_server(keep_alive: bool) -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind http1 server");
@@ -232,7 +189,8 @@ fn unwrap_ok_u64(v: Value) -> u64 {
 
 fn run_cel_bench(ip_iters: u64, host_iters: u64, short_iters: u64, ka_iters: u64) {
     let parsed = celc_parser::parse(CEL_BENCH_SOURCE).expect("parse");
-    let prepared = celc_actor::local_actor::prepare(&parsed).expect("prepare");
+    let linked = celc_project::link_standard_imports(parsed).expect("link stdlib");
+    let prepared = celc_actor::local_actor::prepare(&linked).expect("prepare");
     let image = Arc::new(CodeImage::new(1, [7; 32], 1, ()));
     let catalog = Arc::new(Catalog::compile(&prepared, Arc::clone(&image)).expect("compile"));
     let mut vm = Vm::new(2, 1024).expect("vm");

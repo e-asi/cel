@@ -11,8 +11,8 @@ fn mix(total: u64, value: u64) -> u64 {
 
 fn fp_matmul_hash(n: u64, seed: u64) -> u64 {
     size = n * n;
-    a: Vec<f64> = vec_with_capacity(size);
-    b: Vec<f64> = vec_with_capacity(size);
+    a: Vec<f64> = vec:with_capacity(size);
+    b: Vec<f64> = vec:with_capacity(size);
     va: f64 = 0.25;
     vb: f64 = 0.5;
     i: u64 = 0;
@@ -21,8 +21,8 @@ fn fp_matmul_hash(n: u64, seed: u64) -> u64 {
         if va >= 8.0 -> begin va = va - 8.0; end end
         if (i + seed) % 3 == 0 -> begin vb = vb + 0.25; end; _ -> begin vb = vb + 0.125; end end
         if vb >= 8.0 -> begin vb = vb - 8.0; end end
-        vec_push(a, va);
-        vec_push(b, vb);
+        vec:push(a, va);
+        vec:push(b, vb);
         i += 1;
     }
     hits: u64 = 0;
@@ -46,7 +46,7 @@ fn fp_matmul_hash(n: u64, seed: u64) -> u64 {
 
 fn resp_parser(n: u64, seed: u64) -> u64 {
     // Parse N frames of "*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n" (37 bytes each).
-    frame = std_string:to_bytes("*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n");
+    frame = string:to_bytes("*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n");
     flen = len(frame);
     total: u64 = seed % 1000000007;
     iter: u64 = 0;
@@ -87,25 +87,25 @@ fn resp_parser(n: u64, seed: u64) -> u64 {
 }
 
 fn large_map_cow_iter(n: u64, seed: u64) -> u64 {
-    m: Map<u64, u64> = map_new();
+    m: Map<u64, u64> = maps:new();
     i: u64 = 0;
     while i < n {
-        map_put(m, i, (i * 13 + seed) % 65521);
+        maps:put(m, i, (i * 13 + seed) % 65521);
         i += 1;
     }
     snap = clone(m);
     j: u64 = 0;
     while j < n {
         k = (j * 29 + seed) % n;
-        prev = map_get(m, k) ?? 0;
-        map_put(m, k, (prev + j + 7) % 65521);
+        prev = maps:get(m, k) ?? 0;
+        maps:put(m, k, (prev + j + 7) % 65521);
         j += 1;
     }
     total: u64 = 0;
     q: u64 = 0;
     while q < n {
-        v1 = map_get(snap, q) ?? 0;
-        v2 = map_get(m, q) ?? 0;
+        v1 = maps:get(snap, q) ?? 0;
+        v2 = maps:get(m, q) ?? 0;
         total = mix(total, (v1 + v2) % 65521);
         q += 1;
     }
@@ -120,10 +120,10 @@ fn large_binary_chunk_concat(n: u64, seed: u64) -> u64 {
         b1 = (i * 3 + seed) band 255;
         b2 = (i * 7 + seed) band 255;
         b3 = (i * 11 + seed) band 255;
-        binary_push(buf, b0);
-        binary_push(buf, b1);
-        binary_push(buf, b2);
-        binary_push(buf, b3);
+        binary:push(buf, b0);
+        binary:push(buf, b1);
+        binary:push(buf, b2);
+        binary:push(buf, b3);
         i += 1;
     }
     total: u64 = len(buf);
@@ -136,13 +136,13 @@ fn large_binary_chunk_concat(n: u64, seed: u64) -> u64 {
 }
 
 fn codecs_zlib_roundtrip(n: u64, seed: u64) -> Result<u64, String> {
-    raw = std_string:to_bytes("cel-zlib-bench-payload-0123456789-abcdef-0123456789-abcdef-0123456789-abcdef-");
+    raw = string:to_bytes("cel-zlib-bench-payload-0123456789-abcdef-0123456789-abcdef-0123456789-abcdef-");
     big: Binary = <<>>;
     k: u64 = 0;
     while k < 16 {
         j: u64 = 0;
         while j < len(raw) {
-            binary_push(big, raw[j]);
+            binary:push(big, raw[j]);
             j += 1;
         }
         k += 1;
@@ -159,8 +159,8 @@ fn codecs_zlib_roundtrip(n: u64, seed: u64) -> Result<u64, String> {
 }
 
 fn codecs_crypto_sha256(n: u64, seed: u64) -> Result<u64, String> {
-    key = std_string:to_bytes("cel-bench-hmac-secret-key-2026");
-    msg = std_string:to_bytes("cel-crypto-bench-message-payload-0123456789-abcdefghijklmnopqrstuvwxyz");
+    key = string:to_bytes("cel-bench-hmac-secret-key-2026");
+    msg = string:to_bytes("cel-crypto-bench-message-payload-0123456789-abcdefghijklmnopqrstuvwxyz");
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {

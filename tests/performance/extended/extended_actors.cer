@@ -132,15 +132,15 @@ actor MeshRunner {
     state {}
     on Run(k: u64, rounds: u64) -> u64 {
         latch = spawn(MeshLatch);
-        nodes: Vec<ActorRef<MeshNode>> = vec_with_capacity(k);
-        senders: Vec<ActorRef<MeshSender>> = vec_with_capacity(k);
+        nodes: Vec<ActorRef<MeshNode>> = vec:with_capacity(k);
+        senders: Vec<ActorRef<MeshSender>> = vec:with_capacity(k);
         expected = k * rounds;
         i: u64 = 0;
         while i < k {
             n = spawn(MeshNode);
             _ = call(n, MeshNode::Init(expected, latch));
-            vec_push(nodes, n);
-            vec_push(senders, spawn(MeshSender));
+            vec:push(nodes, n);
+            vec:push(senders, spawn(MeshSender));
             i += 1;
         }
         s: u64 = 0;

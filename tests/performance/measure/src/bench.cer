@@ -4,9 +4,9 @@ import measure_args;
 export [main/0].
 
 fn vector_cycle(size: u64) -> Result<u64, String> {
-    items: Vec<u64> = vec_with_capacity(size);
+    items: Vec<u64> = vec:with_capacity(size);
     i: u64 = 0;
-    while i < size { vec_push(items, i); i += 1; }
+    while i < size { vec:push(items, i); i += 1; }
     i = 0;
     total: u64 = 0;
     while i < size { total += items[i]; i += 1; }
@@ -14,15 +14,15 @@ fn vector_cycle(size: u64) -> Result<u64, String> {
 }
 
 fn map_cycle(size: u64) -> Result<u64, String> {
-    items: Map<u64, u64> = map_new();
+    items: Map<u64, u64> = maps:new();
     i: u64 = 0;
-    while i < size { map_put(items, i, i); i += 1; }
+    while i < size { maps:put(items, i, i); i += 1; }
     i = 0;
     total: u64 = 0;
     while i < size {
         total += std_maps:get_or(clone(items), i, 0);
-        map_put(items, i, i + 1);
-        map_remove(items, i);
+        maps:put(items, i, i + 1);
+        maps:remove(items, i);
         i += 1;
     }
     return Ok(total);
@@ -44,11 +44,11 @@ fn queue_cycle(size: u64) -> Result<u64, String> {
 fn set_cycle(size: u64) -> Result<u64, String> {
     items: std_sets::Set<u64> = std_sets:new();
     i: u64 = 0;
-    while i < size { items = std_sets:add_element(i, items); i += 1; }
+    while i < size { items = std_sets:add_element(items, i); i += 1; }
     i = 0;
     while i < size {
-        assert(std_sets:is_element(i, clone(items)));
-        items = std_sets:del_element(i, items);
+        assert(std_sets:is_element(clone(items), i));
+        items = std_sets:del_element(items, i);
         i += 1;
     }
     return Ok(i);
@@ -88,10 +88,10 @@ fn lock_batch(pool: std_glock::LockPool, size: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < size {
         first = <<i:64/big>>;
-        keys: Vec<Binary> = vec_with_capacity(3);
-        vec_push(keys, clone(first));
-        vec_push(keys, <<(i + 1):64/big>>);
-        vec_push(keys, first);
+        keys: Vec<Binary> = vec:with_capacity(3);
+        vec:push(keys, clone(first));
+        vec:push(keys, <<(i + 1):64/big>>);
+        vec:push(keys, first);
         assert(std_glock:try_lock_many(clone(pool), clone(keys))?);
         assert(std_glock:release_many(clone(pool), keys)?);
         i += 1;

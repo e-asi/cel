@@ -56,7 +56,7 @@ async fn main() -> Result<u64, String> {
     _ = await controlling_process(acceptor, TlsAcceptLoop, listener);
     p_acc = await request(acceptor, TlsAcceptLoop::Run(listener, conns, reqs));
     t0 = time:monotonic_ns();
-    clients: Vec<u64> = vec_new();
+    clients: Vec<u64> = vec:new();
     // Spawn 16 concurrent TLS clients
     c0 = await spawn(TlsClient); r0 = await request(c0, TlsClient::Run(clone(addr), clone(ca), reqs));
     c1 = await spawn(TlsClient); r1 = await request(c1, TlsClient::Run(clone(addr), clone(ca), reqs));

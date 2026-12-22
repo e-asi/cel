@@ -1,0 +1,51 @@
+//! End-to-end Cel timer benchmark written strictly against `stdlib/std` (`timer:`, `time:`, `vec:`)
+//! and native Actor `send_after` / `cancel_timer`.
+
+actor TimerBench {
+    state { fired: u64 = 0; }
+
+    on Tick(delta: u64) {
+        state.fired += delta;
+    }
+
+    on ScheduleCancelChurn(count: u64) -> u64 {
+        me = await self(TimerBench);
+        t0 = time:monotonic_ns();
+        i: u64 = 0;
+        cancelled: u64 = 0;
+        while i < count {
+            tref = await send_after(60000, me, TimerBench::Tick(1));
+            if await cancel_timer(tref) -> begin cancelled += 1; end end;
+            i += 1;
+        }
+        elapsed = time:monotonic_ns() - t0;
+        assert(cancelled == count);
+        return elapsed;
+    }
+
+    on ScheduleBurst(count: u64, delay_ms: u64) -> u64 {
+        me = await self(TimerBench);
+        i: u64 = 0;
+        while i < count {
+            _ = await send_after(delay_ms, me, TimerBench::Tick(1));
+            i += 1;
+        }
+        return count;
+    }
+
+    on Fired() -> u64 {
+        return state.fired;
+    }
+}
+
+main(): Result<u64, String> ->
+    worker = await spawn(TimerBench),
+    churn_ns = await call(worker, TimerBench::ScheduleCancelChurn(2000)),
+    t0 = time:monotonic_ns(),
+    _ = await call(worker, TimerBench::ScheduleBurst(200, 10)),
+    timer:sleep(30),
+    fired = await call(worker, TimerBench::Fired()),
+    burst_ns = time:monotonic_ns() - t0,
+    await stop(worker, TimerBench),
+    assert(fired == 200),
+    Ok(churn_ns + burst_ns).

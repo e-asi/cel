@@ -1,0 +1,121 @@
+//! End-to-end Cel codec & map benchmark written strictly against `stdlib/std`
+//! (`json:`, `re:`, `zlib:`, `crypto:`, `base64:`, `maps:`, `string:`, `time:`).
+
+bench_json_parse(iters: u64): Result<u64, String> ->
+    payload = "{\"id\":123456,\"user\":\"alice_wonder\",\"role\":\"admin\",\"active\":true,\"score\":98.75,\"tags\":[\"rust\",\"cel\",\"actor\",\"perf\"],\"meta\":{\"region\":\"us-west-2\",\"tier\":3}}",
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    acc: u64 = 0,
+    while i < iters {
+        doc = json:parse(clone(payload))?;
+        acc += string:len(json:stringify(doc));
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(acc > 0),
+    Ok(elapsed).
+
+bench_regex_run(iters: u64): Result<u64, String> ->
+    pat = re:compile("([a-z]+)_([0-9]+)")?,
+    text = "req_user_42891_ok",
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    hits: u64 = 0,
+    while i < iters {
+        m = re:run(clone(text), clone(pat), 0)?;
+        case m of
+            Some(_) -> begin hits += 1; end;
+            None -> begin end
+        end
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(hits == iters),
+    Ok(elapsed).
+
+bench_zlib_roundtrip(iters: u64): Result<u64, String> ->
+    chunk = string:to_bytes("cel-codec-bench-zlib-payload-0123456789abcdef-cel-codec-bench-zlib-payload-0123456789abcdef"),
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    total: u64 = 0,
+    while i < iters {
+        z = zlib:compress(clone(chunk))?;
+        back = zlib:uncompress(z)?;
+        total += len(back);
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(total == iters * len(chunk)),
+    Ok(elapsed).
+
+bench_crypto_sha256(iters: u64): Result<u64, String> ->
+    msg = string:to_bytes("cel-crypto-sha256-bench-payload-0123456789abcdef0123456789abcdef"),
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    total: u64 = 0,
+    while i < iters {
+        d = crypto:sha256(clone(msg))?;
+        total += len(d);
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(total == iters * 32),
+    Ok(elapsed).
+
+bench_crypto_aead(iters: u64): Result<u64, String> ->
+    key = crypto:sha256(string:to_bytes("bench-aead-key-material"))?,
+    iv = string:to_bytes("123456789012"),
+    aad = string:to_bytes("bench-aad"),
+    msg = string:to_bytes("cel-aead-aes-256-gcm-bench-payload-0123456789abcdef0123456789abcdef"),
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    total: u64 = 0,
+    while i < iters {
+        {ct, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(iv), clone(msg), clone(aad))?;
+        pt = crypto:aes_256_gcm_decrypt(clone(key), clone(iv), ct, clone(aad), tag)?;
+        total += len(pt);
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(total == iters * len(msg)),
+    Ok(elapsed).
+
+bench_base64_roundtrip(iters: u64): Result<u64, String> ->
+    raw = string:to_bytes("cel-base64-bench-payload-0123456789abcdef0123456789abcdef"),
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    total: u64 = 0,
+    while i < iters {
+        enc = base64:encode(clone(raw));
+        dec = base64:decode(enc)?;
+        total += len(dec);
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(total == iters * len(raw)),
+    Ok(elapsed).
+
+bench_maps_ops(iters: u64): u64 ->
+    m: Map<u64, u64> = maps:new(),
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < iters {
+        k = i % 1024;
+        maps:put(m, k, i);
+        sum += maps:get(m, k) ?? 0;
+        i += 1;
+    },
+    elapsed = time:monotonic_ns() - t0,
+    assert(sum > 0),
+    elapsed.
+
+main(): Result<u64, String> ->
+    t_json = bench_json_parse(2000)?,
+    t_re = bench_regex_run(2000)?,
+    t_zlib = bench_zlib_roundtrip(500)?,
+    t_sha = bench_crypto_sha256(2000)?,
+    t_aead = bench_crypto_aead(1000)?,
+    t_b64 = bench_base64_roundtrip(2000)?,
+    t_map = bench_maps_ops(10000),
+    Ok(t_json + t_re + t_zlib + t_sha + t_aead + t_b64 + t_map).

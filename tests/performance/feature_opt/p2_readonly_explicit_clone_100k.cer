@@ -1,0 +1,12 @@
+fn inspect_len(s: String) -> u64 { return len(s); }
+fn main() -> i64 {
+    doc = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789";
+    acc: u64 = 0;
+    i = 0;
+    while i < 100000 {
+        acc = acc + inspect_len(clone(doc));
+        i = i + 1;
+    }
+    if acc == 7200000 -> begin return 7200000; end end;
+    return 0;
+}

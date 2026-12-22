@@ -1,0 +1,654 @@
+fn mix(a: u64, b: u64) -> u64 { return (a * 33 + b) % 1000000007; }
+fn clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo -> begin return lo; end end
+    if v > hi -> begin return hi; end end
+    return v;
+}
+
+actor Service0 {
+    state {
+        total: u64 = 0;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 1);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service1 {
+    state {
+        total: u64 = 1;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 2);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service2 {
+    state {
+        total: u64 = 2;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 3);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service3 {
+    state {
+        total: u64 = 3;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 4);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service4 {
+    state {
+        total: u64 = 4;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 5);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service5 {
+    state {
+        total: u64 = 5;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 6);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service6 {
+    state {
+        total: u64 = 6;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 7);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service7 {
+    state {
+        total: u64 = 7;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 1);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service8 {
+    state {
+        total: u64 = 8;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 2);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service9 {
+    state {
+        total: u64 = 9;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 3);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service10 {
+    state {
+        total: u64 = 10;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 4);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service11 {
+    state {
+        total: u64 = 11;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 5);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service12 {
+    state {
+        total: u64 = 12;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 6);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service13 {
+    state {
+        total: u64 = 13;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 7);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service14 {
+    state {
+        total: u64 = 14;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 1);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service15 {
+    state {
+        total: u64 = 15;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 2);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service16 {
+    state {
+        total: u64 = 16;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 3);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service17 {
+    state {
+        total: u64 = 17;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 4);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service18 {
+    state {
+        total: u64 = 18;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 5);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service19 {
+    state {
+        total: u64 = 19;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 6);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service20 {
+    state {
+        total: u64 = 20;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 7);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service21 {
+    state {
+        total: u64 = 21;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 1);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service22 {
+    state {
+        total: u64 = 22;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 2);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}
+
+actor Service23 {
+    state {
+        total: u64 = 23;
+        hits: u64 = 0;
+        misses: u64 = 0;
+    }
+    on Handle(key: u64, weight: u64) -> Result<u64, String> {
+        w = clamp(weight, 1, 1000);
+        if key == 0 -> begin
+            state.misses += 1;
+            return Err("zero key");
+        end end
+        i: u64 = 0;
+        acc: u64 = state.total;
+        while i < 8 {
+            acc = mix(acc, key + w + i * 3);
+            i += 1;
+        }
+        state.total = acc;
+        state.hits += 1;
+        return Ok(acc);
+    }
+    on Summary() -> u64 {
+        return state.total + state.hits + state.misses;
+    }
+}

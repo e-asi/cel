@@ -158,39 +158,12 @@ fn main() {
 
     // 1. P0: MapString::Const vs dynamic string keys
     let map_const_ns = bench_compiled(
-        "p0_map_const_key_lookup (100k)",
-        r#"
-fn main() -> i64 {
-    m: Map<String, i64> = #{"alpha" => 1, "beta" => 2, "gamma" => 3, "delta" => 4};
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        acc = acc + case map_get(m, "gamma") of Some(v) -> v; None -> 0 end;
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p0_map_const_key_lookup (100k)", include_str!("feature_opt/p0_map_const_key_lookup_100k.cer"),
         100_000,
         300_000,
     );
     let map_dyn_ns = bench_compiled(
-        "p0_map_dynamic_key_lookup (100k)",
-        r#"
-fn main() -> i64 {
-    m: Map<String, i64> = #{"alpha" => 1, "beta" => 2, "gamma" => 3, "delta" => 4};
-    p1 = "gam";
-    p2 = "ma";
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        k = str_concat(p1, p2);
-        acc = acc + case map_get(m, k) of Some(v) -> v; None -> 0 end;
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p0_map_dynamic_key_lookup (100k)", include_str!("feature_opt/p0_map_dynamic_key_lookup_100k.cer"),
         100_000,
         300_000,
     );
@@ -209,65 +182,19 @@ fn main() -> i64 {
 
     // 3. P1.2: Flat scalar Vec<f64> hot loop
     bench_compiled(
-        "p1_vec_f64_push_sum (100k)",
-        r#"
-fn main() -> i64 {
-    v: Vec<f64> = vec_new();
-    i = 0;
-    while i < 100000 {
-        vec_push(v, 1.5);
-        i = i + 1;
-    }
-    s = 0.0;
-    j = 0;
-    while j < 100000 {
-        s = s + v[j];
-        j = j + 1;
-    }
-    if s > 149999.0 andalso s < 150001.0 -> begin return 150000; end end;
-    return 0;
-}
-"#,
+        "p1_vec_f64_push_sum (100k)", include_str!("feature_opt/p1_vec_f64_push_sum_100k.cer"),
         200_000,
         150_000,
     );
 
     // 4. P2.1: Auto read-only borrows (no clone) vs explicit clone
     let ro_no_clone = bench_compiled(
-        "p2_readonly_auto_borrow_no_clone (100k)",
-        r#"
-fn inspect_len(s: String) -> u64 { return len(s); }
-fn main() -> i64 {
-    doc = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789";
-    acc: u64 = 0;
-    i = 0;
-    while i < 100000 {
-        acc = acc + inspect_len(doc);
-        i = i + 1;
-    }
-    if acc == 7200000 -> begin return 7200000; end end;
-    return 0;
-}
-"#,
+        "p2_readonly_auto_borrow_no_clone (100k)", include_str!("feature_opt/p2_readonly_auto_borrow_no_clone_100k.cer"),
         100_000,
         7_200_000,
     );
     let ro_with_clone = bench_compiled(
-        "p2_readonly_explicit_clone (100k)",
-        r#"
-fn inspect_len(s: String) -> u64 { return len(s); }
-fn main() -> i64 {
-    doc = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789";
-    acc: u64 = 0;
-    i = 0;
-    while i < 100000 {
-        acc = acc + inspect_len(clone(doc));
-        i = i + 1;
-    }
-    if acc == 7200000 -> begin return 7200000; end end;
-    return 0;
-}
-"#,
+        "p2_readonly_explicit_clone (100k)", include_str!("feature_opt/p2_readonly_explicit_clone_100k.cer"),
         100_000,
         7_200_000,
     );
@@ -278,44 +205,12 @@ fn main() -> i64 {
 
     // 4b. P2.1: Auto read-only borrows on Vec<i64> (1000 elems) vs explicit clone(v)
     let vec_ro_no_clone = bench_compiled(
-        "p2_vec_readonly_no_clone (10k x 1k)",
-        r#"
-fn inspect_vec(v: Vec<i64>) -> u64 { return len(v); }
-fn main() -> i64 {
-    v: Vec<i64> = vec_new();
-    k = 0;
-    while k < 1000 { vec_push(v, k); k = k + 1; }
-    acc: u64 = 0;
-    i = 0;
-    while i < 10000 {
-        acc = acc + inspect_vec(v);
-        i = i + 1;
-    }
-    if acc == 10000000 -> begin return 10000000; end end;
-    return 0;
-}
-"#,
+        "p2_vec_readonly_no_clone (10k x 1k)", include_str!("feature_opt/p2_vec_readonly_no_clone_10k_x_1k.cer"),
         10_000,
         10_000_000,
     );
     let vec_ro_with_clone = bench_compiled(
-        "p2_vec_readonly_explicit_clone (10k x 1k)",
-        r#"
-fn inspect_vec(v: Vec<i64>) -> u64 { return len(v); }
-fn main() -> i64 {
-    v: Vec<i64> = vec_new();
-    k = 0;
-    while k < 1000 { vec_push(v, k); k = k + 1; }
-    acc: u64 = 0;
-    i = 0;
-    while i < 10000 {
-        acc = acc + inspect_vec(clone(v));
-        i = i + 1;
-    }
-    if acc == 10000000 -> begin return 10000000; end end;
-    return 0;
-}
-"#,
+        "p2_vec_readonly_explicit_clone (10k x 1k)", include_str!("feature_opt/p2_vec_readonly_explicit_clone_10k_x_1k.cer"),
         10_000,
         10_000_000,
     );
@@ -326,42 +221,12 @@ fn main() -> i64 {
 
     // 5. Phase 4: Disjoint struct field partial move (no clone) vs clone
     let field_no_clone = bench_compiled(
-        "p4_disjoint_field_move_no_clone (50k)",
-        r#"
-struct Pair { left: String, right: String }
-fn take_len(s: String) -> u64 { return len(s); }
-fn main() -> i64 {
-    acc: u64 = 0;
-    i = 0;
-    while i < 50000 {
-        p = Pair { left: "hello_world_payload_left", right: "hello_world_payload_right" };
-        acc = acc + take_len(p.left) + take_len(p.right);
-        i = i + 1;
-    }
-    if acc == 2450000 -> begin return 2450000; end end;
-    return 0;
-}
-"#,
+        "p4_disjoint_field_move_no_clone (50k)", include_str!("feature_opt/p4_disjoint_field_move_no_clone_50k.cer"),
         50_000,
         2_450_000,
     );
     let field_with_clone = bench_compiled(
-        "p4_disjoint_field_move_with_clone (50k)",
-        r#"
-struct Pair { left: String, right: String }
-fn take_len(s: String) -> u64 { return len(s); }
-fn main() -> i64 {
-    acc: u64 = 0;
-    i = 0;
-    while i < 50000 {
-        p = Pair { left: "hello_world_payload_left", right: "hello_world_payload_right" };
-        acc = acc + take_len(clone(p.left)) + take_len(clone(p.right));
-        i = i + 1;
-    }
-    if acc == 2450000 -> begin return 2450000; end end;
-    return 0;
-}
-"#,
+        "p4_disjoint_field_move_with_clone (50k)", include_str!("feature_opt/p4_disjoint_field_move_with_clone_50k.cer"),
         50_000,
         2_450_000,
     );
@@ -372,48 +237,12 @@ fn main() -> i64 {
 
     // 6. P2.4 + Phase 2: Auto-captured Fn vs Explicit-captured Fn in Vec dispatch
     let fn_auto_ns = bench_compiled(
-        "p2_fn_auto_capture_vec_dispatch (200k)",
-        r#"
-fn main() -> i64 {
-    offset = 7;
-    factor = 2;
-    f0 = fn (x: i64) -> i64 { return x + offset; };
-    f1 = fn (x: i64) -> i64 { return x * factor; };
-    table: Vec<Fn<i64, i64>> = vec_from([f0, f1]);
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        g0 = table[0];
-        g1 = table[1];
-        acc = acc + g0(1) + g1(2);
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p2_fn_auto_capture_vec_dispatch (200k)", include_str!("feature_opt/p2_fn_auto_capture_vec_dispatch_200k.cer"),
         200_000,
         1_200_000,
     );
     let fn_explicit_ns = bench_compiled(
-        "p2_fn_explicit_capture_vec_disp (200k)",
-        r#"
-fn main() -> i64 {
-    offset = 7;
-    factor = 2;
-    f0 = fn [offset: i64](x: i64) -> i64 { return x + offset; };
-    f1 = fn [factor: i64](x: i64) -> i64 { return x * factor; };
-    table: Vec<Fn<i64, i64>> = vec_from([f0, f1]);
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        g0 = table[0];
-        g1 = table[1];
-        acc = acc + g0(1) + g1(2);
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p2_fn_explicit_capture_vec_disp (200k)", include_str!("feature_opt/p2_fn_explicit_capture_vec_disp_200k.cer"),
         200_000,
         1_200_000,
     );
@@ -424,38 +253,12 @@ fn main() -> i64 {
 
     // 7. Phase 3: Turbofish generic call & fn_ref(id::<i64>) vs direct concrete fn
     let turbo_ns = bench_compiled(
-        "p3_turbofish_call_and_fn_ref (200k)",
-        r#"
-fn id<T>(x: T) -> T { return x; }
-fn main() -> i64 {
-    f = fn_ref(id::<i64>);
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        acc = acc + id::<i64>(1) + f(2);
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p3_turbofish_call_and_fn_ref (200k)", include_str!("feature_opt/p3_turbofish_call_and_fn_ref_200k.cer"),
         200_000,
         300_000,
     );
     let direct_ns = bench_compiled(
-        "p3_nongeneric_direct_and_fn_ref (200k)",
-        r#"
-fn id_i64(x: i64) -> i64 { return x; }
-fn main() -> i64 {
-    f = fn_ref(id_i64);
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        acc = acc + id_i64(1) + f(2);
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p3_nongeneric_direct_and_fn_ref (200k)", include_str!("feature_opt/p3_nongeneric_direct_and_fn_ref_200k.cer"),
         200_000,
         300_000,
     );
@@ -466,49 +269,12 @@ fn main() -> i64 {
 
     // 8. Phase 1: const Range pattern vs literal Range pattern
     let const_range_ns = bench_compiled(
-        "p1_const_range_pattern (200k)",
-        r#"
-const LOW = 10;
-const HIGH = 20;
-const SPECIAL = 42;
-fn main() -> i64 {
-    acc = 0;
-    i = 0;
-    while i < 200000 {
-        n = i % 50;
-        acc = acc + case n of
-            SPECIAL -> 3;
-            LOW..=HIGH -> 2;
-            0..LOW -> 1;
-            _ -> 0
-        end;
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p1_const_range_pattern (200k)", include_str!("feature_opt/p1_const_range_pattern_200k.cer"),
         200_000,
         140_000,
     );
     let lit_range_ns = bench_compiled(
-        "p1_literal_range_pattern (200k)",
-        r#"
-fn main() -> i64 {
-    acc = 0;
-    i = 0;
-    while i < 200000 {
-        n = i % 50;
-        acc = acc + case n of
-            42 -> 3;
-            10..=20 -> 2;
-            0..10 -> 1;
-            _ -> 0
-        end;
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p1_literal_range_pattern (200k)", include_str!("feature_opt/p1_literal_range_pattern_200k.cer"),
         200_000,
         140_000,
     );
@@ -519,73 +285,20 @@ fn main() -> i64 {
 
     // 9. P2 + Phase 3: Direct variable Map pattern #{k := v} (read-only in loop!), Zero-field struct, Trait generic method where
     bench_compiled(
-        "p2_direct_var_map_pattern (100k)",
-        r#"
-fn main() -> i64 {
-    m: Map<String, i64> = #{"k1" => 10, "k2" => 20};
-    k = "k2";
-    acc = 0;
-    i = 0;
-    while i < 100000 {
-        acc = acc + case m of #{k := v} -> v; _ -> 0 end;
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p2_direct_var_map_pattern (100k)", include_str!("feature_opt/p2_direct_var_map_pattern_100k.cer"),
         100_000,
         2_000_000,
     );
 
     bench_compiled(
-        "p3_zero_struct_and_trait_where (200k)",
-        r#"
-struct Marker {}
-trait Score { fn score(self: Self) -> i64; }
-impl Score for i64 { fn score(self: Self) -> i64 { return self; } }
-trait Combine { fn combine<U>(self: Self, item: U) -> i64 where U: Score; }
-impl Combine for Marker {
-    fn combine<U>(self: Self, item: U) -> i64 where U: Score {
-        return Score::score(item);
-    }
-}
-fn main() -> i64 {
-    m = Marker {};
-    acc = 0;
-    i = 0;
-    while i < 200000 {
-        acc = acc + Combine::combine(m, 2);
-        i = i + 1;
-    }
-    return acc;
-}
-"#,
+        "p3_zero_struct_and_trait_where (200k)", include_str!("feature_opt/p3_zero_struct_and_trait_where_200k.cer"),
         200_000,
         400_000,
     );
 
     // 10. P2.2: Actor constructor spawn(Counter(a, b)) + 5k calls
     bench_eval(
-        "p2_actor_ctor_spawn_and_5k_calls",
-        r#"
-actor Counter(base: i64, step: i64) {
-    state { value: i64 = base, step: i64 = step }
-    on Add(n: i64) -> i64 {
-        state.value = state.value + n * state.step;
-        return state.value;
-    }
-}
-async fn main() -> i64 {
-    c = spawn(Counter(10, 1));
-    i = 0;
-    last = 0;
-    while i < 5000 {
-        last = await call(c, Counter::Add(1));
-        i = i + 1;
-    }
-    return last;
-}
-"#,
+        "p2_actor_ctor_spawn_and_5k_calls", include_str!("feature_opt/p2_actor_ctor_spawn_and_5k_calls.cer"),
         5_000,
         5_010,
     );

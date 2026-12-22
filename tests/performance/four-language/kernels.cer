@@ -32,12 +32,12 @@ fn float_accumulate(n: u64, seed: u64) -> u64 {
 }
 
 fn insertion_sort(n: u64, seed: u64) -> u64 {
-    sorted: Vec<u64> = vec_new();
+    sorted: Vec<u64> = vec:new();
     i: u64 = 0; while i < n {
         x = item(i, seed);
         pos = len(sorted);
         while pos > 0 andalso sorted[pos - 1] > x { pos -= 1; }
-        vec_insert(sorted, pos, x);
+        vec:insert(sorted, pos, x);
         i += 1;
     }
     total: u64 = 0;
@@ -46,8 +46,8 @@ fn insertion_sort(n: u64, seed: u64) -> u64 {
 }
 
 fn binary_search(n: u64, seed: u64) -> u64 {
-    values: Vec<u64> = vec_new();
-    i: u64 = 0; while i < n { vec_push(values, seed + i * 2); i += 1; }
+    values: Vec<u64> = vec:new();
+    i: u64 = 0; while i < n { vec:push(values, seed + i * 2); i += 1; }
     total: u64 = 0;
     i: u64 = 0; while i < n {
         needle = seed + (i * 37 + seed) % (2 * n + 5);
@@ -66,8 +66,8 @@ fn binary_search(n: u64, seed: u64) -> u64 {
 }
 
 fn filter_map(n: u64, seed: u64) -> u64 {
-    input: Vec<u64> = vec_new();
-    i: u64 = 0; while i < n { vec_push(input, item(i, seed)); i += 1; }
+    input: Vec<u64> = vec:new();
+    i: u64 = 0; while i < n { vec:push(input, item(i, seed)); i += 1; }
     output: Vec<u64> = [x * 3 + 1 || x <- input, x % 3 == 0];
     total: u64 = 0;
     for x in output { total = mix(total, x); }
@@ -79,10 +79,10 @@ fn present(entry: Option<u64>) -> u64 {
 }
 
 fn indexed_update(n: u64, seed: u64) -> u64 {
-    values: Vec<u64> = vec_new();
+    values: Vec<u64> = vec:new();
     i: u64 = 0;
     while i < n {
-        vec_push(values, item(i, seed));
+        vec:push(values, item(i, seed));
         i += 1;
     }
     increment = seed % 17 + 1;
@@ -99,18 +99,18 @@ fn indexed_update(n: u64, seed: u64) -> u64 {
 
 fn map_updates(n: u64, seed: u64) -> u64 {
     entries: Map<u64,u64> = #{};
-    i: u64 = 0; while i < n { map_put(entries, (i * 73 + seed) % 65521, i + seed); i += 1; }
+    i: u64 = 0; while i < n { maps:put(entries, (i * 73 + seed) % 65521, i + seed); i += 1; }
     i: u64 = 0; while i < n {
-        map_put(entries, (i * 73 + seed) % 65521, i + 2 * seed);
+        maps:put(entries, (i * 73 + seed) % 65521, i + 2 * seed);
         i += 3;
     }
     i: u64 = 0; while i < n {
-        map_remove(entries, (i * 73 + seed) % 65521);
+        maps:remove(entries, (i * 73 + seed) % 65521);
         i += 2;
     }
     total = len(entries);
     i: u64 = 0; while i < n {
-        selected = present(map_get(entries, (i * 73 + seed) % 65521));
+        selected = present(maps:get(entries, (i * 73 + seed) % 65521));
         total = mix(total, selected);
         i += 1;
     }
@@ -120,12 +120,12 @@ fn map_updates(n: u64, seed: u64) -> u64 {
 fn text_search(n: u64, seed: u64) -> u64 {
     text: String = "";
     i: u64 = 0; while i < n {
-        if (i + seed) % 7 == 0 -> begin text = str_concat(text, "xyz:tag!"); end;
-            _ -> begin text = str_concat(text, "abc|def,"); end end
+        if (i + seed) % 7 == 0 -> begin text = string:concat(text, "xyz:tag!"); end;
+            _ -> begin text = string:concat(text, "abc|def,"); end end
         i += 1;
     }
-    at: u64 = case str_find(text, "tag!") of Some(index) -> index + 1; None -> 0 end;
-    missing: bool = str_contains(text, "missing");
+    at: u64 = case string:find(text, "tag!") of Some(index) -> index + 1; None -> 0 end;
+    missing: bool = string:contains(text, "missing");
     miss: u64 = 0;
     if missing -> begin miss = 1000000; end end
     return mix(len(text), at + miss);
@@ -143,9 +143,9 @@ fn outcome(entry: Result<u64,u64>) -> u64 {
 }
 
 fn records_result(n: u64, seed: u64) -> u64 {
-    rows: Vec<Record> = vec_new();
+    rows: Vec<Record> = vec:new();
     i: u64 = 0; while i < n {
-        vec_push(rows, Record { x: item(i, seed), y: i % 19, enabled: (i + seed) % 5 != 0 });
+        vec:push(rows, Record { x: item(i, seed), y: i % 19, enabled: (i + seed) % 5 != 0 });
         i += 1;
     }
     total: u64 = 0;
@@ -159,8 +159,8 @@ fn binary_roundtrip(n: u64, seed: u64) -> u64 {
     data: Binary = <<>>;
     i: u64 = 0; while i < n {
         x = (i * 521 + seed * 29) % 65536;
-        binary_push(data, x / 256);
-        binary_push(data, x % 256);
+        binary:push(data, x / 256);
+        binary:push(data, x % 256);
         i += 1;
     }
     total: u64 = 0;
@@ -194,15 +194,15 @@ struct Cell { a: u64, b: u64, c: u64, flag: bool }
 
 fn alloc_churn(n: u64, seed: u64) -> u64 {
     total: u64 = 0;
-    batch: Vec<Cell> = vec_new();
+    batch: Vec<Cell> = vec:new();
     i: u64 = 0;
     while i < n {
-        vec_push(batch, Cell { a: i + seed, b: (i * 31 + seed) % 4096, c: i % 97, flag: i % 3 != 0 });
+        vec:push(batch, Cell { a: i + seed, b: (i * 31 + seed) % 4096, c: i % 97, flag: i % 3 != 0 });
         if len(batch) >= 256 -> begin
             for cell in batch {
                 total = mix(total, cell.a + cell.b + cell.c);
             }
-            batch = vec_new();
+            batch = vec:new();
         end end
         i += 1;
     }
@@ -253,8 +253,8 @@ fn bitmix(n: u64, seed: u64) -> u64 {
     i: u64 = 0;
     while i < n {
         v = (i * 2654435761 + seed * 40503) % 65536;
-        binary_push(data, v bsr 8);
-        binary_push(data, v band 255);
+        binary:push(data, v bsr 8);
+        binary:push(data, v band 255);
         h = (h bxor v) * 16777619;
         h = h band 4294967295;
         h = (h bsl 7) bor (h bsr 25);

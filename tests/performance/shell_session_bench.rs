@@ -117,8 +117,8 @@ fn bench_module_count(count: usize, iters: usize) {
     emit("hot_submit", count, submit_samples[0], &submit_samples[1..]);
 
     // 4. Tab completion
-    let prefix = if count > 0 { "m000:i" } else { "std::et" };
-    let expected_candidate = if count > 0 { "m000:inc" } else { "std::ets" };
+    let prefix = if count > 0 { "m000:i" } else { "maps:h" };
+    let expected_candidate = if count > 0 { "m000:inc" } else { "maps:has" };
     let mut comp_samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t0 = Instant::now();

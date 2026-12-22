@@ -53,7 +53,7 @@ fn main() {
     )
     .unwrap();
     let parsed =
-        celc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
+        celc_parser::parse(include_str!("observer_scale.cer")).unwrap();
     let plan = Arc::new(Plan::compile(&parsed, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
     for _ in 0..actors {

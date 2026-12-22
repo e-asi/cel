@@ -16,98 +16,15 @@ use cel_nested_vm::local_actor::Catalog;
 static ALLOCATOR: cel_allocator::RuntimeAllocator = cel_allocator::RuntimeAllocator;
 
 fn make_small_source() -> String {
-    r#"
-actor Counter {
-    state { value: u64 = 0; }
-    on Inc(delta: u64) -> u64 {
-        state.value += delta;
-        return state.value;
-    }
-    on Get() -> u64 {
-        return state.value;
-    }
-}
-"#
-    .to_string()
+    include_str!("frontend/small.cer").to_string()
 }
 
 fn make_medium_source() -> String {
-    let mut s = String::from("fn mix(a: u64, b: u64) -> u64 { return (a * 33 + b) % 1000000007; }\n");
-    for idx in 0..8 {
-        s.push_str(&format!(
-            r#"
-actor Worker{idx} {{
-    state {{ acc: u64 = {idx}; count: u64 = 0; }}
-    on Step(x: u64) -> u64 {{
-        i: u64 = 0;
-        total: u64 = state.acc;
-        while i < 16 {{
-            if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
-            end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
-            end end
-            i += 1;
-        }}
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }}
-    on Stats() -> u64 {{
-        return state.acc + state.count;
-    }}
-}}
-"#
-        ));
-    }
-    s
+    include_str!("frontend/medium.cer").to_string()
 }
 
 fn make_large_source() -> String {
-    let mut s = String::from(
-        r#"
-fn mix(a: u64, b: u64) -> u64 { return (a * 33 + b) % 1000000007; }
-fn clamp(v: u64, lo: u64, hi: u64) -> u64 {
-    if v < lo -> begin return lo; end end
-    if v > hi -> begin return hi; end end
-    return v;
-}
-"#,
-    );
-    for idx in 0..24 {
-        s.push_str(&format!(
-            r#"
-actor Service{idx} {{
-    state {{
-        total: u64 = {idx};
-        hits: u64 = 0;
-        misses: u64 = 0;
-    }}
-    on Handle(key: u64, weight: u64) -> Result<u64, String> {{
-        w = clamp(weight, 1, 1000);
-        if key == 0 -> begin
-            state.misses += 1;
-            return Err("zero key");
-        end end
-        i: u64 = 0;
-        acc: u64 = state.total;
-        while i < 8 {{
-            acc = mix(acc, key + w + i * {step});
-            i += 1;
-        }}
-        state.total = acc;
-        state.hits += 1;
-        return Ok(acc);
-    }}
-    on Summary() -> u64 {{
-        return state.total + state.hits + state.misses;
-    }}
-}}
-"#,
-            step = (idx % 7) + 1
-        ));
-    }
-    s
+    include_str!("frontend/large.cer").to_string()
 }
 
 fn percentile_us(sorted_ns: &[u64], num: usize, den: usize) -> f64 {

@@ -1,0 +1,11 @@
+fn main() -> i64 {
+    m: Map<String, i64> = #{"k1" => 10, "k2" => 20};
+    k = "k2";
+    acc = 0;
+    i = 0;
+    while i < 100000 {
+        acc = acc + case m of #{k := v} -> v; _ -> 0 end;
+        i = i + 1;
+    }
+    return acc;
+}

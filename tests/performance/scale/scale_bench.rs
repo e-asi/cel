@@ -198,12 +198,13 @@ fn bench_actor_directory_cumulative_spawn(quick: bool, workers: usize) {
 fn run_mass_exit_case(label: &str, count: usize, workers: usize, with_pg: bool) {
     // Both with_pg and no_pg use identical Service::attach_local + compile_managed construction (P-11);
     // only whether actors[0] invokes std::pg::join differs.
-    let src = "actor Leaf{state{v:u64=0;}on Join(id:u64)->Result<bool,String>{pids:Vec<u64>=vec_new();vec_push(pids,id);_ = std::pg::start('bench')?;return std::pg::join('bench',\"grp\",pids);}}";
-    let mut parsed = celc_parser::parse(src).unwrap();
+    let src = include_str!("leaf_pg.cer");
+    let parsed = celc_parser::parse(src).unwrap();
+    let mut linked = celc_project::link_standard_imports(parsed).unwrap();
     let image = Arc::new(CodeImage::new(1, [2; 32], 1, ()));
     let vm = Vm::new(workers, 4096).unwrap();
-    celc_actor::local_actor::infer_suspension(&mut parsed).unwrap();
-    let prepared = celc_actor::local_actor::prepare(&parsed).unwrap();
+    celc_actor::local_actor::infer_suspension(&mut linked).unwrap();
+    let prepared = celc_actor::local_actor::prepare(&linked).unwrap();
     let catalog = Arc::new(
         cel_nested_vm::local_actor::Catalog::compile_managed(&prepared, image.clone()).unwrap(),
     );

@@ -36,31 +36,7 @@ fn run_rate_step(
     mailbox_cap: usize,
     work_iters: u64,
 ) {
-    let source = r#"
-    actor LoadTarget {
-        state { acc: u64 = 0; }
-        on Work(iters: u64, v: u64) -> u64 {
-            x: u64 = v;
-            i: u64 = 0;
-            while i < iters {
-                x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7);
-                i += 1;
-            }
-            state.acc = state.acc bxor x;
-            return x;
-        }
-        on Drain() -> u64 {
-            return state.acc;
-        }
-    }
-    actor LightRpc {
-        state { hits: u64 = 0; }
-        on Ping(v: u64) -> u64 {
-            state.hits += 1;
-            return state.hits + v;
-        }
-    }
-    "#;
+    let source = include_str!("actor_overload_timer_bench.cer");
     let (catalog, image) = compile_catalog(source);
     let mut vm = Vm::new(workers, 256).expect("vm");
     let service = Service::attach_local(

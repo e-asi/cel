@@ -1,6 +1,5 @@
-// The harness substitutes the concrete public bag module before compilation.
 fn census(t:u64,k:u64,expected:u64)->Result<bool,String>{
-    values=BAG::lookup(t,<<k:64/big>>)?;
+    values=bag_table:lookup(t,<<k:64/big>>)?;
     remaining:u64=expected;
     i:u64=0;
     while i<len(values){
@@ -18,28 +17,28 @@ fn census(t:u64,k:u64,expected:u64)->Result<bool,String>{
     return Ok(remaining==0);
 }
 actor Rows {
-    on Open()->u64 {return case BAG::new() of Ok(t)->t; Err(_)->0 end;}
-    on Size(t:u64)->u64 {return case BAG::size(t) of Ok(n)->n; Err(_)->0 end;}
+    on Open()->u64 {return case bag_table:new() of Ok(t)->t; Err(_)->0 end;}
+    on Size(t:u64)->u64 {return case bag_table:size(t) of Ok(n)->n; Err(_)->0 end;}
     on Seed(t:u64,a:u64,b:u64)->bool {
         i:u64=a;
         while i<b {
             base=i*4294967296;
             other=base+9;
-            assert(case BAG::insert(t,<<i:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->false end);
-            assert(case BAG::insert(t,<<i:64/big>>,<<other:64/big>>) of Ok(v)->v; Err(_)->false end);
+            assert(case bag_table:insert(t,<<i:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->false end);
+            assert(case bag_table:insert(t,<<i:64/big>>,<<other:64/big>>) of Ok(v)->v; Err(_)->false end);
             i+=1;
         }
         return true;
     }
     on Get(t:u64,k:u64)->bool {
         base=k*4294967296;
-        return case BAG::contains(t,<<k:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->begin assert(false); false end end;
+        return case bag_table:contains(t,<<k:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->begin assert(false); false end end;
     }
     on Put(t:u64,k:u64,v:u64)->bool {
-        return case BAG::insert(t,<<k:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->begin assert(false); false end end;
+        return case bag_table:insert(t,<<k:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->begin assert(false); false end end;
     }
     on Remove(t:u64,k:u64,v:u64)->u64 {
-        return case BAG::delete_object(t,<<k:64/big>>,<<v:64/big>>) of Ok(n)->n; Err(_)->begin assert(false); 0 end end;
+        return case bag_table:delete_object(t,<<k:64/big>>,<<v:64/big>>) of Ok(n)->n; Err(_)->begin assert(false); 0 end end;
     }
     on Verify(t:u64,k:u64,expected:u64)->bool {
         return case census(t,k,expected) of Ok(ok)->ok; Err(_)->false end;

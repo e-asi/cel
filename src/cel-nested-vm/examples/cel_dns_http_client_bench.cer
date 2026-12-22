@@ -1,0 +1,44 @@
+//! DNS and HTTP/1.1 client benchmark workload written against `stdlib/std` (`dns:` and `tcp:`).
+
+actor NetClientBench {
+    state {}
+    async on ResolveLoop(host: String, port: u64, iters: u64) -> Result<u64, String> {
+        i: u64 = 0;
+        total: u64 = 0;
+        while i < iters {
+            addrs = dns:resolve(clone(host), port)?;
+            total += len(addrs);
+            i += 1;
+        }
+        return Ok(total);
+    }
+    async on HttpShortLoop(host: String, port: u64, req: Binary, iters: u64) -> Result<u64, String> {
+        i: u64 = 0;
+        total: u64 = 0;
+        while i < iters {
+            addrs = dns:resolve(clone(host), port)?;
+            sock = tcp:connect(clone(addrs[0]))?;
+            _ = tcp:write(sock, clone(req))?;
+            resp = tcp:recv(sock, 4096)?;
+            total += len(resp);
+            _ = tcp:close(sock)?;
+            i += 1;
+        }
+        return Ok(total);
+    }
+    async on HttpKeepAliveLoop(host: String, port: u64, req: Binary, iters: u64) -> Result<u64, String> {
+        addrs = dns:resolve(clone(host), port)?;
+        sock = tcp:connect(clone(addrs[0]))?;
+        _ = tcp:set_nodelay(sock, true)?;
+        i: u64 = 0;
+        total: u64 = 0;
+        while i < iters {
+            _ = tcp:write(sock, clone(req))?;
+            resp = tcp:recv(sock, 4096)?;
+            total += len(resp);
+            i += 1;
+        }
+        _ = tcp:close(sock)?;
+        return Ok(total);
+    }
+}

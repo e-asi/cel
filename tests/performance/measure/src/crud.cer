@@ -21,7 +21,7 @@ fn value_or_fail(entry: Option<u64>) -> u64 {
 fn vector_insert(values: Vec<u64>, size: u64) -> Vec<u64> {
     out = values;
     i: u64 = 0;
-    while i < size { vec_push(out, i + 1); i += 1; }
+    while i < size { vec:push(out, i + 1); i += 1; }
     return out;
 }
 
@@ -50,12 +50,12 @@ fn vector_walk(values: Vec<u64>) -> u64 {
 fn vector_delete(values: Vec<u64>) -> Vec<u64> {
     out = values;
     i = len(out);
-    while i > 0 { _ = vec_pop(out); i -= 1; }
+    while i > 0 { _ = vec:pop(out); i -= 1; }
     return out;
 }
 
 fn vector(size: u64) -> Result<Batch, String> {
-    empty: Vec<u64> = vec_with_capacity(size);
+    empty: Vec<u64> = vec:with_capacity(size);
     start = std_time:monotonic_ns();
     values = vector_insert(empty, size);
     insert_ns = std_time:monotonic_ns() - start;
@@ -94,7 +94,7 @@ fn records_insert(records: Vec<BenchRecord>, size: u64) -> Vec<BenchRecord> {
     out = records;
     id: u64 = 1;
     while id <= size {
-        vec_push(out, BenchRecord { id: id, value: 2 * id, generation: 0 });
+        vec:push(out, BenchRecord { id: id, value: 2 * id, generation: 0 });
         id += 1;
     }
     return out;
@@ -131,12 +131,12 @@ fn records_walk(records: Vec<BenchRecord>) -> u64 {
 
 fn records_delete(records: Vec<BenchRecord>) -> Vec<BenchRecord> {
     out = records;
-    while len(out) > 0 { _ = vec_pop(out); }
+    while len(out) > 0 { _ = vec:pop(out); }
     return out;
 }
 
 fn record_vector(size: u64) -> Result<Batch, String> {
-    empty: Vec<BenchRecord> = vec_with_capacity(size);
+    empty: Vec<BenchRecord> = vec:with_capacity(size);
     start = std_time:monotonic_ns();
     filled = records_insert(empty, size);
     insert_ns = std_time:monotonic_ns() - start;
@@ -189,7 +189,7 @@ fn keyed_read(entries: std_list::List<{u64, u64}>, key: u64) -> u64 {
 
 fn keyed_edit(entries: std_list::List<{u64, u64}>, key: u64, remove: bool) -> Result<std_list::List<{u64, u64}>, String> {
     remaining = entries;
-    prefix: Vec<{u64, u64}> = vec_new();
+    prefix: Vec<{u64, u64}> = vec:new();
     editing = true;
     while editing {
         case remaining of
@@ -200,7 +200,7 @@ fn keyed_edit(entries: std_list::List<{u64, u64}>, key: u64, remove: bool) -> Re
                     if not remove -> begin remaining = std_list:cons({key, value + 1}, remaining)?; end end
                     editing = false;
                 end; _ -> begin
-                    vec_push(prefix, {found, value});
+                    vec:push(prefix, {found, value});
                 end end
             end;
             [] -> begin return Err("missing list key"); end
@@ -256,7 +256,7 @@ fn linked_list(size: u64) -> Result<Batch, String> {
 fn map_write(entries: Map<u64, u64>, size: u64, increment: u64) -> Map<u64, u64> {
     out = entries;
     i: u64 = 1;
-    while i <= size { map_put(out, i, i + increment); i += 1; }
+    while i <= size { maps:put(out, i, i + increment); i += 1; }
     return out;
 }
 
@@ -282,12 +282,12 @@ fn map_walk(entries: Map<u64, u64>) -> u64 {
 fn map_delete(entries: Map<u64, u64>, size: u64) -> Map<u64, u64> {
     out = entries;
     i: u64 = 1;
-    while i <= size { map_remove(out, i); i += 1; }
+    while i <= size { maps:remove(out, i); i += 1; }
     return out;
 }
 
 fn hash_map(size: u64) -> Result<Batch, String> {
-    empty: Map<u64, u64> = map_new();
+    empty: Map<u64, u64> = maps:new();
     start = std_time:monotonic_ns();
     entries = map_write(empty, size, 0);
     insert_ns = std_time:monotonic_ns() - start;
@@ -379,14 +379,14 @@ fn hash_set(size: u64) -> Result<Batch, String> {
     items: std_sets::Set<u64> = std_sets:new();
     i: u64 = 1;
     start = std_time:monotonic_ns();
-    while i <= size { items = std_sets:add_element(i, items); i += 1; }
+    while i <= size { items = std_sets:add_element(items, i); i += 1; }
     insert_ns = std_time:monotonic_ns() - start;
 
     i = 1;
     hits: u64 = 0;
     start = std_time:monotonic_ns();
     while i <= size {
-        if std_sets:is_element(i, clone(items)) -> begin hits += 1; end end
+        if std_sets:is_element(clone(items), i) -> begin hits += 1; end end
         i += 1;
     }
     read_ns = std_time:monotonic_ns() - start;
@@ -401,7 +401,7 @@ fn hash_set(size: u64) -> Result<Batch, String> {
 
     i = 1;
     start = std_time:monotonic_ns();
-    while i <= size { items = std_sets:del_element(i, items); i += 1; }
+    while i <= size { items = std_sets:del_element(items, i); i += 1; }
     delete_ns = std_time:monotonic_ns() - start;
     assert(std_sets:size(items) == 0);
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
@@ -412,14 +412,14 @@ fn ordered_set(size: u64) -> Result<Batch, String> {
     items: Vec<u64> = std_ordsets:new();
     i: u64 = 1;
     start = std_time:monotonic_ns();
-    while i <= size { items = std_ordsets:add_element(i, items); i += 1; }
+    while i <= size { items = std_ordsets:add_element(items, i); i += 1; }
     insert_ns = std_time:monotonic_ns() - start;
 
     i = 1;
     hits: u64 = 0;
     start = std_time:monotonic_ns();
     while i <= size {
-        if std_ordsets:is_element(i, clone(items)) -> begin hits += 1; end end
+        if std_ordsets:is_element(clone(items), i) -> begin hits += 1; end end
         i += 1;
     }
     read_ns = std_time:monotonic_ns() - start;
@@ -434,7 +434,7 @@ fn ordered_set(size: u64) -> Result<Batch, String> {
 
     i = 1;
     start = std_time:monotonic_ns();
-    while i <= size { items = std_ordsets:del_element(i, items); i += 1; }
+    while i <= size { items = std_ordsets:del_element(items, i); i += 1; }
     delete_ns = std_time:monotonic_ns() - start;
     assert(std_ordsets:size(items) == 0);
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
@@ -560,9 +560,9 @@ fn close_atomics(handles: Vec<u64>) -> void {
 
 fn atomics(size: u64) -> Result<Batch, String> {
     if size > 4096 -> begin return Err("atomic benchmark supports up to 4096 handles"); end end
-    handles: Vec<u64> = vec_with_capacity(size);
+    handles: Vec<u64> = vec:with_capacity(size);
     defer { close_atomics(clone(handles)); }
-    while len(handles) < size { vec_push(handles, std_atomic:new_u64(0)?); }
+    while len(handles) < size { vec:push(handles, std_atomic:new_u64(0)?); }
 
     i: u64 = 0;
     start = std_time:monotonic_ns();
@@ -873,14 +873,14 @@ fn map_cow_fork_update(entries: Map<u64, u64>, size: u64) -> Map<u64, u64> {
     out = clone(entries);
     i: u64 = 1;
     while i <= size {
-        map_put(out, i, i + 100);
+        maps:put(out, i, i + 100);
         i += 10;
     }
     return out;
 }
 
 fn map_cow(size: u64) -> Result<Batch, String> {
-    empty: Map<u64, u64> = map_new();
+    empty: Map<u64, u64> = maps:new();
     start = std_time:monotonic_ns();
     base = map_write(empty, size, 0);
     insert_ns = std_time:monotonic_ns() - start;
@@ -1127,7 +1127,7 @@ fn sample(kind: String, size: u64) -> Result<Batch, String> {
 }
 
 fn add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String) -> Result<Vec<Phase>, String> {
-    times: Vec<u64> = vec_with_capacity(len(batches));
+    times: Vec<u64> = vec:with_capacity(len(batches));
     total: u64 = 0;
     for batch in batches {
         duration: Option<u64> = case clone(operation) of
@@ -1139,13 +1139,13 @@ fn add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String) -> Result<
             _ -> None
         end;
         case duration of
-            Some(ns) -> begin total += clone(ns); vec_push(times, ns); end;
+            Some(ns) -> begin total += clone(ns); vec:push(times, ns); end;
             None -> _ = 0
         end;
     }
     if len(times) > 0 -> begin
         stats = std_ut_tc:summarize(times, total)?;
-        vec_push(out, Phase { operation: operation, stats: stats });
+        vec:push(out, Phase { operation: operation, stats: stats });
     end end
     return Ok(out);
 }
@@ -1154,11 +1154,11 @@ fn measure(kind: String, size: u64, rounds: u64) -> Result<Vec<Phase>, String> {
     i: u64 = 0;
     while i < 4 { sample(clone(kind), size)?; i += 1; }
 
-    batches: Vec<Batch> = vec_with_capacity(rounds);
+    batches: Vec<Batch> = vec:with_capacity(rounds);
     i = 0;
-    while i < rounds { vec_push(batches, sample(clone(kind), size)?); i += 1; }
+    while i < rounds { vec:push(batches, sample(clone(kind), size)?); i += 1; }
 
-    phases: Vec<Phase> = vec_with_capacity(5);
+    phases: Vec<Phase> = vec:with_capacity(5);
     phases = add_phase(phases, clone(batches), "insert")?;
     phases = add_phase(phases, clone(batches), "read")?;
     phases = add_phase(phases, clone(batches), "update")?;

@@ -1,0 +1,46 @@
+fn census(t:u64,k:u64,expected:u64)->Result<bool,String>{
+    values=duplicate_bag_table:lookup(t,<<k:64/big>>)?;
+    remaining:u64=expected;
+    i:u64=0;
+    while i<len(values){
+        bytes=clone(values[i]);
+        <<word:64/big>> = bytes;
+        tag=word%4294967296;
+        assert(word/4294967296==k andalso tag<=9);
+        unit:u64=1;
+        j:u64=0;
+        while j<tag {unit*=4; j+=1;}
+        assert((remaining/unit)%4!=0);
+        remaining-=unit;
+        i+=1;
+    }
+    return Ok(remaining==0);
+}
+actor Rows {
+    on Open()->u64 {return case duplicate_bag_table:new() of Ok(t)->t; Err(_)->0 end;}
+    on Size(t:u64)->u64 {return case duplicate_bag_table:size(t) of Ok(n)->n; Err(_)->0 end;}
+    on Seed(t:u64,a:u64,b:u64)->bool {
+        i:u64=a;
+        while i<b {
+            base=i*4294967296;
+            other=base+9;
+            assert(case duplicate_bag_table:insert(t,<<i:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->false end);
+            assert(case duplicate_bag_table:insert(t,<<i:64/big>>,<<other:64/big>>) of Ok(v)->v; Err(_)->false end);
+            i+=1;
+        }
+        return true;
+    }
+    on Get(t:u64,k:u64)->bool {
+        base=k*4294967296;
+        return case duplicate_bag_table:contains(t,<<k:64/big>>,<<base:64/big>>) of Ok(v)->v; Err(_)->begin assert(false); false end end;
+    }
+    on Put(t:u64,k:u64,v:u64)->bool {
+        return case duplicate_bag_table:insert(t,<<k:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->begin assert(false); false end end;
+    }
+    on Remove(t:u64,k:u64,v:u64)->u64 {
+        return case duplicate_bag_table:delete_object(t,<<k:64/big>>,<<v:64/big>>) of Ok(n)->n; Err(_)->begin assert(false); 0 end end;
+    }
+    on Verify(t:u64,k:u64,expected:u64)->bool {
+        return case census(t,k,expected) of Ok(ok)->ok; Err(_)->false end;
+    }
+}

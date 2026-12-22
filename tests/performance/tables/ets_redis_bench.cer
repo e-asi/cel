@@ -1,0 +1,67 @@
+//! End-to-end Cel ETS & Redis-style table benchmark written strictly against `stdlib/std`
+//! (`ets:`, `table:`, `ordered_set_table:`, `bag_table:`, `cache_table:`, `zset_table:`, `time:`).
+
+bench_ets_set(n: u64): Result<u64, String> ->
+    t = ets:new_set("u64,u64", 0)?,
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < n {
+        row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(i))?, term:uint(i * 3))?;
+        _ = ets:insert(t, row)?;
+        i += 1;
+    },
+    i = 0,
+    hits: u64 = 0,
+    while i < n {
+        case ets:lookup(t, term:uint(i))? of Some(_) -> begin hits += 1; end; None -> begin end end;
+        i += 1;
+    },
+    _ = ets:close(t)?,
+    elapsed = time:monotonic_ns() - t0,
+    assert(hits == n),
+    Ok(elapsed).
+
+bench_table_kv(n: u64): Result<u64, String> ->
+    t = table:new()?,
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < n {
+        _ = table:put(t, <<i:64/big>>, <<i:64/big>>)?;
+        i += 1;
+    },
+    i = 0,
+    hits: u64 = 0,
+    while i < n {
+        case table:get(t, <<i:64/big>>)? of
+            Some(_) -> begin hits += 1; end;
+            None -> begin end
+        end
+        i += 1;
+    },
+    _ = table:close(t)?,
+    elapsed = time:monotonic_ns() - t0,
+    assert(hits == n),
+    Ok(elapsed).
+
+bench_cache_and_zset(n: u64): Result<u64, String> ->
+    c = cache_table:new(n, n * 64)?,
+    z = zset_table:new(n, n * 64)?,
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < n {
+        _ = cache_table:put_ex(c, <<i:64/big>>, <<i:64/big>>, 60000)?;
+        _ = zset_table:zadd(z, <<i:64/big>>, 1.0)?;
+        i += 1;
+    },
+    sz = zset_table:zcard(z)?,
+    _ = cache_table:close(c)?,
+    _ = zset_table:close(z)?,
+    elapsed = time:monotonic_ns() - t0,
+    assert(sz == n),
+    Ok(elapsed).
+
+main(): Result<u64, String> ->
+    t1 = bench_ets_set(1000)?,
+    t2 = bench_table_kv(2000)?,
+    t3 = bench_cache_and_zset(1000)?,
+    Ok(t1 + t2 + t3).

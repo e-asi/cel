@@ -46,9 +46,8 @@ impl Kind {
                     .replace("table:", "ordered_set_table:"),
                 include_str!("ordered-check.cer")
             ),
-            Self::Bag | Self::DuplicateBag => {
-                include_str!("bag.cer").replace("BAG::", &format!("{}_table:", self.name()))
-            }
+            Self::Bag => include_str!("bag.cer").into(),
+            Self::DuplicateBag => include_str!("duplicate_bag.cer").into(),
         }
     }
 }

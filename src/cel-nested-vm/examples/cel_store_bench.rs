@@ -27,59 +27,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cel.rows.v1");
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("cel.log.v1");
 
-const STORE_BENCH_SOURCE: &str = r#"
-actor StoreWorker {
-    state {}
-    async on DetsPut(handle: u64, keys: Vec<Binary>, payload: Binary) -> Result<u64, String> {
-        n = len(keys);
-        i: u64 = 0;
-        while i < n {
-            _ = (await std::store::put(handle, clone(keys[i]), clone(payload)))?;
-            i += 1;
-        }
-        return Ok(n);
-    }
-    async on DetsGet(handle: u64, key: Binary, iters: u64) -> Result<u64, String> {
-        i: u64 = 0;
-        total: u64 = 0;
-        while i < iters {
-            case (await std::store::get(handle, clone(key)))? of
-                Some(v) -> begin total += len(v); end;
-                None -> begin return Err("missing key"); end
-            end
-            i += 1;
-        }
-        return Ok(total);
-    }
-    async on LogAppend(handle: u64, count: u64, payload: Binary) -> Result<u64, String> {
-        i: u64 = 0;
-        last: u64 = 0;
-        while i < count {
-            last = (await std::store::append(handle, clone(payload)))?;
-            i += 1;
-        }
-        return Ok(last + 1);
-    }
-    async on LogRead(handle: u64, entries: u64, iters: u64) -> Result<u64, String> {
-        i: u64 = 0;
-        total: u64 = 0;
-        while i < iters {
-            case (await std::store::read(handle, i % entries))? of
-                Some(v) -> begin total += len(v); end;
-                None -> begin return Err("missing log entry"); end
-            end
-            i += 1;
-        }
-        return Ok(total);
-    }
-    async on Open(name: String, mode: atom, keypos: u64) -> Result<u64, String> {
-        return std::store::open(name, mode, keypos);
-    }
-    async on Close(handle: u64) -> Result<bool, String> {
-        return std::store::close(handle);
-    }
-}
-"#;
+const STORE_BENCH_SOURCE: &str = include_str!("cel_store_bench.cer");
 
 fn unwrap_ok_u64(v: Value) -> u64 {
     match v {
@@ -258,7 +206,8 @@ fn call_handler(
 fn run_cel_store(put_n: u64, get_n: u64, conc_workers: usize, conc_per_worker: u64) {
     let dir = temp_dir("cel");
     let parsed = celc_parser::parse(STORE_BENCH_SOURCE).expect("parse store bench");
-    let prepared = celc_actor::local_actor::prepare(&parsed).expect("prepare store bench");
+    let linked = celc_project::link_standard_imports(parsed).expect("link stdlib");
+    let prepared = celc_actor::local_actor::prepare(&linked).expect("prepare store bench");
     let image = Arc::new(CodeImage::new(1, [4; 32], 1, ()));
     let catalog =
         Arc::new(Catalog::compile(&prepared, Arc::clone(&image)).expect("compile store catalog"));
@@ -292,10 +241,9 @@ fn run_cel_store(put_n: u64, get_n: u64, conc_workers: usize, conc_per_worker: u
     let dets_handle = unwrap_ok_u64(call_handler(
         &worker,
         &plan,
-        "Open",
+        "OpenDets",
         vec![
             Value::Text("cel_dets.redb".into()),
-            Value::Atom("set".into()),
             Value::U64(1),
         ],
     ));
@@ -377,17 +325,15 @@ fn run_cel_store(put_n: u64, get_n: u64, conc_workers: usize, conc_per_worker: u
         total_ops as f64 / elapsed.as_secs_f64()
     );
 
-    let _ = call_handler(&worker, &plan, "Close", vec![Value::U64(dets_handle)]);
+    let _ = call_handler(&worker, &plan, "CloseDets", vec![Value::U64(dets_handle)]);
 
     // Open disk_log
     let log_handle = unwrap_ok_u64(call_handler(
         &worker,
         &plan,
-        "Open",
+        "OpenLog",
         vec![
             Value::Text("cel_log.redb".into()),
-            Value::Atom("log".into()),
-            Value::U64(0),
         ],
     ));
 
@@ -427,7 +373,7 @@ fn run_cel_store(put_n: u64, get_n: u64, conc_workers: usize, conc_per_worker: u
         get_n as f64 / elapsed.as_secs_f64()
     );
 
-    let _ = call_handler(&worker, &plan, "Close", vec![Value::U64(log_handle)]);
+    let _ = call_handler(&worker, &plan, "CloseLog", vec![Value::U64(log_handle)]);
     drop(service);
     let _ = fs::remove_dir_all(&dir);
 }

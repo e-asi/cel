@@ -1,0 +1,10 @@
+actor Counter {
+    state { value: u64 = 0; }
+    on Inc(delta: u64) -> u64 {
+        state.value += delta;
+        return state.value;
+    }
+    on Get() -> u64 {
+        return state.value;
+    }
+}

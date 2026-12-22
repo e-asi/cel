@@ -10,9 +10,9 @@ fn required(x: Option<u64>) -> u64 {
 }
 
 fn sample(n: u64, count: u64, retain: bool) -> Sample {
-    m: Map<u64,u64> = map_new();
+    m: Map<u64,u64> = maps:new();
     i: u64 = 0;
-    while i < n { map_put(m, i, i); i += 1; }
+    while i < n { maps:put(m, i, i); i += 1; }
     i = 0;
     sum: u64 = 0;
     start = std_time:monotonic_ns();
@@ -23,15 +23,15 @@ fn sample(n: u64, count: u64, retain: bool) -> Sample {
         case retain of
             true -> begin
                 before = clone(m);
-                map_put(m, k, v);
-                old = required(map_get(before, k));
+                maps:put(m, k, v);
+                old = required(maps:get(before, k));
             end;
             false -> begin
-                old = required(map_get(m, k));
-                map_put(m, k, v);
+                old = required(maps:get(m, k));
+                maps:put(m, k, v);
             end
         end;
-        sum += old + required(map_get(m, k));
+        sum += old + required(maps:get(m, k));
         i += 1;
     }
     elapsed = std_time:monotonic_ns() - start;
@@ -43,7 +43,7 @@ fn sample(n: u64, count: u64, retain: bool) -> Sample {
     while i < n {
         want = i;
         if i < count -> begin want = i + ((count - 1 - i) / n) * n + n + 1; end end
-        assert(required(map_get(m, i)) == want);
+        assert(required(maps:get(m, i)) == want);
         i += 1;
     }
     return Sample { elapsed_ns: elapsed, checksum: sum };

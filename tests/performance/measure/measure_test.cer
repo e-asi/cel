@@ -8,16 +8,16 @@ fn insert(table: u64) -> Result<u64, String> {
 }
 
 fn test_percentiles_and_timing() -> Result<bool, String> {
-    values: Vec<u64> = vec_from([40, 10, 30, 20]);
+    values: Vec<u64> = vec:from([40, 10, 30, 20]);
     report = std_ut_tc:summarize(values, 100)?;
     assert(report.count == 4 andalso report.min_ns == 10 andalso report.max_ns == 40);
     assert(report.sum_ns == 100 andalso report.avg_ns == 25);
     assert(report.p50_ns == 20 andalso report.p90_ns == 40 andalso report.p95_ns == 40 andalso report.p99_ns == 40);
     assert(case report.ops_per_second of Some(rate) -> rate == 40000000; None -> false end);
 
-    ranked: Vec<u64> = vec_with_capacity(100);
+    ranked: Vec<u64> = vec:with_capacity(100);
     rank: u64 = 100;
-    while rank > 0 { vec_push(ranked, rank); rank -= 1; }
+    while rank > 0 { vec:push(ranked, rank); rank -= 1; }
     ranks = std_ut_tc:summarize(ranked, 10000)?;
     assert(ranks.p50_ns == 50 andalso ranks.p90_ns == 90 andalso ranks.p95_ns == 95 andalso ranks.p99_ns == 99);
 
@@ -26,14 +26,14 @@ fn test_percentiles_and_timing() -> Result<bool, String> {
 }
 
 fn test_invalid_totals_and_zero_duration() -> Result<bool, String> {
-    zero: Vec<u64> = vec_from([0]);
+    zero: Vec<u64> = vec:from([0]);
     report = std_ut_tc:summarize(zero, 0)?;
     assert(case report.ops_per_second of None -> true; Some(_) -> false end);
-    empty: Vec<u64> = vec_new();
+    empty: Vec<u64> = vec:new();
     assert(case std_ut_tc:summarize(empty, 0) of Err(_) -> true; Ok(_) -> false end);
-    overflow: Vec<u64> = vec_new();
-    vec_push(overflow, 18446744073709551615);
-    vec_push(overflow, 1);
+    overflow: Vec<u64> = vec:new();
+    vec:push(overflow, 18446744073709551615);
+    vec:push(overflow, 1);
     return Ok(case std_ut_tc:summarize(overflow, 1) of Err(_) -> true; Ok(_) -> false end);
 }
 
