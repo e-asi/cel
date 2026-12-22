@@ -212,7 +212,8 @@ handle_call(req: Call, from: gen_server::FromAny, s: State): gen_server::CallRes
 
         Call::AsyncScore(raw) ->
             s.pending_tasks += 1,
-            typed_from: gen_server::From<i64> = gen_server:bind_from(req, from),
+            // 传入变体构造器标签（或由编译器按分支自动收窄），不消费已解构拥有型字段的 req，规避部分移动报错
+            typed_from: gen_server::From<i64> = gen_server:bind_from(Call::AsyncScore, from),
             _ = spawn_link(fn() ->
                 gen_server:reply_to(typed_from, raw * 10)
             end),
@@ -272,9 +273,9 @@ terminate(_reason: ExitReason, s: State) ->
 3. **`gen_server:call` 四态直通回复槽（Fast Sync-Reply Slot）与 `alias` 防呆（对齐 `ReplySlot` 协议）**：
    * `PCB.call_epoch` 编码为 `[seq: 62b | state: 2b]`（`00 = Idle`、`01 = Waiting`、`10 = Writing`、`11 = Ready`）。调用方执行 `gen_server:call(srv, req, 5000)` 时推进至新一代 `seq` 并置为 `Waiting(seq, 01)`，将 `{ caller: self(), reply_token: seq }` 随 `Envelope::GenCall` 发往 `srv` 后立即挂起。
    * 当 `srv`（或接管 `From<R>` 的临时 Worker）调用 `reply_to` 时：
-     - **同缓存行直通快路径（载荷 $\le 24\text{ B}$）**：先对 `caller.call_epoch` 执行 `CAS(Waiting(seq, 01) -> Writing(seq, 10))` 取得 `caller.fast_reply`（位于同一条 Cache Line 0 的 24B `UnsafeCell<[u64; 3]>`）的独占写权；写完返回值与 `fast_reply_meta` 后，以 `Release` 存储将 `call_epoch` 发布为 `Ready(seq, 11)`，并通过同核 `next_slot` 唤醒 `caller`（**全程仅触碰 Cache Line 0，零邮箱节点分配、零写撕裂**）。
-     - **大载荷回退路径（载荷 $> 24\text{ B}$）**：校验 `caller.call_epoch` 仍处于 `Waiting(seq, 01)` 后封装 `Envelope::GenReply`（携带 `reply_token = seq`）推入 `caller` 邮箱唤醒。
-   * **超时与强杀安全回收**：若 `caller` 超时唤醒或收到 `'kill'` 进入 `Exiting` 时观察到 `call_epoch == Writing(seq, 10)`，短暂自旋等待发布到 `Ready(seq, 11)` 后由 `caller` 负责 `Drop` 残留的引用计数返回值并推进至 `Idle(seq + 1, 00)`；此后任何迟到的 `reply_to` 发现 `seq` 失配，均**在发送侧原地静默释放丢弃**，彻底根治迟到回复污染下一轮调用或堆积调用方邮箱的问题。
+     - **同缓存行直通快路径（编译期判定为纯 `Copy` 无析构类型且载荷 $\le 24\text{ B}$，覆盖标量、小元组、`Pid`、`Result<i64, atom>` 等 90%+ 高频调用）**：先对 `caller.call_epoch` 执行 `CAS(Waiting(seq, 01) -> Writing(seq, 10))` 取得 `caller.fast_reply`（位于同一条 Cache Line 0 的 24B `UnsafeCell<[u64; 3]>`）的独占写权；写完返回值与 `fast_reply_meta` 后，以 `Release` 存储将 `call_epoch` 发布为 `Ready(seq, 11)`，并通过同核 `next_slot` 唤醒 `caller`（**全程仅触碰 Cache Line 0，零邮箱节点分配、零写撕裂**）。
+     - **托管引用或大载荷回退路径（含引用计数析构句柄，或载荷 $> 24\text{ B}$）**：校验 `caller.call_epoch` 仍处于 `Waiting(seq, 01)` 后封装 `Envelope::GenReply`（携带 `reply_token = seq` 与完整 `type_tag_id` 析构元数据）推入 `caller` 邮箱唤醒。
+   * **超时与强杀零擦除安全回收**：若 `caller` 超时唤醒或收到 `'kill'` 由通用收割器进入 `Exiting` 时观察到 `call_epoch == Writing(seq, 10)`，短暂自旋等待发布到 `Ready(seq, 11)`；由于直通槽在编译期已严格限制为纯 `Copy` 无 Drop 类型，通用收割器无需知晓返回值的具体业务类型即可直接将 `call_epoch` 安全推进至 `Idle(seq + 1, 00)`（而走邮箱的托管大载荷则随邮箱排空按 `Envelope` 类型标签精确析构）；此后任何迟到的 `reply_to` 发现 `seq` 失配，均**在发送侧原地释放丢弃**，彻底根治跨代撕裂、泄漏与迟到回复污染。
 
 ## 3. 容错信号语义与去中心化级联广播
 
@@ -431,9 +432,11 @@ const _: () = assert!(std::mem::size_of::<Envelope>() == 64 && std::mem::align_o
 ```
 
 **无锁内嵌哨兵 + `save_prev` + 双槽 `recv_marks` 选择性接收机制**：
-1. **标准 Vyukov 内嵌哨兵归位（空邮箱 0 堆节点、0 数据竞争）**：进程初始化时 `mailbox_head` 与 `mailbox_tail` 均指向 `PCB` 内部的 `&slot.mailbox_stub`（位于 Line 0）。生产者入箱永远执行无分支两步：`prev = mailbox_head.swap(node, AcqRel); (*prev).next.store(node, Release)`。当消费者排空最后一条数据节点 `last`（观察到 `last.next == null && mailbox_head == last`）准备进入空闲 `Waiting` 时，按标准 Vyukov 重插协议将 `&slot.mailbox_stub` 重新推入链尾，随即推进 `mailbox_tail = &slot.mailbox_stub` 并将 `last` 立即退回 `TLS_MSG_NODE_POOL`——全程 `mailbox_tail` 仅由消费者单线程读写，既杜绝空/非空翻转竞争，又保证百万空闲 Actor 邮箱堆内存严格为 **0**。
-2. **顺序消费与 $O(1)$ 中间节点摘除**：`gen_server` 及常规 `receive` 命中队首第一条消息（`save_cursor == mailbox_tail`）时，直接推进 `mailbox_tail` 并将旧数据节点归入 Worker 本地池或 64 批原子 `Recycle` 链（无指针 CAS，免除 ABA）。当前分支不匹配时，`save_prev` 与 `save_cursor` 同步后滑；一旦后续节点 `N` 匹配成功，直接通过 `(*save_prev).next.store(N.next, Relaxed)` $O(1)$ 摘除 `N`，并将 `save_cursor` 复位回 `mailbox_tail`。
-3. **双槽 `recv_marks` 书签环（防嵌套请求覆盖与节点摘除 UAF）**：当执行 `r = make_ref()` 发起请求-响应时，在 `recv_marks: [RecvMark; 2]` 环形槽中分配一槽记录 `{ ref_id: r, prev_node: mailbox_head.load(Acquire) }`（支持外层请求与内层辅助调用最多 2 层并发活跃书签互不覆盖；更深嵌套安全退化为从 `mailbox_tail` 扫描）。任何 `receive` 从链表摘除节点 `N` 时，顺带检查 `recv_mark_mask` 标记的至多 2 个活跃书签：若某书签的 `prev_node == N`，立即将其修正回退至当前前驱 `save_prev`，从根本上杜绝被摘除节点退池引发的悬垂指针（UAF）。
+1. **标准 Vyukov 内嵌哨兵归位（空邮箱 0 堆节点、0 竞态窗口）**：进程初始化时 `mailbox_head` 与 `mailbox_tail` 均指向 `PCB` 内部的 `&slot.mailbox_stub`（位于 Line 0）。生产者入箱永远执行无分支两步：`prev = mailbox_head.swap(node, AcqRel); (*prev).next.store(node, Release)`。当消费者排至末尾节点 `last`（观察到 `last.next == null`）准备进入空闲 `Waiting` 时，执行标准原子重插：`slot.mailbox_stub.next.store(null, Relaxed); prev = mailbox_head.swap(&slot.mailbox_stub, AcqRel); (*prev).next.store(&slot.mailbox_stub, Release)`：
+   - **仅当原子交换返回的 `prev == last` 时**（严格证明期间无并发生产者插队），消费者才推进 `mailbox_tail = &slot.mailbox_stub` 并将堆节点 `last` 立即退回 `TLS_MSG_NODE_POOL`（达成百万空闲 Actor 邮箱 **0** 堆节点）；
+   - **若 `prev != last`**（说明并发生产者已抢先追加新节点，`&slot.mailbox_stub` 现已合法串在该生产者节点之后），则保留 `last` 作为当前 `mailbox_tail` 等待 `last.next` 链接可见；后续消费者顺链扫描凡遇到指针等于 `&slot.mailbox_stub` 的内嵌哨兵节点时，直接跳过其头部推进至下一个数据节点且**绝不将其退入堆节点池**。
+2. **顺序消费与 $O(1)$ 中间节点摘除**：`gen_server` 及常规 `receive` 命中队首第一条消息（`save_cursor == mailbox_tail`）时，推进 `mailbox_tail` 至该消息节点（降级为新队首哨兵），并将退出的旧哨兵（若非 `&slot.mailbox_stub`）归入 Worker 本地池或 64 批原子 `Recycle` 链（无指针 CAS，免除 ABA）。当前分支不匹配时，`save_prev` 与 `save_cursor` 同步后滑；一旦后续节点 `N` 匹配成功，直接通过 `(*save_prev).next.store(N.next, Relaxed)` $O(1)$ 摘除 `N`，并将 `save_cursor` 复位回 `mailbox_tail`。
+3. **双槽 `recv_marks` 书签环（全路径节点退池防 UAF）**：当执行 `r = make_ref()` 发起请求-响应时，在 `recv_marks: [RecvMark; 2]` 环形槽中分配一槽记录 `{ ref_id: r, prev_node: mailbox_head.load(Acquire) }`（支持外层请求与内层辅助调用最多 2 层并发活跃书签互不覆盖；更深嵌套安全退化为从 `mailbox_tail` 扫描）。**任何堆节点 `R` 退回节点池前必须执行对称书签修正**：① 从链表中间摘除匹配节点 `N` 时，若活跃书签 `prev_node == N`，立即回退修正为 `save_prev`；② 顺序消费淘汰旧队首哨兵 `old_tail`（或重插 `mailbox_stub` 回收 `last`）时，若活跃书签 `prev_node == old_tail`（或 `last`），必须在退池前同步更新为新 `mailbox_tail`，从根本上杜绝任何路径下的书签悬垂指针（UAF）。
 
 ## 5. Per-Worker 双实例分层时间轮架构
 
