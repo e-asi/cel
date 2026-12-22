@@ -1,38 +1,53 @@
-# cel Windows x64 候选包
+# cel Windows x64 发行包与候选包使用说明
 
-解压后进入包含 `cel.exe` 的目录。包内包含直接运行源码的 `cel.exe`、编译器 `celc.exe`、节点发现进程 `cel-noded.exe`、原生值运行库和参考 HTTP 服务。三个程序均支持 `--version`。`BUILD-INFO.json` 记录版本、构建目标、Rust 工具链及锁文件摘要，`SHA256SUMS.txt` 记录包内各文件的 SHA-256，`THIRD-PARTY-NOTICES.txt` 索引依赖及工具链许可文件。
+解压 `cel-<version>-windows-x64.zip` 后进入包含 `cel.exe` 的目录。包内提供统一工具链与受管 VM 运行时 `cel.exe`（已内嵌标准库）、本地分布式节点发现守护进程 `cel-noded.exe`、供 IDE/LSP 跳转查阅的 `stdlib/` 源码副本以及 `examples/http-service` 参考服务。
 
-三个程序使用 Microsoft Visual C++ 运行库。Windows 缺少 `VCRUNTIME140.dll` 或 `VCRUNTIME140_1.dll` 时，请从 Microsoft 安装 x64 Visual C++ Redistributable，版本应至少与构建工具相同。[Microsoft 下载说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+- `BUILD-INFO.json`：记录版本、Target Triple、Rust 编译器版本及 `Cargo.lock` SHA-256 摘要。
+- `SHA256SUMS.txt`：记录包内全部文件的 SHA-256 校验值。
+- `THIRD-PARTY-NOTICES.txt` 与 `licenses/`：第三方开源依赖及工具链许可证声明。
+
+> **历史残留提示**：若旧候选包或过渡构建脚本产出的 `lib/` 目录中仍含 `cel_value_runtime.lib`，该文件属于已退役 LLVM AOT（`cel build`）的历史遗留静态库，运行时 `cel.exe` 完全不依赖它，部署生产服务时无需携带。详见 [打包、分发与构建产物系统设计](../system-design/packaging-and-distribution-architecture.md)。
+
+## 一、Windows 目标机运行依赖
+
+`cel.exe` 与 `cel-noded.exe` 仅依赖 Windows x64 系统库与 Microsoft Visual C++ 运行库（无需安装 Rust、LLVM Clang 或 Windows SDK）。若裸机缺少 `VCRUNTIME140.dll` 或 `VCRUNTIME140_1.dll`，请安装 Microsoft 官方 x64 Visual C++ Redistributable：[Microsoft 下载说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。
+
+## 二、快速验证内置参考 HTTP 服务
+
+在解压目录打开 PowerShell 启动受管长驻服务：
 
 ```powershell
-.\cel.exe run examples/http-service/main.cer --allow-io --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --service-status-ms 1000
+.\cel.exe run examples/http-service/main.cer --service --control-handler Server::Run --control-handler Worker::Run --request-timeout-ms 2000 --service-status-ms 1000
 ```
 
-在另一个终端检查服务并请求停机。
+在另一个终端检查健康状态并请求优雅停机：
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:4050/health
 Invoke-RestMethod -Method Post http://127.0.0.1:4050/shutdown
 ```
 
-默认绑定 `127.0.0.1:4050`。端口冲突时，修改 `examples/http-service/service.conf` 中的 `server.port`。服务以 `/health` 返回成功为就绪标志。`/shutdown` 是参考服务的本地操作入口，保持示例监听地址为回环地址。
+默认监听 `127.0.0.1:4050`；端口冲突时可修改 `examples/http-service/service.conf` 中的 `server.port`。服务以 `/health` 返回成功作为就绪标志。
 
-受管执行直接使用候选包。LLVM 原生运行和预编译需要构建机安装 Windows x64 clang、MSVC 链接工具及 Windows SDK。把 clang 放在 `PATH` 中，或将 `CEL_CLANG` 指向它的绝对路径。服务命令追加 `--native-segments native-cache` 即可启用原生执行。编译器从自身目录的 `lib/cel_value_runtime.lib` 查找原生值库，`CEL_VALUE_RUNTIME_LIBRARY` 可覆盖该路径。
+## 三、打包与交付业务项目
 
-## 部署同步原生程序
-
-单文件 `build` 可以解析随包标准库导入。项目自己的跨模块导入用 `build-project` 编译。
+原依赖外部 `clang` 与 MSVC 链接器的 `cel.exe build` / `build-project` 同步 AOT 命令及 `--native-segments` 选项已退役；Windows 业务项目统一通过内置 Cranelift JIT 受管运行与打包交付：
 
 ```powershell
-.\cel.exe build APP.cer APP.exe
-.\cel.exe build-project PROJECT_ROOT app.main APP.exe
-.\APP.exe
+# 1. 全项目类型检查与增量模块构建（产出 cbin/*.ccm）
+.\cel.exe check MY_PROJECT --force --json
+.\cel.exe compile MY_PROJECT --deterministic
+
+# 2. 打包为单文件便携包（dist/<app>.cpl）或带 .cmd 启动器的可执行脚本包（dist/<app>.cps）
+.\cel.exe pack MY_PROJECT
+.\cel.exe escriptize MY_PROJECT
+
+# 3. 在目标机使用 cel.exe 直接运行单文件包
+.\cel.exe run MY_PROJECT\dist\my_app.cpl
 ```
 
-构建完成后复制 `APP.exe` 和应用自己的数据文件到目标机，直接运行。目标机提供对应的 Windows x64 和运行库。原生值库按需要静态链接进 `APP.exe`。原生产物使用进程的标准输出和退出码。需要受管执行的期限、取消和 JSON 报告时使用 `cel run`。`celc build` 和 `celc build-project` 使用同一编译路径。
+若服务需要防篡改准入或在线不停机保留内存状态热更新，使用 `.\cel.exe release MY_PROJECT --key KEY_FILE` 生成 Ed25519 签名的 `.cpr` 发布包，配合 `--upgrade-bundle` 或 `cel.exe publish` 提交升级，详见 [签名发布与热更新](hot-update.md)。
 
-`cel.exe run --help` 查看服务和签名更新参数。`cel-noded.exe --help` 查看节点发现参数。启用 TLS 时，在服务配置中填写部署方自己的证书和私钥路径。
+## 四、工具链版本升级与回滚
 
-升级可执行文件时，将新 ZIP 解压到独立目录，把自己的配置和签名信任设置迁入新目录，排空旧进程后再启动新版本。用 `/health` 确认可用。启动失败时可停掉新进程，再从原目录启动旧版本。二进制换版会重启进程，内存中的 HTTP 记录随进程结束清空。需要在同一进程中保留这些记录时，使用签名源码在线更新。
-
-仓库中可用 `scripts/package-windows-candidate.ps1` 从当前源码构建带版本号的 ZIP。候选包面向本机 Windows x64 验收。原生 AOT 验收涵盖 `celc build`，部分实验性代码生成命令仍采用仓库开发工作流。
+升级 `cel.exe` 本身时，将新版本 ZIP 解压到新版本独立目录，迁入业务配置、数据目录路径与签名信任公钥，排空旧进程流量并优雅停机后从新目录启动进程，通过 `/health` 确认服务恢复；若新进程启动检查失败，直接切回原目录启动旧版二进制即可。

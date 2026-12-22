@@ -1,28 +1,36 @@
 # 构建、部署与热更新
 
-## 选择运行方式
+Cel 全栈统一采用 **受管 VM（内置 Cranelift 原生栈与可恢复帧 JIT）** 执行，已退役依赖外部 `clang` 与 `libcel_value_runtime` 的旧 LLVM AOT 路径（`cel build`、`cel build-project`、`emit-llvm` 与 `--native-segments`）。无论是开发调试、单文件包分发还是生产集群在线热更新，均保持同一套执行语义、资源计量与抢占调度契约。
 
-| 目标 | 操作 | 部署时的输入与依赖 |
-| --- | --- | --- |
-| 本地开发和服务配置验证 | `cel run FILE.cer`、`cel run-project DIR ENTRY` | `.cer` 和模块源，目标环境使用内嵌 Cranelift。带平台 NIF 的项目需要其宿主构建或加载条件。 |
-| 增量模块输出 | `cel compile DIR` | `cbin/*.ccm` 保存版本化模块和源码元数据，可供模块查找、增量检查或调试。 |
-| 交付便携应用模块 | `cel pack DIR` | `dist/<app>.cpl`，与目标环境的 Cel VM 一起使用。 |
-| 交付可启动脚本 | `cel escriptize DIR` | `dist/<name>.cps` 和适用的启动器。Windows 启动器依赖合适的 Cel 命令可见，亦可直接 `cel run`。 |
-| 部署独立同步程序 | `cel build FILE.cer [OUTPUT]` 或 `cel build DIR --out OUTPUT` | 目标平台可执行文件，编译机准备 clang、系统链接器和所需的值运行时。 |
-| 部署或更新受信任的 Actor 入口 | `cel release`、`cel bundle sign`、`cel publish` | `.cpr`、公钥、计数器和入口计划。按宿主、节点或批次配置准入。 |
+关于官方工具链发行包与业务项目五类构建产物的底层边界、二进制格式及演进规范，详见 [打包、分发与构建产物系统设计](../system-design/packaging-and-distribution-architecture.md)。
 
-> `.cpl` 与 `.cps` 的正常读取包含文件完整性校验。`.cpr` 增加签名、信任和反重放约束。要采用签名契约更新服务，走 [发布流程](hot-update.md)。
+## 一、业务项目交付产物与运行方式选型
 
-## 应用部署次序
+| 交付目标 | 构建/执行命令 | 产出物与内容现状 | 目标机运行依赖 |
+| --- | --- | --- | --- |
+| 本地开发与服务配置验证 | `cel run FILE.cer`<br>`cel run-project DIR ENTRY` | 直接读取项目 `.cer` 模块与 `cel.config`，按需链接内嵌标准库并由 Cranelift JIT 执行 | `cel`（若项目声明了平台原生 NIF，则需对应平台动态库加载条件） |
+| 项目增量模块产物 | `cel compile [DIR]` | `cbin/*.ccm`：保存单模块版本化结构、接口/编译元数据与校验和（当前 `CCM1` 过渡态携带校验源码，目标规范演进为 `CCM2` 预编译二进制 Typed MIR） | 供 `cel` 模块搜索路径（`-pa` / `-pz` / `CEL_CODE_PATH`）加载与增量检查 |
+| 跨平台便携库/应用包 | `cel pack [DIR]` | `dist/<app>.cpl`：单文件跨平台包，带魔数、入口清单与完整性校验 | 目标环境安装兼容版本的 `cel`（未来支持精简运行时 `cel-rt`），执行 `cel run app.cpl` |
+| 轻量可执行脚本包 | `cel escriptize [DIR]` | `dist/<name>.cps`：类 Erlang `escript`，Unix 带 `#!/usr/bin/env cel` 与可执行权限，Windows 生成配套 `.cmd` 启动器 | 目标环境 `PATH` 中包含 `cel`（也可显式执行 `cel run app.cps`） |
+| 受信任的生产发布与热更新 | `cel release [DIR]`（或 `cel upgrade`）<br>`cel publish serve / apply` | `dist/<app>-v<vsn>-r<counter>.cpr`：Ed25519 签名的 `cel-arb` 发布包，绑定单调反重放计数器、导出清单 `spawn-entries.txt` 与 Actor `code_change` 状态迁移契约 | 目标节点配置信任公钥与最低计数器门槛，无需外部 C 编译器 |
+| 零依赖自包含独立可执行程序 `[规划落地中]` | `cel bundle-exe`（替代已退役的 `cel build`） | 目标平台精简运行时 `cel-rt` + `CPL2` 预编译归档 + `CELX1` Trailer 索引 | **零外部依赖**（目标机无需预装 `cel` 或 `clang`，详见系统设计规范 §5.3） |
 
-1. 用 `cel check DIR --force --json` 和 `cel test` 校验入口和业务回归。对于同步 AOT，实际构建并执行本机产物确认链接与退出约定。
-2. 选定目标环境、产物、配置、依赖库和运行身份，准备独立的数据目录与文件根。
-3. 对长驻服务确定监听、应用参数、I/O 授权、业务超时、输出与内存策略、正常退出宽限期。对多节点系统先验证发现与各端的导出契约。
-4. 启动后检查退出码、stderr 状态流和健康接口。实际请求验证编解码、连接、Actor 状态提交以及停机后资源释放。
-5. 需要原生加速时以同一代码分别验证默认 Cranelift、原生严格或原生优先方式。观察协商结果和业务回归后再决定部署剖面。
+> **完整性校验与安全授权边界**：`.ccm`、`.cpl` 与 `.cps` 内置校验字段用于检测磁盘或传输损坏，不代表代码来源授信；跨信任边界加载或在线热更新服务必须使用带 Ed25519 签名、信任公钥与反重放计数器的 `.cpr` 发布流程，详见 [签名发布与热更新](hot-update.md)。
 
-受管运行的退出值代表执行成功或失败，业务值进入报告。独立 AOT 按平台入口映射返回结果，例如 Rust/C 宿主观测到的退出状态可能直接含整数的低位。Windows 和类 Unix 的进程退出值表示不同，脚本应按应用约定判断。
+## 二、应用部署标准次序
 
-## 发布 Cel 工具链本身
+1. **静态检查与回归测试**：在构建机执行 `cel check DIR --force --json` 与 `cel test --json`，校验模块导出契约、类型/所有权约束及业务单元测试。
+2. **构建确定性交付包**：
+   - 常规无热更单机/容器部署：执行 `cel compile --deterministic` 与 `cel pack`（或 `cel escriptize`）产出 `.cpl` / `.cps`。
+   - 需要签名准入或不停机热更新的服务：补齐 `metadata/spawn-entries.txt`，执行 `cel release --key KEY_FILE` 产出带递增计数器的 `.cpr`。
+3. **宿主环境与权限隔离**：在目标机准备独立运行账户、只读程序包目录以及显式限定的 `--io-root DIR` 数据根目录；确定 `--service`、监听端口、I/O 授权（或 `--no-io`）、`--request-timeout-ms`、`--memory-bytes` 与优雅停机宽限期 `--grace-ms`（参见 [优雅停机](graceful-shutdown.md) 与 [过载契约](overload-contract.md)）。
+4. **多节点发现与准入预检**：分布式部署先启动 `cel-noded`（或确认可达的发现端点），使用 `cel publish serve NODE.conf --check` 与 `cel publish apply BATCH.conf --check` 完成离线契约与签名预检。
+5. **上线健康度核验**：启动服务后核对进程退出码、stderr 状态流、业务 `/health` 探针（或 `--observer` Prometheus `/metrics` 指标），确认连接建立、Actor 状态提交与停机端口释放正常。
 
-Windows 和 Linux 可以使用仓库发布脚本构建工具链归档。发布包需要包含 Cel、发现工具、适用的值运行时和核对依赖所需的资源。以目标版本的脚本、构建环境和产物清单为准。重点验证解压后运行、版本、首个源文件、便携包、原生构建条件和部署样例。[工具链打包](发布打包指南.md) · [Windows 候选包](Windows候选包.md) · [发布验收](../validation/README.md)
+## 三、发布 Cel 工具链自身
+
+Windows、Linux 与 macOS 均通过 `scripts/release-*`（及 `.github/workflows/release.yml`）构建便携式工具链归档包。工具链发行包面向两类用途：
+- **开发与构建环境（SDK）**：提供 `cel`（含编译器、包管理、`cel lsp` 语言服务器、`cel shell`、`cel test`、`cel fmt`/`doc` 及随包 `stdlib/` 源码供 IDE 跳转定义）与 `cel-noded`。
+- **生产托管环境**：仅需部署二进制 `cel`（及分布式场景下的 `cel-noded`），运行时直接读取内置标准库，不依赖外部 `stdlib/` 目录或任何 C 编译工具链。
+
+详细构建步骤与验收要求见 [工具链发布打包指南](发布打包指南.md) · [Windows 候选包说明](Windows候选包.md) · [测试与性能验收](../validation/README.md)。

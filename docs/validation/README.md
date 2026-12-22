@@ -8,19 +8,19 @@
 | [.cer 标准库](../../tests/stdlib/) | `cel test tests/stdlib --json` | 可运行语法、集合、编解码、共享资源、OTP 封装。 |
 | [系统原语](../../src/celc-project/tests/system_api_docs.rs) | `cargo test --locked -p celc-project --test system_api_docs` | 参考签名与注册表一致，宿主值 ABI 符号可查。 |
 | Windows 语言动态执行 | `pwsh -File tests/integration/dynamic-checks-windows.ps1` | 源程序、Shell、异步、Ref、常驻 Actor 和输出。 |
-| 打包与标准输出 | Windows 用 `tests/integration/stdout-checks-windows.ps1`，Linux 使用对应 `*-linux.sh`；交付物用 `cel compile` / `cel pack` / `cel escriptize`。 | Cranelift JIT 执行、便携包/脚本包校验、退出码、stdout 和故障（LLVM AOT 已退役）。 |
-| 升级和 ABI | [Windows 总门禁](../../tests/gate-windows.ps1)及 [CI](../../.github/workflows/runtime-s0.yml) | 原生和受管 Actor 入口、签名迁移、原生异步和检查点。 |
+| 打包与标准输出 | Windows 用 `tests/integration/stdout-checks-windows.ps1`，Linux 使用对应 `*-linux.sh`；交付物用 `cel compile` / `cel pack` / `cel escriptize` / `cel release`。 | Cranelift JIT 执行、便携包/脚本包/签名包校验、退出码、stdout 和故障（LLVM AOT 已退役）。 |
+| 升级和契约 | [Windows 总门禁](../../tests/gate-windows.ps1)及 [CI](../../.github/workflows/runtime-s0.yml) | 受管 Actor 入口、签名状态迁移、异步恢复和检查点。 |
 | 网络服务 | [TCP 服务](../../examples/tcp-service/README.md) · [HTTP 服务](../../examples/http-service/README.md) · [协调版本场景](../../examples/publish-batch/README.md) | 实际连接、TLS、请求失败、进程关闭与协议兼容。 |
 
-测试运行在真实的平台工具链上。Windows 原生场景需要 clang 和 MSVC 链接环境，可以用 `CEL_CLANG` 指定 clang。构建任务导致本机页面文件或磁盘紧张时，可用 `-j 2` 降低 Cargo 构建并行度。测试的 `--test-threads=1` 控制测试进程内线程，与编译并行度不同。
+测试运行在真实的平台工具链上（无需安装外部 `clang`）。构建任务导致本机页面文件或磁盘紧张时，可用 `-j 2` 降低 Cargo 构建并行度。测试的 `--test-threads=1` 控制测试进程内线程，与编译并行度不同。
 
 ## 核对文档中的例子
 
 1. 从该文档指定的目录运行命令，模块例子的文件名和模块声明匹配。
 2. 用 `--check` 验证前端，在实际运行时同时核对语言结果、stdout 和退出码。Actor 常驻例子还要验证第二次调用看到先前已提交的状态。
-3. 涉及不同执行路径的例子设置 `CEL_BACKEND_OBSERVABILITY=1`，确认 `backend` 与帧方式。检查模式成功后，原生发布仍需实际链接和运行。
+3. 涉及不同 JIT 帧执行方式的例子设置 `CEL_BACKEND_OBSERVABILITY=1`，配合 `--json` 确认 `backend` 与 `jitFrames`（`native-stack` / `resumable`）。
 4. 网络和发布分别验证预检与真实运行。未执行真实 I/O 的结果只能作为配置或前端证据。
-5. 收集当前源码的提交、平台、工具链、命令和结果。固定输出的原生示例还需要区分 LF、CRLF 和平台退出状态。
+5. 收集当前源码的提交、平台、工具链、命令和结果。固定输出的跨平台示例需区分 LF、CRLF 和平台退出状态。
 
 ## 性能与复现
 
@@ -37,7 +37,7 @@ CI 的 Actor 性能冒烟用于发现功能和粗粒度回归。判断吞吐与�
 
 ## 1.0 发布范围与验收入口
 
-1.0 的业务参考场景为 [HTTP/JSON 服务](../../examples/http-service/README.md)。用同一份源程序验证受管执行、适用的原生计算段、业务请求、连接生命周期和优雅停机。
+1.0 的业务参考场景为 [HTTP/JSON 服务](../../examples/http-service/README.md)。用同一份源程序验证受管 VM/JIT 执行、业务请求、连接生命周期、打包交付和优雅停机。
 
 | 交付项 | 验收入口 |
 | --- | --- |
@@ -46,6 +46,6 @@ CI 的 Actor 性能冒烟用于发现功能和粗粒度回归。判断吞吐与�
 | 热更新 | HTTP 业务状态、版本兼容和旧代码回收。[在线更新检查](../../examples/http-service/online-update-check.cjs) |
 | 分布式节点 | 发现、认证、远程消息、监视及跨节点更新预检。[节点检查](../../examples/http-service/node-check.cjs) · [协调发布示例](../../examples/publish-batch/README.md) |
 | 部署诊断 | 状态输出、解压后的运行、退出时端口释放。[部署检查](../../examples/http-service/deployment-check.cjs) |
-| 候选包复验 | Windows x64 归档和构建信息、原生值运行库与示例。[Windows 候选包](../deployment/Windows候选包.md) |
+| 发行包复验 | 跨平台发行归档、`BUILD-INFO.json`、`SHA256SUMS.txt` 与参考服务冒烟测试。[发布打包指南](../deployment/发布打包指南.md) · [Windows 候选包](../deployment/Windows候选包.md) |
 
-具体支持范围以[后端契约](../architecture/执行器共同约束与后端契约.md)与[完整 CLI](../guide/cli.md)为准。
+具体支持范围以[后端契约](../architecture/执行器共同约束与后端契约.md)、[打包架构设计](../system-design/packaging-and-distribution-architecture.md)与[完整 CLI](../guide/cli.md)为准。

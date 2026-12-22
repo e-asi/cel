@@ -1,6 +1,6 @@
 # cel.exe 命令行参考
 
-Windows 可执行文件名是 `cel.exe`，Linux 上为 `cel`。下文统一写 `cel`。方括号表示可选项，尖括号表示由调用者替换的值。带空格的路径和完整源码参数应按所在 Shell 的规则引用。
+Windows 可执行文件名是 `cel.exe`，Linux / macOS 上为 `cel`。下文统一写 `cel`。方括号表示可选项，尖括号表示由调用者替换的值。带空格的路径和完整源码参数应按所在 Shell 的规则引用。
 
 ## 命令总表
 
@@ -9,17 +9,16 @@ Windows 可执行文件名是 `cel.exe`，Linux 上为 `cel`。下文统一写 `
 | `cel --help`、`cel --version` | 打印简要帮助、工具版本。 |
 | [`run`](#run)、[`eval`](#eval)、[`run-project`](#run-project) | 运行或检查受管入口。 |
 | [`shell`](#shell)、[`serve`](#serve)、[`serve-node`](#serve-node) | 启动保留状态的会话或节点。 |
-| [`new`](#new)、[`get-deps`](#get-deps)、[`check`](#check) | 初始化项目、准备依赖、检查程序。 |
-| [`compile`](#compile)、[`pack`](#pack-与-escriptize)、[`escriptize`](#pack-与-escriptize) | 输出 `.ccm`、`.cpl`、`.cps`。 |
-| [`build`](#build-与-build-project)、[`build-project`](#build-与-build-project) | 链接目标平台的 AOT 可执行文件。 |
-| [`emit-mir`](#emit-mir-与-emit-llvm)、[`emit-llvm`](#emit-mir-与-emit-llvm) | 输出中间表示。 |
-| [`test`](#test)、[`fmt`](#fmt)、[`doc`](#doc) | 运行测试、格式化源码或生成文档。 |
-| [`release`、`upgrade`](#release-与-upgrade) | 检查兼容性、签名源发布，可选执行发布批次。 |
-| [`bundle sign`、`bundle verify`](#bundle-sign-与-bundle-verify) | 签名指定目录或验证发布包。 |
+| [`new`](#new)、[`get-deps`](#get-deps)、[`check`](#check) | 初始化项目、准备依赖、检查程序与 JIT 分层计划。 |
+| [`compile`](#compile)、[`pack`](#pack-与-escriptize)、[`escriptize`](#pack-与-escriptize) | 输出 `.ccm`、`.cpl`、`.cps` 构建与交付产物。 |
+| [`emit-mir`](#emit-mir-与已退役的-llvm-aot-命令) | 输出同步函数中间表示（原 `build`/`build-project`/`emit-llvm` 已退役）。 |
+| [`test`](#test)、[`fmt`](#fmt)、[`fix`](#fmt)、[`doc`](#doc)、[`lsp`](#lsp) | 运行测试、无损格式化/代码修复、生成文档或启动语言服务器。 |
+| [`release`、`upgrade`](#release-与-upgrade) | 检查兼容性、签名发布包（`.cpr`），可选向集群提交热更新批次。 |
+| [`bundle sign`、`bundle verify`](#bundle-sign-与-bundle-verify) | 离线签名指定构建目录或验证签名发布包。 |
 | [`publish serve`、`publish apply`、`publish request`](#publish) | 启动发布节点、协调升级或发送类型化请求。 |
 | [`node names`、`node lookup`](#node-与-cel-noded) | 查询登记节点。 |
 
-各子命令有自己的参数解析。`fmt --help`、`check --help`、`compile --help`、`publish --help` 会打印帮助并成功退出，`test --help` 通过参数诊断打印用法。`release --help` 会报未知选项。源码入口与项目入口的 `build` 使用不同的参数形式。[主入口](../../src/cel-cli/src/main.rs) · [受管命令分派](../../src/cel-eval/src/cli.rs)
+各子命令有自己的参数解析。`fmt --help`、`check --help`、`compile --help`、`publish --help` 会打印帮助并成功退出，`test --help` 通过参数诊断打印用法。`release --help` 会报未知选项。[主入口](../../src/cel-cli/src/main.rs) · [受管命令分派](../../src/cel-eval/src/cli.rs)
 
 ## 源码执行与会话
 
@@ -32,7 +31,7 @@ cel run - [运行选项] [-- APP_ARGS...]
 cel run FILE.cer --actor ActorName --handler HandlerName [--arg CONSTANT]... [运行选项]
 ```
 
-源码入口通常是零参数 `main()`。运行时自动识别挂起。文件参数为 `-` 时，从 stdin 读取完整 UTF-8 程序。便携包使用包内入口和模块，读取时也识别历史 `.ucp`。单次 Actor 调用从新状态开始，Handler 也可用数字 ID，参数按 Cel 常量解析。使用 `--check` 只检查入口。
+源码入口通常是零参数 `main()`。运行时自动识别挂起并由内置 Cranelift JIT（`native-stack` 或 `resumable`）编译执行。文件参数为 `-` 时，从 stdin 读取完整 UTF-8 程序。便携包（`.cpl`）与脚本包（`.cps`）使用包内入口和模块，读取时也兼容识别历史 `.ucp`。单次 Actor 调用从新状态开始，Handler 也可用数字 ID，参数按 Cel 常量解析。使用 `--check` 只检查入口而不启动 VM。
 
 ```powershell
 cel run examples/hello-stdout/main.cer --json
@@ -47,9 +46,10 @@ cel run examples/hello-stdout/main.cer --json
 cel eval SOURCE [运行选项]
 cel eval --stdin [--program] [运行选项]
 cel eval SOURCE --program [运行选项]
+cel eval --batch [--json]
 ```
 
-默认求值一个片段并返回末尾表达式。用一个参数传入整段源码，或用 `--stdin` 从管道读取。`--program` 按完整程序处理，可包含顶层声明和零参数 `main`。也可组合 `--program --actor NAME --handler NAME` 单次调用 Actor。`--async` 是片段模式兼容开关，通常由编译器推断挂起。
+默认求值一个片段并返回末尾表达式。用一个参数传入整段源码，或用 `--stdin` 从管道读取。`--program` 按完整程序处理，可包含顶层声明和零参数 `main`。也可组合 `--program --actor NAME --handler NAME` 单次调用 Actor。`--batch` 启动长驻 NDJSON 求值 worker（每行独立 VM）。`--async` 是片段模式兼容开关，通常由编译器自动推断挂起。
 
 ```powershell
 cel eval '21 * 2' --json
@@ -88,11 +88,13 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 | --- | --- |
 | `--json` | `run`、`eval`、`run-project` 输出单个报告。Shell 分行输出事件。`serve` 与 `serve-node` 自带 NDJSON。 |
 | `--check` | 检查入口的链接、类型、效果或执行计划。全项目检查用 `cel check DIR`。 |
-| `--stdin`、`--program`、`--async` | [eval](#eval) 的输入与执行模式。 |
+| `--stdin`、`--program`、`--batch`、`--async` | [eval](#eval) 的输入与执行模式。 |
 | `--actor NAME`、`--handler NAME_OR_ID`、`--arg CONSTANT` | `run` 或 `eval --program` 的单次 Actor 选择。常驻命令只用 `--actor` 选 Actor。 |
 | `--request 'Handler(constants)'` | 只对 `serve --check` 生效，可重复。 |
+| `--workers N` | 调度器工作线程数，默认等于宿主逻辑 CPU 核心数。 |
 | `--module-root DIR` | Shell 的模块加载根，默认当前目录。 |
 | `--io-root DIR`、`--no-io`、`--allow-io` | 文件与网络 I/O 默认启用（含 Shell）；`--io-root DIR` 指定文件根目录（默认当前目录），`--no-io` 可显式关闭 I/O，`--allow-io` 保留兼容。 |
+| `--allow-env NAME`、`--allow-port CMD`、`--max-ports N` | 向 `os:getenv` 暴露指定环境变量、允许外部 Port 命令（`*` 仅供开发）及并发外部端口上限（默认 32）。 |
 | `--timeout-ms N` | 正整数毫秒。普通运行设置执行期限，Shell 和常驻请求按提交或回合设置。同步入口默认为无显式期限，普通异步调用与 Shell 提交默认 30 秒。 |
 | `--memory-bytes N`、`--output-bytes N` | 逻辑内存与输出字节预算，正整数，默认无显式字节上限。逻辑内存与进程 RSS 分别统计。 |
 | `--max-depth N` | 正整数调用深度上限。普通 CLI 执行选项默认 4096。Rust 宿主直接构造的异步选项有独立默认值。 |
@@ -104,12 +106,10 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 | `--request-timeout-ms N` | 在 `--service` 后设置业务请求期限，范围 1 毫秒至 24 小时，默认 30000 毫秒，包含排队。 |
 | `--service-status-ms N` | 向 stderr 发周期状态，默认关闭。范围 100–60000 毫秒。普通入口要求 `--service`，`serve-node` 可直接启用。 |
 | `--observer IP:PORT` | 为 `run`、`run-project`、`serve`、`serve-node` 开启 Observer，端口可为 0。Shell 用 `observer:start()`，用 `observer:stop()` 关闭当前 VM 的监听。 |
-| `--native-segments DIR` | 对支持的受管入口启用 LLVM 原生计算段，指定输出目录。支持 `run`、`run-project`、`eval`、`serve`、`serve-node`，见[后端矩阵](../architecture/执行器共同约束与后端契约.md)。 |
-| `--native-segments-mode strict\|preferred` | 跟在 `--native-segments` 后。严格模式要求原生准备成功，优先模式允许准备失败时选择 Cranelift 并报告原因。 |
 | `--schema-version N` | `run`、`serve`、`serve-node` 的正 `u32` 契约版本，默认为 1。远程调用双方需要匹配。 |
 | `-- APP_ARGS...` | 文件或项目位置参数齐全后分隔程序参数，对 `run`、`run-project`、`serve`、`serve-node` 有效。 |
 
-旧资料中的 `--fuel` 在当前版本会返回 `E_ARGUMENTS`。执行报告保留 `fuelUsed` 作为工作量统计。帮助中的 `-pa`、`-pz` 在当前实现没有进入长选项分支，实测被当作位置参数。用 `--module-root`、`CEL_CODE_PATH` 或 `UCELL_CODE_PATH` 设置加载路径。[实际参数解析](../../src/cel-eval/src/cli.rs) · [模块加载](模块加载与Observer.md)
+旧资料中的 `--fuel` 与 `--native-segments` / `--native-segments-mode` 在当前版本均已下线并返回参数错误；执行报告保留 `fuelUsed` 作为工作量统计。帮助中的 `-pa`、`-pz` 请关注当前参数位置约定，或优先使用 `--module-root`、`CEL_CODE_PATH`（兼容 `UCELL_CODE_PATH`）设置加载路径。[实际参数解析](../../src/cel-eval/src/cli.rs) · [模块加载](模块加载与Observer.md)
 
 ### 节点、准入与签名扩展选项
 
@@ -140,7 +140,9 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 
 选项组合由[节点配置](../../src/cel-distributed/src/rpc_node.rs)、[传输配置](../../src/cel-distributed/src/rpc.rs)和[创建目录](../../src/cel-eval/src/spawn.rs)校验。
 
-## 项目与编译工具
+## 项目与编译打包工具
+
+完整的构建与交付制品架构规范见 [打包、分发与构建产物系统设计](../system-design/packaging-and-distribution-architecture.md)。
 
 ### new
 
@@ -148,33 +150,28 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 
 ### get-deps
 
-用法为 `cel get-deps [DIR] [--update|-u] [--json]`。默认目录是当前目录。读取路径与 Git 依赖，普通模式使用锁定 Git 提交，更新模式重新获取声明的引用并刷新锁文件。JSON 包含 `fetched`、`updated`、`cached`、`local`、`lockFile`。
+用法为 `cel get-deps [DIR] [--update|-u] [--json]`。默认目录是当前目录。读取路径、注册表与 Git 依赖，普通模式使用锁定提交，更新模式重新获取声明的引用并刷新 `cel.lock`。JSON 包含 `fetched`、`updated`、`cached`、`local`、`lockFile`。
 
 ### check
 
-用法为 `cel check [DIR|FILE] [--force] [--json]`。默认检查当前项目。目录模式检查全部模块，并用传递依赖指纹缓存成功结果。`--force` 忽略项目检查缓存。单文件按受管源路径检查。成功报告给出 `total`、`checked`、`cached`。目录诊断提供模块名、路径和消息，单文件诊断另含阶段与错误码。需要单文件语法错误的源码行列时使用 `cel run FILE --check --json`。
+用法为 `cel check [DIR|FILE] [--force] [--explain-jit] [--json]`。默认检查当前项目。目录模式检查全部模块，并用传递依赖指纹缓存成功结果。`--force` 忽略项目检查缓存。单文件模式支持 `--explain-jit` 输出各函数选用的 JIT 层级与回退原因。需要单文件语法错误的源码行列时使用 `cel run FILE --check --json`。
 
 ### compile
 
-用法为 `cel compile [DIR] [-o|--out-dir|--out DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]`。默认写入项目 `out_dir`。`--debug-info` 保存额外源码元数据，`--deterministic` 省略路径等影响复现的元数据，`--force` 强制重写缓存，`--verbose` 打印模块输出路径。命中数代表产物缓存命中，链接与前端校验仍可能执行。
+用法为 `cel compile [DIR] [-o|--out-dir|--out DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]`。验证全部模块及入口后默认写入项目 `cbin/*.ccm`（若 `cel.config` 声明了 `nifs` 则一并构建校验）。`--debug-info` 保存函数声明行列信息，`--deterministic` 省略构建源路径以生成可复现产物，`--force` 强制重写缓存，`--verbose` 在 stderr 打印每个模块产物路径。
 
 ### pack 与 escriptize
 
-用法为 `cel pack [DIR] [--out|-o FILE.cpl] [--json]` 和 `cel escriptize [DIR] [--out|-o FILE.cps] [--json]`。两者都验证入口与模块，写便携包。`pack` 默认使用应用名。`escriptize` 使用 `escript_name` 或应用名，并按平台生成脚本包及所需启动器。目标 VM 会读取包结构、链接和 JIT 编译。用 `cel run PACKAGE` 运行。包含平台 NIF 的项目使用 `run-project`。
+用法为 `cel pack [DIR] [--out|-o FILE.cpl] [--json]` 和 `cel escriptize [DIR] [--out|-o FILE.cps] [--json]`。两者均先校验整个项目的入口与库模块，再生成单文件交付包：
+- `pack` 默认输出 `dist/<app>.cpl` 便携包。
+- `escriptize` 默认按 `escript_name`（或应用名）输出 `dist/<name>.cps` 可执行脚本包（Unix 写入 `#!/usr/bin/env cel` 头并置 `0755` 可执行位，Windows 同步生成同目录 `.cmd` 启动器）。
+- 目标机使用 `cel run PACKAGE`（Unix 下亦可直接 `./dist/<name>.cps`）链接并由 Cranelift JIT 执行。包含平台原生 NIF 的项目当前通过 `run-project`（或带平台标记的受控发布）运行。
 
-### build 与 build-project
+### emit-mir 与已退役的 LLVM AOT 命令
 
-```text
-cel build FILE.cer [OUTPUT]
-cel build [DIR] [--out|-o OUTPUT] [--json]
-cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
-```
+用法为 `cel emit-mir FILE.cer`，将同步函数的类型化 MIR 打印到 stdout 供编译诊断使用。
 
-首个参数以 `.cer` 结尾时进入单文件 AOT 路径，第二个位置参数是输出。省略时在源文件旁生成 `.exe` 或 `.out`。目录模式读取项目配置，默认输出到 `dist`，可要求 JSON 报告。显式 `build-project` 由调用者指定项目根、入口模块及输出。三种路径均需要目标平台的 clang 和链接环境。独立 AOT 使用同步原生剖面，服务、节点和可挂起 Actor 入口使用受管执行。
-
-### emit-mir 与 emit-llvm
-
-用法为 `cel emit-mir FILE.cer` 和 `cel emit-llvm FILE.cer [OUTPUT.ll]`。MIR 写到 stdout，LLVM IR 省略输出路径时也写 stdout。IR 发射只生成中间表示，构建可执行文件用 `build` 带上目标链接设置及值运行时。
+> **退役提示**：旧版依赖外部 `clang` 与 `libcel_value_runtime` 的 `cel build`、`cel build-project`、`cel emit-llvm` 已正式退役（调用时会直接返回迁移提示）。日常构建与交付统一使用 `cel compile`、`cel pack`、`cel escriptize`、`cel release` 与 `cel run`；零外部编译器依赖的单文件自包含可执行封装（`cel bundle-exe`）见 [打包架构规范 §5.3](../system-design/packaging-and-distribution-architecture.md)。
 
 ### test
 
@@ -182,7 +179,7 @@ cel build-project ROOT_DIR ENTRY_MODULE OUTPUT
 
 ### fmt
 
-用法为 `cel fmt FILE.cer|- [--check]`，也支持 `cel fmt --check FILE.cer`。标准输出接收格式化正文。保留注释、字面量、词法邻接和源行数。检查模式退出 0 表示一致，1 表示差异或读取失败，参数形状错误时退出 2。stdin 使用 `-`。
+用法为 `cel fmt FILE.cer|- [--style erlang|rust] [--check] [--write]`，也支持 `cel fix [PATH] [--style erlang|rust] [--check] [--json]` 做安全机械风格修复。`fmt` 默认向 stdout 输出格式化正文，保留注释、字面量、词法邻接和源行数；`--check` 退出 0 表示一致，1 表示存在差异或读取失败。
 
 ### lsp
 
@@ -208,7 +205,7 @@ cel release [DIR] [--key FILE|--dev-key] [--from OLD] [--key-id ID] [--counter N
 cel upgrade [DIR] [与 release 相同的选项]
 ```
 
-当前两者共用实现。默认目录是当前目录。准备依赖、编译项目、检查候选 Actor 与旧源快照的契约，签名并生成 `dist/<app>-v<vsn>-r<counter>.cpr`。`--from` 选择旧源码目录或文件，默认使用本地上一份发布快照。`--key-id` 默认为 `release`。`--counter` 须满足本地持久化计数器下限。`--dev-key` 生成或复用本地测试密钥。`--check` 做本地兼容性检查，可更新构建缓存，在签名和远程提交前结束。`--batch` 会向配置的节点尝试提交。机器报告当前使用 `command: "upgrade"` 字段。[热更新流程](../deployment/hot-update.md)
+当前两者共用实现。默认目录是当前目录。自动准备依赖、编译校验项目、比对候选 Actor 与上一版源快照的 `Schema` / `code_change` 契约，递增持久化反重放计数器并用 Ed25519 签名生成 `dist/<app>-v<vsn>-r<counter>.cpr`。`--from` 选择旧源码目录或文件，默认使用 `_build/releases/` 下的上一份发布快照。`--key-id` 默认为 `release`。`--dev-key` 生成或复用本地开发测试密钥。`--check` 仅做兼容性预检而不签名或推进计数器。`--batch` 在签名完成后向配置节点批次提交热更新。[热更新流程](../deployment/hot-update.md)
 
 ### bundle sign 与 bundle verify
 
@@ -217,7 +214,7 @@ cel bundle sign DIR TARGET KEY_FILE KEY_ID COUNTER OUTPUT.cpr
 cel bundle verify FILE.cpr KEY_ID PUBLIC_KEY_FILE MIN_COUNTER
 ```
 
-`DIR` 需要包含常规文件 `cel.toml`。签名遍历目录中的常规文件，拒绝符号链接，按参数设置目标、密钥 ID 与计数器，输出采用独占新建。公钥和私钥文件使用对应的 32 字节原始值或 64 个 ASCII 十六进制字符。密钥文件放在签名输入目录之外。`verify` 检查信任公钥和计数器门槛，输出目标、ABI、内容根和条目清单。
+底层离线签名与验签工具。`DIR` 需包含常规文件 `cel.toml`，签名拒绝符号链接，输出文件采用独占新建防止覆盖已有发行件。公钥和私钥文件使用 32 字节原始值或 64 个 ASCII 十六进制字符（私钥必须存放在签名输入目录之外）。`verify` 核验信任公钥签名和最低计数器门槛，输出目标标识、ABI 版本、内容哈希根和条目清单。
 
 ### publish
 
@@ -237,15 +234,12 @@ cel publish request BATCH.conf NODE EXPORT ENTRY 'Handler(constants)' --bundle F
 
 ## 自动化输出与常用环境变量
 
-`run`、`eval`、`run-project --json` 的报告包含 `ok`、`exitCode`、`result`、`stdout`、`diagnostics`、`checkedOnly`、`resultType`、`stats`。整数按十进制字符串表示，`Option`、`Result` 和枚举使用变体对象。业务正常返回 `Err` 仍是一次成功执行，调用方读取 `result.value` 判断业务结果。编译或运行失败使用非零进程退出码和诊断。独立 AOT 的退出值按原生入口约定处理。Shell、常驻服务和协调发布的逐行协议应逐条读。
+`run`、`eval`、`run-project --json` 的报告包含 `ok`、`exitCode`、`result`、`stdout`、`diagnostics`、`checkedOnly`、`resultType`、`stats`。整数按十进制字符串表示，`Option`、`Result` 和枚举使用变体对象。业务正常返回 `Err` 仍是一次成功执行，调用方读取 `result.value` 判断业务结果。编译或运行失败使用非零进程退出码和诊断。Shell、常驻服务和协调发布的逐行协议应逐条读取。
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `CEL_CODE_PATH`、`UCELL_CODE_PATH` | 追加搜索路径，使用宿主的路径列表分隔符。 |
-| `CEL_CLANG` | AOT 或原生段使用的 clang 可执行文件。 |
-| `CEL_VALUE_RUNTIME_LIBRARY` | 原生段使用的值运行时库路径。 |
-| `CEL_NATIVE_CACHE`、`CEL_NATIVE_CACHE_MAX` | 原生段磁盘缓存开关和条目数。 |
-| `CEL_BACKEND_OBSERVABILITY=1` | 为执行报告的 `stats` 增加后端与帧模式字段。 |
-| `CEL_CRASH_DUMP`（兼容 `UCELL_CRASH_DUMP`） | 崩溃转储输出路径（设为 `off`/`none`/`0` 关闭）；默认文件名已由旧名 `ucell_crash.dump` / `ucell_snapshot.dump` 迁移为 `cel_crash.dump` / `cel_snapshot.dump`。 |
+| `CEL_CODE_PATH`、`UCELL_CODE_PATH` | 追加模块搜索路径，使用宿主的路径列表分隔符。 |
+| `CEL_BACKEND_OBSERVABILITY=1` | 为执行报告的 `stats` 增加实际执行后端（`backend`）与帧模式（`jitFrames`）字段。 |
+| `CEL_CRASH_DUMP`（兼容 `UCELL_CRASH_DUMP`） | 崩溃转储输出路径（设为 `off`/`none`/`0` 关闭）；默认文件名为 `cel_crash.dump` / `cel_snapshot.dump`。 |
 
-编译布局、类型、wire 与 codec 配额见[值布局与资源预算](../language/语义契约.md#值布局与资源预算)。Rust 宿主与原生扩展见[宿主手册](../embedding/README.md)。底层 `celc` 的专用调试命令以该程序自己的帮助为准。
+编译布局、类型、wire 与 codec 配额见[值布局与资源预算](../language/语义契约.md#值布局与资源预算)。Rust 宿主与原生扩展见[宿主手册](../embedding/README.md)。仓库内部编译器调试工具 `celc` 的专用检查命令以该程序自己的 `--help` 为准。
