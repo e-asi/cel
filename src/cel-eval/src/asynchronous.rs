@@ -215,7 +215,7 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  let service=if let Some(catalog)=&prepared.catalog{Service::attach_local_with_node(&vm,config,Arc::clone(catalog),runtime.mailbox_capacity,runtime.io,node)}else{match runtime.io{
   Some(io)=>Service::attach_with_io(&vm,config,io),None=>Service::attach(&vm,config),
  }}.map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
- let observer=crate::code_server::attach(&service,&runtime.code_path,runtime.code_root.clone(),runtime.code_modules.clone(),runtime.package_modules.clone(),runtime.application.clone());
+ let observer=crate::code_server::attach_with_ccm(&service,&runtime.code_path,runtime.code_root.clone(),runtime.code_modules.clone(),runtime.package_modules.clone(),runtime.package_ccm_modules.clone(),runtime.application.clone());
  observer.start_configured(runtime.observer)?;
  if runtime.service_status_interval.is_some(){service.enable_events();}
  let actor=service.spawn(Arc::clone(&prepared.plan),Arc::clone(&prepared.image),1)

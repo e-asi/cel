@@ -54,6 +54,123 @@ impl MacroDefinitions {
             }
         }
     }
+
+    pub fn encode_exported_binary(&self, out: &mut Vec<u8>) {
+        use crate::ccm_codec::{put_var_u32, put_var_u64, put_zigzag_i64};
+        let exported: Vec<_> = self.0.iter().filter(|((n, _), d)| d.exported && !n.contains(':')).collect();
+        put_var_u32(out, exported.len() as u32);
+        let put_str = |out: &mut Vec<u8>, s: &str| {
+            put_var_u32(out, s.len() as u32);
+            out.extend_from_slice(s.as_bytes());
+        };
+        for ((name, arity), def) in exported {
+            put_str(out, name);
+            match arity {
+                Some(a) => { out.push(1); put_var_u32(out, *a as u32); }
+                None => out.push(0),
+            }
+            put_str(out, &def.label);
+            put_var_u32(out, def.parameters.len() as u32);
+            for p in &def.parameters {
+                put_str(out, p);
+            }
+            put_var_u32(out, def.source_bytes as u32);
+            put_var_u32(out, def.body.len() as u32);
+            for lex in &def.body {
+                let mut flags = 0u8;
+                if lex.closes_type { flags |= 1; }
+                if lex.opens_return_block { flags |= 2; }
+                out.push(flags);
+                put_str(out, &lex.spelling);
+                match &lex.token.kind {
+                    Kind::Ident(s) => { out.push(1); put_str(out, s); }
+                    Kind::Keyword(s) => { out.push(2); put_str(out, s); }
+                    Kind::Integer(v) => { out.push(3); put_zigzag_i64(out, *v); }
+                    Kind::UnsignedInteger(v) => { out.push(4); put_var_u64(out, *v); }
+                    Kind::WideInteger(v) => { out.push(5); out.extend_from_slice(&v.to_le_bytes()); }
+                    Kind::Float(s) => { out.push(6); put_str(out, s); }
+                    Kind::String(s) => { out.push(7); put_str(out, s); }
+                    Kind::Atom(s) => { out.push(8); put_str(out, s); }
+                    Kind::Char(c) => { out.push(9); put_var_u32(out, *c as u32); }
+                    Kind::Symbol(s) => { out.push(10); put_str(out, s); }
+                    Kind::Eof => out.push(11),
+                }
+            }
+        }
+    }
+
+    pub fn decode_exported_binary(bytes: &[u8], pos: &mut usize) -> Result<Self, String> {
+        use crate::ccm_codec::{get_var_u32, get_var_u64, get_zigzag_i64};
+        let get_str = |bytes: &[u8], pos: &mut usize| -> Result<String, String> {
+            let len = get_var_u32(bytes, pos)? as usize;
+            let end = pos.checked_add(len).ok_or("macro string overflow")?;
+            let s = std::str::from_utf8(bytes.get(*pos..end).ok_or("EOF in macro string")?)
+                .map_err(|_| "invalid UTF-8 in macro")?;
+            *pos = end;
+            Ok(s.to_owned())
+        };
+        let count = get_var_u32(bytes, pos)? as usize;
+        if count > 65536 { return Err("macro count exceeds limit".into()); }
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            let name = get_str(bytes, pos)?;
+            let ar_flag = *bytes.get(*pos).ok_or("EOF in macro arity")?;
+            *pos += 1;
+            let arity = if ar_flag != 0 { Some(get_var_u32(bytes, pos)? as usize) } else { None };
+            let label = get_str(bytes, pos)?;
+            let pcount = get_var_u32(bytes, pos)? as usize;
+            if pcount > 1024 { return Err("macro params exceed limit".into()); }
+            let mut parameters = Vec::with_capacity(pcount);
+            for _ in 0..pcount { parameters.push(get_str(bytes, pos)?); }
+            let source_bytes = get_var_u32(bytes, pos)? as usize;
+            let bcount = get_var_u32(bytes, pos)? as usize;
+            if bcount > MAX_EXPANDED_TOKENS { return Err("macro body exceeds limit".into()); }
+            let mut body = Vec::with_capacity(bcount);
+            for _ in 0..bcount {
+                let flags = *bytes.get(*pos).ok_or("EOF in lexeme flags")?;
+                *pos += 1;
+                let spelling: Arc<str> = get_str(bytes, pos)?.into();
+                let ktag = *bytes.get(*pos).ok_or("EOF in lexeme kind")?;
+                *pos += 1;
+                let kind = match ktag {
+                    1 => Kind::Ident(get_str(bytes, pos)?),
+                    2 => {
+                        let kw = get_str(bytes, pos)?;
+                        Kind::Keyword(celc_lexer::static_keyword(&kw).ok_or_else(|| format!("unknown macro keyword {kw}"))?)
+                    }
+                    3 => Kind::Integer(get_zigzag_i64(bytes, pos)?),
+                    4 => Kind::UnsignedInteger(get_var_u64(bytes, pos)?),
+                    5 => {
+                        let end = pos.checked_add(16).ok_or("macro u128 overflow")?;
+                        let b = bytes.get(*pos..end).ok_or("EOF in macro u128")?;
+                        *pos = end;
+                        Kind::WideInteger(u128::from_le_bytes(b.try_into().unwrap()))
+                    }
+                    6 => Kind::Float(get_str(bytes, pos)?),
+                    7 => Kind::String(get_str(bytes, pos)?),
+                    8 => Kind::Atom(get_str(bytes, pos)?),
+                    9 => Kind::Char(char::from_u32(get_var_u32(bytes, pos)?).ok_or("invalid macro char")?),
+                    10 => {
+                        let sym = get_str(bytes, pos)?;
+                        Kind::Symbol(celc_lexer::static_symbol(&sym).ok_or_else(|| format!("unknown macro symbol {sym}"))?)
+                    }
+                    11 => Kind::Eof,
+                    other => return Err(format!("invalid macro token tag {other}")),
+                };
+                body.push(Lexeme {
+                    token: Token { kind, span: 0..spelling.len() },
+                    spelling,
+                    closes_type: (flags & 1) != 0,
+                    opens_return_block: (flags & 2) != 0,
+                });
+            }
+            map.insert(
+                (name, arity),
+                Arc::new(Definition { label, parameters, body, source_bytes, exported: true }),
+            );
+        }
+        Ok(MacroDefinitions(map))
+    }
 }
 
 #[derive(Debug)]

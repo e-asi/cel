@@ -245,6 +245,7 @@ struct Server {
     roots: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
     package: Option<Arc<Sources>>,
+    package_ccm: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     dynamic_sources: Sources,
     linked: Arc<[String]>,
     images: BTreeMap<String, ModuleSlot>,
@@ -264,15 +265,16 @@ fn strings(iter: impl Iterator<Item = String>) -> Value {
         elements: elements.into(),
     }
 }
-pub(crate) fn attach(
+pub(crate) fn attach_with_ccm(
     service: &Service,
     path: &CodePath,
     root: Option<PathBuf>,
     linked: Arc<[String]>,
     package: Option<Arc<Sources>>,
+    package_ccm: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     application: Option<(String, String)>,
 ) -> crate::observer::Registration {
-    attach_live(service, path, root, move || linked.clone(), package, application)
+    attach_live_with_ccm(service, path, root, move || linked.clone(), package, package_ccm, application)
 }
 pub(crate) fn attach_live(
     service: &Service,
@@ -280,6 +282,17 @@ pub(crate) fn attach_live(
     root: Option<PathBuf>,
     linked: impl Fn() -> Arc<[String]> + Send + Sync + 'static,
     package: Option<Arc<Sources>>,
+    application: Option<(String, String)>,
+) -> crate::observer::Registration {
+    attach_live_with_ccm(service, path, root, linked, package, None, application)
+}
+fn attach_live_with_ccm(
+    service: &Service,
+    path: &CodePath,
+    root: Option<PathBuf>,
+    linked: impl Fn() -> Arc<[String]> + Send + Sync + 'static,
+    package: Option<Arc<Sources>>,
+    package_ccm: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     application: Option<(String, String)>,
 ) -> crate::observer::Registration {
     let linked = Arc::new(linked);
@@ -411,10 +424,17 @@ pub(crate) fn attach_live(
         }
         if server.is_none() {
             let dirs = path.directories(root.as_deref()).map_err(|e| e.0)?;
+            let mut roots = dirs.clone();
+            if let Some(sdk_lib) = code_path::sdk_lib_root() {
+                if !roots.contains(&sdk_lib) {
+                    roots.push(sdk_lib);
+                }
+            }
             server = Some(Server {
-                roots: dirs.clone(),
+                roots,
                 dirs,
                 package: package.clone(),
+                package_ccm: package_ccm.clone(),
                 dynamic_sources: BTreeMap::new(),
                 linked: Default::default(),
                 images: BTreeMap::new(),
@@ -446,7 +466,8 @@ pub(crate) fn attach_live(
 impl Server {
     fn module_key<'a>(&self, name: &'a str) -> Result<&'a str> {
         let local = self.dynamic_sources.contains_key(name)
-            || self.package.as_ref().is_some_and(|p| p.contains_key(name));
+            || self.package.as_ref().is_some_and(|p| p.contains_key(name))
+            || self.package_ccm.as_ref().is_some_and(|p| p.contains_key(name));
         code_path::resolve(name, &self.dirs, local).map_err(|e|e.0)
     }
     fn location(&self, name: &str) -> Result<String> {
@@ -456,10 +477,8 @@ impl Server {
         if self.dynamic_sources.contains_key(name) {
             return Ok(format!("dynamic:{name}"));
         }
-        if self
-            .package
-            .as_ref()
-            .is_some_and(|pkg| pkg.contains_key(name))
+        if self.package.as_ref().is_some_and(|pkg| pkg.contains_key(name))
+            || self.package_ccm.as_ref().is_some_and(|pkg| pkg.contains_key(name))
         {
             return Ok(format!("package:{name}"));
         }
@@ -617,7 +636,7 @@ impl Server {
     fn compile(&self, name: &str) -> Result<Image> {
         let overlay = self.merged_sources(None);
         let (ast, exports, dependencies) =
-            code_path::library(&self.dirs, overlay.as_ref(), name).map_err(|e| e.0)?;
+            code_path::library_with_ccm(&self.dirs, overlay.as_ref(), self.package_ccm.as_deref(), name).map_err(|e| e.0)?;
         self.build_image(ast, exports, dependencies)
     }
     fn compile_source(&self, name: &str, source: &str) -> Result<Image> {
@@ -626,7 +645,7 @@ impl Server {
         }
         let overlay = self.merged_sources(Some((name, source))).unwrap();
         let (ast, exports, dependencies) =
-            code_path::library(&self.dirs, Some(&overlay), name).map_err(|e| e.0)?;
+            code_path::library_with_ccm(&self.dirs, Some(&overlay), self.package_ccm.as_deref(), name).map_err(|e| e.0)?;
         self.build_image(ast, exports, dependencies)
     }
     fn publish_image(&mut self, name: &str, image: Image) {

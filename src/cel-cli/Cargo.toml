@@ -14,4 +14,4 @@ cel-arb = { path = "../cel-arb" }
 ed25519-dalek = "2"
 cel-distributed = { path = "../cel-distributed" }
 cel-eval = { path = "../cel-eval" }
-celc = { path = "../celc-cli" }
+celc-project = { path = "../celc-project" }

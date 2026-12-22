@@ -20,6 +20,7 @@ pub mod call_lowering;
 pub mod record_lowering;
 pub mod ast_budget;
 pub mod value_limits;
+pub mod ccm_codec;
 struct ClauseHeadPattern{
  patterns:Vec<list_patterns::CasePattern>,
  binding:Option<String>,

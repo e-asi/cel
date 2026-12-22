@@ -5,8 +5,7 @@
 .DESCRIPTION
   Produces a portable Windows x64 distribution containing:
     - cel.exe, cel-noded.exe
-    - lib/cel_value_runtime.lib
-    - stdlib/ (all bundled .cer standard library sources for IDE Go-to-Definition / LSP)
+    - lib/std/src/*.cer & lib/<feature>/cbin/*.ccm (two-tier official libraries)
     - examples/http-service/{main.cer,service.conf}
     - README.md, BUILD-INFO.json, THIRD-PARTY-NOTICES.txt, SHA256SUMS.txt
 
@@ -14,7 +13,6 @@
     1. Rust toolchain (rustup) with target x86_64-pc-windows-msvc
     2. Visual Studio 2022 Build Tools ("Desktop development with C++" + Windows 10/11 SDK)
     3. PowerShell 5.1+
-    4. Optional: LLVM clang in PATH (only needed if validating `cel build` native AOT)
 
 .EXAMPLE
   .\scripts\release-windows.ps1
@@ -49,7 +47,7 @@ if ($LASTEXITCODE -eq 0 -and $installedTargets -notcontains $TargetTriple) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$packages = @('cel', 'cel-noded', 'cel-value-runtime')
+$packages = @('cel', 'cel-noded')
 $packageArgs = @($packages | ForEach-Object { '-p'; $_ })
 
 $workspaceManifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
@@ -92,9 +90,8 @@ try {
 
     $release = Join-Path $buildDir "$TargetTriple/release"
     $serviceDir = Join-Path $staging 'examples/http-service'
-    $libDir = Join-Path $staging 'lib'
-    $stdlibDir = Join-Path $staging 'stdlib/std'
-    New-Item -ItemType Directory -Path $serviceDir, $libDir, $stdlibDir -Force | Out-Null
+    $stdSrcDir = Join-Path $staging 'lib/std/src'
+    New-Item -ItemType Directory -Path $serviceDir, $stdSrcDir -Force | Out-Null
 
     foreach ($exe in @('cel.exe', 'cel-noded.exe')) {
         $binary = Join-Path $release $exe
@@ -106,9 +103,25 @@ try {
         Copy-Item -LiteralPath $binary -Destination $staging
     }
 
-    Copy-Item -LiteralPath (Join-Path $release 'cel_value_runtime.lib') -Destination $libDir
-    Copy-Item -Path 'stdlib/std/*.cer' -Destination $stdlibDir
-    Copy-Item -LiteralPath 'stdlib/README.md' -Destination (Join-Path $staging 'stdlib/README.md')
+    Copy-Item -Path 'stdlib/std/*.cer' -Destination $stdSrcDir
+    Copy-Item -LiteralPath 'stdlib/README.md' -Destination (Join-Path $staging 'lib/README.md')
+
+    foreach ($feature in Get-ChildItem -LiteralPath 'stdlib' -Directory) {
+        if ($feature.Name -eq 'std') { continue }
+        $featStage = Join-Path $staging "lib/$($feature.Name)"
+        $featSrc = Join-Path $featStage 'src'
+        $featCbin = Join-Path $featStage 'cbin'
+        New-Item -ItemType Directory -Path $featSrc, $featCbin -Force | Out-Null
+        if (Test-Path -LiteralPath (Join-Path $feature.FullName 'src')) {
+            Copy-Item -Path (Join-Path $feature.FullName 'src/*') -Destination $featSrc -Recurse -Force
+        } else {
+            Copy-Item -Path (Join-Path $feature.FullName '*.cer') -Destination $featSrc -Force
+        }
+        & (Join-Path $staging 'cel.exe') compile $featStage --deterministic -o $featCbin
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to precompile official feature library '$($feature.Name)'"
+        }
+    }
     Copy-Item -LiteralPath 'examples/http-service/main.cer', 'examples/http-service/service.conf' -Destination $serviceDir
     Copy-Item -LiteralPath 'docs/deployment/发布打包指南.md' -Destination (Join-Path $staging 'README.md')
 

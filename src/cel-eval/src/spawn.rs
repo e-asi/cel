@@ -7,6 +7,8 @@ use crate::{resident,Diagnostic};
 #[path="spawn_host.rs"] mod host;
 pub use host::{Host,SpawnOutcome};
 pub const TARGET:&str="cel-source-v1";
+pub const TARGET_BYTECODE_V2:&str="cel-bytecode-v2";
+pub const ABI_BYTECODE_V2:u32=2;
 pub const DESCRIPTOR:&str="metadata/spawn-entries.txt";
 #[derive(Clone,Debug)]
 pub struct Options{pub bundles:Vec<PathBuf>,pub trusted:Vec<(String,PathBuf)>,pub allow:BTreeSet<String>,pub minimum_counter:u64,pub capacity:usize}
@@ -97,21 +99,47 @@ impl Catalog{
  pub(crate) fn add_signed_schema_aligned(&mut self,bytes:&[u8],trusted:&HashMap<String,VerifyingKey>,options:&Options,config:&resident::Config,schema:u32,previous:Option<&cel_nested_vm::local_actor::Catalog>)->Result<(),Vec<Diagnostic>>{
    let verified=cel_arb::verify(bytes,trusted,options.minimum_counter).map_err(|e|error("E_SPAWN_SIGNATURE",format!("spawn package verification failed: {e:?}")))?;
    let bundle=verified.bundle();
-   if bundle.target!=TARGET||bundle.abi_major!=1||bundle.entries.values().any(|entry|entry.kind!=2){return Err(error("E_SPAWN_PROFILE","spawn requires a signed cel-source-v1 resource-only bundle"));}
+   let is_v1=bundle.target==TARGET&&bundle.abi_major==1&&bundle.entries.values().all(|entry|entry.kind==2);
+   let is_v2=bundle.target==TARGET_BYTECODE_V2&&bundle.abi_major==ABI_BYTECODE_V2&&bundle.entries.values().all(|entry|matches!(entry.kind,1|2));
+   if !is_v1&&!is_v2{return Err(error("E_SPAWN_PROFILE","spawn requires a signed cel-bytecode-v2 or cel-source-v1 bundle"));}
+   let mut ccm_pool:BTreeMap<String,Vec<u8>>=BTreeMap::new();
+   if is_v2{
+    for (ename,e) in &bundle.entries{
+     if e.kind==2&&celc_parser::ccm_codec::is_ccm2_bytes(&e.bytes){
+      if let Ok((hdr,_))=celc_parser::ccm_codec::peek_ccm2_summary(&e.bytes,None){
+       ccm_pool.insert(hdr.module_name,e.bytes.clone());
+      }else if let Some(stem)=ename.strip_prefix("modules/").and_then(|s|s.strip_suffix(".ccm")){
+       ccm_pool.insert(stem.to_owned(),e.bytes.clone());
+      }
+     }
+    }
+   }
    let metadata=bundle.entries.get(DESCRIPTOR).ok_or_else(||error("E_SPAWN_DESCRIPTOR","signed spawn descriptor is missing"))?;
    for descriptor in descriptors(&metadata.bytes)?{
     if !options.allow.contains(&descriptor.key){continue;}
     if self.entries.contains_key(&descriptor.key){return Err(error("E_SPAWN_DESCRIPTOR","duplicate allowed entry across packages"));}
-    let source=bundle.entries.get(&descriptor.source).filter(|entry|entry.kind==2).ok_or_else(||error("E_SPAWN_SOURCE","signed source entry is missing"))?;
-    if source.bytes.len()>crate::MAX_SOURCE_BYTES{return Err(error("E_SPAWN_LIMIT","signed source exceeds source size limit"));}
-    let source=std::str::from_utf8(&source.bytes).map_err(|_|error("E_SPAWN_SOURCE","signed source is not UTF-8"))?;
+    let raw_entry=bundle.entries.get(&descriptor.source).filter(|entry|entry.kind==2).or_else(||{
+     if !is_v2{return None;}
+     let stem=descriptor.source.strip_prefix("src/").unwrap_or(&descriptor.source);
+     let stem=stem.strip_suffix(".cer").or_else(||stem.strip_suffix(".ccm")).unwrap_or(stem).replace('/',".");
+     bundle.entries.get(&format!("modules/{stem}.ccm")).filter(|entry|entry.kind==2)
+    }).ok_or_else(||error("E_SPAWN_SOURCE","signed module entry is missing"))?;
     let mut entry_config=config.clone();
     if previous.is_none(){entry_config.attached_node=true;entry_config.runtime.node=None;}
     if descriptor.io&&entry_config.runtime.io.is_none(){return Err(error("E_SPAWN_IO","signed entry requests I/O but host did not authorize it"));}
     if !descriptor.io{entry_config.runtime.io=None;}
     let file=celc_parser::source_file_name(std::path::Path::new(&descriptor.source));
     let image=std::sync::Arc::new(cel_code_lifetime::CodeImage::new(verified.release_counter(),verified.release_id(),schema,()));
-    let plan=resident::Plan::compile_image_aligned(source,file,&descriptor.actor,entry_config,image,previous)?;
+    let (plan,source_record)=if is_v2&&celc_parser::ccm_codec::is_ccm2_bytes(&raw_entry.bytes){
+     let decoded=celc_parser::ccm_codec::decode_ccm2(&raw_entry.bytes,None).map_err(|e|error("E_SPAWN_SOURCE",format!("invalid signed CCM2 module: {e}")))?;
+     let p=resident::Plan::compile_program_image_aligned(decoded.program,Some(&ccm_pool),&descriptor.actor,entry_config,image,previous)?;
+     (p,String::new())
+    }else{
+     if raw_entry.bytes.len()>crate::MAX_SOURCE_BYTES{return Err(error("E_SPAWN_LIMIT","signed source exceeds source size limit"));}
+     let source=std::str::from_utf8(&raw_entry.bytes).map_err(|_|error("E_SPAWN_SOURCE","signed source is not UTF-8"))?;
+     let p=resident::Plan::compile_image_aligned(source,file,&descriptor.actor,entry_config,image,previous)?;
+     (p,source.to_owned())
+    };
     let contract=plan.contract();let mut handlers=BTreeSet::new();
     let resolve=|name:&str|contract.handlers.iter().find(|h|h.name==name||h.id.to_string()==name).map(|h|h.id).ok_or_else(||error("E_SPAWN_HANDLER","signed entry names an unknown Handler"));
     for name in descriptor.handlers{let id=resolve(&name)?;if !handlers.insert(id){return Err(error("E_SPAWN_HANDLER","duplicate signed Handler"));}
@@ -123,7 +151,7 @@ impl Catalog{
      if handlers.contains(&id)||!matches!(handler.output.as_ref(),Some(S::Result(ok,err)) if **ok==S::Bool&&**err==S::HeapText){return Err(error("E_SPAWN_INITIALIZER","initializer must return Result<bool,String> and be excluded from exported Handlers"));}
      crate::asynchronous::validate_remote_handler(contract,id)?;
     }
-    let key=descriptor.key;self.entries.insert(key.clone(),Entry{key,release:verified.release_id(),key_id:verified.key_id().into(),counter:verified.release_counter(),limit:descriptor.limit,handlers,initializer,source:source.to_owned(),source_file:file.into(),io:descriptor.io,plan});
+    let key=descriptor.key;self.entries.insert(key.clone(),Entry{key,release:verified.release_id(),key_id:verified.key_id().into(),counter:verified.release_counter(),limit:descriptor.limit,handlers,initializer,source:source_record,source_file:file.into(),io:descriptor.io,plan});
    }
    Ok(())
  }

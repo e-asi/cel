@@ -9,7 +9,7 @@ mod re;
 pub(crate) mod term_wire;
 mod text_ops;
 mod zip;
-mod zlib;
+pub mod zlib;
 pub const MAX_BYTES:usize=512*1024;
 #[inline]
 pub fn max_codec_bytes()->usize{celc_parser::value_limits::max_codec_bytes().unwrap_or(celc_parser::value_limits::DEFAULT_MAX_CODEC_BYTES)}

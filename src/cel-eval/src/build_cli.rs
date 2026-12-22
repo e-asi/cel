@@ -6,12 +6,12 @@
 //! - `cel escriptize [DIR] [--out FILE] [--json]` (executable .cps + launcher)
 use std::fs;
 use std::path::{Path, PathBuf};
-use celc_project::bundle::{check_project_incremental, compile_with_options, pack_project_checked, CompileOptions};
+use celc_project::bundle::{bundle_standalone_exe, check_project_incremental, compile_with_options, pack_project_with_options, BundleExeOptions, CompileOptions, PackOptions};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::fetch_deps;
 
 pub fn recognizes(command: &str) -> bool {
-    matches!(command, "new" | "get-deps" | "compile" | "check" | "pack" | "escriptize")
+    matches!(command, "new" | "get-deps" | "compile" | "check" | "pack" | "escriptize" | "bundle-exe")
 }
 
 pub fn run(command: &str, args: &[String]) -> i32 {
@@ -23,6 +23,7 @@ pub fn run(command: &str, args: &[String]) -> i32 {
         "check" => run_check(args, json),
         "pack" => run_pack(args, false, json),
         "escriptize" => run_pack(args, true, json),
+        "bundle-exe" => run_bundle_exe(args, json),
         _ => 1,
     }
 }
@@ -166,12 +167,16 @@ fn run_get_deps(args: &[String], json: bool) -> i32 {
 
 fn run_compile(args: &[String], json: bool) -> i32 {
     if args.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help")) {
-        println!("cel compile [DIR] [-o|--out-dir DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]\n\
-            --debug-info       Store function declaration line and column in the module\n\
-            --deterministic    Omit build source paths for reproducible artifacts\n\
-            --force            Rebuild even if the artifact matches\n\
-            --verbose          List each module and its artifact path on stderr\n\
-            --out-dir DIR      Write .ccm files here (relative to project root or absolute)");
+        println!("cel compile [DIR] [-o|--out-dir DIR] [--strip-debug|--debug-info|--embed-source] [--keep-private-names] [--emit-symbol-map] [--deterministic] [--force] [-v|--verbose] [--json]\n\
+            --strip-debug        Omit even the compact LINE table for minimal size\n\
+            --debug-info         Emit LOCL local variable slot table and reflection debug_info\n\
+            --embed-source       Embed zlib-compressed source in SRCT (auto-stripped on pack/release)\n\
+            --keep-private-names Preserve original internal private function/type names\n\
+            --emit-symbol-map    Write local sidecar cbin/symbols.map for _fN/_TN stacktrace decoding\n\
+            --deterministic      Omit build source paths for reproducible artifacts\n\
+            --force              Rebuild even if the artifact matches\n\
+            --verbose            List each module and its artifact path on stderr\n\
+            --out-dir DIR        Write .ccm files here (relative to project root or absolute)");
         return 0;
     }
     let mut options = CompileOptions::default();
@@ -182,6 +187,14 @@ fn run_compile(args: &[String], json: bool) -> i32 {
         match arg.as_str() {
             "--force" => options.force = true,
             "--debug-info" => options.debug_info = true,
+            "--debug-info=full" => {
+                options.debug_info = true;
+                options.embed_source = true;
+            }
+            "--strip-debug" => options.strip_debug = true,
+            "--embed-source" => options.embed_source = true,
+            "--keep-private-names" => options.keep_private_names = true,
+            "--emit-symbol-map" => options.emit_symbol_map = true,
             "--deterministic" => options.deterministic = true,
             "-v" | "--verbose" => verbose = true,
             "--out-dir" | "--out" | "-o" => {
@@ -446,7 +459,30 @@ fn run_check(args: &[String], json: bool) -> i32 {
 }
 
 fn run_pack(args: &[String], executable: bool, json: bool) -> i32 {
-    let (dir, out) = match parse_dir_and_out(args) {
+    let cmd = if executable { "escriptize" } else { "pack" };
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        let ext = if executable { "cps" } else { "cpl" };
+        println!(
+            "cel {cmd} [DIR] [--out FILE.{ext}] [--include-sdk-libs] [--strip-debug] [--keep-private-names] [--embed-source] [--json]"
+        );
+        return 0;
+    }
+    let mut pack_opts = PackOptions {
+        executable,
+        deterministic: true,
+        ..Default::default()
+    };
+    let mut filtered = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--embed-source" => pack_opts.embed_source = true,
+            "--include-sdk-libs" => pack_opts.include_sdk_libs = true,
+            "--strip-debug" => pack_opts.strip_debug = true,
+            "--keep-private-names" => pack_opts.keep_private_names = true,
+            _ => filtered.push(arg.clone()),
+        }
+    }
+    let (dir, out) = match parse_dir_and_out(&filtered) {
         Ok(v) => v,
         Err(e) => return fail(&e, json),
     };
@@ -454,11 +490,17 @@ fn run_pack(args: &[String], executable: bool, json: bool) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e, json),
     };
-    let report = match pack_project_checked(&cfg, executable, out.as_deref(), crate::check_linked_jit) {
+    let include_locs = !pack_opts.strip_debug;
+    let report = match pack_project_with_options(
+        &cfg,
+        &pack_opts,
+        out.as_deref(),
+        crate::check_linked_jit,
+        |linked| crate::build_prelinked_exec_image(linked, include_locs),
+    ) {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };
-    let cmd = if executable { "escriptize" } else { "pack" };
     if json {
         let launcher_json = report
             .launcher
@@ -496,4 +538,100 @@ pub(super) fn has_package_extension(path: &Path) -> bool {
         path.extension().and_then(|e| e.to_str()),
         Some("cpl" | "cps" | "ucp")
     )
+}
+
+fn run_bundle_exe(args: &[String], json: bool) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!(
+            "cel bundle-exe [DIR] [--out FILE] [--base-binary PATH] [--service] [--no-io] [--strip-debug] [--keep-private-names] [--emit-symbol-map] [--json]\n\
+             Package a Cel project into a zero-dependency standalone executable using CELX1 self-cloning."
+        );
+        return 0;
+    }
+    let mut opts = BundleExeOptions::default();
+    let mut filtered = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--service" => {
+                opts.service_mode = true;
+                i += 1;
+            }
+            "--no-io" => {
+                opts.no_io = true;
+                i += 1;
+            }
+            "--strip-debug" => {
+                opts.strip_debug = true;
+                i += 1;
+            }
+            "--keep-private-names" => {
+                opts.keep_private_names = true;
+                i += 1;
+            }
+            "--emit-symbol-map" => {
+                opts.emit_symbol_map = true;
+                i += 1;
+            }
+            "--base-binary" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return fail("--base-binary requires a path to a target cel binary", json);
+                };
+                opts.base_binary = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => {
+                filtered.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    let (dir, out) = match parse_dir_and_out(&filtered) {
+        Ok(v) => v,
+        Err(e) => return fail(&e, json),
+    };
+    opts.explicit_out = out;
+    let cfg = match ProjectConfig::load(&dir) {
+        Ok(c) => c,
+        Err(e) => return fail(&e, json),
+    };
+    let include_locs = !opts.strip_debug;
+    let report = match bundle_standalone_exe(
+        &cfg,
+        &opts,
+        crate::check_linked_jit,
+        |linked| crate::build_prelinked_exec_image(linked, include_locs),
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, json),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "command": "bundle-exe",
+                "app": report.app,
+                "vsn": report.vsn,
+                "entry": report.entry,
+                "modules": report.module_count,
+                "payloadOffset": report.payload_offset,
+                "payloadBytes": report.payload_bytes,
+                "bytes": report.total_bytes,
+                "output": report.output.display().to_string(),
+            })
+        );
+    } else {
+        println!(
+            "bundled standalone `{}` v{} ({} modules, {} payload bytes, {} total bytes) -> {}",
+            report.app,
+            report.vsn,
+            report.module_count,
+            report.payload_bytes,
+            report.total_bytes,
+            report.output.display()
+        );
+    }
+    0
 }

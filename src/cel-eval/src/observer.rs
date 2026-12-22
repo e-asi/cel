@@ -116,12 +116,13 @@ fn decode_page(source: &str) -> Result<Arc<str>, String> {
     Ok(html.as_str().into())
 }
 fn page(packaged: Option<&str>) -> Result<Arc<str>, String> {
-    static PAGE: OnceLock<Result<Arc<str>, String>> = OnceLock::new();
+    static PAGE: OnceLock<Arc<str>> = OnceLock::new();
     if let Some(source) = packaged {
         return decode_page(source);
     }
-    PAGE.get_or_init(|| decode_page(celc_project::OBSERVER_ASSET_SOURCE))
-        .clone()
+    Ok(PAGE
+        .get_or_init(|| Arc::from(celc_project::OBSERVER_HTML))
+        .clone())
 }
 /// The VM owner closes the listener synchronously, even if a host request
 /// races shutdown. Actors only receive a weak reference to this registration.

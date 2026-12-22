@@ -120,6 +120,7 @@ pub struct Runtime{
  pub code_modules:std::sync::Arc<[String]>,
  pub application:Option<(String,String)>,
  pub package_modules:Option<std::sync::Arc<std::collections::BTreeMap<String,String>>>,
+ pub package_ccm_modules:Option<std::sync::Arc<std::collections::BTreeMap<String,Vec<u8>>>>,
  pub code_path:celc_project::code_path::CodePath,
  pub code_root:Option<std::path::PathBuf>,
  pub observer:Option<std::net::SocketAddr>,
@@ -140,7 +141,7 @@ pub struct Runtime{
  pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
 }
 pub fn default_schedulers()->usize{std::thread::available_parallelism().map(usize::from).unwrap_or(1)}
-impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:1_048_576,mailbox_capacity:0,schedulers:default_schedulers(),node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false}}}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,package_ccm_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:1_048_576,mailbox_capacity:0,schedulers:default_schedulers(),node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false}}}
 /// Trusted long-running entry with explicitly selected control handlers.
 #[derive(Clone,Debug)]
 pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}
@@ -350,12 +351,74 @@ impl PreparedSyncProgram{
   Ok(Execution{outcome,result_type,checked_only:false})
  }
 }
-/// Evaluate a self-contained single-file `.ucp` package (Ways 3 & 4) directly in the VM.
+/// Build the `CPL2` / `CPS2` / `CELX1` `EXEC` pre-linked fast-path image:
+/// - Synchronous applications emit pre-lowered `CEXE` SSA MIR (`Vec<nested::Function>`).
+/// - Async / Actor applications emit pre-linked `CLNK` binary `Program`.
+pub fn build_prelinked_exec_image(
+ linked: &Program,
+ include_locations: bool,
+) -> std::result::Result<Option<celc_project::bundle::PrelinkedImage>, String> {
+ let managed = linked.items.iter().any(|item| {
+  matches!(item, Item::Actor(_)) || matches!(item, Item::Function(f) if f.is_async)
+ }) || celc_actor::local_actor::uses_operations(linked, false);
+ if managed {
+  let bytes = celc_parser::ccm_codec::encode_linked_program_blob(linked, include_locations, true);
+  return Ok(Some(celc_project::bundle::PrelinkedImage::LinkedProgram(bytes)));
+ }
+ let prepared = prepare(linked.clone(), Mode::Program, false)
+  .map_err(|errs| errs.into_iter().map(|e| format!("{}: {}", e.code, e.message)).collect::<Vec<_>>().join("\n"))?;
+ let functions = celc_mir::nested::lower(&prepared).map_err(|e| e.0)?;
+ let bytes = celc_mir::exec_wire::encode_sync_functions(&functions, include_locations)?;
+ Ok(Some(celc_project::bundle::PrelinkedImage::SyncMir(bytes)))
+}
+
+/// Evaluate an already-loaded `.cpl` / `.cps` (`CPL2`/`CPS2` or `CELX1` or legacy `CPL1`) package.
+pub fn evaluate_loaded_package_with_runtime(
+ pkg: celc_project::bundle::LoadedPackage,
+ options: Options,
+ mut runtime: Runtime,
+) -> Result<Execution> {
+ if runtime.async_snippet || runtime.actor.is_some() {
+  return Err(vec![Diagnostic::new("profile", "E_UNSUPPORTED", "package execution accepts a parameterless main")]);
+ }
+ runtime.application = Some((pkg.meta.app, pkg.meta.vsn));
+ let needs_managed_host = runtime.observer.is_some() || runtime.service.is_some() || runtime.node.is_some();
+ if let Some(exec_img) = pkg.exec_image {
+  match exec_img {
+   celc_project::bundle::PrelinkedImage::SyncMir(raw_cexe) if !needs_managed_host => {
+    celc_parser::value_limits::validate_all().map_err(|e| vec![Diagnostic::new("arguments", "E_LIMIT_CONFIG", e)])?;
+    service_status::validate(&runtime)?;
+    let functions = celc_mir::exec_wire::decode_sync_functions(&raw_cexe)
+     .map_err(|e| vec![Diagnostic::new("package", "E_PACKAGE_EXEC", e)])?;
+    return execute_lowered_functions(functions, "main", options, runtime.check_only);
+   }
+   celc_project::bundle::PrelinkedImage::LinkedProgram(raw_clnk) => {
+    let ast = celc_parser::ccm_codec::decode_linked_program_blob(&raw_clnk)
+     .map_err(|e| vec![Diagnostic::new("package", "E_PACKAGE_EXEC", e)])?;
+    runtime.code_modules = pkg.meta.module_names.into();
+    if !pkg.ccm_modules.is_empty() {
+     runtime.package_ccm_modules = Some(std::sync::Arc::new(pkg.ccm_modules));
+    }
+    return dispatch(ast, Mode::Program, options, runtime);
+   }
+   celc_project::bundle::PrelinkedImage::SyncMir(_) => {}
+  }
+ }
+ if !pkg.ccm_modules.is_empty() {
+  let ccm_arc = std::sync::Arc::new(pkg.ccm_modules);
+  let (ast, names) = celc_project::load_ccm_memory_image(&ccm_arc, &pkg.meta.entry, false)
+   .map_err(|error| vec![Diagnostic::new("link", "E_LINK", error.0)])?;
+  runtime.package_ccm_modules = Some(ccm_arc);
+  runtime.code_modules = names.into();
+  return dispatch(ast, Mode::Program, options, runtime);
+ }
+ eval_package_modules(std::sync::Arc::new(pkg.modules), &pkg.meta.entry, options, runtime)
+}
+
+/// Evaluate a self-contained single-file `.cpl` / `.cps` (or legacy `.ucp`) package directly in the VM.
 pub fn evaluate_package_with_runtime(path:&std::path::Path,options:Options,runtime:Runtime)->Result<Execution>{
- if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","package execution accepts a parameterless main")]);}
  let pkg=celc_project::bundle::load_package(path).map_err(|error|vec![Diagnostic::new("package","E_PACKAGE",error)])?;
- let mut runtime=runtime;runtime.application=Some((pkg.meta.app,pkg.meta.vsn));
- eval_package_modules(std::sync::Arc::new(pkg.modules),&pkg.meta.entry,options,runtime)
+ evaluate_loaded_package_with_runtime(pkg,options,runtime)
 }
 pub(crate) fn check_linked_program(mut ast:Program)->Result<()>{
  let has_main=ast.items.iter().any(|item|matches!(item,Item::Function(f) if f.name=="main"));
@@ -442,6 +505,9 @@ fn dispatch_entry(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runti
 fn execute_ast(ast:&Program,entry:&str,options:Options,check_only:bool)->Result<Execution>{
  let functions=celc_mir::nested::lower(ast).map_err(|error|vec![
   Diagnostic::new("lower","E_MIR",error.0)])?;
+ execute_lowered_functions(functions,entry,options,check_only)
+}
+fn execute_lowered_functions(functions:Vec<celc_mir::nested::Function>,entry:&str,options:Options,check_only:bool)->Result<Execution>{
  let entry_function=functions.iter().find(|function|function.name==entry)
   .ok_or_else(||vec![Diagnostic::new("entry","E_ENTRY","missing parameterless main function")])?;
  if !entry_function.signature.parameters.is_empty(){return Err(vec![Diagnostic::new("entry","E_ENTRY","main must be parameterless")]);}
@@ -453,4 +519,101 @@ fn execute_ast(ast:&Program,entry:&str,options:Options,check_only:bool)->Result<
   asynchronous::empty_outcome()
  }else{program.run(entry,&[],options)};
  Ok(Execution{outcome,result_type,checked_only:check_only})
+}
+
+/// Self-contained `cel emit-mir FILE.cer` handler (decouples `cel` binary from `celc-cli`).
+pub fn emit_mir_cli(args: &[String]) -> std::result::Result<(), String> {
+ let [command, input] = args else {
+  return Err("Usage:
+  cel emit-mir FILE.cer".into());
+ };
+ if command != "emit-mir" {
+  return Err("Usage:
+  cel emit-mir FILE.cer".into());
+ }
+ let path = std::path::Path::new(input);
+ let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+ let parsed = celc_parser::parse_file(&source, path).map_err(|errors| {
+  errors
+   .iter()
+   .map(|error| {
+    let mut start = error.span.start.min(source.len());
+    while !source.is_char_boundary(start) { start -= 1; }
+    let prefix = &source[..start];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    format!("{}:{}:{}: parse error: {}", path.display(), line, col, error.message)
+   })
+   .collect::<Vec<_>>()
+   .join("\n")
+ })?;
+ let linked = celc_project::link_standard_imports(parsed)
+  .map_err(|error| format!("module import/link: {}", error.0))?;
+ let checked = if linked.items.iter().all(|item| matches!(item, Item::Function(f) if !f.is_async)) {
+  prepare_native_program(linked).map_err(|diags| {
+   diags
+    .into_iter()
+    .map(|d| match d.location {
+     Some(loc) => format!("{}:{}: {}: {}", loc.line, loc.column, d.code, d.message),
+     None => format!("{}: {}", d.code, d.message),
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+  })?
+ } else {
+  let ast = celc_mir::monomorphize::specialize(&linked)
+   .map_err(|e| format!("generic specialization: {}", e.0))?;
+  let mut diags: Vec<String> = celc_hir::check(&ast)
+   .into_iter()
+   .map(|d| match d.format_location() {
+    Some(loc) => format!("{loc}: {}: {}", d.code, d.message),
+    None => format!("{}: {}", d.code, d.message),
+   })
+   .collect();
+  diags.extend(celc_effects::check(&ast).into_iter().map(|d| format!("{}: {}", d.code, d.message)));
+  diags.extend(celc_ownership::check(&ast).into_iter().map(|d| format!("{}: {}", d.code, d.message)));
+  if !diags.is_empty() {
+   return Err(diags.join("\n"));
+  }
+  ast
+ };
+ let scalar = Program {
+  aliases: Vec::new(),
+  traits: Vec::new(),
+  impls: Vec::new(),
+  types: checked.types.clone(),
+  module: checked.module.clone(),
+  imports: checked.imports.clone(),
+  items: checked
+   .items
+   .iter()
+   .filter(|item| matches!(item, Item::Function(f) if !f.is_async))
+   .cloned()
+   .collect(),
+  spans: checked.spans.clone(),
+ };
+ if scalar.items.is_empty() {
+  return Err("no synchronous functions".into());
+ }
+ let text: String = if celc_mir::needs_recursive_values(&scalar) {
+  celc_mir::nested::lower(&scalar)
+   .map_err(|e| e.0)?
+   .iter()
+   .map(|f| format!("{f:#?}\n"))
+   .collect()
+ } else if scalar.items.iter().any(|item| matches!(item, Item::Function(f) if f.output.as_ref().is_some_and(|t| matches!(t.name.as_str(), "Option" | "Result")) || f.params.iter().any(|p| matches!(p.ty.name.as_str(), "Option" | "Result")))) {
+  celc_mir::tagged::lower(&scalar)
+   .map_err(|e| e.0)?
+   .iter()
+   .map(|f| format!("{f:#?}\n"))
+   .collect()
+ } else {
+  celc_mir::lower_functions(&scalar)
+   .map_err(|e| e.message)?
+   .iter()
+   .map(|f| format!("{f:#?}\n"))
+   .collect()
+ };
+ print!("{text}");
+ Ok(())
 }

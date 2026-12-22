@@ -96,6 +96,16 @@ flowchart TB
 | `cel`（Windows `cel.exe`） | 唯一主程序：开发编译/打包/LSP/Shell 工具链 + 生产受管 VM 宿主 + `cel bundle-exe` 自克隆底座 | 内置编译器前端、包管理器、Cranelift JIT、C1M Actor 调度器、**预编译内嵌的 `std/*.ccm` 核心库**与网络/存储运行时；移除冗余 `celc-cli` 依赖，非核心大体积标准库逐步外迁至 `lib/<feature>/cbin/` | `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`；约 **27 ~ 29 MiB** |
 | `cel-noded`（Windows `cel-noded.exe`） | 本地分布式节点端口发现守护进程（类似 Erlang `epmd`） | 仅链接 `cel-distributed::discovery` 轻量注册表与租约维持逻辑 | `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`；约 **380 KiB** |
 
+**交互式 Shell 启动横幅与无参数直入契约（对标 Erlang `erl`）**：
+- **无参数 TTY 自动进入 Shell**：当用户在交互式终端（`stdin` 与 `stdout` 均为 TTY，含 Windows 双击 `cel.exe`）无参数直接运行 `cel` 时，自动进入 `cel shell` 交互会话；在非 TTY 管道或 CI 脚本中无参数调用仍返回用法提示并以退出码 `1` 退出，避免自动化流水线意外挂起。
+- **双行版本与运行时能力横幅**：交互式终端启动 `cel shell` 时，首屏输出与 Erlang/OTP `erl` 风格对齐的双行系统信息横幅：
+  ```text
+  Cel <version> [cel-vm] [<ptr_bits>-bit] [<target_triple>] [smp:<schedulers>:<cpus>] [jit:cranelift]
+
+  Cshell V<version> (press Ctrl+G to abort, type help(). for help)
+  ```
+  （`--check` 静态检查会话追加 `[check-only]` 标识；非交互管道输入模式保持零横幅、零提示符纯净输出；`--json` 模式在 `cer-shell-v1` 的 `ready` 事件中附带 `"version":"<version>"` 字段）。
+
 ### 3.2 仓库官方库源码组织与发行包标准目录结构
 
 为支持仓库内除 `std` 之外不断扩充新的官方功能域 `.cer` 模块库（例如在仓库 `stdlib/<feature>/` 下按功能名建目录存放 `.cer` 源码），发行打包流水线（`scripts/release-*`）必须执行**两级预编译打包**：
@@ -208,9 +218,11 @@ cel-<version>-<os>-<arch>/
 
 紧随文件头的是 `section_count` 个 16 字节的 `SectionEntry { tag: [u8; 4], flags: u32, offset: u32, len: u32 }`：
 - **`STRT`（String & Atom Table，必选）**：仅存放 `export` 导出符号、跨模块外部调用目标名、Atom 字面量及跨边界序列化/Actor `Schema` 必需的字段名（默认已剔除全部模块私有函数名与纯内部 Struct 字段名）。
-- **`SIGN`（Export & Schema Summary，必选）**：导出的函数签名（名称、元数、参数与返回 `ValueShape`）、公开名义类型定义、Actor `Schema`（`actor_type_id`、`state_version`、Handler ID 与消息契约）。跨模块增量类型检查（`cel check`）与 `cel lsp` 补全只需 `mmap` 读取 `SIGN` 段，无需反序列化函数体 `TMIR`。
-- **`CNST`（Constant Pool，必选）**：大整数、浮点数、二进制字面量（`<<...>>`）与静态查找表常量池。
-- **`TMIR`（Typed MIR Body，必选）**：已完成单态化模板记录、借用检查、`Adopt`/`Retain` 引用计数规划、异步状态机切点分析及**私有符号擦除**的紧凑二进制 MIR 指令流（模块内调用直接编码为 `FuncId(u32)` 数组下标，结构体字段访问编码为槽位 `index: u32`，纯内部 `ValueShape` 仅保留匿名物理布局）。运行时加载后 `O(1)` 绑定函数表并直接喂给 Cranelift JIT 编译执行。
+- **`SIGN`（Export, Dependency & Macro Summary，必选）**：导出的函数签名（名称、元数、同步/异步属性）、公开名义类型与 Trait 定义、Actor `Schema`（`actor_type_id`、`state_version`、Handler 列表）、**预提取依赖闭包（`imports`、`referenced_modules`、`macro_refs`）**、预计算 `module_info` 摘要以及**二进制序列化的导出宏定义表（`MacroDefinitions`）**。增量检查（`cel check`）、依赖拓扑扫描与 `cel lsp` 补全只需读取 `SIGN` 段，无需解码 `TMIR`。
+- **`CNST`（Constant Pool，必选）**：去重的整数、浮点数、字符串与二进制字面量（`<<...>>`）常量池。
+- **`TMIR`（Precompiled Binary Module & Lowered MIR，必选）**：为同时满足**跨模块泛型单态化/Actor 状态机链接**与**具体函数零降级直跑**，采用双层紧凑二进制编码：
+  1. **驻留化二进制模块 IR**：已完成词法、语法解析、条件编译、模块内宏展开与**私有符号匿名化**（私有函数名擦除为 `_f<id>`、纯内部类型擦除为 `_T<id>`、所有标识符映射为 `STRT` 的 `StrId(u32)`、源码位置映射为 `LINE` 索引），加载时完全跳过 `celc-lexer` 与 `celc-parser`，同时完整保留泛型模板与 Actor 声明供跨模块单态化链接器消费。
+  2. **可选预降级同步函数流（`nested::Function` 二进制表）**：对于无未决泛型参数的纯同步具体函数/封闭入口，直接持久化已完成 HIR/Effect/Ownership 检查、Clone 消除、CFG 化简及内部 `ValueShape` 字段匿名化的 `nested::Function` SSA 指令流。
 - **`LINE`（Line Mapping，默认开启，`--strip-debug` 可剥离）**：采用前缀差分（Delta-Encoded）编码指令偏移到源文件名相对标识及行列号的映射，体积通常不足源码的 8%，不携带任何源码字符。
 - **`LOCL`（Local Slot Symbols，可选，`--debug-info` 开启）**：记录寄存器与可恢复帧槽位的局部变量名与类型调试元数据，不含源码正文。
 - **`SRCT`（Compressed Source Text，可选，仅 `--embed-source` / `--debug-info=full` 开启）**：存放 4 字节未压缩长度 + zlib 压缩后的原始 UTF-8 `.cer` 源码字节流。所有下游交付打包器（`pack` / `escriptize` / `bundle-exe` / `release`）默认执行无损段裁剪：若未显式透传 `--embed-source`，在封装时直接移除 `SRCT` 段目录项与数据块、清除 `flags` 的 `HAS_EMBEDDED_SOURCE` 位并重新计算末尾 SHA-256，无需重新编译 `TMIR`。
@@ -245,9 +257,17 @@ cel-<version>-<os>-<arch>/
 +-------------------------------------------------------------------+
 | Aligned CCM2 Payloads (每个模块均为完整的 64B 对齐 CCM2 镜像)     |
 +-------------------------------------------------------------------+
-| Package SHA-256 Digest (32 Bytes, 覆盖 Header 至 Payloads 末尾)   |
+| Pre-Linked Execution Image (EXEC 可选快路径块, Header flags bit2): |
+|   - 同步入口应用：已封闭链接、Tree-Shaking、单态化与所有权校验后  |
+|     的二进制 Vec<nested::Function> SSA MIR（启动直入 Cranelift）  |
+|   - 异步/Actor 应用：已封闭链接、Tree-Shaking 与私有符号擦除后的  |
+|     单一预链接二进制 Program 镜像（跳过运行期多模块解析与重链接） |
++-------------------------------------------------------------------+
+| Package SHA-256 Digest (32 Bytes, 覆盖 Header 至 EXEC 块末尾)     |
 +-------------------------------------------------------------------+
 ```
+
+借助 `Module Index + EXEC 预链接块` 双结构：`cel run app.cpl`（及 `app.cps`、`bundle-exe`）冷启动时直接走 `EXEC` 快路径——**零词法分析、零语法解析、零跨模块重链接、同步入口零 MIR 重降级**，亚毫秒级直达 Cranelift JIT；而当业务代码在运行期动态调用 `code:which`、`code:exports` 或 `code:apply` 时，则通过 `Module Index` 二分查找按需解码对应单模块的 `CCM2` 镜像。
 
 ### 5.3 零 `clang` 自克隆单文件可执行格式 `CELX1`（`cel bundle-exe`）
 

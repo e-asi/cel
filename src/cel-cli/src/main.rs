@@ -117,7 +117,7 @@ fn go()->Result<(),String>{
   return Err("LLVM AOT commands (build/build-project/emit-llvm) have been retired; use `cel compile`, `cel pack`, `cel escriptize`, or `cel run`".into());
  }
  if args.first().map(String::as_str)==Some("emit-mir"){
-  return celc::emit_cli(&args);
+  return cel_eval::emit_mir_cli(&args);
  }
  if args.first().map(String::as_str)==Some("node"){return node_admin(&args);}
  if args.first().map(String::as_str)!=Some("bundle"){return Err(usage());}
@@ -156,7 +156,31 @@ fn node_admin(args:&[String])->Result<(),String>{
  }
 }
 fn main(){
+ // 1. CELX1 Self-Contained Standalone Mode check (< 0.1 ms tail seek):
+ //    If this binary carries a verified CELX1 footer, immediately lock out
+ //    all toolchain CLI subcommands and relative `lib/*/cbin` scans.
+ match celc_project::bundle::detect_embedded_celx1() {
+  Ok(Some(embedded)) => {
+   celc_project::code_path::set_sealed_standalone_mode(true);
+   let app_args: Vec<String> = env::args().skip(1).collect();
+   process::exit(cel_eval::cli::run_standalone_celx1(embedded, app_args));
+  }
+  Ok(None) => {}
+  Err(e) => {
+   eprintln!("error: {e}");
+   process::exit(1);
+  }
+ }
+
  let args:Vec<String>=env::args().skip(1).collect();
+ // 2. Bare `cel` (`cel.exe`) with zero arguments in an interactive terminal
+ //    enters `cel shell` automatically with the Erlang-style version banner.
+ if args.is_empty() {
+  use std::io::IsTerminal;
+  if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+   process::exit(cel_eval::cli::run(&[String::from("shell")]));
+  }
+ }
  if args == ["--version"] {
      println!("cel {}", env!("CARGO_PKG_VERSION"));
      return;

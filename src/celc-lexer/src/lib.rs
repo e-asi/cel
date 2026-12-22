@@ -43,6 +43,22 @@ pub struct Token { pub kind:Kind, pub span:Range<usize> }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct LexError { pub span:Range<usize>, pub message:String }
 
+/// Return the canonical `'static` keyword slice for binary macro deserialization.
+pub fn static_keyword(s: &str) -> Option<&'static str> {
+    LEXER_KEYWORDS.iter().copied().find(|&kw| kw == s)
+}
+
+/// Return the canonical `'static` symbol slice for binary macro deserialization.
+pub fn static_symbol(s: &str) -> Option<&'static str> {
+    const SYMBOLS: &[&str] = &[
+        "=:=", "=/=", "=>", "==", "..=", "..", "->", "-=", "<-", "<<", "<=",
+        ">>", ">=", ":=", "::", "!=", "||", "|>>", "|>", "+=", "*=", "/=",
+        "%=", "??", "?=", "{", "}", "(", ")", "[", "]", ":", ";", ",", ".",
+        "=", "+", "-", "*", "/", "%", "<", ">", "&", "|", "?", "@", "#",
+    ];
+    SYMBOLS.iter().copied().find(|&sym| sym == s)
+}
+
 fn ident_start(c:char)->bool{c=='_'||c.is_alphabetic()}
 fn ident_next(c:char)->bool{ident_start(c)||c.is_numeric()}
 fn next_char(s:&str,position:usize)->Option<char>{

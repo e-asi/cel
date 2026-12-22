@@ -10,7 +10,7 @@ Windows 可执行文件名是 `cel.exe`，Linux / macOS 上为 `cel`。下文统
 | [`run`](#run)、[`eval`](#eval)、[`run-project`](#run-project) | 运行或检查受管入口。 |
 | [`shell`](#shell)、[`serve`](#serve)、[`serve-node`](#serve-node) | 启动保留状态的会话或节点。 |
 | [`new`](#new)、[`get-deps`](#get-deps)、[`check`](#check) | 初始化项目、准备依赖、检查程序与 JIT 分层计划。 |
-| [`compile`](#compile)、[`pack`](#pack-与-escriptize)、[`escriptize`](#pack-与-escriptize) | 输出 `.ccm`、`.cpl`、`.cps` 构建与交付产物。 |
+| [`compile`](#compile)、[`pack`](#pack-与-escriptize)、[`escriptize`](#pack-与-escriptize)、[`bundle-exe`](#bundle-exe) | 输出 `CCM2` `.ccm`、`CPL2` `.cpl`、`CPS2` `.cps` 及零依赖自克隆独立可执行程序（`CELX1`）。 |
 | [`emit-mir`](#emit-mir-与已退役的-llvm-aot-命令) | 输出同步函数中间表示（原 `build`/`build-project`/`emit-llvm` 已退役）。 |
 | [`test`](#test)、[`fmt`](#fmt)、[`fix`](#fmt)、[`doc`](#doc)、[`lsp`](#lsp) | 运行测试、无损格式化/代码修复、生成文档或启动语言服务器。 |
 | [`release`、`upgrade`](#release-与-upgrade) | 检查兼容性、签名发布包（`.cpr`），可选向集群提交热更新批次。 |
@@ -158,14 +158,18 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 
 ### compile
 
-用法为 `cel compile [DIR] [-o|--out-dir|--out DIR] [--debug-info] [--deterministic] [--force] [-v|--verbose] [--json]`。验证全部模块及入口后默认写入项目 `cbin/*.ccm`（若 `cel.config` 声明了 `nifs` 则一并构建校验）。`--debug-info` 保存函数声明行列信息，`--deterministic` 省略构建源路径以生成可复现产物，`--force` 强制重写缓存，`--verbose` 在 stderr 打印每个模块产物路径。
+用法为 `cel compile [DIR] [-o|--out-dir|--out DIR] [--strip-debug|--debug-info|--embed-source] [--keep-private-names] [--emit-symbol-map] [--deterministic] [--force] [-v|--verbose] [--json]`。验证全部模块及入口后默认以确定性 `CCM2` 二进制 IR 格式写入项目 `cbin/*.ccm`（默认带紧凑 `LINE` 行号表并**擦除匿名化模块内部私有函数/类型名为 `_f0`/`_T0`**，不含明文源码）。`--strip-debug` 进一步移除 `LINE` 段，`--debug-info` 输出 `LOCL` 局部变量槽位与反射调试信息，`--embed-source` 写入 zlib 压缩调试源码段 `SRCT`（下游打包自动剥离），`--keep-private-names` 保留内部私有符号原名，`--emit-symbol-map` 生成本地 `cbin/symbols.map` 映射表。
 
 ### pack 与 escriptize
 
-用法为 `cel pack [DIR] [--out|-o FILE.cpl] [--json]` 和 `cel escriptize [DIR] [--out|-o FILE.cps] [--json]`。两者均先校验整个项目的入口与库模块，再生成单文件交付包：
-- `pack` 默认输出 `dist/<app>.cpl` 便携包。
+用法为 `cel pack [DIR] [--out|-o FILE.cpl] [--include-sdk-libs] [--strip-debug] [--keep-private-names] [--embed-source] [--json]` 和 `cel escriptize [DIR] [--out|-o FILE.cps] [...]`。两者先校验项目的入口与库模块，自动剥离 `SRCT` 调试源码段并生成带 24B 二分模块目录与 `EXEC` 预链接快路径的 `CPL2` / `CPS2` 单文件交付包：
+- `pack` 默认输出 `dist/<app>.cpl` 便携包（不再注入冗余 `observer.html`）。
 - `escriptize` 默认按 `escript_name`（或应用名）输出 `dist/<name>.cps` 可执行脚本包（Unix 写入 `#!/usr/bin/env cel` 头并置 `0755` 可执行位，Windows 同步生成同目录 `.cmd` 启动器）。
-- 目标机使用 `cel run PACKAGE`（Unix 下亦可直接 `./dist/<name>.cps`）链接并由 Cranelift JIT 执行。包含平台原生 NIF 的项目当前通过 `run-project`（或带平台标记的受控发布）运行。
+- `--include-sdk-libs` 可将引用到的 `<exe_dir>/lib/<feature>/cbin/*.ccm` 官方外置功能库一并封入包内。
+
+### bundle-exe
+
+用法为 `cel bundle-exe [DIR] [--out|-o FILE] [--base-binary PATH] [--service] [--no-io] [--strip-debug] [--keep-private-names] [--emit-symbol-map] [--json]`。在零外部 `clang` 依赖下直接以当前 `cel`（或 `--base-binary` 指定的跨平台目标 `cel`）为底座自克隆，4096 字节页对齐后追加闭合 `CPL2` 归档（自动打入被引用的 `lib/<feature>/cbin/*.ccm`）与 64 字节 `CELX1` Trailer Footer，生成可直接在裸机运行的单文件可执行程序。运行时检测到 `CELX1` 会自动封锁所有 CLI 工具链子命令并关闭同目录 `lib/*/cbin` 扫描以防模块劫持。
 
 ### emit-mir 与已退役的 LLVM AOT 命令
 

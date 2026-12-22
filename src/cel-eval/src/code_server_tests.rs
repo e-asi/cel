@@ -82,6 +82,7 @@ fn code_path_precedence_reload_and_private_exports() {
         roots: path.directories(None).unwrap(),
         dirs: path.directories(None).unwrap(),
         package: None,
+        package_ccm: None,
         dynamic_sources: Default::default(),
         linked: Default::default(),
         images: Default::default(),
@@ -180,7 +181,7 @@ fn code_loads_managed_libraries_without_starting_actors() {
 #[test]
 fn mixed_module_keeps_closure_helpers_and_rejects_transitive_driver_calls() {
     let server = Server {
-        roots: vec![], dirs: vec![], package: None, dynamic_sources: Default::default(),
+        roots: vec![], dirs: vec![], package: None, package_ccm: None, dynamic_sources: Default::default(),
         linked: Default::default(), images: Default::default(), snapshot: Default::default(),
     };
     let image = server.compile_source("mixed", r#"
@@ -253,6 +254,7 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
         deterministic: true,
         debug_info: true,
         force: true,
+        ..Default::default()
     };
     assert_eq!(
         compile_with_options(&cfg, &options, |_| Ok(()))
@@ -376,6 +378,7 @@ fn load_source_exports_hot_reload_and_soft_purge() {
         roots: vec![],
         dirs: vec![],
         package: None,
+        package_ccm: None,
         dynamic_sources: Default::default(),
         linked: Default::default(),
         images: Default::default(),
@@ -557,6 +560,7 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
         roots: vec![],
         dirs: vec![],
         package: None,
+        package_ccm: None,
         dynamic_sources: Default::default(),
         linked: Default::default(),
         images: Default::default(),
@@ -904,6 +908,7 @@ fn soft_purge_respects_active_dynamic_module_execution_lease() {
         roots: vec![],
         dirs: vec![],
         package: None,
+        package_ccm: None,
         dynamic_sources: Default::default(),
         linked: Default::default(),
         images: Default::default(),

@@ -55,13 +55,14 @@ macro_rules! standard_modules {
             }
         }
 
-        pub fn standard_module_source(key: &str) -> Option<&'static str> {
-            standard_module(key)
+        pub(crate) fn is_standard_module(key: &str) -> bool {
+            standard_module_ccm2(key).is_some()
         }
-        fn standard_module(key: &str) -> Option<&'static str> {
+
+        pub fn standard_module_ccm2(key: &str) -> Option<&'static [u8]> {
             match key {
-                $(concat!("std.", $name) => Some(include_str!(concat!("../../../stdlib/std/", $name, ".cer"))),)*
-                OBSERVER_ASSET_NAME => Some(OBSERVER_ASSET_SOURCE),
+                $(concat!("std.", $name) => Some(include_bytes!(concat!(env!("OUT_DIR"), "/std_ccm2/", $name, ".ccm"))),)*
+                OBSERVER_ASSET_NAME => Some(include_bytes!(concat!(env!("OUT_DIR"), "/std_ccm2/observer_assets.ccm"))),
                 _ => None,
             }
         }
@@ -79,20 +80,86 @@ standard_modules! {
     "udp", "unicode", "utTc" => "std_ut_tc", "vec", "ws", "xml", "yaml", "zip", "zlib", "zset_table",
 }
 
+pub(crate) fn standard_module_decoded(key: &str) -> Option<&'static celc_parser::ccm_codec::DecodedCcm2> {
+    static DECODED: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<&'static str, &'static celc_parser::ccm_codec::DecodedCcm2>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let canonical = canonical_standard_name(key).filter(|&c| c == key)?;
+    let mut cache = DECODED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&hit) = cache.get(canonical) {
+        return Some(hit);
+    }
+    let raw = standard_module_ccm2(canonical)?;
+    let decoded = celc_parser::ccm_codec::decode_ccm2(raw, Some(canonical))
+        .expect("valid build-time precompiled std CCM2");
+    let leaked: &'static celc_parser::ccm_codec::DecodedCcm2 = Box::leak(Box::new(decoded));
+    cache.insert(canonical, leaked);
+    Some(leaked)
+}
+
+pub(crate) fn standard_module_digest(key: &str) -> Option<u64> {
+    let raw = standard_module_ccm2(key)?;
+    (raw.len() >= 32).then(|| u64::from_le_bytes(raw[24..32].try_into().unwrap()))
+}
+
+/// Resolve the on-disk `.cer` source file for a bundled `std.*` module when
+/// shipped alongside `cel(.exe)` under `lib/std/src/<name>.cer` (or in a dev workspace).
+/// Used exclusively by `cel lsp` hover / Go-to-Definition and doc tools; runtime
+/// execution loads precompiled `CCM2` directly without touching `.cer` files.
+pub fn standard_module_source_path(key: &str) -> Option<PathBuf> {
+    let canonical = canonical_standard_name(key)?;
+    if canonical == OBSERVER_ASSET_NAME {
+        return None;
+    }
+    let stem = canonical.strip_prefix("std.").unwrap_or(canonical);
+    let rel_file = format!("{stem}.cer");
+    if let Some(exe_dir) = code_path::exe_install_dir() {
+        let pkg_cand = exe_dir.join("lib/std/src").join(&rel_file);
+        if pkg_cand.is_file() {
+            return pkg_cand.canonicalize().ok().or(Some(pkg_cand));
+        }
+        if !code_path::is_sealed_standalone_mode() {
+            for anc in exe_dir.ancestors().take(7) {
+                let cand = anc.join("stdlib/std").join(&rel_file);
+                if cand.is_file() {
+                    return cand.canonicalize().ok().or(Some(cand));
+                }
+            }
+        }
+    }
+    if !code_path::is_sealed_standalone_mode() {
+        if let Ok(cwd) = std::env::current_dir() {
+            for anc in cwd.ancestors().take(6) {
+                let cand = anc.join("stdlib/std").join(&rel_file);
+                if cand.is_file() {
+                    return cand.canonicalize().ok().or(Some(cand));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn standard_module_source(key: &str) -> Option<String> {
+    let path = standard_module_source_path(key)?;
+    std::fs::read_to_string(path).ok()
+}
+
 pub fn standard_module_exports(module: &str) -> Vec<String> {
-    // Bundled modules never change during a process. Parse each requested module
-    // once, using the same visibility and overload rules as the linker.
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<&str, Vec<String>>>> =
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<&'static str, Vec<String>>>> =
         std::sync::LazyLock::new(Default::default);
-    let Some(module) = canonical_standard_name(module) else { return Vec::new(); };
+    let Some(module) = canonical_standard_name(module) else {
+        return Vec::new();
+    };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.entry(module).or_insert_with(|| {
-        let Some(source) = standard_module(module) else { return Vec::new(); };
-        let path = filename(Path::new(""), module).expect("valid standard module name");
-        celc_parser::parse_module_file(source, &path)
-            .map(|program| source_function_names(module, &program))
-            .unwrap_or_default()
-    }).clone()
+    cache
+        .entry(module)
+        .or_insert_with(|| {
+            standard_module_decoded(module)
+                .map(|d| source_function_names(module, &d.program))
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 fn source_function_names(module: &str, program: &Program) -> Vec<String> {
@@ -107,6 +174,7 @@ fn source_function_names(module: &str, program: &Program) -> Vec<String> {
 }
 
 pub const OBSERVER_ASSET_NAME:&str="std.observer_assets";
+pub const OBSERVER_HTML:&str=include_str!("../assets/observer.html");
 pub const OBSERVER_ASSET_SOURCE:&str=include_str!(concat!(env!("OUT_DIR"),"/observer_assets.cer"));
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Error(pub String);
@@ -146,6 +214,7 @@ struct Loader<'a>{
  root:Option<PathBuf>,
  directories:Vec<PathBuf>,
  in_memory:Option<&'a BTreeMap<String,String>>,
+ in_memory_ccm:Option<&'a BTreeMap<String,Vec<u8>>>,
  parse_cache:Option<&'a mut ParsedModuleCache>,
  visiting:HashSet<String>,
  loaded:HashSet<String>,
@@ -155,10 +224,13 @@ struct Loader<'a>{
 }
 impl<'a> Loader<'a>{
  fn from_sources(sources:&'a BTreeMap<String,String>)->Self{
-  Self{root:None,directories:Vec::new(),in_memory:Some(sources),parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
+  Self{root:None,directories:code_path::sdk_cbin_directories(),in_memory:Some(sources),in_memory_ccm:None,parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
  }
  fn from_sources_cached(sources:&'a BTreeMap<String,String>,cache:&'a mut ParsedModuleCache)->Self{
-  Self{root:None,directories:Vec::new(),in_memory:Some(sources),parse_cache:Some(cache),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
+  Self{root:None,directories:code_path::sdk_cbin_directories(),in_memory:Some(sources),in_memory_ccm:None,parse_cache:Some(cache),visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
+ }
+ fn from_ccm_modules(ccm:&'a BTreeMap<String,Vec<u8>>)->Self{
+  Self{root:None,directories:code_path::CodePath::default().directories(None).unwrap_or_default(),in_memory:None,in_memory_ccm:Some(ccm),parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:Default::default(),needs_module_info:false}
  }
  fn visit(&mut self,module:&str)->Result<()>{
   let module=self.resolve(module)?;
@@ -166,11 +238,25 @@ impl<'a> Loader<'a>{
   if self.visiting.contains(module){
    return fail(format!("cyclic .cer import detected at {module}"));
   }
+  // 1. In-memory precompiled CCM2 package module (takes priority over std if shadowed locally)
+  if let Some(raw) = self.in_memory_ccm.and_then(|m| m.get(module)) {
+   let decoded = celc_parser::ccm_codec::decode_ccm2(raw, Some(module)).map_err(Error)?;
+   self.exported_macros.import_exported(module, &decoded.sign.exported_macros);
+   let info = (!decoded.sign.artifact_info_json.is_empty()).then_some(decoded.sign.artifact_info_json);
+   return self.add_module(module, decoded.program, info.as_deref());
+  }
+  // 2. In-memory source module (if explicitly shadowing or regular)
+  let has_in_mem_src = self.in_memory.is_some_and(|m| m.contains_key(module));
+  // 3. Embedded precompiled core std/*.ccm (zero lexing, zero parsing!)
+  if !has_in_mem_src {
+   if let Some(decoded) = standard_module_decoded(module) {
+    self.exported_macros.import_exported(module, &decoded.sign.exported_macros);
+    return self.add_module(module, decoded.program.clone(), None);
+   }
+  }
   let mut target=filename(self.root.as_deref().unwrap_or_else(||Path::new("")),module)?;
   let mut artifact_info=None;
-  let source = if let Some(source) = standard_module(module) {
-   Cow::Borrowed(source)
-  } else if let Some(src) = self.in_memory.and_then(|m| m.get(module)) {
+  let source: Cow<'_, str> = if let Some(src) = self.in_memory.and_then(|m| m.get(module)) {
    target = PathBuf::from(format!("{module}.cer"));
    Cow::Borrowed(src.as_str())
   } else {
@@ -179,13 +265,21 @@ impl<'a> Loader<'a>{
     if let Some(found) = discovery::find_flat_module_file(root, module).map_err(Error)? {
      target = found;
     }
-    } else {return fail(format!("module {module} is not in the bundled standard library or code path; use cel run-project for project imports"));}
-   let (source,info)=code_path::read_module(&target,module,u64::MAX,&self.directories)?;
-   artifact_info=info;
-   if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
-   Cow::Owned(source)
+   } else {return fail(format!("module {module} is not in the bundled standard library or code path; use cel run-project for project imports"));}
+   match code_path::read_loaded_module(&target,module,u64::MAX,&self.directories)? {
+    code_path::LoadedDiskModule::Precompiled(decoded) => {
+     self.exported_macros.import_exported(module, &decoded.sign.exported_macros);
+     let info = (!decoded.sign.artifact_info_json.is_empty()).then_some(decoded.sign.artifact_info_json);
+     return self.add_module(module, decoded.program, info.as_deref());
+    }
+    code_path::LoadedDiskModule::Source { source, artifact_info: info } => {
+     artifact_info=info;
+     if target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm"){target.set_extension("cer");}
+     Cow::Owned(source)
+    }
+   }
   };
-  let is_std_mod = standard_module(module).is_some();
+  let is_std_mod = is_standard_module(module);
   self.visiting.insert(module.into());
   for macro_mod in discovery::scan_macro_module_refs(&source) {
    if macro_mod != module && (!is_std_mod || canonical_standard_name(&macro_mod).is_some()) && self.module_exists(&macro_mod)? {
@@ -208,7 +302,7 @@ impl<'a> Loader<'a>{
   };
   self.exported_macros.import_exported(module,&module_macros);
   if let Some(declared) = parsed.module.as_deref() {
-   if declared != module && !(standard_module(module).is_some() && canonical_standard_name(declared)==Some(module)) {
+   if declared != module && !(is_standard_module(module) && canonical_standard_name(declared)==Some(module)) {
     return fail(format!(
      "module declaration does not match path: expected {module}, found {:?}",
      parsed.module
@@ -218,7 +312,9 @@ impl<'a> Loader<'a>{
   self.add_module(module,parsed,artifact_info.as_deref())
  }
  fn resolve<'n>(&self, name: &'n str) -> Result<&'n str> {
-  let key=code_path::resolve(name,&self.directories,self.in_memory.is_some_and(|sources|sources.contains_key(name)))?;
+  let in_pkg = self.in_memory.is_some_and(|sources|sources.contains_key(name))
+   || self.in_memory_ccm.is_some_and(|ccm|ccm.contains_key(name));
+  let key=code_path::resolve(name,&self.directories,in_pkg)?;
   if key!=name && code_path::source_name(key)==name {
    if let Some(root)=&self.root {
     if discovery::find_flat_module_file(root,name).map_err(Error)?.is_some(){return Ok(name);}
@@ -228,8 +324,9 @@ impl<'a> Loader<'a>{
  }
  fn module_exists(&self, candidate: &str) -> Result<bool> {
   let candidate=self.resolve(candidate)?;
-  if standard_module(candidate).is_some() { return Ok(true); }
+  if is_standard_module(candidate) { return Ok(true); }
   if self.in_memory.is_some_and(|m| m.contains_key(candidate)) { return Ok(true); }
+  if self.in_memory_ccm.is_some_and(|m| m.contains_key(candidate)) { return Ok(true); }
   if !valid_module(candidate) { return Ok(false); }
   if code_path::which(&self.directories,candidate)?.is_some(){return Ok(true);}
   let Some(root) = self.root.as_ref() else { return Ok(false); };
@@ -257,7 +354,7 @@ impl<'a> Loader<'a>{
  }
  fn add_module(&mut self,module:&str,mut parsed:Program,artifact_info:Option<&str>)->Result<()>{
   let resolve = |name: &str| -> Result<String> {
-   if standard_module(module).is_some() {
+   if is_standard_module(module) {
     if let Some(key)=canonical_standard_name(name){return Ok(key.into());}
    }
    Ok(self.resolve(name)?.into())
@@ -267,10 +364,10 @@ impl<'a> Loader<'a>{
   }
   let mut seen=HashSet::new();
   parsed.imports.retain(|name|seen.insert(name.clone()));
-  let is_std_mod = standard_module(module).is_some();
+  let is_std_mod = is_standard_module(module);
   for candidate in discovery::referenced_modules(&parsed) {
    let resolved=resolve(&candidate)?;
-   if resolved != module && (!is_std_mod || standard_module(&resolved).is_some()) && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
+   if resolved != module && (!is_std_mod || is_standard_module(&resolved)) && !parsed.imports.contains(&resolved) && self.module_exists(&resolved)? {
     parsed.imports.push(resolved);
    }
   }
@@ -976,19 +1073,33 @@ fn import_statem_call_support(program: &mut Program) {
 pub fn link_standard_imports(program:Program)->Result<Program>{link_code_imports(program,Vec::new())}
 pub fn link_code_imports(program:Program,directories:Vec<PathBuf>)->Result<Program>{link_code_image(program,directories).map(|(p,_)|p)}
 pub fn link_code_image(program:Program,directories:Vec<PathBuf>)->Result<(Program,Vec<String>)>{
- link_source_image(program,directories,"<source>")
+ link_source_image_with_ccm(program,directories,None,"<source>")
+}
+pub fn link_code_image_with_ccm(
+ program:Program,
+ directories:Vec<PathBuf>,
+ in_memory_ccm:Option<&BTreeMap<String,Vec<u8>>>,
+)->Result<(Program,Vec<String>)>{
+ link_source_image_with_ccm(program,directories,in_memory_ccm,"<source>")
 }
 const SNIPPET_MODULE:&str="<snippet>";
 pub const EVAL_SNIPPET_ENTRY:&str="__cel_eval_entry";
 pub fn link_standard_snippet(program:Program)->Result<(Program,Vec<String>)>{
- link_source_image(program,Vec::new(),SNIPPET_MODULE)
+ link_source_image_with_ccm(program,Vec::new(),None,SNIPPET_MODULE)
 }
-fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str)->Result<(Program,Vec<String>)>{
+fn link_source_image_with_ccm(
+ mut program:Program,
+ directories:Vec<PathBuf>,
+ in_memory_ccm:Option<&BTreeMap<String,Vec<u8>>>,
+ anonymous:&str,
+)->Result<(Program,Vec<String>)>{
  resolve_standard_imports(&mut program,&directories,false)?;
  if program.imports.is_empty()&&anonymous==SNIPPET_MODULE{return Ok((program,Vec::new()));}
- if program.imports.is_empty()&&!directories.is_empty() {
+ if program.imports.is_empty()&&(!directories.is_empty()||in_memory_ccm.is_some()) {
   for name in discovery::referenced_modules(&program){
-   if valid_module(&name)&&program.module.as_deref()!=Some(&name)&&code_path::which(&directories,&name)?.is_some(){program.imports.push(name);}
+   if valid_module(&name)&&program.module.as_deref()!=Some(&name)&&(in_memory_ccm.is_some_and(|m|m.contains_key(&name))||code_path::which(&directories,&name)?.is_some()){
+    program.imports.push(name);
+   }
   }
  }
  if program.imports.is_empty(){
@@ -1001,11 +1112,11 @@ fn link_source_image(mut program:Program,directories:Vec<PathBuf>,anonymous:&str
   let names=program.module.iter().cloned().collect();return Ok((program,names));
  }
  let module=program.module.clone();
- if module.as_deref().and_then(standard_module).is_some(){
+ if module.as_deref().is_some_and(is_standard_module){
   return fail("standalone module name shadows a bundled standard module");
  }
  let entry=module.as_deref().unwrap_or(anonymous);
- let mut loader=Loader{root:None,directories,in_memory:None,parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
+ let mut loader=Loader{root:None,directories,in_memory:None,in_memory_ccm,parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
  loader.add_module(entry,program,None)?;
  loader.finalize_module_info()?;
  let linked=link_modules(&loader.modules,entry,false,Some(entry))?;
@@ -1104,13 +1215,32 @@ pub fn load_memory_image(modules:&BTreeMap<String,String>,entry:&str,native_entr
  }
  Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
 }
+pub fn load_ccm_memory_image(modules:&BTreeMap<String,Vec<u8>>,entry:&str,native_entry:bool)->Result<(Program,Vec<String>)>{
+ if !valid_module(entry){return fail("invalid root module");}
+ let mut loader=Loader::from_ccm_modules(modules);
+ loader.visit(entry)?;
+ loader.finalize_module_info()?;
+ let root_module=loader.modules.iter().rev().find(|m|m.name==entry).ok_or_else(||Error("empty module project".into()))?;
+ let entry_main=root_module.program.items.iter().find_map(|item|
+  match item{Item::Function(function) if function.name=="main"=>Some(function),_=>None}
+ ).ok_or_else(||Error(format!("entry module {entry} does not define fn main")))?;
+ if entry_main.is_async&&native_entry||!entry_main.type_params.is_empty()||!entry_main.params.is_empty(){
+  return fail("project main must be parameterless and non-generic; native main must be synchronous");
+ }
+ let linked=link_modules(&loader.modules,entry,native_entry,None)?;
+ if native_entry{
+  celc_parser::native_entry::validate_main_return(&linked)
+   .map_err(|error|Error(format!("{}: {}",error.code,error.message)))?;
+ }
+ Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
+}
 fn load_profile(root:&Path,entry:&str,native_entry:bool)->Result<Program>{load_on_path(root,entry,native_entry,&Default::default())}
 pub fn load_on_path(root:&Path,entry:&str,native_entry:bool,path:&code_path::CodePath)->Result<Program>{load_path_image(root,entry,native_entry,path).map(|(p,_)|p)}
 pub fn load_path_image(root:&Path,entry:&str,native_entry:bool,path:&code_path::CodePath)->Result<(Program,Vec<String>)>{
  if !valid_module(entry){return fail("invalid root module");}
  let root=root.canonicalize().map_err(|error|Error(format!("cannot canonicalize project root: {error}")))?;
  if !root.is_dir(){return fail("project root must be a directory");}
- let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
+ let mut loader=Loader{directories:path.directories(Some(&root))?,root:Some(root),in_memory:None,in_memory_ccm:None,parse_cache:None,visiting:HashSet::new(),loaded:HashSet::new(),modules:Vec::new(),exported_macros:celc_parser::MacroDefinitions::default(),needs_module_info:false};
  loader.visit(entry)?;
  loader.finalize_module_info()?;
  let root_module=loader.modules.iter().rev().find(|m|m.name==entry).ok_or_else(||Error("empty module project".into()))?;
@@ -1334,7 +1464,7 @@ fn exports_for_into(modules:&[Module],entry:&str,native_entry:bool,unmangled:Opt
    // Bundled wrappers use a mangled symbol even when their dotted alias
    // matches the name of the intrinsic they call.
    let intrinsic = celc_async_mir::builtins::is_builtin(&qualified)||celc_parser::value_builtins::signature(&qualified).is_some();
-   if standard_module(&module.name).is_none() && intrinsic {
+   if !is_standard_module(&module.name) && intrinsic {
     return fail("module declaration shadows a standard-library function");
    }
    if reserved_linker(&function.name)&&!(module.name==SNIPPET_MODULE&&function.name==EVAL_SNIPPET_ENTRY)&&!celc_parser::is_anonymous_name(&function.name)&&!celc_parser::is_default_helper_name(&function.name)&&celc_parser::constant_name(&function.name).is_none()||
@@ -1483,8 +1613,10 @@ mod tests{
    if path.extension().is_none_or(|ext| ext != "cer") { continue; }
    let stem = path.file_stem().unwrap().to_str().unwrap();
    let key = canonical_standard_name(stem).unwrap();
-   let source = standard_module(key).unwrap();
-   let program = celc_parser::parse_module_file(source, &path).unwrap();
+   let decoded = standard_module_decoded(key).unwrap();
+   assert_eq!(decoded.program.module.as_deref(), Some(stem));
+   let source = standard_module_source(key).unwrap();
+   let program = celc_parser::parse_module_file(&source, &path).unwrap();
    assert_eq!(program.module.as_deref(), Some(stem));
    assert_eq!(code_path::source_name(key), stem);
    for alias in standard_aliases(key) {

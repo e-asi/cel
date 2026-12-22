@@ -1,6 +1,6 @@
 # Shell 语法与命令
 
-`cel shell` 和 `celc shell` 进入同一种交互会话。Shell 使用 [.cer 语言语法](../language/语言参考.md)，在会话中保留变量、函数、类型、宏和已加载的模块。
+在交互式终端直接运行无参数 `cel`（Windows 下双击或运行 `cel.exe`）或执行 `cel shell` 即可进入交互会话，首屏打印 Erlang/OTP `erl` 风格的双行版本与运行时能力横幅（`Cel <vsn> [cel-vm] [64-bit] [<target>] [smp:<workers>:<cpus>] [jit:cranelift]` 与 `Cshell V<vsn>`）。Shell 使用 [.cer 语言语法](../language/语言参考.md)，在会话中保留变量、函数、类型、宏和已加载的模块。
 
 - [提示符与提交](#提示符与提交)
 - [变量、表达式和定义](#变量表达式和定义)

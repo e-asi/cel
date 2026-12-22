@@ -63,7 +63,7 @@ async fn main()->Result<u64,String>{
     await std::time::sleep_ms(60000);return std::table::len(t);
 }`);
   execFileSync(binary,['pack',project,'--out',bundle],{cwd:workspace,env,windowsHide:true});
-  assert(readFileSync(bundle).includes(Buffer.from('std.observer_assets')));
+  assert(!readFileSync(bundle).includes(Buffer.from('std.observer_assets')));
   const schedulers=50;
   const vm=start(binary,['run',bundle,...(startMode==='cli'?['--observer','127.0.0.1:0']:[]),'--schedulers',String(schedulers),'--timeout-ms','180000'],['ignore','ignore','pipe']);
   let logs='';vm.stderr.on('data',b=>{logs+=b.toString();});

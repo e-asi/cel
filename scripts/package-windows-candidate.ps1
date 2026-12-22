@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $targetTriple = 'x86_64-pc-windows-msvc'
-$packages = @('cel', 'celc', 'cel-noded', 'cel-value-runtime')
+$packages = @('cel', 'cel-noded')
 $packageArgs = @($packages | ForEach-Object { '-p'; $_ })
 $workspaceManifest = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw
 if ($workspaceManifest -notmatch '(?m)^version = "(?<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"\s*$') {
@@ -35,9 +35,9 @@ try {
 
     $release = Join-Path $build "$targetTriple/release"
     $service = Join-Path $staging 'examples/http-service'
-    $library = Join-Path $staging 'lib'
-    New-Item -ItemType Directory -Path $service, $library | Out-Null
-    foreach ($exe in @('cel.exe', 'celc.exe', 'cel-noded.exe')) {
+    $stdSrc = Join-Path $staging 'lib/std/src'
+    New-Item -ItemType Directory -Path $service, $stdSrc -Force | Out-Null
+    foreach ($exe in @('cel.exe', 'cel-noded.exe')) {
         $binary = Join-Path $release $exe
         $reported = & $binary --version
         if ($LASTEXITCODE -ne 0 -or $reported -ne "$([IO.Path]::GetFileNameWithoutExtension($exe)) $version") {
@@ -45,7 +45,7 @@ try {
         }
         Copy-Item -LiteralPath $binary -Destination $staging
     }
-    Copy-Item -LiteralPath (Join-Path $release 'cel_value_runtime.lib') -Destination $library
+    Copy-Item -Path 'stdlib/std/*.cer' -Destination $stdSrc
     Copy-Item -LiteralPath 'examples/http-service/main.cer', 'examples/http-service/service.conf' -Destination $service
     Copy-Item -LiteralPath 'docs/deployment/Windows候选包.md' -Destination (Join-Path $staging 'README.md')
     Copy-CandidateNotices -Destination $staging -TargetTriple $targetTriple -Packages $packages

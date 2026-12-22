@@ -216,7 +216,7 @@ impl<'a> SnapshotLoader<'a> {
         self.visiting.insert(module.into());
         for owner in discovery::scan_macro_module_refs(source) {
             let owner=code_path::resolve(&owner,self.directories,false)?;
-            if owner != module && (standard_module(owner).is_some() || code_path::which(self.directories,owner)?.is_some()) {
+            if owner != module && (is_standard_module(owner) || code_path::which(self.directories,owner)?.is_some()) {
                 self.visit(owner)?;
             }
         }
@@ -230,35 +230,48 @@ impl<'a> SnapshotLoader<'a> {
         if self.visiting.contains(module) {
             return fail(format!("cyclic .cer import detected at {module}"));
         }
-        let mut target = if standard_module(module).is_some(){ filename(Path::new(""),module)? }
-            else {code_path::which(self.directories,module)?.ok_or_else(||Error(format!("cannot stat module {module}: not found on code path")))?};
-        let compiled=target.extension().is_some_and(|ext|ext=="ccm"||ext=="ucm");
-        let mut artifact_info=None;
-        let source = if let Some(source) = standard_module(module) {
-            Cow::Borrowed(source)
+        let is_bundled = is_standard_module(module);
+        let mut compiled = false;
+        let mut artifact_info: Option<String> = None;
+        let (mut program, macros) = if let Some(decoded) = standard_module_decoded(module) {
+            self.visiting.insert(module.into());
+            (decoded.program.clone(), decoded.sign.exported_macros.clone())
         } else {
-            let (source,info)=code_path::read_module(&target,module,u64::MAX,self.directories)?;
-            artifact_info=info;
-            if compiled {target.set_extension("cer");}
-            Cow::Owned(source)
+            let mut target = code_path::which(self.directories, module)?
+                .ok_or_else(|| Error(format!("cannot stat module {module}: not found on code path")))?;
+            compiled = target.extension().is_some_and(|ext| ext == "ccm" || ext == "ucm");
+            match code_path::read_loaded_module(&target, module, u64::MAX, self.directories)? {
+                code_path::LoadedDiskModule::Precompiled(decoded) => {
+                    self.visiting.insert(module.into());
+                    self.source_bytes += 256;
+                    if !decoded.sign.artifact_info_json.is_empty() {
+                        artifact_info = Some(decoded.sign.artifact_info_json);
+                    }
+                    (decoded.program, decoded.sign.exported_macros)
+                }
+                code_path::LoadedDiskModule::Source { source, artifact_info: info } => {
+                    artifact_info = info;
+                    if compiled { target.set_extension("cer"); }
+                    self.source_bytes += source.len();
+                    (self.validate_source)(&source)
+                        .map_err(|error| Error(format!("module {module}: {error}")))?;
+                    self.parse_module(module, &source, &target)?
+                }
+            }
         };
-        self.source_bytes += source.len();
-        if matches!(source, Cow::Owned(_)) {
-            (self.validate_source)(&source)
-                .map_err(|error| Error(format!("module {module}: {error}")))?;
-        }
-        let (mut program,macros) = self.parse_module(module,&source,&target)?;
-        let bundled_alias = matches!(source, Cow::Borrowed(_))
+        let bundled_alias = is_bundled
             && program.module.as_deref().and_then(canonical_standard_name) == Some(module);
         if program.module.as_deref() != Some(module) && !bundled_alias && !(compiled && program.module.is_none()) {
             return fail(format!("module declaration does not match path: expected {module}, found {:?}", program.module));
         }
-        resolve_standard_imports(&mut program,self.directories,matches!(source,Cow::Borrowed(_)))?;
+        resolve_standard_imports(&mut program, self.directories, is_bundled)?;
         for name in discovery::referenced_modules(&program) {
-            if matches!(source,Cow::Borrowed(_)) && canonical_standard_name(&name).is_some(){continue;}
-            if valid_module(&name) && name!=module && !program.imports.contains(&name) && code_path::which(self.directories,&name)?.is_some(){program.imports.push(name);}
+            if is_bundled && canonical_standard_name(&name).is_some() { continue; }
+            if valid_module(&name) && name != module && !program.imports.contains(&name) && code_path::which(self.directories, &name)?.is_some() {
+                program.imports.push(name);
+            }
         }
-        self.exported_macros.import_exported(module,&macros);
+        self.exported_macros.import_exported(module, &macros);
         for dependency in &program.imports {
             if dependency == module { return fail("module cannot import itself"); }
             self.visit(dependency)?;
@@ -266,9 +279,9 @@ impl<'a> SnapshotLoader<'a> {
         self.visiting.remove(module);
         self.loaded.insert(module.into());
         if module == "std.term" || program.imports.iter().any(|m| m == "std.term") {
-            module_info::attach(module,&mut program,artifact_info.as_deref())?;
+            module_info::attach(module, &mut program, artifact_info.as_deref())?;
         } else {
-            let _ = module_info::validate(module,&program,artifact_info.as_deref())?;
+            let _ = module_info::validate(module, &program, artifact_info.as_deref())?;
         }
         self.modules.push(Module { name: module.into(), program, artifact_info: None, module_info_attached: false });
         Ok(())
@@ -276,20 +289,38 @@ impl<'a> SnapshotLoader<'a> {
 }
 
 /// Inspect on-disk exports without linking a graph or updating a live session.
-/// Only peer modules needed to expand the selected file's macros are loaded.
+/// For `CCM2` modules, reads the `SIGN` summary in O(1) without decoding `TMIR`.
 pub fn module_exports(directories: &[PathBuf], module: &str, limit: u64) -> Result<Vec<String>> {
     let Some(path) = code_path::which(directories, module)? else { return Ok(Vec::new()); };
-    let (source, _) = code_path::read_module(&path, module, limit, directories)?;
-    let validate = |s: &str| {
-        if s.len() as u64 > limit { Err("module exceeds source size limit".to_owned()) } else { Ok(()) }
-    };
-    let mut loader = SnapshotLoader::new(directories, &validate, None);
-    let (program, _) = loader.parse_module(module, &source, &path.with_extension("cer"))?;
     let compiled = path.extension().is_some_and(|ext| ext == "ucm" || ext == "ccm");
-    if program.module.as_deref() != Some(module) && !(compiled && program.module.is_none()) {
-        return Ok(Vec::new());
+    if compiled {
+        if let Ok(raw) = std::fs::read(&path) {
+            if celc_parser::ccm_codec::is_ccm2_bytes(&raw) {
+                let (_, sign) = celc_parser::ccm_codec::peek_ccm2_summary(&raw, Some(module))
+                    .map_err(Error)?;
+                let mut names: Vec<String> = sign.exports.into_iter().map(|(n, _, _)| n).collect();
+                names.sort_unstable();
+                names.dedup();
+                return Ok(names);
+            }
+        }
     }
-    Ok(source_function_names(module, &program))
+    match code_path::read_loaded_module(&path, module, limit, directories)? {
+        code_path::LoadedDiskModule::Precompiled(decoded) => {
+            Ok(source_function_names(module, &decoded.program))
+        }
+        code_path::LoadedDiskModule::Source { source, .. } => {
+            let validate = |s: &str| {
+                if s.len() as u64 > limit { Err("module exceeds source size limit".to_owned()) } else { Ok(()) }
+            };
+            let mut loader = SnapshotLoader::new(directories, &validate, None);
+            let (program, _) = loader.parse_module(module, &source, &path.with_extension("cer"))?;
+            if program.module.as_deref() != Some(module) && !(compiled && program.module.is_none()) {
+                return Ok(Vec::new());
+            }
+            Ok(source_function_names(module, &program))
+        }
+    }
 }
 
 impl Snapshot {

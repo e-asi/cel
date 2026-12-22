@@ -124,12 +124,29 @@ fn write_line(text: &str) -> bool {
     let mut output = io::stdout().lock();
     writeln!(output, "{text}").and_then(|()| output.flush()).is_ok()
 }
+pub(crate) fn format_shell_banner(schedulers: usize, check_only: bool) -> String {
+    let vsn = celc_project::RUNTIME_VERSION;
+    let ptr_bits = usize::BITS;
+    let target = celc_project::BUILD_TARGET;
+    let cpus = crate::default_schedulers().max(1);
+    let workers = schedulers.max(1);
+    let mode_tag = if check_only { " [check-only]" } else { "" };
+    format!(
+        "Cel {vsn} [cel-vm] [{ptr_bits}-bit] [{target}] [smp:{workers}:{cpus}] [jit:cranelift]{mode_tag}\n\nCshell V{vsn} (press Ctrl+G to abort, type help(). for help)"
+    )
+}
+
 fn event(name: &str, detail: &str, json: bool) -> bool {
     if !json { return write_line(detail); }
     let mut writer = Json::new();
     let result = (|| {
         writer.raw("{\"event\":")?; writer.string(name)?;
-        writer.raw(",\"protocol\":\"cer-shell-v1\",\"detail\":")?;
+        writer.raw(",\"protocol\":\"cer-shell-v1\"")?;
+        if name == "ready" {
+            writer.raw(",\"version\":")?;
+            writer.string(celc_project::RUNTIME_VERSION)?;
+        }
+        writer.raw(",\"detail\":")?;
         writer.string(detail)?; writer.raw("}")
     })();
     result.is_ok() && write_line(&writer.text)
@@ -777,7 +794,24 @@ pub(super) fn run(parsed: Arguments) -> i32 {
     let interactive = stdin.is_terminal() && !parsed.json;
     let editing = interactive && super::shell_line_editor::LineEditor::supports_editing();
     let mut editor = super::shell_line_editor::LineEditor::new();
-    if (interactive || parsed.json) && !event("ready", if session.check_only() { "Shell static check session" } else { "cel Shell; help() for commands" }, parsed.json) { return 1; }
+    let banner_workers = parsed.runtime.schedulers;
+    if interactive {
+        if !write_line(&format_shell_banner(banner_workers, session.check_only())) {
+            return 1;
+        }
+    } else if parsed.json
+        && !event(
+            "ready",
+            if session.check_only() {
+                "Shell static check session"
+            } else {
+                "cel Shell; help() for commands"
+            },
+            true,
+        )
+    {
+        return 1;
+    }
     let mut draft = String::new();
     let mut requests = std::collections::VecDeque::new();
     let mut next = 1u64;
@@ -1362,5 +1396,29 @@ mod maybe_boundary_tests{
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].trim(), "20 + 22.");
         assert!(draft.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod banner_tests {
+    use super::format_shell_banner;
+
+    #[test]
+    fn erlang_style_shell_banner_displays_version_arch_smp_and_cshell_line() {
+        let normal = format_shell_banner(8, false);
+        let vsn = celc_project::RUNTIME_VERSION;
+        assert!(normal.starts_with(&format!("Cel {vsn} [cel-vm] [")), "got: {normal}");
+        assert!(normal.contains("[smp:8:"), "got: {normal}");
+        assert!(normal.contains("[jit:cranelift]"), "got: {normal}");
+        assert!(!normal.contains("[check-only]"), "got: {normal}");
+        assert!(
+            normal.contains(&format!(
+                "\n\nCshell V{vsn} (press Ctrl+G to abort, type help(). for help)"
+            )),
+            "got: {normal}"
+        );
+
+        let check = format_shell_banner(4, true);
+        assert!(check.contains("[jit:cranelift] [check-only]\n\nCshell V"), "got: {check}");
     }
 }

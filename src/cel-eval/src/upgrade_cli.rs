@@ -269,32 +269,105 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
         Vec::new()
     };
 
-    // Use the same explicit export/permission manifest as the runtime's signed bundle loader.
+    // Precompile all project modules into deterministic, SRCT-stripped CCM2 bytecode modules,
+    // collecting private symbol mappings strictly for the local release snapshot archive.
+    let release_compile_opts = celc_project::bundle::CompileOptions {
+        force: true,
+        deterministic: true,
+        debug_info: false,
+        strip_debug: false,
+        embed_source: false,
+        keep_private_names: false,
+        emit_symbol_map: false,
+    };
+    let compiled_artifacts = celc_project::bundle::compile_project_artifacts(
+        &cfg,
+        false,
+        &release_compile_opts,
+        crate::check_linked_jit,
+    )?;
+    let mut release_ccms = compiled_artifacts.ccm_modules;
+    if !compiled_artifacts.reachable_modules.is_empty() {
+        for (k, v) in celc_project::bundle::collect_referenced_sdk_ccms(
+            &compiled_artifacts.reachable_modules,
+            &release_ccms,
+        )? {
+            release_ccms.entry(k).or_insert(v);
+        }
+    }
+
     let descriptor_path = cfg.root.join(crate::spawn::DESCRIPTOR);
     let mut entries = BTreeMap::new();
     let mut source_paths = BTreeMap::new();
+    let mut raw_source_snapshots = BTreeMap::new();
+    let mut actor_schemas_summary = Vec::new();
     for (name, path) in &discovered {
-        let flat = format!("{name}.cer");
+        let mod_entry_key = format!("modules/{name}.ccm");
         if let Ok(relative) = path.strip_prefix(&cfg.root) {
-            source_paths.insert(relative.to_string_lossy().replace('\\', "/"), flat.clone());
+            source_paths.insert(
+                relative.to_string_lossy().replace('\\', "/"),
+                mod_entry_key.clone(),
+            );
         }
-        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        entries.insert(flat, Entry { kind: 2, bytes });
+        source_paths.insert(format!("{name}.cer"), mod_entry_key.clone());
+        let src_bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if let Ok(src_str) = std::str::from_utf8(&src_bytes) {
+            if let Ok(prog) = celc_parser::parse_file(src_str, path) {
+                for item in &prog.items {
+                    if let Item::Actor(a) = item {
+                        let ups: Vec<String> = a
+                            .upgrades
+                            .iter()
+                            .map(|u| format!("{}->{}", u.from, u.to))
+                            .collect();
+                        actor_schemas_summary.push(serde_json::json!({
+                            "module": name,
+                            "actor": a.name,
+                            "version": a.state_version.unwrap_or(1),
+                            "fields": a.state.len(),
+                            "upgrades": ups,
+                        }));
+                    }
+                }
+            }
+        }
+        raw_source_snapshots.insert(format!("{name}.cer"), src_bytes);
+        let ccm_raw = release_ccms
+            .get(name)
+            .ok_or_else(|| format!("missing compiled CCM2 for {name}"))?;
+        let stripped = celc_parser::ccm_codec::strip_srct_section(ccm_raw)?.into_owned();
+        entries.insert(mod_entry_key, Entry { kind: 2, bytes: stripped });
+    }
+    if !actor_schemas_summary.is_empty() {
+        entries.insert(
+            "metadata/actor-schemas.bin".into(),
+            Entry {
+                kind: 2,
+                bytes: serde_json::to_vec(&actor_schemas_summary).unwrap_or_default(),
+            },
+        );
     }
     if descriptor_path.is_file() {
         let metadata = crate::spawn::bounded_file(&descriptor_path, 8192)
             .map_err(|e| format!("invalid deployment descriptor: {e:?}"))?;
-        for source in crate::spawn::deployment_sources(&metadata).map_err(|e| format!("invalid deployment descriptor: {e:?}"))? {
-            if entries.contains_key(&source) { continue; }
-            let flat = source_paths.get(&source).ok_or_else(|| format!("deployment source {source} is outside the project's module set"))?;
-            let bytes = entries[flat].bytes.clone();
+        for source in crate::spawn::deployment_sources(&metadata)
+            .map_err(|e| format!("invalid deployment descriptor: {e:?}"))?
+        {
+            if entries.contains_key(&source) {
+                continue;
+            }
+            let target_key = source_paths
+                .get(&source)
+                .ok_or_else(|| format!("deployment source {source} is outside the project's module set"))?;
+            let bytes = entries[target_key].bytes.clone();
             entries.insert(source, Entry { kind: 2, bytes });
         }
         entries.insert(crate::spawn::DESCRIPTOR.into(), Entry { kind: 2, bytes: metadata });
-    } else if opts.batch.is_some() || discovered.values().any(|path| fs::read_to_string(path).ok()
-        .and_then(|src| celc_parser::parse_file(&src, path).ok())
-        .is_some_and(|program| program.items.iter().any(|item| matches!(item, Item::Actor(_))))) {
-        return Err(format!("Actor publication requires {} declaring the exported actors and handlers", descriptor_path.display()));
+    } else if opts.batch.is_some() || !actor_schemas_summary.is_empty() {
+        return Err(format!(
+            "Actor publication requires {} declaring the exported actors and handlers",
+            descriptor_path.display()
+        ));
     }
 
     // 3. Choose a release counter while holding the project lock.
@@ -330,14 +403,14 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
     // 4. Sign a `cel-source-v1` Ed25519 ARB bundle and self-verify it.
     let (signing_key, pub_path) = load_or_create_signing_key(&release_dir, &opts)?;
     let manifest = format!(
-        "app = \"{}\"\nvsn = \"{}\"\nentry = \"{}\"\ncounter = {}\n",
-        cfg.app, cfg.vsn, cfg.entry, counter
+        "app = \"{}\"\nvsn = \"{}\"\nentry = \"{}\"\ncounter = {}\ncompiler_abi = {}\n",
+        cfg.app, cfg.vsn, cfg.entry, counter, celc_parser::ccm_codec::COMPILER_ABI
     )
     .into_bytes();
     let bundle = Bundle {
         manifest,
-        target: crate::spawn::TARGET.to_owned(),
-        abi_major: 1,
+        target: crate::spawn::TARGET_BYTECODE_V2.to_owned(),
+        abi_major: crate::spawn::ABI_BYTECODE_V2,
         entries,
     };
     let signed_bytes = sign(&bundle, &signing_key, &opts.key_id, counter)
@@ -361,11 +434,17 @@ fn run_inner(args: &[String], json: bool) -> Result<(), String> {
         fs::remove_dir_all(&snapshot).map_err(|e| format!("clear incomplete snapshot: {e}"))?;
     }
     fs::create_dir_all(&snapshot).map_err(|e| format!("create release snapshot: {e}"))?;
-    for name in discovered.keys() {
-        let flat = format!("{name}.cer");
-        atomic_write(&snapshot.join(&flat), &bundle.entries[&flat].bytes)
+    for (flat, src_bytes) in &raw_source_snapshots {
+        atomic_write(&snapshot.join(flat), src_bytes)
             .map_err(|e| format!("write release snapshot {flat}: {e}"))?;
     }
+    let sym_map_bytes = celc_project::bundle::format_symbol_map_json(
+        &cfg.app,
+        &cfg.vsn,
+        &compiled_artifacts.symbol_maps,
+    );
+    atomic_write(&snapshot.join("symbols.map"), &sym_map_bytes)
+        .map_err(|e| format!("write release snapshot symbols.map: {e}"))?;
     atomic_write(&arb_path, &signed_bytes)
         .map_err(|e| format!("cannot write {}: {e}", arb_path.display()))?;
     counter_store.advance_after_commit(counter)?;

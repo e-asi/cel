@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 serde_json = "1"
 celc-parser = { path = "../celc-parser" }
+celc-mir = { path = "../celc-mir" }
 celc-async-mir = { path = "../celc-async-mir" }
 
-[dev-dependencies]
-celc-mir = { path = "../celc-mir" }
+[build-dependencies]
+celc-parser = { path = "../celc-parser" }

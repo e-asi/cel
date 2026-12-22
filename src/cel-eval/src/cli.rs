@@ -42,6 +42,7 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   cel compile [DIR] [-o DIR] [--debug-info] [--deterministic] [--force] [-v] [--json]
   cel pack [DIR] [--out FILE.cpl] [--json]   single-file VM library package (.cpl)
   cel escriptize [DIR] [--out FILE.cps] [--json] executable script package (.cps)
+  cel bundle-exe [DIR] [--out FILE] [--base-binary PATH] [--json] standalone executable (CELX1)
   cel release [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   cel upgrade [DIR] [--dev-key|--key FILE] [--from OLD] [--batch BATCH.conf] [--check] [--json]
   cel doc [DIR] [--out OUT_DIR] [--json]     generate Markdown API docs from //! & /// comments
@@ -853,4 +854,43 @@ mod io_option_tests{
   let shell_actors=["shell","--max-actors","50000"].map(str::to_owned);
   assert_eq!(arguments(&shell_actors).ok().unwrap().runtime.max_actors,50_000);
  }
+}
+
+/// Execute a `CELX1` self-contained standalone binary directly (`cel bundle-exe` output).
+/// All CLI toolchain subcommands and relative `<exe_dir>/lib/*/cbin` scans are locked out.
+pub fn run_standalone_celx1(
+ embedded: celc_project::bundle::EmbeddedCelx1,
+ app_args: Vec<String>,
+) -> i32 {
+ crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
+ let mut runtime = Runtime::default();
+ runtime.handle_signals = true;
+ if (embedded.flags & celc_project::bundle::CELX1_FLAG_SERVICE) != 0 {
+  runtime.service = Some(Default::default());
+ }
+ if (embedded.flags & celc_project::bundle::CELX1_FLAG_NO_IO) == 0 {
+  runtime.io = Some(cel_nested_vm::std_io::Config {
+   stdin_enabled: true,
+   root: ".".into(),
+   ..Default::default()
+  });
+ }
+ match cel_nested_vm::process::Context::new(
+  app_args,
+  std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+ ) {
+  Ok(ctx) => runtime.process = ctx,
+  Err(e) => {
+   return render(
+    Err(vec![Diagnostic::new("arguments", "E_ARGUMENTS", e)]),
+    false,
+   );
+  }
+ }
+ let evaluation = crate::evaluate_loaded_package_with_runtime(
+  embedded.package,
+  Options::default(),
+  runtime,
+ );
+ render(evaluation, false)
 }

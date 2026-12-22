@@ -76,8 +76,38 @@ impl Plan{
   let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
   let (ast,_)=celc_parser::parse_source(source,context,&[],&Default::default())
    .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect::<Vec<_>>())?;
-  let mut config=config;
-  let (ast,names)=config.runtime.code_path.directories(config.runtime.code_root.as_deref()).and_then(|paths|celc_project::link_code_image(ast,paths)).map_err(|e|error("link","E_LINK",e.0))?;
+  Self::compile_parsed_image_aligned(ast,None,actor,config,image,previous)
+ }
+ pub(crate) fn compile_program_image_aligned(
+  ast:celc_parser::Program,
+  ccm_modules:Option<&std::collections::BTreeMap<String,Vec<u8>>>,
+  actor:&str,
+  config:Config,
+  image:Arc<CodeImage>,
+  previous:Option<&Catalog>,
+ )->Result<Self>{
+  crate::service_status::validate_resident(&config.runtime)?;
+  if let Some(node)=&config.runtime.node{node.validate().map_err(|e|error("arguments","E_NODE_CONFIG",e))?;}
+  if config.attached_node&&config.runtime.node.is_some(){return Err(error("arguments","E_NODE_CONFIG","select owned or attached node context"));}
+  if config.options.deadline.is_some(){return Err(error("arguments","E_ARGUMENTS","resident requests use request_timeout instead of an absolute options deadline"));}
+  if config.runtime.async_snippet||config.runtime.actor.is_some()||config.runtime.service.is_some()||config.runtime.service_update.is_some()||config.runtime.max_actors==0||
+   config.request_timeout<Duration::from_millis(1)||config.request_timeout>Duration::from_secs(86400)||config.runtime.shutdown_grace.is_zero()||config.runtime.shutdown_grace>Duration::from_secs(600){
+   return Err(error("arguments","E_ARGUMENTS","invalid resident Actor configuration"));
+  }
+  Self::compile_parsed_image_aligned(ast,ccm_modules,actor,config,image,previous)
+ }
+ fn compile_parsed_image_aligned(
+  ast:celc_parser::Program,
+  ccm_modules:Option<&std::collections::BTreeMap<String,Vec<u8>>>,
+  actor:&str,
+  mut config:Config,
+  image:Arc<CodeImage>,
+  previous:Option<&Catalog>,
+ )->Result<Self>{
+  if let Some(ccms)=ccm_modules{
+   config.runtime.package_ccm_modules=Some(Arc::new(ccms.clone()));
+  }
+  let (ast,names)=config.runtime.code_path.directories(config.runtime.code_root.as_deref()).and_then(|paths|celc_project::link_code_image_with_ccm(ast,paths,ccm_modules)).map_err(|e|error("link","E_LINK",e.0))?;
   let entry_symbol=celc_project::resident_actor_symbol(actor,&names).map_err(|e|error("entry","E_ACTOR",e.0))?;
   config.runtime.code_modules=names.into();
   let display_name=actor.to_owned();
@@ -124,7 +154,7 @@ impl Plan{
     max_output_bytes:self.config.options.max_output_bytes,..Default::default()},..Default::default()};
   let service=Service::attach_local_with_node(&vm,config,Arc::clone(&self.catalog),self.config.runtime.mailbox_capacity,self.config.runtime.io.clone(),node)
    .map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
-  let observer=crate::code_server::attach(&service,&self.config.runtime.code_path,self.config.runtime.code_root.clone(),self.config.runtime.code_modules.clone(),self.config.runtime.package_modules.clone(),self.config.runtime.application.clone());
+  let observer=crate::code_server::attach_with_ccm(&service,&self.config.runtime.code_path,self.config.runtime.code_root.clone(),self.config.runtime.code_modules.clone(),self.config.runtime.package_modules.clone(),self.config.runtime.package_ccm_modules.clone(),self.config.runtime.application.clone());
   observer.start_configured(self.config.runtime.observer)?;
   if self.config.runtime.service_status_interval.is_some(){service.enable_events();}
   let root=service.spawn(Arc::clone(&self.root),Arc::clone(&self.image),self.config.runtime.mailbox_capacity)

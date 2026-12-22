@@ -8,6 +8,8 @@ pub mod sum_layout;
 pub mod atom;
 pub mod ordered_map;
 pub mod codecs;
+pub use codecs::zlib::{zlib_compress, zlib_uncompress};
+pub mod exec_wire;
 pub mod const_table;
 pub mod heap_codec;
 mod format_values;

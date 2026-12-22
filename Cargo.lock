@@ -194,7 +194,7 @@ dependencies = [
  "cel-arb",
  "cel-distributed",
  "cel-eval",
- "celc",
+ "celc-project",
  "ed25519-dalek",
 ]
 

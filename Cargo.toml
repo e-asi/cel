@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 [workspace.dependencies]
 mimalloc = { version = "=0.1.52", default-features = false, features = ["v2"] }

@@ -179,6 +179,9 @@ impl ServerState {
                 Self::push_dir(&mut dirs, stdlib_dir);
             }
         }
+        for sdk_cbin in celc_project::code_path::sdk_cbin_directories() {
+            Self::push_dir(&mut dirs, sdk_cbin);
+        }
         dirs
     }
 
@@ -673,8 +676,8 @@ impl ServerState {
                     }
                 }
                 if let Some(std_src) = celc_project::standard_module_source(&cand) {
-                    if let Some(decl) = scan_declarations(std_src).into_iter().find(|d| d.name == symbol) {
-                        hit = Some((std_src.to_string(), decl));
+                    if let Some(decl) = scan_declarations(&std_src).into_iter().find(|d| d.name == symbol) {
+                        hit = Some((std_src, decl));
                         break;
                     }
                 }
@@ -692,8 +695,8 @@ impl ServerState {
                     }
                 }
                 if let Some(std_src) = celc_project::standard_module_source(imp) {
-                    if let Some(decl) = scan_declarations(std_src).into_iter().find(|d| d.name == expr) {
-                        hit = Some((std_src.to_string(), decl));
+                    if let Some(decl) = scan_declarations(&std_src).into_iter().find(|d| d.name == expr) {
+                        hit = Some((std_src, decl));
                         break;
                     }
                 }
@@ -1368,7 +1371,12 @@ impl ServerState {
     }
 
     fn find_module_document(&self, search_dirs: &[PathBuf], module: &str) -> Option<(String, String)> {
-        if let Ok(Some(path)) = celc_project::code_path::which(search_dirs, module) {
+        let resolved_path = celc_project::code_path::which(search_dirs, module)
+            .ok()
+            .flatten()
+            .and_then(|p| celc_project::code_path::resolve_companion_source(&p, module))
+            .or_else(|| celc_project::standard_module_source_path(module));
+        if let Some(path) = resolved_path {
             let uri = path_to_uri(&path);
             if let Some(open_src) = self.documents.get(&uri) {
                 return Some((uri, open_src.clone()));
