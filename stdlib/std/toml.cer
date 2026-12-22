@@ -7,45 +7,45 @@ strip_comment(line: String): String ->
     n = len(line),
     i: u64 = 0,
     while i < n {
-        c = str:slice(line, i, i + 1);
+        c = string:slice(line, i, i + 1);
         if c == "\"" -> in_quote = not in_quote end;
-        if c == "#" andalso not in_quote -> return str:slice(line, 0, i); end;
+        if c == "#" andalso not in_quote -> return string:slice(line, 0, i); end;
         i += 1;
     },
     line.
 
 unquote(val: String): String ->
     t = string:trim(val),
-    if len(t) >= 2 andalso str:slice(t, 0, 1) == "\"" andalso str:slice(t, len(t) - 1, len(t)) == "\"" ->
-        inner = str:slice(t, 1, len(t) - 1),
+    if len(t) >= 2 andalso string:slice(t, 0, 1) == "\"" andalso string:slice(t, len(t) - 1, len(t)) == "\"" ->
+        inner = string:slice(t, 1, len(t) - 1),
         string:replace(string:replace(inner, "\\\"", "\"", 'all'), "\\n", "\n", 'all');
     _ -> t
     end.
 
 /// 解析 TOML 文档为扁平 `Map<String, String>`（`[section]` 下的 `k` 存为 `section.k`）。
 parse(text: String): Result<Map<String, String>, String> ->
-    out: Map<String, String> = map:new(),
+    out: Map<String, String> = maps:new(),
     section: String = "",
     lines = string:split(text, "\n", 'all'),
     i: u64 = 0,
     while i < len(lines) {
         clean = string:trim(strip_comment(clone(lines[i])));
         if len(clean) > 0 ->
-            if str:slice(clean, 0, 1) == "[" ->
-                if str:slice(clean, len(clean) - 1, len(clean)) != "]" ->
+            if string:slice(clean, 0, 1) == "[" ->
+                if string:slice(clean, len(clean) - 1, len(clean)) != "]" ->
                     return Err("unterminated TOML section header: ${clean}");
                 _ -> 0
                 end,
-                section = string:trim(str:slice(clean, 1, len(clean) - 1));
+                section = string:trim(string:slice(clean, 1, len(clean) - 1));
             _ ->
                 eq = string:find(clone(clean), "="),
                 case eq of
                     None -> return Err("invalid TOML line (missing '='): ${clean}");
                     Some(pos) ->
-                        raw_k = string:trim(str:slice(clean, 0, pos)),
-                        raw_v = unquote(str:slice(clean, pos + 1, len(clean))),
+                        raw_k = string:trim(string:slice(clean, 0, pos)),
+                        raw_v = unquote(string:slice(clean, pos + 1, len(clean))),
                         full_k = if len(section) > 0 -> "${section}.${raw_k}"; _ -> raw_k end,
-                        out = maps:put(full_k, raw_v, out)
+                        maps:put(out, full_k, raw_v)
                 end
             end
         end;
@@ -55,7 +55,7 @@ parse(text: String): Result<Map<String, String>, String> ->
 
 /// 按键查询 TOML 值。
 get(doc: Map<String, String>, key: String): Option<String> ->
-    map:get(doc, key).
+    maps:get(doc, key).
 
 /// 将扁平键值对序列化为 TOML 文本。
 stringify(doc: Map<String, String>): String ->
@@ -64,10 +64,10 @@ stringify(doc: Map<String, String>): String ->
     i: u64 = 0,
     while i < len(keys) {
         k = clone(keys[i]);
-        v = maps:get(clone(k), clone(doc), "");
-        if i > 0 -> out = str:concat(out, "\n") end;
+        v = maps:get_or(clone(doc), clone(k), "");
+        if i > 0 -> out = string:concat(out, "\n") end;
         escaped = string:replace(v, "\"", "\\\"", 'all');
-        out = str:concat(out, "${k} = \"${escaped}\"");
+        out = string:concat(out, "${k} = \"${escaped}\"");
         i += 1;
     },
     out.

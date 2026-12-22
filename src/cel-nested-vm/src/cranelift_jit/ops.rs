@@ -455,6 +455,34 @@ pub(super) fn lower_op(
                 regs[dest.0] = opt_vals;
                 return Ok(());
             }
+            if *k_shape == ValueShape::HeapText {
+                let text_key = regs[key.0][0];
+                if v_layout.slots.len() == 1 {
+                    let call = helpers.call_map_remove_text1(builder, &[ctx_ptr, regs[source.0][0], text_key, m_flag]);
+                    let new_h = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    regs[updated.0] = vec![new_h];
+                    let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                    let tag = builder.ins().ireduce(types::I8, raw_tag);
+                    let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP + 8);
+                    regs[dest.0] = vec![tag, val];
+                } else {
+                    let call = helpers.call_map_remove_text_tmp(builder, &[ctx_ptr, regs[source.0][0], text_key, m_flag]);
+                    let new_h = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    regs[updated.0] = vec![new_h];
+                    let raw_tag = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                    let tag = builder.ins().ireduce(types::I8, raw_tag);
+                    let mut opt_vals = Vec::with_capacity(1 + v_layout.slots.len());
+                    opt_vals.push(tag);
+                    for i in 0..v_layout.slots.len() {
+                        let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
+                        opt_vals.push(raw);
+                    }
+                    regs[dest.0] = opt_vals;
+                }
+                return Ok(());
+            }
             let mut pk_slots = Vec::with_capacity(1);
             lower_map_key_slots(builder, k_shape, &regs[key.0], false, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
             let pk = pk_slots[0];

@@ -1991,10 +1991,10 @@ fn containers_holding_term_hit_cranelift_jit_and_match_mir() {
             vec:push(xs, h1),
             vec:push(xs, h2),
             // Map<atom, Heap<Term>>
-            m: Map<atom, Heap<Term>> = map:new(),
+            m: Map<atom, Heap<Term>> = maps:new(),
             hl: Heap<Term> = heap_new(Term::List(xs))?,
-            map:put(m, 'list', hl),
-            got: Term = case map:get(m, 'list') of
+            maps:put(m, 'list', hl),
+            got: Term = case maps:get(m, 'list') of
                 Some(h) -> heap_unbox(clone(h))?;
                 None -> Term::Nil
             end,
@@ -2273,30 +2273,30 @@ fn map_insertion_order_preserved_across_jit_boundary() {
         struct Pair { a: u64, b: u64 }
 
         scalar_map_order(): Map<u64, u64> ->
-            m: Map<u64, u64> = map:new(),
-            map:put(m, 8, 80),
-            map:put(m, 5, 50),
-            map:put(m, 4, 40),
-            map:put(m, 2, 20),
+            m: Map<u64, u64> = maps:new(),
+            maps:put(m, 8, 80),
+            maps:put(m, 5, 50),
+            maps:put(m, 4, 40),
+            maps:put(m, 2, 20),
             m.
 
         scalar_map_update_and_remove(): Map<u64, u64> ->
-            m: Map<u64, u64> = map:new(),
-            map:put(m, 8, 80),
-            map:put(m, 5, 50),
-            map:put(m, 4, 40),
-            map:put(m, 2, 20),
-            map:put(m, 5, 55),
-            _ = map:remove(m, 4),
-            map:put(m, 9, 90),
+            m: Map<u64, u64> = maps:new(),
+            maps:put(m, 8, 80),
+            maps:put(m, 5, 50),
+            maps:put(m, 4, 40),
+            maps:put(m, 2, 20),
+            maps:put(m, 5, 55),
+            _ = maps:remove(m, 4),
+            maps:put(m, 9, 90),
             m.
 
         multi_map_order(): Map<u64, Pair> ->
-            m: Map<u64, Pair> = map:new(),
-            map:put(m, 8, Pair { a: 8, b: 80 }),
-            map:put(m, 5, Pair { a: 5, b: 50 }),
-            map:put(m, 4, Pair { a: 4, b: 40 }),
-            map:put(m, 2, Pair { a: 2, b: 20 }),
+            m: Map<u64, Pair> = maps:new(),
+            maps:put(m, 8, Pair { a: 8, b: 80 }),
+            maps:put(m, 5, Pair { a: 5, b: 50 }),
+            maps:put(m, 4, Pair { a: 4, b: 40 }),
+            maps:put(m, 2, Pair { a: 2, b: 20 }),
             m.
         "#,
     );
@@ -2350,24 +2350,24 @@ fn bench_std_term_vs_typed_map() {
         }
 
         typed_map_loop(n: i64): i64 ->
-            m: Map<atom, i64> = map:new(),
-            map:put(m, 'a', 1),
-            map:put(m, 'b', 2),
+            m: Map<atom, i64> = maps:new(),
+            maps:put(m, 'a', 1),
+            maps:put(m, 'b', 2),
             sum = 0,
             for i in 0..n begin
-                map:put(m, 'x', i);
-                sum += map:get(m, 'x') ?? 0;
+                maps:put(m, 'x', i);
+                sum += maps:get(m, 'x') ?? 0;
             end,
             sum.
 
         flat_enum_map_loop(n: i64): i64 ->
-            m: Map<atom, Val> = map:new(),
-            map:put(m, 'a', Val::Int(1)),
-            map:put(m, 'b', Val::Str("hi")),
+            m: Map<atom, Val> = maps:new(),
+            maps:put(m, 'a', Val::Int(1)),
+            maps:put(m, 'b', Val::Str("hi")),
             sum = 0,
             for i in 0..n begin
-                map:put(m, 'x', Val::Int(i));
-                sum += case map:get(m, 'x') of
+                maps:put(m, 'x', Val::Int(i));
+                sum += case maps:get(m, 'x') of
                     Some(Val::Int(v)) -> v;
                     _ -> 0
                 end;
@@ -2375,16 +2375,16 @@ fn bench_std_term_vs_typed_map() {
             sum.
 
         term_map_loop(n: i64): Result<i64, String> ->
-            m: Map<atom, Heap<Term>> = map:new(),
+            m: Map<atom, Heap<Term>> = maps:new(),
             b1: Heap<Term> = heap_new(Term::Int(1))?,
             b2: Heap<Term> = heap_new(Term::Str("hi"))?,
-            map:put(m, 'a', b1),
-            map:put(m, 'b', b2),
+            maps:put(m, 'a', b1),
+            maps:put(m, 'b', b2),
             sum = 0,
             for i in 0..n begin
                 bx: Heap<Term> = heap_new(Term::Int(i))?;
-                map:put(m, 'x', bx);
-                sum += case map:get(m, 'x') of
+                maps:put(m, 'x', bx);
+                sum += case maps:get(m, 'x') of
                     Some(h) ->
                         t: Term = heap_unbox(clone(h))?,
                         case t of

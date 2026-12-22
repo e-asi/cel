@@ -78,34 +78,34 @@ percent_decode(text: String): Result<String, String> ->
 
 /// 解析 URI 为键值映射（含 `"scheme"`/`"userinfo"`/`"host"`/`"port"`/`"path"`/`"query"`/`"fragment"`），对应 Erlang `uri_string:parse/1`。
 parse(uri: String): Map<String, String> ->
-    out: Map<String, String> = map:new(),
+    out: Map<String, String> = maps:new(),
     rest = uri,
     // 1. fragment (#...)
-    case str:find(clone(rest), "#") of
+    case string:find(clone(rest), "#") of
         Some(pos) -> {
-            map:put(out, "fragment", str:slice(clone(rest), pos + 1, str:len(clone(rest))));
-            rest = str:slice(rest, 0, pos);
+            maps:put(out, "fragment", string:slice(clone(rest), pos + 1, string:len(clone(rest))));
+            rest = string:slice(rest, 0, pos);
         };
         None -> {}
     end,
     // 2. query (?...)
-    case str:find(clone(rest), "?") of
+    case string:find(clone(rest), "?") of
         Some(pos) -> {
-            map:put(out, "query", str:slice(clone(rest), pos + 1, str:len(clone(rest))));
-            rest = str:slice(rest, 0, pos);
+            maps:put(out, "query", string:slice(clone(rest), pos + 1, string:len(clone(rest))));
+            rest = string:slice(rest, 0, pos);
         };
         None -> {}
     end,
     // 3. scheme (scheme:...)
-    case str:find(clone(rest), ":") of
+    case string:find(clone(rest), ":") of
         Some(pos) -> {
             if pos > 0 -> begin
-                prefix = str:slice(clone(rest), 0, pos);
-                slash = str:find(clone(prefix), "/");
+                prefix = string:slice(clone(rest), 0, pos);
+                slash = string:find(clone(prefix), "/");
                 case slash of
                     None -> {
-                        map:put(out, "scheme", prefix);
-                        rest = str:slice(rest, pos + 1, str:len(clone(rest)));
+                        maps:put(out, "scheme", prefix);
+                        rest = string:slice(rest, pos + 1, string:len(clone(rest)));
                     };
                     Some(_) -> {}
                 end
@@ -114,78 +114,78 @@ parse(uri: String): Map<String, String> ->
         None -> {}
     end,
     // 4. authority (//userinfo@host:port)
-    if str:starts_with(clone(rest), "//") ->
-        after_slashes = str:slice(rest, 2, str:len(clone(rest))),
-        auth = case str:find(clone(after_slashes), "/") of
+    if string:starts_with(clone(rest), "//") ->
+        after_slashes = string:slice(rest, 2, string:len(clone(rest))),
+        auth = case string:find(clone(after_slashes), "/") of
             Some(pos) -> {
-                rest = str:slice(clone(after_slashes), pos, str:len(clone(after_slashes)));
-                str:slice(after_slashes, 0, pos)
+                rest = string:slice(clone(after_slashes), pos, string:len(clone(after_slashes)));
+                string:slice(after_slashes, 0, pos)
             };
             None -> {
                 rest = "";
                 after_slashes
             }
         end,
-        hostport = case str:find(clone(auth), "@") of
+        hostport = case string:find(clone(auth), "@") of
             Some(pos) -> {
-                map:put(out, "userinfo", str:slice(clone(auth), 0, pos));
-                str:slice(auth, pos + 1, str:len(clone(auth)))
+                maps:put(out, "userinfo", string:slice(clone(auth), 0, pos));
+                string:slice(auth, pos + 1, string:len(clone(auth)))
             };
             None -> auth
         end,
-        bracketed = str:starts_with(clone(hostport), "["),
+        bracketed = string:starts_with(clone(hostport), "["),
         delimiter = if bracketed -> "]:"; _ -> ":" end,
-        case str:find(clone(hostport), delimiter) of
+        case string:find(clone(hostport), delimiter) of
             Some(start) -> {
                 pos = if bracketed -> start + 1; _ -> start end;
-                map:put(out, "host", str:slice(clone(hostport), 0, pos));
-                map:put(out, "port", str:slice(hostport, pos + 1, str:len(clone(hostport))));
+                maps:put(out, "host", string:slice(clone(hostport), 0, pos));
+                maps:put(out, "port", string:slice(hostport, pos + 1, string:len(clone(hostport))));
             };
-            None -> { map:put(out, "host", hostport); }
+            None -> { maps:put(out, "host", hostport); }
         end
      end,
     // 5. path
-    map:put(out, "path", rest),
+    maps:put(out, "path", rest),
     out.
 
 /// 从 URI 部件映射重组完整 URI，对应 Erlang `uri_string:recompose/1`。
 recompose(parts: Map<String, String>): String ->
     out = "",
-    case map:get(parts, "scheme") of
-        Some(s) -> { out = str:concat(out, str:concat(s, ":")); };
+    case maps:get(parts, "scheme") of
+        Some(s) -> { out = string:concat(out, string:concat(s, ":")); };
         None -> {}
     end,
-    has_host = map:has(parts, "host"),
+    has_host = maps:has(parts, "host"),
     if has_host -> begin
-        out = str:concat(out, "//");
-        case map:get(parts, "userinfo") of
-            Some(u) -> { out = str:concat(out, str:concat(u, "@")); };
+        out = string:concat(out, "//");
+        case maps:get(parts, "userinfo") of
+            Some(u) -> { out = string:concat(out, string:concat(u, "@")); };
             None -> {}
         end
-        case map:get(parts, "host") of
-            Some(h) -> { out = str:concat(out, h); };
+        case maps:get(parts, "host") of
+            Some(h) -> { out = string:concat(out, h); };
             None -> {}
         end
-        case map:get(parts, "port") of
-            Some(p) -> { out = str:concat(out, str:concat(":", p)); };
+        case maps:get(parts, "port") of
+            Some(p) -> { out = string:concat(out, string:concat(":", p)); };
             None -> {}
         end
     end end,
-    case map:get(parts, "path") of
+    case maps:get(parts, "path") of
         Some(p) -> {
-            if has_host andalso str:len(clone(p)) > 0 andalso not str:starts_with(clone(p), "/") ->
-                begin out = str:concat(out, "/"); end
+            if has_host andalso string:len(clone(p)) > 0 andalso not string:starts_with(clone(p), "/") ->
+                begin out = string:concat(out, "/"); end
             end;
-            out = str:concat(out, p);
+            out = string:concat(out, p);
         };
         None -> {}
     end,
-    case map:get(parts, "query") of
-        Some(q) -> { out = str:concat(out, str:concat("?", q)); };
+    case maps:get(parts, "query") of
+        Some(q) -> { out = string:concat(out, string:concat("?", q)); };
         None -> {}
     end,
-    case map:get(parts, "fragment") of
-        Some(f) -> { out = str:concat(out, str:concat("#", f)); };
+    case maps:get(parts, "fragment") of
+        Some(f) -> { out = string:concat(out, string:concat("#", f)); };
         None -> {}
     end,
     out.
@@ -246,7 +246,7 @@ percent_decode_binary(bytes: Binary): Result<String, String> ->
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->
     out: Vec<{String, String}> = vec:new(),
-    if str:is_empty(clone(query)) -> return Ok(out); end,
+    if string:is_empty(clone(query)) -> return Ok(out); end,
     bytes = std::text::encode_utf8(query),
     n = len(bytes),
     kbuf = binary:new(),

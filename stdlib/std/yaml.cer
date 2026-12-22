@@ -5,34 +5,34 @@ export [parse_flat/1, stringify_flat/1].
 leading_spaces(line: String): u64 ->
     n = len(line),
     i: u64 = 0,
-    while i < n andalso str:slice(line, i, i + 1) == " " {
+    while i < n andalso string:slice(line, i, i + 1) == " " {
         i += 1;
     },
     i.
 
 unquote(val: String): String ->
     t = string:trim(val),
-    if len(t) >= 2 andalso ((str:slice(t, 0, 1) == "\"" andalso str:slice(t, len(t) - 1, len(t)) == "\"")
-        orelse (str:slice(t, 0, 1) == "'" andalso str:slice(t, len(t) - 1, len(t)) == "'")) ->
-        str:slice(t, 1, len(t) - 1);
+    if len(t) >= 2 andalso ((string:slice(t, 0, 1) == "\"" andalso string:slice(t, len(t) - 1, len(t)) == "\"")
+        orelse (string:slice(t, 0, 1) == "'" andalso string:slice(t, len(t) - 1, len(t)) == "'")) ->
+        string:slice(t, 1, len(t) - 1);
     _ -> t
     end.
 
 /// 解析 YAML 映射为扁平 `Map<String, String>`（缩进嵌套 `a:\n  b: 1` 映射为 `a.b => "1"`）。
 parse_flat(text: String): Result<Map<String, String>, String> ->
-    out: Map<String, String> = map:new(),
+    out: Map<String, String> = maps:new(),
     prefix_keys: Vec<String> = vec:new(),
     prefix_indents: Vec<u64> = vec:new(),
     lines = string:split(text, "\n", 'all'),
     i: u64 = 0,
     while i < len(lines) {
         raw = clone(lines[i]);
-        clean_cr = if len(raw) > 0 andalso str:slice(raw, len(raw) - 1, len(raw)) == "\r" ->
-            str:slice(raw, 0, len(raw) - 1);
+        clean_cr = if len(raw) > 0 andalso string:slice(raw, len(raw) - 1, len(raw)) == "\r" ->
+            string:slice(raw, 0, len(raw) - 1);
         _ -> raw
         end;
         trimmed = string:trim(clone(clean_cr));
-        if len(trimmed) > 0 andalso str:slice(trimmed, 0, 1) != "#" ->
+        if len(trimmed) > 0 andalso string:slice(trimmed, 0, 1) != "#" ->
             indent = leading_spaces(clone(clean_cr)),
             while len(prefix_indents) > 0 andalso prefix_indents[len(prefix_indents) - 1] >= indent {
                 _ = vec:pop(prefix_indents);
@@ -41,8 +41,8 @@ parse_flat(text: String): Result<Map<String, String>, String> ->
             case string:find(clone(trimmed), ":") of
                 None -> return Err("invalid YAML line (missing ':'): ${trimmed}");
                 Some(pos) ->
-                    k = string:trim(str:slice(trimmed, 0, pos)),
-                    rest = string:trim(str:slice(trimmed, pos + 1, len(trimmed))),
+                    k = string:trim(string:slice(trimmed, 0, pos)),
+                    rest = string:trim(string:slice(trimmed, pos + 1, len(trimmed))),
                     if len(rest) == 0 ->
                         vec:push(prefix_keys, k),
                         vec:push(prefix_indents, indent);
@@ -50,12 +50,12 @@ parse_flat(text: String): Result<Map<String, String>, String> ->
                         full_k: String = "",
                         j: u64 = 0,
                         while j < len(prefix_keys) {
-                            full_k = str:concat(full_k, clone(prefix_keys[j]));
-                            full_k = str:concat(full_k, ".");
+                            full_k = string:concat(full_k, clone(prefix_keys[j]));
+                            full_k = string:concat(full_k, ".");
                             j += 1;
                         },
-                        full_k = str:concat(full_k, k),
-                        out = maps:put(full_k, unquote(rest), out)
+                        full_k = string:concat(full_k, k),
+                        maps:put(out, full_k, unquote(rest))
                     end
             end
         end;
@@ -70,9 +70,9 @@ stringify_flat(doc: Map<String, String>): String ->
     i: u64 = 0,
     while i < len(keys) {
         k = clone(keys[i]);
-        v = maps:get(clone(k), clone(doc), "");
-        if i > 0 -> out = str:concat(out, "\n") end;
-        out = str:concat(out, "${k}: ${v}");
+        v = maps:get_or(clone(doc), clone(k), "");
+        if i > 0 -> out = string:concat(out, "\n") end;
+        out = string:concat(out, "${k}: ${v}");
         i += 1;
     },
     out.

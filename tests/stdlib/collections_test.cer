@@ -3,32 +3,33 @@
 test_lists(): bool ->
     seq = lists:seq(1, 5),
     rev = lists:reverse(clone(seq)),
-    {l, r} = lists:split(2, vec_from([10, 20, 30, 40])),
+    {l, r} = lists:split(vec_from([10, 20, 30, 40]), 2),
     lists:sum(clone(seq)) == 15
-        andalso (lists:nth(1, clone(rev)) ?? 0) == 5
+        andalso (lists:nth(clone(rev), 1) ?? 0) == 5
         andalso len(lists:usort(vec_from([3, 1, 2, 1, 3]))) == 3
-        andalso lists:member(4, seq)
+        andalso lists:member(seq, 4)
         andalso len(l) == 2 andalso len(r) == 2
-        andalso lists:prefix(vec_from([10, 20]), vec_from([10, 20, 30]))
-        andalso lists:suffix(vec_from([20, 30]), vec_from([10, 20, 30])).
+        andalso lists:prefix(vec_from([10, 20, 30]), vec_from([10, 20]))
+        andalso lists:suffix(vec_from([10, 20, 30]), vec_from([20, 30])).
 
 test_lists_key_ops(): bool ->
     kvs: Vec<{String, i64}> = vec:new(),
     vec:push(kvs, {"a", 1}),
     vec:push(kvs, {"b", 2}),
-    kvs2 = lists:keyreplace("b", clone(kvs), {"b", 99}),
-    kvs3 = lists:keydelete("a", clone(kvs2)),
-    found_val = case lists:keyfind("b", clone(kvs2)) of Some({_, v}) -> v; None -> 0 end,
-    lists:keymember("b", kvs2) andalso found_val == 99 andalso len(kvs3) == 1.
+    kvs2 = lists:keyreplace(clone(kvs), "b", {"b", 99}),
+    kvs3 = lists:keydelete(clone(kvs2), "a"),
+    found_val = case lists:keyfind(clone(kvs2), "b") of Some({_, v}) -> v; None -> 0 end,
+    lists:keymember(kvs2, "b") andalso found_val == 99 andalso len(kvs3) == 1.
 
 test_maps(): bool ->
-    m0: Map<String, i64> = maps:new(),
-    m1 = maps:put("a", 1, m0),
-    m2 = maps:put("b", 2, m1),
-    m3 = maps:remove("a", clone(m2)),
+    m2: Map<String, i64> = maps:new(),
+    maps:put(m2, "a", 1),
+    maps:put(m2, "b", 2),
+    m3 = clone(m2),
+    _ = maps:remove(m3, "a"),
     maps:size(clone(m2)) == 2
-        andalso maps:get("b", clone(m2), 0) == 2
-        andalso maps:get("z", clone(m2), 99) == 99
+        andalso maps:get_or(clone(m2), "b", 0) == 2
+        andalso maps:get_or(clone(m2), "z", 99) == 99
         andalso len(maps:keys(m2)) == 2
         andalso maps:size(m3) == 1.
 
@@ -37,10 +38,10 @@ test_proplists(): bool ->
     vec:push(pl, {"port", 8080}),
     vec:push(pl, {"port", 9090}),
     vec:push(pl, {"tls", 1}),
-    proplists:get_value("port", clone(pl), 0) == 8080
-        andalso len(proplists:get_all_values("port", clone(pl))) == 2
-        andalso proplists:is_defined("tls", clone(pl))
-        andalso len(proplists:delete("port", pl)) == 1.
+    proplists:get_value(clone(pl), "port", 0) == 8080
+        andalso len(proplists:get_all_values(clone(pl), "port")) == 2
+        andalso proplists:is_defined(clone(pl), "tls")
+        andalso len(proplists:delete(pl, "port")) == 1.
 
 test_sets(): bool ->
     s1 = sets:from_list(vec_from([1, 2, 3])),
@@ -54,20 +55,20 @@ test_ordsets(): bool ->
     o1 = ordsets:from_list(vec_from([5, 1, 3, 1])),
     o2 = ordsets:from_list(vec_from([3, 4, 5])),
     ordsets:size(clone(o1)) == 3
-        andalso ordsets:is_element(3, clone(o1))
+        andalso ordsets:is_element(clone(o1), 3)
         andalso ordsets:size(ordsets:intersection(clone(o1), clone(o2))) == 2
         andalso ordsets:size(ordsets:subtract(o1, o2)) == 1.
 
 test_queue_erlang_api(): bool ->
     q0: queue::Queue<i64> = queue:new(),
-    q1 = queue:in_back(2, queue:in_back(1, q0)),
-    q2 = queue:in_r(0, q1),
+    q1 = queue:in_back(queue:in_back(q0, 1), 2),
+    q2 = queue:in_r(q1, 0),
     {head_v, q3} = queue:out(q2),
     {tail_v, q4} = queue:out_r(q3),
     (head_v ?? -1) == 0
         andalso (tail_v ?? -1) == 2
         andalso (queue:peek(clone(q4)) ?? -1) == 1
-        andalso queue:member(1, q4).
+        andalso queue:member(q4, 1).
 
 test_queue_drains_both_ends_without_changing_snapshot(): bool ->
     items: Vec<String> = vec:new(),
@@ -118,22 +119,58 @@ test_lists_keysort_non_comparable_payload(): bool ->
     ys: Vec<{KeysortPayload, u64}> = vec:new(),
     vec:push(ys, {KeysortPayload { tag: "y", val: 200 }, 20}),
     vec:push(ys, {KeysortPayload { tag: "x", val: 100 }, 10}),
-    ok1 = case lists:keysort(1, clone(xs)) of
+    ok1 = case lists:keysort(clone(xs), 1) of
         Ok(sorted) ->
             {k0, p0} = clone(sorted[0]),
             {k2, p2} = clone(sorted[2]),
             k0 == 1 andalso p0.val == 10 andalso k2 == 3 andalso p2.val == 30;
         Err(_) -> false
     end,
-    ok2 = case lists:keysort(2, ys) of
+    ok2 = case lists:keysort(ys, 2) of
         Ok(sorted) ->
             {p0, k0} = clone(sorted[0]),
             {p1, k1} = clone(sorted[1]),
             k0 == 10 andalso p0.val == 100 andalso k1 == 20 andalso p1.val == 200;
         Err(_) -> false
     end,
-    ok3 = case lists:keysort(3, xs) of
+    ok3 = case lists:keysort(xs, 3) of
         Ok(_) -> false;
         Err(_) -> true
     end,
     ok1 andalso ok2 andalso ok3.
+
+actor MapRemoveStateActor {
+    state {
+        single: Map<String, String> = maps:new(),
+        wide: Map<String, KeysortPayload> = maps:new()
+    }
+    Put(k: String, v: String, n: i64): bool ->
+        maps:put(state.single, clone(k), clone(v)),
+        maps:put(state.wide, k, KeysortPayload { tag: v, val: n }),
+        true.
+    RemoveSingle(k: String): Option<String> -> maps:remove(state.single, k).
+    RemoveWide(k: String): Option<KeysortPayload> -> maps:remove(state.wide, k).
+    HasSingle(k: String): bool -> maps:has(state.single, k).
+    HasWide(k: String): bool -> maps:has(state.wide, k).
+    Counts(): {u64, u64} -> {maps:len(state.single), maps:len(state.wide)}.
+}
+
+test_actor_state_maps_remove_string_keys(): bool ->
+    pid = spawn(MapRemoveStateActor),
+    _ = call(pid, MapRemoveStateActor::Put("alpha", "one", 1)),
+    _ = call(pid, MapRemoveStateActor::Put("beta", "two", 2)),
+    miss_s = call(pid, MapRemoveStateActor::RemoveSingle("missing")),
+    miss_w = call(pid, MapRemoveStateActor::RemoveWide("missing")),
+    hit_s = call(pid, MapRemoveStateActor::RemoveSingle("alpha")),
+    hit_w = call(pid, MapRemoveStateActor::RemoveWide("alpha")),
+    {c_s, c_w} = call(pid, MapRemoveStateActor::Counts()),
+    ok_miss = (case miss_s of None -> true; Some(_) -> false end)
+        andalso (case miss_w of None -> true; Some(_) -> false end),
+    ok_hit = (case hit_s of Some(v) -> v == "one"; None -> false end)
+        andalso (case hit_w of Some(p) -> p.tag == "one" andalso p.val == 1; None -> false end),
+    ok_after = not call(pid, MapRemoveStateActor::HasSingle("alpha"))
+        andalso not call(pid, MapRemoveStateActor::HasWide("alpha"))
+        andalso call(pid, MapRemoveStateActor::HasSingle("beta"))
+        andalso call(pid, MapRemoveStateActor::HasWide("beta"))
+        andalso c_s == 1 andalso c_w == 1,
+    ok_miss andalso ok_hit andalso ok_after.

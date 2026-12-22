@@ -54,7 +54,7 @@ test_binary_utf8_and_string_segments(): bool ->
     upper_bin = <<(b - 32) || <<b>> <= raw>>,
     upper_str = case string:from_binary(upper_bin) of Ok(s) -> s; Err(_) -> "" end,
     o1 == 65 andalso o2 == 955 andalso o3 == 20013 andalso o4 == 128640
-        andalso bad_rejected andalso str:eq(upper_str, "ABC").
+        andalso bad_rejected andalso string:eq(upper_str, "ABC").
 
 pack_game_frame(cmd: u64, msg: String): Binary ->
     body = string:to_binary(msg),
@@ -111,7 +111,7 @@ test_binary_fixed_subbinary_and_exact_length(): bool ->
         _ -> true
     end,
     hdr_str = case string:from_binary(hdr) of Ok(s) -> s; Err(_) -> "" end,
-    str:eq(hdr_str, "ABCD")
+    string:eq(hdr_str, "ABCD")
         andalso len(tail) == 2
         andalso tail[0] == 0x99
         andalso tail[1] == 0x88

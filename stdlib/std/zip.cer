@@ -46,7 +46,7 @@ contains(archive: Binary, name: String): Result<bool, String> ->
     i: u64 = 0,
     while i < n {
         {entry_name, _, _, _} = clone(entries[i]);
-        if str:eq(entry_name, clone(name)) -> return Ok(true); end
+        if string:eq(entry_name, clone(name)) -> return Ok(true); end
         i += 1;
     },
     Ok(false).
@@ -59,7 +59,7 @@ extract_file(archive: Binary, name: String): Result<Option<Binary>, String> ->
     while i < n {
         entry = clone(entries[i]);
         {entry_name, entry_data} = entry;
-        if str:eq(entry_name, clone(name)) -> return Ok(Some(entry_data)); end
+        if string:eq(entry_name, clone(name)) -> return Ok(Some(entry_data)); end
         i += 1;
     },
     Ok(None).

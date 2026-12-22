@@ -8,8 +8,8 @@ export [main/0, route_stream/2, run_quic_loopback/3].
 
 /// 纯函数流路由：区分流式数据上传与健康探针。
 route_stream(uri: String, payload: String): {u64, String} ->
-    if str:contains(clone(uri), "/healthz") -> {200, "ok"};
-    str:contains(clone(uri), "/stream") -> {200, str:concat("quic-ack:", payload)};
+    if string:contains(clone(uri), "/healthz") -> {200, "ok"};
+    string:contains(clone(uri), "/stream") -> {200, string:concat("quic-ack:", payload)};
     _ -> {404, "not_found"}
     end.
 

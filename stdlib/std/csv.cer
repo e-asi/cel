@@ -13,38 +13,38 @@ parse_line(line: String): Vec<String> ->
             vec:push(fields, ""),
             return fields;
         end;
-        ch = str:slice(line, i, i + 1);
+        ch = string:slice(line, i, i + 1);
         if ch == "\"" ->
             i = i + 1,
             buf: String = "",
             while i < n {
-                c = str:slice(line, i, i + 1);
+                c = string:slice(line, i, i + 1);
                 if c == "\"" ->
-                    if i + 1 < n andalso str:slice(line, i + 1, i + 2) == "\"" ->
-                        buf = str:concat(buf, "\""),
+                    if i + 1 < n andalso string:slice(line, i + 1, i + 2) == "\"" ->
+                        buf = string:concat(buf, "\""),
                         i = i + 2;
                     _ ->
                         i = i + 1,
                         break;
                     end;
                 _ ->
-                    buf = str:concat(buf, c),
+                    buf = string:concat(buf, c),
                     i = i + 1
                 end;
             },
             vec:push(fields, buf),
-            if i < n andalso str:slice(line, i, i + 1) == "," ->
+            if i < n andalso string:slice(line, i, i + 1) == "," ->
                 i = i + 1;
             _ ->
                 return fields;
             end;
         _ ->
             start = i,
-            while i < n andalso str:slice(line, i, i + 1) != "," {
+            while i < n andalso string:slice(line, i, i + 1) != "," {
                 i = i + 1;
             },
-            vec:push(fields, str:slice(line, start, i)),
-            if i < n andalso str:slice(line, i, i + 1) == "," ->
+            vec:push(fields, string:slice(line, start, i)),
+            if i < n andalso string:slice(line, i, i + 1) == "," ->
                 i = i + 1;
             _ ->
                 return fields;
@@ -60,8 +60,8 @@ parse(text: String): Vec<Vec<String>> ->
     i: u64 = 0,
     while i < len(lines) {
         raw = clone(lines[i]);
-        clean = if len(raw) > 0 andalso str:slice(raw, len(raw) - 1, len(raw)) == "\r" ->
-            str:slice(raw, 0, len(raw) - 1);
+        clean = if len(raw) > 0 andalso string:slice(raw, len(raw) - 1, len(raw)) == "\r" ->
+            string:slice(raw, 0, len(raw) - 1);
         _ -> raw
         end;
         if len(clean) > 0 ->
@@ -87,8 +87,8 @@ stringify_row(row: Vec<String>): String ->
     out: String = "",
     i: u64 = 0,
     while i < len(row) {
-        if i > 0 -> out = str:concat(out, ",") end;
-        out = str:concat(out, quote_field(clone(row[i])));
+        if i > 0 -> out = string:concat(out, ",") end;
+        out = string:concat(out, quote_field(clone(row[i])));
         i = i + 1;
     },
     out.
@@ -98,8 +98,8 @@ stringify(rows: Vec<Vec<String>>): String ->
     out: String = "",
     i: u64 = 0,
     while i < len(rows) {
-        if i > 0 -> out = str:concat(out, "\n") end;
-        out = str:concat(out, stringify_row(clone(rows[i])));
+        if i > 0 -> out = string:concat(out, "\n") end;
+        out = string:concat(out, stringify_row(clone(rows[i])));
         i = i + 1;
     },
     out.

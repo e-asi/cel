@@ -68,7 +68,7 @@ member_count(scope: atom, group: String): Result<u64,String> -> Ok(len(get_membe
 
 /// 检查指定本地 Actor 是否至少加入一次。
 has_member(scope: atom, group: String, pid: u64): Result<bool,String> ->
-    xs = get_local_members(scope,group)?, Ok(lists:member(pid,xs)).
+    xs = get_local_members(scope,group)?, Ok(lists:member(xs,pid)).
 
 /// 在获取成员快照的同时订阅后续变更，返回监视句柄和快照。
 monitor(scope: atom, group: String): Result<{u64,Vec<{String,u64,u64}>},String> -> std::pg::monitor(scope,group).

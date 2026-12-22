@@ -142,14 +142,14 @@ select_count_filter(table: u64, filter: String): Result<u64, String> -> std::ets
 select_delete_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_delete_filter(table, filter).
 
 /// 从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。
-foldl<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String> ->
+foldl<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
     rows = tab2list(table)?,
-    Ok(lists:foldl(f, initial, rows)).
+    Ok(lists:foldl(rows, initial, f)).
 
 /// 反向遍历 tab2list 返回的行，空表返回 initial。
-foldr<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String> ->
+foldr<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
     rows = tab2list(table)?,
-    Ok(lists:foldr(f, initial, rows)).
+    Ok(lists:foldr(rows, initial, f)).
 
 /// 行数、负载字节和表主。三个读数分别读取，并发写入时可能来自不同瞬间。
 struct Info { size: u64, used_bytes: u64, owner: u64 }
@@ -201,7 +201,7 @@ match_object(table: u64, pattern: Term): Result<Vec<Term>, String> ->
 
 /// 判断一个动态值是否满足 match_object 的模式。
 matches_object(pattern: Term, value: Term): Result<bool, String> ->
-    bindings: Map<atom,Binary> = map:new(),
+    bindings: Map<atom,Binary> = maps:new(),
     Ok(option:is_some(bind_object(pattern,value,bindings)?)).
 
 /// OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 atom。
@@ -220,9 +220,9 @@ bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Opti
     if name=='_' -> return Ok(Some(bindings)); end,
     if is_match_variable(name) ->
         encoded=term:term_to_binary(value)?,
-        case map:get(bindings,name) of
+        case maps:get(bindings,name) of
             Some(saved) -> return if crypto:hash_equals(saved,encoded) -> Ok(Some(bindings)); _ -> Ok(None) end;
-            None -> map:put(bindings,name,encoded), return Ok(Some(bindings));
+            None -> maps:put(bindings,name,encoded), return Ok(Some(bindings));
         end
     end,
     if term:tag(clone(pattern))!=term:tag(clone(value)) -> return Ok(None); end,

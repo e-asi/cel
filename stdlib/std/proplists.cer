@@ -3,7 +3,7 @@ module proplists.
 export_all.
 
 /// 返回首个匹配键的值，不存在返回 `default_val`，对应 Erlang `proplists:get_value/3`。
-get_value<K, V>(key: K, list: Vec<{K, V}>, default_val: V): V ->
+get_value<K, V>(list: Vec<{K, V}>, key: K, default_val: V): V ->
     n = len(list),
     i: u64 = 0,
     while i < n {
@@ -14,7 +14,7 @@ get_value<K, V>(key: K, list: Vec<{K, V}>, default_val: V): V ->
     default_val.
 
 /// 返回首个匹配键的 `{K, V}` 条目，对应 Erlang `proplists:lookup/2`。
-lookup<K, V>(key: K, list: Vec<{K, V}>): Option<{K, V}> ->
+lookup<K, V>(list: Vec<{K, V}>, key: K): Option<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
@@ -25,7 +25,7 @@ lookup<K, V>(key: K, list: Vec<{K, V}>): Option<{K, V}> ->
     None.
 
 /// 返回所有匹配键的 `{K, V}` 条目，对应 Erlang `proplists:lookup_all/2`。
-lookup_all<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
+lookup_all<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
     out: Vec<{K, V}> = vec:new(),
     n = len(list),
     i: u64 = 0,
@@ -37,7 +37,7 @@ lookup_all<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
     out.
 
 /// 返回所有匹配键的值列表，对应 Erlang `proplists:get_all_values/2`。
-get_all_values<K, V>(key: K, list: Vec<{K, V}>): Vec<V> ->
+get_all_values<K, V>(list: Vec<{K, V}>, key: K): Vec<V> ->
     out: Vec<V> = vec:new(),
     n = len(list),
     i: u64 = 0,
@@ -71,7 +71,7 @@ get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
     out.
 
 /// 判断属性列表中是否定义了指定键，对应 Erlang `proplists:is_defined/2`。
-is_defined<K, V>(key: K, list: Vec<{K, V}>): bool ->
+is_defined<K, V>(list: Vec<{K, V}>, key: K): bool ->
     n = len(list),
     i: u64 = 0,
     while i < n {
@@ -82,7 +82,7 @@ is_defined<K, V>(key: K, list: Vec<{K, V}>): bool ->
     false.
 
 /// 删除属性列表中所有匹配 `key` 的条目，对应 Erlang `proplists:delete/2`。
-delete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
+delete<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
     out: Vec<{K, V}> = vec:new(),
     n = len(list),
     i: u64 = 0,
@@ -94,14 +94,14 @@ delete<K, V>(key: K, list: Vec<{K, V}>): Vec<{K, V}> ->
     out.
 
 /// 返回第一个匹配键的值，缺键返回 None。
-get_value<K, V>(key: K, xs: Vec<{K, V}>): Option<V> ->
-    case lookup(key, xs) of Some({_, v}) -> Some(v); None -> None end.
+get_value<K, V>(xs: Vec<{K, V}>, key: K): Option<V> ->
+    case lookup(xs, key) of Some({_, v}) -> Some(v); None -> None end.
 
 /// 转换为 Map，重复键沿用属性表中第一次出现的值。
 to_map<K, V>(xs: Vec<{K, V}>): Map<K, V> ->
-    out: Map<K, V> = map:new(),
+    out: Map<K, V> = maps:new(),
     for entry in xs {
         {key, value} = entry;
-        if not map:has(out, clone(key)) -> map:put(out, key, value) end
+        if not maps:has(out, clone(key)) -> maps:put(out, key, value) end
     },
     out.

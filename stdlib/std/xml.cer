@@ -30,7 +30,7 @@ element_with_attrs(tag: String, attrs: Vec<{String, String}>, body: String): Str
     while i < len(attrs) {
         {k, v} = clone(attrs[i]);
         ev = escape(v);
-        attr_buf = str:concat(attr_buf, " ${k}=\"${ev}\"");
+        attr_buf = string:concat(attr_buf, " ${k}=\"${ev}\"");
         i += 1;
     },
     safe_body = escape(body),
@@ -44,9 +44,9 @@ extract_tag(doc: String, tag: String): Option<String> ->
         None -> None;
         Some(start) ->
             after_open = start + len(open),
-            tail = str:slice(doc, after_open, len(doc)),
+            tail = string:slice(doc, after_open, len(doc)),
             case string:find(clone(tail), close) of
                 None -> None;
-                Some(rel_end) -> Some(unescape(str:slice(tail, 0, rel_end)))
+                Some(rel_end) -> Some(unescape(string:slice(tail, 0, rel_end)))
             end
     end.

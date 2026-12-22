@@ -25,7 +25,7 @@ actor Endpoint {
             // serve-node 的只读启动参数由本地部署者提供，格式为 module:function/arity。
             fun_text = binary:to_utf8(term:atom_to_binary(fun_name))?,
             key = io_lib:format("~s:~s/~B",[clone(mod_text),fun_text,len(args)]),
-            allowed = lists:member(key,std::env::args())
+            allowed = lists:member(std::env::args(),key)
         end,
         if not allowed -> return Err("function is not exported by this RPC endpoint"); end,
         values: Vec<Term> = vec:new(),

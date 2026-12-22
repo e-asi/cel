@@ -6,15 +6,15 @@ test_comprehension_expr_blocks(): bool ->
     xs = vec_from([1, 2, 3, 4]),
     ys = [(a = o + 1, a + 2) || o <- xs],
     zs = [begin a = o * 2, a + 1 end || o <- xs],
-    m: Map<String, i64> = map:new(),
-    map:put(m, "a", 10),
-    map:put(m, "b", 20),
+    m: Map<String, i64> = maps:new(),
+    maps:put(m, "a", 10),
+    maps:put(m, "b", 20),
     m2 = #{k => (t = v + 1, t * 2) || k := v <- m},
     len(ys) == 4
         andalso ys[0] == 4 andalso ys[3] == 7
         andalso zs[0] == 3 andalso zs[3] == 9
-        andalso (map:get(m2, "a") ?? 0) == 22
-        andalso (map:get(m2, "b") ?? 0) == 42.
+        andalso (maps:get(m2, "a") ?? 0) == 22
+        andalso (maps:get(m2, "b") ?? 0) == 42.
 
 test_call_arg_and_rhs_expr_blocks(): bool ->
     x = 5,
@@ -51,12 +51,12 @@ test_cross_comprehensions_list_map_binary(): bool ->
     list_from_bin = [(c = b - 64, c * 2) || <<b>> <= bin_from_list],
     m_from_bin = #{b => (b - 64) || <<b>> <= bin_from_list},
     bin_from_bin = <<(b + 32) || <<b>> <= bin_from_list>>,
-    (map:get(m_from_list, 2) ?? 0) == 21
+    (maps:get(m_from_list, 2) ?? 0) == 21
         andalso len(bin_from_list) == 3
         andalso bin_from_list[0] == 65 andalso bin_from_list[2] == 67
         andalso len(list_from_map) == 3
         andalso len(bin_from_map) == 3
         andalso len(list_from_bin) == 3 andalso list_from_bin[0] == 2 andalso list_from_bin[2] == 6
-        andalso (map:get(m_from_bin, 66) ?? 0) == 2
+        andalso (maps:get(m_from_bin, 66) ?? 0) == 2
         andalso bin_from_bin[0] == 97 andalso bin_from_bin[2] == 99.
 

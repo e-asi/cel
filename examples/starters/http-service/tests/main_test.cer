@@ -6,6 +6,6 @@ async test_routes_and_metrics(): Result<bool, String> ->
     {s2, _, b2} = http_router:route("/metrics", "cel_http_requests_total 5\n"),
     {s3, _, _} = http_router:route("/unknown", ""),
     ok = (s1 == 200) andalso (b1 == "{\"status\":\"ok\"}")
-        andalso (s2 == 200) andalso str:contains(b2, "cel_http_requests_total 5")
+        andalso (s2 == 200) andalso string:contains(b2, "cel_http_requests_total 5")
         andalso (s3 == 404),
     test:assert_true(ok, "http routes /healthz, /metrics, /unknown").

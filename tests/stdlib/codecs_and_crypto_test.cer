@@ -22,7 +22,7 @@ test_zip_archive_roundtrip(): Result<bool, String> ->
     names = zip:entry_names(clone(arc))?,
     txt = zip:extract_text(arc, "docs/readme.txt")?,
     Ok(len(dir) == 2 andalso has_it andalso len(names) == 2
-        andalso str:eq(txt ?? "", "cel zip archive")).
+        andalso string:eq(txt ?? "", "cel zip archive")).
 
 test_base64(): Result<bool, String> ->
     raw = std_string:to_bytes("erlang-base64-roundtrip"),
@@ -35,7 +35,7 @@ test_base64(): Result<bool, String> ->
 test_crypto_hash_and_hmac(): Result<bool, String> ->
     digest = crypto:sha256(std_string:to_bytes("abc"))?,
     mac = crypto:hmac_sha256(std_string:to_bytes("key"), std_string:to_bytes("msg"))?,
-    Ok(str:eq(std_binary:to_hex(digest), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    Ok(string:eq(std_binary:to_hex(digest), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         andalso crypto:hash_equals(clone(mac), mac)).
 
 test_crypto_aead_and_pbkdf2(): Result<bool, String> ->

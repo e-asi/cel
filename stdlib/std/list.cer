@@ -117,26 +117,26 @@ to_vec<T>(xs: List<T>): Result<Vec<T>, String> ->
     },
     Ok(out).
 
-/// 从表头开始累加，保留空表的初值。
-foldl<T, A>(f: Fn<T, A, A>, initial: A, xs: List<T>): Result<A, String> ->
+/// 从表头开始累加，回调接收 `(acc, elem)`，保留空表的初值。
+foldl<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String> ->
     rest = xs,
     acc = initial,
     while true {
         case uncons(rest)? of
-            Some({x, tail}) -> acc = f(x, acc), rest = tail;
+            Some({x, tail}) -> acc = f(acc, x), rest = tail;
             None -> return Ok(acc);
         end;
     },
     Ok(acc).
 
-/// 从尾部开始折叠，回调接收元素和累加值。
-foldr<T, A>(f: Fn<T, A, A>, initial: A, xs: List<T>): Result<A, String> ->
-    Ok(lists:foldr(f, initial, to_vec(xs)?)).
+/// 从尾部开始折叠，回调接收 `(acc, elem)`。
+foldr<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String> ->
+    Ok(lists:foldr(to_vec(xs)?, initial, f)).
 
 /// 转换链表元素并按原顺序构造结果链表。
-map<T, U>(f: Fn<T, U>, xs: List<T>): Result<List<U>, String> ->
-    from_vec(lists:map(f, to_vec(xs)?)).
+map<T, U>(xs: List<T>, f: Fn<T, U>): Result<List<U>, String> ->
+    from_vec(lists:map(to_vec(xs)?, f)).
 
 /// 返回满足谓词的元素组成的链表。
-filter<T>(pred: Fn<T, bool>, xs: List<T>): Result<List<T>, String> ->
-    from_vec(lists:filter(pred, to_vec(xs)?)).
+filter<T>(xs: List<T>, pred: Fn<T, bool>): Result<List<T>, String> ->
+    from_vec(lists:filter(to_vec(xs)?, pred)).

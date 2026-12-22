@@ -1010,7 +1010,7 @@ fn atom_id_equality_map_and_constant_dispatch_across_engines(){
  main(): i64 ->
     status = pick('seven'),
     table: Map<atom, i64> = #{'ready' => 41, 'unknown' => 0},
-    result = case map:get(table, status) of Some(n) -> n; None -> 0 end,
+    result = case maps:get(table, status) of Some(n) -> n; None -> 0 end,
     if status == 'ready' andalso pick('other') == 'unknown' -> result + 1;
        _ -> 0
     end.

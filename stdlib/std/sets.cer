@@ -7,7 +7,7 @@ export [Set, new/0, is_empty/1, size/1, is_element/2, add_element/2, del_element
 struct Set<T> { entries: Map<T, bool> }
 
 /// 创建空集合，对应 Erlang `sets:new/0`。
-new<T>(): Set<T> -> Set { entries: map:new() }.
+new<T>(): Set<T> -> Set { entries: maps:new() }.
 
 /// 判断集合是否为空，对应 Erlang `sets:is_empty/1`。
 is_empty<T>(s: Set<T>): bool -> len(s.entries) == 0.
@@ -16,16 +16,16 @@ is_empty<T>(s: Set<T>): bool -> len(s.entries) == 0.
 size<T>(s: Set<T>): u64 -> len(s.entries).
 
 /// 判断元素是否在集合中，对应 Erlang `sets:is_element/2`。
-is_element<T>(elem: T, s: Set<T>): bool -> map:has(s.entries, elem).
+is_element<T>(s: Set<T>, elem: T): bool -> maps:has(s.entries, elem).
 
 /// 添加元素并返回新集合，对应 Erlang `sets:add_element/2`。
-add_element<T>(elem: T, s: Set<T>): Set<T> ->
-    map:put(s.entries, elem, true),
+add_element<T>(s: Set<T>, elem: T): Set<T> ->
+    maps:put(s.entries, elem, true),
     s.
 
 /// 删除元素并返回新集合，对应 Erlang `sets:del_element/2`。
-del_element<T>(elem: T, s: Set<T>): Set<T> ->
-    map:remove(s.entries, elem),
+del_element<T>(s: Set<T>, elem: T): Set<T> ->
+    maps:remove(s.entries, elem),
     s.
 
 /// 转为列表，对应 Erlang `sets:to_list/1`。
@@ -34,35 +34,34 @@ to_list<T>(s: Set<T>): Vec<T> ->
 
 /// 从列表构造集合，对应 Erlang `sets:from_list/1`。
 from_list<T>(xs: Vec<T>): Set<T> ->
-    entries: Map<T, bool> = map:new(),
+    entries: Map<T, bool> = maps:new(),
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        map:put(entries, clone(xs[i]), true);
+        maps:put(entries, clone(xs[i]), true);
         i += 1;
     },
     Set { entries }.
 
 /// 并集，对应 Erlang `sets:union/2`。
 union<T>(a: Set<T>, b: Set<T>): Set<T> ->
-    out = clone(a),
     ks = [k || k := _ <- b.entries],
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        map:put(out.entries, clone(ks[i]), true);
+        maps:put(a.entries, clone(ks[i]), true);
         i += 1;
     },
-    out.
+    a.
 
 intersection_iter<T>(small: Set<T>, large: Set<T>): Set<T> ->
-    entries: Map<T, bool> = map:new(),
+    entries: Map<T, bool> = maps:new(),
     ks = [k || k := _ <- small.entries],
     n = len(ks),
     i: u64 = 0,
     while i < n {
         k = clone(ks[i]);
-        if map:has(large.entries, clone(k)) -> map:put(entries, k, true) end
+        if maps:has(large.entries, clone(k)) -> maps:put(entries, k, true) end
         i += 1;
     },
     Set { entries }.
@@ -75,15 +74,14 @@ intersection<T>(a: Set<T>, b: Set<T>): Set<T> ->
 
 /// 差集（`a \ b`），对应 Erlang `sets:subtract/2`。
 subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
-    out = clone(a),
     ks = [k || k := _ <- b.entries],
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        map:remove(out.entries, clone(ks[i]));
+        maps:remove(a.entries, clone(ks[i]));
         i += 1;
     },
-    out.
+    a.
 
 /// 判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
 is_subset<T>(a: Set<T>, b: Set<T>): bool ->
@@ -92,7 +90,7 @@ is_subset<T>(a: Set<T>, b: Set<T>): bool ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if not map:has(b.entries, clone(ks[i])) -> return false; end
+        if not maps:has(b.entries, clone(ks[i])) -> return false; end
         i += 1;
     },
     true.
@@ -102,7 +100,7 @@ disjoint_iter<T>(small: Set<T>, large: Set<T>): bool ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if map:has(large.entries, clone(ks[i])) -> return false; end
+        if maps:has(large.entries, clone(ks[i])) -> return false; end
         i += 1;
     },
     true.
@@ -114,9 +112,9 @@ is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
     end.
 
 /// 按集合的遍历顺序累加；空集合返回 initial。
-fold<T, A>(f: Fn<T, A, A>, initial: A, items: Set<T>): A ->
-    lists:foldl(f, initial, to_list(items)).
+fold<T, A>(items: Set<T>, initial: A, f: Fn<A, T, A>): A ->
+    lists:foldl(to_list(items), initial, f).
 
 /// 保留满足谓词的元素。
-filter<T>(pred: Fn<T, bool>, items: Set<T>): Set<T> ->
-    from_list(lists:filter(pred, to_list(items))).
+filter<T>(items: Set<T>, pred: Fn<T, bool>): Set<T> ->
+    from_list(lists:filter(to_list(items), pred)).

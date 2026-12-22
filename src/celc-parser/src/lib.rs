@@ -2191,7 +2191,7 @@ impl Parser<'_>{
      return Err(Diagnostic{span:token.span,message:"reserved loop control keyword is not an identifier".into()}),
     Kind::Ident(mut name)=>{
      // Erlang-style cross-module call / constant: `mod:func(...)` or `mod:CONST`.
-     // Built-in collection modules (`vec:`, `map:`, `str:`, `binary:`) map directly
+     // Built-in collection modules (`vec:`, `maps:`, `str:`, `binary:`) map directly
      // to their canonical runtime builtins so they work in single-file, JIT and AOT.
      if self.at(":")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_) | Kind::Keyword("select"))){
       self.advance();
@@ -2201,13 +2201,14 @@ impl Parser<'_>{
        return self.expression_tail(call,min_power,followed_by_block);
       }
       let builtin_alias=match (name.as_str(), member.as_str()) {
-       ("vec", "len") | ("map", "len") | ("binary", "len") => Some("len".to_owned()),
-       ("vec", "new" | "from" | "push" | "pop") => Some(format!("vec_{member}")),
-       ("map", "new" | "get" | "put" | "has" | "remove") => Some(format!("map_{member}")),
-       ("str", "len" | "eq" | "concat" | "slice" | "clone" | "push" | "insert" |
+       ("vec", "len") | ("maps", "len") | ("binary", "len") => Some("len".to_owned()),
+       ("vec", "new" | "from" | "with_capacity" | "push" | "pop" | "insert" | "remove" |
+        "clear" | "reverse" | "extend" | "truncate" | "swap" | "reserve" | "capacity" | "is_empty" | "clone") => Some(format!("vec_{member}")),
+       ("maps", "new" | "get" | "put" | "has" | "remove" | "clear" | "is_empty") => Some(format!("map_{member}")),
+       ("string", "len" | "eq" | "concat" | "slice" | "clone" | "push" | "insert" |
         "remove_range" | "replace_range" | "truncate" | "clear" |
         "contains" | "starts_with" | "ends_with" | "find" | "is_empty") => Some(format!("str_{member}")),
-       ("binary", "new" | "push") => Some(format!("binary_{member}")),
+       ("binary", "new" | "push" | "extend" | "clear") => Some(format!("binary_{member}")),
        _ => None,
       };
       if let Some(target)=builtin_alias{

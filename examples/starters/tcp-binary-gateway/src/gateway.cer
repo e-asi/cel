@@ -7,7 +7,7 @@ export [main/0, encode_frame/2, decode_frame/1, handle_frame/2, serve/2, run_dem
 
 /// 构造 4 字节大端长度前缀二进制帧（可与 TLS/TCP 流直连）。
 encode_frame(opcode: String, payload: String): Result<Binary, String> ->
-    body = binary:from_utf8(str:concat(str:concat(opcode, ":"), payload)),
+    body = binary:from_utf8(string:concat(string:concat(opcode, ":"), payload)),
     n = binary:length(body),
     header = <<n:32/big>>,
     binary:concat(header, body).
@@ -27,7 +27,7 @@ decode_frame(frame: Binary): Result<{String, String}, String> ->
                     case binary:to_utf8(body) of
                         Ok(text) ->
                             if text == "PING:" -> Ok({"PING", ""});
-                            str:starts_with(clone(text), "ECHO:") -> Ok({"ECHO", str:slice(text, 5, str:len(clone(text)))});
+                            string:starts_with(clone(text), "ECHO:") -> Ok({"ECHO", string:slice(text, 5, string:len(clone(text)))});
                             _ -> Ok({"DATA", text})
                             end;
                         Err(e) -> Err(e)
@@ -41,8 +41,8 @@ decode_frame(frame: Binary): Result<{String, String}, String> ->
 handle_frame(opcode: String, payload: String): String ->
     case opcode of
         "PING" -> "PONG";
-        "ECHO" -> str:concat("OK:", payload);
-        _ -> str:concat("ACK:", payload)
+        "ECHO" -> string:concat("OK:", payload);
+        _ -> string:concat("ACK:", payload)
     end.
 
 /// 按连接隔离的令牌桶限流器 Actor。

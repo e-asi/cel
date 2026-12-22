@@ -12,7 +12,7 @@ is_empty<T>(s: Vec<T>): bool -> len(s) == 0.
 size<T>(s: Vec<T>): u64 -> len(s).
 
 /// 二分查找判断元素是否在有序集合中，对应 Erlang `ordsets:is_element/2`。
-is_element<T>(elem: T, s: Vec<T>): bool ->
+is_element<T>(s: Vec<T>, elem: T): bool ->
     lo: u64 = 0,
     hi: u64 = len(s),
     while lo < hi {
@@ -25,7 +25,7 @@ is_element<T>(elem: T, s: Vec<T>): bool ->
     false.
 
 /// 有序插入元素（已存在则不重复），对应 Erlang `ordsets:add_element/2`。
-add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
+add_element<T>(s: Vec<T>, elem: T): Vec<T> ->
     n = len(s),
     if n > 0 andalso s[n - 1] < elem ->
         vec:push(s, elem),
@@ -46,7 +46,7 @@ add_element<T>(elem: T, s: Vec<T>): Vec<T> ->
     s.
 
 /// 删除指定元素，对应 Erlang `ordsets:del_element/2`。
-del_element<T>(elem: T, s: Vec<T>): Vec<T> ->
+del_element<T>(s: Vec<T>, elem: T): Vec<T> ->
     n = len(s),
     if n > 0 andalso s[0] == elem ->
         return s[1..n];
@@ -93,7 +93,7 @@ from_list<T>(xs: Vec<T>): Vec<T> ->
         },
         return out;
     end,
-    work = clone(xs),
+    work = xs,
     if n > 16 ->
         width: u64 = 1,
         while width < n {
@@ -234,7 +234,7 @@ is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool ->
     true.
 
 /// 按升序逐项调用回调。
-fold<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A -> lists:foldl(f, initial, xs).
+fold<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A -> lists:foldl(xs, initial, f).
 
 /// 筛选元素，保留升序与唯一性。
-filter<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T> -> lists:filter(pred, xs).
+filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> -> lists:filter(xs, pred).

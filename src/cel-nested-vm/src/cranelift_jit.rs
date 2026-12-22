@@ -2150,6 +2150,8 @@ impl CompiledProgram {
                 "cel_jit_map_get_text1" => Some(map::jit_map_get_text1 as *const u8),
                 "cel_jit_map_get_text_tmp" => Some(map::jit_map_get_text_tmp as *const u8),
                 "cel_jit_map_remove1" => Some(map::jit_map_remove1 as *const u8),
+                "cel_jit_map_remove_text1" => Some(map::jit_map_remove_text1 as *const u8),
+                "cel_jit_map_remove_text_tmp" => Some(map::jit_map_remove_text_tmp as *const u8),
                 "cel_jit_map_put_1x2" => Some(map::jit_map_put_1x2 as *const u8),
                 "cel_jit_map_put_tmp" => Some(map::jit_map_put_tmp as *const u8),
                 "cel_jit_map_get_tmp" => Some(map::jit_map_get_tmp as *const u8),

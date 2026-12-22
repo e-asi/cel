@@ -39,14 +39,14 @@ size<T>(tree: Tree<T>): Result<u64, String> ->
             Ok(1 + size(left)? + size(right)?)
     end.
 
-/// 中序遍历。依次处理左子树、当前值和右子树，堆读取错误向调用方传播。
-fold<T, A>(f: Fn<T, A, A>, acc: A, root: Tree<T>): Result<A, String> ->
+/// 中序遍历。依次处理左子树、当前值和右子树，回调接收 `(acc, value)`，堆读取错误向调用方传播。
+fold<T, A>(root: Tree<T>, acc: A, f: Fn<A, T, A>): Result<A, String> ->
     case split(root)? of
         None -> Ok(acc);
         Some({value, left, right}) ->
-            previous = fold(clone(f), acc, left)?,
-            next = f(value, previous),
-            fold(f, next, right)
+            previous = fold(left, acc, clone(f))?,
+            next = f(previous, value),
+            fold(right, next, f)
     end.
 
 /// 按中序遍历顺序返回节点值，空树返回空向量。

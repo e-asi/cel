@@ -264,7 +264,7 @@ fn map_read(entries: Map<u64, u64>, size: u64) -> u64 {
     i: u64 = 1;
     sum: u64 = 0;
     while i <= size {
-        case map:get(entries, i) of
+        case maps:get(entries, i) of
             Some(value) -> sum += value;
             None -> assert(false)
         end;

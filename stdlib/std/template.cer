@@ -9,24 +9,24 @@ render(tpl: String, vars: Map<String, String>): String ->
     while len(rem) > 0 {
         case string:find(clone(rem), "{{") of
             None ->
-                out = str:concat(out, rem),
+                out = string:concat(out, rem),
                 return out;
             Some(open_pos) ->
-                out = str:concat(out, str:slice(rem, 0, open_pos)),
-                after_open = str:slice(rem, open_pos + 2, len(rem)),
+                out = string:concat(out, string:slice(rem, 0, open_pos)),
+                after_open = string:slice(rem, open_pos + 2, len(rem)),
                 case string:find(clone(after_open), "}}") of
                     None ->
-                        out = str:concat(out, "{{"),
-                        out = str:concat(out, after_open),
+                        out = string:concat(out, "{{"),
+                        out = string:concat(out, after_open),
                         return out;
                     Some(close_pos) ->
-                        key = string:trim(str:slice(after_open, 0, close_pos)),
-                        if len(key) > 0 andalso str:slice(key, 0, 1) != "!" ->
-                            val = maps:get(key, clone(vars), ""),
-                            out = str:concat(out, val);
+                        key = string:trim(string:slice(after_open, 0, close_pos)),
+                        if len(key) > 0 andalso string:slice(key, 0, 1) != "!" ->
+                            val = maps:get_or(clone(vars), key, ""),
+                            out = string:concat(out, val);
                         _ -> out = out
                         end,
-                        rem = str:slice(after_open, close_pos + 2, len(after_open))
+                        rem = string:slice(after_open, close_pos + 2, len(after_open))
                 end
         end;
     },
@@ -39,23 +39,23 @@ render_strict(tpl: String, vars: Map<String, String>): Result<String, String> ->
     while len(rem) > 0 {
         case string:find(clone(rem), "{{") of
             None ->
-                out = str:concat(out, rem),
+                out = string:concat(out, rem),
                 return Ok(out);
             Some(open_pos) ->
-                out = str:concat(out, str:slice(rem, 0, open_pos)),
-                after_open = str:slice(rem, open_pos + 2, len(rem)),
+                out = string:concat(out, string:slice(rem, 0, open_pos)),
+                after_open = string:slice(rem, open_pos + 2, len(rem)),
                 case string:find(clone(after_open), "}}") of
                     None -> return Err("unterminated template tag `{{`");
                     Some(close_pos) ->
-                        key = string:trim(str:slice(after_open, 0, close_pos)),
-                        if len(key) > 0 andalso str:slice(key, 0, 1) != "!" ->
-                            case map:get(vars, clone(key)) of
-                                Some(val) -> out = str:concat(out, val);
+                        key = string:trim(string:slice(after_open, 0, close_pos)),
+                        if len(key) > 0 andalso string:slice(key, 0, 1) != "!" ->
+                            case maps:get(vars, clone(key)) of
+                                Some(val) -> out = string:concat(out, val);
                                 None -> return Err("missing template key: ${key}");
                             end;
                         _ -> out = out
                         end,
-                        rem = str:slice(after_open, close_pos + 2, len(after_open))
+                        rem = string:slice(after_open, close_pos + 2, len(after_open))
                 end
         end;
     },

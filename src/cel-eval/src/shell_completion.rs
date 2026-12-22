@@ -84,9 +84,13 @@ fn runtime_functions() -> &'static BTreeMap<String, BTreeSet<String>> {
 // These short forms are recognized only by the parser's single-colon syntax.
 fn collection_members(namespace: &str) -> &'static [&'static str] {
     match namespace {
-        "vec" => &["new", "from", "push", "pop", "len"],
-        "map" => &["new", "get", "put", "has", "remove", "len"],
-        "str" => &[
+        "vec" => &[
+            "new", "from", "with_capacity", "push", "pop", "insert", "remove",
+            "clear", "reverse", "extend", "truncate", "swap", "reserve",
+            "capacity", "is_empty", "clone", "len",
+        ],
+        "maps" => &["new", "get", "put", "has", "remove", "clear", "is_empty", "len"],
+        "string" => &[
             "len",
             "eq",
             "concat",
@@ -104,7 +108,7 @@ fn collection_members(namespace: &str) -> &'static [&'static str] {
             "find",
             "is_empty",
         ],
-        "binary" => &["new", "push", "len"],
+        "binary" => &["new", "push", "extend", "clear", "len"],
         _ => &[],
     }
 }
@@ -189,7 +193,7 @@ impl Session {
             for command in COMMANDS {
                 add(command);
             }
-            for namespace in ["vec", "map", "str", "binary"] {
+            for namespace in ["vec", "maps", "str", "binary"] {
                 add(namespace);
             }
             for binding in &self.bindings {
@@ -313,17 +317,17 @@ mod tests {
         assert!(candidates("std::net::tcp_nod").contains(&"std::net::tcp_nodelay".into()));
         assert!(candidates("std.ets.new_s").contains(&"std.ets.new_set".into()));
         assert_eq!(candidates("lists:reve"), ["lists:reverse"]);
-        assert_eq!(candidates("map:h"), ["map:has"]);
-        assert!(candidates("map:conta").is_empty());
+        assert_eq!(candidates("maps:h"), ["maps:has"]);
+        assert!(candidates("maps:conta").is_empty());
         assert_eq!(
             candidates("vec:"),
             [
-                "vec:all", "vec:any", "vec:capacity", "vec:clear", "vec:concat",
+                "vec:all", "vec:any", "vec:capacity", "vec:clear", "vec:clone", "vec:concat",
                 "vec:contains", "vec:dedup", "vec:drop", "vec:enumerate", "vec:extend",
                 "vec:filter", "vec:find", "vec:first", "vec:flatten", "vec:fold",
                 "vec:from", "vec:get", "vec:index_of", "vec:insert", "vec:is_empty",
                 "vec:last", "vec:len", "vec:map", "vec:new", "vec:pop", "vec:push",
-                "vec:repeat", "vec:reverse", "vec:slice", "vec:swap", "vec:take",
+                "vec:remove", "vec:repeat", "vec:reserve", "vec:reverse", "vec:slice", "vec:swap", "vec:take",
                 "vec:truncate", "vec:with_capacity", "vec:zip",
             ]
         );

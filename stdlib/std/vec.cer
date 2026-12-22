@@ -10,45 +10,6 @@
 module vec.
 export_all.
 
-/// 按指定初始容量创建空 `Vec<T>`。
-with_capacity<T>(cap: u64): Vec<T> -> vec_with_capacity(cap).
-
-/// 判断 `Vec<T>` 是否为空。
-is_empty<T>(xs: Vec<T>): bool -> vec_is_empty(xs).
-
-/// 返回当前已分配容量。
-capacity<T>(xs: Vec<T>): u64 -> vec_capacity(xs).
-
-/// 清空元素并返回空 `Vec<T>`。
-clear<T>(xs: Vec<T>): Vec<T> ->
-    vec_clear(xs),
-    xs.
-
-/// 原地反转顺序并返回。
-reverse<T>(xs: Vec<T>): Vec<T> ->
-    vec_reverse(xs),
-    xs.
-
-/// 将 `other` 的元素追加到 `xs` 末尾并返回。
-extend<T>(xs: Vec<T>, other: Vec<T>): Vec<T> ->
-    vec_extend(xs, other),
-    xs.
-
-/// 截断到至多 `new_len` 个元素并返回。
-truncate<T>(xs: Vec<T>, new_len: u64): Vec<T> ->
-    vec_truncate(xs, new_len),
-    xs.
-
-/// 交换 0 基下标 `i` 与 `j` 的元素并返回。
-swap<T>(xs: Vec<T>, i: u64, j: u64): Vec<T> ->
-    vec_swap(xs, i, j),
-    xs.
-
-/// 在 0 基下标 `index` 插入元素并返回。
-insert<T>(xs: Vec<T>, index: u64, value: T): Vec<T> ->
-    vec_insert(xs, index, value),
-    xs.
-
 /// 按 0 基下标安全读取元素，越界返回 `None`。
 get<T>(xs: Vec<T>, index: u64): Option<T> ->
     if index >= len(xs) -> None ; _ -> Some(clone(xs[index])) end.
@@ -116,7 +77,8 @@ repeat<T>(value: T, count: u64): Vec<T> ->
 
 /// 连接两个 `Vec<T>`，返回合并后的新 `Vec<T>`。
 concat<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
-    extend(a, b).
+    vec:extend(a, b),
+    a.
 
 /// 展平一层 `Vec<Vec<T>>`。
 flatten<T>(xss: Vec<Vec<T>>): Vec<T> ->

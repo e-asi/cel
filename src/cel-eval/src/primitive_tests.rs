@@ -48,7 +48,7 @@ fn standalone_config_and_http_modules_wrap_their_builtins() {
         bad = std_config:integer(std_config:set(cfg, "port", "wrong")?, "port", 0),
         req = std_http:parse_request(std_http:build_request("POST", "/api?x=1", "example.test", std_json:parse("{}")?, <<7, 8>>)?)?,
         host = std_http:header(req, "host") ?? "",
-        Ok((port == 42) andalso std_result:is_err(bad) andalso str:eq(host, "example.test"))."#;
+        Ok((port == 42) andalso std_result:is_err(bad) andalso string:eq(host, "example.test"))."#;
     assert_eq!(run(source).outcome.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.config").unwrap();
@@ -1253,13 +1253,13 @@ fn erlang_tier2_stdlib_modules_run_on_cranelift_jit() {
         // crypto
         digest = crypto:sha256(std_string:to_bytes("abc"))?,
         mac = crypto:hmac_sha256(std_string:to_bytes("key"), std_string:to_bytes("msg"))?,
-        crypto_ok = str:eq(std_binary:to_hex(clone(digest)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        crypto_ok = string:eq(std_binary:to_hex(clone(digest)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
             andalso crypto:hash_equals(clone(mac), mac),
         // re
         matched = re:is_match("order-2026-ok", "^order-[0-9]+-[a-z]+$")?,
         replaced = re:replace_all("a1b22c333", "[0-9]+", "#")?,
         parts = re:split("one,two,three", ",")?,
-        re_ok = matched andalso str:eq(replaced, "a#b#c#") andalso len(parts) == 3,
+        re_ok = matched andalso string:eq(replaced, "a#b#c#") andalso len(parts) == 3,
         // json & binary short aliases
         j = json:parse("{\"k\":7}")?,
         alias_ok = (json:as_i64(json:get(j, "k") ?? json:null()) ?? 0) == 7
@@ -1277,26 +1277,26 @@ check_lists(): bool ->
     seq = lists:seq(1, 5),
     rev = lists:reverse(clone(seq)),
     lists:sum(clone(seq)) == 15
-        andalso (lists:nth(1, clone(rev)) ?? 0) == 5
+        andalso (lists:nth(clone(rev), 1) ?? 0) == 5
         andalso len(lists:usort(vec_from([3, 1, 2, 1, 3]))) == 3
-        andalso lists:member(4, seq).
+        andalso lists:member(seq, 4).
 
 check_maps_and_proplists(): bool ->
-    m0: Map<String, i64> = maps:new(),
-    m1 = maps:put("a", 1, m0),
-    m2 = maps:put("b", 2, m1),
+    m2: Map<String, i64> = maps:new(),
+    maps:put(m2, "a", 1),
+    maps:put(m2, "b", 2),
     maps_ok = maps:size(clone(m2)) == 2
-        andalso maps:get("b", clone(m2), 0) == 2
-        andalso maps:get("z", clone(m2), 99) == 99
+        andalso maps:get_or(clone(m2), "b", 0) == 2
+        andalso maps:get_or(clone(m2), "z", 99) == 99
         andalso len(maps:keys(m2)) == 2,
     pl: Vec<{String, i64}> = vec:new(),
     vec:push(pl, {"port", 8080}),
     vec:push(pl, {"port", 9090}),
     vec:push(pl, {"tls", 1}),
-    pl_ok = proplists:get_value("port", clone(pl), 0) == 8080
-        andalso len(proplists:get_all_values("port", clone(pl))) == 2
-        andalso proplists:is_defined("tls", clone(pl))
-        andalso len(proplists:delete("port", pl)) == 1,
+    pl_ok = proplists:get_value(clone(pl), "port", 0) == 8080
+        andalso len(proplists:get_all_values(clone(pl), "port")) == 2
+        andalso proplists:is_defined(clone(pl), "tls")
+        andalso len(proplists:delete(pl, "port")) == 1,
     maps_ok andalso pl_ok.
 
 check_sets_and_queue(): bool ->
@@ -1308,7 +1308,7 @@ check_sets_and_queue(): bool ->
     o1 = ordsets:from_list(vec_from([5, 1, 3, 1])),
     o2 = ordsets:from_list(vec_from([3, 4, 5])),
     ordsets_ok = ordsets:size(clone(o1)) == 3
-        andalso ordsets:is_element(3, clone(o1))
+        andalso ordsets:is_element(clone(o1), 3)
         andalso ordsets:size(ordsets:intersection(clone(o1), clone(o2))) == 2
         andalso ordsets:size(ordsets:subtract(o1, o2)) == 1,
     q: queue::Queue<i64> = queue:new(),
@@ -1330,11 +1330,11 @@ fn erlang_tier1_filename_calendar_uri_run_on_cranelift_jit() {
     let source = r#"
 check_filename(): bool ->
     joined = filename:join("/usr/local", "bin/cel.cer"),
-    str:eq(filename:basename(clone(joined)), "cel.cer")
-        andalso str:eq(filename:dirname(clone(joined)), "/usr/local/bin")
-        andalso str:eq(filename:extension(clone(joined)), ".cer")
-        andalso str:eq(filename:rootname(clone(joined)), "/usr/local/bin/cel")
-        andalso str:eq(filename:pathtype(joined), "absolute").
+    string:eq(filename:basename(clone(joined)), "cel.cer")
+        andalso string:eq(filename:dirname(clone(joined)), "/usr/local/bin")
+        andalso string:eq(filename:extension(clone(joined)), ".cer")
+        andalso string:eq(filename:rootname(clone(joined)), "/usr/local/bin/cel")
+        andalso string:eq(filename:pathtype(joined), "absolute").
 
 check_calendar(): bool ->
     calendar:is_leap_year(2024)
@@ -1353,8 +1353,8 @@ check_uri(): Result<bool, String> ->
     vec:push(qp, {"n", "1"}),
     qs = uri_string:compose_query(qp),
     qback = uri_string:dissect_query(clone(qs))?,
-    Ok(str:eq(rebuilt, "https://user@example.com:8443/a/b?x=1#top")
-        andalso str:eq(dec, "hello world/中文")
+    Ok(string:eq(rebuilt, "https://user@example.com:8443/a/b?x=1#top")
+        andalso string:eq(dec, "hello world/中文")
         andalso len(qback) == 2).
 
 main(): Result<bool, String> ->
@@ -1397,28 +1397,28 @@ check_zip_and_queue(): Result<bool, String> ->
     has_it = zip:contains(clone(arc), "hello.txt")?,
     names = zip:entry_names(clone(arc))?,
     txt = zip:extract_text(arc, "hello.txt")?,
-    zip_ok = has_it andalso len(names) == 1 andalso str:eq(txt ?? "", "hi zip"),
+    zip_ok = has_it andalso len(names) == 1 andalso string:eq(txt ?? "", "hi zip"),
     q0: queue::Queue<i64> = queue:new(),
-    q1 = queue:in_back(2, queue:in_back(1, q0)),
-    q2 = queue:in_r(0, q1),
+    q1 = queue:in_back(queue:in_back(q0, 1), 2),
+    q2 = queue:in_r(q1, 0),
     {head_v, q3} = queue:out(q2),
     {tail_v, q4} = queue:out_r(q3),
     q_ok = (head_v ?? -1) == 0 andalso (tail_v ?? -1) == 2 andalso (queue:peek(clone(q4)) ?? -1) == 1
-        andalso queue:member(1, q4),
+        andalso queue:member(q4, 1),
     Ok(zip_ok andalso q_ok).
 
 check_lists_and_calendar(): bool ->
-    {l, r} = lists:split(2, vec_from([10, 20, 30, 40])),
+    {l, r} = lists:split(vec_from([10, 20, 30, 40]), 2),
     kvs: Vec<{String, i64}> = vec:new(),
     vec:push(kvs, {"a", 1}),
     vec:push(kvs, {"b", 2}),
-    kvs2 = lists:keyreplace("b", kvs, {"b", 99}),
+    kvs2 = lists:keyreplace(kvs, "b", {"b", 99}),
     lists_ok = len(l) == 2 andalso len(r) == 2
-        andalso lists:prefix(vec_from([10, 20]), vec_from([10, 20, 30]))
-        andalso lists:suffix(vec_from([20, 30]), vec_from([10, 20, 30]))
-        andalso lists:keymember("b", kvs2),
+        andalso lists:prefix(vec_from([10, 20, 30]), vec_from([10, 20]))
+        andalso lists:suffix(vec_from([10, 20, 30]), vec_from([20, 30]))
+        andalso lists:keymember(kvs2, "b"),
     rfc = calendar:unix_seconds_to_rfc3339(0),
-    lists_ok andalso str:eq(rfc, "1970-01-01T00:00:00Z").
+    lists_ok andalso string:eq(rfc, "1970-01-01T00:00:00Z").
 
 main(): Result<bool, String> ->
     a = check_aead()?,
@@ -1463,7 +1463,7 @@ fn main() -> Result<u64, String> {
     q: queue::Queue<u64> = queue:new();
     j: u64 = 0;
     while j < 512 {
-        q = queue:in_back(j, q);
+        q = queue:in_back(q, j);
         j += 1;
     }
     s = ordsets:from_list(vec_from([5, 1, 3, 1, 9, 7]));

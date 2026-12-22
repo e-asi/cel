@@ -56,12 +56,12 @@ pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
     end.
 
 /// 将元素插入队尾（参数顺序对齐 Erlang `queue:in/2`，因 `in` 为循环保留字命名为 `in_back`）。
-in_back<T>(item: T, q: Queue<T>): Queue<T> ->
+in_back<T>(q: Queue<T>, item: T): Queue<T> ->
     vec:push(q.incoming, item),
     q.
 
 /// 将元素插入队首（参数顺序对齐 Erlang `queue:in_r/2`）。
-in_r<T>(item: T, q: Queue<T>): Queue<T> ->
+in_r<T>(q: Queue<T>, item: T): Queue<T> ->
     vec:push(q.outgoing, item),
     q.
 
@@ -147,7 +147,7 @@ join<T>(q1: Queue<T>, q2: Queue<T>): Queue<T> ->
     Queue { incoming: xs, outgoing: vec:new() }.
 
 /// 判断元素是否在队列中，对应 Erlang `queue:member/2`。
-member<T>(item: T, q: Queue<T>): bool ->
+member<T>(q: Queue<T>, item: T): bool ->
     no = len(q.outgoing),
     i: u64 = 0,
     while i < no {
@@ -163,11 +163,11 @@ member<T>(item: T, q: Queue<T>): bool ->
     false.
 
 /// 按出队顺序累加，空队列返回 initial。
-fold<T, A>(f: Fn<T, A, A>, initial: A, q: Queue<T>): A ->
-    lists:foldl(f, initial, to_list(q)).
+fold<T, A>(q: Queue<T>, initial: A, f: Fn<A, T, A>): A ->
+    lists:foldl(to_list(q), initial, f).
 
 /// 按出队顺序拆成两队，n 大于长度时返回 Err。
-split<T>(n: u64, q: Queue<T>): Result<{Queue<T>, Queue<T>}, String> ->
-    if n > size(clone(q)) -> return Err("queue split index out of bounds"); end,
-    {a, b} = lists:split(n, to_list(q)),
+split<T>(q: Queue<T>, n: u64): Result<{Queue<T>, Queue<T>}, String> ->
+    if n > len(q.incoming) + len(q.outgoing) -> return Err("queue split index out of bounds"); end,
+    {a, b} = lists:split(to_list(q), n),
     Ok({from_list(a), from_list(b)}).

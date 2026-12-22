@@ -52,7 +52,7 @@ assert_eq_bool(actual: bool, expected: bool, msg: String): Result<bool, String> 
 
 /// 断言两个 `String` 值相等，失败时返回结构化 diff 与调用栈。
 assert_eq_str(actual: String, expected: String, msg: String): Result<bool, String> ->
-    if str:eq(actual, expected) -> Ok(true);
+    if string:eq(actual, expected) -> Ok(true);
     _ -> Err(format_failure(
         msg,
         io_lib:format("expected: ~p\n  actual:   ~p", [expected, actual])

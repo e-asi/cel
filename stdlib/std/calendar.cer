@@ -104,19 +104,19 @@ digit_str(d: i64): String ->
 /// 将整数的末两位写成两位十进制数，不足两位时在左侧补零。
 pad2(v: i64): String ->
     a = if v < 0 -> 0 - v; _ -> v end,
-    str:concat(digit_str((a / 10) % 10), digit_str(a % 10)).
+    string:concat(digit_str((a / 10) % 10), digit_str(a % 10)).
 
 /// 将整数的末四位写成四位十进制数，不足四位时在左侧补零。
 pad4(v: i64): String ->
     a = if v < 0 -> 0 - v; _ -> v end,
-    str:concat(pad2(a / 100), pad2(a % 100)).
+    string:concat(pad2(a / 100), pad2(a % 100)).
 
 /// 格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`，公元前负年份带前导 `-`）。
 rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): String ->
-    y_str = if year < 0 -> str:concat("-", pad4(0 - year)); _ -> pad4(year) end,
-    date = str:concat(y_str, str:concat("-", str:concat(pad2(month), str:concat("-", pad2(day))))),
-    time = str:concat(pad2(hour), str:concat(":", str:concat(pad2(minute), str:concat(":", pad2(second))))),
-    str:concat(date, str:concat("T", str:concat(time, "Z"))).
+    y_str = if year < 0 -> string:concat("-", pad4(0 - year)); _ -> pad4(year) end,
+    date = string:concat(y_str, string:concat("-", string:concat(pad2(month), string:concat("-", pad2(day))))),
+    time = string:concat(pad2(hour), string:concat(":", string:concat(pad2(minute), string:concat(":", pad2(second))))),
+    string:concat(date, string:concat("T", string:concat(time, "Z"))).
 
 /// 将 Unix 秒级时间戳格式化为 UTC RFC 3339 字符串，对应 Erlang `calendar:system_time_to_rfc3339/1`。
 unix_seconds_to_rfc3339(secs: i64): String ->

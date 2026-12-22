@@ -1075,7 +1075,7 @@ mod tests {
             dyn_var_arg.outcome.error
         );
         session.submit(r#"s = "sh_mod"."#).unwrap();
-        let str_len = session.submit("str:len(s).").unwrap();
+        let str_len = session.submit("string:len(s).").unwrap();
         assert_eq!(str_len.outcome.reply, Some(celc_mir::sum_layout::Value::U64(6)));
         // User-defined `eval` shadows the built-in shell shortcut.
         session.submit("fn eval(x: i64) -> i64 { return x + 100; }").unwrap();

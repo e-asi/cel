@@ -48,7 +48,7 @@ actor WsRoomServer {
         session = ws:accept_timeout(listener, 5000)?;
         frames = ws:recv_timeout(session, 5000)?;
         msg = binary:to_utf8(frames[1])?;
-        _ = ws:send_message(session, 1, binary:from_utf8(str:concat("room[lobby]:", msg)))?;
+        _ = ws:send_message(session, 1, binary:from_utf8(string:concat("room[lobby]:", msg)))?;
         _ = ws:close(session);
         _ = pg:leave('chat_rooms', "lobby", self_actor);
         m_count = len(members);
@@ -62,7 +62,7 @@ async fn run_ws_loopback() -> Result<String, String> {
     addr = ws:local_addr(listener)?;
     srv: ActorRef<WsRoomServer> = await spawn(WsRoomServer);
     _ = try_request(srv, WsRoomServer::ServeOnce(listener))?;
-    client = ws:connect_timeout(clone(addr), str:concat("ws://", str:concat(addr, "/chat")), "", 5000)?;
+    client = ws:connect_timeout(clone(addr), string:concat("ws://", string:concat(addr, "/chat")), "", 5000)?;
     _ = ws:send_message(client, 1, <<"hello-room">>)?;
     frames = ws:recv_timeout(client, 5000)?;
     reply = binary:to_utf8(frames[1])?;

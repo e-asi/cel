@@ -28,17 +28,17 @@ struct AppSpec {
 
 /// 构造应用描述规格。
 spec(name: String, version: String): AppSpec ->
-    env: Map<String, String> = map:new(),
+    env: Map<String, String> = maps:new(),
     AppSpec { name, version, env }.
 
 /// 为应用规格设置一条环境配置项。
 with_env(app: AppSpec, key: String, value: String): AppSpec ->
-    map:put(app.env, key, value),
+    maps:put(app.env, key, value),
     app.
 
 /// 读取应用环境配置项，缺失时返回默认值 `fallback`。
 get_env(app: AppSpec, key: String, fallback: String): String ->
-    map:get(app.env, key) ?? fallback.
+    maps:get(app.env, key) ?? fallback.
 
 /// 查询当前服务进程是否已收到优雅停机信号。
 is_shutdown_requested(): bool ->
@@ -66,33 +66,33 @@ struct Definition {
 /// 运行域共享的应用控制器。启动前先检查整张依赖图，失败时逆序停止本次已启动的应用。
 actor Controller {
     state {
-        catalog: Map<String,Definition> = map:new(),
-        running: Map<String,String> = map:new()
+        catalog: Map<String,Definition> = maps:new(),
+        running: Map<String,String> = maps:new()
     }
 
     Load(definition: Definition): Result<bool,String> ->
         name = clone(definition.app.name),
-        if map:has(state.catalog,clone(name)) -> return Err("application already loaded"); end,
-        map:put(state.catalog,name,definition), Ok(true).
+        if maps:has(state.catalog,clone(name)) -> return Err("application already loaded"); end,
+        maps:put(state.catalog,name,definition), Ok(true).
 
     Ensure(name: String): Result<Vec<String>,String> ->
         order = launch_order(name,clone(state.catalog),clone(state.running))?,
         started: Vec<String> = vec:new(),
         for item in order {
-            def = maps:get(clone(item),clone(state.catalog))?;
+            def = maps:fetch(clone(state.catalog),clone(item))?;
             run = clone(def.launch);
             outcome = run();
             case outcome of
-                Ok(true) -> map:put(state.running,clone(item),clone(def.app.version)), vec:push(started,item);
+                Ok(true) -> maps:put(state.running,clone(item),clone(def.app.version)), vec:push(started,item);
                 _ ->
                     reason = case outcome of Err(error) -> error; _ -> "application refused to start" end,
                     while len(started)>0 {
                         old = vec:pop(started) ?? "";
-                        previous = maps:get(clone(old),clone(state.catalog))?;
+                        previous = maps:fetch(clone(state.catalog),clone(old))?;
                         halt = clone(previous.shutdown);
                         case halt() of
-                            Ok(true) -> state.running = maps:remove(old,clone(state.running));
-                            _ -> return Err(str:concat(reason,str:concat("; rollback failed for ",old)));
+                            Ok(true) -> _ = maps:remove(state.running,old);
+                            _ -> return Err(string:concat(reason,string:concat("; rollback failed for ",old)));
                         end
                     },
                     return Err(reason);
@@ -102,33 +102,33 @@ actor Controller {
     List(): Vec<{String,String}> -> maps:to_list(clone(state.running)).
 
     Halt(name: String): Result<bool,String> ->
-        if not map:has(state.running,clone(name)) -> return Ok(false); end,
+        if not maps:has(state.running,clone(name)) -> return Ok(false); end,
         for other in maps:keys(clone(state.running)) {
-            def = maps:get(other,clone(state.catalog))?;
-            if lists:member(clone(name),def.dependencies) -> return Err("application is required by a running dependent"); end
+            def = maps:fetch(clone(state.catalog),other)?;
+            if lists:member(def.dependencies,clone(name)) -> return Err("application is required by a running dependent"); end
         },
-        def = maps:get(clone(name),clone(state.catalog))?,
+        def = maps:fetch(clone(state.catalog),clone(name))?,
         halt = clone(def.shutdown),
         closed = halt()?,
         if not closed -> return Ok(false); end,
-        state.running = maps:remove(name,clone(state.running)), Ok(true).
+        _ = maps:remove(state.running,name), Ok(true).
 }
 
 /// 迭代深度优先遍历。第二次取出同一条目的退出标记时，将其排在所有依赖之后。
 launch_order(name: String, catalog: Map<String,Definition>, running: Map<String,String>): Result<Vec<String>,String> ->
     stack: Vec<{String,bool}> = vec:new(), vec:push(stack,{name,false}),
-    visited: Map<String,bool> = map:new(), order: Vec<String> = vec:new(),
+    visited: Map<String,bool> = maps:new(), order: Vec<String> = vec:new(),
     while len(stack)>0 {
         {item,finished} = vec:pop(stack) ?? {"",false};
         if finished ->
-            map:put(visited,clone(item),true), vec:push(order,item);
-           not map:has(running,clone(item)) ->
-            case map:get(visited,clone(item)) of
-                Some(false) -> return Err(str:concat("cyclic application dependency: ",item));
+            maps:put(visited,clone(item),true), vec:push(order,item);
+           not maps:has(running,clone(item)) ->
+            case maps:get(visited,clone(item)) of
+                Some(false) -> return Err(string:concat("cyclic application dependency: ",item));
                 Some(true) -> {};
                 None ->
-                    def = maps:get(clone(item),clone(catalog))?,
-                    map:put(visited,clone(item),false), vec:push(stack,{item,true}),
+                    def = maps:fetch(clone(catalog),clone(item))?,
+                    maps:put(visited,clone(item),false), vec:push(stack,{item,true}),
                     deps = def.dependencies, vec_reverse(deps),
                     for dependency in deps { vec:push(stack,{dependency,false}); }
             end

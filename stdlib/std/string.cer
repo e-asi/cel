@@ -2,46 +2,22 @@
 module string.
 export_all.
 
-/// 返回字符串的 UTF-8 字节长度。
-length(s: String): u64 -> str:len(s).
-
-/// 判断字符串是否为空。
-is_empty(s: String): bool -> str:is_empty(s).
-
-/// 比较两个字符串是否逐字节相等。
-eq(a: String, b: String): bool -> str:eq(a, b).
-
-/// 拼接两个字符串。
-concat(a: String, b: String): String -> str:concat(a, b).
-
-/// 判断字符串是否包含指定子串。
-contains(s: String, sub: String): bool -> str:contains(s, sub).
-
-/// 判断字符串是否以指定前缀开头。
-starts_with(s: String, prefix: String): bool -> str:starts_with(s, prefix).
-
-/// 判断字符串是否以指定后缀结尾。
-ends_with(s: String, suffix: String): bool -> str:ends_with(s, suffix).
-
-/// 查找子串首次出现的 UTF-8 字节偏移，未找到返回 `None`。
-find(s: String, sub: String): Option<u64> -> str:find(s, sub).
-
-/// 按 UTF-8 字节区间 `[start, stop)` 切片字符串。
-slice(s: String, start: u64, stop: u64): String -> str:slice(s, start, stop).
+/// 返回字符串的 UTF-8 字节长度（`string:len/1` 的别名；`len/eq/concat/slice/clone/push/insert/remove_range/replace_range/truncate/clear/contains/starts_with/ends_with/find/is_empty` 由编译器直接内建支持）。
+length(s: String): u64 -> string:len(s).
 
 /// 将字符串重复拼接 `count` 次。
 repeat(s: String, count: u64): String ->
-    if count == 0 orelse str:is_empty(clone(s)) -> return ""; end,
+    if count == 0 orelse string:is_empty(clone(s)) -> return ""; end,
     out = "",
     base = s,
     rem = count,
     while rem > 0 {
         if rem % 2 == 1 ->
-            out = str:concat(out, clone(base))
+            out = string:concat(out, clone(base))
         end
         rem = rem / 2;
         if rem > 0 ->
-            base = str:concat(clone(base), base)
+            base = string:concat(clone(base), base)
         end
     },
     out.

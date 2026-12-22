@@ -81,19 +81,19 @@ global_level(): u64 ->
     end.
 
 build_json_obj(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): Map<String, Json> ->
-    fmap: Map<String, Json> = map:new(),
+    fmap: Map<String, Json> = maps:new(),
     n = len(fields),
     i: u64 = 0,
     while i < n {
         {k, v} = clone(fields[i]);
-        map:put(fmap, k, json:str(v));
+        maps:put(fmap, k, json:str(v));
         i += 1
     },
-    obj: Map<String, Json> = map:new(),
-    map:put(obj, "level", json:str(level_name(level))),
-    map:put(obj, "tag", json:str(tag)),
-    map:put(obj, "msg", json:str(msg)),
-    if len(fmap) > 0 -> map:put(obj, "fields", json:object(fmap)) end,
+    obj: Map<String, Json> = maps:new(),
+    maps:put(obj, "level", json:str(level_name(level))),
+    maps:put(obj, "tag", json:str(tag)),
+    maps:put(obj, "msg", json:str(msg)),
+    if len(fmap) > 0 -> maps:put(obj, "fields", json:object(fmap)) end,
     obj.
 
 /// 格式化单行结构化 JSON 日志：`{"level":"...","tag":"...","msg":"...","fields":{...}}`。
@@ -105,14 +105,14 @@ log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): b
     if level < global_level() -> return false; end,
     obj = build_json_obj(level, tag, msg, fields),
     case get_process_metadata() of
-        Ok(meta) -> { if (json:size(clone(meta)) ?? 0) > 0 -> begin map:put(obj, "meta", meta); end end };
+        Ok(meta) -> { if (json:size(clone(meta)) ?? 0) > 0 -> begin maps:put(obj, "meta", meta); end end };
         Err(_) -> {}
     end,
     result:unwrap_or(emit_raw(level, json:stringify(json:object(obj))), false).
 
 /// 格式化单行分级日志：`[LEVEL] [tag] msg`。
 format(level: u64, tag: String, msg: String): String ->
-    str:concat("[", str:concat(level_name(level), str:concat("] [", str:concat(tag, str:concat("] ", msg))))).
+    string:concat("[", string:concat(level_name(level), string:concat("] [", string:concat(tag, string:concat("] ", msg))))).
 
 /// 格式化带结构化 `key=value` 字段的日志行。
 format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String ->
@@ -121,7 +121,7 @@ format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): 
     i: u64 = 0,
     while i < n {
         {k, v} = clone(fields[i]);
-        out = str:concat(out, str:concat(" ", str:concat(k, str:concat("=", v))));
+        out = string:concat(out, string:concat(" ", string:concat(k, string:concat("=", v))));
         i += 1;
     },
     out.
@@ -215,7 +215,7 @@ set_process_metadata(fields: Json): Result<bool, String> ->
 /// 读取当前 Actor 的日志元数据，首次设置前返回空对象。
 get_process_metadata(): Result<Json, String> ->
     case process_dict:get(<<0,67,69,76,76,79,71>>)? of
-        None -> Ok(json:object(map:new()));
+        None -> Ok(json:object(maps:new()));
         Some(data) -> json:parse(binary:to_utf8(data)?)
     end.
 
@@ -232,7 +232,7 @@ add_handler(id: String, minimum: u64, device: io::Device): Result<bool,String> -
 remove_handler(id: String): Result<bool,String> -> std::logger::remove(id).
 
 emit_raw(level: u64, line: String): Result<bool,String> ->
-    line = str:concat(line,"\n"), print(clone(line)),
+    line = string:concat(line,"\n"), print(clone(line)),
     targets = std::logger::targets(level)?,
     delivered = true,
     for target in targets {
@@ -248,13 +248,13 @@ emit_raw(level: u64, line: String): Result<bool,String> ->
 emit(level: u64, line: String): Result<bool,String> ->
     metadata = get_process_metadata()?,
     if (json:size(clone(metadata)) ?? 0) > 0 ->
-        line = str:concat(line,str:concat(" ",json:stringify(metadata)))
+        line = string:concat(line,string:concat(" ",json:stringify(metadata)))
     end,
     emit_raw(level, line).
 
 /// 校验字符串是否为指定长度的十六进制串且不全为 0。
 fn is_valid_hex_id(value: String, expected_len: u64) -> bool {
-    if str:len(clone(value)) != expected_len -> return false; end;
+    if string:len(clone(value)) != expected_len -> return false; end;
     bytes = binary:from_utf8(value);
     all_zero: bool = true;
     i: u64 = 0;
@@ -273,7 +273,7 @@ traceparent_format(trace_id: String, span_id: String, sampled: bool): Result<Str
     if not is_valid_hex_id(clone(trace_id), 32) -> return Err("invalid trace_id (expected 32 non-zero hex chars)"); end,
     if not is_valid_hex_id(clone(span_id), 16) -> return Err("invalid span_id (expected 16 non-zero hex chars)"); end,
     flags = if sampled -> "01"; _ -> "00" end,
-    Ok(str:concat("00-", str:concat(string:lowercase(trace_id), str:concat("-", str:concat(string:lowercase(span_id), str:concat("-", flags)))))).
+    Ok(string:concat("00-", string:concat(string:lowercase(trace_id), string:concat("-", string:concat(string:lowercase(span_id), string:concat("-", flags)))))).
 
 /// 解析 W3C `traceparent` 头，返回 `{trace_id, parent_span, sampled}`。
 traceparent_parse(header: String): Result<{String, String, bool}, String> ->
@@ -285,13 +285,13 @@ traceparent_parse(header: String): Result<{String, String, bool}, String> ->
         if raw_bytes[bi] >= 128 -> return Err("invalid traceparent non-ascii"); end;
         bi += 1;
     },
-    version = str:slice(clone(trimmed), 0, 2),
-    sep1 = str:slice(clone(trimmed), 2, 3),
-    trace_id = str:slice(clone(trimmed), 3, 35),
-    sep2 = str:slice(clone(trimmed), 35, 36),
-    span_id = str:slice(clone(trimmed), 36, 52),
-    sep3 = str:slice(clone(trimmed), 52, 53),
-    flags = str:slice(trimmed, 53, 55),
+    version = string:slice(clone(trimmed), 0, 2),
+    sep1 = string:slice(clone(trimmed), 2, 3),
+    trace_id = string:slice(clone(trimmed), 3, 35),
+    sep2 = string:slice(clone(trimmed), 35, 36),
+    span_id = string:slice(clone(trimmed), 36, 52),
+    sep3 = string:slice(clone(trimmed), 52, 53),
+    flags = string:slice(trimmed, 53, 55),
     if version != "00" orelse sep1 != "-" orelse sep2 != "-" orelse sep3 != "-" ->
         return Err("invalid traceparent syntax or version");
     end,
@@ -312,10 +312,10 @@ traceparent_parse(header: String): Result<{String, String, bool}, String> ->
 /// 将跨节点请求关联上下文写入当前 Actor 日志元数据，后续 `emit` 自动携带。
 set_trace_context(req_id: String, trace_id: String, parent_span: String, sampled: bool): Result<bool, String> ->
     tp = traceparent_format(clone(trace_id), clone(parent_span), sampled)?,
-    fields: Map<String, Json> = map:new(),
-    map:put(fields, "req_id", json:str(req_id)),
-    map:put(fields, "trace_id", json:str(string:lowercase(trace_id))),
-    map:put(fields, "parent_span", json:str(string:lowercase(parent_span))),
-    map:put(fields, "sampled", json:bool(sampled)),
-    map:put(fields, "traceparent", json:str(tp)),
+    fields: Map<String, Json> = maps:new(),
+    maps:put(fields, "req_id", json:str(req_id)),
+    maps:put(fields, "trace_id", json:str(string:lowercase(trace_id))),
+    maps:put(fields, "parent_span", json:str(string:lowercase(parent_span))),
+    maps:put(fields, "sampled", json:bool(sampled)),
+    maps:put(fields, "traceparent", json:str(tp)),
     set_process_metadata(json:object(fields)).

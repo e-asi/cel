@@ -3,7 +3,7 @@ import bigint;
 import decimal;
 import list;
 import queue;
-import set;
+import sets;
 import stack;
 import tree;
 
@@ -29,13 +29,13 @@ main(): Result<String, String> ->
     assert(case top of Some(value) -> value == 'second'; None -> false end),
     assert(stack:size(next_stack) == 1),
 
-    set: set::Set<atom> = set:new(),
-    set = set:insert(set, 'ready'),
-    set = set:insert(set, 'ready'),
-    assert(set:size(clone(set)) == 1),
-    assert(set:contains(clone(set), 'ready')),
-    set = set:remove(set, 'ready'),
-    assert(set:size(set) == 0),
+    set: sets::Set<atom> = sets:new(),
+    set = sets:add_element(set, 'ready'),
+    set = sets:add_element(set, 'ready'),
+    assert(sets:size(clone(set)) == 1),
+    assert(sets:is_element(clone(set), 'ready')),
+    set = sets:del_element(set, 'ready'),
+    assert(sets:size(set) == 0),
 
     empty_list: list::List<char> = list:new(),
     list = list:cons(c'λ', empty_list)?,

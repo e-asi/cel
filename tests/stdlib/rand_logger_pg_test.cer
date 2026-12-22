@@ -22,8 +22,8 @@ test_logger_levels_and_structured_format(): bool ->
     vec:push(kvs, {"count", "100000"}),
     vec:push(kvs, {"ms", "9"}),
     kv_line = logger:format_kv(logger:level_warning(), "cfg", "reload", kvs),
-    str:eq(line, "[INFO] [item_srv] loaded")
-        andalso str:eq(kv_line, "[WARN] [cfg] reload count=100000 ms=9")
+    string:eq(line, "[INFO] [item_srv] loaded")
+        andalso string:eq(kv_line, "[WARN] [cfg] reload count=100000 ms=9")
         andalso logger:should_log(logger:level_info(), logger:level_error())
         andalso (not logger:should_log(logger:level_warning(), logger:level_debug())).
 

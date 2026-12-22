@@ -107,7 +107,7 @@ fn ownership_rejects_double_move_and_use_after_move() {
            fn main() { value: String = "v"; consume(value); print(value); }"#,
         r#"fn main() { value: String = "v"; first = value; second = value; }"#,
         r#"fn main() { values: Vec<i64> = vec_from([1, 2]); first = values; second = values; }"#,
-        r#"fn main() { m: Map<String, i64> = map:new(); first = m; second = m; }"#,
+        r#"fn main() { m: Map<String, i64> = maps:new(); first = m; second = m; }"#,
         r#"fn main() -> Result<u64, String> {
              h: Owned<Vec<u64>> = own_new(vec_new())?;
              a = own_unbox(h)?;
@@ -115,7 +115,7 @@ fn ownership_rejects_double_move_and_use_after_move() {
              return Ok(len(a) + len(b));
            }"#,
         r#"fn main() -> Result<u64, String> {
-             h: Owned<Map<String, i64>> = own_new(map:new())?;
+             h: Owned<Map<String, i64>> = own_new(maps:new())?;
              a = own_unbox(h)?;
              b = own_unbox(h)?;
              return Ok(0);
@@ -346,16 +346,19 @@ fn runtime_clone_of_vec_and_map_is_independent_under_mutation() {
             assert(original[0] == 1 andalso original[2] == 4);
             assert(copy[0] == 1 andalso copy[2] == 3);
 
-            m0: Map<String, i64> = map:new();
-            m1 = maps:put("a", 1, m0);
-            m2 = maps:put("b", 2, clone(m1));
-            m3 = maps:remove("a", clone(m2));
-            m4 = maps:put("b", 200, clone(m2));
+            m1: Map<String, i64> = maps:new();
+            maps:put(m1, "a", 1);
+            m2 = clone(m1);
+            maps:put(m2, "b", 2);
+            m3 = clone(m2);
+            _ = maps:remove(m3, "a");
+            m4 = clone(m2);
+            maps:put(m4, "b", 200);
             assert(maps:size(clone(m1)) == 1);
-            assert(maps:get("b", clone(m2), 0) == 2);
-            assert(maps:get("a", clone(m3), 99) == 99);
-            assert(maps:get("b", clone(m4), 0) == 200);
-            assert(maps:get("b", clone(m2), 0) == 2);
+            assert(maps:get_or(clone(m2), "b", 0) == 2);
+            assert(maps:get_or(clone(m3), "a", 99) == 99);
+            assert(maps:get_or(clone(m4), "b", 0) == 200);
+            assert(maps:get_or(clone(m2), "b", 0) == 2);
             return Ok(1);
         }
         "#,
@@ -371,15 +374,16 @@ fn runtime_clone_of_nested_struct_and_map_detaches_all_fields() {
         fn main() -> Result<u64, String> {
             items: Vec<u64> = vec_new();
             vec_push(items, 7);
-            meta: Map<String, i64> = maps:put("v", 1, map:new());
+            meta: Map<String, i64> = maps:new();
+            maps:put(meta, "v", 1);
             original = Packet { label: "first", items: items, meta: meta };
             copy = clone(original);
             vec_push(copy.items, 8);
-            copy.meta = maps:put("v", 99, copy.meta);
+            maps:put(copy.meta, "v", 99);
             assert(len(original.items) == 1);
             assert(len(copy.items) == 2);
-            assert(maps:get("v", clone(original.meta), 0) == 1);
-            assert(maps:get("v", clone(copy.meta), 0) == 99);
+            assert(maps:get_or(clone(original.meta), "v", 0) == 1);
+            assert(maps:get_or(clone(copy.meta), "v", 0) == 99);
             assert(str_eq(original.label, "first"));
             assert(str_eq(copy.label, "first"));
             return Ok(1);
@@ -532,14 +536,15 @@ fn owned_snapshot_of_vec_and_map_remains_readable_after_original_unbox() {
             assert(len(first) == 2 andalso len(second) == 1);
             assert(second[0] == 7);
 
-            m: Map<String, i64> = maps:put("k", 42, map:new());
+            m: Map<String, i64> = maps:new();
+            maps:put(m, "k", 42);
             mh: Owned<Map<String, i64>> = own_new(m)?;
             mc: Owned<Map<String, i64>> = clone(mh);
             m1: Map<String, i64> = own_unbox(mh)?;
-            m1 = maps:put("k", 99, m1);
+            maps:put(m1, "k", 99);
             m2: Map<String, i64> = own_unbox(mc)?;
-            assert(maps:get("k", clone(m1), 0) == 99);
-            assert(maps:get("k", clone(m2), 0) == 42);
+            assert(maps:get_or(clone(m1), "k", 0) == 99);
+            assert(maps:get_or(clone(m2), "k", 0) == 42);
             return Ok(1);
         }
         "#,
@@ -1292,8 +1297,8 @@ fn ownership_for_loop_move_and_borrow_on_map() {
     assert_ownership_error(
         r#"
         fn main() -> u64 {
-            m: Map<String, i64> = map:new();
-            map:put(m, "a", 1);
+            m: Map<String, i64> = maps:new();
+            maps:put(m, "a", 1);
             total: u64 = 0;
             for entry in move m {
                 total += 1;
@@ -1308,8 +1313,8 @@ fn ownership_for_loop_move_and_borrow_on_map() {
         r#"
         fn consume(x: Map<String, i64>) -> u64 { return len(x); }
         fn main() -> u64 {
-            m: Map<String, i64> = map:new();
-            map:put(m, "a", 1);
+            m: Map<String, i64> = maps:new();
+            maps:put(m, "a", 1);
             total: u64 = 0;
             for entry in &m {
                 total += 1;
@@ -1547,9 +1552,9 @@ fn cross_actor_owned_vec_and_map_transfer_and_wire_rejects_corrupt_bytes() {
                 vec_push(v, 10);
                 vec_push(v, 20);
                 vec_push(v, 30);
-                m: Map<String, i64> = map:new();
-                map:put(m, "k1", 1);
-                map:put(m, "k2", 2);
+                m: Map<String, i64> = maps:new();
+                maps:put(m, "k1", 1);
+                maps:put(m, "k2", 2);
                 ov: Owned<Vec<u64>> = own_new(v)?;
                 om: Owned<Map<String, i64>> = own_new(m)?;
                 res: u64 = call(r, Receiver::Process(ov, om))?;
@@ -1601,9 +1606,9 @@ fn cross_actor_owned_vec_and_map_transfer_and_wire_rejects_corrupt_bytes() {
 
     let om_val = run(r#"
         fn main() -> Result<Owned<Map<String, i64>>, String> {
-            m: Map<String, i64> = map:new();
-            map:put(m, "k1", 1);
-            map:put(m, "k2", 2);
+            m: Map<String, i64> = maps:new();
+            maps:put(m, "k1", 1);
+            maps:put(m, "k2", 2);
             return own_new(m);
         }
     "#).reply.unwrap();

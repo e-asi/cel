@@ -6,7 +6,7 @@ export [main/0, chain_hash/2, verify_chain/3].
 
 /// 计算单条审计事件的链式哈希：`SHA256(prev_hash + "|" + event)`。
 chain_hash(prev_hash: String, event: String): Result<String, String> ->
-    joined = str:concat(str:concat(prev_hash, "|"), event),
+    joined = string:concat(string:concat(prev_hash, "|"), event),
     digest = crypto:sha256(binary:from_utf8(joined))?,
     Ok(binary:to_hex(digest)).
 

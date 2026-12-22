@@ -7,23 +7,29 @@ test_vec_builtins_and_capacity(): bool ->
     vec:push(nums, 40),
     popped = vec:pop(nums),
     strs = vec:from(["alpha", "beta"]),
-    cleared = vec:clear(clone(nums)),
+    cleared = clone(nums),
+    vec:clear(cleared),
     vec:is_empty(empty)
         andalso vec:is_empty(clone(cap_v))
         andalso vec:capacity(cap_v) >= 8
         andalso vec:len(clone(nums)) == 3
         andalso (popped ?? -1) == 40
         andalso vec:len(clone(strs)) == 2
-        andalso str:eq(clone(strs[0]), "alpha")
-        andalso str:eq(clone(strs[1]), "beta")
+        andalso string:eq(clone(strs[0]), "alpha")
+        andalso string:eq(clone(strs[1]), "beta")
         andalso vec:is_empty(cleared).
 
 test_vec_mutators(): bool ->
-    rev = vec:reverse(vec:from([1, 2, 3])),
-    ext = vec:extend(vec:from([1, 2]), vec:from([3, 4])),
-    trunc = vec:truncate(vec:from([1, 2, 3, 4]), 2),
-    swapped = vec:swap(vec:from([10, 20, 30]), 0, 2),
-    inserted = vec:insert(vec:from([10, 30]), 1, 20),
+    rev = vec:from([1, 2, 3]),
+    vec:reverse(rev),
+    ext = vec:from([1, 2]),
+    vec:extend(ext, vec:from([3, 4])),
+    trunc = vec:from([1, 2, 3, 4]),
+    vec:truncate(trunc, 2),
+    swapped = vec:from([10, 20, 30]),
+    vec:swap(swapped, 0, 2),
+    inserted = vec:from([10, 30]),
+    vec:insert(inserted, 1, 20),
     rev[0] == 3 andalso rev[2] == 1
         andalso vec:len(clone(ext)) == 4 andalso ext[3] == 4
         andalso vec:len(clone(trunc)) == 2 andalso trunc[1] == 2
@@ -67,13 +73,13 @@ test_vec_builders_and_combinators(): bool ->
     {z1_k, z1_v} = clone(zipped[1]),
     en = vec:enumerate(vec:from(["x", "y"])),
     {e1_i, e1_v} = clone(en[1]),
-    vec:len(clone(rep)) == 3 andalso str:eq(clone(rep[2]), "ok")
+    vec:len(clone(rep)) == 3 andalso string:eq(clone(rep[2]), "ok")
         andalso vec:len(clone(joined)) == 4 andalso joined[2] == 3
         andalso vec:len(clone(flat)) == 3 andalso flat[2] == 3
         andalso vec:len(clone(uniq)) == 3 andalso uniq[0] == 3 andalso uniq[1] == 1 andalso uniq[2] == 2
-        andalso vec:len(zipped) == 2 andalso z0_k == 1 andalso str:eq(z0_v, "a")
-        andalso z1_k == 2 andalso str:eq(z1_v, "b")
-        andalso vec:len(en) == 2 andalso e1_i == 1 andalso str:eq(e1_v, "y").
+        andalso vec:len(zipped) == 2 andalso z0_k == 1 andalso string:eq(z0_v, "a")
+        andalso z1_k == 2 andalso string:eq(z1_v, "b")
+        andalso vec:len(en) == 2 andalso e1_i == 1 andalso string:eq(e1_v, "y").
 
 test_vec_higher_order(): bool ->
     xs = vec:from([1, 2, 3, 4, 5]),
@@ -131,11 +137,11 @@ test_vec_pattern_matching_owned(): bool ->
     matched = case clone(words) of
         [] -> "empty";
         [only] -> only;
-        [h | t] -> str:concat(h, str:concat(":", clone(t[0])))
+        [h | t] -> string:concat(h, string:concat(":", clone(t[0])))
     end,
     [first, second | rest] = words,
-    str:eq(matched, "alpha:beta")
-        andalso str:eq(first, "alpha")
-        andalso str:eq(second, "beta")
+    string:eq(matched, "alpha:beta")
+        andalso string:eq(first, "alpha")
+        andalso string:eq(second, "beta")
         andalso len(clone(rest)) == 1
-        andalso str:eq(clone(rest[0]), "gamma").
+        andalso string:eq(clone(rest[0]), "gamma").

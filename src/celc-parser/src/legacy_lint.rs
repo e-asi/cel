@@ -29,19 +29,17 @@ pub fn safe_alias_call_replacement(module: &str, member: &str) -> Option<(&'stat
         ("set", "new") => Some(("sets", "new")),
         ("set", "size") => Some(("sets", "size")),
         ("set", "Set") => Some(("sets", "Set")),
+        ("set", "contains") => Some(("sets", "is_element")),
+        ("set", "insert") => Some(("sets", "add_element")),
+        ("set", "remove") => Some(("sets", "del_element")),
         _ => None,
     }
 }
 
 /// Returns a 2-argument swapped-order `(canonical_module, canonical_member)` replacement
 /// where `alias:f(a, b)` maps safely to `canonical:g(b, a)`.
-pub fn swapped_alias_call_replacement(module: &str, member: &str) -> Option<(&'static str, &'static str)> {
-    match (module, member) {
-        ("set", "contains") => Some(("sets", "is_element")),
-        ("set", "insert") => Some(("sets", "add_element")),
-        ("set", "remove") => Some(("sets", "del_element")),
-        _ => None,
-    }
+pub fn swapped_alias_call_replacement(_module: &str, _member: &str) -> Option<(&'static str, &'static str)> {
+    None
 }
 
 /// Scan `source` for deprecated / legacy syntax patterns and return structured warnings.

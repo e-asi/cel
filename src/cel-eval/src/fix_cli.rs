@@ -126,10 +126,9 @@ pub(crate) fn fix_source(source: &str, style: Style) -> Result<(String, usize), 
             continue;
         }
         // Safe deprecated stdlib module alias migration:
-        // 1-to-1: `set:new` -> `sets:new`, `set:size` -> `sets:size`, `set::Set` -> `sets::Set`
-        // 2-arg swapped: `set:contains(s, v)` -> `sets:is_element(v, s)`,
-        //                `set:insert(s, v)` -> `sets:add_element(v, s)`,
-        //                `set:remove(s, v)` -> `sets:del_element(v, s)`
+        // 1-to-1: `set:new` -> `sets:new`, `set:size` -> `sets:size`, `set::Set` -> `sets::Set`,
+        //         `set:contains` -> `sets:is_element`, `set:insert` -> `sets:add_element`,
+        //         `set:remove` -> `sets:del_element` (all collection-first).
         if matches!(tok.kind, Kind::Ident(_)) {
             if let Some(sep_tok) = tokens
                 .get(idx + 1)
@@ -435,10 +434,10 @@ mod tests {
         assert!(edits >= 6);
         assert!(fixed.contains("import sets."));
         assert!(fixed.contains("sets::Set<i64>"));
-        assert!(fixed.contains("sets:add_element(k, sets:new())"));
-        assert!(fixed.contains("sets:del_element(1, s)"));
+        assert!(fixed.contains("sets:add_element(sets:new(), k)"));
+        assert!(fixed.contains("sets:del_element(s, 1)"));
         assert!(fixed.contains("sets:size(s2)"));
-        assert!(fixed.contains("sets:is_element(k, s2)"));
+        assert!(fixed.contains("sets:is_element(s2, k)"));
         assert!(!fixed.contains("set:"));
     }
 }

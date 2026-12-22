@@ -100,7 +100,7 @@ remove_dir_all(path: String): Result<bool, String> ->
         n = len(entries),
         i: u64 = 0,
         while i < n {
-            child = str:concat(str:concat(clone(path), "/"), clone(entries[i]));
+            child = string:concat(string:concat(clone(path), "/"), clone(entries[i]));
             _ = remove_dir_all(child)?;
             i += 1;
         },

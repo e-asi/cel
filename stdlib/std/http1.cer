@@ -78,7 +78,7 @@ body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: 
     case http:header(clone(head), "transfer-encoding") of
         Some(te) -> {
             te_low = string:lowercase(te);
-            if str:contains(clone(te_low), "chunked") ->
+            if string:contains(clone(te_low), "chunked") ->
                 return chunks(socket, limit, start, timeout);
             end;
             if string:trim(te_low) != "identity" ->

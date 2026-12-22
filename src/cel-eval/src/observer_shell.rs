@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(submit(&mut shell, "double(f(20))."), "42");
         assert_eq!(submit(&mut shell, "(fn (n: i64): i64 -> n * 2 end)(21)."), "42");
         assert_eq!(WebShell::default().submit("double(f(20)).")["ok"], false);
-        assert_eq!(submit(&mut shell, "lists:map(f, lists:seq(1, 3))."), "[2, 3, 4]");
+        assert_eq!(submit(&mut shell, "lists:map(lists:seq(1, 3), f)."), "[2, 3, 4]");
         assert_eq!(submit(&mut shell, "string:trim(\" words \")."), "\"words\"");
     }
 

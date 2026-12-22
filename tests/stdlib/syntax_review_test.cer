@@ -16,7 +16,7 @@ review_echo(value: String): String -> value.
 
 test_interpolation_lexical_regions(): bool ->
     text = "prefix ${review_echo(/* } */ "ok")} suffix",
-    str:eq(text, "prefix ok suffix").
+    string:eq(text, "prefix ok suffix").
 
 review_choose<T>(true: bool, value: T): T where T: Integer -> value;
 review_choose(false: bool, value: T): T -> value.
@@ -117,4 +117,4 @@ test_comprehension_length_fast_path(): bool ->
 test_interpolation_single_string(): bool ->
     value = "hello",
     text = "${value}",
-    str:eq(text, value).
+    string:eq(text, value).

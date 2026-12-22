@@ -74,7 +74,7 @@ standard_modules! {
     "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
     "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process_dict",
-    "proplists", "queue", "rand", "re", "result", "set", "sets", "stack", "string", "supervisor", "sys",
+    "proplists", "queue", "rand", "re", "result", "sets", "stack", "string", "supervisor", "sys",
     "table", "tcp", "template", "term", "test", "time", "timer", "tls", "toml", "tree", "uri_string",
     "udp", "unicode", "utTc" => "std_ut_tc", "vec", "ws", "xml", "yaml", "zip", "zlib", "zset_table",
 }

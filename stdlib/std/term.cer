@@ -64,7 +64,7 @@ empty_tuple(): Term ->
 
 /// 构造空的动态键值表 `Term::Map`。
 empty_map(): Term ->
-    entries: Map<atom, Heap<Term>> = map:new(),
+    entries: Map<atom, Heap<Term>> = maps:new(),
     Term::Map(entries).
 
 /// 将 `Term` 装箱为托管堆句柄 `Heap<Term>`。
@@ -118,7 +118,7 @@ put(term: Term, key: atom, value: Term): Result<Term, String> ->
     case term of
         Term::Map(entries) ->
             boxed: Heap<Term> = heap_new(value)?,
-            map:put(entries, key, boxed),
+            maps:put(entries, key, boxed),
             Ok(Term::Map(entries));
         _ -> Err("expected Term::Map")
     end.
@@ -127,7 +127,7 @@ put(term: Term, key: atom, value: Term): Result<Term, String> ->
 get(term: Term, key: atom): Result<Option<Term>, String> ->
     case term of
         Term::Map(entries) ->
-            case map:get(entries, key) of
+            case maps:get(entries, key) of
                 Some(boxed) ->
                     decoded: Term = heap_unbox(clone(boxed))?,
                     Ok(Some(decoded));
@@ -439,7 +439,7 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
                        end
                    end;
                    _ -> begin
-                       entries: Map<atom, Heap<Term>> = map:new();
+                       entries: Map<atom, Heap<Term>> = maps:new();
                        cursor = len(stack);
                        if n > cursor / 2 -> return Err("missing Term Map value"); end;
                        left = n;
@@ -449,7 +449,7 @@ binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, Strin
                            case clone(stack[cursor + 1]) of
                                Term::Atom(key) -> {
                                    child: Heap<Term> = heap_new(clone(stack[cursor]))?;
-                                   map:put(entries, key, child);
+                                   maps:put(entries, key, child);
                                };
                                _ -> return Err("missing Term Map key");
                            end

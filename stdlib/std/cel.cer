@@ -77,4 +77,4 @@ reverse<T>(xs: Vec<T>): Vec<T> -> lists:reverse(xs).
 append<T>(a: Vec<T>, b: Vec<T>): Vec<T> -> lists:append(a, b).
 
 /// 判断元素是否存在于序列 `Vec<T>` 中。
-member<T>(item: T, xs: Vec<T>): bool -> lists:member(item, xs).
+member<T>(xs: Vec<T>, item: T): bool -> lists:member(xs, item).

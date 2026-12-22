@@ -4,7 +4,7 @@ import http1;
 export [request/1, request/4].
 
 /// 用 GET 获取完整响应，默认正文上限 512 KiB、端到端超时 5000 毫秒。
-request(url: String): Result<http1::Message, String> -> perform("GET", url, json:object(map:new()), <<>>).
+request(url: String): Result<http1::Message, String> -> perform("GET", url, json:object(maps:new()), <<>>).
 
 /// 发送一个请求，返回最终响应头和原始正文。保留 3xx 状态供调用方决定是否跳转。
 request(method: String, url: String, headers: Json, data: Binary): Result<http1::Message, String> -> perform(method, url, headers, data).
@@ -12,24 +12,24 @@ request(method: String, url: String, headers: Json, data: Binary): Result<http1:
 perform(method: String, url: String, headers: Json, data: Binary): Result<http1::Message, String> ->
     start = time:monotonic_ms(),
     parts = uri_string:parse(uri_string:normalize(url)?),
-    scheme = map:get(parts, "scheme") ?? "",
+    scheme = maps:get(parts, "scheme") ?? "",
     if scheme != "http" andalso scheme != "https" -> return Err("expected http or https"); end,
-    if map:has(parts, "userinfo") -> return Err("URL userinfo is unsupported"); end,
-    host = map:get(parts, "host") ?? "",
-    if str:is_empty(clone(host)) -> return Err("URL needs a host"); end,
+    if maps:has(parts, "userinfo") -> return Err("URL userinfo is unsupported"); end,
+    host = maps:get(parts, "host") ?? "",
+    if string:is_empty(clone(host)) -> return Err("URL needs a host"); end,
     default_port: u64 = if scheme == "https" -> 443; _ -> 80 end,
-    port = case map:get(parts, "port") of
+    port = case maps:get(parts, "port") of
         None -> default_port;
         Some(raw) -> parse_port(raw)?
     end,
     host_header = if port == default_port -> clone(host); _ -> io_lib:format("~s:~B",[clone(host),port]) end,
-    dns_name = if str:starts_with(clone(host), "[") -> str:slice(clone(host), 1, str:len(clone(host))-1); _ -> clone(host) end,
+    dns_name = if string:starts_with(clone(host), "[") -> string:slice(clone(host), 1, string:len(clone(host))-1); _ -> clone(host) end,
     addresses = dns:resolve_timeout(clone(dns_name), port, left(start)?)?,
     socket = connect(addresses, dns_name, scheme == "https", start)?,
     defer { _ = tcp:close(socket); },
-    raw_path = map:get(parts, "path") ?? "/",
+    raw_path = maps:get(parts, "path") ?? "/",
     path = if raw_path == "" -> "/"; _ -> raw_path end,
-    target = case map:get(parts, "query") of Some(query) -> str:concat(path, str:concat("?", query)); None -> path end,
+    target = case maps:get(parts, "query") of Some(query) -> string:concat(path, string:concat("?", query)); None -> path end,
     _ = http1:send_request(socket, clone(method), target, host_header, headers, data, left(start)?)?,
     while true {
         packet = http1:recv_response(socket, clone(method), 524288, left(start)?)?;

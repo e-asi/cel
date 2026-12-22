@@ -2,11 +2,11 @@
 
 test_filename(): bool ->
     joined = filename:join("/usr/local", "bin/cel.cer"),
-    str:eq(filename:basename(clone(joined)), "cel.cer")
-        andalso str:eq(filename:dirname(clone(joined)), "/usr/local/bin")
-        andalso str:eq(filename:extension(clone(joined)), ".cer")
-        andalso str:eq(filename:rootname(clone(joined)), "/usr/local/bin/cel")
-        andalso str:eq(filename:pathtype(joined), "absolute").
+    string:eq(filename:basename(clone(joined)), "cel.cer")
+        andalso string:eq(filename:dirname(clone(joined)), "/usr/local/bin")
+        andalso string:eq(filename:extension(clone(joined)), ".cer")
+        andalso string:eq(filename:rootname(clone(joined)), "/usr/local/bin/cel")
+        andalso string:eq(filename:pathtype(joined), "absolute").
 
 test_calendar_and_rfc3339(): bool ->
     calendar:is_leap_year(2024)
@@ -14,7 +14,7 @@ test_calendar_and_rfc3339(): bool ->
         andalso calendar:date_to_gregorian_days(1970, 1, 1) == 719528
         andalso calendar:day_of_the_week(1970, 1, 1) == 4
         andalso calendar:datetime_to_unix_seconds(1970, 1, 1, 0, 0, 0) == 0
-        andalso str:eq(calendar:unix_seconds_to_rfc3339(0), "1970-01-01T00:00:00Z").
+        andalso string:eq(calendar:unix_seconds_to_rfc3339(0), "1970-01-01T00:00:00Z").
 
 test_uri_string(): Result<bool, String> ->
     parsed = uri_string:parse("https://user@example.com:8443/a/b?x=1#top"),
@@ -26,15 +26,15 @@ test_uri_string(): Result<bool, String> ->
     vec:push(qp, {"n", "1"}),
     qs = uri_string:compose_query(qp),
     qback = uri_string:dissect_query(qs)?,
-    Ok(str:eq(rebuilt, "https://user@example.com:8443/a/b?x=1#top")
-        andalso str:eq(dec, "hello world/中文")
+    Ok(string:eq(rebuilt, "https://user@example.com:8443/a/b?x=1#top")
+        andalso string:eq(dec, "hello world/中文")
         andalso len(qback) == 2).
 
 test_re_matching_and_replace(): Result<bool, String> ->
     matched = re:is_match("order-2026-ok", "^order-[0-9]+-[a-z]+$")?,
     replaced = re:replace_all("a1b22c333", "[0-9]+", "#")?,
     parts = re:split("one,two,three", ",")?,
-    Ok(matched andalso str:eq(replaced, "a#b#c#") andalso len(parts) == 3).
+    Ok(matched andalso string:eq(replaced, "a#b#c#") andalso len(parts) == 3).
 
 test_json_alias(): Result<bool, String> ->
     j = json:parse("{\"k\":7,\"ok\":true}")?,
@@ -45,5 +45,5 @@ test_json_alias(): Result<bool, String> ->
 test_ipv6_authority(): bool ->
     a = uri_string:parse("http://user@[::1]:8080/p"),
     b = uri_string:parse("http://[::1]/"),
-    (map:get(a, "host") ?? "") == "[::1]" andalso (map:get(a, "port") ?? "") == "8080"
-        andalso (map:get(b, "host") ?? "") == "[::1]" andalso not map:has(b, "port").
+    (maps:get(a, "host") ?? "") == "[::1]" andalso (maps:get(a, "port") ?? "") == "8080"
+        andalso (maps:get(b, "host") ?? "") == "[::1]" andalso not maps:has(b, "port").

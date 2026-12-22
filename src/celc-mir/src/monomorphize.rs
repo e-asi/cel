@@ -1207,7 +1207,7 @@ impl State{
        while let Expr::Group(inner) = e { e = inner; }
        e
       }
-      let target_suffix = match strip_group(&arguments[0]) {
+      let target_suffix = match strip_group(&arguments[1]) {
        Expr::Integer(1) | Expr::UnsignedInteger(1) => Some("keysort_first_result"),
        Expr::Integer(2) | Expr::UnsignedInteger(2) => Some("keysort_second_result"),
        Expr::Integer(_) | Expr::UnsignedInteger(_) => Some("keysort_invalid_pos"),
@@ -1227,7 +1227,7 @@ impl State{
         };
         let inner_call = Expr::Call {
          callee: Box::new(inner_callee),
-         arguments: vec![arguments[1].clone()],
+         arguments: vec![arguments[0].clone()],
         };
         return self.expr(&inner_call, locals, expected);
        }

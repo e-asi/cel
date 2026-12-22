@@ -13,15 +13,15 @@ test_format_nested(): Result<bool, String> ->
     Ok(shown == "[7, 9] #{'id' => 42} Node({value = \"v\", left = Empty, right = Empty})").
 
 test_fold_order(): bool ->
-    combine = fn (v: i64, acc: i64): i64 -> 10 * acc + v end,
+    combine = fn (acc: i64, v: i64): i64 -> 10 * acc + v end,
     xs = lists:seq(1, 3),
-    lists:foldl(clone(combine), 0, clone(xs)) == 123 andalso lists:foldr(combine, 0, xs) == 321.
+    lists:foldl(clone(xs), 0, clone(combine)) == 123 andalso lists:foldr(xs, 0, combine) == 321.
 
 test_update_missing(): bool ->
     inc = fn (v: i64): i64 -> v + 1 end,
-    m: Map<i64, i64> = map:new(),
-    m2 = maps:update_with(7, clone(inc), 40, m),
-    maps:get(7, m2, -1) == 40.
+    m: Map<i64, i64> = maps:new(),
+    m2 = maps:update_with(m, 7, clone(inc), 40),
+    maps:get_or(m2, 7, -1) == 40.
 
 test_unicode(): bool ->
     input = "e\u{301}",
@@ -34,15 +34,15 @@ test_number_suffix(): bool ->
 
 test_map_snapshot_and_tree(): Result<bool, String> ->
     tree: gb_trees::Tree<i64, String> = gb_trees:empty(),
-    first = gb_trees:enter(5, "b", tree),
-    second = gb_trees:enter(3, "a", first),
-    third = gb_trees:enter(5, "c", second),
-    smaller = gb_trees:delete(3, clone(third))?,
+    first = gb_trees:enter(tree, 5, "b"),
+    second = gb_trees:enter(first, 3, "a"),
+    third = gb_trees:enter(second, 5, "c"),
+    smaller = gb_trees:delete(clone(third), 3)?,
     first_key = case gb_trees:next(gb_trees:iterator(third)) of Some({k, _, _}) -> k; None -> -1 end,
-    m: Map<i64, String> = map:new(),
-    map:put(m, 2, "two"),
+    m: Map<i64, String> = maps:new(),
+    maps:put(m, 2, "two"),
     hit = case maps:next(maps:iterator(m)) of Some({_, v, _}) -> v; None -> "" end,
-    Ok(first_key == 3 andalso hit == "two" andalso (gb_trees:lookup(5, smaller) ?? "") == "c").
+    Ok(first_key == 3 andalso hit == "two" andalso (gb_trees:lookup(smaller, 5) ?? "") == "c").
 
 test_iodata(): Result<bool, String> ->
     inner = term:push(term:empty_list(), term:int(255))?,
@@ -78,12 +78,12 @@ test_time_and_binary(): Result<bool, String> ->
 
 test_linked_callbacks(): Result<bool, String> ->
     linked = list:from_vec(lists:seq(1,3))?,
-    increased = list:map(fn (x:i64): i64 -> x+1 end, linked)?,
-    total = list:foldl(fn (x:i64, acc:i64): i64 -> acc+x end, 0, increased)?,
+    increased = list:map(linked, fn (x:i64): i64 -> x+1 end)?,
+    total = list:foldl(increased, 0, fn (acc:i64, x:i64): i64 -> acc+x end)?,
     Ok(total == 9).
 
 test_void_callback(): bool ->
-    lists:foreach(fn (n:i64): void -> print_i64(n) end, lists:seq(1,2)),
+    lists:foreach(lists:seq(1,2), fn (n:i64): void -> print_i64(n) end),
     true.
 
 actor ApiProbe {

@@ -20,7 +20,7 @@ fn map_cycle(size: u64) -> Result<u64, String> {
     i = 0;
     total: u64 = 0;
     while i < size {
-        total += std_maps:get(i, clone(items), 0);
+        total += std_maps:get_or(clone(items), i, 0);
         map_put(items, i, i + 1);
         map_remove(items, i);
         i += 1;

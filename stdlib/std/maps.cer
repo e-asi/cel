@@ -1,165 +1,140 @@
-//! 仿 Erlang `maps` 的纯 `.cer` 映射操作模块（100% 走 Cranelift JIT）。
+//! 持久化有序映射 `Map<K, V>` 标准库模块（纯 `.cer`，100% 走 Cranelift JIT）。
+//!
+//! 基础原语 `maps:new()`、`maps:put(m, k, v)`、`maps:get(m, k)`、`maps:has(m, k)`、
+//! `maps:remove(m, k)`、`maps:len(m)` 由编译器直接内建支持，采用原地零拷贝语义（与 `vec:` 一致）；
+//! 本模块补齐高频查询、批量合并、原地更新与高阶变换接口，所有函数统一以 `m: Map<K, V>` 为第一参数。
+//! 需要保留旧版本快照时，由调用方显式传入 `clone(m)`。
 module maps.
 export_all.
 
-/// 创建空 Map，对应 Erlang `maps:new/0`。
-new<K, V>(): Map<K, V> -> map:new().
-
-/// 返回 Map 键数量，对应 Erlang `maps:size/1`。
+/// 返回 Map 键数量（等价于 `maps:len(m)` / `len(m)`）。
 size<K, V>(m: Map<K, V>): u64 -> len(m).
 
-/// 判断键是否存在，对应 Erlang `maps:is_key/2`。
-is_key<K, V>(key: K, m: Map<K, V>): bool -> map:has(m, key).
-
-/// 查找键值，不存在返回 `None`，对应 Erlang `maps:find/2`。
-find<K, V>(key: K, m: Map<K, V>): Option<V> -> map:get(m, key).
-
-/// 查找键值，不存在返回 `default_val`，对应 Erlang `maps:get/3`。
-get<K, V>(key: K, m: Map<K, V>, default_val: V): V ->
-    case map:get(m, key) of
+/// 查找键值，不存在时返回 `default_val`。
+get_or<K, V>(m: Map<K, V>, key: K, default_val: V): V ->
+    case maps:get(m, key) of
         Some(v) -> v;
         None -> default_val
     end.
 
-/// 写入或更新键值并返回新 Map，对应 Erlang `maps:put/3`。
-put<K, V>(key: K, value: V, m: Map<K, V>): Map<K, V> ->
-    out = clone(m),
-    map:put(out, key, value),
-    out.
-
-/// 删除键并返回新 Map，对应 Erlang `maps:remove/2`。
-remove<K, V>(key: K, m: Map<K, V>): Map<K, V> ->
-    out = clone(m),
-    map:remove(out, key),
-    out.
-
-/// 取出并删除指定键，对应 Erlang `maps:take/2`。
-take<K, V>(key: K, m: Map<K, V>): Option<{V, Map<K, V>}> ->
-    case map:get(m, clone(key)) of
-        Some(v) ->
-            out = clone(m),
-            map:remove(out, key),
-            Some({v, out});
-        None -> None
+/// 查找必需键，缺键时返回 `Err`。可选读取请直接使用 `maps:get(m, key)`。
+fetch<K, V>(m: Map<K, V>, key: K): Result<V, String> ->
+    case maps:get(m, key) of
+        Some(v) -> Ok(v);
+        None -> Err("missing map key")
     end.
 
-/// 返回所有键列表，对应 Erlang `maps:keys/1`。
+/// 返回所有键列表（按插入顺序）。
 keys<K, V>(m: Map<K, V>): Vec<K> ->
     [k || k := _ <- m].
 
-/// 返回所有值列表，对应 Erlang `maps:values/1`。
+/// 返回所有值列表（按插入顺序）。
 values<K, V>(m: Map<K, V>): Vec<V> ->
     [v || _ := v <- m].
 
-/// 转换为 `{K, V}` 列表，对应 Erlang `maps:to_list/1`。
+/// 转换为 `{K, V}` 列表（按插入顺序）。
 to_list<K, V>(m: Map<K, V>): Vec<{K, V}> ->
     [{k, v} || k := v <- m].
 
-/// 从 `{K, V}` 列表构造 Map，对应 Erlang `maps:from_list/1`。
+/// 从 `{K, V}` 列表构造 Map。
 from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V> ->
-    out: Map<K, V> = map:new(),
+    out: Map<K, V> = maps:new(),
     n = len(pairs),
     i: u64 = 0,
     while i < n {
         {k, v} = clone(pairs[i]);
-        map:put(out, k, v);
+        maps:put(out, k, v);
         i += 1;
     },
     out.
 
-/// 合并两个 Map（`b` 覆盖 `a` 的同名键），对应 Erlang `maps:merge/2`。
-merge<K, V>(a: Map<K, V>, b: Map<K, V>): Map<K, V> ->
-    out = clone(a),
-    entries = [{k, v} || k := v <- b],
+/// 将 `other` 原地合并进 `m`（同名键由 `other` 覆盖）并返回 `m`。
+merge<K, V>(m: Map<K, V>, other: Map<K, V>): Map<K, V> ->
+    entries = [{k, v} || k := v <- other],
     n = len(entries),
     i: u64 = 0,
     while i < n {
         {k, v} = clone(entries[i]);
-        map:put(out, k, v);
+        maps:put(m, k, v);
         i += 1;
     },
-    out.
+    m.
 
-/// 仅保留 `ks` 中出现的键，对应 Erlang `maps:with/2`。
-with<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V> ->
-    out: Map<K, V> = map:new(),
+/// 构造仅保留 `ks` 中出现键的新 Map。
+with<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
+    out: Map<K, V> = maps:new(),
     n = len(ks),
     i: u64 = 0,
     while i < n {
         k = clone(ks[i]);
-        case map:get(m, clone(k)) of
-            Some(v) -> map:put(out, k, v);
+        case maps:get(m, clone(k)) of
+            Some(v) -> maps:put(out, k, v);
             None -> {}
         end
         i += 1;
     },
     out.
 
-/// 排除 `ks` 中出现的键，对应 Erlang `maps:without/2`。
-without<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V> ->
-    out = clone(m),
+/// 从 `m` 中原地排除 `ks` 中出现的键并返回 `m`。
+without<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        map:remove(out, clone(ks[i]));
+        _ = maps:remove(m, clone(ks[i]));
         i += 1;
     },
-    out.
+    m.
 
-/// 查找必需键，缺键返回 Err。可选读取使用 find/2。
-get<K, V>(key: K, m: Map<K, V>): Result<V, String> ->
-    case map:get(m, key) of Some(v) -> Ok(v); None -> Err("missing map key") end.
-
-/// 只更新已有键，缺键时返回 Err。
-update<K, V>(key: K, value: V, m: Map<K, V>): Result<Map<K, V>, String> ->
-    if not map:has(m, clone(key)) -> return Err("missing map key"); end,
-    map:put(m, key, value),
+/// 只更新已有键，缺键时返回 `Err`。
+update<K, V>(m: Map<K, V>, key: K, value: V): Result<Map<K, V>, String> ->
+    if not maps:has(m, clone(key)) -> return Err("missing map key"); end,
+    maps:put(m, key, value),
     Ok(m).
 
-/// 对已有值应用回调，缺键时返回 Err。
-update_with<K, V>(key: K, f: Fn<V, V>, m: Map<K, V>): Result<Map<K, V>, String> ->
-    case map:get(m, clone(key)) of
+/// 对已有值原地应用回调，缺键时返回 `Err`。
+update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String> ->
+    case maps:get(m, clone(key)) of
         Some(old) -> {
-            map:put(m, key, f(old));
+            maps:put(m, key, f(old));
             Ok(m)
         };
         None -> Err("missing map key")
     end.
 
-/// 缺键时直接插入 initial，只有命中时调用 f。
-update_with<K, V>(key: K, f: Fn<V, V>, initial: V, m: Map<K, V>): Map<K, V> ->
-    v = case map:get(m, clone(key)) of Some(old) -> f(old); None -> initial end,
-    map:put(m, key, v),
+/// 缺键时直接插入 `initial`，命中时调用 `f(old)` 原地更新并返回 `m`。
+update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>, initial: V): Map<K, V> ->
+    v = case maps:get(m, clone(key)) of Some(old) -> f(old); None -> initial end,
+    maps:put(m, key, v),
     m.
 
-/// 合并两张表，仅在键冲突时调用 f(key, left, right)。
-merge_with<K, V>(f: Fn<K, V, V, V>, left: Map<K, V>, right: Map<K, V>): Map<K, V> ->
+/// 原地合并两张表到 `left`，仅在键冲突时调用 `f(key, left_val, right_val)`。
+merge_with<K, V>(left: Map<K, V>, right: Map<K, V>, f: Fn<K, V, V, V>): Map<K, V> ->
     for entry in to_list(right) {
         {k, v} = entry;
-        merged = case map:get(left, clone(k)) of Some(old) -> f(clone(k), old, v); None -> v end;
-        map:put(left, k, merged);
+        merged = case maps:get(left, clone(k)) of Some(old) -> f(clone(k), old, v); None -> v end;
+        maps:put(left, k, merged);
     },
     left.
 
-/// 用 f(key, value) 转换值，保留所有键。
-map<K, V, U>(f: Fn<K, V, U>, m: Map<K, V>): Map<K, U> ->
-    out: Map<K, U> = map:new(),
-    for entry in to_list(m) { {k, v} = entry; map:put(out, clone(k), f(k, v)); },
+/// 用 `f(key, value)` 转换值并构造新 Map，保留所有键。
+map<K, V, U>(m: Map<K, V>, f: Fn<K, V, U>): Map<K, U> ->
+    out: Map<K, U> = maps:new(),
+    for entry in to_list(m) { {k, v} = entry; maps:put(out, clone(k), f(k, v)); },
     out.
 
-/// 保留 f(key, value) 为真的条目。
-filter<K, V>(f: Fn<K, V, bool>, m: Map<K, V>): Map<K, V> ->
-    out: Map<K, V> = map:new(),
+/// 保留 `f(key, value)` 为真的条目并构造新 Map。
+filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V> ->
+    out: Map<K, V> = maps:new(),
     for entry in to_list(m) {
         {k, v} = entry;
-        if f(clone(k), clone(v)) -> map:put(out, k, v) end
+        if f(clone(k), clone(v)) -> maps:put(out, k, v) end
     },
     out.
 
-/// 逐项调用 f(key, value, acc)，调用方不应依赖键的遍历顺序。
-fold<K, V, A>(f: Fn<K, V, A, A>, initial: A, m: Map<K, V>): A ->
+/// 按插入顺序折叠，回调签名为 `f(acc, key, value) -> next_acc`（与 `vec:fold` 一致）。
+fold<K, V, A>(m: Map<K, V>, initial: A, f: Fn<A, K, V, A>): A ->
     acc = initial,
-    for entry in to_list(m) { {k, v} = entry; acc = f(k, v, acc); },
+    for entry in to_list(m) { {k, v} = entry; acc = f(acc, k, v); },
     acc.
 
 /// 迭代器持有创建时的键值快照。迭代过程中不依赖原 Map 的生命周期。

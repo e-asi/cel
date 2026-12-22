@@ -18,17 +18,17 @@ trim_trailing_seps(path: String): String ->
     while end_pos > min_len andalso is_sep(bytes[end_pos - 1]) {
         end_pos -= 1;
     },
-    str:slice(path, 0, end_pos).
+    string:slice(path, 0, end_pos).
 
 /// 拼接两段路径（若 `b` 为绝对路径则返回 `b`），对应 Erlang `filename:join/2`。
 join(a: String, b: String): String ->
-    if str:is_empty(clone(a)) -> return b; end,
-    if str:is_empty(clone(b)) -> return a; end,
-    if str:eq(pathtype(clone(b)), "absolute") -> return b; end,
+    if string:is_empty(clone(a)) -> return b; end,
+    if string:is_empty(clone(b)) -> return a; end,
+    if string:eq(pathtype(clone(b)), "absolute") -> return b; end,
     ab = std::text::encode_utf8(clone(a)),
     last_b = ab[len(ab) - 1],
-    if is_sep(last_b) -> str:concat(a, b);
-       _ -> str:concat(str:concat(a, "/"), b)
+    if is_sep(last_b) -> string:concat(a, b);
+       _ -> string:concat(string:concat(a, "/"), b)
     end.
 
 /// 依次拼接路径片段列表，对应 Erlang `filename:join/1`。
@@ -53,7 +53,7 @@ basename(path: String): String ->
     if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return ""; end,
     i = n,
     while i > 0 {
-        if is_sep(bytes[i - 1]) -> return str:slice(trimmed, i, n); end
+        if is_sep(bytes[i - 1]) -> return string:slice(trimmed, i, n); end
         i -= 1;
     },
     trimmed.
@@ -68,7 +68,7 @@ dirname(path: String): String ->
     if n == 3 andalso is_drive_root_prefix(clone(bytes), n) -> return trimmed; end,
     i = n,
     while i > 0 {
-        if is_sep(bytes[i - 1]) -> return trim_trailing_seps(str:slice(trimmed, 0, i)); end
+        if is_sep(bytes[i - 1]) -> return trim_trailing_seps(string:slice(trimmed, 0, i)); end
         i -= 1;
     },
     ".".
@@ -81,7 +81,7 @@ extension(path: String): String ->
     n = len(bytes),
     i = n,
     while i > 1 {
-        if bytes[i - 1] == 46 -> return str:slice(base, i - 1, n); end
+        if bytes[i - 1] == 46 -> return string:slice(base, i - 1, n); end
         i -= 1;
     },
     "".
@@ -92,9 +92,9 @@ rootname(path: String): String ->
     n = len(bytes),
     if n == 0 orelse is_sep(bytes[n - 1]) -> return path; end,
     ext = extension(clone(path)),
-    ext_len = str:len(ext),
+    ext_len = string:len(ext),
     if ext_len == 0 -> path;
-       _ -> str:slice(clone(path), 0, n - ext_len)
+       _ -> string:slice(clone(path), 0, n - ext_len)
     end.
 
 /// 将路径按分隔符拆分为片段列表，对应 Erlang `filename:split/1`。
@@ -112,14 +112,14 @@ split(path: String): Vec<String> ->
     start = i,
     while i < n {
         if is_sep(bytes[i]) -> begin
-            if i > start -> vec:push(out, str:slice(clone(path), start, i)) end
+            if i > start -> vec:push(out, string:slice(clone(path), start, i)) end
             while i < n andalso is_sep(bytes[i]) { i += 1; }
             start = i;
         end; _ ->
             i += 1
          end
     },
-    if start < n -> vec:push(out, str:slice(path, start, n)) end,
+    if start < n -> vec:push(out, string:slice(path, start, n)) end,
     out.
 
 /// 判断路径类型：`"absolute"` 或 `"relative"`，对应 Erlang `filename:pathtype/1`。

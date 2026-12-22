@@ -27,7 +27,7 @@ is_connected(target: String): bool ->
     n = len(connected),
     i: u64 = 0,
     while i < n {
-        if str:eq(clone(connected[i]), clone(target)) -> return true; end
+        if string:eq(clone(connected[i]), clone(target)) -> return true; end
         i += 1;
     },
     false.

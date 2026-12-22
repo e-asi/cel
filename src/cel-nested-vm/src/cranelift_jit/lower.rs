@@ -98,6 +98,8 @@ pub(super) struct RuntimeHelperIds {
     map_get_text1: Option<FuncId>,
     map_get_text_tmp: Option<FuncId>,
     map_remove1: Option<FuncId>,
+    map_remove_text1: Option<FuncId>,
+    map_remove_text_tmp: Option<FuncId>,
     map_put_1x2: Option<FuncId>,
     map_put_tmp: Option<FuncId>,
     map_get_tmp: Option<FuncId>,
@@ -218,6 +220,8 @@ impl RuntimeHelperIds {
             map_get_text1: None,
             map_get_text_tmp: None,
             map_remove1: None,
+            map_remove_text1: None,
+            map_remove_text_tmp: None,
             map_put_1x2: None,
             map_put_tmp: None,
             map_get_tmp: None,
@@ -508,6 +512,14 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.map_remove1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_remove1", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
     }
+    fn id_map_remove_text1(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_remove_text1.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_remove_text1", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_map_remove_text_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.map_remove_text_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_remove_text_tmp", &[ptr_ty, types::I64, types::I64, types::I8], &[types::I64]))
+    }
     fn id_map_put_1x2(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.map_put_1x2.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_put_1x2", &[ptr_ty, types::I64, types::I8, types::I64, types::I64, types::I64], &[types::I64]))
@@ -793,6 +805,8 @@ pub(super) struct RuntimeHelperRefs<'a> {
     map_get_text1: Option<FuncRef>,
     map_get_text_tmp: Option<FuncRef>,
     map_remove1: Option<FuncRef>,
+    map_remove_text1: Option<FuncRef>,
+    map_remove_text_tmp: Option<FuncRef>,
     map_put_1x2: Option<FuncRef>,
     map_put_tmp: Option<FuncRef>,
     map_get_tmp: Option<FuncRef>,
@@ -913,6 +927,8 @@ impl<'a> RuntimeHelperRefs<'a> {
             map_get_text1: None,
             map_get_text_tmp: None,
             map_remove1: None,
+            map_remove_text1: None,
+            map_remove_text_tmp: None,
             map_put_1x2: None,
             map_put_tmp: None,
             map_get_tmp: None,
@@ -1594,6 +1610,28 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_map_remove1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.map_remove1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_remove_text1(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_remove_text1 { return r; }
+        let id = self.ids.id_map_remove_text1(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_remove_text1 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_remove_text1(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_remove_text1(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn map_remove_text_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.map_remove_text_tmp { return r; }
+        let id = self.ids.id_map_remove_text_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.map_remove_text_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_map_remove_text_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.map_remove_text_tmp(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn map_put_1x2(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {

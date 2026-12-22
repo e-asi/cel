@@ -2440,6 +2440,91 @@ pub(super) extern "C" fn jit_map_remove1(
     target_idx as u64
 }
 
+fn resolve_text_remove_target(
+    ctx: &mut JitContext,
+    idx: usize,
+    text_handle: u64,
+    moved: u8,
+) -> Option<Result<(usize, u64, u8), u64>> {
+    match ctx.maps.get(idx) {
+        Some(JitMap::Host { entries, .. }) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            };
+            if entries.get_text(key_str).is_none() {
+                if moved != 0 {
+                    return Some(Err(idx as u64));
+                }
+                let cloned = budgeted_clone(ctx, idx)?;
+                return Some(Err(ctx.push_map(cloned)));
+            }
+            let target_idx = ensure_writable(ctx, idx, moved)?;
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            };
+            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            };
+            Some(Ok((target_idx, key_id as u64, 1)))
+        }
+        Some(_) => {
+            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            };
+            let key_id = ctx.map_strings.get_index_of(key_str).map_or(u64::MAX, |i| i as u64);
+            Some(Ok((idx, key_id, moved)))
+        }
+        None => {
+            ctx.fault = FAULT_INVALID_VALUE;
+            None
+        }
+    }
+}
+
+pub(super) extern "C" fn jit_map_remove_text1(
+    ctx: *mut JitContext,
+    handle: u64,
+    text_handle: u64,
+    moved: u8,
+) -> u64 {
+    let ctx_ref = unsafe { &mut *ctx };
+    match resolve_text_remove_target(ctx_ref, handle as usize, text_handle, moved) {
+        Some(Ok((target_idx, key_id, target_moved))) => {
+            jit_map_remove1(ctx, target_idx as u64, key_id, target_moved)
+        }
+        Some(Err(ret_handle)) => {
+            ctx_ref.wide_tmp[0] = 0;
+            ctx_ref.wide_tmp[1] = 0;
+            ret_handle
+        }
+        None => 0,
+    }
+}
+
+pub(super) extern "C" fn jit_map_remove_text_tmp(
+    ctx: *mut JitContext,
+    handle: u64,
+    text_handle: u64,
+    moved: u8,
+) -> u64 {
+    let ctx_ref = unsafe { &mut *ctx };
+    match resolve_text_remove_target(ctx_ref, handle as usize, text_handle, moved) {
+        Some(Ok((target_idx, key_id, target_moved))) => {
+            ctx_ref.map_key_tmp[0] = key_id;
+            jit_map_remove_tmp(ctx, target_idx as u64, target_moved)
+        }
+        Some(Err(ret_handle)) => {
+            ctx_ref.wide_tmp[0] = 0;
+            ret_handle
+        }
+        None => 0,
+    }
+}
+
 /// Fast register-argument put for 1-slot key, 2-slot value maps (e.g. `Map<atom, Term>`).
 pub(super) extern "C" fn jit_map_put_1x2(
     ctx: *mut JitContext,
