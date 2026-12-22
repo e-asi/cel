@@ -3,8 +3,8 @@
 本文档针对当前 Cel 仓库在“工具链自身发行包”与“用户业务项目构建产物”两个层面上出现的职责混淆、历史 AOT 残留、体积异常膨胀及明文源码泄漏问题，给出完整的现状根因审计与目标架构规范。
 
 本规范确立两条核心边界：
-1. **官方工具链发行（SDK vs. Runtime）**：区分面向开发者的全功能工具链 `cel` 与面向生产部署及单文件封装的精简运行时底座 `cel-rt`，彻底清除已退役 LLVM AOT 遗留的 64.4 MiB 静态库。
-2. **业务项目交付产物（`.ccm` / `.cpl` / `.cps` / 自包含可执行文件 / `.cpr`）**：在全栈统一于受管 VM（Cranelift JIT）的前提下，将构建产物从当前的“明文 `.cer` 源码包装器”升级为**确定性预编译二进制 IR（`CCM2`）**，并在**零外部 `clang` / C 链接器依赖**的条件下，提供真正的跨平台单文件独立可执行程序交付路径（`cel bundle-exe`）。
+1. **官方工具链单一主程序发行（Unified `cel` Binary）**：保持像 Deno / Bun 一样的**单一全能 `cel` 可执行文件**（外加超轻量节点发现守护进程 `cel-noded`），不拆分额外的运行时二进制；通过开启符号表剥离（`strip = "symbols"`）、解除冗余依赖并彻底移除已退役 LLVM AOT 遗留的 64.4 MiB `libcel_value_runtime` 静态库，将整个官方发行包从 100+ MiB 瘦身至 ~29 MiB。
+2. **业务项目交付产物（`.ccm` / `.cpl` / `.cps` / 自包含可执行文件 / `.cpr`）**：在全栈统一于受管 VM（Cranelift JIT）的前提下，将构建产物从当前的“明文 `.cer` 源码包装器”升级为**确定性预编译二进制 IR（`CCM2`）**，并在**零外部 `clang` / C 链接器依赖**的条件下，直接以 `cel` 自身为自克隆底座（Self-Cloning Executable + `CELX1` Trailer）提供单文件独立可执行程序交付路径。
 
 ## 1. 现状审计与问题根因诊断
 
@@ -15,7 +15,7 @@
 - **路线 B（受管 VM / Cranelift JIT 路线）**：对标 Erlang/BEAM，通过 `cel compile`（`.ccm`）、`cel pack`（`.cpl`）、`cel escriptize`（`.cps`）、`cel release`（`.cpr`）交付包文件，由 `cel` 内置的 Cranelift 原生栈/可恢复帧 JIT 与 Actor 调度器受管执行。
 
 2026-12-15 架构决策正式退役路线 A（`src/cel-cli/src/main.rs:116-118` 已拦截 `build` / `build-project` / `emit-llvm` 并返回退役提示），确立**受管 VM 为唯一执行底座**。但由于缺乏统一的打包系统设计：
-1. **发行脚本与部署文档未同步清理路线 A 遗产**，导致工具链发行包仍携带巨型废弃静态库，文档仍在引导用户安装 `clang` 执行已不存在的命令。
+1. **发行脚本与部署文档未同步清理路线 A 遗产**，导致工具链发行包仍携带 64.4 MiB 的废弃静态库，文档仍在引导用户安装 `clang` 执行已不存在的命令。
 2. **路线 B 的产物格式停留在早期“过渡态源码缓存”**，未升级为真正的预编译字节码/IR，且在失去 `cel build` 后缺少零依赖单文件可执行程序的替代方案。
 
 ### 1.2 官方工具链发行包实测审计（Linux x64 Release 实测）
@@ -25,15 +25,17 @@
 | 发行包条目 | 实测字节数 | 折合体积 | 内部真实构成 | 审计结论 |
 | :--- | ---: | ---: | :--- | :--- |
 | `lib/libcel_value_runtime.a` | `67,523,796` B | **64.40 MiB** | `celc_mir` (16.25 MB)、`libstd` (12.18 MB)、`celc_parser` (8.56 MB)、`regex` (7.07 MB)、`ring` 椭圆曲线汇编 (~4.0 MB)；实际 `cel_value_runtime.o` 仅 511 KB | **严重异常（僵尸产物）**：占解压包体积 65%，因 `Cargo.toml` 声明 `staticlib` 且依赖编译器前端而全量打入未裁剪 `.o`，但运行时完全不使用 |
-| `cel`（主可执行文件） | `35,952,344` B | **34.29 MiB** | `.text` 22.87 MiB、`.strtab`+`.symtab` 4.78 MiB、展开表 2.80 MiB、`.rodata` 2.10 MiB、重定位与只读数据 1.64 MiB | **虚胖（未 strip + 巨石耦合）**：漏配 `strip = "symbols"`，且把编译器、LSP、REPL、Observer 与全量网络/存储栈全部静态编入单一生产二进制 |
+| `cel`（主可执行文件） | `35,952,344` B | **34.29 MiB** | `.text` 22.87 MiB、`.strtab`+`.symtab` 4.78 MiB、展开表 2.80 MiB、`.rodata` 2.10 MiB、重定位与只读数据 1.64 MiB | **未 strip 符号表**：`Cargo.toml` 漏配 `strip = "symbols"` 白白多出 4.78 MiB 符号表（`strip -s` 后实测降至 ~29.5 MiB），且冗余静态链接了旧 `celc-cli` |
 | `cel-noded` | `599,128` B | **585.1 KiB** | `cel-distributed` 本地节点端口注册守护进程（未 strip） | 职责单一、体积正常（strip 后约 380 KiB） |
 | `stdlib/std/*.cer` | `377,480` B | **368.6 KiB** | 86 个标准库明文 `.cer` 源文件 | `cel` 已通过 `include_str!` 将全部 86 个文件内嵌至 `.rodata`，包外副本仅供 IDE/LSP 跳转源码使用 |
 
-对 `target/release/cel` 的符号表（`nm --print-size --demangle`）按 Crate 聚合，主要代码体积来源如下：
+对 `target/release/cel` 的符号表（`nm --print-size --demangle`）按 Crate 聚合，主要代码体积来源清晰合理（合计构成完整的单文件全栈语言工具链与运行时，规模与 Node / Deno / Bun 相当）：
 - **VM 与 Cranelift JIT 引擎**：`cel_nested_vm`（4.84 MiB）、`cranelift_codegen` + `regalloc2`（1.19 MiB）、`celc_actor`（0.32 MiB）、`cel_table`（0.37 MiB）。
-- **编译器前端与旧调试 CLI**：`celc_mir`（1.82 MiB）、`celc_parser`（1.28 MiB）、`celc_project`（0.52 MiB）、`celc_async_mir`（0.50 MiB）、`celc_hir`（0.19 MiB），且 `src/cel-cli/Cargo.toml` 为单个 `emit-mir` 子命令额外静态引入了 `celc-cli`。
-- **开发期 CLI、LSP 与内嵌前端资源**：`cel_eval`（1.71 MiB，含 94 KB `lsp_cli.rs` 语言服务器、`shell_cli.rs`、`doc/fmt/fix/grammar_cli`、`observer` 采样器）、`rustyline`（0.14 MiB），以及 `src/celc-project/build.rs` 将 `assets/observer.html`（74,370 B）转义生成的 `observer_assets.cer` 字符串字面量。
-- **网络、加密与持久化运行时**：`rustls` + `ring`（TLS 密码学，> 0.7 MiB）、`redb`（0.53 MiB，支撑 `std::dets`）、`cel_distributed`（0.49 MiB）、`quinn_proto` + `h3`（QUIC/HTTP3，0.45 MiB）、`h2`（HTTP/2，0.31 MiB）、`tokio`（0.19 MiB）、`cel_net`（0.17 MiB）、`regex_automata` + `regex_syntax` + `aho_corasick`（0.58 MiB）。
+- **编译器前端**：`celc_mir`（1.82 MiB）、`celc_parser`（1.28 MiB）、`celc_project`（0.52 MiB）、`celc_async_mir`（0.50 MiB）、`celc_hir`（0.19 MiB）；唯一不合理处是 `src/cel-cli/Cargo.toml` 为单个 `emit-mir` 子命令额外引入了独立二进制包 `celc-cli`。
+- **CLI、LSP 与内嵌观测面板**：`cel_eval`（1.71 MiB，含 `lsp_cli`、`shell_cli`、`doc/fmt/fix`、`observer` 采样器）、`rustyline`（0.14 MiB），以及内嵌的 `observer.html`（74.4 KiB）和 86 个标准库模块（368.6 KiB）。
+- **网络、加密与持久化运行时**：`rustls` + `ring`（TLS 密码学，> 0.7 MiB）、`redb`（0.53 MiB，支撑 `std::dets`）、`cel_distributed`（0.49 MiB）、`quinn_proto` + `h3`（QUIC/HTTP3，0.45 MiB）、`h2`（HTTP/2，0.31 MiB）、`tokio`（0.19 MiB）、`cel_net`（0.17 MiB）、`regex` 全家桶（0.58 MiB）。
+
+结论非常明确：**真正导致官方发行包高达 100+ MiB 的罪魁祸首是 64.4 MiB 的废弃 `libcel_value_runtime.a` 和未 strip 的 4.8 MiB 符号表，而不是 `cel` 单二进制形态本身。保留单一 `cel` 可执行文件是最简洁、运维心智负担最低的架构选择。**
 
 ### 1.3 业务项目构建产物实测审计（`cel compile` / `pack` / `escriptize`）
 
@@ -43,24 +45,23 @@
 | :--- | :--- | ---: | :--- | :--- |
 | `cel compile` | `cbin/main.ccm`<br>`cbin/math.ccm` | `434` B<br>`448` B | `CCM1` 魔数 + 版本 `2` + FNV-1a 哈希 + 模块名 + **UTF-8 明文 `.cer` 源码** + JSON 元数据（含源文件路径） | **伪编译缓存**：未持久化 AST/MIR/字节码；运行时读取 `.ccm` 后仍需从明文源码重新词法/语法解析、类型检查与 JIT 编译 |
 | `cel pack` | `dist/demo.cpl` | `76,397` B | `CPL1` 魔数 + 元数据 + `main`/`math` **明文 `.cer` 源码** + **74.4 KiB `std.observer_assets` 明文 HTML 转义模块** | **源码全裸奔 + 强制塞入 74 KB 网页**：`bundle.rs:520` 无条件向所有用户包硬塞 `OBSERVER_ASSET_SOURCE`（占最小包 99.8% 体积），且宿主 `cel` 本就内嵌了该模块 |
-| `cel escriptize` | `dist/demo.cps` | `76,416` B | `#!/usr/bin/env cel\n` + `CPS1`（与 `.cpl` 完全同构的明文源码 + 74.4 KiB `observer.html`） | 同上；且目标机必须预装 35 MB 的 `cel` 才能执行，无法作为零依赖独立二进制直接交付裸机/distroless 容器 |
+| `cel escriptize` | `dist/demo.cps` | `76,416` B | `#!/usr/bin/env cel\n` + `CPS1`（与 `.cpl` 完全同构的明文源码 + 74.4 KiB `observer.html`） | 同上；且目标机必须预装 `cel` 才能执行，缺少不依赖目标机预装环境的独立可执行二进制交付选项 |
 | `cel release` | `dist/demo-*.cpr` | 视模块而定 | Ed25519 签名的 `cel-arb` 容器（`target = "cel-source-v1"`），内含扁平 `<mod>.cer` 明文源码与 `metadata/spawn-entries.txt` | 与底层 `cel bundle sign`（仍沿用 `cel.toml` 与 `.so`/`.dll` `kind=1` 原生动态库分类）模型割裂，且同样暴露全部业务源码 |
 
 ## 2. 核心设计原则与双层职责架构
 
 为彻底理顺打包体系，Cel 遵循以下四条架构铁律：
 
-1. **双层职责严格正交**：明确切分**“官方工具链与运行时发行（SDK / Runtime）”**与**“用户业务项目构建与交付产物（Artifacts）”**，杜绝将工具链内部构建中间物（如 `rlib`/`staticlib`）或宿主内置前端资源（如 `observer.html`、`stdlib`）混入下层产物。
-2. **单一受管 VM 执行底座**：所有产物最终均运行于 Cel 受管 VM（Cranelift JIT + 抢占式 Actor 调度器）之上，不再引入外部 `clang` / LLVM AOT 第二后端。这保证了开发态、脚本态、独立可执行态与热更新态的语言语义、内存计量、Reductions 抢占和崩溃转储 100% 一致。
-3. **编译产物二进制 IR 化（默认无源码交付）**：编译阶段（`cel compile`）产出的模块文件必须承载已完成语法解析、宏展开、类型与所有权检查的**确定性类型化中间表示（Typed MIR / 字节码）与导出接口摘要**，彻底消除启动期重复前端解析开销，并保护商业代码不以明文裸奔。
-4. **独立可执行交付“零外部编译器化”**：参考 Go / Deno / Bun / Erlang Burrito 范式，单文件独立可执行程序通过 **“预编译精简运行时底座 `cel-rt` + 尾部追加预编译应用归档 + 固定 Trailer 索引”** 生成，毫秒级完成打包，支持单机无交叉工具链直接产出 Windows / Linux / macOS 独立可执行文件。
+1. **单一主程序 + 双层职责严格正交**：官方始终只维护和分发**一个主可执行文件 `cel`**（外加节点发现小进程 `cel-noded`），不拆分多套运行时二进制；同时严格切分**“官方工具链发行包”**与**“用户业务项目构建产物”**，绝不把内部 Rust 编译静态库或宿主已内嵌的标准库/`observer.html` 塞进用户产物包。
+2. **单一受管 VM 执行底座**：所有产物最终均运行于 `cel` 内置的受管 VM（Cranelift JIT + 抢占式 Actor 调度器）之上，不再引入外部 `clang` / LLVM AOT 第二后端。这保证了开发态、脚本态、独立可执行态与热更新态的语言语义、内存计量、Reductions 抢占和崩溃转储 100% 一致。
+3. **编译产物二进制 IR 化（默认无源码交付）**：编译阶段（`cel compile`）产出的模块文件必须承载已完成语法解析、宏展开、类型与所有权检查的**确定性类型化中间表示（Typed MIR / 字节码）与导出接口摘要**，消除启动期重复前端解析开销，并保护商业代码不以明文裸奔。
+4. **自克隆式零编译器独立可执行封装**：参考 Deno `compile` / Bun `--compile` / Node SEA 范式，当用户需要交付单个原生可执行文件时，`cel` 直接**复制 `cel` 自身二进制**（跨平台则读取目标平台的 `cel` 二进制），在文件末尾追加预编译应用包与 64 字节 `CELX1` Trailer 索引，毫秒级生成零外部依赖的独立可执行程序。
 
 ```mermaid
 flowchart TB
-    subgraph Layer1["第一层：官方工具链与运行时发行包"]
-        SDK["cel (全功能开发与运维 CLI ~25MB stripped)\n含编译器前端 / LSP / Shell / Test / Fmt / Doc / Packager"]
-        RT["cel-rt (纯生产受管运行时底座 ~10MB stripped)\n仅含字节码-MIR加载器 / Cranelift JIT / Actor调度器 / IO网络栈"]
-        NODED["cel-noded (节点发现守护进程 ~400KB stripped)"]
+    subgraph Layer1["第一层：官方工具链发行包 (单一主程序架构)"]
+        CEL["cel (单一全功能可执行程序 ~29MB stripped)\n集编译打包 / 受管 VM + Cranelift JIT / Actor 调度 / LSP / Shell / 自克隆底座于一体"]
+        NODED["cel-noded (节点发现守护进程 ~380KB stripped)"]
     end
 
     subgraph Layer2["第二层：业务项目五类构建与交付产物"]
@@ -68,92 +69,84 @@ flowchart TB
         CCM["1. 单模块编译产物 (cbin/*.ccm)\nCCM2 预编译 Typed MIR + 接口签名表"]
         CPL["2. 便携库/应用包 (dist/*.cpl)\nCPL2 多模块归档 + 入口清单 + 偏移索引"]
         CPS["3. 轻量可执行脚本 (dist/*.cps)\n#!/usr/bin/env cel + CPS2 归档 (类 Erlang escript)"]
-        EXE["4. 零依赖独立可执行文件 (dist/app 或 app.exe)\ncel-rt 底座 + CPL2 归档 + 64B CELX1 Trailer"]
+        EXE["4. 零依赖自包含独立可执行文件 (dist/app 或 app.exe)\ncel 自身二进制克隆 + CPL2 归档 + 64B CELX1 Trailer"]
         CPR["5. 签名生产发布与热更包 (dist/*.cpr)\nEd25519 签名 ARB + 反重放计数器 + CCM2 + code_change 契约"]
     end
 
     CER -->|"cel compile"| CCM
     CCM -->|"cel pack"| CPL
     CCM -->|"cel escriptize"| CPS
-    CPL -->|"cel bundle-exe (拼接目标平台 cel-rt)"| EXE
+    CPL -->|"cel bundle-exe (克隆 cel 自身拼接尾部载荷)"| EXE
     CCM -->|"cel release / cel upgrade"| CPR
-    RT -.->|"提供嵌入式底座"| EXE
-    RT -.->|"生产环境直接托管运行"| CPL
-    RT -.->|"受控节点热加载"| CPR
+    CEL -.->|"直接复制自身作为可执行底座"| EXE
+    CEL -.->|"cel run / 服务托管运行"| CPL
+    CEL -.->|"受控节点准入与热加载"| CPR
 ```
 
-## 3. 第一层设计：官方工具链与运行时发行架构
+## 3. 第一层设计：官方工具链发行包规范
 
-### 3.1 组件拆分规范：`cel`（SDK） vs. `cel-rt`（Runtime） vs. `cel-noded`
+### 3.1 单一 `cel` 主程序与 `cel-noded` 构建规范
 
-不再用同一个 35 MB 未裁剪二进制同时充当“IDE 语言服务器 + 编译器 + 生产容器最小运行时”，而是通过 Workspace Crate 边界与 Cargo Features 划分为三个清晰目标：
+官方发行包只包含两个可执行文件，无需拆分 `cel-rt`：
 
-| 二进制名称 | 目标受众 | 包含模块 | 明确剥离的模块 | Release 构建要求与目标体积 |
-| :--- | :--- | :--- | :--- | :--- |
-| `cel` | 开发者本机、CI 构建机、运维管理端 | 完整编译器前端（Lexer/Parser/HIR/Ownership/MIR）、包管理器（`get-deps`/`compile`/`pack`/`escriptize`/`bundle-exe`/`release`）、`lsp`、`shell`（`rustyline`）、`test`、`fmt`、`fix`、`doc`、内嵌标准库与 Web Observer、完整 VM 运行时 | 剥离废弃的 `celc-cli` 二进制依赖（`emit-mir` 直接调用 `celc-mir` 库接口） | `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`；约 **24 ~ 28 MiB** |
-| `cel-rt` | 生产服务器、Docker/OCI 镜像、`cel bundle-exe` 单文件封装底座 | `CELX1` 自包含 Trailer 检测器、`CCM2`/`CPL2`/`.cpr` 二进制加载器、Cranelift 原生栈与可恢复帧 JIT、C1M Actor 调度器、标准库预编译映像、TCP/UDP/TLS/HTTP/分布式节点与共享表运行时 | **剥离全部源码前端与开发工具**：无 `celc-lexer`/`celc-parser`/`celc-hir`、无 `lsp`/`doc`/`fmt`/`fix`、无 `rustyline` 交互 Shell、默认可选剥离 `observer.html` 静态资源 | `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`；约 **8 ~ 12 MiB** |
-| `cel-noded` | 多节点部署宿主 | `cel-distributed::discovery` 本地节点注册与租约查询服务 | 无编译器、无 VM、无业务协议栈 | `strip = "symbols"`；约 **350 ~ 450 KiB** |
+| 二进制名称 | 角色定位 | 核心构成与瘦身措施 | Release 构建配置与目标体积 |
+| :--- | :--- | :--- | :--- |
+| `cel`（Windows `cel.exe`） | 唯一主程序：既是开发编译/打包/LSP/Shell 工具链，也是生产服务受管 VM 宿主，同时兼任 `cel bundle-exe` 的自克隆可执行底座 | 内置编译器前端、包管理器、Cranelift 原生栈与可恢复帧 JIT、C1M Actor 调度器、内嵌标准库、Web Observer 与网络/存储运行时；**移除冗余 `celc-cli` 依赖**，启动入口增加 `CELX1` Trailer O(1) 自检 | `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`；约 **28 ~ 29.5 MiB** |
+| `cel-noded`（Windows `cel-noded.exe`） | 本地分布式节点端口发现守护进程（类似 Erlang `epmd`） | 仅链接 `cel-distributed::discovery` 轻量注册表与租约维持逻辑，与具体业务 VM 进程生命周期解耦 | `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`；约 **380 KiB** |
 
-> **兼容过渡策略**：在 `cel-rt` 完成独立 Feature 拆分前，`cel` 本身即可兼任开发与运行宿主，并优先执行 `strip = "symbols"` 与移除 `libcel_value_runtime.a` 的止血瘦身。
+### 3.2 官方发行包标准目录结构
 
-### 3.2 官方发行包目录结构规范
-
-官方提供两档发行归档包：**标准开发发行包（SDK Archive，`cel-<version>-<os>-<arch>`）**与**生产运行时发行包（Runtime Archive，`cel-rt-<version>-<os>-<arch>`）**。
-
-标准开发发行包（SDK Archive）目标目录结构如下（已彻底剔除 `lib/libcel_value_runtime.*`）：
+剔除废弃的 `lib/libcel_value_runtime.*` 后，Windows（`.zip`）、Linux（`.tar.gz`）与 macOS（`.tar.gz`）官方发行包解压目录统一收敛为以下干净结构（总解压体积从 ~100 MiB 降至 **~30 MiB**）：
 
 ```text
 cel-<version>-<os>-<arch>/
-├── bin/
-│   ├── cel(.exe)                    # 全功能开发、编译、打包、测试、LSP 与运行 CLI（已 strip）
-│   ├── cel-rt(.exe)                 # 精简生产受管运行时与本机 bundle-exe 封装底座（已 strip）
-│   └── cel-noded(.exe)              # 分布式节点端口发现守护进程（已 strip）
-├── targets/                         # [可选扩展包] 跨平台 cel-rt 预编译底座，供无交叉工具链打包异构平台可执行文件
-│   ├── linux-x64/cel-rt
-│   ├── linux-arm64/cel-rt
-│   ├── windows-x64/cel-rt.exe
-│   └── macos-arm64/cel-rt
-├── stdlib/                          # 标准库 .cer 源码副本（仅供 IDE / cel lsp 跳转定义与离线查阅，运行时不依赖）
+├── cel(.exe)                        # 唯一主程序：工具链 + 受管 VM 运行时 + 自克隆可执行底座（已 strip，内嵌标准库）
+├── cel-noded(.exe)                  # 分布式节点端口发现守护进程（已 strip）
+├── stdlib/                          # 标准库 .cer 源码副本（仅供 IDE / cel lsp 跳转定义与离线查阅，生产部署可不拷）
 │   ├── README.md
 │   └── std/*.cer
 ├── examples/
 │   └── http-service/
-│       ├── main.cer
+│       ├── main.cer                 # 开箱即用的参考 HTTP 服务
 │       └── service.conf
 ├── README.md
-├── BUILD-INFO.json                  # 版本、Target Triple、rustc 版本、Cargo.lock SHA-256、Git Commit
-├── THIRD-PARTY-NOTICES.txt          # 第三方开源组件许可证清单
-└── SHA256SUMS.txt                   # 包内全部文件 SHA-256 校验清单
+├── BUILD-INFO.json                  # 版本、Target Triple、rustc/cargo 版本、Cargo.lock SHA-256
+├── THIRD-PARTY-NOTICES.txt          # 第三方开源组件许可证清单（Windows 含 licenses/ 目录）
+└── SHA256SUMS.txt                   # 包内全部文件的 SHA-256 校验清单
 ```
 
-> **路径平铺兼容说明**：为兼容现有 CI 与用户脚本习惯，当前阶段顶层目录可保持 `cel(.exe)` 与 `cel-noded(.exe)` 直接位于解压根目录；但 **`lib/libcel_value_runtime.a` / `lib/cel_value_runtime.lib` 必须从构建与打包脚本中彻底移除**，且 `src/cel-value-runtime/Cargo.toml` 应改为纯内部 `crate-type = ["rlib"]`。
+- **生产服务器极简部署**：只需将包内的单个 `cel` 文件（多节点集群外加 `cel-noded`）复制到目标机 `/usr/local/bin/` 即可运行一切 `.cer`、`.cpl`、`.cps` 与 `.cpr` 服务，不依赖包内的 `stdlib/`、`examples/` 或任何外部库目录。
+- **彻底移除 `libcel_value_runtime`**：从 `scripts/release-linux.sh`、`release-macos.sh`、`release-windows.ps1`、`package-windows-candidate.ps1` 中删除 `-p cel-value-runtime` 及 `lib/` 目录复制步骤，并将 `src/cel-value-runtime/Cargo.toml` 的 `crate-type` 从 `["rlib", "staticlib"]` 收敛为纯内部 `["rlib"]`。
 
 ## 4. 第二层设计：业务项目五类构建与交付产物规范
 
-对标 Erlang/OTP 成熟的构建分层，Cel 为业务项目定义五类职责边界清晰、绝不互相越位的标准产物：
+对标 Erlang/OTP 与现代单二进制脚本语言，Cel 为业务项目定义五类职责边界清晰、绝不互相越位的标准产物：
 
 | 产物类别 | 扩展名 | 生成命令 | 类比对象 | 包含内容（目标规范） | 适用场景与运行方式 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. 单模块编译产物** | `.ccm` | `cel compile` | Erlang `.beam` / Python `.pyc` | 单模块的导出接口签名表、类型与 Actor Schema 描述、常量池、**预编译 Typed MIR / 字节码**、可选行号表（**不含明文源码**） | 项目 `cbin/` 目录下的增量编译单元与代码路径（`-pa`/`-pz`）动态加载单元 |
-| **2. 便携库/应用归档** | `.cpl` | `cel pack` | Erlang `.ez` / Java `.jar` | 应用清单（App/Vsn/Entry）、模块偏移目录表、项目及三方依赖的全部 `.ccm` 模块（**不含内置 `stdlib` 与 `observer.html`**） | 跨平台单文件应用或三方预编译库分发，通过 `cel run app.cpl` 或 `cel-rt run app.cpl` 启动 |
-| **3. 可执行脚本包** | `.cps` | `cel escriptize` | Erlang `escript` | Unix `#!/usr/bin/env cel\n` 头 + 与 `.cpl` 同构的 `CPS2` 预编译模块归档（Windows 附带薄 `.cmd` 启动器） | 目标服务器或开发机已安装 `cel`/`cel-rt` 时的超轻量（KB 级）命令行工具与微服务脚本 |
-| **4. 自包含独立可执行文件** | 无 / `.exe` | `cel bundle-exe` | Go 单二进制 / Bun `--compile` / Erlang Burrito | 目标平台 `cel-rt` 二进制 + 尾部拼接 `CPL2` 预编译归档 + 64 字节 `CELX1` Trailer 索引 | **零外部依赖交付**：直接丢进 `scratch`/`distroless` 容器或裸机即可原生启动，无需预装 `cel` 或 `clang` |
-| **5. 签名生产发布与热更包** | `.cpr` | `cel release` / `cel upgrade` | OTP Release + Ed25519 代码签名 | `cel-arb` 签名信封（公钥 ID、单调反重放计数器、内容 Merkle/SHA-256 根）+ 准入清单 `spawn-entries.txt` + 预编译 `.ccm` 模块 + Actor `code_change` 契约 | 生产集群受控准入启动（`cel publish serve`）与不停机原子状态迁移热更新（`cel publish apply`） |
+| **1. 单模块编译产物** | `.ccm` | `cel compile` | Erlang `.beam` / Python `.pyc` | 单模块的导出接口签名表、类型与 Actor Schema 描述、常量池、**预编译 Typed MIR / 字节码**、默认行号表 `LINE`（**默认不含源码**；仅显式 `--embed-source` 时写入压缩源码段 `SRCT`） | 项目 `cbin/` 目录下的增量编译单元与代码路径（`-pa`/`-pz`）动态加载单元 |
+| **2. 便携库/应用归档** | `.cpl` | `cel pack` | Erlang `.ez` / Java `.jar` | 应用清单（App/Vsn/Entry）、模块偏移目录表、项目及三方依赖的全部 `.ccm` 模块（**不含内置 `stdlib` 与 `observer.html`**） | 跨平台单文件应用或三方预编译库分发，通过 `cel run app.cpl` 启动 |
+| **3. 可执行脚本包** | `.cps` | `cel escriptize` | Erlang `escript` | Unix `#!/usr/bin/env cel\n` 头 + 与 `.cpl` 同构的 `CPS2` 预编译模块归档（Windows 附带薄 `.cmd` 启动器） | 目标服务器或开发机已安装 `cel` 时的超轻量（KB 级）命令行工具与微服务脚本 |
+| **4. 自包含独立可执行文件** | 无 / `.exe` | `cel bundle-exe` | Deno `compile` / Bun `--compile` | 目标平台 `cel` 二进制克隆 + 尾部拼接 `CPL2` 预编译归档 + 64 字节 `CELX1` Trailer 索引 | **零外部依赖交付**：直接丢进裸机或容器即可原生启动，目标机无需预装 `cel` 或 `clang` |
+| **5. 签名生产发布与热更包** | `.cpr` | `cel release` / `cel upgrade` | OTP Release + Ed25519 代码签名 | `cel-arb` 签名信封（公钥 ID、单调反重放计数器、内容 SHA-256 根）+ 准入清单 `spawn-entries.txt` + 预编译 `.ccm` 模块 + Actor `code_change` 契约 | 生产集群受控准入启动（`cel publish serve`）与不停机原子状态迁移热更新（`cel publish apply`） |
 
 ### 4.1 关键纠偏规则
 
 1. **严禁向业务包注入宿主内置模块**：
-   - `std.*` 标准库模块（含 `std.observer_assets`）属于宿主 VM 运行时（`cel` / `cel-rt`）的内置能力，由宿主按 ABI 版本统一提供。
+   - `std.*` 标准库模块（含 `std.observer_assets`）属于宿主 `cel` 的内置能力，由 `cel` 按 ABI 版本统一提供。
    - `cel pack` 与 `cel escriptize` **只允许打包项目自身模块与 `cel.lock` 锁定的外部依赖模块**。修正 `src/celc-project/src/bundle.rs:520` 后，最小两模块项目的 `.cpl` / `.cps` 体积将从 `76.4 KiB` 直接回归至 **`< 1.5 KiB`**。
-2. **源码保密与可复现构建（Deterministic Build）**：
-   - 默认构建不写入宿主机绝对路径、时间戳或明文 `.cer` 源码文本；相同源码树与编译器版本在不同机器上编译出的 `.ccm` / `.cpl` / `.cps` 必须逐字节一致（Bit-for-Bit Reproducible）。
-   - 调试堆栈仅依赖紧凑的 `(FuncId, BasicBlockId/OpIdx) -> (FileNameId, Line, Col)` 映射段（`LINE` 段），无需保留源码正文。
+2. **调试信息分级解耦与防误发源码剥离保险（Decoupled Debug & Auto-Strip Guard）**：
+   - **严禁将“线上堆栈行号”与“携带源码正文”绑死在同一默认开关中**，否则会导致生产环境陷入“不开 debug 崩溃无行号、开了 debug 泄漏商业源码”的两难。`CCM2` 将调试与可复现构建拆分为三层独立契约：
+     1. **生产默认带行号表（`LINE` 段默认开启，`--strip-debug` 可显式剥离）**：差分编码的 `(FuncId, OpIdx) -> (FileId, Line, Col)` 映射体积不足源码的 8%，不暴露任何业务逻辑，确保线上 Actor `EXIT` 堆栈、`cel_crash.dump` 与 `Observer` 火焰图天然具备源码行级定位；同时默认省略宿主机绝对路径与时间戳，保证逐字节可复现构建（Bit-for-Bit Reproducible）。
+     2. **调试符号不带源码（`--debug-info` 开启 `LOCL` 段）**：额外保留寄存器及可恢复帧槽位到局部变量名的映射，供崩溃转储与调试器检视帧状态，仍不包含 `.cer` 源码正文。
+     3. **显式内嵌压缩源码（仅 `--embed-source` 或 `--debug-info=full` 开启 `SRCT` 段）**：写入 zlib/deflate 压缩的 UTF-8 `.cer` 源码，供本地开发、测试联调环境直接从单包渲染带 `^^^^` 指示符的报错源码片段，以及支持 Web `Observer` / `cel shell` 在线点开模块查看源码与行覆盖率。
+   - **交付打包自动剥离 `SRCT` 保险**：`cel pack`、`cel escriptize`、`cel bundle-exe`、`cel release` 在组装交付产物（`.cpl` / `.cps` / 独立可执行文件 / `.cpr`）时，**即便本地 `cbin/*.ccm` 缓存中带有 `SRCT` 源码段，打包器也默认自动剔除 `SRCT` 段并重算模块摘要**（除非打包命令自身也显式传入 `--embed-source`），从机制上彻底杜绝本地调试缓存导致生产包误泄源码。
 3. **统一 `.cpr` 签名模型，终结双套签名口径**：
    - 废止 `src/cel-cli/src/main.rs` 中旧 `cel bundle sign` 将 `.so`/`.dll` 视为 `kind = 1` 原生 Actor 可执行体的遗留约定。
    - 所有生产签名包统一使用 `.cpr` 扩展名（底层复用 `cel-arb` Ed25519 信封格式）：常规开发发布使用 `cel release` 自动完成增量编译、Actor Schema / `code_change` 兼容性静态审计、持久化计数器递增与签名；高级离线签名流水线使用 `cel bundle sign` 对已生成的确定性构建目录离线签名，两者产出完全同构的 `.cpr` 格式。
 4. **含原生 NIF 扩展项目的边界**：
-   - 纯 Cel 项目产出的 `.cpl` / `.cps` / `.cpr` 100% 跨平台（OS/CPU 无关，加载后由目标机 Cranelift JIT 生成本地机器码）。
-   - 若项目在 `cel.config` 中声明了平台原生 NIF 动态库（`nifs`），打包器须在包头 `target_abi` 字段写入精确的 Target Triple（如 `x86_64-unknown-linux-gnu`），拒绝跨架构混用；在 `cel bundle-exe` 单文件模式下，宿主仅在显式配置 `--allow-nif` 时将受信任 NIF 提取至受权限保护的运行时缓存目录后 `dlopen` 加载。
+   - 纯 Cel 项目产出的 `.cpl` / `.cps` / `.cpr` 100% 跨平台（OS/CPU 无关，加载后由目标机 `cel` 内置的 Cranelift JIT 生成本地机器码）。
+   - 若项目在 `cel.config` 中声明了平台原生 NIF 动态库（`nifs`），打包器须在包头 `target_abi` 字段写入精确的 Target Triple（如 `x86_64-unknown-linux-gnu`），拒绝跨架构混用。
 
 ## 5. 二进制容器字节级格式规范
 
@@ -161,7 +154,7 @@ cel-<version>-<os>-<arch>/
 
 ### 5.1 单模块预编译格式 `CCM2`（`.ccm`）
 
-`CCM2` 采用固定 32 字节文件头 + 分段目录表（Section Table）+ 尾部 32 字节 SHA-256（或 BLAKE3）校验摘要设计，便于向后扩展调试段或预热提示段，同时兼容旧加载器通过前 4 字节魔数分流识别历史 `CCM1`/`UCM1`。
+`CCM2` 采用固定 32 字节文件头 + 分段目录表（Section Table）+ 尾部 32 字节 SHA-256 校验摘要设计，便于向后扩展调试段或预热提示段，同时兼容旧加载器通过前 4 字节魔数分流识别历史 `CCM1`/`UCM1`。
 
 | 字节偏移 | 字段名 | 类型 | 说明 |
 | ---: | :--- | :--- | :--- |
@@ -169,17 +162,19 @@ cel-<version>-<os>-<arch>/
 | `4..6` | `format_major` | `u16` | 容器主版本号（当前为 `2`，不兼容变更时递增） |
 | `6..8` | `format_minor` | `u16` | 容器次版本号（当前为 `0`，向后兼容新增可选段时递增） |
 | `8..12` | `compiler_abi` | `u32` | Typed MIR / 标准库内建符号 ABI 版本号，不匹配时明确报版本错误 |
-| `12..16` | `flags` | `u32` | `bit 0`: `HAS_DEBUG_LINES`；`bit 1`: `DETERMINISTIC`；`bit 2`: `HAS_ACTORS` |
-| `16..20` | `section_count` | `u32` | 分段目录条目数（通常为 4 ~ 5 个标准段） |
+| `12..16` | `flags` | `u32` | `bit 0`: `HAS_LINE_TABLE`（默认置 1，`--strip-debug` 置 0）；`bit 1`: `HAS_DEBUG_LOCALS`（`--debug-info`）；`bit 2`: `HAS_EMBEDDED_SOURCE`（`--embed-source`）；`bit 3`: `DETERMINISTIC`（默认置 1）；`bit 4`: `HAS_ACTORS` |
+| `16..20` | `section_count` | `u32` | 分段目录条目数（标准构建为 5 段，全量调试最高 7 段） |
 | `20..24` | `module_name_id` | `u32` | 模块名在 `STRT` 字符串表中的索引 |
 | `24..32` | `source_digest64` | `u64` | 原始源码与宏依赖闭包的 64 位指纹（仅用于本地增量编译命中判定） |
 
 紧随文件头的是 `section_count` 个 16 字节的 `SectionEntry { tag: [u8; 4], flags: u32, offset: u32, len: u32 }`：
-- **`STRT`（String & Atom Table）**：模块内引用的去重 UTF-8 标识符、Atom 字面量与导出名表。
-- **`SIGN`（Export & Schema Summary）**：导出的函数签名（名称、元数、参数与返回 `ValueShape`）、公开名义类型定义、Actor `Schema`（`actor_type_id`、`state_version`、Handler ID 与消息契约）。跨模块增量类型检查（`cel check`）只需 `mmap` 读取 `SIGN` 段，无需反序列化函数体 `TMIR`。
-- **`CNST`（Constant Pool）**：大整数、浮点数、二进制字面量（`<<...>>`）与静态查找表常量池。
-- **`TMIR`（Typed MIR Body）**：已完成单态化模板记录、借用检查、`Adopt`/`Retain` 引用计数规划及异步状态机切点分析的紧凑二进制 MIR 指令流。运行时加载后直接喂给 Cranelift JIT 编译执行。
-- **`LINE`（Optional Line Mapping）**：仅在 `--debug-info` 开启时输出，采用前缀差分（Delta-Encoded）编码指令偏移到源行号的映射，体积通常不足源码的 8%。
+- **`STRT`（String & Atom Table，必选）**：模块内引用的去重 UTF-8 标识符、Atom 字面量与导出名表。
+- **`SIGN`（Export & Schema Summary，必选）**：导出的函数签名（名称、元数、参数与返回 `ValueShape`）、公开名义类型定义、Actor `Schema`（`actor_type_id`、`state_version`、Handler ID 与消息契约）。跨模块增量类型检查（`cel check`）只需 `mmap` 读取 `SIGN` 段，无需反序列化函数体 `TMIR`。
+- **`CNST`（Constant Pool，必选）**：大整数、浮点数、二进制字面量（`<<...>>`）与静态查找表常量池。
+- **`TMIR`（Typed MIR Body，必选）**：已完成单态化模板记录、借用检查、`Adopt`/`Retain` 引用计数规划及异步状态机切点分析的紧凑二进制 MIR 指令流。运行时加载后直接喂给 Cranelift JIT 编译执行。
+- **`LINE`（Line Mapping，默认开启，`--strip-debug` 可剥离）**：采用前缀差分（Delta-Encoded）编码指令偏移到源文件名相对标识及行列号的映射，体积通常不足源码的 8%，不携带任何源码字符。
+- **`LOCL`（Local Slot Symbols，可选，`--debug-info` 开启）**：记录寄存器与可恢复帧槽位的局部变量名与类型调试元数据，不含源码正文。
+- **`SRCT`（Compressed Source Text，可选，仅 `--embed-source` / `--debug-info=full` 开启）**：存放 4 字节未压缩长度 + zlib 压缩后的原始 UTF-8 `.cer` 源码字节流。所有下游交付打包器（`pack` / `escriptize` / `bundle-exe` / `release`）默认执行无损段裁剪：若未显式透传 `--embed-source`，在封装时直接移除 `SRCT` 段目录项与数据块、清除 `flags` 的 `HAS_EMBEDDED_SOURCE` 位并重新计算末尾 SHA-256，无需重新编译 `TMIR`。
 
 文件末尾 32 字节为覆盖 `0..file_len-32` 全部字节的 **SHA-256 完整性摘要**（替代 `CCM1` 中抗碰撞较弱的 64 位 FNV-1a）。
 
@@ -215,34 +210,35 @@ cel-<version>-<os>-<arch>/
 +-------------------------------------------------------------------+
 ```
 
-### 5.3 零 `clang` 自包含独立可执行文件格式 `CELX1`（`cel bundle-exe`）
+### 5.3 零 `clang` 自克隆单文件可执行格式 `CELX1`（`cel bundle-exe`）
 
-为了在不依赖 `clang`、MSVC `link.exe` 或任何 C 工具链的前提下生成原生独立可执行文件，`cel bundle-exe` 采用 **尾追加归档（Appended Archive Trailer）** 机制：
+由于采用单一 `cel` 可执行程序架构，构建本机独立可执行文件**甚至不需要任何外部底座文件**——`cel` 直接以自身（`std::env::current_exe()`）为底座克隆生成：
 
-1. 读取目标操作系统与架构对应的已 `strip` 精简运行时二进制 `cel-rt`（例如 `targets/linux-x64/cel-rt` 或当前宿主自身）。
-2. 将原始 `cel-rt` 字节流写入目标文件，向上填充至 **4096 字节（页大小）对齐边界**，确保附加的 `CPL2` 归档在运行时可直接按页对齐 `mmap`。
-3. 写入完整的 `CPL2` 预编译应用归档字节流（长度记为 `payload_len`，起始文件偏移记为 `payload_offset`）。
-4. 在文件最末尾写入固定 **64 字节的 `CELX1` Trailer Footer**：
+1. **获取纯净 `cel` 底座字节流**：本机打包直接读取当前运行的 `std::env::current_exe()`（若底座本身已带 `CELX1` Trailer 则按 `payload_offset` 截回原始 `cel` 长度）；跨平台打包（`--base-binary <target-cel-path>`）读取对应目标平台官方发行包中的 `cel` / `cel.exe`。
+2. **页对齐拼接**：将 `cel` 二进制写入目标输出文件，向上填充零字节至 **4096 字节（页大小）对齐边界**，确保附加的 `CPL2` 归档在运行时可直接按页对齐 `mmap`。
+3. **写入应用归档**：追加完整的 `CPL2` 预编译应用归档字节流（长度记为 `payload_len`，起始偏移记为 `payload_offset`）。
+4. **写入固定 64 字节 `CELX1` Trailer Footer**：
 
 | Footer 内偏移 | 字段名 | 类型 | 说明 |
 | ---: | :--- | :--- | :--- |
 | `0..8` | `payload_offset` | `u64` | 内嵌 `CPL2` 归档相对于可执行文件起始处（`0`）的字节偏移（4096 对齐） |
 | `8..16` | `payload_len` | `u64` | 内嵌 `CPL2` 归档的总字节长度 |
-| `16..20` | `flags` | `u32` | 运行默认策略位（如 `bit 0`: `--service` 常驻模式；`bit 1`: 默认 `--no-io` 沙箱） |
+| `16..20` | `flags` | `u32` | 固化运行策略位（如 `bit 0`: `--service` 常驻模式；`bit 1`: 默认 `--no-io` 沙箱） |
 | `20..24` | `header_version` | `u32` | Trailer 结构版本号（固定为 `1`） |
 | `24..56` | `payload_sha256` | `[u8; 32]` | 内嵌 `CPL2` 归档的 SHA-256 校验值 |
 | `56..64` | `trailer_magic` | `[u8; 8]` | 固定结尾魔数 `b"CELX1\0\r\n"` |
 
-**启动自检流程与平台工程约束**：
-- `cel-rt` 进程启动时打开 `std::env::current_exe()`，仅做一次 `seek(SeekFrom::End(-64))` 读取末尾 64 字节。
-- 若 `trailer_magic == b"CELX1\0\r\n"`，校验 `payload_offset + payload_len + 64 == file_size` 及 `payload_sha256`，随后直接将 `argv[1..]` 作为业务应用参数（`application:args()`）传入内嵌 `CPL2` 的入口模块执行，耗时 `< 0.2 ms`。
-- 若末尾无 `CELX1` 魔数，则退化为标准命令行宿主 `cel-rt run <file.cpl> ...`。
-- **禁止二次 `strip` 约束**：`cel-rt` 底座在出厂发行时已完成 `strip`。生成自包含可执行文件后，**不得**对成品再次执行 `strip`，否则系统 `strip` 工具会按 ELF/PE Section Header 截断文件末尾追加的 `CPL2` 载荷。
-- **macOS 代码签名支持**：在 `aarch64-apple-darwin` / `x86_64-apple-darwin` 上，由于 Apple Silicon 强制要求 Mach-O 可执行文件具备有效 Ad-hoc 签名，若向 `__LINKEDIT` 段之后直接裸追加数据会破坏原有 Mach-O 签名。`cel bundle-exe` 在针对 macOS 目标封装时，自动更新 `__LINKEDIT` / 或在写入 Trailer 后执行内置轻量化 Ad-hoc Mach-O `LC_CODE_SIGNATURE` 重签（macOS 本机亦可自动调用 `codesign -f -s -`）。
+**`cel` 启动入口双模自检协议与安全封口**：
+- `cel` 的 `main()` 在解析任何命令行子命令之前，首先打开 `std::env::current_exe()` 执行一次 `seek(SeekFrom::End(-64))` 读取末尾 64 字节（耗时 `< 0.1 ms`）。
+- **命中 `CELX1`（自包含应用模式）**：校验 `payload_offset + payload_len + 64 == file_size` 及 `payload_sha256` 后，**立即锁死并禁用所有工具链 CLI 子命令**（外部调用者无法通过传入 `eval`、`shell`、`lsp`、`compile` 参数把业务程序当成编译器或交互 Shell 执行），将全部 `argv[1..]` 原样注入 `application:args()` 并直接运行内嵌 `CPL2` 的入口模块。
+- **未命中 `CELX1`（工具链宿主模式）**：正常进入 `cel` 命令行子命令分派（`run`、`compile`、`pack`、`escriptize`、`bundle-exe`、`release`、`shell`、`lsp` 等）。
+- **平台注意事项**：
+  - **禁止二次 `strip`**：官方 `cel` 在编译出厂时已通过 `strip = "symbols"` 剥离符号表；对 `cel bundle-exe` 生成后的成品可执行文件不得再次执行系统 `strip`，否则会截断末尾追加的 `CPL2` 载荷。
+  - **macOS 代码签名**：在 Apple Silicon（`aarch64-apple-darwin`）上，修改 Mach-O 文件末尾后需重新生成 Ad-hoc `LC_CODE_SIGNATURE`（macOS 本机打包自动调用 `codesign -f -s -`，跨平台打包由内置 Mach-O Ad-hoc 签名器补齐）。
 
 ### 5.4 签名生产发布包 `.cpr`（`CEL-ARB` 容器契约）
 
-`.cpr` 面向需要密码学防篡改、防回滚重放与在线热更新的生产集群，沿用 `src/cel-arb` 的 Ed25519 签名容器，但对内部条目规范化如下：
+`.cpr` 面向需要密码学防篡改、防回滚重放与在线热更新的生产集群，沿用 `src/cel-arb` 的 Ed25519 签名容器，内部条目规范化如下：
 
 | 条目路径 | Entry `kind` | 规范内容 |
 | :--- | :---: | :--- |
@@ -255,19 +251,18 @@ cel-<version>-<os>-<arch>/
 
 ## 6. 分阶段整改与工程落地路线图
 
-为保证现有分支与测试门禁平稳过渡，打包体系按 **P0 $\rightarrow$ P1 $\rightarrow$ P2** 三个独立阶段推进：
+采用单一 `cel` 主程序后，整个落地路径大幅简化，无需拆分 Workspace 运行时 Crate，按 **P0 $\rightarrow$ P1 $\rightarrow$ P2** 三步即可闭环：
 
 ### P0：立即止血与历史遗产清理（零架构风险，立竿见影）
 
-1. **开启 Release 符号剥离**：在根目录 `Cargo.toml` 的 `[profile.release]` 中增加 `strip = "symbols"`，使 `cel` 主二进制直接缩减约 **4.8 MiB**。
+1. **开启 Release 符号剥离**：在根目录 `Cargo.toml` 的 `[profile.release]` 中增加 `strip = "symbols"`，使 `cel` 主二进制直接从 34.3 MiB 降至 **~29.5 MiB**。
 2. **下线 64.4 MiB 僵尸静态库**：
    - 修改 `scripts/release-linux.sh`、`scripts/release-macos.sh`、`scripts/release-windows.ps1`、`scripts/package-windows-candidate.ps1`，从构建列表与归档目录中移除 `cel-value-runtime` 及 `lib/libcel_value_runtime.a`（`lib/cel_value_runtime.lib`），使工具链解压总体积从 **~100 MiB 降至 ~30 MiB**。
    - 将 `src/cel-value-runtime/Cargo.toml` 的 `crate-type` 从 `["rlib", "staticlib"]` 收敛为 `["rlib"]`。
 3. **修复 `.cpl` / `.cps` 强塞 `observer.html` 的缺陷**：
    - 删除 `src/celc-project/src/bundle.rs:520-522` 中 `modules.insert(OBSERVER_ASSET_NAME, OBSERVER_ASSET_SOURCE)` 的无条件注入代码。
-   - 确保包加载器在解析 `std.observer_assets` 时直接回退到宿主内置的 `standard_module("std.observer_assets")`，使最小 `.cpl`/`.cps` 产物从 **76.4 KiB 降至 < 500 B**。
+   - 确保包加载器在解析 `std.observer_assets` 时直接回退到宿主 `cel` 内置的 `standard_module("std.observer_assets")`，使最小 `.cpl`/`.cps` 产物从 **76.4 KiB 降至 < 500 B**。
 4. **解除 `cel` 对 `celc-cli` 的冗余耦合**：将 `emit-mir` 直接对接 `celc-mir`，从 `src/cel-cli/Cargo.toml` 移除 `celc` 依赖。
-5. **全量纠正文档口径**：同步清理 `docs/deployment/`、`docs/guide/cli.md`、`docs/architecture/` 中残留的 `cel build`、`--native-segments`、`CEL_CLANG`、`libcel_value_runtime` 误导说明。
 
 ### P1：预编译二进制产物实质化（`CCM2` / `CPL2` / `CPS2`）
 
@@ -275,7 +270,7 @@ cel-<version>-<os>-<arch>/
 2. 将 `cel compile`、`cel pack`、`cel escriptize`、`cel release` 默认输出切换至 `CCM2` / `CPL2` / `CPS2` / `cel-bytecode-v2`（不再默认写入明文 `.cer` 源码）。
 3. 加载器保留对 `CCM1` / `CPL1` / `CPS1` / `cel-source-v1` 的只读识别，确保平滑升级。
 
-### P2：精简运行时 `cel-rt` 与零依赖单文件打包 `cel bundle-exe`
+### P2：单一 `cel` 自克隆独立可执行打包（`cel bundle-exe`）
 
-1. 在 `cel-eval` / 新建 `src/cel-rt` crate 中通过 Cargo Feature 隔离编译器前端、LSP、Formatter、DocGen 与 `rustyline` Shell，构建 `~10 MiB` 级纯生产运行时 `cel-rt`。
-2. 实现 `cel bundle-exe [DIR|FILE.cpl] [--target <platform>] [--out <exe>]`，按 **§5.3 `CELX1` Trailer 规范**拼接目标平台 `cel-rt` 与 `CPL2` 归档，补齐无 `clang` 跨平台独立可执行文件交付闭环。
+1. 在 `src/cel-cli/src/main.rs` 入口顶部加入 64 字节 `CELX1` Trailer 检测与封口执行分支。
+2. 在 `build_cli.rs` 新增 `cel bundle-exe [DIR|FILE.cpl] [--base-binary FILE] [--out OUTPUT]`，直接克隆当前 `cel`（或指定目标平台 `cel` 二进制）并追加页对齐 `CPL2` + `CELX1` Trailer，彻底补齐零 `clang` 单文件可执行交付能力。

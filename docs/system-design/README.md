@@ -31,7 +31,7 @@
 
 | 文档 | 核心主题 |
 | --- | --- |
-| [打包、分发与构建产物系统设计 `[目标架构规范]`](packaging-and-distribution-architecture.md) | 发行包与构建产物现状根因审计、`cel`（SDK）与 `cel-rt`（精简运行时）双层拆分、`CCM2` 预编译二进制 IR、`CPL2`/`CPS2` 零拷贝模块归档、零 `clang` 依赖的 `CELX1` 自包含单文件可执行封装及 `.cpr` 统一签名热更新契约 |
+| [打包、分发与构建产物系统设计 `[目标架构规范]`](packaging-and-distribution-architecture.md) | 发行包与构建产物现状根因审计、单一 `cel` 主程序发行瘦身规范、`CCM2` 预编译二进制 IR、`CPL2`/`CPS2` 零拷贝模块归档、基于 `cel` 自克隆的零 `clang` `CELX1` 单文件可执行封装及 `.cpr` 统一签名热更新契约 |
 | [共享表与资源槽目录底层实现](shared-tables-and-slot-dir.md) | 64K 分页代次 `SlotDirectory`、24B `SmallBytes`、`OrderedSet` 动态分区、`CacheTable` 采样 LRU、`ZSet` 56B 父链 Treap、`Bag` 三态自晋升 |
 | [内存分配、逻辑内存计量与代码映像生命周期](memory-and-code-lifetime.md) | 512 KiB MiMalloc/System 分流、`BufferPool`、原生段 `Meter` 与失败防泄漏、`CodeImage` 钉住与 `epoch` 防 ABA 热更新卸载 |
 | [分布式 Wire 协议、Reactor 向量写与信用流控](distributed-wire-and-flow-control.md) | `CELVAL01/02` 逻辑值编码、`CELACT06` 零新分配编解码、`CELPHL03` 握手、`mio` Reactor 空闲直写、双向累积信用流控 |
