@@ -4,7 +4,7 @@
 
 本规范确立三条核心边界：
 1. **官方工具链单一主程序发行（Unified `cel` Binary）**：保持单一全能 `cel` 可执行文件（外加超轻量节点发现守护进程 `cel-noded`），不拆分额外的运行时二进制；通过开启符号表剥离（`strip = "symbols"`）、解除冗余依赖并彻底移除已退役 LLVM AOT 遗留的 64.4 MiB `libcel_value_runtime` 静态库，将主程序稳定控制在 ~29 MiB。
-2. **官方库两级编译与分发（`std` 内嵌 `.ccm` + 扩展功能目录外置 `cbin/*.ccm` 自动挂载）**：核心 `std` 模块在构建 `cel` 时预编译为 `.ccm` 直接打进 `cel(.exe)`；仓库后续新增的各类功能域 `.cer` 目录（`stdlib/<feature>/` 等）在打发行包时统一编译为 `.ccm` 放入发行包的 `lib/<feature>/cbin/`（及公共 `cbin/`），`cel(.exe)` 启动时基于自身可执行文件的物理相对路径自动执行 `code:add_pathz` 挂载，防止主程序随生态扩张无限膨胀。
+2. **官方库两级编译与分发（`std` 内嵌 `.ccm` + 扩展功能目录外置 `cbin/*.ccm` 自动挂载）**：核心 `std` 模块在构建 `cel` 时预编译为 `.ccm` 直接打进 `cel(.exe)`；仓库后续新增的各类功能域 `.cer` 目录（`stdlib/<feature>/` 等）在打发行包时统一编译为 `.ccm` 放入发行包的 `lib/<feature>/cbin/`，`cel(.exe)` 启动时基于自身可执行文件的物理相对路径自动执行 `code:add_pathz` 挂载，防止主程序随生态扩张无限膨胀。
 3. **业务项目交付产物二进制 IR 化与自克隆单文件封装**：在全栈统一于受管 VM（Cranelift JIT）的前提下，将 `.ccm` / `.cpl` / `.cps` / `.cpr` 从当前的“明文 `.cer` 源码包装器”升级为**确定性预编译二进制 IR（`CCM2`）**，并在**零外部 `clang` 依赖**下以 `cel` 自身为自克隆底座（Self-Cloning Executable + `CELX1` Trailer）提供零依赖独立可执行文件交付。
 
 ## 1. 现状审计与问题根因诊断
@@ -55,7 +55,7 @@
 1. **单一主程序发行**：官方始终只维护和分发**一个主可执行文件 `cel`**（外加节点发现小进程 `cel-noded`），不拆分多套运行时二进制。
 2. **官方库“内核内嵌 + 功能包外置 `cbin` 自动挂载”两级分层**（对标 Erlang/OTP `erts` 预加载模块与 `lib/<app>/ebin/*.beam`）：
    - **内核基础库（`std`）**：编译为预编译二进制 `.ccm`（`CCM2`）直接静态内嵌进 `cel(.exe)`，确保单拷一个 `cel(.exe)` 文件即可独立启动基础程序且零源码解析开销。
-   - **官方扩展功能库（`<feature>` 目录，如未来的 `web`、`db`、`observer_ui`、`xml`、`yaml`、`grpc`、`telemetry` 等）**：不塞入 `cel(.exe)`，而是在构建官方发行包时统一编译为 `.ccm` 放入发行包的 `lib/<feature>/cbin/*.ccm`（同时支持顶层公共 `cbin/*.ccm`）；`cel(.exe)` 启动时根据自身可执行文件所在相对路径自动挂载（等价于启动引导期自动 `code:add_pathz`）。
+   - **官方扩展功能库（`<feature>` 目录，如未来的 `web`、`db`、`observer_ui`、`xml`、`yaml`、`grpc`、`telemetry` 等）**：不塞入 `cel(.exe)`，而是在构建官方发行包时统一编译为 `.ccm` 放入发行包的 `lib/<feature>/cbin/*.ccm`；`cel(.exe)` 启动时根据自身可执行文件所在相对路径自动挂载（等价于启动引导期自动 `code:add_pathz`）。
 3. **单一受管 VM 执行底座**：所有 `.ccm` 产物最终均运行于 `cel` 内置的受管 VM（Cranelift JIT + 抢占式 Actor 调度器）之上，不再引入外部 `clang` / LLVM AOT 第二后端。
 4. **编译产物二进制 IR 化与分级调试契约**：`.ccm` 承载预编译 Typed MIR / 字节码与接口签名摘要，默认带紧凑 `LINE` 行号表而不含明文源码；显式调试源码段 `SRCT` 在生成下游交付包时默认自动剥离。
 5. **自克隆式零编译器独立可执行封装**：当用户需要把业务项目打成单个原生可执行文件（`cel bundle-exe`）时，`cel` 直接克隆自身二进制，按依赖图自动收集项目模块与被引用到的外置 `<feature>` `.ccm` 模块封入 `CPL2`，追加在文件末尾并写入 64 字节 `CELX1` Trailer 索引。
@@ -64,7 +64,7 @@
 flowchart TB
     subgraph Layer1["第一层：官方工具链与标准库发行包 (cel-<vsn>-<platform>)"]
         CEL["cel(.exe) 单一主程序 (~29MB stripped)\n内嵌预编译 std/*.ccm + Cranelift JIT + Actor 调度 + 工具链 CLI"]
-        EXT["外置官方功能包预编译目录\nlib/<feature>/cbin/*.ccm (及顶层 cbin/*.ccm)"]
+        EXT["外置官方功能包预编译目录\nlib/<feature>/cbin/*.ccm"]
         NODED["cel-noded(.exe) (节点发现守护进程 ~380KB stripped)"]
         CEL -->|"启动时按 exe 物理相对路径\n自动 code:add_pathz 挂载"| EXT
     end
@@ -101,7 +101,7 @@ flowchart TB
 为支持仓库内除 `std` 之外不断扩充新的官方功能域 `.cer` 模块库（例如在仓库 `stdlib/<feature>/` 下按功能名建目录存放 `.cer` 源码），发行打包流水线（`scripts/release-*`）必须执行**两级预编译打包**：
 
 1. **构建阶段一（编译宿主）**：`cargo build --release -p cel -p cel-noded`（`build.rs` 或引导脚本将核心 `stdlib/std/*.cer` 预编译为 `CCM2` 模块表内嵌进 `cel`；彻底移除 `-p cel-value-runtime`）。
-2. **构建阶段二（预编译外置官方功能库）**：打包脚本调用刚生成的 `cel compile --deterministic`，遍历所有非 `std` 的官方功能目录 `<feature>`，将其下的 `.cer` 全部编译为 `.ccm` 输出至发行包的 **`lib/<feature>/cbin/*.ccm`**（若有跨包扁平公共扩展则放入顶层 `cbin/*.ccm`）。
+2. **构建阶段二（预编译外置官方功能库）**：打包脚本调用刚生成的 `cel compile --deterministic`，遍历所有非 `std` 的官方功能目录 `<feature>`，将其下的 `.cer` 全部编译为 `.ccm` 输出至发行包的 **`lib/<feature>/cbin/*.ccm`**。
 
 最终官方发行包（`.zip` / `.tar.gz`）解压目录规范如下：
 
@@ -109,7 +109,6 @@ flowchart TB
 cel-<version>-<os>-<arch>/
 ├── cel(.exe)                        # 唯一主程序（已 strip，内嵌预编译 std/*.ccm 核心标准库）
 ├── cel-noded(.exe)                  # 分布式节点端口发现守护进程（已 strip）
-├── cbin/                            # [预置目录] 顶层公共预编译模块目录 (*.ccm)，启动时自动 add_pathz
 ├── lib/                             # 官方功能域扩展库目录（类 Erlang/OTP lib/<app>/ebin 布局）
 │   ├── std/
 │   │   └── src/*.cer                # 核心库 .cer 源码副本（仅供 IDE / cel lsp 跳转定义，运行时不读）
@@ -136,21 +135,19 @@ cel-<version>-<os>-<arch>/
 1. **穿透软链解析物理安装根 `exe_dir`**：
    - 调用 `std::env::current_exe().and_then(std::fs::canonicalize)` 获取物理可执行文件绝对路径，取其父目录作为 `exe_dir`（例如将 `/usr/local/bin/cel` 软链到 `/opt/cel-1.0.0/cel` 时，`exe_dir` 精确解析为 `/opt/cel-1.0.0`，Windows 下自动剥离 `\\?\` UNC 前缀）。
 2. **自动扫描并追加挂载 `cbin` 搜索路径（等价于内置 `code:add_pathz`）**：
-   - 按固定顺序探测以下相对路径，若目录真实存在且非空或为有效目录，则自动追加入 `CodePath.append` 尾部：
-     1. `<exe_dir>/cbin`
-     2. `<exe_dir>/lib/<feature>/cbin`（遍历 `<exe_dir>/lib/*`，按 `<feature>` 目录名 ASCII 字典序升序排列，保证跨平台模块解析顺序 100% 确定）。
-   - **同步注册 `code_server` 受信任代码根**：当前 `src/cel-eval/src/code_server.rs:794` 校验动态模块路径必须位于 `self.roots` 之内；因此启动时须同步将 `<exe_dir>/cbin` 与 `<exe_dir>/lib` 加入 `code_server` 的只读受信任 `roots`，确保运行期动态调用 `code:which`、`code:ensure_loaded`、`code:apply` 及运行时 `code:add_patha/add_pathz` 正常工作。
+   - 自动扫描 `<exe_dir>/lib/*`，按 `<feature>` 目录名 ASCII 字典序升序排列，将所有真实存在的 `<exe_dir>/lib/<feature>/cbin` 目录追加入 `CodePath.append` 尾部（保证跨平台模块解析顺序 100% 确定，不设顶层散装 `cbin/` 目录以避免归属不清）。
+   - **同步注册 `code_server` 受信任代码根**：当前 `src/cel-eval/src/code_server.rs:794` 校验动态模块路径必须位于 `self.roots` 之内；因此启动时须同步将 `<exe_dir>/lib` 加入 `code_server` 的只读受信任 `roots`，确保运行期动态调用 `code:which`、`code:ensure_loaded`、`code:apply` 及运行时 `code:add_patha/add_pathz` 正常工作。
 3. **五级确定性模块查找优先级**：
    - 当编译器链接器、`cel run`、`cel shell`、`cel lsp` 或运行时 `code_server` 解析模块 `M` 时，严格按以下优先级顺序命中首个有效模块：
      1. **用户显式前置路径**：命令行 `-pa DIR` 或运行期 `code:add_patha(DIR)`（后调用者排最前）。
      2. **当前业务项目与锁定依赖**：项目自身的 `cbin/*.ccm`、`src_dirs` 及 `cel.lock` 第三方依赖模块。
      3. **内嵌核心标准库**：`cel(.exe)` 二进制内部静态嵌入的 `std/*.ccm`（若用户项目存在同名本地模块但通过 `std::xxx` 显式限定调用，则强制命中内嵌 `std`）。
      4. **用户显式后置路径**：命令行 `-pz DIR`、环境变量 `CEL_CODE_PATH` 以及运行期 `code:add_pathz(DIR)`。
-     5. **发行包相对路径官方功能库**：启动自动挂载的 `<exe_dir>/cbin` 与 `<exe_dir>/lib/<feature>/cbin/*.ccm`。
+     5. **发行包相对路径官方功能库**：启动自动挂载的 `<exe_dir>/lib/<feature>/cbin/*.ccm`。
 4. **`.ccm` 优先加载与 LSP 源码反查协同**：
    - 修正当前 `src/celc-project/src/code_path.rs:88` 中同目录 `.cer` 优先于 `.ccm` 的查找顺序：在挂载的 `cbin/` 目录中直接命中预编译 `<module>.ccm` 实现零前端解析加载；当 `cel lsp` 执行“跳转到定义（Go to Definition）”命中 `<exe_dir>/lib/<feature>/cbin/<mod>.ccm` 时，自动映射至兄弟目录 `<exe_dir>/lib/<feature>/src/<mod>.cer`（及 `<exe_dir>/lib/std/src/<mod>.cer`）打开对应行列源码。
 5. **`CELX1` 自包含应用模式下的安全封口（防同目录劫持）**：
-   - 当 `cel(.exe)` 检测到自身末尾带有 `CELX1` Trailer（即它是一个通过 `cel bundle-exe` 分发给最终用户的业务独立可执行程序 `my_app.exe`）时，**必须关闭 `<exe_dir>/cbin` 与 `<exe_dir>/lib/*/cbin` 的相对路径自动扫描**，仅加载内嵌 `std/*.ccm` 与自身 `CPL2` 归档内的模块，彻底杜绝攻击者在用户下载目录放置同名 `.ccm` 进行模块劫持（类似 Windows DLL Hijacking）。
+   - 当 `cel(.exe)` 检测到自身末尾带有 `CELX1` Trailer（即它是一个通过 `cel bundle-exe` 分发给最终用户的业务独立可执行程序 `my_app.exe`）时，**必须关闭 `<exe_dir>/lib/*/cbin` 的相对路径自动扫描**，仅加载内嵌 `std/*.ccm` 与自身 `CPL2` 归档内的模块，彻底杜绝攻击者在用户下载目录放置同名 `.ccm` 进行模块劫持（类似 Windows DLL Hijacking）。
 
 ## 4. 第二层设计：业务项目五类构建与交付产物规范
 
@@ -257,7 +254,7 @@ cel-<version>-<os>-<arch>/
 由于采用单一 `cel` 可执行程序架构，构建本机独立可执行文件**无需任何外部底座文件**——`cel` 直接以自身（`std::env::current_exe()`）为底座克隆生成：
 
 1. **获取纯净 `cel` 底座字节流**：本机打包直接读取当前运行的 `std::env::current_exe()`（若底座本身已带 `CELX1` Trailer 则按 `payload_offset` 截回原始 `cel` 长度）；跨平台打包（`--base-binary <target-cel-path>`）读取对应目标平台官方发行包中的 `cel` / `cel.exe`。
-2. **闭合收集外置功能库依赖**：对业务入口执行静态可达性分析，将项目自身 `.ccm`、三方依赖 `.ccm` 以及实际引用到的 `<exe_dir>/lib/<feature>/cbin/*.ccm`（与 `<exe_dir>/cbin/*.ccm`）一并打入 `CPL2` 载荷（内嵌 `std/*.ccm` 已在 `cel` 底座内，无需重复打入）。
+2. **闭合收集外置功能库依赖**：对业务入口执行静态可达性分析，将项目自身 `.ccm`、三方依赖 `.ccm` 以及实际引用到的 `<exe_dir>/lib/<feature>/cbin/*.ccm` 一并打入 `CPL2` 载荷（内嵌 `std/*.ccm` 已在 `cel` 底座内，无需重复打入）。
 3. **页对齐拼接与写入固定 64 字节 `CELX1` Trailer Footer**：将 `cel` 底座填充至 **4096 字节页边界**，追加 `CPL2` 归档，并在最末尾写入 64 字节 `CELX1` Footer：
 
 | Footer 内偏移 | 字段名 | 类型 | 说明 |
@@ -271,8 +268,8 @@ cel-<version>-<os>-<arch>/
 
 **`cel` 启动入口双模自检协议与安全封口**：
 - `cel` 的 `main()` 在解析任何命令行子命令之前，首先打开 `std::env::current_exe()` 执行一次 `seek(SeekFrom::End(-64))` 读取末尾 64 字节（耗时 `< 0.1 ms`）。
-- **命中 `CELX1`（自包含应用模式）**：校验 `payload_offset + payload_len + 64 == file_size` 及 `payload_sha256` 后，**立即锁死禁用所有工具链 CLI 子命令，并禁止自动扫描 `<exe_dir>/cbin` 与 `<exe_dir>/lib/*/cbin`**（防同目录模块劫持），将全部 `argv[1..]` 原样注入 `application:args()` 并直接运行内嵌 `CPL2` 的入口模块。
-- **未命中 `CELX1`（工具链宿主模式）**：按 **§3.3** 自动挂载 `<exe_dir>/cbin` 与 `<exe_dir>/lib/*/cbin`，正常进入 `cel` 命令行子命令分派。
+- **命中 `CELX1`（自包含应用模式）**：校验 `payload_offset + payload_len + 64 == file_size` 及 `payload_sha256` 后，**立即锁死禁用所有工具链 CLI 子命令，并禁止自动扫描 `<exe_dir>/lib/*/cbin`**（防同目录模块劫持），将全部 `argv[1..]` 原样注入 `application:args()` 并直接运行内嵌 `CPL2` 的入口模块。
+- **未命中 `CELX1`（工具链宿主模式）**：按 **§3.3** 自动挂载 `<exe_dir>/lib/*/cbin`，正常进入 `cel` 命令行子命令分派。
 - **平台注意事项**：
   - **禁止二次 `strip`**：官方 `cel` 在编译出厂时已通过 `strip = "symbols"` 剥离符号表；对 `cel bundle-exe` 生成后的成品可执行文件不得再次执行系统 `strip`，否则会截断末尾追加的 `CPL2` 载荷。
   - **macOS 代码签名**：在 Apple Silicon（`aarch64-apple-darwin`）上，修改 Mach-O 文件末尾后需重新生成 Ad-hoc `LC_CODE_SIGNATURE`（macOS 本机打包自动调用 `codesign -f -s -`，跨平台打包由内置 Mach-O Ad-hoc 签名器补齐）。
@@ -300,7 +297,7 @@ cel-<version>-<os>-<arch>/
 2. **下线 64.4 MiB 僵尸静态库**：
    - 修改 `scripts/release-linux.sh`、`scripts/release-macos.sh`、`scripts/release-windows.ps1`、`scripts/package-windows-candidate.ps1`，移除 `cel-value-runtime` 构建与 `lib/` 复制，并将 `src/cel-value-runtime/Cargo.toml` 的 `crate-type` 收敛为 `["rlib"]`。
 3. **落地官方功能库预编译与 `<exe_dir>` 相对路径自动 `add_pathz`**：
-   - 在 `cel` 启动路径（`cel-eval` / `code_path` / `code_server`）实现穿透软链解析 `<exe_dir>`，自动扫描挂载 `<exe_dir>/cbin` 与 `<exe_dir>/lib/*/cbin` 至 `CodePath.append` 及受信任只读 `code_roots`，并调整 `code_path::which` 在 `cbin` 中优先匹配 `.ccm`。
+   - 在 `cel` 启动路径（`cel-eval` / `code_path` / `code_server`）实现穿透软链解析 `<exe_dir>`，自动扫描挂载 `<exe_dir>/lib/*/cbin` 至 `CodePath.append` 及受信任只读 `code_roots`，并调整 `code_path::which` 在 `cbin` 中优先匹配 `.ccm`。
    - 更新 `scripts/release-*` 打包脚本：将 `stdlib/` 下除 `std` 以外的所有官方功能目录统一执行 `cel compile --deterministic` 编译至发行包的 `lib/<feature>/cbin/*.ccm`（同时把随包供 LSP 查阅的源码规整至 `lib/std/src/*.cer` 与 `lib/<feature>/src/*.cer`）。
 4. **修复 `.cpl` / `.cps` 强塞 `observer.html` 的缺陷并解除 `celc-cli` 冗余耦合**：
    - 删除 `src/celc-project/src/bundle.rs:520-522` 无条件注入 `OBSERVER_ASSET_SOURCE` 的逻辑（后续进一步可将 `observer_assets` 作为首个外置模块迁入 `lib/observer_ui/cbin/`）。
