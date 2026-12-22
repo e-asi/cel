@@ -1,6 +1,6 @@
 # Cel 系统设计与底层实现原理
 
-本目录面向希望深入理解 Cel 编译器、运行时、基础数据结构与并发基础设施实现细节的开发者。每篇文档均严格对应仓库中的真实源码实现，并与偏宏观概览的 [架构与设计索引](../architecture/README.md) 互为补充。
+本目录面向希望深入理解 Cel 编译器、运行时、基础数据结构与并发基础设施实现细节的开发者。除显式标注为 `[目标架构规范]` 的下一代演进设计外，每篇文档均严格对应仓库中的真实源码实现，并与偏宏观概览的 [架构与设计索引](../architecture/README.md) 互为补充。
 
 ## 一、基础数据结构与值表示
 
@@ -22,8 +22,8 @@
 
 | 文档 | 核心主题 |
 | --- | --- |
-| [百万级 Erlang-on-Cel Actor 运行时与编译器系统设计](erlang-actor-c1m-architecture.md) | `spawn` 与 `gen_server` 单态化展开、`:kill` $\rightarrow$ `:killed` 去中心化信号、64-bit `Pid` 分页表、320B 缓存行隔离 PCB、三游标无锁邮箱、Per-Worker 双分层时间轮与 4000 Reductions 公平调度 |
-| [Actor 消息收发、邮箱与寻址全链路](actor-messaging.md) | 64 分片三态分页 `ActorDirectory`、无锁链式 MPSC 邮箱与无 ABA 节点回收、本地直达与标量叶子、`RefMailbox` O(1) 选择性接收 |
+| [百万级 Erlang-on-Cel Actor 运行时与编译器系统设计 `[目标架构规范]`](erlang-actor-c1m-architecture.md) | `spawn` 与 `gen_server` 单态化展开、`'kill'` $\rightarrow$ `'killed'` 去中心化信号、28-bit 代次 `Pid` 分页表、320B 缓存行隔离 PCB（内嵌哨兵与 128B 帧）、双槽书签无锁邮箱、Per-Worker 双分层时间轮与 4000 Reductions 公平调度 |
+| [Actor 消息收发、邮箱与寻址全链路](actor-messaging.md) | 无锁分段分页 `ActorDirectory`、无锁链式 MPSC 邮箱与无 ABA 节点回收、本地直达与标量叶子、`RefMailbox` O(1) 选择性接收 |
 | [调度器、可恢复执行与时间片抢占](scheduler-and-resumable-jit.md) | Work-Stealing 分片注入器与 Dekker 位图唤醒、无栈异步 MIR、`owned_async` 帧、Cranelift 可恢复 JIT 与 Funded 标量循环、LLVM 检查点段 |
 | [等待登记表、取消竞争与分层时间轮定时器](wait-registry-and-timers.md) | 256 分片 `WaitRegistry` 唯一赢家状态机、4 级 64 槽位图时间轮、多 Worker 分片 64 额度租约与 Windows 高分辨率 Parker |
 
