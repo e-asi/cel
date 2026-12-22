@@ -10,7 +10,7 @@ pub fn has_types(types:&[TypeDecl])->bool{types.iter().any(|d|match d{TypeDecl::
 fn uses_patterns(expr:&Expr)->bool{
  match expr{
   Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(name)
-   if matches!(name.as_str(),"__cel_format_values"|"to_string"|"__cel_codec_to_json"|"__cel_codec_to_term"|list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_SUBJECT|list_patterns::SCAN|celc_parser::FIELD_INDEX_MARKER)
+   if matches!(name.as_str(),"__cel_format_values"|"to_string"|"__cel_codec_to_json"|"__cel_codec_to_term"|"__cel_codec_uct_encode"|"__cel_codec_uct_decode"|"__cel_codec_uct_decode_default"|list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_SUBJECT|list_patterns::SCAN|celc_parser::FIELD_INDEX_MARKER)
     || name.ends_with("::from_json") || name.ends_with("::from_term"))||
    matches!(callee.as_ref(),Expr::Field{..})||
    uses_patterns(callee)||arguments.iter().any(uses_patterns),
@@ -192,7 +192,7 @@ if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
    if let Expr::Call{callee,arguments}=expression.as_ref(){
     if let Expr::Variable(name) = callee.as_ref() {
      if let Some(kind) = name.strip_prefix("__cel_codec_") {
-      if matches!(kind, "to_json" | "from_json" | "to_term" | "from_term") {
+      if matches!(kind, "to_json" | "from_json" | "to_term" | "from_term" | "uct_encode" | "uct_decode" | "uct_decode_default") {
        let fn_name = format!("__cel_codec_fn_{kind}_{}", instance_name(&target)?);
        self.codecs.insert((kind.to_owned(), fn_name.clone()), target);
        return Ok(Expr::Call {

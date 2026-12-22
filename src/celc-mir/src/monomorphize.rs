@@ -566,7 +566,7 @@ impl State{
    Expr::Typed{ty,expression}=>{
     if let Expr::Call{callee,..}=expression.as_ref(){
      if let Expr::Variable(name)=callee.as_ref(){
-      if matches!(name.as_str(),"__cel_codec_from_json"|"__cel_codec_from_term"){
+      if matches!(name.as_str(),"__cel_codec_from_json"|"__cel_codec_from_term"|"__cel_codec_uct_decode"|"__cel_codec_uct_decode_default"){
        return type_name(ty).ok().map(|t|format!("Result<{t},String>"));
       }
      }
@@ -666,6 +666,7 @@ impl State{
     };
     if name=="to_string"||name=="__cel_codec_to_json"{return Some("String".into());}
     if name=="__cel_codec_to_term"{return Some("Binary".into());}
+    if name=="__cel_codec_uct_encode"{return Some("Result<Binary,String>".into());}
     if let Some(owner)=name.strip_suffix("::from_json").or_else(||name.strip_suffix("::from_term")){
      return Some(format!("Result<{owner},String>"));
     }

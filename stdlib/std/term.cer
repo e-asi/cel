@@ -369,99 +369,15 @@ flatten_sequence(kind: u64, items: Vec<Heap<Term>>): Result<Vec<WireToken>, Stri
 
 /// 将纯数据 Term 编码成 UCT v1（受配置化的 codec 字节、节点与深度预算约束）。
 term_to_binary(value: Term): Result<Binary, String> ->
-    case split_term(value) of
-        WireNode::Container(container) -> std::term::encode_tokens(flatten_container(container)?);
-        WireNode::Scalar(t) -> {
-            tokens: Vec<WireToken> = vec:new();
-            vec:push(tokens, t);
-            std::term::encode_tokens(tokens)
-        }
-    end.
+    __cel_codec_uct_encode(value).
 
 /// 解码 UCT v1。默认允许 nil、true、false、ok、error 和 undefined 六个 atom。
 binary_to_term(bytes: Binary): Result<Term, String> ->
-    allowed: Vec<atom> = vec:new(),
-    binary_to_term_with_atoms(bytes, allowed).
+    __cel_codec_uct_decode_default(bytes).
 
 /// 额外允许最多 256 个调用方已有的 atom，适用于自定义标签和 Map 键。
 binary_to_term_with_atoms(bytes: Binary, allowed: Vec<atom>): Result<Term, String> ->
-    tokens = std::term::decode_tokens(bytes, allowed)?,
-    stack: Vec<Term> = vec:new(),
-    left_tokens = len(tokens),
-    while left_tokens > 0 {
-        left_tokens = left_tokens - 1;
-        case clone(tokens[left_tokens]) of
-            Err(Ok(t)) -> {
-                {kind, i8v, u8v, i16v, u16v, i32v, u32v} = t;
-                if kind == 11 -> vec:push(stack, Term::I8(i8v));
-                   kind == 12 -> vec:push(stack, Term::U8(u8v));
-                   kind == 13 -> vec:push(stack, Term::I16(i16v));
-                   kind == 14 -> vec:push(stack, Term::U16(u16v));
-                   kind == 15 -> vec:push(stack, Term::I32(i32v));
-                   kind == 16 -> vec:push(stack, Term::U32(u32v));
-                   _ -> return Err("invalid numeric Term token");
-                end
-            };
-            Err(Err(t)) -> {
-                {kind, i128v, u128v, f32v, charv} = t;
-                if kind == 17 -> vec:push(stack, Term::I128(i128v));
-                   kind == 18 -> vec:push(stack, Term::U128(u128v));
-                   kind == 19 -> vec:push(stack, Term::F32(f32v));
-                   kind == 20 -> vec:push(stack, Term::Char(charv));
-                   _ -> return Err("invalid numeric Term token");
-                end
-            };
-            Ok(t) -> {
-                {kind, n, signed, number, symbol, text, binary} = t;
-                if kind == 0 -> vec:push(stack, Term::Nil);
-                   kind == 1 -> vec:push(stack, Term::Bool(n == 1));
-                   kind == 2 -> vec:push(stack, Term::Int(signed));
-                   kind == 3 -> vec:push(stack, Term::UInt(n));
-                   kind == 4 -> vec:push(stack, Term::Float(number));
-                   kind == 5 -> vec:push(stack, Term::Atom(symbol));
-                   kind == 6 -> vec:push(stack, Term::Str(text));
-                   kind == 7 -> vec:push(stack, Term::Bin(binary));
-                   kind == 8 orelse kind == 9 -> begin
-                       items: Vec<Heap<Term>> = vec:new();
-                       cursor = len(stack);
-                       if n > cursor -> return Err("missing Term child"); end;
-                       left = n;
-                       while left > 0 {
-                           cursor = cursor - 1;
-                           left = left - 1;
-                           v = clone(stack[cursor]);
-                           child: Heap<Term> = heap_new(v)?;
-                           vec:push(items, child);
-                       }
-                       vec_truncate(stack, cursor);
-                       if kind == 8 -> vec:push(stack, Term::List(items));
-                          _ -> vec:push(stack, Term::Tuple(items))
-                       end
-                   end;
-                   _ -> begin
-                       entries: Map<atom, Heap<Term>> = maps:new();
-                       cursor = len(stack);
-                       if n > cursor / 2 -> return Err("missing Term Map value"); end;
-                       left = n;
-                       while left > 0 {
-                           cursor = cursor - 2;
-                           left = left - 1;
-                           case clone(stack[cursor + 1]) of
-                               Term::Atom(key) -> {
-                                   child: Heap<Term> = heap_new(clone(stack[cursor]))?;
-                                   maps:put(entries, key, child);
-                               };
-                               _ -> return Err("missing Term Map key");
-                           end
-                       }
-                       vec_truncate(stack, cursor);
-                       vec:push(stack, Term::Map(entries));
-                   end
-                end
-            }
-        end
-    },
-    case vec:pop(stack) of Some(v) -> Ok(v); None -> Err("missing Term root") end.
+    __cel_codec_uct_decode(bytes, allowed).
 
 /// 保留元素次序和堆节点，将动态元组转换为动态列表。
 tuple_to_list(value: Term): Result<Term, String> ->

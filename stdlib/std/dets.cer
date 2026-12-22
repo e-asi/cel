@@ -24,7 +24,10 @@ insert(table: Table, row: Term): Result<bool, String> ->
 
 /// 读取主键对应的对象，未命中返回 None。自定义 atom 使用 lookup/3 显式允许。
 lookup(table: Table, key: Term): Result<Option<Term>, String> ->
-    allowed: Vec<atom> = vec:new(), lookup(table,key,allowed).
+    case std::store::get(table.handle, term:term_to_binary(key)?)? of
+        Some(bytes) -> Ok(Some(term:binary_to_term(bytes)?));
+        None -> Ok(None)
+    end.
 
 /// 解码时额外允许调用者指定的 atom，避免从磁盘自动创建 atom。
 lookup(table: Table, key: Term, allowed: Vec<atom>): Result<Option<Term>, String> ->

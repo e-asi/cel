@@ -339,6 +339,391 @@ pub(super) fn iolist(tokens: &[Value], flatten: bool) -> Result<Value, String> {
     Ok(if flatten {Value::bytes(bytes)} else {U64(size as u64)})
 }
 
+
+fn default_atom_ids() -> Result<[AtomId; 6], String> {
+    static DEFAULT_IDS: std::sync::OnceLock<[AtomId; 6]> = std::sync::OnceLock::new();
+    if let Some(ids) = DEFAULT_IDS.get() {
+        return Ok(*ids);
+    }
+    let ids = [
+        AtomId::try_intern("nil").map_err(|e| e.to_string())?,
+        AtomId::try_intern("true").map_err(|e| e.to_string())?,
+        AtomId::try_intern("false").map_err(|e| e.to_string())?,
+        AtomId::try_intern("ok").map_err(|e| e.to_string())?,
+        AtomId::try_intern("error").map_err(|e| e.to_string())?,
+        AtomId::try_intern("undefined").map_err(|e| e.to_string())?,
+    ];
+    let _ = DEFAULT_IDS.set(ids);
+    Ok(ids)
+}
+
+#[inline]
+fn resolve_default_atom(name: &str, defaults: &[AtomId; 6]) -> Option<AtomId> {
+    match name {
+        "nil" => Some(defaults[0]),
+        "true" => Some(defaults[1]),
+        "false" => Some(defaults[2]),
+        "ok" => Some(defaults[3]),
+        "error" => Some(defaults[4]),
+        "undefined" => Some(defaults[5]),
+        _ => None,
+    }
+}
+
+/// Direct UCT v1 encoder for `std::term::Term` runtime values, bypassing
+/// `WireToken` flattening and Cel-side recursion.
+pub(crate) fn encode_term_value<C, F>(root: &Value, unbox_child: &F) -> Result<Vec<u8>, String>
+where
+    C: std::ops::Deref<Target = Value>,
+    F: Fn(&Value) -> Result<C, String>,
+{
+    let max_bytes = super::max_codec_bytes();
+    let max_depth = super::max_codec_depth();
+    let max_nodes = super::max_codec_nodes();
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(MAGIC);
+    let mut nodes = 0usize;
+
+    fn encode_node<C, F>(
+        value: &Value,
+        depth: usize,
+        nodes: &mut usize,
+        max_bytes: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        out: &mut Vec<u8>,
+        unbox_child: &F,
+    ) -> Result<(), String>
+    where
+        C: std::ops::Deref<Target = Value>,
+        F: Fn(&Value) -> Result<C, String>,
+    {
+        if depth > max_depth {
+            return Err("Term exceeds maximum nesting depth".into());
+        }
+        *nodes += 1;
+        if *nodes > max_nodes {
+            return Err("Term exceeds maximum node budget".into());
+        }
+        let Value::Variant { tag, payload } = value else {
+            return Err("expected Term value".into());
+        };
+        let tag_u8 = u8::try_from(*tag).map_err(|_| "invalid Term tag")?;
+        if out.len() >= max_bytes {
+            return Err("encoded Term exceeds codec byte limit".into());
+        }
+        out.push(tag_u8);
+        let range = "narrow Term integer out of range";
+        match (tag_u8, payload.as_deref()) {
+            (0, None) => {}
+            (1, Some(Value::Bool(b))) => out.push(u8::from(*b)),
+            (2, Some(Value::I64(i))) => out.extend_from_slice(&i.to_le_bytes()),
+            (3, Some(Value::U64(n))) => out.extend_from_slice(&n.to_le_bytes()),
+            (4, Some(Value::Float(FloatValue::F64(bits)))) => {
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            (5, Some(Value::Atom(atom))) => {
+                let bytes = atom.as_bytes();
+                if bytes.len() > MAX_ATOM_BYTES {
+                    return Err("Term atom exceeds 255 bytes".into());
+                }
+                let length = u32::try_from(bytes.len()).map_err(|_| "Term content too large")?;
+                out.extend_from_slice(&length.to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            (6, Some(Value::Text(text))) => {
+                let bytes = text.as_bytes();
+                let length = u32::try_from(bytes.len()).map_err(|_| "Term content too large")?;
+                if out.len().saturating_add(4 + bytes.len()) > max_bytes {
+                    return Err("encoded Term exceeds codec byte limit".into());
+                }
+                out.extend_from_slice(&length.to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            (7, Some(Value::Bytes(bin))) => {
+                let length = u32::try_from(bin.len()).map_err(|_| "Term content too large")?;
+                if out.len().saturating_add(4 + bin.len()) > max_bytes {
+                    return Err("encoded Term exceeds codec byte limit".into());
+                }
+                out.extend_from_slice(&length.to_le_bytes());
+                out.extend_from_slice(bin);
+            }
+            (8 | 9, Some(Value::Vector { elements, .. })) => {
+                let count = u32::try_from(elements.len())
+                    .map_err(|_| "Term container length overflow")?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for elem in elements.as_slice() {
+                    let child = unbox_child(elem)?;
+                    encode_node(&child, depth + 1, nodes, max_bytes, max_depth, max_nodes, out, unbox_child)?;
+                }
+            }
+            (10, Some(Value::Map(entries))) => {
+                let count = u32::try_from(entries.len())
+                    .map_err(|_| "Term container length overflow")?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for (k, v) in entries.iter() {
+                    let Value::Atom(atom) = k else {
+                        return Err("Term Map needs distinct atom keys".into());
+                    };
+                    *nodes += 1;
+                    if *nodes > max_nodes {
+                        return Err("Term exceeds maximum node budget".into());
+                    }
+                    let bytes = atom.as_bytes();
+                    if bytes.len() > MAX_ATOM_BYTES {
+                        return Err("Term atom exceeds 255 bytes".into());
+                    }
+                    let length = u32::try_from(bytes.len()).map_err(|_| "Term content too large")?;
+                    if out.len().saturating_add(5 + bytes.len()) > max_bytes {
+                        return Err("encoded Term exceeds codec byte limit".into());
+                    }
+                    out.push(5);
+                    out.extend_from_slice(&length.to_le_bytes());
+                    out.extend_from_slice(bytes);
+                    let child = unbox_child(v)?;
+                    encode_node(&child, depth + 1, nodes, max_bytes, max_depth, max_nodes, out, unbox_child)?;
+                }
+            }
+            (11, Some(Value::I64(n))) => out.extend_from_slice(&i8::try_from(*n).map_err(|_| range)?.to_le_bytes()),
+            (12, Some(Value::U64(n))) => out.extend_from_slice(&u8::try_from(*n).map_err(|_| range)?.to_le_bytes()),
+            (13, Some(Value::I64(n))) => out.extend_from_slice(&i16::try_from(*n).map_err(|_| range)?.to_le_bytes()),
+            (14, Some(Value::U64(n))) => out.extend_from_slice(&u16::try_from(*n).map_err(|_| range)?.to_le_bytes()),
+            (15, Some(Value::I64(n))) => out.extend_from_slice(&i32::try_from(*n).map_err(|_| range)?.to_le_bytes()),
+            (16, Some(Value::U64(n))) => out.extend_from_slice(&u32::try_from(*n).map_err(|_| range)?.to_le_bytes()),
+            (17, Some(Value::Wide(WideValue::I128(n)))) => out.extend_from_slice(&n.to_le_bytes()),
+            (18, Some(Value::Wide(WideValue::U128(n)))) => out.extend_from_slice(&n.to_le_bytes()),
+            (19, Some(Value::Float(FloatValue::F32(bits)))) => out.extend_from_slice(&bits.to_le_bytes()),
+            (20, Some(Value::Char(c))) => out.extend_from_slice(&u32::from(*c).to_le_bytes()),
+            _ => return Err("invalid Term tag or payload".into()),
+        }
+        if out.len() > max_bytes {
+            return Err("encoded Term exceeds codec byte limit".into());
+        }
+        Ok(())
+    }
+
+    encode_node(root, 0, &mut nodes, max_bytes, max_depth, max_nodes, &mut out, unbox_child)?;
+    Ok(out)
+}
+
+enum AtomAllowList<'a> {
+    DefaultOnly([AtomId; 6]),
+    Small([AtomId; 6], &'a [Value]),
+    Map(HashMap<&'a str, AtomId>),
+}
+
+impl<'a> AtomAllowList<'a> {
+    fn new(allowed: &'a [Value]) -> Result<Self, String> {
+        let defaults = default_atom_ids()?;
+        if allowed.is_empty() {
+            return Ok(Self::DefaultOnly(defaults));
+        }
+        for atom in allowed {
+            if !matches!(atom, Value::Atom(_)) {
+                return Err("expected allowed atom".into());
+            }
+        }
+        if allowed.len() <= 8 {
+            return Ok(Self::Small(defaults, allowed));
+        }
+        let mut map = HashMap::with_capacity(DEFAULT_ATOMS.len() + allowed.len());
+        map.extend(DEFAULT_ATOMS.iter().copied().zip(defaults));
+        for atom in allowed {
+            if let Value::Atom(id) = atom {
+                map.insert(id.as_str(), *id);
+            }
+        }
+        Ok(Self::Map(map))
+    }
+
+    #[inline]
+    fn resolve(&self, name: &str) -> Result<AtomId, String> {
+        match self {
+            Self::DefaultOnly(defaults) => {
+                resolve_default_atom(name, defaults).ok_or_else(|| "Term atom outside allow-list".into())
+            }
+            Self::Small(defaults, extra) => {
+                if let Some(id) = resolve_default_atom(name, defaults) {
+                    return Ok(id);
+                }
+                for atom in *extra {
+                    if let Value::Atom(id) = atom {
+                        if id.as_str() == name {
+                            return Ok(*id);
+                        }
+                    }
+                }
+                Err("Term atom outside allow-list".into())
+            }
+            Self::Map(map) => map
+                .get(name)
+                .copied()
+                .ok_or_else(|| "Term atom outside allow-list".into()),
+        }
+    }
+}
+
+/// Direct UCT v1 decoder into `std::term::Term` runtime values, bypassing
+/// `WireToken` vectors and Cel-side stack reconstruction.
+pub(crate) fn decode_term_value<F>(
+    input: &[u8],
+    allowed: &[Value],
+    box_child: &mut F,
+) -> Result<Value, String>
+where
+    F: FnMut(Value) -> Result<Value, String>,
+{
+    let mut input = input
+        .strip_prefix(MAGIC)
+        .ok_or("unknown Term format or version")?;
+    let atoms = AtomAllowList::new(allowed)?;
+    let max_depth = super::max_codec_depth();
+    let max_nodes = super::max_codec_nodes();
+    let mut nodes = 0usize;
+
+    fn decode_node<F>(
+        input: &mut &[u8],
+        atoms: &AtomAllowList<'_>,
+        depth: usize,
+        nodes: &mut usize,
+        max_depth: usize,
+        max_nodes: usize,
+        box_child: &mut F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(Value) -> Result<Value, String>,
+    {
+        if depth > max_depth {
+            return Err("Term exceeds maximum nesting depth".into());
+        }
+        *nodes += 1;
+        if *nodes > max_nodes {
+            return Err("Term exceeds maximum node budget".into());
+        }
+        let tag = word::<1>(input)?[0];
+        let payload = match tag {
+            0 => None,
+            1 => {
+                let b = word::<1>(input)?[0];
+                if b > 1 {
+                    return Err("invalid Term boolean".into());
+                }
+                Some(Value::Bool(b == 1))
+            }
+            2 => Some(Value::I64(i64::from_le_bytes(word(input)?))),
+            3 => Some(Value::U64(u64::from_le_bytes(word(input)?))),
+            4 => Some(Value::Float(FloatValue::F64(u64::from_le_bytes(word(input)?)))),
+            5 => {
+                let len = u32::from_le_bytes(word(input)?) as usize;
+                let bytes = take(input, len)?;
+                if len > MAX_ATOM_BYTES {
+                    return Err("Term atom exceeds 255 bytes".into());
+                }
+                let name = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in Term atom")?;
+                Some(Value::Atom(atoms.resolve(name)?))
+            }
+            6 => {
+                let len = u32::from_le_bytes(word(input)?) as usize;
+                let bytes = take(input, len)?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| "invalid UTF-8 in Term string")?
+                    .to_owned();
+                Some(Value::Text(text))
+            }
+            7 => {
+                let len = u32::from_le_bytes(word(input)?) as usize;
+                let bytes = take(input, len)?;
+                Some(Value::bytes(bytes.to_vec()))
+            }
+            8 | 9 => {
+                let count = u32::from_le_bytes(word(input)?) as usize;
+                if count > input.len() {
+                    return Err("truncated Term tree".into());
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let child = decode_node(input, atoms, depth + 1, nodes, max_depth, max_nodes, box_child)?;
+                    items.push(box_child(child)?);
+                }
+                Some(Value::Vector {
+                    capacity: items.len(),
+                    elements: items.into(),
+                })
+            }
+            10 => {
+                let count = u32::from_le_bytes(word(input)?) as usize;
+                if count.saturating_mul(2) > input.len() {
+                    return Err("truncated Term tree".into());
+                }
+                let mut map = crate::ordered_map::OrderedMap::default();
+                let mut seen: Option<HashSet<AtomId>> = if count > 8 {
+                    Some(HashSet::with_capacity(count))
+                } else {
+                    None
+                };
+                let mut small_keys: [Option<AtomId>; 8] = [None; 8];
+                let mut small_len = 0usize;
+                for _ in 0..count {
+                    *nodes += 1;
+                    if *nodes > max_nodes {
+                        return Err("Term exceeds maximum node budget".into());
+                    }
+                    let key_tag = word::<1>(input)?[0];
+                    if key_tag != 5 {
+                        return Err("Term Map needs distinct atom keys".into());
+                    }
+                    let len = u32::from_le_bytes(word(input)?) as usize;
+                    let bytes = take(input, len)?;
+                    if len > MAX_ATOM_BYTES {
+                        return Err("Term atom exceeds 255 bytes".into());
+                    }
+                    let name = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in Term atom")?;
+                    let key_atom = atoms.resolve(name)?;
+                    if let Some(ref mut set) = seen {
+                        if !set.insert(key_atom) {
+                            return Err("Term Map needs distinct atom keys".into());
+                        }
+                    } else {
+                        if small_keys[..small_len].contains(&Some(key_atom)) {
+                            return Err("Term Map needs distinct atom keys".into());
+                        }
+                        small_keys[small_len] = Some(key_atom);
+                        small_len += 1;
+                    }
+                    let child = decode_node(input, atoms, depth + 1, nodes, max_depth, max_nodes, box_child)?;
+                    let boxed = box_child(child)?;
+                    map.put(Value::Atom(key_atom), boxed);
+                }
+                Some(Value::Map(map))
+            }
+            11 => Some(Value::I64(i8::from_le_bytes(word(input)?).into())),
+            12 => Some(Value::U64(u8::from_le_bytes(word(input)?).into())),
+            13 => Some(Value::I64(i16::from_le_bytes(word(input)?).into())),
+            14 => Some(Value::U64(u16::from_le_bytes(word(input)?).into())),
+            15 => Some(Value::I64(i32::from_le_bytes(word(input)?).into())),
+            16 => Some(Value::U64(u32::from_le_bytes(word(input)?).into())),
+            17 => Some(Value::Wide(WideValue::I128(i128::from_le_bytes(word(input)?)))),
+            18 => Some(Value::Wide(WideValue::U128(u128::from_le_bytes(word(input)?)))),
+            19 => Some(Value::Float(FloatValue::F32(u32::from_le_bytes(word(input)?)))),
+            20 => Some(Value::Char(
+                char::from_u32(u32::from_le_bytes(word(input)?))
+                    .ok_or("invalid Unicode scalar in Term char")?,
+            )),
+            _ => return Err("unknown Term tag".into()),
+        };
+        Ok(Value::Variant {
+            tag: u32::from(tag),
+            payload: payload.map(Box::new),
+        })
+    }
+
+    let root = decode_node(&mut input, &atoms, 0, &mut nodes, max_depth, max_nodes, box_child)?;
+    if !input.is_empty() {
+        return Err("trailing Term data".into());
+    }
+    Ok(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

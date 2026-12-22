@@ -226,7 +226,7 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
         });
 
         for next_ver in 2..=upgrades {
-            let target_calls = (next_ver as u64 - 1) * calls_per_version;
+            let target_calls = completed.load(Ordering::Relaxed) + calls_per_version;
             let wait_deadline = Instant::now() + Duration::from_secs(30);
             while completed.load(Ordering::Relaxed) < target_calls {
                 assert!(traffic_alive.load(Ordering::Acquire), "traffic thread exited before reaching {target_calls} calls");
@@ -246,11 +246,13 @@ fn run_live_upgrade_under_traffic(workers: usize, upgrades: u32, calls_per_versi
             retired_pins.push(next_pin);
         }
 
-        let final_target = (upgrades as u64) * calls_per_version;
+        let final_target = completed.load(Ordering::Relaxed) + calls_per_version;
         let final_deadline = Instant::now() + Duration::from_secs(30);
-        while completed.load(Ordering::Relaxed) < final_target {
+        while completed.load(Ordering::Relaxed) < final_target
+            || max_seen_ver.load(Ordering::Relaxed) < upgrades as u64
+        {
             assert!(traffic_alive.load(Ordering::Acquire), "traffic thread exited before reaching {final_target} calls");
-            assert!(Instant::now() < final_deadline, "timed out waiting for {final_target} calls");
+            assert!(Instant::now() < final_deadline, "timed out waiting for {final_target} calls on v{upgrades}");
             std::thread::sleep(Duration::from_millis(1));
         }
         stop.store(true, Ordering::Release);

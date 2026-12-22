@@ -15,7 +15,10 @@ log(logfile: Log, value: Term): Result<u64, String> ->
 
 /// 根据记录号读取，不存在时返回 None。
 read(logfile: Log, index: u64): Result<Option<Term>, String> ->
-    allowed: Vec<atom> = vec:new(), read(logfile,index,allowed).
+    case std::store::read(logfile.handle, index)? of
+        Some(bytes) -> Ok(Some(term:binary_to_term(bytes)?));
+        None -> Ok(None)
+    end.
 
 /// 读取含自定义 atom 的记录，白名单与 term:binary_to_term_with_atoms 相同。
 read(logfile: Log, index: u64, allowed: Vec<atom>): Result<Option<Term>, String> ->

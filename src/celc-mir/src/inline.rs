@@ -61,7 +61,7 @@ fn is_inlinable_module_helper(name: &str) -> bool {
     {
         return false;
     }
-    name.starts_with("__cel_mod_") || name.starts_with("__cel_mono___cel_mod_")
+    name.starts_with("__cel_mod_") || name.starts_with("__cel_mono___cel_mod_") || name.starts_with("__cel_codec_fn_")
 }
 
 fn is_inlinable_builtin_call(name: &str) -> bool {
@@ -346,7 +346,7 @@ pub fn inline_small_helpers(functions: &mut [Function]) -> usize {
         return 0;
     }
     let mut total_inlined = 0usize;
-    for _pass in 0..2 {
+    for _pass in 0..3 {
         let candidates: HashMap<String, CalleePlan> = functions
             .iter()
             .filter_map(|f| eligible_callee(f).map(|plan| (f.name.clone(), plan)))

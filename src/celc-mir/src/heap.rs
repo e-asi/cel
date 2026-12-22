@@ -258,9 +258,27 @@ pub(super) fn codec_functions(kind: &str, name: &str, ty: &Type, types: &[TypeDe
             Type { name: "Result".into(), arguments: vec![ty.clone(), typ("String")] },
             Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
         ),
+        "uct_encode" => (
+            ty.clone(),
+            Type { name: "Result".into(), arguments: vec![typ("Binary"), typ("String")] },
+            Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
+        ),
+        "uct_decode" | "uct_decode_default" => (
+            typ("Binary"),
+            Type { name: "Result".into(), arguments: vec![ty.clone(), typ("String")] },
+            Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
+        ),
         _ => return fail("unknown codec kind"),
     };
-    let params = vec![Parameter { name: "value".into(), ty: param_ty }];
+    let params = if kind == "uct_decode" {
+        vec![
+            Parameter { name: "value".into(), ty: param_ty },
+            Parameter { name: "allowed".into(), ty: Type { name: "Vec".into(), arguments: vec![typ("atom")] } },
+        ]
+    } else {
+        vec![Parameter { name: "value".into(), ty: param_ty }]
+    };
+    let forward_args = params.iter().map(|p| Expr::Variable(p.name.clone())).collect();
     let function = |name: String, value: Expr| Item::Function(Function {
         name, type_params: Vec::new(), type_bounds: Vec::new(), where_clause: Vec::new(),
         is_async: false, public: false, message_id: None,
@@ -270,7 +288,7 @@ pub(super) fn codec_functions(kind: &str, name: &str, ty: &Type, types: &[TypeDe
         function(codec.clone(), placeholder),
         function(name.into(), Expr::Call {
             callee: Box::new(Expr::Variable(codec)),
-            arguments: vec![Expr::Variable("value".into())],
+            arguments: forward_args,
         }),
     ])
 }

@@ -6,7 +6,7 @@ use std::io::{self,Write};
 use celc_parser::value_builtins::ValueBuiltin;
 mod crypto;
 mod re;
-mod term_wire;
+pub(crate) mod term_wire;
 mod text_ops;
 mod zip;
 mod zlib;

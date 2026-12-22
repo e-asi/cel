@@ -73,7 +73,7 @@ impl State{
   if let Expr::Call{callee,arguments}=e{
    if let Expr::Variable(name)=callee.as_ref(){
     if let Some(value)=self.sequence_pattern_expr(name,arguments,locals,expected)?{return Ok(Some(value));}
-    if matches!(name.as_str(), "__cel_codec_to_json" | "__cel_codec_to_term") {
+    if matches!(name.as_str(), "__cel_codec_to_json" | "__cel_codec_to_term" | "__cel_codec_uct_encode") {
      let [arg] = arguments.as_slice() else { return fail("codec encode expects 1 argument"); };
      let value = self.expr(arg, locals, None)?;
      let ty = self.infer(&value, locals).and_then(|n| concrete(&n).ok())
@@ -81,6 +81,22 @@ impl State{
      return Ok(Some(Expr::Typed {
       ty,
       expression: Box::new(Expr::Call { callee: callee.clone(), arguments: vec![value] }),
+     }));
+    }
+    if matches!(name.as_str(), "__cel_codec_uct_decode" | "__cel_codec_uct_decode_default") {
+     let exp_ty = expected.and_then(|n| concrete(n).ok())
+      .and_then(|t| if t.name == "Result" && t.arguments.len() == 2 { Some(t.arguments[0].clone()) } else { None })
+      .ok_or_else(|| Error("uct_decode requires an expected Result<Term, String> type".into()))?;
+     let lowered_args = if name == "__cel_codec_uct_decode" {
+      let [bytes, allowed] = arguments.as_slice() else { return fail("uct_decode expects 2 arguments"); };
+      vec![self.expr(bytes, locals, Some("Binary"))?, self.expr(allowed, locals, Some("Vec<atom>"))?]
+     } else {
+      let [bytes] = arguments.as_slice() else { return fail("uct_decode_default expects 1 argument"); };
+      vec![self.expr(bytes, locals, Some("Binary"))?]
+     };
+     return Ok(Some(Expr::Typed {
+      ty: exp_ty,
+      expression: Box::new(Expr::Call { callee: callee.clone(), arguments: lowered_args }),
      }));
     }
     if let Some((owner, kind)) = name.strip_suffix("::from_json").map(|o| (o, "__cel_codec_from_json"))
