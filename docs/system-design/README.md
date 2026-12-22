@@ -22,6 +22,7 @@
 
 | 文档 | 核心主题 |
 | --- | --- |
+| [百万级 Erlang-on-Cel Actor 运行时与编译器系统设计](erlang-actor-c1m-architecture.md) | `spawn` 与 `gen_server` 单态化展开、`:kill` $\rightarrow$ `:killed` 去中心化信号、64-bit `Pid` 分页表、320B 缓存行隔离 PCB、三游标无锁邮箱、Per-Worker 双分层时间轮与 4000 Reductions 公平调度 |
 | [Actor 消息收发、邮箱与寻址全链路](actor-messaging.md) | 64 分片三态分页 `ActorDirectory`、无锁链式 MPSC 邮箱与无 ABA 节点回收、本地直达与标量叶子、`RefMailbox` O(1) 选择性接收 |
 | [调度器、可恢复执行与时间片抢占](scheduler-and-resumable-jit.md) | Work-Stealing 分片注入器与 Dekker 位图唤醒、无栈异步 MIR、`owned_async` 帧、Cranelift 可恢复 JIT 与 Funded 标量循环、LLVM 检查点段 |
 | [等待登记表、取消竞争与分层时间轮定时器](wait-registry-and-timers.md) | 256 分片 `WaitRegistry` 唯一赢家状态机、4 级 64 槽位图时间轮、多 Worker 分片 64 额度租约与 Windows 高分辨率 Parker |
