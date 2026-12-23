@@ -66,6 +66,12 @@ impl Counter {
         }
     }
 
+    pub(super) fn reload_abi(self, b: &mut FunctionBuilder, ctx: Value) {
+        if self == Self::Local {
+            read_abi(b, ctx);
+        }
+    }
+
     pub(super) fn get(self, b: &mut FunctionBuilder) -> Value {
         match self {
             Self::Local => b.use_var(local()),

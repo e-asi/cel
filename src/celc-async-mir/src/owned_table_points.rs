@@ -514,7 +514,12 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
                     && (ast::proc_syntax::is_proc_intrinsic(&f.name)
                         || matches!(
                             f.name.as_str(),
-                            "__cel_local_op_ref_make_ref_0" | "__cel_local_op_ref_ref_eq_0"
+                            "__cel_local_op_ref_make_ref_0"
+                                | "__cel_local_op_ref_ref_eq_0"
+                                | crate::builtins::UNIX_MS
+                                | crate::builtins::PROCESS_ARGS
+                                | crate::builtins::SHUTDOWN_REQUESTED
+                                | crate::builtins::REQUEST_SHUTDOWN
                         )
                         || crate::builtins::concurrent_operation(&f.name)
                             .is_some_and(|(m, _, _)| m == "pg"))
@@ -617,7 +622,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
                 &proc_forwarders,
                 &inline_helpers,
             );
-            !(is_void && !has_non_close && !name.starts_with("__cel_mod_"))
+            has_c1m_proc || !(is_void && !has_non_close && !name.starts_with("__cel_mod_"))
         })
         .cloned()
         .collect();

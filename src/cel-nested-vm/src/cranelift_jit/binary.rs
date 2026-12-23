@@ -506,6 +506,80 @@ pub(super) fn sync_binary_len(ctx: &mut JitContext, idx: usize) {
 }
 
 #[inline]
+pub(super) fn sync_all_binary_lens(ctx: &mut JitContext) {
+    for idx in 0..ctx.binary_caps.len() {
+        if ctx.binary_caps[idx] != 0 {
+            sync_binary_len(ctx, idx);
+        }
+    }
+}
+
+pub(super) fn compact_binaries(
+    ctx: &mut JitContext,
+    remap: &[u32],
+    new_len: usize,
+    shrink: bool,
+) -> usize {
+    sync_all_binary_lens(ctx);
+    ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
+    ctx.io_read_bin_slots = [None; 4];
+    if new_len == 0 {
+        ctx.binaries = BinaryPool::new();
+        ctx.binary_headers.clear();
+        ctx.binary_caps.clear();
+        if shrink || ctx.binary_headers.capacity() > 64 {
+            ctx.binary_headers.shrink_to(0);
+            ctx.binary_caps.shrink_to(0);
+        }
+        ctx.pinned_binary_buffers.clear();
+        ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+        ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+        return 0;
+    }
+    let detach_pinned = !ctx.pinned_binary_buffers.is_empty();
+    let mut ordered: Vec<Option<CowBinary>> = (0..new_len).map(|_| None).collect();
+    for (old_idx, &dst) in remap.iter().enumerate() {
+        if dst != u32::MAX {
+            if let Some(b) = ctx.binaries.get(old_idx) {
+                let kept = match b {
+                    CowBinary::PinnedSlice { .. } if detach_pinned => {
+                        CowBinary::from_slice(b.as_slice())
+                    }
+                    other => other.clone(),
+                };
+                ordered[dst as usize] = Some(kept);
+            }
+        }
+    }
+    ctx.pinned_binary_buffers.clear();
+    if shrink {
+        ctx.pinned_binary_buffers.shrink_to_fit();
+    }
+    let mut new_pool = BinaryPool::new();
+    let mut new_hdrs = Vec::with_capacity(new_len);
+    let mut new_caps = Vec::with_capacity(new_len);
+    let mut live_bytes = 0usize;
+    for (idx, opt) in ordered.into_iter().enumerate() {
+        let view = opt.expect("mapped live binary slot");
+        let wcap = compute_write_cap(&view);
+        live_bytes = live_bytes.saturating_add(view.len());
+        new_pool.push(view);
+        let slice = new_pool[idx].as_slice();
+        new_hdrs.push(super::vec::VecHeader {
+            ptr: slice.as_ptr(),
+            len: slice.len() as u64,
+        });
+        new_caps.push(wcap);
+    }
+    ctx.binaries = new_pool;
+    ctx.binary_headers = new_hdrs;
+    ctx.binary_caps = new_caps;
+    ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+    ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+    live_bytes
+}
+
+#[inline]
 fn invalidate_binary_cap(ctx: &mut JitContext, idx: usize) {
     sync_binary_len(ctx, idx);
     if let Some(cap) = ctx.binary_caps.get_mut(idx) {

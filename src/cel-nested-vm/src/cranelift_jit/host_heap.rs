@@ -151,6 +151,33 @@ pub(super) fn intern(ops: &mut Operations, name: &str) -> Result<u32, String> {
 }
 
 #[inline]
+pub(super) fn fast_cell_shape(
+    ops: &Operations,
+    meta: u64,
+) -> Option<(&ValueShape, usize, bool)> {
+    if meta == 0 {
+        return None;
+    }
+    let op_id = (meta >> 32) as u32;
+    if op_id == u32::MAX {
+        return None;
+    }
+    let entry = ops.entries.get_index(op_id as usize)?.1;
+    (entry.fast_len > 0).then(|| {
+        (
+            entry.prepared.shape(),
+            entry.fast_len as usize,
+            entry.compact_tag,
+        )
+    })
+}
+
+#[inline]
+pub(super) fn sync_host_cells_len(ctx: &mut JitContext) {
+    sync_len(ctx);
+}
+
+#[inline]
 fn sync_len(ctx: &mut JitContext) {
     let len = ctx.host_cells_len;
     if ctx.host_cells.len() < len {

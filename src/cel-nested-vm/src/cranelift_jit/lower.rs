@@ -4533,28 +4533,40 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
     true
 }
 
-fn find_elided_clones(
+pub(super) fn find_elided_clones(
     func: &Function,
     functions: &HashMap<&str, &Function>,
 ) -> std::collections::HashSet<Reg> {
     let n_blocks = func.blocks.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
     for (bi, block) in func.blocks.iter().enumerate() {
         match block.exit {
             Some(Exit::Jump(t)) => {
                 succs[bi].push(t.0);
-                preds[t.0].push(bi);
             }
             Some(Exit::Branch { yes, no, .. }) => {
                 succs[bi].push(yes.0);
-                preds[yes.0].push(bi);
                 if no.0 != yes.0 {
                     succs[bi].push(no.0);
-                    preds[no.0].push(bi);
                 }
             }
             _ => {}
+        }
+    }
+
+    let mut def_counts = vec![0usize; func.kinds.len()];
+    for &p in &func.parameters {
+        if p.0 < def_counts.len() {
+            def_counts[p.0] += 1;
+        }
+    }
+    for blk in &func.blocks {
+        for o in &blk.operations {
+            for r in celc_mir::nested::defined_register_iter(o) {
+                if r.0 < def_counts.len() {
+                    def_counts[r.0] += 1;
+                }
+            }
         }
     }
 
@@ -4598,7 +4610,7 @@ fn find_elided_clones(
 
     let mut elided = std::collections::HashSet::new();
     for (def_b, block) in func.blocks.iter().enumerate() {
-        for op in &block.operations {
+        for (def_oi, op) in block.operations.iter().enumerate() {
             let (dest, source) = match op {
                 Op::Clone { dest, source } if !func.kinds[source.0].is_copy_value() => (dest, source),
                 Op::Index { dest, source, .. }
@@ -4614,7 +4626,7 @@ fn find_elided_clones(
                 }
                 _ => continue,
             };
-            // 1. Collect all non-copy registers derived from `dest`.
+            // 1. Collect all non-copy registers derived from `dest` (including transitive Index borrows).
             let mut tainted = std::collections::HashSet::new();
             tainted.insert(*dest);
             let mut changed = true;
@@ -4624,6 +4636,7 @@ fn find_elided_clones(
                     for o in &blk.operations {
                         match o {
                             Op::Field { dest: d, source: s, .. }
+                            | Op::Index { dest: d, source: s, .. }
                             | Op::Clone { dest: d, source: s }
                                 if tainted.contains(s) && !func.kinds[d.0].is_copy_value() =>
                             {
@@ -4642,18 +4655,21 @@ fn find_elided_clones(
                     }
                 }
             }
+            if tainted.iter().any(|r| def_counts.get(r.0).copied().unwrap_or(0) != 1) {
+                continue;
+            }
 
-            // 2. Verify every use of `tainted` is strictly read-only and record use blocks.
+            // 2. Verify every use of `tainted` is strictly read-only.
             let mut ro_ok = true;
-            let mut use_blocks = std::collections::HashSet::new();
-            for (bi, blk) in func.blocks.iter().enumerate() {
+            let mut any_use = false;
+            for blk in &func.blocks {
                 for o in &blk.operations {
                     let touches = match o {
                         Op::Phi { sources, .. } => sources.iter().any(|(_, r)| tainted.contains(r)),
                         _ => celc_mir::nested::operand_iter(o).any(|r| tainted.contains(&r)),
                     };
                     if touches {
-                        use_blocks.insert(bi);
+                        any_use = true;
                         if !op_is_readonly_on(o, &tainted) {
                             ro_ok = false;
                             break;
@@ -4677,41 +4693,72 @@ fn find_elided_clones(
                     _ => {}
                 }
             }
-            if !ro_ok || use_blocks.is_empty() {
+            if !ro_ok || !any_use {
                 continue;
             }
 
-            // 3. Find all blocks on CFG paths from `def_b` to `use_blocks`.
-            let mut fwd = vec![false; n_blocks];
-            let mut stack = vec![def_b];
-            fwd[def_b] = true;
-            while let Some(b) = stack.pop() {
-                for &nxt in &succs[b] {
-                    if !fwd[nxt] {
-                        fwd[nxt] = true;
-                        stack.push(nxt);
+            // 3. Exact instruction-level backward liveness of `tainted` registers across the CFG.
+            //    This allows eliding `d = clone(m); get(d); put(m)` in the same basic block
+            //    while conservatively rejecting any mutation of `source` while `tainted` is still live.
+            let mut phi_edge_uses: Vec<std::collections::HashSet<Reg>> =
+                vec![std::collections::HashSet::new(); n_blocks];
+            for s_blk in &func.blocks {
+                for o in &s_blk.operations {
+                    if let Op::Phi { sources, .. } = o {
+                        for &(pred, r) in sources {
+                            if tainted.contains(&r) && pred.0 < n_blocks {
+                                phi_edge_uses[pred.0].insert(r);
+                            }
+                        }
                     }
                 }
             }
-            let mut live = vec![false; n_blocks];
-            let mut bstack: Vec<usize> = use_blocks.into_iter().filter(|&b| fwd[b]).collect();
-            for &b in &bstack {
-                live[b] = true;
-            }
-            while let Some(b) = bstack.pop() {
-                if b == def_b {
-                    continue;
-                }
-                for &pr in &preds[b] {
-                    if fwd[pr] && !live[pr] {
-                        live[pr] = true;
-                        bstack.push(pr);
+            let mut live_in: Vec<std::collections::HashSet<Reg>> =
+                vec![std::collections::HashSet::new(); n_blocks];
+            let mut live_out: Vec<std::collections::HashSet<Reg>> =
+                vec![std::collections::HashSet::new(); n_blocks];
+            let mut lchanged = true;
+            while lchanged {
+                lchanged = false;
+                for bi in (0..n_blocks).rev() {
+                    let mut new_out = phi_edge_uses[bi].clone();
+                    for &succ in &succs[bi] {
+                        for &r in &live_in[succ] {
+                            new_out.insert(r);
+                        }
+                    }
+                    let mut cur = new_out.clone();
+                    for o in func.blocks[bi].operations.iter().rev() {
+                        if matches!(o, Op::Phi { .. }) {
+                            continue;
+                        }
+                        for d in celc_mir::nested::defined_register_iter(o) {
+                            cur.remove(&d);
+                        }
+                        for u in celc_mir::nested::operand_iter(o) {
+                            if tainted.contains(&u) {
+                                cur.insert(u);
+                            }
+                        }
+                    }
+                    for o in &func.blocks[bi].operations {
+                        if let Op::Phi { dest: pd, .. } = o {
+                            cur.remove(pd);
+                        }
+                    }
+                    if new_out != live_out[bi] {
+                        live_out[bi] = new_out;
+                        lchanged = true;
+                    }
+                    if cur != live_in[bi] {
+                        live_in[bi] = cur;
+                        lchanged = true;
                     }
                 }
             }
 
-            // 4. Collect non-copy aliases of `source` (excluding `tainted`) and ensure
-            //    none of them is mutated in any block in `live`.
+            // 4. Collect non-copy aliases of `source` (excluding `tainted`, propagating across
+            //    already-elided clones) and ensure none is mutated while `tainted` is live.
             let mut src_aliases = std::collections::HashSet::new();
             src_aliases.insert(*source);
             let mut schanged = true;
@@ -4720,6 +4767,22 @@ fn find_elided_clones(
                 for blk in &func.blocks {
                     for o in &blk.operations {
                         match o {
+                            Op::Clone { dest: d, source: s } if elided.contains(d) => {
+                                if src_aliases.contains(s)
+                                    && !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && src_aliases.insert(*d)
+                                {
+                                    schanged = true;
+                                }
+                                if src_aliases.contains(d)
+                                    && !tainted.contains(s)
+                                    && !func.kinds[s.0].is_copy_value()
+                                    && src_aliases.insert(*s)
+                                {
+                                    schanged = true;
+                                }
+                            }
                             Op::Field { dest: d, source: s, .. } => {
                                 if src_aliases.contains(s)
                                     && !tainted.contains(d)
@@ -4772,18 +4835,28 @@ fn find_elided_clones(
 
             let mut src_safe = true;
             for (bi, blk) in func.blocks.iter().enumerate() {
-                if !live[bi] {
-                    continue;
-                }
-                for o in &blk.operations {
+                let mut cur = live_out[bi].clone();
+                for (oi, o) in blk.operations.iter().enumerate().rev() {
                     if matches!(o, Op::Phi { .. }) {
                         continue;
                     }
-                    if celc_mir::nested::operand_iter(o).any(|r| src_aliases.contains(&r))
+                    let uses_tainted = celc_mir::nested::operand_iter(o).any(|r| tainted.contains(&r));
+                    let tainted_live_here =
+                        (!cur.is_empty() || uses_tainted) && !(bi == def_b && oi == def_oi);
+                    if tainted_live_here
+                        && celc_mir::nested::operand_iter(o).any(|r| src_aliases.contains(&r))
                         && !op_is_readonly_on(o, &src_aliases)
                     {
                         src_safe = false;
                         break;
+                    }
+                    for d in celc_mir::nested::defined_register_iter(o) {
+                        cur.remove(&d);
+                    }
+                    for u in celc_mir::nested::operand_iter(o) {
+                        if tainted.contains(&u) {
+                            cur.insert(u);
+                        }
                     }
                 }
                 if !src_safe {

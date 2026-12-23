@@ -3908,11 +3908,13 @@ fn finish_generic_value_reply(
 }
 
 fn fast_direct_sleep_ms(ctx: &mut JitContext<'_>) -> u8 {
-    ctx.slice_fuel -= 1;
-    if ctx.slice_fuel <= 0 {
-        let control = super::jit_safepoint(ctx);
-        if control != 0 {
-            return control;
+    if !ctx.stackless_proc_mode {
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let control = super::jit_safepoint(ctx);
+            if control != 0 {
+                return control;
+            }
         }
     }
     let Some(&ms) = ctx.arg_slots.first() else {
@@ -3975,22 +3977,38 @@ fn try_fast_direct_proc_words(
     arg_words_len: usize,
     ret_words_len: usize,
 ) -> Option<u8> {
-    ctx.slice_fuel -= 1;
-    if ctx.slice_fuel <= 0 {
-        let control = super::jit_safepoint(ctx);
-        if control != 0 {
-            return Some(control);
+    if !ctx.stackless_proc_mode {
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let control = super::jit_safepoint(ctx);
+            if control != 0 {
+                return Some(control);
+            }
         }
     }
     let Some(host) = ctx.table_point_host else {
         ctx.codec_error = Some(format!("C1M process host not attached for {callee}"));
         return Some(FAULT_HOST_CALL as u8);
     };
-    let (Some(arg_words), Some(ret_words)) = (
-        ctx.arg_slots.get(..arg_words_len),
-        ctx.ret_slots.get_mut(..ret_words_len),
-    ) else {
+    if arg_words_len > ctx.arg_slots.len() || ret_words_len > ctx.ret_slots.len() {
         return Some(FAULT_INVALID_VALUE as u8);
+    }
+    let mut arg_inline = [0u64; 16];
+    let mut arg_spill = Vec::new();
+    let arg_buf: &[u64] = if arg_words_len <= arg_inline.len() {
+        arg_inline[..arg_words_len].copy_from_slice(&ctx.arg_slots[..arg_words_len]);
+        &arg_inline[..arg_words_len]
+    } else {
+        arg_spill.extend_from_slice(&ctx.arg_slots[..arg_words_len]);
+        arg_spill.as_slice()
+    };
+    let mut ret_inline = [0u64; 16];
+    let mut ret_spill = Vec::new();
+    let ret_buf: &mut [u64] = if ret_words_len <= ret_inline.len() {
+        &mut ret_inline[..ret_words_len]
+    } else {
+        ret_spill.resize(ret_words_len, 0);
+        ret_spill.as_mut_slice()
     };
     let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
     let mut ord = ctx.io_ordinal;
@@ -4009,23 +4027,30 @@ fn try_fast_direct_proc_words(
         })
     };
     let Ok(words_res) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        host.proc_op_words_inline(fast_op, callee, arg_words, ret_words, &mut alloc_ticket)
+        host.proc_op_words_inline(fast_op, callee, arg_buf, ret_buf, ctx, &mut alloc_ticket)
     })) else {
         return Some(super::FAULT_TRAP as u8);
     };
     ctx.io_ordinal = ord;
+    if matches!(words_res, Ok(crate::owned_async::ProcWordsOutcome::Ready { .. })) && ret_words_len > 0 {
+        ctx.ret_slots[..ret_words_len].copy_from_slice(&ret_buf[..ret_words_len]);
+    }
     match words_res {
         Ok(crate::owned_async::ProcWordsOutcome::Ready { force_safepoint }) => {
             if force_safepoint {
-                let consumed =
-                    (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
-                ctx.slice_granted = 0;
-                ctx.slice_fuel = 0;
-                ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
-                if ctx.quantum_limit != u64::MAX {
-                    ctx.quantum_limit = ctx.fuel_used;
-                }
-                if !ctx.stackless_proc_mode {
+                if ctx.stackless_proc_mode {
+                    if ctx.quantum_limit != u64::MAX {
+                        ctx.quantum_limit = 1;
+                    }
+                } else {
+                    let consumed =
+                        (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+                    ctx.slice_granted = 0;
+                    ctx.slice_fuel = 0;
+                    ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
+                    if ctx.quantum_limit != u64::MAX {
+                        ctx.quantum_limit = ctx.fuel_used;
+                    }
                     let control = super::jit_safepoint(ctx);
                     if control != 0 {
                         return Some(control);

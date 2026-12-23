@@ -238,6 +238,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) last_yield_fuel: u64,
     pub(in crate::cranelift_jit) in_fiber: bool,
     pub(in crate::cranelift_jit) runtime_clone_plans: Vec<Arc<ClonePlan>>,
+    pub(in crate::cranelift_jit) runtime_clone_shapes: Vec<ValueShape>,
     pub(in crate::cranelift_jit) cached_mutex_scope: Option<(std::sync::Weak<AtomicBool>, Arc<AtomicBool>)>,
     pub(in crate::cranelift_jit) cached_mutex: Option<(u64, Arc<crate::concurrent::ActorMutex>)>,
     pub(in crate::cranelift_jit) io_invocation: u64,
@@ -246,10 +247,13 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) io_release: [u8; 32],
     pub(in crate::cranelift_jit) io_read_bin_slots: [Option<usize>; 4],
     pub(in crate::cranelift_jit) proc_ckpt_ptr: *mut u64,
+    pub(in crate::cranelift_jit) proc_ckpt_frames: *mut proc_stackless::PushedCkptArena,
     pub(in crate::cranelift_jit) proc_resume_site: u32,
     pub(in crate::cranelift_jit) proc_ckpt_len: u32,
     pub(in crate::cranelift_jit) stackless_proc_mode: bool,
     pub(in crate::cranelift_jit) proc_allow_yield: bool,
+    pub(in crate::cranelift_jit) proc_hibernate_gc: bool,
+    pub(in crate::cranelift_jit) const_text_arcs: *const Vec<Arc<String>>,
 }
 
 const _: () = {
@@ -1171,11 +1175,15 @@ pub(super) fn register_runtime_clone_plan(ctx: &mut JitContext, shape: &ValueSha
     if !needs_deep_clone(shape) {
         return u32::MAX;
     }
+    if let Some(pos) = ctx.runtime_clone_shapes.iter().position(|s| s == shape) {
+        return RUNTIME_PLAN_TAG | (pos as u32);
+    }
     let Some(plan) = ClonePlan::new(shape) else {
         return u32::MAX;
     };
     let idx = ctx.runtime_clone_plans.len();
     ctx.runtime_clone_plans.push(Arc::new(plan));
+    ctx.runtime_clone_shapes.push(shape.clone());
     RUNTIME_PLAN_TAG | (idx as u32)
 }
 
@@ -2037,6 +2045,7 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
         builder.symbol_lookup_fn(Box::new(|name: &str| -> Option<*const u8> {
             match name {
                 "cel_jit_safepoint" => Some(jit_safepoint as *const u8),
+                "cel_jit_proc_push_ckpt" => Some(proc_stackless::jit_proc_push_ckpt as *const u8),
                 "cel_jit_grow_stack" => Some(stack::grow as *const u8),
                 "cel_jit_codec" => Some(codecs::jit_codec as *const u8),
                 "cel_jit_value_codec" => Some(codecs::jit_value_codec as *const u8),
@@ -2855,6 +2864,7 @@ impl CompiledProgram {
             last_yield_fuel: 0,
             in_fiber: false,
             runtime_clone_plans: Vec::new(),
+            runtime_clone_shapes: Vec::new(),
             cached_mutex_scope: None,
             cached_mutex: None,
             io_invocation: 0,
@@ -2863,10 +2873,13 @@ impl CompiledProgram {
             io_release: [0u8; 32],
             io_read_bin_slots: [None; 4],
             proc_ckpt_ptr: std::ptr::null_mut(),
+            proc_ckpt_frames: std::ptr::null_mut(),
             proc_resume_site: 0,
             proc_ckpt_len: 0,
             stackless_proc_mode: false,
             proc_allow_yield: false,
+            proc_hibernate_gc: false,
+            const_text_arcs: std::ptr::null(),
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
@@ -3546,6 +3559,7 @@ impl CompiledProgram {
             last_yield_fuel: 0,
             in_fiber: fiber_cfg.is_some(),
             runtime_clone_plans: Vec::new(),
+            runtime_clone_shapes: Vec::new(),
             cached_mutex_scope: None,
             cached_mutex: None,
             io_invocation: io_ticket_base.map_or(0, |t| t.0),
@@ -3554,10 +3568,13 @@ impl CompiledProgram {
             io_release: io_ticket_base.map_or([0u8; 32], |t| t.3),
             io_read_bin_slots: [None; 4],
             proc_ckpt_ptr: std::ptr::null_mut(),
+            proc_ckpt_frames: std::ptr::null_mut(),
             proc_resume_site: 0,
             proc_ckpt_len: 0,
             stackless_proc_mode: false,
             proc_allow_yield: false,
+            proc_hibernate_gc: false,
+            const_text_arcs: std::ptr::null(),
         };
         let mut encoded = StackSlotBuf::new();
         let head_len = parameters.as_slice().len();
@@ -4484,6 +4501,7 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         last_yield_fuel: 0,
         in_fiber: false,
         runtime_clone_plans: Vec::new(),
+        runtime_clone_shapes: Vec::new(),
         cached_mutex_scope: None,
         cached_mutex: None,
         io_invocation: 0,
@@ -4492,10 +4510,13 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         io_release: [0u8; 32],
         io_read_bin_slots: [None; 4],
         proc_ckpt_ptr: std::ptr::null_mut(),
+        proc_ckpt_frames: std::ptr::null_mut(),
         proc_resume_site: 0,
         proc_ckpt_len: 0,
         stackless_proc_mode: false,
         proc_allow_yield: false,
+        proc_hibernate_gc: false,
+        const_text_arcs: std::ptr::null(),
     };
     f(&mut ctx)
 }

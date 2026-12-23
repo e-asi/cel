@@ -702,3 +702,539 @@ main(): u64 ->
     // sum_{i=1..4000} (23 + 2*i) = 4000*23 + 4000*4001 = 92_000 + 16_004_000 = 16_096_000
     assert_eq!(exec.outcome.reply, Some(Value::U64(16_096_000)));
 }
+
+#[test]
+fn posterior_heavy_game_players_with_containers_large_messages_and_zero_fallback() {
+    let src = r#"
+struct Coord3D {
+    map_id: u64,
+    x: i64,
+    y: i64,
+    z: i64
+}
+
+struct BagItem {
+    item_id: u64,
+    count: u64,
+    grade: u64
+}
+
+struct PlayerState {
+    id: u64,
+    name: String,
+    guild: String,
+    level: u64,
+    exp: u64,
+    gold: u64,
+    hp: i64,
+    atk: u64,
+    pos: Coord3D,
+    bag: Vec<BagItem>,
+    skills: Map<String, u64>
+}
+
+struct GameCmd {
+    reply_to: Pid,
+    op: u64,
+    dx: i64,
+    dy: i64,
+    exp_gain: u64,
+    gold_gain: u64,
+    skill_key: String,
+    loot: Vec<BagItem>
+}
+
+struct PlayerSnap {
+    id: u64,
+    title: String,
+    level: u64,
+    gold: u64,
+    bag_len: u64,
+    skill_lv: u64,
+    pos_sum: i64
+}
+
+merge_loot(bag: Vec<BagItem>, loot: Vec<BagItem>, idx: u64): Vec<BagItem> ->
+    case idx >= len(loot) of
+        true -> bag;
+        false ->
+            it = clone(loot[idx]),
+            vec_push(bag, it),
+            merge_loot(bag, loot, idx + 1)
+    end.
+
+bag_score(bag: Vec<BagItem>, idx: u64, acc: u64): u64 ->
+    case idx >= len(bag) of
+        true -> acc;
+        false ->
+            it = clone(bag[idx]),
+            bag_score(bag, idx + 1, acc + it.item_id * it.count + it.grade)
+    end.
+
+step_player(st: PlayerState, cmd: GameCmd): PlayerState ->
+    skey = cmd.skill_key,
+    new_bag = merge_loot(st.bag, cmd.loot, 0),
+    skills_mut = st.skills,
+    prev_lv = maps:get_or(clone(skills_mut), clone(skey), 0),
+    maps:put(skills_mut, skey, prev_lv + 1),
+    new_exp = st.exp + cmd.exp_gain,
+    lvl_up = new_exp / 100,
+    PlayerState {
+        id: st.id,
+        name: st.name,
+        guild: st.guild,
+        level: st.level + lvl_up,
+        exp: new_exp % 100,
+        gold: st.gold + cmd.gold_gain,
+        hp: st.hp - 3,
+        atk: st.atk + lvl_up * 2,
+        pos: Coord3D {
+            map_id: st.pos.map_id,
+            x: st.pos.x + cmd.dx,
+            y: st.pos.y + cmd.dy,
+            z: st.pos.z + 1
+        },
+        bag: new_bag,
+        skills: skills_mut
+    }.
+
+snap_player(st: PlayerState, skey: String): PlayerSnap ->
+    sk = maps:get_or(st.skills, skey, 0),
+    blen = len(clone(st.bag)),
+    bscore = bag_score(st.bag, 0, 0),
+    PlayerSnap {
+        id: st.id,
+        title: st.guild + ":" + st.name,
+        level: st.level,
+        gold: st.gold + bscore,
+        bag_len: blen,
+        skill_lv: sk,
+        pos_sum: st.pos.x + st.pos.y + st.pos.z
+    }.
+
+player_loop(st: PlayerState): void ->
+    empty_loot: Vec<BagItem> = vec:new(),
+    cmd: GameCmd = receive
+        m -> m
+    after 15000 ->
+        GameCmd {
+            reply_to: self(),
+            op: 0,
+            dx: 0,
+            dy: 0,
+            exp_gain: 0,
+            gold_gain: 0,
+            skill_key: "none",
+            loot: empty_loot
+        }
+    end,
+    case cmd.op == 0 of
+        true ->
+            rep_to = cmd.reply_to,
+            snap = snap_player(st, cmd.skill_key),
+            rep_to ! snap;
+        false ->
+            next_st = step_player(st, cmd),
+            player_loop(next_st)
+    end.
+
+spawn_players(i: u64, n: u64, guild_tag: String, base_bag: Vec<BagItem>, base_skills: Map<String, u64>, acc: Vec<Pid>): Vec<Pid> ->
+    case i > n of
+        true -> acc;
+        false ->
+            b = clone(base_bag),
+            s = clone(base_skills),
+            g = clone(guild_tag),
+            p = spawn(fn[i: u64, g: String, b: Vec<BagItem>, s: Map<String, u64>]() ->
+                st = PlayerState {
+                    id: i,
+                    name: "hero",
+                    guild: g,
+                    level: 1,
+                    exp: 0,
+                    gold: i * 10,
+                    hp: 500,
+                    atk: 20,
+                    pos: Coord3D { map_id: 7, x: 10, y: 20, z: 0 },
+                    bag: b,
+                    skills: s
+                },
+                player_loop(st)
+            end),
+            vec_push(acc, p),
+            spawn_players(i + 1, n, guild_tag, base_bag, base_skills, acc)
+    end.
+
+tick_all(me: Pid, pids: Vec<Pid>, idx: u64, n: u64, loot_pack: Vec<BagItem>): Vec<Pid> ->
+    case idx >= n of
+        true -> pids;
+        false ->
+            cmd = GameCmd {
+                reply_to: me,
+                op: 1,
+                dx: 3,
+                dy: -2,
+                exp_gain: 125,
+                gold_gain: 50,
+                skill_key: "slash",
+                loot: clone(loot_pack)
+            },
+            pids[idx] ! cmd,
+            tick_all(me, pids, idx + 1, n, loot_pack)
+    end.
+
+query_all(me: Pid, pids: Vec<Pid>, idx: u64, n: u64): Vec<Pid> ->
+    case idx >= n of
+        true -> pids;
+        false ->
+            empty_l: Vec<BagItem> = vec:new(),
+            q = GameCmd {
+                reply_to: me,
+                op: 0,
+                dx: 0,
+                dy: 0,
+                exp_gain: 0,
+                gold_gain: 0,
+                skill_key: "slash",
+                loot: empty_l
+            },
+            pids[idx] ! q,
+            query_all(me, pids, idx + 1, n)
+    end.
+
+collect_snaps(rem: u64, acc: u64): u64 ->
+    case rem == 0 of
+        true -> acc;
+        false ->
+            s: PlayerSnap = receive
+                r -> r
+            end,
+            title_ok: u64 = case s.title == "cel_guild:hero" of true -> 1; false -> 0 end,
+            pos_ok: u64 = case s.pos_sum == 34 of true -> 9032; false -> 0 end,
+            val = s.level * 1000 + s.bag_len * 100 + s.skill_lv * 10 + title_ok + s.gold + pos_ok,
+            collect_snaps(rem - 1, acc + val)
+    end.
+
+main(): u64 ->
+    n: u64 = 3200,
+    me = self(),
+    base_bag: Vec<BagItem> = vec:new(),
+    vec_push(base_bag, BagItem { item_id: 101, count: 2, grade: 5 }),
+    base_skills: Map<String, u64> = #{"slash" => 3, "shield" => 1},
+    pids: Vec<Pid> = vec_with_capacity(3200),
+    pids1 = spawn_players(1, n, "cel_guild", base_bag, base_skills, pids),
+    loot: Vec<BagItem> = vec:new(),
+    vec_push(loot, BagItem { item_id: 202, count: 1, grade: 9 }),
+    pids2 = tick_all(me, pids1, 0, n, clone(loot)),
+    pids3 = tick_all(me, pids2, 0, n, loot),
+    _pids4 = query_all(me, pids3, 0, n),
+    collect_snaps(n, 0).
+"#;
+    let exec = evaluate(src, Mode::Program, Options::default())
+        .unwrap_or_else(|errs| panic!("3200 heavy game players failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    assert_eq!(exec.outcome.reply, Some(Value::U64(93_174_400)));
+}
+
+#[test]
+fn actor_jit_heap_watermark_mark_compact_gc_100k_mutations_bounded_memory() {
+    // 500 parked request-reply turns * 20 loop iterations * ~100B transient String/Vec/Map garbage
+    // = > 1,000,000 bytes + 30,000+ transient container handles that would exceed > 5 MiB without
+    // Watermark Mark-Compact GC, yet stays < 512 KiB with per-actor compaction + hibernate!
+    let src = r#"
+struct GcState {
+    tag: String,
+    hist: Vec<u64>,
+    counters: Map<String, u64>,
+    rounds: u64
+}
+
+churn_iter(i: u64, n: u64, seed: u64, tag: String, m: Map<String, u64>): {String, Map<String, u64>} ->
+    case i >= n of
+        true -> {tag, m};
+        false ->
+            tmp_s = clone(tag) + "_ephemeral_garbage_string_payload_for_watermark_gc_test",
+            tmp_v: Vec<u64> = vec_with_capacity(16),
+            vec_push(tmp_v, seed + i),
+            vec_push(tmp_v, len(tmp_s)),
+            cur = maps:get_or(clone(m), "hot", 0),
+            maps:put(m, "hot", cur + tmp_v[0] % 7 + 1),
+            churn_iter(i + 1, n, seed, tag, m)
+    end.
+
+maybe_hib(rounds: u64): bool ->
+    case (rounds % 50) == 49 of
+        true ->
+            process:hibernate(),
+            true;
+        false ->
+            false
+    end.
+
+step_gc_state(st: GcState, op: u64): GcState ->
+    h0 = st.hist[0],
+    rds = st.rounds,
+    {next_tag, next_map} = churn_iter(0, 20, op, st.tag, st.counters),
+    next_hist: Vec<u64> = vec_with_capacity(4),
+    vec_push(next_hist, h0 + 1),
+    vec_push(next_hist, op),
+    _ = maybe_hib(rds),
+    GcState {
+        tag: next_tag,
+        hist: next_hist,
+        counters: next_map,
+        rounds: rds + 1
+    }.
+
+finish_gc_state(st: GcState): u64 ->
+    hot = maps:get_or(st.counters, "hot", 0),
+    hlen = len(clone(st.hist)),
+    hsum = st.hist[0] + st.hist[hlen - 1],
+    hot + hsum + len(st.tag) + st.rounds.
+
+gc_actor_loop(st: GcState): void ->
+    req: {Pid, u64} = receive
+        x -> x
+    after 10000 ->
+        {self(), 0}
+    end,
+    {caller, op} = req,
+    case op == 0 of
+        true ->
+            caller ! finish_gc_state(st);
+        false ->
+            next_st = step_gc_state(st, op),
+            ack: u64 = 1,
+            caller ! ack,
+            gc_actor_loop(next_st)
+    end.
+
+ping_gc_turns(me: Pid, target: Pid, i: u64, total: u64): u64 ->
+    case i > total of
+        true ->
+            zero: u64 = 0,
+            target ! {me, zero},
+            fin: u64 = receive r -> r end,
+            fin;
+        false ->
+            target ! {me, i},
+            _ack: u64 = receive r -> r end,
+            ping_gc_turns(me, target, i + 1, total)
+    end.
+
+main(): u64 ->
+    me = self(),
+    p = spawn(fn() ->
+        init_h: Vec<u64> = vec:new(),
+        vec_push(init_h, 10),
+        vec_push(init_h, 20),
+        init_m: Map<String, u64> = #{"hot" => 0},
+        gc_actor_loop(GcState {
+            tag: "survivor",
+            hist: init_h,
+            counters: init_m,
+            rounds: 0
+        })
+    end),
+    ping_gc_turns(me, p, 1, 500).
+"#;
+    let exec = evaluate(src, Mode::Program, Options::default())
+        .unwrap_or_else(|errs| panic!("Watermark Mark-Compact GC stress failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    assert!(
+        exec.outcome.stats.peak_memory_bytes < 512 * 1024,
+        "GC failed to bound actor heap growth: peak_memory_bytes = {}",
+        exec.outcome.stats.peak_memory_bytes
+    );
+    assert!(matches!(exec.outcome.reply, Some(Value::U64(v)) if v > 40_000));
+}
+#[test]
+fn multi_frame_deep_and_recursive_suspending_call_stack_with_large_gs_call_and_signals() {
+    let proj = TempProjectDir::new("multi_frame_heavy_gs");
+
+    fs::write(
+        proj.0.join("inv_srv.cer"),
+        r#"
+module inv_srv.
+behaviour(gen_server).
+export_all.
+
+struct BigReq {
+    who: String,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    items: Vec<u64>
+}
+
+struct BigRep {
+    label: String,
+    sum: u64,
+    echo_items: Vec<u64>,
+    meta: Map<String, u64>,
+    seq: u64,
+    pad1: u64,
+    pad2: u64
+}
+
+struct State {
+    prefix: String,
+    calls: u64
+}
+
+enum Call {
+    SyncEval(BigReq) -> BigRep,
+    AsyncEval(BigReq) -> BigRep
+}
+
+enum Cast {
+    Noop
+}
+
+init(prefix: String): gen_server::Init<State> ->
+    gen_server:init_ok(State { prefix: prefix, calls: 0 }).
+
+sum_vec(xs: Vec<u64>, i: u64, acc: u64): u64 ->
+    case i >= len(xs) of
+        true -> acc;
+        false -> sum_vec(xs, i + 1, acc + xs[i])
+    end.
+
+build_sync_reply(r: BigReq, pfx: String, next_calls: u64): BigRep ->
+    vsum = sum_vec(clone(r.items), 0, 0),
+    total = r.a + r.b + r.c + r.d + r.e + vsum + next_calls,
+    meta: Map<String, u64> = #{"total" => total},
+    BigRep {
+        label: pfx + ":" + r.who,
+        sum: total,
+        echo_items: r.items,
+        meta: meta,
+        seq: next_calls,
+        pad1: 11,
+        pad2: 22
+    }.
+
+handle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->
+    case req of
+        Call::SyncEval(r) ->
+            next_calls = state.calls + 1,
+            pfx = clone(state.prefix),
+            next_state = State { prefix: state.prefix, calls: next_calls },
+            rep = build_sync_reply(r, pfx, next_calls),
+            gen_server:reply(rep, next_state);
+        Call::AsyncEval(r) ->
+            typed_from: gen_server::From<BigRep> = gen_server:bind_from(req, from),
+            next_calls = state.calls + 1,
+            pfx = clone(state.prefix),
+            next_state = State { prefix: state.prefix, calls: next_calls },
+            vsum = sum_vec(clone(r.items), 0, 0),
+            total = r.a + r.b + r.c + r.d + r.e + vsum + next_calls,
+            _ = spawn(fn[typed_from: gen_server::From<BigRep>, r: BigReq, total: u64, next_calls: u64, pfx: String]() ->
+                _ = receive after 5 -> true end,
+                meta: Map<String, u64> = #{"total" => total},
+                rep = BigRep {
+                    label: pfx + ":" + r.who,
+                    sum: total,
+                    echo_items: r.items,
+                    meta: meta,
+                    seq: next_calls,
+                    pad1: 33,
+                    pad2: 44
+                },
+                _ = gen_server:reply_to(typed_from, rep)
+            end),
+            gen_server:noreply(next_state)
+    end.
+
+handle_cast(_msg: Cast, state: State): gen_server::CastResult<State> ->
+    gen_server:noreply(state).
+"#,
+    )
+    .expect("write inv_srv.cer");
+
+    fs::write(
+        proj.0.join("main.cer"),
+        r#"
+module main.
+import inv_srv;
+export_all.
+
+recursive_suspend_depth(srv: Pid, depth: u64, tag: String): u64 ->
+    case depth == 0 of
+        true ->
+            xs: Vec<u64> = vec:new(),
+            vec_push(xs, 7),
+            vec_push(xs, 8),
+            req = inv_srv::BigReq {
+                who: tag,
+                a: 1, b: 2, c: 3, d: 4, e: 5,
+                items: xs
+            },
+            case gen_server:call(srv, inv_srv::Call::AsyncEval(req), 5000) of
+                Ok(rep) ->
+                    el = len(rep.echo_items),
+                    p2 = rep.pad2,
+                    mval = maps:get_or(rep.meta, "total", 0),
+                    mval + el + p2;
+                Err(_) -> 0
+            end;
+        false ->
+            live_str = tag + "_d",
+            inner = recursive_suspend_depth(srv, depth - 1, clone(live_str)),
+            xs: Vec<u64> = vec:new(),
+            vec_push(xs, depth),
+            req = inv_srv::BigReq {
+                who: live_str,
+                a: 10, b: 20, c: 30, d: 40, e: 50,
+                items: xs
+            },
+            case gen_server:call(srv, inv_srv::Call::SyncEval(req), 5000) of
+                Ok(rep) -> inner + rep.sum + rep.pad1;
+                Err(_) -> 0
+            end
+    end.
+
+main(): u64 ->
+    case inv_srv:start_link("gs") of
+        Ok(srv) ->
+            {wpid, wmref} = spawn_monitor(fn() -> true end),
+            down_ok: u64 = receive
+                {'DOWN', r, p, _reason} ->
+                    case r == wmref andalso p == wpid of
+                        true -> 1000;
+                        false -> 0
+                    end
+            after 5000 ->
+                0
+            end,
+            res = recursive_suspend_depth(srv, 10, "root"),
+            res + down_ok;
+        Err(_) ->
+            0
+    end.
+"#,
+    )
+    .expect("write main.cer");
+
+    let exec = evaluate_project(&proj.0, "main", Options::default())
+        .unwrap_or_else(|errs| panic!("multi-frame deep recursive GsCall failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    assert_eq!(exec.outcome.reply, Some(Value::U64(2807)));
+}

@@ -1,9 +1,11 @@
 //! Zero-fiber unboxed stackless Cranelift compilation & execution for C1M processes.
 //!
-//! Compiles spawned `.cer` process loops (`echo_loop`, stateful actors, `gen_server` loops)
-//! directly into unboxed native Cranelift machine code that suspends and resumes on the
-//! normal worker OS stack with **zero `corosensei` fiber stacks**, **zero `Value` boxing**,
-//! and **zero `HashMap` or `Vec` allocations per message hop**.
+//! Compiles `.cer` `main` and spawned actor/GenServer call graphs (including arbitrary
+//! `String`, `Vec`, `Map`, `Binary`, recursive `Heap<T>`/`Owned<T>`, large structs/enums,
+//! deep multi-function `reaches_suspend` chains, >256-block functions, and recursion)
+//! directly into unboxed native Cranelift machine code executing on the worker OS thread
+//! stack with **zero `corosensei` fiber stacks**, **zero `Value` tree round-trips**, and
+//! **static-root Watermark Mark-Compact per-actor GC**.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -13,7 +15,9 @@ use std::time::Instant;
 
 use celc_async_mir::owned::{OwnedPlan, SegmentExit};
 use celc_mir::nested::{BasicBlock, Block as MirBlock, Exit, Function, Op, Reg};
-use celc_mir::sum_layout::{FloatKind, FloatValue, SumVariant, Value, ValueShape, WideValue};
+use celc_mir::sum_layout::{
+    FloatKind, FloatValue, SharedBytes as VmSharedBytes, SumVariant, Value, ValueShape, WideValue,
+};
 use celc_mir::vector_liveness::VectorPlan;
 use celc_parser::wide::WideInt;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -35,10 +39,11 @@ use super::lower::{
 };
 use super::ops::{lower_clone_value, lower_op, pack_slot_to_i64, unpack_slot_from_i64};
 use super::{
-    binary, contains_carrier, create_jit_module, function_locally_eligible, has_carrier_abi,
-    heap_cells, host_call, host_heap, is_heap_carrier, logical_frame_bytes, map,
-    print_builtin_kind, slot_count, slots, stack, text, vec, Arena, ArenaVec, BorrowedText,
-    ClonePlan, CodeMemory, JitContext, ShapeLayout, DUMMY_DEADLINE, FAULT_ARITHMETIC,
+    binary, codecs, contains_carrier, create_jit_module, decode_entry_value, decode_value,
+    encode_entry_value, encode_value, function_locally_eligible, heap_cells, host_call, host_heap,
+    is_heap_carrier, logical_frame_bytes, map, print_builtin_kind,
+    register_runtime_clone_plan, slot_count, slots, stack, text, vec, Arena, ArenaVec,
+    BorrowedText, ClonePlan, CodeMemory, JitContext, ShapeLayout, DUMMY_DEADLINE, FAULT_ARITHMETIC,
     FAULT_BRIDGE, FAULT_CANCELLED, FAULT_CODEC, FAULT_DEADLINE, FAULT_DEPTH, FAULT_HOST_CALL,
     FAULT_INVALID_VALUE, FAULT_MEMORY, FAULT_NONE, FAULT_OUTPUT, FAULT_TRAP, FAULT_WRONG_VARIANT,
     FUEL_SLICE, OFF_ARG_SLOTS, OFF_FAULT, OFF_PROC_ALLOW_YIELD, OFF_PROC_CKPT_LEN,
@@ -53,8 +58,9 @@ type StacklessTrampoline = unsafe extern "C" fn(*mut JitContext<'_>, u64) -> i32
 
 /// Returns `true` iff every flattened slot of `shape` is pure self-contained bits
 /// (zero pointers, zero `JitContext` pool handles, trivial copy/drop).
+#[inline]
 pub(crate) fn is_self_contained_flat_shape(shape: &ValueShape) -> bool {
-    if is_heap_carrier(shape) || ShapeLayout::of(shape).is_none() {
+    if is_heap_carrier(shape) {
         return false;
     }
     match shape {
@@ -81,6 +87,11 @@ pub(crate) fn is_self_contained_flat_shape(shape: &ValueShape) -> bool {
 }
 
 #[inline]
+fn is_supported_stackless_shape(shape: &ValueShape) -> bool {
+    ShapeLayout::of(shape).is_some()
+}
+
+#[inline]
 fn is_suspending_call_name(name: &str) -> bool {
     if let Some(callee) = celc_async_mir::owned::inline_proc_callee(name) {
         if celc_async_mir::owned::is_suspending_proc_callee(callee) {
@@ -95,21 +106,2251 @@ fn is_suspending_call_name(name: &str) -> bool {
     false
 }
 
-#[derive(Clone)]
-pub(crate) struct StacklessProcEntry {
+// ---------------------------------------------------------------------------
+// Multi-Frame Stackless Continuation Frame & Per-Actor `ActorJitHeap`
+// ---------------------------------------------------------------------------
+
+const CKPT_INLINE_CAP: usize = 12;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CkptWords {
+    inline: [u64; CKPT_INLINE_CAP],
+    len: u16,
+    spill: Option<Box<[u64]>>,
+}
+
+impl CkptWords {
+    #[inline]
+    pub(crate) fn from_slice(src: &[u64]) -> Self {
+        let n = src.len();
+        if n <= CKPT_INLINE_CAP {
+            let mut inline = [0u64; CKPT_INLINE_CAP];
+            inline[..n].copy_from_slice(src);
+            Self {
+                inline,
+                len: n as u16,
+                spill: None,
+            }
+        } else {
+            Self {
+                inline: [0u64; CKPT_INLINE_CAP],
+                len: n as u16,
+                spill: Some(src.into()),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        match &self.spill {
+            Some(b) => b,
+            None => &self.inline[..self.len as usize],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u64] {
+        match &mut self.spill {
+            Some(b) => b,
+            None => &mut self.inline[..self.len as usize],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SavedCkptFrame {
+    pub(crate) fn_id: u16,
+    pub(crate) site_id: u16,
+    pub(crate) words: CkptWords,
+}
+
+#[derive(Default)]
+pub(in crate::cranelift_jit) struct PushedCkptArena {
+    pub(crate) frames: Vec<(u16, u16, u32, u32)>,
+    pub(crate) words: Vec<u64>,
+}
+
+impl PushedCkptArena {
+    #[inline]
+    fn with_default_capacity() -> Self {
+        Self {
+            frames: Vec::with_capacity(16),
+            words: Vec::with_capacity(256),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.words.clear();
+    }
+}
+
+/// C-ABI helper invoked on the cold park/yield unwind path of stackless sub-functions
+/// (and outer callers unwinding above a parked sub-function). Appends a continuation
+/// frame `[innermost .. outermost]` into the flat TLS arena (0 heap allocations in steady
+/// state) and returns the destination `*mut u64` buffer.
+pub(super) extern "C" fn jit_proc_push_ckpt(
+    raw_ctx: *mut JitContext<'_>,
+    fn_id: u32,
+    site_id: u32,
+    words_len: u32,
+) -> *mut u64 {
+    let ctx = unsafe { &mut *raw_ctx };
+    debug_assert!(!ctx.proc_ckpt_frames.is_null());
+    let arena = unsafe { &mut *ctx.proc_ckpt_frames };
+    let n = words_len as usize;
+    let start = arena.words.len();
+    if n > 0 {
+        arena.words.resize(start + n, 0);
+    }
+    arena
+        .frames
+        .push((fn_id as u16, site_id as u16, start as u32, words_len));
+    if n == 0 {
+        arena.words.as_mut_ptr()
+    } else {
+        unsafe { arena.words.as_mut_ptr().add(start) }
+    }
+}
+
+const INITIAL_GC_HANDLE_THRESHOLD: usize = 64;
+
+/// Per-actor native container heap (`String`, `Vec`, `Map`, `Binary`, `Heap<T>`/`Owned<T>`).
+///
+/// Allocated lazily ONLY when an actor actually creates heap containers after parking
+/// (`0` bytes allocated for pure-scalar actors!). Mounted into and unmounted from the
+/// worker-TLS `ProcJitRunner` via `O(1)` pointer/header swaps (`0` data copies).
+pub(crate) struct ActorJitHeap {
+    texts: text::TextArena,
+    vecs: Vec<vec::JitVec>,
+    vec_headers: Vec<vec::JitVecHeader>,
+    maps: Vec<map::JitMap>,
+    map_scalar_headers: Vec<map::ScalarMapHeader>,
+    map_strings: indexmap::IndexSet<map::MapString<'static>>,
+    binaries: binary::BinaryPool,
+    binary_headers: Vec<vec::VecHeader<u8>>,
+    binary_caps: Vec<u64>,
+    pinned_binary_buffers: Vec<binary::SharedBytes>,
+    host_cells: Vec<host_heap::FastHostCell>,
+    host_vm_cells: HashMap<usize, Value>,
+    runtime_clone_plans: Vec<Arc<ClonePlan>>,
+    runtime_clone_shapes: Vec<ValueShape>,
+    heap_bytes: usize,
+    gc_threshold: usize,
+}
+
+// SAFETY: Every buffer inside `ActorJitHeap` is exclusively owned by one parked or
+// single-worker-mounted actor at a time; internal raw header pointers (`vec_headers`,
+// `map_scalar_headers`, `binary_headers`, `PinnedSlice`) point into heap allocations
+// moved together with `ActorJitHeap` and refreshed on mount.
+unsafe impl Send for ActorJitHeap {}
+
+impl ActorJitHeap {
+    pub(crate) fn new_empty() -> Self {
+        Self {
+            texts: text::TextArena::new(),
+            vecs: Vec::new(),
+            vec_headers: Vec::new(),
+            maps: Vec::new(),
+            map_scalar_headers: Vec::new(),
+            map_strings: indexmap::IndexSet::new(),
+            binaries: binary::BinaryPool::new(),
+            binary_headers: Vec::new(),
+            binary_caps: Vec::new(),
+            pinned_binary_buffers: Vec::new(),
+            host_cells: Vec::new(),
+            host_vm_cells: HashMap::new(),
+            runtime_clone_plans: Vec::new(),
+            runtime_clone_shapes: Vec::new(),
+            heap_bytes: 0,
+            gc_threshold: INITIAL_GC_HANDLE_THRESHOLD,
+        }
+    }
+
+    #[inline]
+    fn ctx_has_any_heap(ctx: &JitContext<'_>) -> bool {
+        !ctx.texts.is_empty()
+            || !ctx.vecs.is_empty()
+            || !ctx.maps.is_empty()
+            || ctx.binaries.len() > 0
+            || ctx.host_cells_len > 0
+            || !ctx.host_cells.is_empty()
+    }
+
+    #[inline]
+    fn ctx_total_handles(ctx: &JitContext<'_>) -> usize {
+        ctx.texts.len()
+            + ctx.vecs.len()
+            + ctx.maps.len()
+            + ctx.binaries.len()
+            + ctx.host_cells_len
+    }
+
+    #[inline]
+    fn mount_into_ctx(&mut self, ctx: &mut JitContext<'static>) {
+        std::mem::swap(&mut ctx.texts, &mut self.texts);
+        ctx.text_fast_handle = u64::MAX;
+        ctx.text_fast_ptr = std::ptr::null_mut();
+        ctx.text_fast_len = 0;
+        ctx.text_fast_cap = 0;
+
+        std::mem::swap(&mut ctx.vecs, &mut self.vecs);
+        std::mem::swap(&mut ctx.vec_headers, &mut self.vec_headers);
+        ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+        ctx.scratch_vec_handle = u64::MAX;
+        ctx.scratch_vec_handle2 = u64::MAX;
+
+        std::mem::swap(&mut ctx.maps, &mut self.maps);
+        std::mem::swap(&mut ctx.map_scalar_headers, &mut self.map_scalar_headers);
+        std::mem::swap(&mut ctx.map_strings, &mut self.map_strings);
+        ctx.map_scalar_headers_ptr = if ctx.map_scalar_headers.capacity() > 0 {
+            ctx.map_scalar_headers.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+
+        std::mem::swap(&mut ctx.binaries, &mut self.binaries);
+        std::mem::swap(&mut ctx.binary_headers, &mut self.binary_headers);
+        std::mem::swap(&mut ctx.binary_caps, &mut self.binary_caps);
+        std::mem::swap(&mut ctx.pinned_binary_buffers, &mut self.pinned_binary_buffers);
+        ctx.binary_headers_ptr = if ctx.binary_headers.capacity() > 0 {
+            ctx.binary_headers.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        ctx.binary_caps_ptr = if ctx.binary_caps.capacity() > 0 {
+            ctx.binary_caps.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
+        ctx.io_read_bin_slots = [None; 4];
+
+        std::mem::swap(&mut ctx.host_cells, &mut self.host_cells);
+        std::mem::swap(&mut ctx.host_vm_cells, &mut self.host_vm_cells);
+        ctx.host_cells_len = ctx.host_cells.len();
+        ctx.host_cells_cap = ctx.host_cells.capacity();
+        ctx.host_cells_ptr = if ctx.host_cells_cap > 0 {
+            ctx.host_cells.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+
+        std::mem::swap(&mut ctx.runtime_clone_plans, &mut self.runtime_clone_plans);
+        std::mem::swap(&mut ctx.runtime_clone_shapes, &mut self.runtime_clone_shapes);
+        ctx.heap_bytes = self.heap_bytes;
+    }
+
+    #[inline]
+    fn unmount_from_ctx(&mut self, ctx: &mut JitContext<'static>) {
+        ctx.sync_text_fast();
+        if !ctx.vecs.is_empty() {
+            vec::sync_all_vec_lens(ctx);
+        }
+        if ctx.binaries.len() > 0 {
+            binary::sync_all_binary_lens(ctx);
+        }
+        if ctx.host_cells_len > 0 {
+            host_heap::sync_host_cells_len(ctx);
+        }
+
+        std::mem::swap(&mut self.texts, &mut ctx.texts);
+        ctx.text_fast_handle = u64::MAX;
+        ctx.text_fast_ptr = std::ptr::null_mut();
+        ctx.text_fast_len = 0;
+        ctx.text_fast_cap = 0;
+
+        std::mem::swap(&mut self.vecs, &mut ctx.vecs);
+        std::mem::swap(&mut self.vec_headers, &mut ctx.vec_headers);
+        ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+        ctx.scratch_vec_handle = u64::MAX;
+        ctx.scratch_vec_handle2 = u64::MAX;
+
+        std::mem::swap(&mut self.maps, &mut ctx.maps);
+        std::mem::swap(&mut self.map_scalar_headers, &mut ctx.map_scalar_headers);
+        std::mem::swap(&mut self.map_strings, &mut ctx.map_strings);
+        ctx.map_scalar_headers_ptr = std::ptr::null();
+        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+
+        std::mem::swap(&mut self.binaries, &mut ctx.binaries);
+        std::mem::swap(&mut self.binary_headers, &mut ctx.binary_headers);
+        std::mem::swap(&mut self.binary_caps, &mut ctx.binary_caps);
+        std::mem::swap(&mut self.pinned_binary_buffers, &mut ctx.pinned_binary_buffers);
+        ctx.binary_headers_ptr = std::ptr::null();
+        ctx.binary_caps_ptr = std::ptr::null();
+        ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
+        ctx.io_read_bin_slots = [None; 4];
+
+        std::mem::swap(&mut self.host_cells, &mut ctx.host_cells);
+        std::mem::swap(&mut self.host_vm_cells, &mut ctx.host_vm_cells);
+        ctx.host_cells_ptr = std::ptr::null_mut();
+        ctx.host_cells_len = 0;
+        ctx.host_cells_cap = 0;
+
+        std::mem::swap(&mut self.runtime_clone_plans, &mut ctx.runtime_clone_plans);
+        std::mem::swap(&mut self.runtime_clone_shapes, &mut ctx.runtime_clone_shapes);
+        self.heap_bytes = ctx.heap_bytes;
+        ctx.heap_bytes = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static-Root Watermark Mark-Compact GC (`O(live)` at Clean Suspend Boundaries)
+// ---------------------------------------------------------------------------
+
+struct MarkRemap {
+    texts: Vec<u32>,
+    next_text: u32,
+    bins: Vec<u32>,
+    next_bin: u32,
+    vecs: Vec<u32>,
+    next_vec: u32,
+    maps: Vec<u32>,
+    next_map: u32,
+    host_cells: Vec<u32>,
+    next_host_cell: u32,
+}
+
+impl MarkRemap {
+    fn new(ctx: &JitContext<'_>) -> Self {
+        Self {
+            texts: vec![u32::MAX; ctx.texts.len()],
+            next_text: 0,
+            bins: vec![u32::MAX; ctx.binaries.len()],
+            next_bin: 0,
+            vecs: vec![u32::MAX; ctx.vecs.len()],
+            next_vec: 0,
+            maps: vec![u32::MAX; ctx.maps.len()],
+            next_map: 0,
+            host_cells: vec![u32::MAX; ctx.host_cells_len],
+            next_host_cell: 0,
+        }
+    }
+}
+
+fn mark_and_remap_slots(
+    ctx: &mut JitContext<'_>,
+    table: &StacklessProcTable,
+    state: &mut MarkRemap,
+    shape: &ValueShape,
+    slots: &mut [u64],
+) {
+    if is_self_contained_flat_shape(shape) {
+        return;
+    }
+    if is_heap_carrier(shape) {
+        let old_idx = slots[0] as usize;
+        if old_idx >= state.host_cells.len() {
+            return;
+        }
+        let mapped = state.host_cells[old_idx];
+        if mapped != u32::MAX {
+            slots[0] = u64::from(mapped);
+            return;
+        }
+        let new_id = state.next_host_cell;
+        state.next_host_cell += 1;
+        state.host_cells[old_idx] = new_id;
+        slots[0] = u64::from(new_id);
+
+        let cell = ctx.host_cells[old_idx];
+        if let Some((inner_shape, fast_len, compact_tag)) =
+            host_heap::fast_cell_shape(&table.host_heap_ops, cell.meta)
+        {
+            if !is_self_contained_flat_shape(inner_shape) {
+                let mut unpacked = [0u64; 4];
+                if compact_tag {
+                    unpacked[0] = (cell.meta >> 24) & 0xFF;
+                    unpacked[1..4].copy_from_slice(&cell.words);
+                } else {
+                    unpacked[..fast_len].copy_from_slice(&cell.words[..fast_len]);
+                }
+                mark_and_remap_slots(ctx, table, state, inner_shape, &mut unpacked[..fast_len]);
+                if compact_tag {
+                    ctx.host_cells[old_idx].words.copy_from_slice(&unpacked[1..4]);
+                } else {
+                    ctx.host_cells[old_idx].words[..fast_len]
+                        .copy_from_slice(&unpacked[..fast_len]);
+                }
+            }
+        }
+        return;
+    }
+
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            let h = slots[0];
+            if (h & (text::CONST_TEXT_TAG | text::BORROWED_TEXT_TAG)) != 0 {
+                return;
+            }
+            let old_idx = h as usize;
+            if old_idx >= state.texts.len() {
+                return;
+            }
+            let mapped = state.texts[old_idx];
+            if mapped != u32::MAX {
+                slots[0] = u64::from(mapped);
+            } else {
+                let new_id = state.next_text;
+                state.next_text += 1;
+                state.texts[old_idx] = new_id;
+                slots[0] = u64::from(new_id);
+            }
+        }
+        ValueShape::Binary => {
+            let old_idx = slots[0] as usize;
+            if old_idx >= state.bins.len() {
+                return;
+            }
+            let mapped = state.bins[old_idx];
+            if mapped != u32::MAX {
+                slots[0] = u64::from(mapped);
+            } else {
+                let new_id = state.next_bin;
+                state.next_bin += 1;
+                state.bins[old_idx] = new_id;
+                slots[0] = u64::from(new_id);
+            }
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            let old_idx = slots[0] as usize;
+            if old_idx >= state.vecs.len() {
+                return;
+            }
+            let mapped = state.vecs[old_idx];
+            if mapped != u32::MAX {
+                slots[0] = u64::from(mapped);
+                return;
+            }
+            let new_id = state.next_vec;
+            state.next_vec += 1;
+            state.vecs[old_idx] = new_id;
+            slots[0] = u64::from(new_id);
+
+            if !is_self_contained_flat_shape(elem) {
+                let elem_slots = ctx.vecs[old_idx].elem_slots;
+                let mut owned_buf = match std::mem::replace(
+                    &mut ctx.vecs[old_idx].data,
+                    vec::VecStorage::Owned(ArenaVec::new_in(Arena)),
+                ) {
+                    vec::VecStorage::Owned(buf) => buf,
+                    vec::VecStorage::Shared { buf, start, end } => {
+                        let mut copy = ArenaVec::new_in(Arena);
+                        copy.extend_from_slice(&buf[start..end]);
+                        copy
+                    }
+                };
+                for chunk in owned_buf.chunks_exact_mut(elem_slots) {
+                    mark_and_remap_slots(ctx, table, state, elem, chunk);
+                }
+                ctx.vecs[old_idx].data = vec::VecStorage::Owned(owned_buf);
+            }
+        }
+        ValueShape::Map(_) => {
+            let old_idx = slots[0] as usize;
+            if old_idx >= state.maps.len() {
+                return;
+            }
+            let mapped = state.maps[old_idx];
+            if mapped != u32::MAX {
+                slots[0] = u64::from(mapped);
+                return;
+            }
+            let new_id = state.next_map;
+            state.next_map += 1;
+            state.maps[old_idx] = new_id;
+            slots[0] = u64::from(new_id);
+
+            let Ok((_k_shape, v_shape)) = shape.map_parts() else {
+                return;
+            };
+            if !is_self_contained_flat_shape(v_shape) {
+                let mut taken = std::mem::replace(
+                    &mut ctx.maps[old_idx],
+                    map::JitMap::Scalar {
+                        max_len: 0,
+                        val_shape_id: u32::MAX,
+                        entries: Arc::new(map::ScalarTable::new()),
+                    },
+                );
+                match &mut taken {
+                    map::JitMap::Scalar { entries, .. } => {
+                        let st = Arc::make_mut(entries);
+                        for (_, val_word) in st.table.entries.iter_mut().flatten() {
+                            mark_and_remap_slots(
+                                ctx,
+                                table,
+                                state,
+                                v_shape,
+                                std::slice::from_mut(val_word),
+                            );
+                        }
+                        st.sync_flat();
+                    }
+                    map::JitMap::Multi { entries, .. } => {
+                        let mt = Arc::make_mut(entries);
+                        let _ = mt.for_each_val_mut(|val_slice| {
+                            mark_and_remap_slots(ctx, table, state, v_shape, val_slice);
+                            true
+                        });
+                    }
+                    map::JitMap::ScalarPersistent { .. } | map::JitMap::Host { .. } => {}
+                }
+                ctx.maps[old_idx] = taken;
+            }
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let Some(w) = slot_count(fs) else {
+                    return;
+                };
+                mark_and_remap_slots(ctx, table, state, fs, &mut slots[cursor..cursor + w]);
+                cursor += w;
+            }
+        }
+        ValueShape::Option(inner) => {
+            if slots[0] != 0 {
+                if let Some(w) = slot_count(inner) {
+                    mark_and_remap_slots(ctx, table, state, inner, &mut slots[1..1 + w]);
+                }
+            }
+        }
+        ValueShape::Result(ok, err) => {
+            let branch = if slots[0] == 0 { ok } else { err };
+            if let Some(w) = slot_count(branch) {
+                mark_and_remap_slots(ctx, table, state, branch, &mut slots[1..1 + w]);
+            }
+        }
+        ValueShape::Enum { variants, .. } => {
+            let tag = slots[0] as usize;
+            if let Some((_, Some(ps))) = variants.get(tag) {
+                if let Some(w) = slot_count(ps) {
+                    mark_and_remap_slots(ctx, table, state, ps, &mut slots[1..1 + w]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn compact_ctx_from_frame_roots(
+    ctx: &mut JitContext<'static>,
+    table: &StacklessProcTable,
+    mut frame_slices: Vec<(u16, u16, &mut [u64])>,
+    shrink: bool,
+) -> usize {
+    ctx.sync_text_fast();
+    if !ctx.vecs.is_empty() {
+        vec::sync_all_vec_lens(ctx);
+    }
+    if ctx.binaries.len() > 0 {
+        binary::sync_all_binary_lens(ctx);
+    }
+    if ctx.host_cells_len > 0 {
+        host_heap::sync_host_cells_len(ctx);
+    }
+
+    let mut state = MarkRemap::new(ctx);
+    for (fn_id, site_id, words) in &mut frame_slices {
+        let Some(fn_meta) = table.funcs.get(*fn_id as usize) else {
+            continue;
+        };
+        let s_idx = (*site_id as usize).saturating_sub(1);
+        let Some(site_meta) = fn_meta.sites.get(s_idx) else {
+            continue;
+        };
+        for &(word_off, width, ref shape) in &site_meta.root_ranges {
+            if word_off + width <= words.len() {
+                mark_and_remap_slots(
+                    ctx,
+                    table,
+                    &mut state,
+                    shape,
+                    &mut words[word_off..word_off + width],
+                );
+            }
+        }
+    }
+
+    let mut live_bytes = 0usize;
+
+    // 1. Compact `texts` and clear `string_key_cache` so no stale handle->key_id survives.
+    if !state.texts.is_empty() {
+        let text_bytes = ctx
+            .texts
+            .compact_keep(&state.texts, state.next_text as usize, shrink);
+        live_bytes = live_bytes.saturating_add(text_bytes);
+        ctx.text_fast_handle = u64::MAX;
+        ctx.text_fast_ptr = std::ptr::null_mut();
+        ctx.text_fast_len = 0;
+        ctx.text_fast_cap = 0;
+        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+    }
+
+    // 2. Compact `binaries`.
+    if !state.bins.is_empty() {
+        let bin_bytes =
+            binary::compact_binaries(ctx, &state.bins, state.next_bin as usize, shrink);
+        live_bytes = live_bytes.saturating_add(bin_bytes);
+    }
+
+    // 3. Compact `vecs` & rebuild `vec_headers`.
+    if !state.vecs.is_empty() {
+        let new_n = state.next_vec as usize;
+        if new_n == 0 {
+            ctx.vecs.clear();
+            ctx.vec_headers.clear();
+            if shrink || ctx.vecs.capacity() > 64 {
+                ctx.vecs.shrink_to(0);
+                ctx.vec_headers.shrink_to(0);
+            }
+        } else if !shrink
+            && new_n == ctx.vecs.len()
+            && state.vecs.iter().enumerate().all(|(i, &d)| d as usize == i)
+        {
+            for v in &ctx.vecs {
+                live_bytes = live_bytes.saturating_add(v.data.owned_capacity() * 8 + 64);
+            }
+        } else {
+            let cap = if shrink { new_n } else { new_n.max(4) };
+            let mut ordered: Vec<Option<vec::JitVec>> = (0..new_n).map(|_| None).collect();
+            for (old_idx, v) in ctx.vecs.drain(..).enumerate() {
+                let dst = state.vecs[old_idx];
+                if dst != u32::MAX {
+                    ordered[dst as usize] = Some(v);
+                }
+            }
+            let mut out_vecs = Vec::with_capacity(cap);
+            let mut out_hdrs = Vec::with_capacity(cap);
+            for opt in ordered {
+                let mut v = opt.expect("mapped live JitVec");
+                if shrink {
+                    if let Some(buf) = v.data.as_owned_mut() {
+                        buf.shrink_to_fit();
+                    }
+                }
+                live_bytes = live_bytes.saturating_add(v.data.owned_capacity() * 8 + 64);
+                let hdr = vec::make_vec_header(&v);
+                out_vecs.push(v);
+                out_hdrs.push(hdr);
+            }
+            ctx.vecs = out_vecs;
+            ctx.vec_headers = out_hdrs;
+        }
+        ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+        ctx.scratch_vec_handle = u64::MAX;
+        ctx.scratch_vec_handle2 = u64::MAX;
+        ctx.recycled_vec = None;
+    }
+
+    // 4. Compact `maps` & rebuild `map_scalar_headers`.
+    if !state.maps.is_empty() {
+        let new_n = state.next_map as usize;
+        let mut live_map_entries = 0usize;
+        if new_n == 0 {
+            ctx.maps.clear();
+            ctx.map_scalar_headers.clear();
+            if shrink || ctx.maps.capacity() > 64 {
+                ctx.maps.shrink_to(0);
+                ctx.map_scalar_headers.shrink_to(0);
+            }
+            ctx.map_strings.clear();
+            if shrink || ctx.map_strings.capacity() > 64 {
+                ctx.map_strings.shrink_to(0);
+            }
+        } else if !shrink
+            && new_n == ctx.maps.len()
+            && state.maps.iter().enumerate().all(|(i, &d)| d as usize == i)
+        {
+            for m in &ctx.maps {
+                live_map_entries = live_map_entries.saturating_add(m.len());
+                live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
+            }
+        } else {
+            let cap = if shrink { new_n } else { new_n.max(4) };
+            let mut ordered: Vec<Option<map::JitMap>> = (0..new_n).map(|_| None).collect();
+            for (old_idx, m) in ctx.maps.drain(..).enumerate() {
+                let dst = state.maps[old_idx];
+                if dst != u32::MAX {
+                    ordered[dst as usize] = Some(m);
+                }
+            }
+            let mut out_maps = Vec::with_capacity(cap);
+            let mut out_hdrs = Vec::with_capacity(cap);
+            for opt in ordered {
+                let m = opt.expect("mapped live JitMap");
+                live_map_entries = live_map_entries.saturating_add(m.len());
+                live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
+                let hdr = m.scalar_header();
+                out_maps.push(m);
+                out_hdrs.push(hdr);
+            }
+            ctx.maps = out_maps;
+            ctx.map_scalar_headers = out_hdrs;
+        }
+        live_bytes = live_bytes.saturating_add(live_map_entries * 16 + ctx.map_strings.len() * 24);
+        ctx.map_scalar_headers_ptr = if ctx.map_scalar_headers.capacity() > 0 {
+            ctx.map_scalar_headers.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+        ctx.recycled_multi_map = None;
+    }
+
+    // 5. Compact `host_cells` & `host_vm_cells`.
+    if !state.host_cells.is_empty() {
+        let new_n = state.next_host_cell as usize;
+        if new_n == 0 {
+            ctx.host_cells.clear();
+            ctx.host_vm_cells.clear();
+            if shrink || ctx.host_cells.capacity() > 64 {
+                ctx.host_cells.shrink_to(0);
+                ctx.host_vm_cells.shrink_to_fit();
+            }
+            ctx.host_cells_ptr = std::ptr::null_mut();
+            ctx.host_cells_len = 0;
+            ctx.host_cells_cap = 0;
+        } else {
+            let cap = if shrink { new_n } else { new_n.max(4) };
+            let mut out_cells = vec![
+                host_heap::FastHostCell {
+                    meta: 0,
+                    words: [0; 3],
+                };
+                new_n
+            ];
+            let mut out_vm = HashMap::new();
+            for (old_idx, &dst) in state.host_cells.iter().enumerate() {
+                if dst != u32::MAX {
+                    let d = dst as usize;
+                    out_cells[d] = ctx.host_cells[old_idx];
+                    if let Some(v) = ctx.host_vm_cells.remove(&old_idx) {
+                        out_vm.insert(d, v);
+                    }
+                    live_bytes = live_bytes.saturating_add(48);
+                }
+            }
+            if !shrink && out_cells.capacity() < cap {
+                out_cells.reserve(cap - out_cells.len());
+            }
+            ctx.host_cells = out_cells;
+            ctx.host_vm_cells = out_vm;
+            ctx.host_cells_len = new_n;
+            ctx.host_cells_cap = ctx.host_cells.capacity();
+            ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
+        }
+    }
+
+    ctx.heap_bytes = live_bytes;
+    (state.next_text as usize)
+        + (state.next_bin as usize)
+        + (state.next_vec as usize)
+        + (state.next_map as usize)
+        + (state.next_host_cell as usize)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-`Value` Cross-Process Message & Container Transfer (`UnboxedProcMsg`)
+// ---------------------------------------------------------------------------
+
+const COMP_INLINE_WORDS: usize = 12;
+const COMP_INLINE_TEXTS: usize = 4;
+const TLS_UNBOXED_COMP_POOL_CAP: usize = 128;
+
+#[derive(Clone, Debug)]
+struct UnboxedVecData {
+    elem_slots: usize,
+    capacity: usize,
+    words: Box<[u64]>,
+}
+
+#[derive(Clone, Debug)]
+struct UnboxedMapData {
+    key_slots: usize,
+    val_slots: usize,
+    keys: Box<[u64]>,
+    vals: Box<[u64]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnboxedComposite {
+    root_len: usize,
+    root_inline: [u64; COMP_INLINE_WORDS],
+    root_overflow: Vec<u64>,
+    texts_len: usize,
+    texts_inline: [Option<Arc<String>>; COMP_INLINE_TEXTS],
+    texts_overflow: Vec<Arc<String>>,
+    binaries: Vec<VmSharedBytes>,
+    vecs: Vec<UnboxedVecData>,
+    maps: Vec<UnboxedMapData>,
+    carriers: Vec<Value>,
+}
+
+impl UnboxedComposite {
+    #[inline]
+    fn clear_for_pool(&mut self) {
+        self.root_len = 0;
+        self.root_overflow.clear();
+        if self.root_overflow.capacity() > 64 {
+            self.root_overflow.shrink_to(0);
+        }
+        for slot in &mut self.texts_inline[..self.texts_len.min(COMP_INLINE_TEXTS)] {
+            *slot = None;
+        }
+        self.texts_len = 0;
+        self.texts_overflow.clear();
+        if self.texts_overflow.capacity() > 16 {
+            self.texts_overflow.shrink_to(0);
+        }
+        self.binaries.clear();
+        if self.binaries.capacity() > 16 {
+            self.binaries.shrink_to(0);
+        }
+        self.vecs.clear();
+        if self.vecs.capacity() > 16 {
+            self.vecs.shrink_to(0);
+        }
+        self.maps.clear();
+        if self.maps.capacity() > 16 {
+            self.maps.shrink_to(0);
+        }
+        self.carriers.clear();
+        if self.carriers.capacity() > 16 {
+            self.carriers.shrink_to(0);
+        }
+    }
+
+    #[inline]
+    fn init_root_len(&mut self, n: usize) {
+        self.root_len = n;
+        if n > COMP_INLINE_WORDS {
+            self.root_overflow.clear();
+            self.root_overflow.resize(n, 0);
+        } else {
+            self.root_inline[..n].fill(0);
+        }
+    }
+
+    #[inline]
+    fn root_words(&self) -> &[u64] {
+        if self.root_len <= COMP_INLINE_WORDS {
+            &self.root_inline[..self.root_len]
+        } else {
+            &self.root_overflow[..self.root_len]
+        }
+    }
+
+    #[inline]
+    fn push_text(&mut self, arc: Arc<String>) -> u64 {
+        let id = self.texts_len;
+        self.texts_len += 1;
+        if id < COMP_INLINE_TEXTS {
+            self.texts_inline[id] = Some(arc);
+        } else {
+            self.texts_overflow.push(arc);
+        }
+        id as u64
+    }
+
+    #[inline]
+    fn get_text(&self, idx: usize) -> Option<&Arc<String>> {
+        if idx >= self.texts_len {
+            return None;
+        }
+        if idx < COMP_INLINE_TEXTS {
+            self.texts_inline[idx].as_ref()
+        } else {
+            self.texts_overflow.get(idx - COMP_INLINE_TEXTS)
+        }
+    }
+
+    #[inline]
+    fn take_or_clone_text(&mut self, idx: usize) -> Option<Arc<String>> {
+        if idx >= self.texts_len {
+            return None;
+        }
+        if idx < COMP_INLINE_TEXTS {
+            self.texts_inline[idx].take()
+        } else {
+            self.texts_overflow.get(idx - COMP_INLINE_TEXTS).cloned()
+        }
+    }
+}
+
+thread_local! {
+    #[allow(clippy::vec_box)]
+    static TLS_UNBOXED_COMP_POOL: RefCell<Vec<Box<UnboxedComposite>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug)]
+pub(crate) struct UnboxedCompositeHandle(Option<Box<UnboxedComposite>>);
+
+impl UnboxedCompositeHandle {
+    #[inline]
+    fn checkout() -> Self {
+        let boxed = TLS_UNBOXED_COMP_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self(Some(boxed))
+    }
+
+    #[inline]
+    fn get(&self) -> &UnboxedComposite {
+        self.0.as_deref().expect("active UnboxedCompositeHandle")
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut UnboxedComposite {
+        self.0.as_deref_mut().expect("active UnboxedCompositeHandle")
+    }
+}
+
+impl Clone for UnboxedCompositeHandle {
+    fn clone(&self) -> Self {
+        let mut out = Self::checkout();
+        *out.get_mut() = self.get().clone();
+        out
+    }
+}
+
+impl Drop for UnboxedCompositeHandle {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut boxed) = self.0.take() {
+            boxed.clear_for_pool();
+            let _ = TLS_UNBOXED_COMP_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < TLS_UNBOXED_COMP_POOL_CAP {
+                    pool.push(boxed);
+                }
+            });
+        }
+    }
+}
+
+/// 24-byte (`<= 32B`) inline-envelope unboxed message carrier (`TAG_INLINE_MANAGED` inside
+/// `Envelope`, zero outer `Box<UnboxedProcMsg>`, zero `Value` tree round-trip!).
+#[derive(Clone, Debug)]
+pub(crate) enum UnboxedProcMsg {
+    FlatWords(Box<[u64]>),
+    Text(Arc<String>),
+    Composite(UnboxedCompositeHandle),
+}
+
+const _: () = assert!(
+    std::mem::size_of::<UnboxedProcMsg>() <= 32 && std::mem::align_of::<UnboxedProcMsg>() <= 8
+);
+
+fn pack_composite_slots(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    src: &[u64],
+    comp: &mut UnboxedComposite,
+    dst: &mut [u64],
+) -> Option<()> {
+    if is_self_contained_flat_shape(shape) {
+        dst.copy_from_slice(src);
+        return Some(());
+    }
+    if is_heap_carrier(shape) {
+        host_heap::sync_host_cells_len(ctx);
+        let val = host_heap::export(ctx, src[0])?;
+        let id = comp.carriers.len() as u64;
+        comp.carriers.push(val);
+        dst[0] = id;
+        return Some(());
+    }
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            let arc = text::export_shared_arc(ctx, src[0])?;
+            dst[0] = comp.push_text(arc);
+            Some(())
+        }
+        ValueShape::Binary => {
+            let idx = src[0] as usize;
+            binary::sync_binary_len(ctx, idx);
+            let bytes = ctx.binaries.get(idx)?.to_shared_bytes();
+            let id = comp.binaries.len() as u64;
+            comp.binaries.push(bytes);
+            dst[0] = id;
+            Some(())
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            let idx = src[0] as usize;
+            vec::sync_vec_len(ctx, idx);
+            let elem_slots = ctx.vecs.get(idx)?.elem_slots;
+            let cap = ctx.vecs[idx].cap_elems();
+            let vlen = ctx.vecs[idx].len();
+            let total_words = vlen.checked_mul(elem_slots)?;
+            let raw_words: Vec<u64> = ctx.vecs[idx].data.as_slice().get(..total_words)?.to_vec();
+            let packed_words = if is_self_contained_flat_shape(elem) {
+                raw_words.into_boxed_slice()
+            } else {
+                let mut out_w = vec![0u64; total_words];
+                for (src_chunk, dst_chunk) in raw_words
+                    .chunks_exact(elem_slots)
+                    .zip(out_w.chunks_exact_mut(elem_slots))
+                {
+                    pack_composite_slots(ctx, elem, src_chunk, comp, dst_chunk)?;
+                }
+                out_w.into_boxed_slice()
+            };
+            let id = comp.vecs.len() as u64;
+            comp.vecs.push(UnboxedVecData {
+                elem_slots,
+                capacity: cap.max(vlen),
+                words: packed_words,
+            });
+            dst[0] = id;
+            Some(())
+        }
+        ValueShape::Map(_) => {
+            let (k_shape_raw, v_shape_raw) = shape.map_parts().ok()?;
+            let k_shape = k_shape_raw.clone();
+            let v_shape = v_shape_raw.clone();
+            let key_slots = slot_count(&k_shape)?;
+            let val_slots = slot_count(&v_shape)?;
+            let idx = src[0] as usize;
+
+            enum RawMapSnap {
+                Host(celc_mir::ordered_map::OrderedMap),
+                Pairs(Vec<(Vec<u64>, Vec<u64>)>),
+            }
+            let snap = match ctx.maps.get(idx)? {
+                map::JitMap::Host { entries, .. } => RawMapSnap::Host(entries.clone()),
+                map::JitMap::Scalar { entries, .. } => RawMapSnap::Pairs(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (vec![*k], vec![*v]))
+                        .collect(),
+                ),
+                map::JitMap::ScalarPersistent { entries, .. } => RawMapSnap::Pairs(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (vec![*k], vec![*v]))
+                        .collect(),
+                ),
+                map::JitMap::Multi { entries, .. } => RawMapSnap::Pairs(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                        .collect(),
+                ),
+            };
+
+            let (keys_box, vals_box) = match snap {
+                RawMapSnap::Host(entries) => {
+                    let n = entries.len();
+                    let mut keys = vec![0u64; n * key_slots];
+                    let mut vals = vec![0u64; n * val_slots];
+                    for (i, (kv, vv)) in entries.iter().enumerate() {
+                        pack_value_into_composite(
+                            &k_shape,
+                            kv,
+                            comp,
+                            &mut keys[i * key_slots..(i + 1) * key_slots],
+                        )?;
+                        pack_value_into_composite(
+                            &v_shape,
+                            vv,
+                            comp,
+                            &mut vals[i * val_slots..(i + 1) * val_slots],
+                        )?;
+                    }
+                    (keys.into_boxed_slice(), vals.into_boxed_slice())
+                }
+                RawMapSnap::Pairs(pairs) => {
+                    let n = pairs.len();
+                    let mut keys = vec![0u64; n * key_slots];
+                    let mut vals = vec![0u64; n * val_slots];
+                    for (i, (kw, vw)) in pairs.into_iter().enumerate() {
+                        pack_map_key_slots(
+                            ctx,
+                            &k_shape,
+                            &kw,
+                            comp,
+                            &mut keys[i * key_slots..(i + 1) * key_slots],
+                        )?;
+                        pack_composite_slots(
+                            ctx,
+                            &v_shape,
+                            &vw,
+                            comp,
+                            &mut vals[i * val_slots..(i + 1) * val_slots],
+                        )?;
+                    }
+                    (keys.into_boxed_slice(), vals.into_boxed_slice())
+                }
+            };
+
+            let id = comp.maps.len() as u64;
+            comp.maps.push(UnboxedMapData {
+                key_slots,
+                val_slots,
+                keys: keys_box,
+                vals: vals_box,
+            });
+            dst[0] = id;
+            Some(())
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                pack_composite_slots(
+                    ctx,
+                    fs,
+                    &src[cursor..cursor + w],
+                    comp,
+                    &mut dst[cursor..cursor + w],
+                )?;
+                cursor += w;
+            }
+            Some(())
+        }
+        ValueShape::Option(inner) => {
+            dst.fill(0);
+            dst[0] = src[0];
+            if src[0] != 0 {
+                let w = slot_count(inner)?;
+                pack_composite_slots(ctx, inner, &src[1..1 + w], comp, &mut dst[1..1 + w])?;
+            }
+            Some(())
+        }
+        ValueShape::Result(ok, err) => {
+            dst.fill(0);
+            dst[0] = src[0];
+            let branch = if src[0] == 0 { ok } else { err };
+            let w = slot_count(branch)?;
+            pack_composite_slots(ctx, branch, &src[1..1 + w], comp, &mut dst[1..1 + w])?;
+            Some(())
+        }
+        ValueShape::Enum { variants, .. } => {
+            dst.fill(0);
+            dst[0] = src[0];
+            let (_, ps_opt) = variants.get(src[0] as usize)?;
+            if let Some(ps) = ps_opt {
+                let w = slot_count(ps)?;
+                pack_composite_slots(ctx, ps, &src[1..1 + w], comp, &mut dst[1..1 + w])?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn pack_map_key_slots(
+    ctx: &JitContext<'_>,
+    shape: &ValueShape,
+    src: &[u64],
+    comp: &mut UnboxedComposite,
+    dst: &mut [u64],
+) -> Option<()> {
+    match shape {
+        ValueShape::HeapText | ValueShape::Text => {
+            let ord = usize::try_from(src[0]).ok()?;
+            let arc = match ctx.map_strings.get_index(ord)? {
+                map::MapString::Const(_, const_handle) => {
+                    let idx = (*const_handle & !text::CONST_TEXT_TAG) as usize;
+                    if !ctx.const_text_arcs.is_null() {
+                        let arcs = unsafe { &*ctx.const_text_arcs };
+                        arcs.get(idx).cloned()?
+                    } else {
+                        Arc::new(ctx.map_strings.get_index(ord)?.as_str().to_owned())
+                    }
+                }
+                map::MapString::Owned(s) => Arc::new(s.as_ref().to_owned()),
+            };
+            dst[0] = comp.push_text(arc);
+            Some(())
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                pack_map_key_slots(
+                    ctx,
+                    fs,
+                    &src[cursor..cursor + w],
+                    comp,
+                    &mut dst[cursor..cursor + w],
+                )?;
+                cursor += w;
+            }
+            Some(())
+        }
+        _ => {
+            dst.copy_from_slice(src);
+            Some(())
+        }
+    }
+}
+
+fn pack_value_into_composite(
+    shape: &ValueShape,
+    val: &Value,
+    comp: &mut UnboxedComposite,
+    dst: &mut [u64],
+) -> Option<()> {
+    if is_self_contained_flat_shape(shape) {
+        let mut buf = [0u64; 16];
+        if dst.len() <= 16 {
+            let mut v = Vec::with_capacity(dst.len());
+            encode_value(shape, val, &mut v)?;
+            if v.len() != dst.len() {
+                return None;
+            }
+            buf[..dst.len()].copy_from_slice(&v);
+            dst.copy_from_slice(&buf[..dst.len()]);
+            return Some(());
+        }
+        let mut v = Vec::with_capacity(dst.len());
+        encode_value(shape, val, &mut v)?;
+        if v.len() != dst.len() {
+            return None;
+        }
+        dst.copy_from_slice(&v);
+        return Some(());
+    }
+    if is_heap_carrier(shape) {
+        let Value::Record(fields) = val else {
+            return None;
+        };
+        let [field] = fields.as_slice() else {
+            return None;
+        };
+        let id = comp.carriers.len() as u64;
+        comp.carriers.push(field.clone());
+        dst[0] = id;
+        return Some(());
+    }
+    match (shape, val) {
+        (ValueShape::Text | ValueShape::HeapText, Value::Text(s)) => {
+            dst[0] = comp.push_text(Arc::new(s.clone()));
+            Some(())
+        }
+        (ValueShape::Binary, Value::Bytes(b)) => {
+            let id = comp.binaries.len() as u64;
+            comp.binaries.push(b.clone());
+            dst[0] = id;
+            Some(())
+        }
+        (ValueShape::Vector(elem), Value::Vector { elements, capacity }) => {
+            let elem_slots = slot_count(elem)?;
+            let mut words = vec![0u64; elements.len().checked_mul(elem_slots)?];
+            for (i, ev) in elements.iter().enumerate() {
+                pack_value_into_composite(
+                    elem,
+                    ev,
+                    comp,
+                    &mut words[i * elem_slots..(i + 1) * elem_slots],
+                )?;
+            }
+            let id = comp.vecs.len() as u64;
+            comp.vecs.push(UnboxedVecData {
+                elem_slots,
+                capacity: (*capacity).max(elements.len()),
+                words: words.into_boxed_slice(),
+            });
+            dst[0] = id;
+            Some(())
+        }
+        (ValueShape::Array(elem, _), Value::Array(elements))
+        | (ValueShape::Slice(elem), Value::Slice(elements)) => {
+            let elem_slots = slot_count(elem)?;
+            let mut words = vec![0u64; elements.len().checked_mul(elem_slots)?];
+            for (i, ev) in elements.iter().enumerate() {
+                pack_value_into_composite(
+                    elem,
+                    ev,
+                    comp,
+                    &mut words[i * elem_slots..(i + 1) * elem_slots],
+                )?;
+            }
+            let id = comp.vecs.len() as u64;
+            comp.vecs.push(UnboxedVecData {
+                elem_slots,
+                capacity: elements.len(),
+                words: words.into_boxed_slice(),
+            });
+            dst[0] = id;
+            Some(())
+        }
+        (ValueShape::Map(_), Value::Map(entries)) => {
+            let (k_shape, v_shape) = shape.map_parts().ok()?;
+            let key_slots = slot_count(k_shape)?;
+            let val_slots = slot_count(v_shape)?;
+            let mut keys = vec![0u64; entries.len().checked_mul(key_slots)?];
+            let mut vals = vec![0u64; entries.len().checked_mul(val_slots)?];
+            for (i, (kv, vv)) in entries.iter().enumerate() {
+                pack_value_into_composite(
+                    k_shape,
+                    kv,
+                    comp,
+                    &mut keys[i * key_slots..(i + 1) * key_slots],
+                )?;
+                pack_value_into_composite(
+                    v_shape,
+                    vv,
+                    comp,
+                    &mut vals[i * val_slots..(i + 1) * val_slots],
+                )?;
+            }
+            let id = comp.maps.len() as u64;
+            comp.maps.push(UnboxedMapData {
+                key_slots,
+                val_slots,
+                keys: keys.into_boxed_slice(),
+                vals: vals.into_boxed_slice(),
+            });
+            dst[0] = id;
+            Some(())
+        }
+        (ValueShape::Struct { fields, .. }, Value::Record(vals))
+            if fields.len() == vals.len() =>
+        {
+            let mut cursor = 0usize;
+            for ((_, fs), fv) in fields.iter().zip(vals.iter()) {
+                let w = slot_count(fs)?;
+                pack_value_into_composite(fs, fv, comp, &mut dst[cursor..cursor + w])?;
+                cursor += w;
+            }
+            Some(())
+        }
+        (ValueShape::Option(_), Value::None) => {
+            dst.fill(0);
+            Some(())
+        }
+        (ValueShape::Option(inner), Value::Some(v)) => {
+            dst.fill(0);
+            dst[0] = 1;
+            let w = slot_count(inner)?;
+            pack_value_into_composite(inner, v, comp, &mut dst[1..1 + w])
+        }
+        (ValueShape::Result(ok, _), Value::Ok(v)) => {
+            dst.fill(0);
+            let w = slot_count(ok)?;
+            pack_value_into_composite(ok, v, comp, &mut dst[1..1 + w])
+        }
+        (ValueShape::Result(_, err), Value::Err(v)) => {
+            dst.fill(0);
+            dst[0] = 1;
+            let w = slot_count(err)?;
+            pack_value_into_composite(err, v, comp, &mut dst[1..1 + w])
+        }
+        (ValueShape::Enum { variants, .. }, Value::Variant { tag, payload }) => {
+            dst.fill(0);
+            dst[0] = u64::from(*tag);
+            let (_, ps_opt) = variants.get(*tag as usize)?;
+            match (ps_opt, payload) {
+                (Some(ps), Some(pv)) => {
+                    let w = slot_count(ps)?;
+                    pack_value_into_composite(ps, pv, comp, &mut dst[1..1 + w])
+                }
+                (None, None) => Some(()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unpack_composite_slots(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    comp: &UnboxedComposite,
+    src: &[u64],
+    dst: &mut [u64],
+) -> Option<()> {
+    if is_self_contained_flat_shape(shape) {
+        dst.copy_from_slice(src);
+        return Some(());
+    }
+    if is_heap_carrier(shape) {
+        let field = comp.carriers.get(src[0] as usize)?;
+        dst[0] = host_heap::import(ctx, field)?;
+        return Some(());
+    }
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            let arc = comp.get_text(src[0] as usize)?;
+            if !map::check_mem(ctx, arc.len()) {
+                return None;
+            }
+            let id = ctx.texts.len() as u64;
+            ctx.texts.push_shared(Arc::clone(arc));
+            dst[0] = id;
+            Some(())
+        }
+        ValueShape::Binary => {
+            let b = comp.binaries.get(src[0] as usize)?;
+            if !map::check_mem(ctx, b.len()) {
+                return None;
+            }
+            dst[0] = binary::push_view(ctx, binary::CowBinary::from_shared(b))?;
+            Some(())
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            let vd = comp.vecs.get(src[0] as usize)?;
+            let mut data = vec::try_alloc_words(ctx, vd.words.len())?;
+            if is_self_contained_flat_shape(elem) {
+                data.extend_from_slice(&vd.words);
+            } else {
+                let es = vd.elem_slots;
+                let mut tmp = vec![0u64; es];
+                for chunk in vd.words.chunks_exact(es) {
+                    unpack_composite_slots(ctx, elem, comp, chunk, &mut tmp)?;
+                    data.extend_from_slice(&tmp);
+                }
+            }
+            let elem_shape_id = register_runtime_clone_plan(ctx, elem);
+            let count = vd.words.len() / vd.elem_slots;
+            let max_len = shape
+                .sequence_capacity_verified()
+                .unwrap_or_else(|_| celc_mir::sum_layout::max_container_items().max(count.max(1)));
+            let cap = if matches!(shape, ValueShape::Vector(_)) {
+                vd.capacity.max(count)
+            } else {
+                count
+            };
+            dst[0] = vec::push_vec(
+                ctx,
+                vec::JitVec {
+                    elem_slots: vd.elem_slots,
+                    elem_shape_id,
+                    max_len,
+                    capacity: cap,
+                    data: vec::VecStorage::Owned(data),
+                },
+            );
+            Some(())
+        }
+        ValueShape::Map(_) => {
+            let (k_shape, v_shape) = shape.map_parts().ok()?;
+            let md = comp.maps.get(src[0] as usize)?;
+            let k_slots = md.key_slots;
+            let v_slots = md.val_slots;
+            let n = if k_slots > 0 { md.keys.len() / k_slots } else { 0 };
+            let max_len = shape
+                .sequence_capacity_verified()
+                .unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
+            let jmap = if k_slots == 1 && v_slots == 1 {
+                let mut hm = map::ScalarTable::new();
+                if !hm.reserve_slots(n, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return None;
+                }
+                let mut k_out = [0u64; 1];
+                let mut v_out = [0u64; 1];
+                for i in 0..n {
+                    unpack_map_key_slots(ctx, k_shape, comp, &md.keys[i..i + 1], &mut k_out)?;
+                    unpack_composite_slots(ctx, v_shape, comp, &md.vals[i..i + 1], &mut v_out)?;
+                    hm.insert(k_out[0], v_out[0]);
+                }
+                hm.sync_flat();
+                let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
+                map::JitMap::Scalar {
+                    max_len,
+                    val_shape_id,
+                    entries: Arc::new(hm),
+                }
+            } else {
+                let mut hm = map::OrderedTable::new();
+                let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
+                if !hm.reserve_slots(n, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                    ctx.fault = FAULT_MEMORY;
+                    return None;
+                }
+                let mut k_out = vec![0u64; k_slots];
+                let mut v_out = vec![0u64; v_slots];
+                for i in 0..n {
+                    unpack_map_key_slots(
+                        ctx,
+                        k_shape,
+                        comp,
+                        &md.keys[i * k_slots..(i + 1) * k_slots],
+                        &mut k_out,
+                    )?;
+                    unpack_composite_slots(
+                        ctx,
+                        v_shape,
+                        comp,
+                        &md.vals[i * v_slots..(i + 1) * v_slots],
+                        &mut v_out,
+                    )?;
+                    hm.insert(
+                        map::SmallSlots::from_slice(&k_out),
+                        map::SmallSlots::from_slice(&v_out),
+                    );
+                }
+                let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
+                map::JitMap::Multi {
+                    key_slots: k_slots,
+                    val_slots: v_slots,
+                    max_len,
+                    val_shape_id,
+                    entries: Arc::new(map::MultiTable::from_table(hm)),
+                }
+            };
+            dst[0] = ctx.push_map(jmap);
+            Some(())
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                unpack_composite_slots(
+                    ctx,
+                    fs,
+                    comp,
+                    &src[cursor..cursor + w],
+                    &mut dst[cursor..cursor + w],
+                )?;
+                cursor += w;
+            }
+            Some(())
+        }
+        ValueShape::Option(inner) => {
+            dst.fill(0);
+            dst[0] = src[0];
+            if src[0] != 0 {
+                let w = slot_count(inner)?;
+                unpack_composite_slots(ctx, inner, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+            }
+            Some(())
+        }
+        ValueShape::Result(ok, err) => {
+            dst.fill(0);
+            dst[0] = src[0];
+            let branch = if src[0] == 0 { ok } else { err };
+            let w = slot_count(branch)?;
+            unpack_composite_slots(ctx, branch, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+            Some(())
+        }
+        ValueShape::Enum { variants, .. } => {
+            dst.fill(0);
+            dst[0] = src[0];
+            let (_, ps_opt) = variants.get(src[0] as usize)?;
+            if let Some(ps) = ps_opt {
+                let w = slot_count(ps)?;
+                unpack_composite_slots(ctx, ps, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Fast move-unpack for inline composite structs/enums/options/results holding scalars & texts
+/// (takes `Arc<String>` out by ownership with 0 atomic refcount ops and 0 heap allocations!).
+fn try_unpack_fast_owned(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    comp: &mut UnboxedComposite,
+    src: &[u64],
+    dst: &mut [u64],
+) -> Option<()> {
+    if is_self_contained_flat_shape(shape) {
+        dst.copy_from_slice(src);
+        return Some(());
+    }
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            let arc = comp.take_or_clone_text(src[0] as usize)?;
+            if !map::check_mem(ctx, arc.len()) {
+                return None;
+            }
+            let id = ctx.texts.len() as u64;
+            ctx.texts.push_shared(arc);
+            dst[0] = id;
+            Some(())
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                try_unpack_fast_owned(
+                    ctx,
+                    fs,
+                    comp,
+                    &src[cursor..cursor + w],
+                    &mut dst[cursor..cursor + w],
+                )?;
+                cursor += w;
+            }
+            Some(())
+        }
+        ValueShape::Option(inner) => {
+            dst.fill(0);
+            dst[0] = src[0];
+            if src[0] != 0 {
+                let w = slot_count(inner)?;
+                try_unpack_fast_owned(ctx, inner, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+            }
+            Some(())
+        }
+        ValueShape::Result(ok, err) => {
+            dst.fill(0);
+            dst[0] = src[0];
+            let branch = if src[0] == 0 { ok } else { err };
+            let w = slot_count(branch)?;
+            try_unpack_fast_owned(ctx, branch, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+            Some(())
+        }
+        ValueShape::Enum { variants, .. } => {
+            dst.fill(0);
+            dst[0] = src[0];
+            let (_, ps_opt) = variants.get(src[0] as usize)?;
+            if let Some(ps) = ps_opt {
+                let w = slot_count(ps)?;
+                try_unpack_fast_owned(ctx, ps, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn unpack_map_key_slots(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    comp: &UnboxedComposite,
+    src: &[u64],
+    dst: &mut [u64],
+) -> Option<()> {
+    match shape {
+        ValueShape::HeapText | ValueShape::Text => {
+            let s = comp.get_text(src[0] as usize)?.as_str();
+            dst[0] = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+            Some(())
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                unpack_map_key_slots(
+                    ctx,
+                    fs,
+                    comp,
+                    &src[cursor..cursor + w],
+                    &mut dst[cursor..cursor + w],
+                )?;
+                cursor += w;
+            }
+            Some(())
+        }
+        _ => {
+            dst.copy_from_slice(src);
+            Some(())
+        }
+    }
+}
+
+fn composite_slots_to_value(
+    shape: &ValueShape,
+    comp: &UnboxedComposite,
+    src: &[u64],
+) -> Option<(Value, usize)> {
+    if is_self_contained_flat_shape(shape) {
+        return decode_value(shape, src);
+    }
+    if is_heap_carrier(shape) {
+        let field = comp.carriers.get(src[0] as usize)?.clone();
+        return Some((Value::Record(vec![field]), 1));
+    }
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            Some((Value::Text((**comp.get_text(src[0] as usize)?).clone()), 1))
+        }
+        ValueShape::Binary => Some((Value::Bytes(comp.binaries.get(src[0] as usize)?.clone()), 1)),
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+            let vd = comp.vecs.get(src[0] as usize)?;
+            let count = vd.words.len() / vd.elem_slots;
+            let mut elements = Vec::with_capacity(count);
+            for chunk in vd.words.chunks_exact(vd.elem_slots) {
+                elements.push(composite_slots_to_value(elem, comp, chunk)?.0);
+            }
+            let val = match shape {
+                ValueShape::Vector(_) => Value::Vector {
+                    capacity: vd.capacity.max(elements.len()),
+                    elements: elements.into(),
+                },
+                ValueShape::Array(..) => Value::Array(elements),
+                _ => Value::Slice(elements),
+            };
+            Some((val, 1))
+        }
+        ValueShape::Map(_) => {
+            let (k_shape, v_shape) = shape.map_parts().ok()?;
+            let md = comp.maps.get(src[0] as usize)?;
+            let n = if md.key_slots > 0 {
+                md.keys.len() / md.key_slots
+            } else {
+                0
+            };
+            let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                n,
+                (0..n).map(|i| {
+                    let kv = composite_slots_to_value(
+                        k_shape,
+                        comp,
+                        &md.keys[i * md.key_slots..(i + 1) * md.key_slots],
+                    )?
+                    .0;
+                    let vv = composite_slots_to_value(
+                        v_shape,
+                        comp,
+                        &md.vals[i * md.val_slots..(i + 1) * md.val_slots],
+                    )?
+                    .0;
+                    Some((kv, vv))
+                }),
+            )?;
+            Some((Value::Map(map), 1))
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            let mut out = Vec::with_capacity(fields.len());
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                out.push(composite_slots_to_value(fs, comp, &src[cursor..cursor + w])?.0);
+                cursor += w;
+            }
+            Some((Value::Record(out), cursor))
+        }
+        ValueShape::Option(inner) => {
+            let w = slot_count(shape)?;
+            if src[0] == 0 {
+                Some((Value::None, w))
+            } else {
+                Some((
+                    Value::Some(Box::new(composite_slots_to_value(inner, comp, &src[1..])?.0)),
+                    w,
+                ))
+            }
+        }
+        ValueShape::Result(ok, err) => {
+            let w = slot_count(shape)?;
+            if src[0] == 0 {
+                Some((
+                    Value::Ok(Box::new(composite_slots_to_value(ok, comp, &src[1..])?.0)),
+                    w,
+                ))
+            } else {
+                Some((
+                    Value::Err(Box::new(composite_slots_to_value(err, comp, &src[1..])?.0)),
+                    w,
+                ))
+            }
+        }
+        ValueShape::Enum { variants, .. } => {
+            let w = slot_count(shape)?;
+            let tag = u32::try_from(src[0]).ok()?;
+            let (_, ps_opt) = variants.get(tag as usize)?;
+            let payload = match ps_opt {
+                Some(ps) => Some(Box::new(composite_slots_to_value(ps, comp, &src[1..])?.0)),
+                None => None,
+            };
+            Some((Value::Variant { tag, payload }, w))
+        }
+        _ => decode_value(shape, src),
+    }
+}
+
+impl UnboxedProcMsg {
+    pub(crate) fn from_value(val: &Value, shape: &ValueShape) -> Option<Self> {
+        if matches!(shape, ValueShape::Text | ValueShape::HeapText) {
+            if let Value::Text(s) = val {
+                return Some(Self::Text(Arc::new(s.clone())));
+            }
+        }
+        if is_self_contained_flat_shape(shape) {
+            let mut words = Vec::with_capacity(slot_count(shape)?);
+            encode_value(shape, val, &mut words)?;
+            return Some(Self::FlatWords(words.into_boxed_slice()));
+        }
+        let width = slot_count(shape)?;
+        let mut handle = UnboxedCompositeHandle::checkout();
+        let comp = handle.get_mut();
+        comp.init_root_len(width);
+        if width <= COMP_INLINE_WORDS {
+            let mut rw = [0u64; COMP_INLINE_WORDS];
+            pack_value_into_composite(shape, val, comp, &mut rw[..width])?;
+            comp.root_inline[..width].copy_from_slice(&rw[..width]);
+        } else {
+            let mut rw = vec![0u64; width];
+            pack_value_into_composite(shape, val, comp, &mut rw)?;
+            comp.root_overflow.copy_from_slice(&rw);
+        }
+        Some(Self::Composite(handle))
+    }
+
+    pub(crate) fn to_value(&self, shape: &ValueShape) -> Option<Value> {
+        match self {
+            Self::FlatWords(words) => decode_value(shape, words).map(|(v, _)| v),
+            Self::Text(s) => Some(Value::Text((**s).clone())),
+            Self::Composite(handle) => {
+                let comp = handle.get();
+                composite_slots_to_value(shape, comp, comp.root_words()).map(|(v, _)| v)
+            }
+        }
+    }
+}
+
+/// Precomputed flat-offset plan for structs/tuples `<= 12` words containing only self-contained
+/// scalar slots plus `0..=4` unconditional `String` (`Text` / `HeapText`) fields.
+/// Eliminates recursive `ValueShape` tree walks and heap `Box<[u64]>` allocations on hot sends/receives!
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastMsgPlan {
+    pub(crate) slot_words: u8,
+    pub(crate) text_count: u8,
+    pub(crate) text_offsets: [u8; COMP_INLINE_TEXTS],
+}
+
+impl FastMsgPlan {
+    pub(crate) fn analyze(shape: &ValueShape) -> Option<Self> {
+        fn walk(
+            shape: &ValueShape,
+            cursor: &mut usize,
+            texts: &mut [u8; COMP_INLINE_TEXTS],
+            t_len: &mut usize,
+        ) -> Option<()> {
+            if is_heap_carrier(shape) {
+                return None;
+            }
+            if is_self_contained_flat_shape(shape) {
+                let w = slot_count(shape)?;
+                *cursor = cursor.checked_add(w)?;
+                return (*cursor <= COMP_INLINE_WORDS).then_some(());
+            }
+            match shape {
+                ValueShape::Text | ValueShape::HeapText => {
+                    if *t_len >= COMP_INLINE_TEXTS || *cursor >= COMP_INLINE_WORDS {
+                        return None;
+                    }
+                    texts[*t_len] = *cursor as u8;
+                    *t_len += 1;
+                    *cursor += 1;
+                    Some(())
+                }
+                ValueShape::Struct { fields, .. } => {
+                    for (_, fs) in fields {
+                        walk(fs, cursor, texts, t_len)?;
+                    }
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        let mut cursor = 0usize;
+        let mut texts = [0u8; COMP_INLINE_TEXTS];
+        let mut t_len = 0usize;
+        walk(shape, &mut cursor, &mut texts, &mut t_len)?;
+        if cursor == 0 || cursor > COMP_INLINE_WORDS {
+            return None;
+        }
+        Some(Self {
+            slot_words: cursor as u8,
+            text_count: t_len as u8,
+            text_offsets: texts,
+        })
+    }
+}
+
+pub(crate) trait ProcJitWordCodec {
+    fn pack_msg(&mut self, shape: &ValueShape, words: &[u64]) -> Result<UnboxedProcMsg, Fault>;
+    fn pack_msg_fast(
+        &mut self,
+        plan: FastMsgPlan,
+        words: &[u64],
+    ) -> Result<UnboxedProcMsg, Fault>;
+    fn unpack_msg(
+        &mut self,
+        shape: &ValueShape,
+        msg: UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault>;
+    fn unpack_msg_fast(
+        &mut self,
+        plan: FastMsgPlan,
+        msg: UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault>;
+    fn unpack_msg_ref(
+        &mut self,
+        shape: &ValueShape,
+        msg: &UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault>;
+    fn pack_value(
+        &mut self,
+        shape: &ValueShape,
+        val: &Value,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault>;
+    fn alloc_text(&mut self, text: String) -> Result<u64, Fault>;
+    fn export_child_heap(
+        &mut self,
+        param_shapes: &[ValueShape],
+        param_words: &[u64],
+    ) -> Result<(Vec<u64>, Option<Box<ActorJitHeap>>), Fault>;
+    fn request_hibernate_gc(&mut self);
+}
+
+impl ProcJitWordCodec for JitContext<'_> {
+    #[inline]
+    fn pack_msg_fast(
+        &mut self,
+        plan: FastMsgPlan,
+        words: &[u64],
+    ) -> Result<UnboxedProcMsg, Fault> {
+        let n = plan.slot_words as usize;
+        if words.len() != n {
+            return Err(Fault::InvalidValue("fast msg word length mismatch".into()));
+        }
+        if plan.text_count == 1 && n == 1 {
+            let arc = text::export_shared_arc(self, words[0])
+                .ok_or_else(|| Fault::InvalidValue("invalid text handle in proc msg".into()))?;
+            return Ok(UnboxedProcMsg::Text(arc));
+        }
+        let mut handle = UnboxedCompositeHandle::checkout();
+        let comp = handle.get_mut();
+        comp.root_len = n;
+        comp.root_inline[..n].copy_from_slice(words);
+        let tc = plan.text_count as usize;
+        comp.texts_len = tc;
+        for i in 0..tc {
+            let off = plan.text_offsets[i] as usize;
+            let arc = text::export_shared_arc(self, words[off])
+                .ok_or_else(|| Fault::InvalidValue("invalid text handle in fast msg".into()))?;
+            comp.texts_inline[i] = Some(arc);
+            comp.root_inline[off] = i as u64;
+        }
+        Ok(UnboxedProcMsg::Composite(handle))
+    }
+
+    #[inline]
+    fn unpack_msg_fast(
+        &mut self,
+        plan: FastMsgPlan,
+        msg: UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault> {
+        let n = plan.slot_words as usize;
+        if out_words.len() != n {
+            return Err(Fault::InvalidValue("fast unpack slot length mismatch".into()));
+        }
+        match msg {
+            UnboxedProcMsg::Composite(mut handle) => {
+                let comp = handle.get_mut();
+                if comp.root_len != n {
+                    return Err(Fault::InvalidValue("fast composite length mismatch".into()));
+                }
+                out_words.copy_from_slice(&comp.root_inline[..n]);
+                let tc = plan.text_count as usize;
+                for i in 0..tc {
+                    let off = plan.text_offsets[i] as usize;
+                    let arc = comp.texts_inline[i].take().ok_or_else(|| {
+                        Fault::InvalidValue("missing fast text slot in composite".into())
+                    })?;
+                    if !map::check_mem(self, arc.len()) {
+                        self.fault = FAULT_MEMORY;
+                        return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+                    }
+                    let id = self.texts.len() as u64;
+                    self.texts.push_shared(arc);
+                    out_words[off] = id;
+                }
+                Ok(())
+            }
+            UnboxedProcMsg::Text(arc) if n == 1 && plan.text_count == 1 => {
+                if !map::check_mem(self, arc.len()) {
+                    self.fault = FAULT_MEMORY;
+                    return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+                }
+                let id = self.texts.len() as u64;
+                self.texts.push_shared(arc);
+                out_words[0] = id;
+                Ok(())
+            }
+            UnboxedProcMsg::FlatWords(w) if plan.text_count == 0 => {
+                if w.len() != n {
+                    return Err(Fault::InvalidValue("flat word length mismatch".into()));
+                }
+                out_words.copy_from_slice(&w);
+                Ok(())
+            }
+            other => {
+                let _ = other;
+                Err(Fault::InvalidValue("unexpected fast msg variant".into()))
+            }
+        }
+    }
+
+    fn pack_msg(&mut self, shape: &ValueShape, words: &[u64]) -> Result<UnboxedProcMsg, Fault> {
+        self.sync_text_fast();
+        if matches!(shape, ValueShape::Text | ValueShape::HeapText) && words.len() == 1 {
+            let arc = text::export_shared_arc(self, words[0])
+                .ok_or_else(|| Fault::InvalidValue("invalid text handle in proc msg".into()))?;
+            return Ok(UnboxedProcMsg::Text(arc));
+        }
+        if is_self_contained_flat_shape(shape) {
+            return Ok(UnboxedProcMsg::FlatWords(words.into()));
+        }
+        let n = words.len();
+        let mut handle = UnboxedCompositeHandle::checkout();
+        let comp = handle.get_mut();
+        comp.init_root_len(n);
+        if n <= COMP_INLINE_WORDS {
+            let mut rw = [0u64; COMP_INLINE_WORDS];
+            pack_composite_slots(self, shape, words, comp, &mut rw[..n])
+                .ok_or_else(|| Fault::InvalidValue("failed to pack unboxed composite msg".into()))?;
+            comp.root_inline[..n].copy_from_slice(&rw[..n]);
+        } else {
+            let mut rw = vec![0u64; n];
+            pack_composite_slots(self, shape, words, comp, &mut rw)
+                .ok_or_else(|| Fault::InvalidValue("failed to pack unboxed composite msg".into()))?;
+            comp.root_overflow.copy_from_slice(&rw);
+        }
+        Ok(UnboxedProcMsg::Composite(handle))
+    }
+
+    fn unpack_msg(
+        &mut self,
+        shape: &ValueShape,
+        msg: UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault> {
+        match msg {
+            UnboxedProcMsg::FlatWords(w) => {
+                if w.len() != out_words.len() {
+                    return Err(Fault::InvalidValue("flat word length mismatch".into()));
+                }
+                out_words.copy_from_slice(&w);
+                Ok(())
+            }
+            UnboxedProcMsg::Text(arc) => {
+                if out_words.len() != 1 {
+                    return Err(Fault::InvalidValue("text slot length mismatch".into()));
+                }
+                if !map::check_mem(self, arc.len()) {
+                    self.fault = FAULT_MEMORY;
+                    return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+                }
+                let id = self.texts.len() as u64;
+                self.texts.push_shared(arc);
+                out_words[0] = id;
+                Ok(())
+            }
+            UnboxedProcMsg::Composite(mut handle) => {
+                let comp = handle.get_mut();
+                if comp.root_len != out_words.len() {
+                    return Err(Fault::InvalidValue("composite slot length mismatch".into()));
+                }
+                let has_containers = !comp.binaries.is_empty()
+                    || !comp.vecs.is_empty()
+                    || !comp.maps.is_empty()
+                    || !comp.carriers.is_empty();
+                if !has_containers && comp.root_len <= COMP_INLINE_WORDS {
+                    let rw = comp.root_inline;
+                    if try_unpack_fast_owned(self, shape, comp, &rw[..comp.root_len], out_words)
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                }
+                let comp_ref = handle.get();
+                unpack_composite_slots(self, shape, comp_ref, comp_ref.root_words(), out_words)
+                    .ok_or_else(|| Fault::InvalidValue("failed to unpack composite msg".into()))
+            }
+        }
+    }
+
+    fn unpack_msg_ref(
+        &mut self,
+        shape: &ValueShape,
+        msg: &UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault> {
+        match msg {
+            UnboxedProcMsg::FlatWords(w) => {
+                if w.len() != out_words.len() {
+                    return Err(Fault::InvalidValue("flat word length mismatch".into()));
+                }
+                out_words.copy_from_slice(w);
+                Ok(())
+            }
+            UnboxedProcMsg::Text(arc) => {
+                if out_words.len() != 1 {
+                    return Err(Fault::InvalidValue("text slot length mismatch".into()));
+                }
+                if !map::check_mem(self, arc.len()) {
+                    self.fault = FAULT_MEMORY;
+                    return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+                }
+                let id = self.texts.len() as u64;
+                self.texts.push_shared(Arc::clone(arc));
+                out_words[0] = id;
+                Ok(())
+            }
+            UnboxedProcMsg::Composite(handle) => {
+                let comp = handle.get();
+                if comp.root_len != out_words.len() {
+                    return Err(Fault::InvalidValue("composite slot length mismatch".into()));
+                }
+                unpack_composite_slots(self, shape, comp, comp.root_words(), out_words)
+                    .ok_or_else(|| Fault::InvalidValue("failed to unpack composite msg".into()))
+            }
+        }
+    }
+
+    fn pack_value(
+        &mut self,
+        shape: &ValueShape,
+        val: &Value,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault> {
+        let mut buf = Vec::with_capacity(out_words.len());
+        encode_entry_value(self, shape, val, &mut buf)
+            .ok_or_else(|| Fault::InvalidValue("failed to import Value into JIT slots".into()))?;
+        if buf.len() != out_words.len() {
+            return Err(Fault::InvalidValue("imported Value slot length mismatch".into()));
+        }
+        out_words.copy_from_slice(&buf);
+        Ok(())
+    }
+
+    fn alloc_text(&mut self, text: String) -> Result<u64, Fault> {
+        if !map::check_mem(self, text.len()) {
+            self.fault = FAULT_MEMORY;
+            return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+        }
+        let id = self.texts.len() as u64;
+        self.texts.push(text);
+        Ok(id)
+    }
+
+    fn export_child_heap(
+        &mut self,
+        param_shapes: &[ValueShape],
+        param_words: &[u64],
+    ) -> Result<(Vec<u64>, Option<Box<ActorJitHeap>>), Fault> {
+        if param_shapes.iter().all(is_self_contained_flat_shape) {
+            return Ok((param_words.to_vec(), None));
+        }
+        let synthetic_tuple = ValueShape::Struct {
+            name: String::new(),
+            fields: param_shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("f{i}"), s.clone()))
+                .collect(),
+        };
+        let packed = self.pack_msg(&synthetic_tuple, param_words)?;
+        let (child_words, child_heap) = build_initial_heap_from_unboxed(&synthetic_tuple, packed)?;
+        Ok((child_words, child_heap))
+    }
+
+    fn request_hibernate_gc(&mut self) {
+        self.proc_hibernate_gc = true;
+    }
+}
+
+pub(crate) fn build_initial_heap_from_unboxed(
+    shape: &ValueShape,
+    msg: UnboxedProcMsg,
+) -> Result<(Vec<u64>, Option<Box<ActorJitHeap>>), Fault> {
+    let width = slot_count(shape)
+        .ok_or_else(|| Fault::InvalidValue("unsupported spawn capture layout".into()))?;
+    let runner_box = TLS_PROC_JIT_RUNNERS
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ProcJitRunner::new(256, 64));
+    let mut guard = RunnerCheckoutGuard(Some(runner_box));
+    let runner = guard.0.as_mut().unwrap();
+    let mut out_words = vec![0u64; width];
+    runner.ctx.unpack_msg(shape, msg, &mut out_words)?;
+    let heap = if ActorJitHeap::ctx_has_any_heap(&runner.ctx) {
+        let mut h = Box::new(ActorJitHeap::new_empty());
+        h.unmount_from_ctx(&mut runner.ctx);
+        Some(h)
+    } else {
+        None
+    };
+    Ok((out_words, heap))
+}
+
+pub(crate) fn build_initial_heap_from_values(
+    param_shapes: &[ValueShape],
+    param_values: &[Value],
+) -> Option<(Vec<u64>, Option<Box<ActorJitHeap>>)> {
+    if param_shapes.len() != param_values.len() {
+        return None;
+    }
+    if param_shapes.is_empty() {
+        return Some((Vec::new(), None));
+    }
+    let runner_box = TLS_PROC_JIT_RUNNERS
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ProcJitRunner::new(256, 64));
+    let mut guard = RunnerCheckoutGuard(Some(runner_box));
+    let runner = guard.0.as_mut().unwrap();
+    let mut out_words = Vec::new();
+    for (shape, val) in param_shapes.iter().zip(param_values.iter()) {
+        encode_entry_value(&mut runner.ctx, shape, val, &mut out_words)?;
+    }
+    let heap = if ActorJitHeap::ctx_has_any_heap(&runner.ctx) {
+        let mut h = Box::new(ActorJitHeap::new_empty());
+        h.unmount_from_ctx(&mut runner.ctx);
+        Some(h)
+    } else {
+        None
+    };
+    Some((out_words, heap))
+}
+
+// ---------------------------------------------------------------------------
+// Stackless Cranelift Module & Multi-Frame Continuation Compiler
+// ---------------------------------------------------------------------------
+
+struct CompiledSiteMeta {
+    root_ranges: Vec<(usize, usize, ValueShape)>,
+}
+
+struct CompiledStacklessFn {
     trampoline: StacklessTrampoline,
-    pub(crate) param_words: usize,
-    pub(crate) max_ckpt_words: usize,
-    pub(crate) param_shapes: Vec<ValueShape>,
     frame_bytes: usize,
     acyclic_stack_ok: bool,
     native_stack: Arc<stack::StackPlan>,
+    sites: Vec<CompiledSiteMeta>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StacklessProcEntry {
+    pub(crate) root_fn_id: u16,
+    pub(crate) param_words: usize,
+    pub(crate) max_ckpt_words: usize,
+    pub(crate) param_shapes: Vec<ValueShape>,
+    pub(crate) params_have_heap: bool,
+    pub(crate) uses_general_closure: bool,
+    pub(crate) result_shape: Option<ValueShape>,
 }
 
 pub(crate) struct StacklessProcTable {
     _module: CodeMemory,
     scratch: slots::ScratchLayout,
     const_texts: Vec<String>,
+    const_text_arcs: Vec<Arc<String>>,
     const_bytes: Vec<Arc<[u8]>>,
     #[allow(clippy::vec_box)]
     _dispatch_tables: Vec<Box<super::branches::DispatchTable>>,
@@ -117,7 +2358,9 @@ pub(crate) struct StacklessProcTable {
     host_heap_ops: host_heap::Operations,
     host_calls: host_call::Calls,
     pub(crate) closure_total_words: Option<usize>,
+    funcs: Vec<CompiledStacklessFn>,
     variants: Vec<Option<StacklessProcEntry>>,
+    general_entry: Option<StacklessProcEntry>,
 }
 
 unsafe impl Send for StacklessProcTable {}
@@ -126,18 +2369,79 @@ unsafe impl Sync for StacklessProcTable {}
 impl StacklessProcTable {
     #[inline]
     pub(crate) fn entry_for_variant(&self, variant_tag: u32) -> Option<&StacklessProcEntry> {
-        self.variants.get(variant_tag as usize)?.as_ref()
+        if let Some(Some(entry)) = self.variants.get(variant_tag as usize) {
+            return Some(entry);
+        }
+        self.general_entry.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn main_entry(&self) -> Option<&StacklessProcEntry> {
+        self.variants.first()?.as_ref()
     }
 
     pub(crate) fn try_compile(plan: &OwnedPlan) -> Option<Arc<Self>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::compile_inner(plan).ok()))
-            .ok()
-            .flatten()
-            .flatten()
-            .map(Arc::new)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::compile_spawn_inner(plan).ok()
+        }))
+        .ok()
+        .flatten()
+        .flatten()
+        .map(Arc::new)
     }
 
-    fn compile_inner(plan: &OwnedPlan) -> Result<Option<Self>, String> {
+    pub(crate) fn try_compile_main(plan: &OwnedPlan) -> Option<Arc<Self>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::compile_main_inner(plan).ok()
+        }))
+        .ok()
+        .flatten()
+        .flatten()
+        .map(Arc::new)
+    }
+
+    fn compile_main_inner(plan: &OwnedPlan) -> Result<Option<Self>, String> {
+        if plan.segments().len() != 1
+            || !matches!(plan.segments()[0].exit, SegmentExit::Complete)
+        {
+            return Ok(None);
+        }
+        let seg_fn = &plan.segments()[0].function;
+        if !seg_fn.parameters.is_empty() {
+            return Ok(None);
+        }
+        if let Some(res) = &seg_fn.signature.result {
+            if !is_supported_stackless_shape(res) {
+                return Ok(None);
+            }
+        }
+        let helpers_by_name: HashMap<&str, &Function> = plan
+            .helpers()
+            .iter()
+            .filter(|f| !host_call::recognizes(&f.name) && print_builtin_kind(&f.name).is_none())
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+
+        let reaches_suspend = compute_reaches_suspend(seg_fn, &helpers_by_name);
+        let mut root_work = build_opportunistic_inlined_mir(
+            "__cel_ps_main_root",
+            seg_fn,
+            true,
+            &helpers_by_name,
+            &reaches_suspend,
+        );
+        root_work.signature.result = seg_fn.signature.result.clone();
+
+        Self::compile_from_roots(
+            vec![Some((root_work, false))],
+            None,
+            None,
+            &helpers_by_name,
+            &reaches_suspend,
+        )
+    }
+
+    fn compile_spawn_inner(plan: &OwnedPlan) -> Result<Option<Self>, String> {
         if plan.segments().len() != 1
             || !matches!(plan.segments()[0].exit, SegmentExit::Complete)
         {
@@ -157,8 +2461,7 @@ impl StacklessProcTable {
         if variants.is_empty() {
             return Ok(None);
         }
-        let closure_total_words =
-            is_self_contained_flat_shape(closure_shape).then(|| slot_count(closure_shape)).flatten();
+        let closure_total_words = slot_count(closure_shape);
 
         let helpers_by_name: HashMap<&str, &Function> = plan
             .helpers()
@@ -167,108 +2470,182 @@ impl StacklessProcTable {
             .map(|f| (f.name.as_str(), f))
             .collect();
 
+        let reaches_suspend = compute_reaches_suspend(seg_fn, &helpers_by_name);
         let variant_targets = extract_spawn_variant_targets(seg_fn, variants, &helpers_by_name);
-        if variant_targets.iter().all(Option::is_none) {
-            return Ok(None);
-        }
 
-        // Compute which helpers in `plan` can suspend (`reaches_suspend`).
-        let mut reaches_suspend: HashSet<&str> = HashSet::new();
-        for (&fname, &func) in &helpers_by_name {
-            let direct = func.blocks.iter().flat_map(|b| &b.operations).any(|op| match op {
-                Op::Call { name, .. } | Op::CallUnit { name, .. } => is_suspending_call_name(name),
-                _ => false,
-            });
-            if direct {
-                reaches_suspend.insert(fname);
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (&fname, &func) in &helpers_by_name {
-                if reaches_suspend.contains(fname) {
-                    continue;
-                }
-                let calls_susp = func.blocks.iter().flat_map(|b| &b.operations).any(|op| match op {
-                    Op::Call { name, .. } | Op::CallUnit { name, .. } => {
-                        reaches_suspend.contains(name.as_str())
-                    }
-                    _ => false,
-                });
-                if calls_susp {
-                    reaches_suspend.insert(fname);
-                    changed = true;
-                }
-            }
-        }
-
-        // Build inlined top-level MIR functions for each candidate variant, and collect
-        // all non-suspending helper functions they call.
-        let mut inlined_variants: Vec<Option<Function>> = vec![None; variants.len()];
-        let mut needed_helpers: HashMap<&str, &Function> = HashMap::new();
-        let mut helper_edges: HashMap<&str, Vec<String>> = HashMap::new();
-        let mut any_eligible = false;
-
+        let mut root_candidates: Vec<Option<(Function, bool)>> = vec![None; variants.len()];
+        let mut need_general_fallback = false;
         for (tag, target_opt) in variant_targets.iter().enumerate() {
-            let Some(target_name) = target_opt else {
-                continue;
-            };
-            let Some(&target_fn) = helpers_by_name.get(target_name.as_str()) else {
-                continue;
-            };
-            let Some(inlined) =
-                build_inlined_stackless_mir(tag, target_fn, &helpers_by_name, &reaches_suspend)
-            else {
-                continue;
-            };
-            // Verify all remaining helper calls inside `inlined` are eligible for native Cranelift JIT.
-            let Some(callees) = collect_stackless_callees(&inlined) else {
-                continue;
-            };
-            let mut helpers_ok = true;
-            let mut pending: Vec<String> = callees;
-            let mut local_seen: HashSet<String> = HashSet::new();
-            while let Some(hname_owned) = pending.pop() {
-                if !local_seen.insert(hname_owned.clone()) {
+            if let Some(target_name) = target_opt {
+                if let Some(&target_fn) = helpers_by_name.get(target_name.as_str()) {
+                    let inlined = build_opportunistic_inlined_mir(
+                        &format!("__cel_ps_variant_{tag}"),
+                        target_fn,
+                        false,
+                        &helpers_by_name,
+                        &reaches_suspend,
+                    );
+                    root_candidates[tag] = Some((inlined, false));
                     continue;
                 }
-                if reaches_suspend.contains(hname_owned.as_str()) {
-                    helpers_ok = false;
-                    break;
-                }
-                let Some(&hfn) = helpers_by_name.get(hname_owned.as_str()) else {
-                    helpers_ok = false;
-                    break;
-                };
-                if has_carrier_abi(hfn) {
-                    helpers_ok = false;
-                    break;
-                }
-                let Some(sub_callees) = function_locally_eligible(hfn) else {
-                    helpers_ok = false;
-                    break;
-                };
-                for sc in &sub_callees {
-                    pending.push(sc.clone());
-                }
-                let hkey = hfn.name.as_str();
-                needed_helpers.insert(hkey, hfn);
-                helper_edges.insert(hkey, sub_callees);
             }
-            if !helpers_ok {
-                continue;
-            }
-            inlined_variants[tag] = Some(inlined);
-            any_eligible = true;
+            need_general_fallback = true;
         }
 
-        if !any_eligible {
+        let general_fn = if need_general_fallback {
+            Some(build_opportunistic_inlined_mir(
+                "__cel_ps_general_spawn",
+                seg_fn,
+                false,
+                &helpers_by_name,
+                &reaches_suspend,
+            ))
+        } else {
+            None
+        };
+
+        Self::compile_from_roots(
+            root_candidates,
+            general_fn,
+            closure_total_words,
+            &helpers_by_name,
+            &reaches_suspend,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn compile_from_roots<'a>(
+        root_candidates: Vec<Option<(Function, bool)>>,
+        general_root: Option<Function>,
+        closure_total_words: Option<usize>,
+        helpers_by_name: &HashMap<&'a str, &'a Function>,
+        reaches_suspend: &HashSet<&'a str>,
+    ) -> Result<Option<Self>, String> {
+        // Discover all reachable stackless sub-functions (`reaches_suspend`) and pure
+        // non-suspending helper functions across every candidate root.
+        let mut stackless_sub_fns: HashMap<&'a str, &'a Function> = HashMap::new();
+        let mut needed_helpers: HashMap<&'a str, &'a Function> = HashMap::new();
+        let mut helper_edges: HashMap<&'a str, Vec<String>> = HashMap::new();
+
+        let mut valid_roots: Vec<Option<Function>> = vec![None; root_candidates.len()];
+        let mut any_root_ok = false;
+
+        let check_and_collect_from_fn =
+            |root_fn: &Function,
+             stackless_sub_fns: &mut HashMap<&'a str, &'a Function>,
+             needed_helpers: &mut HashMap<&'a str, &'a Function>,
+             helper_edges: &mut HashMap<&'a str, Vec<String>>|
+             -> bool {
+                let Some(direct_callees) = collect_stackless_callees(root_fn) else {
+                    return false;
+                };
+                let mut pending = direct_callees;
+                let mut seen: HashSet<String> = HashSet::new();
+                while let Some(cname) = pending.pop() {
+                    if !seen.insert(cname.clone()) {
+                        continue;
+                    }
+                    let Some(&cfn) = helpers_by_name.get(cname.as_str()) else {
+                        return false;
+                    };
+                    if reaches_suspend.contains(cname.as_str()) {
+                        let Some(sub_callees) = collect_stackless_callees(cfn) else {
+                            return false;
+                        };
+                        for sc in sub_callees {
+                            pending.push(sc);
+                        }
+                        stackless_sub_fns.insert(cfn.name.as_str(), cfn);
+                    } else {
+                        let Some(sub_callees) = function_locally_eligible(cfn) else {
+                            return false;
+                        };
+                        for sc in &sub_callees {
+                            pending.push(sc.clone());
+                        }
+                        let hkey = cfn.name.as_str();
+                        needed_helpers.insert(hkey, cfn);
+                        helper_edges.insert(hkey, sub_callees);
+                    }
+                }
+                true
+            };
+
+        for (idx, cand_opt) in root_candidates.into_iter().enumerate() {
+            let Some((rfn, _)) = cand_opt else {
+                continue;
+            };
+            let mut local_subs = stackless_sub_fns.clone();
+            let mut local_helpers = needed_helpers.clone();
+            let mut local_edges = helper_edges.clone();
+            if check_and_collect_from_fn(
+                &rfn,
+                &mut local_subs,
+                &mut local_helpers,
+                &mut local_edges,
+            ) {
+                stackless_sub_fns = local_subs;
+                needed_helpers = local_helpers;
+                helper_edges = local_edges;
+                valid_roots[idx] = Some(rfn);
+                any_root_ok = true;
+            }
+        }
+
+        let valid_general = if let Some(gfn) = general_root {
+            let mut local_subs = stackless_sub_fns.clone();
+            let mut local_helpers = needed_helpers.clone();
+            let mut local_edges = helper_edges.clone();
+            if check_and_collect_from_fn(
+                &gfn,
+                &mut local_subs,
+                &mut local_helpers,
+                &mut local_edges,
+            ) {
+                stackless_sub_fns = local_subs;
+                needed_helpers = local_helpers;
+                helper_edges = local_edges;
+                any_root_ok = true;
+                Some(gfn)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !any_root_ok {
             return Ok(None);
         }
 
-        // Compile all needed non-suspending helpers + all eligible stackless variant entries
-        // into one unified `JITModule`.
+        // Determine if ANY function in the module uses `Heap<T>` / `Owned<T>` carriers or
+        // heap pack/unpack intrinsics; if so, enable unified `host_heap_ops` across the module!
+        let use_host_cells = needed_helpers
+            .values()
+            .copied()
+            .chain(stackless_sub_fns.values().copied())
+            .chain(valid_roots.iter().filter_map(Option::as_ref))
+            .chain(valid_general.iter())
+            .any(|function| {
+                function.kinds.iter().any(contains_carrier)
+                    || function.signature.parameters.iter().any(contains_carrier)
+                    || function
+                        .signature
+                        .result
+                        .as_ref()
+                        .is_some_and(contains_carrier)
+                    || function
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.operations)
+                        .any(|op| match op {
+                            Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                                classify_heap_intrinsic(name).is_some()
+                            }
+                            _ => false,
+                        })
+            });
+
         let mut memory = create_jit_module()?;
         let module = memory.0.as_mut().unwrap();
         let ptr_ty = module.target_config().pointer_type();
@@ -276,9 +2653,9 @@ impl StacklessProcTable {
         let mut fn_ctx = FunctionBuilderContext::new();
         let mut ctx = module.make_context();
 
+        // 1. Declare all non-suspending Cranelift internal helper functions.
         let mut helper_names: Vec<&str> = needed_helpers.keys().copied().collect();
         helper_names.sort_unstable();
-
         let mut internal_ids: HashMap<String, FuncId> = HashMap::with_capacity(helper_names.len());
         for &hname in &helper_names {
             let hfn = needed_helpers[hname];
@@ -289,6 +2666,25 @@ impl StacklessProcTable {
             internal_ids.insert(hname.to_string(), id);
         }
 
+        // 2. Assign `fn_id` (`0..S`) and declare Fast-ABI + C-ABI trampolines for all
+        //    stackless sub-functions (`reaches_suspend`).
+        let mut sub_names: Vec<&str> = stackless_sub_fns.keys().copied().collect();
+        sub_names.sort_unstable();
+        let mut fast_sig = Signature::new(CallConv::Fast);
+        fast_sig.params.push(AbiParam::new(ptr_ty));
+        fast_sig.params.push(AbiParam::new(types::I64));
+        fast_sig.returns.push(AbiParam::new(types::I8));
+
+        let mut sub_fn_map: HashMap<String, (u16, FuncId)> =
+            HashMap::with_capacity(sub_names.len());
+        for (idx, &sname) in sub_names.iter().enumerate() {
+            let fn_id = u16::try_from(idx).map_err(|_| "too many stackless sub-functions")?;
+            let fid = module
+                .declare_function(&format!("__cel_ps_sub_{fn_id}_{sname}"), Linkage::Local, &fast_sig)
+                .map_err(|e| format!("declare stackless sub {sname}: {e}"))?;
+            sub_fn_map.insert(sname.to_owned(), (fn_id, fid));
+        }
+
         let mut const_texts = Vec::new();
         let mut const_bytes = Vec::new();
         let mut dispatch_tables = Vec::new();
@@ -297,28 +2693,12 @@ impl StacklessProcTable {
         let mut host_heap_ops = host_heap::Operations::default();
         let empty_set: HashSet<&str> = HashSet::new();
 
-        let use_host_cells = needed_helpers
-            .values()
-            .copied()
-            .chain(inlined_variants.iter().filter_map(Option::as_ref))
-            .any(|function| {
-                function
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.operations)
-                    .any(|op| match op {
-                        Op::Call { dest, name, args } if host_call::recognizes(name) => {
-                            args.iter().any(|a| contains_carrier(&function.kinds[a.0]))
-                                || contains_carrier(&function.kinds[dest.0])
-                        }
-                        Op::CallUnit { name, args } if host_call::recognizes(name) => {
-                            args.iter().any(|a| contains_carrier(&function.kinds[a.0]))
-                        }
-                        _ => false,
-                    })
-            });
-
-        let mut frame_sizes: HashMap<&str, usize> = HashMap::new();
+        // 3. Compile all non-suspending helpers via `lower::compile_function`.
+        let mut frame_sizes: HashMap<String, usize> = HashMap::new();
+        let mut all_edges: HashMap<String, Vec<String>> = HashMap::new();
+        for (k, v) in &helper_edges {
+            all_edges.insert((*k).to_owned(), v.clone());
+        }
         for &hname in &helper_names {
             let hfn = needed_helpers[hname];
             let id = internal_ids[hname];
@@ -348,58 +2728,152 @@ impl StacklessProcTable {
                 &mut host_calls,
                 None,
             )?;
-            frame_sizes.insert(hname, fb);
+            frame_sizes.insert(hname.to_owned(), fb);
         }
 
-        struct PendingVariant {
-            tag: usize,
+        struct PendingFn {
+            fn_id: u16,
+            key_name: String,
             tramp_id: FuncId,
+            frame_bytes: usize,
+            stack_bytes: usize,
+            callees: Vec<String>,
+            sites: Vec<CompiledSiteMeta>,
             param_words: usize,
             max_ckpt_words: usize,
-            param_shapes: Vec<ValueShape>,
-            frame_bytes: usize,
-            callees: Vec<String>,
-            stack_bytes: usize,
         }
-        let mut compiled_variants: Vec<PendingVariant> = Vec::new();
+        let mut pending_fns: Vec<PendingFn> = Vec::new();
 
-        for (tag, fn_opt) in inlined_variants.iter().enumerate() {
-            let Some(vfn) = fn_opt else {
+        // 4. Compile all stackless sub-functions (`is_root_fn == false`).
+        for &sname in &sub_names {
+            let sfn = stackless_sub_fns[sname];
+            let (fn_id, internal_id) = sub_fn_map[sname];
+            let callees = collect_stackless_callees(sfn).ok_or("ineligible stackless sub-fn")?;
+            let Some(compiled) = compile_stackless_fn(
+                module,
+                &mut ctx,
+                &mut fn_ctx,
+                fn_id,
+                false,
+                Some(internal_id),
+                sfn,
+                &internal_ids,
+                &sub_fn_map,
+                &needed_helpers,
+                &mut helper_ids,
+                &mut const_texts,
+                &mut const_bytes,
+                &mut clone_shapes,
+                &mut host_heap_ops,
+                &mut host_calls,
+            )?
+            else {
+                return Ok(None);
+            };
+            frame_sizes.insert(sfn.name.clone(), compiled.stack_bytes);
+            all_edges.insert(sfn.name.clone(), callees.clone());
+            pending_fns.push(PendingFn {
+                fn_id,
+                key_name: sfn.name.clone(),
+                tramp_id: compiled.tramp_id,
+                frame_bytes: logical_frame_bytes(sfn),
+                stack_bytes: compiled.stack_bytes,
+                callees,
+                sites: compiled.sites,
+                param_words: compiled.param_words,
+                max_ckpt_words: compiled.max_ckpt_words,
+            });
+        }
+
+        // 5. Compile all root variant entries (`is_root_fn == true`).
+        let mut root_fn_ids: Vec<Option<(u16, usize, usize)>> = vec![None; valid_roots.len()];
+        for (tag, rfn_opt) in valid_roots.iter().enumerate() {
+            let Some(rfn) = rfn_opt else {
                 continue;
             };
-            let Some(callees) = collect_stackless_callees(vfn) else {
+            let fn_id =
+                u16::try_from(pending_fns.len()).map_err(|_| "too many stackless functions")?;
+            let Some(callees) = collect_stackless_callees(rfn) else {
                 continue;
             };
-            if let Some((tramp_id, param_words, max_ckpt_words, stack_bytes)) =
-                compile_stackless_variant_fn(
+            if let Some(compiled) = compile_stackless_fn(
+                module,
+                &mut ctx,
+                &mut fn_ctx,
+                fn_id,
+                true,
+                None,
+                rfn,
+                &internal_ids,
+                &sub_fn_map,
+                &needed_helpers,
+                &mut helper_ids,
+                &mut const_texts,
+                &mut const_bytes,
+                &mut clone_shapes,
+                &mut host_heap_ops,
+                &mut host_calls,
+            )? {
+                frame_sizes.insert(rfn.name.clone(), compiled.stack_bytes);
+                all_edges.insert(rfn.name.clone(), callees.clone());
+                root_fn_ids[tag] = Some((fn_id, compiled.param_words, compiled.max_ckpt_words));
+                pending_fns.push(PendingFn {
+                    fn_id,
+                    key_name: rfn.name.clone(),
+                    tramp_id: compiled.tramp_id,
+                    frame_bytes: logical_frame_bytes(rfn),
+                    stack_bytes: compiled.stack_bytes,
+                    callees,
+                    sites: compiled.sites,
+                    param_words: compiled.param_words,
+                    max_ckpt_words: compiled.max_ckpt_words,
+                });
+            }
+        }
+
+        let mut general_root_info: Option<(u16, usize, usize)> = None;
+        if let Some(gfn) = &valid_general {
+            let fn_id =
+                u16::try_from(pending_fns.len()).map_err(|_| "too many stackless functions")?;
+            if let Some(callees) = collect_stackless_callees(gfn) {
+                if let Some(compiled) = compile_stackless_fn(
                     module,
                     &mut ctx,
                     &mut fn_ctx,
-                    tag,
-                    vfn,
+                    fn_id,
+                    true,
+                    None,
+                    gfn,
                     &internal_ids,
+                    &sub_fn_map,
                     &needed_helpers,
                     &mut helper_ids,
                     &mut const_texts,
                     &mut const_bytes,
                     &mut clone_shapes,
+                    &mut host_heap_ops,
                     &mut host_calls,
-                )?
-            {
-                compiled_variants.push(PendingVariant {
-                    tag,
-                    tramp_id,
-                    param_words,
-                    max_ckpt_words,
-                    param_shapes: vfn.signature.parameters.clone(),
-                    frame_bytes: logical_frame_bytes(vfn),
-                    callees,
-                    stack_bytes,
-                });
+                )? {
+                    frame_sizes.insert(gfn.name.clone(), compiled.stack_bytes);
+                    all_edges.insert(gfn.name.clone(), callees.clone());
+                    general_root_info =
+                        Some((fn_id, compiled.param_words, compiled.max_ckpt_words));
+                    pending_fns.push(PendingFn {
+                        fn_id,
+                        key_name: gfn.name.clone(),
+                        tramp_id: compiled.tramp_id,
+                        frame_bytes: logical_frame_bytes(gfn),
+                        stack_bytes: compiled.stack_bytes,
+                        callees,
+                        sites: compiled.sites,
+                        param_words: compiled.param_words,
+                        max_ckpt_words: compiled.max_ckpt_words,
+                    });
+                }
             }
         }
 
-        if compiled_variants.is_empty() {
+        if root_fn_ids.iter().all(Option::is_none) && general_root_info.is_none() {
             return Ok(None);
         }
 
@@ -407,17 +2881,20 @@ impl StacklessProcTable {
             .finalize_definitions()
             .map_err(|e| format!("finalize stackless proc module: {e}"))?;
 
-        for pv in &compiled_variants {
-            let vname = inlined_variants[pv.tag].as_ref().unwrap().name.as_str();
-            frame_sizes.insert(vname, pv.stack_bytes);
-            helper_edges.insert(vname, pv.callees.clone());
-        }
-        let mut stack_plans = stack::StackPlan::for_entries(&helper_edges, &frame_sizes);
+        let edges_ref: HashMap<&str, Vec<String>> = all_edges
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let frames_ref: HashMap<&str, usize> =
+            frame_sizes.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let mut stack_plans = stack::StackPlan::for_entries(&edges_ref, &frames_ref);
 
         let all_fns_iter = needed_helpers
             .values()
             .copied()
-            .chain(inlined_variants.iter().filter_map(Option::as_ref));
+            .chain(stackless_sub_fns.values().copied())
+            .chain(valid_roots.iter().filter_map(Option::as_ref))
+            .chain(valid_general.iter());
         let scratch = slots::ScratchLayout::for_functions(all_fns_iter)?;
         let clone_plans: Vec<ClonePlan> = clone_shapes
             .iter()
@@ -425,37 +2902,121 @@ impl StacklessProcTable {
             .collect::<Option<_>>()
             .ok_or_else(|| "unsupported stackless clone layout".to_owned())?;
 
-        let mut out_variants: Vec<Option<StacklessProcEntry>> = vec![None; variants.len()];
-        for pv in compiled_variants {
-            let vname = inlined_variants[pv.tag].as_ref().unwrap().name.as_str();
-            let sp = stack_plans.remove(vname).expect("stack plan for stackless variant");
+        let max_ckpt_across_all = pending_fns
+            .iter()
+            .map(|pf| pf.max_ckpt_words)
+            .max()
+            .unwrap_or(0);
+
+        let mut funcs = Vec::with_capacity(pending_fns.len());
+        for pf in pending_fns {
+            debug_assert_eq!(pf.fn_id as usize, funcs.len());
+            let _ = (pf.stack_bytes, pf.callees, pf.param_words, pf.max_ckpt_words);
+            let sp = stack_plans
+                .remove(pf.key_name.as_str())
+                .expect("stack plan for stackless fn");
             let acyclic_stack_ok = sp.has_small_acyclic_bound();
-            let code_ptr = module.get_finalized_function(pv.tramp_id);
+            let code_ptr = module.get_finalized_function(pf.tramp_id);
             let trampoline: StacklessTrampoline = unsafe { std::mem::transmute(code_ptr) };
-            out_variants[pv.tag] = Some(StacklessProcEntry {
+            funcs.push(CompiledStacklessFn {
                 trampoline,
-                param_words: pv.param_words,
-                max_ckpt_words: pv.max_ckpt_words,
-                param_shapes: pv.param_shapes,
-                frame_bytes: pv.frame_bytes,
+                frame_bytes: pf.frame_bytes,
                 acyclic_stack_ok,
                 native_stack: Arc::new(sp),
+                sites: pf.sites,
             });
         }
+
+        let mut out_variants: Vec<Option<StacklessProcEntry>> = vec![None; valid_roots.len()];
+        for (tag, info_opt) in root_fn_ids.into_iter().enumerate() {
+            let Some((root_fn_id, param_words, max_ckpt_words)) = info_opt else {
+                continue;
+            };
+            let rfn = valid_roots[tag].as_ref().unwrap();
+            let param_shapes = rfn.signature.parameters.clone();
+            let params_have_heap = param_shapes.iter().any(|s| !is_self_contained_flat_shape(s));
+            out_variants[tag] = Some(StacklessProcEntry {
+                root_fn_id,
+                param_words,
+                max_ckpt_words: max_ckpt_words.max(max_ckpt_across_all),
+                param_shapes,
+                params_have_heap,
+                uses_general_closure: false,
+                result_shape: rfn.signature.result.clone(),
+            });
+        }
+
+        let general_entry = general_root_info.map(|(root_fn_id, param_words, max_ckpt_words)| {
+            let gfn = valid_general.as_ref().unwrap();
+            let param_shapes = gfn.signature.parameters.clone();
+            let params_have_heap = param_shapes.iter().any(|s| !is_self_contained_flat_shape(s));
+            StacklessProcEntry {
+                root_fn_id,
+                param_words,
+                max_ckpt_words: max_ckpt_words.max(max_ckpt_across_all),
+                param_shapes,
+                params_have_heap,
+                uses_general_closure: true,
+                result_shape: None,
+            }
+        });
+
+        let const_text_arcs: Vec<Arc<String>> =
+            const_texts.iter().cloned().map(Arc::new).collect();
 
         Ok(Some(Self {
             _module: memory,
             scratch,
             const_texts,
+            const_text_arcs,
             const_bytes,
             _dispatch_tables: dispatch_tables,
             clone_plans,
             host_heap_ops,
             host_calls,
             closure_total_words,
+            funcs,
             variants: out_variants,
+            general_entry,
         }))
     }
+}
+
+fn compute_reaches_suspend<'a>(
+    entry_fn: &'a Function,
+    helpers_by_name: &HashMap<&'a str, &'a Function>,
+) -> HashSet<&'a str> {
+    let mut reaches_suspend: HashSet<&'a str> = HashSet::new();
+    for (&fname, &func) in helpers_by_name {
+        let direct = func.blocks.iter().flat_map(|b| &b.operations).any(|op| match op {
+            Op::Call { name, .. } | Op::CallUnit { name, .. } => is_suspending_call_name(name),
+            _ => false,
+        });
+        if direct {
+            reaches_suspend.insert(fname);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (&fname, &func) in helpers_by_name {
+            if reaches_suspend.contains(fname) {
+                continue;
+            }
+            let calls_susp = func.blocks.iter().flat_map(|b| &b.operations).any(|op| match op {
+                Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                    reaches_suspend.contains(name.as_str())
+                }
+                _ => false,
+            });
+            if calls_susp {
+                reaches_suspend.insert(fname);
+                changed = true;
+            }
+        }
+    }
+    let _ = entry_fn;
+    reaches_suspend
 }
 
 fn extract_spawn_variant_targets(
@@ -486,7 +3047,9 @@ fn extract_spawn_variant_targets(
             _ => {}
         }
     }
-    let (invoke_name, invoke_fn) = match invoke_name_opt.and_then(|n| helpers_by_name.get(n).map(|&f| (n, f))) {
+    let (invoke_name, invoke_fn) = match invoke_name_opt
+        .and_then(|n| helpers_by_name.get(n).map(|&f| (n, f)))
+    {
         Some(pair) if pair.1.parameters.len() == 1 => pair,
         _ => (seg_fn.name.as_str(), seg_fn),
     };
@@ -532,7 +3095,6 @@ fn extract_spawn_variant_targets(
         if !arm_ret_ok {
             continue;
         }
-        // Trace local definitions inside `arm_blk` to verify exact field forwarding `0..K`.
         let mut extracted_env: Option<Reg> = None;
         let mut field_of_reg: HashMap<Reg, usize> = HashMap::new();
         let mut call_found: Option<(&str, &[Reg])> = None;
@@ -592,7 +3154,7 @@ fn extract_spawn_variant_targets(
                 .signature
                 .parameters
                 .iter()
-                .all(is_self_contained_flat_shape)
+                .all(is_supported_stackless_shape)
         {
             continue;
         }
@@ -625,8 +3187,11 @@ fn extract_spawn_variant_targets(
     out
 }
 
+/// Validates that `func`'s registers, instructions, and calls can all execute natively
+/// inside `compile_stackless_fn`, returning all user helper callees (both suspending and
+/// non-suspending).
 fn collect_stackless_callees(func: &Function) -> Option<Vec<String>> {
-    if func.recoverable || !func.captures.is_empty() {
+    if func.recoverable || !func.captures.is_empty() || func.blocks.is_empty() {
         return None;
     }
     for s in &func.kinds {
@@ -634,88 +3199,74 @@ fn collect_stackless_callees(func: &Function) -> Option<Vec<String>> {
     }
     let mut callees = Vec::new();
     for blk in &func.blocks {
-        if matches!(blk.exit, Some(Exit::ReturnCaptured { .. })) {
-            return None;
-        }
-        for op in &blk.operations {
-            if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                if name == celc_mir::nested::STACKTRACE
-                    || name == celc_mir::nested::CODE_APPLY
-                    || classify_heap_intrinsic(name).is_some()
-                    || super::codecs::operation(name).is_some()
-                {
-                    return None;
-                }
-                if print_builtin_kind(name).is_some() || host_call::recognizes(name) {
-                    continue;
-                }
-                if !callees.iter().any(|c| c == name) {
-                    callees.push(name.clone());
-                }
-            }
-        }
+        super::check_block(func, blk, &mut callees)?;
     }
+    callees.sort_unstable();
+    callees.dedup();
     Some(callees)
 }
 
-fn has_suspending_cycle<'a>(
-    start: &'a str,
+fn can_inline_suspending_callee<'a>(
+    cname: &str,
     helpers: &HashMap<&'a str, &'a Function>,
     reaches_suspend: &HashSet<&'a str>,
-    state: &mut HashMap<&'a str, u8>,
 ) -> bool {
-    match state.get(start).copied() {
-        Some(1) => return true,
-        Some(2) => return false,
-        _ => {}
+    let Some((&canon_name, &callee)) = helpers.get_key_value(cname) else {
+        return false;
+    };
+    if callee.blocks.len() > 96 {
+        return false;
     }
-    state.insert(start, 1);
-    if let Some(&f) = helpers.get(start) {
-        for blk in &f.blocks {
-            for op in &blk.operations {
-                if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                    if reaches_suspend.contains(name.as_str())
-                        && has_suspending_cycle(name.as_str(), helpers, reaches_suspend, state)
-                    {
-                        return true;
+    // Do not inline a function that lies on a suspending recursion cycle; keep it as a
+    // Multi-Frame Stackless sub-function instead!
+    let mut visited: HashSet<&'a str> = HashSet::new();
+    let mut stack = vec![canon_name];
+    while let Some(cur) = stack.pop() {
+        if let Some(&f) = helpers.get(cur) {
+            for blk in &f.blocks {
+                for op in &blk.operations {
+                    if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
+                        if name == canon_name {
+                            return false;
+                        }
+                        if let Some((&sub_canon, _)) = helpers.get_key_value(name.as_str()) {
+                            if reaches_suspend.contains(sub_canon) && visited.insert(sub_canon) {
+                                stack.push(sub_canon);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    state.insert(start, 2);
-    false
+    true
 }
 
-fn build_inlined_stackless_mir<'a>(
-    tag: usize,
+/// Opportunistically flattens thin spawn wrappers and small non-recursive suspending helpers
+/// so common shallow actors (`echo_loop`, `player_loop`, `gen_server` loop) run at depth 1
+/// (`0` continuation frame headers), while leaving deep, large, or recursive suspending calls
+/// intact as Multi-Frame Stackless sub-calls (zero compile failure!).
+fn build_opportunistic_inlined_mir<'a>(
+    new_name: &str,
     target_fn: &'a Function,
+    keep_result: bool,
     helpers_by_name: &HashMap<&'a str, &'a Function>,
     reaches_suspend: &HashSet<&'a str>,
-) -> Option<Function> {
-    let mut cycle_state = HashMap::new();
-    if has_suspending_cycle(
-        target_fn.name.as_str(),
-        helpers_by_name,
-        reaches_suspend,
-        &mut cycle_state,
-    ) {
-        return None;
-    }
-
+) -> Function {
     let mut work = target_fn.clone();
-    work.name = format!("__cel_ps_variant_{tag}");
-    work.signature.result = None;
-    for blk in &mut work.blocks {
-        if matches!(blk.exit, Some(Exit::Return(_))) {
-            blk.exit = Some(Exit::ReturnUnit);
+    work.name = new_name.to_owned();
+    if !keep_result {
+        work.signature.result = None;
+        for blk in &mut work.blocks {
+            if matches!(blk.exit, Some(Exit::Return(_))) {
+                blk.exit = Some(Exit::ReturnUnit);
+            }
         }
     }
 
-    // 1. If `work` is a single-block thin spawn wrapper (e.g. `__cel_lambda_*` or
-    //    `__cel_proc_void_entry_*`) forwarding directly to a single non-self-recursive
-    //    helper function (including CPU-only `while` loops), inline that direct body first.
-    if work.blocks.len() == 1 {
+    // 1. If `work` is a single-block thin wrapper forwarding to a single non-self-recursive
+    //    helper function, inline that direct body when compact.
+    if !keep_result && work.blocks.len() == 1 {
         let call_indices: Vec<usize> = work.blocks[0]
             .operations
             .iter()
@@ -740,25 +3291,78 @@ fn build_inlined_stackless_mir<'a>(
                     matches!(op, Op::Call { name, .. } | Op::CallUnit { name, .. } if name == &callee.name)
                 });
                 if !self_rec && callee.blocks.len() <= 192 {
-                    inline_call_at(&mut work, 0, oi, callee)?;
+                    let _ = inline_call_at(&mut work, 0, oi, callee);
                 }
             }
         }
     }
 
-    // 2. Iteratively inline every remaining call to any `reaches_suspend` helper so
-    //    100% of suspending operations reside at depth 0 of `work`.
-    const MAX_INLINE_STEPS: usize = 24;
-    const MAX_TOTAL_BLOCKS: usize = 256;
+    // 2. Opportunistically inline small non-recursive suspending callees AND compact pure
+    //    state-transition helpers (`<= 16` blocks, `<= 48` ops, stackless-clean) up to a
+    //    192-block budget; anything larger or recursive stays a native call / Multi-Frame sub-call!
+    let can_inline_pure_helper = |cname: &str| -> bool {
+        let Some((&canon_name, &callee)) = helpers_by_name.get_key_value(cname) else {
+            return false;
+        };
+        if callee.blocks.len() > 16 {
+            return false;
+        }
+        let op_count: usize = callee.blocks.iter().map(|b| b.operations.len()).sum();
+        if op_count > 48 {
+            return false;
+        }
+        if collect_stackless_callees(callee).is_none() {
+            return false;
+        }
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        let mut stack = vec![canon_name];
+        while let Some(cur) = stack.pop() {
+            if let Some(&f) = helpers_by_name.get(cur) {
+                for blk in &f.blocks {
+                    for op in &blk.operations {
+                        if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
+                            if name == canon_name {
+                                return false;
+                            }
+                            if let Some((&sub_canon, _)) = helpers_by_name.get_key_value(name.as_str()) {
+                                if visited.insert(sub_canon) {
+                                    stack.push(sub_canon);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    const FAST_INLINE_STEPS: usize = 32;
+    const FAST_INLINE_MAX_BLOCKS: usize = 192;
     let mut steps = 0usize;
-    loop {
+    while steps < FAST_INLINE_STEPS {
         let mut next_site: Option<(usize, usize, String)> = None;
         'outer: for (bi, blk) in work.blocks.iter().enumerate() {
             for (oi, op) in blk.operations.iter().enumerate() {
                 if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                    if reaches_suspend.contains(name.as_str()) {
-                        next_site = Some((bi, oi, name.clone()));
-                        break 'outer;
+                    if print_builtin_kind(name).is_some()
+                        || classify_heap_intrinsic(name).is_some()
+                        || codecs::operation(name).is_some()
+                        || host_call::recognizes(name)
+                    {
+                        continue;
+                    }
+                    let eligible = if reaches_suspend.contains(name.as_str()) {
+                        can_inline_suspending_callee(name.as_str(), helpers_by_name, reaches_suspend)
+                    } else {
+                        can_inline_pure_helper(name.as_str())
+                    };
+                    if eligible {
+                        let callee = helpers_by_name[name.as_str()];
+                        if work.blocks.len() + callee.blocks.len() <= FAST_INLINE_MAX_BLOCKS {
+                            next_site = Some((bi, oi, name.clone()));
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -766,35 +3370,15 @@ fn build_inlined_stackless_mir<'a>(
         let Some((bi, oi, cname)) = next_site else {
             break;
         };
-        if steps >= MAX_INLINE_STEPS {
-            return None;
+        let callee = helpers_by_name[cname.as_str()];
+        if inline_call_at(&mut work, bi, oi, callee).is_none() {
+            break;
         }
-        let &callee = helpers_by_name.get(cname.as_str())?;
-        if work.blocks.len() + callee.blocks.len() > MAX_TOTAL_BLOCKS {
-            return None;
-        }
-        inline_call_at(&mut work, bi, oi, callee)?;
         steps += 1;
     }
 
-    // Require at least one suspending op OR one back-edge loop; pure one-shot acyclic
-    // spawns already have `spawn_oneshot_jit` and don't even park.
-    let has_suspend_or_loop = work.blocks.iter().enumerate().any(|(bi, blk)| {
-        let has_susp = blk.operations.iter().any(|op| match op {
-            Op::Call { name, .. } | Op::CallUnit { name, .. } => is_suspending_call_name(name),
-            _ => false,
-        });
-        let has_back = match &blk.exit {
-            Some(Exit::Jump(t)) => t.0 <= bi,
-            Some(Exit::Branch { yes, no, .. }) => yes.0 <= bi || no.0 <= bi,
-            _ => false,
-        };
-        has_susp || has_back
-    });
-    if !has_suspend_or_loop {
-        return None;
-    }
-    Some(work)
+    let _ = celc_mir::clone_elision::elide_redundant_clones(std::slice::from_mut(&mut work));
+    work
 }
 
 fn remap_op_regs_and_blocks(op: &Op, reg_off: usize, blk_off: usize) -> Op {
@@ -1174,8 +3758,6 @@ fn inline_call_at(
     let orig_exit = caller.blocks[b_idx].exit.take();
 
     let after_blk_idx = caller.blocks.len();
-    // Redirect any existing Phi predecessor referencing `b_idx` to `after_blk_idx`
-    // because `b_idx`'s outgoing edges (`orig_exit`) now leave from `after_blk_idx`!
     for existing in &mut caller.blocks {
         for op in &mut existing.operations {
             if let Op::Phi { sources, .. } = op {
@@ -1188,7 +3770,6 @@ fn inline_call_at(
         }
     }
 
-    // Bind callee parameters in `caller.blocks[b_idx]` via `Op::Clone`.
     for (&c_param, &arg_reg) in callee.parameters.iter().zip(call_args.iter()) {
         caller.blocks[b_idx].operations.push(Op::Clone {
             dest: Reg(reg_off + c_param.0),
@@ -1197,7 +3778,6 @@ fn inline_call_at(
         caller.locations[b_idx].push(None);
     }
 
-    // Reserve `after_blk_idx` before appending remapped callee blocks.
     caller.blocks.push(BasicBlock {
         operations: Vec::new(),
         exit: orig_exit,
@@ -1208,6 +3788,7 @@ fn inline_call_at(
     caller.blocks[b_idx].exit = Some(Exit::Jump(MirBlock(callee_blk_off)));
 
     let mut return_sources: Vec<(MirBlock, Reg)> = Vec::new();
+    let mut unit_returns = 0usize;
     for (ci, cblk) in callee.blocks.iter().enumerate() {
         let mapped_idx = callee_blk_off + ci;
         let mapped_ops: Vec<Op> = cblk
@@ -1235,7 +3816,10 @@ fn inline_call_at(
                 return_sources.push((MirBlock(mapped_idx), Reg(ret_r.0 + reg_off)));
                 Some(Exit::Jump(MirBlock(after_blk_idx)))
             }
-            Some(Exit::ReturnUnit) => Some(Exit::Jump(MirBlock(after_blk_idx))),
+            Some(Exit::ReturnUnit) => {
+                unit_returns += 1;
+                Some(Exit::Jump(MirBlock(after_blk_off_target(after_blk_idx))))
+            }
             Some(Exit::Trap) => Some(Exit::Trap),
             Some(Exit::ReturnCaptured { .. }) => return None,
             None => None,
@@ -1249,10 +3833,13 @@ fn inline_call_at(
 
     let mut final_after_ops = Vec::with_capacity(post_ops.len() + 1);
     let mut final_after_locs = Vec::with_capacity(post_locs.len() + 1);
-    if return_sources.is_empty() {
+    if return_sources.is_empty() && unit_returns == 0 {
         post_ops.clear();
         caller.blocks[after_blk_idx].exit = Some(Exit::Trap);
     } else if let Some(dest) = call_dest {
+        if return_sources.is_empty() {
+            return None;
+        }
         if return_sources.len() == 1 {
             final_after_ops.push(Op::Clone {
                 dest,
@@ -1272,6 +3859,11 @@ fn inline_call_at(
     caller.blocks[after_blk_idx].operations = final_after_ops;
     caller.locations[after_blk_idx] = final_after_locs;
     Some(())
+}
+
+#[inline]
+fn after_blk_off_target(idx: usize) -> usize {
+    idx
 }
 
 struct PureScalarConst {
@@ -1490,11 +4082,26 @@ fn compute_exact_liveness(func: &Function) -> LivenessResult {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpSiteKind {
+    HostSuspend,
+    SubCall,
+}
+
 struct CheckpointSite {
     site_id: u32,
     ckpt_regs: Vec<Reg>,
     const_regs: Vec<Reg>,
     ckpt_words: usize,
+    root_ranges: Vec<(usize, usize, ValueShape)>,
+}
+
+struct SingleCompiledResult {
+    tramp_id: FuncId,
+    param_words: usize,
+    max_ckpt_words: usize,
+    stack_bytes: usize,
+    sites: Vec<CompiledSiteMeta>,
 }
 
 fn zero_clif_val(builder: &mut FunctionBuilder, ty: types::Type) -> ClifVal {
@@ -1527,20 +4134,84 @@ fn emit_rematerialized_const(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_stackless_variant_fn(
+fn emit_ckpt_spill(
+    builder: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    ctx_ptr: ClifVal,
+    push_ckpt_ref: FuncRef,
+    use_push_helper: bool,
+    fn_id: u16,
+    site: &CheckpointSite,
+    reg_vars: &[Vec<Variable>],
+    layouts: &[Vec<types::Type>],
+) {
+    if use_push_helper {
+        let fn_v = builder.ins().iconst(types::I32, i64::from(fn_id));
+        let sid_v = builder.ins().iconst(types::I32, i64::from(site.site_id));
+        let len_v = builder.ins().iconst(types::I32, site.ckpt_words as i64);
+        let call = builder
+            .ins()
+            .call(push_ckpt_ref, &[ctx_ptr, fn_v, sid_v, len_v]);
+        let dst_ptr = builder.inst_results(call)[0];
+        let mut off = 0i32;
+        for &r in &site.ckpt_regs {
+            for (&var, &ty) in reg_vars[r.0].iter().zip(layouts[r.0].iter()) {
+                let v = builder.use_var(var);
+                let raw = pack_slot_to_i64(builder, v, ty);
+                builder
+                    .ins()
+                    .store(MemFlags::trusted(), raw, dst_ptr, off * 8);
+                off += 1;
+            }
+        }
+    } else {
+        if site.ckpt_words > 0 {
+            let ckpt_ptr =
+                builder
+                    .ins()
+                    .load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_PROC_CKPT_PTR);
+            let mut off = 0i32;
+            for &r in &site.ckpt_regs {
+                for (&var, &ty) in reg_vars[r.0].iter().zip(layouts[r.0].iter()) {
+                    let v = builder.use_var(var);
+                    let raw = pack_slot_to_i64(builder, v, ty);
+                    builder
+                        .ins()
+                        .store(MemFlags::trusted(), raw, ckpt_ptr, off * 8);
+                    off += 1;
+                }
+            }
+        }
+        let len_v = builder.ins().iconst(types::I32, site.ckpt_words as i64);
+        let sid_v = builder.ins().iconst(types::I32, i64::from(site.site_id));
+        builder
+            .ins()
+            .store(MemFlags::trusted(), len_v, ctx_ptr, OFF_PROC_CKPT_LEN);
+        builder
+            .ins()
+            .store(MemFlags::trusted(), sid_v, ctx_ptr, OFF_PROC_RESUME_SITE);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn compile_stackless_fn(
     module: &mut JITModule,
     ctx: &mut Context,
     fn_ctx: &mut FunctionBuilderContext,
-    tag: usize,
+    fn_id: u16,
+    is_root_fn: bool,
+    predeclared_internal_id: Option<FuncId>,
     func: &Function,
     internal_ids: &HashMap<String, FuncId>,
+    sub_fn_map: &HashMap<String, (u16, FuncId)>,
     helper_fns: &HashMap<&str, &Function>,
     helper_ids: &mut RuntimeHelperIds,
     const_texts: &mut Vec<String>,
     const_bytes: &mut Vec<Arc<[u8]>>,
     clone_shapes: &mut Vec<ValueShape>,
+    host_heap_ops: &mut host_heap::Operations,
     host_calls: &mut host_call::Calls,
-) -> Result<Option<(FuncId, usize, usize, usize)>, String> {
+) -> Result<Option<SingleCompiledResult>, String> {
     let nr = func.kinds.len();
     let mut layouts: Vec<Vec<types::Type>> = Vec::with_capacity(nr);
     for shape in &func.kinds {
@@ -1552,13 +4223,12 @@ fn compile_stackless_variant_fn(
 
     let mut param_words = 0usize;
     for pshape in &func.signature.parameters {
-        if !is_self_contained_flat_shape(pshape) {
+        if !is_supported_stackless_shape(pshape) {
             return Ok(None);
         }
         param_words += slot_count(pshape).unwrap_or(0);
     }
 
-    // Identify registers defined solely once by `Op::Const` with a pure scalar literal.
     let mut def_counts = vec![0u32; nr];
     for &p in &func.parameters {
         def_counts[p.0] += 2;
@@ -1596,7 +4266,7 @@ fn compile_stackless_variant_fn(
     let liveness = compute_exact_liveness(func);
 
     let mut hdr_site_by_block: Vec<Option<usize>> = vec![None; func.blocks.len()];
-    let mut op_site_map: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut op_site_map: HashMap<(usize, usize), (usize, OpSiteKind)> = HashMap::new();
     let mut sites: Vec<CheckpointSite> = Vec::new();
     let mut max_ckpt_words = 0usize;
 
@@ -1605,12 +4275,13 @@ fn compile_stackless_variant_fn(
                       dest: Option<Reg>|
      -> Option<CheckpointSite> {
         if let Some(d) = dest {
-            if !is_self_contained_flat_shape(&func.kinds[d.0]) {
+            if !is_supported_stackless_shape(&func.kinds[d.0]) {
                 return None;
             }
         }
         let mut ckpt_regs = Vec::new();
         let mut const_regs = Vec::new();
+        let mut root_ranges = Vec::new();
         let mut ckpt_words = 0usize;
         for &r in live_regs {
             if Some(r) == dest {
@@ -1619,10 +4290,15 @@ fn compile_stackless_variant_fn(
             if pure_consts[r.0].is_some() {
                 const_regs.push(r);
             } else {
-                if !is_self_contained_flat_shape(&func.kinds[r.0]) {
+                let rshape = &func.kinds[r.0];
+                if !is_supported_stackless_shape(rshape) {
                     return None;
                 }
-                ckpt_words += layouts[r.0].len();
+                let w = layouts[r.0].len();
+                if !is_self_contained_flat_shape(rshape) {
+                    root_ranges.push((ckpt_words, w, rshape.clone()));
+                }
+                ckpt_words += w;
                 ckpt_regs.push(r);
             }
         }
@@ -1631,11 +4307,12 @@ fn compile_stackless_variant_fn(
             ckpt_regs,
             const_regs,
             ckpt_words,
+            root_ranges,
         })
     };
 
     for &b_idx in &schedule.order {
-        if schedule.headers[b_idx] && schedule.costs[b_idx] > 0 {
+        if (schedule.headers[b_idx] || b_idx == 0) && schedule.costs[b_idx] > 0 {
             let sid = (sites.len() + 1) as u32;
             let Some(site) = build_site(sid, &liveness.live_after_phis[b_idx], None) else {
                 return Ok(None);
@@ -1645,29 +4322,30 @@ fn compile_stackless_variant_fn(
             sites.push(site);
         }
         for (oi, op) in func.blocks[b_idx].operations.iter().enumerate() {
-            match op {
-                Op::Call { dest, name, .. } if is_suspending_call_name(name) => {
-                    let sid = (sites.len() + 1) as u32;
-                    let Some(site) =
-                        build_site(sid, &liveness.live_after_op[b_idx][oi], Some(*dest))
-                    else {
-                        return Ok(None);
-                    };
-                    max_ckpt_words = max_ckpt_words.max(site.ckpt_words);
-                    op_site_map.insert((b_idx, oi), sites.len());
-                    sites.push(site);
-                }
-                Op::CallUnit { name, .. } if is_suspending_call_name(name) => {
-                    let sid = (sites.len() + 1) as u32;
-                    let Some(site) = build_site(sid, &liveness.live_after_op[b_idx][oi], None)
-                    else {
-                        return Ok(None);
-                    };
-                    max_ckpt_words = max_ckpt_words.max(site.ckpt_words);
-                    op_site_map.insert((b_idx, oi), sites.len());
-                    sites.push(site);
-                }
-                _ => {}
+            let (call_name, dest_opt) = match op {
+                Op::Call { dest, name, .. } => (Some(name.as_str()), Some(*dest)),
+                Op::CallUnit { name, .. } => (Some(name.as_str()), None),
+                _ => (None, None),
+            };
+            let Some(cname) = call_name else {
+                continue;
+            };
+            let kind_opt = if is_suspending_call_name(cname) {
+                Some(OpSiteKind::HostSuspend)
+            } else if sub_fn_map.contains_key(cname) {
+                Some(OpSiteKind::SubCall)
+            } else {
+                None
+            };
+            if let Some(skind) = kind_opt {
+                let sid = (sites.len() + 1) as u32;
+                let Some(site) = build_site(sid, &liveness.live_after_op[b_idx][oi], dest_opt)
+                else {
+                    return Ok(None);
+                };
+                max_ckpt_words = max_ckpt_words.max(site.ckpt_words);
+                op_site_map.insert((b_idx, oi), (sites.len(), skind));
+                sites.push(site);
             }
         }
     }
@@ -1681,17 +4359,31 @@ fn compile_stackless_variant_fn(
     fast_sig.params.push(AbiParam::new(ptr_ty));
     fast_sig.params.push(AbiParam::new(types::I64));
     fast_sig.returns.push(AbiParam::new(types::I8));
-    let internal_id = module
-        .declare_function(&format!("__cel_ps_fn_{tag}"), Linkage::Local, &fast_sig)
-        .map_err(|e| format!("declare stackless fn {tag}: {e}"))?;
+
+    let internal_id = match predeclared_internal_id {
+        Some(id) => id,
+        None => module
+            .declare_function(&format!("__cel_ps_fn_{fn_id}"), Linkage::Local, &fast_sig)
+            .map_err(|e| format!("declare stackless fn {fn_id}: {e}"))?,
+    };
 
     let mut tramp_sig = module.make_signature();
     tramp_sig.params.push(AbiParam::new(ptr_ty));
     tramp_sig.params.push(AbiParam::new(types::I64));
     tramp_sig.returns.push(AbiParam::new(types::I32));
     let tramp_id = module
-        .declare_function(&format!("__cel_ps_tramp_{tag}"), Linkage::Local, &tramp_sig)
-        .map_err(|e| format!("declare stackless tramp {tag}: {e}"))?;
+        .declare_function(&format!("__cel_ps_tramp_{fn_id}"), Linkage::Local, &tramp_sig)
+        .map_err(|e| format!("declare stackless tramp {fn_id}: {e}"))?;
+
+    let mut push_ckpt_sig = module.make_signature();
+    push_ckpt_sig.params.push(AbiParam::new(ptr_ty));
+    push_ckpt_sig.params.push(AbiParam::new(types::I32));
+    push_ckpt_sig.params.push(AbiParam::new(types::I32));
+    push_ckpt_sig.params.push(AbiParam::new(types::I32));
+    push_ckpt_sig.returns.push(AbiParam::new(ptr_ty));
+    let push_ckpt_id = module
+        .declare_function("cel_jit_proc_push_ckpt", Linkage::Import, &push_ckpt_sig)
+        .map_err(|e| format!("declare cel_jit_proc_push_ckpt: {e}"))?;
 
     // 1. Define C-ABI trampoline preserving Cranelift's pinned fuel register.
     {
@@ -1716,7 +4408,7 @@ fn compile_stackless_variant_fn(
 
         module
             .define_function(tramp_id, ctx)
-            .map_err(|e| format!("define stackless tramp {tag}: {e}"))?;
+            .map_err(|e| format!("define stackless tramp {fn_id}: {e}"))?;
         module.clear_context(ctx);
     }
 
@@ -1725,18 +4417,32 @@ fn compile_stackless_variant_fn(
     ctx.func.signature = fast_sig;
     let fuel = Counter::Local;
     let vector_plan = VectorPlan::build(func, None);
+    let elided_clones = super::lower::find_elided_clones(func, helper_fns);
+    let guarded_indices = celc_mir::vector_liveness::guarded_indices(func);
     let resets = celc_mir::vector_liveness::private_vec_resets(func).unwrap_or_default();
     let copies = vector_plan
         .as_ref()
         .map(|plan| super::phi::copy_edges(func, plan, &resets))
         .unwrap_or_default();
 
+    let push_ckpt_ref = module.declare_func_in_func(push_ckpt_id, &mut ctx.func);
     let mut callee_refs: HashMap<String, FuncRef> = HashMap::new();
+    let mut sub_callee_refs: HashMap<String, FuncRef> = HashMap::new();
     let mut scalar_trees: HashSet<&str> = HashSet::new();
     for blk in &func.blocks {
         for op in &blk.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                if print_builtin_kind(name).is_some() || host_call::recognizes(name) {
+                if print_builtin_kind(name).is_some()
+                    || classify_heap_intrinsic(name).is_some()
+                    || codecs::operation(name).is_some()
+                    || host_call::recognizes(name)
+                {
+                    continue;
+                }
+                if let Some(&(_, sub_fid)) = sub_fn_map.get(name) {
+                    sub_callee_refs
+                        .entry(name.clone())
+                        .or_insert_with(|| module.declare_func_in_func(sub_fid, &mut ctx.func));
                     continue;
                 }
                 if !callee_refs.contains_key(name) {
@@ -1767,7 +4473,6 @@ fn compile_stackless_variant_fn(
     builder.set_cold_block(fault_block);
     builder.append_block_param(fault_block, types::I8);
 
-    // Declare Cranelift SSA `Variable`s for every MIR register slot (starting at 16; 0 is fuel).
     let mut next_var_id = 16u32;
     let mut reg_vars: Vec<Vec<Variable>> = Vec::with_capacity(nr);
     for slot_tys in &layouts {
@@ -1801,7 +4506,6 @@ fn compile_stackless_variant_fn(
 
     let resume_blks: Vec<Block> = (0..sites.len()).map(|_| builder.create_block()).collect();
 
-    // Emit prologue: initialize fuel, depth, default-zero vars, and branch on `proc_resume_site`.
     builder.switch_to_block(prologue);
     let ctx_ptr = builder.block_params(prologue)[0];
     let depth_rem = builder.block_params(prologue)[1];
@@ -1875,7 +4579,6 @@ fn compile_stackless_variant_fn(
         let mir_block = &func.blocks[b_idx];
         builder.switch_to_block(mir_blocks[b_idx]);
 
-        // Bind Phi block parameters into SSA `Variable`s.
         {
             let bparams: Vec<ClifVal> = builder.block_params(mir_blocks[b_idx]).to_vec();
             let mut p_off = 0usize;
@@ -1887,7 +4590,6 @@ fn compile_stackless_variant_fn(
             }
         }
 
-        // Loop-header cooperative safepoint (with stackless quantum checkpoint/resume).
         if let Some(s_idx) = hdr_site_by_block[b_idx] {
             let site = &sites[s_idx];
             let block_cost = schedule.costs[b_idx];
@@ -1907,7 +4609,15 @@ fn compile_stackless_variant_fn(
                 .brif(need_sp, sp_blk, &[], hdr_body_blk, &[]);
 
             builder.switch_to_block(sp_blk);
+            let allow1 = builder.ins().iconst(types::I8, 1);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), allow1, ctx_ptr, OFF_PROC_ALLOW_YIELD);
             let sp_call = sp_import.call(&mut builder, &[ctx_ptr]);
+            let allow0 = builder.ins().iconst(types::I8, 0);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), allow0, ctx_ptr, OFF_PROC_ALLOW_YIELD);
             let sp_status = builder.inst_results(sp_call)[0];
             let sp_nonzero = builder.ins().icmp_imm(IntCC::NotEqual, sp_status, 0);
             builder
@@ -1925,54 +4635,47 @@ fn compile_stackless_variant_fn(
 
             builder.switch_to_block(yield_park_blk);
             fuel.write_abi(&mut builder, ctx_ptr);
-            let ckpt_ptr =
-                builder
-                    .ins()
-                    .load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_PROC_CKPT_PTR);
-            let mut off = 0i32;
-            for &r in &site.ckpt_regs {
-                for (&var, &ty) in reg_vars[r.0].iter().zip(layouts[r.0].iter()) {
-                    let v = builder.use_var(var);
-                    let raw = pack_slot_to_i64(&mut builder, v, ty);
-                    builder
-                        .ins()
-                        .store(MemFlags::trusted(), raw, ckpt_ptr, off * 8);
-                    off += 1;
-                }
-            }
-            let len_v = builder.ins().iconst(types::I32, i64::from(off));
-            let sid_v = builder.ins().iconst(types::I32, i64::from(site.site_id));
-            builder
-                .ins()
-                .store(MemFlags::trusted(), len_v, ctx_ptr, OFF_PROC_CKPT_LEN);
-            builder
-                .ins()
-                .store(MemFlags::trusted(), sid_v, ctx_ptr, OFF_PROC_RESUME_SITE);
+            emit_ckpt_spill(
+                &mut builder,
+                ptr_ty,
+                ctx_ptr,
+                push_ckpt_ref,
+                !is_root_fn,
+                fn_id,
+                site,
+                &reg_vars,
+                &layouts,
+            );
             let ret_y = builder
                 .ins()
                 .iconst(types::I8, i64::from(STATUS_PROC_YIELDED));
             builder.ins().return_(&[ret_y]);
 
-            // Emit resume block for this loop-header safepoint yield site.
             builder.switch_to_block(resume_blks[s_idx]);
             for &cr in &site.const_regs {
                 let pc = pure_consts[cr.0].as_ref().unwrap();
                 emit_rematerialized_const(&mut builder, pc, &layouts[cr.0], &reg_vars[cr.0]);
             }
-            let r_ckpt_ptr =
-                builder
-                    .ins()
-                    .load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_PROC_CKPT_PTR);
-            let mut r_off = 0i32;
-            for &r in &site.ckpt_regs {
-                for (&var, &ty) in reg_vars[r.0].iter().zip(layouts[r.0].iter()) {
-                    let raw =
-                        builder
-                            .ins()
-                            .load(types::I64, MemFlags::trusted(), r_ckpt_ptr, r_off * 8);
-                    let unpacked = unpack_slot_from_i64(&mut builder, raw, ty);
-                    builder.def_var(var, unpacked);
-                    r_off += 1;
+            if site.ckpt_words > 0 {
+                let r_ckpt_ptr = builder.ins().load(
+                    ptr_ty,
+                    MemFlags::trusted(),
+                    ctx_ptr,
+                    OFF_PROC_CKPT_PTR,
+                );
+                let mut r_off = 0i32;
+                for &r in &site.ckpt_regs {
+                    for (&var, &ty) in reg_vars[r.0].iter().zip(layouts[r.0].iter()) {
+                        let raw = builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            r_ckpt_ptr,
+                            r_off * 8,
+                        );
+                        let unpacked = unpack_slot_from_i64(&mut builder, raw, ty);
+                        builder.def_var(var, unpacked);
+                        r_off += 1;
+                    }
                 }
             }
             builder.ins().jump(hdr_body_blk, &[]);
@@ -1986,24 +4689,18 @@ fn compile_stackless_variant_fn(
             charge_block(&mut builder, ctx_ptr, schedule.costs[0], sp, fault_block);
         }
 
-        // Lower operations in `mir_block`.
         for (op_idx, op) in mir_block.operations.iter().enumerate() {
             if matches!(op, Op::Phi { .. }) {
                 continue;
             }
 
-            if let Some(&s_idx) = op_site_map.get(&(b_idx, op_idx)) {
+            if let Some(&(s_idx, site_kind)) = op_site_map.get(&(b_idx, op_idx)) {
                 let site = &sites[s_idx];
                 let (name, args, dest) = match op {
                     Op::Call { dest, name, args } => (name.as_str(), args.as_slice(), Some(*dest)),
                     Op::CallUnit { name, args } => (name.as_str(), args.as_slice(), None),
                     _ => unreachable!(),
                 };
-                let move_mask = vector_plan
-                    .as_ref()
-                    .map_or(0u64, |vp| vp.call_move_mask(b_idx, op_idx));
-                let call_id =
-                    host_call::intern(host_calls, name, func, args, dest, move_mask)?;
                 let mut a_off = 0i32;
                 for &arg in args {
                     for (&var, &ty) in reg_vars[arg.0].iter().zip(layouts[arg.0].iter()) {
@@ -2013,67 +4710,99 @@ fn compile_stackless_variant_fn(
                         a_off += 1;
                     }
                 }
-                let id_val = builder.ins().iconst(types::I32, i64::from(call_id));
-                let call_inst = helpers.call_host_call(&mut builder, &[ctx_ptr, id_val]);
-                let status = builder.inst_results(call_inst)[0];
+
+                let status = match site_kind {
+                    OpSiteKind::HostSuspend => {
+                        let move_mask = vector_plan
+                            .as_ref()
+                            .map_or(0u64, |vp| vp.call_move_mask(b_idx, op_idx));
+                        let call_id =
+                            host_call::intern(host_calls, name, func, args, dest, move_mask)?;
+                        let id_val = builder.ins().iconst(types::I32, i64::from(call_id));
+                        let call_inst = helpers.call_host_call(&mut builder, &[ctx_ptr, id_val]);
+                        builder.inst_results(call_inst)[0]
+                    }
+                    OpSiteKind::SubCall => {
+                        let z32 = builder.ins().iconst(types::I32, 0);
+                        builder.ins().store(
+                            MemFlags::trusted(),
+                            z32,
+                            ctx_ptr,
+                            OFF_PROC_RESUME_SITE,
+                        );
+                        fuel.write_abi(&mut builder, ctx_ptr);
+                        let sub_ref = sub_callee_refs[name];
+                        let call_inst = builder.ins().call(sub_ref, &[ctx_ptr, next_rem]);
+                        fuel.reload_abi(&mut builder, ctx_ptr);
+                        builder.inst_results(call_inst)[0]
+                    }
+                };
 
                 let ready_blk = builder.create_block();
                 let check_park_blk = builder.create_block();
                 let park_blk = builder.create_block();
                 let cont_blk = builder.create_block();
+                builder.set_cold_block(check_park_blk);
+                builder.set_cold_block(park_blk);
+                builder.append_block_param(park_blk, types::I8);
 
                 builder
                     .ins()
                     .brif(status, check_park_blk, &[], ready_blk, &[]);
 
-                // Non-zero status: check `STATUS_PROC_PARKED` vs real fault.
                 builder.switch_to_block(check_park_blk);
                 let is_park =
                     builder
                         .ins()
                         .icmp_imm(IntCC::Equal, status, i64::from(STATUS_PROC_PARKED));
-                builder
-                    .ins()
-                    .brif(is_park, park_blk, &[], fault_block, &[status]);
-
-                // Park block: spill only non-constant live registers across this suspend site.
-                builder.switch_to_block(park_blk);
-                fuel.write_abi(&mut builder, ctx_ptr);
-                if site.ckpt_words > 0 {
-                    let ckpt_ptr = builder.ins().load(
-                        ptr_ty,
-                        MemFlags::trusted(),
-                        ctx_ptr,
-                        OFF_PROC_CKPT_PTR,
+                if site_kind == OpSiteKind::SubCall {
+                    let check_sub_yield_blk = builder.create_block();
+                    builder.set_cold_block(check_sub_yield_blk);
+                    builder.ins().brif(
+                        is_park,
+                        park_blk,
+                        &[status],
+                        check_sub_yield_blk,
+                        &[],
                     );
-                    let mut off = 0i32;
-                    for &r in &site.ckpt_regs {
-                        for (&var, &ty) in reg_vars[r.0].iter().zip(layouts[r.0].iter()) {
-                            let v = builder.use_var(var);
-                            let raw = pack_slot_to_i64(&mut builder, v, ty);
-                            builder
-                                .ins()
-                                .store(MemFlags::trusted(), raw, ckpt_ptr, off * 8);
-                            off += 1;
-                        }
-                    }
+                    builder.switch_to_block(check_sub_yield_blk);
+                    let is_yield = builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        status,
+                        i64::from(STATUS_PROC_YIELDED),
+                    );
+                    builder.ins().brif(
+                        is_yield,
+                        park_blk,
+                        &[status],
+                        fault_block,
+                        &[status],
+                    );
+                } else {
+                    builder
+                        .ins()
+                        .brif(is_park, park_blk, &[status], fault_block, &[status]);
                 }
-                let len_v = builder
-                    .ins()
-                    .iconst(types::I32, site.ckpt_words as i64);
-                let sid_v = builder.ins().iconst(types::I32, i64::from(site.site_id));
-                builder
-                    .ins()
-                    .store(MemFlags::trusted(), len_v, ctx_ptr, OFF_PROC_CKPT_LEN);
-                builder
-                    .ins()
-                    .store(MemFlags::trusted(), sid_v, ctx_ptr, OFF_PROC_RESUME_SITE);
-                let ret_p = builder
-                    .ins()
-                    .iconst(types::I8, i64::from(STATUS_PROC_PARKED));
-                builder.ins().return_(&[ret_p]);
 
-                // Immediate ready path (`status == 0`).
+                builder.switch_to_block(park_blk);
+                let suspend_code = builder.block_params(park_blk)[0];
+                fuel.write_abi(&mut builder, ctx_ptr);
+                // Any sub-call unwind (`OpSiteKind::SubCall`) already has inner frames pushed on
+                // `proc_ckpt_frames`, so callers MUST push onto `proc_ckpt_frames` as well.
+                let use_push_helper = !is_root_fn || site_kind == OpSiteKind::SubCall;
+                emit_ckpt_spill(
+                    &mut builder,
+                    ptr_ty,
+                    ctx_ptr,
+                    push_ckpt_ref,
+                    use_push_helper,
+                    fn_id,
+                    site,
+                    &reg_vars,
+                    &layouts,
+                );
+                builder.ins().return_(&[suspend_code]);
+
                 builder.switch_to_block(ready_blk);
                 if let Some(d) = dest {
                     let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
@@ -2092,7 +4821,6 @@ fn compile_stackless_variant_fn(
                 }
                 builder.ins().jump(cont_blk, &[]);
 
-                // Resume entry block (`proc_resume_site == site.site_id`).
                 builder.switch_to_block(resume_blks[s_idx]);
                 for &cr in &site.const_regs {
                     let pc = pure_consts[cr.0].as_ref().unwrap();
@@ -2168,6 +4896,73 @@ fn compile_stackless_variant_fn(
                         }
                     }
                 }
+                Op::Call { dest, name, args }
+                    if classify_heap_intrinsic(name).is_some()
+                        || codecs::operation(name).is_some() =>
+                {
+                    let host_op = if classify_heap_intrinsic(name).is_some() {
+                        let id = host_heap::intern(host_heap_ops, name)?;
+                        codecs::Codec::HostHeap(id)
+                    } else {
+                        codecs::operation(name).unwrap()
+                    };
+                    let call_inst = match host_op {
+                        codecs::Codec::HostHeap(id) => {
+                            let [arg] = args.as_slice() else {
+                                return Err("invalid heap intrinsic arity".into());
+                            };
+                            for (index, (&var, &ty)) in
+                                reg_vars[arg.0].iter().zip(layouts[arg.0].iter()).enumerate()
+                            {
+                                let val = builder.use_var(var);
+                                let raw = pack_slot_to_i64(&mut builder, val, ty);
+                                store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, (index as i32) * 8, raw);
+                            }
+                            let op_v = builder.ins().iconst(types::I32, i64::from(id));
+                            helpers.call_host_heap(&mut builder, &[ctx_ptr, op_v])
+                        }
+                        codecs::Codec::Unary(id) => {
+                            let [arg] = args.as_slice() else {
+                                return Err("invalid codec arity".into());
+                            };
+                            let v0 = builder.use_var(reg_vars[arg.0][0]);
+                            let raw0 = pack_slot_to_i64(&mut builder, v0, layouts[arg.0][0]);
+                            let op_v = builder.ins().iconst(types::I32, i64::from(id));
+                            helpers.call_codec(&mut builder, &[ctx_ptr, op_v, raw0])
+                        }
+                        codecs::Codec::Value(vop) => {
+                            for (index, arg) in args.iter().enumerate() {
+                                let [var] = reg_vars[arg.0].as_slice() else {
+                                    return Err("unsupported value codec operand layout".into());
+                                };
+                                let val = builder.use_var(*var);
+                                let raw = pack_slot_to_i64(&mut builder, val, layouts[arg.0][0]);
+                                store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, (index as i32) * 8, raw);
+                            }
+                            let op_v = builder.ins().iconst(types::I32, i64::from(vop as u32));
+                            helpers.call_value_codec(&mut builder, &[ctx_ptr, op_v])
+                        }
+                    };
+                    let res: Vec<ClifVal> = builder.inst_results(call_inst).to_vec();
+                    let st = call_fault(&mut builder, res[0]);
+                    let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+                    let cont = builder.create_block();
+                    builder.ins().brif(failed, fault_block, &[st], cont, &[]);
+                    builder.switch_to_block(cont);
+                    let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
+                    for (i, (&ty, &var)) in
+                        layouts[dest.0].iter().zip(reg_vars[dest.0].iter()).enumerate()
+                    {
+                        let raw = builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            ret_base,
+                            (i as i32) * 8,
+                        );
+                        let unpacked = unpack_slot_from_i64(&mut builder, raw, ty);
+                        builder.def_var(var, unpacked);
+                    }
+                }
                 Op::Call { name, args, .. } | Op::CallUnit { name, args }
                     if host_call::recognizes(name) =>
                 {
@@ -2221,10 +5016,6 @@ fn compile_stackless_variant_fn(
                     if scalar_trees.contains(name.as_str()) {
                         start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                     }
-                    let z8 = builder.ins().iconst(types::I8, 0);
-                    builder
-                        .ins()
-                        .store(MemFlags::trusted(), z8, ctx_ptr, OFF_PROC_ALLOW_YIELD);
                     let call_inst = call_function(
                         &mut builder,
                         fuel,
@@ -2234,10 +5025,6 @@ fn compile_stackless_variant_fn(
                         args,
                         &regs_scratch,
                     );
-                    let o8 = builder.ins().iconst(types::I8, 1);
-                    builder
-                        .ins()
-                        .store(MemFlags::trusted(), o8, ctx_ptr, OFF_PROC_ALLOW_YIELD);
                     let res: Vec<ClifVal> = builder.inst_results(call_inst).to_vec();
                     let st = call_fault(&mut builder, res[0]);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
@@ -2276,10 +5063,6 @@ fn compile_stackless_variant_fn(
                     if scalar_trees.contains(name.as_str()) {
                         start_scalar_tree(&mut builder, ctx_ptr, next_rem);
                     }
-                    let z8 = builder.ins().iconst(types::I8, 0);
-                    builder
-                        .ins()
-                        .store(MemFlags::trusted(), z8, ctx_ptr, OFF_PROC_ALLOW_YIELD);
                     let call_inst = call_function(
                         &mut builder,
                         fuel,
@@ -2289,16 +5072,20 @@ fn compile_stackless_variant_fn(
                         args,
                         &regs_scratch,
                     );
-                    let o8 = builder.ins().iconst(types::I8, 1);
-                    builder
-                        .ins()
-                        .store(MemFlags::trusted(), o8, ctx_ptr, OFF_PROC_ALLOW_YIELD);
                     let ctrl = builder.inst_results(call_inst)[0];
                     let st = call_fault(&mut builder, ctrl);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let cont = builder.create_block();
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
+                }
+                Op::Clone { dest, source } if elided_clones.contains(dest) => {
+                    for (&dst_var, &src_var) in
+                        reg_vars[dest.0].iter().zip(reg_vars[source.0].iter())
+                    {
+                        let v = builder.use_var(src_var);
+                        builder.def_var(dst_var, v);
+                    }
                 }
                 other => {
                     for u in celc_mir::nested::operand_iter(other) {
@@ -2310,6 +5097,21 @@ fn compile_stackless_variant_fn(
                     let moved = vector_plan
                         .as_ref()
                         .is_some_and(|p| p.moves_update_source(b_idx, op_idx));
+                    let index_read = match other {
+                        Op::Index { dest, .. } => super::ops::IndexRead {
+                            view: None,
+                            guarded: guarded_indices.contains_key(dest),
+                            same_elem_base: None,
+                            elide_clone: elided_clones.contains(dest),
+                        },
+                        Op::WithIndex { dest, .. } => super::ops::IndexRead {
+                            view: None,
+                            guarded: guarded_indices.contains_key(dest),
+                            same_elem_base: None,
+                            elide_clone: false,
+                        },
+                        _ => super::ops::IndexRead::default(),
+                    };
                     lower_op(
                         &mut builder,
                         func,
@@ -2323,7 +5125,7 @@ fn compile_stackless_variant_fn(
                         const_texts,
                         const_bytes,
                         clone_shapes,
-                        super::ops::IndexRead::default(),
+                        index_read,
                     )?;
                     for d in celc_mir::nested::defined_register_iter(other) {
                         for (&var, &val) in reg_vars[d.0].iter().zip(regs_scratch[d.0].iter()) {
@@ -2392,7 +5194,21 @@ fn compile_stackless_variant_fn(
                     );
                 }
             }
-            Some(Exit::Return(_) | Exit::ReturnUnit) => {
+            Some(Exit::Return(ret_r)) => {
+                if func.signature.result.is_some() {
+                    for (i, (&var, &ty)) in
+                        reg_vars[ret_r.0].iter().zip(layouts[ret_r.0].iter()).enumerate()
+                    {
+                        let v = builder.use_var(var);
+                        let raw = pack_slot_to_i64(&mut builder, v, ty);
+                        store_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, (i as i32) * 8, raw);
+                    }
+                }
+                fuel.write_abi(&mut builder, ctx_ptr);
+                let ok = builder.ins().iconst(types::I8, 0);
+                builder.ins().return_(&[ok]);
+            }
+            Some(Exit::ReturnUnit) => {
                 fuel.write_abi(&mut builder, ctx_ptr);
                 let ok = builder.ins().iconst(types::I8, 0);
                 builder.ins().return_(&[ok]);
@@ -2412,16 +5228,35 @@ fn compile_stackless_variant_fn(
 
     module
         .define_function(internal_id, ctx)
-        .map_err(|e| format!("define stackless fn {tag}: {e}"))?;
-    let stack_bytes = (ctx.func.sized_stack_slots.values().map(|s| s.size as usize).sum::<usize>()
+        .map_err(|e| format!("define stackless fn {fn_id}: {e}"))?;
+    let stack_bytes = (ctx
+        .func
+        .sized_stack_slots
+        .values()
+        .map(|s| s.size as usize)
+        .sum::<usize>()
         + 512)
         .next_power_of_two();
     module.clear_context(ctx);
-    Ok(Some((tramp_id, param_words, max_ckpt_words, stack_bytes)))
+
+    let site_metas = sites
+        .into_iter()
+        .map(|s| CompiledSiteMeta {
+            root_ranges: s.root_ranges,
+        })
+        .collect();
+
+    Ok(Some(SingleCompiledResult {
+        tramp_id,
+        param_words,
+        max_ckpt_words,
+        stack_bytes,
+        sites: site_metas,
+    }))
 }
 
 // ---------------------------------------------------------------------------
-// Re-entrant Worker-TLS Warm `ProcJitRunner` (0 Per-Hop Allocations)
+// Re-entrant Worker-TLS Warm `ProcJitRunner` & Multi-Frame Turn Driver
 // ---------------------------------------------------------------------------
 
 const TLS_PROC_RUNNER_POOL_CAP: usize = 4;
@@ -2439,6 +5274,7 @@ fn dummy_stack_plan() -> &'static stack::StackPlan {
 struct ProcJitRunner {
     scratch_storage: Box<[u64]>,
     ckpt_storage: Box<[u64]>,
+    pushed_ckpt: PushedCkptArena,
     bound_table_ptr: usize,
     ctx: JitContext<'static>,
 }
@@ -2476,12 +5312,6 @@ impl ProcJitRunner {
         let map_scalar_headers: Vec<map::ScalarMapHeader> = Vec::new();
         let map_scalar_headers_ptr = map_scalar_headers.as_ptr();
         let heap_cells = heap_cells::Cells::empty();
-        let heap_inline_ptr = std::ptr::null_mut();
-        let heap_meta_ptr = std::ptr::null_mut();
-        let heap_cells_cap = 0;
-        let heap_pure_cap = 0;
-        let cons_cells_ptr = std::ptr::null_mut();
-        let cons_bytes_cap = 0;
 
         let ctx = JitContext {
             slice_fuel: 0,
@@ -2502,16 +5332,16 @@ impl ProcJitRunner {
             map_scalar_headers_ptr,
             binary_headers_ptr,
             binary_caps_ptr,
-            heap_inline_ptr,
-            heap_meta_ptr,
+            heap_inline_ptr: std::ptr::null_mut(),
+            heap_meta_ptr: std::ptr::null_mut(),
             heap_cells_len: 0,
-            heap_cells_cap,
+            heap_cells_cap: 0,
             heap_pure_prefix: 0,
-            heap_pure_cap,
+            heap_pure_cap: 0,
             heap_pure_base_len: 0,
-            cons_cells_ptr,
+            cons_cells_ptr: std::ptr::null_mut(),
             cons_bytes_len: 16,
-            cons_bytes_cap,
+            cons_bytes_cap: 0,
             cons_bytes_base: 16,
             host_cells_ptr: std::ptr::null_mut(),
             host_cells_len: 0,
@@ -2584,6 +5414,7 @@ impl ProcJitRunner {
             last_yield_fuel: 0,
             in_fiber: false,
             runtime_clone_plans: Vec::new(),
+            runtime_clone_shapes: Vec::new(),
             cached_mutex_scope: None,
             cached_mutex: None,
             io_invocation: 1,
@@ -2592,18 +5423,24 @@ impl ProcJitRunner {
             io_release: [0u8; 32],
             io_read_bin_slots: [None; 4],
             proc_ckpt_ptr: ckpt_ptr,
+            proc_ckpt_frames: std::ptr::null_mut(),
             proc_resume_site: 0,
             proc_ckpt_len: 0,
             stackless_proc_mode: true,
-            proc_allow_yield: true,
+            proc_allow_yield: false,
+            proc_hibernate_gc: false,
+            const_text_arcs: std::ptr::null(),
         };
 
-        Box::new(Self {
+        let mut boxed = Box::new(Self {
             scratch_storage,
             ckpt_storage,
+            pushed_ckpt: PushedCkptArena::with_default_capacity(),
             bound_table_ptr: 0,
             ctx,
-        })
+        });
+        boxed.ctx.proc_ckpt_frames = &mut boxed.pushed_ckpt as *mut PushedCkptArena;
+        boxed
     }
 
     #[inline]
@@ -2612,6 +5449,7 @@ impl ProcJitRunner {
             self.ckpt_storage = vec![0u64; need_ckpt.next_power_of_two()].into_boxed_slice();
             self.ctx.proc_ckpt_ptr = self.ckpt_storage.as_mut_ptr();
         }
+        self.ctx.proc_ckpt_frames = &mut self.pushed_ckpt as *mut PushedCkptArena;
         let t_ptr = (table as *const StacklessProcTable) as usize;
         if self.bound_table_ptr == t_ptr {
             return;
@@ -2635,6 +5473,7 @@ impl ProcJitRunner {
         self.ctx.host_heap_ops = &table.host_heap_ops;
         self.ctx.host_calls = &table.host_calls;
         self.ctx.const_texts = &table.const_texts;
+        self.ctx.const_text_arcs = &table.const_text_arcs;
         self.ctx.const_bytes = &table.const_bytes;
         self.ctx.clone_plans = &table.clone_plans;
         self.bound_table_ptr = t_ptr;
@@ -2642,6 +5481,8 @@ impl ProcJitRunner {
 
     #[inline]
     fn scrub_turn(&mut self) {
+        self.pushed_ckpt.clear();
+        self.ctx.proc_hibernate_gc = false;
         self.ctx.table_point_host = None;
         self.ctx.pdict_cell = None;
         self.ctx.table_slot_cell = None;
@@ -2674,8 +5515,8 @@ impl ProcJitRunner {
             self.ctx.binaries = binary::BinaryPool::new();
             self.ctx.binary_headers.clear();
             self.ctx.binary_caps.clear();
-            self.ctx.binary_headers_ptr = self.ctx.binary_headers.as_ptr();
-            self.ctx.binary_caps_ptr = self.ctx.binary_caps.as_ptr();
+            self.ctx.binary_headers_ptr = std::ptr::null();
+            self.ctx.binary_caps_ptr = std::ptr::null();
             self.ctx.pinned_binary_buffers.clear();
         }
         if !self.ctx.vecs.is_empty() {
@@ -2686,11 +5527,18 @@ impl ProcJitRunner {
         if !self.ctx.maps.is_empty() {
             self.ctx.maps.clear();
             self.ctx.map_scalar_headers.clear();
-            self.ctx.map_scalar_headers_ptr = self.ctx.map_scalar_headers.as_ptr();
+            self.ctx.map_scalar_headers_ptr = std::ptr::null();
         }
         if !self.ctx.map_strings.is_empty() {
             self.ctx.map_strings.clear();
             self.ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+        }
+        if self.ctx.host_cells_len != 0 || !self.ctx.host_cells.is_empty() {
+            self.ctx.host_cells.clear();
+            self.ctx.host_vm_cells.clear();
+            self.ctx.host_cells_ptr = std::ptr::null_mut();
+            self.ctx.host_cells_len = 0;
+            self.ctx.host_cells_cap = 0;
         }
         if self.ctx.heap_cells_len != 0 || self.ctx.cons_bytes_len != 16 {
             self.ctx.heap_cells.inline_data.clear();
@@ -2704,7 +5552,10 @@ impl ProcJitRunner {
         }
         if !self.ctx.runtime_clone_plans.is_empty() {
             self.ctx.runtime_clone_plans.clear();
+            self.ctx.runtime_clone_shapes.clear();
         }
+        self.ctx.heap_bytes = 0;
+        self.ctx.max_memory_bytes = usize::MAX;
     }
 }
 
@@ -2730,8 +5581,61 @@ impl Drop for RunnerCheckoutGuard {
     }
 }
 
+pub(crate) enum StacklessWakeup<'a> {
+    None,
+    Words(&'a [u64]),
+    UnboxedMsg {
+        msg: UnboxedProcMsg,
+        shape: &'a ValueShape,
+        fast_plan: Option<FastMsgPlan>,
+        slot_words: usize,
+        prefix_tag: Option<u64>,
+        total_words: usize,
+    },
+    ValueMsg {
+        val: Value,
+        shape: &'a ValueShape,
+        prefix_tag: Option<u64>,
+        total_words: usize,
+    },
+    GsCallServerExit {
+        reason_text: String,
+        total_words: usize,
+    },
+}
+
+pub(crate) struct SingleFrameCkptIo<'a> {
+    pub(crate) inline_words: &'a mut [u64],
+    pub(crate) words_len: &'a mut u8,
+    pub(crate) spill_words: &'a mut Vec<u64>,
+}
+
+impl SingleFrameCkptIo<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        if *self.words_len == u8::MAX {
+            self.spill_words.as_slice()
+        } else {
+            &self.inline_words[..*self.words_len as usize]
+        }
+    }
+
+    #[inline]
+    fn save(&mut self, ckpt: &[u64]) {
+        if ckpt.len() <= self.inline_words.len() {
+            self.inline_words[..ckpt.len()].copy_from_slice(ckpt);
+            *self.words_len = ckpt.len() as u8;
+            self.spill_words.clear();
+        } else {
+            self.spill_words.clear();
+            self.spill_words.extend_from_slice(ckpt);
+            *self.words_len = u8::MAX;
+        }
+    }
+}
+
 pub(crate) enum StacklessTurnExit {
-    Completed,
+    Completed(Option<Value>),
     Parked { resume_site: u16 },
     Yielded { resume_site: u16 },
     Failed(EvalError),
@@ -2744,13 +5648,15 @@ pub(crate) struct StacklessTurnReport {
     pub(crate) peak_memory_bytes: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_stackless_proc_turn<FSave, FOut>(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn run_stackless_proc_turn<FOut>(
     table: &StacklessProcTable,
     entry: &StacklessProcEntry,
     resume_site: u16,
-    saved_or_param_words: &[u64],
-    wakeup_reply_words: Option<&[u64]>,
+    single_ckpt: &mut SingleFrameCkptIo<'_>,
+    outer_multi_frames: &mut Vec<SavedCkptFrame>,
+    actor_heap: &mut Option<Box<ActorJitHeap>>,
+    wakeup: StacklessWakeup<'_>,
     quantum_budget: u64,
     max_depth: usize,
     max_memory_bytes: usize,
@@ -2758,11 +5664,9 @@ pub(crate) fn run_stackless_proc_turn<FSave, FOut>(
     cancel: Option<&Arc<AtomicBool>>,
     deadline: Option<Instant>,
     host: &dyn DirectSendHost,
-    save_ckpt: FSave,
     take_output: FOut,
 ) -> StacklessTurnReport
 where
-    FSave: FnOnce(&[u64]),
     FOut: FnOnce(&[u8]),
 {
     let runner_box = TLS_PROC_JIT_RUNNERS
@@ -2774,30 +5678,22 @@ where
     let runner = guard.0.as_mut().unwrap();
 
     runner.bind_table(table, entry.max_ckpt_words);
+    runner.pushed_ckpt.clear();
 
-    if resume_site == 0 {
-        let n = saved_or_param_words.len();
-        runner.ctx.arg_slots[..n].copy_from_slice(saved_or_param_words);
-    } else {
-        let n = saved_or_param_words.len();
-        if n > 0 {
-            runner.ckpt_storage[..n].copy_from_slice(saved_or_param_words);
-        }
-        if let Some(rep) = wakeup_reply_words {
-            if !rep.is_empty() {
-                runner.ctx.ret_slots[..rep.len()].copy_from_slice(rep);
-            }
-        }
+    // 1. Mount actor's persistent container heap in O(1) if present.
+    if let Some(h) = actor_heap.as_mut() {
+        h.mount_into_ctx(&mut runner.ctx);
     }
 
+    let root_func = &table.funcs[entry.root_fn_id as usize];
     let depth_u64 = (max_depth.max(1)) as u64;
     let init_slice = quantum_budget.clamp(1, FUEL_SLICE as u64) as i64;
     {
         let ctx = &mut runner.ctx;
-        ctx.proc_resume_site = u32::from(resume_site);
         ctx.proc_ckpt_len = 0;
         ctx.stackless_proc_mode = true;
-        ctx.proc_allow_yield = true;
+        ctx.proc_allow_yield = false;
+        ctx.proc_hibernate_gc = false;
         ctx.fault = FAULT_NONE;
         ctx.fuel_used = 0;
         ctx.quantum_limit = quantum_budget.max(1);
@@ -2807,8 +5703,7 @@ where
         ctx.peak_depth = depth_u64;
         ctx.call_rem_depth = depth_u64;
         ctx.scalar_next_depth = depth_u64;
-        ctx.heap_bytes = 0;
-        ctx.peak_heap_bytes = entry.frame_bytes;
+        ctx.peak_heap_bytes = ctx.heap_bytes.max(root_func.frame_bytes);
         ctx.scalar_peak_bytes = 0;
         ctx.max_memory_bytes = max_memory_bytes;
         ctx.max_output_bytes = max_output_bytes;
@@ -2846,21 +5741,198 @@ where
         if let Some(dl) = deadline {
             ctx.deadline = dl;
         }
-        ctx.stack_plan = unsafe {
-            std::mem::transmute::<&stack::StackPlan, &'static stack::StackPlan>(
-                entry.native_stack.as_ref(),
-            )
+    }
+
+    // 2. Materialize wakeup reply payload directly into `runner.ctx.ret_slots` (using stack
+    //    `[u64; 32]` buffer and the mounted `ActorJitHeap` so container messages do 0 mallocs!).
+    let mut wakeup_err: Option<EvalError> = None;
+    match wakeup {
+        StacklessWakeup::None => {}
+        StacklessWakeup::Words(rep) => {
+            if !rep.is_empty() {
+                runner.ctx.ret_slots[..rep.len()].copy_from_slice(rep);
+            }
+        }
+        StacklessWakeup::UnboxedMsg {
+            msg,
+            shape,
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        } => {
+            let payload_off = match prefix_tag {
+                Some(tag) => {
+                    runner.ctx.ret_slots[0] = tag;
+                    1
+                }
+                None => 0,
+            };
+            let pw_opt = if slot_words > 0 {
+                Some(slot_words)
+            } else {
+                slot_count(shape)
+            };
+            if let Some(pw) = pw_opt {
+                if payload_off + pw < total_words {
+                    runner.ctx.ret_slots[payload_off + pw..total_words].fill(0);
+                }
+                if let Some(plan) = fast_plan {
+                    let mut tmp = [0u64; COMP_INLINE_WORDS];
+                    if let Err(f) = runner.ctx.unpack_msg_fast(plan, msg, &mut tmp[..pw]) {
+                        wakeup_err = Some(f.into());
+                    } else {
+                        runner.ctx.ret_slots[payload_off..payload_off + pw]
+                            .copy_from_slice(&tmp[..pw]);
+                    }
+                } else if pw <= 32 {
+                    let mut tmp = [0u64; 32];
+                    if let Err(f) = runner.ctx.unpack_msg(shape, msg, &mut tmp[..pw]) {
+                        wakeup_err = Some(f.into());
+                    } else {
+                        runner.ctx.ret_slots[payload_off..payload_off + pw]
+                            .copy_from_slice(&tmp[..pw]);
+                    }
+                } else {
+                    let mut tmp = vec![0u64; pw];
+                    if let Err(f) = runner.ctx.unpack_msg(shape, msg, &mut tmp) {
+                        wakeup_err = Some(f.into());
+                    } else {
+                        runner.ctx.ret_slots[payload_off..payload_off + pw].copy_from_slice(&tmp);
+                    }
+                }
+            } else {
+                wakeup_err = Some(EvalError::InvalidValue("invalid unboxed wakeup shape".into()));
+            }
+        }
+        StacklessWakeup::ValueMsg {
+            val,
+            shape,
+            prefix_tag,
+            total_words,
+        } => {
+            runner.ctx.ret_slots[..total_words].fill(0);
+            let payload_off = match prefix_tag {
+                Some(tag) => {
+                    runner.ctx.ret_slots[0] = tag;
+                    1
+                }
+                None => 0,
+            };
+            if let Some(pw) = slot_count(shape) {
+                if pw <= 32 {
+                    let mut tmp = [0u64; 32];
+                    if let Err(f) = runner.ctx.pack_value(shape, &val, &mut tmp[..pw]) {
+                        wakeup_err = Some(f.into());
+                    } else {
+                        runner.ctx.ret_slots[payload_off..payload_off + pw]
+                            .copy_from_slice(&tmp[..pw]);
+                    }
+                } else {
+                    let mut tmp = vec![0u64; pw];
+                    if let Err(f) = runner.ctx.pack_value(shape, &val, &mut tmp) {
+                        wakeup_err = Some(f.into());
+                    } else {
+                        runner.ctx.ret_slots[payload_off..payload_off + pw].copy_from_slice(&tmp);
+                    }
+                }
+            } else {
+                wakeup_err = Some(EvalError::InvalidValue("invalid wakeup value shape".into()));
+            }
+        }
+        StacklessWakeup::GsCallServerExit {
+            reason_text,
+            total_words,
+        } => {
+            runner.ctx.ret_slots[..total_words].fill(0);
+            match runner.ctx.alloc_text(reason_text) {
+                Ok(th) => {
+                    runner.ctx.ret_slots[0] = 1;
+                    runner.ctx.ret_slots[1] = 1;
+                    runner.ctx.ret_slots[2] = th;
+                }
+                Err(f) => wakeup_err = Some(f.into()),
+            }
+        }
+    }
+
+    if let Some(err) = wakeup_err {
+        if let Some(h) = actor_heap.as_mut() {
+            h.unmount_from_ctx(&mut runner.ctx);
+        }
+        return StacklessTurnReport {
+            exit: StacklessTurnExit::Failed(err),
+            fuel_used: 1,
+            max_depth: 1,
+            peak_memory_bytes: root_func.frame_bytes,
         };
     }
 
-    let raw_status = if entry.acyclic_stack_ok {
-        runner.ctx.stack_floor = 0;
-        unsafe { (entry.trampoline)(&mut runner.ctx, depth_u64) }
+    // 3. Prepare initial frame to run: pop innermost frame from `outer_multi_frames`
+    //    (stored in true stack order `[outermost .. innermost]`), or load single-frame state.
+    let (mut cur_fn_id, mut cur_site) = if let Some(inner) = outer_multi_frames.pop() {
+        let s = inner.words.as_slice();
+        let n = s.len();
+        if n > runner.ckpt_storage.len() {
+            runner.ckpt_storage = vec![0u64; n.next_power_of_two()].into_boxed_slice();
+            runner.ctx.proc_ckpt_ptr = runner.ckpt_storage.as_mut_ptr();
+        }
+        if n > 0 {
+            runner.ckpt_storage[..n].copy_from_slice(s);
+        }
+        (inner.fn_id, inner.site_id)
     } else {
-        let avail = stacker::remaining_stack().unwrap_or(512 * 1024);
-        entry
-            .native_stack
-            .run(&mut runner.ctx, entry.trampoline, avail)
+        let saved_or_param_words = single_ckpt.as_slice();
+        if resume_site == 0 {
+            let n = saved_or_param_words.len();
+            runner.ctx.arg_slots[..n].copy_from_slice(saved_or_param_words);
+        } else {
+            let n = saved_or_param_words.len();
+            if n > 0 {
+                runner.ckpt_storage[..n].copy_from_slice(saved_or_param_words);
+            }
+        }
+        (entry.root_fn_id, resume_site)
+    };
+
+    // 4. Multi-Frame Continuation Driver Loop: executes innermost frame, and whenever an
+    //    inner frame returns `0` (`Completed`) with its return value in `ret_slots`,
+    //    immediately pops and resumes the waiting caller frame in the same turn!
+    let raw_status = loop {
+        let fn_meta = &table.funcs[cur_fn_id as usize];
+        runner.ctx.proc_resume_site = u32::from(cur_site);
+        runner.ctx.proc_ckpt_len = 0;
+        runner.ctx.stack_plan = unsafe {
+            std::mem::transmute::<&stack::StackPlan, &'static stack::StackPlan>(
+                fn_meta.native_stack.as_ref(),
+            )
+        };
+        let st = if fn_meta.acyclic_stack_ok {
+            runner.ctx.stack_floor = 0;
+            unsafe { (fn_meta.trampoline)(&mut runner.ctx, depth_u64) }
+        } else {
+            let avail = stacker::remaining_stack().unwrap_or(512 * 1024);
+            fn_meta
+                .native_stack
+                .run(&mut runner.ctx, fn_meta.trampoline, avail)
+        };
+        if st == 0 && runner.ctx.fault == FAULT_NONE {
+            if let Some(caller) = outer_multi_frames.pop() {
+                let s = caller.words.as_slice();
+                let n = s.len();
+                if n > runner.ckpt_storage.len() {
+                    runner.ckpt_storage = vec![0u64; n.next_power_of_two()].into_boxed_slice();
+                    runner.ctx.proc_ckpt_ptr = runner.ckpt_storage.as_mut_ptr();
+                }
+                if n > 0 {
+                    runner.ckpt_storage[..n].copy_from_slice(s);
+                }
+                cur_fn_id = caller.fn_id;
+                cur_site = caller.site_id;
+                continue;
+            }
+        }
+        break st;
     };
 
     let tail = (runner.ctx.slice_granted as i128 - runner.ctx.slice_fuel as i128).max(0) as u64;
@@ -2870,7 +5942,7 @@ where
         .ctx
         .peak_heap_bytes
         .max(runner.ctx.heap_bytes)
-        .max(entry.frame_bytes);
+        .max(root_func.frame_bytes);
 
     if !runner.ctx.output.is_empty() {
         take_output(&runner.ctx.output);
@@ -2878,23 +5950,161 @@ where
     }
 
     let status_u8 = raw_status as u8;
-    let exit = if status_u8 == STATUS_PROC_PARKED && runner.ctx.fault == FAULT_NONE {
-        let n = runner.ctx.proc_ckpt_len as usize;
-        let site = runner.ctx.proc_resume_site as u16;
-        save_ckpt(&runner.ckpt_storage[..n]);
-        StacklessTurnExit::Parked {
-            resume_site: site,
+    let is_parked = status_u8 == STATUS_PROC_PARKED && runner.ctx.fault == FAULT_NONE;
+    let is_yielded = status_u8 == STATUS_PROC_YIELDED && runner.ctx.fault == FAULT_NONE;
+
+    if is_parked || is_yielded {
+        let single_site: u16;
+        let single_len: usize;
+
+        if runner.pushed_ckpt.frames.is_empty() && outer_multi_frames.is_empty() {
+            // Fast single-frame root suspend (`depth == 1`, zero `SavedCkptFrame` allocation!).
+            single_len = runner.ctx.proc_ckpt_len as usize;
+            single_site = runner.ctx.proc_resume_site as u16;
+        } else {
+            single_len = 0;
+            single_site = u16::MAX;
+            if runner.pushed_ckpt.frames.is_empty() {
+                let n = runner.ctx.proc_ckpt_len as usize;
+                outer_multi_frames.push(SavedCkptFrame {
+                    fn_id: cur_fn_id,
+                    site_id: runner.ctx.proc_resume_site as u16,
+                    words: CkptWords::from_slice(&runner.ckpt_storage[..n]),
+                });
+            } else {
+                // `pushed_ckpt.frames` was recorded `[innermost .. outermost]` during unwind;
+                // push in reverse onto `outer_multi_frames` so `outer_multi_frames` remains
+                // `[outermost .. innermost]` in place without reallocating!
+                for &(fid, sid, start, len) in runner.pushed_ckpt.frames.iter().rev() {
+                    let s = start as usize;
+                    let e = s + (len as usize);
+                    outer_multi_frames.push(SavedCkptFrame {
+                        fn_id: fid,
+                        site_id: sid,
+                        words: CkptWords::from_slice(&runner.pushed_ckpt.words[s..e]),
+                    });
+                }
+                runner.pushed_ckpt.clear();
+            }
         }
-    } else if status_u8 == STATUS_PROC_YIELDED && runner.ctx.fault == FAULT_NONE {
-        let n = runner.ctx.proc_ckpt_len as usize;
-        let site = runner.ctx.proc_resume_site as u16;
-        save_ckpt(&runner.ckpt_storage[..n]);
-        StacklessTurnExit::Yielded {
-            resume_site: site,
+
+        // 5. Run Static-Root Watermark Mark-Compact GC if handle count crossed threshold
+        //    or `erlang:hibernate` requested shrink-to-fit compaction!
+        let force_shrink = runner.ctx.proc_hibernate_gc;
+        runner.ctx.proc_hibernate_gc = false;
+        let has_any_heap = ActorJitHeap::ctx_has_any_heap(&runner.ctx);
+        let site_has_roots = |fid: u16, sid: u16| -> bool {
+            table
+                .funcs
+                .get(fid as usize)
+                .and_then(|fm| fm.sites.get((sid as usize).saturating_sub(1)))
+                .is_some_and(|sm| !sm.root_ranges.is_empty())
+        };
+        let any_live_roots = if outer_multi_frames.is_empty() {
+            site_has_roots(entry.root_fn_id, single_site)
+        } else {
+            outer_multi_frames
+                .iter()
+                .any(|f| site_has_roots(f.fn_id, f.site_id))
+        };
+        if has_any_heap && any_live_roots {
+            let cur_handles = ActorJitHeap::ctx_total_handles(&runner.ctx);
+            let thresh = actor_heap
+                .as_ref()
+                .map_or(INITIAL_GC_HANDLE_THRESHOLD, |h| h.gc_threshold);
+            if force_shrink || cur_handles > thresh {
+                let live_handles = if outer_multi_frames.is_empty() {
+                    let root_slices = vec![(
+                        entry.root_fn_id,
+                        single_site,
+                        &mut runner.ckpt_storage[..single_len],
+                    )];
+                    compact_ctx_from_frame_roots(&mut runner.ctx, table, root_slices, force_shrink)
+                } else {
+                    let root_slices: Vec<(u16, u16, &mut [u64])> = outer_multi_frames
+                        .iter_mut()
+                        .map(|f| (f.fn_id, f.site_id, f.words.as_mut_slice()))
+                        .collect();
+                    compact_ctx_from_frame_roots(&mut runner.ctx, table, root_slices, force_shrink)
+                };
+                let next_thresh = (live_handles.saturating_mul(2)).max(INITIAL_GC_HANDLE_THRESHOLD);
+                if ActorJitHeap::ctx_has_any_heap(&runner.ctx) {
+                    let h = actor_heap.get_or_insert_with(|| Box::new(ActorJitHeap::new_empty()));
+                    h.gc_threshold = next_thresh;
+                    h.unmount_from_ctx(&mut runner.ctx);
+                } else {
+                    *actor_heap = None;
+                }
+            } else {
+                let h = actor_heap.get_or_insert_with(|| Box::new(ActorJitHeap::new_empty()));
+                h.unmount_from_ctx(&mut runner.ctx);
+            }
+        } else {
+            *actor_heap = None;
         }
-    } else if raw_status == 0 && runner.ctx.fault == FAULT_NONE {
-        StacklessTurnExit::Completed
+
+        if outer_multi_frames.is_empty() {
+            single_ckpt.save(&runner.ckpt_storage[..single_len]);
+            if force_shrink && *single_ckpt.words_len == u8::MAX {
+                single_ckpt.spill_words.shrink_to_fit();
+            }
+        } else {
+            *single_ckpt.words_len = 0;
+            single_ckpt.spill_words.clear();
+            if force_shrink {
+                single_ckpt.spill_words.shrink_to_fit();
+                outer_multi_frames.shrink_to_fit();
+            }
+        }
+
+        let exit = if is_parked {
+            StacklessTurnExit::Parked {
+                resume_site: single_site,
+            }
+        } else {
+            StacklessTurnExit::Yielded {
+                resume_site: single_site,
+            }
+        };
+        return StacklessTurnReport {
+            exit,
+            fuel_used,
+            max_depth: max_depth_used,
+            peak_memory_bytes,
+        };
+    }
+
+    let exit = if raw_status == 0 && runner.ctx.fault == FAULT_NONE {
+        let mut ret_err: Option<EvalError> = None;
+        let ret_val = if let Some(res_shape) = &entry.result_shape {
+            runner.ctx.sync_text_fast();
+            if !runner.ctx.vecs.is_empty() {
+                vec::sync_all_vec_lens(&mut runner.ctx);
+            }
+            if runner.ctx.binaries.len() > 0 {
+                binary::sync_all_binary_lens(&mut runner.ctx);
+            }
+            match decode_entry_value(&runner.ctx, res_shape, &runner.ctx.ret_slots) {
+                Some((v, _)) => Some(v),
+                None => {
+                    ret_err = Some(EvalError::InvalidValue(
+                        "failed to decode stackless main result".into(),
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        *actor_heap = None;
+        outer_multi_frames.clear();
+        match ret_err {
+            Some(e) => StacklessTurnExit::Failed(e),
+            None => StacklessTurnExit::Completed(ret_val),
+        }
     } else {
+        *actor_heap = None;
+        outer_multi_frames.clear();
         let fault_code = if runner.ctx.fault != FAULT_NONE {
             runner.ctx.fault
         } else {
@@ -2912,7 +6122,9 @@ where
                 EvalError::InvalidValue("invalid value in stackless JIT process".into())
             }
             FAULT_OUTPUT => EvalError::OutputExceeded,
-            FAULT_CODEC => EvalError::InvalidValue(runner.ctx.codec_error.take().unwrap_or_default()),
+            FAULT_CODEC => {
+                EvalError::InvalidValue(runner.ctx.codec_error.take().unwrap_or_default())
+            }
             FAULT_HOST_CALL => {
                 EvalError::InvalidPlan(runner.ctx.codec_error.take().unwrap_or_default())
             }

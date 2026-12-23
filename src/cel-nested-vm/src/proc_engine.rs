@@ -25,11 +25,34 @@ use celc_mir::sum_layout::{
 };
 use celc_parser::{proc_syntax as ps, Item, Program};
 
+use crate::cranelift_jit::proc_stackless::{
+    build_initial_heap_from_values, run_stackless_proc_turn, ActorJitHeap, FastMsgPlan,
+    ProcJitWordCodec,
+    SavedCkptFrame, SingleFrameCkptIo, StacklessProcTable, StacklessTurnExit, StacklessWakeup,
+    UnboxedProcMsg,
+};
 use crate::owned_async::{
     self, AwaitTicket, DirectArgs, DirectSendHost, Executable, Frame, Options as FrameOptions,
     Poll, ProcFastOp, ProcInlineOutcome, ProcPolymorphicKind, ProcWordsOutcome,
 };
 use crate::Fault;
+
+const BASE_TAG_MASK: u32 = 0x3FFF_FFFF;
+const UNBOXED_TAG_BIT: u32 = 0x4000_0000;
+const MANAGED_TAG_BIT: u32 = 0x8000_0000;
+const ROOT_MAIN_ENTRY_IDX: u16 = u16::MAX;
+
+static LAST_C1M_FALLBACK_SPAWNS: AtomicU64 = AtomicU64::new(0);
+static LAST_C1M_FALLBACK_MESSAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(fallback_spawns, fallback_messages)` observed in the most recent `execute_prepared` run.
+/// Commercial zero-fallback invariant: both counters MUST remain `0` across all supported `.cer` workloads.
+pub fn last_c1m_fallback_counts() -> (u64, u64) {
+    (
+        LAST_C1M_FALLBACK_SPAWNS.load(Ordering::Acquire),
+        LAST_C1M_FALLBACK_MESSAGES.load(Ordering::Acquire),
+    )
+}
 
 /// 40-byte trivial-drop (`Copy`) inline message carrier stored directly in `Envelope.payload[0..40]`
 /// with **0 heap allocations**.
@@ -48,26 +71,32 @@ enum ProcOpMeta {
     Send {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     SendAfter {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     RecvTryPeek {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     RecvTake {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     RecvWaitTake {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         is_opt: bool,
         wait_op_idx: u32,
         shape: Arc<ValueShape>,
@@ -75,41 +104,52 @@ enum ProcOpMeta {
     GsCall {
         req_tag32: u32,
         req_fixed_words: Option<usize>,
+        req_slot_words: usize,
         req_shape: Arc<ValueShape>,
         reply_tag32: u32,
         reply_fixed_words: Option<usize>,
+        reply_slot_words: usize,
         reply_can_fast_24: bool,
         reply_shape: Arc<ValueShape>,
     },
     GsCast {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     GsStageReply {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     GsReplyTo {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         shape: Arc<ValueShape>,
     },
     GsTakeCall {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         req_shape: Arc<ValueShape>,
     },
     GsTakeCast {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         cast_shape: Arc<ValueShape>,
     },
-    GsTakeInfoTerm,
+    GsTakeInfoTerm {
+        slot_words: usize,
+        out_shape: Arc<ValueShape>,
+    },
     GsTakeInfoTyped {
         tag32: u32,
         fixed_words: Option<usize>,
+        slot_words: usize,
         info_shape: Arc<ValueShape>,
     },
 }
@@ -183,15 +223,18 @@ impl FastOpTable {
 struct WaitTakeDesc {
     tag32: u32,
     fixed_words: Option<usize>,
+    fast_plan: Option<FastMsgPlan>,
+    slot_words: usize,
     is_opt: bool,
     shape: Arc<ValueShape>,
 }
 
 pub struct PreparedProcProgram {
     main_exec: Arc<Executable>,
+    main_stackless_jit: Option<Arc<StacklessProcTable>>,
     spawn_exec: Option<Arc<Executable>>,
     spawn_oneshot_jit: Option<(Arc<crate::cranelift_jit::CompiledProgram>, Arc<str>)>,
-    spawn_stackless_jit: Option<Arc<crate::cranelift_jit::proc_stackless::StacklessProcTable>>,
+    spawn_stackless_jit: Option<Arc<StacklessProcTable>>,
     result_shape: Option<ValueShape>,
     op_meta: Arc<HashMap<String, ProcOpMeta>>,
     fast_ops: Arc<FastOpTable>,
@@ -232,6 +275,9 @@ impl PreparedProcProgram {
         let result_shape = main_owned.entry().result().cloned();
         let main_exec =
             Executable::prepare(Arc::new(main_owned)).map_err(|e| format!("{e:?}"))?;
+        let main_stackless_jit = main_exec
+            .entry_owned_plan()
+            .and_then(|plan| StacklessProcTable::try_compile_main(plan));
 
         let has_spawn_entry = ast
             .items
@@ -252,9 +298,7 @@ impl PreparedProcProgram {
         let spawn_stackless_jit = spawn_exec
             .as_ref()
             .and_then(|exe| exe.entry_owned_plan())
-            .and_then(|plan| {
-                crate::cranelift_jit::proc_stackless::StacklessProcTable::try_compile(plan)
-            });
+            .and_then(|plan| StacklessProcTable::try_compile(plan));
 
         let mut recv_take_ty_by_hex: HashMap<&str, &celc_parser::Type> = HashMap::new();
         for item in &ast.items {
@@ -279,11 +323,14 @@ impl PreparedProcProgram {
                 if f.params.len() == 2 {
                     let shape = ValueShape::parse_with_defs(&f.params[1].ty, &ast.types)
                         .map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::Send {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            fast_plan: FastMsgPlan::analyze(&shape),
+                            slot_words,
                             shape: Arc::new(shape),
                         },
                     );
@@ -292,11 +339,13 @@ impl PreparedProcProgram {
                 if f.params.len() == 3 {
                     let shape = ValueShape::parse_with_defs(&f.params[2].ty, &ast.types)
                         .map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::SendAfter {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            slot_words,
                             shape: Arc::new(shape),
                         },
                     );
@@ -306,11 +355,13 @@ impl PreparedProcProgram {
                     if let Some(inner_ty) = out.arguments.first() {
                         let shape = ValueShape::parse_with_defs(inner_ty, &ast.types)
                             .map_err(|e| e.0)?;
+                        let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                         op_meta.insert(
                             f.name.clone(),
                             ProcOpMeta::RecvTryPeek {
                                 tag32: shape_tag32(&shape),
                                 fixed_words: fixed_word_len(&shape),
+                                slot_words,
                                 shape: Arc::new(shape),
                             },
                         );
@@ -320,11 +371,13 @@ impl PreparedProcProgram {
                 if let Some(out) = &f.output {
                     let shape =
                         ValueShape::parse_with_defs(out, &ast.types).map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::RecvTake {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            slot_words,
                             shape: Arc::new(shape),
                         },
                     );
@@ -336,10 +389,13 @@ impl PreparedProcProgram {
                     );
                     let tag32 = shape_tag32(&shape);
                     let fixed_words = fixed_word_len(&shape);
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     let wait_op_idx = wait_take_ops.len() as u32;
                     wait_take_ops.push(WaitTakeDesc {
                         tag32,
                         fixed_words,
+                        fast_plan: FastMsgPlan::analyze(&shape),
+                        slot_words,
                         is_opt: false,
                         shape: Arc::clone(&shape),
                     });
@@ -348,6 +404,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::RecvWaitTake {
                             tag32,
                             fixed_words,
+                            slot_words,
                             is_opt: false,
                             wait_op_idx,
                             shape,
@@ -366,10 +423,13 @@ impl PreparedProcProgram {
                     );
                     let tag32 = shape_tag32(&shape);
                     let fixed_words = fixed_word_len(&shape);
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     let wait_op_idx = wait_take_ops.len() as u32;
                     wait_take_ops.push(WaitTakeDesc {
                         tag32,
                         fixed_words,
+                        fast_plan: FastMsgPlan::analyze(&shape),
+                        slot_words,
                         is_opt: true,
                         shape: Arc::clone(&shape),
                     });
@@ -378,6 +438,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::RecvWaitTake {
                             tag32,
                             fixed_words,
+                            slot_words,
                             is_opt: true,
                             wait_op_idx,
                             shape,
@@ -395,7 +456,11 @@ impl PreparedProcProgram {
                                 ValueShape::parse_with_defs(reply_ty, &ast.types)
                                     .map_err(|e| e.0)?;
                             let req_fixed_words = fixed_word_len(&req_shape);
+                            let req_slot_words =
+                                crate::cranelift_jit::slot_count(&req_shape).unwrap_or(0);
                             let reply_fixed_words = fixed_word_len(&reply_shape);
+                            let reply_slot_words =
+                                crate::cranelift_jit::slot_count(&reply_shape).unwrap_or(0);
                             let reply_can_fast_24 =
                                 reply_fixed_words.is_some_and(|n| n <= 3);
                             op_meta.insert(
@@ -403,9 +468,11 @@ impl PreparedProcProgram {
                                 ProcOpMeta::GsCall {
                                     req_tag32: shape_tag32(&req_shape),
                                     req_fixed_words,
+                                    req_slot_words,
                                     req_shape: Arc::new(req_shape),
                                     reply_tag32: shape_tag32(&reply_shape),
                                     reply_fixed_words,
+                                    reply_slot_words,
                                     reply_can_fast_24,
                                     reply_shape: Arc::new(reply_shape),
                                 },
@@ -417,11 +484,13 @@ impl PreparedProcProgram {
                 if f.params.len() == 2 {
                     let shape = ValueShape::parse_with_defs(&f.params[1].ty, &ast.types)
                         .map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::GsCast {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            slot_words,
                             shape: Arc::new(shape),
                         },
                     );
@@ -430,11 +499,13 @@ impl PreparedProcProgram {
                 if f.params.len() == 1 {
                     let shape = ValueShape::parse_with_defs(&f.params[0].ty, &ast.types)
                         .map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::GsStageReply {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            slot_words,
                             shape: Arc::new(shape),
                         },
                     );
@@ -443,11 +514,13 @@ impl PreparedProcProgram {
                 if f.params.len() == 3 {
                     let shape = ValueShape::parse_with_defs(&f.params[2].ty, &ast.types)
                         .map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::GsReplyTo {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            slot_words,
                             shape: Arc::new(shape),
                         },
                     );
@@ -457,11 +530,13 @@ impl PreparedProcProgram {
                     if let Some(req_ty) = out.arguments.first() {
                         let req_shape = ValueShape::parse_with_defs(req_ty, &ast.types)
                             .map_err(|e| e.0)?;
+                        let slot_words = crate::cranelift_jit::slot_count(&req_shape).unwrap_or(0);
                         op_meta.insert(
                             f.name.clone(),
                             ProcOpMeta::GsTakeCall {
                                 tag32: shape_tag32(&req_shape),
                                 fixed_words: fixed_word_len(&req_shape),
+                                slot_words,
                                 req_shape: Arc::new(req_shape),
                             },
                         );
@@ -471,27 +546,42 @@ impl PreparedProcProgram {
                 if let Some(out) = &f.output {
                     let cast_shape =
                         ValueShape::parse_with_defs(out, &ast.types).map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&cast_shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::GsTakeCast {
                             tag32: shape_tag32(&cast_shape),
                             fixed_words: fixed_word_len(&cast_shape),
+                            slot_words,
                             cast_shape: Arc::new(cast_shape),
                         },
                     );
                 }
             } else if f.name.starts_with(pl::GS_TAKE_INFO_TERM_SPEC_PREFIX) {
-                op_meta.insert(f.name.clone(), ProcOpMeta::GsTakeInfoTerm);
+                let out_shape = match &f.output {
+                    Some(out) => ValueShape::parse_with_defs(out, &ast.types).map_err(|e| e.0)?,
+                    None => ValueShape::U64,
+                };
+                let slot_words = crate::cranelift_jit::slot_count(&out_shape).unwrap_or(2);
+                op_meta.insert(
+                    f.name.clone(),
+                    ProcOpMeta::GsTakeInfoTerm {
+                        slot_words,
+                        out_shape: Arc::new(out_shape),
+                    },
+                );
             } else if let Some(hex) = f.name.strip_prefix(pl::GS_TAKE_INFO_TYPED_SPEC_PREFIX) {
                 if let Some(out) = &f.output {
                     let _ = hex;
                     let info_shape =
                         ValueShape::parse_with_defs(out, &ast.types).map_err(|e| e.0)?;
+                    let slot_words = crate::cranelift_jit::slot_count(&info_shape).unwrap_or(0);
                     op_meta.insert(
                         f.name.clone(),
                         ProcOpMeta::GsTakeInfoTyped {
                             tag32: shape_tag32(&info_shape),
                             fixed_words: fixed_word_len(&info_shape),
+                            slot_words,
                             info_shape: Arc::new(info_shape),
                         },
                     );
@@ -502,6 +592,7 @@ impl PreparedProcProgram {
         let fast_ops = Arc::new(FastOpTable::from_op_meta(&op_meta));
         Ok(Self {
             main_exec,
+            main_stackless_jit,
             spawn_exec,
             spawn_oneshot_jit,
             spawn_stackless_jit,
@@ -541,7 +632,7 @@ fn shape_tag32(shape: &ValueShape) -> u32 {
     let repr = format!("{shape:?}");
     let d = Sha256::digest(repr.as_bytes());
     let raw = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-    (raw & 0x7FFF_FFFF).max(1)
+    (raw & BASE_TAG_MASK).max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -776,10 +867,6 @@ fn try_pack_40_known(
     Some(InlineWords40(buf))
 }
 
-fn try_pack_40(val: &Value, shape: &ValueShape) -> Option<InlineWords40> {
-    try_pack_40_known(val, fixed_word_len(shape), shape)
-}
-
 #[inline]
 fn make_typed_envelope_known(
     kind: EnvelopeKind,
@@ -790,11 +877,15 @@ fn make_typed_envelope_known(
     shape: &ValueShape,
     val: Value,
 ) -> Envelope {
-    let fast_tag = (base_tag32 & 0x7FFF_FFFF).max(1);
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
     if let Some(w40) = try_pack_40_known(&val, fixed_words, shape) {
         Envelope::with_custom_tag(kind, 0, fast_tag, sender, reply_token, w40)
+    } else if let Some(unboxed) = UnboxedProcMsg::from_value(&val, shape) {
+        let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+        Envelope::with_custom_tag(kind, 0, unboxed_tag, sender, reply_token, unboxed)
     } else {
-        let managed_tag = fast_tag | 0x8000_0000;
+        LAST_C1M_FALLBACK_MESSAGES.fetch_add(1, Ordering::Relaxed);
+        let managed_tag = fast_tag | MANAGED_TAG_BIT;
         Envelope::with_custom_tag(kind, 0, managed_tag, sender, reply_token, val)
     }
 }
@@ -817,12 +908,144 @@ fn make_typed_envelope(
     shape: &ValueShape,
     val: Value,
 ) -> Envelope {
-    let fast_tag = (base_tag32 & 0x7FFF_FFFF).max(1);
-    if let Some(w40) = try_pack_40(&val, shape) {
-        Envelope::with_custom_tag(kind, 0, fast_tag, sender, reply_token, w40)
+    make_typed_envelope_known(kind, sender, reply_token, base_tag32, fixed_word_len(shape), shape, val)
+}
+
+#[inline]
+fn make_words_envelope(
+    kind: EnvelopeKind,
+    sender: u64,
+    reply_token: u64,
+    base_tag32: u32,
+    fixed_words: Option<usize>,
+    shape: &ValueShape,
+    words: &[u64],
+    codec: &mut dyn ProcJitWordCodec,
+) -> Result<Envelope, Fault> {
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    if let Some(nw) = fixed_words.filter(|&n| n <= 5 && n == words.len()) {
+        let mut w40 = InlineWords40([0u64; 5]);
+        w40.0[..nw].copy_from_slice(words);
+        Ok(Envelope::with_custom_tag(
+            kind,
+            0,
+            fast_tag,
+            sender,
+            reply_token,
+            w40,
+        ))
     } else {
-        let managed_tag = fast_tag | 0x8000_0000;
-        Envelope::with_custom_tag(kind, 0, managed_tag, sender, reply_token, val)
+        let msg = codec.pack_msg(shape, words)?;
+        let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+        Ok(Envelope::with_custom_tag(
+            kind,
+            0,
+            unboxed_tag,
+            sender,
+            reply_token,
+            msg,
+        ))
+    }
+}
+
+#[inline]
+fn matches_typed_envelope_tag(env: &Envelope, base_tag32: u32) -> bool {
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    let t = env.type_tag_id;
+    t == fast_tag || t == (fast_tag | UNBOXED_TAG_BIT) || t == (fast_tag | MANAGED_TAG_BIT)
+}
+
+fn unpack_typed_envelope_peek_words(
+    env: &Envelope,
+    base_tag32: u32,
+    fixed_words: Option<usize>,
+    shape: &ValueShape,
+    codec: &mut dyn ProcJitWordCodec,
+    out_words: &mut [u64],
+) -> Result<bool, Fault> {
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+    let managed_tag = fast_tag | MANAGED_TAG_BIT;
+    if env.type_tag_id == fast_tag {
+        if let Some(nw) = fixed_words.filter(|&n| n <= 5 && n == out_words.len()) {
+            if let Some(w) = env.peek_with_tag::<InlineWords40>(fast_tag) {
+                out_words.copy_from_slice(&w.0[..nw]);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    } else if env.type_tag_id == unboxed_tag {
+        let Some(msg) = env.peek_with_tag::<UnboxedProcMsg>(unboxed_tag) else {
+            return Ok(false);
+        };
+        codec.unpack_msg_ref(shape, msg, out_words)?;
+        Ok(true)
+    } else if env.type_tag_id == managed_tag {
+        let Some(val) = env.peek_with_tag::<Value>(managed_tag) else {
+            return Ok(false);
+        };
+        codec.pack_value(shape, val, out_words)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn unpack_typed_envelope_take_words(
+    env: Envelope,
+    base_tag32: u32,
+    fixed_words: Option<usize>,
+    shape: &ValueShape,
+    codec: &mut dyn ProcJitWordCodec,
+    out_words: &mut [u64],
+) -> Result<(), Fault> {
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+    let managed_tag = fast_tag | MANAGED_TAG_BIT;
+    if env.type_tag_id == fast_tag {
+        let nw = fixed_words
+            .filter(|&n| n <= 5 && n == out_words.len())
+            .ok_or_else(|| Fault::InvalidValue("inline fast envelope length mismatch".into()))?;
+        let w = env
+            .try_take_with_tag::<InlineWords40>(fast_tag)
+            .map_err(|_| Fault::InvalidValue("inline fast envelope tag mismatch".into()))?;
+        out_words.copy_from_slice(&w.0[..nw]);
+        Ok(())
+    } else if env.type_tag_id == unboxed_tag {
+        let msg = env
+            .try_take_with_tag::<UnboxedProcMsg>(unboxed_tag)
+            .map_err(|_| Fault::InvalidValue("unboxed envelope tag mismatch".into()))?;
+        codec.unpack_msg(shape, msg, out_words)
+    } else if env.type_tag_id == managed_tag {
+        let val = env
+            .try_take_with_tag::<Value>(managed_tag)
+            .map_err(|_| Fault::InvalidValue("managed envelope tag mismatch".into()))?;
+        codec.pack_value(shape, &val, out_words)
+    } else {
+        Err(Fault::InvalidValue("envelope payload tag mismatch".into()))
+    }
+}
+
+fn unpack_reply_envelope_words(
+    env: Envelope,
+    base_tag32: u32,
+    fixed_words: Option<usize>,
+    shape: &ValueShape,
+    codec: &mut dyn ProcJitWordCodec,
+    out_words: &mut [u64],
+) -> Result<(), Fault> {
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    if env.type_tag_id == fast_tag {
+        let nw = fixed_words
+            .filter(|&n| n <= 3 && n == out_words.len())
+            .ok_or_else(|| Fault::InvalidValue("inline fast reply length mismatch".into()))?;
+        let w24 = env
+            .try_take_with_tag::<InlineReply24>(fast_tag)
+            .map_err(|_| Fault::InvalidValue("inline fast reply tag mismatch".into()))?;
+        out_words.copy_from_slice(&w24.0[..nw]);
+        Ok(())
+    } else {
+        unpack_typed_envelope_take_words(env, base_tag32, fixed_words, shape, codec, out_words)
     }
 }
 
@@ -831,11 +1054,15 @@ fn decode_typed_envelope_peek(
     base_tag32: u32,
     shape: &ValueShape,
 ) -> Option<Value> {
-    let fast_tag = (base_tag32 & 0x7FFF_FFFF).max(1);
-    let managed_tag = fast_tag | 0x8000_0000;
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+    let managed_tag = fast_tag | MANAGED_TAG_BIT;
     if env.type_tag_id == fast_tag {
         let w = env.peek_with_tag::<InlineWords40>(fast_tag)?;
         Some(read_words(&w.0, shape)?.0)
+    } else if env.type_tag_id == unboxed_tag {
+        let msg = env.peek_with_tag::<UnboxedProcMsg>(unboxed_tag)?;
+        msg.to_value(shape)
     } else if env.type_tag_id == managed_tag {
         env.peek_with_tag::<Value>(managed_tag).cloned()
     } else {
@@ -848,11 +1075,15 @@ fn decode_typed_envelope_take(
     base_tag32: u32,
     shape: &ValueShape,
 ) -> Option<Value> {
-    let fast_tag = (base_tag32 & 0x7FFF_FFFF).max(1);
-    let managed_tag = fast_tag | 0x8000_0000;
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
+    let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+    let managed_tag = fast_tag | MANAGED_TAG_BIT;
     if env.type_tag_id == fast_tag {
         let w = env.try_take_with_tag::<InlineWords40>(fast_tag).ok()?;
         Some(read_words(&w.0, shape)?.0)
+    } else if env.type_tag_id == unboxed_tag {
+        let msg = env.try_take_with_tag::<UnboxedProcMsg>(unboxed_tag).ok()?;
+        msg.to_value(shape)
     } else if env.type_tag_id == managed_tag {
         env.try_take_with_tag::<Value>(managed_tag).ok()
     } else {
@@ -1087,11 +1318,160 @@ fn try_synthesize_signal_tuple(env: &Envelope, shape: &ValueShape) -> Option<Val
     None
 }
 
+#[inline]
+fn encode_exit_reason_enum_words(r: &ExitReason) -> [u64; 2] {
+    match r {
+        ExitReason::Normal => [0, 0],
+        ExitReason::Shutdown | ExitReason::ShutdownWith(_) => [1, 0],
+        ExitReason::Kill => [2, 0],
+        ExitReason::Killed => [3, 0],
+        ExitReason::MailboxOverflow => [4, 0],
+        ExitReason::Noproc => [5, AtomId::from("noproc").raw()],
+        ExitReason::Custom(s) => {
+            let atom_id = Value::atom(s.as_ref())
+                .ok()
+                .and_then(|v| match v {
+                    Value::Atom(a) => Some(a),
+                    _ => None,
+                })
+                .unwrap_or_else(|| AtomId::from("error"));
+            [5, atom_id.raw()]
+        }
+        ExitReason::Atom(id) => {
+            let atom_id =
+                AtomId::from_raw(u64::from(*id)).unwrap_or_else(|| AtomId::from("custom"));
+            [5, atom_id.raw()]
+        }
+    }
+}
+
+fn encode_exit_reason_words_as(
+    r: &ExitReason,
+    target_shape: &ValueShape,
+    out: &mut [u64],
+) -> Option<usize> {
+    if matches!(target_shape, ValueShape::Atom) {
+        if out.is_empty() {
+            return None;
+        }
+        let s = exit_reason_atom_str(r);
+        let atom_id = Value::atom(s)
+            .ok()
+            .and_then(|v| match v {
+                Value::Atom(a) => Some(a),
+                _ => None,
+            })
+            .unwrap_or_else(|| AtomId::from("error"));
+        out[0] = atom_id.raw();
+        Some(1)
+    } else if matches!(target_shape, ValueShape::Enum { .. }) {
+        if out.len() < 2 {
+            return None;
+        }
+        let pair = encode_exit_reason_enum_words(r);
+        out[0] = pair[0];
+        out[1] = pair[1];
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn decode_exit_reason_words(words: &[u64]) -> ExitReason {
+    let parse_atom_raw = |raw: u64, fallback: &'static str| -> ExitReason {
+        match AtomId::from_raw(raw).map(|a| a.as_str()) {
+            Some("normal") => ExitReason::Normal,
+            Some("shutdown") => ExitReason::Shutdown,
+            Some("kill") => ExitReason::Kill,
+            Some("killed") => ExitReason::Killed,
+            Some("noproc") => ExitReason::Noproc,
+            Some("mailbox_overflow") => ExitReason::MailboxOverflow,
+            Some(other) => ExitReason::Custom(Arc::from(other)),
+            None => ExitReason::Custom(Arc::from(fallback)),
+        }
+    };
+    match words {
+        [atom_raw] => parse_atom_raw(*atom_raw, "exit"),
+        [tag, pay, ..] => match *tag {
+            0 => ExitReason::Normal,
+            1 => ExitReason::Shutdown,
+            2 => ExitReason::Kill,
+            3 => ExitReason::Killed,
+            4 => ExitReason::MailboxOverflow,
+            5 => parse_atom_raw(*pay, "custom"),
+            _ => ExitReason::Custom(Arc::from("exit")),
+        },
+        _ => ExitReason::Custom(Arc::from("exit")),
+    }
+}
+
+fn try_synthesize_signal_words(
+    env: &Envelope,
+    shape: &ValueShape,
+    out: &mut [u64],
+) -> Option<usize> {
+    let ValueShape::Struct { fields, .. } = shape else {
+        return None;
+    };
+    if env.kind == (EnvelopeKind::SysExit as u8) && fields.len() == 3 {
+        if fields[0].1 != ValueShape::Atom
+            || crate::cranelift_jit::slot_count(&fields[1].1) != Some(1)
+        {
+            return None;
+        }
+        let reason = env.peek::<ExitReason>()?;
+        if out.len() < 3 {
+            return None;
+        }
+        out[0] = AtomId::from("EXIT").raw();
+        out[1] = env.sender_or_mref;
+        let used = encode_exit_reason_words_as(reason, &fields[2].1, &mut out[2..])?;
+        return Some(2 + used);
+    }
+    if env.kind == (EnvelopeKind::SysDown as u8) && fields.len() == 4 {
+        if fields[0].1 != ValueShape::Atom
+            || crate::cranelift_jit::slot_count(&fields[1].1) != Some(1)
+            || crate::cranelift_jit::slot_count(&fields[2].1) != Some(1)
+        {
+            return None;
+        }
+        let reason = env.peek::<ExitReason>()?;
+        let mref = MonitorRef::from_raw(env.sender_or_mref)?;
+        if out.len() < 4 {
+            return None;
+        }
+        out[0] = AtomId::from("DOWN").raw();
+        out[1] = mref.raw();
+        out[2] = env.reply_token;
+        let used = encode_exit_reason_words_as(reason, &fields[3].1, &mut out[3..])?;
+        return Some(3 + used);
+    }
+    None
+}
+
 /// Convert an arbitrary `UserInfo` envelope into `gen_server::InfoPayload`:
 /// `0=Atom(atom), 1=Int(i64), 2=UInt(u64), 3=Bool(bool), 4=Text(String), 5=Bytes(Binary), 6=PidVal(Pid), 7=Raw(Binary)`.
 fn decode_info_payload_enum(env: Envelope) -> Value {
     let tag_id = env.type_tag_id;
-    if (tag_id & 0x8000_0000) != 0 {
+    if (tag_id & UNBOXED_TAG_BIT) != 0 {
+        if let Ok(unboxed) = env.try_take_with_tag::<UnboxedProcMsg>(tag_id) {
+            return match unboxed {
+                UnboxedProcMsg::Text(s) => Value::Variant {
+                    tag: 4,
+                    payload: Some(Box::new(Value::Text(Arc::unwrap_or_clone(s)))),
+                },
+                _ => Value::Variant {
+                    tag: 7,
+                    payload: Some(Box::new(Value::Bytes(SharedBytes::default()))),
+                },
+            };
+        }
+        return Value::Variant {
+            tag: 7,
+            payload: Some(Box::new(Value::Bytes(SharedBytes::default()))),
+        };
+    }
+    if (tag_id & MANAGED_TAG_BIT) != 0 {
         if let Ok(val) = env.try_take_with_tag::<Value>(tag_id) {
             return value_to_info_payload(val);
         }
@@ -1226,9 +1606,10 @@ fn cleanup_concurrent_owner(_res_id: u64, dead_pid: Pid, _reason: &ExitReason) {
 struct EngineShared {
     handle: ProcHandle,
     code: Arc<CodeImage>,
+    main_stackless_jit: Option<Arc<StacklessProcTable>>,
     spawn_exec: Option<Arc<Executable>>,
     spawn_oneshot_jit: Option<(Arc<crate::cranelift_jit::CompiledProgram>, Arc<str>)>,
-    spawn_stackless_jit: Option<Arc<crate::cranelift_jit::proc_stackless::StacklessProcTable>>,
+    spawn_stackless_jit: Option<Arc<StacklessProcTable>>,
     op_meta: Arc<HashMap<String, ProcOpMeta>>,
     fast_ops: Arc<FastOpTable>,
     wait_take_ops: Arc<Vec<WaitTakeDesc>>,
@@ -1239,6 +1620,7 @@ struct EngineShared {
     total_fuel: AtomicU64,
     peak_memory_bytes: AtomicUsize,
     max_depth: AtomicUsize,
+    fallback_spawns: AtomicU64,
     root_signal: Arc<RootSignal>,
 }
 
@@ -1289,6 +1671,7 @@ enum PendingWait {
         call_monitor: Option<MonitorRef>,
         reply_tag32: u32,
         reply_fixed_words: Option<usize>,
+        reply_slot_words: usize,
         reply_can_fast_24: bool,
         reply_shape: Option<Arc<ValueShape>>,
         timeout_ms: u64,
@@ -1307,6 +1690,7 @@ enum PendingWait {
 enum StagedGsReply {
     None,
     Fast24(u32, InlineReply24),
+    Unboxed(u32, UnboxedProcMsg),
     Value(u32, Arc<ValueShape>, Value),
 }
 
@@ -1546,6 +1930,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
         callee: &str,
         arg_words: &[u64],
         ret_words: &mut [u64],
+        codec: &mut dyn ProcJitWordCodec,
         ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
     ) -> Result<ProcWordsOutcome, Fault> {
         match fast_op {
@@ -1557,20 +1942,40 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 match meta {
                     ProcOpMeta::Send {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && arg_words.len() == 1 + *nw => {
-                        let mut w40 = InlineWords40([0u64; 5]);
-                        w40.0[..*nw].copy_from_slice(&arg_words[1..1 + *nw]);
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let env = Envelope::with_custom_tag(
-                            EnvelopeKind::UserInfo,
-                            0,
-                            fast_tag,
-                            self.self_pid.raw(),
-                            0,
-                            w40,
-                        );
+                        fixed_words,
+                        fast_plan,
+                        slot_words,
+                        shape,
+                    } if arg_words.len() == 1 + *slot_words => {
+                        let payload_words = &arg_words[1..1 + *slot_words];
+                        let fast_tag = (*tag32 & BASE_TAG_MASK).max(1);
+                        let env = if let Some(nw) =
+                            fixed_words.filter(|&n| n <= 5 && n == payload_words.len())
+                        {
+                            let mut w40 = InlineWords40([0u64; 5]);
+                            w40.0[..nw].copy_from_slice(payload_words);
+                            Envelope::with_custom_tag(
+                                EnvelopeKind::UserInfo,
+                                0,
+                                fast_tag,
+                                self.self_pid.raw(),
+                                0,
+                                w40,
+                            )
+                        } else {
+                            let msg = match fast_plan {
+                                Some(plan) => codec.pack_msg_fast(*plan, payload_words)?,
+                                None => codec.pack_msg(shape, payload_words)?,
+                            };
+                            Envelope::with_custom_tag(
+                                EnvelopeKind::UserInfo,
+                                0,
+                                fast_tag | UNBOXED_TAG_BIT,
+                                self.self_pid.raw(),
+                                0,
+                                msg,
+                            )
+                        };
                         turn.ctx.send_envelope(Pid::from_raw(arg_words[0]), env);
                         let force_safepoint =
                             turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
@@ -1578,20 +1983,20 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     ProcOpMeta::SendAfter {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && arg_words.len() == 2 + *nw && ret_words.len() == 1 => {
-                        let mut w40 = InlineWords40([0u64; 5]);
-                        w40.0[..*nw].copy_from_slice(&arg_words[2..2 + *nw]);
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let env = Envelope::with_custom_tag(
+                        fixed_words,
+                        slot_words,
+                        shape,
+                    } if arg_words.len() == 2 + *slot_words && ret_words.len() == 1 => {
+                        let env = make_words_envelope(
                             EnvelopeKind::UserInfo,
-                            0,
-                            fast_tag,
                             self.self_pid.raw(),
                             0,
-                            w40,
-                        );
+                            *tag32,
+                            *fixed_words,
+                            shape,
+                            &arg_words[2..2 + *slot_words],
+                            codec,
+                        )?;
                         let tref = turn
                             .ctx
                             .send_envelope_after(arg_words[0], Pid::from_raw(arg_words[1]), env)
@@ -1603,22 +2008,23 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     ProcOpMeta::RecvTryPeek {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && ret_words.len() == 1 + *nw => {
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
+                        fixed_words,
+                        slot_words,
+                        shape,
+                    } if ret_words.len() == 1 + *slot_words => {
+                        ret_words.fill(0);
                         match turn.ctx.cursor_peek() {
                             Some(env) if env.kind == (EnvelopeKind::UserInfo as u8) => {
-                                if env.type_tag_id == fast_tag {
-                                    if let Some(w) = env.peek_with_tag::<InlineWords40>(fast_tag) {
-                                        ret_words[0] = 1;
-                                        ret_words[1..1 + *nw].copy_from_slice(&w.0[..*nw]);
-                                        return Ok(ProcWordsOutcome::Ready {
-                                            force_safepoint: false,
-                                        });
-                                    }
+                                if unpack_typed_envelope_peek_words(
+                                    env,
+                                    *tag32,
+                                    *fixed_words,
+                                    shape,
+                                    codec,
+                                    &mut ret_words[1..1 + *slot_words],
+                                )? {
+                                    ret_words[0] = 1;
                                 }
-                                ret_words.fill(0);
                                 Ok(ProcWordsOutcome::Ready {
                                     force_safepoint: false,
                                 })
@@ -1629,55 +2035,72 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                     Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
                                 ) =>
                             {
-                                Ok(ProcWordsOutcome::UseValuePath)
-                            }
-                            _ => {
-                                ret_words.fill(0);
+                                if try_synthesize_signal_words(
+                                    env,
+                                    shape,
+                                    &mut ret_words[1..1 + *slot_words],
+                                ) == Some(*slot_words)
+                                {
+                                    ret_words[0] = 1;
+                                } else {
+                                    ret_words.fill(0);
+                                }
                                 Ok(ProcWordsOutcome::Ready {
                                     force_safepoint: false,
                                 })
                             }
+                            _ => Ok(ProcWordsOutcome::Ready {
+                                force_safepoint: false,
+                            }),
                         }
                     }
                     ProcOpMeta::RecvWaitTake {
                         tag32,
-                        fixed_words: Some(nw),
+                        fixed_words,
+                        slot_words,
                         is_opt,
                         wait_op_idx,
-                        ..
-                    } if *nw <= 5
-                        && ((*is_opt && ret_words.len() == 1 + *nw)
-                            || (!*is_opt && ret_words.len() == *nw)) =>
+                        shape,
+                    } if (*is_opt && ret_words.len() == 1 + *slot_words)
+                        || (!*is_opt && ret_words.len() == *slot_words) =>
                     {
-                        let nw = *nw;
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let managed_tag = fast_tag | 0x8000_0000;
+                        let sw = *slot_words;
                         *turn.active_mark_ref = None;
                         turn.ctx.cursor_rewind(None);
                         loop {
                             match turn.ctx.cursor_peek() {
                                 Some(env) if env.kind == (EnvelopeKind::UserInfo as u8) => {
-                                    if env.type_tag_id == fast_tag {
+                                    if matches_typed_envelope_tag(env, *tag32) {
                                         *turn.recv_deadline = None;
                                         let taken = turn.ctx.cursor_take(None).ok_or_else(|| {
-                                            Fault::InvalidValue("missing cursor envelope in recv_wait_take".into())
+                                            Fault::InvalidValue(
+                                                "missing cursor envelope in recv_wait_take".into(),
+                                            )
                                         })?;
-                                        let w = taken
-                                            .try_take_with_tag::<InlineWords40>(fast_tag)
-                                            .map_err(|_| {
-                                                Fault::InvalidValue("recv_wait_take payload tag mismatch".into())
-                                            })?;
+                                        ret_words.fill(0);
                                         if *is_opt {
                                             ret_words[0] = 1;
-                                            ret_words[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                                            unpack_typed_envelope_take_words(
+                                                taken,
+                                                *tag32,
+                                                *fixed_words,
+                                                shape,
+                                                codec,
+                                                &mut ret_words[1..1 + sw],
+                                            )?;
                                         } else {
-                                            ret_words[..nw].copy_from_slice(&w.0[..nw]);
+                                            unpack_typed_envelope_take_words(
+                                                taken,
+                                                *tag32,
+                                                *fixed_words,
+                                                shape,
+                                                codec,
+                                                &mut ret_words[..sw],
+                                            )?;
                                         }
                                         return Ok(ProcWordsOutcome::Ready {
                                             force_safepoint: false,
                                         });
-                                    } else if env.type_tag_id == managed_tag {
-                                        return Ok(ProcWordsOutcome::UseValuePath);
                                     }
                                     turn.ctx.cursor_skip();
                                 }
@@ -1687,7 +2110,25 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
                                     ) =>
                                 {
-                                    return Ok(ProcWordsOutcome::UseValuePath);
+                                    let mut sig_buf = [0u64; 8];
+                                    if sw <= sig_buf.len()
+                                        && try_synthesize_signal_words(env, shape, &mut sig_buf[..sw])
+                                            == Some(sw)
+                                    {
+                                        *turn.recv_deadline = None;
+                                        let _ = turn.ctx.cursor_take(None);
+                                        ret_words.fill(0);
+                                        if *is_opt {
+                                            ret_words[0] = 1;
+                                            ret_words[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                                        } else {
+                                            ret_words[..sw].copy_from_slice(&sig_buf[..sw]);
+                                        }
+                                        return Ok(ProcWordsOutcome::Ready {
+                                            force_safepoint: false,
+                                        });
+                                    }
+                                    turn.ctx.cursor_skip();
                                 }
                                 Some(_) => {
                                     turn.ctx.cursor_skip();
@@ -1741,74 +2182,89 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     ProcOpMeta::RecvTake {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && ret_words.len() == *nw => {
-                        let is_signal = turn
-                            .ctx
-                            .cursor_peek()
-                            .is_some_and(|env| env.kind != (EnvelopeKind::UserInfo as u8));
-                        if is_signal {
-                            return Ok(ProcWordsOutcome::UseValuePath);
-                        }
+                        fixed_words,
+                        slot_words,
+                        shape,
+                    } if ret_words.len() == *slot_words => {
                         *turn.recv_deadline = None;
                         let clear_mark = turn.active_mark_ref.take();
                         let env = turn.ctx.cursor_take(clear_mark).ok_or_else(|| {
                             Fault::InvalidValue("missing cursor envelope in recv_take".into())
                         })?;
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let w = env
-                            .try_take_with_tag::<InlineWords40>(fast_tag)
-                            .map_err(|_| {
-                                Fault::InvalidValue("recv_take payload tag mismatch".into())
-                            })?;
-                        ret_words[..*nw].copy_from_slice(&w.0[..*nw]);
+                        if env.kind == (EnvelopeKind::UserInfo as u8) {
+                            unpack_typed_envelope_take_words(
+                                env,
+                                *tag32,
+                                *fixed_words,
+                                shape,
+                                codec,
+                                ret_words,
+                            )?;
+                        } else if try_synthesize_signal_words(&env, shape, ret_words)
+                            != Some(*slot_words)
+                        {
+                            return Err(Fault::InvalidValue(
+                                "signal tuple mismatch in recv_take".into(),
+                            ));
+                        }
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
                         })
                     }
                     ProcOpMeta::GsCall {
                         req_tag32,
-                        req_fixed_words: Some(req_nw),
+                        req_fixed_words,
+                        req_slot_words,
+                        req_shape,
                         reply_tag32,
-                        reply_fixed_words: Some(rep_nw),
-                        reply_can_fast_24: true,
-                        ..
-                    } if *req_nw <= 5
-                        && *rep_nw <= 3
-                        && arg_words.len() == 2 + *req_nw
-                        && ret_words.len() == 1 + (*rep_nw).max(2) =>
+                        reply_fixed_words,
+                        reply_slot_words,
+                        reply_can_fast_24,
+                        reply_shape,
+                    } if arg_words.len() == 2 + *req_slot_words
+                        && ret_words.len() == 1 + (*reply_slot_words).max(2) =>
                     {
                         let server = Pid::from_raw(arg_words[0]);
-                        let timeout_ms = arg_words[1 + *req_nw];
-                        let mut w40 = InlineWords40([0u64; 5]);
-                        w40.0[..*req_nw].copy_from_slice(&arg_words[1..1 + *req_nw]);
-                        let req_fast_tag = (*req_tag32 & 0x7FFF_FFFF).max(1);
-                        let env = Envelope::with_custom_tag(
+                        let timeout_ms = arg_words[1 + *req_slot_words];
+                        let env = make_words_envelope(
                             EnvelopeKind::GenCall,
-                            0,
-                            req_fast_tag,
                             self.self_pid.raw(),
                             0,
-                            w40,
-                        );
-                        match turn
-                            .ctx
-                            .call_gen_server_fast::<InlineReply24>(server, env, timeout_ms)
-                        {
-                            Ok(Ok(w24)) => {
-                                ret_words.fill(0);
-                                ret_words[1..1 + *rep_nw].copy_from_slice(&w24.0[..*rep_nw]);
-                                let force_safepoint =
-                                    turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
-                                Ok(ProcWordsOutcome::Ready { force_safepoint })
-                            }
-                            Ok(Err((reply_token, mut call_monitor))) => {
-                                if timeout_ms == 0 {
-                                    let rep_fast_tag = (*reply_tag32 & 0x7FFF_FFFF).max(1);
-                                    match turn
-                                        .ctx
-                                        .poll_gen_call_with_tag::<InlineReply24, InlineReply24>(
+                            *req_tag32,
+                            *req_fixed_words,
+                            req_shape,
+                            &arg_words[1..1 + *req_slot_words],
+                            codec,
+                        )?;
+                        let write_exit_err = |ret: &mut [u64],
+                                              codec: &mut dyn ProcJitWordCodec,
+                                              reason: &ExitReason|
+                         -> Result<(), Fault> {
+                            ret.fill(0);
+                            let th = codec.alloc_text(format_exit_reason_for_call_error(reason))?;
+                            ret[0] = 1;
+                            ret[1] = 1;
+                            ret[2] = th;
+                            Ok(())
+                        };
+
+                        if *reply_can_fast_24 {
+                            let rep_nw = reply_fixed_words.unwrap_or(*reply_slot_words);
+                            match turn
+                                .ctx
+                                .call_gen_server_fast::<InlineReply24>(server, env, timeout_ms)
+                            {
+                                Ok(Ok(w24)) => {
+                                    ret_words.fill(0);
+                                    ret_words[1..1 + rep_nw].copy_from_slice(&w24.0[..rep_nw]);
+                                    let force_safepoint =
+                                        turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
+                                    Ok(ProcWordsOutcome::Ready { force_safepoint })
+                                }
+                                Ok(Err((reply_token, mut call_monitor))) => {
+                                    if timeout_ms == 0 {
+                                        let rep_fast_tag = (*reply_tag32 & BASE_TAG_MASK).max(1);
+                                        match turn.ctx.poll_gen_call_with_tag::<InlineReply24, InlineReply24>(
                                             reply_token,
                                             &mut call_monitor,
                                             rep_fast_tag,
@@ -1816,69 +2272,144 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                             true,
                                             |w24| w24,
                                         ) {
-                                        CallPoll::Ready(w24) => {
-                                            ret_words.fill(0);
-                                            ret_words[1..1 + *rep_nw]
-                                                .copy_from_slice(&w24.0[..*rep_nw]);
-                                            return Ok(ProcWordsOutcome::Ready {
-                                                force_safepoint: false,
-                                            });
+                                            CallPoll::Ready(w24) => {
+                                                ret_words.fill(0);
+                                                ret_words[1..1 + rep_nw]
+                                                    .copy_from_slice(&w24.0[..rep_nw]);
+                                            }
+                                            CallPoll::ServerExited(reason) => {
+                                                write_exit_err(ret_words, codec, &reason)?;
+                                            }
+                                            _ => {
+                                                ret_words.fill(0);
+                                                ret_words[0] = 1;
+                                            }
                                         }
-                                        CallPoll::ServerExited(reason) => {
-                                            *turn.last_inline_call_exit = Some(reason);
-                                            return Ok(ProcWordsOutcome::UseValuePath);
-                                        }
-                                        _ => {
-                                            ret_words.fill(0);
-                                            ret_words[0] = 1;
-                                            return Ok(ProcWordsOutcome::Ready {
-                                                force_safepoint: false,
-                                            });
-                                        }
+                                        return Ok(ProcWordsOutcome::Ready {
+                                            force_safepoint: false,
+                                        });
                                     }
+                                    let Some(ticket) = ticket_fn() else {
+                                        if let Some(mref) = call_monitor {
+                                            turn.ctx.demonitor(mref, true);
+                                        }
+                                        return Err(Fault::InvalidValue(
+                                            "await ticket exhausted".into(),
+                                        ));
+                                    };
+                                    *turn.pending = PendingWait::GsCall {
+                                        ticket,
+                                        reply_token,
+                                        call_monitor,
+                                        reply_tag32: *reply_tag32,
+                                        reply_fixed_words: Some(rep_nw),
+                                        reply_slot_words: *reply_slot_words,
+                                        reply_can_fast_24: true,
+                                        reply_shape: Some(Arc::clone(reply_shape)),
+                                        timeout_ms,
+                                    };
+                                    Ok(ProcWordsOutcome::Parked { ticket })
                                 }
-                                let Some(ticket) = ticket_fn() else {
-                                    if let Some(mref) = call_monitor {
-                                        turn.ctx.demonitor(mref, true);
-                                    }
-                                    return Err(Fault::InvalidValue(
-                                        "await ticket exhausted".into(),
-                                    ));
-                                };
-                                *turn.pending = PendingWait::GsCall {
-                                    ticket,
-                                    reply_token,
-                                    call_monitor,
-                                    reply_tag32: *reply_tag32,
-                                    reply_fixed_words: Some(*rep_nw),
-                                    reply_can_fast_24: true,
-                                    reply_shape: None,
-                                    timeout_ms,
-                                };
-                                Ok(ProcWordsOutcome::Parked { ticket })
+                                Err(reason) => {
+                                    write_exit_err(ret_words, codec, &reason)?;
+                                    Ok(ProcWordsOutcome::Ready {
+                                        force_safepoint: false,
+                                    })
+                                }
                             }
-                            Err(reason) => {
-                                *turn.last_inline_call_exit = Some(reason);
-                                Ok(ProcWordsOutcome::UseValuePath)
+                        } else {
+                            let rep_sw = *reply_slot_words;
+                            match turn.ctx.call_gen_server_envelope(server, env, timeout_ms) {
+                                Ok(Ok(rep_env)) => {
+                                    ret_words.fill(0);
+                                    unpack_reply_envelope_words(
+                                        rep_env,
+                                        *reply_tag32,
+                                        *reply_fixed_words,
+                                        reply_shape,
+                                        codec,
+                                        &mut ret_words[1..1 + rep_sw],
+                                    )?;
+                                    let force_safepoint =
+                                        turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
+                                    Ok(ProcWordsOutcome::Ready { force_safepoint })
+                                }
+                                Ok(Err((reply_token, mut call_monitor))) => {
+                                    if timeout_ms == 0 {
+                                        match turn.ctx.poll_gen_call_envelope(
+                                            reply_token,
+                                            &mut call_monitor,
+                                            Timeout::Ms(0),
+                                        ) {
+                                            CallPoll::Ready(rep_env) => {
+                                                ret_words.fill(0);
+                                                unpack_reply_envelope_words(
+                                                    rep_env,
+                                                    *reply_tag32,
+                                                    *reply_fixed_words,
+                                                    reply_shape,
+                                                    codec,
+                                                    &mut ret_words[1..1 + rep_sw],
+                                                )?;
+                                            }
+                                            CallPoll::ServerExited(reason) => {
+                                                write_exit_err(ret_words, codec, &reason)?;
+                                            }
+                                            _ => {
+                                                ret_words.fill(0);
+                                                ret_words[0] = 1;
+                                            }
+                                        }
+                                        return Ok(ProcWordsOutcome::Ready {
+                                            force_safepoint: false,
+                                        });
+                                    }
+                                    let Some(ticket) = ticket_fn() else {
+                                        if let Some(mref) = call_monitor {
+                                            turn.ctx.demonitor(mref, true);
+                                        }
+                                        return Err(Fault::InvalidValue(
+                                            "await ticket exhausted".into(),
+                                        ));
+                                    };
+                                    *turn.pending = PendingWait::GsCall {
+                                        ticket,
+                                        reply_token,
+                                        call_monitor,
+                                        reply_tag32: *reply_tag32,
+                                        reply_fixed_words: *reply_fixed_words,
+                                        reply_slot_words: rep_sw,
+                                        reply_can_fast_24: false,
+                                        reply_shape: Some(Arc::clone(reply_shape)),
+                                        timeout_ms,
+                                    };
+                                    Ok(ProcWordsOutcome::Parked { ticket })
+                                }
+                                Err(reason) => {
+                                    write_exit_err(ret_words, codec, &reason)?;
+                                    Ok(ProcWordsOutcome::Ready {
+                                        force_safepoint: false,
+                                    })
+                                }
                             }
                         }
                     }
                     ProcOpMeta::GsCast {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && arg_words.len() == 1 + *nw => {
-                        let mut w40 = InlineWords40([0u64; 5]);
-                        w40.0[..*nw].copy_from_slice(&arg_words[1..1 + *nw]);
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let env = Envelope::with_custom_tag(
+                        fixed_words,
+                        slot_words,
+                        shape,
+                    } if arg_words.len() == 1 + *slot_words => {
+                        let env = make_words_envelope(
                             EnvelopeKind::GenCast,
-                            0,
-                            fast_tag,
                             self.self_pid.raw(),
                             0,
-                            w40,
-                        );
+                            *tag32,
+                            *fixed_words,
+                            shape,
+                            &arg_words[1..1 + *slot_words],
+                            codec,
+                        )?;
                         turn.ctx.send_envelope(Pid::from_raw(arg_words[0]), env);
                         let force_safepoint =
                             turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
@@ -1886,42 +2417,72 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     ProcOpMeta::GsStageReply {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 3 && arg_words.len() == *nw => {
-                        let mut w24 = InlineReply24([0u64; 3]);
-                        w24.0[..*nw].copy_from_slice(&arg_words[..*nw]);
-                        *turn.staged_gs_reply = StagedGsReply::Fast24(*tag32, w24);
+                        fixed_words,
+                        slot_words,
+                        shape,
+                    } if arg_words.len() == *slot_words => {
+                        if let Some(nw) = fixed_words.filter(|&n| n <= 3 && n == arg_words.len()) {
+                            let mut w24 = InlineReply24([0u64; 3]);
+                            w24.0[..nw].copy_from_slice(arg_words);
+                            *turn.staged_gs_reply = StagedGsReply::Fast24(*tag32, w24);
+                        } else {
+                            let msg = codec.pack_msg(shape, arg_words)?;
+                            *turn.staged_gs_reply = StagedGsReply::Unboxed(*tag32, msg);
+                        }
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
                         })
                     }
                     ProcOpMeta::GsReplyTo {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 3 && arg_words.len() == 2 + *nw && ret_words.len() == 1 => {
+                        fixed_words,
+                        slot_words,
+                        shape,
+                    } if arg_words.len() == 2 + *slot_words && ret_words.len() == 1 => {
                         let caller = Pid::from_raw(arg_words[0]);
                         let token = arg_words[1];
-                        let mut w24 = InlineReply24([0u64; 3]);
-                        w24.0[..*nw].copy_from_slice(&arg_words[2..2 + *nw]);
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let w24_copy = w24;
-                        let ok = turn.ctx.reply_to_fast_or_env(
-                            caller,
-                            token,
-                            Some(w24),
-                            move || {
-                                Envelope::with_custom_tag(
-                                    EnvelopeKind::GenReply,
-                                    0,
-                                    fast_tag,
-                                    0,
-                                    token,
-                                    w24_copy,
-                                )
-                            },
-                        );
+                        let payload_words = &arg_words[2..2 + *slot_words];
+                        let fast_tag = (*tag32 & BASE_TAG_MASK).max(1);
+                        let ok = if let Some(nw) =
+                            fixed_words.filter(|&n| n <= 3 && n == payload_words.len())
+                        {
+                            let mut w24 = InlineReply24([0u64; 3]);
+                            w24.0[..nw].copy_from_slice(payload_words);
+                            let w24_copy = w24;
+                            turn.ctx.reply_to_fast_or_env(
+                                caller,
+                                token,
+                                Some(w24),
+                                move || {
+                                    Envelope::with_custom_tag(
+                                        EnvelopeKind::GenReply,
+                                        0,
+                                        fast_tag,
+                                        0,
+                                        token,
+                                        w24_copy,
+                                    )
+                                },
+                            )
+                        } else {
+                            let msg = codec.pack_msg(shape, payload_words)?;
+                            let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+                            turn.ctx.reply_to_fast_or_env::<InlineReply24>(
+                                caller,
+                                token,
+                                None,
+                                move || {
+                                    Envelope::with_custom_tag(
+                                        EnvelopeKind::GenReply,
+                                        0,
+                                        unboxed_tag,
+                                        0,
+                                        token,
+                                        msg,
+                                    )
+                                },
+                            )
+                        };
                         ret_words[0] = u64::from(ok);
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
@@ -1929,62 +2490,81 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     ProcOpMeta::GsTakeCall {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && ret_words.len() == *nw + 2 => {
+                        fixed_words,
+                        slot_words,
+                        req_shape,
+                    } if ret_words.len() == *slot_words + 2 => {
                         let env = turn.ctx.cursor_take(None).ok_or_else(|| {
                             Fault::InvalidValue("missing front GenCall envelope".into())
                         })?;
                         let caller = Pid::from_raw(env.sender_or_mref);
                         let reply_token = env.reply_token;
                         *turn.current_gs_from = Some((caller, reply_token));
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let w = env
-                            .try_take_with_tag::<InlineWords40>(fast_tag)
-                            .map_err(|_| {
-                                Fault::InvalidValue("GenCall payload tag mismatch".into())
-                            })?;
-                        ret_words[..*nw].copy_from_slice(&w.0[..*nw]);
-                        ret_words[*nw] = caller.raw();
-                        ret_words[*nw + 1] = reply_token;
+                        unpack_typed_envelope_take_words(
+                            env,
+                            *tag32,
+                            *fixed_words,
+                            req_shape,
+                            codec,
+                            &mut ret_words[..*slot_words],
+                        )?;
+                        ret_words[*slot_words] = caller.raw();
+                        ret_words[*slot_words + 1] = reply_token;
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
                         })
                     }
                     ProcOpMeta::GsTakeCast {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && ret_words.len() == *nw => {
+                        fixed_words,
+                        slot_words,
+                        cast_shape,
+                    } if ret_words.len() == *slot_words => {
                         let env = turn.ctx.cursor_take(None).ok_or_else(|| {
                             Fault::InvalidValue("missing front GenCast envelope".into())
                         })?;
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let w = env
-                            .try_take_with_tag::<InlineWords40>(fast_tag)
-                            .map_err(|_| {
-                                Fault::InvalidValue("GenCast payload tag mismatch".into())
-                            })?;
-                        ret_words[..*nw].copy_from_slice(&w.0[..*nw]);
+                        unpack_typed_envelope_take_words(
+                            env,
+                            *tag32,
+                            *fixed_words,
+                            cast_shape,
+                            codec,
+                            ret_words,
+                        )?;
+                        Ok(ProcWordsOutcome::Ready {
+                            force_safepoint: false,
+                        })
+                    }
+                    ProcOpMeta::GsTakeInfoTerm {
+                        slot_words,
+                        out_shape,
+                    } if ret_words.len() == *slot_words => {
+                        let env = turn.ctx.cursor_take(None).ok_or_else(|| {
+                            Fault::InvalidValue("missing front UserInfo envelope".into())
+                        })?;
+                        let val = decode_info_payload_enum(env);
+                        codec.pack_value(out_shape, &val, ret_words)?;
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
                         })
                     }
                     ProcOpMeta::GsTakeInfoTyped {
                         tag32,
-                        fixed_words: Some(nw),
-                        ..
-                    } if *nw <= 5 && ret_words.len() == *nw => {
+                        fixed_words,
+                        slot_words,
+                        info_shape,
+                    } if ret_words.len() == *slot_words => {
                         let env = turn.ctx.cursor_take(None).ok_or_else(|| {
                             Fault::InvalidValue("missing front typed Info envelope".into())
                         })?;
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
-                        let w = env
-                            .try_take_with_tag::<InlineWords40>(fast_tag)
-                            .map_err(|_| {
-                                Fault::InvalidValue("typed Info payload tag mismatch".into())
-                            })?;
-                        ret_words[..*nw].copy_from_slice(&w.0[..*nw]);
+                        unpack_typed_envelope_take_words(
+                            env,
+                            *tag32,
+                            *fixed_words,
+                            info_shape,
+                            codec,
+                            ret_words,
+                        )?;
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
                         })
@@ -2022,16 +2602,36 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let Some(entry) = table.entry_for_variant(tag) else {
                     return Ok(ProcWordsOutcome::UseValuePath);
                 };
-                if 1 + entry.param_words > arg_words.len() {
-                    return Ok(ProcWordsOutcome::UseValuePath);
-                }
-                let pwords = &arg_words[1..1 + entry.param_words];
-                let child_proc = CompactVmProc::Jit(ColdJitProc::new_unstarted(
-                    Arc::clone(self.shared),
-                    tag as u16,
-                    pwords,
-                    None,
-                ));
+                let raw_pwords = if entry.uses_general_closure {
+                    if entry.param_words > arg_words.len() {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    &arg_words[..entry.param_words]
+                } else {
+                    if 1 + entry.param_words > arg_words.len() {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    &arg_words[1..1 + entry.param_words]
+                };
+                let child_proc = if entry.params_have_heap {
+                    let (exported, child_heap) =
+                        codec.export_child_heap(&entry.param_shapes, raw_pwords)?;
+                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
+                        Arc::clone(self.shared),
+                        tag as u16,
+                        &exported,
+                        None,
+                        child_heap,
+                    ))
+                } else {
+                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
+                        Arc::clone(self.shared),
+                        tag as u16,
+                        raw_pwords,
+                        None,
+                        None,
+                    ))
+                };
                 if is_mon {
                     let (pid, mref) = self
                         .shared
@@ -2058,6 +2658,125 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 Ok(ProcWordsOutcome::Ready {
                     force_safepoint: false,
                 })
+            }
+            ProcFastOp::GsStart | ProcFastOp::GsStartMonitor => {
+                let is_monitor = matches!(fast_op, ProcFastOp::GsStartMonitor);
+                if ret_words.len() != 3
+                    || self
+                        .shared
+                        .frame_opts
+                        .shared
+                        .as_ref()
+                        .is_some_and(|b| b.is_control())
+                {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                }
+                let Some(table) = self.shared.spawn_stackless_jit.as_ref() else {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                };
+                let (link, closure_words) = if is_monitor {
+                    (false, arg_words)
+                } else {
+                    if arg_words.is_empty() {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    (arg_words[0] == 1, &arg_words[1..])
+                };
+                if table.closure_total_words != Some(closure_words.len())
+                    || closure_words.is_empty()
+                {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                }
+                let tag = closure_words[0] as u32;
+                let Some(entry) = table.entry_for_variant(tag) else {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                };
+                let raw_pwords = if entry.uses_general_closure {
+                    if entry.param_words > closure_words.len() {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    &closure_words[..entry.param_words]
+                } else {
+                    if 1 + entry.param_words > closure_words.len() {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    &closure_words[1..1 + entry.param_words]
+                };
+                let ack = Arc::new(GsInitAck {
+                    starter: self.self_pid,
+                    state: Mutex::new((None, None)),
+                    handle: self.shared.handle.clone(),
+                });
+                let child_proc = if entry.params_have_heap {
+                    let (exported, child_heap) =
+                        codec.export_child_heap(&entry.param_shapes, raw_pwords)?;
+                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
+                        Arc::clone(self.shared),
+                        tag as u16,
+                        &exported,
+                        Some(Arc::clone(&ack)),
+                        child_heap,
+                    ))
+                } else {
+                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
+                        Arc::clone(self.shared),
+                        tag as u16,
+                        raw_pwords,
+                        Some(Arc::clone(&ack)),
+                        None,
+                    ))
+                };
+                match self.shared.handle.spawn_gs_stateful(
+                    Some(self.self_pid),
+                    link,
+                    is_monitor,
+                    child_proc,
+                    compact_vm_proc_step,
+                ) {
+                    Ok((cpid, cmref)) => {
+                        if let Some(res) = ack.set_child(cpid, cmref) {
+                            ret_words.fill(0);
+                            match res {
+                                Ok(()) => {
+                                    ret_words[0] = 0;
+                                    ret_words[1] = cpid.raw();
+                                    if is_monitor {
+                                        ret_words[2] = cmref.expect("monitor ref").raw();
+                                    }
+                                }
+                                Err(reason) => {
+                                    let r_w = encode_exit_reason_enum_words(&reason);
+                                    ret_words[0] = 1;
+                                    ret_words[1] = r_w[0];
+                                    ret_words[2] = r_w[1];
+                                }
+                            }
+                            return Ok(ProcWordsOutcome::Ready {
+                                force_safepoint: false,
+                            });
+                        }
+                        let Some(ticket) = ticket_fn() else {
+                            return Err(Fault::InvalidValue("await ticket exhausted".into()));
+                        };
+                        let mut turn = self.turn.borrow_mut();
+                        *turn.pending = PendingWait::GsStart {
+                            ticket,
+                            ack,
+                            with_monitor: is_monitor,
+                        };
+                        Ok(ProcWordsOutcome::Parked { ticket })
+                    }
+                    Err(_) => {
+                        ret_words.fill(0);
+                        let r_w = encode_exit_reason_enum_words(&ExitReason::Noproc);
+                        ret_words[0] = 1;
+                        ret_words[1] = r_w[0];
+                        ret_words[2] = r_w[1];
+                        Ok(ProcWordsOutcome::Ready {
+                            force_safepoint: false,
+                        })
+                    }
+                }
             }
             ProcFastOp::RecvRewind => {
                 let mut turn = self.turn.borrow_mut();
@@ -2156,13 +2875,46 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 *turn.pending = PendingWait::GsEvent { ticket, timeout_ms };
                 Ok(ProcWordsOutcome::Parked { ticket })
             }
+            ProcFastOp::GsTakeExit if ret_words.len() == 3 => {
+                let mut turn = self.turn.borrow_mut();
+                let env = turn.ctx.cursor_take(None).ok_or_else(|| {
+                    Fault::InvalidValue("missing front SysExit/SysControl envelope".into())
+                })?;
+                let from_pid = Pid::from_raw(env.sender_or_mref);
+                let reason = env.try_take::<ExitReason>().unwrap_or(ExitReason::Shutdown);
+                let r_w = encode_exit_reason_enum_words(&reason);
+                ret_words[0] = from_pid.raw();
+                ret_words[1] = r_w[0];
+                ret_words[2] = r_w[1];
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            ProcFastOp::GsTakeDown if ret_words.len() == 4 => {
+                let mut turn = self.turn.borrow_mut();
+                let env = turn.ctx.cursor_take(None).ok_or_else(|| {
+                    Fault::InvalidValue("missing front SysDown envelope".into())
+                })?;
+                let mref = MonitorRef::from_raw(env.sender_or_mref)
+                    .unwrap_or_else(|| MonitorRef::from_raw(1).unwrap());
+                let dead_pid = Pid::from_raw(env.reply_token);
+                let reason = env.try_take::<ExitReason>().unwrap_or(ExitReason::Normal);
+                let r_w = encode_exit_reason_enum_words(&reason);
+                ret_words[0] = mref.raw();
+                ret_words[1] = dead_pid.raw();
+                ret_words[2] = r_w[0];
+                ret_words[3] = r_w[1];
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
             ProcFastOp::GsCommitReply => {
                 let mut turn = self.turn.borrow_mut();
                 let staged = std::mem::replace(turn.staged_gs_reply, StagedGsReply::None);
                 if let Some((caller, token)) = turn.current_gs_from.take() {
                     match staged {
                         StagedGsReply::Fast24(tag32, w24) => {
-                            let fast_tag = (tag32 & 0x7FFF_FFFF).max(1);
+                            let fast_tag = (tag32 & BASE_TAG_MASK).max(1);
                             let w24_copy = w24;
                             let _ = turn.ctx.reply_to_fast_or_env(
                                 caller,
@@ -2176,6 +2928,24 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         0,
                                         token,
                                         w24_copy,
+                                    )
+                                },
+                            );
+                        }
+                        StagedGsReply::Unboxed(tag32, msg) => {
+                            let unboxed_tag = ((tag32 & BASE_TAG_MASK).max(1)) | UNBOXED_TAG_BIT;
+                            let _ = turn.ctx.reply_to_fast_or_env::<InlineReply24>(
+                                caller,
+                                token,
+                                None,
+                                move || {
+                                    Envelope::with_custom_tag(
+                                        EnvelopeKind::GenReply,
+                                        0,
+                                        unboxed_tag,
+                                        0,
+                                        token,
+                                        msg,
                                     )
                                 },
                             );
@@ -2209,6 +2979,66 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let mut turn = self.turn.borrow_mut();
                 if let Some(ack) = turn.gs_init_ack.take() {
                     ack.resolve(Ok(()));
+                }
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            ProcFastOp::GsInitAckErr if !arg_words.is_empty() => {
+                let reason = decode_exit_reason_words(arg_words);
+                let mut turn = self.turn.borrow_mut();
+                if let Some(ack) = turn.gs_init_ack.take() {
+                    ack.resolve(Err(reason));
+                }
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            ProcFastOp::ExitSignal if arg_words.len() >= 2 && ret_words.len() == 1 => {
+                let target = Pid::from_raw(arg_words[0]);
+                let reason = decode_exit_reason_words(&arg_words[1..]);
+                let mut turn = self.turn.borrow_mut();
+                if target == self.self_pid {
+                    let Some(ticket) = ticket_fn() else {
+                        return Err(Fault::InvalidValue("await ticket exhausted".into()));
+                    };
+                    *turn.pending_self_exit = Some(reason);
+                    return Ok(ProcWordsOutcome::Parked { ticket });
+                }
+                ret_words[0] = u64::from(turn.ctx.exit_signal(target, reason));
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            ProcFastOp::ExitSelf if !arg_words.is_empty() => {
+                let reason = decode_exit_reason_words(arg_words);
+                let Some(ticket) = ticket_fn() else {
+                    return Err(Fault::InvalidValue("await ticket exhausted".into()));
+                };
+                let mut turn = self.turn.borrow_mut();
+                *turn.pending_self_exit = Some(reason);
+                Ok(ProcWordsOutcome::Parked { ticket })
+            }
+            ProcFastOp::Hibernate => {
+                let mut turn = self.turn.borrow_mut();
+                *turn.hibernate_requested = true;
+                turn.ctx.hibernate_shrink_now();
+                codec.request_hibernate_gc();
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            ProcFastOp::ProcInfo if arg_words.len() == 1 && ret_words.len() == 6 => {
+                let mut turn = self.turn.borrow_mut();
+                ret_words.fill(0);
+                if let Some(info) = turn.ctx.process_info(Pid::from_raw(arg_words[0])) {
+                    let mem_bytes = 320u64 + (info.approx_qlen as u64) * 72;
+                    ret_words[0] = 1;
+                    ret_words[1] = 1;
+                    ret_words[2] = info.approx_qlen as u64;
+                    ret_words[3] = info.reductions_total;
+                    ret_words[4] = u64::from(info.trap_exit);
+                    ret_words[5] = mem_bytes;
                 }
                 Ok(ProcWordsOutcome::Ready {
                     force_safepoint: false,
@@ -2398,6 +3228,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         tag32,
                         fixed_words,
                         shape,
+                        ..
                     } => {
                         let target = decode_pid(&args[0]).unwrap_or(Pid::INVALID);
                         let msg = std::mem::replace(&mut args[1], Value::None);
@@ -2463,11 +3294,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     } => {
                         *turn.active_mark_ref = None;
                         turn.ctx.cursor_rewind(None);
-                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
                         while let Some(env) = turn.ctx.cursor_peek() {
                             let matched_kind = if env.kind == (EnvelopeKind::UserInfo as u8) {
-                                env.type_tag_id == fast_tag
-                                    || decode_typed_envelope_peek(env, *tag32, shape).is_some()
+                                matches_typed_envelope_tag(env, *tag32)
+                                    && decode_typed_envelope_peek(env, *tag32, shape).is_some()
                             } else if matches!(
                                 EnvelopeKind::from_u8(env.kind),
                                 Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
@@ -2561,6 +3391,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         req_shape,
                         reply_tag32,
                         reply_fixed_words,
+                        reply_slot_words,
                         reply_can_fast_24,
                         reply_shape,
                         ..
@@ -2599,8 +3430,8 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         } else {
                             Timeout::Ms(timeout_ms)
                         };
-                        let fast_tag = (*reply_tag32 & 0x7FFF_FFFF).max(1);
-                        let poll = if *reply_can_fast_24 {
+                        let fast_tag = (*reply_tag32 & BASE_TAG_MASK).max(1);
+                        let poll: CallPoll<Value> = if *reply_can_fast_24 {
                             let shape_clone = Arc::clone(reply_shape);
                             turn.ctx.poll_gen_call_with_tag::<InlineReply24, Value>(
                                 reply_token,
@@ -2615,15 +3446,19 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 },
                             )
                         } else {
-                            let managed_tag = fast_tag | 0x8000_0000;
-                            turn.ctx.poll_gen_call_with_tag::<InlineReply24, Value>(
+                            match turn.ctx.poll_gen_call_envelope(
                                 reply_token,
                                 &mut call_monitor,
-                                managed_tag,
                                 timeout,
-                                false,
-                                |_| unreachable!(),
-                            )
+                            ) {
+                                CallPoll::Ready(rep_env) => CallPoll::Ready(
+                                    decode_typed_envelope_take(rep_env, *reply_tag32, reply_shape)
+                                        .unwrap_or(Value::None),
+                                ),
+                                CallPoll::TimedOut => CallPoll::TimedOut,
+                                CallPoll::ServerExited(r) => CallPoll::ServerExited(r),
+                                CallPoll::Park(ms) => CallPoll::Park(ms),
+                            }
                         };
                         match poll {
                             CallPoll::Ready(resp_val) => {
@@ -2660,6 +3495,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                     call_monitor,
                                     reply_tag32: *reply_tag32,
                                     reply_fixed_words: *reply_fixed_words,
+                                    reply_slot_words: *reply_slot_words,
                                     reply_can_fast_24: *reply_can_fast_24,
                                     reply_shape: Some(Arc::clone(reply_shape)),
                                     timeout_ms: park_ms,
@@ -2720,7 +3556,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             .expect("GenCast payload matches Cast enum shape");
                         return Ok(ProcInlineOutcome::Ready(Some(cast_val)));
                     }
-                    ProcOpMeta::GsTakeInfoTerm => {
+                    ProcOpMeta::GsTakeInfoTerm { .. } => {
                         let env = turn.ctx.cursor_take(None).expect("front UserInfo envelope");
                         return Ok(ProcInlineOutcome::Ready(Some(decode_info_payload_enum(env))));
                     }
@@ -2968,7 +3804,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 if let Some((caller, token)) = turn.current_gs_from.take() {
                     match staged {
                         StagedGsReply::Fast24(tag32, w24) => {
-                            let fast_tag = (tag32 & 0x7FFF_FFFF).max(1);
+                            let fast_tag = (tag32 & BASE_TAG_MASK).max(1);
                             let w24_copy = w24;
                             let _ = turn.ctx.reply_to_fast_or_env(
                                 caller,
@@ -2982,6 +3818,24 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         0,
                                         token,
                                         w24_copy,
+                                    )
+                                },
+                            );
+                        }
+                        StagedGsReply::Unboxed(tag32, msg) => {
+                            let unboxed_tag = ((tag32 & BASE_TAG_MASK).max(1)) | UNBOXED_TAG_BIT;
+                            let _ = turn.ctx.reply_to_fast_or_env::<InlineReply24>(
+                                caller,
+                                token,
+                                None,
+                                move || {
+                                    Envelope::with_custom_tag(
+                                        EnvelopeKind::GenReply,
+                                        0,
+                                        unboxed_tag,
+                                        0,
+                                        token,
+                                        msg,
                                     )
                                 },
                             );
@@ -3250,7 +4104,7 @@ impl VmProcessState {
                     let d = &self.shared.wait_take_ops[wait_op_idx as usize];
                     (d.tag32, d.fixed_words, d.is_opt)
                 };
-                let fast_tag = (desc_tag32 & 0x7FFF_FFFF).max(1);
+                let fast_tag = (desc_tag32 & BASE_TAG_MASK).max(1);
                 let mut resumed = false;
                 while let Some((env_kind, env_tag)) =
                     ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
@@ -3450,6 +4304,7 @@ impl VmProcessState {
                 mut call_monitor,
                 reply_tag32,
                 reply_fixed_words,
+                reply_slot_words,
                 reply_can_fast_24,
                 reply_shape,
                 timeout_ms,
@@ -3471,6 +4326,7 @@ impl VmProcessState {
                         call_monitor,
                         reply_tag32,
                         reply_fixed_words,
+                        reply_slot_words,
                         reply_can_fast_24,
                         reply_shape,
                         timeout_ms,
@@ -3720,7 +4576,7 @@ impl VmProcessState {
         } else {
             Timeout::Ms(timeout_ms)
         };
-        let fast_tag = (reply_tag32 & 0x7FFF_FFFF).max(1);
+        let fast_tag = (reply_tag32 & BASE_TAG_MASK).max(1);
         if can_fast_24 {
             if let Some(rep_nw) = reply_fixed_words.filter(|&n| n <= 3) {
                 let total_ret_len = 1 + rep_nw.max(2);
@@ -3772,17 +4628,11 @@ impl VmProcessState {
             }
         }
 
-        let managed_tag = fast_tag | 0x8000_0000;
-        let poll = ctx.poll_gen_call_with_tag::<InlineReply24, Value>(
-            reply_token,
-            call_monitor,
-            managed_tag,
-            timeout,
-            false,
-            |_| unreachable!(),
-        );
-        match poll {
-            CallPoll::Ready(resp_val) => {
+        match ctx.poll_gen_call_envelope(reply_token, call_monitor, timeout) {
+            CallPoll::Ready(rep_env) => {
+                let resp_val = reply_shape
+                    .and_then(|sh| decode_typed_envelope_take(rep_env, reply_tag32, sh))
+                    .unwrap_or(Value::None);
                 let _ = self
                     .frame
                     .resume_trusted(ticket, Some(Value::Ok(Box::new(resp_val))));
@@ -4471,17 +5321,31 @@ enum JitWaitKind {
     GsEvent = 4,
     Sleep = 5,
     GsStart = 6,
+    GsCall = 7,
+}
+
+struct GsCallWaitState {
+    reply_token: u64,
+    call_monitor: Option<MonitorRef>,
+    reply_tag32: u32,
+    reply_fixed_words: Option<usize>,
+    reply_slot_words: usize,
+    reply_can_fast_24: bool,
+    reply_shape: Option<Arc<ValueShape>>,
 }
 
 const COLD_JIT_INLINE_WORDS: usize = 10;
 
 struct ColdJitAux {
+    heap: Option<Box<ActorJitHeap>>,
+    multi_frames: Vec<SavedCkptFrame>,
     spill_words: Vec<u64>,
     active_mark_ref: Option<u64>,
     current_gs_from: Option<(Pid, u64)>,
     staged_gs_reply: StagedGsReply,
     gs_init_ack: Option<Arc<GsInitAck>>,
     gs_start_wait: Option<(Arc<GsInitAck>, bool)>,
+    gs_call_wait: Option<GsCallWaitState>,
     process_dict: RefCell<Option<Box<crate::process_dict::Dictionary>>>,
     table_slot: RefCell<Option<crate::concurrent::TableSlot>>,
     owns_resources: bool,
@@ -4491,12 +5355,15 @@ struct ColdJitAux {
 impl ColdJitAux {
     fn new_empty() -> Self {
         Self {
+            heap: None,
+            multi_frames: Vec::new(),
             spill_words: Vec::new(),
             active_mark_ref: None,
             current_gs_from: None,
             staged_gs_reply: StagedGsReply::None,
             gs_init_ack: None,
             gs_start_wait: None,
+            gs_call_wait: None,
             process_dict: RefCell::new(None),
             table_slot: RefCell::new(None),
             owns_resources: false,
@@ -4506,12 +5373,15 @@ impl ColdJitAux {
 
     #[inline]
     fn is_clean_and_unused(&self) -> bool {
-        self.spill_words.is_empty()
+        self.heap.is_none()
+            && self.multi_frames.is_empty()
+            && self.spill_words.is_empty()
             && self.active_mark_ref.is_none()
             && self.current_gs_from.is_none()
             && matches!(self.staged_gs_reply, StagedGsReply::None)
             && self.gs_init_ack.is_none()
             && self.gs_start_wait.is_none()
+            && self.gs_call_wait.is_none()
             && !self.owns_resources
             && self.lifetime.get().is_none()
             && self.process_dict.borrow().is_none()
@@ -4532,9 +5402,12 @@ impl Drop for ColdJitAux {
 
 /// Ultra-compact (`112 Bytes`, `align(8)`) unboxed Cranelift stackless process state
 /// stored directly inside `PCB.inline_frame` (`0` heap allocations for `<= 10` live `u64` words!).
+///
+/// NOTE: `aux` MUST be declared before `shared` so `ActorJitHeap.map_strings` (`MapString::Const`)
+/// always drops before `StacklessProcTable::const_texts` inside `shared`.
 struct ColdJitProc {
-    shared: Arc<EngineShared>,
     aux: Option<Box<ColdJitAux>>,
+    shared: Arc<EngineShared>,
     inline_words: [u64; COLD_JIT_INLINE_WORDS],
     timeout_ms_enc: u32,
     deadline_ms_p1: u32,
@@ -4545,6 +5418,10 @@ struct ColdJitProc {
     wait_kind: JitWaitKind,
 }
 
+const _: () = assert!(
+    std::mem::size_of::<ColdJitProc>() == 112 && std::mem::align_of::<ColdJitProc>() == 8
+);
+
 impl ColdJitProc {
     #[inline]
     fn new_unstarted(
@@ -4552,11 +5429,13 @@ impl ColdJitProc {
         entry_idx: u16,
         param_words: &[u64],
         gs_init_ack: Option<Arc<GsInitAck>>,
+        initial_heap: Option<Box<ActorJitHeap>>,
     ) -> Self {
         let mut inline_words = [0u64; COLD_JIT_INLINE_WORDS];
-        let mut aux = if let Some(ack) = gs_init_ack {
+        let mut aux = if gs_init_ack.is_some() || initial_heap.is_some() {
             let mut a = Box::new(ColdJitAux::new_empty());
-            a.gs_init_ack = Some(ack);
+            a.gs_init_ack = gs_init_ack;
+            a.heap = initial_heap;
             Some(a)
         } else {
             None
@@ -4570,8 +5449,8 @@ impl ColdJitProc {
             u8::MAX
         };
         Self {
-            shared,
             aux,
+            shared,
             inline_words,
             timeout_ms_enc: u32::MAX,
             deadline_ms_p1: 0,
@@ -4918,21 +5797,39 @@ fn try_make_cold_jit_proc_from_closure(
         return None;
     };
     let entry = table.entry_for_variant(*tag)?;
-    let mut stack_words = [0u64; 32];
-    let mut heap_words: Vec<u64> = Vec::new();
-    let pwords: &[u64] = if entry.param_words == 0 {
+    if entry.uses_general_closure {
+        let (pwords, child_heap) =
+            build_initial_heap_from_values(&entry.param_shapes, std::slice::from_ref(closure_val))?;
+        return Some(ColdJitProc::new_unstarted(
+            Arc::clone(shared),
+            *tag as u16,
+            &pwords,
+            gs_ack.cloned(),
+            child_heap,
+        ));
+    }
+    if entry.param_shapes.is_empty() {
         if payload.is_some() {
             return None;
         }
-        &[]
-    } else {
-        let p_box = payload.as_ref()?;
-        let Value::Record(fields) = p_box.as_ref() else {
-            return None;
-        };
-        if fields.len() != entry.param_shapes.len() {
-            return None;
-        }
+        return Some(ColdJitProc::new_unstarted(
+            Arc::clone(shared),
+            *tag as u16,
+            &[],
+            gs_ack.cloned(),
+            None,
+        ));
+    }
+    let p_box = payload.as_ref()?;
+    let Value::Record(fields) = p_box.as_ref() else {
+        return None;
+    };
+    if fields.len() != entry.param_shapes.len() {
+        return None;
+    }
+    if !entry.params_have_heap {
+        let mut stack_words = [0u64; 32];
+        let mut heap_words: Vec<u64> = Vec::new();
         let dst: &mut [u64] = if entry.param_words <= stack_words.len() {
             &mut stack_words[..entry.param_words]
         } else {
@@ -4940,27 +5837,86 @@ fn try_make_cold_jit_proc_from_closure(
             heap_words.as_mut_slice()
         };
         let mut cursor = 0usize;
+        let mut all_flat_ok = true;
         for (fval, fshape) in fields.iter().zip(entry.param_shapes.iter()) {
-            let used = write_words(fval, fshape, dst.get_mut(cursor..)?)?;
-            cursor += used;
+            if let Some(used) = dst
+                .get_mut(cursor..)
+                .and_then(|s| write_words(fval, fshape, s))
+            {
+                cursor += used;
+            } else {
+                all_flat_ok = false;
+                break;
+            }
         }
-        if cursor != entry.param_words {
-            return None;
+        if all_flat_ok && cursor == entry.param_words {
+            return Some(ColdJitProc::new_unstarted(
+                Arc::clone(shared),
+                *tag as u16,
+                dst,
+                gs_ack.cloned(),
+                None,
+            ));
         }
-        dst
-    };
+    }
+    let (pwords, child_heap) = build_initial_heap_from_values(&entry.param_shapes, fields)?;
     Some(ColdJitProc::new_unstarted(
         Arc::clone(shared),
         *tag as u16,
-        pwords,
+        &pwords,
         gs_ack.cloned(),
+        child_heap,
     ))
 }
 
+enum WakeupShape<'a> {
+    Borrowed(&'a ValueShape),
+    Owned(Arc<ValueShape>),
+}
+
+impl WakeupShape<'_> {
+    #[inline]
+    fn as_shape(&self) -> &ValueShape {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(a) => a.as_ref(),
+        }
+    }
+}
+
+enum OwnedWakeup<'a> {
+    None,
+    WordsInline {
+        buf: [u64; 8],
+        len: usize,
+    },
+    WordsHeap(Vec<u64>),
+    UnboxedMsg {
+        msg: UnboxedProcMsg,
+        shape: WakeupShape<'a>,
+        fast_plan: Option<FastMsgPlan>,
+        slot_words: usize,
+        prefix_tag: Option<u64>,
+        total_words: usize,
+    },
+    ValueMsg {
+        val: Value,
+        shape: WakeupShape<'a>,
+        prefix_tag: Option<u64>,
+        total_words: usize,
+    },
+    GsCallServerExit {
+        reason_text: String,
+        total_words: usize,
+    },
+}
+
+#[allow(clippy::too_many_lines)]
 fn step_cold_jit_proc(
     cold: &mut ColdJitProc,
     ctx: &mut ProcContext<'_>,
 ) -> Result<StepOutcome, ExitReason> {
+    let is_root = cold.entry_idx == ROOT_MAIN_ENTRY_IDX;
     if ctx.is_force_exiting() {
         let reason = ctx.take_forced_exit_reason();
         if let Some(aux) = cold.aux.as_mut() {
@@ -4968,13 +5924,17 @@ fn step_cold_jit_proc(
                 ack.resolve(Err(reason.clone()));
             }
         }
+        if is_root {
+            cold.shared
+                .root_signal
+                .complete(Err(crate::eval::Error::InvalidValue(format!(
+                    "root process exited: {reason:?}"
+                ))));
+        }
         return Err(reason);
     }
 
-    let mut rep_inline = [0u64; 8];
-    let mut rep_heap: Vec<u64> = Vec::new();
-    let mut has_reply = false;
-    let mut rep_len = 0usize;
+    let mut owned_wakeup = OwnedWakeup::None;
 
     match cold.wait_kind {
         JitWaitKind::Unstarted => {
@@ -4985,52 +5945,62 @@ fn step_cold_jit_proc(
             let d = &cold.shared.wait_take_ops[cold.wait_op_idx as usize];
             let desc_tag32 = d.tag32;
             let nw = d.fixed_words.unwrap_or(0);
+            let sw = d.slot_words;
             let desc_is_opt = d.is_opt;
-            let fast_tag = (desc_tag32 & 0x7FFF_FFFF).max(1);
-            let total_rep = if desc_is_opt { 1 + nw } else { nw };
+            let fast_tag = (desc_tag32 & BASE_TAG_MASK).max(1);
+            let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+            let managed_tag = fast_tag | MANAGED_TAG_BIT;
+            let total_rep = if desc_is_opt { 1 + sw } else { sw };
+            let prefix_tag = desc_is_opt.then_some(1u64);
             let mut resumed = false;
 
             while let Some((env_kind, env_tag)) =
                 ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
             {
                 if env_kind == (EnvelopeKind::UserInfo as u8) {
-                    if nw <= 5 && env_tag == fast_tag {
+                    if d.fixed_words.is_some_and(|n| n <= 5) && env_tag == fast_tag {
                         cold.deadline_ms_p1 = 0;
                         let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
                         if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
+                            let mut buf = [0u64; 8];
                             if desc_is_opt {
-                                rep_inline[0] = 1;
-                                rep_inline[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                                buf[0] = 1;
+                                buf[1..1 + nw].copy_from_slice(&w.0[..nw]);
                             } else {
-                                rep_inline[..nw].copy_from_slice(&w.0[..nw]);
+                                buf[..nw].copy_from_slice(&w.0[..nw]);
                             }
-                            rep_len = total_rep;
-                            has_reply = true;
+                            owned_wakeup = OwnedWakeup::WordsInline {
+                                buf,
+                                len: total_rep,
+                            };
                             resumed = true;
                             break;
                         }
-                    }
-                    let matches_typed = ctx
-                        .cursor_peek()
-                        .is_some_and(|e| decode_typed_envelope_peek(e, desc_tag32, &d.shape).is_some());
-                    if matches_typed {
+                    } else if env_tag == unboxed_tag {
                         cold.deadline_ms_p1 = 0;
                         let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
-                        if let Some(val) = decode_typed_envelope_take(taken, desc_tag32, &d.shape) {
-                            let dst: &mut [u64] = if total_rep <= rep_inline.len() {
-                                &mut rep_inline[..total_rep]
-                            } else {
-                                rep_heap.resize(total_rep, 0);
-                                rep_heap.as_mut_slice()
+                        if let Ok(msg) = taken.try_take_with_tag::<UnboxedProcMsg>(unboxed_tag) {
+                            owned_wakeup = OwnedWakeup::UnboxedMsg {
+                                msg,
+                                shape: WakeupShape::Borrowed(&d.shape),
+                                fast_plan: d.fast_plan,
+                                slot_words: sw,
+                                prefix_tag,
+                                total_words: total_rep,
                             };
-                            if desc_is_opt {
-                                dst[0] = 1;
-                                let _ = write_words(&val, &d.shape, &mut dst[1..]);
-                            } else {
-                                let _ = write_words(&val, &d.shape, dst);
-                            }
-                            rep_len = total_rep;
-                            has_reply = true;
+                            resumed = true;
+                            break;
+                        }
+                    } else if env_tag == managed_tag {
+                        cold.deadline_ms_p1 = 0;
+                        let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                        if let Ok(val) = taken.try_take_with_tag::<Value>(managed_tag) {
+                            owned_wakeup = OwnedWakeup::ValueMsg {
+                                val,
+                                shape: WakeupShape::Borrowed(&d.shape),
+                                prefix_tag,
+                                total_words: total_rep,
+                            };
                             resumed = true;
                             break;
                         }
@@ -5039,30 +6009,41 @@ fn step_cold_jit_proc(
                 } else if matches!(
                     EnvelopeKind::from_u8(env_kind),
                     Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
-                ) && ctx
-                    .cursor_peek()
-                    .is_some_and(|e| try_synthesize_signal_tuple(e, &d.shape).is_some())
-                {
-                    cold.deadline_ms_p1 = 0;
-                    let taken = ctx.cursor_take(None).expect("cursor_peek signal");
-                    if let Some(val) = try_synthesize_signal_tuple(&taken, &d.shape) {
-                        let dst: &mut [u64] = if total_rep <= rep_inline.len() {
-                            &mut rep_inline[..total_rep]
+                ) {
+                    let mut sig_buf = [0u64; 8];
+                    let matched_sig = sw <= sig_buf.len()
+                        && ctx.cursor_peek().is_some_and(|e| {
+                            try_synthesize_signal_words(e, &d.shape, &mut sig_buf[..sw]) == Some(sw)
+                        });
+                    if matched_sig {
+                        cold.deadline_ms_p1 = 0;
+                        let _ = ctx.cursor_take(None);
+                        if total_rep <= 8 {
+                            let mut buf = [0u64; 8];
+                            if desc_is_opt {
+                                buf[0] = 1;
+                                buf[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                            } else {
+                                buf[..sw].copy_from_slice(&sig_buf[..sw]);
+                            }
+                            owned_wakeup = OwnedWakeup::WordsInline {
+                                buf,
+                                len: total_rep,
+                            };
                         } else {
-                            rep_heap.resize(total_rep, 0);
-                            rep_heap.as_mut_slice()
-                        };
-                        if desc_is_opt {
-                            dst[0] = 1;
-                            let _ = write_words(&val, &d.shape, &mut dst[1..]);
-                        } else {
-                            let _ = write_words(&val, &d.shape, dst);
+                            let mut hv = vec![0u64; total_rep];
+                            if desc_is_opt {
+                                hv[0] = 1;
+                                hv[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                            } else {
+                                hv[..sw].copy_from_slice(&sig_buf[..sw]);
+                            }
+                            owned_wakeup = OwnedWakeup::WordsHeap(hv);
                         }
-                        rep_len = total_rep;
-                        has_reply = true;
                         resumed = true;
                         break;
                     }
+                    ctx.cursor_skip();
                 } else {
                     ctx.cursor_skip();
                 }
@@ -5079,13 +6060,14 @@ fn step_cold_jit_proc(
                 if expired {
                     cold.deadline_ms_p1 = 0;
                     ctx.cursor_rewind(None);
-                    if total_rep <= rep_inline.len() {
-                        rep_inline[..total_rep].fill(0);
+                    if total_rep <= 8 {
+                        owned_wakeup = OwnedWakeup::WordsInline {
+                            buf: [0u64; 8],
+                            len: total_rep,
+                        };
                     } else {
-                        rep_heap.resize(total_rep, 0);
+                        owned_wakeup = OwnedWakeup::WordsHeap(vec![0u64; total_rep]);
                     }
-                    rep_len = total_rep;
-                    has_reply = true;
                 } else {
                     let rem_ms = match cur_dl {
                         Some(dl) if cur_timeout != TIMEOUT_INFINITY => dl
@@ -5106,9 +6088,9 @@ fn step_cold_jit_proc(
         JitWaitKind::Recv => {
             if let Some(env) = ctx.cursor_peek() {
                 let tag = (((env.kind as u64) << 32) | (env.type_tag_id as u64)).max(1);
-                rep_inline[0] = tag;
-                rep_len = 1;
-                has_reply = true;
+                let mut buf = [0u64; 8];
+                buf[0] = tag;
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
             } else {
                 let cur_timeout = cold.timeout_ms();
                 let cur_dl = cold.recv_deadline();
@@ -5119,9 +6101,10 @@ fn step_cold_jit_proc(
                 if expired {
                     cold.deadline_ms_p1 = 0;
                     ctx.cursor_rewind(None);
-                    rep_inline[0] = 0;
-                    rep_len = 1;
-                    has_reply = true;
+                    owned_wakeup = OwnedWakeup::WordsInline {
+                        buf: [0u64; 8],
+                        len: 1,
+                    };
                 } else {
                     let rem_ms = match cur_dl {
                         Some(dl) if cur_timeout != TIMEOUT_INFINITY => dl
@@ -5141,17 +6124,17 @@ fn step_cold_jit_proc(
         }
         JitWaitKind::GsEvent => {
             if let Some(ev_code) = poll_gs_front_event(ctx) {
-                rep_inline[0] = ev_code;
-                rep_len = 1;
-                has_reply = true;
+                let mut buf = [0u64; 8];
+                buf[0] = ev_code;
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
             } else {
                 let cur_timeout = cold.timeout_ms();
                 if cur_timeout == 0
                     || (cur_timeout != TIMEOUT_INFINITY && ctx.take_timeout_fired())
                 {
-                    rep_inline[0] = 2;
-                    rep_len = 1;
-                    has_reply = true;
+                    let mut buf = [0u64; 8];
+                    buf[0] = 2;
+                    owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
                 } else {
                     return Ok(StepOutcome::WaitReceive {
                         timeout_ms: cur_timeout,
@@ -5166,8 +6149,10 @@ fn step_cold_jit_proc(
             if cur_dl.is_none_or(|dl| now >= dl) {
                 let _ = ctx.take_timeout_fired();
                 cold.deadline_ms_p1 = 0;
-                has_reply = true;
-                rep_len = 0;
+                owned_wakeup = OwnedWakeup::WordsInline {
+                    buf: [0u64; 8],
+                    len: 0,
+                };
             } else {
                 let rem_ms = cur_dl
                     .unwrap()
@@ -5191,38 +6176,169 @@ fn step_cold_jit_proc(
                 if let Some(a) = cold.aux.as_mut() {
                     a.gs_start_wait = None;
                 }
-                // Result<Pid | {Pid, MonitorRef}, ExitReason>:
-                //ExitReason is Enum { 0..=4 unit, 5: Atom } => 2 words (`[variant_tag, atom_raw]`).
-                // So Result payload width = max(ok_words (1 or 2), err_words (2)) = 2; total = 3 words!
-                rep_inline[..4].fill(0);
+                let mut buf = [0u64; 8];
                 match res {
                     Ok(()) => {
-                        rep_inline[0] = 0; // Ok
-                        rep_inline[1] = cpid.raw();
+                        buf[0] = 0;
+                        buf[1] = cpid.raw();
                         if with_monitor {
-                            rep_inline[2] = cmref.expect("monitor ref").raw();
+                            buf[2] = cmref.expect("monitor ref").raw();
                         }
                     }
                     Err(reason) => {
-                        rep_inline[0] = 1; // Err
-                        let ev = encode_exit_reason_enum(&reason);
-                        if let Value::Variant { tag, payload } = ev {
-                            rep_inline[1] = u64::from(tag);
-                            if let Some(b) = payload {
-                                if let Value::Atom(a) = *b {
-                                    rep_inline[2] = a.raw();
-                                }
-                            }
-                        }
+                        let r_w = encode_exit_reason_enum_words(&reason);
+                        buf[0] = 1;
+                        buf[1] = r_w[0];
+                        buf[2] = r_w[1];
                     }
                 }
-                rep_len = 3;
-                has_reply = true;
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 3 };
             } else {
                 return Ok(StepOutcome::WaitReceive {
                     timeout_ms: TIMEOUT_INFINITY,
                     reds_used: ctx.reds_used(),
                 });
+            }
+        }
+        JitWaitKind::GsCall => {
+            let cur_timeout = cold.timeout_ms();
+            let timeout = if cur_timeout == TIMEOUT_INFINITY {
+                Timeout::Infinity
+            } else {
+                Timeout::Ms(cur_timeout)
+            };
+            let Some(aux_mut) = cold.aux.as_mut() else {
+                return Err(ExitReason::Custom(Arc::from("missing GsCall aux state")));
+            };
+            let Some(mut cw) = aux_mut.gs_call_wait.take() else {
+                return Err(ExitReason::Custom(Arc::from("missing GsCall wait state")));
+            };
+            let fast_tag = (cw.reply_tag32 & BASE_TAG_MASK).max(1);
+            let total_ret = 1 + cw.reply_slot_words.max(2);
+
+            if cw.reply_can_fast_24 {
+                let rep_nw = cw.reply_fixed_words.unwrap_or(cw.reply_slot_words).min(3);
+                match ctx.poll_gen_call_with_tag::<InlineReply24, InlineReply24>(
+                    cw.reply_token,
+                    &mut cw.call_monitor,
+                    fast_tag,
+                    timeout,
+                    true,
+                    |w24| w24,
+                ) {
+                    CallPoll::Ready(w24) => {
+                        let mut buf = [0u64; 8];
+                        buf[1..1 + rep_nw].copy_from_slice(&w24.0[..rep_nw]);
+                        owned_wakeup = OwnedWakeup::WordsInline {
+                            buf,
+                            len: total_ret,
+                        };
+                    }
+                    CallPoll::TimedOut => {
+                        let mut buf = [0u64; 8];
+                        buf[0] = 1;
+                        owned_wakeup = OwnedWakeup::WordsInline {
+                            buf,
+                            len: total_ret,
+                        };
+                    }
+                    CallPoll::ServerExited(reason) => {
+                        owned_wakeup = OwnedWakeup::GsCallServerExit {
+                            reason_text: format_exit_reason_for_call_error(&reason),
+                            total_words: total_ret,
+                        };
+                    }
+                    CallPoll::Park(park_ms) => {
+                        aux_mut.gs_call_wait = Some(cw);
+                        cold.set_timeout_ms(park_ms);
+                        return Ok(StepOutcome::WaitCall {
+                            timeout_ms: park_ms,
+                            reds_used: ctx.reds_used(),
+                        });
+                    }
+                }
+            } else {
+                let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+                let managed_tag = fast_tag | MANAGED_TAG_BIT;
+                match ctx.poll_gen_call_envelope(cw.reply_token, &mut cw.call_monitor, timeout) {
+                    CallPoll::Ready(rep_env) => {
+                        let Some(shape) = cw.reply_shape.take() else {
+                            return Err(ExitReason::Custom(Arc::from("missing GsCall reply shape")));
+                        };
+                        if rep_env.type_tag_id == unboxed_tag {
+                            let msg = rep_env
+                                .try_take_with_tag::<UnboxedProcMsg>(unboxed_tag)
+                                .map_err(|_| {
+                                    ExitReason::Custom(Arc::from("GsCall unboxed reply mismatch"))
+                                })?;
+                            owned_wakeup = OwnedWakeup::UnboxedMsg {
+                                msg,
+                                shape: WakeupShape::Owned(shape),
+                                fast_plan: None,
+                                slot_words: cw.reply_slot_words,
+                                prefix_tag: Some(0),
+                                total_words: total_ret,
+                            };
+                        } else if rep_env.type_tag_id == managed_tag {
+                            let val = rep_env
+                                .try_take_with_tag::<Value>(managed_tag)
+                                .map_err(|_| {
+                                    ExitReason::Custom(Arc::from("GsCall managed reply mismatch"))
+                                })?;
+                            owned_wakeup = OwnedWakeup::ValueMsg {
+                                val,
+                                shape: WakeupShape::Owned(shape),
+                                prefix_tag: Some(0),
+                                total_words: total_ret,
+                            };
+                        } else if rep_env.type_tag_id == fast_tag {
+                            let w24 = rep_env
+                                .try_take_with_tag::<InlineReply24>(fast_tag)
+                                .map_err(|_| {
+                                    ExitReason::Custom(Arc::from("GsCall fast reply mismatch"))
+                                })?;
+                            let rep_nw = cw.reply_slot_words.min(3);
+                            let mut buf = [0u64; 8];
+                            buf[1..1 + rep_nw].copy_from_slice(&w24.0[..rep_nw]);
+                            owned_wakeup = OwnedWakeup::WordsInline {
+                                buf,
+                                len: total_ret,
+                            };
+                        } else {
+                            return Err(ExitReason::Custom(Arc::from(
+                                "GsCall unexpected reply envelope tag",
+                            )));
+                        }
+                    }
+                    CallPoll::TimedOut => {
+                        if total_ret <= 8 {
+                            let mut buf = [0u64; 8];
+                            buf[0] = 1;
+                            owned_wakeup = OwnedWakeup::WordsInline {
+                                buf,
+                                len: total_ret,
+                            };
+                        } else {
+                            let mut hv = vec![0u64; total_ret];
+                            hv[0] = 1;
+                            owned_wakeup = OwnedWakeup::WordsHeap(hv);
+                        }
+                    }
+                    CallPoll::ServerExited(reason) => {
+                        owned_wakeup = OwnedWakeup::GsCallServerExit {
+                            reason_text: format_exit_reason_for_call_error(&reason),
+                            total_words: total_ret,
+                        };
+                    }
+                    CallPoll::Park(park_ms) => {
+                        aux_mut.gs_call_wait = Some(cw);
+                        cold.set_timeout_ms(park_ms);
+                        return Ok(StepOutcome::WaitCall {
+                            timeout_ms: park_ms,
+                            reds_used: ctx.reds_used(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -5239,6 +6355,9 @@ fn step_cold_jit_proc(
     let local_lifetime = OnceLock::new();
 
     let (
+        mut actor_heap,
+        mut outer_multi_frames,
+        mut spill_words,
         mut active_mark_ref,
         mut current_gs_from,
         mut staged_gs_reply,
@@ -5246,13 +6365,25 @@ fn step_cold_jit_proc(
         mut owns_resources,
     ) = match existing_aux.as_mut() {
         Some(a) => (
+            a.heap.take(),
+            std::mem::take(&mut a.multi_frames),
+            std::mem::take(&mut a.spill_words),
             a.active_mark_ref.take(),
             a.current_gs_from.take(),
             std::mem::replace(&mut a.staged_gs_reply, StagedGsReply::None),
             a.gs_init_ack.take(),
             a.owns_resources,
         ),
-        None => (None, None, StagedGsReply::None, None, false),
+        None => (
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            StagedGsReply::None,
+            None,
+            false,
+        ),
     };
 
     let mut recv_deadline = cold.recv_deadline();
@@ -5261,36 +6392,75 @@ fn step_cold_jit_proc(
     let mut last_inline_call_exit: Option<ExitReason> = None;
     let mut hibernate_requested = false;
 
-    let saved_slice: &[u64] = if cold.words_len == u8::MAX {
-        existing_aux
-            .as_ref()
-            .map_or(&[], |a| a.spill_words.as_slice())
-    } else {
-        &cold.inline_words[..cold.words_len as usize]
-    };
-    let reply_slice: Option<&[u64]> = if has_reply {
-        if rep_len <= rep_inline.len() {
-            Some(&rep_inline[..rep_len])
-        } else {
-            Some(&rep_heap[..rep_len])
-        }
-    } else {
-        None
-    };
-
     let slice_budget = (ctx.reds_left().clamp(1, 4000)) as u64;
     let self_pid = ctx.self_pid();
     let max_out = cold.shared.frame_opts.available_output(0);
-    let mut new_inline_words = [0u64; COLD_JIT_INLINE_WORDS];
-    let mut new_words_len: u8 = 0;
-    let mut new_spill_words: Vec<u64> = Vec::new();
     let mut output_overflow = false;
 
-    let Some(table) = cold.shared.spawn_stackless_jit.as_ref() else {
-        return Err(ExitReason::Noproc);
+    let shared_arc = Arc::clone(&cold.shared);
+    let (table, entry) = if is_root {
+        let Some(t) = shared_arc.main_stackless_jit.as_ref() else {
+            return Err(ExitReason::Noproc);
+        };
+        let Some(e) = t.main_entry() else {
+            return Err(ExitReason::Noproc);
+        };
+        (t.as_ref(), e)
+    } else {
+        let Some(t) = shared_arc.spawn_stackless_jit.as_ref() else {
+            return Err(ExitReason::Noproc);
+        };
+        let Some(e) = t.entry_for_variant(u32::from(cold.entry_idx)) else {
+            return Err(ExitReason::Noproc);
+        };
+        (t.as_ref(), e)
     };
-    let Some(entry) = table.entry_for_variant(u32::from(cold.entry_idx)) else {
-        return Err(ExitReason::Noproc);
+
+    let wakeup = match owned_wakeup {
+        OwnedWakeup::None => StacklessWakeup::None,
+        OwnedWakeup::WordsInline { ref buf, len } => StacklessWakeup::Words(&buf[..len]),
+        OwnedWakeup::WordsHeap(ref v) => StacklessWakeup::Words(v.as_slice()),
+        OwnedWakeup::UnboxedMsg {
+            msg,
+            ref shape,
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        } => StacklessWakeup::UnboxedMsg {
+            msg,
+            shape: shape.as_shape(),
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        },
+        OwnedWakeup::ValueMsg {
+            val,
+            ref shape,
+            prefix_tag,
+            total_words,
+        } => StacklessWakeup::ValueMsg {
+            val,
+            shape: shape.as_shape(),
+            prefix_tag,
+            total_words,
+        },
+        OwnedWakeup::GsCallServerExit {
+            reason_text,
+            total_words,
+        } => StacklessWakeup::GsCallServerExit {
+            reason_text,
+            total_words,
+        },
+    };
+
+    let shared_ref = &shared_arc;
+    let resume_site_in = cold.resume_site;
+    let mut single_ckpt = SingleFrameCkptIo {
+        inline_words: &mut cold.inline_words,
+        words_len: &mut cold.words_len,
+        spill_words: &mut spill_words,
     };
 
     let report = {
@@ -5299,7 +6469,7 @@ fn step_cold_jit_proc(
             None => (&local_pdict, &local_tslot, &local_lifetime),
         };
         let direct_host = ProcDirectHost {
-            shared: &cold.shared,
+            shared: shared_ref,
             self_pid,
             process_dict: pdict_ref,
             table_slot: tslot_ref,
@@ -5318,34 +6488,27 @@ fn step_cold_jit_proc(
                 owns_resources: &mut owns_resources,
             }),
         };
-        crate::cranelift_jit::proc_stackless::run_stackless_proc_turn(
+        run_stackless_proc_turn(
             table,
             entry,
-            cold.resume_site,
-            saved_slice,
-            reply_slice,
+            resume_site_in,
+            &mut single_ckpt,
+            &mut outer_multi_frames,
+            &mut actor_heap,
+            wakeup,
             slice_budget,
-            cold.shared.frame_opts.max_depth,
-            cold.shared.frame_opts.max_memory_bytes,
+            shared_ref.frame_opts.max_depth,
+            shared_ref.frame_opts.max_memory_bytes,
             max_out,
-            cold.shared.frame_opts.cancel.as_ref(),
-            cold.shared.frame_opts.deadline,
+            shared_ref.frame_opts.cancel.as_ref(),
+            shared_ref.frame_opts.deadline,
             &direct_host,
-            |ckpt| {
-                if ckpt.len() <= COLD_JIT_INLINE_WORDS {
-                    new_inline_words[..ckpt.len()].copy_from_slice(ckpt);
-                    new_words_len = ckpt.len() as u8;
-                } else {
-                    new_spill_words.extend_from_slice(ckpt);
-                    new_words_len = u8::MAX;
-                }
-            },
             |out_bytes| {
-                if cold.shared.frame_opts.charge_output(out_bytes.len()).is_err() {
-                    cold.shared.frame_opts.fail_output_exceeded();
+                if shared_ref.frame_opts.charge_output(out_bytes.len()).is_err() {
+                    shared_ref.frame_opts.fail_output_exceeded();
                     output_overflow = true;
                 } else {
-                    cold.shared
+                    shared_ref
                         .output
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -5375,6 +6538,11 @@ fn step_cold_jit_proc(
         if let Some(ack) = gs_init_ack.take() {
             ack.resolve(Err(reason.clone()));
         }
+        if is_root {
+            cold.shared
+                .root_signal
+                .complete(Err(crate::eval::Error::OutputExceeded));
+        }
         return Err(reason);
     }
 
@@ -5396,21 +6564,29 @@ fn step_cold_jit_proc(
     };
 
     match report.exit {
-        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Completed => {
+        StacklessTurnExit::Completed(ret_val) => {
             let reason = pending_self_exit.unwrap_or(ExitReason::Normal);
             cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+            if is_root {
+                if matches!(reason, ExitReason::Normal) {
+                    cold.shared.root_signal.complete(Ok(ret_val));
+                } else {
+                    cold.shared.root_signal.complete(Err(
+                        crate::eval::Error::InvalidValue(format!("process exited: {reason:?}")),
+                    ));
+                }
+            }
             Err(reason)
         }
-        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Failed(eval_err) => {
+        StacklessTurnExit::Failed(eval_err) => {
             let reason = ExitReason::Custom(Arc::from(format!("{eval_err:?}")));
             cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+            if is_root {
+                cold.shared.root_signal.complete(Err(eval_err));
+            }
             Err(reason)
         }
-        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Yielded {
-            resume_site,
-        } => {
-            cold.inline_words = new_inline_words;
-            cold.words_len = new_words_len;
+        StacklessTurnExit::Yielded { resume_site } => {
             cold.resume_site = resume_site;
             cold.wait_kind = JitWaitKind::Yielded;
             cold.deadline_ms_p1 =
@@ -5421,7 +6597,9 @@ fn step_cold_jit_proc(
                 || local_lifetime.get().is_some();
             if existing_aux.is_some()
                 || local_has_state
-                || !new_spill_words.is_empty()
+                || actor_heap.is_some()
+                || !outer_multi_frames.is_empty()
+                || !spill_words.is_empty()
                 || active_mark_ref.is_some()
                 || current_gs_from.is_some()
                 || !matches!(staged_gs_reply, StagedGsReply::None)
@@ -5437,7 +6615,9 @@ fn step_cold_jit_proc(
                     }
                     fresh
                 });
-                a.spill_words = new_spill_words;
+                a.heap = actor_heap;
+                a.multi_frames = outer_multi_frames;
+                a.spill_words = spill_words;
                 a.active_mark_ref = active_mark_ref;
                 a.current_gs_from = current_gs_from;
                 a.staged_gs_reply = staged_gs_reply;
@@ -5451,18 +6631,27 @@ fn step_cold_jit_proc(
                 reds_used: ctx.reds_used(),
             })
         }
-        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Parked {
-            resume_site,
-        } => {
+        StacklessTurnExit::Parked { resume_site } => {
             if let Some(reason) = pending_self_exit.take() {
                 cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+                if is_root {
+                    if matches!(reason, ExitReason::Normal) {
+                        cold.shared.root_signal.complete(Ok(None));
+                    } else {
+                        cold.shared.root_signal.complete(Err(
+                            crate::eval::Error::InvalidValue(format!(
+                                "process exited: {reason:?}"
+                            )),
+                        ));
+                    }
+                }
                 return Err(reason);
             }
-            cold.inline_words = new_inline_words;
-            cold.words_len = new_words_len;
             cold.resume_site = resume_site;
 
             let mut gs_start_wait: Option<(Arc<GsInitAck>, bool)> = None;
+            let mut gs_call_wait: Option<GsCallWaitState> = None;
+            let mut is_wait_call = false;
             let wait_timeout_ms = match pending {
                 PendingWait::RecvWaitTake {
                     wait_op_idx,
@@ -5512,9 +6701,42 @@ fn step_cold_jit_proc(
                     gs_start_wait = Some((ack, with_monitor));
                     TIMEOUT_INFINITY
                 }
-                _ => {
+                PendingWait::GsCall {
+                    reply_token,
+                    call_monitor,
+                    reply_tag32,
+                    reply_fixed_words,
+                    reply_slot_words,
+                    reply_can_fast_24,
+                    reply_shape,
+                    timeout_ms,
+                    ..
+                } => {
+                    cold.wait_kind = JitWaitKind::GsCall;
+                    cold.set_timeout_ms(timeout_ms);
+                    cold.deadline_ms_p1 = 0;
+                    is_wait_call = true;
+                    gs_call_wait = Some(GsCallWaitState {
+                        reply_token,
+                        call_monitor,
+                        reply_tag32,
+                        reply_fixed_words,
+                        reply_slot_words,
+                        reply_can_fast_24,
+                        reply_shape,
+                    });
+                    timeout_ms
+                }
+                PendingWait::None => {
                     let reason = ExitReason::Custom(Arc::from("unexpected stackless park state"));
                     cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+                    if is_root {
+                        cold.shared.root_signal.complete(Err(
+                            crate::eval::Error::InvalidValue(
+                                "unexpected stackless park state".into(),
+                            ),
+                        ));
+                    }
                     return Err(reason);
                 }
             };
@@ -5524,12 +6746,15 @@ fn step_cold_jit_proc(
                 || local_lifetime.get().is_some();
             if existing_aux.is_some()
                 || local_has_state
-                || !new_spill_words.is_empty()
+                || actor_heap.is_some()
+                || !outer_multi_frames.is_empty()
+                || !spill_words.is_empty()
                 || active_mark_ref.is_some()
                 || current_gs_from.is_some()
                 || !matches!(staged_gs_reply, StagedGsReply::None)
                 || gs_init_ack.is_some()
                 || gs_start_wait.is_some()
+                || gs_call_wait.is_some()
                 || owns_resources
             {
                 let mut a = existing_aux.unwrap_or_else(|| {
@@ -5541,22 +6766,36 @@ fn step_cold_jit_proc(
                     }
                     fresh
                 });
-                a.spill_words = new_spill_words;
+                a.heap = actor_heap;
+                a.multi_frames = outer_multi_frames;
+                a.spill_words = spill_words;
                 a.active_mark_ref = active_mark_ref;
                 a.current_gs_from = current_gs_from;
                 a.staged_gs_reply = staged_gs_reply;
                 a.gs_init_ack = gs_init_ack;
                 a.gs_start_wait = gs_start_wait;
+                a.gs_call_wait = gs_call_wait;
                 a.owns_resources = owns_resources;
                 if !a.is_clean_and_unused() {
                     cold.aux = Some(a);
                 }
             }
 
-            Ok(StepOutcome::WaitReceive {
-                timeout_ms: wait_timeout_ms,
-                reds_used: ctx.reds_used(),
-            })
+            if is_wait_call {
+                Ok(StepOutcome::WaitCall {
+                    timeout_ms: wait_timeout_ms,
+                    reds_used: ctx.reds_used(),
+                })
+            } else if hibernate_requested && wait_timeout_ms == TIMEOUT_INFINITY {
+                Ok(StepOutcome::Hibernate {
+                    reds_used: ctx.reds_used(),
+                })
+            } else {
+                Ok(StepOutcome::WaitReceive {
+                    timeout_ms: wait_timeout_ms,
+                    reds_used: ctx.reds_used(),
+                })
+            }
         }
     }
 }
@@ -5913,6 +7152,7 @@ fn spawn_child_vm_shared(
         drop(closure_val);
         CompactVmProc::Jit(jit_proc)
     } else {
+        shared.fallback_spawns.fetch_add(1, Ordering::Relaxed);
         CompactVmProc::Unstarted(UnstartedVmProc {
             shared: Arc::clone(shared),
             closure_val: PackedValue8::new(closure_val),
@@ -5986,14 +7226,27 @@ fn deliver_gs_reply(
     shape: &ValueShape,
     resp: Value,
 ) -> bool {
-    let fast_tag = (base_tag32 & 0x7FFF_FFFF).max(1);
+    let fast_tag = (base_tag32 & BASE_TAG_MASK).max(1);
     if let Some(w24) = try_pack_24(&resp, shape) {
         let w24_copy = w24;
         ctx.reply_to_fast_or_env(caller, reply_token, Some(w24), move || {
             Envelope::with_custom_tag(EnvelopeKind::GenReply, 0, fast_tag, 0, reply_token, w24_copy)
         })
+    } else if let Some(unboxed) = UnboxedProcMsg::from_value(&resp, shape) {
+        let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+        ctx.reply_to_fast_or_env::<InlineReply24>(caller, reply_token, None, move || {
+            Envelope::with_custom_tag(
+                EnvelopeKind::GenReply,
+                0,
+                unboxed_tag,
+                0,
+                reply_token,
+                unboxed,
+            )
+        })
     } else {
-        let managed_tag = fast_tag | 0x8000_0000;
+        LAST_C1M_FALLBACK_MESSAGES.fetch_add(1, Ordering::Relaxed);
+        let managed_tag = fast_tag | MANAGED_TAG_BIT;
         ctx.reply_to_fast_or_env::<InlineReply24>(caller, reply_token, None, move || {
             Envelope::with_custom_tag(EnvelopeKind::GenReply, 0, managed_tag, 0, reply_token, resp)
         })
@@ -6127,6 +7380,9 @@ pub fn execute_prepared(
         return (None, Vec::new(), Default::default(), Some(err));
     }
 
+    LAST_C1M_FALLBACK_SPAWNS.store(0, Ordering::Release);
+    LAST_C1M_FALLBACK_MESSAGES.store(0, Ordering::Release);
+
     let mut proc_rt = ProcRuntime::start(ProcConfig {
         workers: workers.max(1),
         max_processes: max_processes.max(64),
@@ -6135,9 +7391,15 @@ pub fn execute_prepared(
     });
     let handle = proc_rt.handle();
 
+    let is_control_mode = frame_opts
+        .shared
+        .as_ref()
+        .is_some_and(|b| b.is_control());
+
     let shared = Arc::new(EngineShared {
         handle: handle.clone(),
         code: Arc::clone(&prepared.image),
+        main_stackless_jit: prepared.main_stackless_jit.clone(),
         spawn_exec: prepared.spawn_exec.clone(),
         spawn_oneshot_jit: prepared.spawn_oneshot_jit.clone(),
         spawn_stackless_jit: prepared.spawn_stackless_jit.clone(),
@@ -6151,6 +7413,7 @@ pub fn execute_prepared(
         total_fuel: AtomicU64::new(0),
         peak_memory_bytes: AtomicUsize::new(0),
         max_depth: AtomicUsize::new(1),
+        fallback_spawns: AtomicU64::new(0),
         root_signal: Arc::new(RootSignal::new()),
     });
 
@@ -6159,27 +7422,39 @@ pub fn execute_prepared(
         Ordering::AcqRel,
     );
 
-    let root_frame = match Frame::with_executable_owned_reusing(
-        Arc::clone(&prepared.image),
-        Arc::clone(&prepared.main_exec),
-        Vec::new(),
-        frame_opts,
-        crate::RegisterBuffers::default(),
-    ) {
-        Ok(f) => f,
-        Err((e, _)) => {
-            ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
-            proc_rt.shutdown();
-            return (None, Vec::new(), Default::default(), Some(map_frame_error(e)));
+    let root_proc = if !is_control_mode && prepared.main_stackless_jit.is_some() {
+        CompactVmProc::Jit(ColdJitProc::new_unstarted(
+            Arc::clone(&shared),
+            ROOT_MAIN_ENTRY_IDX,
+            &[],
+            None,
+            None,
+        ))
+    } else {
+        if !is_control_mode {
+            shared.fallback_spawns.fetch_add(1, Ordering::Relaxed);
         }
+        let root_frame = match Frame::with_executable_owned_reusing(
+            Arc::clone(&prepared.image),
+            Arc::clone(&prepared.main_exec),
+            Vec::new(),
+            frame_opts,
+            crate::RegisterBuffers::default(),
+        ) {
+            Ok(f) => f,
+            Err((e, _)) => {
+                ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
+                proc_rt.shutdown();
+                return (None, Vec::new(), Default::default(), Some(map_frame_error(e)));
+            }
+        };
+        CompactVmProc::Hot(Box::new(VmProcessState::new(
+            root_frame,
+            Arc::clone(&shared),
+            true,
+            None,
+        )))
     };
-
-    let root_proc = CompactVmProc::Hot(Box::new(VmProcessState::new(
-        root_frame,
-        Arc::clone(&shared),
-        true,
-        None,
-    )));
     if let Err(e) = handle.spawn_stateful(root_proc, compact_vm_proc_step) {
         ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
         proc_rt.shutdown();
@@ -6215,6 +7490,10 @@ pub fn execute_prepared(
 
     proc_rt.shutdown();
     ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
+    LAST_C1M_FALLBACK_SPAWNS.store(
+        shared.fallback_spawns.load(Ordering::Relaxed),
+        Ordering::Release,
+    );
 
     let output = std::mem::take(
         &mut *shared

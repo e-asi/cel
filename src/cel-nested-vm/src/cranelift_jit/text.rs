@@ -129,6 +129,26 @@ impl TextArena {
     }
 
     #[inline]
+    pub(super) fn push_shared(&mut self, arc: Arc<String>) {
+        self.slots.push(TextSlot::Shared(arc));
+    }
+
+    #[inline]
+    pub(super) fn share_slot(&mut self, idx: usize) -> Option<Arc<String>> {
+        let slot = self.slots.get_mut(idx)?;
+        Some(match slot {
+            TextSlot::Shared(arc) => Arc::clone(arc),
+            TextSlot::Owned(s) => {
+                let owned = std::mem::take(s);
+                let arc = Arc::new(owned);
+                let cloned = Arc::clone(&arc);
+                *slot = TextSlot::Shared(arc);
+                cloned
+            }
+        })
+    }
+
+    #[inline]
     pub fn get(&self, idx: usize) -> Option<&String> {
         self.slots.get(idx).map(TextSlot::as_string)
     }
@@ -204,6 +224,81 @@ impl TextArena {
         self.slots.truncate(new_len);
         freed
     }
+
+    /// Compact `self.slots` according to `remap[old_idx] -> new_idx` (`u32::MAX` = dead),
+    /// shrinking excess vector capacity when `shrink` is requested and returning surviving string bytes.
+    pub(super) fn compact_keep(&mut self, remap: &[u32], new_len: usize, shrink: bool) -> usize {
+        debug_assert_eq!(remap.len(), self.slots.len());
+        if new_len == 0 {
+            self.slots.clear();
+            if shrink || self.slots.capacity() > 64 {
+                self.slots.shrink_to(0);
+            }
+            return 0;
+        }
+        let max_keep_cap = (new_len.saturating_mul(4)).max(64);
+        if !shrink && self.slots.capacity() <= max_keep_cap {
+            if new_len == self.slots.len()
+                && remap.iter().enumerate().all(|(i, &d)| d as usize == i)
+            {
+                return self
+                    .slots
+                    .iter()
+                    .map(|s| s.as_string().capacity())
+                    .sum();
+            }
+            let mut monotonic = true;
+            let mut expected_dst = 0u32;
+            for &d in remap {
+                if d != u32::MAX {
+                    if d != expected_dst {
+                        monotonic = false;
+                        break;
+                    }
+                    expected_dst += 1;
+                }
+            }
+            if monotonic && expected_dst as usize == new_len {
+                let mut read_idx = 0usize;
+                let mut bytes = 0usize;
+                self.slots.retain(|slot| {
+                    let keep = remap[read_idx] != u32::MAX;
+                    read_idx += 1;
+                    if keep {
+                        bytes = bytes.saturating_add(slot.as_string().capacity());
+                    }
+                    keep
+                });
+                return bytes;
+            }
+        }
+        let cap = if shrink {
+            new_len
+        } else {
+            self.slots.capacity().clamp(new_len.max(4), max_keep_cap)
+        };
+        let mut next: Vec<Option<TextSlot>> = (0..new_len).map(|_| None).collect();
+        for (old_idx, slot) in self.slots.drain(..).enumerate() {
+            let dst = remap[old_idx];
+            if dst != u32::MAX {
+                next[dst as usize] = Some(slot);
+            }
+        }
+        let mut out = Vec::with_capacity(cap);
+        let mut bytes = 0usize;
+        for item in next {
+            let mut slot = item.expect("mapped live text slot");
+            if shrink {
+                if let Some(s) = slot.get_mut_unique() {
+                    s.shrink_to_fit();
+                }
+            }
+            bytes = bytes.saturating_add(slot.as_string().capacity());
+            out.push(slot);
+        }
+        self.slots = out;
+        bytes
+    }
 }
 
 impl std::ops::Index<usize> for TextArena {
@@ -263,6 +358,26 @@ pub(super) fn resolve_len_and_cap(ctx: &JitContext<'_>, handle: u64) -> Option<(
         return Some((len, len));
     }
     resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
+}
+
+pub(super) fn export_shared_arc(ctx: &mut JitContext<'_>, handle: u64) -> Option<Arc<String>> {
+    if handle == ctx.text_fast_handle {
+        ctx.sync_text_fast();
+    }
+    if (handle & CONST_TEXT_TAG) != 0 {
+        let idx = (handle & !CONST_TEXT_TAG) as usize;
+        if !ctx.const_text_arcs.is_null() {
+            let arcs = unsafe { &*ctx.const_text_arcs };
+            if let Some(arc) = arcs.get(idx) {
+                return Some(Arc::clone(arc));
+            }
+        }
+        return resolve_string(ctx, handle).map(|s| Arc::new(s.clone()));
+    }
+    if (handle & BORROWED_TEXT_TAG) != 0 {
+        return resolve_borrowed(ctx, handle).map(|s| Arc::new(s.to_owned()));
+    }
+    ctx.texts.share_slot(handle as usize)
 }
 
 fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a String> {

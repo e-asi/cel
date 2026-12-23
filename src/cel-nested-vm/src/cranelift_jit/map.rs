@@ -2198,6 +2198,14 @@ pub(super) extern "C" fn jit_map_get1(ctx: *mut JitContext, handle: u64, key: u6
 
 pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, text_handle: u64) -> u8 {
     let ctx = unsafe { &mut *ctx };
+    if text_handle == ctx.text_fast_handle {
+        ctx.sync_text_fast();
+    }
+    let c_idx = text_handle as usize % KEY_CACHE_SIZE;
+    let cached_key_id = ctx.string_key_cache[c_idx]
+        .filter(|&(src, _)| src == text_handle)
+        .map(|(_, id)| id);
+    let mut new_cache_entry: Option<(u64, u64)> = None;
     let host_fallback = match ctx.maps.get(handle as usize) {
         Some(JitMap::Host { shapes, val_slots: 1, entries, .. }) => {
             let val_shape = &shapes.1;
@@ -2220,16 +2228,28 @@ pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, te
             }
         }
         Some(JitMap::Scalar { entries, .. }) => {
-            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return 0;
+            let key_id = match cached_key_id {
+                Some(id) => id,
+                None => {
+                    let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+                        ctx.fault = FAULT_INVALID_VALUE;
+                        return 0;
+                    };
+                    let Some(found) = ctx.map_strings.get_index_of(key_str) else {
+                        ctx.wide_tmp[0] = 0;
+                        return 0;
+                    };
+                    let id_u64 = found as u64;
+                    new_cache_entry = Some((text_handle, id_u64));
+                    id_u64
+                }
             };
-            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
-                ctx.wide_tmp[0] = 0;
-                return 0;
-            };
-            match entries.get(&(key_id as u64)) {
-                Some(&v) => {
+            let hit = entries.get(&key_id).copied();
+            if let Some(pair) = new_cache_entry {
+                ctx.string_key_cache[c_idx] = Some(pair);
+            }
+            match hit {
+                Some(v) => {
                     ctx.wide_tmp[0] = v;
                     return 1;
                 }

@@ -248,6 +248,15 @@ fn fast_cap_u32(v: &JitVec) -> u32 {
     fast_cap(v).min(u64::from(u32::MAX)) as u32
 }
 
+#[inline]
+pub(super) fn make_vec_header(v: &JitVec) -> JitVecHeader {
+    JitVecHeader {
+        ptr: v.data.as_ptr(),
+        len: v.len() as u32,
+        fast_cap: fast_cap_u32(v),
+    }
+}
+
 pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
     let hdr = JitVecHeader {
         ptr: v.data.as_ptr(),

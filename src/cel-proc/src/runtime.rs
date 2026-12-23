@@ -1309,6 +1309,102 @@ impl<'a> ProcContext<'a> {
         Ok(Err((token, mref_opt)))
     }
 
+    pub fn call_gen_server_envelope(
+        &mut self,
+        server: Pid,
+        mut env: Envelope,
+        timeout_ms: u64,
+    ) -> Result<Result<Envelope, (u64, Option<MonitorRef>)>, ExitReason> {
+        let dst = self.shared.table.resolve(server).ok_or(ExitReason::Noproc)?;
+        let token = unsafe { self.slot.arm_call_waiting() };
+        env.kind = EnvelopeKind::GenCall as u8;
+        env.sender_or_mref = self.pid.raw();
+        env.reply_token = token;
+        if dst
+            .push_envelope_for_gen(server.generation(), 0, env)
+            .is_err()
+        {
+            unsafe { self.slot.cleanup_stale_fast_reply() };
+            return Err(ExitReason::Noproc);
+        }
+        self.reds_left -= 2;
+        let inline_crash = self.wake_or_step_call_target(server, dst, token);
+        let mut unlimited = self.reds_left.max(16);
+        if let ScanOutcome::Matched(rep_env) = unsafe {
+            self.slot.selective_receive_scan(None, &mut unlimited, |e| {
+                e.kind == (EnvelopeKind::GenReply as u8) && e.reply_token == token
+            })
+        } {
+            unsafe { self.slot.cleanup_stale_fast_reply() };
+            let _ = self.take_timeout_fired();
+            return Ok(Ok(rep_env));
+        }
+        if let Some(crash_reason) = inline_crash {
+            unsafe { self.slot.cleanup_stale_fast_reply() };
+            return Err(crash_reason);
+        }
+        let mref_opt = if timeout_ms > 0 {
+            Some(monitor_between(self.shared, self.pid, server))
+        } else {
+            None
+        };
+        Ok(Err((token, mref_opt)))
+    }
+
+    pub fn poll_gen_call_envelope(
+        &mut self,
+        reply_token: u64,
+        call_monitor: &mut Option<MonitorRef>,
+        timeout: Timeout,
+    ) -> CallPoll<Envelope> {
+        let mref_raw = call_monitor.map_or(0, |m| m.raw());
+        let mut unlimited = self.reds_left.max(16);
+        if let ScanOutcome::Matched(env) = unsafe {
+            self.slot
+                .selective_receive_scan(None, &mut unlimited, |e| {
+                    (e.kind == (EnvelopeKind::GenReply as u8) && e.reply_token == reply_token)
+                        || (mref_raw != 0
+                            && e.kind == (EnvelopeKind::SysDown as u8)
+                            && e.sender_or_mref == mref_raw)
+                })
+        } {
+            if env.kind == (EnvelopeKind::SysDown as u8) {
+                *call_monitor = None;
+                unsafe { self.slot.cleanup_stale_fast_reply() };
+                let _ = self.take_timeout_fired();
+                let reason = env.try_take::<ExitReason>().unwrap_or(ExitReason::Noproc);
+                return CallPoll::ServerExited(reason);
+            }
+            if let Some(mref) = call_monitor.take() {
+                self.demonitor(mref, true);
+            }
+            unsafe { self.slot.cleanup_stale_fast_reply() };
+            let _ = self.take_timeout_fired();
+            return CallPoll::Ready(env);
+        }
+        match timeout {
+            Timeout::Ms(0) => {
+                if let Some(mref) = call_monitor.take() {
+                    self.demonitor(mref, true);
+                }
+                unsafe { self.slot.cleanup_stale_fast_reply() };
+                CallPoll::TimedOut
+            }
+            Timeout::Infinity => CallPoll::Park(TIMEOUT_INFINITY),
+            Timeout::Ms(ms) => {
+                if self.take_timeout_fired() {
+                    if let Some(mref) = call_monitor.take() {
+                        self.demonitor(mref, true);
+                    }
+                    unsafe { self.slot.cleanup_stale_fast_reply() };
+                    CallPoll::TimedOut
+                } else {
+                    CallPoll::Park(ms)
+                }
+            }
+        }
+    }
+
     pub fn start_gen_call_envelope(
         &mut self,
         server: Pid,
