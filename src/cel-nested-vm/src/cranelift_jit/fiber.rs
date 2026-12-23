@@ -86,6 +86,11 @@ pub(crate) fn adaptive_proc_fiber_cap(live_hint: usize) -> usize {
     }
 }
 
+#[inline]
+pub(crate) fn can_acquire_proc_fiber(live_hint: usize) -> bool {
+    ACTIVE_IO_FIBERS.load(Ordering::Relaxed) < adaptive_proc_fiber_cap(live_hint)
+}
+
 static ACTIVE_IO_FIBERS: AtomicUsize = AtomicUsize::new(0);
 
 struct IoFiberPermit;

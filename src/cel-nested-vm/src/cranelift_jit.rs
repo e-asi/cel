@@ -39,6 +39,8 @@ mod branches;
 mod codecs;
 #[path = "cranelift_jit/fiber.rs"]
 pub(crate) mod fiber;
+#[path = "cranelift_jit/proc_stackless.rs"]
+pub(crate) mod proc_stackless;
 #[path = "cranelift_jit/heap_cells.rs"]
 mod heap_cells;
 mod host_heap;
@@ -92,6 +94,8 @@ pub(super) const FAULT_OUTPUT: u32 = 10;
 const FAULT_CODEC: u32 = 11;
 const FAULT_HOST_CALL: u32 = 12;
 pub(super) const FAULT_BRIDGE: u32 = 13;
+pub(crate) const STATUS_PROC_PARKED: u8 = 250;
+pub(crate) const STATUS_PROC_YIELDED: u8 = 251;
 
 pub(crate) trait ResumableCalleeHost {
     fn call_resumable(
@@ -241,6 +245,11 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) io_version: u64,
     pub(in crate::cranelift_jit) io_release: [u8; 32],
     pub(in crate::cranelift_jit) io_read_bin_slots: [Option<usize>; 4],
+    pub(in crate::cranelift_jit) proc_ckpt_ptr: *mut u64,
+    pub(in crate::cranelift_jit) proc_resume_site: u32,
+    pub(in crate::cranelift_jit) proc_ckpt_len: u32,
+    pub(in crate::cranelift_jit) stackless_proc_mode: bool,
+    pub(in crate::cranelift_jit) proc_allow_yield: bool,
 }
 
 const _: () = {
@@ -396,6 +405,10 @@ pub(super) const OFF_TEXT_FAST_LEN: i32 = offset_of!(JitContext, text_fast_len) 
 pub(super) const OFF_TEXT_FAST_CAP: i32 = offset_of!(JitContext, text_fast_cap) as i32;
 pub(super) const OFF_BORROWED_TEXTS: i32 = offset_of!(JitContext, borrowed_texts) as i32;
 pub(super) const OFF_BORROWED_TEXTS_LEN: i32 = offset_of!(JitContext, borrowed_texts_len) as i32;
+pub(super) const OFF_PROC_CKPT_PTR: i32 = offset_of!(JitContext, proc_ckpt_ptr) as i32;
+pub(super) const OFF_PROC_RESUME_SITE: i32 = offset_of!(JitContext, proc_resume_site) as i32;
+pub(super) const OFF_PROC_CKPT_LEN: i32 = offset_of!(JitContext, proc_ckpt_len) as i32;
+pub(super) const OFF_PROC_ALLOW_YIELD: i32 = offset_of!(JitContext, proc_allow_yield) as i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -495,6 +508,35 @@ pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
     ctx.slice_fuel = 0;
 
     ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
+    if ctx.stackless_proc_mode {
+        if !ctx.cancel_ptr.is_null() {
+            let flag = unsafe { &*ctx.cancel_ptr };
+            if flag.load(Ordering::Acquire) {
+                ctx.fault = FAULT_CANCELLED;
+                return FAULT_CANCELLED as u8;
+            }
+        }
+        if ctx.has_deadline && Instant::now() >= ctx.deadline {
+            ctx.fault = FAULT_DEADLINE;
+            return FAULT_DEADLINE as u8;
+        }
+        if ctx.quantum_limit != u64::MAX && ctx.fuel_used >= ctx.quantum_limit {
+            if ctx.proc_allow_yield {
+                return STATUS_PROC_YIELDED;
+            }
+            ctx.slice_granted = FUEL_SLICE;
+            ctx.slice_fuel = FUEL_SLICE;
+            return 0;
+        }
+        let next_slice = if ctx.quantum_limit != u64::MAX {
+            ctx.quantum_limit.saturating_sub(ctx.fuel_used).min(FUEL_SLICE as u64) as i64
+        } else {
+            FUEL_SLICE
+        };
+        ctx.slice_granted = next_slice;
+        ctx.slice_fuel = next_slice;
+        return 0;
+    }
     if ctx.quantum_limit != u64::MAX && ctx.fuel_used >= ctx.quantum_limit {
         if !ctx.fiber_yielder.is_null() {
             return fiber::suspend_at_safepoint(ctx);
@@ -619,7 +661,7 @@ pub(super) fn lookup_atom(id:u64)->Option<celc_mir::atom::AtomId>{
     celc_mir::atom::AtomId::from_raw(id)
 }
 
-fn slot_count(shape: &ValueShape) -> Option<usize> {
+pub(crate) fn slot_count(shape: &ValueShape) -> Option<usize> {
     Some(match shape {
         ValueShape::I64
         | ValueShape::U64
@@ -972,7 +1014,7 @@ pub(super) fn intern_clone_shape(shapes: &mut Vec<ValueShape>, shape: &ValueShap
     id
 }
 
-struct ClonePlan {
+pub(super) struct ClonePlan {
     width: usize,
     action: CloneAction,
 }
@@ -1346,7 +1388,7 @@ pub(crate) fn contains_carrier(shape: &ValueShape) -> bool {
     }
 }
 
-fn has_carrier_abi(func: &Function) -> bool {
+pub(super) fn has_carrier_abi(func: &Function) -> bool {
     func.signature.parameters.iter().any(contains_carrier)
         || func.signature.result.as_ref().is_some_and(contains_carrier)
 }
@@ -1364,7 +1406,7 @@ fn is_unhandled_intrinsic(name: &str) -> bool {
 
 /// Check whether a single function's own types and instructions are Tier-1
 /// eligible, and return the ordinary callees to visit from this function.
-fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
+pub(super) fn function_locally_eligible(func: &Function) -> Option<Vec<String>> {
     if func.recoverable
         || !func.captures.is_empty()
         || func.blocks.is_empty()
@@ -1961,102 +2003,7 @@ fn can_bridge_signature(func: &Function) -> bool {
         && func.signature.result.as_ref().is_none_or(|s| ShapeLayout::of(s).is_some())
 }
 
-impl CompiledProgram {
-    #[cfg(test)]
-    fn compile<'a>(root: &'a Function, lookup: impl Fn(&str) -> Option<&'a Function>) -> Result<Self, CompileFailure> {
-        Self::compile_with_bridge(root, lookup, false)
-    }
-
-    fn compile_with_bridge<'a>(
-        root: &'a Function,
-        lookup: impl Fn(&str) -> Option<&'a Function>,
-        allow_resumable_bridge: bool,
-    ) -> Result<Self, CompileFailure> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::compile_with_bridge_inner(root, lookup, allow_resumable_bridge)
-        })) {
-            Ok(result) => result,
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown compiler panic");
-                Err(CompileFailure::Invalid(format!(
-                    "cranelift internal compiler error: {msg}"
-                )))
-            }
-        }
-    }
-
-    fn compile_with_bridge_inner<'a>(
-        root: &'a Function,
-        lookup: impl Fn(&str) -> Option<&'a Function>,
-        allow_resumable_bridge: bool,
-    ) -> Result<Self, CompileFailure> {
-        let mut by_name = HashMap::new();
-        let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
-        let mut bridged_callees: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut pending = vec![root];
-        while let Some(func) = pending.pop() {
-            let fname = func.name.as_str();
-            if by_name.contains_key(fname) || bridged_callees.contains(fname) {
-                continue;
-            }
-            let callees = match function_locally_eligible(func) {
-                Some(callees) => callees,
-                None => {
-                    if allow_resumable_bridge && fname != root.name.as_str() && can_bridge_signature(func) {
-                        if crate::jit_fuel::diag_enabled() {
-                            eprintln!(
-                                "[cel-jit-diag] native-stack bridged root={} fn={}: {}",
-                                root.name,
-                                func.name,
-                                explain_ineligible(func)
-                            );
-                        }
-                        bridged_callees.insert(fname);
-                        continue;
-                    }
-                    if crate::jit_fuel::diag_enabled() {
-                        eprintln!(
-                            "[cel-jit-diag] native-stack skipped root={} fn={}: {}",
-                            root.name,
-                            func.name,
-                            explain_ineligible(func)
-                        );
-                    }
-                    return Err(CompileFailure::NeedsResumable);
-                }
-            };
-            by_name.insert(fname, func);
-            for name in &callees {
-                pending.push(lookup(name).ok_or_else(|| format!("missing callee {name}"))?);
-            }
-            edges.insert(fname, callees);
-        }
-        let mut reaches_bridge: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        if !bridged_callees.is_empty() {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (&fname, callees) in &edges {
-                    if !reaches_bridge.contains(fname)
-                        && callees.iter().any(|c| {
-                            bridged_callees.contains(c.as_str())
-                                || reaches_bridge.contains(c.as_str())
-                        })
-                    {
-                        reaches_bridge.insert(fname);
-                        changed = true;
-                    }
-                }
-            }
-            for callees in edges.values_mut() {
-                callees.retain(|name| !bridged_callees.contains(name.as_str()));
-            }
-        }
-
+pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
         static HOST_ISA: std::sync::OnceLock<Result<Arc<dyn cranelift_codegen::isa::TargetIsa>, String>> = std::sync::OnceLock::new();
         let isa = HOST_ISA
             .get_or_init(|| {
@@ -2207,7 +2154,106 @@ impl CompiledProgram {
                 _ => None,
             }
         }));
-        let mut memory = CodeMemory(Some(JITModule::new(builder)));
+        Ok(CodeMemory(Some(JITModule::new(builder))))
+}
+
+impl CompiledProgram {
+    #[cfg(test)]
+    fn compile<'a>(root: &'a Function, lookup: impl Fn(&str) -> Option<&'a Function>) -> Result<Self, CompileFailure> {
+        Self::compile_with_bridge(root, lookup, false)
+    }
+
+    fn compile_with_bridge<'a>(
+        root: &'a Function,
+        lookup: impl Fn(&str) -> Option<&'a Function>,
+        allow_resumable_bridge: bool,
+    ) -> Result<Self, CompileFailure> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::compile_with_bridge_inner(root, lookup, allow_resumable_bridge)
+        })) {
+            Ok(result) => result,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown compiler panic");
+                Err(CompileFailure::Invalid(format!(
+                    "cranelift internal compiler error: {msg}"
+                )))
+            }
+        }
+    }
+
+    fn compile_with_bridge_inner<'a>(
+        root: &'a Function,
+        lookup: impl Fn(&str) -> Option<&'a Function>,
+        allow_resumable_bridge: bool,
+    ) -> Result<Self, CompileFailure> {
+        let mut by_name = HashMap::new();
+        let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut bridged_callees: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut pending = vec![root];
+        while let Some(func) = pending.pop() {
+            let fname = func.name.as_str();
+            if by_name.contains_key(fname) || bridged_callees.contains(fname) {
+                continue;
+            }
+            let callees = match function_locally_eligible(func) {
+                Some(callees) => callees,
+                None => {
+                    if allow_resumable_bridge && fname != root.name.as_str() && can_bridge_signature(func) {
+                        if crate::jit_fuel::diag_enabled() {
+                            eprintln!(
+                                "[cel-jit-diag] native-stack bridged root={} fn={}: {}",
+                                root.name,
+                                func.name,
+                                explain_ineligible(func)
+                            );
+                        }
+                        bridged_callees.insert(fname);
+                        continue;
+                    }
+                    if crate::jit_fuel::diag_enabled() {
+                        eprintln!(
+                            "[cel-jit-diag] native-stack skipped root={} fn={}: {}",
+                            root.name,
+                            func.name,
+                            explain_ineligible(func)
+                        );
+                    }
+                    return Err(CompileFailure::NeedsResumable);
+                }
+            };
+            by_name.insert(fname, func);
+            for name in &callees {
+                pending.push(lookup(name).ok_or_else(|| format!("missing callee {name}"))?);
+            }
+            edges.insert(fname, callees);
+        }
+        let mut reaches_bridge: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        if !bridged_callees.is_empty() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (&fname, callees) in &edges {
+                    if !reaches_bridge.contains(fname)
+                        && callees.iter().any(|c| {
+                            bridged_callees.contains(c.as_str())
+                                || reaches_bridge.contains(c.as_str())
+                        })
+                    {
+                        reaches_bridge.insert(fname);
+                        changed = true;
+                    }
+                }
+            }
+            for callees in edges.values_mut() {
+                callees.retain(|name| !bridged_callees.contains(name.as_str()));
+            }
+        }
+
+        let mut memory = create_jit_module()?;
         let module = memory.0.as_mut().unwrap();
 
         let ptr_ty = module.target_config().pointer_type();
@@ -2816,6 +2862,11 @@ impl CompiledProgram {
             io_version: 0,
             io_release: [0u8; 32],
             io_read_bin_slots: [None; 4],
+            proc_ckpt_ptr: std::ptr::null_mut(),
+            proc_resume_site: 0,
+            proc_ckpt_len: 0,
+            stackless_proc_mode: false,
+            proc_allow_yield: false,
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
@@ -3502,6 +3553,11 @@ impl CompiledProgram {
             io_version: io_ticket_base.map_or(0, |t| t.2),
             io_release: io_ticket_base.map_or([0u8; 32], |t| t.3),
             io_read_bin_slots: [None; 4],
+            proc_ckpt_ptr: std::ptr::null_mut(),
+            proc_resume_site: 0,
+            proc_ckpt_len: 0,
+            stackless_proc_mode: false,
+            proc_allow_yield: false,
         };
         let mut encoded = StackSlotBuf::new();
         let head_len = parameters.as_slice().len();
@@ -3823,7 +3879,7 @@ impl CompiledProgram {
     }
 }
 
-fn logical_frame_bytes(function: &Function) -> usize {
+pub(super) fn logical_frame_bytes(function: &Function) -> usize {
     function.kinds.len() * size_of::<Value>()
 }
 
@@ -4435,6 +4491,11 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         io_version: 0,
         io_release: [0u8; 32],
         io_read_bin_slots: [None; 4],
+        proc_ckpt_ptr: std::ptr::null_mut(),
+        proc_resume_site: 0,
+        proc_ckpt_len: 0,
+        stackless_proc_mode: false,
+        proc_allow_yield: false,
     };
     f(&mut ctx)
 }

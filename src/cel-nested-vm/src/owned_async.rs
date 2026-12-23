@@ -366,6 +366,9 @@ pub(crate) trait DirectSendHost{
  fn protocol_inline_or_park(&self,_callee:&str,_args:&[Value],_result_shape:Option<&ValueShape>,_ticket:AwaitTicket,_frame_deadline:Option<Instant>)->Result<ProtocolDirectOutcome,Fault>{
   Ok(ProtocolDirectOutcome::Fallback)
  }
+ fn proc_sleep_park_inline(&self,_ms:u64,_ticket_fn:&mut dyn FnMut()->Option<AwaitTicket>)->Result<(),Fault>{
+  Err(Fault::InvalidValue("sleep_ms driver is not attached".into()))
+ }
  fn proc_op_words_inline(
   &self,
   _fast_op:ProcFastOp,
@@ -387,6 +390,17 @@ pub(crate) trait DirectSendHost{
    Some(ticket)=>Ok(ProcInlineOutcome::Fallback{ticket}),
    None=>Err(Fault::InvalidValue("await ticket exhausted".into())),
   }
+ }
+ #[inline]
+ fn proc_op_inline_fast(
+  &self,
+  _fast_op:ProcFastOp,
+  callee:&str,
+  args:&mut [Value],
+  result_shape:Option<&ValueShape>,
+  ticket_fn:&mut dyn FnMut()->Option<AwaitTicket>,
+ )->Result<ProcInlineOutcome,Fault>{
+  self.proc_op_inline(callee,args,result_shape,ticket_fn)
  }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -412,6 +426,9 @@ pub(crate) enum ProcPolymorphicKind{
 pub(crate) enum ProcFastOp{
  Polymorphic{kind:ProcPolymorphicKind,digest:u64},
  SelfPid,
+ SpawnFn,
+ SpawnLinkFn,
+ SpawnMonitorFn,
  RecvRewind,
  RecvWait,
  RecvSkip,
@@ -472,6 +489,9 @@ impl ProcFastOp{
   }
   match callee{
    ps::PROC_SELF=>Self::SelfPid,
+   ps::PROC_SPAWN_FN=>Self::SpawnFn,
+   ps::PROC_SPAWN_LINK_FN=>Self::SpawnLinkFn,
+   ps::PROC_SPAWN_MONITOR_FN=>Self::SpawnMonitorFn,
    ps::PROC_RECV_REWIND=>Self::RecvRewind,
    ps::PROC_RECV_WAIT=>Self::RecvWait,
    ps::PROC_RECV_SKIP=>Self::RecvSkip,
@@ -671,6 +691,7 @@ pub struct Frame{
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
  deadline_check_countdown:u8,
  fast_proc_wait:Option<AwaitTicket>,
+ fast_stackless_wait:Option<(AwaitTicket,Option<nested::Reg>)>,
  native_fiber:Option<Box<ActiveNativeFiber>>,
  direct_jit:Option<Option<(HelperKind,Arc<crate::cranelift_jit::CompiledProgram>)>>,
 }
@@ -1143,6 +1164,9 @@ pub struct Executable{
  program:Arc<OwnedProgram>,machines:HashMap<String,Arc<[crate::call_stack::Prepared]>>,
  helper_jits:HashMap<String,Arc<HelperJit>>,
  local_loop:Option<Arc<local_send::Plan>>,
+ entry_plan:Option<Arc<OwnedPlan>>,
+ entry_machines:Option<Arc<[crate::call_stack::Prepared]>>,
+ entry_helper_jit:Option<Arc<HelperJit>>,
 }
 impl Executable{
  pub(crate) fn native_enabled(&self)->bool{false}
@@ -1176,6 +1200,9 @@ impl Executable{
       )&&!meta.has_print
      })
    })
+ }
+ pub(crate) fn entry_owned_plan(&self)->Option<&Arc<OwnedPlan>>{
+  self.entry_plan.as_ref()
  }
  pub(crate) fn direct_inline_host_acyclic_jit(&self)->Option<(Arc<crate::cranelift_jit::CompiledProgram>,Arc<str>)>{
   if !self.is_inline_host_entry_eligible(){return None;}
@@ -1220,7 +1247,7 @@ impl Frame{
     });
    }
   }
-  else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()||self.fast_proc_wait.is_some()));}
+  else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()||self.fast_proc_wait.is_some()||self.fast_stackless_wait.is_some()));}
   if stack.len()>64{stack.drain(..stack.len()-64);}stack
  }
  pub fn set_strict_audit(&mut self,strict:bool){self.strict_audit=strict;}
@@ -1231,7 +1258,7 @@ impl Frame{
  pub(crate) fn can_rebind(&self,next:&Executable)->bool{
   self.parked()&&self.program.as_deref().is_some_and(|old|old==next.program.as_ref())
  }
- pub(crate) fn parked(&self)->bool{!self.finished&&self.native_fiber.is_none()&&self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some()||w.inline_unit)&&self.request.is_none()}
+ pub(crate) fn parked(&self)->bool{!self.finished&&self.native_fiber.is_none()&&(self.fast_stackless_wait.is_some()||self.waiting.as_ref().is_some_and(|w|self.machine.is_none()||w.inline_dest.is_some()||w.inline_unit))&&self.request.is_none()}
  pub(crate) fn rebind(&mut self,next:Arc<Executable>,image:Arc<CodeImage>){
   debug_assert!(self.can_rebind(&next));
   self.plan=Arc::clone(&next.program.functions()[self.plan.name()]);
@@ -1279,7 +1306,11 @@ impl Executable{
    machines.insert(name.clone(),Arc::<[crate::call_stack::Prepared]>::from(segments));
    if let Some(hj)=helper_jit{helper_jits.insert(name.clone(),hj);}
   }
-  let mut e=Arc::new(Self{program,machines,helper_jits,local_loop:None});
+  let entry_name=program.entry().name();
+  let entry_plan=program.functions().get(entry_name).cloned();
+  let entry_machines=machines.get(entry_name).cloned();
+  let entry_helper_jit=helper_jits.get(entry_name).cloned();
+  let mut e=Arc::new(Self{program,machines,helper_jits,local_loop:None,entry_plan,entry_machines,entry_helper_jit});
   let fused=local_send::Plan::prepare(&e);
   Arc::get_mut(&mut e).expect("unpublished executable").local_loop=fused;
   Ok(e)
@@ -1373,7 +1404,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,keep_machine_across_await:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,fast_proc_wait:None,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,keep_machine_across_await:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,fast_proc_wait:None,fast_stackless_wait:None,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -1381,11 +1412,11 @@ impl Frame{
   Self::with_executable(code,Executable::prepare(program)?,parameters,options)
  }
  pub fn with_executable(code:Arc<CodeImage>,executable:Arc<Executable>,parameters:&[Value],options:Options)->Result<Self,Error>{
-  let entry=Arc::clone(executable.program.functions().get(executable.program.entry().name()).ok_or_else(||Error::Plan("missing async entry".into()))?);
+  let entry=Arc::clone(executable.entry_plan.as_ref().ok_or_else(||Error::Plan("missing async entry".into()))?);
   Self::create(code,entry,FrameParams::Borrowed(parameters),options,Some(executable),false,crate::RegisterBuffers::default()).map_err(|(e,_)|e)
  }
  pub(crate) fn with_executable_owned_reusing(code:Arc<CodeImage>,executable:Arc<Executable>,parameters:Vec<Value>,options:Options,buffers:crate::RegisterBuffers)->Result<Self,(Error,Vec<Value>)>{
-  let Some(entry)=executable.program.functions().get(executable.program.entry().name()).cloned() else{
+  let Some(entry)=executable.entry_plan.clone() else{
    return Err((Error::Plan("missing async entry".into()),parameters));
   };
   Self::create(code,entry,FrameParams::Owned(parameters),options,Some(executable),true,buffers)
@@ -1402,15 +1433,16 @@ impl Frame{
   options:Options,
   live_hint:usize,
  )->Result<Self,(Error,Vec<Value>)>{
-  let Some(plan)=executable.program.functions().get(executable.program.entry().name()).cloned() else{
+  let Some(plan)=executable.entry_plan.clone() else{
    return Err((Error::Plan("missing async entry".into()),parameters));
   };
-  let prepared_segments=executable.machines.get(plan.name()).cloned();
-  if plan.segments().len()==1
+  let prepared_segments=executable.entry_machines.clone();
+  if crate::cranelift_jit::fiber::can_acquire_proc_fiber(live_hint)
+   && plan.segments().len()==1
    && matches!(plan.segments()[0].exit,SegmentExit::Complete)
    && !options.shared.as_ref().is_some_and(|b|b.is_control())
   {
-   if let Some((meta,compiled_arc))=executable.helper_jits.get(plan.name()).and_then(|hj|hj.compiled_segment_arc(0)){
+   if let Some((meta,compiled_arc))=executable.entry_helper_jit.as_ref().and_then(|hj|hj.compiled_segment_arc(0)){
     let send_ok=!meta.has_direct_send||(meta.touches_heap&&options.shared.is_none()&&options.shared_output.is_none());
     if send_ok && meta.kind==HelperKind::DirectProcIo {
      if let Ok(inv)=fresh_invocation(){
@@ -1438,6 +1470,7 @@ impl Frame{
          program,executable:Some(executable),prepared_segments,parents:Vec::new(),parent_bytes:0,
          output:Vec::new(),output_used:0,spare_buffers:None,reusable:true,keep_machine_across_await:true,
          local_loop:None,pending_partial_write:None,deadline_check_countdown:63,fast_proc_wait:None,
+         fast_stackless_wait:None,
          native_fiber:Some(Box::new(ActiveNativeFiber{
           session,kind:HelperKind::DirectProcIo,base_depth:0,base_mem:0,helper_dest:None,
           pending_io_reply:crate::cranelift_jit::fiber::FiberIoReply::None,
@@ -1459,6 +1492,7 @@ impl Frame{
   self.native_fiber=None;
   self.local_loop=None;
   self.fast_proc_wait=None;
+  self.fast_stackless_wait=None;
   self.waiting=None;
   self.request=None;
   self.pending_partial_write=None;
@@ -1485,7 +1519,8 @@ impl Frame{
   live_hint:usize,
  )->Result<(),(Error,Vec<Value>)>{
   self.recycle_all_buffers();
-  if Arc::ptr_eq(&self.code,&code)
+  if crate::cranelift_jit::fiber::can_acquire_proc_fiber(live_hint)
+   && Arc::ptr_eq(&self.code,&code)
    && self.executable.as_ref().is_some_and(|e|Arc::ptr_eq(e,&executable))
   {
    if let Some(Some((HelperKind::DirectProcIo,compiled_arc)))=self.direct_jit.as_ref().cloned(){
@@ -1513,6 +1548,7 @@ impl Frame{
        self.terminal_error=None;
        self.deadline_check_countdown=63;
        self.fast_proc_wait=None;
+       self.fast_stackless_wait=None;
        self.stats=crate::eval::Stats{fuel_used:1,max_depth:1,peak_memory_bytes:64,..Default::default()};
        self.native_fiber=Some(Box::new(ActiveNativeFiber{
         session,kind:HelperKind::DirectProcIo,base_depth:0,base_mem:0,helper_dest:None,
@@ -1534,6 +1570,187 @@ impl Frame{
   self.native_fiber.is_some()
  }
 
+ pub(crate) fn scrub_mounted_proc(&mut self, clean_leaf: &mut bool) {
+  self.native_fiber=None;
+  self.local_loop=None;
+  self.fast_proc_wait=None;
+  self.fast_stackless_wait=None;
+  self.waiting=None;
+  self.request=None;
+  self.pending_partial_write=None;
+  self.parents.clear();
+  self.parent_bytes=0;
+  self.output.clear();
+  self.output_used=0;
+  self.finished=false;
+  self.terminal_error=None;
+  if let Some(fm)=&mut self.machine{
+   fm.for_jit().scrub_mounted_for_pool(clean_leaf);
+  }
+ }
+
+ pub(crate) fn reset_mounted_proc_spawn(
+  &mut self,
+  code:&Arc<CodeImage>,
+  executable:&Arc<Executable>,
+  arg0:Value,
+  options:&Options,
+  clean_leaf:&mut bool,
+ )->Result<(),Error>{
+  self.scrub_mounted_proc(clean_leaf);
+  if !Arc::ptr_eq(&self.code,code){self.code=Arc::clone(code);}
+  if !self.executable.as_ref().is_some_and(|e|Arc::ptr_eq(e,executable)){
+   let plan=executable.entry_plan.clone().ok_or_else(||Error::Plan("missing async entry".into()))?;
+   let prepared_segments=executable.entry_machines.clone().ok_or_else(||Error::Plan("missing prepared segments".into()))?;
+   self.plan=plan;
+   self.program=Some(Arc::clone(&executable.program));
+   self.executable=Some(Arc::clone(executable));
+   self.prepared_segments=Some(prepared_segments);
+  }
+  let prepared=self.prepared_segments.as_ref().and_then(|s|s.first()).ok_or_else(||Error::Plan("missing entry segment 0".into()))?;
+  if let Some(fm)=&mut self.machine{
+   fm.for_jit().reset_single_arg_prepared_in_place(code,prepared,arg0,clean_leaf).map_err(Error::from)?;
+  }else{
+   let m=Machine::with_prepared_functions_reusing(
+    Arc::clone(code),prepared,vec![arg0],true,crate::RegisterBuffers::default(),
+   ).map_err(Error::from)?;
+   self.machine=Some(m.into());
+   *clean_leaf=false;
+  }
+  self.segment=0;
+  self.invocation=1;
+  self.ordinal=0;
+  self.options=options.clone();
+  self.deadline_check_countdown=63;
+  self.stats=crate::eval::Stats{fuel_used:1,max_depth:1,peak_memory_bytes:64,..Default::default()};
+  self.reusable=true;
+  self.keep_machine_across_await=true;
+  Ok(())
+ }
+
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn mount_parked_proc_in_place<F>(
+  &mut self,
+  code:&Arc<CodeImage>,
+  executable:&Arc<Executable>,
+  options:&Options,
+  segment:u16,
+  frames_inline:&[crate::call_stack::CompactFrameMeta;2],
+  frame_count:u8,
+  frames_overflow:&[crate::call_stack::CompactFrameMeta],
+  clean_leaf:&mut bool,
+  load_regs:F,
+ )->Result<AwaitTicket,Error>
+ where
+  F:FnOnce(&mut dyn FnMut(u8,u16,Value)->Result<(),Fault>)->Result<(),Fault>,
+ {
+  self.scrub_mounted_proc(clean_leaf);
+  if !Arc::ptr_eq(&self.code,code){self.code=Arc::clone(code);}
+  if !self.executable.as_ref().is_some_and(|e|Arc::ptr_eq(e,executable)){
+   let plan=executable.entry_plan.clone().ok_or_else(||Error::Plan("missing async entry".into()))?;
+   let prepared_segments=executable.entry_machines.clone().ok_or_else(||Error::Plan("missing prepared segments".into()))?;
+   self.plan=plan;
+   self.program=Some(Arc::clone(&executable.program));
+   self.executable=Some(Arc::clone(executable));
+   self.prepared_segments=Some(prepared_segments);
+  }
+  let seg_idx=segment as usize;
+  if self.machine.is_none(){
+   let prepared=self.prepared_segments.as_ref().and_then(|s|s.get(seg_idx)).ok_or_else(||Error::Plan("dehydrated segment out of range".into()))?;
+   let mut live_regs=Vec::new();
+   load_regs(&mut |fi,ri,val|{live_regs.push((fi,ri,val));Ok(())}).map_err(Error::from)?;
+   let dm=crate::call_stack::DehydratedMachine{
+    frames_inline:*frames_inline,
+    frame_count,
+    frames_overflow:frames_overflow.to_vec(),
+    live_regs,
+   };
+   let (m,inline_dest,_)=Machine::rehydrate_sparse(
+    Arc::clone(code),prepared,dm,crate::RegisterBuffers::default(),
+   ).map_err(Error::from)?;
+   self.machine=Some(m.into());
+   *clean_leaf=false;
+   let ticket=AwaitTicket{invocation:1,ordinal:1,version:code.version,release:code.release_id};
+   self.segment=seg_idx;
+   self.invocation=1;
+   self.ordinal=1;
+   self.options=options.clone();
+   self.fast_stackless_wait=Some((ticket,inline_dest));
+   self.stats=crate::eval::Stats{fuel_used:0,max_depth:1,peak_memory_bytes:64,..Default::default()};
+   self.reusable=true;
+   self.keep_machine_across_await=true;
+   return Ok(ticket);
+  }
+  let prepared=self.prepared_segments.as_ref().and_then(|s|s.get(seg_idx)).ok_or_else(||Error::Plan("dehydrated segment out of range".into()))?;
+  let fm=self.machine.as_mut().unwrap();
+  let inline_dest=fm.for_jit().mount_sparse_in_place(
+   code,prepared,frames_inline,frame_count,frames_overflow,clean_leaf,load_regs,
+  ).map_err(Error::from)?;
+  let ticket=AwaitTicket{invocation:1,ordinal:1,version:code.version,release:code.release_id};
+  self.segment=seg_idx;
+  self.invocation=1;
+  self.ordinal=1;
+  if self.options.max_depth != options.max_depth
+   || self.options.max_memory_bytes != options.max_memory_bytes
+   || self.options.max_output_bytes != options.max_output_bytes
+   || self.options.deadline != options.deadline
+   || self.options.cancel.is_some() != options.cancel.is_some()
+   || self.options.shared.is_some() != options.shared.is_some()
+  {
+   self.options=options.clone();
+  }
+  self.fast_stackless_wait=Some((ticket,inline_dest));
+  self.stats=crate::eval::Stats{fuel_used:0,max_depth:1,peak_memory_bytes:64,..Default::default()};
+  self.reusable=true;
+  self.keep_machine_across_await=true;
+  Ok(ticket)
+ }
+
+ pub(crate) fn extract_parked_proc_in_place<F>(
+  &mut self,
+  frames_inline:&mut [crate::call_stack::CompactFrameMeta;2],
+  frames_overflow:&mut Vec<crate::call_stack::CompactFrameMeta>,
+  clean_leaf:&mut bool,
+  emit_reg:F,
+ )->Option<(u16,u8)>
+ where
+  F:FnMut(u8,u16,Value),
+ {
+  if self.finished
+   || self.native_fiber.is_some()
+   || !self.parents.is_empty()
+   || self.local_loop.is_some()
+   || self.pending_partial_write.is_some()
+   || !self.output.is_empty()
+   || self.request.is_some()
+  {
+   return None;
+  }
+  let inline_dest=if let Some((_,dest))=self.fast_stackless_wait{
+   dest
+  }else{
+   let waiting=self.waiting.as_ref()?;
+   if (!waiting.inline_unit && waiting.inline_dest.is_none())
+    || waiting.table_point
+    || waiting.fast_tcp_read
+    || waiting.fast_tcp_write
+    || waiting.retry_after_load
+   {
+    return None;
+   }
+   waiting.inline_dest
+  };
+  let seg_u16=u16::try_from(self.segment).ok()?;
+  let prepared=self.prepared_segments.as_ref()?.get(self.segment)?;
+  let fm=self.machine.as_mut()?;
+  let total_frames=fm.for_jit().extract_sparse_in_place(
+   prepared,inline_dest,frames_inline,frames_overflow,clean_leaf,emit_reg,
+  )?;
+  self.fast_stackless_wait=None;
+  self.waiting=None;
+  Some((seg_u16,total_frames))
+ }
+
  pub(crate) fn try_dehydrate_parked_proc(
   &mut self,
  )->Option<(u16,crate::call_stack::DehydratedMachine)>{
@@ -1547,23 +1764,28 @@ impl Frame{
   {
    return None;
   }
-  let waiting=self.waiting.as_ref()?;
-  if (!waiting.inline_unit && waiting.inline_dest.is_none())
-   || waiting.table_point
-   || waiting.fast_tcp_read
-   || waiting.fast_tcp_write
-   || waiting.retry_after_load
-  {
-   return None;
-  }
+  let inline_dest=if let Some((_,dest))=self.fast_stackless_wait{
+   dest
+  }else{
+   let waiting=self.waiting.as_ref()?;
+   if (!waiting.inline_unit && waiting.inline_dest.is_none())
+    || waiting.table_point
+    || waiting.fast_tcp_read
+    || waiting.fast_tcp_write
+    || waiting.retry_after_load
+   {
+    return None;
+   }
+   waiting.inline_dest
+  };
   let seg_u16=u16::try_from(self.segment).ok()?;
   let prepared=self.prepared_segments.as_ref()?.get(self.segment)?;
-  let inline_dest=waiting.inline_dest;
   let mut fm=self.machine.take()?;
   match fm.for_jit().try_dehydrate_sparse(prepared,inline_dest){
    Some((dehydrated,leaf_bufs))=>{
     leaf_bufs.recycle();
     if let Some(sp)=self.spare_buffers.take(){sp.recycle();}
+    self.fast_stackless_wait=None;
     self.waiting=None;
     Some((seg_u16,dehydrated))
    }
@@ -1574,6 +1796,7 @@ impl Frame{
   }
  }
 
+ #[allow(dead_code)]
  pub(crate) fn rehydrate_parked_proc(
   &mut self,
   code:Arc<CodeImage>,
@@ -1584,16 +1807,15 @@ impl Frame{
   fuel_accounted:u64,
  )->Result<AwaitTicket,Error>{
   self.recycle_all_buffers();
-  let plan=executable.program.functions().get(executable.program.entry().name()).cloned()
+  let plan=executable.entry_plan.clone()
    .ok_or_else(||Error::Plan("missing async entry".into()))?;
-  let prepared_segments=executable.machines.get(plan.name()).cloned()
+  let prepared_segments=executable.entry_machines.clone()
    .ok_or_else(||Error::Plan("missing prepared segments".into()))?;
   let seg_idx=segment as usize;
   let prepared=prepared_segments.get(seg_idx).ok_or_else(||Error::Plan("dehydrated segment out of range".into()))?;
-  let (machine,inline_dest,leaf_tid)=Machine::rehydrate_sparse(
+  let (machine,inline_dest,_leaf_tid)=Machine::rehydrate_sparse(
    Arc::clone(&code),prepared,dehydrated,crate::RegisterBuffers::default(),
   ).map_err(Error::from)?;
-  let result_shape=inline_dest.and_then(|d|prepared.target_result_shape(leaf_tid,d));
   let inv=fresh_invocation()?;
   let ticket=AwaitTicket{invocation:inv,ordinal:1,version:code.version,release:code.release_id};
   self.plan=plan;
@@ -1603,11 +1825,8 @@ impl Frame{
   self.invocation=inv;
   self.ordinal=1;
   self.options=options;
-  self.waiting=Some(Waiting{
-   ticket,carry:Vec::new(),result:result_shape,bind_result:inline_dest.is_some(),next:seg_idx,
-   inline_dest,inline_unit:inline_dest.is_none(),table_point:false,retry_after_load:false,
-   fast_tcp_read:false,fast_tcp_write:false,inline_callee:None,
-  });
+  self.fast_stackless_wait=Some((ticket,inline_dest));
+  self.waiting=None;
   self.request=None;
   self.finished=false;
   self.terminal_error=None;
@@ -1784,7 +2003,7 @@ impl Frame{
   let initial=live.saturating_mul(2).saturating_add(storage);
   if initial>options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   self.segment=0;self.finished=false;self.terminal_error=None;
-  self.fast_proc_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
+  self.fast_proc_wait=None;self.fast_stackless_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
   Ok(())
  }
@@ -1804,7 +2023,7 @@ impl Frame{
   let (live,initial)=machine.for_jit().reset_single_segment_owned(state,args,options.max_memory_bytes,storage)?;
   let loading=1+(live as u64)/64;
   self.segment=0;self.finished=false;self.terminal_error=None;
-  self.fast_proc_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
+  self.fast_proc_wait=None;self.fast_stackless_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
   Ok(())
  }
@@ -1834,7 +2053,7 @@ impl Frame{
  pub(crate) fn set_cancel(&mut self,flag:Arc<AtomicBool>){
   self.options.cancel=Some(flag);
  }
- pub fn waiting_ticket(&self)->Option<AwaitTicket>{self.fast_proc_wait.or_else(||self.waiting.as_ref().map(|waiting|waiting.ticket))}
+ pub fn waiting_ticket(&self)->Option<AwaitTicket>{self.fast_proc_wait.or_else(||self.fast_stackless_wait.map(|(t,_)|t)).or_else(||self.waiting.as_ref().map(|waiting|waiting.ticket))}
  /// The host owns submission once this succeeds. There is no automatic
  /// resubmission, retry, remote delivery guarantee or hidden blocking I/O.
  pub fn take_request(&mut self)->Option<AwaitRequest>{
@@ -1854,7 +2073,7 @@ impl Frame{
   if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
   
   self.recycle_machine();
-  self.fast_proc_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.parents.clear();self.parent_bytes=0;
+  self.fast_proc_wait=None;self.fast_stackless_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.parents.clear();self.parent_bytes=0;
  }
  pub fn cancel(&mut self){
   if !self.finished{self.finished=true;self.clear();self.terminal_error=Some(Error::Cancelled);}
@@ -1967,6 +2186,7 @@ impl Frame{
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
   if let Err(error)=self.check_control_throttled(){return self.fail(error);}
   if let Some(ticket)=self.fast_proc_wait{return Poll::Awaiting(ticket);}
+  if let Some((ticket,_))=self.fast_stackless_wait{return Poll::Awaiting(ticket);}
   if let Some(waiting)=&self.waiting{return Poll::Awaiting(waiting.ticket);}
   if budget==0{return Poll::Yielded;}
   #[cfg(test)] let fused_allowed=!self.generic_jit_only;
@@ -2312,13 +2532,16 @@ impl Frame{
    self.stats.jit_frames="resumable";
    let kernel=body.scalar.as_ref();
    #[cfg(test)] let kernel=kernel.filter(|_|!self.generic_jit_only);
+   let mut scalar_progressed=false;
    if let Some(kernel)=kernel{
+    let q_before=quantum;
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
     if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.stats){
      if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>return self.fail(e),}}
      return self.fail(error);
     }
+    scalar_progressed=quantum<q_before;
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
     if quantum != 0 && kernel.needs_checkpoint(machine.cursor) {
      let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
@@ -2336,14 +2559,16 @@ impl Frame{
    let mut host=FrameHost{frame:self,error:None,send_host,poll_budget};
    // Backend dispatch is not guest work. Pass the actual remaining slice
    // through both engines; a native handoff may return with credit left.
-   let result=if kernel.is_some(){
+   // For C1M process loops (`has_proc_points`), do not arm per-instruction
+   // `scalar_handoff` single-stepping when `kernel.run` made no progress.
+   let result=if kernel.is_some() && (!body.has_proc_points || scalar_progressed){
     body.run_scalar_fallback(&mut host,&mut quantum)
    }else{body.run(&mut host,&mut quantum)};
    if let Some(machine)=&mut host.frame.machine{machine.keep_jit_body(pin);}
    match result{
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded) if quantum!=0=>continue,
     Ok(crate::resumable_jit::Stop::Switched|crate::resumable_jit::Stop::Yielded)=>return Poll::Yielded,
-    Ok(crate::resumable_jit::Stop::Await)=>return Poll::Awaiting(self.waiting.as_ref().expect("inline await ticket").ticket),
+    Ok(crate::resumable_jit::Stop::Await)=>return Poll::Awaiting(self.fast_stackless_wait.map(|(t,_)|t).or_else(||self.waiting.as_ref().map(|w|w.ticket)).expect("inline await ticket")),
     Ok(crate::resumable_jit::Stop::Complete(completed))=>{
      if !completed.state.is_empty(){return self.fail(Error::Plan("Actor capture in ordinary async segment".into()));}
      let before=self.stats.fuel_used;
@@ -2534,6 +2759,30 @@ impl Frame{
  }
  pub(crate) fn resume_trusted(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),Error>{
   if self.finished{return Err(Error::AlreadyFinished);}
+  if let Some((wait_ticket,dest))=self.fast_stackless_wait{
+   if wait_ticket!=ticket{return Err(Error::StaleTicket);}
+   if self.request.is_some(){return Err(Error::RequestNotTaken);}
+   if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
+   if self.options.max_memory_bytes==usize::MAX{
+    if let Err(error)=self.charge(1){self.finished=true;self.clear();return Err(error);}
+   }else{
+    let bytes=boundary_bytes(reply.iter())?;
+    let loading=1+(bytes as u64)/64;
+    let machine_bytes=match self.machine.as_ref(){Some(m)=>m.managed_memory_bytes()?,None=>0};
+    let ancestor=self.ancestor_bytes()?;
+    let memory=bytes.checked_add(machine_bytes).and_then(|m|m.checked_add(ancestor)).ok_or(Error::MemoryExceeded)?;
+    if memory>self.options.max_memory_bytes{self.finished=true;self.clear();return Err(Error::MemoryExceeded);}
+    self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+    if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+   }
+   self.fast_stackless_wait=None;
+   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
+   if let (Some(dest),Some(val))=(dest,reply){
+    machine.store(dest,val).map_err(Error::from)?;
+   }
+   machine.cursor.next_op+=1;
+   return Ok(());
+  }
   if self.fast_proc_wait.is_some(){
    return self.resume_inner(ticket,reply,false);
   }
@@ -2667,6 +2916,35 @@ impl Frame{
     Some(v)=>crate::cranelift_jit::fiber::FiberIoReply::Value(v),
     None=>crate::cranelift_jit::fiber::FiberIoReply::None,
    };
+   return Ok(());
+  }
+  if let Some((wait_ticket,dest))=self.fast_stackless_wait{
+   if wait_ticket!=ticket{return Err(Error::StaleTicket);}
+   if self.request.is_some(){return Err(Error::RequestNotTaken);}
+   match (dest,reply.as_ref()){
+    (None,None)=>{},
+    (Some(d),Some(val))=>{
+     if external{
+      let shape=self.machine.as_ref().and_then(|m|m.function.kinds.get(d.0)).ok_or_else(||Error::Plan("inline await reg out of range".into()))?;
+      shape.validate_value(val).map_err(|e|Error::ReplyType(e.0))?;
+     }
+    }
+    _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
+   }
+   let bytes=boundary_bytes(reply.iter())?;
+   let loading=1+(bytes as u64)/64;
+   let machine_bytes=match self.machine.as_ref(){Some(m)=>m.managed_memory_bytes()?,None=>0};
+   let ancestor=self.ancestor_bytes()?;
+   let memory=bytes.checked_add(machine_bytes).and_then(|m|m.checked_add(ancestor)).ok_or(Error::MemoryExceeded)?;
+   if memory>self.options.max_memory_bytes{self.finished=true;self.clear();return Err(Error::MemoryExceeded);}
+   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
+   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+   self.fast_stackless_wait=None;
+   let machine=self.machine.as_mut().ok_or_else(||Error::Plan("inline await machine missing".into()))?.for_jit();
+   if let (Some(dest),Some(val))=(dest,reply){
+    machine.store(dest,val).map_err(Error::from)?;
+   }
+   machine.cursor.next_op+=1;
    return Ok(());
   }
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
@@ -3614,42 +3892,66 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
   Ok(false)
  }
  fn proc_point(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>)->Result<bool,Fault>{
+  self.proc_point_fast(name,ProcFastOp::classify(name),args,dest)
+ }
+ fn proc_point_fast(&mut self,name:&str,fast_op:ProcFastOp,args:&[nested::Reg],dest:Option<nested::Reg>)->Result<bool,Fault>{
   let result=self.frame.charge(1);
   self.budget(result)?;
   self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
-  let result_shape=dest.and_then(|d|self.frame.machine.as_ref()?.function.kinds.get(d.0).cloned());
-  let mut values={
+  let mut inline_buf:[Value;4]=[Value::None,Value::None,Value::None,Value::None];
+  let mut heap_buf:Vec<Value>=Vec::new();
+  {
    let machine=self.frame.machine.as_mut().expect("active async segment");
    let move_mask=machine.vectors.as_ref()
     .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
-   let mut out=Vec::with_capacity(args.len());
-   for (i,&reg) in args.iter().enumerate(){
-    let v=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
-    out.push(v);
+   if args.len()<=4{
+    for (i,&reg) in args.iter().enumerate(){
+     let v=if (move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
+     inline_buf[i]=v;
+    }
+   }else{
+    heap_buf.reserve_exact(args.len());
+    for (i,&reg) in args.iter().enumerate(){
+     let v=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
+     heap_buf.push(v);
+    }
    }
-   out
+  }
+  let values_slice:&mut [Value]=if args.len()<=4{
+   &mut inline_buf[..args.len()]
+  }else{
+   &mut heap_buf[..]
   };
   if let Some(host)=self.send_host{
-   let checked=self.frame.check_control();
+   let checked=self.frame.check_control_throttled();
    self.budget(checked)?;
    let mut ticket_err:Option<Error>=None;
    let outcome={
     let frame=&mut *self.frame;
+    let func_kinds=&frame.machine.as_ref().expect("active async segment").function.kinds;
+    let result_shape_ref=dest.and_then(|d|func_kinds.get(d.0));
+    let mut invocation=frame.invocation;
+    let mut ordinal=frame.ordinal;
+    let code_ver=frame.code.version;
+    let code_rel=frame.code.release_id;
     let mut alloc_ticket=||->Option<AwaitTicket>{
-     if frame.invocation==0{
+     if invocation==0{
       match fresh_invocation(){
-       Ok(inv)=>frame.invocation=inv,
+       Ok(inv)=>invocation=inv,
        Err(e)=>{ticket_err=Some(e);return None;}
       }
      }
-     let Some(next)=frame.ordinal.checked_add(1) else{
+     let Some(next)=ordinal.checked_add(1) else{
       ticket_err=Some(Error::TicketExhausted);
       return None;
      };
-     frame.ordinal=next;
-     Some(AwaitTicket{invocation:frame.invocation,ordinal:next,version:frame.code.version,release:frame.code.release_id})
+     ordinal=next;
+     Some(AwaitTicket{invocation,ordinal:next,version:code_ver,release:code_rel})
     };
-    host.proc_op_inline(name,&mut values,result_shape.as_ref(),&mut alloc_ticket)
+    let res=host.proc_op_inline_fast(fast_op,name,values_slice,result_shape_ref,&mut alloc_ticket);
+    frame.invocation=invocation;
+    frame.ordinal=ordinal;
+    res
    };
    if let Some(err)=ticket_err{
     return self.budget(Err(err));
@@ -3664,17 +3966,13 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
      return Ok(true);
     }
     ProcInlineOutcome::Parked{ticket}=>{
-     let shape_arc=result_shape.map(Arc::new);
-     self.frame.waiting=Some(Waiting{
-      ticket,carry:Vec::new(),result:shape_arc,bind_result:dest.is_some(),next:self.frame.segment,
-      inline_dest:dest,inline_unit:dest.is_none(),table_point:false,retry_after_load:false,
-      fast_tcp_read:false,fast_tcp_write:false,inline_callee:Some(name.to_owned()),
-     });
+     self.frame.fast_stackless_wait=Some((ticket,dest));
      return Ok(false);
     }
     ProcInlineOutcome::Fallback{ticket}=>{
-     let shape_arc=result_shape.map(Arc::new);
-     self.frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments:values,result_shape:shape_arc.clone()});
+     let shape_arc=dest.and_then(|d|self.frame.machine.as_ref()?.function.kinds.get(d.0).cloned()).map(Arc::new);
+     let arguments=values_slice.iter_mut().map(|v|std::mem::replace(v,Value::None)).collect();
+     self.frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments,result_shape:shape_arc.clone()});
      self.frame.waiting=Some(Waiting{
       ticket,carry:Vec::new(),result:shape_arc,bind_result:dest.is_some(),next:self.frame.segment,
       inline_dest:dest,inline_unit:dest.is_none(),table_point:false,retry_after_load:false,
@@ -3684,6 +3982,7 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
     }
    }
   }
+  let values=values_slice.iter_mut().map(|v|std::mem::replace(v,Value::None)).collect();
   if let Some(d)=dest{
    self.suspend_inline(name,values,d)?;
   }else{

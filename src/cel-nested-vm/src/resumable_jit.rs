@@ -53,6 +53,16 @@ pub(crate) trait Host {
     fn proc_point(&mut self, _name: &str, _args: &[Reg], _dest: Option<Reg>) -> Result<bool, Fault> {
         Err(Fault::InvalidValue("C1M process driver is not attached".into()))
     }
+    #[inline]
+    fn proc_point_fast(
+        &mut self,
+        name: &str,
+        _fast_op: crate::owned_async::ProcFastOp,
+        args: &[Reg],
+        dest: Option<Reg>,
+    ) -> Result<bool, Fault> {
+        self.proc_point(name, args, dest)
+    }
     /// Inline local `receive`: returns `Ok(true)` if reply already arrived
     /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
     /// `(block, next_op)` waiting on the reply / timer.
@@ -121,6 +131,7 @@ struct DirectCall {
     name: Box<str>,
     args: Box<[Reg]>,
     dest: Reg,
+    proc_fast_op: crate::owned_async::ProcFastOp,
 }
 enum SiteAction {
     General(Action),
@@ -191,13 +202,13 @@ extern "C" fn invoke_packet4_io(exec: &mut Execution<'_>, call: &DirectCall) -> 
 extern "C" fn invoke_proc_point(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
     boundary(exec, |exec| {
         exec.budget = exec.budget.saturating_sub(1);
-        Ok(if exec.host.proc_point(&call.name, &call.args, Some(call.dest))? { 0 } else { AWAIT })
+        Ok(if exec.host.proc_point_fast(&call.name, call.proc_fast_op, &call.args, Some(call.dest))? { 0 } else { AWAIT })
     })
 }
 extern "C" fn invoke_proc_point_unit(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
     boundary(exec, |exec| {
         exec.budget = exec.budget.saturating_sub(1);
-        Ok(if exec.host.proc_point(&call.name, &call.args, None)? { 0 } else { AWAIT })
+        Ok(if exec.host.proc_point_fast(&call.name, call.proc_fast_op, &call.args, None)? { 0 } else { AWAIT })
     })
 }
 extern "C" fn invoke_receive(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
@@ -766,12 +777,13 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
             .or_else(|| celc_async_mir::owned::inline_packet4_callee(name))
             .or_else(|| celc_async_mir::owned::inline_proc_callee(name))
             .unwrap_or(name);
+        let proc_fast_op = crate::owned_async::ProcFastOp::classify(name);
         return Site {
             budget: None,
             reduction: None,
             operation: None,
             action: SiteAction::Direct(Box::new(DirectCall {
-                entry, name: name.into(), args: args.into(), dest,
+                entry, name: name.into(), args: args.into(), dest, proc_fast_op,
             })),
         };
     }
@@ -1028,6 +1040,7 @@ fn run_interpreted(sites: &[Site], flows: &[Flow], exec: &mut Execution<'_>, mut
 
 pub(crate) struct Body {
     pub(crate) ordinary: bool,
+    pub(crate) has_proc_points: bool,
     pub(crate) scalar: Option<scalar::Kernel>,
     _code: CodeMemory,
     _sites: Box<[Site]>,
@@ -1198,9 +1211,18 @@ impl Body {
             }
         }
         let sites = sites.into_boxed_slice();
+        let has_proc_points = sites.iter().any(|site| {
+            matches!(
+                &site.action,
+                SiteAction::Direct(dc)
+                    if !matches!(dc.proc_fast_op, crate::owned_async::ProcFastOp::Other)
+                        || celc_async_mir::owned::inline_proc_callee(&dc.name).is_some()
+            )
+        });
         if !use_jit {
             return Ok(Self {
                 ordinary: reductions.is_some(),
+                has_proc_points,
                 scalar: None,
                 _code: CodeMemory(None),
                 _sites: sites,
@@ -1409,6 +1431,7 @@ impl Body {
         };
         Ok(Self {
             ordinary: reductions.is_some(),
+            has_proc_points,
             scalar,
             _code: code,
             _sites: sites,

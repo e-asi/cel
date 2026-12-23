@@ -2098,6 +2098,7 @@ fn extract_sent_lead_atom(expr: &Expr) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_receive_arm_type(
     cand_var: &str,
     test_expr: &Expr,
@@ -3292,7 +3293,7 @@ fn try_pre_resolve_receive_stmts(
                                     if matches!(bare(callee), Expr::Variable(n) if n == ps::PROC_RECV_TAKE)
                                         && arguments.len() == 1
                                     {
-                                        *callee = Box::new(Expr::Variable(ps::PROC_RECV_WAIT_TAKE.into()));
+                                        **callee = Expr::Variable(ps::PROC_RECV_WAIT_TAKE.into());
                                         *scrutinee = Expr::Boolean(true);
                                         post_arms[0].pattern = Pattern::Wildcard;
                                         fused = true;
@@ -3311,6 +3312,16 @@ fn try_pre_resolve_receive_stmts(
                                 );
                                 if first_is_arm1 && second_is_wild && has_take {
                                     let _ = resolved_ty;
+                                    let opt_bind = "__cel_recv_opt_val".to_owned();
+                                    post_arms[0].pattern = Pattern::Variant {
+                                        name: "Some".into(),
+                                        binding: Some(opt_bind.clone()),
+                                    };
+                                    if let Some(Statement::Let { value, .. }) =
+                                        post_arms[0].body.first_mut()
+                                    {
+                                        *value = Expr::Variable(opt_bind);
+                                    }
                                     *scrutinee = mk_call(
                                         ps::PROC_RECV_WAIT_TAKE_OPT,
                                         vec![timeout_init, Expr::String(uid)],
@@ -3763,7 +3774,7 @@ fn specialize_expr(
                         ],
                         None,
                     );
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_SEND_AFTER => {
                     // Coerce positive integer literal `ms` to `u64` if needed
@@ -3790,7 +3801,7 @@ fn specialize_expr(
                         ],
                         Some(plain(ps::PROC_TIMER_REF_TYPE)),
                     );
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_RECV_TRY_PEEK => {
                     let Expr::String(uid) = &arguments[1] else {
@@ -3813,7 +3824,7 @@ fn specialize_expr(
                         }),
                     );
                     arguments.truncate(1);
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_RECV_TAKE => {
                     let Expr::String(uid) = &arguments[0] else {
@@ -3826,7 +3837,7 @@ fn specialize_expr(
                     let spec = format!("{RECV_TAKE_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(&spec, Vec::new(), Some(msg_ty));
                     arguments.clear();
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_RECV_WAIT_TAKE => {
                     let Expr::String(uid) = &arguments[0] else {
@@ -3839,7 +3850,7 @@ fn specialize_expr(
                     let spec = format!("{RECV_WAIT_TAKE_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(&spec, Vec::new(), Some(msg_ty));
                     arguments.clear();
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_RECV_WAIT_TAKE_OPT => {
                     let Expr::String(uid) = &arguments[1] else {
@@ -3856,10 +3867,13 @@ fn specialize_expr(
                             name: "timeout_ms".into(),
                             ty: plain("u64"),
                         }],
-                        Some(plain("u64")),
+                        Some(Type {
+                            name: "Option".into(),
+                            arguments: vec![msg_ty],
+                        }),
                     );
                     arguments.truncate(1);
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_CALL => {
                     let req_ty = tables
@@ -3891,7 +3905,7 @@ fn specialize_expr(
                         ],
                         Some(out_ty),
                     );
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_CAST => {
                     let msg_ty = tables
@@ -3914,7 +3928,7 @@ fn specialize_expr(
                         ],
                         None,
                     );
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_STAGE_REPLY => {
                     let resp_ty = tables
@@ -3938,7 +3952,7 @@ fn specialize_expr(
                         }],
                         None,
                     );
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_REPLY_TO => {
                     let resp_ty = tables
@@ -3963,7 +3977,7 @@ fn specialize_expr(
                         ],
                         Some(plain("bool")),
                     );
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_TAKE_CALL => {
                     let out_ty = expected.cloned().ok_or_else(|| {
@@ -3971,7 +3985,7 @@ fn specialize_expr(
                     })?;
                     let spec = format!("{GS_TAKE_CALL_SPEC_PREFIX}{}", type_hash(&out_ty));
                     register_sig(&spec, Vec::new(), Some(out_ty));
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_TAKE_CAST => {
                     let out_ty = expected.cloned().ok_or_else(|| {
@@ -3979,7 +3993,7 @@ fn specialize_expr(
                     })?;
                     let spec = format!("{GS_TAKE_CAST_SPEC_PREFIX}{}", type_hash(&out_ty));
                     register_sig(&spec, Vec::new(), Some(out_ty));
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_TAKE_INFO_TERM => {
                     let out_ty = expected.cloned().ok_or_else(|| {
@@ -3989,7 +4003,7 @@ fn specialize_expr(
                     })?;
                     let spec = format!("{GS_TAKE_INFO_TERM_SPEC_PREFIX}{}", type_hash(&out_ty));
                     register_sig(&spec, Vec::new(), Some(out_ty));
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
                 ps::PROC_GS_TAKE_INFO_TYPED => {
                     let out_ty = expected.cloned().ok_or_else(|| {
@@ -3997,7 +4011,7 @@ fn specialize_expr(
                     })?;
                     let spec = format!("{GS_TAKE_INFO_TYPED_SPEC_PREFIX}{}", type_hash(&out_ty));
                     register_sig(&spec, Vec::new(), Some(out_ty));
-                    *callee = Box::new(Expr::Variable(spec));
+                    **callee = Expr::Variable(spec);
                 }
 
                 // ---- Fixed-signature runtime intrinsics ----
@@ -4764,13 +4778,12 @@ fn expr_has_comprehension_or_fn_ref_to(expr: &Expr, param_names: &HashSet<String
         return true;
     }
     if let Expr::Call { callee, arguments } = expr {
-        if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref") {
-            if arguments
+        if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref")
+            && arguments
                 .first()
                 .is_some_and(|a| matches!(bare(a), Expr::Variable(v) if param_names.contains(v)))
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     let mut bad = false;

@@ -2261,7 +2261,7 @@ fn direct_arguments(func: &Function) -> Result<bool, String> {
 // A call tree made only of scalar operations and calls to itself cannot grow
 // the arena or reenter another guest tree. Previously visited depths therefore
 // have exactly the same footprint for the lifetime of this invocation.
-fn scalar_self_recursion(func: &Function) -> bool {
+pub(super) fn scalar_self_recursion(func: &Function) -> bool {
     if !func.kinds.iter().all(|s| matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool)) {
         return false;
     }
@@ -2276,7 +2276,7 @@ fn scalar_self_recursion(func: &Function) -> bool {
     recursive
 }
 
-fn call_function(builder: &mut FunctionBuilder, fuel: Counter, ctx: ClifVal, depth: ClifVal, callee: FuncRef,
+pub(super) fn call_function(builder: &mut FunctionBuilder, fuel: Counter, ctx: ClifVal, depth: ClifVal, callee: FuncRef,
     args: &[Reg], regs: &[Vec<ClifVal>]) -> cranelift_codegen::ir::Inst {
     let values = args.iter().flat_map(|arg| regs[arg.0].iter().copied());
     if args.iter().map(|arg| regs[arg.0].len()).sum::<usize>() <= DIRECT_ARGUMENT_SLOTS {
@@ -2317,7 +2317,7 @@ impl ReturnAbi {
 // The internal two-register ABI shares the first register between the guest's
 // byte (low bits) and the VM fault code (high bits). Host helpers retain their
 // ordinary i8 status. A guest Err/Some/enum tag is a successful VM return.
-fn call_fault(builder: &mut FunctionBuilder, control: ClifVal) -> ClifVal {
+pub(super) fn call_fault(builder: &mut FunctionBuilder, control: ClifVal) -> ClifVal {
     if builder.func.dfg.value_type(control) == types::I16 {
         let status = builder.ins().ushr_imm(control, 8);
         builder.ins().ireduce(types::I8, status)
@@ -2455,7 +2455,7 @@ fn guard_stack(builder: &mut FunctionBuilder, params: &[ClifVal], trampoline: Fu
     builder.switch_to_block(ready);
 }
 
-fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, block_cost: u64, safepoint: MeteredImport, fault_block: Block) {
+pub(super) fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, block_cost: u64, safepoint: MeteredImport, fault_block: Block) {
     if block_cost == 0 {
         return;
     }
@@ -2477,7 +2477,7 @@ fn charge_block(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, block_cost: u64
 
 // peak_depth stores the minimum remaining budget. Zero remaining must also
 // take the slow branch, so ordinary calls need only one depth comparison.
-fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifVal, fault: Block, guarded: bool) -> ClifVal {
+pub(super) fn enter_frame(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, remaining: ClifVal, fault: Block, guarded: bool) -> ClifVal {
     let minimum = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_PEAK_DEPTH);
     let at_peak = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, remaining, minimum);
     let update = builder.create_block();
@@ -2503,7 +2503,7 @@ fn record_memory_peak(builder: &mut FunctionBuilder, ctx: ClifVal, live: ClifVal
     builder.ins().store(MemFlags::trusted(), peak, ctx, super::OFF_MEMORY_PEAK);
 }
 
-fn start_scalar_tree(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: ClifVal) {
+pub(super) fn start_scalar_tree(builder: &mut FunctionBuilder, ctx: ClifVal, remaining: ClifVal) {
     let ty = builder.func.dfg.value_type(ctx);
     let live = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
     builder.ins().store(MemFlags::trusted(), remaining, ctx, super::OFF_SCALAR_NEXT_DEPTH);
@@ -2544,7 +2544,7 @@ fn enter_scalar_recursion(builder: &mut FunctionBuilder, ctx: ClifVal, remaining
 
 // The callee must fit beside every still-active parent and all arena storage.
 // A statically allocation-free leaf only needs a peak sample.
-fn reserve_frame(builder: &mut FunctionBuilder, ctx: ClifVal, fault: Block, function: &Function, keep_live: bool) {
+pub(super) fn reserve_frame(builder: &mut FunctionBuilder, ctx: ClifVal, fault: Block, function: &Function, keep_live: bool) {
     let bytes = super::logical_frame_bytes(function) as i64;
     if bytes == 0 { return; }
     let ty = builder.func.dfg.value_type(ctx);

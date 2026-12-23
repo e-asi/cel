@@ -191,6 +191,7 @@ pub struct PreparedProcProgram {
     main_exec: Arc<Executable>,
     spawn_exec: Option<Arc<Executable>>,
     spawn_oneshot_jit: Option<(Arc<crate::cranelift_jit::CompiledProgram>, Arc<str>)>,
+    spawn_stackless_jit: Option<Arc<crate::cranelift_jit::proc_stackless::StacklessProcTable>>,
     result_shape: Option<ValueShape>,
     op_meta: Arc<HashMap<String, ProcOpMeta>>,
     fast_ops: Arc<FastOpTable>,
@@ -248,6 +249,12 @@ impl PreparedProcProgram {
         let spawn_oneshot_jit = spawn_exec
             .as_ref()
             .and_then(|exe| exe.direct_inline_host_acyclic_jit());
+        let spawn_stackless_jit = spawn_exec
+            .as_ref()
+            .and_then(|exe| exe.entry_owned_plan())
+            .and_then(|plan| {
+                crate::cranelift_jit::proc_stackless::StacklessProcTable::try_compile(plan)
+            });
 
         let mut recv_take_ty_by_hex: HashMap<&str, &celc_parser::Type> = HashMap::new();
         for item in &ast.items {
@@ -348,7 +355,12 @@ impl PreparedProcProgram {
                     );
                 }
             } else if let Some(hex) = f.name.strip_prefix(pl::RECV_WAIT_TAKE_OPT_SPEC_PREFIX) {
-                if let Some(inner_ty) = recv_take_ty_by_hex.get(hex).copied() {
+                let inner_opt = f
+                    .output
+                    .as_ref()
+                    .and_then(|o| o.arguments.first())
+                    .or_else(|| recv_take_ty_by_hex.get(hex).copied());
+                if let Some(inner_ty) = inner_opt {
                     let shape = Arc::new(
                         ValueShape::parse_with_defs(inner_ty, &ast.types).map_err(|e| e.0)?,
                     );
@@ -492,6 +504,7 @@ impl PreparedProcProgram {
             main_exec,
             spawn_exec,
             spawn_oneshot_jit,
+            spawn_stackless_jit,
             result_shape,
             op_meta: Arc::new(op_meta),
             fast_ops,
@@ -748,14 +761,42 @@ fn read_words(words: &[u64], shape: &ValueShape) -> Option<(Value, usize)> {
     }
 }
 
-fn try_pack_40(val: &Value, shape: &ValueShape) -> Option<InlineWords40> {
-    let n = fixed_word_len(shape)?;
+#[inline]
+fn try_pack_40_known(
+    val: &Value,
+    fixed_words: Option<usize>,
+    shape: &ValueShape,
+) -> Option<InlineWords40> {
+    let n = fixed_words?;
     if n > 5 {
         return None;
     }
     let mut buf = [0u64; 5];
     write_words(val, shape, &mut buf[..n])?;
     Some(InlineWords40(buf))
+}
+
+fn try_pack_40(val: &Value, shape: &ValueShape) -> Option<InlineWords40> {
+    try_pack_40_known(val, fixed_word_len(shape), shape)
+}
+
+#[inline]
+fn make_typed_envelope_known(
+    kind: EnvelopeKind,
+    sender: u64,
+    reply_token: u64,
+    base_tag32: u32,
+    fixed_words: Option<usize>,
+    shape: &ValueShape,
+    val: Value,
+) -> Envelope {
+    let fast_tag = (base_tag32 & 0x7FFF_FFFF).max(1);
+    if let Some(w40) = try_pack_40_known(&val, fixed_words, shape) {
+        Envelope::with_custom_tag(kind, 0, fast_tag, sender, reply_token, w40)
+    } else {
+        let managed_tag = fast_tag | 0x8000_0000;
+        Envelope::with_custom_tag(kind, 0, managed_tag, sender, reply_token, val)
+    }
 }
 
 fn try_pack_24(val: &Value, shape: &ValueShape) -> Option<InlineReply24> {
@@ -1187,6 +1228,7 @@ struct EngineShared {
     code: Arc<CodeImage>,
     spawn_exec: Option<Arc<Executable>>,
     spawn_oneshot_jit: Option<(Arc<crate::cranelift_jit::CompiledProgram>, Arc<str>)>,
+    spawn_stackless_jit: Option<Arc<crate::cranelift_jit::proc_stackless::StacklessProcTable>>,
     op_meta: Arc<HashMap<String, ProcOpMeta>>,
     fast_ops: Arc<FastOpTable>,
     wait_take_ops: Arc<Vec<WaitTakeDesc>>,
@@ -1481,6 +1523,23 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
         Ok(Some(reply))
     }
 
+    fn proc_sleep_park_inline(
+        &self,
+        ms: u64,
+        ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
+    ) -> Result<(), Fault> {
+        let Some(ticket) = ticket_fn() else {
+            return Err(Fault::InvalidValue("await ticket exhausted".into()));
+        };
+        let mut turn = self.turn.borrow_mut();
+        let _ = turn.ctx.take_timeout_fired();
+        *turn.pending = PendingWait::Sleep {
+            ticket,
+            deadline: Instant::now() + Duration::from_millis(ms),
+        };
+        Ok(())
+    }
+
     fn proc_op_words_inline(
         &self,
         fast_op: ProcFastOp,
@@ -1582,14 +1641,15 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     ProcOpMeta::RecvWaitTake {
                         tag32,
-                        fixed_words,
+                        fixed_words: Some(nw),
                         is_opt,
                         wait_op_idx,
                         ..
-                    } if (*is_opt && ret_words.len() == 1)
-                        || (!*is_opt
-                            && fixed_words.is_some_and(|nw| nw <= 5 && ret_words.len() == nw)) =>
+                    } if *nw <= 5
+                        && ((*is_opt && ret_words.len() == 1 + *nw)
+                            || (!*is_opt && ret_words.len() == *nw)) =>
                     {
+                        let nw = *nw;
                         let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
                         let managed_tag = fast_tag | 0x8000_0000;
                         *turn.active_mark_ref = None;
@@ -1599,19 +1659,18 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 Some(env) if env.kind == (EnvelopeKind::UserInfo as u8) => {
                                     if env.type_tag_id == fast_tag {
                                         *turn.recv_deadline = None;
-                                        if *is_opt {
-                                            // Leave cursor at matched envelope for immediately following `RecvTake`!
-                                            ret_words[0] = 1;
-                                        } else {
-                                            let nw = fixed_words.unwrap_or(0);
-                                            let taken = turn.ctx.cursor_take(None).ok_or_else(|| {
-                                                Fault::InvalidValue("missing cursor envelope in recv_wait_take".into())
+                                        let taken = turn.ctx.cursor_take(None).ok_or_else(|| {
+                                            Fault::InvalidValue("missing cursor envelope in recv_wait_take".into())
+                                        })?;
+                                        let w = taken
+                                            .try_take_with_tag::<InlineWords40>(fast_tag)
+                                            .map_err(|_| {
+                                                Fault::InvalidValue("recv_wait_take payload tag mismatch".into())
                                             })?;
-                                            let w = taken
-                                                .try_take_with_tag::<InlineWords40>(fast_tag)
-                                                .map_err(|_| {
-                                                    Fault::InvalidValue("recv_wait_take payload tag mismatch".into())
-                                                })?;
+                                        if *is_opt {
+                                            ret_words[0] = 1;
+                                            ret_words[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                                        } else {
                                             ret_words[..nw].copy_from_slice(&w.0[..nw]);
                                         }
                                         return Ok(ProcWordsOutcome::Ready {
@@ -1939,6 +1998,67 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     force_safepoint: false,
                 })
             }
+            ProcFastOp::SpawnFn | ProcFastOp::SpawnLinkFn | ProcFastOp::SpawnMonitorFn => {
+                let is_link = matches!(fast_op, ProcFastOp::SpawnLinkFn);
+                let is_mon = matches!(fast_op, ProcFastOp::SpawnMonitorFn);
+                let expect_ret = if is_mon { 2 } else { 1 };
+                if ret_words.len() != expect_ret
+                    || self
+                        .shared
+                        .frame_opts
+                        .shared
+                        .as_ref()
+                        .is_some_and(|b| b.is_control())
+                {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                }
+                let Some(table) = self.shared.spawn_stackless_jit.as_ref() else {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                };
+                if table.closure_total_words != Some(arg_words.len()) || arg_words.is_empty() {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                }
+                let tag = arg_words[0] as u32;
+                let Some(entry) = table.entry_for_variant(tag) else {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                };
+                if 1 + entry.param_words > arg_words.len() {
+                    return Ok(ProcWordsOutcome::UseValuePath);
+                }
+                let pwords = &arg_words[1..1 + entry.param_words];
+                let child_proc = CompactVmProc::Jit(ColdJitProc::new_unstarted(
+                    Arc::clone(self.shared),
+                    tag as u16,
+                    pwords,
+                    None,
+                ));
+                if is_mon {
+                    let (pid, mref) = self
+                        .shared
+                        .handle
+                        .spawn_monitor(self.self_pid, child_proc, compact_vm_proc_step)
+                        .unwrap_or_else(|_| (Pid::INVALID, MonitorRef::from_raw(1).unwrap()));
+                    ret_words[0] = pid.raw();
+                    ret_words[1] = mref.raw();
+                } else if is_link {
+                    let pid = self
+                        .shared
+                        .handle
+                        .spawn_link(self.self_pid, child_proc, compact_vm_proc_step)
+                        .unwrap_or(Pid::INVALID);
+                    ret_words[0] = pid.raw();
+                } else {
+                    let pid = self
+                        .shared
+                        .handle
+                        .spawn_stateful(child_proc, compact_vm_proc_step)
+                        .unwrap_or(Pid::INVALID);
+                    ret_words[0] = pid.raw();
+                }
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
             ProcFastOp::RecvRewind => {
                 let mut turn = self.turn.borrow_mut();
                 let serial = arg_words.first().copied().filter(|&s| s != 0);
@@ -2232,6 +2352,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
         }
     }
 
+    #[inline]
     fn proc_op_inline(
         &self,
         callee: &str,
@@ -2239,22 +2360,53 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
         result_shape: Option<&ValueShape>,
         ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
     ) -> Result<ProcInlineOutcome, Fault> {
-        // 1. Specialized polymorphic C1M operations (`<PREFIX>__<16-hex-digest>`)
-        if callee.len() > 20
-            && callee.as_bytes()[callee.len() - 17] == b'_'
-            && callee.as_bytes()[callee.len() - 18] == b'_'
+        self.proc_op_inline_fast(
+            ProcFastOp::classify(callee),
+            callee,
+            args,
+            result_shape,
+            ticket_fn,
+        )
+    }
+
+    fn proc_op_inline_fast(
+        &self,
+        fast_op: ProcFastOp,
+        callee: &str,
+        args: &mut [Value],
+        result_shape: Option<&ValueShape>,
+        ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
+    ) -> Result<ProcInlineOutcome, Fault> {
+        // 0. Zero-string-compare fast path for `self()` and pre-classified polymorphic ops!
+        if matches!(fast_op, ProcFastOp::SelfPid) {
+            return Ok(ProcInlineOutcome::Ready(Some(encode_pid(self.self_pid))));
+        }
+        // 1. Specialized polymorphic C1M operations (`<PREFIX>__<16-hex-digest>`) via O(1) FastOpTable
+        let poly_meta = match fast_op {
+            ProcFastOp::Polymorphic { kind, digest } => self.shared.fast_ops.lookup(kind, digest),
+            _ => None,
+        };
+        if poly_meta.is_some()
+            || (callee.len() > 20
+                && callee.as_bytes()[callee.len() - 17] == b'_'
+                && callee.as_bytes()[callee.len() - 18] == b'_')
         {
-            if let Some(meta) = self.shared.op_meta.get(callee) {
+            if let Some(meta) = poly_meta.or_else(|| self.shared.op_meta.get(callee)) {
                 let mut turn = self.turn.borrow_mut();
                 match meta {
-                    ProcOpMeta::Send { tag32, shape, .. } => {
+                    ProcOpMeta::Send {
+                        tag32,
+                        fixed_words,
+                        shape,
+                    } => {
                         let target = decode_pid(&args[0]).unwrap_or(Pid::INVALID);
                         let msg = std::mem::replace(&mut args[1], Value::None);
-                        let env = make_typed_envelope(
+                        let env = make_typed_envelope_known(
                             EnvelopeKind::UserInfo,
                             self.self_pid.raw(),
                             0,
                             *tag32,
+                            *fixed_words,
                             shape,
                             msg,
                         );
@@ -2311,9 +2463,11 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     } => {
                         *turn.active_mark_ref = None;
                         turn.ctx.cursor_rewind(None);
+                        let fast_tag = (*tag32 & 0x7FFF_FFFF).max(1);
                         while let Some(env) = turn.ctx.cursor_peek() {
                             let matched_kind = if env.kind == (EnvelopeKind::UserInfo as u8) {
-                                decode_typed_envelope_peek(env, *tag32, shape).is_some()
+                                env.type_tag_id == fast_tag
+                                    || decode_typed_envelope_peek(env, *tag32, shape).is_some()
                             } else if matches!(
                                 EnvelopeKind::from_u8(env.kind),
                                 Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
@@ -2324,9 +2478,6 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             };
                             if matched_kind {
                                 *turn.recv_deadline = None;
-                                if *is_opt {
-                                    return Ok(ProcInlineOutcome::Ready(Some(Value::U64(1))));
-                                }
                                 let taken = turn
                                     .ctx
                                     .cursor_take(None)
@@ -2338,7 +2489,12 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                     try_synthesize_signal_tuple(&taken, shape)
                                         .expect("verified signal tuple")
                                 };
-                                return Ok(ProcInlineOutcome::Ready(Some(val)));
+                                let out_val = if *is_opt {
+                                    Value::Some(Box::new(val))
+                                } else {
+                                    val
+                                };
+                                return Ok(ProcInlineOutcome::Ready(Some(out_val)));
                             }
                             turn.ctx.cursor_skip();
                         }
@@ -2357,7 +2513,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         } else if timeout_ms == 0 {
                             *turn.recv_deadline = None;
                             turn.ctx.cursor_rewind(None);
-                            return Ok(ProcInlineOutcome::Ready(Some(Value::U64(0))));
+                            return Ok(ProcInlineOutcome::Ready(Some(Value::None)));
                         } else {
                             let now = Instant::now();
                             let dl = *turn
@@ -2366,7 +2522,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             if turn.ctx.take_timeout_fired() || now >= dl {
                                 *turn.recv_deadline = None;
                                 turn.ctx.cursor_rewind(None);
-                                return Ok(ProcInlineOutcome::Ready(Some(Value::U64(0))));
+                                return Ok(ProcInlineOutcome::Ready(Some(Value::None)));
                             }
                             dl.saturating_duration_since(now)
                                 .as_millis()
@@ -3100,59 +3256,60 @@ impl VmProcessState {
                     ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
                 {
                     if env_kind == (EnvelopeKind::UserInfo as u8) {
-                        if desc_is_opt {
-                            let matched = env_tag == fast_tag || {
-                                let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
-                                ctx.cursor_peek().is_some_and(|e| {
-                                    decode_typed_envelope_peek(e, desc_tag32, shape).is_some()
-                                })
-                            };
-                            if matched {
-                                self.recv_deadline = None;
-                                if !self.frame.resume_inline_words(ticket, &[1]) {
-                                    let _ = self.frame.resume_trusted(ticket, Some(Value::U64(1)));
-                                }
-                                resumed = true;
-                                break;
-                            }
-                        } else {
-                            if let Some(nw) = desc_fixed_words.filter(|&n| n <= 5) {
-                                if env_tag == fast_tag {
-                                    self.recv_deadline = None;
-                                    let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
-                                    if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
-                                        if !self.frame.resume_inline_words(ticket, &w.0[..nw]) {
-                                            let val_opt = {
-                                                let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
-                                                read_words(&w.0, shape).map(|(v, _)| v)
-                                            };
-                                            if let Some(val) = val_opt {
-                                                let _ = self.frame.resume_trusted(ticket, Some(val));
-                                            }
-                                        }
-                                        resumed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            let matches_typed = {
-                                let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
-                                ctx.cursor_peek().is_some_and(|e| {
-                                    decode_typed_envelope_peek(e, desc_tag32, shape).is_some()
-                                })
-                            };
-                            if matches_typed {
+                        if let Some(nw) = desc_fixed_words.filter(|&n| n <= 5) {
+                            if env_tag == fast_tag {
                                 self.recv_deadline = None;
                                 let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
-                                let val_opt = {
-                                    let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
-                                    decode_typed_envelope_take(taken, desc_tag32, shape)
-                                };
-                                if let Some(val) = val_opt {
-                                    let _ = self.frame.resume_trusted(ticket, Some(val));
+                                if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
+                                    let resumed_inline = if desc_is_opt {
+                                        let mut opt_w = [0u64; 6];
+                                        opt_w[0] = 1;
+                                        opt_w[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                                        self.frame.resume_inline_words(ticket, &opt_w[..1 + nw])
+                                    } else {
+                                        self.frame.resume_inline_words(ticket, &w.0[..nw])
+                                    };
+                                    if !resumed_inline {
+                                        let val_opt = {
+                                            let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
+                                            read_words(&w.0, shape).map(|(v, _)| v)
+                                        };
+                                        if let Some(val) = val_opt {
+                                            let out_v = if desc_is_opt {
+                                                Value::Some(Box::new(val))
+                                            } else {
+                                                val
+                                            };
+                                            let _ = self.frame.resume_trusted(ticket, Some(out_v));
+                                        }
+                                    }
                                     resumed = true;
                                     break;
                                 }
+                            }
+                        }
+                        let matches_typed = {
+                            let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
+                            ctx.cursor_peek().is_some_and(|e| {
+                                decode_typed_envelope_peek(e, desc_tag32, shape).is_some()
+                            })
+                        };
+                        if matches_typed {
+                            self.recv_deadline = None;
+                            let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                            let val_opt = {
+                                let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
+                                decode_typed_envelope_take(taken, desc_tag32, shape)
+                            };
+                            if let Some(val) = val_opt {
+                                let out_v = if desc_is_opt {
+                                    Value::Some(Box::new(val))
+                                } else {
+                                    val
+                                };
+                                let _ = self.frame.resume_trusted(ticket, Some(out_v));
+                                resumed = true;
+                                break;
                             }
                         }
                         ctx.cursor_skip();
@@ -3165,20 +3322,18 @@ impl VmProcessState {
                             .is_some_and(|e| try_synthesize_signal_tuple(e, shape).is_some())
                     } {
                         self.recv_deadline = None;
-                        if desc_is_opt {
-                            if !self.frame.resume_inline_words(ticket, &[1]) {
-                                let _ = self.frame.resume_trusted(ticket, Some(Value::U64(1)));
-                            }
-                            resumed = true;
-                            break;
-                        }
                         let taken = ctx.cursor_take(None).expect("cursor_peek signal");
                         let val_opt = {
                             let shape = &self.shared.wait_take_ops[wait_op_idx as usize].shape;
                             try_synthesize_signal_tuple(&taken, shape)
                         };
                         if let Some(val) = val_opt {
-                            let _ = self.frame.resume_trusted(ticket, Some(val));
+                            let out_v = if desc_is_opt {
+                                Value::Some(Box::new(val))
+                            } else {
+                                val
+                            };
+                            let _ = self.frame.resume_trusted(ticket, Some(out_v));
                             resumed = true;
                             break;
                         }
@@ -3196,8 +3351,14 @@ impl VmProcessState {
                     if expired {
                         self.recv_deadline = None;
                         ctx.cursor_rewind(None);
-                        if !self.frame.resume_inline_words(ticket, &[0]) {
-                            let _ = self.frame.resume_trusted(ticket, Some(Value::U64(0)));
+                        let resumed_inline = desc_fixed_words
+                            .filter(|&n| n <= 5)
+                            .is_some_and(|nw| {
+                                let zeros = [0u64; 6];
+                                self.frame.resume_inline_words(ticket, &zeros[..1 + nw])
+                            });
+                        if !resumed_inline {
+                            let _ = self.frame.resume_trusted(ticket, Some(Value::None));
                         }
                     } else {
                         let rem_ms = match self.recv_deadline {
@@ -3917,31 +4078,33 @@ enum ColdWaitKind {
 }
 
 struct ColdSpill {
-    frames_overflow: Box<[crate::call_stack::CompactFrameMeta]>,
-    heap_regs: Box<[(u8, u16, Value)]>,
+    frames_overflow: Vec<crate::call_stack::CompactFrameMeta>,
+    heap_regs: Vec<(u8, u16, Value)>,
 }
 
 impl Drop for ColdSpill {
     fn drop(&mut self) {
-        let regs = std::mem::replace(&mut self.heap_regs, Vec::new().into_boxed_slice());
-        for (_, _, v) in regs.into_vec() {
+        for (_, _, v) in self.heap_regs.drain(..) {
             celc_mir::sum_layout::drop_value_iterative(v);
         }
     }
 }
 
-const COLD_INLINE_REGS: usize = 5;
+const COLD_INLINE_SCALARS: usize = 2;
+const INLINE_VAL_PRESENT_BIT: u32 = 1 << 31;
 
-/// Ultra-compact (`112 Bytes`, `align(8)`) dehydrated state stored directly inside `PCB.inline_frame`!
-/// Holds up to 2 8-byte call-stack frames and 5 64-bit registers (`u64`, `i64`, `bool`, `atom`, `char`,
-/// `f64`, `Pid`/`MonitorRef`/`TimerRef`, 1-field `i64` struct, `Option<u64>`, `Option<Pid>`, unit `Variant`)
-/// with **0 heap bytes**!
+/// Ultra-compact (`112 Bytes`, `align(8)`) stackless state stored directly inside `PCB.inline_frame`!
+/// Holds up to 2 8-byte call-stack frames, 2 unboxed 64-bit scalar registers, AND 1 zero-copy
+/// `PackedValue8` (`32 Bytes`, preserving `Pid`, tuples, `gen_server` `State` structs, or `Vec`/`Map`
+/// across parks with **0 `malloc`/`free` churn**)!
 struct ColdParkedVm {
     shared: Arc<EngineShared>,
     spill: Option<Box<ColdSpill>>,
     frames_inline: [crate::call_stack::CompactFrameMeta; 2],
-    inline_bits: [u64; COLD_INLINE_REGS],
-    inline_meta: [u32; COLD_INLINE_REGS],
+    inline_val: std::mem::MaybeUninit<PackedValue8>,
+    inline_bits: [u64; COLD_INLINE_SCALARS],
+    inline_meta: [u32; COLD_INLINE_SCALARS],
+    inline_val_meta: u32,
     timeout_ms_enc: u32,
     deadline_ms_p1: u32,
     wait_op_idx: u32,
@@ -3949,6 +4112,18 @@ struct ColdParkedVm {
     frame_count: u8,
     inline_reg_count: u8,
     wait_kind: ColdWaitKind,
+}
+
+impl Drop for ColdParkedVm {
+    #[inline]
+    fn drop(&mut self) {
+        if self.inline_val_meta != 0 {
+            unsafe {
+                self.inline_val.assume_init_drop();
+            }
+            self.inline_val_meta = 0;
+        }
+    }
 }
 
 impl ColdParkedVm {
@@ -4016,9 +4191,9 @@ impl ColdParkedVm {
         }
     }
 
+    /// True zero-allocation unboxed scalars (never allocate on decode!).
     #[inline]
-    fn try_encode_scalar(v: &Value) -> Option<(u8, u64)> {
-        use celc_mir::sum_layout::FloatValue;
+    fn try_encode_pure_scalar(v: &Value) -> Option<(u8, u64)> {
         match v {
             Value::U64(x) => Some((Self::TAG_U64, *x)),
             Value::I64(x) => Some((Self::TAG_I64, *x as u64)),
@@ -4029,12 +4204,22 @@ impl ColdParkedVm {
             Value::Float(FloatValue::F32(bits)) => Some((Self::TAG_F32, u64::from(*bits))),
             Value::None => Some((Self::TAG_NONE, 0)),
             Value::Record(fields) if fields.is_empty() => Some((Self::TAG_EMPTY_RECORD, 0)),
+            Value::Variant { tag, payload: None } => {
+                Some((Self::TAG_VARIANT_UNIT, u64::from(*tag)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Secondary compact encoding when `inline_val` is already occupied.
+    #[inline]
+    fn try_encode_boxed_scalar(v: &Value) -> Option<(u8, u64)> {
+        match v {
             Value::Record(fields) if fields.len() == 1 => match &fields[0] {
                 Value::U64(x) => Some((Self::TAG_RECORD1_U64, *x)),
                 Value::I64(x) => Some((Self::TAG_RECORD1_I64, *x as u64)),
                 _ => None,
             },
-            Value::Variant { tag, payload: None } => Some((Self::TAG_VARIANT_UNIT, u64::from(*tag))),
             Value::Some(inner) => match inner.as_ref() {
                 Value::U64(x) => Some((Self::TAG_SOME_U64, *x)),
                 Value::Record(fields) if fields.len() == 1 => match &fields[0] {
@@ -4049,7 +4234,6 @@ impl ColdParkedVm {
 
     #[inline]
     fn decode_scalar(tag: u8, bits: u64) -> Option<Value> {
-        use celc_mir::sum_layout::FloatValue;
         match tag {
             Self::TAG_U64 => Some(Value::U64(bits)),
             Self::TAG_I64 => Some(Value::I64(bits as i64)),
@@ -4074,6 +4258,46 @@ impl ColdParkedVm {
         }
     }
 
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn pack_reg(
+        fi: u8,
+        ri: u16,
+        val: Value,
+        inline_bits: &mut [u64; COLD_INLINE_SCALARS],
+        inline_meta: &mut [u32; COLD_INLINE_SCALARS],
+        inline_reg_count: &mut usize,
+        inline_val: &mut std::mem::MaybeUninit<PackedValue8>,
+        inline_val_meta: &mut u32,
+        spill_regs: &mut Vec<(u8, u16, Value)>,
+    ) {
+        if *inline_reg_count < COLD_INLINE_SCALARS {
+            if let Some((stag, bits)) = Self::try_encode_pure_scalar(&val) {
+                inline_bits[*inline_reg_count] = bits;
+                inline_meta[*inline_reg_count] =
+                    ((fi as u32) << 24) | ((stag as u32) << 16) | (ri as u32);
+                *inline_reg_count += 1;
+                return;
+            }
+        }
+        if *inline_val_meta == 0 {
+            inline_val.write(PackedValue8::new(val));
+            *inline_val_meta = INLINE_VAL_PRESENT_BIT | ((fi as u32) << 16) | (ri as u32);
+            return;
+        }
+        if *inline_reg_count < COLD_INLINE_SCALARS {
+            if let Some((stag, bits)) = Self::try_encode_boxed_scalar(&val) {
+                celc_mir::sum_layout::drop_value_iterative(val);
+                inline_bits[*inline_reg_count] = bits;
+                inline_meta[*inline_reg_count] =
+                    ((fi as u32) << 24) | ((stag as u32) << 16) | (ri as u32);
+                *inline_reg_count += 1;
+                return;
+            }
+        }
+        spill_regs.push((fi, ri, val));
+    }
+
     fn from_dehydrated(
         shared: Arc<EngineShared>,
         wait_kind: ColdWaitKind,
@@ -4083,28 +4307,31 @@ impl ColdParkedVm {
         segment: u16,
         dm: crate::call_stack::DehydratedMachine,
     ) -> Self {
-        let mut inline_bits = [0u64; COLD_INLINE_REGS];
-        let mut inline_meta = [0u32; COLD_INLINE_REGS];
+        let mut inline_bits = [0u64; COLD_INLINE_SCALARS];
+        let mut inline_meta = [0u32; COLD_INLINE_SCALARS];
         let mut inline_reg_count = 0usize;
+        let mut inline_val = std::mem::MaybeUninit::uninit();
+        let mut inline_val_meta = 0u32;
         let mut heap_regs = Vec::new();
         for (fi, ri, val) in dm.live_regs {
-            if inline_reg_count < COLD_INLINE_REGS {
-                if let Some((stag, bits)) = Self::try_encode_scalar(&val) {
-                    inline_bits[inline_reg_count] = bits;
-                    inline_meta[inline_reg_count] =
-                        ((fi as u32) << 24) | ((stag as u32) << 16) | (ri as u32);
-                    inline_reg_count += 1;
-                    continue;
-                }
-            }
-            heap_regs.push((fi, ri, val));
+            Self::pack_reg(
+                fi,
+                ri,
+                val,
+                &mut inline_bits,
+                &mut inline_meta,
+                &mut inline_reg_count,
+                &mut inline_val,
+                &mut inline_val_meta,
+                &mut heap_regs,
+            );
         }
         let spill = if dm.frames_overflow.is_empty() && heap_regs.is_empty() {
             None
         } else {
             Some(Box::new(ColdSpill {
-                frames_overflow: dm.frames_overflow.into_boxed_slice(),
-                heap_regs: heap_regs.into_boxed_slice(),
+                frames_overflow: dm.frames_overflow,
+                heap_regs,
             }))
         };
         let timeout_ms_enc = Self::encode_timeout(timeout_ms);
@@ -4113,8 +4340,10 @@ impl ColdParkedVm {
             shared,
             spill,
             frames_inline: dm.frames_inline,
+            inline_val,
             inline_bits,
             inline_meta,
+            inline_val_meta,
             timeout_ms_enc,
             deadline_ms_p1,
             wait_op_idx,
@@ -4125,99 +4354,98 @@ impl ColdParkedVm {
         }
     }
 
-    fn into_rehydrated_state(mut self) -> Result<Box<VmProcessState>, ExitReason> {
-        let Some(spawn_exec) = self.shared.spawn_exec.clone() else {
+    fn mount_into_runner(
+        mut self,
+        runner: &mut MountedStacklessRunner,
+    ) -> Result<(Arc<EngineShared>, Option<Box<ColdSpill>>), ExitReason> {
+        let Some(spawn_exec) = self.shared.spawn_exec.as_ref() else {
             return Err(ExitReason::Noproc);
         };
-        let n_inline = self.inline_reg_count as usize;
-        let (frames_overflow, heap_regs_vec) = match self.spill.take() {
-            Some(mut sp) => {
-                let fo =
-                    std::mem::replace(&mut sp.frames_overflow, Vec::new().into_boxed_slice())
-                        .into_vec();
-                let hr = std::mem::replace(&mut sp.heap_regs, Vec::new().into_boxed_slice())
-                    .into_vec();
-                (fo, hr)
-            }
-            None => (Vec::new(), Vec::new()),
-        };
-        let mut live_regs = Vec::with_capacity(n_inline + heap_regs_vec.len());
-        for i in 0..n_inline {
-            let meta = self.inline_meta[i];
-            let fi = ((meta >> 24) & 0xFF) as u8;
-            let stag = ((meta >> 16) & 0xFF) as u8;
-            let ri = (meta & 0xFFFF) as u16;
-            if let Some(val) = Self::decode_scalar(stag, self.inline_bits[i]) {
-                live_regs.push((fi, ri, val));
-            }
-        }
-        live_regs.extend(heap_regs_vec);
-        let dm = crate::call_stack::DehydratedMachine {
-            frames_inline: self.frames_inline,
-            frame_count: self.frame_count,
-            frames_overflow,
-            live_regs,
-        };
-
-        let live_hint = self.shared.handle.live_processes();
-        let pooled_opt = TLS_VM_STATE_POOL
-            .try_with(|pool| pool.borrow_mut().pop())
-            .ok()
-            .flatten();
-        let mut st = match pooled_opt {
-            Some(s) => s,
-            None => {
-                let placeholder = Frame::with_executable_proc_direct(
-                    Arc::clone(&self.shared.code),
-                    Arc::clone(&spawn_exec),
-                    vec![Value::None],
-                    self.shared.frame_opts.clone(),
-                    live_hint,
-                )
-                .or_else(|_| {
-                    Frame::with_executable_owned_reusing(
-                        Arc::clone(&self.shared.code),
-                        Arc::clone(&spawn_exec),
-                        vec![Value::None],
-                        self.shared.frame_opts.clone(),
-                        crate::RegisterBuffers::default(),
-                    )
-                })
-                .map_err(|(e, _)| ExitReason::Custom(Arc::from(format!("{e:?}"))))?;
-                Box::new(VmProcessState::new(
-                    placeholder,
-                    Arc::clone(&self.shared),
-                    false,
-                    None,
-                ))
-            }
-        };
-        let ticket = st
-            .frame
-            .rehydrate_parked_proc(
-                Arc::clone(&self.shared.code),
-                spawn_exec,
-                self.shared.frame_opts.clone(),
-                self.segment,
-                dm,
-                0,
-            )
-            .map_err(|e| ExitReason::Custom(Arc::from(format!("{e:?}"))))?;
         let dl = self.recv_deadline();
         let t_ms = self.timeout_ms();
-        st.shared = Arc::clone(&self.shared);
-        st.is_root = false;
-        st.pooled_inactive = false;
-        st.fuel_accounted = 0;
-        st.recv_deadline = dl;
-        st.pending = match self.wait_kind {
+        let wait_kind = self.wait_kind;
+        let wait_op_idx = self.wait_op_idx;
+        let segment = self.segment;
+        let frame_count = self.frame_count;
+        let frames_inline = self.frames_inline;
+        let n_inline = self.inline_reg_count as usize;
+        let inline_bits = self.inline_bits;
+        let inline_meta = self.inline_meta;
+        let inline_val_taken = if self.inline_val_meta != 0 {
+            let m = self.inline_val_meta;
+            let fi = ((m >> 16) & 0xFF) as u8;
+            let ri = (m & 0xFFFF) as u16;
+            let v = unsafe { self.inline_val.assume_init_read() }.into_inner();
+            self.inline_val_meta = 0;
+            Some((fi, ri, v))
+        } else {
+            None
+        };
+        let mut salvaged_spill = self.spill.take();
+        let mut spill_regs = match salvaged_spill.as_mut() {
+            Some(sp) => std::mem::take(&mut sp.heap_regs),
+            None => Vec::new(),
+        };
+        let overflow_slice: &[crate::call_stack::CompactFrameMeta] = match salvaged_spill.as_ref() {
+            Some(sp) => sp.frames_overflow.as_slice(),
+            None => &[],
+        };
+
+        let ticket = runner
+            .vm
+            .frame
+            .mount_parked_proc_in_place(
+                &self.shared.code,
+                spawn_exec,
+                &self.shared.frame_opts,
+                segment,
+                &frames_inline,
+                frame_count,
+                overflow_slice,
+                &mut runner.clean_leaf,
+                |emit| {
+                    for i in 0..n_inline {
+                        let meta = inline_meta[i];
+                        let fi = ((meta >> 24) & 0xFF) as u8;
+                        let stag = ((meta >> 16) & 0xFF) as u8;
+                        let ri = (meta & 0xFFFF) as u16;
+                        if let Some(val) = Self::decode_scalar(stag, inline_bits[i]) {
+                            emit(fi, ri, val)?;
+                        }
+                    }
+                    if let Some((fi, ri, val)) = inline_val_taken {
+                        emit(fi, ri, val)?;
+                    }
+                    for (fi, ri, val) in spill_regs.drain(..) {
+                        emit(fi, ri, val)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| ExitReason::Custom(Arc::from(format!("{e:?}"))))?;
+
+        if let Some(sp) = salvaged_spill.as_mut() {
+            sp.frames_overflow.clear();
+            sp.heap_regs = spill_regs;
+        }
+
+        if !Arc::ptr_eq(&runner.vm.shared, &self.shared) {
+            runner.vm.shared = Arc::clone(&self.shared);
+        }
+        let salvaged_shared = unsafe { std::ptr::read(&self.shared) };
+        std::mem::forget(self);
+        runner.vm.is_root = false;
+        runner.vm.pooled_inactive = false;
+        runner.vm.fuel_accounted = 0;
+        runner.vm.recv_deadline = dl;
+        runner.vm.pending = match wait_kind {
             ColdWaitKind::Recv => PendingWait::Recv {
                 ticket,
                 timeout_ms: t_ms,
             },
             ColdWaitKind::RecvWaitTake => PendingWait::RecvWaitTake {
                 ticket,
-                wait_op_idx: self.wait_op_idx,
+                wait_op_idx,
                 timeout_ms: t_ms,
             },
             ColdWaitKind::GsEvent => PendingWait::GsEvent {
@@ -4229,7 +4457,156 @@ impl ColdParkedVm {
                 deadline: dl.unwrap_or_else(|| Instant::now() + Duration::from_millis(t_ms)),
             },
         };
-        Ok(st)
+        Ok((salvaged_shared, salvaged_spill))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum JitWaitKind {
+    Unstarted = 0,
+    Yielded = 1,
+    RecvWaitTake = 2,
+    Recv = 3,
+    GsEvent = 4,
+    Sleep = 5,
+    GsStart = 6,
+}
+
+const COLD_JIT_INLINE_WORDS: usize = 10;
+
+struct ColdJitAux {
+    spill_words: Vec<u64>,
+    active_mark_ref: Option<u64>,
+    current_gs_from: Option<(Pid, u64)>,
+    staged_gs_reply: StagedGsReply,
+    gs_init_ack: Option<Arc<GsInitAck>>,
+    gs_start_wait: Option<(Arc<GsInitAck>, bool)>,
+    process_dict: RefCell<Option<Box<crate::process_dict::Dictionary>>>,
+    table_slot: RefCell<Option<crate::concurrent::TableSlot>>,
+    owns_resources: bool,
+    lifetime: OnceLock<Arc<AtomicBool>>,
+}
+
+impl ColdJitAux {
+    fn new_empty() -> Self {
+        Self {
+            spill_words: Vec::new(),
+            active_mark_ref: None,
+            current_gs_from: None,
+            staged_gs_reply: StagedGsReply::None,
+            gs_init_ack: None,
+            gs_start_wait: None,
+            process_dict: RefCell::new(None),
+            table_slot: RefCell::new(None),
+            owns_resources: false,
+            lifetime: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn is_clean_and_unused(&self) -> bool {
+        self.spill_words.is_empty()
+            && self.active_mark_ref.is_none()
+            && self.current_gs_from.is_none()
+            && matches!(self.staged_gs_reply, StagedGsReply::None)
+            && self.gs_init_ack.is_none()
+            && self.gs_start_wait.is_none()
+            && !self.owns_resources
+            && self.lifetime.get().is_none()
+            && self.process_dict.borrow().is_none()
+            && self.table_slot.borrow().is_none()
+    }
+}
+
+impl Drop for ColdJitAux {
+    fn drop(&mut self) {
+        if let Some(ack) = self.gs_init_ack.take() {
+            ack.resolve(Err(ExitReason::Killed));
+        }
+        if let Some(lt) = self.lifetime.take() {
+            lt.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Ultra-compact (`112 Bytes`, `align(8)`) unboxed Cranelift stackless process state
+/// stored directly inside `PCB.inline_frame` (`0` heap allocations for `<= 10` live `u64` words!).
+struct ColdJitProc {
+    shared: Arc<EngineShared>,
+    aux: Option<Box<ColdJitAux>>,
+    inline_words: [u64; COLD_JIT_INLINE_WORDS],
+    timeout_ms_enc: u32,
+    deadline_ms_p1: u32,
+    entry_idx: u16,
+    resume_site: u16,
+    wait_op_idx: u16,
+    words_len: u8,
+    wait_kind: JitWaitKind,
+}
+
+impl ColdJitProc {
+    #[inline]
+    fn new_unstarted(
+        shared: Arc<EngineShared>,
+        entry_idx: u16,
+        param_words: &[u64],
+        gs_init_ack: Option<Arc<GsInitAck>>,
+    ) -> Self {
+        let mut inline_words = [0u64; COLD_JIT_INLINE_WORDS];
+        let mut aux = if let Some(ack) = gs_init_ack {
+            let mut a = Box::new(ColdJitAux::new_empty());
+            a.gs_init_ack = Some(ack);
+            Some(a)
+        } else {
+            None
+        };
+        let words_len = if param_words.len() <= COLD_JIT_INLINE_WORDS {
+            inline_words[..param_words.len()].copy_from_slice(param_words);
+            param_words.len() as u8
+        } else {
+            let a = aux.get_or_insert_with(|| Box::new(ColdJitAux::new_empty()));
+            a.spill_words.extend_from_slice(param_words);
+            u8::MAX
+        };
+        Self {
+            shared,
+            aux,
+            inline_words,
+            timeout_ms_enc: u32::MAX,
+            deadline_ms_p1: 0,
+            entry_idx,
+            resume_site: 0,
+            wait_op_idx: 0,
+            words_len,
+            wait_kind: JitWaitKind::Unstarted,
+        }
+    }
+
+    #[inline]
+    fn timeout_ms(&self) -> u64 {
+        if self.timeout_ms_enc == u32::MAX {
+            TIMEOUT_INFINITY
+        } else {
+            u64::from(self.timeout_ms_enc)
+        }
+    }
+
+    #[inline]
+    fn set_timeout_ms(&mut self, ms: u64) {
+        self.timeout_ms_enc = ColdParkedVm::encode_timeout(ms);
+    }
+
+    #[inline]
+    fn recv_deadline(&self) -> Option<Instant> {
+        if self.deadline_ms_p1 == 0 {
+            None
+        } else {
+            Some(
+                self.shared.start_instant
+                    + Duration::from_millis(u64::from(self.deadline_ms_p1 - 1)),
+            )
+        }
     }
 }
 
@@ -4238,50 +4615,116 @@ enum CompactVmProc {
     Unstarted(UnstartedVmProc),
     Hot(Box<VmProcessState>),
     Cold(ColdParkedVm),
+    Jit(ColdJitProc),
 }
 
 const _: () = assert!(
     std::mem::size_of::<CompactVmProc>() <= 128 && std::mem::align_of::<CompactVmProc>() <= 8
 );
 
-impl VmProcessState {
-    fn try_dehydrate_to_cold(&mut self) -> Option<ColdParkedVm> {
-        if self.is_root
-            || self.frame.has_native_fiber()
-            || self.owns_resources
-            || self.gs_init_ack.is_some()
-            || self.active_mark_ref.is_some()
-            || self.current_gs_from.is_some()
-            || !matches!(self.staged_gs_reply, StagedGsReply::None)
-            || self.process_dict.borrow().is_some()
-            || self.table_slot.borrow().is_some()
-        {
-            return None;
+struct MountedStacklessRunner {
+    vm: Box<VmProcessState>,
+    clean_leaf: bool,
+    overflow_scratch: Vec<crate::call_stack::CompactFrameMeta>,
+}
+
+thread_local! {
+    static TLS_MOUNTED_RUNNER: RefCell<Option<MountedStacklessRunner>> = const { RefCell::new(None) };
+}
+
+fn checkout_mounted_runner(shared: &Arc<EngineShared>) -> Result<MountedStacklessRunner, ExitReason> {
+    if let Some(r) = TLS_MOUNTED_RUNNER
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        return Ok(r);
+    }
+    let Some(spawn_exec) = &shared.spawn_exec else {
+        return Err(ExitReason::Noproc);
+    };
+    let placeholder = Frame::with_executable_owned_reusing(
+        Arc::clone(&shared.code),
+        Arc::clone(spawn_exec),
+        vec![Value::None],
+        shared.frame_opts.clone(),
+        crate::RegisterBuffers::default(),
+    )
+    .map_err(|(e, _)| ExitReason::Custom(Arc::from(format!("{e:?}"))))?;
+    let mut vm = Box::new(VmProcessState::new(
+        placeholder,
+        Arc::clone(shared),
+        false,
+        None,
+    ));
+    vm.pooled_inactive = true;
+    Ok(MountedStacklessRunner {
+        vm,
+        clean_leaf: false,
+        overflow_scratch: Vec::new(),
+    })
+}
+
+#[inline]
+fn checkin_mounted_runner(mut runner: MountedStacklessRunner) {
+    runner.vm.pooled_inactive = true;
+    runner.vm.pending = PendingWait::None;
+    runner.vm.recv_deadline = None;
+    runner.vm.fuel_accounted = 0;
+    let _ = TLS_MOUNTED_RUNNER.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(runner);
         }
-        let (wait_kind, wait_op_idx, timeout_ms, deadline_opt) = match self.pending {
+    });
+}
+
+impl VmProcessState {
+    #[inline]
+    fn can_dehydrate_shell(&self) -> bool {
+        !self.is_root
+            && !self.frame.has_native_fiber()
+            && !self.owns_resources
+            && self.gs_init_ack.is_none()
+            && self.active_mark_ref.is_none()
+            && self.current_gs_from.is_none()
+            && matches!(self.staged_gs_reply, StagedGsReply::None)
+            && self.process_dict.borrow().is_none()
+            && self.table_slot.borrow().is_none()
+    }
+
+    #[inline]
+    fn pending_cold_desc(&self) -> Option<(ColdWaitKind, u32, u64, Option<Instant>)> {
+        match self.pending {
             PendingWait::Recv { timeout_ms, .. } => {
-                (ColdWaitKind::Recv, 0, timeout_ms, self.recv_deadline)
+                Some((ColdWaitKind::Recv, 0, timeout_ms, self.recv_deadline))
             }
             PendingWait::RecvWaitTake {
                 wait_op_idx,
                 timeout_ms,
                 ..
-            } => (
+            } => Some((
                 ColdWaitKind::RecvWaitTake,
                 wait_op_idx,
                 timeout_ms,
                 self.recv_deadline,
-            ),
-            PendingWait::GsEvent { timeout_ms, .. } => (ColdWaitKind::GsEvent, 0, timeout_ms, None),
+            )),
+            PendingWait::GsEvent { timeout_ms, .. } => {
+                Some((ColdWaitKind::GsEvent, 0, timeout_ms, None))
+            }
             PendingWait::Sleep { deadline, .. } => {
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .clamp(1, (TIMEOUT_INFINITY - 1) as u128) as u64;
-                (ColdWaitKind::Sleep, 0, rem, Some(deadline))
+                Some((ColdWaitKind::Sleep, 0, rem, Some(deadline)))
             }
-            _ => return None,
-        };
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn flush_mounted_fuel(&mut self) {
         self.shared.flush_frame_telemetry(&mut self.frame);
         let cur_fuel = self.frame.statistics().fuel_used;
         let delta = cur_fuel.saturating_sub(self.fuel_accounted);
@@ -4289,9 +4732,112 @@ impl VmProcessState {
             self.shared.total_fuel.fetch_add(delta, Ordering::Relaxed);
             self.fuel_accounted = cur_fuel;
         }
+    }
+
+    fn extract_to_cold_in_place(
+        &mut self,
+        salvaged_shared: Option<Arc<EngineShared>>,
+        mut salvaged_spill: Option<Box<ColdSpill>>,
+        clean_leaf: &mut bool,
+        overflow_scratch: &mut Vec<crate::call_stack::CompactFrameMeta>,
+    ) -> Option<ColdParkedVm> {
+        if !self.can_dehydrate_shell() {
+            return None;
+        }
+        let (wait_kind, wait_op_idx, timeout_ms, deadline_opt) = self.pending_cold_desc()?;
+        self.flush_mounted_fuel();
+
+        let mut frames_inline = [crate::call_stack::CompactFrameMeta::default(); 2];
+        let mut inline_bits = [0u64; COLD_INLINE_SCALARS];
+        let mut inline_meta = [0u32; COLD_INLINE_SCALARS];
+        let mut inline_reg_count = 0usize;
+        let mut inline_val = std::mem::MaybeUninit::uninit();
+        let mut inline_val_meta = 0u32;
+        let mut spill_regs = match salvaged_spill.as_mut() {
+            Some(sp) => {
+                sp.heap_regs.clear();
+                std::mem::take(&mut sp.heap_regs)
+            }
+            None => Vec::new(),
+        };
+
+        let Some((seg_u16, frame_count)) = self.frame.extract_parked_proc_in_place(
+            &mut frames_inline,
+            overflow_scratch,
+            clean_leaf,
+            |fi, ri, val| {
+                ColdParkedVm::pack_reg(
+                    fi,
+                    ri,
+                    val,
+                    &mut inline_bits,
+                    &mut inline_meta,
+                    &mut inline_reg_count,
+                    &mut inline_val,
+                    &mut inline_val_meta,
+                    &mut spill_regs,
+                );
+            },
+        ) else {
+            if inline_val_meta != 0 {
+                unsafe {
+                    inline_val.assume_init_drop();
+                }
+            }
+            for (_, _, v) in spill_regs {
+                celc_mir::sum_layout::drop_value_iterative(v);
+            }
+            return None;
+        };
+
+        self.pending = PendingWait::None;
+        self.pooled_inactive = true;
+
+        let spill = if overflow_scratch.is_empty() && spill_regs.is_empty() {
+            None
+        } else {
+            let mut sp = salvaged_spill.unwrap_or_else(|| {
+                Box::new(ColdSpill {
+                    frames_overflow: Vec::new(),
+                    heap_regs: Vec::new(),
+                })
+            });
+            sp.frames_overflow.clear();
+            sp.frames_overflow.extend_from_slice(overflow_scratch);
+            overflow_scratch.clear();
+            sp.heap_regs = spill_regs;
+            Some(sp)
+        };
+
+        let timeout_ms_enc = ColdParkedVm::encode_timeout(timeout_ms);
+        let deadline_ms_p1 = ColdParkedVm::encode_deadline(self.shared.start_instant, deadline_opt);
+        let shared = salvaged_shared.unwrap_or_else(|| Arc::clone(&self.shared));
+        Some(ColdParkedVm {
+            shared,
+            spill,
+            frames_inline,
+            inline_val,
+            inline_bits,
+            inline_meta,
+            inline_val_meta,
+            timeout_ms_enc,
+            deadline_ms_p1,
+            wait_op_idx,
+            segment: seg_u16,
+            frame_count,
+            inline_reg_count: inline_reg_count as u8,
+            wait_kind,
+        })
+    }
+
+    fn try_dehydrate_to_cold(&mut self) -> Option<ColdParkedVm> {
+        if !self.can_dehydrate_shell() {
+            return None;
+        }
+        let (wait_kind, wait_op_idx, timeout_ms, deadline_opt) = self.pending_cold_desc()?;
+        self.flush_mounted_fuel();
         let (seg_u16, dm) = self.frame.try_dehydrate_parked_proc()?;
         self.pending = PendingWait::None;
-        // Prevent recycle_vm_state_box from double-counting `fuel_accounted`.
         self.pooled_inactive = true;
         Some(ColdParkedVm::from_dehydrated(
             Arc::clone(&self.shared),
@@ -4305,10 +4851,719 @@ impl VmProcessState {
     }
 }
 
+fn finish_mounted_step(
+    mut runner: MountedStacklessRunner,
+    outcome: StepOutcome,
+    salvaged_shared: Option<Arc<EngineShared>>,
+    salvaged_spill: Option<Box<ColdSpill>>,
+    proc_cell: &mut CompactVmProc,
+) -> StepOutcome {
+    match &outcome {
+        StepOutcome::Exited { .. } => {
+            runner.vm.flush_mounted_fuel();
+            if let Some(lt) = runner.vm.lifetime.take() {
+                lt.store(false, Ordering::Release);
+            }
+            runner.vm.active_mark_ref = None;
+            runner.vm.pending_self_exit = None;
+            runner.vm.last_inline_call_exit = None;
+            runner.vm.hibernate_requested = false;
+            runner.vm.current_gs_from = None;
+            runner.vm.staged_gs_reply = StagedGsReply::None;
+            runner.vm.gs_init_ack = None;
+            *runner.vm.process_dict.borrow_mut() = None;
+            *runner.vm.table_slot.borrow_mut() = None;
+            runner.vm.owns_resources = false;
+            runner.vm.frame.scrub_mounted_proc(&mut runner.clean_leaf);
+            checkin_mounted_runner(runner);
+            *proc_cell = CompactVmProc::Empty;
+        }
+        StepOutcome::WaitReceive { .. } | StepOutcome::Hibernate { .. } => {
+            let mut overflow_scratch = std::mem::take(&mut runner.overflow_scratch);
+            if let Some(cold) = runner.vm.extract_to_cold_in_place(
+                salvaged_shared,
+                salvaged_spill,
+                &mut runner.clean_leaf,
+                &mut overflow_scratch,
+            ) {
+                runner.overflow_scratch = overflow_scratch;
+                checkin_mounted_runner(runner);
+                *proc_cell = CompactVmProc::Cold(cold);
+            } else {
+                *proc_cell = CompactVmProc::Hot(runner.vm);
+            }
+        }
+        _ => {
+            *proc_cell = CompactVmProc::Hot(runner.vm);
+        }
+    }
+    outcome
+}
+
+fn try_make_cold_jit_proc_from_closure(
+    shared: &Arc<EngineShared>,
+    closure_val: &Value,
+    gs_ack: Option<&Arc<GsInitAck>>,
+) -> Option<ColdJitProc> {
+    if shared
+        .frame_opts
+        .shared
+        .as_ref()
+        .is_some_and(|b| b.is_control())
+    {
+        return None;
+    }
+    let table = shared.spawn_stackless_jit.as_ref()?;
+    let Value::Variant { tag, payload } = closure_val else {
+        return None;
+    };
+    let entry = table.entry_for_variant(*tag)?;
+    let mut stack_words = [0u64; 32];
+    let mut heap_words: Vec<u64> = Vec::new();
+    let pwords: &[u64] = if entry.param_words == 0 {
+        if payload.is_some() {
+            return None;
+        }
+        &[]
+    } else {
+        let p_box = payload.as_ref()?;
+        let Value::Record(fields) = p_box.as_ref() else {
+            return None;
+        };
+        if fields.len() != entry.param_shapes.len() {
+            return None;
+        }
+        let dst: &mut [u64] = if entry.param_words <= stack_words.len() {
+            &mut stack_words[..entry.param_words]
+        } else {
+            heap_words.resize(entry.param_words, 0);
+            heap_words.as_mut_slice()
+        };
+        let mut cursor = 0usize;
+        for (fval, fshape) in fields.iter().zip(entry.param_shapes.iter()) {
+            let used = write_words(fval, fshape, dst.get_mut(cursor..)?)?;
+            cursor += used;
+        }
+        if cursor != entry.param_words {
+            return None;
+        }
+        dst
+    };
+    Some(ColdJitProc::new_unstarted(
+        Arc::clone(shared),
+        *tag as u16,
+        pwords,
+        gs_ack.cloned(),
+    ))
+}
+
+fn step_cold_jit_proc(
+    cold: &mut ColdJitProc,
+    ctx: &mut ProcContext<'_>,
+) -> Result<StepOutcome, ExitReason> {
+    if ctx.is_force_exiting() {
+        let reason = ctx.take_forced_exit_reason();
+        if let Some(aux) = cold.aux.as_mut() {
+            if let Some(ack) = aux.gs_init_ack.take() {
+                ack.resolve(Err(reason.clone()));
+            }
+        }
+        return Err(reason);
+    }
+
+    let mut rep_inline = [0u64; 8];
+    let mut rep_heap: Vec<u64> = Vec::new();
+    let mut has_reply = false;
+    let mut rep_len = 0usize;
+
+    match cold.wait_kind {
+        JitWaitKind::Unstarted => {
+            ctx.set_code_epoch((cold.shared.code.version as u32).max(1));
+        }
+        JitWaitKind::Yielded => {}
+        JitWaitKind::RecvWaitTake => {
+            let d = &cold.shared.wait_take_ops[cold.wait_op_idx as usize];
+            let desc_tag32 = d.tag32;
+            let nw = d.fixed_words.unwrap_or(0);
+            let desc_is_opt = d.is_opt;
+            let fast_tag = (desc_tag32 & 0x7FFF_FFFF).max(1);
+            let total_rep = if desc_is_opt { 1 + nw } else { nw };
+            let mut resumed = false;
+
+            while let Some((env_kind, env_tag)) =
+                ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
+            {
+                if env_kind == (EnvelopeKind::UserInfo as u8) {
+                    if nw <= 5 && env_tag == fast_tag {
+                        cold.deadline_ms_p1 = 0;
+                        let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                        if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
+                            if desc_is_opt {
+                                rep_inline[0] = 1;
+                                rep_inline[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                            } else {
+                                rep_inline[..nw].copy_from_slice(&w.0[..nw]);
+                            }
+                            rep_len = total_rep;
+                            has_reply = true;
+                            resumed = true;
+                            break;
+                        }
+                    }
+                    let matches_typed = ctx
+                        .cursor_peek()
+                        .is_some_and(|e| decode_typed_envelope_peek(e, desc_tag32, &d.shape).is_some());
+                    if matches_typed {
+                        cold.deadline_ms_p1 = 0;
+                        let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                        if let Some(val) = decode_typed_envelope_take(taken, desc_tag32, &d.shape) {
+                            let dst: &mut [u64] = if total_rep <= rep_inline.len() {
+                                &mut rep_inline[..total_rep]
+                            } else {
+                                rep_heap.resize(total_rep, 0);
+                                rep_heap.as_mut_slice()
+                            };
+                            if desc_is_opt {
+                                dst[0] = 1;
+                                let _ = write_words(&val, &d.shape, &mut dst[1..]);
+                            } else {
+                                let _ = write_words(&val, &d.shape, dst);
+                            }
+                            rep_len = total_rep;
+                            has_reply = true;
+                            resumed = true;
+                            break;
+                        }
+                    }
+                    ctx.cursor_skip();
+                } else if matches!(
+                    EnvelopeKind::from_u8(env_kind),
+                    Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
+                ) && ctx
+                    .cursor_peek()
+                    .is_some_and(|e| try_synthesize_signal_tuple(e, &d.shape).is_some())
+                {
+                    cold.deadline_ms_p1 = 0;
+                    let taken = ctx.cursor_take(None).expect("cursor_peek signal");
+                    if let Some(val) = try_synthesize_signal_tuple(&taken, &d.shape) {
+                        let dst: &mut [u64] = if total_rep <= rep_inline.len() {
+                            &mut rep_inline[..total_rep]
+                        } else {
+                            rep_heap.resize(total_rep, 0);
+                            rep_heap.as_mut_slice()
+                        };
+                        if desc_is_opt {
+                            dst[0] = 1;
+                            let _ = write_words(&val, &d.shape, &mut dst[1..]);
+                        } else {
+                            let _ = write_words(&val, &d.shape, dst);
+                        }
+                        rep_len = total_rep;
+                        has_reply = true;
+                        resumed = true;
+                        break;
+                    }
+                } else {
+                    ctx.cursor_skip();
+                }
+            }
+
+            if !resumed {
+                let cur_timeout = cold.timeout_ms();
+                let cur_dl = cold.recv_deadline();
+                let now = Instant::now();
+                let expired = desc_is_opt
+                    && (cur_timeout == 0
+                        || (cur_timeout != TIMEOUT_INFINITY
+                            && (ctx.take_timeout_fired() || cur_dl.is_some_and(|dl| now >= dl))));
+                if expired {
+                    cold.deadline_ms_p1 = 0;
+                    ctx.cursor_rewind(None);
+                    if total_rep <= rep_inline.len() {
+                        rep_inline[..total_rep].fill(0);
+                    } else {
+                        rep_heap.resize(total_rep, 0);
+                    }
+                    rep_len = total_rep;
+                    has_reply = true;
+                } else {
+                    let rem_ms = match cur_dl {
+                        Some(dl) if cur_timeout != TIMEOUT_INFINITY => dl
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
+                            as u64,
+                        _ => cur_timeout,
+                    };
+                    cold.set_timeout_ms(rem_ms);
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: rem_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        JitWaitKind::Recv => {
+            if let Some(env) = ctx.cursor_peek() {
+                let tag = (((env.kind as u64) << 32) | (env.type_tag_id as u64)).max(1);
+                rep_inline[0] = tag;
+                rep_len = 1;
+                has_reply = true;
+            } else {
+                let cur_timeout = cold.timeout_ms();
+                let cur_dl = cold.recv_deadline();
+                let now = Instant::now();
+                let expired = cur_timeout == 0
+                    || (cur_timeout != TIMEOUT_INFINITY
+                        && (ctx.take_timeout_fired() || cur_dl.is_some_and(|dl| now >= dl)));
+                if expired {
+                    cold.deadline_ms_p1 = 0;
+                    ctx.cursor_rewind(None);
+                    rep_inline[0] = 0;
+                    rep_len = 1;
+                    has_reply = true;
+                } else {
+                    let rem_ms = match cur_dl {
+                        Some(dl) if cur_timeout != TIMEOUT_INFINITY => dl
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
+                            as u64,
+                        _ => cur_timeout,
+                    };
+                    cold.set_timeout_ms(rem_ms);
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: rem_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        JitWaitKind::GsEvent => {
+            if let Some(ev_code) = poll_gs_front_event(ctx) {
+                rep_inline[0] = ev_code;
+                rep_len = 1;
+                has_reply = true;
+            } else {
+                let cur_timeout = cold.timeout_ms();
+                if cur_timeout == 0
+                    || (cur_timeout != TIMEOUT_INFINITY && ctx.take_timeout_fired())
+                {
+                    rep_inline[0] = 2;
+                    rep_len = 1;
+                    has_reply = true;
+                } else {
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: cur_timeout,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        JitWaitKind::Sleep => {
+            let now = Instant::now();
+            let cur_dl = cold.recv_deadline();
+            if cur_dl.is_none_or(|dl| now >= dl) {
+                let _ = ctx.take_timeout_fired();
+                cold.deadline_ms_p1 = 0;
+                has_reply = true;
+                rep_len = 0;
+            } else {
+                let rem_ms = cur_dl
+                    .unwrap()
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, (TIMEOUT_INFINITY - 1) as u128) as u64;
+                cold.set_timeout_ms(rem_ms);
+                return Ok(StepOutcome::WaitReceive {
+                    timeout_ms: rem_ms,
+                    reds_used: ctx.reds_used(),
+                });
+            }
+        }
+        JitWaitKind::GsStart => {
+            let ready_opt = cold
+                .aux
+                .as_ref()
+                .and_then(|a| a.gs_start_wait.as_ref())
+                .and_then(|(ack, wm)| ack.poll_ready().map(|r| (r, *wm)));
+            if let Some((((cpid, cmref), res), with_monitor)) = ready_opt {
+                if let Some(a) = cold.aux.as_mut() {
+                    a.gs_start_wait = None;
+                }
+                // Result<Pid | {Pid, MonitorRef}, ExitReason>:
+                //ExitReason is Enum { 0..=4 unit, 5: Atom } => 2 words (`[variant_tag, atom_raw]`).
+                // So Result payload width = max(ok_words (1 or 2), err_words (2)) = 2; total = 3 words!
+                rep_inline[..4].fill(0);
+                match res {
+                    Ok(()) => {
+                        rep_inline[0] = 0; // Ok
+                        rep_inline[1] = cpid.raw();
+                        if with_monitor {
+                            rep_inline[2] = cmref.expect("monitor ref").raw();
+                        }
+                    }
+                    Err(reason) => {
+                        rep_inline[0] = 1; // Err
+                        let ev = encode_exit_reason_enum(&reason);
+                        if let Value::Variant { tag, payload } = ev {
+                            rep_inline[1] = u64::from(tag);
+                            if let Some(b) = payload {
+                                if let Value::Atom(a) = *b {
+                                    rep_inline[2] = a.raw();
+                                }
+                            }
+                        }
+                    }
+                }
+                rep_len = 3;
+                has_reply = true;
+            } else {
+                return Ok(StepOutcome::WaitReceive {
+                    timeout_ms: TIMEOUT_INFINITY,
+                    reds_used: ctx.reds_used(),
+                });
+            }
+        }
+    }
+
+    if ctx.reds_left() <= 0 {
+        return Ok(StepOutcome::Yielded {
+            reds_used: ctx.reds_used(),
+        });
+    }
+
+    let mut existing_aux = cold.aux.take();
+    let local_pdict = RefCell::new(None);
+    let local_tslot = RefCell::new(None);
+    let local_lifetime = OnceLock::new();
+
+    let (
+        mut active_mark_ref,
+        mut current_gs_from,
+        mut staged_gs_reply,
+        mut gs_init_ack,
+        mut owns_resources,
+    ) = match existing_aux.as_mut() {
+        Some(a) => (
+            a.active_mark_ref.take(),
+            a.current_gs_from.take(),
+            std::mem::replace(&mut a.staged_gs_reply, StagedGsReply::None),
+            a.gs_init_ack.take(),
+            a.owns_resources,
+        ),
+        None => (None, None, StagedGsReply::None, None, false),
+    };
+
+    let mut recv_deadline = cold.recv_deadline();
+    let mut pending = PendingWait::None;
+    let mut pending_self_exit: Option<ExitReason> = None;
+    let mut last_inline_call_exit: Option<ExitReason> = None;
+    let mut hibernate_requested = false;
+
+    let saved_slice: &[u64] = if cold.words_len == u8::MAX {
+        existing_aux
+            .as_ref()
+            .map_or(&[], |a| a.spill_words.as_slice())
+    } else {
+        &cold.inline_words[..cold.words_len as usize]
+    };
+    let reply_slice: Option<&[u64]> = if has_reply {
+        if rep_len <= rep_inline.len() {
+            Some(&rep_inline[..rep_len])
+        } else {
+            Some(&rep_heap[..rep_len])
+        }
+    } else {
+        None
+    };
+
+    let slice_budget = (ctx.reds_left().clamp(1, 4000)) as u64;
+    let self_pid = ctx.self_pid();
+    let max_out = cold.shared.frame_opts.available_output(0);
+    let mut new_inline_words = [0u64; COLD_JIT_INLINE_WORDS];
+    let mut new_words_len: u8 = 0;
+    let mut new_spill_words: Vec<u64> = Vec::new();
+    let mut output_overflow = false;
+
+    let Some(table) = cold.shared.spawn_stackless_jit.as_ref() else {
+        return Err(ExitReason::Noproc);
+    };
+    let Some(entry) = table.entry_for_variant(u32::from(cold.entry_idx)) else {
+        return Err(ExitReason::Noproc);
+    };
+
+    let report = {
+        let (pdict_ref, tslot_ref, lt_ref) = match existing_aux.as_ref() {
+            Some(a) => (&a.process_dict, &a.table_slot, &a.lifetime),
+            None => (&local_pdict, &local_tslot, &local_lifetime),
+        };
+        let direct_host = ProcDirectHost {
+            shared: &cold.shared,
+            self_pid,
+            process_dict: pdict_ref,
+            table_slot: tslot_ref,
+            lifetime: lt_ref,
+            turn: RefCell::new(ProcTurnBorrow {
+                ctx,
+                active_mark_ref: &mut active_mark_ref,
+                recv_deadline: &mut recv_deadline,
+                pending: &mut pending,
+                pending_self_exit: &mut pending_self_exit,
+                last_inline_call_exit: &mut last_inline_call_exit,
+                hibernate_requested: &mut hibernate_requested,
+                current_gs_from: &mut current_gs_from,
+                staged_gs_reply: &mut staged_gs_reply,
+                gs_init_ack: &mut gs_init_ack,
+                owns_resources: &mut owns_resources,
+            }),
+        };
+        crate::cranelift_jit::proc_stackless::run_stackless_proc_turn(
+            table,
+            entry,
+            cold.resume_site,
+            saved_slice,
+            reply_slice,
+            slice_budget,
+            cold.shared.frame_opts.max_depth,
+            cold.shared.frame_opts.max_memory_bytes,
+            max_out,
+            cold.shared.frame_opts.cancel.as_ref(),
+            cold.shared.frame_opts.deadline,
+            &direct_host,
+            |ckpt| {
+                if ckpt.len() <= COLD_JIT_INLINE_WORDS {
+                    new_inline_words[..ckpt.len()].copy_from_slice(ckpt);
+                    new_words_len = ckpt.len() as u8;
+                } else {
+                    new_spill_words.extend_from_slice(ckpt);
+                    new_words_len = u8::MAX;
+                }
+            },
+            |out_bytes| {
+                if cold.shared.frame_opts.charge_output(out_bytes.len()).is_err() {
+                    cold.shared.frame_opts.fail_output_exceeded();
+                    output_overflow = true;
+                } else {
+                    cold.shared
+                        .output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(out_bytes);
+                }
+            },
+        )
+    };
+
+    cold.shared
+        .total_fuel
+        .fetch_add(report.fuel_used, Ordering::Relaxed);
+    if report.peak_memory_bytes > cold.shared.peak_memory_bytes.load(Ordering::Relaxed) {
+        cold.shared
+            .peak_memory_bytes
+            .fetch_max(report.peak_memory_bytes, Ordering::Relaxed);
+    }
+    if report.max_depth > cold.shared.max_depth.load(Ordering::Relaxed) {
+        cold.shared
+            .max_depth
+            .fetch_max(report.max_depth, Ordering::Relaxed);
+    }
+    let _ = ctx.charge_reds(report.fuel_used as i64);
+
+    if output_overflow {
+        let reason = ExitReason::Custom(Arc::from("OutputExceeded"));
+        if let Some(ack) = gs_init_ack.take() {
+            ack.resolve(Err(reason.clone()));
+        }
+        return Err(reason);
+    }
+
+    let cleanup_terminal = |existing_aux: &mut Option<Box<ColdJitAux>>,
+                            local_lt: &OnceLock<Arc<AtomicBool>>,
+                            gs_init_ack: &mut Option<Arc<GsInitAck>>,
+                            reason: &ExitReason| {
+        if let Some(ack) = gs_init_ack.take() {
+            ack.resolve(Err(reason.clone()));
+        }
+        if let Some(lt) = local_lt.get() {
+            lt.store(false, Ordering::Release);
+        }
+        if let Some(mut a) = existing_aux.take() {
+            if let Some(lt) = a.lifetime.take() {
+                lt.store(false, Ordering::Release);
+            }
+        }
+    };
+
+    match report.exit {
+        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Completed => {
+            let reason = pending_self_exit.unwrap_or(ExitReason::Normal);
+            cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+            Err(reason)
+        }
+        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Failed(eval_err) => {
+            let reason = ExitReason::Custom(Arc::from(format!("{eval_err:?}")));
+            cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+            Err(reason)
+        }
+        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Yielded {
+            resume_site,
+        } => {
+            cold.inline_words = new_inline_words;
+            cold.words_len = new_words_len;
+            cold.resume_site = resume_site;
+            cold.wait_kind = JitWaitKind::Yielded;
+            cold.deadline_ms_p1 =
+                ColdParkedVm::encode_deadline(cold.shared.start_instant, recv_deadline);
+
+            let local_has_state = local_pdict.borrow().is_some()
+                || local_tslot.borrow().is_some()
+                || local_lifetime.get().is_some();
+            if existing_aux.is_some()
+                || local_has_state
+                || !new_spill_words.is_empty()
+                || active_mark_ref.is_some()
+                || current_gs_from.is_some()
+                || !matches!(staged_gs_reply, StagedGsReply::None)
+                || gs_init_ack.is_some()
+                || owns_resources
+            {
+                let mut a = existing_aux.unwrap_or_else(|| {
+                    let mut fresh = Box::new(ColdJitAux::new_empty());
+                    fresh.process_dict = local_pdict;
+                    fresh.table_slot = local_tslot;
+                    if let Some(lt) = local_lifetime.get() {
+                        let _ = fresh.lifetime.set(Arc::clone(lt));
+                    }
+                    fresh
+                });
+                a.spill_words = new_spill_words;
+                a.active_mark_ref = active_mark_ref;
+                a.current_gs_from = current_gs_from;
+                a.staged_gs_reply = staged_gs_reply;
+                a.gs_init_ack = gs_init_ack;
+                a.owns_resources = owns_resources;
+                if !a.is_clean_and_unused() {
+                    cold.aux = Some(a);
+                }
+            }
+            Ok(StepOutcome::Yielded {
+                reds_used: ctx.reds_used(),
+            })
+        }
+        crate::cranelift_jit::proc_stackless::StacklessTurnExit::Parked {
+            resume_site,
+        } => {
+            if let Some(reason) = pending_self_exit.take() {
+                cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+                return Err(reason);
+            }
+            cold.inline_words = new_inline_words;
+            cold.words_len = new_words_len;
+            cold.resume_site = resume_site;
+
+            let mut gs_start_wait: Option<(Arc<GsInitAck>, bool)> = None;
+            let wait_timeout_ms = match pending {
+                PendingWait::RecvWaitTake {
+                    wait_op_idx,
+                    timeout_ms,
+                    ..
+                } => {
+                    cold.wait_kind = JitWaitKind::RecvWaitTake;
+                    cold.wait_op_idx = wait_op_idx as u16;
+                    cold.set_timeout_ms(timeout_ms);
+                    cold.deadline_ms_p1 =
+                        ColdParkedVm::encode_deadline(cold.shared.start_instant, recv_deadline);
+                    timeout_ms
+                }
+                PendingWait::Recv { timeout_ms, .. } => {
+                    cold.wait_kind = JitWaitKind::Recv;
+                    cold.set_timeout_ms(timeout_ms);
+                    cold.deadline_ms_p1 =
+                        ColdParkedVm::encode_deadline(cold.shared.start_instant, recv_deadline);
+                    timeout_ms
+                }
+                PendingWait::GsEvent { timeout_ms, .. } => {
+                    cold.wait_kind = JitWaitKind::GsEvent;
+                    cold.set_timeout_ms(timeout_ms);
+                    cold.deadline_ms_p1 = 0;
+                    timeout_ms
+                }
+                PendingWait::Sleep { deadline, .. } => {
+                    let rem_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
+                        as u64;
+                    cold.wait_kind = JitWaitKind::Sleep;
+                    cold.set_timeout_ms(rem_ms);
+                    cold.deadline_ms_p1 = ColdParkedVm::encode_deadline(
+                        cold.shared.start_instant,
+                        Some(deadline),
+                    );
+                    rem_ms
+                }
+                PendingWait::GsStart {
+                    ack, with_monitor, ..
+                } => {
+                    cold.wait_kind = JitWaitKind::GsStart;
+                    cold.set_timeout_ms(TIMEOUT_INFINITY);
+                    cold.deadline_ms_p1 = 0;
+                    gs_start_wait = Some((ack, with_monitor));
+                    TIMEOUT_INFINITY
+                }
+                _ => {
+                    let reason = ExitReason::Custom(Arc::from("unexpected stackless park state"));
+                    cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
+                    return Err(reason);
+                }
+            };
+
+            let local_has_state = local_pdict.borrow().is_some()
+                || local_tslot.borrow().is_some()
+                || local_lifetime.get().is_some();
+            if existing_aux.is_some()
+                || local_has_state
+                || !new_spill_words.is_empty()
+                || active_mark_ref.is_some()
+                || current_gs_from.is_some()
+                || !matches!(staged_gs_reply, StagedGsReply::None)
+                || gs_init_ack.is_some()
+                || gs_start_wait.is_some()
+                || owns_resources
+            {
+                let mut a = existing_aux.unwrap_or_else(|| {
+                    let mut fresh = Box::new(ColdJitAux::new_empty());
+                    fresh.process_dict = local_pdict;
+                    fresh.table_slot = local_tslot;
+                    if let Some(lt) = local_lifetime.get() {
+                        let _ = fresh.lifetime.set(Arc::clone(lt));
+                    }
+                    fresh
+                });
+                a.spill_words = new_spill_words;
+                a.active_mark_ref = active_mark_ref;
+                a.current_gs_from = current_gs_from;
+                a.staged_gs_reply = staged_gs_reply;
+                a.gs_init_ack = gs_init_ack;
+                a.gs_start_wait = gs_start_wait;
+                a.owns_resources = owns_resources;
+                if !a.is_clean_and_unused() {
+                    cold.aux = Some(a);
+                }
+            }
+
+            Ok(StepOutcome::WaitReceive {
+                timeout_ms: wait_timeout_ms,
+                reds_used: ctx.reds_used(),
+            })
+        }
+    }
+}
+
 fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>) -> StepOutcome {
     ensure_worker_drop_offload_armed();
 
-    // 1. Fast transition or zero-rehydrate handling before running Hot step:
     match proc_cell {
         CompactVmProc::Empty => {
             return StepOutcome::Exited {
@@ -4339,18 +5594,18 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
             ctx.set_code_epoch((u.shared.code.version as u32).max(1));
             let ack = u.gs_init_ack.take();
             let shared = Arc::clone(&u.shared);
-            // Move closure_val out without running UnstartedVmProc::drop on ack:
-            let closure_val = unsafe {
-                std::ptr::read(&u.closure_val).into_inner()
-            };
-            // Forget `u.closure_val` while still dropping `u.shared` cleanly:
+            let closure_val = unsafe { std::ptr::read(&u.closure_val).into_inner() };
             unsafe {
                 std::ptr::drop_in_place(&mut u.shared);
                 std::ptr::drop_in_place(&mut u.gs_init_ack);
             }
             std::mem::forget(u);
             if ack.is_none()
-                && !shared.frame_opts.shared.as_ref().is_some_and(|b| b.is_control())
+                && !shared
+                    .frame_opts
+                    .shared
+                    .as_ref()
+                    .is_some_and(|b| b.is_control())
             {
                 if let Some((compiled, seg_name)) = &shared.spawn_oneshot_jit {
                     let jit_opts = crate::eval::Options {
@@ -4406,7 +5661,9 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                                 reply: None,
                                 output: Vec::new(),
                                 stats: crate::eval::Stats::default(),
-                                error: Some(crate::eval::Error::InvalidPlan("oneshot fallback".into())),
+                                error: Some(crate::eval::Error::InvalidPlan(
+                                    "oneshot fallback".into(),
+                                )),
                             },
                         )
                     };
@@ -4442,6 +5699,38 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                         };
                     }
                 }
+
+                // Zero-alloc stackless mounted spawn fast path when hot fiber pool is full!
+                let live_hint = shared.handle.live_processes();
+                if !crate::cranelift_jit::fiber::can_acquire_proc_fiber(live_hint) {
+                    if let Some(spawn_exec) = &shared.spawn_exec {
+                        if let Ok(mut runner) = checkout_mounted_runner(&shared) {
+                            if !Arc::ptr_eq(&runner.vm.shared, &shared) {
+                                runner.vm.shared = Arc::clone(&shared);
+                            }
+                            runner.vm.is_root = false;
+                            runner.vm.pooled_inactive = false;
+                            runner.vm.fuel_accounted = 0;
+                            runner.vm.recv_deadline = None;
+                            runner.vm.pending = PendingWait::None;
+                            if let Err(err) = runner.vm.frame.reset_mounted_proc_spawn(
+                                &shared.code,
+                                spawn_exec,
+                                closure_val,
+                                &shared.frame_opts,
+                                &mut runner.clean_leaf,
+                            ) {
+                                checkin_mounted_runner(runner);
+                                return StepOutcome::Exited {
+                                    reason: ExitReason::Custom(Arc::from(format!("{err:?}"))),
+                                    reds_used: 1,
+                                };
+                            }
+                            let outcome = runner.vm.step(ctx);
+                            return finish_mounted_step(runner, outcome, Some(shared), None, proc_cell);
+                        }
+                    }
+                }
             }
             match acquire_vm_state_for_spawn(shared, closure_val, ack.clone()) {
                 Ok(st) => {
@@ -4467,7 +5756,6 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                     reds_used: 1,
                 };
             }
-            // Fast spurious-wakeup filter: stay cold with 0 rehydration if event hasn't arrived yet!
             let cur_timeout = cold.timeout_ms();
             let cur_dl = cold.recv_deadline();
             let ready = match cold.wait_kind {
@@ -4534,17 +5822,40 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
             else {
                 unreachable!()
             };
-            match taken_cold.into_rehydrated_state() {
-                Ok(st) => {
-                    *proc_cell = CompactVmProc::Hot(st);
-                }
+            let mut runner = match checkout_mounted_runner(&taken_cold.shared) {
+                Ok(r) => r,
                 Err(reason) => {
                     return StepOutcome::Exited {
                         reason,
                         reds_used: ctx.reds_used(),
                     };
                 }
-            }
+            };
+            let (salvaged_shared, salvaged_spill) = match taken_cold.mount_into_runner(&mut runner) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    runner.vm.frame.scrub_mounted_proc(&mut runner.clean_leaf);
+                    checkin_mounted_runner(runner);
+                    return StepOutcome::Exited {
+                        reason,
+                        reds_used: ctx.reds_used(),
+                    };
+                }
+            };
+            let outcome = runner.vm.step(ctx);
+            return finish_mounted_step(runner, outcome, Some(salvaged_shared), salvaged_spill, proc_cell);
+        }
+        CompactVmProc::Jit(cold_jit) => {
+            return match step_cold_jit_proc(cold_jit, ctx) {
+                Ok(outcome) => outcome,
+                Err(reason) => {
+                    *proc_cell = CompactVmProc::Empty;
+                    StepOutcome::Exited {
+                        reason,
+                        reds_used: ctx.reds_used().max(1),
+                    }
+                }
+            };
         }
         CompactVmProc::Hot(_) => {}
     }
@@ -4596,11 +5907,18 @@ fn spawn_child_vm_shared(
         return Err(ExitReason::Noproc);
     }
     let is_gs = gs_ack.is_some();
-    let child_proc = CompactVmProc::Unstarted(UnstartedVmProc {
-        shared: Arc::clone(shared),
-        closure_val: PackedValue8::new(closure_val),
-        gs_init_ack: gs_ack,
-    });
+    let child_proc = if let Some(jit_proc) =
+        try_make_cold_jit_proc_from_closure(shared, &closure_val, gs_ack.as_ref())
+    {
+        drop(closure_val);
+        CompactVmProc::Jit(jit_proc)
+    } else {
+        CompactVmProc::Unstarted(UnstartedVmProc {
+            shared: Arc::clone(shared),
+            closure_val: PackedValue8::new(closure_val),
+            gs_init_ack: gs_ack,
+        })
+    };
 
     if is_gs {
         shared
@@ -4822,6 +6140,7 @@ pub fn execute_prepared(
         code: Arc::clone(&prepared.image),
         spawn_exec: prepared.spawn_exec.clone(),
         spawn_oneshot_jit: prepared.spawn_oneshot_jit.clone(),
+        spawn_stackless_jit: prepared.spawn_stackless_jit.clone(),
         op_meta: Arc::clone(&prepared.op_meta),
         fast_ops: Arc::clone(&prepared.fast_ops),
         wait_take_ops: Arc::clone(&prepared.wait_take_ops),

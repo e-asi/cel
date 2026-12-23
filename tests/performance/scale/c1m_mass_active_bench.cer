@@ -1,0 +1,155 @@
+//! C1M 1,000,000-Resident Mass-Active & Tail-Index Latency Benchmark (`c1m_mass_active_bench.cer`).
+//!
+//! Covers both low-in-flight single-target probes and high-in-flight concurrent active workloads
+//! across 1,000,000 simultaneously resident `.cer` processes (each armed with a 60s `receive ... after` timer):
+//! 1. `spawn_ms`: Time to spawn & park 1,000,000 timed echo processes (`vec_with_capacity(1000000)`).
+//! 2. `rtt_first_us`: 10,000 ping-pong RTTs (20,000 hops) to Process #1 (`pids[0]`).
+//! 3. `rtt_millionth_us`: 10,000 ping-pong RTTs (20,000 hops) to Process #1,000,000 (`pids[999999]`).
+//! 4. `scatter_1m_us`: 10,000 ping-pong RTTs (20,000 hops) strided across all 1M slots (`stride = 7919`).
+//! 5. `pareto_w64_64k_us`: Sliding window of `in-flight = 64` concurrent active requests across `64,000`
+//!    operations (`128,000` hops), 90% targeting 10,000 posterior active sessions `[500,000..510,000)`
+//!    (outside the initial fiber window) and 10% striding across all 1,000,000 cold processes.
+//! 6. `mass_100k_burst_us`: 100,000 distinct processes (`((i + 1) * 7919) % 1,000,000`) woken simultaneously
+//!    (`in-flight = 100,000`, `200,000` total message hops) before draining all 100,000 replies.
+
+echo_loop(): bool ->
+    m: {Pid, u64} = receive
+        req -> req
+    after 60000 ->
+        {self(), 0}
+    end,
+    {reply, v} = m,
+    case v == 0 of
+        true -> true;
+        false ->
+            reply ! (v + 1),
+            echo_loop()
+    end.
+
+spawn_all(rem: u64, acc: Vec<Pid>): Vec<Pid> ->
+    case rem == 0 of
+        true -> acc;
+        false ->
+            p = spawn(fn() -> echo_loop() end),
+            vec_push(acc, p),
+            spawn_all(rem - 1, acc)
+    end.
+
+ping_fixed(target: Pid, rem: u64, v: u64): u64 ->
+    case rem == 0 of
+        true -> v;
+        false ->
+            target ! {self(), v},
+            next: u64 = receive
+                r -> r
+            end,
+            ping_fixed(target, rem - 1, next)
+    end.
+
+ping_scatter(pids: Vec<Pid>, n: u64, rem: u64, pos: u64, v: u64): {Vec<Pid>, u64} ->
+    case rem == 0 of
+        true -> {pids, v};
+        false ->
+            next_pos = (pos + 7919) % n,
+            pids[next_pos] ! {self(), v},
+            next: u64 = receive
+                r -> r
+            end,
+            ping_scatter(pids, n, rem - 1, next_pos, next)
+    end.
+
+pareto_target_idx(step: u64, n: u64, hot_base: u64, hot_span: u64): u64 ->
+    case (step % 10) == 0 of
+        true -> ((step + 1) * 7919) % n;
+        false -> hot_base + ((step * 157 + 31) % hot_span)
+    end.
+
+pareto_seed_window(me: Pid, pids: Vec<Pid>, n: u64, hot_base: u64, hot_span: u64, step: u64, win: u64): Vec<Pid> ->
+    case step == win of
+        true -> pids;
+        false ->
+            idx = pareto_target_idx(step, n, hot_base, hot_span),
+            one: u64 = 1,
+            pids[idx] ! {me, one},
+            pareto_seed_window(me, pids, n, hot_base, hot_span, step + 1, win)
+    end.
+
+pareto_pump_window(me: Pid, pids: Vec<Pid>, n: u64, hot_base: u64, hot_span: u64, sent: u64, total: u64, recv_rem: u64, acc: u64): {Vec<Pid>, u64} ->
+    case recv_rem == 0 of
+        true -> {pids, acc};
+        false ->
+            rep: u64 = receive
+                r -> r
+            end,
+            case sent < total of
+                true ->
+                    idx = pareto_target_idx(sent, n, hot_base, hot_span),
+                    one: u64 = 1,
+                    pids[idx] ! {me, one},
+                    pareto_pump_window(me, pids, n, hot_base, hot_span, sent + 1, total, recv_rem - 1, acc + rep);
+                false ->
+                    pareto_pump_window(me, pids, n, hot_base, hot_span, sent, total, recv_rem - 1, acc + rep)
+            end
+    end.
+
+collect_u64(rem: u64, acc: u64): u64 ->
+    case rem == 0 of
+        true -> acc;
+        false ->
+            x: u64 = receive
+                r -> r
+            end,
+            collect_u64(rem - 1, acc + x)
+    end.
+
+blast_burst(me: Pid, pids: Vec<Pid>, n: u64, i: u64, burst: u64): Vec<Pid> ->
+    case i == burst of
+        true -> pids;
+        false ->
+            idx = ((i + 1) * 7919) % n,
+            one: u64 = 1,
+            pids[idx] ! {me, one},
+            blast_burst(me, pids, n, i + 1, burst)
+    end.
+
+main(): {u64, u64, u64, u64, u64, u64, u64} ->
+    n: u64 = 1000000,
+    rounds: u64 = 10000,
+    ts0 = std::time::monotonic_us(),
+    pids: Vec<Pid> = vec_with_capacity(1000000),
+    pids2 = spawn_all(n, pids),
+    _ = receive after 120 -> true end,
+    spawn_ms = (std::time::monotonic_us() - ts0) / 1000,
+
+    p1 = pids2[0],
+    pn = pids2[n - 1],
+
+    v0: u64 = 1,
+    v1w = ping_fixed(p1, 200, v0),
+    t1 = std::time::monotonic_us(),
+    v1 = ping_fixed(p1, rounds, v1w),
+    rtt_first_us = std::time::monotonic_us() - t1,
+
+    v2w = ping_fixed(pn, 200, v1),
+    t2 = std::time::monotonic_us(),
+    v2 = ping_fixed(pn, rounds, v2w),
+    rtt_millionth_us = std::time::monotonic_us() - t2,
+
+    {pids3, v3w} = ping_scatter(pids2, n, 200, 0, v2),
+    t3 = std::time::monotonic_us(),
+    {pids4, v3} = ping_scatter(pids3, n, rounds, 0, v3w),
+    scatter_1m_us = std::time::monotonic_us() - t3,
+
+    me = self(),
+    t4 = std::time::monotonic_us(),
+    pids5 = pareto_seed_window(me, pids4, n, 500000, 10000, 0, 64),
+    {pids6, pareto_sum} = pareto_pump_window(me, pids5, n, 500000, 10000, 64, 64000, 64000, 0),
+    pareto_w64_64k_us = std::time::monotonic_us() - t4,
+
+    t5 = std::time::monotonic_us(),
+    _pids7 = blast_burst(me, pids6, n, 0, 100000),
+    burst_sum = collect_u64(100000, 0),
+    mass_100k_burst_us = std::time::monotonic_us() - t5,
+
+    csum = v3 + pareto_sum + burst_sum,
+    {spawn_ms, rtt_first_us, rtt_millionth_us, scatter_1m_us, pareto_w64_64k_us, mass_100k_burst_us, csum}.

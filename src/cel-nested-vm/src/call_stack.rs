@@ -107,6 +107,7 @@ pub(crate) struct State{
  spare:Vec<RegisterBuffers>,spare_bytes:usize,
  parents:Vec<Parent>,bytes:usize,storage_bytes:usize,
  dynamic_depth:usize,
+ parents_dirty:bool,
 }
 // Validated functions are limited to 1024 per call graph.
 const NO_CALL:u16=u16::MAX;
@@ -137,10 +138,7 @@ impl Prepared{
  pub(crate) fn entry_function(&self) -> &Arc<Function> {
   &self.function
  }
- #[inline]
- pub(crate) fn target_result_shape(&self, target_id: usize, dest: Reg) -> Option<Arc<celc_mir::sum_layout::ValueShape>> {
-  self.targets.get(target_id)?.function.kinds.get(dest.0).cloned().map(Arc::new)
- }
+
  /// Compile exactly the synchronous graph reachable from this segment. Segment
  /// entry names and helpers belong to the same immutable source plan.
  #[allow(dead_code)]
@@ -168,7 +166,7 @@ impl State{
   for buf in self.spare.drain(..) {
    buf.recycle();
   }
-  self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;self.dynamic_depth=0;
+  self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;self.dynamic_depth=0;self.parents_dirty=false;
  }
  fn callee(&self,pc:Cursor)->Option<usize>{
   let id=*self.targets[self.current].sites.get(pc.block)?.get(pc.next_op)?;
@@ -307,7 +305,7 @@ impl Machine{
   if let Some(body)=prepared.targets[prepared.entry].compiled.get(){
    machine.active_body=Some((Arc::clone(&prepared.function),Arc::clone(body)));
   }
-  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0,dynamic_depth:0});}
+  if prepared.needs_calls{machine.calls=Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0,dynamic_depth:0,parents_dirty:false});}
   Ok(machine)
  }
  /// Switch an existing `Machine` in-place to another prepared segment of the
@@ -343,7 +341,7 @@ impl Machine{
   self.active_body=prepared.targets[prepared.entry].compiled.get()
    .map(|body|(Arc::clone(&prepared.function),Arc::clone(body)));
   self.calls=if prepared.needs_calls{
-   Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0,dynamic_depth:0})
+   Some(State{functions:Arc::clone(&prepared.functions),targets:prepared.targets.clone(),current:prepared.entry,parents:Vec::new(),spare:Vec::new(),spare_bytes:0,bytes:0,storage_bytes:0,dynamic_depth:0,parents_dirty:false})
   }else{None};
   self.cursor=crate::Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;
@@ -385,6 +383,7 @@ impl Machine{
  pub(crate) fn unwind_dynamic_fault(&mut self,message:String)->Result<bool,Fault>{
   let Some(calls)=self.calls.as_mut() else{return Ok(false);};
   if calls.dynamic_depth==0{return Ok(false);}
+  calls.parents_dirty=true;
   while let Some(parent)=calls.parents.pop(){
    calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);
    calls.storage_bytes-=register_storage(parent.registers.len());
@@ -477,6 +476,7 @@ impl Machine{
   calls.current=id;
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
   calls.storage_bytes+=register_storage(parent.registers.len());
+  calls.parents_dirty=true;
   calls.parents.push(parent);Ok(())
  }
  pub(crate) fn begin_dynamic_call(
@@ -517,6 +517,7 @@ impl Machine{
   calls.dynamic_depth+=1;
   calls.bytes+=parent.memory.as_ref().map_or(0,|memory|memory.live);
   calls.storage_bytes+=register_storage(parent.registers.len());
+  calls.parents_dirty=true;
   calls.parents.push(parent);
   Ok(())
  }
@@ -575,6 +576,7 @@ impl Machine{
   }
   let parent=self.calls.as_mut().and_then(|calls|{
    let parent=calls.parents.pop()?;
+   calls.parents_dirty=true;
    calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);
    calls.storage_bytes-=register_storage(parent.registers.len());Some(parent)
   });
@@ -1121,6 +1123,7 @@ impl Machine {
                 bytes: parent_live_bytes,
                 storage_bytes: parent_storage_bytes,
                 dynamic_depth: 0,
+                parents_dirty: count > 1,
             })
         } else {
             None
@@ -1139,4 +1142,470 @@ impl Machine {
         };
         Ok((machine, decode_dest(leaf_m), leaf_tid))
     }
+
+    pub(crate) fn scrub_mounted_for_pool(&mut self, clean_leaf: &mut bool) {
+        if !*clean_leaf {
+            for slot in &mut self.registers {
+                if let Some(val) = slot.take() {
+                    celc_mir::sum_layout::drop_value_iterative(val);
+                }
+            }
+            if let Some(mem) = &mut self.memory {
+                mem.costs.fill(0);
+                mem.live = 0;
+                if let Some(vc) = &mut mem.views {
+                    vc.clear();
+                }
+            }
+            *clean_leaf = true;
+        }
+        if let Some(calls) = &mut self.calls {
+            if calls.dynamic_depth > 0 {
+                calls.clear();
+            } else if calls.parents_dirty {
+                for p in &mut calls.parents {
+                    for slot in &mut p.registers {
+                        if let Some(val) = slot.take() {
+                            celc_mir::sum_layout::drop_value_iterative(val);
+                        }
+                    }
+                    if let Some(mem) = &mut p.memory {
+                        mem.costs.fill(0);
+                        mem.live = 0;
+                        if let Some(vc) = &mut mem.views {
+                            vc.clear();
+                        }
+                    }
+                }
+                calls.bytes = 0;
+                calls.parents_dirty = false;
+            }
+        }
+        self.terminal = false;
+    }
+
+    pub(crate) fn reset_single_arg_prepared_in_place(
+        &mut self,
+        code: &Arc<CodeImage>,
+        prepared: &Prepared,
+        arg0: Value,
+        clean_leaf: &mut bool,
+    ) -> Result<usize, Fault> {
+        if prepared.function.parameters.len() != 1 {
+            return Err(Fault::InvalidValue("expected 1-arg spawned entry".into()));
+        }
+        self.scrub_mounted_for_pool(clean_leaf);
+        if !Arc::ptr_eq(&self.code, code) {
+            self.code = Arc::clone(code);
+        }
+        if self.jit.as_ref().is_none_or(|j| !Arc::ptr_eq(j, &prepared.jit)) {
+            self.jit = Some(Arc::clone(&prepared.jit));
+        }
+        let regs_len = prepared.function.kinds.len();
+        if !Arc::ptr_eq(&self.function, &prepared.function) || self.registers.len() != regs_len {
+            self.function = Arc::clone(&prepared.function);
+            self.vectors = prepared.vectors.clone();
+            self.active_body = prepared.targets[prepared.entry]
+                .compiled
+                .get()
+                .map(|b| (Arc::clone(&prepared.function), Arc::clone(b)));
+            self.registers.resize_with(regs_len, || None);
+            self.registers.truncate(regs_len);
+            if let Some(mem) = &mut self.memory {
+                mem.costs.resize(regs_len, 0);
+                mem.costs.truncate(regs_len);
+                mem.views = None;
+            } else {
+                self.memory = Some(RegisterBudget {
+                    costs: vec![0; regs_len],
+                    live: 0,
+                    views: None,
+                });
+            }
+        }
+        if prepared.needs_calls {
+            match &mut self.calls {
+                Some(calls) => {
+                    if !calls.parents.is_empty() {
+                        calls.clear();
+                    }
+                    if !Arc::ptr_eq(&calls.targets, &prepared.targets) {
+                        calls.functions = Arc::clone(&prepared.functions);
+                        calls.targets = prepared.targets.clone();
+                    }
+                    calls.current = prepared.entry;
+                    calls.bytes = 0;
+                    calls.storage_bytes = 0;
+                    calls.parents_dirty = false;
+                }
+                None => {
+                    self.calls = Some(State {
+                        functions: Arc::clone(&prepared.functions),
+                        targets: prepared.targets.clone(),
+                        current: prepared.entry,
+                        parents: Vec::new(),
+                        spare: Vec::new(),
+                        spare_bytes: 0,
+                        bytes: 0,
+                        storage_bytes: 0,
+                        dynamic_depth: 0,
+                        parents_dirty: false,
+                    });
+                }
+            }
+        } else {
+            self.calls = None;
+        }
+        let r0 = prepared.function.parameters[0];
+        let cost = crate::eval::typed_logical_bytes(&arg0, &prepared.function.kinds[r0.0])?;
+        if let Some(mem) = &mut self.memory {
+            mem.costs[r0.0] = cost;
+            mem.live = cost;
+        }
+        self.registers[r0.0] = Some(arg0);
+        *clean_leaf = false;
+        self.cursor = Cursor {
+            block: 0,
+            next_op: 0,
+            entered: false,
+            predecessor: None,
+        };
+        self.terminal = false;
+        Ok(cost)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mount_sparse_in_place<F>(
+        &mut self,
+        code: &Arc<CodeImage>,
+        prepared: &Prepared,
+        frames_inline: &[CompactFrameMeta; 2],
+        frame_count: u8,
+        frames_overflow: &[CompactFrameMeta],
+        clean_leaf: &mut bool,
+        load_regs: F,
+    ) -> Result<Option<Reg>, Fault>
+    where
+        F: FnOnce(&mut dyn FnMut(u8, u16, Value) -> Result<(), Fault>) -> Result<(), Fault>,
+    {
+        let count = frame_count as usize;
+        if count == 0 {
+            return Err(invalid("empty dehydrated frame stack"));
+        }
+        self.scrub_mounted_for_pool(clean_leaf);
+        if !Arc::ptr_eq(&self.code, code) {
+            self.code = Arc::clone(code);
+        }
+        if self.jit.as_ref().is_none_or(|j| !Arc::ptr_eq(j, &prepared.jit)) {
+            self.jit = Some(Arc::clone(&prepared.jit));
+        }
+
+        let meta_at = |i: usize| -> CompactFrameMeta {
+            if count <= 2 {
+                frames_inline[i]
+            } else {
+                frames_overflow[i]
+            }
+        };
+        let decode_cursor = |m: CompactFrameMeta| -> Cursor {
+            let pred_p1 = m.pred_plus_one();
+            Cursor {
+                block: m.block(),
+                next_op: m.next_op(),
+                entered: m.entered(),
+                predecessor: if pred_p1 == 0 { None } else { Some(pred_p1 - 1) },
+            }
+        };
+        let decode_dest = |m: CompactFrameMeta| -> Option<Reg> {
+            let dest_p1 = m.dest_plus_one();
+            if dest_p1 == 0 { None } else { Some(Reg(dest_p1 - 1)) }
+        };
+
+        let parent_count = count - 1;
+        let leaf_m = meta_at(parent_count);
+        let leaf_tid = leaf_m.target_id();
+        let leaf_target = prepared
+            .targets
+            .get(leaf_tid)
+            .ok_or_else(|| invalid("dehydrated target out of range"))?;
+        let leaf_slots = leaf_target.function.kinds.len();
+        if !Arc::ptr_eq(&self.function, &leaf_target.function) || self.registers.len() != leaf_slots {
+            self.function = Arc::clone(&leaf_target.function);
+            self.vectors = leaf_target.vectors.clone();
+            self.active_body = leaf_target
+                .compiled
+                .get()
+                .map(|b| (Arc::clone(&leaf_target.function), Arc::clone(b)));
+            self.registers.resize_with(leaf_slots, || None);
+            self.registers.truncate(leaf_slots);
+            if let Some(mem) = &mut self.memory {
+                mem.costs.resize(leaf_slots, 0);
+                mem.costs.truncate(leaf_slots);
+                mem.views = None;
+            } else {
+                self.memory = Some(RegisterBudget {
+                    costs: vec![0; leaf_slots],
+                    live: 0,
+                    views: None,
+                });
+            }
+        }
+        self.cursor = decode_cursor(leaf_m);
+        self.terminal = false;
+        *clean_leaf = false;
+
+        if prepared.needs_calls {
+            if self.calls.is_none() {
+                self.calls = Some(State {
+                    functions: Arc::clone(&prepared.functions),
+                    targets: prepared.targets.clone(),
+                    current: leaf_tid,
+                    spare: Vec::new(),
+                    spare_bytes: 0,
+                    parents: Vec::new(),
+                    bytes: 0,
+                    storage_bytes: 0,
+                    dynamic_depth: 0,
+                    parents_dirty: false,
+                });
+            }
+            let calls = self.calls.as_mut().unwrap();
+            let targets_match = Arc::ptr_eq(&calls.targets, &prepared.targets);
+            if !targets_match {
+                calls.clear();
+                calls.functions = Arc::clone(&prepared.functions);
+                calls.targets = prepared.targets.clone();
+            }
+            calls.current = leaf_tid;
+            let same_parents = targets_match
+                && calls.parents.len() == parent_count
+                && (0..parent_count).all(|i| {
+                    calls.parents[i].target == meta_at(i).target_id()
+                        && calls.parents[i].saved_module.is_none()
+                });
+            if same_parents {
+                for (i, parent) in calls.parents.iter_mut().enumerate().take(parent_count) {
+                    let m = meta_at(i);
+                    parent.cursor = decode_cursor(m);
+                    parent.destination = decode_dest(m);
+                }
+            } else {
+                calls.clear();
+                let mut storage_bytes = 0usize;
+                for i in 0..parent_count {
+                    let m = meta_at(i);
+                    let tid = m.target_id();
+                    let pt = prepared
+                        .targets
+                        .get(tid)
+                        .ok_or_else(|| invalid("dehydrated parent target out of range"))?;
+                    let n_slots = pt.function.kinds.len();
+                    let RegisterBuffers {
+                        mut registers,
+                        mut costs,
+                    } = RegisterBuffers::default().acquire(n_slots);
+                    registers.clear();
+                    registers.resize_with(n_slots, || None);
+                    costs.clear();
+                    costs.resize(n_slots, 0);
+                    storage_bytes = storage_bytes.saturating_add(register_storage(n_slots));
+                    calls.parents.push(Parent {
+                        target: tid,
+                        function: Arc::clone(&pt.function),
+                        registers,
+                        cursor: decode_cursor(m),
+                        memory: Some(RegisterBudget {
+                            costs,
+                            live: 0,
+                            views: None,
+                        }),
+                        destination: decode_dest(m),
+                        vectors: pt.vectors.clone(),
+                        saved_module: None,
+                    });
+                }
+                calls.storage_bytes = storage_bytes;
+                calls.bytes = 0;
+                calls.parents_dirty = false;
+            }
+        } else {
+            if parent_count > 0 {
+                return Err(invalid("unexpected parent frames without call graph"));
+            }
+            self.calls = None;
+        }
+
+        let parent_count_u8 = parent_count as u8;
+        let mut insert_one = |fi: u8, ri: u16, val: Value| -> Result<(), Fault> {
+            let idx = ri as usize;
+            if fi == parent_count_u8 {
+                let shape = self
+                    .function
+                    .kinds
+                    .get(idx)
+                    .ok_or_else(|| invalid("dehydrated leaf reg out of range"))?;
+                let cost = crate::eval::typed_logical_bytes(&val, shape)?;
+                if let Some(mem) = &mut self.memory {
+                    mem.costs[idx] = cost;
+                    mem.live = mem.live.saturating_add(cost);
+                }
+                self.registers[idx] = Some(val);
+            } else {
+                let calls = self
+                    .calls
+                    .as_mut()
+                    .ok_or_else(|| invalid("missing parent call state"))?;
+                let p = calls
+                    .parents
+                    .get_mut(fi as usize)
+                    .ok_or_else(|| invalid("dehydrated frame index out of range"))?;
+                let shape = p
+                    .function
+                    .kinds
+                    .get(idx)
+                    .ok_or_else(|| invalid("dehydrated parent reg out of range"))?;
+                let cost = crate::eval::typed_logical_bytes(&val, shape)?;
+                if let Some(mem) = &mut p.memory {
+                    mem.costs[idx] = cost;
+                    mem.live = mem.live.saturating_add(cost);
+                }
+                calls.bytes = calls.bytes.saturating_add(cost);
+                calls.parents_dirty = true;
+                p.registers[idx] = Some(val);
+            }
+            Ok(())
+        };
+        load_regs(&mut insert_one)?;
+        Ok(decode_dest(leaf_m))
+    }
+
+    pub(crate) fn extract_sparse_in_place<F>(
+        &mut self,
+        prepared: &Prepared,
+        inline_dest: Option<Reg>,
+        frames_inline: &mut [CompactFrameMeta; 2],
+        frames_overflow: &mut Vec<CompactFrameMeta>,
+        clean_leaf: &mut bool,
+        mut emit_reg: F,
+    ) -> Option<u8>
+    where
+        F: FnMut(u8, u16, Value),
+    {
+        if self.terminal || self.in_dynamic_module() {
+            return None;
+        }
+        let parent_len = self.calls.as_ref().map_or(0, |c| c.parents.len());
+        let total_frames = parent_len + 1;
+        if total_frames > 64 {
+            return None;
+        }
+        let encode_meta =
+            |target_id: usize, cur: Cursor, dest: Option<Reg>| -> Option<CompactFrameMeta> {
+                let pred_p1 = match cur.predecessor {
+                    None => 0usize,
+                    Some(p) => p.checked_add(1)?,
+                };
+                let dest_p1 = match dest {
+                    None => 0usize,
+                    Some(r) => r.0.checked_add(1)?,
+                };
+                CompactFrameMeta::encode(
+                    target_id,
+                    cur.block,
+                    cur.next_op,
+                    pred_p1,
+                    dest_p1,
+                    cur.entered,
+                )
+            };
+
+        let leaf_target_id = self.calls.as_ref().map_or(prepared.entry, |c| c.current);
+        frames_overflow.clear();
+        if let Some(calls) = &self.calls {
+            for (idx, p) in calls.parents.iter().enumerate() {
+                if p.saved_module.is_some() {
+                    return None;
+                }
+                let meta = encode_meta(p.target, p.cursor, p.destination)?;
+                if total_frames <= 2 {
+                    frames_inline[idx] = meta;
+                } else {
+                    frames_overflow.push(meta);
+                }
+            }
+        }
+        let leaf_meta = encode_meta(leaf_target_id, self.cursor, inline_dest)?;
+        if total_frames <= 2 {
+            frames_inline[parent_len] = leaf_meta;
+        } else {
+            frames_overflow.push(leaf_meta);
+        }
+
+        if let Some(calls) = &mut self.calls {
+            if calls.parents_dirty {
+                for (idx, p) in calls.parents.iter_mut().enumerate() {
+                    let target = &prepared.targets[p.target];
+                    let lv = target
+                        .liveness
+                        .get_or_init(|| FunctionLiveness::compute(&target.function));
+                    let mask = lv.live_mask_at(
+                        &target.function,
+                        p.cursor.block,
+                        p.cursor.next_op,
+                        p.cursor.entered,
+                        p.destination,
+                    );
+                    for (ri, slot) in p.registers.iter_mut().enumerate() {
+                        if let Some(val) = slot.take() {
+                            if (mask[ri / 64] & (1u64 << (ri % 64))) != 0 {
+                                emit_reg(idx as u8, ri as u16, val);
+                            } else {
+                                celc_mir::sum_layout::drop_value_iterative(val);
+                            }
+                        }
+                    }
+                    if let Some(mem) = &mut p.memory {
+                        mem.costs.fill(0);
+                        mem.live = 0;
+                        if let Some(vc) = &mut mem.views {
+                            vc.clear();
+                        }
+                    }
+                }
+                calls.bytes = 0;
+                calls.parents_dirty = false;
+            }
+        }
+
+        let leaf_target = &prepared.targets[leaf_target_id];
+        let leaf_lv = leaf_target
+            .liveness
+            .get_or_init(|| FunctionLiveness::compute(&leaf_target.function));
+        let leaf_mask = leaf_lv.live_mask_at(
+            &leaf_target.function,
+            self.cursor.block,
+            self.cursor.next_op.saturating_add(1),
+            self.cursor.entered,
+            inline_dest,
+        );
+        for (ri, slot) in self.registers.iter_mut().enumerate() {
+            if let Some(val) = slot.take() {
+                if (leaf_mask[ri / 64] & (1u64 << (ri % 64))) != 0 {
+                    emit_reg(parent_len as u8, ri as u16, val);
+                } else {
+                    celc_mir::sum_layout::drop_value_iterative(val);
+                }
+            }
+        }
+        if let Some(mem) = &mut self.memory {
+            mem.costs.fill(0);
+            mem.live = 0;
+            if let Some(vc) = &mut mem.views {
+                vc.clear();
+            }
+        }
+        *clean_leaf = true;
+        Some(total_frames as u8)
+    }
 }
+

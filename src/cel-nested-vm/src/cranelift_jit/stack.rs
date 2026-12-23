@@ -77,6 +77,11 @@ impl StackPlan {
 
     // Returns the remaining guest depth at which a callee must change stacks.
     // Zero is also the real guest depth fault. Keep room for its prologue.
+    #[inline]
+    pub(super) fn has_small_acyclic_bound(&self) -> bool {
+        self.acyclic_bytes.is_some_and(|bytes| bytes <= 128 * 1024)
+    }
+
     fn floor(&self, depth: u64, available: usize) -> Option<u64> {
         let available = available.checked_sub(RED_ZONE)?;
         if self.acyclic_bytes.is_some_and(|bytes| bytes <= available) {

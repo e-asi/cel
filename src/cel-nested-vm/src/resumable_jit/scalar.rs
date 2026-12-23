@@ -433,6 +433,12 @@ impl ViewCache {
         self.views_checked &= keep;
         self.views_present &= keep;
     }
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.views_checked = 0;
+        self.views_present = 0;
+        self.sequence_proofs.clear();
+    }
 }
 enum ValidSlots {
     Inline([u64; 1]),

@@ -618,3 +618,87 @@ main(): u64 ->
     // 100 + 200 + 777 + 2 = 1079
     assert_eq!(exec.outcome.reply, Some(Value::U64(1079)));
 }
+
+#[test]
+fn stateful_posterior_processes_beyond_4000_preserve_unboxed_stackless_state() {
+    let src = r#"
+struct CounterState {
+    id: u64,
+    acc: u64,
+    step: u64
+}
+
+mix_step(st: CounterState, delta: u64): CounterState ->
+    CounterState {
+        id: st.id,
+        acc: st.acc + delta * st.step + st.id,
+        step: st.step + 1
+    }.
+
+actor_loop(owner: Pid, st: CounterState): void ->
+    cmd: {u64, u64} = receive
+        m -> m
+    after 5000 ->
+        {0, 0}
+    end,
+    {op, val} = cmd,
+    case op == 0 of
+        true ->
+            owner ! {st.id, st.acc};
+        false ->
+            next_st = mix_step(st, val),
+            actor_loop(owner, next_st)
+    end.
+
+spawn_many(owner: Pid, i: u64, n: u64, acc: Vec<Pid>): Vec<Pid> ->
+    case i > n of
+        true -> acc;
+        false ->
+            init_st = CounterState { id: i, acc: 10, step: 1 },
+            p = spawn(fn[owner: Pid, init_st: CounterState]() ->
+                actor_loop(owner, init_st)
+            end),
+            vec_push(acc, p),
+            spawn_many(owner, i + 1, n, acc)
+    end.
+
+send_round(pids: Vec<Pid>, idx: u64, n: u64, op: u64, val: u64): Vec<Pid> ->
+    case idx == n of
+        true -> pids;
+        false ->
+            pids[idx] ! {op, val},
+            send_round(pids, idx + 1, n, op, val)
+    end.
+
+collect_all(rem: u64, total: u64): u64 ->
+    case rem == 0 of
+        true -> total;
+        false ->
+            {_id, acc}: {u64, u64} = receive
+                r -> r
+            after 10000 ->
+                {0, 0}
+            end,
+            collect_all(rem - 1, total + acc)
+    end.
+
+main(): u64 ->
+    n: u64 = 4000,
+    me = self(),
+    pids: Vec<Pid> = vec_with_capacity(4000),
+    pids1 = spawn_many(me, 1, n, pids),
+    pids2 = send_round(pids1, 0, n, 1, 3),
+    pids3 = send_round(pids2, 0, n, 1, 5),
+    _pids4 = send_round(pids3, 0, n, 0, 0),
+    collect_all(n, 0).
+"#;
+    let exec = evaluate(src, Mode::Program, Options::default())
+        .unwrap_or_else(|errs| panic!("4000 stateful posterior processes failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    // Each actor i in 1..=4000:
+    // init: acc = 10, step = 1
+    // round 1 (val=3): acc = 10 + 3*1 + i = 13 + i, step = 2
+    // round 2 (val=5): acc = (13 + i) + 5*2 + i = 23 + 2*i
+    // sum_{i=1..4000} (23 + 2*i) = 4000*23 + 4000*4001 = 92_000 + 16_004_000 = 16_096_000
+    assert_eq!(exec.outcome.reply, Some(Value::U64(16_096_000)));
+}

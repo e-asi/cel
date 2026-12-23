@@ -3921,6 +3921,30 @@ fn fast_direct_sleep_ms(ctx: &mut JitContext<'_>) -> u8 {
     if ms == 0 {
         return 0;
     }
+    if ctx.stackless_proc_mode {
+        let Some(host) = ctx.table_point_host else {
+            return FAULT_HOST_CALL as u8;
+        };
+        let inv = ctx.io_invocation.max(1);
+        let mut ord = ctx.io_ordinal;
+        let ver = ctx.io_version;
+        let rel = ctx.io_release;
+        let mut alloc_ticket = || -> Option<crate::owned_async::AwaitTicket> {
+            ord = ord.checked_add(1)?;
+            Some(crate::owned_async::AwaitTicket {
+                invocation: inv,
+                ordinal: ord,
+                version: ver,
+                release: rel,
+            })
+        };
+        let res = host.proc_sleep_park_inline(ms, &mut alloc_ticket);
+        ctx.io_ordinal = ord;
+        return match res {
+            Ok(()) => super::STATUS_PROC_PARKED,
+            Err(fault) => map_direct_io_fault(ctx, fault),
+        };
+    }
     let Some(ticket) = next_io_ticket(ctx) else {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
@@ -3968,7 +3992,7 @@ fn try_fast_direct_proc_words(
     ) else {
         return Some(FAULT_INVALID_VALUE as u8);
     };
-    let inv = ctx.io_invocation;
+    let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
     let mut ord = ctx.io_ordinal;
     let ver = ctx.io_version;
     let rel = ctx.io_release;
@@ -4001,14 +4025,19 @@ fn try_fast_direct_proc_words(
                 if ctx.quantum_limit != u64::MAX {
                     ctx.quantum_limit = ctx.fuel_used;
                 }
-                let control = super::jit_safepoint(ctx);
-                if control != 0 {
-                    return Some(control);
+                if !ctx.stackless_proc_mode {
+                    let control = super::jit_safepoint(ctx);
+                    if control != 0 {
+                        return Some(control);
+                    }
                 }
             }
             Some(0)
         }
         Ok(crate::owned_async::ProcWordsOutcome::Parked { ticket }) => {
+            if ctx.stackless_proc_mode {
+                return Some(super::STATUS_PROC_PARKED);
+            }
             let status = match super::fiber::suspend_for_io(
                 ctx,
                 super::fiber::FiberYieldKind::AwaitProc {
@@ -4076,7 +4105,7 @@ fn fast_direct_proc_value_fallback(
         }
         heap_args.as_mut_slice()
     };
-    let inv = ctx.io_invocation;
+    let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
     let mut ord = ctx.io_ordinal;
     let ver = ctx.io_version;
     let rel = ctx.io_release;
@@ -4101,6 +4130,9 @@ fn fast_direct_proc_value_fallback(
             _ => FAULT_HOST_CALL as u8,
         },
         Ok(crate::owned_async::ProcInlineOutcome::Parked { ticket }) => {
+            if ctx.stackless_proc_mode {
+                return super::STATUS_PROC_PARKED;
+            }
             match super::fiber::suspend_for_io(
                 ctx,
                 super::fiber::FiberYieldKind::AwaitProc {
