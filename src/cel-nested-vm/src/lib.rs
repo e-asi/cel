@@ -172,8 +172,8 @@ impl RegisterBudget{
 }
 #[derive(Default)]
 struct RegisterBuffers{registers:Vec<Option<Value>>,costs:Vec<usize>}
-const REGISTER_POOL_BYTES:usize=256*1024;
-const REGISTER_POOL_MAX:usize=8;
+const REGISTER_POOL_BYTES:usize=2*1024*1024;
+const REGISTER_POOL_MAX:usize=256;
 const REGISTER_POOL_ITEM_BYTES:usize=64*1024;
 thread_local!{
  static REGISTER_POOL:std::cell::RefCell<Vec<RegisterBuffers>>=const{std::cell::RefCell::new(Vec::new())};
@@ -195,9 +195,12 @@ impl RegisterBuffers{
    Some(pool.swap_remove(i))
   }).ok().flatten().unwrap_or(self)
  }
- fn recycle(mut self){
-  // Clear values before touching TLS. A guest destructor may reenter VM.
-  self.registers.clear();self.costs.clear();
+ pub(crate) fn recycle(mut self){
+  // Clear values iteratively before touching TLS so 200K-deep structures never overflow C-stack.
+  for v in self.registers.drain(..).flatten() {
+   celc_mir::sum_layout::drop_value_iterative(v);
+  }
+  self.costs.clear();
   let size=self.retained_bytes();
   if size==0||size>REGISTER_POOL_ITEM_BYTES{return;}
   let _=REGISTER_POOL.try_with(|pool|{
@@ -226,7 +229,7 @@ fn worker_register_pool_reuses_only_empty_bounded_buffers(){
  assert_eq!(reuse.registers.as_ptr(),pointer);
  assert!(reuse.registers.is_empty()&&reuse.costs.is_empty());
  reuse.recycle();
- for _ in 0..32{RegisterBuffers{registers:Vec::with_capacity(64),costs:Vec::with_capacity(64)}.recycle();}
+ for _ in 0..(REGISTER_POOL_MAX+8){RegisterBuffers{registers:Vec::with_capacity(64),costs:Vec::with_capacity(64)}.recycle();}
  REGISTER_POOL.with(|pool|{
   let pool=pool.borrow();
   assert!(pool.len()<=REGISTER_POOL_MAX);
@@ -325,7 +328,9 @@ impl Machine{
  /// Release retained values at a terminal boundary without releasing the
  /// CodeImage pin before the task owner has consumed its terminal result.
  pub(crate) fn clear_values(&mut self){
-  self.registers.clear();
+  for v in self.registers.drain(..).flatten() {
+   celc_mir::sum_layout::drop_value_iterative(v);
+  }
   if let Some(calls)=&mut self.calls{calls.clear();}
   if let Some(memory)=&mut self.memory{memory.costs.clear();memory.live=0;memory.views=None;}
  }
@@ -333,7 +338,9 @@ impl Machine{
  /// the next segment or Actor turn without reallocating `Vec`s.
  pub(crate) fn take_buffers(&mut self)->RegisterBuffers{
   let mut registers=std::mem::take(&mut self.registers);
-  registers.clear();
+  for v in registers.drain(..).flatten() {
+   celc_mir::sum_layout::drop_value_iterative(v);
+  }
   let mut costs=if let Some(memory)=&mut self.memory{
    memory.live=0;memory.views=None;
    std::mem::take(&mut memory.costs)

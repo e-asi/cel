@@ -32,6 +32,8 @@ pub const SEND_SPEC_PREFIX: &str = "__cel_proc_send__";
 pub const SEND_AFTER_SPEC_PREFIX: &str = "__cel_proc_send_after__";
 pub const RECV_TRY_PEEK_SPEC_PREFIX: &str = "__cel_proc_recv_try_peek__";
 pub const RECV_TAKE_SPEC_PREFIX: &str = "__cel_proc_recv_take__";
+pub const RECV_WAIT_TAKE_SPEC_PREFIX: &str = "__cel_proc_recv_wait_take__";
+pub const RECV_WAIT_TAKE_OPT_SPEC_PREFIX: &str = "__cel_proc_recv_wait_take_opt__";
 pub const GS_CALL_SPEC_PREFIX: &str = "__cel_proc_gs_call__";
 pub const GS_CAST_SPEC_PREFIX: &str = "__cel_proc_gs_cast__";
 pub const GS_STAGE_REPLY_SPEC_PREFIX: &str = "__cel_proc_gs_stage_reply__";
@@ -2893,6 +2895,10 @@ fn post_specialize_stage(program: &mut Program, retain_meta: bool) -> Result<()>
         program.items.push(Item::Function(sig));
     }
 
+    if !retain_meta {
+        eliminate_self_tail_recursion(program);
+    }
+
     Ok(())
 }
 
@@ -3092,8 +3098,47 @@ fn try_pre_resolve_receive_match_stmt(
     }
 }
 
+fn expr_contains_false_branch(expr: &Expr) -> bool {
+    match expr {
+        Expr::Boolean(b) => !*b,
+        Expr::Group(inner) | Expr::Typed { expression: inner, .. } | Expr::Field { base: inner, .. } => {
+            expr_contains_false_branch(inner)
+        }
+        Expr::Case { scrutinee, arms } => {
+            expr_contains_false_branch(scrutinee)
+                || arms.is_empty()
+                || arms.iter().any(|a| {
+                    !matches!(a.pattern, Pattern::Wildcard)
+                        || a.body.is_empty()
+                        || a.body.iter().any(stmt_contains_false_branch)
+                })
+        }
+        Expr::Variable(_) => false,
+        _ => true,
+    }
+}
+
+fn stmt_contains_false_branch(st: &Statement) -> bool {
+    match st {
+        Statement::Let { .. } => false,
+        Statement::Expr(e) | Statement::Return(Some(e)) => expr_contains_false_branch(e),
+        Statement::Block(inner) => inner.is_empty() || inner.iter().any(stmt_contains_false_branch),
+        _ => true,
+    }
+}
+
+fn extract_post_case_mut(st: &mut Statement) -> Option<(&mut Expr, &mut Vec<MatchArm>)> {
+    match st {
+        Statement::Expr(Expr::Case { scrutinee, arms })
+        | Statement::Return(Some(Expr::Case { scrutinee, arms })) => Some((scrutinee.as_mut(), arms)),
+        Statement::Match { scrutinee, arms } => Some((scrutinee, arms)),
+        Statement::Block(inner) => inner.first_mut().and_then(extract_post_case_mut),
+        _ => None,
+    }
+}
+
 fn try_pre_resolve_receive_stmts(
-    stmts: &mut [Statement],
+    stmts: &mut Vec<Statement>,
     locals: &HashMap<String, Type>,
     expected_ret: Option<&Type>,
     tables: &TypeTables,
@@ -3199,6 +3244,84 @@ fn try_pre_resolve_receive_stmts(
                             *ty = Some(resolved_ty.clone());
                         }
                         arm_types_out.insert(uid, resolved_ty);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fuse single-arm guardless unpinned exhaustive `receive` into 1 host call (`PROC_RECV_WAIT_TAKE[_OPT]`):
+    // eliminates 4 redundant host calls per hop (`RecvRewind` + `RecvWait` + `RecvTryPeek` + `RecvTake`)
+    // and 3 live temporaries (`timeout_var`, `chosen_var`, `tag_var`) on parked processes!
+    if stmts.len() == 5 && test_map.len() == 1 {
+        let unpinned = matches!(
+            &stmts[1],
+            Statement::Expr(Expr::Call { callee, arguments })
+                if matches!(bare(callee), Expr::Variable(n) if n == ps::PROC_RECV_REWIND)
+                    && matches!(arguments.as_slice(), [Expr::UnsignedInteger(0)])
+        );
+        let no_discard_in_loop = match &stmts[3] {
+            Statement::While { body, .. } => {
+                // `loop_body` has: [Let tag_var, (optional If tag==0), Ifarm0, If skip] => len 3 (no after) or 4 (with after)
+                body.len() <= 4
+            }
+            _ => false,
+        };
+        let timeout_init_opt = match &stmts[0] {
+            Statement::Let { value, .. } => Some(value.clone()),
+            _ => None,
+        };
+        if unpinned && no_discard_in_loop {
+            if let Some(timeout_init) = timeout_init_opt {
+                let fuse_uid_opt = test_map
+                    .iter()
+                    .next()
+                    .filter(|(_, (_, cond))| !expr_contains_false_branch(cond))
+                    .map(|(u, _)| u.clone());
+                if let Some(uid) = fuse_uid_opt {
+                    if let Some(resolved_ty) = arm_types_out.get(&uid).cloned() {
+                        let is_inf = matches!(timeout_init, Expr::UnsignedInteger(u64::MAX));
+                        let mut fused = false;
+                        if let Some((scrutinee, post_arms)) = extract_post_case_mut(&mut stmts[4]) {
+                            if is_inf && post_arms.len() == 1 {
+                                if let Some(Statement::Let {
+                                    value: Expr::Call { callee, arguments },
+                                    ..
+                                }) = post_arms[0].body.first_mut()
+                                {
+                                    if matches!(bare(callee), Expr::Variable(n) if n == ps::PROC_RECV_TAKE)
+                                        && arguments.len() == 1
+                                    {
+                                        *callee = Box::new(Expr::Variable(ps::PROC_RECV_WAIT_TAKE.into()));
+                                        *scrutinee = Expr::Boolean(true);
+                                        post_arms[0].pattern = Pattern::Wildcard;
+                                        fused = true;
+                                    }
+                                }
+                            } else if !is_inf && post_arms.len() == 2 {
+                                let first_is_arm1 = matches!(post_arms[0].pattern, Pattern::UnsignedInteger(1));
+                                let second_is_wild = matches!(post_arms[1].pattern, Pattern::Wildcard);
+                                let has_take = matches!(
+                                    post_arms[0].body.first(),
+                                    Some(Statement::Let {
+                                        value: Expr::Call { callee, arguments },
+                                        ..
+                                    }) if matches!(bare(callee), Expr::Variable(n) if n == ps::PROC_RECV_TAKE)
+                                        && arguments.len() == 1
+                                );
+                                if first_is_arm1 && second_is_wild && has_take {
+                                    let _ = resolved_ty;
+                                    *scrutinee = mk_call(
+                                        ps::PROC_RECV_WAIT_TAKE_OPT,
+                                        vec![timeout_init, Expr::String(uid)],
+                                    );
+                                    fused = true;
+                                }
+                            }
+                        }
+                        if fused {
+                            stmts.drain(0..4);
+                        }
                     }
                 }
             }
@@ -3703,6 +3826,39 @@ fn specialize_expr(
                     let spec = format!("{RECV_TAKE_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(&spec, Vec::new(), Some(msg_ty));
                     arguments.clear();
+                    *callee = Box::new(Expr::Variable(spec));
+                }
+                ps::PROC_RECV_WAIT_TAKE => {
+                    let Expr::String(uid) = &arguments[0] else {
+                        return fail("internal receive wait_take missing arm uid");
+                    };
+                    let msg_ty = arm_types
+                        .get(uid)
+                        .cloned()
+                        .unwrap_or_else(|| plain("i64"));
+                    let spec = format!("{RECV_WAIT_TAKE_SPEC_PREFIX}{}", type_hash(&msg_ty));
+                    register_sig(&spec, Vec::new(), Some(msg_ty));
+                    arguments.clear();
+                    *callee = Box::new(Expr::Variable(spec));
+                }
+                ps::PROC_RECV_WAIT_TAKE_OPT => {
+                    let Expr::String(uid) = &arguments[1] else {
+                        return fail("internal receive wait_take_opt missing arm uid");
+                    };
+                    let msg_ty = arm_types
+                        .get(uid)
+                        .cloned()
+                        .unwrap_or_else(|| plain("i64"));
+                    let spec = format!("{RECV_WAIT_TAKE_OPT_SPEC_PREFIX}{}", type_hash(&msg_ty));
+                    register_sig(
+                        &spec,
+                        vec![Parameter {
+                            name: "timeout_ms".into(),
+                            ty: plain("u64"),
+                        }],
+                        Some(plain("u64")),
+                    );
+                    arguments.truncate(1);
                     *callee = Box::new(Expr::Variable(spec));
                 }
                 ps::PROC_GS_CALL => {
@@ -4588,5 +4744,506 @@ fn lower_timeout_expr(
             })
         }
         _ => fail("timeout must be `'infinity'`, non-negative integer milliseconds, `Timeout`, or `CallOptions`"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-Tail-Call Elimination (Erlang TCO -> `Statement::While`)
+// ---------------------------------------------------------------------------
+
+fn collect_pattern_bindings_tco(pat: &Pattern, out: &mut HashSet<String>) {
+    if let Pattern::Variant { binding: Some(b), .. } = pat {
+        if b != "_" {
+            out.insert(b.clone());
+        }
+    }
+}
+
+fn expr_has_comprehension_or_fn_ref_to(expr: &Expr, param_names: &HashSet<String>) -> bool {
+    if matches!(expr, Expr::Comprehension { .. }) {
+        return true;
+    }
+    if let Expr::Call { callee, arguments } = expr {
+        if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref") {
+            if arguments
+                .first()
+                .is_some_and(|a| matches!(bare(a), Expr::Variable(v) if param_names.contains(v)))
+            {
+                return true;
+            }
+        }
+    }
+    let mut bad = false;
+    celc_parser::ast_walk::visit_children(expr, &mut |child| {
+        if !bad && expr_has_comprehension_or_fn_ref_to(child, param_names) {
+            bad = true;
+        }
+    });
+    bad
+}
+
+fn stmts_have_comprehension_or_fn_ref_to(stmts: &[Statement], param_names: &HashSet<String>) -> bool {
+    let mut bad = false;
+    celc_parser::ast_walk::visit_block(stmts, &mut |e| {
+        if !bad && expr_has_comprehension_or_fn_ref_to(e, param_names) {
+            bad = true;
+        }
+    });
+    bad
+}
+
+fn match_self_call<'a>(expr: &'a Expr, fn_name: &str, arity: usize) -> Option<&'a [Expr]> {
+    let mut cur = bare(expr);
+    if let Expr::Unary { operator, operand } = cur {
+        if operator == "await" {
+            cur = bare(operand);
+        }
+    }
+    if let Expr::Call { callee, arguments } = cur {
+        if matches!(bare(callee), Expr::Variable(n) if n == fn_name) && arguments.len() == arity {
+            return Some(arguments.as_slice());
+        }
+    }
+    None
+}
+
+fn take_self_call(expr: Expr, fn_name: &str, arity: usize) -> std::result::Result<Vec<Expr>, Expr> {
+    match expr {
+        Expr::Group(inner) => take_self_call(*inner, fn_name, arity).map_err(|e| Expr::Group(Box::new(e))),
+        Expr::Unary { operator, operand } if operator == "await" => {
+            match take_self_call(*operand, fn_name, arity) {
+                Ok(args) => Ok(args),
+                Err(restored) => Err(Expr::Unary {
+                    operator,
+                    operand: Box::new(restored),
+                }),
+            }
+        }
+        Expr::Call { callee, arguments }
+            if matches!(bare(&callee), Expr::Variable(n) if n == fn_name)
+                && arguments.len() == arity =>
+        {
+            Ok(arguments)
+        }
+        other => Err(other),
+    }
+}
+
+fn expr_has_self_tail_call(expr: &Expr, fn_name: &str, arity: usize) -> bool {
+    if match_self_call(expr, fn_name, arity).is_some() {
+        return true;
+    }
+    match bare(expr) {
+        Expr::Typed { expression, .. } => expr_has_self_tail_call(expression, fn_name, arity),
+        Expr::Case { arms, .. } => arms
+            .iter()
+            .any(|a| stmts_have_self_tail_call(&a.body, fn_name, arity)),
+        _ => false,
+    }
+}
+
+fn stmts_have_self_tail_call(stmts: &[Statement], fn_name: &str, arity: usize) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    match last {
+        Statement::Return(Some(e)) | Statement::Expr(e) => expr_has_self_tail_call(e, fn_name, arity),
+        Statement::Block(inner) => stmts_have_self_tail_call(inner, fn_name, arity),
+        Statement::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            stmts_have_self_tail_call(then_body, fn_name, arity)
+                || stmts_have_self_tail_call(else_body, fn_name, arity)
+        }
+        Statement::Match { arms, .. } => arms
+            .iter()
+            .any(|a| stmts_have_self_tail_call(&a.body, fn_name, arity)),
+        _ => false,
+    }
+}
+
+fn default_expr_for_tco_type(
+    ty: &Type,
+    types: &HashMap<String, TypeDecl>,
+    depth: usize,
+) -> Option<Expr> {
+    if depth > 8 {
+        return None;
+    }
+    match ty.name.as_str() {
+        "bool" => Some(Expr::Boolean(false)),
+        "u8" | "u16" | "u32" | "u64" => Some(Expr::UnsignedInteger(0)),
+        "i8" | "i16" | "i32" | "i64" => Some(Expr::Integer(0)),
+        "f32" | "f64" => Some(Expr::Float("0.0".into())),
+        "char" => Some(Expr::Char('\0')),
+        "atom" => Some(Expr::Atom("ok".into())),
+        "String" => Some(Expr::String(String::new())),
+        "Binary" => Some(Expr::BinaryLiteral(Vec::new())),
+        "Vec" if ty.arguments.len() == 1 => Some(mk_call("vec_new", Vec::new())),
+        "Map" if ty.arguments.len() == 2 => Some(mk_call("map_new", Vec::new())),
+        "Option" if ty.arguments.len() == 1 => Some(Expr::Variable("None".into())),
+        "Result" if ty.arguments.len() == 2 => {
+            let ok_def = default_expr_for_tco_type(&ty.arguments[0], types, depth + 1)?;
+            Some(mk_call("Ok", vec![ok_def]))
+        }
+        TUPLE_TYPE => {
+            let mut fields = Vec::with_capacity(ty.arguments.len());
+            let arity = ty.arguments.len();
+            for (idx, arg_ty) in ty.arguments.iter().enumerate() {
+                let fexpr = default_expr_for_tco_type(arg_ty, types, depth + 1)?;
+                fields.push((tuple_field(arity, idx), fexpr));
+            }
+            Some(Expr::Record {
+                name: TUPLE_TYPE.into(),
+                fields,
+            })
+        }
+        other if ty.arguments.is_empty() => match types.get(other)? {
+            TypeDecl::Struct(s) if s.type_params.is_empty() => {
+                let mut fields = Vec::with_capacity(s.fields.len());
+                for f in &s.fields {
+                    let fexpr = default_expr_for_tco_type(&f.ty, types, depth + 1)?;
+                    fields.push((f.name.clone(), fexpr));
+                }
+                Some(Expr::Record {
+                    name: s.name.clone(),
+                    fields,
+                })
+            }
+            TypeDecl::Enum(e) if e.type_params.is_empty() && !e.variants.is_empty() => {
+                if let Some(unit_v) = e.variants.iter().find(|v| v.payload.is_none()) {
+                    return Some(Expr::Variable(format!("{}::{}", e.name, unit_v.name)));
+                }
+                let first = &e.variants[0];
+                let p_ty = first.payload.as_ref()?;
+                let p_def = default_expr_for_tco_type(p_ty, types, depth + 1)?;
+                Some(mk_call(&format!("{}::{}", e.name, first.name), vec![p_def]))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rename_tco_expr(expr: &mut Expr, renames: &HashMap<String, String>) {
+    if renames.is_empty() {
+        return;
+    }
+    match expr {
+        Expr::Variable(v) => {
+            if let Some(nv) = renames.get(v.as_str()) {
+                *v = nv.clone();
+            }
+        }
+        Expr::Case { scrutinee, arms } => {
+            rename_tco_expr(scrutinee, renames);
+            for arm in arms {
+                let mut bound = HashSet::new();
+                collect_pattern_bindings_tco(&arm.pattern, &mut bound);
+                if bound.is_empty() {
+                    let mut child = renames.clone();
+                    rename_tco_stmts(&mut arm.body, &mut child);
+                } else {
+                    let mut child = renames.clone();
+                    for b in bound {
+                        child.remove(&b);
+                    }
+                    rename_tco_stmts(&mut arm.body, &mut child);
+                }
+            }
+        }
+        Expr::Call { callee, arguments } => {
+            // Only rename `callee` if it's not a direct non-param function call, or if it IS in `renames`.
+            rename_tco_expr(callee, renames);
+            for a in arguments {
+                rename_tco_expr(a, renames);
+            }
+        }
+        _ => {
+            celc_parser::ast_walk::children(expr, &mut |child| {
+                rename_tco_expr(child, renames);
+            });
+        }
+    }
+}
+
+fn rename_tco_stmts(stmts: &mut [Statement], renames: &mut HashMap<String, String>) {
+    if renames.is_empty() {
+        return;
+    }
+    for st in stmts {
+        match st {
+            Statement::Let { name, value, .. } => {
+                rename_tco_expr(value, renames);
+                renames.remove(name.as_str());
+            }
+            Statement::Expr(e) | Statement::Return(Some(e)) => {
+                rename_tco_expr(e, renames);
+            }
+            Statement::Block(inner) => {
+                let mut child = renames.clone();
+                rename_tco_stmts(inner, &mut child);
+            }
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                rename_tco_expr(condition, renames);
+                let mut t_ren = renames.clone();
+                rename_tco_stmts(then_body, &mut t_ren);
+                let mut e_ren = renames.clone();
+                rename_tco_stmts(else_body, &mut e_ren);
+            }
+            Statement::While { condition, body } => {
+                rename_tco_expr(condition, renames);
+                let mut w_ren = renames.clone();
+                rename_tco_stmts(body, &mut w_ren);
+            }
+            Statement::For {
+                name,
+                iterable,
+                body,
+            } => {
+                rename_tco_expr(iterable, renames);
+                let mut f_ren = renames.clone();
+                f_ren.remove(name.as_str());
+                rename_tco_stmts(body, &mut f_ren);
+            }
+            Statement::Match { scrutinee, arms } => {
+                rename_tco_expr(scrutinee, renames);
+                for arm in arms {
+                    let mut bound = HashSet::new();
+                    collect_pattern_bindings_tco(&arm.pattern, &mut bound);
+                    let mut a_ren = renames.clone();
+                    for b in bound {
+                        a_ren.remove(&b);
+                    }
+                    rename_tco_stmts(&mut arm.body, &mut a_ren);
+                }
+            }
+            Statement::Return(None) | Statement::Break | Statement::Continue => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_tco_tail_expr(
+    expr: Expr,
+    has_output: bool,
+    fn_name: &str,
+    params: &[Parameter],
+    carriers: &[String],
+    seq: &mut usize,
+    out: &mut Vec<Statement>,
+) {
+    if let Expr::Group(inner) = expr {
+        rewrite_tco_tail_expr(*inner, has_output, fn_name, params, carriers, seq, out);
+        return;
+    }
+    if let Expr::Typed { ty, expression } = expr {
+        if expr_has_self_tail_call(&expression, fn_name, params.len()) {
+            rewrite_tco_tail_expr(*expression, has_output, fn_name, params, carriers, seq, out);
+        } else if has_output {
+            out.push(Statement::Return(Some(Expr::Typed { ty, expression })));
+        } else {
+            out.push(Statement::Expr(Expr::Typed { ty, expression }));
+            out.push(Statement::Return(None));
+        }
+        return;
+    }
+    match take_self_call(expr, fn_name, params.len()) {
+        Ok(args) => {
+            let call_id = *seq;
+            *seq += 1;
+            let mut updates: Vec<(usize, String)> = Vec::new();
+            for (i, arg) in args.into_iter().enumerate() {
+                if matches!(bare(&arg), Expr::Variable(v) if v == &carriers[i]) {
+                    continue;
+                }
+                let tmp = format!("__cel_tco_a_{call_id}_{i}");
+                out.push(Statement::Let {
+                    name: tmp.clone(),
+                    ty: Some(params[i].ty.clone()),
+                    value: arg,
+                });
+                updates.push((i, tmp));
+            }
+            for (i, tmp) in updates {
+                out.push(Statement::Expr(Expr::Binary {
+                    operator: "=".into(),
+                    left: Box::new(Expr::Variable(carriers[i].clone())),
+                    right: Box::new(Expr::Variable(tmp)),
+                }));
+            }
+            out.push(Statement::Continue);
+        }
+        Err(Expr::Case { scrutinee, mut arms })
+            if arms
+                .iter()
+                .any(|a| stmts_have_self_tail_call(&a.body, fn_name, params.len())) =>
+        {
+            for arm in &mut arms {
+                rewrite_tco_tail_block(&mut arm.body, has_output, fn_name, params, carriers, seq);
+            }
+            out.push(Statement::Match {
+                scrutinee: *scrutinee,
+                arms,
+            });
+        }
+        Err(other) => {
+            if has_output {
+                out.push(Statement::Return(Some(other)));
+            } else {
+                out.push(Statement::Expr(other));
+                out.push(Statement::Return(None));
+            }
+        }
+    }
+}
+
+fn rewrite_tco_tail_block(
+    stmts: &mut Vec<Statement>,
+    has_output: bool,
+    fn_name: &str,
+    params: &[Parameter],
+    carriers: &[String],
+    seq: &mut usize,
+) {
+    let Some(last) = stmts.pop() else {
+        if !has_output {
+            stmts.push(Statement::Return(None));
+        }
+        return;
+    };
+    match last {
+        Statement::Return(None) => {
+            stmts.push(Statement::Return(None));
+        }
+        Statement::Return(Some(e)) => {
+            rewrite_tco_tail_expr(e, true, fn_name, params, carriers, seq, stmts);
+        }
+        Statement::Expr(e) => {
+            rewrite_tco_tail_expr(e, has_output, fn_name, params, carriers, seq, stmts);
+        }
+        Statement::Block(mut inner) => {
+            rewrite_tco_tail_block(&mut inner, has_output, fn_name, params, carriers, seq);
+            stmts.push(Statement::Block(inner));
+        }
+        Statement::If {
+            condition,
+            mut then_body,
+            mut else_body,
+        } => {
+            rewrite_tco_tail_block(&mut then_body, has_output, fn_name, params, carriers, seq);
+            rewrite_tco_tail_block(&mut else_body, has_output, fn_name, params, carriers, seq);
+            stmts.push(Statement::If {
+                condition,
+                then_body,
+                else_body,
+            });
+        }
+        Statement::Match {
+            scrutinee,
+            mut arms,
+        } => {
+            for arm in &mut arms {
+                rewrite_tco_tail_block(&mut arm.body, has_output, fn_name, params, carriers, seq);
+            }
+            stmts.push(Statement::Match { scrutinee, arms });
+        }
+        other => {
+            stmts.push(other);
+            if !has_output {
+                stmts.push(Statement::Return(None));
+            }
+        }
+    }
+}
+
+fn eliminate_self_tail_recursion(program: &mut Program) {
+    let type_map: HashMap<String, TypeDecl> = program
+        .types
+        .iter()
+        .map(|td| {
+            let name = match td {
+                TypeDecl::Struct(s) => s.name.clone(),
+                TypeDecl::Enum(e) => e.name.clone(),
+            };
+            (name, td.clone())
+        })
+        .collect();
+
+    for item in &mut program.items {
+        let Item::Function(f) = item else {
+            continue;
+        };
+        if !f.type_params.is_empty()
+            || f.body.is_empty()
+            || ps::is_proc_intrinsic(&f.name)
+            || f.name == RUN_SPAWNED_ENTRY
+            || f.params.iter().any(|p| p.name == f.name)
+        {
+            continue;
+        }
+        if !stmts_have_self_tail_call(&f.body, &f.name, f.params.len()) {
+            continue;
+        }
+        let param_names: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        if stmts_have_comprehension_or_fn_ref_to(&f.body, &param_names) {
+            continue;
+        }
+        let fallback_ret = match &f.output {
+            None => None,
+            Some(ret_ty) => {
+                let Some(def_expr) = default_expr_for_tco_type(ret_ty, &type_map, 0) else {
+                    continue;
+                };
+                Some(def_expr)
+            }
+        };
+
+        let carriers: Vec<String> = (0..f.params.len())
+            .map(|i| format!("__cel_tco_p{i}"))
+            .collect();
+        let mut renames: HashMap<String, String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), carriers[i].clone()))
+            .collect();
+
+        let mut loop_body = std::mem::take(&mut f.body);
+        rename_tco_stmts(&mut loop_body, &mut renames);
+
+        let mut seq = 0usize;
+        let has_output = f.output.is_some();
+        rewrite_tco_tail_block(
+            &mut loop_body,
+            has_output,
+            &f.name,
+            &f.params,
+            &carriers,
+            &mut seq,
+        );
+
+        let mut new_body = Vec::with_capacity(f.params.len() + 3);
+        for (i, p) in f.params.iter().enumerate() {
+            new_body.push(Statement::Let {
+                name: carriers[i].clone(),
+                ty: Some(p.ty.clone()),
+                value: Expr::Variable(p.name.clone()),
+            });
+        }
+        new_body.push(Statement::While {
+            condition: Expr::Boolean(true),
+            body: loop_body,
+        });
+        if let Some(def_expr) = fallback_ret {
+            new_body.push(Statement::Return(Some(def_expr)));
+        }
+        f.body = new_body;
     }
 }

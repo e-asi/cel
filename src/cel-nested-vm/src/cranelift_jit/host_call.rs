@@ -3984,8 +3984,11 @@ fn try_fast_direct_proc_words(
             release: rel,
         })
     };
-    let words_res =
-        host.proc_op_words_inline(fast_op, callee, arg_words, ret_words, &mut alloc_ticket);
+    let Ok(words_res) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host.proc_op_words_inline(fast_op, callee, arg_words, ret_words, &mut alloc_ticket)
+    })) else {
+        return Some(super::FAULT_TRAP as u8);
+    };
     ctx.io_ordinal = ord;
     match words_res {
         Ok(crate::owned_async::ProcWordsOutcome::Ready { force_safepoint }) => {
@@ -4325,7 +4328,8 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         dst.copy_from_slice(src);
         return 0;
     }
-    // Zero-allocation, zero-`catch_unwind` fast path for C1M word-level process operations.
+    // Zero-allocation fast path for C1M word-level process operations
+    // (`host.proc_op_words_inline` is wrapped in `catch_unwind` before any `suspend_for_io` yield).
     if let Target::DirectProc {
         ref callee,
         fast_op,

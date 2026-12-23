@@ -18,6 +18,8 @@ pub fn is_suspending_proc_callee(callee: &str) -> bool {
             | ast::proc_syntax::PROC_EXIT_SELF
             | ast::proc_syntax::PROC_EXIT_SIGNAL
     ) || callee.starts_with("__cel_proc_gs_call__")
+        || callee.starts_with("__cel_proc_recv_wait_take__")
+        || callee.starts_with("__cel_proc_recv_wait_take_opt__")
 }
 
 pub struct TablePoint {

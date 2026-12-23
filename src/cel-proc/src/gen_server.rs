@@ -9,8 +9,8 @@ use crate::pid::{ExitReason, MonitorRef, Pid, Timeout, TIMEOUT_INFINITY};
 use crate::runtime::ProcContext;
 use std::marker::PhantomData;
 
-/// Statically typed reply token (`gen_server::From<R>`) carrying caller `Pid` and 62-bit `call_epoch` `seq`.
-#[derive( Debug)]
+/// Statically typed reply token (`gen_server::From<R>`) carrying caller `Pid` and 62-bit `call_epoch` token.
+#[derive(Debug)]
 pub struct From<R> {
     pub caller: Pid,
     pub reply_token: u64,
@@ -84,8 +84,7 @@ pub enum NextAction<C = u32> {
     Hibernate,
 }
 
-/// `handle_call` return contract (immediate reply happens via `ctx.reply_to(from.typed::<R>(), val)`
-/// or helper constructors so heterogeneous variant reply types `R1, R2, ...` need zero heap boxing!).
+/// `handle_call` return contract.
 pub enum CallResult<S, C = u32> {
     NoReply(S, NextAction<C>),
     Stop(ExitReason, S),
@@ -205,7 +204,6 @@ impl<G: GenServer> GenServerMachine<G> {
     pub(crate) fn step(&mut self, ctx: &mut ProcContext<'_>) -> StepOutcome {
         loop {
             if ctx.is_force_exiting() {
-                // External `'kill'` or untrapped exit: drop state without running user `terminate`.
                 *self = Self::Terminated;
                 return StepOutcome::Exited {
                     reason: ctx.take_forced_exit_reason(),
@@ -266,7 +264,6 @@ impl<G: GenServer> GenServerMachine<G> {
                     }
                 }
                 Self::Running { state, action } => {
-                    // 1. `handle_continue` strictly executes BEFORE popping any external mailbox message!
                     if matches!(action, NextAction::Continue(_)) {
                         let prev = std::mem::replace(action, NextAction::WaitInfinity);
                         let NextAction::Continue(tag) = prev else {
@@ -290,13 +287,15 @@ impl<G: GenServer> GenServerMachine<G> {
                         }
                     }
 
-                    // 2. Pop next envelope from front of mailbox (`O(1)` sequential consumption, 0 Save Queue).
                     if let Some(env) = ctx.pop_front_envelope() {
-                        // Clear any pending timeout fire flag since a real message was consumed.
                         let _ = ctx.take_timeout_fired();
+                        if matches!(env.envelope_kind(), Some(EnvelopeKind::GenReply)) {
+                            // Silently drop late reply envelopes from timed-out outgoing calls.
+                            drop(env);
+                            continue;
+                        }
                         let s = state.take().expect("GenServer live state");
 
-                        // 1-byte hardware `EnvelopeKind` jump-table dispatch!
                         let turn_res = match env.envelope_kind() {
                             Some(EnvelopeKind::GenCall) => {
                                 let from = FromAny {
@@ -313,7 +312,6 @@ impl<G: GenServer> GenServerMachine<G> {
                                 Err(raw) => G::handle_info(ctx, Info::User(raw), s),
                             },
                             Some(EnvelopeKind::SysControl) if env.variant_tag == 1 => {
-                                // OTP standard parent `'shutdown'` intercept!
                                 let reason = env
                                     .try_take::<ExitReason>()
                                     .unwrap_or(ExitReason::Shutdown);
@@ -329,7 +327,6 @@ impl<G: GenServer> GenServerMachine<G> {
                                 let reason = env
                                     .try_take::<ExitReason>()
                                     .unwrap_or(ExitReason::Normal);
-                                // Check parent `'shutdown'` even if delivered via `SysExit` when `trap_exit == true`.
                                 if ctx.parent_pid() == Some(from_pid)
                                     && reason.is_supervisor_shutdown()
                                 {
@@ -371,7 +368,6 @@ impl<G: GenServer> GenServerMachine<G> {
                         }
                     }
 
-                    // 3. Mailbox is empty: check if woken by `recv_wheel` timeout or `timeout == 0`!
                     match *action {
                         NextAction::WaitTimeout(0) => {
                             *action = NextAction::WaitInfinity;

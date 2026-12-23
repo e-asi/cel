@@ -249,7 +249,7 @@ fn run_gs_call_once(rt: &ProcRuntime, servers: usize, per_caller: u64) -> f64 {
                                 reds_used: ctx.reds_used(),
                             };
                         }
-                        CallPoll::TimedOut => unreachable!(),
+                        CallPoll::TimedOut | CallPoll::ServerExited(_) => unreachable!(),
                     }
                 }
                 if ctx.reds_left() <= 0 {

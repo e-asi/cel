@@ -404,6 +404,8 @@ pub(crate) enum ProcPolymorphicKind{
  GsTakeCast=9,
  GsTakeInfoTerm=10,
  GsTakeInfoTyped=11,
+ RecvWaitTake=12,
+ RecvWaitTakeOpt=13,
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -454,6 +456,8 @@ impl ProcFastOp{
     .or_else(||parse_poly(pl::GS_TAKE_CALL_SPEC_PREFIX,ProcPolymorphicKind::GsTakeCall))
     .or_else(||parse_poly(pl::GS_STAGE_REPLY_SPEC_PREFIX,ProcPolymorphicKind::GsStageReply))
     .or_else(||parse_poly(pl::SEND_SPEC_PREFIX,ProcPolymorphicKind::Send))
+    .or_else(||parse_poly(pl::RECV_WAIT_TAKE_SPEC_PREFIX,ProcPolymorphicKind::RecvWaitTake))
+    .or_else(||parse_poly(pl::RECV_WAIT_TAKE_OPT_SPEC_PREFIX,ProcPolymorphicKind::RecvWaitTakeOpt))
     .or_else(||parse_poly(pl::RECV_TRY_PEEK_SPEC_PREFIX,ProcPolymorphicKind::RecvTryPeek))
     .or_else(||parse_poly(pl::RECV_TAKE_SPEC_PREFIX,ProcPolymorphicKind::RecvTake))
     .or_else(||parse_poly(pl::GS_CAST_SPEC_PREFIX,ProcPolymorphicKind::GsCast))
@@ -666,6 +670,7 @@ pub struct Frame{
  local_loop:Option<Box<local_send::Run>>,
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
  deadline_check_countdown:u8,
+ fast_proc_wait:Option<AwaitTicket>,
  native_fiber:Option<Box<ActiveNativeFiber>>,
  direct_jit:Option<Option<(HelperKind,Arc<crate::cranelift_jit::CompiledProgram>)>>,
 }
@@ -1172,6 +1177,15 @@ impl Executable{
      })
    })
  }
+ pub(crate) fn direct_inline_host_acyclic_jit(&self)->Option<(Arc<crate::cranelift_jit::CompiledProgram>,Arc<str>)>{
+  if !self.is_inline_host_entry_eligible(){return None;}
+  let hj=self.helper_jits.get(self.program.entry().name())?;
+  let meta=hj.seg_meta.first()?;
+  if !meta.acyclic{return None;}
+  let (_meta,compiled)=hj.compiled_segment_arc(0)?;
+  let seg_name:Arc<str>=hj.plan.segments()[0].function.name.as_str().into();
+  Some((compiled,seg_name))
+ }
 
  /// All default Actor segments are compiled during preparation.
  #[deprecated(note="Actor JIT now starts at the first instruction and ignores promotion thresholds")]
@@ -1206,7 +1220,7 @@ impl Frame{
     });
    }
   }
-  else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()));}
+  else{stack.push(position(&self.plan,self.segment,self.waiting.is_some()||self.fast_proc_wait.is_some()));}
   if stack.len()>64{stack.drain(..stack.len()-64);}stack
  }
  pub fn set_strict_audit(&mut self,strict:bool){self.strict_audit=strict;}
@@ -1359,7 +1373,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,keep_machine_across_await:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,keep_machine_across_await:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,fast_proc_wait:None,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -1379,8 +1393,235 @@ impl Frame{
  pub(crate) fn take_spare_buffers(&mut self)->Option<crate::RegisterBuffers>{
   self.spare_buffers.take()
  }
+ /// Fast-start or reuse an owned C1M `.cer` process `Frame` without allocating a `5.3 KiB`
+ /// `FrameMachine` whenever `NativeFiberSession::start_proc_io` succeeds directly.
+ pub(crate) fn with_executable_proc_direct(
+  code:Arc<CodeImage>,
+  executable:Arc<Executable>,
+  mut parameters:Vec<Value>,
+  options:Options,
+  live_hint:usize,
+ )->Result<Self,(Error,Vec<Value>)>{
+  let Some(plan)=executable.program.functions().get(executable.program.entry().name()).cloned() else{
+   return Err((Error::Plan("missing async entry".into()),parameters));
+  };
+  let prepared_segments=executable.machines.get(plan.name()).cloned();
+  if plan.segments().len()==1
+   && matches!(plan.segments()[0].exit,SegmentExit::Complete)
+   && !options.shared.as_ref().is_some_and(|b|b.is_control())
+  {
+   if let Some((meta,compiled_arc))=executable.helper_jits.get(plan.name()).and_then(|hj|hj.compiled_segment_arc(0)){
+    let send_ok=!meta.has_direct_send||(meta.touches_heap&&options.shared.is_none()&&options.shared_output.is_none());
+    if send_ok && meta.kind==HelperKind::DirectProcIo {
+     if let Ok(inv)=fresh_invocation(){
+      let entry_fn_arc=prepared_segments.as_ref()
+       .and_then(|s|s.first())
+       .map(|p|Arc::clone(p.entry_function()))
+       .unwrap_or_else(||Arc::new(plan.segments()[0].function.clone()));
+      let jit_opts=crate::eval::Options{
+       max_depth:options.max_depth,
+       max_memory_bytes:options.max_memory_bytes,
+       max_output_bytes:options.available_output(0),
+       cancel:options.cancel.clone(),
+       deadline:options.deadline,
+      };
+      let cached_jit=Some(Some((HelperKind::DirectProcIo,Arc::clone(&compiled_arc))));
+      match crate::cranelift_jit::fiber::NativeFiberSession::start_proc_io(
+       compiled_arc,entry_fn_arc,parameters,jit_opts,(inv,0,code.version,code.release_id),live_hint,
+      ){
+       Ok(session)=>{
+        let program=Some(Arc::clone(&executable.program));
+        return Ok(Self{
+         lifetime:std::sync::OnceLock::new(),plan,code,machine:None,segment:0,invocation:inv,ordinal:0,
+         options,waiting:None,request:None,finished:false,terminal_error:None,
+         stats:crate::eval::Stats{fuel_used:1,max_depth:1,peak_memory_bytes:64,..Default::default()},
+         program,executable:Some(executable),prepared_segments,parents:Vec::new(),parent_bytes:0,
+         output:Vec::new(),output_used:0,spare_buffers:None,reusable:true,keep_machine_across_await:true,
+         local_loop:None,pending_partial_write:None,deadline_check_countdown:63,fast_proc_wait:None,
+         native_fiber:Some(Box::new(ActiveNativeFiber{
+          session,kind:HelperKind::DirectProcIo,base_depth:0,base_mem:0,helper_dest:None,
+          pending_io_reply:crate::cranelift_jit::fiber::FiberIoReply::None,
+         })),
+         direct_jit:cached_jit,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![],
+        });
+       }
+       Err(recovered)=>parameters=recovered,
+      }
+     }
+    }
+   }
+  }
+  Self::create(code,plan,FrameParams::Owned(parameters),options,Some(executable),true,crate::RegisterBuffers::default())
+ }
+
+ /// Recycle all internal buffers of a finished or dehydrated `Frame` into worker TLS pools.
+ pub(crate) fn recycle_all_buffers(&mut self){
+  self.native_fiber=None;
+  self.local_loop=None;
+  self.fast_proc_wait=None;
+  self.waiting=None;
+  self.request=None;
+  self.pending_partial_write=None;
+  self.parents.clear();
+  self.parent_bytes=0;
+  self.output.clear();
+  self.output_used=0;
+  if let Some(mut m)=self.machine.take(){
+   m.take_buffers().recycle();
+  }
+  if let Some(b)=self.spare_buffers.take(){
+   b.recycle();
+  }
+ }
+
+ /// Reinitialize a pooled `Frame` shell in-place for a newly spawned C1M `.cer` process
+ /// (`0` HashMap lookups and `0` `parameters.clone()` when reusing the same `Executable`!).
+ pub(crate) fn reinit_proc_direct(
+  &mut self,
+  code:Arc<CodeImage>,
+  executable:Arc<Executable>,
+  mut parameters:Vec<Value>,
+  options:Options,
+  live_hint:usize,
+ )->Result<(),(Error,Vec<Value>)>{
+  self.recycle_all_buffers();
+  if Arc::ptr_eq(&self.code,&code)
+   && self.executable.as_ref().is_some_and(|e|Arc::ptr_eq(e,&executable))
+  {
+   if let Some(Some((HelperKind::DirectProcIo,compiled_arc)))=self.direct_jit.as_ref().cloned(){
+    if let Ok(inv)=fresh_invocation(){
+     let entry_fn_arc=self.prepared_segments.as_ref()
+      .and_then(|s|s.first())
+      .map(|p|Arc::clone(p.entry_function()))
+      .unwrap_or_else(||Arc::new(self.plan.segments()[0].function.clone()));
+     let jit_opts=crate::eval::Options{
+      max_depth:options.max_depth,
+      max_memory_bytes:options.max_memory_bytes,
+      max_output_bytes:options.available_output(0),
+      cancel:options.cancel.clone(),
+      deadline:options.deadline,
+     };
+     match crate::cranelift_jit::fiber::NativeFiberSession::start_proc_io(
+      compiled_arc,entry_fn_arc,parameters,jit_opts,(inv,0,code.version,code.release_id),live_hint,
+     ){
+      Ok(session)=>{
+       self.segment=0;
+       self.invocation=inv;
+       self.ordinal=0;
+       self.options=options;
+       self.finished=false;
+       self.terminal_error=None;
+       self.deadline_check_countdown=63;
+       self.fast_proc_wait=None;
+       self.stats=crate::eval::Stats{fuel_used:1,max_depth:1,peak_memory_bytes:64,..Default::default()};
+       self.native_fiber=Some(Box::new(ActiveNativeFiber{
+        session,kind:HelperKind::DirectProcIo,base_depth:0,base_mem:0,helper_dest:None,
+        pending_io_reply:crate::cranelift_jit::fiber::FiberIoReply::None,
+       }));
+       return Ok(());
+      }
+      Err(recovered)=>parameters=recovered,
+     }
+    }
+   }
+  }
+  let fresh=Self::with_executable_proc_direct(code,executable,parameters,options,live_hint)?;
+  *self=fresh;
+  Ok(())
+ }
+
+ pub(crate) fn has_native_fiber(&self)->bool{
+  self.native_fiber.is_some()
+ }
+
+ pub(crate) fn try_dehydrate_parked_proc(
+  &mut self,
+ )->Option<(u16,crate::call_stack::DehydratedMachine)>{
+  if self.finished
+   || self.native_fiber.is_some()
+   || !self.parents.is_empty()
+   || self.local_loop.is_some()
+   || self.pending_partial_write.is_some()
+   || !self.output.is_empty()
+   || self.request.is_some()
+  {
+   return None;
+  }
+  let waiting=self.waiting.as_ref()?;
+  if (!waiting.inline_unit && waiting.inline_dest.is_none())
+   || waiting.table_point
+   || waiting.fast_tcp_read
+   || waiting.fast_tcp_write
+   || waiting.retry_after_load
+  {
+   return None;
+  }
+  let seg_u16=u16::try_from(self.segment).ok()?;
+  let prepared=self.prepared_segments.as_ref()?.get(self.segment)?;
+  let inline_dest=waiting.inline_dest;
+  let mut fm=self.machine.take()?;
+  match fm.for_jit().try_dehydrate_sparse(prepared,inline_dest){
+   Some((dehydrated,leaf_bufs))=>{
+    leaf_bufs.recycle();
+    if let Some(sp)=self.spare_buffers.take(){sp.recycle();}
+    self.waiting=None;
+    Some((seg_u16,dehydrated))
+   }
+   None=>{
+    self.machine=Some(fm);
+    None
+   }
+  }
+ }
+
+ pub(crate) fn rehydrate_parked_proc(
+  &mut self,
+  code:Arc<CodeImage>,
+  executable:Arc<Executable>,
+  options:Options,
+  segment:u16,
+  dehydrated:crate::call_stack::DehydratedMachine,
+  fuel_accounted:u64,
+ )->Result<AwaitTicket,Error>{
+  self.recycle_all_buffers();
+  let plan=executable.program.functions().get(executable.program.entry().name()).cloned()
+   .ok_or_else(||Error::Plan("missing async entry".into()))?;
+  let prepared_segments=executable.machines.get(plan.name()).cloned()
+   .ok_or_else(||Error::Plan("missing prepared segments".into()))?;
+  let seg_idx=segment as usize;
+  let prepared=prepared_segments.get(seg_idx).ok_or_else(||Error::Plan("dehydrated segment out of range".into()))?;
+  let (machine,inline_dest,leaf_tid)=Machine::rehydrate_sparse(
+   Arc::clone(&code),prepared,dehydrated,crate::RegisterBuffers::default(),
+  ).map_err(Error::from)?;
+  let result_shape=inline_dest.and_then(|d|prepared.target_result_shape(leaf_tid,d));
+  let inv=fresh_invocation()?;
+  let ticket=AwaitTicket{invocation:inv,ordinal:1,version:code.version,release:code.release_id};
+  self.plan=plan;
+  self.code=code;
+  self.machine=Some(machine.into());
+  self.segment=seg_idx;
+  self.invocation=inv;
+  self.ordinal=1;
+  self.options=options;
+  self.waiting=Some(Waiting{
+   ticket,carry:Vec::new(),result:result_shape,bind_result:inline_dest.is_some(),next:seg_idx,
+   inline_dest,inline_unit:inline_dest.is_none(),table_point:false,retry_after_load:false,
+   fast_tcp_read:false,fast_tcp_write:false,inline_callee:None,
+  });
+  self.request=None;
+  self.finished=false;
+  self.terminal_error=None;
+  self.stats=crate::eval::Stats{fuel_used:fuel_accounted,max_depth:1,peak_memory_bytes:64,..Default::default()};
+  self.program=Some(Arc::clone(&executable.program));
+  self.executable=Some(executable);
+  self.prepared_segments=Some(prepared_segments);
+  self.reusable=true;
+  self.keep_machine_across_await=true;
+  Ok(ticket)
+ }
  pub(crate) fn set_reusable(&mut self,yes:bool){self.reusable=yes;}
  pub(crate) fn set_keep_machine_across_await(&mut self,yes:bool){self.keep_machine_across_await=yes;}
+ #[allow(dead_code)]
  pub(crate) fn park_idle(&mut self){self.recycle_machine();}
  pub(crate) fn is_single_segment_complete(executable:&Executable)->bool{
   !executable.native_enabled()
@@ -1404,7 +1645,7 @@ impl Frame{
     .map(|(meta,c)|(meta.kind,c));
    self.direct_jit=Some(resolved);
   }
-  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
+  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref()).filter(|(k,_)|matches!(k,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded))?;
   let side_effectful=*seg_kind==HelperKind::TablePointBounded;
   let needs_host=matches!(seg_kind,HelperKind::TablePointReadOnly|HelperKind::TablePointBounded);
   if needs_host&&send_host.is_none(){return None;}
@@ -1478,7 +1719,7 @@ impl Frame{
     .map(|(meta,c)|(meta.kind,c));
    self.direct_jit=Some(resolved);
   }
-  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref())?;
+  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref()).filter(|(k,_)|matches!(k,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded))?;
   let side_effectful=*seg_kind==HelperKind::TablePointBounded;
   let needs_host=matches!(seg_kind,HelperKind::TablePointReadOnly|HelperKind::TablePointBounded);
   if needs_host&&send_host.is_none(){return None;}
@@ -1543,7 +1784,7 @@ impl Frame{
   let initial=live.saturating_mul(2).saturating_add(storage);
   if initial>options.max_memory_bytes{return Err(Error::MemoryExceeded);}
   self.segment=0;self.finished=false;self.terminal_error=None;
-  self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
+  self.fast_proc_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
   Ok(())
  }
@@ -1563,7 +1804,7 @@ impl Frame{
   let (live,initial)=machine.for_jit().reset_single_segment_owned(state,args,options.max_memory_bytes,storage)?;
   let loading=1+(live as u64)/64;
   self.segment=0;self.finished=false;self.terminal_error=None;
-  self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
+  self.fast_proc_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.output.clear();self.output_used=0;
   self.stats=crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()};
   Ok(())
  }
@@ -1593,7 +1834,7 @@ impl Frame{
  pub(crate) fn set_cancel(&mut self,flag:Arc<AtomicBool>){
   self.options.cancel=Some(flag);
  }
- pub fn waiting_ticket(&self)->Option<AwaitTicket>{self.waiting.as_ref().map(|waiting|waiting.ticket)}
+ pub fn waiting_ticket(&self)->Option<AwaitTicket>{self.fast_proc_wait.or_else(||self.waiting.as_ref().map(|waiting|waiting.ticket))}
  /// The host owns submission once this succeeds. There is no automatic
  /// resubmission, retry, remote delivery guarantee or hidden blocking I/O.
  pub fn take_request(&mut self)->Option<AwaitRequest>{
@@ -1613,7 +1854,7 @@ impl Frame{
   if self.trace_terminal&&self.terminal_stack.is_empty(){self.terminal_stack=self.diagnostic_stack();}
   
   self.recycle_machine();
-  self.waiting=None;self.request=None;self.pending_partial_write=None;self.parents.clear();self.parent_bytes=0;
+  self.fast_proc_wait=None;self.waiting=None;self.request=None;self.pending_partial_write=None;self.parents.clear();self.parent_bytes=0;
  }
  pub fn cancel(&mut self){
   if !self.finished{self.finished=true;self.clear();self.terminal_error=Some(Error::Cancelled);}
@@ -1724,8 +1965,8 @@ impl Frame{
  )->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
-  if let Err(error)=self.check_control(){return self.fail(error);}
-  self.deadline_check_countdown=63;
+  if let Err(error)=self.check_control_throttled(){return self.fail(error);}
+  if let Some(ticket)=self.fast_proc_wait{return Poll::Awaiting(ticket);}
   if let Some(waiting)=&self.waiting{return Poll::Awaiting(waiting.ticket);}
   if budget==0{return Poll::Yielded;}
   #[cfg(test)] let fused_allowed=!self.generic_jit_only;
@@ -1750,7 +1991,6 @@ impl Frame{
   let mut quantum=poll_budget;
   loop{
    if let Some(mut active)=self.native_fiber.take(){
-    if let Err(err)=self.check_control(){return self.fail(err);}
     let step_quantum=u64::from(quantum);
     let max_output_bytes=self.options.available_output(self.output_used);
     let host_arg=if active.kind==HelperKind::Pure{None}else{send_host};
@@ -1781,12 +2021,19 @@ impl Frame{
       return Poll::Awaiting(ticket);
      }
      crate::cranelift_jit::fiber::FiberPoll::AwaitingProc{ticket,result_shape,request,fuel_consumed,output}=>{
-      if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
+      if !output.is_empty(){
+       if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
+      }
       if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
       self.stats.steps=self.stats.steps.saturating_add(fuel_consumed);
       self.stats.backend="cranelift-jit";
       self.stats.jit_frames="native-stack";
       self.ordinal=ticket.ordinal;
+      if result_shape.is_none() && request.is_none() {
+       self.fast_proc_wait=Some(ticket);
+       self.native_fiber=Some(active);
+       return Poll::Awaiting(ticket);
+      }
       let inline_callee=request.as_ref().map(|(c,_)|c.clone());
       if let Some((callee,arguments))=request{
        self.request=Some(AwaitRequest{ticket,callee,arguments,result_shape:result_shape.clone()});
@@ -1946,7 +2193,22 @@ impl Frame{
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
           let use_fiber=matches!(seg_kind,HelperKind::DirectTcpIo|HelperKind::DirectProcIo)||(!meta.acyclic && seg_kind!=HelperKind::TablePointBounded);
           if use_fiber {
-           let started=if matches!(seg_kind,HelperKind::DirectTcpIo|HelperKind::DirectProcIo){
+           let started=if seg_kind==HelperKind::DirectProcIo{
+            if self.invocation==0{
+             match fresh_invocation(){
+              Ok(inv)=>self.invocation=inv,
+              Err(err)=>return self.fail(err),
+             }
+            }
+            let entry_fn_arc=self.prepared_segments.as_ref()
+             .and_then(|s|s.get(self.segment))
+             .map(|p|Arc::clone(p.entry_function()))
+             .unwrap_or_else(||Arc::new(self.plan.segments()[self.segment].function.clone()));
+            crate::cranelift_jit::fiber::NativeFiberSession::start_proc_io(
+             Arc::clone(&compiled_arc),entry_fn_arc,params,jit_opts,
+             (self.invocation,self.ordinal,self.code.version,self.code.release_id),0,
+            ).ok()
+           }else if seg_kind==HelperKind::DirectTcpIo{
             if self.invocation==0{
              match fresh_invocation(){
               Ok(inv)=>self.invocation=inv,
@@ -1963,6 +2225,14 @@ impl Frame{
             ).ok()
            };
            if let Some(session)=started{
+            if seg_kind==HelperKind::DirectProcIo
+             && self.parents.is_empty()
+             && self.plan.segments().len()==1
+             && matches!(self.plan.segments()[0].exit,SegmentExit::Complete)
+            {
+             self.recycle_machine();
+             if let Some(bufs)=self.spare_buffers.take(){bufs.recycle();}
+            }
             self.native_fiber=Some(Box::new(ActiveNativeFiber{
              session,kind:seg_kind,base_depth,base_mem,helper_dest:None,pending_io_reply:crate::cranelift_jit::fiber::FiberIoReply::None,
             }));
@@ -2264,7 +2534,10 @@ impl Frame{
  }
  pub(crate) fn resume_trusted(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),Error>{
   if self.finished{return Err(Error::AlreadyFinished);}
-  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  if self.fast_proc_wait.is_some(){
+   return self.resume_inner(ticket,reply,false);
+  }
+  if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
   if self.request.is_some(){return Err(Error::RequestNotTaken);}
@@ -2300,7 +2573,7 @@ impl Frame{
    return self.resume_inner(ticket,Some(Value::Ok(crate::box_value(Value::Bytes(bytes)))),true);
   }
   if self.finished{return Err(Error::AlreadyFinished);}
-  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
   if self.request.is_some(){return Err(Error::RequestNotTaken);}
@@ -2324,7 +2597,17 @@ impl Frame{
  /// frame is running on stackless `resumable_jit` so the caller uses `resume_trusted`.
  pub(crate) fn resume_inline_words(&mut self,ticket:AwaitTicket,words:&[u64])->bool{
   if self.finished||self.native_fiber.is_none()||words.len()>8{return false;}
-  if self.check_control().is_err(){return false;}
+  if self.fast_proc_wait==Some(ticket){
+   if self.charge(1).is_err(){return false;}
+   self.fast_proc_wait=None;
+   let mut buf=[0u64;8];
+   buf[..words.len()].copy_from_slice(words);
+   self.native_fiber.as_mut().unwrap().pending_io_reply=crate::cranelift_jit::fiber::FiberIoReply::InlineWords{
+    len:words.len() as u8,
+    words:buf,
+   };
+   return true;
+  }
   let Some(waiting)=self.waiting.as_ref() else{return false;};
   if waiting.ticket!=ticket||self.request.is_some()||waiting.table_point||waiting.fast_tcp_read||waiting.fast_tcp_write{
    return false;
@@ -2370,7 +2653,22 @@ impl Frame{
  }
  fn resume_inner(&mut self,ticket:AwaitTicket,reply:Option<Value>,external:bool)->Result<(),Error>{
   if self.finished{return Err(Error::AlreadyFinished);}
-  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
+  if !external && self.fast_proc_wait==Some(ticket) && self.native_fiber.is_some(){
+   let bytes=boundary_bytes(reply.iter())?;
+   let loading=1+(bytes as u64)/64;
+   if bytes>self.options.max_memory_bytes{
+    self.finished=true;self.clear();return Err(Error::MemoryExceeded);
+   }
+   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(bytes);
+   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+   self.fast_proc_wait=None;
+   self.native_fiber.as_mut().unwrap().pending_io_reply=match reply{
+    Some(v)=>crate::cranelift_jit::fiber::FiberIoReply::Value(v),
+    None=>crate::cranelift_jit::fiber::FiberIoReply::None,
+   };
+   return Ok(());
+  }
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
   if self.request.is_some(){return Err(Error::RequestNotTaken);}

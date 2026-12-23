@@ -1,5 +1,5 @@
 use cel_proc::{
-    CallError, CallResult, CastResult, Envelope, ExitReason, FromAny, GenServer, Info, Init,
+    CallError, CallPoll, CallResult, CastResult, Envelope, ExitReason, FromAny, GenServer, Info, Init,
     MonitorRef, Pid, ProcConfig, ProcContext, ProcRuntime, ProcessSlot, ReceivePoll, StepOutcome,
     Timeout, BizTimer, RecvWait, TIMEOUT_INFINITY,
 };
@@ -30,6 +30,7 @@ fn static_byte_layouts_match_c1m_architecture_spec() {
     assert_eq!(std::mem::align_of::<ProcessSlot>(), 64);
     assert_eq!(size_of::<RecvWait>(), 8);
     assert_eq!(size_of::<BizTimer>(), 72);
+    assert_eq!(size_of::<cel_proc::MsgNode>(), 80);
 }
 
 #[test]
@@ -645,6 +646,480 @@ fn one_million_resident_actors_with_receive_after_timeouts_stay_within_360_mib()
             );
         }
     }
+
+    rt.shutdown();
+}
+
+#[test]
+fn inv1_inv4_inv5_persistent_cold_concurrent_reap_link_monitor_and_final_gen_send() {
+    // Tight slot table (`512` slots, 4 workers + 4 concurrent mutator threads) forces heavy slot
+    // recycling across generations while concurrent threads call `link`, `monitor`, `send`, and `exit`.
+    // Verifies:
+    // - INV-4: 0 cross-incarnation stale messages observed (`MsgNode.target_gen` final-action check)
+    // - INV-5: 0 UAF on persistent `ProcessCold` during concurrent reap + link/monitor
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 4,
+        max_processes: 512,
+        ..ProcConfig::default()
+    });
+
+    let stale_observed = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let latest_pid = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let observer = rt
+        .spawn_stateful((), |_, ctx| {
+            ctx.trap_exit(true);
+            while ctx.pop_front_envelope().is_some() {}
+            StepOutcome::WaitReceive {
+                timeout_ms: TIMEOUT_INFINITY,
+                reds_used: 4,
+            }
+        })
+        .unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for t in 0..3 {
+        let h = rt.handle();
+        let stop_c = Arc::clone(&stop);
+        let latest_c = Arc::clone(&latest_pid);
+        threads.push(std::thread::spawn(move || {
+            let mut n = 0usize;
+            let mut last_mon_raw = 0u64;
+            while !stop_c.load(Ordering::Relaxed) {
+                let raw = latest_c.load(Ordering::Acquire);
+                if raw != 0 {
+                    let target = Pid::from_raw(raw);
+                    // Intentionally send a tagged message carrying `target.raw()` so the recipient
+                    // can assert it NEVER receives a message addressed to an older/newer generation!
+                    let _ = h.send(target, target.raw());
+                    if raw != last_mon_raw {
+                        last_mon_raw = raw;
+                        let mref = h.monitor(observer, target);
+                        if (n + t).is_multiple_of(2) {
+                            let _ = h.demonitor(observer, mref);
+                        }
+                    }
+                }
+                n = n.wrapping_add(1);
+                if n.is_multiple_of(16) {
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
+
+    for round in 0..1_200usize {
+        let pid = loop {
+            let stale_c = Arc::clone(&stale_observed);
+            let done_c = Arc::clone(&completed);
+            match rt.spawn_link(observer, false, move |armed, ctx| {
+                let my_raw = ctx.self_pid().raw();
+                if !*armed {
+                    *armed = true;
+                }
+                while let Some(env) = ctx.pop_front_envelope() {
+                    if let Ok(addressed_raw) = env.try_take::<u64>() {
+                        if addressed_raw != my_raw {
+                            stale_c.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                done_c.fetch_add(1, Ordering::AcqRel);
+                StepOutcome::Exited {
+                    reason: ExitReason::Normal,
+                    reds_used: 2,
+                }
+            }) {
+                Ok(p) => break p,
+                Err(_) => std::thread::yield_now(),
+            }
+        };
+        latest_pid.store(pid.raw(), Ordering::Release);
+        let _ = rt.send(pid, pid.raw());
+        if round.is_multiple_of(16) {
+            std::thread::yield_now();
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while completed.load(Ordering::Acquire) < 1_200 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    stop.store(true, Ordering::Release);
+    for th in threads {
+        th.join().unwrap();
+    }
+
+    assert_eq!(completed.load(Ordering::Acquire), 1_200);
+    assert_eq!(
+        stale_observed.load(Ordering::Acquire),
+        0,
+        "cross-generation stale message leaked past MsgNode.target_gen check!"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn inv2_inv3_inv6_full_timer_handle_remote_cancel_and_epoch_self_invalidation() {
+    // Exercises cross-worker wakeup of timed `receive ... after` waiters (`remote_cancels` carrying
+    // full 64-bit `TimerHandle`) + rapid finite-to-infinity timer cancellation + slot reuse.
+    // Verifies 0 missed wakeups (INV-3) and 0 spurious early timeouts from stale timers (INV-6).
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 4,
+        max_processes: 2_048,
+        ..ProcConfig::default()
+    });
+
+    let spurious_timeout = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+    const ACTORS: usize = 64;
+    const ROUNDS: u32 = 25;
+
+    let mut pids = Vec::with_capacity(ACTORS);
+    for _ in 0..ACTORS {
+        let tx_c = tx.clone();
+        let sp_c = Arc::clone(&spurious_timeout);
+        let p = rt
+            .spawn_stateful(0u32, move |round, ctx| loop {
+                // Alternate finite `after 200ms` and `'infinity'` so `remote_cancels` and local
+                // `recv_wheel.remove(full_handle)` run on every hop across 4 workers!
+                let tmo = if (*round & 1) == 0 {
+                    Timeout::Ms(400)
+                } else {
+                    Timeout::Infinity
+                };
+                match ctx.receive_selective(
+                    None,
+                    tmo,
+                    |e| e.peek::<u32>().is_some(),
+                    |e| e.try_take::<u32>().unwrap(),
+                ) {
+                    ReceivePoll::Matched(v) => {
+                        assert_eq!(v, *round);
+                        *round += 1;
+                        if *round >= ROUNDS {
+                            let _ = tx_c.send(1usize);
+                            return StepOutcome::Exited {
+                                reason: ExitReason::Normal,
+                                reds_used: ctx.reds_used(),
+                            };
+                        }
+                    }
+                    ReceivePoll::Park(ms) => {
+                        return StepOutcome::WaitReceive {
+                            timeout_ms: ms,
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                    ReceivePoll::TimedOut => {
+                        sp_c.fetch_add(1, Ordering::AcqRel);
+                        let _ = tx_c.send(0usize);
+                        return StepOutcome::Exited {
+                            reason: ExitReason::Normal,
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                    ReceivePoll::YieldBudget => {
+                        return StepOutcome::Yielded {
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                }
+            })
+            .unwrap();
+        pids.push(p);
+    }
+
+    for r in 0..ROUNDS {
+        for &p in &pids {
+            assert!(rt.send(p, r));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut ok_count = 0usize;
+    for _ in 0..ACTORS {
+        ok_count += rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert_eq!(ok_count, ACTORS);
+    assert_eq!(spurious_timeout.load(Ordering::Acquire), 0);
+    rt.shutdown();
+}
+
+#[test]
+fn inv8_gen_server_mid_call_crash_wakes_infinity_caller_immediately() {
+    // Verifies INV-8: both inline `handle_call` crash AND deferred async `noreply` + mid-call
+    // `'kill'` wake a `Timeout::Infinity` caller immediately with `CallError::ServerExited(reason)`
+    // (both from `call_from_host` AND from an actor caller via `start_gen_call_monitored` / `call_gen_server_fast`).
+    struct CrashableServer;
+    enum CrashReq {
+        DieInline,
+        ParkDeferred,
+    }
+    impl GenServer for CrashableServer {
+        type State = Option<cel_proc::From<u64>>;
+        type InitArg = ();
+        type Call = CrashReq;
+        type Cast = ();
+        type ContinueTag = ();
+
+        fn init(_ctx: &mut ProcContext<'_>, _: ()) -> Init<Self::State, ()> {
+            Init::Ok(None)
+        }
+
+        fn handle_call(
+            _ctx: &mut ProcContext<'_>,
+            req: CrashReq,
+            from: FromAny,
+            _state: Self::State,
+        ) -> CallResult<Self::State, ()> {
+            match req {
+                CrashReq::DieInline => {
+                    CallResult::Stop(ExitReason::Custom("boom_inline".into()), None)
+                }
+                CrashReq::ParkDeferred => CallResult::noreply(Some(from.typed::<u64>())),
+            }
+        }
+
+        fn handle_cast(_ctx: &mut ProcContext<'_>, _: (), s: Self::State) -> CastResult<Self::State, ()> {
+            CastResult::noreply(s)
+        }
+    }
+
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 2,
+        ..ProcConfig::default()
+    });
+
+    // Case A: Inline crash during `handle_call` wakes actor caller immediately!
+    let srv_inline = rt
+        .spawn_gen_server::<CrashableServer>(None, false, ())
+        .unwrap();
+    let (tx_a, rx_a) = mpsc::channel();
+    rt.spawn_stateful(
+        (None::<(u64, Option<MonitorRef>)>, tx_a),
+        move |(pending, tx), ctx| {
+            if pending.is_none() {
+                match ctx.start_gen_call_monitored(srv_inline, 0, CrashReq::DieInline) {
+                    Ok(pair) => *pending = Some(pair),
+                    Err(reason) => {
+                        let _ = tx.send(reason);
+                        return StepOutcome::Exited {
+                            reason: ExitReason::Normal,
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                }
+            }
+            let (tok, ref mut mref) = pending.as_mut().unwrap();
+            match ctx.poll_gen_call_monitored::<u64>(*tok, mref, Timeout::Infinity) {
+                CallPoll::ServerExited(reason) => {
+                    let _ = tx.send(reason);
+                    StepOutcome::Exited {
+                        reason: ExitReason::Normal,
+                        reds_used: ctx.reds_used(),
+                    }
+                }
+                CallPoll::Park(ms) => StepOutcome::WaitCall {
+                    timeout_ms: ms,
+                    reds_used: ctx.reds_used(),
+                },
+                _ => unreachable!("server died without replying"),
+            }
+        },
+    )
+    .unwrap();
+    let r_a = rx_a.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(r_a, ExitReason::Custom("boom_inline".into()));
+
+    // Case B: Deferred `noreply` (`Timeout::Infinity`), then external `exit(Kill)` mid-call!
+    let srv_async = rt
+        .spawn_gen_server::<CrashableServer>(None, false, ())
+        .unwrap();
+    let (tx_b, rx_b) = mpsc::channel();
+    let (parked_tx, parked_rx) = mpsc::channel();
+    rt.spawn_stateful(
+        (None::<(u64, Option<MonitorRef>)>, tx_b, Some(parked_tx)),
+        move |(pending, tx, notify_parked), ctx| {
+            if pending.is_none() {
+                match ctx.start_gen_call_monitored(srv_async, 1, CrashReq::ParkDeferred) {
+                    Ok(pair) => *pending = Some(pair),
+                    Err(reason) => {
+                        let _ = tx.send(reason);
+                        return StepOutcome::Exited {
+                            reason: ExitReason::Normal,
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                }
+            }
+            let (tok, ref mut mref) = pending.as_mut().unwrap();
+            match ctx.poll_gen_call_monitored::<u64>(*tok, mref, Timeout::Infinity) {
+                CallPoll::ServerExited(reason) => {
+                    let _ = tx.send(reason);
+                    StepOutcome::Exited {
+                        reason: ExitReason::Normal,
+                        reds_used: ctx.reds_used(),
+                    }
+                }
+                CallPoll::Park(ms) => {
+                    if let Some(ntx) = notify_parked.take() {
+                        let _ = ntx.send(());
+                    }
+                    StepOutcome::WaitCall {
+                        timeout_ms: ms,
+                        reds_used: ctx.reds_used(),
+                    }
+                }
+                _ => unreachable!("server killed before replying"),
+            }
+        },
+    )
+    .unwrap();
+    parked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let t_kill = Instant::now();
+    rt.exit(Pid::INVALID, srv_async, ExitReason::Kill);
+    let r_b = rx_b.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(r_b, ExitReason::Killed);
+    assert!(
+        t_kill.elapsed() < Duration::from_millis(250),
+        "mid-call crash wakeup took too long: {:?}",
+        t_kill.elapsed()
+    );
+
+    rt.shutdown();
+}
+
+#[test]
+fn inv5_inv7_system_signals_bypass_max_mailbox_len_and_preserve_causal_order() {
+    // Verifies Protocol 5:
+    // 1. Trapping supervisor sets `max_mailbox_len = 4`, receives 4 user messages from child `c1`
+    //    (at full capacity) followed by `c1`'s `SysExit(Shutdown)` — `SysExit` MUST bypass the cap
+    //    without triggering `MailboxOverflow` AND arrive strictly AFTER `c1`'s 4 user messages!
+    // 2. Non-system user overflow (`5th` user message to a worker with `max_mailbox_len = 4`)
+    //    triggers `ExitReason::MailboxOverflow`.
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 2,
+        ..ProcConfig::default()
+    });
+
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (order_tx, order_rx) = mpsc::channel::<Vec<i64>>();
+
+    let sup = rt
+        .spawn_stateful(
+            (Some(gate_rx), Some(ready_tx), Vec::<i64>::new(), order_tx),
+            |(gate_opt, ready_opt, log, out_tx), ctx| {
+                if let Some(rtx) = ready_opt.take() {
+                    ctx.trap_exit(true);
+                    ctx.set_max_mailbox_len(4);
+                    let _ = rtx.send(());
+                }
+                if let Some(grx) = gate_opt.take() {
+                    // Block briefly until child pushes 4 user msgs + exits withSysExit!
+                    let _ = grx.recv_timeout(Duration::from_secs(2));
+                }
+                while let Some(env) = ctx.pop_front_envelope() {
+                    if env.kind == (cel_proc::EnvelopeKind::SysExit as u8) {
+                        log.push(-999);
+                    } else if let Ok(v) = env.try_take::<i64>() {
+                        log.push(v);
+                    }
+                }
+                if log.contains(&-999) {
+                    let _ = out_tx.send(std::mem::take(log));
+                    StepOutcome::Exited {
+                        reason: ExitReason::Normal,
+                        reds_used: ctx.reds_used(),
+                    }
+                } else {
+                    StepOutcome::WaitReceive {
+                        timeout_ms: TIMEOUT_INFINITY,
+                        reds_used: ctx.reds_used(),
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let (child_done_tx, child_done_rx) = mpsc::channel();
+    rt.spawn_link(sup, Some(child_done_tx), move |done_opt, ctx| {
+        for i in 1..=4i64 {
+            ctx.send(sup, i);
+        }
+        if let Some(dtx) = done_opt.take() {
+            let _ = dtx.send(());
+        }
+        StepOutcome::Exited {
+            reason: ExitReason::Custom("child_boom".into()),
+            reds_used: ctx.reds_used(),
+        }
+    })
+    .unwrap();
+
+    child_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Wait briefly so child reap pushes `SysExit` into `sup` while `sup` already holds 4 user messages!
+    std::thread::sleep(Duration::from_millis(20));
+    let _ = gate_tx.send(());
+
+    let observed = order_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        observed,
+        vec![1, 2, 3, 4, -999],
+        "SysExit must bypass max_mailbox_len=4 AND preserve causal FIFO order after child's messages!"
+    );
+
+    // Also verify exceeding `max_mailbox_len = 2` with pure user messages kills target with `MailboxOverflow`!
+    let (ov_ready_tx, ov_ready_rx) = mpsc::channel();
+    let (ov_gate_tx, ov_gate_rx) = mpsc::channel::<()>();
+    let victim = rt
+        .spawn_stateful((Some(ov_ready_tx), Some(ov_gate_rx)), |(rtx, grx), ctx| {
+            if let Some(tx) = rtx.take() {
+                ctx.set_max_mailbox_len(2);
+                let _ = tx.send(());
+            }
+            if let Some(rx) = grx.take() {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+            StepOutcome::WaitReceive {
+                timeout_ms: TIMEOUT_INFINITY,
+                reds_used: 1,
+            }
+        })
+        .unwrap();
+    ov_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (down_tx, down_rx) = mpsc::channel();
+    let watcher = rt
+        .spawn_stateful(down_tx, |tx, ctx| {
+            while let Some(env) = ctx.pop_front_envelope() {
+                if env.kind == (cel_proc::EnvelopeKind::SysDown as u8) {
+                    if let Ok(r) = env.try_take::<ExitReason>() {
+                        let _ = tx.send(r);
+                        return StepOutcome::Exited {
+                            reason: ExitReason::Normal,
+                            reds_used: 1,
+                        };
+                    }
+                }
+            }
+            StepOutcome::WaitReceive {
+                timeout_ms: TIMEOUT_INFINITY,
+                reds_used: 1,
+            }
+        })
+        .unwrap();
+    let _ = rt.monitor(watcher, victim);
+    assert!(rt.send(victim, 10u64));
+    assert!(rt.send(victim, 20u64));
+    assert!(!rt.send(victim, 30u64)); // 3rd user msg exceeds max_mailbox_len=2 -> MailboxOverflow!
+    let _ = ov_gate_tx.send(());
+    let overflow_reason = down_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(overflow_reason, ExitReason::MailboxOverflow);
 
     rt.shutdown();
 }

@@ -23,6 +23,8 @@ pub const PROC_RECV_REWIND: &str = "__cel_proc_recv_rewind";
 pub const PROC_RECV_WAIT: &str = "__cel_proc_recv_wait";
 pub const PROC_RECV_TRY_PEEK: &str = "__cel_proc_recv_try_peek";
 pub const PROC_RECV_TAKE: &str = "__cel_proc_recv_take";
+pub const PROC_RECV_WAIT_TAKE: &str = "__cel_proc_recv_wait_take";
+pub const PROC_RECV_WAIT_TAKE_OPT: &str = "__cel_proc_recv_wait_take_opt";
 pub const PROC_RECV_DROP: &str = "__cel_proc_recv_drop";
 pub const PROC_RECV_SKIP: &str = "__cel_proc_recv_skip";
 

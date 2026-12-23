@@ -34,6 +34,12 @@ impl EnvelopeKind {
             _ => None,
         }
     }
+
+    /// System control & fault-propagation signals exempt from `max_mailbox_len` overflow rejection.
+    #[inline(always)]
+    pub const fn is_system_signal(self) -> bool {
+        matches!(self, Self::SysExit | Self::SysDown | Self::SysControl)
+    }
 }
 
 const INLINE_COPY_MAX: usize = 40;
@@ -65,7 +71,7 @@ unsafe fn drop_heap_box<T>(ptr: *mut u8) {
     unsafe { drop(Box::from_raw(ptr.cast::<T>())) };
 }
 
-/// 64-byte compact message envelope (`align(8)` so embedding inside `72B MsgNode`
+/// 64-byte compact message envelope (`align(8)` so embedding inside `80B MsgNode`
 /// and `96B WheelNode<BizTimer>` incurs zero 64-byte alignment padding bloat).
 #[repr(C, align(8))]
 pub struct Envelope {
@@ -194,6 +200,8 @@ impl Envelope {
             payload[0..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
             let raw_fn: [u8; 8] = unsafe { std::mem::transmute(drop_fn) };
             payload[8..16].copy_from_slice(&raw_fn);
+            let kib = size_of::<T>().div_ceil(1024).clamp(1, u32::MAX as usize) as u32;
+            payload[16..20].copy_from_slice(&kib.to_ne_bytes());
             TAG_HEAP_BOXED
         };
 
@@ -211,6 +219,23 @@ impl Envelope {
     #[inline(always)]
     pub fn envelope_kind(&self) -> Option<EnvelopeKind> {
         EnvelopeKind::from_u8(self.kind)
+    }
+
+    #[inline(always)]
+    pub fn is_system_signal(&self) -> bool {
+        self.envelope_kind().is_some_and(EnvelopeKind::is_system_signal)
+    }
+
+    /// Out-of-line heap KiB hint (`0` for `<= 40B` inline payloads so fast messages touch only Line 0).
+    #[inline(always)]
+    pub fn boxed_kib_hint(&self) -> u32 {
+        if self.inline_len == TAG_HEAP_BOXED {
+            let mut raw = [0u8; 4];
+            raw.copy_from_slice(&self.payload[16..20]);
+            u32::from_ne_bytes(raw).max(1)
+        } else {
+            0
+        }
     }
 
     /// Borrow payload as `&T` without consuming the envelope (used during selective `receive`
@@ -321,7 +346,7 @@ impl Envelope {
         Self::new_typed(EnvelopeKind::GenCast, variant_tag, 0, 0, msg)
     }
 
-    /// Typed `gen_server:call` request envelope (`reply_token` carries caller `call_epoch` `seq`).
+    /// Typed `gen_server:call` request envelope (`reply_token` carries `[caller_gen:28 | seq:34]`).
     #[inline]
     pub fn gen_call<T: Send + 'static>(
         caller: Pid,

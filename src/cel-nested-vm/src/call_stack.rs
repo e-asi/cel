@@ -85,7 +85,7 @@ impl DynamicModule{
     }
     sites.into_boxed_slice()
    }).collect();
-   CallTarget{function:Arc::clone(body),vectors,sites,compiled:OnceLock::new()}
+   CallTarget{function:Arc::clone(body),vectors,sites,compiled:OnceLock::new(),liveness:OnceLock::new()}
   }).collect();
   Ok(Self{functions,targets,ids:Arc::new(ids),jit:Arc::default()})
  }
@@ -120,6 +120,7 @@ struct CallTarget{
  vectors:Option<Arc<celc_mir::vector_liveness::VectorPlan>>,
  sites:Vec<Box<[u16]>>,
  compiled:OnceLock<Arc<crate::resumable_jit::Body>>,
+ liveness:OnceLock<FunctionLiveness>,
 }
 /// Immutable, closed-world call metadata. Construction performs validation;
 /// invocation still validates parameters and owns fresh registers/budgets.
@@ -132,6 +133,14 @@ pub(crate) struct Prepared{
  pub(crate) jit:Arc<crate::resumable_jit::Cache>,
 }
 impl Prepared{
+ #[inline]
+ pub(crate) fn entry_function(&self) -> &Arc<Function> {
+  &self.function
+ }
+ #[inline]
+ pub(crate) fn target_result_shape(&self, target_id: usize, dest: Reg) -> Option<Arc<celc_mir::sum_layout::ValueShape>> {
+  self.targets.get(target_id)?.function.kinds.get(dest.0).cloned().map(Arc::new)
+ }
  /// Compile exactly the synchronous graph reachable from this segment. Segment
  /// entry names and helpers belong to the same immutable source plan.
  #[allow(dead_code)]
@@ -151,7 +160,16 @@ impl Prepared{
 fn invalid(message:impl Into<String>)->Fault{Fault::InvalidPlan(message.into())}
 impl State{
  pub(crate) fn bytes(&self)->usize{self.bytes}
- pub(crate) fn clear(&mut self){self.parents.clear();self.spare.clear();self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;self.dynamic_depth=0;}
+ pub(crate) fn clear(&mut self){
+  for parent in self.parents.drain(..) {
+   let costs = parent.memory.map_or_else(Vec::new, |m| m.costs);
+   RegisterBuffers { registers: parent.registers, costs }.recycle();
+  }
+  for buf in self.spare.drain(..) {
+   buf.recycle();
+  }
+  self.spare_bytes=0;self.bytes=0;self.storage_bytes=0;self.dynamic_depth=0;
+ }
  fn callee(&self,pc:Cursor)->Option<usize>{
   let id=*self.targets[self.current].sites.get(pc.block)?.get(pc.next_op)?;
   (id!=NO_CALL).then_some(usize::from(id))
@@ -272,7 +290,7 @@ impl Machine{
     }
     sites.into_boxed_slice()
    }).collect();
-   CallTarget{function:body.clone(),vectors,sites,compiled:OnceLock::new()}
+   CallTarget{function:body.clone(),vectors,sites,compiled:OnceLock::new(),liveness:OnceLock::new()}
   }).collect();
   Ok(Prepared{function,functions,vectors,targets,entry,needs_calls,jit:Arc::default()})
  }
@@ -619,4 +637,506 @@ mod admission_tests {
   let functions=Arc::new(HashMap::from([(function.name.clone(),Arc::clone(&function))]));
   assert!(Machine::prepare_functions(function,functions,false).is_ok());
  }
+}
+
+/// Packed 8-byte call-stack frame cursor metadata:
+/// `[entered:1 | dest_p1:12 | pred_p1:12 | next_op:15 | block:12 | target_id:12]`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CompactFrameMeta {
+    packed: u64,
+}
+
+impl CompactFrameMeta {
+    #[inline]
+    pub(crate) fn encode(
+        target_id: usize,
+        block: usize,
+        next_op: usize,
+        pred_plus_one: usize,
+        dest_plus_one: usize,
+        entered: bool,
+    ) -> Option<Self> {
+        if target_id >= 4096
+            || block >= 4096
+            || next_op >= 32768
+            || pred_plus_one >= 4096
+            || dest_plus_one >= 4096
+        {
+            return None;
+        }
+        let packed = (target_id as u64)
+            | ((block as u64) << 12)
+            | ((next_op as u64) << 24)
+            | ((pred_plus_one as u64) << 39)
+            | ((dest_plus_one as u64) << 51)
+            | ((u64::from(entered)) << 63);
+        Some(Self { packed })
+    }
+
+    #[inline]
+    pub(crate) fn target_id(self) -> usize {
+        (self.packed & 0xFFF) as usize
+    }
+
+    #[inline]
+    pub(crate) fn block(self) -> usize {
+        ((self.packed >> 12) & 0xFFF) as usize
+    }
+
+    #[inline]
+    pub(crate) fn next_op(self) -> usize {
+        ((self.packed >> 24) & 0x7FFF) as usize
+    }
+
+    #[inline]
+    pub(crate) fn pred_plus_one(self) -> usize {
+        ((self.packed >> 39) & 0xFFF) as usize
+    }
+
+    #[inline]
+    pub(crate) fn dest_plus_one(self) -> usize {
+        ((self.packed >> 51) & 0xFFF) as usize
+    }
+
+    #[inline]
+    pub(crate) fn entered(self) -> bool {
+        (self.packed >> 63) != 0
+    }
+}
+
+type HydratedFrameParts = (
+    usize,
+    Arc<Function>,
+    Vec<Option<Value>>,
+    RegisterBudget,
+    Option<Arc<celc_mir::vector_liveness::VectorPlan>>,
+);
+
+pub(crate) struct DehydratedMachine {
+    pub(crate) frames_inline: [CompactFrameMeta; 2],
+    pub(crate) frame_count: u8,
+    pub(crate) frames_overflow: Vec<CompactFrameMeta>,
+    pub(crate) live_regs: Vec<(u8, u16, Value)>,
+}
+
+struct FunctionLiveness {
+    words_per_set: usize,
+    phi_ends: Vec<usize>,
+    live_out: Vec<u64>,
+}
+
+impl FunctionLiveness {
+    fn compute(func: &Function) -> Self {
+        use celc_mir::nested::{defined_register_iter, operand_iter, Exit};
+        let n_regs = func.kinds.len();
+        let w = n_regs.div_ceil(64).max(1);
+        let n_blocks = func.blocks.len();
+        let mut phi_ends = Vec::with_capacity(n_blocks);
+        let mut phi_defs = vec![0u64; n_blocks * w];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let mut pe = 0usize;
+            while pe < blk.operations.len() && matches!(blk.operations[pe], Op::Phi { .. }) {
+                if let Op::Phi { dest, .. } = &blk.operations[pe] {
+                    phi_defs[bi * w + (dest.0 / 64)] |= 1u64 << (dest.0 % 64);
+                }
+                pe += 1;
+            }
+            phi_ends.push(pe);
+        }
+
+        let mut live_after_phis = vec![0u64; n_blocks * w];
+        let mut live_out = vec![0u64; n_blocks * w];
+        let mut scratch = vec![0u64; w];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bi in (0..n_blocks).rev() {
+                let blk = &func.blocks[bi];
+                let out_slice = &mut live_out[bi * w..(bi + 1) * w];
+                out_slice.fill(0);
+                let mark = |r: Reg, dst: &mut [u64]| {
+                    if r.0 < n_regs {
+                        dst[r.0 / 64] |= 1u64 << (r.0 % 64);
+                    }
+                };
+                match blk.exit.as_ref() {
+                    Some(Exit::Return(r)) => mark(*r, out_slice),
+                    Some(Exit::ReturnCaptured { reply, values }) => {
+                        if let Some(r) = reply {
+                            mark(*r, out_slice);
+                        }
+                        for r in values {
+                            mark(*r, out_slice);
+                        }
+                    }
+                    Some(Exit::Branch { condition, yes, no }) => {
+                        mark(*condition, out_slice);
+                        for &succ in &[yes.0, no.0] {
+                            if succ < n_blocks {
+                                for k in 0..w {
+                                    out_slice[k] |= live_after_phis[succ * w + k] & !phi_defs[succ * w + k];
+                                }
+                                for op in &func.blocks[succ].operations[..phi_ends[succ]] {
+                                    if let Op::Phi { sources, .. } = op {
+                                        for &(pred_b, src_r) in sources {
+                                            if pred_b.0 == bi && src_r.0 < n_regs {
+                                                out_slice[src_r.0 / 64] |= 1u64 << (src_r.0 % 64);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Exit::Jump(succ_b)) => {
+                        let succ = succ_b.0;
+                        if succ < n_blocks {
+                            for k in 0..w {
+                                out_slice[k] |= live_after_phis[succ * w + k] & !phi_defs[succ * w + k];
+                            }
+                            for op in &func.blocks[succ].operations[..phi_ends[succ]] {
+                                if let Op::Phi { sources, .. } = op {
+                                    for &(pred_b, src_r) in sources {
+                                        if pred_b.0 == bi && src_r.0 < n_regs {
+                                            out_slice[src_r.0 / 64] |= 1u64 << (src_r.0 % 64);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Exit::ReturnUnit | Exit::Trap) | None => {}
+                }
+
+                scratch.copy_from_slice(out_slice);
+                let pe = phi_ends[bi];
+                for op in blk.operations[pe..].iter().rev() {
+                    for d in defined_register_iter(op) {
+                        if d.0 < n_regs {
+                            scratch[d.0 / 64] &= !(1u64 << (d.0 % 64));
+                        }
+                    }
+                    for u in operand_iter(op) {
+                        if u.0 < n_regs {
+                            scratch[u.0 / 64] |= 1u64 << (u.0 % 64);
+                        }
+                    }
+                }
+                let lap = &mut live_after_phis[bi * w..(bi + 1) * w];
+                if lap != scratch.as_slice() {
+                    lap.copy_from_slice(&scratch);
+                    changed = true;
+                }
+            }
+        }
+        Self {
+            words_per_set: w,
+            phi_ends,
+            live_out,
+        }
+    }
+
+    fn live_mask_at(&self, func: &Function, block: usize, start_pc: usize, entered: bool, overwrite_dest: Option<Reg>) -> Vec<u64> {
+        use celc_mir::nested::{defined_register_iter, operand_iter};
+        let w = self.words_per_set;
+        let n_regs = func.kinds.len();
+        if block >= func.blocks.len() {
+            return vec![u64::MAX; w];
+        }
+        let blk = &func.blocks[block];
+        let mut mask = self.live_out[block * w..(block + 1) * w].to_vec();
+        let floor_pc = if entered {
+            start_pc.max(self.phi_ends[block])
+        } else {
+            start_pc
+        };
+        if floor_pc < blk.operations.len() {
+            for op in blk.operations[floor_pc..].iter().rev() {
+                for d in defined_register_iter(op) {
+                    if d.0 < n_regs {
+                        mask[d.0 / 64] &= !(1u64 << (d.0 % 64));
+                    }
+                }
+                for u in operand_iter(op) {
+                    if u.0 < n_regs {
+                        mask[u.0 / 64] |= 1u64 << (u.0 % 64);
+                    }
+                }
+            }
+        }
+        if let Some(d) = overwrite_dest {
+            if d.0 < n_regs {
+                mask[d.0 / 64] &= !(1u64 << (d.0 % 64));
+            }
+        }
+        mask
+    }
+}
+
+impl Machine {
+    pub(crate) fn try_dehydrate_sparse(
+        &mut self,
+        prepared: &Prepared,
+        inline_dest: Option<Reg>,
+    ) -> Option<(DehydratedMachine, RegisterBuffers)> {
+        if self.terminal || self.in_dynamic_module() {
+            return None;
+        }
+        let parent_len = self.calls.as_ref().map_or(0, |c| c.parents.len());
+        let total_frames = parent_len + 1;
+        if total_frames > 64 {
+            return None;
+        }
+        let encode_meta = |target_id: usize, cur: Cursor, dest: Option<Reg>| -> Option<CompactFrameMeta> {
+            let pred_p1 = match cur.predecessor {
+                None => 0usize,
+                Some(p) => p.checked_add(1)?,
+            };
+            let dest_p1 = match dest {
+                None => 0usize,
+                Some(r) => r.0.checked_add(1)?,
+            };
+            CompactFrameMeta::encode(
+                target_id,
+                cur.block,
+                cur.next_op,
+                pred_p1,
+                dest_p1,
+                cur.entered,
+            )
+        };
+
+        let leaf_target_id = self.calls.as_ref().map_or(prepared.entry, |c| c.current);
+        let mut frames_inline = [CompactFrameMeta::default(); 2];
+        let mut frames_overflow = Vec::new();
+        if let Some(calls) = &self.calls {
+            for (idx, p) in calls.parents.iter().enumerate() {
+                if p.saved_module.is_some() {
+                    return None;
+                }
+                let meta = encode_meta(p.target, p.cursor, p.destination)?;
+                if total_frames <= 2 {
+                    frames_inline[idx] = meta;
+                } else {
+                    frames_overflow.push(meta);
+                }
+            }
+        }
+        let leaf_meta = encode_meta(leaf_target_id, self.cursor, inline_dest)?;
+        if total_frames <= 2 {
+            frames_inline[parent_len] = leaf_meta;
+        } else {
+            frames_overflow.push(leaf_meta);
+        }
+
+        let mut live_regs: Vec<(u8, u16, Value)> = Vec::new();
+        if let Some(calls) = &mut self.calls {
+            for (idx, mut p) in calls.parents.drain(..).enumerate() {
+                let target = &prepared.targets[p.target];
+                let lv = target.liveness.get_or_init(|| FunctionLiveness::compute(&target.function));
+                let mask = lv.live_mask_at(
+                    &target.function,
+                    p.cursor.block,
+                    p.cursor.next_op,
+                    p.cursor.entered,
+                    p.destination,
+                );
+                for (ri, slot) in p.registers.iter_mut().enumerate() {
+                    if let Some(val) = slot.take() {
+                        if (mask[ri / 64] & (1u64 << (ri % 64))) != 0 {
+                            live_regs.push((idx as u8, ri as u16, val));
+                        } else {
+                            celc_mir::sum_layout::drop_value_iterative(val);
+                        }
+                    }
+                }
+                let costs = p.memory.map_or_else(Vec::new, |m| m.costs);
+                RegisterBuffers {
+                    registers: p.registers,
+                    costs,
+                }
+                .recycle();
+            }
+            for buf in calls.spare.drain(..) {
+                buf.recycle();
+            }
+            calls.spare_bytes = 0;
+            calls.bytes = 0;
+            calls.storage_bytes = 0;
+        }
+
+        let leaf_target = &prepared.targets[leaf_target_id];
+        let leaf_lv = leaf_target
+            .liveness
+            .get_or_init(|| FunctionLiveness::compute(&leaf_target.function));
+        let leaf_mask = leaf_lv.live_mask_at(
+            &leaf_target.function,
+            self.cursor.block,
+            self.cursor.next_op.saturating_add(1),
+            self.cursor.entered,
+            inline_dest,
+        );
+        for (ri, slot) in self.registers.iter_mut().enumerate() {
+            if let Some(val) = slot.take() {
+                if (leaf_mask[ri / 64] & (1u64 << (ri % 64))) != 0 {
+                    live_regs.push((parent_len as u8, ri as u16, val));
+                } else {
+                    celc_mir::sum_layout::drop_value_iterative(val);
+                }
+            }
+        }
+        let leaf_buffers = self.take_buffers();
+        Some((
+            DehydratedMachine {
+                frames_inline,
+                frame_count: total_frames as u8,
+                frames_overflow,
+                live_regs,
+            },
+            leaf_buffers,
+        ))
+    }
+
+    pub(crate) fn rehydrate_sparse(
+        code: Arc<CodeImage>,
+        prepared: &Prepared,
+        dehydrated: DehydratedMachine,
+        buffers: RegisterBuffers,
+    ) -> Result<(Self, Option<Reg>, usize), Fault> {
+        let count = dehydrated.frame_count as usize;
+        if count == 0 {
+            return Err(invalid("empty dehydrated frame stack"));
+        }
+        let meta_at = |i: usize| -> CompactFrameMeta {
+            if count <= 2 {
+                dehydrated.frames_inline[i]
+            } else {
+                dehydrated.frames_overflow[i]
+            }
+        };
+        let decode_cursor = |m: CompactFrameMeta| -> Cursor {
+            let pred_p1 = m.pred_plus_one();
+            Cursor {
+                block: m.block(),
+                next_op: m.next_op(),
+                entered: m.entered(),
+                predecessor: if pred_p1 == 0 {
+                    None
+                } else {
+                    Some(pred_p1 - 1)
+                },
+            }
+        };
+        let decode_dest = |m: CompactFrameMeta| -> Option<Reg> {
+            let dest_p1 = m.dest_plus_one();
+            if dest_p1 == 0 {
+                None
+            } else {
+                Some(Reg(dest_p1 - 1))
+            }
+        };
+
+        let mut frame_regs: Vec<Vec<(u16, Value)>> = (0..count).map(|_| Vec::new()).collect();
+        for (fi, ri, val) in dehydrated.live_regs {
+            if let Some(bucket) = frame_regs.get_mut(fi as usize) {
+                bucket.push((ri, val));
+            }
+        }
+
+        let build_frame = |m: CompactFrameMeta,
+                           vals: Vec<(u16, Value)>,
+                           buf: RegisterBuffers|
+         -> Result<HydratedFrameParts, Fault> {
+            let tid = m.target_id();
+            let target = prepared.targets.get(tid).ok_or_else(|| invalid("dehydrated target out of range"))?;
+            let func = Arc::clone(&target.function);
+            let n_slots = func.kinds.len();
+            let RegisterBuffers { mut registers, mut costs } = buf.acquire(n_slots);
+            registers.clear();
+            registers.resize_with(n_slots, || None);
+            costs.clear();
+            costs.resize(n_slots, 0);
+            let mut live = 0usize;
+            for (ri, val) in vals {
+                let idx = ri as usize;
+                let shape = func.kinds.get(idx).ok_or_else(|| invalid("dehydrated reg out of range"))?;
+                let cost = crate::eval::typed_logical_bytes(&val, shape)?;
+                live = live.saturating_add(cost);
+                costs[idx] = cost;
+                registers[idx] = Some(val);
+            }
+            Ok((
+                tid,
+                func,
+                registers,
+                RegisterBudget {
+                    costs,
+                    live,
+                    views: None,
+                },
+                target.vectors.clone(),
+            ))
+        };
+
+        let mut parents = Vec::with_capacity(count.saturating_sub(1));
+        let mut parent_live_bytes = 0usize;
+        let mut parent_storage_bytes = 0usize;
+        let mut regs_iter = frame_regs.into_iter();
+        for i in 0..(count - 1) {
+            let m = meta_at(i);
+            let vals = regs_iter.next().unwrap_or_default();
+            let (tid, func, registers, budget, vectors) =
+                build_frame(m, vals, RegisterBuffers::default())?;
+            parent_live_bytes = parent_live_bytes.saturating_add(budget.live);
+            parent_storage_bytes =
+                parent_storage_bytes.saturating_add(register_storage(registers.len()));
+            parents.push(Parent {
+                target: tid,
+                function: func,
+                registers,
+                cursor: decode_cursor(m),
+                memory: Some(budget),
+                destination: decode_dest(m),
+                vectors,
+                saved_module: None,
+            });
+        }
+
+        let leaf_m = meta_at(count - 1);
+        let leaf_vals = regs_iter.next().unwrap_or_default();
+        let (leaf_tid, leaf_func, leaf_registers, leaf_budget, leaf_vectors) =
+            build_frame(leaf_m, leaf_vals, buffers)?;
+        let active_body = prepared.targets[leaf_tid]
+            .compiled
+            .get()
+            .map(|b| (Arc::clone(&leaf_func), Arc::clone(b)));
+        let calls = if prepared.needs_calls {
+            Some(State {
+                functions: Arc::clone(&prepared.functions),
+                targets: prepared.targets.clone(),
+                current: leaf_tid,
+                spare: Vec::new(),
+                spare_bytes: 0,
+                parents,
+                bytes: parent_live_bytes,
+                storage_bytes: parent_storage_bytes,
+                dynamic_depth: 0,
+            })
+        } else {
+            None
+        };
+        let machine = Self {
+            code,
+            function: leaf_func,
+            registers: leaf_registers,
+            cursor: decode_cursor(leaf_m),
+            terminal: false,
+            memory: Some(leaf_budget),
+            calls,
+            vectors: leaf_vectors,
+            jit: Some(Arc::clone(&prepared.jit)),
+            active_body,
+        };
+        Ok((machine, decode_dest(leaf_m), leaf_tid))
+    }
 }

@@ -34,8 +34,8 @@ const FIBER_STACK_BYTES: usize = 1024 * 1024;
 /// 64 KiB headroom for host C-ABI calls / `jit_safepoint` / panic frames).
 pub(super) const FIBER_USABLE_STACK_BYTES: usize = FIBER_STACK_BYTES - 64 * 1024;
 
-const TLS_POOL_CAP: usize = 4;
-const GLOBAL_POOL_CAP: usize = 128;
+const TLS_POOL_CAP: usize = 512;
+const GLOBAL_POOL_CAP: usize = MAX_IO_FIBERS;
 /// Top stack bytes kept warm when advising cold pages back to the OS on Linux.
 #[cfg(target_os = "linux")]
 const WARM_STACK_BYTES: usize = 64 * 1024;
@@ -70,16 +70,37 @@ fn release_cold_stack_pages(_stack: &DefaultStack) {}
 /// connections stay on ~755 B `resumable_jit` frames while hot connections run
 /// natively in Cranelift machine code (2048 * ~16 KiB committed <= 32 MiB).
 const MAX_IO_FIBERS: usize = 2048;
+/// Adaptive hot fiber lease cap for C1M `.cer` processes:
+/// - `live_hint <= 2,560` (100, 256, and 1,000-actor rings even across overlapping trials): `2,560` fibers.
+/// - `live_hint > 2,560` (4K one-shot bursts still only hold `<= workers` active fibers at once;
+///   100K/1M parked sleepers cap resident fibers at `64` -> `<= 1 MiB` total RSS overhead).
+pub(crate) const MAX_PROC_FIBERS_SMALL_SCALE: usize = 2560;
+pub(crate) const MAX_PROC_FIBERS_MASS_SCALE: usize = 64;
+
+#[inline]
+pub(crate) fn adaptive_proc_fiber_cap(live_hint: usize) -> usize {
+    if live_hint <= MAX_PROC_FIBERS_SMALL_SCALE {
+        MAX_PROC_FIBERS_SMALL_SCALE
+    } else {
+        MAX_PROC_FIBERS_MASS_SCALE
+    }
+}
 
 static ACTIVE_IO_FIBERS: AtomicUsize = AtomicUsize::new(0);
 
 struct IoFiberPermit;
 
 impl IoFiberPermit {
+    #[inline]
     fn try_acquire() -> Option<Self> {
+        Self::try_acquire_capped(MAX_IO_FIBERS)
+    }
+
+    #[inline]
+    fn try_acquire_capped(cap: usize) -> Option<Self> {
         let mut cur = ACTIVE_IO_FIBERS.load(Ordering::Relaxed);
         loop {
-            if cur >= MAX_IO_FIBERS {
+            if cur >= cap {
                 return None;
             }
             match ACTIVE_IO_FIBERS.compare_exchange_weak(
@@ -99,6 +120,14 @@ impl Drop for IoFiberPermit {
     fn drop(&mut self) {
         ACTIVE_IO_FIBERS.fetch_sub(1, Ordering::Release);
     }
+}
+
+pub(crate) struct ProcFiberJob {
+    pub(crate) compiled: Arc<CompiledProgram>,
+    pub(crate) entry_fn: Arc<celc_mir::nested::Function>,
+    pub(crate) parameters: Vec<Value>,
+    pub(crate) options: Options,
+    pub(crate) io_ticket_base: (u64, u64, u64, [u8; 32]),
 }
 
 thread_local! {
@@ -411,23 +440,35 @@ pub(super) fn suspend_for_io(
     ctx.pdict_cell = None;
     ctx.table_registry = None;
     ctx.cancel_ptr = std::ptr::null();
-    ctx.cancel = None;
+    if ctx.cancel.is_some() {
+        ctx.cancel = None;
+    }
     ctx.resumable_host = None;
-    ctx.cached_table = None;
-    ctx.cached_table_id = 0;
     ctx.table_slot_cell = None;
-    ctx.cached_atomic = None;
-    ctx.cached_atomic_id = 0;
-    ctx.cached_atomic_closed_ptr = std::ptr::null();
-    ctx.cached_atomic_val_ptr = std::ptr::null();
-    ctx.cached_mutex = None;
-    ctx.cached_mutex_scope = None;
+    if ctx.cached_table_id != 0 || ctx.cached_table.is_some() {
+        ctx.cached_table = None;
+        ctx.cached_table_id = 0;
+    }
+    if ctx.cached_atomic_id != 0 || ctx.cached_atomic.is_some() {
+        ctx.cached_atomic = None;
+        ctx.cached_atomic_id = 0;
+        ctx.cached_atomic_closed_ptr = std::ptr::null();
+        ctx.cached_atomic_val_ptr = std::ptr::null();
+    }
+    if ctx.cached_mutex.is_some() || ctx.cached_mutex_scope.is_some() {
+        ctx.cached_mutex = None;
+        ctx.cached_mutex_scope = None;
+    }
 
     let tail = (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
     ctx.fuel_used = ctx.fuel_used.saturating_add(tail);
     let delta = ctx.fuel_used.saturating_sub(ctx.last_yield_fuel);
     ctx.last_yield_fuel = ctx.fuel_used;
-    let output = std::mem::take(&mut ctx.output);
+    let output = if ctx.output.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut ctx.output)
+    };
 
     let yielder = unsafe { &*(ctx.fiber_yielder as *const Yielder<FiberResume, FiberYield>) };
     let resume = yielder.suspend(FiberYield {
@@ -458,7 +499,7 @@ pub(super) fn suspend_for_io(
             return Err(FAULT_CANCELLED as u8);
         }
     }
-    if ctx.has_deadline && Instant::now() >= ctx.deadline {
+    if ctx.has_deadline && (ctx.io_ordinal & 63) == 0 && Instant::now() >= ctx.deadline {
         ctx.fault = FAULT_DEADLINE;
         return Err(FAULT_DEADLINE as u8);
     }
@@ -530,6 +571,51 @@ impl NativeFiberSession {
         }))
     }
 
+    /// Zero-clone fast start for C1M `.cer` processes: acquires a pooled fiber stack
+    /// and returns `Err(parameters)` without cloning `parameters` when the adaptive hot
+    /// fiber cap is reached.
+    pub(crate) fn start_proc_io(
+        compiled: Arc<CompiledProgram>,
+        entry_fn: Arc<celc_mir::nested::Function>,
+        parameters: Vec<Value>,
+        options: Options,
+        io_ticket_base: (u64, u64, u64, [u8; 32]),
+        live_hint: usize,
+    ) -> Result<Self, Vec<Value>> {
+        let cap = adaptive_proc_fiber_cap(live_hint);
+        let Some(permit) = IoFiberPermit::try_acquire_capped(cap) else {
+            return Err(parameters);
+        };
+        let job = Box::new(ProcFiberJob {
+            compiled,
+            entry_fn,
+            parameters,
+            options,
+            io_ticket_base,
+        });
+        let stack = match PooledStack::acquire() {
+            Ok(s) => s,
+            Err(_) => return Err(job.parameters),
+        };
+        let coro = Coroutine::with_stack(stack, move |yielder, first_resume: FiberResume| {
+            let j = job;
+            j.compiled.run_inside_fiber(
+                &j.entry_fn.name,
+                &j.parameters,
+                &j.options,
+                false,
+                Some(j.io_ticket_base),
+                first_resume,
+                yielder,
+            )
+        });
+        Ok(Self {
+            coro: Some(coro),
+            fuel_reported: 0,
+            _io_permit: Some(permit),
+        })
+    }
+
     /// Drive the fiber for up to `quantum` fuel on the current worker thread.
     pub(crate) fn poll(
         &mut self,
@@ -541,7 +627,14 @@ impl NativeFiberSession {
         io_reply: FiberIoReply,
     ) -> FiberPoll {
         let coro = self.coro.as_mut().expect("polled completed NativeFiberSession");
-        let resume = FiberResume::from_turn(quantum, max_output_bytes, table_point_host, cancel, deadline, io_reply);
+        let resume = FiberResume::from_turn(
+            quantum,
+            max_output_bytes,
+            table_point_host,
+            cancel,
+            deadline,
+            io_reply,
+        );
         match coro.resume(resume) {
             CoroutineResult::Yield(y) => {
                 self.fuel_reported = self.fuel_reported.saturating_add(y.fuel_consumed);
@@ -585,9 +678,10 @@ impl NativeFiberSession {
                 }
             }
             CoroutineResult::Return(outcome) => {
-                // Drop the coroutine immediately so its `PooledStack` returns to
-                // the Worker TLS pool right away (zero stack retention when parked).
+                // Drop both coroutine and I/O permit immediately so stack & permit
+                // return right away before slot reaping finishes!
                 self.coro = None;
+                self._io_permit = None;
                 let remaining = outcome.stats.fuel_used.saturating_sub(self.fuel_reported);
                 self.fuel_reported = outcome.stats.fuel_used;
                 FiberPoll::Complete {
@@ -601,6 +695,7 @@ impl NativeFiberSession {
 
 impl Drop for NativeFiberSession {
     fn drop(&mut self) {
+        self._io_permit = None;
         if let Some(mut coro) = self.coro.take() {
             if !coro.done() {
                 // Gracefully unwind the Cranelift frame via `FAULT_CANCELLED` so

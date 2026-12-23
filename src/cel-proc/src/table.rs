@@ -1,20 +1,36 @@
-//! Two-level lazy flat `ProcessTable` (`16,384 × 1024` stationary `ProcessSlot` pages),
-//! Worker TLS 256-slot FIFO free-slot quarantine ring, O(1) `AtomPidTable`, and RCU `ProcessGroups`.
+//! Two-level lazy flat `ProcessTable` (`16,384 × 1024` stationary `ProcessSlot` pages) with
+//! automatic `2 MiB` THP (`MADV_HUGEPAGE`) slab backing above 8 pages, Worker TLS 256-slot FIFO
+//! free-slot quarantine ring, O(1) `AtomPidTable`, and RCU `ProcessGroups`.
 
-use crate::pcb::{ProcessCold, ProcessSlot, STATE_FREE};
+use crate::pcb::{ProcessSlot, STATE_FREE};
+use smallvec::SmallVec;
 use crate::pid::{Pid, GEN_MASK, MAX_LOCAL_SLOTS};
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const PAGE_SHIFT: usize = 10;
 pub const PAGE_SLOTS: usize = 1 << PAGE_SHIFT; // 1024 ProcessSlots/page = 320 KiB/page
 pub const PAGE_MASK: usize = PAGE_SLOTS - 1;
 pub const MAX_PAGES: usize = MAX_LOCAL_SLOTS >> PAGE_SHIFT; // 16,384 pages (128 KiB directory)
+
+/// Above 8 pages (`8,192` processes -> 100K/1M regime), allocate 6 contiguous pages (`1,920 KiB`)
+/// inside a `2 MiB`-aligned HugePage slab (`MADV_HUGEPAGE`) to eliminate TLB misses at 1M scale.
+const THP_THRESHOLD_PAGES: usize = 8;
+const PAGES_PER_THP_SLAB: usize = 6;
+const THP_SLAB_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE: i32 = 14;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+}
 
 /// Worker-local FIFO quarantine ring capacity (prevents LIFO hot-slot ABA wraparound).
 const LOCAL_FIFO_CAP: usize = 256;
@@ -27,21 +43,32 @@ pub struct ProcessPage {
 }
 
 impl ProcessPage {
-    fn alloc_boxed() -> *mut Self {
-        let layout = Layout::new::<Self>();
-        // SAFETY: `ProcessPage` is initialized slot-by-slot below before publication via `Release` CAS.
-        let raw = unsafe { alloc_zeroed(layout) }.cast::<Self>();
-        if raw.is_null() {
-            handle_alloc_error(layout);
-        }
+    unsafe fn init_in_place(raw: *mut Self) {
         for i in 0..PAGE_SLOTS {
             unsafe {
                 ProcessSlot::init_zeroed_in_place(&raw mut (*raw).slots[i]);
             }
         }
+    }
+
+    fn alloc_boxed() -> *mut Self {
+        let layout = Layout::new::<Self>();
+        let raw = unsafe { alloc_zeroed(layout) }.cast::<Self>();
+        if raw.is_null() {
+            handle_alloc_error(layout);
+        }
+        unsafe { Self::init_in_place(raw) };
         raw
     }
 }
+
+struct ThpSlabAlloc {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: Raw slab allocations are stationary and freed exclusively in `ProcessTable::drop`.
+unsafe impl Send for ThpSlabAlloc {}
 
 /// Fixed 256-slot FIFO ring buffer for per-worker recycled slot indices.
 struct LocalFreeFifo {
@@ -104,6 +131,8 @@ pub struct ProcessTable {
     next_fresh_slot: AtomicU32,
     allocated_pages: AtomicUsize,
     pages: Box<[AtomicPtr<ProcessPage>]>,
+    page_in_thp_slab: Box<[AtomicBool]>,
+    thp_slabs: Mutex<Vec<ThpSlabAlloc>>,
     free_shards: [FreeShard; GLOBAL_FREE_SHARDS],
     free_cursor: AtomicUsize,
 }
@@ -113,6 +142,10 @@ impl ProcessTable {
         let clamped = max_processes.clamp(1, MAX_LOCAL_SLOTS - 1);
         let pages = (0..MAX_PAGES)
             .map(|_| AtomicPtr::new(ptr::null_mut()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let page_in_thp_slab = (0..MAX_PAGES)
+            .map(|_| AtomicBool::new(false))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let free_shards = std::array::from_fn(|_| FreeShard {
@@ -125,6 +158,8 @@ impl ProcessTable {
             next_fresh_slot: AtomicU32::new(1),
             allocated_pages: AtomicUsize::new(0),
             pages,
+            page_in_thp_slab,
+            thp_slabs: Mutex::new(Vec::new()),
             free_shards,
             free_cursor: AtomicUsize::new(0),
         }
@@ -159,6 +194,11 @@ impl ProcessTable {
         if !existing.is_null() {
             return existing;
         }
+        if self.allocated_pages.load(Ordering::Relaxed) >= THP_THRESHOLD_PAGES {
+            if let Some(p) = self.try_populate_thp_group(page_idx) {
+                return p;
+            }
+        }
         let fresh = ProcessPage::alloc_boxed();
         match cell.compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
@@ -166,7 +206,6 @@ impl ProcessTable {
                 fresh
             }
             Err(winner) => {
-                // Another worker raced to materialize this page; drop our unused zeroed page.
                 unsafe {
                     ptr::drop_in_place(fresh);
                     dealloc(fresh.cast::<u8>(), Layout::new::<ProcessPage>());
@@ -176,8 +215,66 @@ impl ProcessTable {
         }
     }
 
-    /// Direct unchecked-generation reference to `slot_index` (used by scheduler workers executing
-    /// a `u32` run-queue slot index).
+    #[cold]
+    fn try_populate_thp_group(&self, page_idx: usize) -> Option<*mut ProcessPage> {
+        let mut slabs = self.thp_slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = self.pages[page_idx].load(Ordering::Acquire);
+        if !existing.is_null() {
+            return Some(existing);
+        }
+        let group_base = (page_idx / PAGES_PER_THP_SLAB) * PAGES_PER_THP_SLAB;
+        let max_needed_page = (self.max_processes >> PAGE_SHIFT).saturating_add(1);
+        let group_end = (group_base + PAGES_PER_THP_SLAB)
+            .min(MAX_PAGES)
+            .min(max_needed_page);
+        if group_end <= page_idx || group_end - group_base < 2 {
+            return None;
+        }
+        let layout = Layout::from_size_align(THP_SLAB_BYTES, THP_SLAB_BYTES).ok()?;
+        let base_ptr = unsafe { alloc_zeroed(layout) };
+        if base_ptr.is_null() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = madvise(
+                base_ptr.cast::<std::ffi::c_void>(),
+                THP_SLAB_BYTES,
+                MADV_HUGEPAGE,
+            );
+        }
+        let mut installed_any = false;
+        for (offset, p_idx) in (group_base..group_end).enumerate() {
+            if !self.pages[p_idx].load(Ordering::Acquire).is_null() {
+                continue;
+            }
+            let sub_ptr = unsafe { base_ptr.cast::<ProcessPage>().add(offset) };
+            unsafe { ProcessPage::init_in_place(sub_ptr) };
+            self.page_in_thp_slab[p_idx].store(true, Ordering::Relaxed);
+            if self.pages[p_idx]
+                .compare_exchange(ptr::null_mut(), sub_ptr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.allocated_pages.fetch_add(1, Ordering::Relaxed);
+                installed_any = true;
+            } else {
+                self.page_in_thp_slab[p_idx].store(false, Ordering::Relaxed);
+            }
+        }
+        if installed_any {
+            slabs.push(ThpSlabAlloc {
+                ptr: base_ptr,
+                layout,
+            });
+            let got = self.pages[page_idx].load(Ordering::Acquire);
+            (!got.is_null()).then_some(got)
+        } else {
+            unsafe { dealloc(base_ptr, layout) };
+            let got = self.pages[page_idx].load(Ordering::Acquire);
+            (!got.is_null()).then_some(got)
+        }
+    }
+
     #[inline(always)]
     pub fn slot_by_index(&self, slot_index: u32) -> Option<&ProcessSlot> {
         let idx = slot_index as usize;
@@ -227,15 +324,13 @@ impl ProcessTable {
         }
     }
 
-    /// Allocate and activate a `ProcessSlot` in O(1), preferring the oldest entry from this
-    /// worker's TLS FIFO quarantine ring before taking from global shards or bumping `next_fresh_slot`.
+    /// Allocate and activate a `ProcessSlot` in O(1), reusing persistent `ProcessCold` in place.
     pub fn spawn_slot(
         &self,
         home_worker: u16,
         initial_flags: u32,
-        cold: Option<Box<ProcessCold>>,
+        cold_parent: Option<Option<Pid>>,
     ) -> Option<(Pid, &ProcessSlot)> {
-        // Enforce `max_processes` capacity limit.
         let mut cur_live = self.live_count.load(Ordering::Relaxed);
         loop {
             if cur_live >= self.max_processes {
@@ -260,13 +355,13 @@ impl ProcessTable {
 
         let page_ptr = self.ensure_page((slot_idx as usize) >> PAGE_SHIFT);
         let slot_ref = unsafe { &(*page_ptr).slots[(slot_idx as usize) & PAGE_MASK] };
-        let live_gen = unsafe { slot_ref.activate_for_spawn(home_worker, initial_flags, cold) };
+        let live_gen =
+            unsafe { slot_ref.activate_for_spawn(home_worker, initial_flags, cold_parent) };
         let pid = Pid::local(live_gen, slot_idx);
         Some((pid, slot_ref))
     }
 
     fn take_free_or_fresh_slot(&self, worker_hint: usize) -> Option<u32> {
-        // 1. Worker TLS FIFO quarantine ring (oldest freed slot on this core -> warm L2/L3, max ABA age).
         let from_tls = TLS_FREE_RING
             .try_with(|ring| {
                 let mut ring = ring.borrow_mut();
@@ -281,8 +376,6 @@ impl ProcessTable {
             return Some(s);
         }
 
-        // 2. Bump monotonic fresh watermark before probing global mutex shards if virgin slots remain,
-        // OR steal a batch of 64 recycled slots from global shards first so RSS never balloons past peak live!
         let base_shard = worker_hint & (GLOBAL_FREE_SHARDS - 1);
         for off in 0..GLOBAL_FREE_SHARDS {
             let idx = (base_shard + off) & (GLOBAL_FREE_SHARDS - 1);
@@ -291,9 +384,14 @@ impl ProcessTable {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !guard.is_empty() {
-                // Take from the front/batch into TLS FIFO ring.
                 let first = guard.pop().unwrap();
-                let refill = guard.len().min(GLOBAL_FREE_BATCH - 1);
+                let tls_cap = if self.max_processes < 256 {
+                    0
+                } else {
+                    (self.max_processes / 16).min(LOCAL_FIFO_CAP)
+                };
+                let max_refill = (tls_cap / 2).min(GLOBAL_FREE_BATCH - 1);
+                let refill = guard.len().min(max_refill);
                 if refill > 0 {
                     let start = guard.len() - refill;
                     let _ = TLS_FREE_RING.try_with(|ring| {
@@ -311,7 +409,6 @@ impl ProcessTable {
             }
         }
 
-        // 3. Allocate a brand-new slot index (`1..=max_processes`).
         let mut cur = self.next_fresh_slot.load(Ordering::Relaxed);
         loop {
             if (cur as usize) > self.max_processes {
@@ -333,48 +430,49 @@ impl ProcessTable {
     /// mark `STATE_FREE`, decrement `live_count`, and push onto the Worker TLS FIFO quarantine ring.
     ///
     /// # Safety
-    /// Caller must have completed `seal_and_cleanup_on_exit` and extracted `slot.cold`.
+    /// Caller must have completed `seal_and_cleanup_on_exit` and sealed `slot.cold`.
     pub unsafe fn release_reaped_slot(&self, slot_index: u32, worker_hint: usize) {
         let slot = self.slot_by_index(slot_index).expect("valid slot");
-        debug_assert!(slot.cold_opt().is_none());
         let old_gen = slot.generation.load(Ordering::Relaxed) & GEN_MASK;
         let even_gen = (old_gen.wrapping_add(1)) & GEN_MASK;
         debug_assert_eq!(even_gen & 1, 0);
-        // Bump generation to even FIRST so `resolve(pid)` immediately stops matching before `STATE_FREE`.
         slot.generation.store(even_gen, Ordering::Release);
         slot.flags.store(STATE_FREE, Ordering::Release);
         self.live_count.fetch_sub(1, Ordering::AcqRel);
 
-        let mut overflow_batch: Option<[u32; GLOBAL_FREE_BATCH]> = None;
-        let pushed_tls = TLS_FREE_RING
-            .try_with(|ring| {
-                let mut ring = ring.borrow_mut();
-                if ring.table_id != self.id {
-                    // Flush nothing if switching tables; reset ring to this table.
-                    if ring.table_id == 0 || ring.len == 0 {
+        let tls_cap = if self.max_processes < 256 {
+            0
+        } else {
+            (self.max_processes / 16).min(LOCAL_FIFO_CAP)
+        };
+        let mut overflow_vec: SmallVec<[u32; GLOBAL_FREE_BATCH]> = SmallVec::new();
+        let pushed_tls = if tls_cap == 0 {
+            false
+        } else {
+            TLS_FREE_RING
+                .try_with(|ring| {
+                    let mut ring = ring.borrow_mut();
+                    if ring.table_id != self.id {
                         *ring = LocalFreeFifo::new();
                         ring.table_id = self.id;
-                    } else {
-                        return false;
                     }
-                }
-                if ring.push_back(slot_index) {
-                    return true;
-                }
-                // Ring is full (`256` slots): evict the OLDEST `64` slots to global free shard
-                // and push the newly reaped `slot_index` at the tail so new slots ALWAYS age through >=192 spawns!
-                let mut batch = [0u32; GLOBAL_FREE_BATCH];
-                for item in &mut batch {
-                    *item = ring.pop_front().unwrap();
-                }
-                let ok = ring.push_back(slot_index);
-                debug_assert!(ok);
-                overflow_batch = Some(batch);
-                true
-            })
-            .unwrap_or(false);
+                    if ring.len < tls_cap && ring.push_back(slot_index) {
+                        return true;
+                    }
+                    let drain_n = ((tls_cap / 2).clamp(1, GLOBAL_FREE_BATCH)).min(ring.len);
+                    for _ in 0..drain_n {
+                        if let Some(old_s) = ring.pop_front() {
+                            overflow_vec.push(old_s);
+                        }
+                    }
+                    let ok = ring.push_back(slot_index);
+                    debug_assert!(ok);
+                    true
+                })
+                .unwrap_or(false)
+        };
 
-        if let Some(batch) = overflow_batch {
+        if !overflow_vec.is_empty() {
             let shard_idx = (worker_hint
                 + self.free_cursor.fetch_add(1, Ordering::Relaxed))
                 & (GLOBAL_FREE_SHARDS - 1);
@@ -382,7 +480,7 @@ impl ProcessTable {
                 .slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.extend_from_slice(&batch);
+            guard.extend_from_slice(&overflow_vec);
         } else if !pushed_tls {
             let shard_idx = worker_hint & (GLOBAL_FREE_SHARDS - 1);
             let mut guard = self.free_shards[shard_idx]
@@ -396,21 +494,30 @@ impl ProcessTable {
 
 impl Drop for ProcessTable {
     fn drop(&mut self) {
-        let layout = Layout::new::<ProcessPage>();
-        for cell in self.pages.iter_mut() {
+        let single_layout = Layout::new::<ProcessPage>();
+        for (p_idx, cell) in self.pages.iter_mut().enumerate() {
             let page_ptr = *cell.get_mut();
             if !page_ptr.is_null() {
+                let from_thp = *self.page_in_thp_slab[p_idx].get_mut();
                 unsafe {
                     for slot in &mut (*page_ptr).slots {
                         let st = *slot.flags.get_mut() & crate::pcb::STATE_MASK;
                         if st != STATE_FREE {
                             slot.seal_and_cleanup_on_exit();
-                            drop(slot.take_and_seal_cold());
                         }
+                        slot.free_persistent_cold_on_table_drop();
                     }
                     ptr::drop_in_place(page_ptr);
-                    dealloc(page_ptr.cast::<u8>(), layout);
+                    if !from_thp {
+                        dealloc(page_ptr.cast::<u8>(), single_layout);
+                    }
                 }
+            }
+        }
+        let slabs = self.thp_slabs.get_mut().unwrap_or_else(|e| e.into_inner());
+        for slab in slabs.drain(..) {
+            unsafe {
+                dealloc(slab.ptr, slab.layout);
             }
         }
     }
@@ -466,11 +573,11 @@ impl AtomPidTable {
                 .is_ok()
         } else {
             let mut w = self.overflow.write().unwrap_or_else(|e| e.into_inner());
-            if w.contains_key(&atom_id) {
-                false
-            } else {
-                w.insert(atom_id, pid);
+            if let std::collections::hash_map::Entry::Vacant(e) = w.entry(atom_id) {
+                e.insert(pid);
                 true
+            } else {
+                false
             }
         }
     }
@@ -502,8 +609,11 @@ impl AtomPidTable {
 }
 
 // === RCU Zero-Lock Read `ProcessGroups` (`pg:join` / `pg:leave` / `pg:get_members`) ===
+type PgGroupEntry = (Mutex<()>, Arc<ArcSwap<Vec<Pid>>>);
+type PgGroupMap = FxHashMap<(u32, String), PgGroupEntry>;
+
 pub struct ProcessGroups {
-    groups: RwLock<FxHashMap<(u32, String), (Mutex<()>, Arc<ArcSwap<Vec<Pid>>>)>>,
+    groups: RwLock<PgGroupMap>,
 }
 
 impl Default for ProcessGroups {
@@ -523,8 +633,6 @@ impl ProcessGroups {
     #[inline]
     pub fn get_members(&self, scope: u32, group: &str) -> Arc<Vec<Pid>> {
         let r = self.groups.read().unwrap_or_else(|e| e.into_inner());
-        // Check without allocating `String` when possible by tuple lookup; for `FxHashMap<(u32, String), _>`
-        // clone only on write, or construct temporary key on read (pg group names are typically <= 24B).
         if let Some((_, swap)) = r.get(&(scope, group.to_owned())) {
             swap.load_full()
         } else {
@@ -547,7 +655,7 @@ impl ProcessGroups {
         let (write_lock, swap) = w
             .entry((scope, group))
             .or_insert_with(|| (Mutex::new(()), Arc::new(ArcSwap::from_pointee(Vec::new()))));
-        let _g = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write_lock.get_mut();
         let mut next = (**swap.load()).clone();
         next.push(pid);
         swap.store(Arc::new(next));
@@ -572,9 +680,8 @@ impl ProcessGroups {
         let r = self.groups.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<String> = r
             .iter()
-            .filter_map(|((s, g), (_, swap))| {
-                (*s == scope && !swap.load().is_empty()).then(|| g.clone())
-            })
+            .filter(|((s, _), (_, swap))| *s == scope && !swap.load().is_empty())
+            .map(|((_, g), _)| g.clone())
             .collect();
         out.sort();
         out

@@ -1,7 +1,8 @@
 //! 320-byte cache-line isolated `ProcessSlot` (PCB) with strict `UnsafeCell` aliasing soundness,
-//! 72-byte `MsgNode` with TLS + batch-swap lock-free node recycling, embedded Vyukov `mailbox_stub`,
-//! 4-state `call_epoch` fast reply slot, 2-slot `recv_marks` ring, static `DropMap`, and lazy
-//! `AtomicPtr<ProcessCold>` local lifecycle state.
+//! 80-byte `MsgNode` carrying `target_gen` + `byte_len_kib` with TLS + batch-swap lock-free node
+//! recycling, embedded Vyukov `mailbox_stub`, 4-state `call_epoch` (`[caller_gen:28 | seq:34 | st:2]`)
+//! fast reply slot, full 64-bit `TimerHandle`, 2-slot `recv_marks` ring, static `DropMap`, and
+//! slot-persistent `ProcessCold` lifecycle extension (zero UAF on concurrent reap).
 
 use crate::envelope::Envelope;
 use crate::pid::{ExitReason, Pid, GEN_MASK};
@@ -35,20 +36,20 @@ pub const FLAG_STUB_LINKED: u32 = 1 << 10;
 /// Marks a `behaviour(gen_server)` process (enables OTP parent `'shutdown'` auto-intercept).
 pub const FLAG_GEN_SERVER: u32 = 1 << 11;
 
-// === `call_epoch` 4-state protocol (`[seq: 62b | state: 2b]`) ===
+// === `call_epoch` 4-state protocol (`[caller_gen: 28b | local_seq: 34b | state: 2b]`) ===
 pub const CALL_STATE_MASK: u64 = 0b11;
 pub const CALL_IDLE: u64 = 0b00;
 pub const CALL_WAITING: u64 = 0b01;
 pub const CALL_WRITING: u64 = 0b10;
 pub const CALL_READY: u64 = 0b11;
+pub const CALL_LOCAL_SEQ_BITS: u32 = 34;
+pub const CALL_LOCAL_SEQ_MASK: u64 = (1u64 << CALL_LOCAL_SEQ_BITS) - 1;
 
 const FAST_REPLY_COPY_MAX: usize = 24;
 const FAST_REPLY_MANAGED_MAX: usize = 16;
 const FAST_META_MANAGED: u8 = 0xFE;
 
 const CLOSED_PTR: *mut MsgHeader = usize::MAX as *mut MsgHeader;
-/// Tombstone sentinel stored in `ProcessSlot.cold` once reaped so late callers never lazily allocate `ProcessCold`.
-const COLD_SEALED: *mut ProcessCold = usize::MAX as *mut ProcessCold;
 
 /// Intrusive singly-linked MPSC header (8 Bytes).
 #[repr(C)]
@@ -56,15 +57,17 @@ pub struct MsgHeader {
     pub next: AtomicPtr<MsgHeader>,
 }
 
-/// 72-byte heap mailbox node (`8B` link header + `64B` `Envelope`).
-#[repr(C)]
+/// 80-byte heap mailbox node (`8B` link header + `4B` `target_gen` + `4B` `byte_len_kib` + `64B` `Envelope`).
+#[repr(C, align(8))]
 pub struct MsgNode {
     pub header: MsgHeader,
+    pub target_gen: u32,
+    pub byte_len_kib: u32,
     pub env: MaybeUninit<Envelope>,
 }
 
 const _: () = assert!(size_of::<MsgHeader>() == 8);
-const _: () = assert!(size_of::<MsgNode>() == 72 && align_of::<MsgNode>() == 8);
+const _: () = assert!(size_of::<MsgNode>() == 80 && align_of::<MsgNode>() == 8);
 
 // === Two-tier lock-free `MsgNode` recycling (TLS 512-node cache + 16-shard 64-batch global pool) ===
 const TLS_NODE_POOL_CAP: usize = 512;
@@ -120,7 +123,7 @@ thread_local! {
 }
 
 #[inline]
-pub fn alloc_msg_node(env: Envelope) -> *mut MsgNode {
+pub fn alloc_msg_node(target_gen: u32, byte_len_kib: u32, env: Envelope) -> *mut MsgNode {
     let raw = TLS_MSG_NODE_POOL
         .try_with(|pool| {
             let mut pool = pool.borrow_mut();
@@ -176,6 +179,8 @@ pub fn alloc_msg_node(env: Envelope) -> *mut MsgNode {
             header: MsgHeader {
                 next: AtomicPtr::new(ptr::null_mut()),
             },
+            target_gen,
+            byte_len_kib,
             env: MaybeUninit::new(env),
         });
     }
@@ -262,7 +267,13 @@ pub struct OwnedResource {
 }
 
 /// Mutable lifecycle state guarded by `ProcessCold::link_lock` via `UnsafeCell`.
+///
+/// Once lazily allocated on a `ProcessSlot`, `ProcessCold` persists for the lifetime of
+/// `ProcessTable` (reap clears fields and marks `sealed = true` under `link_lock`, never freeing
+/// the block while concurrent `link`/`monitor` callers may hold `&ProcessCold`).
 pub struct ColdData {
+    pub sealed: bool,
+    pub live_gen: u32,
     pub parent: Option<Pid>,
     pub registered_name: Option<u32>,
     pub links: SmallVec<[Pid; 2]>,
@@ -283,6 +294,8 @@ impl Default for ColdData {
 impl ColdData {
     pub fn new() -> Self {
         Self {
+            sealed: false,
+            live_gen: 0,
             parent: None,
             registered_name: None,
             links: SmallVec::new(),
@@ -294,9 +307,30 @@ impl ColdData {
             static_drop_map: None,
         }
     }
+
+    #[inline]
+    pub fn is_live_for(&self, expected_gen: u32) -> bool {
+        !self.sealed && self.live_gen == (expected_gen & GEN_MASK) && (self.live_gen & 1) == 1
+    }
+
+    #[inline]
+    pub fn reset_for_spawn(&mut self, live_gen: u32, parent: Option<Pid>) {
+        self.sealed = false;
+        self.live_gen = live_gen & GEN_MASK;
+        self.parent = parent;
+        self.registered_name = None;
+        self.links.clear();
+        self.monitors_in.clear();
+        self.monitors_out.clear();
+        self.owned_resources.clear();
+        self.joined_groups.clear();
+        self.exit_reason = None;
+        self.static_drop_map = None;
+    }
 }
 
-/// Lazy cold extension block allocated only on demand (`link`, `monitor`, `register`, `pg`, etc.).
+/// Slot-persistent lazy cold extension block (`0 B` until first `link`/`monitor`/`register`/`pg`,
+/// then reused across slot incarnations with zero UAF and zero re-allocation churn).
 pub struct ProcessCold {
     link_lock: AtomicU8,
     data: UnsafeCell<ColdData>,
@@ -322,8 +356,10 @@ impl ProcessCold {
     }
 
     #[inline]
-    pub fn with_parent(parent: Option<Pid>) -> Self {
+    pub fn with_live_gen(live_gen: u32, parent: Option<Pid>) -> Self {
         let mut d = ColdData::new();
+        d.sealed = false;
+        d.live_gen = live_gen & GEN_MASK;
         d.parent = parent;
         Self {
             link_lock: AtomicU8::new(0),
@@ -421,14 +457,17 @@ pub enum ScanOutcome {
 /// Consumer-exclusive Cache Line 1 fields (`56 Bytes`, offsets `64..120`).
 #[repr(C)]
 pub struct ConsumerZone {
-    pub mailbox_tail: *mut MsgHeader,   // 8B
-    pub save_cursor: *mut MsgHeader,    // 8B
-    pub save_prev: *mut MsgHeader,      // 8B
-    pub active_wait_timer: u64,         // 8B
-    pub timer_epoch: u32,               // 4B
-    pub resume_state: u32,              // 4B
-    pub resume_fn: Option<JitResumeFn>, // 8B
-    pub code_epoch: u64,                // 8B
+    pub mailbox_tail: *mut MsgHeader,   // 8B (64..72)
+    pub save_cursor: *mut MsgHeader,    // 8B (72..80)
+    pub save_prev: *mut MsgHeader,      // 8B (80..88)
+    pub wait_timer_handle: u64,         // 8B (88..96): FULL 64-bit TimerHandle [gen:32 | slot:32]
+    pub timer_epoch: u32,               // 4B (96..100): monotonic per-slot wakeup & spawn epoch
+    pub wait_timer_worker: u16,         // 2B (100..102): owner worker index of wait_timer_handle
+    pub recv_mark_cursor: u8,           // 1B (102..103): 2-slot bookmark ring write cursor
+    pub recv_mark_mask: u8,             // 1B (103..104): active bookmark bitmask (bits 0..1)
+    pub resume_state: u32,              // 4B (104..108): Stackless resume state & DropMap index
+    pub code_epoch: u32,                // 4B (108..112): pinned CodeImage epoch handle
+    pub resume_fn: Option<JitResumeFn>, // 8B (112..120)
 }
 
 /// Consumer-exclusive Cache Lines 2..4 (`192 Bytes`, offsets `128..320`):
@@ -437,19 +476,15 @@ pub struct ConsumerZone {
 pub struct FrameZone {
     pub inline_frame: [u64; 16],      // 128B (offsets 128..256)
     pub spill_frame_ptr: *mut u64,    // 8B   (offset 256)
-    pub spill_frame_cap: u32,         // 4B
-    pub save_skipped_len: u32,        // 4B
-    pub reductions_total: AtomicU64,  // 8B   (AtomicU64 so `process:info` reads lock-free!)
-    pub max_mailbox_len: AtomicU32,   // 4B
-    pub recv_mark_cursor: u16,        // 2B
-    pub recv_mark_mask: u8,           // 1B
-    pub _pad4: u8,                    // 1B
+    pub spill_frame_cap: u32,         // 4B   (offset 264)
+    pub save_skipped_len: u32,        // 4B   (offset 268)
+    pub reductions_total: AtomicU64,  // 8B   (offset 272)
+    pub max_mailbox_len: AtomicU32,   // 4B   (offset 280)
+    pub approx_qbytes_kib: AtomicU32, // 4B   (offset 284; touched ONLY when msg >= 1 KiB)
     pub recv_marks: [RecvMark; 2],    // 32B  (offsets 288..320)
 }
 
 /// 320-byte (5 × 64B cache lines) cache-isolated Process Control Block (PCB).
-/// Every cross-core vs single-worker boundary is modeled via `Atomic*` and `UnsafeCell` so
-/// `&ProcessSlot` is 100% sound under Rust's aliasing rules without `&T -> &mut T` casts.
 #[repr(C, align(64))]
 pub struct ProcessSlot {
     // === Cache Line 0 (Bytes 0..64): Cross-Core Shared Atomic Zone ===
@@ -461,12 +496,12 @@ pub struct ProcessSlot {
     pub home_worker: AtomicU16,             // 2B: last executing worker index (cache affinity)
     pub sched_hops: AtomicU8,               // 1B: consecutive `next_slot` direct-handoff hops
     pub fast_reply_meta: AtomicU8,          // 1B: fast sync-reply inline length / managed tag
-    pub call_epoch: AtomicU64,              // 8B: [seq:62 | state:2] 4-state sync reply guard
+    pub call_epoch: AtomicU64,              // 8B: [caller_gen:28 | seq:34 | state:2] 4-state reply guard
     pub fast_reply: UnsafeCell<[u64; 3]>,   // 24B: <=24B fast reply buffer (guarded by `Writing`)
 
-    // === Cache Line 1 (Bytes 64..128): Consumer-Exclusive Cursors (56B) + Lazy `cold` Ptr (8B) ===
+    // === Cache Line 1 (Bytes 64..128): Consumer-Exclusive Cursors (56B) + Persistent `cold` Ptr (8B) ===
     pub consumer: UnsafeCell<ConsumerZone>, // 56B (Bytes 64..120)
-    pub cold: AtomicPtr<ProcessCold>,       // 8B  (Bytes 120..128; null = 0 extra heap bytes)
+    pub cold: AtomicPtr<ProcessCold>,       // 8B  (Bytes 120..128; null = 0B, persistent once allocated)
 
     // === Cache Lines 2, 3 & 4 (Bytes 128..320): 128B Inline Frame + 64B Spill/Telemetry/Marks ===
     pub frame: UnsafeCell<FrameZone>,       // 192B (Bytes 128..320)
@@ -495,7 +530,7 @@ impl ProcessSlot {
             let stub_ptr = &raw mut (*slot_ptr).mailbox_stub;
             (*stub_ptr).next = AtomicPtr::new(ptr::null_mut());
             (*slot_ptr).mailbox_head = AtomicPtr::new(stub_ptr);
-            (*slot_ptr).cold = AtomicPtr::new(COLD_SEALED);
+            (*slot_ptr).cold = AtomicPtr::new(ptr::null_mut());
             let cz = (*slot_ptr).consumer.get();
             (*cz).mailbox_tail = stub_ptr;
             (*cz).save_cursor = stub_ptr;
@@ -539,33 +574,45 @@ impl ProcessSlot {
     }
 
     #[inline(always)]
+    pub fn approx_qbytes_kib_relaxed(&self) -> u32 {
+        unsafe { (*self.frame.get()).approx_qbytes_kib.load(Ordering::Relaxed) }
+    }
+
+    #[inline(always)]
     pub fn save_skipped_len_relaxed(&self) -> u32 {
         unsafe { (*self.frame.get()).save_skipped_len }
     }
 
-    /// Return `&ProcessCold` if already allocated (without allocating).
+    /// Return `&ProcessCold` if already allocated on this slot (without allocating).
+    /// Safe against concurrent reaping because `ProcessCold` persists until `ProcessTable::drop`.
     #[inline]
     pub fn cold_opt(&self) -> Option<&ProcessCold> {
         let p = self.cold.load(Ordering::Acquire);
-        if p.is_null() || p == COLD_SEALED {
+        if p.is_null() {
             None
         } else {
             Some(unsafe { &*p })
         }
     }
 
-    /// Lazily materialize `ProcessCold` on demand via lock-free `compare_exchange`.
-    /// Returns `None` if the slot has already been sealed/reaped (`COLD_SEALED`).
+    /// Lazily materialize persistent `ProcessCold` on demand via lock-free `compare_exchange`.
+    /// Returns `None` if the slot is currently `STATE_FREE` or `EXITING`.
     #[inline]
     pub fn get_or_init_cold(&self) -> Option<&ProcessCold> {
-        let cur = self.cold.load(Ordering::Acquire);
-        if cur == COLD_SEALED {
+        let f = self.flags.load(Ordering::Acquire);
+        let st = f & STATE_MASK;
+        if st == STATE_FREE || st == STATE_EXITING || (f & FLAG_EXITING) != 0 {
             return None;
         }
+        let cur = self.cold.load(Ordering::Acquire);
         if !cur.is_null() {
             return Some(unsafe { &*cur });
         }
-        let fresh = Box::into_raw(Box::new(ProcessCold::new()));
+        let live_gen = self.generation.load(Ordering::Acquire) & GEN_MASK;
+        if (live_gen & 1) == 0 {
+            return None;
+        }
+        let fresh = Box::into_raw(Box::new(ProcessCold::with_live_gen(live_gen, None)));
         match self
             .cold
             .compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
@@ -573,7 +620,7 @@ impl ProcessSlot {
             Ok(_) => Some(unsafe { &*fresh }),
             Err(actual) => {
                 unsafe { drop(Box::from_raw(fresh)) };
-                if actual == COLD_SEALED || actual.is_null() {
+                if actual.is_null() {
                     None
                 } else {
                     Some(unsafe { &*actual })
@@ -582,23 +629,25 @@ impl ProcessSlot {
         }
     }
 
-    /// Seal and detach `Box<ProcessCold>` during `STATE_EXITING` reaping.
+    /// Drop persistent `ProcessCold` ONLY during `ProcessTable::drop` when the entire runtime shuts down.
     ///
     /// # Safety
-    /// Caller must hold exclusive `STATE_EXITING` reaper ownership AND bump `generation` to even
-    /// before dropping the returned `Box<ProcessCold>` so no concurrent `&ProcessCold` reader remains.
+    /// Must only be called when `ProcessTable` has exclusive `&mut` ownership (all workers joined).
     #[inline]
-    pub unsafe fn take_and_seal_cold(&self) -> Option<Box<ProcessCold>> {
-        let prev = self.cold.swap(COLD_SEALED, Ordering::AcqRel);
-        if prev.is_null() || prev == COLD_SEALED {
-            None
-        } else {
-            Some(unsafe { Box::from_raw(prev) })
+    pub unsafe fn free_persistent_cold_on_table_drop(&mut self) {
+        let p = *self.cold.get_mut();
+        if !p.is_null() {
+            *self.cold.get_mut() = ptr::null_mut();
+            unsafe { drop(Box::from_raw(p)) };
         }
     }
 
-    /// Prepare a free slot for a newly spawned process, advancing its odd live generation
-    /// and resetting its embedded Vyukov `mailbox_stub`.
+    /// Prepare a free slot for a newly spawned process, advancing its odd live generation,
+    /// reusing any persistent `ProcessCold` with **0 heap allocation**, and resetting `mailbox_stub`.
+    ///
+    /// `cold_parent`:
+    /// - `None` => plain `spawn`: do not allocate `ProcessCold` if null; if already non-null, unseal & reset it.
+    /// - `Some(parent_opt)` => `spawn_link` / `spawn_monitor` / `gen_server`: ensure `ProcessCold` is present with `parent = parent_opt`.
     ///
     /// # Safety
     /// Caller must hold exclusive allocation ownership of this free slot from `ProcessTable`.
@@ -607,7 +656,7 @@ impl ProcessSlot {
         &self,
         home_worker: u16,
         initial_flags: u32,
-        cold: Option<Box<ProcessCold>>,
+        cold_parent: Option<Option<Pid>>,
     ) -> u32 {
         let prev_gen = self.generation.load(Ordering::Relaxed) & GEN_MASK;
         let mut next_gen = (prev_gen.wrapping_add(1)) & GEN_MASK;
@@ -626,22 +675,39 @@ impl ProcessSlot {
         self.sched_hops.store(0, Ordering::Relaxed);
         self.fast_reply_meta.store(0, Ordering::Relaxed);
 
-        let prev_call_seq = self.call_epoch.load(Ordering::Relaxed) >> 2;
+        let prev_local_seq = (self.call_epoch.load(Ordering::Relaxed) >> 2) & CALL_LOCAL_SEQ_MASK;
+        let next_local_seq = (prev_local_seq.wrapping_add(1)) & CALL_LOCAL_SEQ_MASK;
+        let init_token = ((next_gen as u64) << CALL_LOCAL_SEQ_BITS) | next_local_seq;
         self.call_epoch
-            .store((prev_call_seq.wrapping_add(1)) << 2, Ordering::Relaxed);
+            .store((init_token << 2) | CALL_IDLE, Ordering::Relaxed);
 
-        let cold_ptr = cold.map_or(ptr::null_mut(), Box::into_raw);
-        self.cold.store(cold_ptr, Ordering::Relaxed);
+        let existing_cold = self.cold.load(Ordering::Acquire);
+        match (existing_cold.is_null(), cold_parent) {
+            (true, None) => {}
+            (true, Some(parent_opt)) => {
+                let fresh =
+                    Box::into_raw(Box::new(ProcessCold::with_live_gen(next_gen, parent_opt)));
+                self.cold.store(fresh, Ordering::Release);
+            }
+            (false, parent_req) => {
+                let cold_ref = unsafe { &*existing_cold };
+                let mut g = cold_ref.lock();
+                g.reset_for_spawn(next_gen, parent_req.flatten());
+            }
+        }
 
         let cz = unsafe { self.consumer_mut() };
         cz.mailbox_tail = stub;
         cz.save_cursor = stub;
         cz.save_prev = stub;
-        cz.active_wait_timer = 0;
-        cz.timer_epoch = cz.timer_epoch.wrapping_add(1);
+        cz.wait_timer_handle = 0;
+        cz.timer_epoch = cz.timer_epoch.wrapping_add(1).max(1);
+        cz.wait_timer_worker = home_worker;
+        cz.recv_mark_cursor = 0;
+        cz.recv_mark_mask = 0;
         cz.resume_state = 0;
-        cz.resume_fn = None;
         cz.code_epoch = 0;
+        cz.resume_fn = None;
 
         let fz = unsafe { self.frame_mut() };
         fz.inline_frame = [0; 16];
@@ -650,8 +716,7 @@ impl ProcessSlot {
         fz.save_skipped_len = 0;
         fz.reductions_total.store(0, Ordering::Relaxed);
         fz.max_mailbox_len.store(0, Ordering::Relaxed);
-        fz.recv_mark_cursor = 0;
-        fz.recv_mark_mask = 0;
+        fz.approx_qbytes_kib.store(0, Ordering::Relaxed);
         fz.recv_marks = [
             RecvMark { ref_id: 0, prev_node: ptr::null_mut() },
             RecvMark { ref_id: 0, prev_node: ptr::null_mut() },
@@ -667,26 +732,89 @@ impl ProcessSlot {
         next_gen
     }
 
-    /// Wait-free producer push into this process's unified MPSC mailbox.
+    /// Wait-free producer push with final-action `target_gen` stamping and optional KiB accounting.
+    /// Small inline messages (`<= 40B`, `extra_kib == 0`) touch **ONLY Cache Line 0**!
     #[inline]
-    pub fn push_envelope(&self, env: Envelope) -> Result<u32, Envelope> {
+    pub fn push_envelope_for_gen(
+        &self,
+        target_gen: u32,
+        extra_kib: u32,
+        env: Envelope,
+    ) -> Result<(u32, u32), Envelope> {
+        let expected_gen = target_gen & GEN_MASK;
+        if (self.generation.load(Ordering::Acquire) & GEN_MASK) != expected_gen
+            || (expected_gen & 1) == 0
+        {
+            return Err(env);
+        }
         let f = self.flags.load(Ordering::Acquire);
         let st = f & STATE_MASK;
         if st == STATE_FREE || st == STATE_EXITING || (f & FLAG_EXITING) != 0 {
             return Err(env);
         }
 
-        let node = alloc_msg_node(env);
+        let kib = extra_kib.max(env.boxed_kib_hint());
+        let node = alloc_msg_node(expected_gen, kib, env);
         let hdr = unsafe { &raw mut (*node).header };
-        let prev = self.mailbox_head.swap(hdr, Ordering::AcqRel);
-        if prev == CLOSED_PTR {
-            return Err(unsafe { self.abort_closed_push(node) });
+        let mut prev = self.mailbox_head.load(Ordering::Acquire);
+        loop {
+            if prev == CLOSED_PTR {
+                let my_env = unsafe { (*node).env.assume_init_read() };
+                unsafe { recycle_empty_msg_node(node) };
+                return Err(my_env);
+            }
+            match self.mailbox_head.compare_exchange_weak(
+                prev,
+                hdr,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
         }
+        let qlen = (self
+            .approx_qlen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)) as i32;
+        let qlen_u32 = qlen.max(1) as u32;
+        let qbytes_kib = if kib > 0 {
+            let raw = unsafe {
+                (*self.frame.get())
+                    .approx_qbytes_kib
+                    .fetch_add(kib, Ordering::Relaxed)
+                    .wrapping_add(kib)
+            };
+            (raw as i32).max(0) as u32
+        } else if qlen_u32 >= 64 {
+            (self.approx_qbytes_kib_relaxed() as i32).max(0) as u32
+        } else {
+            0
+        };
         unsafe { (*prev).next.store(hdr, Ordering::Release) };
-        let qlen = self.approx_qlen.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(qlen)
+        Ok((qlen_u32, qbytes_kib))
     }
 
+    /// Backwards-compatible helper stamping the slot's current live generation.
+    #[inline]
+    pub fn push_envelope(&self, env: Envelope) -> Result<u32, Envelope> {
+        let g = self.generation.load(Ordering::Acquire) & GEN_MASK;
+        self.push_envelope_for_gen(g, 0, env).map(|(qlen, _)| qlen)
+    }
+
+    #[inline(always)]
+    fn sub_dequeued_accounting(&self, byte_len_kib: u32) {
+        self.approx_qlen.fetch_sub(1, Ordering::Relaxed);
+        if byte_len_kib > 0 {
+            unsafe {
+                (*self.frame.get())
+                    .approx_qbytes_kib
+                    .fetch_sub(byte_len_kib, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     #[cold]
     unsafe fn abort_closed_push(&self, my_node: *mut MsgNode) -> Envelope {
         let my_hdr = unsafe { &raw mut (*my_node).header };
@@ -729,14 +857,15 @@ impl ProcessSlot {
         if head_snapshot == CLOSED_PTR {
             return;
         }
+        let cz = unsafe { self.consumer_mut() };
         let fz = unsafe { self.frame_mut() };
-        let slot_idx = (fz.recv_mark_cursor as usize) & 1;
+        let slot_idx = (cz.recv_mark_cursor as usize) & 1;
         fz.recv_marks[slot_idx] = RecvMark {
             ref_id,
             prev_node: head_snapshot,
         };
-        fz.recv_mark_mask |= 1u8 << slot_idx;
-        fz.recv_mark_cursor = (fz.recv_mark_cursor.wrapping_add(1)) & 1;
+        cz.recv_mark_mask |= 1u8 << slot_idx;
+        cz.recv_mark_cursor = (cz.recv_mark_cursor.wrapping_add(1)) & 1;
     }
 
     #[inline]
@@ -745,11 +874,12 @@ impl ProcessSlot {
         retired: *mut MsgHeader,
         replacement: *mut MsgHeader,
     ) {
-        let fz = unsafe { self.frame_mut() };
-        let mask = fz.recv_mark_mask;
+        let cz = unsafe { self.consumer_mut() };
+        let mask = cz.recv_mark_mask;
         if mask == 0 {
             return;
         }
+        let fz = unsafe { self.frame_mut() };
         if (mask & 1) != 0 && fz.recv_marks[0].prev_node == retired {
             fz.recv_marks[0].prev_node = replacement;
         }
@@ -758,17 +888,37 @@ impl ProcessSlot {
         }
     }
 
+    /// Clear a matching `recv_marks` bookmark slot once consumed.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
+    /// Clear a matching `recv_marks` bookmark slot once consumed.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     #[inline]
     pub unsafe fn clear_recv_mark(&self, ref_id: u64) {
-        let fz = unsafe { self.frame_mut() };
-        if (fz.recv_mark_mask & 1) != 0 && fz.recv_marks[0].ref_id == ref_id {
-            fz.recv_mark_mask &= !1;
+        let cz = unsafe { self.consumer_mut() };
+        if cz.recv_mark_mask == 0 {
+            return;
         }
-        if (fz.recv_mark_mask & 2) != 0 && fz.recv_marks[1].ref_id == ref_id {
-            fz.recv_mark_mask &= !2;
+        let fz = unsafe { self.frame_mut() };
+        if (cz.recv_mark_mask & 1) != 0 && fz.recv_marks[0].ref_id == ref_id {
+            cz.recv_mark_mask &= !1;
+        }
+        if (cz.recv_mark_mask & 2) != 0 && fz.recv_marks[1].ref_id == ref_id {
+            cz.recv_mark_mask &= !2;
         }
     }
 
+    /// Reset selective `receive` cursor pointers back to `mailbox_tail`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
+    /// Reset selective `receive` cursor pointers back to `mailbox_tail`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     #[inline(always)]
     pub unsafe fn reset_save_cursor(&self) {
         let cz = unsafe { self.consumer_mut() };
@@ -778,13 +928,15 @@ impl ProcessSlot {
         fz.save_skipped_len = 0;
     }
 
-    /// Fast sequential pop from the front of the mailbox (`gen_server` & head-matching `receive`).
+    /// Fast sequential pop from the front of the mailbox (`gen_server` & head-matching `receive`),
+    /// discarding any cross-generation stale nodes (`data_node.target_gen != live_gen`).
     ///
     /// # Safety
     /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     #[inline]
     pub unsafe fn pop_front_envelope(&self) -> Option<Envelope> {
         let stub = self.stub_ptr();
+        let live_gen = self.generation.load(Ordering::Relaxed) & GEN_MASK;
         let cz = unsafe { self.consumer_mut() };
         let fz = unsafe { self.frame_mut() };
         loop {
@@ -807,19 +959,121 @@ impl ProcessSlot {
             if next == stub {
                 continue;
             }
-            self.approx_qlen.fetch_sub(1, Ordering::Relaxed);
             let data_node = next.cast::<MsgNode>();
+            let kib = unsafe { (*data_node).byte_len_kib };
+            let node_gen = unsafe { (*data_node).target_gen };
             let env = unsafe { (*data_node).env.assume_init_read() };
             if env.kind == u8::MAX {
-                // Skip tombstone sentinel left by a previous tail-end selective match.
+                // Tombstone sentinel from an earlier tail-end selective splice (already accounted).
+                continue;
+            }
+            self.sub_dequeued_accounting(kib);
+            if node_gen != live_gen {
+                // Final-action generation mismatch (stale in-flight push from prior incarnation): drop silently.
+                drop(env);
                 continue;
             }
             return Some(env);
         }
     }
 
-    /// Selective `receive` scan with `save_prev` O(1) splicing, 2-slot `recv_marks` bookmark
-    /// jump, and `1` reduction charged per `16` skipped messages.
+    #[inline]
+    unsafe fn retire_matched_or_stale_at_cursor(
+        &self,
+        prev: *mut MsgHeader,
+        cand: *mut MsgHeader,
+        data_node: *mut MsgNode,
+        reset_cursor_on_done: bool,
+    ) -> Envelope {
+        let stub = self.stub_ptr();
+        let cz = unsafe { self.consumer_mut() };
+        let kib = unsafe { (*data_node).byte_len_kib };
+        self.sub_dequeued_accounting(kib);
+
+        if prev == cz.mailbox_tail {
+            let env = unsafe { (*data_node).env.assume_init_read() };
+            unsafe { self.fixup_marks_on_node_retire(prev, cand) };
+            if prev == stub {
+                self.flags.fetch_and(!FLAG_STUB_LINKED, Ordering::Relaxed);
+            } else {
+                unsafe { recycle_empty_msg_node(prev.cast::<MsgNode>()) };
+            }
+            cz.mailbox_tail = cand;
+            if reset_cursor_on_done {
+                unsafe { self.reset_save_cursor() };
+            } else {
+                cz.save_prev = cand;
+                cz.save_cursor = cand;
+            }
+            return env;
+        }
+
+        let after_cand = unsafe { (*cand).next.load(Ordering::Acquire) };
+        if !after_cand.is_null() {
+            let env = unsafe { (*data_node).env.assume_init_read() };
+            unsafe {
+                self.fixup_marks_on_node_retire(cand, prev);
+                (*prev).next.store(after_cand, Ordering::Relaxed);
+                recycle_empty_msg_node(data_node);
+                if reset_cursor_on_done {
+                    self.reset_save_cursor();
+                }
+            }
+            return env;
+        }
+
+        // Tail-end extraction: link `stub` if currently unlinked, or convert `cand` into a tombstone sentinel.
+        if (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) == 0 {
+            self.mailbox_stub
+                .next
+                .store(ptr::null_mut(), Ordering::Relaxed);
+            self.flags.fetch_or(FLAG_STUB_LINKED, Ordering::Relaxed);
+            let old_head = self.mailbox_head.swap(stub, Ordering::AcqRel);
+            if old_head != CLOSED_PTR {
+                unsafe { (*old_head).next.store(stub, Ordering::Release) };
+            }
+        }
+        let mut next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
+        let mut spins = 0u32;
+        while next_published.is_null() && spins < 128 {
+            std::hint::spin_loop();
+            spins += 1;
+            next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
+        }
+        if !next_published.is_null() {
+            let env = unsafe { (*data_node).env.assume_init_read() };
+            unsafe {
+                self.fixup_marks_on_node_retire(cand, prev);
+                (*prev).next.store(next_published, Ordering::Relaxed);
+                recycle_empty_msg_node(data_node);
+                if reset_cursor_on_done {
+                    self.reset_save_cursor();
+                }
+            }
+            return env;
+        }
+
+        let env = unsafe { (*data_node).env.assume_init_read() };
+        unsafe {
+            (*data_node).byte_len_kib = 0;
+            (*data_node).env.write(Envelope {
+                kind: u8::MAX,
+                inline_len: 0,
+                variant_tag: 0,
+                type_tag_id: 0,
+                sender_or_mref: 0,
+                reply_token: 0,
+                payload: [0; 40],
+            });
+            if reset_cursor_on_done {
+                self.reset_save_cursor();
+            }
+        }
+        env
+    }
+
+    /// Selective `receive` scan with `save_prev` O(1) splicing, final-action `target_gen` drop,
+    /// 2-slot `recv_marks` bookmark jump, and `1` reduction charged per `16` skipped messages.
     ///
     /// # Safety
     /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
@@ -830,16 +1084,15 @@ impl ProcessSlot {
         mut matcher: impl FnMut(&Envelope) -> bool,
     ) -> ScanOutcome {
         let stub = self.stub_ptr();
+        let live_gen = self.generation.load(Ordering::Relaxed) & GEN_MASK;
         let cz = unsafe { self.consumer_mut() };
         let fz = unsafe { self.frame_mut() };
 
         if let Some(target_ref) = mark_ref {
-            if cz.save_cursor == cz.mailbox_tail && fz.recv_mark_mask != 0 {
-                for slot_idx in 0..2 {
-                    if (fz.recv_mark_mask & (1 << slot_idx)) != 0
-                        && fz.recv_marks[slot_idx].ref_id == target_ref
-                    {
-                        let jump_prev = fz.recv_marks[slot_idx].prev_node;
+            if cz.save_cursor == cz.mailbox_tail && cz.recv_mark_mask != 0 {
+                for (slot_idx, mark) in fz.recv_marks.iter().enumerate() {
+                    if (cz.recv_mark_mask & (1 << slot_idx)) != 0 && mark.ref_id == target_ref {
+                        let jump_prev = mark.prev_node;
                         if !jump_prev.is_null() {
                             cz.save_prev = jump_prev;
                             cz.save_cursor = jump_prev;
@@ -888,80 +1141,21 @@ impl ProcessSlot {
                 return ScanOutcome::NoMatch;
             }
 
+            if unsafe { (*data_node).target_gen } != live_gen {
+                let stale = unsafe {
+                    self.retire_matched_or_stale_at_cursor(prev, cand, data_node, false)
+                };
+                drop(stale);
+                continue;
+            }
+
             if matcher(env_ref) {
                 if let Some(r) = mark_ref {
                     unsafe { self.clear_recv_mark(r) };
                 }
-                self.approx_qlen.fetch_sub(1, Ordering::Relaxed);
-
-                if prev == cz.mailbox_tail {
-                    let env = unsafe { (*data_node).env.assume_init_read() };
-                    unsafe { self.fixup_marks_on_node_retire(prev, cand) };
-                    if prev == stub {
-                        self.flags.fetch_and(!FLAG_STUB_LINKED, Ordering::Relaxed);
-                    } else {
-                        unsafe { recycle_empty_msg_node(prev.cast::<MsgNode>()) };
-                    }
-                    cz.mailbox_tail = cand;
-                    unsafe { self.reset_save_cursor() };
-                    return ScanOutcome::Matched(env);
-                }
-
-                let after_cand = unsafe { (*cand).next.load(Ordering::Acquire) };
-                if !after_cand.is_null() {
-                    let env = unsafe { (*data_node).env.assume_init_read() };
-                    unsafe {
-                        self.fixup_marks_on_node_retire(cand, prev);
-                        (*prev).next.store(after_cand, Ordering::Relaxed);
-                        recycle_empty_msg_node(data_node);
-                        self.reset_save_cursor();
-                    }
-                    return ScanOutcome::Matched(env);
-                }
-
-                // Tail-end extraction: link `stub` if currently unlinked, or convert `cand` into a
-                // zero-allocation tombstone sentinel until the next message links past it.
-                if (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) == 0 {
-                    self.mailbox_stub
-                        .next
-                        .store(ptr::null_mut(), Ordering::Relaxed);
-                    self.flags.fetch_or(FLAG_STUB_LINKED, Ordering::Relaxed);
-                    let old_head = self.mailbox_head.swap(stub, Ordering::AcqRel);
-                    if old_head != CLOSED_PTR {
-                        unsafe { (*old_head).next.store(stub, Ordering::Release) };
-                    }
-                }
-                let mut next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
-                let mut spins = 0u32;
-                while next_published.is_null() && spins < 128 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                    next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
-                }
-                if !next_published.is_null() {
-                    let env = unsafe { (*data_node).env.assume_init_read() };
-                    unsafe {
-                        self.fixup_marks_on_node_retire(cand, prev);
-                        (*prev).next.store(next_published, Ordering::Relaxed);
-                        recycle_empty_msg_node(data_node);
-                        self.reset_save_cursor();
-                    }
-                    return ScanOutcome::Matched(env);
-                }
-
-                let env = unsafe { (*data_node).env.assume_init_read() };
-                unsafe {
-                    (*data_node).env.write(Envelope {
-                        kind: u8::MAX,
-                        inline_len: 0,
-                        variant_tag: 0,
-                        type_tag_id: 0,
-                        sender_or_mref: 0,
-                        reply_token: 0,
-                        payload: [0; 40],
-                    });
-                    self.reset_save_cursor();
-                }
+                let env = unsafe {
+                    self.retire_matched_or_stale_at_cursor(prev, cand, data_node, true)
+                };
                 return ScanOutcome::Matched(env);
             }
 
@@ -985,12 +1179,10 @@ impl ProcessSlot {
         if let Some(target_ref) = mark_ref.filter(|&r| r != 0) {
             let cz = unsafe { self.consumer_mut() };
             let fz = unsafe { self.frame_mut() };
-            if fz.recv_mark_mask != 0 {
-                for slot_idx in 0..2 {
-                    if (fz.recv_mark_mask & (1 << slot_idx)) != 0
-                        && fz.recv_marks[slot_idx].ref_id == target_ref
-                    {
-                        let jump_prev = fz.recv_marks[slot_idx].prev_node;
+            if cz.recv_mark_mask != 0 {
+                for (slot_idx, mark) in fz.recv_marks.iter().enumerate() {
+                    if (cz.recv_mark_mask & (1 << slot_idx)) != 0 && mark.ref_id == target_ref {
+                        let jump_prev = mark.prev_node;
                         if !jump_prev.is_null() {
                             cz.save_prev = jump_prev;
                             cz.save_cursor = jump_prev;
@@ -1003,13 +1195,14 @@ impl ProcessSlot {
     }
 
     /// Peek the current candidate envelope at `(*save_prev).next`, automatically unlinking
-    /// any passed `mailbox_stub` or interior tombstone nodes.
+    /// any passed `mailbox_stub`, interior tombstone nodes, or cross-generation stale nodes.
     ///
     /// # Safety
     /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     #[inline]
     pub unsafe fn cursor_peek(&self) -> Option<&Envelope> {
         let stub = self.stub_ptr();
+        let live_gen = self.generation.load(Ordering::Relaxed) & GEN_MASK;
         let cz = unsafe { self.consumer_mut() };
         loop {
             let prev = cz.save_prev;
@@ -1043,6 +1236,13 @@ impl ProcessSlot {
                 }
                 return None;
             }
+            if unsafe { (*data_node).target_gen } != live_gen {
+                let stale = unsafe {
+                    self.retire_matched_or_stale_at_cursor(prev, cand, data_node, false)
+                };
+                drop(stale);
+                continue;
+            }
             return Some(env_ref);
         }
     }
@@ -1066,75 +1266,7 @@ impl ProcessSlot {
         if let Some(r) = clear_mark.filter(|&r| r != 0) {
             unsafe { self.clear_recv_mark(r) };
         }
-        self.approx_qlen.fetch_sub(1, Ordering::Relaxed);
-
-        if prev == cz.mailbox_tail {
-            let env = unsafe { (*data_node).env.assume_init_read() };
-            unsafe { self.fixup_marks_on_node_retire(prev, cand) };
-            if prev == stub {
-                self.flags.fetch_and(!FLAG_STUB_LINKED, Ordering::Relaxed);
-            } else {
-                unsafe { recycle_empty_msg_node(prev.cast::<MsgNode>()) };
-            }
-            cz.mailbox_tail = cand;
-            unsafe { self.reset_save_cursor() };
-            return Some(env);
-        }
-
-        let after_cand = unsafe { (*cand).next.load(Ordering::Acquire) };
-        if !after_cand.is_null() {
-            let env = unsafe { (*data_node).env.assume_init_read() };
-            unsafe {
-                self.fixup_marks_on_node_retire(cand, prev);
-                (*prev).next.store(after_cand, Ordering::Relaxed);
-                recycle_empty_msg_node(data_node);
-                self.reset_save_cursor();
-            }
-            return Some(env);
-        }
-
-        if (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) == 0 {
-            self.mailbox_stub
-                .next
-                .store(ptr::null_mut(), Ordering::Relaxed);
-            self.flags.fetch_or(FLAG_STUB_LINKED, Ordering::Relaxed);
-            let old_head = self.mailbox_head.swap(stub, Ordering::AcqRel);
-            if old_head != CLOSED_PTR {
-                unsafe { (*old_head).next.store(stub, Ordering::Release) };
-            }
-        }
-        let mut next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
-        let mut spins = 0u32;
-        while next_published.is_null() && spins < 128 {
-            std::hint::spin_loop();
-            spins += 1;
-            next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
-        }
-        if !next_published.is_null() {
-            let env = unsafe { (*data_node).env.assume_init_read() };
-            unsafe {
-                self.fixup_marks_on_node_retire(cand, prev);
-                (*prev).next.store(next_published, Ordering::Relaxed);
-                recycle_empty_msg_node(data_node);
-                self.reset_save_cursor();
-            }
-            return Some(env);
-        }
-
-        let env = unsafe { (*data_node).env.assume_init_read() };
-        unsafe {
-            (*data_node).env.write(Envelope {
-                kind: u8::MAX,
-                inline_len: 0,
-                variant_tag: 0,
-                type_tag_id: 0,
-                sender_or_mref: 0,
-                reply_token: 0,
-                payload: [0; 40],
-            });
-            self.reset_save_cursor();
-        }
-        Some(env)
+        Some(unsafe { self.retire_matched_or_stale_at_cursor(prev, cand, data_node, true) })
     }
 
     /// Advance `save_prev` past the current unmatched candidate envelope.
@@ -1226,8 +1358,12 @@ impl ProcessSlot {
         flushed
     }
 
-    // === 4-State `gen_server:call` Fast Sync-Reply Slot ===
+    // === 4-State `gen_server:call` Fast Sync-Reply Slot (`[caller_gen:28 | seq:34 | state:2]`) ===
 
+    /// Arm the 64-bit generation-bound fast-reply waiting token on the caller PCB.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`) of `self`.
     #[inline(always)]
     pub unsafe fn arm_call_waiting(&self) -> u64 {
         let mut cur = self.call_epoch.load(Ordering::Relaxed);
@@ -1235,10 +1371,13 @@ impl ProcessSlot {
             unsafe { self.cleanup_stale_fast_reply() };
             cur = self.call_epoch.load(Ordering::Relaxed);
         }
-        let next_seq = (cur >> 2).wrapping_add(1).max(1);
+        let caller_gen = (self.generation.load(Ordering::Relaxed) & GEN_MASK) as u64;
+        let prev_local = (cur >> 2) & CALL_LOCAL_SEQ_MASK;
+        let next_local = (prev_local.wrapping_add(1) & CALL_LOCAL_SEQ_MASK).max(1);
+        let token = (caller_gen << CALL_LOCAL_SEQ_BITS) | next_local;
         self.call_epoch
-            .store((next_seq << 2) | CALL_WAITING, Ordering::Release);
-        next_seq
+            .store((token << 2) | CALL_WAITING, Ordering::Release);
+        token
     }
 
     pub fn try_write_fast_reply<R: Send + 'static>(
@@ -1262,6 +1401,8 @@ impl ProcessSlot {
             };
         }
 
+        // Single 64-bit CAS atomically verifies `caller_gen` (top 28 bits of `reply_token`),
+        // `local_seq` (low 34 bits), AND `CALL_WAITING` state — zero cross-incarnation ABA!
         if self
             .call_epoch
             .compare_exchange(
@@ -1309,6 +1450,10 @@ impl ProcessSlot {
         Ok(true)
     }
 
+    /// Consume a ready fast-reply value matching `reply_token` and reset `call_epoch` to `CALL_IDLE`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`) and match type `R`.
     pub unsafe fn try_take_fast_reply<R: 'static>(&self, reply_token: u64) -> Option<R> {
         let ready = (reply_token << 2) | CALL_READY;
         let cur = self.call_epoch.load(Ordering::Acquire);
@@ -1323,11 +1468,18 @@ impl ProcessSlot {
         Some(val)
     }
 
+    /// Clean up any pending or unconsumed fast-reply state on timeout or exit.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer (`STATE_RUNNING`) or reaper (`STATE_EXITING`) ownership.
     pub unsafe fn cleanup_stale_fast_reply(&self) {
+        let live_gen = (self.generation.load(Ordering::Relaxed) & GEN_MASK) as u64;
         loop {
             let cur = self.call_epoch.load(Ordering::Acquire);
             let st = cur & CALL_STATE_MASK;
-            let seq = cur >> 2;
+            let local_seq = (cur >> 2) & CALL_LOCAL_SEQ_MASK;
+            let next_local = (local_seq.wrapping_add(1)) & CALL_LOCAL_SEQ_MASK;
+            let next_token = (live_gen << CALL_LOCAL_SEQ_BITS) | next_local;
             match st {
                 CALL_IDLE => return,
                 CALL_WAITING => {
@@ -1335,7 +1487,7 @@ impl ProcessSlot {
                         .call_epoch
                         .compare_exchange(
                             cur,
-                            (seq.wrapping_add(1)) << 2,
+                            (next_token << 2) | CALL_IDLE,
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         )
@@ -1358,7 +1510,7 @@ impl ProcessSlot {
                         }
                     }
                     self.call_epoch
-                        .store((seq.wrapping_add(1)) << 2, Ordering::Release);
+                        .store((next_token << 2) | CALL_IDLE, Ordering::Release);
                     return;
                 }
                 _ => unreachable!(),
@@ -1447,9 +1599,15 @@ impl ProcessSlot {
         cz.mailbox_tail = stub;
         cz.save_prev = stub;
         cz.save_cursor = stub;
+        cz.recv_mark_mask = 0;
         self.approx_qlen.store(0, Ordering::Relaxed);
+        fz.approx_qbytes_kib.store(0, Ordering::Relaxed);
     }
 
+    /// Shrink drained mailbox stub and unused spillover frame upon process hibernation.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     pub unsafe fn hibernate_shrink(&self) {
         unsafe { self.restub_if_drained() };
         let cz = unsafe { self.consumer_mut() };

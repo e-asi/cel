@@ -481,3 +481,140 @@ main(): bool ->
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
 }
+
+#[test]
+fn gen_server_call_wakes_infinity_caller_immediately_on_mid_call_server_crash() {
+    let proj = TempProjectDir::new("gs_mid_call_crash");
+
+    fs::write(
+        proj.0.join("fragile_srv.cer"),
+        r#"
+module fragile_srv.
+behaviour(gen_server).
+export_all.
+
+struct State {
+    notify: Pid<{atom}>
+}
+
+enum Call {
+    DieInline -> u64,
+    HoldForever -> u64
+}
+
+enum Cast {
+    Noop
+}
+
+init(notify: Pid<{atom}>): gen_server::Init<State> ->
+    gen_server:init_ok(State { notify: notify }).
+
+handle_call(req: Call, _from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->
+    case req of
+        Call::DieInline ->
+            gen_server:stop('shutdown', state);
+        Call::HoldForever ->
+            state.notify ! {'parked'},
+            gen_server:noreply(state)
+    end.
+
+handle_cast(_msg: Cast, state: State): gen_server::CastResult<State> ->
+    gen_server:noreply(state).
+"#,
+    )
+    .expect("write fragile_srv.cer");
+
+    fs::write(
+        proj.0.join("main.cer"),
+        r#"
+module main.
+import fragile_srv;
+
+main(): bool ->
+    me: Pid<{atom}> = process:self(),
+    s1 = result:unwrap_or(fragile_srv:start(me), me),
+    inline_crash_ok = case gen_server:call(s1, fragile_srv::Call::DieInline, 'infinity') of
+        Err(gen_server::CallError::Exit(r)) -> r == "shutdown";
+        _ -> false
+    end,
+
+    s2 = result:unwrap_or(fragile_srv:start(me), me),
+    done_pid: Pid<{atom, String}> = process:self(),
+    _ = spawn(fn[s2: Pid, done_pid: Pid<{atom, String}>]() ->
+        res = case gen_server:call(s2, fragile_srv::Call::HoldForever, 'infinity') of
+            Err(gen_server::CallError::Exit(r)) -> r;
+            _ -> "unexpected"
+        end,
+        done_pid ! {'caller_woke', res}
+    end),
+    park_seen = receive
+        {'parked'} -> true
+    after 2000 ->
+        false
+    end,
+    _ = process:exit(s2, 'kill'),
+    async_kill_reason = receive
+        {'caller_woke', r} -> r
+    after 2000 ->
+        "hung"
+    end,
+    inline_crash_ok andalso park_seen andalso async_kill_reason == "killed".
+"#,
+    )
+    .expect("write main.cer");
+
+    let exec = evaluate_project(&proj.0, "main", Options::default())
+        .unwrap_or_else(|errs| panic!("mid-call crash test failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
+}
+
+#[test]
+fn fused_single_arm_receive_untimed_and_timed_with_backlog_and_timeout() {
+    let src = r#"
+main(): u64 ->
+    me = self(),
+    w = spawn(fn[me: Pid]() ->
+        v1: u64 = receive
+            x: u64 -> x
+        end,
+        v2: u64 = receive
+            y: u64 -> y
+        after 2000 ->
+            0
+        end,
+        v3: u64 = receive
+            z: u64 -> z
+        after 25 ->
+            777
+        end,
+        s: String = receive
+            msg: String -> msg
+        after 2000 ->
+            ""
+        end,
+        n_len: u64 = case s == "ok" of
+            true -> 2;
+            false -> 0
+        end,
+        me ! (v1 + v2 + v3 + n_len)
+    end),
+    // Noise message of unrelated type (String arrives before u64 v2, must stay queued for `s`!)
+    a1: u64 = 100,
+    a2: u64 = 200,
+    w ! "ok",
+    w ! a1,
+    w ! a2,
+    ans: u64 = receive
+        total: u64 -> total
+    after 5000 ->
+        0
+    end,
+    ans.
+"#;
+    let exec = evaluate(src, Mode::Program, Options::default())
+        .unwrap_or_else(|errs| panic!("fused single-arm receive test failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    // 100 + 200 + 777 + 2 = 1079
+    assert_eq!(exec.outcome.reply, Some(Value::U64(1079)));
+}
