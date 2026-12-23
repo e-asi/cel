@@ -172,6 +172,9 @@ pub(super) fn builtin_type_name(name:&str)->bool{
 /// checks the specialized program. Any comparison this does not cover still
 /// hits HIR's `UnsupportedAggregateEquality` rather than comparing handles.
 fn owned_comparison_type(name:&str)->Option<Type>{
+ if matches!(name,"__cel_proc_Pid"|"__cel_proc_MonitorRef"|"__cel_proc_TimerRef"|"Ref"){
+  return Some(Type{name:name.into(),arguments:Vec::new()});
+ }
  if !name.starts_with("Owned<")||!name.ends_with('>'){return None;}
  let ty=concrete(name).ok()?;
  (ty.name=="Owned"&&ty.arguments.len()==1).then_some(ty)
@@ -1038,7 +1041,7 @@ impl State{
    Expr::Case{scrutinee,arms}=>{
     if let Some(uncons)=self.try_direct_list_uncons_case(scrutinee,arms,locals,expected)?{return Ok(uncons);}
     let (scrutinee,arms,array_coverage)=self.case_subject(scrutinee,arms,locals,expected)?;
-    let branch_type=if expected.is_none(){self.case_list_context(&scrutinee,arms,locals)}else{None};
+    let branch_type=if expected.is_none(){self.case_list_context(&scrutinee,arms,locals).or_else(||self.case_u64_context(&scrutinee,arms,locals))}else{None};
     let expected=expected.or(branch_type.as_deref());
     let mut arms=self.rewrite_arms(&scrutinee,arms,locals,None,expected)?;
     if array_coverage{if let Some(last)=arms.last_mut(){last.pattern=Pattern::Wildcard;}}
@@ -1678,6 +1681,10 @@ fn specialize_inner(program:&Program)->Result<Program>{
   fn substitute_expr_types(
    expr:&mut Expr,bindings:&HashMap<String,String>
   )->Result<()>{
+   if let Expr::Typed{ty,expression}=expr{
+    *ty=substitute(ty,bindings)?;
+    return substitute_expr_types(expression,bindings);
+   }
    if let Expr::Case{scrutinee,arms}=expr{
     substitute_expr_types(scrutinee,bindings)?;
     for arm in arms{substitute_body_types(&mut arm.body,bindings)?;}

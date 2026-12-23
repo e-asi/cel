@@ -74,7 +74,7 @@ standard_modules! {
     "calendar", "cel", "code", "config", "crypto", "csv", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
     "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
-    "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process_dict",
+    "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process", "process_dict",
     "proplists", "queue", "rand", "re", "result", "sets", "stack", "string", "supervisor", "sys",
     "table", "tcp", "template", "term", "test", "time", "timer", "tls", "toml", "tree", "uri_string",
     "udp", "unicode", "utTc" => "std_ut_tc", "vec", "ws", "xml", "yaml", "zip", "zlib", "zset_table",
@@ -430,7 +430,7 @@ fn actor_operand(name:&str)->Option<usize>{Some(match name{
  _=>return None,
 })}
 fn actor_operation(name:&str)->bool{
- actor_operand(name).is_some()||matches!(name,"try_request"|"wait_any"|"wait_any_or_shutdown"|"cancel_request"|"send"|"send_after"|"cancel_timer"|"call"|"request"|"receive"|"post"|"supervise_start"|
+ actor_operand(name).is_some()||matches!(name,"spawn_link"|"spawn_monitor"|"try_request"|"wait_any"|"wait_any_or_shutdown"|"cancel_request"|"send"|"send_after"|"cancel_timer"|"call"|"request"|"receive"|"post"|"supervise_start"|
  "remote_request"|"remote_spawn_start"|"node_name"|"nodes"|"node_info"|"connect_node"|"disconnect_node"|"monitor_node"|"node_down"|"demonitor_node")
 }
 fn encoded_module(module:&str)->String{
@@ -559,7 +559,7 @@ impl Resolver<'_>{
   Ok(Type{name:found.symbol.clone(),arguments:ty.arguments.iter().map(|t|self.ty(t,parameters)).collect::<Result<_>>()?})
  }
  fn function(&self,name:&[String])->Result<String>{
-  if name.len()==1&&(celc_parser::is_anonymous_name(&name[0])||celc_parser::is_default_helper_name(&name[0])){
+  if name.len()==1&&(celc_parser::is_anonymous_name(&name[0])||celc_parser::is_default_helper_name(&name[0])||celc_parser::proc_syntax::is_gs_internal_fn(&name[0])){
     return self.functions_of(&self.module.name).and_then(|t|t.get(&name[0])).map(|e|e.symbol.clone())
      .ok_or_else(||Error("compiler helper is missing".into()));
    }
@@ -580,6 +580,7 @@ impl Resolver<'_>{
     celc_parser::constant_name(part).is_none()
     && !celc_parser::is_anonymous_name(part)
     && !celc_parser::is_default_helper_name(part)
+    && !celc_parser::proc_syntax::is_gs_internal_fn(part)
    ))){
    return fail("empty, invalid or reserved function reference");
   }
@@ -682,6 +683,14 @@ impl Resolver<'_>{
  }
  fn constructor(&self,name:&str)->Result<String>{
   let (owner,variant)=name.rsplit_once("::").ok_or_else(||Error("enum constructor must name its type".into()))?;
+  if match owner {
+   "ExitReason" => matches!(variant, "Normal" | "Shutdown" | "Kill" | "Killed" | "MailboxOverflow" | "Custom"),
+   "Timeout" => matches!(variant, "Ms" | "Infinity"),
+   "ActorExit" => matches!(variant, "Normal" | "Shutdown" | "Failed"),
+   _ => false,
+  } {
+   return Ok(name.to_owned());
+  }
   let found=self.type_export(owner)?;
   let variants=found.variants.as_ref().ok_or_else(||Error(format!("{owner} is not an enum or Actor")))?;
   if !found.is_trait&&!variants.contains(variant){return fail(format!("unknown enum variant or Actor Handler {name}"));}
@@ -689,6 +698,7 @@ impl Resolver<'_>{
  }
  fn constructor_candidate(&self,name:&str)->bool{
   let Some((owner,_))=name.rsplit_once("::")else{return false;};
+  if matches!(owner, "ExitReason" | "Timeout" | "ActorExit") { return true; }
   if self.trusted_types.is_some_and(|types|types.contains_key(owner)){return true;}
   if let Some((module,short))=owner.rsplit_once("::"){
    let dotted=module.replace("::",".");
@@ -756,7 +766,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     arguments:arguments.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<_>>()?,
    });
    if let Expr::Variable(name)=callee.as_ref(){
-    if (name=="__cel_format_values" && resolver.module.name=="std.io_lib") || celc_parser::is_defer_marker_name(name)||celc_parser::call_lowering::is_named_marker(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
+    if (name=="__cel_format_values" && resolver.module.name=="std.io_lib") || celc_parser::proc_syntax::is_proc_intrinsic(name) || celc_parser::is_defer_marker_name(name)||celc_parser::call_lowering::is_named_marker(name)||matches!(name.as_str(),list_patterns::MATCH_EQUAL|list_patterns::MATCH_SHAPE|list_patterns::MATCH_UNWRAP|
       list_patterns::MATCH_SUBJECT|list_patterns::MATCH_INDEXED_ITEM|list_patterns::MATCH_INDEXED_TAIL|
       list_patterns::SCAN|list_patterns::SEQUENCE_INPUT|list_patterns::SEQUENCE_LEN|
       list_patterns::SEQUENCE_ITEM|list_patterns::SEQUENCE_TAIL|list_patterns::SEQUENCE_COVERAGE|
@@ -795,14 +805,39 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    };
    let mut name=name;
    if name.len()==2 && name[1]=="select" && resolver.owner(&name[0])=="std.ets" {name[1]="select_rows".into();}
+   let is_actor_msg = |msg: &Expr| -> bool {
+    fn inner(e: &Expr, resolver: &Resolver<'_>) -> bool {
+     let target = match e {
+      Expr::Group(g) | Expr::Typed { expression: g, .. } => return inner(g, resolver),
+      Expr::Call { callee, .. } => callee.as_ref(),
+      other => other,
+     };
+     let Some(parts) = segments(target) else { return false; };
+     if parts.len() < 2 { return false; }
+     let owner = parts[..parts.len() - 1].join("::");
+     resolver.type_export(&owner).is_ok_and(|t| t.actor)
+    }
+    inner(msg, resolver)
+   };
    if name.len() == 2 && resolver.owner(&name[0]) == "std.gen_server" && arguments.len() == 2 {
+    if name[1] == "reply" && !resolver.module.program.items.iter().any(|it| matches!(it, celc_parser::Item::Function(f) if f.name == "__cel_gs_loop")) {
+     let target = resolver.function(&[name[0].clone(), "legacy_reply".into()])?;
+     return Ok(Expr::Call {
+      callee: Box::new(Expr::Variable(target)),
+      arguments: vec![rewrite_expr(&arguments[0], resolver)?, rewrite_expr(&arguments[1], resolver)?],
+     });
+    }
     if name[1] == "receive_response" {
-     // The selector inference pass sees the request and its stable Ref binding
-     // once both module-qualified calls have been rewritten.
      let pending = rewrite_expr(&arguments[0], resolver)?;
      let timeout = rewrite_expr(&arguments[1], resolver)?;
      let finish = resolver.function(&[name[0].clone(),"unwrap_call_result".into()])?;
      return Ok(Expr::Call { callee: Box::new(Expr::Variable(finish)), arguments: vec![celc_parser::linked_response(pending,timeout)] });
+    }
+    if name[1] == "cast" && !is_actor_msg(&arguments[1]) {
+     return Ok(Expr::Call {
+      callee: Box::new(Expr::Variable(celc_parser::proc_syntax::PROC_GS_CAST.into())),
+      arguments: vec![rewrite_expr(&arguments[0], resolver)?, rewrite_expr(&arguments[1], resolver)?],
+     });
     }
     let action = match name[1].as_str() { "cast" => Some("send"), "send_request" => Some("request"), _ => None };
     if let Some(action) = action {
@@ -813,6 +848,22 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
     return rewrite_expr(&Expr::Call { callee: Box::new(Expr::Variable("send".into())), arguments: arguments.clone() },resolver);
    }
    if name.len()==2 && name[1]=="call" && matches!(resolver.owner(&name[0]),"std.gen_server"|"std.gen_statem") {
+    if resolver.owner(&name[0]) == "std.gen_server" && matches!(arguments.len(), 2 | 3) && !is_actor_msg(&arguments[1]) {
+     let srv = rewrite_expr(&arguments[0], resolver)?;
+     let req = rewrite_expr(&arguments[1], resolver)?;
+     let t_expr = if arguments.len() == 3 {
+      Expr::Call {
+       callee: Box::new(Expr::Variable(celc_parser::proc_syntax::PROC_TIMEOUT_MS.into())),
+       arguments: vec![rewrite_expr(&arguments[2], resolver)?],
+      }
+     } else {
+      Expr::UnsignedInteger(5000)
+     };
+     return Ok(Expr::Call {
+      callee: Box::new(Expr::Variable(celc_parser::proc_syntax::PROC_GS_CALL.into())),
+      arguments: vec![srv, req, t_expr],
+     });
+    }
     let request = celc_parser::expand_gen_server_call(arguments.clone()).map_err(|e| Error(e.into()))?;
     return rewrite_expr(&request, resolver);
    }
@@ -870,11 +921,26 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
       }
      }
      if resolver.allow_async&&name.len()==1&&actor_operand(&qualified)==Some(index){
-      if let Expr::Typed{ty,..}=value{if !resolver.type_export(&ty.name)?.actor{return fail("Actor operand requires an Actor type");}return rewrite_expr(value,resolver);}
-      let Expr::Variable(actor)=value else{return fail(format!("Actor operand for {qualified} must be a type name"));};
-      let found=resolver.type_export(actor)?;
-      if !found.actor{return fail(format!("{actor} is not an Actor"));}
-      return Ok(Expr::Variable(found.symbol.clone()));
+      let c1m_value_call = match (qualified.as_str(), arguments.len()) {
+       ("trap_exit" | "whereis", 1) | ("exit" | "register", 2) => true,
+       ("demonitor", 2) => !matches!(value, Expr::Variable(v) if !resolver.locals.contains(v) && resolver.type_export(v).is_ok()),
+       ("spawn", 1) => match value {
+        Expr::Typed { .. } => false,
+        Expr::Variable(v) => resolver.locals.contains(v)
+         || celc_parser::is_anonymous_name(v)
+         || resolver.functions_of(&resolver.module.name).is_some_and(|t| t.contains_key(v))
+         || resolver.type_export(v).is_err(),
+        _ => true,
+       },
+       _ => false,
+      };
+      if !c1m_value_call {
+       if let Expr::Typed{ty,..}=value{if !resolver.type_export(&ty.name)?.actor{return fail("Actor operand requires an Actor type");}return rewrite_expr(value,resolver);}
+       let Expr::Variable(actor)=value else{return fail(format!("Actor operand for {qualified} must be a type name"));};
+       let found=resolver.type_export(actor)?;
+       if !found.actor{return fail(format!("{actor} is not an Actor"));}
+       return Ok(Expr::Variable(found.symbol.clone()));
+      }
      }
      rewrite_expr(value,resolver)
     }).collect::<Result<Vec<_>>>()?}
@@ -896,7 +962,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
    Expr::Field{base:Box::new(rewrite_expr(base,resolver)?),name:name.clone()}
   },
   Expr::Record{name,fields}=>{
-   if matches!(name.as_str(),celc_parser::TUPLE_TYPE|celc_parser::CODE_CHANGE_STATE){
+   if matches!(name.as_str(),celc_parser::TUPLE_TYPE|celc_parser::CODE_CHANGE_STATE|"ProcessInfo"){
     return Ok(Expr::Record{name:name.clone(),fields:fields.iter().map(|(name,value)|
      Ok((name.clone(),rewrite_expr(value,resolver)?))).collect::<Result<Vec<_>>>()?});
    }
@@ -938,7 +1004,7 @@ fn rewrite_body(body:&[Statement],resolver:&Resolver<'_>,parameters:&[String])->
 fn rewrite_arms(arms:&[MatchArm],resolver:&Resolver<'_>,parameters:&[String])->Result<Vec<MatchArm>>{
  arms.iter().map(|arm|Ok(MatchArm{
     pattern:match &arm.pattern{
-     Pattern::Variant{name,binding} if name.contains("::") && !name.starts_with("ActorExit::")=>Pattern::Variant{
+     Pattern::Variant{name,binding} if name.contains("::") && !name.starts_with("ActorExit::") && !name.starts_with("ExitReason::") && !name.starts_with("Timeout::")=>Pattern::Variant{
       name:resolver.constructor(name)?,binding:binding.clone(),
      },
      other=>other.clone(),
@@ -1395,7 +1461,7 @@ fn prune_unreachable_imported(program:&mut Program,mut reachable:HashSet<String>
  }
  program.items.retain(|item|match item{
   Item::Actor(_)=>true,
-  Item::Function(f)=>reachable.contains(&f.name),
+  Item::Function(f)=>reachable.contains(&f.name)||celc_parser::proc_syntax::is_gs_reply_meta(&f.name),
  });
 }
 fn public_function(module:&str,function:&Function)->bool {
@@ -1462,11 +1528,11 @@ fn exports_for_into(modules:&[Module],entry:&str,native_entry:bool,unmangled:Opt
    if !is_standard_module(&module.name) && intrinsic {
     return fail("module declaration shadows a standard-library function");
    }
-   if reserved_linker(&function.name)&&!(module.name==SNIPPET_MODULE&&function.name==EVAL_SNIPPET_ENTRY)&&!celc_parser::is_anonymous_name(&function.name)&&!celc_parser::is_default_helper_name(&function.name)&&celc_parser::constant_name(&function.name).is_none()||
+   if reserved_linker(&function.name)&&!(module.name==SNIPPET_MODULE&&function.name==EVAL_SNIPPET_ENTRY)&&!celc_parser::is_anonymous_name(&function.name)&&!celc_parser::is_default_helper_name(&function.name)&&!celc_parser::proc_syntax::is_gs_internal_fn(&function.name)&&celc_parser::constant_name(&function.name).is_none()||
      function.type_params.iter().any(|name|reserved_linker(name)&&!celc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
-   let rpc_call = module.name=="std.erpc" && function.name=="call";
+   let rpc_call = (module.name=="std.erpc" && function.name=="call") || module.name=="std.process" || (module.name=="std.gen_server" && function.name=="stop") || (module.name=="std.timer" && matches!(function.name.as_str(),"send_after"|"cancel"));
    if (builtin(&function.name)||!native_entry&&actor_operation(&function.name)) && !intrinsic && !rpc_call {
     return fail("module function uses a reserved compiler builtin name");
    }

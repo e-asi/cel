@@ -49,6 +49,10 @@ pub(crate) trait Host {
     fn packet4_io(&mut self, _name: &str, _args: &[Reg], _dest: Reg) -> Result<bool, Fault> {
         Err(Fault::InvalidValue("Packet4 I/O driver is not attached".into()))
     }
+    /// Inline C1M process / gen_server operation that suspends in-place without segment exit.
+    fn proc_point(&mut self, _name: &str, _args: &[Reg], _dest: Option<Reg>) -> Result<bool, Fault> {
+        Err(Fault::InvalidValue("C1M process driver is not attached".into()))
+    }
     /// Inline local `receive`: returns `Ok(true)` if reply already arrived
     /// (writing `dest` and advancing cursor), or `Ok(false)` to suspend at
     /// `(block, next_op)` waiting on the reply / timer.
@@ -182,6 +186,18 @@ extern "C" fn invoke_packet4_io(exec: &mut Execution<'_>, call: &DirectCall) -> 
     boundary(exec, |exec| {
         exec.budget = exec.budget.saturating_sub(1);
         Ok(if exec.host.packet4_io(&call.name, &call.args, call.dest)? { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_proc_point(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.proc_point(&call.name, &call.args, Some(call.dest))? { 0 } else { AWAIT })
+    })
+}
+extern "C" fn invoke_proc_point_unit(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
+    boundary(exec, |exec| {
+        exec.budget = exec.budget.saturating_sub(1);
+        Ok(if exec.host.proc_point(&call.name, &call.args, None)? { 0 } else { AWAIT })
     })
 }
 extern "C" fn invoke_receive(exec: &mut Execution<'_>, call: &DirectCall) -> u32 {
@@ -732,6 +748,8 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
         if celc_async_mir::owned::is_direct_send(name) { Some((invoke_send, Reg(0))) }
         else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::SLEEP_MS) {
             Some((invoke_sleep_ms, Reg(0)))
+        } else if celc_async_mir::owned::inline_proc_callee(name).is_some() {
+            Some((invoke_proc_point_unit, Reg(0)))
         } else { None }
     } else if let Some(dest) = dest {
         if celc_async_mir::owned::is_direct_call(name) { Some((invoke_call, dest)) }
@@ -739,12 +757,14 @@ fn call_site(op: &Op, name: &str, args: &[Reg], dest: Option<Reg>) -> Site {
         else if celc_async_mir::owned::is_direct_receive(name) { Some((invoke_receive, dest)) }
         else if celc_async_mir::owned::table_point_callee(name).is_some() { Some((invoke_table_point, dest)) }
         else if celc_async_mir::owned::inline_packet4_callee(name).is_some() { Some((invoke_packet4_io, dest)) }
+        else if celc_async_mir::owned::inline_proc_callee(name).is_some() { Some((invoke_proc_point, dest)) }
         else if name == celc_mir::nested::CODE_APPLY { Some((invoke_code_apply, dest)) }
         else { None }
     } else { None };
     if let Some((entry, dest)) = direct {
         let name = celc_async_mir::owned::table_point_callee(name)
             .or_else(|| celc_async_mir::owned::inline_packet4_callee(name))
+            .or_else(|| celc_async_mir::owned::inline_proc_callee(name))
             .unwrap_or(name);
         return Site {
             budget: None,

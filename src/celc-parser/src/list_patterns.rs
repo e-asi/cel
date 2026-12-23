@@ -130,6 +130,7 @@ fn head_at(heads: &str, index: usize) -> Expr {
 #[derive(Clone)]
 pub(super) enum ListElement {
     Binding(String),
+    Pinned(String),
     Literal(Pattern),
     IntegerRange{start:i128,end:i128,inclusive:bool,id:String},
     String(String),
@@ -177,6 +178,19 @@ impl FunctionRow{
 impl CaseArm {
     pub(super) fn is_catch_all(&self) -> bool {
         self.guard.is_none() && matches!(self.pattern, CasePattern::Ordinary(Pattern::Wildcard))
+    }
+
+    pub(super) fn is_exhaustive_single(&self) -> bool {
+        if self.guard.is_some() {
+            return false;
+        }
+        match &self.pattern {
+            CasePattern::Ordinary(Pattern::Wildcard) => true,
+            CasePattern::Aggregate(value) => {
+                !value.constrained() && self.pattern.repeated().is_empty()
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn bind_reply(&mut self, name: String, reply: &str) {
@@ -266,7 +280,7 @@ impl ListElement {
             Self::Map(map) => map.entries.iter().any(|(_, value)| value.binds()),
             Self::Variant(variant) => variant.payload.as_deref().is_some_and(Self::binds),
             Self::Binary(binary) => binary.binds(),
-            Self::Literal(_) | Self::IntegerRange{..} | Self::String(_) | Self::Char(_) => false,
+            Self::Pinned(_) | Self::Literal(_) | Self::IntegerRange{..} | Self::String(_) | Self::Char(_) => false,
         }
     }
 
@@ -290,7 +304,7 @@ impl ListElement {
 
     fn test_key(&self) -> Option<ElementTest<'_>> {
         Some(match self {
-            Self::Binding(_) => return None,
+            Self::Binding(_) | Self::Pinned(_) => return None,
             Self::Literal(pattern) => ElementTest::Literal(pattern),
             Self::IntegerRange{start,end,inclusive,..}=>ElementTest::IntegerRange(*start,*end,*inclusive),
             Self::String(text) => ElementTest::String(text),
@@ -419,7 +433,7 @@ impl CasePattern {
         }
         fn element_bytes(e:&ListElement)->Result<usize,Diagnostic>{
             let extra=match e{
-                ListElement::Binding(s)|ListElement::String(s)=>s.len(),
+                ListElement::Binding(s)|ListElement::Pinned(s)|ListElement::String(s)=>s.len(),
                 ListElement::IntegerRange{id,..}=>id.len(),
                 ListElement::Literal(p)=>literal_bytes(p),
                 ListElement::Char(_)=>0,
@@ -477,6 +491,36 @@ impl CasePattern {
             Self::Aggregate(value) => value.visit_bindings(&mut visit),
             Self::Ordinary(_) => {}
         }
+    }
+
+    pub(crate) fn collect_pinned_names(&self) -> Vec<String> {
+        fn walk_el(el: &ListElement, out: &mut Vec<String>) {
+            match el {
+                ListElement::Pinned(name) => {
+                    if !out.contains(name) { out.push(name.clone()); }
+                }
+                ListElement::Nested(list) => {
+                    for h in &list.heads { walk_el(h, out); }
+                }
+                ListElement::Record(rec) => {
+                    for (_, f) in &rec.fields { walk_el(f, out); }
+                }
+                ListElement::Map(map) => {
+                    for (_, v) in &map.entries { walk_el(v, out); }
+                }
+                ListElement::Variant(v) => {
+                    if let Some(p) = &v.payload { walk_el(p, out); }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        match self {
+            Self::List(list) => for h in &list.heads { walk_el(h, &mut out); },
+            Self::Aggregate(el) => walk_el(el, &mut out),
+            Self::Ordinary(_) => {}
+        }
+        out
     }
 
     /// Or-pattern arms share a body, so they must introduce the same
@@ -554,7 +598,7 @@ impl VariantPattern {
 impl Parser<'_> {
     pub(super) fn case_pattern(&mut self) -> Result<CasePattern, Diagnostic> {
         if self.at("[") { return self.parse_list_pattern(1).map(CasePattern::List); }
-        if self.starts_member_pattern() || self.starts_variant_pattern() || self.at("<<")
+        if self.at("^") || self.starts_member_pattern() || self.starts_variant_pattern() || self.at("<<")
             || matches!(self.current().kind, Kind::String(_) | Kind::Char(_))
         {
             return self.list_element_pattern(0).map(CasePattern::Aggregate);
@@ -595,7 +639,7 @@ impl Parser<'_> {
         Ok((self.case_pattern()?, None))
     }
 
-    fn starts_variant_pattern(&self) -> bool {
+    pub(super) fn starts_variant_pattern(&self) -> bool {
         matches!(&self.current().kind, Kind::Ident(name)
             if matches!(name.as_str(), "Some" | "None" | "Ok" | "Err")
             || self.tokens.get(self.pos + 1).is_some_and(|token| token.kind == Kind::Symbol("::")))
@@ -669,13 +713,13 @@ impl Parser<'_> {
         {
             return Self::is_typed_binding_after_colon(rest);
         }
-        if !(self.at("[") || self.at("<<") || self.starts_member_pattern() || self.starts_variant_pattern()
+        if !(self.at("^") || self.at("[") || self.at("<<") || self.starts_member_pattern() || self.starts_variant_pattern()
             || self.starts_pattern_literal() || matches!(self.current().kind, Kind::String(_) | Kind::Char(_)))
         {
             return false;
         }
         let mut tokens = &self.tokens[self.pos..];
-        if self.at("#") || self.at("-") { tokens = &tokens[1..]; }
+        if self.at("#") || self.at("-") || self.at("^") { tokens = &tokens[1..]; }
         if !matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("{" | "[" | "<<"))) {
             tokens = &tokens[1..];
             while let [Token { kind: Kind::Symbol("::"), .. }, Token { kind: Kind::Ident(_), .. }, rest @ ..] = tokens {
@@ -794,7 +838,7 @@ impl Parser<'_> {
         })
     }
 
-    fn starts_member_pattern(&self) -> bool {
+    pub(super) fn starts_member_pattern(&self) -> bool {
         if self.at("{") || self.at("#") { return true; }
         let mut rest = &self.tokens[self.pos..];
         while let [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("::"), .. }, next @ ..] = rest {
@@ -805,6 +849,14 @@ impl Parser<'_> {
 
     fn list_element_pattern(&mut self, depth: usize) -> Result<ListElement, Diagnostic> {
         let _ = depth;
+        if self.eat("^") {
+            let name = self.name()?;
+            if name == "_" {
+                return self.fail("cannot pin wildcard `_`");
+            }
+            self.check_binding_name(&name)?;
+            return Ok(ListElement::Pinned(name));
+        }
         if self.at("[") {
             return self.parse_list_pattern(depth + 1).map(ListElement::Nested);
         }
@@ -913,12 +965,76 @@ impl Parser<'_> {
         Ok(ListPattern { heads, tail, id })
     }
 
+    pub(super) fn extract_verified_pattern_bindings(
+        &self,
+        scrutinee: Expr,
+        pattern: CasePattern,
+        id: &str,
+    ) -> Result<Vec<Statement>, Diagnostic> {
+        match pattern {
+            CasePattern::Ordinary(Pattern::Variant {
+                name,
+                binding: Some(b),
+            }) if b != "_" => {
+                let (_, short) = name.rsplit_once("::").unwrap_or(("", &name));
+                Ok(vec![binding(
+                    b,
+                    call(MATCH_UNWRAP, vec![scrutinee, Expr::String(short.into())]),
+                )])
+            }
+            CasePattern::Ordinary(_) => Ok(Vec::new()),
+            CasePattern::Aggregate(element) => {
+                if !element.binds() {
+                    return Ok(Vec::new());
+                }
+                let temp = format!("{TUPLE_BINDING_PREFIX}verified_{id}");
+                let mut body = vec![binding(
+                    temp.clone(),
+                    call(MATCH_SUBJECT, vec![element.subject(scrutinee)]),
+                )];
+                let mut cap = Capture::bindings();
+                if let ListElement::Record(rec) = &element {
+                    if element.is_plain_tuple_member() {
+                        cap.tuple_fields(rec, &temp);
+                        body.extend(cap.body);
+                        return Ok(body);
+                    }
+                }
+                cap.element(&element, Expr::Variable(temp));
+                body.extend(cap.body);
+                Ok(body)
+            }
+            CasePattern::List(list) => {
+                if !list.binds() {
+                    return Ok(Vec::new());
+                }
+                let scanned = format!("{PREFIX}_{id}_verified_seq");
+                let mut body = vec![binding(
+                    scanned.clone(),
+                    call(
+                        SCAN,
+                        vec![
+                            list.subject(scrutinee),
+                            Expr::UnsignedInteger(list.heads.len() as u64),
+                        ],
+                    ),
+                )];
+                let mut cap = Capture::bindings();
+                cap.list(&list, &scanned);
+                body.extend(cap.body);
+                Ok(body)
+            }
+        }
+    }
+
     pub(super) fn lower_list_case(
         &self, scrutinee: Expr, arms: Vec<CaseArm>, id: &str,
     ) -> Result<Expr, Diagnostic> {
         let guarded = arms.iter().any(|arm| arm.guard.is_some());
         if arms.iter().any(|arm| matches!(&arm.pattern, CasePattern::Aggregate(ListElement::Variant(variant))
             if guarded || variant.shallow().is_none()))
+            && arms.iter().all(|arm| matches!(&arm.pattern,
+                CasePattern::Aggregate(ListElement::Variant(_)) | CasePattern::Ordinary(Pattern::Wildcard)))
         {
             return self.lower_variant_case(scrutinee, arms, id);
         }
@@ -1952,6 +2068,7 @@ fn hoist_dynamic_map_keys(element: &mut ListElement, prefix: &mut Vec<Statement>
             }
         }
         ListElement::Binding(_)
+        | ListElement::Pinned(_)
         | ListElement::Literal(_)
         | ListElement::IntegerRange { .. }
         | ListElement::String(_)
@@ -2081,6 +2198,7 @@ fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
 fn test_member(element: &ListElement, subject: Expr, sizes: &mut PatternSizes) -> Option<Expr> {
     Some(match element {
             ListElement::Binding(name) => return sizes.store(name, || subject).map(|store| scoped(vec![store], Expr::Boolean(true))),
+            ListElement::Pinned(name) => call(MATCH_EQUAL, vec![subject, call("clone", vec![Expr::Variable(name.clone())])]),
             ListElement::String(text) => call("str_eq", vec![subject, Expr::String(text.clone())]),
             ListElement::Char(character) => binary("==", subject, Expr::Char(*character)),
             ListElement::Binary(bytes) => bytes.test(subject, sizes),
@@ -2284,7 +2402,7 @@ impl<'a> Capture<'a> {
                 }
             }
             ListElement::Binary(bytes) => bytes.capture(self, subject, phase),
-            ListElement::Literal(_) | ListElement::IntegerRange{..} | ListElement::String(_) | ListElement::Char(_) => {}
+            ListElement::Pinned(_) | ListElement::Literal(_) | ListElement::IntegerRange{..} | ListElement::String(_) | ListElement::Char(_) => {}
         }
     }
 }

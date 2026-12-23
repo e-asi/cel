@@ -7,7 +7,8 @@ pub fn builtin_type(name: &str) -> bool {
         TUPLE_TYPE | VOID_TYPE | "Heap" | "Owned" | "Shared" | "Fn" | "Ref" |
         "i64" | "u64" | "i128" | "u128" | "f32" | "f64" | "bool" | "atom" | "char" |
         "String" | "string" | "Text" | "Option" | "Result" | "Array" | "Slice" | "Vec" |
-        "Map" | "Binary" | "Json" | "ActorRef" | "MonitorRef" | "ChildRef" | "RemoteRef" | "RequestRef" |
+        "Map" | "Binary" | "Json" | "Pid" | "TimerRef" | "Timeout" | "ExitReason" | "ProcessInfo" |
+        "ActorRef" | "MonitorRef" | "ChildRef" | "RemoteRef" | "RequestRef" |
         "RemoteMonitorRef" | "ActorExit" | "ActorExitSignal" | "SupervisionInfo" |
         "ChildInfo" | "NodeInfo" | "NodeMonitorRef" | "NodeDown" | "RemoteActorDown")
 }
@@ -124,6 +125,8 @@ impl<'a> Aliases<'a> {
                 match name {
                     "Option" | "Slice" | "Vec" | "Heap" | "Owned" | "Shared" | "ActorRef" => Some(1),
                     "Result" | "Array" | "Map" => Some(2),
+                    "Pid" | "MonitorRef" if arguments.len() <= 1 => None,
+                    "Pid" | "MonitorRef" => Some(1),
                     "Fn" | TUPLE_TYPE => None,
                     _ if builtin_type(name) => Some(0),
                     _ => return Err(format!("unknown type {name} in alias {}", active.last().unwrap())),

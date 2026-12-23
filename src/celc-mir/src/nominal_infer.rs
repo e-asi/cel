@@ -62,7 +62,7 @@ impl State{
   let Expr::Call{callee,arguments}=e else{return None;};let Expr::Variable(n)=callee.as_ref()else{return None;};
   match n.as_str(){
    "spawn"|"self"=>Some(format!("ActorRef<{}>",type_name(&self.actor_type(arguments.first()?)?).ok()?)),
-   "request"|"make_ref"=>Some("Ref".into()),"try_request"=>Some("Result<Ref,String>".into()),
+   "request"|"make_ref"=>Some("Ref".into()),"ref_eq"=>Some("bool".into()),"try_request"=>Some("Result<Ref,String>".into()),
    "receive"=>{let out=self.actor_signature(arguments.get(1)?)?.1?;Some(format!("Result<Option<{}>,String>",type_name(&out).ok()?))},
    "call"=>{let Expr::Call{callee,..}=arguments.get(1)? else{return None;};type_name(&self.actor_signature(callee)?.1?).ok()},
    "select" if arguments.len()==2=>{let first=self.infer(arguments.first()?,locals)?;if first=="Vec<Ref>"{Some("Result<Option<u64>,String>".into())}else{Some(first)}},

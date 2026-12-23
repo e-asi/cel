@@ -26,11 +26,19 @@ pub(crate) fn prepare_image(ast:Program,mode:Mode,entry:&str,runtime:&Runtime,im
 pub(super) fn check_linked_project(ast:Program)->Result<()>{
  let runtime=Runtime{check_only:true,..Runtime::default()};
  let image=Arc::new(CodeImage::new(1,[0;32],runtime.schema_version,()));
+ if let Some(res)=try_prepare_proc(&ast,Mode::Program,"main",&runtime,Arc::clone(&image))?{
+  let _=res;
+  return Ok(());
+ }
  prepare_image_inner(ast,Mode::Program,"main",&runtime,image,true).map(|_|())
 }
 /// Return the checked, specialized call graph, including inferred suspension and lowered callable dispatch.
 pub(crate) fn check_library(ast:Program,entry:&str,runtime:&Runtime)->Result<Program>{
- prepare_image_inner(ast,Mode::Program,entry,runtime,Arc::new(CodeImage::new(1,[0;32],1,())),true).map(|(_,program)|program)
+ let image=Arc::new(CodeImage::new(1,[0;32],1,()));
+ if let Some((_,program))=try_prepare_proc(&ast,Mode::Program,entry,runtime,Arc::clone(&image))?{
+  return Ok(program);
+ }
+ prepare_image_inner(ast,Mode::Program,entry,runtime,image,true).map(|(_,program)|program)
 }
 fn prepare_image_inner(mut ast:Program,mode:Mode,entry:&str,runtime:&Runtime,image:Arc<CodeImage>,build:bool)->Result<(Prepared,Program)>{
  if !ast.imports.is_empty(){return Err(error("link","E_IMPORTS","link async imports before evaluation"));}
@@ -173,7 +181,92 @@ pub(crate) fn constant_expression(expression:&celc_parser::Expr,shape:&ValueShap
  if celc_actor::local_actor::is_reference(shape){return Err(error("arguments","E_ARGUMENT_TYPE","Actor capabilities cannot be imported as request constants"));}
  value_wire::constant_value(shape,expression).map_err(|e|error("arguments","E_ARGUMENT_TYPE",e.0))
 }
-pub(super) fn execute(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runtime)->Result<Execution>{
+fn try_prepare_proc(
+ ast:&Program,
+ mode:Mode,
+ entry:&str,
+ runtime:&Runtime,
+ image:Arc<CodeImage>,
+)->Result<Option<(cel_nested_vm::proc_engine::PreparedProcProgram,Program)>>{
+ if runtime.actor.is_some()||runtime.service.is_some()||runtime.node.is_some(){
+  return Ok(None);
+ }
+ if !celc_actor::proc_lower::has_source_proc_ops(ast)&&!celc_actor::proc_lower::uses_proc_runtime(ast){
+  return Ok(None);
+ }
+ if !ast.imports.is_empty(){return Err(error("link","E_IMPORTS","link async imports before evaluation"));}
+ if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
+ if runtime.max_actors==0{return Err(error("arguments","E_ARGUMENTS","Actor capacity must be >= 1"));}
+ if runtime.shutdown_grace.is_zero()||runtime.shutdown_grace>Duration::from_secs(600){
+  return Err(error("arguments","E_ARGUMENTS","shutdown grace must be 1ms..600s"));
+ }
+ let local=celc_actor::local_actor::prepare(ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
+ if !local.actors().is_empty(){
+  return Ok(None);
+ }
+ let mut lowered=local.program().clone();
+ if mode==Mode::Snippet{
+  let typed=builtins::inject(&lowered).map_err(|e|error("type","E_BUILTIN",e.0))?;
+  let output=celc_hir::infer_async_tail(&typed,entry).map_err(|errors|errors.into_iter()
+   .map(Diagnostic::from_hir).collect::<Vec<_>>())?;
+  if let Some(Item::Function(function))=lowered.items.iter_mut().find(|item|matches!(item,Item::Function(function) if function.name==entry)){
+   function.output=output;
+  }
+ }
+ let compiled=cel_nested_vm::proc_engine::PreparedProcProgram::compile(&lowered,entry,image)
+  .map_err(|msg|error("lower","E_ASYNC_MIR",celc_actor::local_actor::display_error(&msg)))?;
+ Ok(Some((compiled,lowered)))
+}
+
+pub(super) fn execute(ast:Program,mode:Mode,entry:&str,mut options:Options,mut runtime:Runtime)->Result<Execution>{
+ let image=Arc::new(CodeImage::new(1,[0;32],runtime.schema_version.max(1),()));
+ if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
+ if let Some((proc_prog,_))=try_prepare_proc(&ast,mode,entry,&runtime,image)?{
+  let result_type=proc_prog.result_shape().cloned();
+  if runtime.check_only{
+   return Ok(Execution{outcome:empty_outcome(),result_type,checked_only:true});
+  }
+  let _signals=if runtime.handle_signals{
+   let guard=crate::shutdown_signals::Guard::install().map_err(|message|error("runtime","E_SIGNAL",message))?;
+   runtime.process=runtime.process.with_shutdown_signal(crate::shutdown_signals::flag());Some(guard)
+  }else{None};
+  if options.deadline.is_none(){
+   options.deadline=Some(Instant::now()+Duration::from_secs(30));
+  }
+  let mut stopping=None;
+  let control=||{
+   if options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){
+    Some(cel_nested_vm::eval::Error::Cancelled)
+   }else{
+    let now=Instant::now();
+    if runtime.process.requested()&&stopping.is_none(){stopping=Some(now+runtime.shutdown_grace);}
+    if stopping.is_some_and(|deadline|now>=deadline){Some(cel_nested_vm::eval::Error::ShutdownTimeout)}
+    else if options.deadline.is_some_and(|deadline|now>=deadline){Some(cel_nested_vm::eval::Error::DeadlineExceeded)}
+    else{None}
+   }
+  };
+  let frame_opts=owned_async::Options{
+   deadline:options.deadline,
+   cancel:options.cancel.clone(),
+   max_depth:options.max_depth,
+   max_memory_bytes:options.max_memory_bytes,
+   max_output_bytes:options.max_output_bytes,
+   shared:None,
+   shared_output:None,
+  };
+  let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared(
+   &proc_prog,
+   runtime.schedulers.max(1),
+   runtime.max_actors.max(65_536),
+   frame_opts,
+   control,
+  );
+  return Ok(Execution{
+   outcome:Outcome{reply,output,stats,error:err},
+   result_type,
+   checked_only:false,
+  });
+ }
  let prepared=prepare(ast,mode,entry,&runtime)?;
  execute_prepared(prepared,options,runtime)
 }

@@ -74,10 +74,11 @@ fn schema_type(t:&Type,vars:&[String],types:&[TypeDecl],actors:&HashMap<String,A
  }
  if let Some(d)=types.iter().find(|d|declaration(d).0==t.name){if declaration(d).1.len()!=t.arguments.len(){return fail(format!("type {} has wrong type argument count",t.name));}}
  else if let Some(a)=actors.get(&t.name){if a.type_params.len()!=t.arguments.len(){return fail(format!("Actor {} has wrong type argument count",t.name));}}
- else{let arity=match t.name.as_str(){"i64"|"u64"|"i128"|"u128"|"f32"|"f64"|"bool"|"atom"|"char"|celc_parser::VOID_TYPE|"String"|"string"|"Text"|"Binary"|"Json"|"Ref"=>0,
+ else{let arity=match t.name.as_str(){"i64"|"u64"|"i128"|"u128"|"f32"|"f64"|"bool"|"atom"|"char"|celc_parser::VOID_TYPE|"String"|"string"|"Text"|"Binary"|"Json"|"Ref"|"TimerRef"|"Timeout"|"ExitReason"|"ProcessInfo"=>0,
+  "Pid"|"MonitorRef" if t.arguments.len()<=1=>t.arguments.len(),
   name if celc_parser::narrow::NarrowInt::from_name(name).is_some()=>0,
   celc_parser::TUPLE_TYPE if t.arguments.len()<=celc_parser::MAX_TUPLE_FIELDS=>t.arguments.len(),
-  "Fn" if !t.arguments.is_empty()=>t.arguments.len(),"Heap"|"Owned"|"Option"|"Vec"|"Slice"|"Shared"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RequestRef"|"RemoteMonitorRef"=>1,"Result"|"Map"|"Array"=>2,_=>return fail(format!("unknown nominal field/signature type {}",t.name))};
+  "Fn" if !t.arguments.is_empty()=>t.arguments.len(),"Heap"|"Owned"|"Option"|"Vec"|"Slice"|"Shared"|"ActorRef"|"ChildRef"|"RemoteRef"|"RequestRef"|"RemoteMonitorRef"=>1,"Result"|"Map"|"Array"=>2,_=>return fail(format!("unknown nominal field/signature type {}",t.name))};
   if t.arguments.len()!=arity{return fail(format!("type {} has wrong type argument count",t.name));}
  }
  for(i,t2)in t.arguments.iter().enumerate(){if t.name=="Array"&&i==1{if !t2.arguments.is_empty()||t2.name.parse::<usize>().map_or(true,|n|n>isize::MAX as usize){return fail("invalid generic array length");}}else{schema_type(t2,vars,types,actors,depth+1)?;}}
@@ -96,7 +97,7 @@ fn validate_templates(p:&Program)->Result<()>{
  let actors=p.items.iter().filter_map(|i|if let Item::Actor(a)=i{Some((a.name.clone(),a.clone()))}else{None}).collect::<HashMap<_,_>>();
  let mut names=HashSet::new();
  for(name,params,bs)in p.types.iter().map(declaration).chain(actors.values().map(|a|(a.name.as_str(),a.type_params.as_slice(),a.type_bounds.as_slice()))){
-  let capability=|name:&str|matches!(name,"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RequestRef"|"RemoteMonitorRef"|"Ref"|"ActorExit"|"ActorExitSignal"|"SupervisionInfo"|"ChildInfo"|"NodeInfo"|"NodeMonitorRef"|"NodeDown"|"RemoteActorDown");
+  let capability=|name:&str|matches!(name,"Pid"|"TimerRef"|"Timeout"|"ExitReason"|"ProcessInfo"|"ActorRef"|"MonitorRef"|"ChildRef"|"RemoteRef"|"RequestRef"|"RemoteMonitorRef"|"Ref"|"ActorExit"|"ActorExitSignal"|"SupervisionInfo"|"ChildInfo"|"NodeInfo"|"NodeMonitorRef"|"NodeDown"|"RemoteActorDown");
   if !names.insert(name)||builtin_type_name(name)||capability(name)||[INSTANCE,"__cel_local_","__cel_shared_","__cel_fn_"].iter().any(|p|name.starts_with(p)){return fail("duplicate or reserved nominal declaration name");}
   if params.len()>8||params.len()!=bs.len(){return fail("invalid nominal generic parameter count");}
   let mut distinct=HashSet::new();for(param,bound)in params.iter().zip(bs){
@@ -216,6 +217,9 @@ if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
       }
       if target.name=="String"{
        return Ok(Expr::Call{callee:Box::new(Expr::Variable("str_eq".into())),arguments:lowered_args});
+      }
+      if target.name=="Ref"{
+       return Ok(Expr::Call{callee:Box::new(Expr::Variable("ref_eq".into())),arguments:lowered_args});
       }
      }
      let name=format!("__cel_heap_match_{}",instance_name(&target)?);

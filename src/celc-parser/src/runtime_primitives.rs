@@ -86,6 +86,7 @@ pub const REQUEST_SHUTDOWN:&str="std::process::request_shutdown";
 pub fn is_process(name:&str)->bool{matches!(name,MONOTONIC_MS|MONOTONIC_US|MONOTONIC_NS|UNIX_MS|PROCESS_ARGS|WAIT_SHUTDOWN|SHUTDOWN_REQUESTED|REQUEST_SHUTDOWN)}
 pub fn is_socket_control(name:&str)->bool{is_local_actor(name)&&name.ends_with("_controlling_process_0")}
 pub fn is_local_actor(name:&str)->bool{name.starts_with("__cel_local_op_")}
+pub fn is_proc_intrinsic(name:&str)->bool{name.starts_with("__cel_proc_")}
 pub fn timeout_base(name:&str)->Option<&str>{let base=name.strip_suffix("_timeout")?;if plain_io(base){Some(base)}else{None}}
 /// Look up the untimed HTTP/2, HTTP/3 or WebSocket host operation and its result payload type.
 pub fn protocol_signature(name:&str)->Option<(&'static [(&'static str,&'static str)], &'static str)>{

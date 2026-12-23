@@ -23,7 +23,7 @@ use super::{Error,Result,fail};
 mod control_lower;
 #[path="owned_table_points.rs"]
 mod table_points;
-pub use table_points::{inline_packet4_callee, table_point, table_point_callee, TablePoint};
+pub use table_points::{inline_packet4_callee, inline_proc_callee, is_suspending_proc_callee, table_point, table_point_callee, TablePoint};
 
 const PREFIX:&str="__cel_owned_async_";
 pub fn is_print(name:&str)->bool{matches!(name,"print"|"print_i64"|"print_u64"|"print_bool")}
@@ -115,7 +115,7 @@ fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)
   let plan=lower_prepared_function(&builtin_program,&fn_map,&name,managed)?;
   for segment in plan.segments(){
    if let SegmentExit::Await{callee,..}=&segment.exit{
-    if crate::builtins::is_builtin(callee)||crate::builtins::is_local_actor(callee)||external.contains(callee.as_str()){continue;}
+    if crate::builtins::is_builtin(callee)||crate::builtins::is_local_actor(callee)||crate::builtins::is_proc_intrinsic(callee)||external.contains(callee.as_str()){continue;}
     if !source.get(callee.as_str()).is_some_and(|function|function.is_async){return fail("internal await must target a concrete async function");}
     if selected.insert(callee.clone()){
      queue.push_back(callee.clone());
@@ -334,7 +334,7 @@ pub(super) fn compile_segments(
 /// signatures; the host receives an intent and supplies the typed reply. This
 /// function never invokes a callee or automatically retries an effect.
 pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
- if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
+ if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function)||crate::builtins::is_proc_intrinsic(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
  let builtin_program=prepare_owned_program(program)?;
  let functions=builtin_program.items.iter().filter_map(|item|if let Item::Function(f)=item{Some((f.name.as_str(),f))}else{None}).collect::<HashMap<_,_>>();
  if functions.keys().any(|name|name.starts_with(PREFIX)){return fail("reserved Owned async function prefix");}
@@ -350,7 +350,7 @@ fn prepare_owned_program(program:&Program)->Result<Program>{
  Ok(builtin_program)
 }
 fn lower_prepared_function(program:&Program,functions:&HashMap<&str,&ast::Function>,function:&str,managed:bool)->Result<OwnedPlan>{
- if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
+ if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function)||crate::builtins::is_proc_intrinsic(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
  let source=functions.get(function).copied().ok_or_else(||Error(format!("unknown Owned async function {function}")))?;
  if !source.is_async||!source.type_params.is_empty(){return fail("Owned async requires a concrete async function");}
  let inferred=celc_hir::infer_async_locals(program,function)

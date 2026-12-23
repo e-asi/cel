@@ -151,4 +151,45 @@ impl State {
             self.infer(expr, &scope).filter(|name| list_type(name).is_some())
         })
     }
+
+    pub(super) fn case_u64_context(
+        &self, subject: &Expr, arms: &[MatchArm], locals: &HashMap<String, String>,
+    ) -> Option<String> {
+        fn is_nonneg_int_expr(expr: &Expr) -> bool {
+            match expr {
+                Expr::Integer(n) => *n >= 0,
+                Expr::Group(inner) => is_nonneg_int_expr(inner),
+                Expr::Case { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| {
+                    matches!(arm.body.last(), Some(Statement::Expr(e)) if is_nonneg_int_expr(e))
+                }),
+                _ => false,
+            }
+        }
+        if !arms.iter().any(|arm| matches!(arm.body.last(), Some(Statement::Expr(e)) if is_nonneg_int_expr(e))) {
+            return None;
+        }
+        let subject = self.infer(subject, locals).and_then(|ty| concrete(&ty).ok());
+        let mut saw_u64 = false;
+        for arm in arms {
+            let (Statement::Expr(expr), prefix) = arm.body.split_last()? else { return None; };
+            if is_nonneg_int_expr(expr) {
+                continue;
+            }
+            let mut scope = self.arm_locals(locals, subject.as_ref(), &arm.pattern).ok()?;
+            for statement in prefix {
+                if let Statement::Let { name, ty, value } = statement {
+                    let kind = ty.as_ref().and_then(|ty| type_name(ty).ok()).or_else(|| self.infer(value, &scope));
+                    if let Some(kind) = kind {
+                        scope.insert(name.clone(), kind);
+                    }
+                }
+            }
+            if self.infer(expr, &scope).as_deref() == Some("u64") {
+                saw_u64 = true;
+            } else {
+                return None;
+            }
+        }
+        saw_u64.then(|| "u64".to_owned())
+    }
 }

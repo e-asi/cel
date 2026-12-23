@@ -1,0 +1,15 @@
+[package]
+name = "cel-proc"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "C1M Erlang-on-Cel lock-free process actor runtime, unified MPSC mailbox, dual timing wheels, and decentralized signal engine"
+
+[dependencies]
+arc-swap = "1.9"
+cel-code-lifetime = { path = "../cel-code-lifetime" }
+cel-scheduler = { path = "../cel-scheduler" }
+cel-timer = { path = "../cel-timer" }
+crossbeam-deque = "0.8"
+rustc-hash = "2.1"
+smallvec = "1.16"

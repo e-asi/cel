@@ -366,6 +366,145 @@ pub(crate) trait DirectSendHost{
  fn protocol_inline_or_park(&self,_callee:&str,_args:&[Value],_result_shape:Option<&ValueShape>,_ticket:AwaitTicket,_frame_deadline:Option<Instant>)->Result<ProtocolDirectOutcome,Fault>{
   Ok(ProtocolDirectOutcome::Fallback)
  }
+ fn proc_op_words_inline(
+  &self,
+  _fast_op:ProcFastOp,
+  _callee:&str,
+  _arg_words:&[u64],
+  _ret_words:&mut [u64],
+  _ticket_fn:&mut dyn FnMut()->Option<AwaitTicket>,
+ )->Result<ProcWordsOutcome,Fault>{
+  Ok(ProcWordsOutcome::UseValuePath)
+ }
+ fn proc_op_inline(
+  &self,
+  _callee:&str,
+  _args:&mut [Value],
+  _result_shape:Option<&ValueShape>,
+  ticket_fn:&mut dyn FnMut()->Option<AwaitTicket>,
+ )->Result<ProcInlineOutcome,Fault>{
+  match ticket_fn(){
+   Some(ticket)=>Ok(ProcInlineOutcome::Fallback{ticket}),
+   None=>Err(Fault::InvalidValue("await ticket exhausted".into())),
+  }
+ }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
+pub(crate) enum ProcPolymorphicKind{
+ Send=0,
+ SendAfter=1,
+ RecvTryPeek=2,
+ RecvTake=3,
+ GsCall=4,
+ GsCast=5,
+ GsStageReply=6,
+ GsReplyTo=7,
+ GsTakeCall=8,
+ GsTakeCast=9,
+ GsTakeInfoTerm=10,
+ GsTakeInfoTyped=11,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ProcFastOp{
+ Polymorphic{kind:ProcPolymorphicKind,digest:u64},
+ SelfPid,
+ RecvRewind,
+ RecvWait,
+ RecvSkip,
+ RecvDrop,
+ GsWaitEvent,
+ GsCommitReply,
+ GsDiscardFront,
+ GsIsParent,
+ GsInitAckOk,
+ MakeRef,
+ RefEq,
+ Link,
+ Unlink,
+ TrapExit,
+ Monitor,
+ Demonitor,
+ Register,
+ Unregister,
+ Whereis,
+ IsAlive,
+ CancelTimer,
+ TimeoutI64,
+ TimeoutAtom,
+ Other,
+}
+
+impl ProcFastOp{
+ pub(crate) fn classify(callee:&str)->Self{
+  use celc_actor::proc_lower as pl;
+  use celc_parser::proc_syntax as ps;
+  let parse_poly=|prefix:&str,kind:ProcPolymorphicKind|->Option<Self>{
+   let hex=callee.strip_prefix(prefix)?;
+   if hex.len()==16{
+    if let Ok(digest)=u64::from_str_radix(hex,16){
+     return Some(Self::Polymorphic{kind,digest});
+    }
+   }
+   None
+  };
+  if callee.starts_with("__cel_proc_"){
+   if let Some(op)=parse_poly(pl::GS_CALL_SPEC_PREFIX,ProcPolymorphicKind::GsCall)
+    .or_else(||parse_poly(pl::GS_TAKE_CALL_SPEC_PREFIX,ProcPolymorphicKind::GsTakeCall))
+    .or_else(||parse_poly(pl::GS_STAGE_REPLY_SPEC_PREFIX,ProcPolymorphicKind::GsStageReply))
+    .or_else(||parse_poly(pl::SEND_SPEC_PREFIX,ProcPolymorphicKind::Send))
+    .or_else(||parse_poly(pl::RECV_TRY_PEEK_SPEC_PREFIX,ProcPolymorphicKind::RecvTryPeek))
+    .or_else(||parse_poly(pl::RECV_TAKE_SPEC_PREFIX,ProcPolymorphicKind::RecvTake))
+    .or_else(||parse_poly(pl::GS_CAST_SPEC_PREFIX,ProcPolymorphicKind::GsCast))
+    .or_else(||parse_poly(pl::GS_TAKE_CAST_SPEC_PREFIX,ProcPolymorphicKind::GsTakeCast))
+    .or_else(||parse_poly(pl::GS_REPLY_TO_SPEC_PREFIX,ProcPolymorphicKind::GsReplyTo))
+    .or_else(||parse_poly(pl::SEND_AFTER_SPEC_PREFIX,ProcPolymorphicKind::SendAfter))
+    .or_else(||parse_poly(pl::GS_TAKE_INFO_TYPED_SPEC_PREFIX,ProcPolymorphicKind::GsTakeInfoTyped))
+    .or_else(||parse_poly(pl::GS_TAKE_INFO_TERM_SPEC_PREFIX,ProcPolymorphicKind::GsTakeInfoTerm))
+   {
+    return op;
+   }
+  }
+  match callee{
+   ps::PROC_SELF=>Self::SelfPid,
+   ps::PROC_RECV_REWIND=>Self::RecvRewind,
+   ps::PROC_RECV_WAIT=>Self::RecvWait,
+   ps::PROC_RECV_SKIP=>Self::RecvSkip,
+   ps::PROC_RECV_DROP=>Self::RecvDrop,
+   ps::PROC_GS_WAIT_EVENT=>Self::GsWaitEvent,
+   ps::PROC_GS_COMMIT_REPLY=>Self::GsCommitReply,
+   ps::PROC_GS_DISCARD_FRONT=>Self::GsDiscardFront,
+   ps::PROC_GS_IS_PARENT=>Self::GsIsParent,
+   ps::PROC_GS_INIT_ACK_OK=>Self::GsInitAckOk,
+   ps::PROC_MAKE_REF|"__cel_local_op_ref_make_ref_0"=>Self::MakeRef,
+   "__cel_local_op_ref_ref_eq_0"=>Self::RefEq,
+   ps::PROC_LINK=>Self::Link,
+   ps::PROC_UNLINK=>Self::Unlink,
+   ps::PROC_TRAP_EXIT=>Self::TrapExit,
+   ps::PROC_MONITOR=>Self::Monitor,
+   ps::PROC_DEMONITOR=>Self::Demonitor,
+   ps::PROC_REGISTER=>Self::Register,
+   ps::PROC_UNREGISTER=>Self::Unregister,
+   ps::PROC_WHEREIS=>Self::Whereis,
+   ps::PROC_IS_ALIVE=>Self::IsAlive,
+   ps::PROC_CANCEL_TIMER=>Self::CancelTimer,
+   "__cel_proc_timeout_i64"=>Self::TimeoutI64,
+   "__cel_proc_timeout_atom"=>Self::TimeoutAtom,
+   _=>Self::Other,
+  }
+ }
+}
+
+pub(crate) enum ProcWordsOutcome{
+ Ready{force_safepoint:bool},
+ Parked{ticket:AwaitTicket},
+ UseValuePath,
+}
+pub(crate) enum ProcInlineOutcome{
+ Ready(Option<Value>),
+ Parked{ticket:AwaitTicket},
+ Fallback{ticket:AwaitTicket},
 }
 pub(crate) enum ProtocolDirectOutcome{
  Ready(Value),
@@ -503,6 +642,12 @@ pub fn format_stacktrace(stack:&[FrameLocation])->String{
  }
  out
 }
+pub(crate) trait SyncAwaitHost {
+ fn try_sync_await(&mut self, callee: &str, args: &mut [Value]) -> Option<Option<Value>>;
+}
+impl<F: FnMut(&str, &mut [Value]) -> Option<Option<Value>>> SyncAwaitHost for F {
+ fn try_sync_await(&mut self, callee: &str, args: &mut [Value]) -> Option<Option<Value>> { (self)(callee, args) }
+}
 pub struct Frame{
  #[cfg(test)] generic_jit_only:bool,
  strict_audit:bool,
@@ -517,6 +662,7 @@ pub struct Frame{
  prepared_segments:Option<Arc<[crate::call_stack::Prepared]>>,
  spare_buffers:Option<crate::RegisterBuffers>,
  reusable:bool,
+ keep_machine_across_await:bool,
  local_loop:Option<Box<local_send::Run>>,
  pending_partial_write:Option<cel_net::sockets::PartialWrite>,
  deadline_check_countdown:u8,
@@ -581,7 +727,8 @@ enum HelperKind{
  TablePointBounded=3,
  TablePoint=4,
  DirectTcpIo=5,
- Ineligible=6,
+ DirectProcIo=6,
+ Ineligible=7,
 }
 fn is_read_only_table_point(callee:&str)->bool{
  let Some(point)=celc_async_mir::owned::table_point(callee) else{return false;};
@@ -693,6 +840,12 @@ impl HelperJit{
  fn new(plan:Arc<OwnedPlan>,one_shot:bool)->Self{
   let segments=plan.segments();
   let helpers=plan.helpers();
+  let is_c1m_plan=segments.iter().map(|s|&s.function).chain(helpers.iter()).any(|f|{
+   f.blocks.iter().flat_map(|b|&b.operations).any(|op|match op{
+    nested::Op::Call{name,..}|nested::Op::CallUnit{name,..}=>celc_async_mir::owned::inline_proc_callee(name).is_some(),
+    _=>false,
+   })
+  });
   let mut index=HashMap::with_capacity(helpers.len());
   for (i,func) in helpers.iter().enumerate(){
    index.insert(func.name.clone(),i);
@@ -711,6 +864,7 @@ impl HelperJit{
     || celc_async_mir::owned::is_direct_local_op(&func.name)
     || celc_parser::runtime_primitives::is_local_actor(&func.name)
     || celc_async_mir::owned::inline_packet4_callee(&func.name).is_some()
+    || celc_async_mir::owned::inline_proc_callee(&func.name).is_some()
    {
     helper_meta[i].kind=HelperKind::Ineligible;
     continue;
@@ -730,13 +884,13 @@ impl HelperJit{
        HelperKind::TablePoint
       };
       if k>helper_meta[i].kind{helper_meta[i].kind=k;}
-     }else if let Some(&callee_idx)=index.get(name){
-      edges[i].push(callee_idx);
-     }else if celc_async_mir::owned::is_direct_send(name){
-      helper_meta[i].has_direct_send=true;
-      if HelperKind::TablePoint>helper_meta[i].kind{helper_meta[i].kind=HelperKind::TablePoint;}
-     }else if is_print(name){
-      helper_meta[i].has_print=true;
+     }else if let Some(callee)=celc_async_mir::owned::inline_proc_callee(name){
+      let k=if celc_async_mir::owned::is_suspending_proc_callee(callee){
+       HelperKind::DirectProcIo
+      }else{
+       HelperKind::TablePoint
+      };
+      if k>helper_meta[i].kind{helper_meta[i].kind=k;}
      }else if let Some(p4)=celc_async_mir::owned::inline_packet4_callee(name){
       if matches!(
        p4,
@@ -773,9 +927,18 @@ impl HelperJit{
          |celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
       ){
        if HelperKind::DirectTcpIo>helper_meta[i].kind{helper_meta[i].kind=HelperKind::DirectTcpIo;}
+      }else if is_c1m_plan && p4==celc_async_mir::builtins::SLEEP_MS{
+       if HelperKind::DirectProcIo>helper_meta[i].kind{helper_meta[i].kind=HelperKind::DirectProcIo;}
       }else{
        helper_meta[i].kind=HelperKind::Ineligible;
       }
+     }else if let Some(&callee_idx)=index.get(name){
+      edges[i].push(callee_idx);
+     }else if celc_async_mir::owned::is_direct_send(name){
+      helper_meta[i].has_direct_send=true;
+      if HelperKind::TablePoint>helper_meta[i].kind{helper_meta[i].kind=HelperKind::TablePoint;}
+     }else if is_print(name){
+      helper_meta[i].has_print=true;
      }else if func.const_table(name).is_some()
       || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
       || celc_mir::heap_codec::is_builtin(name)
@@ -868,6 +1031,13 @@ impl HelperJit{
        if HelperKind::TablePoint>kind{kind=HelperKind::TablePoint;}
       }else if is_print(name){
        has_print=true;
+      }else if let Some(callee)=celc_async_mir::owned::inline_proc_callee(name){
+       let k=if celc_async_mir::owned::is_suspending_proc_callee(callee){
+        HelperKind::DirectProcIo
+       }else{
+        HelperKind::TablePoint
+       };
+       if k>kind{kind=k;}
       }else if let Some(p4)=celc_async_mir::owned::inline_packet4_callee(name){
        if matches!(
         p4,
@@ -904,6 +1074,8 @@ impl HelperJit{
          |celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
        ){
         if HelperKind::DirectTcpIo>kind{kind=HelperKind::DirectTcpIo;}
+       }else if is_c1m_plan && p4==celc_async_mir::builtins::SLEEP_MS{
+        if HelperKind::DirectProcIo>kind{kind=HelperKind::DirectProcIo;}
        }else{
         kind=HelperKind::Ineligible;
        }
@@ -946,7 +1118,7 @@ impl HelperJit{
  fn compiled_arc(&self,name:&str)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
   let &idx=self.index.get(name)?;
   let meta=self.helper_meta[idx];
-  if meta.kind==HelperKind::Ineligible||(self.one_shot&&meta.acyclic){return None;}
+  if matches!(meta.kind,HelperKind::Ineligible|HelperKind::DirectTcpIo|HelperKind::DirectProcIo)||(self.one_shot&&meta.acyclic){return None;}
   self.cache.require_arc(name,|callee|self.lookup(callee)).ok().map(|compiled|(meta,compiled))
  }
  fn compiled_segment_arc(&self,segment:usize)->Option<(EntryMeta,Arc<crate::cranelift_jit::CompiledProgram>)>{
@@ -1187,7 +1359,7 @@ impl Frame{
   Ok(Self{lifetime:std::sync::OnceLock::new(),plan,code,machine:Some(machine.into()),segment:0,invocation,ordinal:0,
    options,waiting:None,request:None,finished:false,terminal_error:None,
    stats:crate::eval::Stats{fuel_used:loading,max_depth:1,peak_memory_bytes:initial,..Default::default()},
-   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
+   program:executable.as_ref().map(|executable|Arc::clone(&executable.program)),executable,prepared_segments,parents:Vec::new(),parent_bytes:0,output:Vec::new(),output_used:0,spare_buffers:None,reusable:false,keep_machine_across_await:false,local_loop:None,pending_partial_write:None,deadline_check_countdown:0,native_fiber:None,direct_jit:None,#[cfg(test)] generic_jit_only:false,strict_audit:false,trace_terminal:false,terminal_stack:vec![]})
  }
  /// Execute declared async bodies using an explicit, budget-sharing stack.
  /// Frame::new retains its low-level external-intent behavior.
@@ -1208,6 +1380,8 @@ impl Frame{
   self.spare_buffers.take()
  }
  pub(crate) fn set_reusable(&mut self,yes:bool){self.reusable=yes;}
+ pub(crate) fn set_keep_machine_across_await(&mut self,yes:bool){self.keep_machine_across_await=yes;}
+ pub(crate) fn park_idle(&mut self){self.recycle_machine();}
  pub(crate) fn is_single_segment_complete(executable:&Executable)->bool{
   !executable.native_enabled()
    &&executable.program.entry().segments().len()==1
@@ -1540,6 +1714,14 @@ impl Frame{
   self.poll_with_send(budget,None)
  }
  pub(crate) fn poll_with_send(&mut self,budget:u32,send_host:Option<&dyn DirectSendHost>)->Poll{
+  self.poll_with_sync_await(budget,send_host,None)
+ }
+ pub(crate) fn poll_with_sync_await(
+  &mut self,
+  budget:u32,
+  send_host:Option<&dyn DirectSendHost>,
+  mut sync_await:Option<&mut dyn SyncAwaitHost>,
+ )->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
   if let Err(error)=self.check_control(){return self.fail(error);}
@@ -1598,6 +1780,25 @@ impl Frame{
       self.native_fiber=Some(active);
       return Poll::Awaiting(ticket);
      }
+     crate::cranelift_jit::fiber::FiberPoll::AwaitingProc{ticket,result_shape,request,fuel_consumed,output}=>{
+      if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
+      if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
+      self.stats.steps=self.stats.steps.saturating_add(fuel_consumed);
+      self.stats.backend="cranelift-jit";
+      self.stats.jit_frames="native-stack";
+      self.ordinal=ticket.ordinal;
+      let inline_callee=request.as_ref().map(|(c,_)|c.clone());
+      if let Some((callee,arguments))=request{
+       self.request=Some(AwaitRequest{ticket,callee,arguments,result_shape:result_shape.clone()});
+      }
+      self.waiting=Some(Waiting{
+       ticket,carry:Vec::new(),result:result_shape,bind_result:false,next:self.segment,
+       inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,
+       fast_tcp_read:false,fast_tcp_write:false,inline_callee,
+      });
+      self.native_fiber=Some(active);
+      return Poll::Awaiting(ticket);
+     }
      crate::cranelift_jit::fiber::FiberPoll::AwaitingFallback{ticket,callee,args,result_shape,partial_write,fuel_consumed,output}=>{
       if let Err(err)=self.merge_jit_output(&output){return self.fail(err);}
       if let Err(err)=self.charge(fuel_consumed){return self.fail(err);}
@@ -1628,7 +1829,7 @@ impl Frame{
         match active.helper_dest{
          None=>{
           let before=self.stats.fuel_used;
-          match self.complete_segment(outcome.reply,send_host){
+          match self.complete_segment_with_sync(outcome.reply,send_host,match sync_await { Some(ref mut h) => Some(&mut **h), None => None }){
            Ok(Poll::Yielded)=>{
             let consumed=self.stats.fuel_used.saturating_sub(before).saturating_add(remaining_fuel).clamp(1,u64::from(u32::MAX));
             quantum=quantum.saturating_sub(consumed as u32);
@@ -1674,7 +1875,14 @@ impl Frame{
     let at_entry=self.machine.as_ref().is_some_and(|m|
      m.cursor.block==0 && m.cursor.next_op==0 && !m.cursor.entered && m.call_depth()==1
     );
-    if at_entry {
+    let tiny_glue=self.keep_machine_across_await
+     && matches!(self.plan.segments()[self.segment].exit,SegmentExit::Await{..})
+     && self.plan.helpers().is_empty()
+     && {
+      let seg_fn=&self.plan.segments()[self.segment].function;
+      seg_fn.blocks.len()<=2 && seg_fn.blocks.iter().map(|b|b.operations.len()).sum::<usize>()<16
+     };
+    if at_entry && !tiny_glue {
      if quantum>=64 {
      let seg_jit=self.executable.as_ref()
       .and_then(|exe|exe.helper_jits.get(self.plan.name()))
@@ -1691,6 +1899,7 @@ impl Frame{
        HelperKind::TablePointBounded=>send_host.is_some(),
        HelperKind::TablePoint=>send_host.is_some(),
        HelperKind::DirectTcpIo=>!meta.acyclic&&send_host.is_some()&&!self.options.shared.as_ref().is_some_and(|b|b.is_control()),
+       HelperKind::DirectProcIo=>send_host.is_some()&&!self.options.shared.as_ref().is_some_and(|b|b.is_control()),
        HelperKind::Ineligible=>false,
       };
       if kind_ok {
@@ -1725,7 +1934,7 @@ impl Frame{
           }
          }
          if params_ok {
-          let side_effectful=matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded|HelperKind::DirectTcpIo);
+          let side_effectful=matches!(seg_kind,HelperKind::TablePoint|HelperKind::TablePointBounded|HelperKind::DirectTcpIo|HelperKind::DirectProcIo);
           let non_replayable=meta.has_print || side_effectful;
           let jit_opts=crate::eval::Options{
            max_depth:avail_depth,
@@ -1735,9 +1944,9 @@ impl Frame{
            deadline:self.options.deadline,
           };
           let seg_name=self.plan.segments()[self.segment].function.name.as_str();
-          let use_fiber=seg_kind==HelperKind::DirectTcpIo||(!meta.acyclic && seg_kind!=HelperKind::TablePointBounded);
+          let use_fiber=matches!(seg_kind,HelperKind::DirectTcpIo|HelperKind::DirectProcIo)||(!meta.acyclic && seg_kind!=HelperKind::TablePointBounded);
           if use_fiber {
-           let started=if seg_kind==HelperKind::DirectTcpIo{
+           let started=if matches!(seg_kind,HelperKind::DirectTcpIo|HelperKind::DirectProcIo){
             if self.invocation==0{
              match fresh_invocation(){
               Ok(inv)=>self.invocation=inv,
@@ -1781,7 +1990,7 @@ impl Frame{
              self.stats.backend="cranelift-jit";
              self.stats.jit_frames="native-stack";
              let before=self.stats.fuel_used;
-             match self.complete_segment(outcome.reply,send_host){
+             match self.complete_segment_with_sync(outcome.reply,send_host,match sync_await { Some(ref mut h) => Some(&mut **h), None => None }){
               Ok(Poll::Yielded)=>{
                let consumed=self.stats.fuel_used.saturating_sub(before).saturating_add(fuel_used).clamp(1,u64::from(u32::MAX));
                quantum=quantum.saturating_sub(consumed as u32);
@@ -1868,7 +2077,7 @@ impl Frame{
     Ok(crate::resumable_jit::Stop::Complete(completed))=>{
      if !completed.state.is_empty(){return self.fail(Error::Plan("Actor capture in ordinary async segment".into()));}
      let before=self.stats.fuel_used;
-     match self.complete_segment(completed.reply,send_host){
+     match self.complete_segment_with_sync(completed.reply,send_host,match sync_await { Some(ref mut h) => Some(&mut **h), None => None }){
       Ok(Poll::Yielded)=>{
        let consumed=self.stats.fuel_used.saturating_sub(before).clamp(1,u64::from(u32::MAX));
        quantum=quantum.saturating_sub(consumed as u32);
@@ -1888,6 +2097,14 @@ impl Frame{
   }
  }
  fn complete_segment(&mut self,reply:Option<Value>,host:Option<&dyn DirectSendHost>)->Result<Poll,Error>{
+  self.complete_segment_with_sync(reply,host,None)
+ }
+ fn complete_segment_with_sync(
+  &mut self,
+  reply:Option<Value>,
+  host:Option<&dyn DirectSendHost>,
+  sync_await:Option<&mut dyn SyncAwaitHost>,
+ )->Result<Poll,Error>{
   self.check_control()?;
   let table_host=host.filter(|_|self.executable.is_some() && matches!(
    &self.plan.segments()[self.segment].exit, SegmentExit::Await{callee,..}
@@ -1922,13 +2139,38 @@ impl Frame{
     let Some(Value::Record(mut values))=reply else{return Err(Error::Plan("Owned async boundary did not return a record".into()));};
     let expected=arguments.len()+carry.len();
     if values.len()!=expected.max(1){return Err(Error::Plan("Owned async boundary field count mismatch".into()));}
-    values_budget(values.iter())?;
+    if self.options.max_memory_bytes!=usize::MAX || !self.keep_machine_across_await {
+     values_budget(values.iter())?;
+    }
     values.truncate(expected); // A zero-field boundary carries a synthetic unit.
     let argc=arguments.len();
     if self.executable.is_none(){
      for (value,shape) in values.iter().zip(arguments.iter().chain(carry)){shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?;}
     }
     self.check_control()?;
+    let target=self.program.as_ref().and_then(|program|program.functions().get(callee)).cloned();
+    if target.is_none() {
+     if let Some(cb)=sync_await {
+      if let Some(sync_reply)=cb.try_sync_await(callee,&mut values[..argc]) {
+       values.drain(..argc);
+       if *bind_result {
+        values.push(sync_reply.expect("bound sync await reply"));
+       }
+       let next_seg=*next;
+       self.charge(1)?;
+       if let (Some(prepared),Some(machine))=(self.prepared_segments.as_ref().and_then(|s|s.get(next_seg)),self.machine.as_mut()) {
+        machine.for_jit().switch_prepared_segment(prepared,values)?;
+        self.segment=next_seg;
+        return Ok(Poll::Yielded);
+       }
+       let buffers=self.spare_buffers.take().unwrap_or_default();
+       let machine=make_machine(Arc::clone(&self.code),&self.plan,next_seg,values,self.executable.as_deref(),buffers)?;
+       self.machine=Some(machine.into());
+       self.segment=next_seg;
+       return Ok(Poll::Yielded);
+      }
+     }
+    }
     if self.invocation==0{self.invocation=fresh_invocation()?;}
     self.ordinal=self.ordinal.checked_add(1).ok_or(Error::TicketExhausted)?;
     let ticket=AwaitTicket{invocation:self.invocation,ordinal:self.ordinal,version:self.code.version,release:self.code.release_id};
@@ -1945,8 +2187,11 @@ impl Frame{
     let carried=values.collect();
     self.request=Some(AwaitRequest{ticket,callee:callee.clone(),arguments:args,result_shape:result.clone()});
     self.waiting=Some(Waiting{ticket,carry:carried,result:result.clone(),bind_result:*bind_result,next:*next,inline_dest:None,inline_unit:false,table_point:false,retry_after_load:false,fast_tcp_read:false,fast_tcp_write:false,inline_callee:None});
-    let target=self.program.as_ref().and_then(|program|program.functions().get(callee)).cloned();
-    self.recycle_machine();
+    if self.keep_machine_across_await && target.is_none() {
+     self.retire_segment_values();
+    } else {
+     self.recycle_machine();
+    }
     if let Some(target)=target{self.enter_async(target)?;Ok(Poll::Yielded)}else{Ok(Poll::Awaiting(ticket))}
    }
    SegmentExit::Jump{next,carry}=>{
@@ -2017,6 +2262,35 @@ impl Frame{
  pub fn resume(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),Error>{
   self.resume_inner(ticket,reply,true)
  }
+ pub(crate) fn resume_trusted(&mut self,ticket:AwaitTicket,reply:Option<Value>)->Result<(),Error>{
+  if self.finished{return Err(Error::AlreadyFinished);}
+  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
+  if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
+  if self.request.is_some(){return Err(Error::RequestNotTaken);}
+  if self.native_fiber.is_some() || waiting.table_point || waiting.fast_tcp_read || waiting.fast_tcp_write || waiting.retry_after_load || waiting.inline_dest.is_some() || waiting.inline_unit || self.options.max_memory_bytes!=usize::MAX {
+   return self.resume_inner(ticket,reply,false);
+  }
+  self.charge(1)?;
+  let mut waiting=self.waiting.take().unwrap();
+  if waiting.bind_result{waiting.carry.push(reply.unwrap());}
+  let next=waiting.next;
+  if let (Some(prepared),Some(machine))=(self.prepared_segments.as_ref().and_then(|s|s.get(next)),self.machine.as_mut()){
+   machine.for_jit().switch_prepared_segment(prepared,waiting.carry)?;
+   self.segment=next;
+   return Ok(());
+  }
+  let buffers=self.spare_buffers.take().unwrap_or_default();
+  let built=if let Some(prepared)=self.prepared_segments.as_ref().and_then(|s|s.get(next)){
+   Machine::with_prepared_functions_reusing(Arc::clone(&self.code),prepared,waiting.carry,true,buffers).map_err(Error::from)
+  }else{
+   make_machine(Arc::clone(&self.code),&self.plan,next,waiting.carry,self.executable.as_deref(),buffers)
+  };
+  match built{
+   Ok(machine)=>{self.machine=Some(machine.into());self.segment=next;Ok(())}
+   Err(error)=>{self.finished=true;self.clear();Err(error)}
+  }
+ }
  /// Zero-box direct-TCP read resume fast path: when an active `NativeFiberSession`
  /// is parked on a `fast_tcp_read`, deliver `SharedBytes` straight into
  /// `FiberIoReply::DirectReadBytes` without `Value::Ok(Box<Value::Bytes>)`
@@ -2043,6 +2317,27 @@ impl Frame{
   self.waiting=None;
   self.native_fiber.as_mut().unwrap().pending_io_reply=crate::cranelift_jit::fiber::FiberIoReply::DirectReadBytes(bytes);
   Ok(())
+ }
+ /// Zero-box C1M process wakeup fast path: deliver flattened Cranelift `u64`
+ /// ABI slots straight into an active `NativeFiberSession` without allocating
+ /// intermediate `Value` / `Box<Value>` wrappers. Returns `false` when the
+ /// frame is running on stackless `resumable_jit` so the caller uses `resume_trusted`.
+ pub(crate) fn resume_inline_words(&mut self,ticket:AwaitTicket,words:&[u64])->bool{
+  if self.finished||self.native_fiber.is_none()||words.len()>8{return false;}
+  if self.check_control().is_err(){return false;}
+  let Some(waiting)=self.waiting.as_ref() else{return false;};
+  if waiting.ticket!=ticket||self.request.is_some()||waiting.table_point||waiting.fast_tcp_read||waiting.fast_tcp_write{
+   return false;
+  }
+  if self.charge(1).is_err(){return false;}
+  self.waiting=None;
+  let mut buf=[0u64;8];
+  buf[..words.len()].copy_from_slice(words);
+  self.native_fiber.as_mut().unwrap().pending_io_reply=crate::cranelift_jit::fiber::FiberIoReply::InlineWords{
+   len:words.len() as u8,
+   words:buf,
+  };
+  true
  }
  // Input copies and replies overlap the still-live caller registers. Budget each
  // overlap before publishing the request or writing its result.
@@ -2098,9 +2393,13 @@ impl Frame{
     && !matches!(reply.as_ref(),Some(Value::Err(v)) if matches!(**v,Value::Text(_))){
     return Err(Error::ReplyType("Owned async tcp_write reply mismatch".into()));
    }
+  }else if !external && self.native_fiber.is_some() && waiting.result.is_none() && reply.is_some(){
   }else{
    match (&waiting.result,reply.as_ref()){
-    (None,None)=>{},(Some(shape),Some(value))=>shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?,
+    (None,None)=>{},
+    (Some(shape),Some(value))=>{
+     if external{shape.validate_value(value).map_err(|e|Error::ReplyType(e.0))?;}
+    }
     _=>return Err(Error::ReplyType("Owned async reply presence mismatch".into())),
    }
   }
@@ -3014,6 +3313,84 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
    args.iter().map(|&reg|machine.read(reg)).collect::<Result<Vec<_>,_>>()?
   };
   self.suspend_inline(name,values,dest)?;
+  Ok(false)
+ }
+ fn proc_point(&mut self,name:&str,args:&[nested::Reg],dest:Option<nested::Reg>)->Result<bool,Fault>{
+  let result=self.frame.charge(1);
+  self.budget(result)?;
+  self.frame.stats.steps=self.frame.stats.steps.saturating_add(1);
+  let result_shape=dest.and_then(|d|self.frame.machine.as_ref()?.function.kinds.get(d.0).cloned());
+  let mut values={
+   let machine=self.frame.machine.as_mut().expect("active async segment");
+   let move_mask=machine.vectors.as_ref()
+    .map_or(0u64,|v|v.call_move_mask(machine.cursor.block,machine.cursor.next_op));
+   let mut out=Vec::with_capacity(args.len());
+   for (i,&reg) in args.iter().enumerate(){
+    let v=if i<64&&(move_mask&(1u64<<i))!=0{machine.take_return(reg)?}else{machine.read(reg)?};
+    out.push(v);
+   }
+   out
+  };
+  if let Some(host)=self.send_host{
+   let checked=self.frame.check_control();
+   self.budget(checked)?;
+   let mut ticket_err:Option<Error>=None;
+   let outcome={
+    let frame=&mut *self.frame;
+    let mut alloc_ticket=||->Option<AwaitTicket>{
+     if frame.invocation==0{
+      match fresh_invocation(){
+       Ok(inv)=>frame.invocation=inv,
+       Err(e)=>{ticket_err=Some(e);return None;}
+      }
+     }
+     let Some(next)=frame.ordinal.checked_add(1) else{
+      ticket_err=Some(Error::TicketExhausted);
+      return None;
+     };
+     frame.ordinal=next;
+     Some(AwaitTicket{invocation:frame.invocation,ordinal:next,version:frame.code.version,release:frame.code.release_id})
+    };
+    host.proc_op_inline(name,&mut values,result_shape.as_ref(),&mut alloc_ticket)
+   };
+   if let Some(err)=ticket_err{
+    return self.budget(Err(err));
+   }
+   match outcome?{
+    ProcInlineOutcome::Ready(reply)=>{
+     let machine=self.machine();
+     if let (Some(d),Some(val))=(dest,reply){
+      machine.store(d,val)?;
+     }
+     machine.cursor.next_op+=1;
+     return Ok(true);
+    }
+    ProcInlineOutcome::Parked{ticket}=>{
+     let shape_arc=result_shape.map(Arc::new);
+     self.frame.waiting=Some(Waiting{
+      ticket,carry:Vec::new(),result:shape_arc,bind_result:dest.is_some(),next:self.frame.segment,
+      inline_dest:dest,inline_unit:dest.is_none(),table_point:false,retry_after_load:false,
+      fast_tcp_read:false,fast_tcp_write:false,inline_callee:Some(name.to_owned()),
+     });
+     return Ok(false);
+    }
+    ProcInlineOutcome::Fallback{ticket}=>{
+     let shape_arc=result_shape.map(Arc::new);
+     self.frame.request=Some(AwaitRequest{ticket,callee:name.to_owned(),arguments:values,result_shape:shape_arc.clone()});
+     self.frame.waiting=Some(Waiting{
+      ticket,carry:Vec::new(),result:shape_arc,bind_result:dest.is_some(),next:self.frame.segment,
+      inline_dest:dest,inline_unit:dest.is_none(),table_point:false,retry_after_load:false,
+      fast_tcp_read:false,fast_tcp_write:false,inline_callee:Some(name.to_owned()),
+     });
+     return Ok(false);
+    }
+   }
+  }
+  if let Some(d)=dest{
+   self.suspend_inline(name,values,d)?;
+  }else{
+   self.suspend_inline_unit(name,values)?;
+  }
   Ok(false)
  }
  fn direct_sleep_ms(&mut self,name:&str,args:&[nested::Reg])->Result<bool,Fault>{

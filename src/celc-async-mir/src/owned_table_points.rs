@@ -1,6 +1,24 @@
-//! Private call targets used only by managed Actor table and Packet4 lowering.
-use std::collections::HashMap;
+//! Private call targets used only by managed Actor table, Packet4, and C1M Process lowering.
+use std::collections::{BTreeSet, HashMap, HashSet};
 use celc_parser::{self as ast, Expr, Function, Item, Program, Statement};
+
+pub const PROC_INLINE_STUB_PREFIX: &str = "__cel_owned_async_p_";
+
+pub fn inline_proc_callee(name: &str) -> Option<&str> {
+    name.strip_prefix(PROC_INLINE_STUB_PREFIX)
+}
+
+pub fn is_suspending_proc_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        ast::proc_syntax::PROC_RECV_WAIT
+            | ast::proc_syntax::PROC_GS_WAIT_EVENT
+            | ast::proc_syntax::PROC_GS_START
+            | ast::proc_syntax::PROC_GS_START_MONITOR
+            | ast::proc_syntax::PROC_EXIT_SELF
+            | ast::proc_syntax::PROC_EXIT_SIGNAL
+    ) || callee.starts_with("__cel_proc_gs_call__")
+}
 
 pub struct TablePoint {
     name: &'static str,
@@ -246,7 +264,7 @@ fn table_point_index(name: &str) -> Option<usize> {
     POINTS.iter().position(|point| point.name == name)
 }
 
-fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> Option<usize> {
+fn forwarder_callee<'a>(function: &'a Function) -> Option<&'a str> {
     if !function.is_async || !function.type_params.is_empty() || function.body.len() != 1 {
         return None;
     }
@@ -262,7 +280,7 @@ fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> O
         }
     }
     let Expr::Call { callee, arguments } = expr else { return None };
-    let index = ast::runtime_primitives::direct_callee(callee).and_then(matcher)?;
+    let target = ast::runtime_primitives::direct_callee(callee)?;
     if arguments.len() != function.params.len() { return None; }
     for (arg, param) in arguments.iter().zip(&function.params) {
         let mut a = arg;
@@ -270,14 +288,21 @@ fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> O
         let Expr::Variable(name) = a else { return None };
         if name != &param.name { return None; }
     }
-    Some(index)
+    Some(target)
 }
 
+fn forwarder_index(function: &Function, matcher: fn(&str) -> Option<usize>) -> Option<usize> {
+    forwarder_callee(function).and_then(matcher)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_helper_awaits(
     expr: &Expr,
     table_forwarders: &HashMap<String, usize>,
     p4_forwarders: &HashMap<String, usize>,
-    inline_helpers: &std::collections::HashSet<String>,
+    proc_points: &HashSet<String>,
+    proc_forwarders: &HashMap<String, String>,
+    inline_helpers: &HashSet<String>,
     ok: &mut bool,
     found_point: &mut bool,
     found_non_close: &mut bool,
@@ -291,23 +316,44 @@ fn collect_helper_awaits(
             let Some(name) = ast::runtime_primitives::direct_callee(callee) else { *ok = false; return; };
             let table_idx = table_point_index(name).or_else(|| table_forwarders.get(name).copied());
             let p4_ok = packet4_index(name).is_some() || p4_forwarders.contains_key(name);
+            let proc_ok = proc_points.contains(name) || proc_forwarders.contains_key(name);
             let helper_ok = inline_helpers.contains(name);
-            if table_idx.is_none() && !p4_ok && !helper_ok {
+            if table_idx.is_none() && !p4_ok && !proc_ok && !helper_ok {
                 *ok = false;
                 return;
             }
             *found_point = true;
-            if p4_ok || helper_ok || table_idx.is_some_and(|i| POINTS[i].operation != "close") {
+            if p4_ok || proc_ok || helper_ok || table_idx.is_some_and(|i| POINTS[i].operation != "close") {
                 *found_non_close = true;
             }
             for arg in arguments {
-                collect_helper_awaits(arg, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
+                collect_helper_awaits(
+                    arg,
+                    table_forwarders,
+                    p4_forwarders,
+                    proc_points,
+                    proc_forwarders,
+                    inline_helpers,
+                    ok,
+                    found_point,
+                    found_non_close,
+                );
             }
             return;
         }
     }
     ast::ast_walk::visit_children(expr, &mut |child| {
-        collect_helper_awaits(child, table_forwarders, p4_forwarders, inline_helpers, ok, found_point, found_non_close);
+        collect_helper_awaits(
+            child,
+            table_forwarders,
+            p4_forwarders,
+            proc_points,
+            proc_forwarders,
+            inline_helpers,
+            ok,
+            found_point,
+            found_non_close,
+        );
     });
 }
 
@@ -315,44 +361,217 @@ fn body_only_inline_awaits(
     body: &[Statement],
     table_forwarders: &HashMap<String, usize>,
     p4_forwarders: &HashMap<String, usize>,
-    inline_helpers: &std::collections::HashSet<String>,
+    proc_points: &HashSet<String>,
+    proc_forwarders: &HashMap<String, String>,
+    inline_helpers: &HashSet<String>,
 ) -> (bool, bool) {
     let mut ok = true;
     let mut found_point = false;
     let mut found_non_close = false;
     ast::ast_walk::visit_block(body, &mut |expr| {
-        collect_helper_awaits(expr, table_forwarders, p4_forwarders, inline_helpers, &mut ok, &mut found_point, &mut found_non_close);
+        collect_helper_awaits(
+            expr,
+            table_forwarders,
+            p4_forwarders,
+            proc_points,
+            proc_forwarders,
+            inline_helpers,
+            &mut ok,
+            &mut found_point,
+            &mut found_non_close,
+        );
     });
     (ok && found_point, found_non_close)
 }
 
+fn hoist_case_assignments_in_block(
+    stmts: &mut Vec<Statement>,
+    env: &mut HashMap<String, ast::Type>,
+    counter: &mut usize,
+) {
+    let old_stmts = std::mem::take(stmts);
+    stmts.reserve(old_stmts.len());
+    for stmt in old_stmts {
+        match stmt {
+            Statement::Let { name, ty, value } => {
+                if let Some(ref t) = ty {
+                    env.insert(name.clone(), t.clone());
+                }
+                stmts.push(Statement::Let { name, ty, value });
+            }
+            Statement::Expr(Expr::Binary {
+                operator,
+                left,
+                right,
+            }) if operator == "="
+                && matches!(left.as_ref(), Expr::Variable(_))
+                && matches!(right.as_ref(), Expr::Case { .. } | Expr::Call { .. }) =>
+            {
+                let Expr::Variable(ref lhs_name) = *left else {
+                    unreachable!()
+                };
+                if let Some(lhs_ty) = env.get(lhs_name).cloned() {
+                    let tmp = format!("__cel_case_rhs_{}", *counter);
+                    *counter += 1;
+                    stmts.push(Statement::Let {
+                        name: tmp.clone(),
+                        ty: Some(lhs_ty),
+                        value: *right,
+                    });
+                    stmts.push(Statement::Expr(Expr::Binary {
+                        operator: "=".into(),
+                        left,
+                        right: Box::new(Expr::Variable(tmp)),
+                    }));
+                } else {
+                    stmts.push(Statement::Expr(Expr::Binary {
+                        operator,
+                        left,
+                        right,
+                    }));
+                }
+            }
+            Statement::Block(mut inner) => {
+                let mut child_env = env.clone();
+                hoist_case_assignments_in_block(&mut inner, &mut child_env, counter);
+                stmts.push(Statement::Block(inner));
+            }
+            Statement::If {
+                condition,
+                mut then_body,
+                mut else_body,
+            } => {
+                let mut t_env = env.clone();
+                hoist_case_assignments_in_block(&mut then_body, &mut t_env, counter);
+                let mut e_env = env.clone();
+                hoist_case_assignments_in_block(&mut else_body, &mut e_env, counter);
+                stmts.push(Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                });
+            }
+            Statement::While {
+                condition,
+                mut body,
+            } => {
+                let mut w_env = env.clone();
+                hoist_case_assignments_in_block(&mut body, &mut w_env, counter);
+                stmts.push(Statement::While { condition, body });
+            }
+            Statement::For {
+                name,
+                iterable,
+                mut body,
+            } => {
+                let mut f_env = env.clone();
+                hoist_case_assignments_in_block(&mut body, &mut f_env, counter);
+                stmts.push(Statement::For {
+                    name,
+                    iterable,
+                    body,
+                });
+            }
+            Statement::Match {
+                scrutinee,
+                mut arms,
+            } => {
+                for arm in &mut arms {
+                    let mut a_env = env.clone();
+                    hoist_case_assignments_in_block(&mut arm.body, &mut a_env, counter);
+                }
+                stmts.push(Statement::Match { scrutinee, arms });
+            }
+            other => stmts.push(other),
+        }
+    }
+}
+
+fn hoist_case_assignments(func: &mut Function, counter: &mut usize) {
+    let mut env: HashMap<String, ast::Type> = func
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.ty.clone()))
+        .collect();
+    hoist_case_assignments_in_block(&mut func.body, &mut env, counter);
+}
+
 pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
+    let has_c1m_proc = program.types.iter().any(|td| {
+        matches!(td, ast::TypeDecl::Struct(s) if s.name == ast::proc_syntax::PROC_PID_TYPE)
+    }) || program.items.iter().any(|i| {
+        matches!(i, Item::Function(f) if ast::proc_syntax::is_proc_intrinsic(&f.name) && !f.name.starts_with("__cel_proc_void_entry_"))
+    });
+
+    let mut proc_points = HashSet::<String>::new();
+    if has_c1m_proc {
+        for item in &program.items {
+            if let Item::Function(f) = item {
+                if f.is_async
+                    && !f.name.starts_with("__cel_proc_void_entry_")
+                    && (ast::proc_syntax::is_proc_intrinsic(&f.name)
+                        || matches!(
+                            f.name.as_str(),
+                            "__cel_local_op_ref_make_ref_0" | "__cel_local_op_ref_ref_eq_0"
+                        )
+                        || crate::builtins::concurrent_operation(&f.name)
+                            .is_some_and(|(m, _, _)| m == "pg"))
+                {
+                    proc_points.insert(f.name.clone());
+                }
+            }
+        }
+    }
+
     let mut table_forwarders = HashMap::<String, usize>::new();
     let mut p4_forwarders = HashMap::<String, usize>::new();
+    let mut proc_forwarders = HashMap::<String, String>::new();
     for item in &program.items {
         if let Item::Function(f) = item {
+            if proc_points.contains(&f.name) {
+                continue;
+            }
             if let Some(idx) = forwarder_index(f, table_point_index) {
                 table_forwarders.insert(f.name.clone(), idx);
             } else if let Some(idx) = forwarder_index(f, packet4_index) {
                 p4_forwarders.insert(f.name.clone(), idx);
+            } else if has_c1m_proc {
+                if let Some(target) = forwarder_callee(f) {
+                    if proc_points.contains(target) {
+                        proc_forwarders.insert(f.name.clone(), target.to_owned());
+                    }
+                }
             }
         }
     }
     // Greatest fixed point of local async helper functions whose awaits are all
-    // table/packet4 points (or other inlineable helpers).
-    let mut inline_helpers = std::collections::HashSet::<String>::new();
+    // table/packet4/proc points (or other inlineable helpers).
+    let mut inline_helpers = HashSet::<String>::new();
     let mut helper_defs = HashMap::<String, &Function>::new();
     for item in &program.items {
         if let Item::Function(f) = item {
+            let allow_name = !f.name.starts_with("__cel_")
+                || f.name.starts_with("__cel_mod_")
+                || (has_c1m_proc
+                    && !proc_points.contains(&f.name)
+                    && (f.name.starts_with("__cel_mono_")
+                        || f.name.starts_with("__cel_fn_")
+                        || f.name.starts_with("__cel_callable_")
+                        || f.name.starts_with("__cel_lambda_")
+                        || f.name.starts_with("__cel_proc_void_entry_")
+                        || f.name.contains("__cel_arity_")
+                        || matches!(f.name.as_str(), "__cel_gs_entry" | "__cel_gs_loop")));
             if f.is_async
                 && f.type_params.is_empty()
                 && !f.body.is_empty()
                 && f.name != source.name
-                && (!f.name.starts_with("__cel_") || f.name.starts_with("__cel_mod_"))
+                && allow_name
                 && !is_table_point(&f.name)
                 && packet4_index(&f.name).is_none()
+                && !proc_points.contains(&f.name)
                 && !table_forwarders.contains_key(&f.name)
                 && !p4_forwarders.contains_key(&f.name)
+                && !proc_forwarders.contains_key(&f.name)
             {
                 inline_helpers.insert(f.name.clone());
                 helper_defs.insert(f.name.clone(), f);
@@ -365,7 +584,16 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         let snapshot = inline_helpers.clone();
         for name in snapshot {
             let f = helper_defs[&name];
-            if !body_only_inline_awaits(&f.body, &table_forwarders, &p4_forwarders, &inline_helpers).0 {
+            if !body_only_inline_awaits(
+                &f.body,
+                &table_forwarders,
+                &p4_forwarders,
+                &proc_points,
+                &proc_forwarders,
+                &inline_helpers,
+            )
+            .0
+            {
                 inline_helpers.remove(&name);
                 changed = true;
             }
@@ -374,13 +602,19 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
     // Keep void close-only cleanup helpers (e.g., `defer { await close_all(...); }`)
     // as explicit async awaits when called directly from `source`, while still
     // allowing them to be inlined transitively inside larger inlineable helpers.
-    let source_inline_helpers: std::collections::HashSet<String> = inline_helpers
+    let source_inline_helpers: HashSet<String> = inline_helpers
         .iter()
         .filter(|name| {
             let f = helper_defs[name.as_str()];
             let is_void = f.output.is_none();
-            let (_, has_non_close) =
-                body_only_inline_awaits(&f.body, &table_forwarders, &p4_forwarders, &inline_helpers);
+            let (_, has_non_close) = body_only_inline_awaits(
+                &f.body,
+                &table_forwarders,
+                &p4_forwarders,
+                &proc_points,
+                &proc_forwarders,
+                &inline_helpers,
+            );
             !(is_void && !has_non_close && !name.starts_with("__cel_mod_"))
         })
         .cloned()
@@ -388,10 +622,24 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
 
     let mut used_table = [false; POINTS.len()];
     let mut used_p4 = [false; PACKET4_POINTS.len()];
-    let mut used_helpers = std::collections::HashSet::<String>::new();
+    let mut used_proc = BTreeSet::<String>::new();
+    let mut used_helpers = HashSet::<String>::new();
+    let mut hoist_counter = 0usize;
     let mut source = source.clone();
+    hoist_case_assignments(&mut source, &mut hoist_counter);
     ast::ast_walk::block(&mut source.body, &mut |expr| {
-        expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders, &source_inline_helpers, &mut used_helpers)
+        expression(
+            expr,
+            &mut used_table,
+            &mut used_p4,
+            &mut used_proc,
+            &table_forwarders,
+            &p4_forwarders,
+            &proc_points,
+            &proc_forwarders,
+            &source_inline_helpers,
+            &mut used_helpers,
+        )
     });
 
     // Transitively rewrite any referenced inline helpers and convert them to sync.
@@ -399,11 +647,24 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
     let mut queue: Vec<String> = used_helpers.iter().cloned().collect();
     while let Some(hname) = queue.pop() {
         if rewritten_helpers.contains_key(&hname) { continue; }
-        let mut hfunc = helper_defs[&hname].clone();
+        let mut hfunc = celc_hir::infer_async_locals(program, &hname)
+            .unwrap_or_else(|_| helper_defs[&hname].clone());
         hfunc.is_async = false;
-        let mut child_helpers = std::collections::HashSet::<String>::new();
+        hoist_case_assignments(&mut hfunc, &mut hoist_counter);
+        let mut child_helpers = HashSet::<String>::new();
         ast::ast_walk::block(&mut hfunc.body, &mut |expr| {
-            expression(expr, &mut used_table, &mut used_p4, &table_forwarders, &p4_forwarders, &inline_helpers, &mut child_helpers)
+            expression(
+                expr,
+                &mut used_table,
+                &mut used_p4,
+                &mut used_proc,
+                &table_forwarders,
+                &p4_forwarders,
+                &proc_points,
+                &proc_forwarders,
+                &inline_helpers,
+                &mut child_helpers,
+            )
         });
         for ch in child_helpers {
             if used_helpers.insert(ch.clone()) {
@@ -413,7 +674,11 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         rewritten_helpers.insert(hname, hfunc);
     }
 
-    if !used_table.iter().any(|u| *u) && !used_p4.iter().any(|u| *u) && rewritten_helpers.is_empty() {
+    if !used_table.iter().any(|u| *u)
+        && !used_p4.iter().any(|u| *u)
+        && used_proc.is_empty()
+        && rewritten_helpers.is_empty()
+    {
         return None;
     }
 
@@ -474,20 +739,75 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         }
         program.items.push(Item::Function(signature));
     }
+    for callee in used_proc {
+        let stub = format!("{PROC_INLINE_STUB_PREFIX}{callee}");
+        let mut signature = program.items.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == callee => Some(f.clone()),
+            _ => None,
+        })?;
+        signature.name = stub.clone();
+        signature.is_async = false;
+        signature.body = match signature.output.clone() {
+            None => Vec::new(),
+            Some(out_ty) => {
+                let self_call = Expr::Call {
+                    callee: Box::new(Expr::Variable(stub.clone())),
+                    arguments: signature
+                        .params
+                        .iter()
+                        .map(|p| Expr::Variable(p.name.clone()))
+                        .collect(),
+                };
+                vec![
+                    Statement::Let {
+                        name: "__cel_proc_stub_ret".into(),
+                        ty: Some(out_ty),
+                        value: self_call,
+                    },
+                    Statement::Return(Some(Expr::Variable("__cel_proc_stub_ret".into()))),
+                ]
+            }
+        };
+        for owner in &span_owners {
+            if let Some(spans) = program.spans.get_mut(owner) {
+                for (name, _) in &mut spans.calls {
+                    if *name == callee || proc_forwarders.get(name.as_str()).is_some_and(|t| t == &callee) {
+                        *name = stub.clone();
+                    }
+                }
+            }
+        }
+        program.items.push(Item::Function(signature));
+    }
     Some(program)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expression(
     value: &mut Expr,
     used_table: &mut [bool],
     used_p4: &mut [bool; PACKET4_POINTS.len()],
+    used_proc: &mut BTreeSet<String>,
     table_forwarders: &HashMap<String, usize>,
     p4_forwarders: &HashMap<String, usize>,
-    inline_helpers: &std::collections::HashSet<String>,
-    used_helpers: &mut std::collections::HashSet<String>,
+    proc_points: &HashSet<String>,
+    proc_forwarders: &HashMap<String, String>,
+    inline_helpers: &HashSet<String>,
+    used_helpers: &mut HashSet<String>,
 ) {
     ast::ast_walk::children(value, &mut |child| {
-        expression(child, used_table, used_p4, table_forwarders, p4_forwarders, inline_helpers, used_helpers)
+        expression(
+            child,
+            used_table,
+            used_p4,
+            used_proc,
+            table_forwarders,
+            p4_forwarders,
+            proc_points,
+            proc_forwarders,
+            inline_helpers,
+            used_helpers,
+        )
     });
     let Expr::Unary { operator, operand } = value else { return };
     if operator != "await" { return; }
@@ -505,6 +825,16 @@ fn expression(
         used_p4[index] = true;
         *value = Expr::Call {
             callee: Box::new(Expr::Variable(PACKET4_POINTS[index].1.into())),
+            arguments: std::mem::take(arguments),
+        };
+    } else if let Some(proc_callee) = proc_points
+        .get(name)
+        .map(String::as_str)
+        .or_else(|| proc_forwarders.get(name).map(String::as_str))
+    {
+        used_proc.insert(proc_callee.to_owned());
+        *value = Expr::Call {
+            callee: Box::new(Expr::Variable(format!("{PROC_INLINE_STUB_PREFIX}{proc_callee}"))),
             arguments: std::mem::take(arguments),
         };
     } else if inline_helpers.contains(name) {

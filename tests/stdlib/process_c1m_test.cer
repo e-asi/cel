@@ -1,0 +1,326 @@
+//! C1M Erlang-on-Cel 进程 Actor 架构端到端集成测试：
+//! 覆盖 `spawn` / `spawn_link` / `spawn_monitor`、`!` 发送、`^var` Pin 模式匹配、异构邮箱选择性 `receive`、
+//! `'infinity'` / `0` / `ms` 三档契约与旧槽立即回收、双槽 `recv_marks` O(1) 书签、`trap_exit` 与 `'kill'` -> `'killed'`
+//! 一步降级、`monitor` / `demonitor(..., true)` 排空、`AtomPidTable`、`timer:send_after` / `cancel`、`pg` 进程组、
+//! 以及 `behaviour(gen_server).` 编译期单态化服务（`init_continue`、四态直通回复、`bind_from` 异步移交、`hibernate`、OTP `'shutdown'` 回调 `terminate`）。
+behaviour(gen_server).
+
+struct State {
+    bootstrapped: bool,
+    count: u64,
+    timeouts: u64,
+    notify_on_terminate: Pid
+}
+
+enum Call {
+    GetCount -> u64,
+    Add(u64) -> {bool, u64},
+    AsyncSlowDouble(u64) -> Result<u64, atom>,
+    ArmIdleTimeout(u64) -> atom
+}
+
+enum Cast {
+    Bump(u64)
+}
+
+init(notify_pid: Pid): gen_server::Init<State> ->
+    gen_server:init_continue(
+        State {
+            bootstrapped: false,
+            count: 0,
+            timeouts: 0,
+            notify_on_terminate: notify_pid
+        },
+        'bootstrap'
+    ).
+
+handle_continue(tag: atom, state: State): gen_server::CastResult<State> ->
+    case tag of
+        'bootstrap' ->
+            gen_server:noreply(State {
+                bootstrapped: true,
+                count: state.count + 10,
+                timeouts: state.timeouts,
+                notify_on_terminate: state.notify_on_terminate
+            });
+        _ ->
+            gen_server:noreply(state)
+    end.
+
+handle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->
+    case req of
+        Call::GetCount ->
+            gen_server:reply(state.count, state);
+        Call::Add(delta) ->
+            next_c = state.count + delta,
+            next_s = State {
+                bootstrapped: state.bootstrapped,
+                count: next_c,
+                timeouts: state.timeouts,
+                notify_on_terminate: state.notify_on_terminate
+            },
+            gen_server:reply({state.bootstrapped, next_c}, next_s);
+        Call::AsyncSlowDouble(x) ->
+            typed_from = gen_server:bind_from(req, from),
+            _ = spawn(fn[typed_from: gen_server::From<Result<u64, atom>>, x: u64]() ->
+                _ = gen_server:reply_to(typed_from, Ok(x * 2))
+            end),
+            gen_server:noreply(state);
+        Call::ArmIdleTimeout(ms) ->
+            gen_server:reply_timeout('armed', state, ms)
+    end.
+
+handle_cast(msg: Cast, state: State): gen_server::CastResult<State> ->
+    case msg of
+        Cast::Bump(n) ->
+            gen_server:noreply(State {
+                bootstrapped: state.bootstrapped,
+                count: state.count + n,
+                timeouts: state.timeouts,
+                notify_on_terminate: state.notify_on_terminate
+            })
+    end.
+
+handle_info(info: gen_server::Info, state: State): gen_server::CastResult<State> ->
+    case info of
+        gen_server::Info::Timeout ->
+            state.notify_on_terminate ! {'idle_timeout', state.timeouts + 1},
+            gen_server:noreply_hibernate(State {
+                bootstrapped: state.bootstrapped,
+                count: state.count,
+                timeouts: state.timeouts + 1,
+                notify_on_terminate: state.notify_on_terminate
+            });
+        _ ->
+            gen_server:noreply(state)
+    end.
+
+terminate(reason: ExitReason, state: State): void ->
+    state.notify_on_terminate ! {'terminated', process:reason_to_atom(reason), state.count}.
+
+test_spawn_send_pin_and_selective_receive(): bool ->
+    me = self(),
+    // 在同一邮箱内交错投递异构消息：字符串、二元组、三元组、原子
+    me ! "first_text",
+    me ! {'other', 999},
+    expected_tag = 'target',
+    worker = spawn(fn[me: Pid]() ->
+        me ! {'target', 42},
+        me ! 'tail_marker'
+    end),
+    // 验证 `case` 中的 `^var` Pin 匹配不会遮蔽外部绑定
+    pin_ok = case {'target', 7} of
+        {^expected_tag, n} -> n == 7;
+        _ -> false
+    end,
+    // 选择性跳过前两条未匹配消息，先摘除 `{'target', 42}`
+    picked = receive
+        {^expected_tag, v} when v > 10 -> v
+    after 2000 ->
+        0
+    end,
+    // 先前跳过的 `"first_text"` 与 `{'other', 999}` 仍严格按序保留在邮箱头部
+    first_str = receive
+        s: String -> s
+    after 1000 ->
+        ""
+    end,
+    other_num = receive
+        {'other', k} -> k
+    after 1000 ->
+        0
+    end,
+    tail_ok = receive
+        'tail_marker' -> true
+    after 2000 ->
+        false
+    end,
+    _ = worker,
+    pin_ok andalso picked == 42 andalso first_str == "first_text" andalso other_num == 999 andalso tail_ok.
+
+test_three_tier_timeouts_and_recv_marks(): bool ->
+    me = self(),
+    // 1. `after 0` 非阻塞轮询立即落入超时分支，零时间轮开销
+    poll_zero = receive
+        'never_sent' -> false
+    after 0 ->
+        true
+    end,
+    // 2. 有限毫秒 `after 15` 触发 `recv_wheel` 到期唤醒
+    finite_to = receive
+        'never_sent' -> false
+    after 15 ->
+        true
+    end,
+    // 3. 有限超时后立即切回字面量 `after 'infinity'`（零定时器 + 编译期死代码消除）与动态 `Timeout::Infinity`
+    _ = spawn(fn[me: Pid]() ->
+        timer:sleep(10),
+        me ! {'inf_ping', 108}
+    end),
+    inf_val = receive
+        {'inf_ping', x} -> x
+    after 'infinity' ->
+        0
+    end,
+    dyn_inf = Timeout::Infinity,
+    me ! {'dyn_inf', 256},
+    dyn_val = receive
+        {'dyn_inf', y} -> y
+    after dyn_inf ->
+        0
+    end,
+    // 4. `process:make_ref()` 双槽 `recv_marks` O(1) 跳过旧积压消息
+    me ! {'backlog', 1},
+    me ! {'backlog', 2},
+    me ! {'backlog', 3},
+    req_ref = process:make_ref(),
+    _ = spawn(fn[me: Pid, req_ref: Ref]() ->
+        me ! {req_ref, 777}
+    end),
+    rpc_reply = receive
+        {^req_ref, ans} -> ans
+    after 2000 ->
+        0
+    end,
+    // 排空先前保留的三条积压消息
+    b1 = receive {'backlog', n} -> n after 100 -> 0 end,
+    b2 = receive {'backlog', n} -> n after 100 -> 0 end,
+    b3 = receive {'backlog', n} -> n after 100 -> 0 end,
+    poll_zero andalso finite_to andalso inf_val == 108 andalso dyn_val == 256
+        andalso rpc_reply == 777 andalso b1 == 1 andalso b2 == 2 andalso b3 == 3.
+
+test_trap_exit_kill_downgrade_and_monitor_flush(): bool ->
+    old_trap = trap_exit(true),
+    me = self(),
+    // 启动一个同样开启 `trap_exit(true)` 的中间进程，验证 `exit(victim, 'kill')` 不可捕获且下游收到一步降级的 `'killed'`
+    victim = spawn_link(fn[me: Pid]() ->
+        _ = trap_exit(true),
+        me ! {'victim_ready', self()},
+        receive
+            'never' -> true
+        end
+    end),
+    ready_ok = receive
+        {'victim_ready', ^victim} -> true
+    after 2000 ->
+        false
+    end,
+    _ = process:exit(victim, 'kill'),
+    downgraded_ok = receive
+        {'EXIT', ^victim, 'killed'} -> true
+    after 2000 ->
+        false
+    end,
+    // 验证 `spawn_monitor` 的 `'DOWN'` 投递以及 `demonitor(mref, true)` 的同步排空语义
+    {mchild, mref} = spawn_monitor(fn() ->
+        process:exit_self('custom_boom')
+    end),
+    down_reason = receive
+        {'DOWN', ^mref, ^mchild, r} -> r
+    after 2000 ->
+        'timeout'
+    end,
+    {mchild2, mref2} = spawn_monitor(fn() ->
+        process:exit_self('flushed_away')
+    end),
+    timer:sleep(15),
+    _ = process:demonitor(mref2, true),
+    flushed_clean = receive
+        {'DOWN', ^mref2, ^mchild2, _} -> false
+    after 0 ->
+        true
+    end,
+    _ = trap_exit(old_trap),
+    ready_ok andalso downgraded_ok andalso down_reason == 'custom_boom' andalso flushed_clean.
+
+test_registry_timer_cancel_and_pg(): Result<bool, String> ->
+    me = self(),
+    reg_ok = process:register('c1m_reg_slot', me),
+    found_ok = case process:whereis('c1m_reg_slot') of
+        Some(p) -> p == me;
+        None -> false
+    end,
+    dup_rejected = not process:register('c1m_reg_slot', me),
+    unreg_ok = process:unregister('c1m_reg_slot'),
+    gone_ok = option:is_none(process:whereis('c1m_reg_slot')),
+    // `biz_wheel` 96B 定时投递与跨核 O(1) 取消
+    t_cancel = timer:send_after(5000, me, 'should_be_cancelled'),
+    cancelled_ok = timer:cancel(t_cancel),
+    cancelled_twice = not timer:cancel(t_cancel),
+    _ = timer:send_after(10, me, {'biz_fired', 314}),
+    fired_val = receive
+        {'biz_fired', v} -> v
+    after 2000 ->
+        0
+    end,
+    no_ghost = receive
+        'should_be_cancelled' -> false
+    after 0 ->
+        true
+    end,
+    // `pg` 进程组支持 `Pid` 加入并在成员退出后自动清理
+    _ = pg:join('c1m_scope', "room_a", me)?,
+    ephemeral = spawn(fn[me: Pid]() ->
+        me ! {'eph_in', self()},
+        receive 'quit' -> true end
+    end),
+    _ = receive {'eph_in', ^ephemeral} -> true after 2000 -> false end,
+    _ = pg:join('c1m_scope', "room_a", ephemeral)?,
+    before_pids = pg:get_local_pids('c1m_scope', "room_a")?,
+    eph_mref = process:monitor(ephemeral),
+    ephemeral ! 'quit',
+    eph_down = receive
+        {'DOWN', ^eph_mref, ^ephemeral, 'normal'} -> true
+    after 2000 ->
+        false
+    end,
+    after_pids = pg:get_local_pids('c1m_scope', "room_a")?,
+    _ = pg:leave('c1m_scope', "room_a", me)?,
+    info_ok = case process:info(me) of
+        Some(inf) -> inf.alive andalso inf.memory_bytes >= 320;
+        None -> false
+    end,
+    process:hibernate(),
+    Ok(reg_ok andalso found_ok andalso dup_rejected andalso unreg_ok andalso gone_ok
+        andalso cancelled_ok andalso cancelled_twice andalso fired_val == 314 andalso no_ghost
+        andalso eph_down andalso len(before_pids) == 2 andalso len(after_pids) == 1 andalso info_ok).
+
+test_behaviour_gen_server_continue_fast_reply_async_worker_and_shutdown(): bool ->
+    old_trap = trap_exit(true),
+    me = self(),
+    srv = case start_link(me) of
+        Ok(pid) -> pid;
+        Err(_) -> me
+    end,
+    // `init_continue('bootstrap')` 必须在第一条 `Call` 之前执行完毕，初始 `count == 10` 且 `bootstrapped == true`
+    c0 = result:unwrap_or(gen_server:call(srv, Call::GetCount), 0),
+    {boot_ok, c1} = result:unwrap_or(gen_server:call(srv, Call::Add(5)), {false, 0}),
+    gen_server:cast(srv, Cast::Bump(7)),
+    c2 = result:unwrap_or(gen_server:call(srv, Call::GetCount), 0),
+    // `bind_from` 移交子 Worker 异步 `reply_to`
+    slow_res = case gen_server:call(srv, Call::AsyncSlowDouble(21), 2000) of
+        Ok(Ok(v)) -> v;
+        _ -> 0
+    end,
+    // 挂载 15ms 空闲超时触发 `Info::Timeout` + `noreply_hibernate`
+    _ = gen_server:call(srv, Call::ArmIdleTimeout(15)),
+    idle_to_count = receive
+        {'idle_timeout', n} -> n
+    after 2000 ->
+        0
+    end,
+    // 父进程发送 OTP `'shutdown'` 信号（服务未开启 `trap_exit`），服务主循环自动拦截并执行 `terminate(Shutdown, state)`
+    _ = process:exit(srv, 'shutdown'),
+    term_ok = receive
+        {'terminated', 'shutdown', final_c} -> final_c == 22
+    after 2000 ->
+        false
+    end,
+    exit_msg_ok = receive
+        {'EXIT', ^srv, 'shutdown'} -> true
+    after 2000 ->
+        false
+    end,
+    _ = trap_exit(old_trap),
+    c0 == 10 andalso boot_ok andalso c1 == 15 andalso c2 == 22
+        andalso slow_res == 42 andalso idle_to_count == 1 andalso term_ok andalso exit_msg_ok.

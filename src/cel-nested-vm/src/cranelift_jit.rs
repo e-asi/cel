@@ -933,7 +933,7 @@ pub(super) fn decode_value(shape: &ValueShape, slots: &[u64]) -> Option<(Value, 
     }
 }
 
-fn is_heap_carrier(shape: &ValueShape) -> bool {
+pub(crate) fn is_heap_carrier(shape: &ValueShape) -> bool {
     let ValueShape::Struct { name, fields } = shape else { return false };
     let [(field, ty)] = fields.as_slice() else { return false };
     field == "__cel_heap_bytes" && match ty {

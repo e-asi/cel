@@ -409,6 +409,14 @@ enum Target {
     DirectWsSend,
     DirectWsRecv,
     DirectProtocol { callee: &'static str },
+    DirectProc {
+        callee: Arc<str>,
+        fast_op: crate::owned_async::ProcFastOp,
+        arg_words_len: usize,
+        ret_words_len: usize,
+        result_arc: Option<Arc<ValueShape>>,
+    },
+    DirectSleepMs,
 }
 
 pub(super) struct Call {
@@ -456,8 +464,8 @@ pub(super) fn scan_call_pools(
         Target::DirectDnsResolve => {
             *vec = true;
         }
-        Target::DirectTcpClose | Target::DirectTcpSetNodelay | Target::DirectTcpConnect => {}
-        Target::ConstTable(_) | Target::DirectSend { .. } | Target::TablePoint { .. } => {
+        Target::DirectTcpClose | Target::DirectTcpSetNodelay | Target::DirectTcpConnect | Target::DirectSleepMs => {}
+        Target::ConstTable(_) | Target::DirectSend { .. } | Target::TablePoint { .. } | Target::DirectProc { .. } => {
             for (shape, _) in &call.arguments {
                 super::scan_shape_pools(shape, bin, vec, map, heap);
             }
@@ -486,6 +494,7 @@ pub(super) fn scan_call_pools(
 pub(super) fn recognizes(name: &str) -> bool {
     crate::nif::parse_nif_callee(name).is_some()
         || celc_async_mir::owned::table_point_callee(name).is_some()
+        || celc_async_mir::owned::inline_proc_callee(name).is_some()
         || celc_async_mir::owned::is_direct_send(name)
         || matches!(
             celc_async_mir::owned::inline_packet4_callee(name),
@@ -521,6 +530,7 @@ pub(super) fn recognizes(name: &str) -> bool {
                     | celc_async_mir::builtins::HTTP3_READ_REQUEST_TIMEOUT
                     | celc_async_mir::builtins::HTTP3_RESPOND
                     | celc_async_mir::builtins::HTTP3_RESPOND_TIMEOUT
+                    | celc_async_mir::builtins::SLEEP_MS
             )
         )
         || celc_mir::const_table::is_const_table(name)
@@ -571,7 +581,8 @@ fn can_reuse_tcp_read_slot(function: &Function) -> bool {
                 celc_mir::nested::Op::Call { name, .. } | celc_mir::nested::Op::CallUnit { name, .. }
                     if !recognizes(name)
                         || celc_async_mir::owned::is_direct_send(name)
-                        || celc_async_mir::owned::table_point_callee(name).is_some() =>
+                        || celc_async_mir::owned::table_point_callee(name).is_some()
+                        || celc_async_mir::owned::inline_proc_callee(name).is_some() =>
                 {
                     return false;
                 }
@@ -639,10 +650,25 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
         offset = offset.checked_add(width).ok_or("host argument width overflow")?;
         Ok((shape.clone(), start..offset))
     }).collect::<Result<Vec<_>, String>>()?;
+    let result = dest.map(|r| function.kinds[r.0].clone());
+    let ret_words_len = match &result {
+        Some(shape) => ShapeLayout::of(shape).ok_or("unsupported host result")?.slots.len(),
+        None => 0,
+    };
     let target = if let Some((module, function)) = crate::nif::parse_nif_callee(name) {
         Target::Nif { module: module.to_owned(), function: function.to_owned() }
     } else if let Some(callee) = celc_async_mir::owned::table_point_callee(name) {
         Target::TablePoint { callee, fast: FastTableOp::classify(callee) }
+    } else if let Some(callee) = celc_async_mir::owned::inline_proc_callee(name) {
+        Target::DirectProc {
+            callee: Arc::from(callee),
+            fast_op: crate::owned_async::ProcFastOp::classify(callee),
+            arg_words_len: offset,
+            ret_words_len,
+            result_arc: result.as_ref().map(|s| Arc::new(s.clone())),
+        }
+    } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::SLEEP_MS) {
+        Target::DirectSleepMs
     } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::TCP_READ) {
         let reuse_slot = if can_reuse_tcp_read_slot(function) {
             let existing = calls.iter().filter(|c| matches!(c.target, Target::DirectTcpRead { reuse_slot: Some(_) })).count();
@@ -718,7 +744,6 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     } else {
         Target::Pattern(heap_codec::prepared(name)?)
     };
-    let result = dest.map(|r|function.kinds[r.0].clone());
     let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
     calls.push(Call { target, arguments, result });
     Ok(index)
@@ -1149,7 +1174,9 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         | Target::DirectUdpRecv
         | Target::DirectWsSend
         | Target::DirectWsRecv
-        | Target::DirectProtocol { .. } => {
+        | Target::DirectProtocol { .. }
+        | Target::DirectProc { .. }
+        | Target::DirectSleepMs => {
             unreachable!("handled in invoke fast path")
         }
         Target::Pattern(op) => {
@@ -3880,6 +3907,262 @@ fn finish_generic_value_reply(
     0
 }
 
+fn fast_direct_sleep_ms(ctx: &mut JitContext<'_>) -> u8 {
+    ctx.slice_fuel -= 1;
+    if ctx.slice_fuel <= 0 {
+        let control = super::jit_safepoint(ctx);
+        if control != 0 {
+            return control;
+        }
+    }
+    let Some(&ms) = ctx.arg_slots.first() else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    if ms == 0 {
+        return 0;
+    }
+    let Some(ticket) = next_io_ticket(ctx) else {
+        ctx.codec_error = Some("await ticket exhausted".into());
+        return FAULT_HOST_CALL as u8;
+    };
+    match super::fiber::suspend_for_io(
+        ctx,
+        super::fiber::FiberYieldKind::AwaitProc {
+            ticket,
+            result_shape: None,
+            request: Some((
+                celc_async_mir::builtins::SLEEP_MS.to_owned(),
+                vec![super::Value::U64(ms)],
+            )),
+        },
+    ) {
+        Ok(super::fiber::FiberIoReply::None) => 0,
+        Ok(_) => FAULT_INVALID_VALUE as u8,
+        Err(code) => code,
+    }
+}
+
+#[inline]
+fn try_fast_direct_proc_words(
+    ctx: &mut JitContext<'_>,
+    call: &Call,
+    fast_op: crate::owned_async::ProcFastOp,
+    callee: &str,
+    arg_words_len: usize,
+    ret_words_len: usize,
+) -> Option<u8> {
+    ctx.slice_fuel -= 1;
+    if ctx.slice_fuel <= 0 {
+        let control = super::jit_safepoint(ctx);
+        if control != 0 {
+            return Some(control);
+        }
+    }
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some(format!("C1M process host not attached for {callee}"));
+        return Some(FAULT_HOST_CALL as u8);
+    };
+    let (Some(arg_words), Some(ret_words)) = (
+        ctx.arg_slots.get(..arg_words_len),
+        ctx.ret_slots.get_mut(..ret_words_len),
+    ) else {
+        return Some(FAULT_INVALID_VALUE as u8);
+    };
+    let inv = ctx.io_invocation;
+    let mut ord = ctx.io_ordinal;
+    let ver = ctx.io_version;
+    let rel = ctx.io_release;
+    let mut alloc_ticket = || -> Option<crate::owned_async::AwaitTicket> {
+        if inv == 0 {
+            return None;
+        }
+        ord = ord.checked_add(1)?;
+        Some(crate::owned_async::AwaitTicket {
+            invocation: inv,
+            ordinal: ord,
+            version: ver,
+            release: rel,
+        })
+    };
+    let words_res =
+        host.proc_op_words_inline(fast_op, callee, arg_words, ret_words, &mut alloc_ticket);
+    ctx.io_ordinal = ord;
+    match words_res {
+        Ok(crate::owned_async::ProcWordsOutcome::Ready { force_safepoint }) => {
+            if force_safepoint {
+                let consumed =
+                    (ctx.slice_granted as i128 - ctx.slice_fuel as i128).max(0) as u64;
+                ctx.slice_granted = 0;
+                ctx.slice_fuel = 0;
+                ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
+                if ctx.quantum_limit != u64::MAX {
+                    ctx.quantum_limit = ctx.fuel_used;
+                }
+                let control = super::jit_safepoint(ctx);
+                if control != 0 {
+                    return Some(control);
+                }
+            }
+            Some(0)
+        }
+        Ok(crate::owned_async::ProcWordsOutcome::Parked { ticket }) => {
+            let status = match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitProc {
+                    ticket,
+                    result_shape: None,
+                    request: None,
+                },
+            ) {
+                Ok(super::fiber::FiberIoReply::InlineWords { len, words }) => {
+                    let n = len as usize;
+                    if n != ret_words_len || n > ctx.ret_slots.len() {
+                        return Some(FAULT_INVALID_VALUE as u8);
+                    }
+                    ctx.ret_slots[..n].copy_from_slice(&words[..n]);
+                    0
+                }
+                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                    let Some(shape) = call.result.as_ref() else {
+                        return Some(FAULT_INVALID_VALUE as u8);
+                    };
+                    finish_generic_value_reply(ctx, shape, val)
+                }
+                Ok(super::fiber::FiberIoReply::None) if call.result.is_none() => 0,
+                Ok(_) => FAULT_INVALID_VALUE as u8,
+                Err(code) => code,
+            };
+            Some(status)
+        }
+        Ok(crate::owned_async::ProcWordsOutcome::UseValuePath) => None,
+        Err(fault) => Some(map_direct_io_fault(ctx, fault)),
+    }
+}
+
+fn fast_direct_proc_value_fallback(
+    ctx: &mut JitContext<'_>,
+    call: &Call,
+    callee: &str,
+    ret_words_len: usize,
+    result_arc: &Option<Arc<ValueShape>>,
+) -> u8 {
+    ctx.sync_text_fast();
+    super::vec::sync_all_vec_lens(ctx);
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    const EMPTY_VAL: super::Value = super::Value::None;
+    let mut stack_args = [EMPTY_VAL; 4];
+    let mut heap_args = Vec::new();
+    let argc = call.arguments.len();
+    let args_slice: &mut [super::Value] = if argc <= stack_args.len() {
+        for (i, (shape, range)) in call.arguments.iter().enumerate() {
+            let Some((val, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            stack_args[i] = val;
+        }
+        &mut stack_args[..argc]
+    } else {
+        heap_args.reserve(argc);
+        for (shape, range) in &call.arguments {
+            let Some((val, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            heap_args.push(val);
+        }
+        heap_args.as_mut_slice()
+    };
+    let inv = ctx.io_invocation;
+    let mut ord = ctx.io_ordinal;
+    let ver = ctx.io_version;
+    let rel = ctx.io_release;
+    let mut alloc_ticket2 = || -> Option<crate::owned_async::AwaitTicket> {
+        if inv == 0 {
+            return None;
+        }
+        ord = ord.checked_add(1)?;
+        Some(crate::owned_async::AwaitTicket {
+            invocation: inv,
+            ordinal: ord,
+            version: ver,
+            release: rel,
+        })
+    };
+    let val_res = host.proc_op_inline(callee, args_slice, call.result.as_ref(), &mut alloc_ticket2);
+    ctx.io_ordinal = ord;
+    match val_res {
+        Ok(crate::owned_async::ProcInlineOutcome::Ready(reply)) => match (&call.result, reply) {
+            (None, None) => 0,
+            (Some(shape), Some(val)) => finish_generic_value_reply(ctx, shape, val),
+            _ => FAULT_HOST_CALL as u8,
+        },
+        Ok(crate::owned_async::ProcInlineOutcome::Parked { ticket }) => {
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitProc {
+                    ticket,
+                    result_shape: None,
+                    request: None,
+                },
+            ) {
+                Ok(super::fiber::FiberIoReply::InlineWords { len, words }) => {
+                    let n = len as usize;
+                    if n != ret_words_len || n > ctx.ret_slots.len() {
+                        return FAULT_INVALID_VALUE as u8;
+                    }
+                    ctx.ret_slots[..n].copy_from_slice(&words[..n]);
+                    0
+                }
+                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                    let Some(shape) = call.result.as_ref() else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    finish_generic_value_reply(ctx, shape, val)
+                }
+                Ok(super::fiber::FiberIoReply::None) if call.result.is_none() => 0,
+                Ok(_) => FAULT_INVALID_VALUE as u8,
+                Err(code) => code,
+            }
+        }
+        Ok(crate::owned_async::ProcInlineOutcome::Fallback { ticket }) => {
+            let result_shape = result_arc.clone();
+            let req_args = if argc <= stack_args.len() {
+                stack_args.into_iter().take(argc).collect()
+            } else {
+                heap_args
+            };
+            match super::fiber::suspend_for_io(
+                ctx,
+                super::fiber::FiberYieldKind::AwaitProc {
+                    ticket,
+                    result_shape,
+                    request: Some((callee.to_owned(), req_args)),
+                },
+            ) {
+                Ok(super::fiber::FiberIoReply::InlineWords { len, words }) => {
+                    let n = len as usize;
+                    if n != ret_words_len || n > ctx.ret_slots.len() {
+                        return FAULT_INVALID_VALUE as u8;
+                    }
+                    ctx.ret_slots[..n].copy_from_slice(&words[..n]);
+                    0
+                }
+                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                    let Some(shape) = call.result.as_ref() else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    finish_generic_value_reply(ctx, shape, val)
+                }
+                Ok(super::fiber::FiberIoReply::None) if call.result.is_none() => 0,
+                Ok(_) => FAULT_INVALID_VALUE as u8,
+                Err(code) => code,
+            }
+        }
+        Err(fault) => map_direct_io_fault(ctx, fault),
+    }
+}
+
 fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static str) -> u8 {
     let Some(host) = ctx.table_point_host else {
         ctx.codec_error = Some("direct protocol host not attached".into());
@@ -4042,6 +4325,26 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         dst.copy_from_slice(src);
         return 0;
     }
+    // Zero-allocation, zero-`catch_unwind` fast path for C1M word-level process operations.
+    if let Target::DirectProc {
+        ref callee,
+        fast_op,
+        arg_words_len,
+        ret_words_len,
+        ..
+    } = call.target
+    {
+        if let Some(status) = try_fast_direct_proc_words(
+            ctx,
+            call,
+            fast_op,
+            callee,
+            arg_words_len,
+            ret_words_len,
+        ) {
+            return status;
+        }
+    }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Target::DirectSend { .. } = &call.target {
             return execute(ctx, call).err().unwrap_or(0);
@@ -4090,6 +4393,24 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         }
         if matches!(call.target, Target::DirectWsRecv) {
             return fast_direct_ws_recv(ctx);
+        }
+        if let Target::DirectProc {
+            ref callee,
+            ret_words_len,
+            ref result_arc,
+            ..
+        } = call.target
+        {
+            return fast_direct_proc_value_fallback(
+                ctx,
+                call,
+                callee,
+                ret_words_len,
+                result_arc,
+            );
+        }
+        if matches!(call.target, Target::DirectSleepMs) {
+            return fast_direct_sleep_ms(ctx);
         }
         if let Target::DirectProtocol { callee } = call.target {
             return fast_direct_protocol(ctx, call, callee);

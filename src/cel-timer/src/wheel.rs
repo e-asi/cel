@@ -1,16 +1,19 @@
 //! Six-level 64-slot bitmap hierarchical timing wheel with intrusive doubly-linked
-//! buckets, compact generational slab slots, and exact sub-millisecond `Instant` ordering.
+//! buckets, 24-byte header compact generational slab slots, in-place rescheduling,
+//! and exact sub-millisecond `Instant` + FIFO ordering.
 
+use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
 use std::ops::{Index, IndexMut};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const LEVELS: usize = 6;
 const SLOTS: usize = 64;
 const NONE: u32 = u32::MAX;
 const NONE_LOCAL: u16 = u16::MAX;
 const OVERFLOW_BUCKET: u16 = (LEVELS * SLOTS) as u16;
+const FREE_BUCKET: u16 = u16::MAX;
 const NODES_PER_CHUNK: usize = 256;
 const RECLAIM_CHUNK_BUDGET: usize = 128;
 const CHUNK_LIST_NONE: u8 = 0;
@@ -33,16 +36,41 @@ impl TimerHandle {
     pub fn from_raw(raw: u64) -> Option<Self> {
         NonZeroU64::new(raw).map(Self)
     }
+
+    #[inline]
+    pub fn slot_index(self) -> u32 {
+        self.0.get() as u32
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        (self.0.get() >> 32) as u32
+    }
 }
 
+/// Compact 24-byte wheel node header + zero-discriminant `MaybeUninit<T>` payload.
+/// - `Node<[u32; 2]>` (`RecvWait`) == 32 Bytes (2 nodes per 64B cache line, 32 MiB per 1M timers)
+/// - `Node<[u64; 9]>` (`BizTimer` = 8B target + 64B `Envelope`) == 96 Bytes
+#[repr(C)]
 struct Node<T> {
-    at: Instant,
-    order: u64,
+    at_ns: i64,
     generation: u32,
     prev: u32,
     next: u32,
     bucket: u16,
-    payload: Option<T>,
+    _pad: u16,
+    payload: MaybeUninit<T>,
+}
+
+const _: () = assert!(std::mem::size_of::<Node<[u32; 2]>>() == 32);
+const _: () = assert!(std::mem::size_of::<Node<u64>>() == 32);
+const _: () = assert!(std::mem::size_of::<Node<[u64; 9]>>() == 96);
+
+impl<T> Node<T> {
+    #[inline(always)]
+    fn is_occupied(&self) -> bool {
+        self.bucket != FREE_BUCKET
+    }
 }
 
 struct SlabChunk<T> {
@@ -52,6 +80,21 @@ struct SlabChunk<T> {
     live: u16,
     free_head: u16,
     list_kind: u8,
+}
+
+impl<T> Drop for SlabChunk<T> {
+    fn drop(&mut self) {
+        if std::mem::needs_drop::<T>() && self.live > 0 {
+            for node in &mut self.nodes {
+                if node.is_occupied() {
+                    node.bucket = FREE_BUCKET;
+                    // SAFETY: `is_occupied()` holds iff `payload` is initialized and unconsumed.
+                    unsafe { node.payload.assume_init_drop() };
+                }
+            }
+            self.live = 0;
+        }
+    }
 }
 
 // Keep live nodes in place when the slab grows or reclaims empty chunks.
@@ -138,27 +181,27 @@ impl<T> NodeSlab<T> {
     fn alloc_slot(
         &mut self,
         first_generation: u32,
-        at: Instant,
-        order: u64,
+        at_ns: i64,
         prev: u32,
         bucket: u16,
         payload: T,
     ) -> (u32, u32) {
+        debug_assert_ne!(bucket, FREE_BUCKET);
         if self.partial_head != NONE {
             let ci = self.partial_head as usize;
             let (offset, generation, became_full) = {
                 let chunk = &mut self.chunks[ci];
                 let offset = chunk.free_head as usize;
                 let node = &mut chunk.nodes[offset];
+                debug_assert!(!node.is_occupied());
                 chunk.free_head = node.next as u16;
                 chunk.live += 1;
                 let generation = node.generation;
-                node.at = at;
-                node.order = order;
+                node.at_ns = at_ns;
                 node.prev = prev;
                 node.next = NONE;
                 node.bucket = bucket;
-                node.payload = Some(payload);
+                node.payload.write(payload);
                 (offset, generation, chunk.free_head == NONE_LOCAL)
             };
             if became_full {
@@ -174,15 +217,15 @@ impl<T> NodeSlab<T> {
                 let chunk = &mut self.chunks[ci];
                 let offset = chunk.free_head as usize;
                 let node = &mut chunk.nodes[offset];
+                debug_assert!(!node.is_occupied());
                 chunk.free_head = node.next as u16;
                 chunk.live = 1;
                 let generation = node.generation;
-                node.at = at;
-                node.order = order;
+                node.at_ns = at_ns;
                 node.prev = prev;
                 node.next = NONE;
                 node.bucket = bucket;
-                node.payload = Some(payload);
+                node.payload.write(payload);
                 (offset, generation, chunk.free_head != NONE_LOCAL)
             };
             if has_more_free {
@@ -217,13 +260,13 @@ impl<T> NodeSlab<T> {
         let chunk = &mut self.chunks[ci];
         let offset = chunk.nodes.len();
         chunk.nodes.push(Node {
-            at,
-            order,
+            at_ns,
             generation: first_generation,
             prev,
             next: NONE,
             bucket,
-            payload: Some(payload),
+            _pad: 0,
+            payload: MaybeUninit::new(payload),
         });
         chunk.live += 1;
         if chunk.nodes.len() == NODES_PER_CHUNK {
@@ -241,12 +284,16 @@ impl<T> NodeSlab<T> {
         let (payload, generation, live, list_kind) = {
             let chunk = &mut self.chunks[ci];
             let node = &mut chunk.nodes[offset];
+            debug_assert!(node.is_occupied());
             let generation = node.generation.checked_add(1).unwrap_or(1);
             node.generation = generation;
+            node.bucket = FREE_BUCKET;
             node.next = u32::from(chunk.free_head);
             chunk.free_head = offset as u16;
             chunk.live -= 1;
-            (node.payload.take().unwrap(), generation, chunk.live, chunk.list_kind)
+            // SAFETY: `node` was occupied and we just marked `bucket = FREE_BUCKET`.
+            let payload = unsafe { node.payload.assume_init_read() };
+            (payload, generation, chunk.live, chunk.list_kind)
         };
         if live == 0 {
             if list_kind == CHUNK_LIST_PARTIAL {
@@ -268,6 +315,7 @@ impl<T> NodeSlab<T> {
             let ci = self.empty_head as usize;
             self.unlink_chunk(ci);
             let chunk = &mut self.chunks[ci];
+            debug_assert_eq!(chunk.live, 0);
             chunk.nodes = Vec::new();
             chunk.free_head = NONE_LOCAL;
             self.allocated_chunks -= 1;
@@ -321,7 +369,6 @@ pub struct HierarchicalWheel<T> {
     origin: Option<Instant>,
     current_tick: u64,
     nodes: NodeSlab<T>,
-    order: u64,
     first_generation: u32,
     highest_generation: u32,
     len: usize,
@@ -353,7 +400,6 @@ impl<T> HierarchicalWheel<T> {
             origin: None,
             current_tick: 0,
             nodes: NodeSlab::new(),
-            order: 0,
             first_generation: 1,
             highest_generation: 1,
             len: 0,
@@ -385,11 +431,34 @@ impl<T> HierarchicalWheel<T> {
     }
 
     #[inline(always)]
-    fn tick_of(origin: Instant, at: Instant) -> u64 {
-        let d = at.saturating_duration_since(origin);
-        d.as_secs()
-            .saturating_mul(1000)
-            .saturating_add(u64::from(d.subsec_millis()))
+    fn offset_ns(origin: Instant, at: Instant) -> i64 {
+        if at >= origin {
+            let d = at.duration_since(origin);
+            i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+        } else {
+            let d = origin.duration_since(at);
+            -i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+        }
+    }
+
+    #[inline(always)]
+    fn instant_of(origin: Instant, at_ns: i64) -> Instant {
+        if at_ns >= 0 {
+            origin + Duration::from_nanos(at_ns as u64)
+        } else {
+            origin
+                .checked_sub(Duration::from_nanos(at_ns.unsigned_abs()))
+                .unwrap_or(origin)
+        }
+    }
+
+    #[inline(always)]
+    fn tick_of_ns(at_ns: i64) -> u64 {
+        if at_ns <= 0 {
+            0
+        } else {
+            (at_ns as u64) / 1_000_000
+        }
     }
 
     #[inline]
@@ -433,15 +502,17 @@ impl<T> HierarchicalWheel<T> {
 
     fn link_node(&mut self, id: u32, bucket: u16) {
         let tail = self.bucket_tail(bucket);
-        let node = &mut self.nodes[id as usize];
-        node.bucket = bucket;
-        node.prev = tail;
-        node.next = NONE;
-        let key = (node.at, node.order);
-        self.append_to_bucket(id, bucket, tail, key);
+        let at_ns = {
+            let node = &mut self.nodes[id as usize];
+            node.bucket = bucket;
+            node.prev = tail;
+            node.next = NONE;
+            node.at_ns
+        };
+        self.append_to_bucket(id, bucket, tail, at_ns);
     }
 
-    fn append_to_bucket(&mut self, id: u32, bucket: u16, tail: u32, key: (Instant, u64)) {
+    fn append_to_bucket(&mut self, id: u32, bucket: u16, tail: u32, at_ns: i64) {
         if bucket == OVERFLOW_BUCKET {
             if tail == NONE {
                 self.overflow_head = id;
@@ -449,7 +520,7 @@ impl<T> HierarchicalWheel<T> {
             } else {
                 self.nodes[tail as usize].next = id;
                 let min_slot = self.overflow_min.get_mut();
-                if *min_slot != NONE && key.0 < self.nodes[*min_slot as usize].at {
+                if *min_slot != NONE && at_ns < self.nodes[*min_slot as usize].at_ns {
                     *min_slot = id;
                 }
             }
@@ -465,26 +536,30 @@ impl<T> HierarchicalWheel<T> {
             *self.bucket_order[level][slot].get_mut() = ASCENDING | DESCENDING;
             *self.bucket_min[level][slot].get_mut() = id;
         } else {
-            let previous = &mut self.nodes[tail as usize];
+            let prev_ns = {
+                let previous = &mut self.nodes[tail as usize];
+                previous.next = id;
+                previous.at_ns
+            };
             let flags = self.bucket_order[level][slot].get_mut();
             if *flags & (ASCENDING | DESCENDING) != 0 {
-                *flags &= Self::pair_order((previous.at, previous.order), key);
+                *flags &= Self::pair_order(prev_ns, at_ns);
             }
-            previous.next = id;
             let min_slot = self.bucket_min[level][slot].get_mut();
-            if *min_slot != NONE && key.0 < self.nodes[*min_slot as usize].at {
+            if *min_slot != NONE && at_ns < self.nodes[*min_slot as usize].at_ns {
                 *min_slot = id;
             }
         }
         self.tails[level][slot] = id;
     }
 
-    fn pair_order(previous: (Instant, u64), next: (Instant, u64)) -> u8 {
-        match previous.0.cmp(&next.0) {
+    #[inline(always)]
+    fn pair_order(prev_ns: i64, next_ns: i64) -> u8 {
+        match prev_ns.cmp(&next_ns) {
             std::cmp::Ordering::Less => ASCENDING,
             std::cmp::Ordering::Greater => DESCENDING,
-            std::cmp::Ordering::Equal if previous.1 <= next.1 => ASCENDING | DESCENDING,
-            std::cmp::Ordering::Equal => 0,
+            // Tail-append inherently preserves insertion FIFO order across equal deadlines.
+            std::cmp::Ordering::Equal => ASCENDING | DESCENDING,
         }
     }
 
@@ -495,14 +570,13 @@ impl<T> HierarchicalWheel<T> {
             return flags;
         }
         let first = &self.nodes[self.heads[level][slot] as usize];
-        let mut previous = (first.at, first.order);
+        let mut prev_ns = first.at_ns;
         let mut cursor = first.next;
         let mut order = ASCENDING | DESCENDING;
         while cursor != NONE && order != 0 {
             let node = &self.nodes[cursor as usize];
-            let key = (node.at, node.order);
-            order &= Self::pair_order(previous, key);
-            previous = key;
+            order &= Self::pair_order(prev_ns, node.at_ns);
+            prev_ns = node.at_ns;
             cursor = node.next;
         }
         cached.store(order, Ordering::Relaxed);
@@ -571,11 +645,9 @@ impl<T> HierarchicalWheel<T> {
             cur = self.nodes[cur as usize].next;
         }
         if ids.len() > 1 {
-            ids.sort_unstable_by(|&a, &b| {
-                let na = &self.nodes[a as usize];
-                let nb = &self.nodes[b as usize];
-                (na.at, na.order).cmp(&(nb.at, nb.order))
-            });
+            // Stable sort preserves exact FIFO insertion order across equal `at_ns` deadlines
+            // without storing an extra 8-byte `order: u64` field in every Node.
+            ids.sort_by_key(|&a| self.nodes[a as usize].at_ns);
             for i in 0..ids.len() {
                 let id = ids[i];
                 self.nodes[id as usize].prev = if i == 0 { NONE } else { ids[i - 1] };
@@ -592,10 +664,10 @@ impl<T> HierarchicalWheel<T> {
         let mut head = self.heads[0][slot];
         let mut sorted_head = NONE;
         while head != NONE {
-            let at = self.nodes[head as usize].at;
+            let at_ns = self.nodes[head as usize].at_ns;
             let mut tail = head;
             let mut next = self.nodes[tail as usize].next;
-            while next != NONE && self.nodes[next as usize].at == at {
+            while next != NONE && self.nodes[next as usize].at_ns == at_ns {
                 tail = next;
                 next = self.nodes[tail as usize].next;
             }
@@ -633,7 +705,6 @@ impl<T> HierarchicalWheel<T> {
                     self.first_generation = generation;
                     self.highest_generation = generation;
                     self.nodes = NodeSlab::new();
-                    self.order = 0;
                 }
             }
             return;
@@ -672,26 +743,106 @@ impl<T> HierarchicalWheel<T> {
 
     #[inline]
     fn insert_with_origin(&mut self, origin: Instant, at: Instant, payload: T) -> TimerHandle {
-        let tick = Self::tick_of(origin, at);
-        self.order = self.order.checked_add(1).expect("timer order exhausted");
-        let order = self.order;
+        let at_ns = Self::offset_ns(origin, at);
+        let tick = Self::tick_of_ns(at_ns);
         let bucket = Self::bucket_for(self.current_tick, tick);
         let tail = self.bucket_tail(bucket);
         let (id, generation) =
-            self.nodes.alloc_slot(self.first_generation, at, order, tail, bucket, payload);
-        self.append_to_bucket(id, bucket, tail, (at, order));
+            self.nodes
+                .alloc_slot(self.first_generation, at_ns, tail, bucket, payload);
+        self.append_to_bucket(id, bucket, tail, at_ns);
         let earliest = self.earliest.get_mut();
-        if self.len == 0 || (*earliest != NONE && at < self.nodes[*earliest as usize].at) {
+        if self.len == 0 || (*earliest != NONE && at_ns < self.nodes[*earliest as usize].at_ns) {
             *earliest = id;
         }
         self.len += 1;
         TimerHandle(NonZeroU64::new(u64::from(generation) << 32 | u64::from(id)).unwrap())
     }
 
+    /// Reschedule a live timer slot in place (`O(1)`, zero allocation, preserving `handle`).
+    /// Returns `true` if `handle` was still live and relinked to `new_at`; returns `false`
+    /// if `handle` had already fired or been cancelled.
+    #[inline]
+    pub fn reschedule_in_place(
+        &mut self,
+        handle: TimerHandle,
+        new_at: Instant,
+        update: impl FnOnce(&mut T),
+    ) -> bool {
+        let id = handle.slot_index();
+        let expected_gen = handle.generation();
+        let Some(origin) = self.origin else {
+            return false;
+        };
+        let Some(node) = self.nodes.get(id as usize) else {
+            return false;
+        };
+        if node.generation != expected_gen || !node.is_occupied() {
+            return false;
+        }
+        let new_at_ns = Self::offset_ns(origin, new_at);
+        let new_tick = Self::tick_of_ns(new_at_ns);
+        let new_bucket = Self::bucket_for(self.current_tick, new_tick);
+
+        self.unlink_node(id);
+        let tail = self.bucket_tail(new_bucket);
+        {
+            let node = &mut self.nodes[id as usize];
+            node.at_ns = new_at_ns;
+            node.bucket = new_bucket;
+            node.prev = tail;
+            node.next = NONE;
+            // SAFETY: verified `node.is_occupied()` above.
+            update(unsafe { node.payload.assume_init_mut() });
+        }
+        self.append_to_bucket(id, new_bucket, tail, new_at_ns);
+
+        let earliest = self.earliest.get_mut();
+        if *earliest == id {
+            if self.len == 1 {
+                *earliest = id;
+            } else {
+                *earliest = NONE;
+            }
+        } else if *earliest != NONE && new_at_ns < self.nodes[*earliest as usize].at_ns {
+            *earliest = id;
+        }
+        true
+    }
+
     pub fn remove(&mut self, handle: TimerHandle) -> Option<T> {
-        let id = handle.0.get() as u32;
+        let id = handle.slot_index();
         let node = self.nodes.get(id as usize)?;
-        if node.generation != (handle.0.get() >> 32) as u32 || node.payload.is_none() {
+        if node.generation != handle.generation() || !node.is_occupied() {
+            return None;
+        }
+        self.unlink_node(id);
+        let payload = self.release_slot(id);
+        self.release_idle_storage();
+        Some(payload)
+    }
+
+    /// Remove a live slot by raw 32-bit slot index without generation matching
+    /// (used exclusively by single-owner `recv_wheel` `remote_cancels` where each
+    /// Actor PCB owns at most one exclusive `recv_wheel` slot until drained).
+    #[inline]
+    pub fn remove_by_slot(&mut self, id: u32) -> Option<T> {
+        let node = self.nodes.get(id as usize)?;
+        if !node.is_occupied() {
+            return None;
+        }
+        self.unlink_node(id);
+        let payload = self.release_slot(id);
+        self.release_idle_storage();
+        Some(payload)
+    }
+
+    /// Remove a live slot matching its 32-bit `id` and low 20 generation bits
+    /// (used by 64-bit `TimerRef` `[worker:12 | gen_low20:20 | slot:32]`).
+    #[inline]
+    pub fn remove_low20(&mut self, id: u32, gen_low20: u32) -> Option<T> {
+        let node = self.nodes.get(id as usize)?;
+        if (node.generation & 0x000F_FFFF) != (gen_low20 & 0x000F_FFFF) || !node.is_occupied() {
             return None;
         }
         self.unlink_node(id);
@@ -704,12 +855,13 @@ impl<T> HierarchicalWheel<T> {
         if self.len == 0 {
             return None;
         }
+        let origin = self.origin.expect("non-empty wheel must have origin");
         let mut earliest = self.earliest.load(Ordering::Relaxed);
         if earliest == NONE {
             earliest = self.find_earliest();
             self.earliest.store(earliest, Ordering::Relaxed);
         }
-        Some(self.nodes[earliest as usize].at)
+        Some(Self::instant_of(origin, self.nodes[earliest as usize].at_ns))
     }
 
     fn find_earliest(&self) -> u32 {
@@ -745,17 +897,20 @@ impl<T> HierarchicalWheel<T> {
 
     fn earliest_in_chain(&self, head: u32) -> u32 {
         let mut best = head;
+        let mut best_ns = self.nodes[head as usize].at_ns;
         let mut cur = self.nodes[head as usize].next;
         while cur != NONE {
-            if self.nodes[cur as usize].at < self.nodes[best as usize].at {
+            let cur_ns = self.nodes[cur as usize].at_ns;
+            if cur_ns < best_ns {
                 best = cur;
+                best_ns = cur_ns;
             }
             cur = self.nodes[cur as usize].next;
         }
         best
     }
 
-    fn cascade_level(&mut self, origin: Instant, level: usize, slot: usize) {
+    fn cascade_level(&mut self, level: usize, slot: usize) {
         let mut cur = self.heads[level][slot];
         let tail = self.tails[level][slot];
         let bit = 1u64 << slot;
@@ -768,13 +923,16 @@ impl<T> HierarchicalWheel<T> {
         // For a monotone chain, equal destinations for both endpoints imply
         // that every timer goes to that bucket. Keep the existing links.
         if order != 0 {
-            let first_tick = Self::tick_of(origin, self.nodes[cur as usize].at);
-            let last_tick = Self::tick_of(origin, self.nodes[tail as usize].at);
+            let first_tick = Self::tick_of_ns(self.nodes[cur as usize].at_ns);
+            let last_tick = Self::tick_of_ns(self.nodes[tail as usize].at_ns);
             let bucket = Self::bucket_for(self.current_tick, first_tick);
             let end_bucket = Self::bucket_for(self.current_tick, last_tick);
             let dest_level = bucket as usize / SLOTS;
             let dest_slot = bucket as usize % SLOTS;
-            if bucket == end_bucket && dest_level < level && self.heads[dest_level][dest_slot] == NONE {
+            if bucket == end_bucket
+                && dest_level < level
+                && self.heads[dest_level][dest_slot] == NONE
+            {
                 self.heads[dest_level][dest_slot] = cur;
                 self.tails[dest_level][dest_slot] = tail;
                 let dest_bit = 1u64 << dest_slot;
@@ -792,14 +950,14 @@ impl<T> HierarchicalWheel<T> {
         while cur != NONE {
             let node = &self.nodes[cur as usize];
             let next = node.next;
-            let tick = Self::tick_of(origin, node.at);
+            let tick = Self::tick_of_ns(node.at_ns);
             let bucket = Self::bucket_for(self.current_tick, tick);
             self.link_node(cur, bucket);
             cur = next;
         }
     }
 
-    fn rebucket_overflow(&mut self, origin: Instant) {
+    fn rebucket_overflow(&mut self) {
         let mut cur = self.overflow_head;
         self.overflow_head = NONE;
         self.overflow_tail = NONE;
@@ -807,7 +965,7 @@ impl<T> HierarchicalWheel<T> {
         while cur != NONE {
             let node = &self.nodes[cur as usize];
             let next = node.next;
-            let tick = Self::tick_of(origin, node.at);
+            let tick = Self::tick_of_ns(node.at_ns);
             let bucket = Self::bucket_for(self.current_tick, tick);
             self.link_node(cur, bucket);
             cur = next;
@@ -819,7 +977,8 @@ impl<T> HierarchicalWheel<T> {
             return 0;
         }
         let origin = self.origin.expect("non-empty wheel must have origin");
-        let target_tick = Self::tick_of(origin, now);
+        let now_ns = Self::offset_ns(origin, now);
+        let target_tick = Self::tick_of_ns(now_ns);
         let start = out.len();
 
         while out.len() - start < limit && self.len > 0 {
@@ -838,7 +997,7 @@ impl<T> HierarchicalWheel<T> {
                     if head == NONE {
                         break;
                     }
-                    if slot_tick == target_tick && self.nodes[head as usize].at > now {
+                    if slot_tick == target_tick && self.nodes[head as usize].at_ns > now_ns {
                         self.current_tick = self.current_tick.max(target_tick);
                         self.release_idle_storage();
                         return out.len() - start;
@@ -868,14 +1027,15 @@ impl<T> HierarchicalWheel<T> {
                 if bm != 0 {
                     let slot = bm.trailing_zeros() as usize;
                     let level_mask = (1u64 << ((level + 1) * 6)) - 1;
-                    let bucket_start = (self.current_tick & !level_mask) | ((slot as u64) << (level * 6));
+                    let bucket_start =
+                        (self.current_tick & !level_mask) | ((slot as u64) << (level * 6));
                     if bucket_start > target_tick {
                         self.current_tick = self.current_tick.max(target_tick);
                         self.release_idle_storage();
                         return out.len() - start;
                     }
                     self.current_tick = self.current_tick.max(bucket_start);
-                    self.cascade_level(origin, level, slot);
+                    self.cascade_level(level, slot);
                     cascaded = true;
                     break;
                 }
@@ -885,16 +1045,11 @@ impl<T> HierarchicalWheel<T> {
             }
 
             if self.overflow_head != NONE {
-                // Instant order also orders the millisecond ticks. Convert
-                // just the minimum deadline while scanning overflow.
                 let earliest = self.earliest_in_chain(self.overflow_head);
-                let min_tick = Self::tick_of(origin, self.nodes[earliest as usize].at);
+                let min_tick = Self::tick_of_ns(self.nodes[earliest as usize].at_ns);
                 self.current_tick = self.current_tick.max(min_tick.min(target_tick));
-                // Even a poll before the first deadline can put it within the
-                // four wheel levels. Restore the bucket invariant before a
-                // later insert or next_due can observe the new cursor.
                 if Self::bucket_for(self.current_tick, min_tick) != OVERFLOW_BUCKET {
-                    self.rebucket_overflow(origin);
+                    self.rebucket_overflow();
                 }
                 if min_tick > target_tick {
                     break;
@@ -978,19 +1133,22 @@ impl<T> HierarchicalWheel<T> {
     where
         T: Copy,
     {
-        if self.nodes.capacity() < 16_384 || self.len > self.nodes.capacity() / 4 || self.len == 0 {
+        if self.nodes.capacity() < 16_384 || self.len > self.nodes.capacity() / 4 || self.len == 0
+        {
             return;
         }
         let Some(generation) = self.highest_generation.checked_add(1) else {
             return;
         };
-        let mut items: Vec<(Instant, u64, T)> = Vec::with_capacity(self.len);
+        let origin = self.origin.expect("non-empty wheel must have origin");
+        let mut items: Vec<(i64, T)> = Vec::with_capacity(self.len);
         for level in 0..LEVELS {
             for slot in 0..SLOTS {
                 let mut cur = self.heads[level][slot];
                 while cur != NONE {
                     let n = &self.nodes[cur as usize];
-                    items.push((n.at, n.order, n.payload.unwrap()));
+                    debug_assert!(n.is_occupied());
+                    items.push((n.at_ns, unsafe { n.payload.assume_init_read() }));
                     cur = n.next;
                 }
             }
@@ -998,17 +1156,20 @@ impl<T> HierarchicalWheel<T> {
         let mut cur = self.overflow_head;
         while cur != NONE {
             let n = &self.nodes[cur as usize];
-            items.push((n.at, n.order, n.payload.unwrap()));
+            debug_assert!(n.is_occupied());
+            items.push((n.at_ns, unsafe { n.payload.assume_init_read() }));
             cur = n.next;
         }
-        items.sort_unstable_by_key(|&(at, order, _)| (at, order));
+        // Stable sort preserves FIFO across equal `at_ns`.
+        items.sort_by_key(|&(at_ns, _)| at_ns);
         let mut compact = Self::new();
-        compact.origin = self.origin;
+        compact.origin = Some(origin);
         compact.current_tick = self.current_tick;
         compact.first_generation = generation;
         compact.highest_generation = generation;
-        for (at, _, payload) in items {
-            let h = compact.insert(at, payload);
+        for (at_ns, payload) in items {
+            let at = Self::instant_of(origin, at_ns);
+            let h = compact.insert_with_origin(origin, at, payload);
             rebind(payload, h);
         }
         *self = compact;
@@ -1018,7 +1179,102 @@ impl<T> HierarchicalWheel<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+
+    #[test]
+    fn node_sizes_match_c1m_spec() {
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct RecvWait {
+            slot: u32,
+            epoch: u32,
+        }
+        #[repr(C, align(8))]
+        struct Envelope64([u8; 64]);
+        #[repr(C)]
+        struct BizTimer {
+            target_pid: u64,
+            env: Envelope64,
+        }
+        assert_eq!(std::mem::size_of::<Node<RecvWait>>(), 32);
+        assert_eq!(std::mem::size_of::<Node<BizTimer>>(), 96);
+    }
+
+    #[test]
+    fn drop_releases_live_non_copy_payloads_without_double_dropping_free_slots() {
+        struct DropTrack(Arc<AtomicUsize>);
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let origin = Instant::now();
+        {
+            let mut w = HierarchicalWheel::new();
+            let mut handles = Vec::new();
+            for i in 0..600u64 {
+                handles.push(w.insert(
+                    origin + Duration::from_millis(10 + i),
+                    DropTrack(Arc::clone(&drops)),
+                ));
+            }
+            for &h in handles.iter().step_by(3) {
+                assert!(w.remove(h).is_some());
+            }
+            assert_eq!(drops.load(AtomicOrdering::Acquire), 200);
+            let mut out = Vec::new();
+            assert_eq!(
+                w.expire_due(origin + Duration::from_millis(100), 64, &mut out),
+                60
+            );
+            drop(out);
+            assert_eq!(drops.load(AtomicOrdering::Acquire), 260);
+            // Remaining 340 live nodes must drop cleanly when `w` goes out of scope.
+        }
+        assert_eq!(drops.load(AtomicOrdering::Acquire), 600);
+    }
+
+    #[test]
+    fn reschedule_in_place_relinks_across_levels_with_zero_allocations() {
+        let origin = Instant::now();
+        let mut w = HierarchicalWheel::new();
+        let h1 = w.insert_with_now(origin, origin + Duration::from_millis(20), (1u32, 10u32));
+        let h2 = w.insert_with_now(origin, origin + Duration::from_millis(50), (2u32, 20u32));
+        let cap_before = w.slab_capacity();
+        assert_eq!(w.next_due(), Some(origin + Duration::from_millis(20)));
+
+        // Reschedule h1 out to 30s (crosses L0 -> L2) and bump epoch 10 -> 11.
+        assert!(w.reschedule_in_place(
+            h1,
+            origin + Duration::from_secs(30),
+            |p| p.1 = 11
+        ));
+        assert_eq!(w.len(), 2);
+        assert_eq!(w.slab_capacity(), cap_before);
+        // Earliest must immediately refresh to h2 (50ms).
+        assert_eq!(w.next_due(), Some(origin + Duration::from_millis(50)));
+
+        // Reschedule h1 back earlier than h2 (15ms).
+        assert!(w.reschedule_in_place(
+            h1,
+            origin + Duration::from_millis(15),
+            |p| p.1 = 12
+        ));
+        assert_eq!(w.next_due(), Some(origin + Duration::from_millis(15)));
+
+        let mut out = Vec::new();
+        assert_eq!(
+            w.expire_due(origin + Duration::from_millis(20), 16, &mut out),
+            1
+        );
+        assert_eq!(out, vec![(1, 12)]);
+        // Rescheduling an already-fired handle must return false.
+        assert!(!w.reschedule_in_place(h1, origin + Duration::from_secs(1), |_| {}));
+        assert_eq!(w.remove_by_slot(h2.slot_index()), Some((2, 20)));
+        assert!(w.is_empty());
+    }
 
     #[test]
     fn delay_zero_and_past_deadlines_never_wrap() {
@@ -1073,7 +1329,10 @@ mod tests {
         for &ms in &pts {
             assert_eq!(w.next_due(), Some(origin + Duration::from_millis(ms)));
             out.clear();
-            assert_eq!(w.expire_due(origin + Duration::from_millis(ms), 16, &mut out), 1);
+            assert_eq!(
+                w.expire_due(origin + Duration::from_millis(ms), 16, &mut out),
+                1
+            );
             assert_eq!(out, [ms]);
         }
         assert!(w.is_empty());
@@ -1144,7 +1403,10 @@ mod tests {
         let _ = w.insert(d_6h, 6u64);
         let _ = w.insert(d_24h, 24u64);
         let mut out = Vec::new();
-        assert_eq!(w.expire_due(origin + Duration::from_secs(5 * 3600), 16, &mut out), 0);
+        assert_eq!(
+            w.expire_due(origin + Duration::from_secs(5 * 3600), 16, &mut out),
+            0
+        );
         assert_eq!(w.expire_due(d_6h, 16, &mut out), 1);
         assert_eq!(out, vec![6]);
         out.clear();
@@ -1220,7 +1482,10 @@ mod tests {
         // generation monotonicity prevents stale handles from cancelling new timers.
         let mut new_handles = Vec::with_capacity(10_000);
         for i in 0..10_000u64 {
-            new_handles.push(w.insert(origin + Duration::from_secs(60 + (i % 60)), 500_000 + i));
+            new_handles.push(w.insert(
+                origin + Duration::from_secs(60 + (i % 60)),
+                500_000 + i,
+            ));
         }
         for &h in burst_handles.iter().step_by(37) {
             assert_eq!(w.remove(h), None);
@@ -1256,14 +1521,17 @@ mod tests {
             } else {
                 alloc_cnt += 1;
                 live_sum += c.live as usize;
-                // Walk local free list and verify count + payload.is_none().
+                // Walk local free list and verify count + !is_occupied().
                 let mut free_seen = 0usize;
                 let mut cur = c.free_head;
                 while cur != NONE_LOCAL {
                     let n = &c.nodes[cur as usize];
-                    assert!(n.payload.is_none(), "free slot has live payload in chunk {ci}");
+                    assert!(!n.is_occupied(), "free slot marked occupied in chunk {ci}");
                     free_seen += 1;
-                    assert!(free_seen <= c.nodes.len(), "cycle in local free list of chunk {ci}");
+                    assert!(
+                        free_seen <= c.nodes.len(),
+                        "cycle in local free list of chunk {ci}"
+                    );
                     cur = n.next as u16;
                 }
                 assert_eq!(
@@ -1390,7 +1658,10 @@ mod tests {
         for c in 0..200u64 {
             live_pins.push((c, w.insert(origin + Duration::from_secs(72 * 3600), c)));
             for i in 0..255u64 {
-                shorts.push(w.insert(origin + Duration::from_millis(50), 10_000 + c * 256 + i));
+                shorts.push(w.insert(
+                    origin + Duration::from_millis(50),
+                    10_000 + c * 256 + i,
+                ));
             }
         }
         // Plus 16 extra pure-short burst chunks at the tail.
@@ -1447,7 +1718,7 @@ mod tests {
         let mut next_payload = 1u64;
         for step in 0..25_000usize {
             let r = next_rand() % 100;
-            if r < 45 || (step % 4000 < 1200 && r < 85) {
+            if r < 40 || (step % 4000 < 1200 && r < 80) {
                 // Burst inserts across short + medium + long horizons.
                 let delay_ms = match next_rand() % 20 {
                     0 => 24 * 3600 * 1000 + (next_rand() % 10_000),
@@ -1458,8 +1729,21 @@ mod tests {
                 let val = next_payload;
                 next_payload += 1;
                 let h = w.insert(at, val);
-                assert!(model.insert(h, (at, val)).is_none(), "duplicate live TimerHandle");
+                assert!(
+                    model.insert(h, (at, val)).is_none(),
+                    "duplicate live TimerHandle"
+                );
                 live_handles.push(h);
+            } else if r < 52 && !live_handles.is_empty() {
+                // In-place reschedule to a new deadline!
+                let idx = (next_rand() as usize) % live_handles.len();
+                let h = live_handles[idx];
+                let delay_ms = next_rand() % 5_000;
+                let new_at = origin + Duration::from_millis(now_ms + delay_ms);
+                let new_val = next_payload;
+                next_payload += 1;
+                assert!(w.reschedule_in_place(h, new_at, |v| *v = new_val));
+                model.insert(h, (new_at, new_val));
             } else if r < 75 && !live_handles.is_empty() {
                 // Random cancel.
                 let idx = (next_rand() as usize) % live_handles.len();
@@ -1470,10 +1754,14 @@ mod tests {
                     stale_handles.push(h);
                 }
             } else if r < 85 && !stale_handles.is_empty() {
-                // Stale handle cancel must ALWAYS return None.
+                // Stale handle cancel & reschedule must ALWAYS return None / false.
                 let idx = (next_rand() as usize) % stale_handles.len();
                 let h = stale_handles[idx];
                 assert_eq!(w.remove(h), None, "stale handle matched a live slot!");
+                assert!(
+                    !w.reschedule_in_place(h, origin + Duration::from_secs(1), |_| {}),
+                    "stale handle rescheduled a live slot!"
+                );
             } else {
                 // Advance time and expire a batch.
                 now_ms += 1 + (next_rand() % 400);
@@ -1490,7 +1778,9 @@ mod tests {
                 }
                 let mut fired_now = std::collections::HashSet::with_capacity(out.len());
                 for v in out {
-                    let h = by_val.remove(&v).expect("wheel fired unexpected or early timer");
+                    let h = by_val
+                        .remove(&v)
+                        .expect("wheel fired unexpected or early timer");
                     let (at, _) = model.remove(&h).unwrap();
                     assert!(at <= deadline);
                     fired_now.insert(h);
@@ -1519,7 +1809,10 @@ mod tests {
         let mut expected_vals: Vec<u64> = model.values().map(|&(_, v)| v).collect();
         out.sort_unstable();
         expected_vals.sort_unstable();
-        assert_eq!(out, expected_vals, "drained timer payloads diverged from reference model");
+        assert_eq!(
+            out, expected_vals,
+            "drained timer payloads diverged from reference model"
+        );
         assert!(w.slab_capacity() < 4096);
         assert_slab_invariants(&w);
     }

@@ -57,6 +57,7 @@ pub mod service_events;
 pub mod std_io;
 pub mod process;
 pub mod local_actor;
+pub mod proc_engine;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::{Arc,Mutex,MutexGuard};

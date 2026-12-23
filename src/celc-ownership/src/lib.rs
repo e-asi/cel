@@ -683,7 +683,7 @@ impl Scanner{
        Some(name) if !self.bindings.contains_key(name)&&name!="state"=>
         self.diagnose("BorrowUnknownRoot",
          format!("cannot establish a lexical lifetime for borrow of {name}")),
-       Some("state")=>self.diagnose("BorrowActorState",
+       Some("state") if !self.bindings.contains_key("state")=>self.diagnose("BorrowActorState",
         "versioned Actor state cannot be referenced outside an owned snapshot"),
        _=>{}
       }
@@ -699,7 +699,7 @@ impl Scanner{
        self.diagnose("BorrowIntoAwait",
         "await effect arguments cannot retain temporary or captured references");
       }
-      if Self::contains_actor_state(operand){
+      if !self.bindings.contains_key("state")&&Self::contains_actor_state(operand){
        self.diagnose("ActorStateAcrossSuspend",
         "Actor state must be read into canonical owned values before await");
       }

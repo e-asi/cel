@@ -466,6 +466,7 @@ dependencies = [
  "cel-loader",
  "cel-mailbox",
  "cel-net",
+ "cel-proc",
  "cel-runtime",
  "cel-scheduler",
  "cel-schema",
@@ -529,6 +530,19 @@ name = "cel-noded"
 version = "1.0.0-rc.1"
 dependencies = [
  "cel-distributed",
+]
+
+[[package]]
+name = "cel-proc"
+version = "0.0.1"
+dependencies = [
+ "arc-swap",
+ "cel-code-lifetime",
+ "cel-scheduler",
+ "cel-timer",
+ "crossbeam-deque",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]

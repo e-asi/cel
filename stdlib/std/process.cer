@@ -1,0 +1,113 @@
+//! C1M Erlang-on-Cel 轻量进程原语与生命周期控制模块。
+//!
+//! 每个进程拥有独立的 320B 缓存行隔离 `ProcessSlot`（PCB）、单一无锁 MPSC 邮箱与
+//! `ProcessCold` 局部双槽有序锁关联表，支持 `spawn` / `spawn_link` / `spawn_monitor`、
+//! `target ! msg`、`receive ... after ('infinity' | 0 | ms)`、`trap_exit` 与 `'kill'` -> `'killed'` 一步降级。
+module process.
+export_all.
+
+/// 可转换为标准 `ExitReason` 的退出原因契约（支持单引号 `'atom'` 与 `ExitReason` 枚举）。
+trait IntoExitReason {
+    into_exit_reason(value: Self): ExitReason;
+}
+
+impl IntoExitReason for ExitReason {
+    into_exit_reason(value: Self): ExitReason -> value.
+}
+
+impl IntoExitReason for atom {
+    into_exit_reason(value: Self): ExitReason ->
+        case value of
+            'normal' -> ExitReason::Normal;
+            'shutdown' -> ExitReason::Shutdown;
+            'kill' -> ExitReason::Kill;
+            'killed' -> ExitReason::Killed;
+            'mailbox_overflow' -> ExitReason::MailboxOverflow;
+            _ -> ExitReason::Custom(value)
+        end.
+}
+
+/// 将 `ExitReason` 归一化为标准 `atom` 表示。
+reason_to_atom(reason: ExitReason): atom ->
+    case reason of
+        ExitReason::Normal -> 'normal';
+        ExitReason::Shutdown -> 'shutdown';
+        ExitReason::Kill -> 'kill';
+        ExitReason::Killed -> 'killed';
+        ExitReason::MailboxOverflow -> 'mailbox_overflow';
+        ExitReason::Custom(a) -> a
+    end.
+
+/// 返回当前执行进程的 64-bit `Pid`。
+self(): Pid -> __cel_proc_self().
+
+/// 将静态类型或通用 `Pid` 零开销擦除为通用 `Pid`。
+as_any(pid: Pid): Pid -> pid.
+
+/// 创建独立无关联轻量进程，立即返回新进程 `Pid`。
+spawn(entry: Fn<void>): Pid -> __cel_proc_spawn_fn(entry).
+
+/// 创建与当前进程原子建立双向 `link` 的轻量进程（保证在子进程被调度前完成建边）。
+spawn_link(entry: Fn<void>): Pid -> __cel_proc_spawn_link_fn(entry).
+
+/// 创建由当前进程单向 `monitor` 监视的轻量进程（保证在子进程被调度前完成建边）。
+spawn_monitor(entry: Fn<void>): {Pid, MonitorRef} -> __cel_proc_spawn_monitor_fn(entry).
+
+/// 向目标 `Pid` 异步非阻塞发送消息（目标不存在或已退出时静默丢弃；自动按队列深度施加发送背压）。
+send<M>(target: Pid, msg: M): void -> __cel_proc_send_op(target, msg).
+
+/// 与目标进程建立双向异常传播关联（目标已退出时按 Erlang 语义投递 `'noproc'` 信号）。
+link(target: Pid): bool -> __cel_proc_link(target).
+
+/// 解除与目标进程的双向异常传播关联。
+unlink(target: Pid): void -> __cel_proc_unlink(target).
+
+/// 开启或关闭当前进程的外部退出信号捕获（返回修改前的旧状态）。
+/// 开启后，非 `'kill'` 的外部退出信号将转化为邮箱消息而非直接连带终止当前进程。
+trap_exit(enable: bool): bool -> __cel_proc_trap_exit(enable).
+
+/// 向目标进程发送退出信号。若 `reason` 为 `'kill'` / `ExitReason::Kill`，目标不可捕获立即终止，
+/// 且向下游关联进程广播时原因自动一步降级为 `'killed'`。
+exit<R: IntoExitReason>(target: Pid, reason: R): bool ->
+    __cel_proc_exit_signal(target, IntoExitReason::into_exit_reason(reason)).
+
+/// 立即以指定原因主动终止当前进程（自杀不受自身 `trap_exit` 拦截）。
+exit_self<R: IntoExitReason>(reason: R): void ->
+    __cel_proc_exit_self(IntoExitReason::into_exit_reason(reason)).
+
+/// 单向监视目标进程；若目标已死或不存在，立即向当前进程邮箱投递 `Down(..., 'noproc')`。
+monitor(target: Pid): MonitorRef -> __cel_proc_monitor(target).
+
+/// 取消单向存活监视（不主动清理邮箱中可能已到达的残留 `Down` 消息）。
+demonitor(mref: MonitorRef): bool -> __cel_proc_demonitor(mref, false).
+
+/// 取消单向存活监视；当 `flush == true` 时同步排空邮箱中同 `mref` 的残留 `Down` 消息。
+demonitor(mref: MonitorRef, flush: bool): bool -> __cel_proc_demonitor(mref, flush).
+
+/// 在全局 O(1) `AtomPidTable` 中为存活进程注册唯一原子名。
+register(name: atom, pid: Pid): bool -> __cel_proc_register(name, pid).
+
+/// 注销全局原子注册名。
+unregister(name: atom): bool -> __cel_proc_unregister(name).
+
+/// 按原子名 O(1) 无锁查询当前存活进程 `Pid`。
+whereis(name: atom): Option<Pid> -> __cel_proc_whereis(name).
+
+/// 判断本地 `Pid` 当前是否存活。
+is_alive(pid: Pid): bool -> __cel_proc_is_alive(pid).
+
+/// 触发当前进程深度休眠压缩（释放溢出帧与临时缓冲容量，压降至 `<= 320 B` 常驻态）。
+hibernate(): void -> __cel_proc_hibernate().
+
+/// 无锁读取目标进程的实时自省快照（存活位、近似邮箱深度、累计 Reductions、`trap_exit` 与驻留字节）。
+info(pid: Pid): Option<ProcessInfo> -> __cel_proc_info(pid).
+
+/// 分配唯一请求关联 `Ref`，并在当前进程双槽 `recv_marks` 书签环登记当前邮箱尾位置，
+/// 使后续带 `^ref` 的选择性 `receive` 可 $O(1)$ 跳过旧积压消息。
+make_ref(): Ref -> __cel_proc_make_ref().
+
+/// 提取 `Pid` 的底层 64-bit 原始编码 `[node:12 | gen:28 | slot:24]`。
+pid_to_u64(pid: Pid): u64 -> __cel_proc_pid_to_u64(pid).
+
+/// 从 64-bit 原始编码还原 `Pid` 值对象。
+u64_to_pid(raw: u64): Pid -> __cel_proc_u64_to_pid(raw).

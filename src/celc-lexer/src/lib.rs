@@ -353,7 +353,7 @@ pub fn tokenize_into(input:&str,tokens:&mut Vec<Token>)->Result<(),Vec<LexError>
      '{'=>"{",'}'=>"}",'('=>"(",')'=>")",'['=>"[",']'=>"]",
      ':'=>":",';'=>";",','=>",",'.'=>".",'='=>"=",'+'=>"+",'-'=>"-",
      '*'=>"*",'/'=>"/",'%'=>"%",'<'=>"<",'>'=>">",'&'=>"&",
-     '|'=>"|",'?'=>"?",'@'=>"@",'#'=>"#",
+     '|'=>"|",'?'=>"?",'@'=>"@",'#'=>"#",'^'=>"^",'!'=>"!",
      _=>{pos+=c.len_utf8();errors.push(LexError{span:start..pos,message:format!("unexpected character: {c}")});continue;}
     };
     pos+=c.len_utf8();symbol=Some(s);
@@ -515,5 +515,12 @@ mod tests{
   let toks=tokenize("a |> b |>> c || <<1, 2>> |>>d").unwrap();
   let syms:Vec<&str>=toks.iter().filter_map(|t|match t.kind{Kind::Symbol(s)=>Some(s),_=>None}).collect();
   assert_eq!(syms,vec!["|>","|>>","||","<<",",",">>","|>>"]);
+ }
+
+ #[test]
+ fn tokenizes_pin_caret_and_bang_send_without_conflicting_with_not_equal(){
+  let toks=tokenize("pid ! {'tcp', ^sock} != other").unwrap();
+  let syms:Vec<&str>=toks.iter().filter_map(|t|match t.kind{Kind::Symbol(s)=>Some(s),_=>None}).collect();
+  assert_eq!(syms,vec!["!","{",",","^","}","!="]);
  }
 }

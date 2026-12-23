@@ -75,11 +75,17 @@ flowchart TB
 | **创建与原子绑定** | `spawn(fn) -> Pid<M>` / `spawn_link(fn) -> Pid<M>` / `spawn_monitor(fn) -> {Pid<M>, MonitorRef}` | 从本地 Worker FIFO 空闲槽环 $O(1)$ 分配 `ProcessSlot`；`link` 与 `monitor` 保证在新进程入队被调度**之前**原子建立完毕，杜绝出生即退出的竞态信号丢失 |
 | **自身身份与擦除** | `process:self() -> Pid` / `process:as_any(p: Pid<M>) -> Pid` | `Pid` 为 8 字节 `Copy` 值类型；强类型 `Pid<M>` 可零成本擦除为通用 `Pid` 存入 `pg`、注册表、定时器或跨异构模块传递 |
 | **异步消息发送** | `target ! msg`（或 `process:send(target, msg)`） | 无阻塞异步投递：目标已死静默丢弃（符合 Erlang `!` 语义）；根据目标邮箱深度 `approx_qlen` 动态扣减发送方 `1..=64` Reductions 实现自适应背压 |
-| **选择性接收** | `receive Pattern [when Guard] -> Body; ... [after TimeoutMs -> TimeoutBody] end` | 扫描当前进程唯一邮箱：匹配成功通过 `save_prev` $O(1)$ 摘除节点并复位 `save_cursor`；不匹配保留原位推进游标；无匹配且 `TimeoutMs > 0` 时挂载本地 `recv_wheel` 休眠让出 Worker |
+| **选择性接收** | `receive Pattern [when Guard] -> Body; ... [after Timeout -> TimeoutBody] end` | 扫描当前进程唯一邮箱：匹配成功通过 `save_prev` $O(1)$ 摘除节点并复位 `save_cursor`；无匹配时按 `'infinity'`（零定时器挂起）、`0`（非阻塞内联跳转）、`1..MAX-1`（挂载 `recv_wheel`）三档分流 |
 | **业务定时器** | `timer:send_after(ms, target, msg) -> TimerRef` / `timer:cancel(tref) -> bool` | 挂载至当前 Worker 的 `biz_wheel` 实例；`cancel` 通过 `TimerRef` 位域 $O(1)$ 定位所属分片摘除，精确返回是否赶在触发前取消成功 |
 | **关联与信号控制** | `process:link(pid)` / `process:unlink(pid)` / `process:trap_exit(enable) -> bool` / `process:exit(pid, reason)` | 双向异常传播控制；`trap_exit(true)` 将外部非 `'kill'` 退出信号转化为邮箱 `Info::Exit(from, reason)` 消息 |
 | **单向存活监视** | `process:monitor(pid) -> MonitorRef` / `process:demonitor(mref, flush: bool) -> bool` | 目标不存在或已退出时立即向观察者邮箱投递 `Info::Down(mref, pid, 'noproc')`；`flush = true` 自动清理邮箱内同 `mref` 的残留 `Down` 消息 |
 | **休眠与线上自省** | `process:hibernate()` / `process:info(pid)` | `hibernate` 释放溢出扩展帧与容器冗余容量将驻留内存压至 $\le 320\text{ B}$；`info` 无锁读取队列深度、累计 Reductions 与运行状态 |
+
+**`receive ... after Timeout` 三档快路径与静态类型单字编码契约**：
+* **统一单寄存器 ABI（`INFINITY = u64::MAX`）**：为在静态强类型下兼顾 Erlang 动态传入 `'infinity'` 的表达力，`after <expr>` 同时接受原子字面量 `'infinity'`、整数表达式 `ms: u64` 以及标准库枚举 `Timeout`（`Timeout::Ms(u64) | Timeout::Infinity`），在 MIR 与 Cranelift 层统一折叠为单个 `u64` 寄存器（`'infinity'` 与 `Timeout::Infinity` 编码为哨兵值 `u64::MAX`，零额外字节）。
+* **档位 1 —— 无 `after` 或 `'infinity'`（`timeout == u64::MAX`，零定时器路径）**：挂起时**完全不触碰 `recv_wheel`**（0 时间轮节点分配，100 万挂在 `'infinity'` 上的常驻进程总内存仅 `320.0 MiB`）；若源码直接书写字面量 `after 'infinity' -> ...`，编译器前端直接对 `TimeoutBody` 执行死代码消除（DCE），产出与无 `after` 完全一致的机器码。
+* **档位 2 —— 非阻塞轮询（`timeout == 0`）**：同样**不触碰 `recv_wheel`、不挂起让出 Worker**；扫完当前邮箱无匹配消息后，直接在当前物理寄存器帧内联跳转至 `TimeoutBody` 执行（对齐 Erlang 经典的非阻塞排空邮箱惯用法）。
+* **档位 3 —— 有限正超时（`0 < timeout < u64::MAX`）**：仅在邮箱扫完无匹配消息且超时为有限正毫秒数时，才挂载或原地改期本地 Worker 的 `recv_wheel` 并让出执行权。
 
 ### 2.2 模式一：`spawn` 自由进程与多阶段状态机
 
@@ -237,17 +243,17 @@ handle_cast(msg: Cast, s: State): gen_server::CastResult<State> ->
 handle_info(info: gen_server::Info, s: State): gen_server::CastResult<State> ->
     case info of
         // 关联的临时计算进程正常结束
-        gen_server::Info::Exit(_pid, ExitReason::Normal) ->
+        gen_server::Info::Exit({_pid, ExitReason::Normal}) ->
             if s.pending_tasks > 0 -> s.pending_tasks -= 1 end,
             gen_server:noreply_timeout(s, 30000);
 
         // 关联进程被外部 exit(pid, 'kill') 强杀后，广播信号已自动降级为 'killed'，可在此安全捕获清理
-        gen_server::Info::Exit(dead_pid, ExitReason::Killed) ->
+        gen_server::Info::Exit({dead_pid, ExitReason::Killed}) ->
             s.members = remove_member(s.members, dead_pid),
             gen_server:noreply_timeout(s, 30000);
 
         // 其他关联异常退出
-        gen_server::Info::Exit(dead_pid, _reason) ->
+        gen_server::Info::Exit({dead_pid, _reason}) ->
             s.members = remove_member(s.members, dead_pid),
             gen_server:noreply_timeout(s, 30000);
 
@@ -491,7 +497,8 @@ sequenceDiagram
     end
 ```
 
-* **零独立定时器后台线程与跨平台唤醒对齐**：彻底移除现有的 `"cel-local-actors"` 与 `"cel-await-clock"` 线程。每个 Scheduler Worker 直接复用 `src/cel-scheduler` 的 `IdlePollHook::poll_blocking(worker_idx, timeout_ms, should_park)` 与 `wake_worker(worker_idx)` 抽象，将阻塞等待时长设为 `min(recv_wheel.next_deadline(), biz_wheel.next_deadline())`——在 Linux 下驱动 `epoll_wait` + `eventfd` 跨核唤醒，在 Windows（`#[cfg(not(target_os = "linux"))]`）与 macOS 下无缝保持 IOCP / 高精度 Parker / `kqueue` 对等唤醒语义。
+* **有限超时动态切回 `'infinity'`（或无 `after`）时的旧槽立即回收**：若进程上一轮曾挂载有限超时（如 1 小时心跳，此时 `pcb.active_wait_timer != 0`），被消息唤醒后下一轮进入无 `after` 或 `timeout == u64::MAX ('infinity')` 的无限期挂起，在转入 `Waiting` 前必须检查 `pcb.active_wait_timer != 0`：若仍在原核则直接调用 `recv_wheel.remove(idx)` 归还 `NodeSlab` 槽位，若已迁移至异核则向原核 `remote_cancels` 推入 4B 槽号，随后立即清零 `pcb.active_wait_timer = 0`，杜绝长周期旧槽在时间轮内滞留白占 `32B`。
+* **实例规模与全 VM 零独立定时器线程收敛**：按 $N$ 个 Scheduler Worker 计，Actor 子系统共实例化 $2N$ 个 `HierarchicalWheel`（每核 1 个零锁 `recv_wheel` + 1 个细锁 `biz_wheel`，空轮头每核仅占 `~10.2 KiB`）。彻底移除现有的 `"cel-local-actors"`、`"cel-await-clock"` 以及 `WaitRegistry` 独立起的 `ShardedTimerService` 后台线程；每个 Scheduler Worker 复用 `src/cel-scheduler` 的 `IdlePollHook::poll_blocking(worker_idx, timeout_ms, should_park)` 与 `wake_worker(worker_idx)` 抽象，统一取本地轮最近到期时间作为阻塞上限，在 Linux（`epoll_wait` + `eventfd`）、Windows（IOCP / 高精度 Parker）与 macOS（`kqueue`）下实现全进程 **0 独立定时器线程** 与对等跨核唤醒。
 
 ## 6. Stackless Cranelift 状态机与 4000 Reductions 公平调度器
 

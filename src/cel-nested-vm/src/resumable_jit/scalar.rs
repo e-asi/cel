@@ -1515,6 +1515,7 @@ impl Plan {
                     if celc_async_mir::owned::table_point_callee(name).is_none()
                         && !celc_async_mir::owned::is_direct_local_op(name)
                         && celc_async_mir::owned::inline_packet4_callee(name).is_none()
+                        && celc_async_mir::owned::inline_proc_callee(name).is_none()
                         && !leaves.contains_key(name) && !celc_mir::codecs::is_builtin(name)
                         && !crate::cranelift_jit::is_host_call(name) && crate::nif::parse_nif_callee(name).is_none()
                     {
@@ -1583,7 +1584,7 @@ impl Plan {
         let managed = |op: &Op| match op {
             Op::Record { dest, .. } => record::flat_width(&f.kinds[dest.0]).is_none() && (has_send || crate::jit_fuel::fixed_instruction(f, op)),
             Op::Const { .. } | Op::Clone { .. } | Op::WithField { .. } => has_send && !supported_op(f, op),
-            Op::Call { name, .. } => !celc_async_mir::owned::is_direct_local_op(name) && celc_async_mir::owned::inline_packet4_callee(name).is_none() && helpers.is_some_and(|table| table.contains_key(name)) && !leaves.contains_key(name),
+            Op::Call { name, .. } => !celc_async_mir::owned::is_direct_local_op(name) && celc_async_mir::owned::inline_packet4_callee(name).is_none() && celc_async_mir::owned::inline_proc_callee(name).is_none() && helpers.is_some_and(|table| table.contains_key(name)) && !leaves.contains_key(name),
             _ => direct_send(op) && scalar_send(f, op, &row_widths).is_none(),
         };
         let admitted = |i,n,op: &Op| managed(op) || special(i,n,op) || supported_op(f,op) || matches!(op, Op::Phi { dest, .. } if vectors.is_some() && is_view_container(&f.kinds[dest.0]));

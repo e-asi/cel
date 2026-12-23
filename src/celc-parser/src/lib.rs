@@ -59,6 +59,7 @@ pub use conditionals::{ConditionalError, select_conditionals};
 mod traits;
 mod tuples;
 pub mod list_patterns;
+pub mod proc_syntax;
 mod receive_selectors;
 #[cfg(test)] mod trait_tests;
 pub fn is_defer_marker_name(name:&str)->bool{name==lc_sugar_ext::DEFER_MARKER}
@@ -70,12 +71,10 @@ pub fn is_inferred_lambda_type(name:&str)->bool{name==LAMBDA_OUTPUT||name.starts
 const RECEIVE_BINDING_PREFIX: &str = "__cel_receive_reply_";
 
 /// The legacy receive(ref, schema, timeout) call remains an ordinary call.
+/// Both `receive <ref> of ... end` and unified mailbox `receive ... end` open an `end`-delimited block.
 pub fn starts_receive_block(tokens: &[Token]) -> bool {
- let [Token { kind: Kind::Ident(name), .. }, reference @ ..] = tokens else { return false };
- name == "receive" && matches!(reference, [
-  Token { kind: Kind::Ident(_) | Kind::Keyword("case" | "if") | Kind::Eof, .. },
-  ..
- ] | [Token { kind: Kind::Symbol("?"), .. }, Token { kind: Kind::Ident(_), .. }, ..])
+ let [Token { kind: Kind::Ident(name), .. }, rest @ ..] = tokens else { return false };
+ name == "receive" && !matches!(rest, [Token { kind: Kind::Symbol("("), .. }, ..])
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
@@ -359,10 +358,11 @@ struct Parser<'a>{tokens:Vec<Token>,pos:usize,diagnostics:Vec<Diagnostic>,lifted
  struct_defaults:std::collections::HashMap<String,Vec<(String,Option<Expr>)>>,
  fn_defaults:std::collections::HashMap<(String,usize),Vec<Option<Expr>>>,sugar_seq:usize,
  expression_depth:usize,block_depth:usize,loop_stack:Vec<LoopFrame>,codec_impls:Vec<ImplDecl>,
+ behaviours:Vec<String>,call_reply_variants:Vec<proc_syntax::CallReplyVariantMeta>,
  defer_cloned_nodes:usize,pattern_cloned_nodes:usize,repeat_nodes:usize,repeat_bytes:usize}
 impl Parser<'_>{
  fn new(tokens:Vec<Token>)->Self{
-  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,loop_stack:vec![],codec_impls:vec![],defer_cloned_nodes:0,pattern_cloned_nodes:0,repeat_nodes:0,repeat_bytes:0}
+  Self{tokens,pos:0,diagnostics:vec![],lifted:vec![],type_scope:vec![],where_scope:vec![],inferred_receives:false,snippet:false,code_change:false,constants:Default::default(),macros:Default::default(),aliases:vec![],prior_aliases:&[],type_lookahead:None,current_spans:None,function_spans:Default::default(),struct_defaults:Default::default(),fn_defaults:Default::default(),sugar_seq:0,expression_depth:0,block_depth:0,loop_stack:vec![],codec_impls:vec![],behaviours:vec![],call_reply_variants:vec![],defer_cloned_nodes:0,pattern_cloned_nodes:0,repeat_nodes:0,repeat_bytes:0}
  }
  fn source_span(&self,start:usize,end:usize)->Option<SourceLoc>{
   if start<self.macros.source_start||self.macros.line_starts.is_empty(){return None;}
@@ -506,15 +506,24 @@ impl Parser<'_>{
   self.expect("{")?;
   let mut variants=Vec::new();let mut seen=HashSet::new();
   while !self.at("}")&&!self.eof(){
-   let name=self.name()?;
-   if !seen.insert(name.clone()){
-    return self.fail(format!("duplicate enum variant: {name}"));
+   let vname=self.name()?;
+   if !seen.insert(vname.clone()){
+    return self.fail(format!("duplicate enum variant: {vname}"));
    }
    let payload=if self.eat("("){
     let ty=if self.at(")"){None}else{Some(self.ty()?)};
     self.expect(")")?;ty
    }else{None};
-   variants.push(EnumVariant{name,payload});
+   if self.eat("->"){
+    let reply_ty=self.ty()?;
+    self.call_reply_variants.push(proc_syntax::CallReplyVariantMeta{
+     enum_name:name.clone(),
+     variant_index:variants.len(),
+     variant_name:vname.clone(),
+     reply_ty,
+    });
+   }
+   variants.push(EnumVariant{name:vname,payload});
    if !self.eat(","){break;}
   }
   self.expect("}")?;
@@ -681,7 +690,7 @@ impl Parser<'_>{
    Token{kind:Kind::Symbol("."),span:dot},Token{kind:Kind::Ident(_),span:field},..
   ]if dot.end==field.start);
   dot_field||matches!(self.current().kind,Kind::Symbol(
-   "?"|"??"|"("|"["|"="|"+="|"-="|"*="|"/="|"%="|"=="|"!="|"<"|"<="|">"|">="|"+"|"-"|"*"|"/"|"%"|"|>"|"|>>"
+   "?"|"??"|"("|"["|"="|"+="|"-="|"*="|"/="|"%="|"!"|"=="|"!="|"<"|"<="|">"|">="|"+"|"-"|"*"|"/"|"%"|"|>"|"|>>"
   )|Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr"))
  }
  fn parse_inline_return(&mut self)->Result<Statement,Diagnostic>{
@@ -853,7 +862,7 @@ impl Parser<'_>{
      Kind::Ident(id) if id=="_"=>{wildcard=true;false},
      Kind::Ident(id) if matches!(id.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err") => true,
      Kind::Ident(n) => !names.insert(n.as_str())||matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Symbol("::"|"{"|"@"))),
-     Kind::Symbol("["|"{"|"#"|"<<")=>true,
+     Kind::Symbol("["|"{"|"#"|"<<"|"^")=>true,
      _=>false,
     };
     if is_pat{return true;}
@@ -1718,6 +1727,9 @@ impl Parser<'_>{
   }
  }
  fn receive_expression(&mut self)->Result<Expr,Diagnostic>{
+  if !proc_syntax::is_legacy_ref_receive(&self.tokens[self.pos+1..]){
+   return self.mailbox_receive_expression();
+  }
   let position=self.current().span.start;
   let id=self.binding_id();
   self.expect("receive")?;
@@ -2350,10 +2362,7 @@ impl Parser<'_>{
      if self.at(":")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(_) | Kind::Keyword("select"))){
       self.advance();
       let member=if self.eat("select"){"select".to_owned()}else{self.name()?};
-      if name=="std_gen_server" && member=="call" && self.at("(") {
-       let call=expand_gen_server_call(self.call_arguments()?).map_err(|message|Diagnostic{span:token.span.clone(),message:message.into()})?;
-       return self.expression_tail(call,min_power,followed_by_block);
-      }
+
       let builtin_alias=match (name.as_str(), member.as_str()) {
        ("vec", "len") | ("maps", "len") | ("binary", "len") => Some("len".to_owned()),
        ("vec", "new" | "from" | "with_capacity" | "push" | "pop" | "insert" | "remove" |
@@ -2448,7 +2457,7 @@ if !self.eat(","){break;}}
        Token{kind:Kind::Symbol("."),span:dot},Token{kind:Kind::Ident(_),span:field},..
       ]if dot.end==field.start);
       return dot_field||matches!(self.tokens.get(index+1).map(|next|&next.kind),Some(
-       Kind::Symbol("??"|"|>"|"|>>"|"=="|"!="|"<"|"<="|">"|">="|"+"|"*"|"/"|"%")|
+       Kind::Symbol("!"|"??"|"|>"|"|>>"|"=="|"!="|"<"|"<="|">"|">="|"+"|"*"|"/"|"%")|
        Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr")
       ));
      }
@@ -2556,6 +2565,7 @@ if !self.eat(","){break;}}
    let (l,r,op)=match &self.current().kind{
     Kind::Symbol(op)=>match *op{
      "="|"+="|"-="|"*="|"/="|"%="=>(1,1,*op),
+     "!"=>(2,2,*op),
      "??"=>(2,2,*op),
      "=="|"!="|"=:="| "=/="=>(6,7,*op),
      "<"|"<="|">"|">="=>(8,9,*op),
@@ -2582,7 +2592,7 @@ if !self.eat(","){break;}}
    }
    self.advance();
    let rhs=self.expression_context(r,followed_by_block)?;
-   lhs=if op=="|>"||op=="|>>"{self.pipe_call(lhs,rhs,op=="|>>")?}else{Expr::Binary{operator:op.into(),left:Box::new(lhs),right:Box::new(rhs)}};
+   lhs=if op=="|>"||op=="|>>"{self.pipe_call(lhs,rhs,op=="|>>")?}else if op=="!"{Expr::Call{callee:Box::new(Expr::Variable(proc_syntax::PROC_SEND_OP.into())),arguments:vec![lhs,rhs]}}else{Expr::Binary{operator:op.into(),left:Box::new(lhs),right:Box::new(rhs)}};
   }
   Ok(lhs)
  }
@@ -2663,6 +2673,13 @@ if !self.eat(","){break;}}
     if let Err(error)=self.parse_export_directive(&mut export_spec){return Err(vec![error]);}
     continue;
    }
+   if self.starts_behaviour_directive(){
+    match self.parse_behaviour_directive(){
+     Ok(b)=>{if !self.behaviours.contains(&b){self.behaviours.push(b);}}
+     Err(error)=>return Err(vec![error]),
+    }
+    continue;
+   }
    if !self.eat("import"){break;}
    let path=(||->Result<String,Diagnostic>{
     let mut path=self.name()?;
@@ -2700,6 +2717,13 @@ if !self.eat(","){break;}}
    }
    if self.starts_export_directive(){
     if let Err(error)=self.parse_export_directive(&mut export_spec){return Err(vec![error]);}
+    continue;
+   }
+   if self.starts_behaviour_directive(){
+    match self.parse_behaviour_directive(){
+     Ok(b)=>{if !self.behaviours.contains(&b){self.behaviours.push(b);}}
+     Err(error)=>return Err(vec![error]),
+    }
     continue;
    }
    let result=(||{
@@ -2809,7 +2833,18 @@ if !self.eat(","){break;}}
    }
   }
   impls.extend(std::mem::take(&mut self.codec_impls));
+  let behaviours=std::mem::take(&mut self.behaviours);
+  if self.diagnostics.is_empty(){
+   if let Err(err)=self.synthesize_proc_declarations(module.as_deref(),&mut imports,&mut items,&types,&behaviours){
+    self.diagnostics.push(err);
+   }
+  }
   self.apply_exports(&export_spec,&mut items,&mut types);
+  for item in &mut items{
+   if let Item::Function(f)=item{
+    if proc_syntax::is_gs_reply_meta(&f.name){f.public=true;}
+   }
+  }
   for function in std::mem::take(&mut self.lifted){
    if item_names.insert(function.name.clone()){items.push(Item::Function(function));}
    else if !items.iter().any(|i|matches!(i,Item::Function(existing)if *existing==function)){
@@ -2896,8 +2931,12 @@ fn parse_source_tokens_with_parameters(
 /// Reject compiler-generated identifiers in all source token streams, including
 /// expressions nested in string interpolation.
 fn validate_source_tokens(tokens:&[Token])->Result<(),Vec<Diagnostic>>{
+ validate_source_tokens_for_file(tokens,"<macro>")
+}
+fn validate_source_tokens_for_file(tokens:&[Token],file:&str)->Result<(),Vec<Diagnostic>>{
+ let is_bundled_std=(matches!(file,"process.cer"|"gen_server.cer"|"timer.cer"|"pg.cer")||file.starts_with("std/")||file.starts_with("std\\"))&&matches!(tokens.get(0..3),Some([Token{kind:Kind::Ident(m),..},Token{kind:Kind::Ident(mod_name),..},Token{kind:Kind::Symbol("."),..}])if m=="module"&&matches!(mod_name.as_str(),"process"|"gen_server"|"timer"|"pg"));
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__cel_heap_")||n.starts_with("__cel_trait_impl_")||call_lowering::is_default_helper(n)||n.contains(call_lowering::NAMED_ORDER_MARKER)||n.starts_with(record_lowering::UPDATE_PREFIX)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__cel_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
- if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX))){
+ if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX)||(!is_bundled_std&&proc_syntax::is_proc_intrinsic(n))||proc_syntax::is_gs_reply_meta(n))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
  }
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(TUPLE_TYPE)||n.starts_with(CONSTANT_PREFIX))){
@@ -2941,7 +2980,7 @@ fn parse_shell_tokens(
   std::borrow::Cow::Borrowed(_)=>tokens,
   std::borrow::Cow::Owned(selected)=>selected,
  };
- validate_source_tokens(&tokens)?;
+ validate_source_tokens_for_file(&tokens,context.file)?;
  let mut parser=Parser::new(tokens);
  parser.snippet=context.snippet;
  parser.macros.source=source;
@@ -3959,5 +3998,89 @@ mod strict_block_and_branch_punctuation_tests {
   assert!(migrated.contains("if i == 2 -> continue end,"));
   assert!(migrated.contains("if x < 0 -> return -1 end,"));
   assert!(migrated.contains("None -> return 0\n    end."));
+ }
+}
+
+#[cfg(test)]
+mod c1m_proc_syntax_tests {
+ use super::*;
+
+ #[test]
+ fn parses_pin_patterns_bang_send_and_unified_mailbox_receive_tiers() {
+  let src = r#"
+   module demo.
+   wait_handshake(sock: u64, peer: Pid) ->
+    peer ! {'hello', sock},
+    receive
+     {'tcp', ^sock, <<"AUTH:", token/binary>>} ->
+      peer ! {'authed', token};
+     {'tcp_closed', ^sock} ->
+      'closed'
+    after 5000 ->
+     'timeout'
+    end.
+
+   poll_drain(tag: atom): atom ->
+    receive
+     {^tag, v} -> v
+    after 0 ->
+     'empty'
+    end.
+
+   wait_forever(req: Ref): i64 ->
+    receive
+     {^req, ans} -> ans
+    after 'infinity' ->
+     -1
+    end.
+  "#;
+  let prog = parse_module_file(src, std::path::Path::new("demo.cer")).expect("valid C1M syntax");
+  assert_eq!(prog.items.len(), 3);
+  let forever_fn = prog.items.iter().find_map(|i| match i {
+   Item::Function(f) if f.name == "wait_forever" => Some(f),
+   _ => None,
+  }).unwrap();
+  let debug_str = format!("{forever_fn:?}");
+  assert!(!debug_str.contains("Integer(-1)"), "literal 'infinity' timeout body must be DCE'd: {debug_str}");
+  assert!(debug_str.contains(proc_syntax::PROC_MARK_REF), "common ^req pin must emit recv_marks bookmark probe");
+ }
+
+ #[test]
+ fn synthesizes_behaviour_gen_server_and_call_reply_metadata() {
+  let src = r#"
+   module room_hub.
+   behaviour(gen_server).
+   struct State { count: u64 }
+   enum Call {
+    Join(Pid) -> Result<u64, String>,
+    MemberCount -> u64
+   }
+   enum Cast {
+    Bump(u64)
+   }
+   init(initial: u64): gen_server::Init<State> ->
+    gen_server:init_ok(State { count: initial }).
+   handle_call(req: Call, _from: gen_server::FromAny, s: State): gen_server::CallResult<State> ->
+    case req of
+     Call::Join(_p) -> gen_server:reply(Ok(s.count), s);
+     Call::MemberCount -> gen_server:reply(s.count, s)
+    end.
+   handle_cast(msg: Cast, s: State): gen_server::CastResult<State> ->
+    case msg of
+     Cast::Bump(n) -> gen_server:noreply(State { count: s.count + n })
+    end.
+  "#;
+  let prog = parse_module_file(src, std::path::Path::new("room_hub.cer")).expect("valid gen_server module");
+  assert!(prog.imports.iter().any(|m| m == "process"));
+  assert!(prog.imports.iter().any(|m| m == "gen_server"));
+  let fn_names: Vec<&str> = prog.items.iter().filter_map(|i| match i {
+   Item::Function(f) => Some(f.name.as_str()),
+   _ => None,
+  }).collect();
+  assert!(fn_names.contains(&"start"), "{fn_names:?}");
+  assert!(fn_names.contains(&"start_link"), "{fn_names:?}");
+  assert!(fn_names.contains(&"start_monitor"), "{fn_names:?}");
+  assert!(fn_names.contains(&"__cel_gs_loop"), "{fn_names:?}");
+  assert!(fn_names.iter().filter(|n| proc_syntax::is_gs_reply_meta(n)).count() == 2, "{fn_names:?}");
  }
 }

@@ -128,6 +128,9 @@ pub trait IdlePollHook:Send+Sync{
  fn poll_nonblocking(&self,worker_index:usize)->bool;
  fn poll_home_nonblocking(&self,worker_index:usize)->bool{self.poll_nonblocking(worker_index)}
  fn poll_blocking(&self,_worker_index:usize,_timeout_ms:i32,_should_park:&dyn Fn()->bool)->Option<bool>{None}
+ /// Optional earliest timer deadline on `worker_index` so `worker_loop` clamps blocking I/O
+ /// and `park_timeout` to exact per-worker wheel deadlines without a separate timer thread.
+ fn next_deadline(&self,_worker_index:usize)->Option<std::time::Instant>{None}
  fn wake(&self){}
  fn wake_worker(&self,_worker_index:usize){self.wake();}
 }
@@ -784,45 +787,60 @@ fn worker_loop(
      if !shared.is_stopped(){
       let mut handled=false;
       let mut woke_job=None;
-      if !local_polls.is_empty(){
-       let should_park=||!shared.is_stopped()&&(idle.load(Ordering::SeqCst)&bit)!=0;
-       let word_idx=index/usize::BITS as usize;
-       shared.blocking_poll_workers.0[word_idx].fetch_or(bit,Ordering::SeqCst);
-       shared.blocking_polls.0.fetch_add(1,Ordering::SeqCst);
-       let _bp_guard=BlockingPollGuard{shared:&shared,word_idx,bit};
-       let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
-       let _=BATCH_DEFER_WAKE.try_with(|cell|cell.set(true));
-       let _guard=WorkerGuard;
-       let _batch_guard=BatchDeferWakeGuard;
-       for w in &local_polls{
-        if let Some(hook)=w.upgrade(){
-         if let Ok(Some(woke))=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||hook.poll_blocking(index,10,&should_park))){
-          handled=true;
-          if woke{
-           woke_job=local.pop();
+       let mut max_sleep=Duration::from_millis(10);
+       if !local_polls.is_empty(){
+        let now=std::time::Instant::now();
+        for w in &local_polls{
+         if let Some(hook)=w.upgrade(){
+          if let Ok(Some(due))=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||hook.next_deadline(index))){
+           let rem=due.saturating_duration_since(now);
+           if rem<max_sleep{max_sleep=rem;}
           }
-          break;
          }
         }
        }
-       drop(_batch_guard);
-       drop(_guard);
-       if woke_job.is_some()&&peers.len()>1&&!local.is_empty(){
-        std::sync::atomic::fence(Ordering::SeqCst);
-        let to_wake=local.len().min(peers.len()-1);
-        for i in 0..to_wake{
-         if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+       if max_sleep.is_zero(){
+        handled=true;
+       }else if !local_polls.is_empty(){
+        let poll_ms=(max_sleep.as_nanos().saturating_add(999_999)/1_000_000).clamp(1,10) as i32;
+        let should_park=||!shared.is_stopped()&&(idle.load(Ordering::SeqCst)&bit)!=0;
+        let word_idx=index/usize::BITS as usize;
+        shared.blocking_poll_workers.0[word_idx].fetch_or(bit,Ordering::SeqCst);
+        shared.blocking_polls.0.fetch_add(1,Ordering::SeqCst);
+        let _bp_guard=BlockingPollGuard{shared:&shared,word_idx,bit};
+        let _=ACTIVE_WORKER.try_with(|cell|cell.set(Some((Arc::as_ptr(&shared) as usize,&local as *const Worker<Job>))));
+        let _=BATCH_DEFER_WAKE.try_with(|cell|cell.set(true));
+        let _guard=WorkerGuard;
+        let _batch_guard=BatchDeferWakeGuard;
+        for w in &local_polls{
+         if let Some(hook)=w.upgrade(){
+          if let Ok(Some(woke))=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||hook.poll_blocking(index,poll_ms,&should_park))){
+           handled=true;
+           if woke{
+            woke_job=local.pop();
+           }
+           break;
+          }
+         }
         }
+        drop(_batch_guard);
+        drop(_guard);
+        if woke_job.is_some()&&peers.len()>1&&!local.is_empty(){
+         std::sync::atomic::fence(Ordering::SeqCst);
+         let to_wake=local.len().min(peers.len()-1);
+         for i in 0..to_wake{
+          if !shared.wake_idle_preferred((index+1+i)%peers.len()){break;}
+         }
+        }
+        drop(_bp_guard);
        }
-       drop(_bp_guard);
-      }
-      if woke_job.is_some(){
-       if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
-       return woke_job;
-      }
-      if !handled&&!shared.is_stopped()&&(idle.load(Ordering::SeqCst)&bit)!=0{
-       thread::park_timeout(Duration::from_millis(10));
-      }
+       if woke_job.is_some(){
+        if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
+        return woke_job;
+       }
+       if !handled&&!shared.is_stopped()&&(idle.load(Ordering::SeqCst)&bit)!=0{
+        thread::park_timeout(max_sleep);
+       }
      }
      None
     }
@@ -1175,5 +1193,51 @@ mod tests{
   let completed = done.load(Ordering::Acquire);
   scheduler.shutdown();
   assert_eq!(completed, 32, "external jobs in non-power-of-two shards must not starve");
+ }
+
+ #[test]
+ fn idle_poll_hook_next_deadline_wakes_worker_sub_10ms() {
+  struct DeadlineHook {
+   due: Instant,
+   fired: AtomicBool,
+   handle: SchedulerHandle,
+   done: std::sync::mpsc::Sender<Instant>,
+  }
+  struct NotifyDone(std::sync::mpsc::Sender<Instant>);
+  impl Runnable for NotifyDone {
+   fn run(&self, _: usize) -> bool {
+    let _ = self.0.send(Instant::now());
+    false
+   }
+  }
+  impl IdlePollHook for DeadlineHook {
+   fn poll_nonblocking(&self, _: usize) -> bool {
+    if !self.fired.load(Ordering::Acquire) && Instant::now() >= self.due {
+     if !self.fired.swap(true, Ordering::AcqRel) {
+      return self.handle.enqueue(Arc::new(NotifyDone(self.done.clone())));
+     }
+    }
+    false
+   }
+   fn next_deadline(&self, _: usize) -> Option<Instant> {
+    if self.fired.load(Ordering::Acquire) { None } else { Some(self.due) }
+   }
+  }
+  let mut scheduler = Scheduler::new(1, 4);
+  let handle = scheduler.handle();
+  let (tx, rx) = std::sync::mpsc::channel();
+  let start = Instant::now();
+  let due = start + Duration::from_millis(2);
+  let hook = Arc::new(DeadlineHook {
+   due,
+   fired: AtomicBool::new(false),
+   handle: handle.clone(),
+   done: tx,
+  });
+  handle.register_idle_poll(Arc::downgrade(&hook) as std::sync::Weak<dyn IdlePollHook>);
+  handle.wake_idle_worker(0);
+  let fired_at = rx.recv_timeout(Duration::from_secs(1)).expect("deadline hook must fire");
+  assert!(fired_at >= due, "fired early: {fired_at:?} < {due:?}");
+  scheduler.shutdown();
  }
 }

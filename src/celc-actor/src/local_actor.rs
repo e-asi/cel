@@ -39,7 +39,7 @@ pub fn reference_info(name:&str)->Option<(&'static str,&str)>{
   .find_map(|(prefix,kind)|name.strip_prefix(prefix).map(|actor|(kind,actor)))
 }
 pub fn display_error(message:&str)->String{
- let display=message.replace(REF_TYPE,"Ref").replace(NODE_MONITOR_TYPE,"NodeMonitorRef");let mut remaining=display.as_str();let mut output=String::new();
+ let display=message.replace(REF_TYPE,"Ref").replace(NODE_MONITOR_TYPE,"NodeMonitorRef").replace("__cel_proc_Pid","Pid").replace("__cel_proc_MonitorRef","MonitorRef").replace("__cel_proc_TimerRef","TimerRef").replace("__cel_proc_Timeout","Timeout").replace("__cel_proc_ExitReason","ExitReason").replace("__cel_proc_ProcessInfo","ProcessInfo");let mut remaining=display.as_str();let mut output=String::new();
  while let Some((position,prefix,kind))=[(REF_PREFIX,"ActorRef"),(MONITOR_PREFIX,"MonitorRef"),(CHILD_PREFIX,"ChildRef"),(REMOTE_MONITOR_PREFIX,"RemoteMonitorRef"),(REMOTE_PREFIX,"RemoteRef")].into_iter()
   .filter_map(|(prefix,kind)|remaining.find(prefix).map(|position|(position,prefix,kind))).min_by_key(|entry|entry.0){
   output.push_str(&remaining[..position]);let actor=&remaining[position+prefix.len()..];
@@ -546,6 +546,10 @@ impl Rewrite{
 }
 pub fn prepare(program:&Program)->Result<Prepared>{
  let mut executable=program.clone();
+ crate::proc_lower::pre_prepare(&mut executable)?;
+ if crate::proc_lower::uses_proc_runtime(&executable)||crate::proc_lower::has_source_proc_ops(&executable){
+  crate::proc_lower::pre_monomorphize(&mut executable)?;
+ }
  let upgrades=take_code_changes(&mut executable)?;
  let mut prepared=prepare_executable(&executable)?;
  prepared.code_changes=upgrades;
@@ -575,6 +579,7 @@ pub const SHELL_ENTRY_FUNCTION:&str="__cel_shell_entry";
 /// Typed migration bodies are kept separately from normal executable Handlers.
 pub fn prepare_shell_session(program:&Program)->Result<Prepared>{
  let mut program=program.clone();
+ crate::proc_lower::pre_prepare(&mut program)?;
  let upgrades=take_code_changes(&mut program)?;
  let mut prepared=prepare_stage(&program,true,false,None,Some(SHELL_ENTRY_FUNCTION))?;prepared.code_changes=upgrades;Ok(prepared)
 }
@@ -1015,7 +1020,15 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
  if signatures_only{return Ok(Prepared{program:result,operations,actors:rewrite.actors.keys().cloned().collect(),generated_types,code_changes:BTreeMap::new()});}
  if deferred&&!ready{result=celc_async_mir::callables::prepare(&result).map_err(|e|CodegenError(e.0))?;}
  receive_calls::prepare(&mut result)?;
- let result=if result.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty())){celc_mir::monomorphize::specialize(&result).map_err(|error|CodegenError(error.0))?}else{result};
+ if crate::proc_lower::uses_proc_runtime(&result)||crate::proc_lower::has_source_proc_ops(&result){
+  crate::proc_lower::pre_monomorphize(&mut result)?;
+  receive_calls::prepare(&mut result)?;
+ }
+ let mut result=if result.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty())){celc_mir::monomorphize::specialize(&result).map_err(|error|CodegenError(error.0))?}else{result};
+ if crate::proc_lower::uses_proc_runtime(&result)||crate::proc_lower::has_source_proc_ops(&result){
+  crate::proc_lower::post_specialize(&mut result)?;
+  receive_calls::prepare(&mut result)?;
+ }
  Ok(Prepared{program:result,operations,actors:rewrite.actors.keys().cloned().collect(),generated_types,code_changes:BTreeMap::new()})
 }
 /// Ordinary Shell helpers share the same implicit suspension fixed point.
@@ -1042,6 +1055,7 @@ pub(crate) fn suspends(statement:&Statement)->bool{
 }
 /// Detect source operations before choosing the dynamic suspended entry path.
 pub fn uses_operations(program:&Program,configured_runtime:bool)->bool{
+ if crate::proc_lower::has_source_proc_ops(program)||crate::proc_lower::uses_proc_runtime(program){return true;}
  // Referencing a synchronous function is a pure value operation. Preserve
  // managed callable execution when the program uses managed types or options.
  let managed_callables=configured_runtime||program.items.iter().any(|item|match item{

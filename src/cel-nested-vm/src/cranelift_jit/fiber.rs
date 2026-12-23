@@ -186,15 +186,18 @@ unsafe impl Stack for PooledStack {
     }
 }
 
-/// Reply delivered into a suspended `NativeFiberSession` on I/O wakeup.
-/// `DirectReadBytes` bypasses `Value::Ok(Box<Value::Bytes>)` boxing/unboxing
-/// on the `DirectTcp` read hot path.
+/// Reply delivered into a suspended `NativeFiberSession` on I/O or process wakeup.
+/// `DirectReadBytes` and `InlineWords` bypass `Value` boxing/unboxing on hot paths.
 #[derive(Default)]
 pub(crate) enum FiberIoReply {
     #[default]
     None,
     Value(Value),
     DirectReadBytes(celc_mir::sum_layout::SharedBytes),
+    InlineWords {
+        len: u8,
+        words: [u64; 8],
+    },
 }
 
 /// Synchronous resume payload handed to a suspended `NativeFiberSession` for
@@ -277,6 +280,11 @@ pub(crate) enum FiberYieldKind {
         ticket: AwaitTicket,
         is_read: bool,
     },
+    AwaitProc {
+        ticket: AwaitTicket,
+        result_shape: Option<Arc<ValueShape>>,
+        request: Option<(String, Vec<Value>)>,
+    },
     FallbackAwait {
         ticket: AwaitTicket,
         callee: &'static str,
@@ -298,6 +306,13 @@ pub(crate) enum FiberPoll {
     AwaitingDirectTcp {
         ticket: AwaitTicket,
         is_read: bool,
+        fuel_consumed: u64,
+        output: Vec<u8>,
+    },
+    AwaitingProc {
+        ticket: AwaitTicket,
+        result_shape: Option<Arc<ValueShape>>,
+        request: Option<(String, Vec<Value>)>,
         fuel_consumed: u64,
         output: Vec<u8>,
     },
@@ -382,9 +397,9 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     0
 }
 
-/// Suspend the active native fiber waiting on an inline DirectTcp I/O or
-/// WaitRegistry fallback await, clearing all transient host pointers first so
-/// the fiber remains 100% `Send` and work-stealing safe while parked.
+/// Suspend the active native fiber waiting on an inline DirectTcp I/O, C1M
+/// process event, or WaitRegistry fallback await, clearing all transient host
+/// pointers first so the fiber remains 100% `Send` and work-stealing safe while parked.
 pub(super) fn suspend_for_io(
     ctx: &mut JitContext<'_>,
     kind: FiberYieldKind,
@@ -491,9 +506,9 @@ impl NativeFiberSession {
         })
     }
 
-    /// Start a bounded direct-I/O native fiber (`DirectTcp` read/write loops).
+    /// Start a bounded direct-I/O native fiber (`DirectTcp` / `DirectProc` loops).
     /// Returns `Ok(None)` when the global I/O fiber cap is reached so excess
-    /// idle connections seamlessly run on ~755 B `resumable_jit` frames.
+    /// idle connections/processes seamlessly run on ~755 B `resumable_jit` frames.
     pub(crate) fn start_io(
         compiled: Arc<CompiledProgram>,
         entry: String,
@@ -538,6 +553,17 @@ impl NativeFiberSession {
                     FiberYieldKind::AwaitDirectTcp { ticket, is_read } => FiberPoll::AwaitingDirectTcp {
                         ticket,
                         is_read,
+                        fuel_consumed: y.fuel_consumed,
+                        output: y.output,
+                    },
+                    FiberYieldKind::AwaitProc {
+                        ticket,
+                        result_shape,
+                        request,
+                    } => FiberPoll::AwaitingProc {
+                        ticket,
+                        result_shape,
+                        request,
                         fuel_consumed: y.fuel_consumed,
                         output: y.output,
                     },

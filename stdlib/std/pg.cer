@@ -19,6 +19,22 @@ impl Members for Vec<u64> {
     ids(value: Self): Result<Vec<u64>,String> -> Ok(value).
 }
 
+impl Members for Pid {
+    ids(value: Self): Result<Vec<u64>,String> ->
+        xs: Vec<u64> = vec:new(),
+        vec:push(xs, __cel_proc_pid_to_u64(value)),
+        Ok(xs).
+}
+
+impl Members for Vec<Pid> {
+    ids(value: Self): Result<Vec<u64>,String> ->
+        xs: Vec<u64> = vec:new(),
+        for p in value {
+            vec:push(xs, __cel_proc_pid_to_u64(p))
+        },
+        Ok(xs).
+}
+
 /// 返回当前 Actor 在进程组中的身份，包括节点实例号。
 self_pid(): Result<{String,u64,u64},String> -> std::pg::self_pid().
 
@@ -100,3 +116,15 @@ monitor(group: String): Result<{u64,Vec<{String,u64,u64}>},String> -> std::pg::m
 
 /// 订阅默认作用域，返回组快照和后续通知的句柄。
 monitor_scope(): Result<{u64,Vec<{String,Vec<{String,u64,u64}>}>},String> -> monitor_scope('pg').
+
+/// 查询默认作用域中本节点的组成员并还原为 `Vec<Pid>`。
+get_local_pids(group: String): Result<Vec<Pid>,String> -> get_local_pids('pg',group).
+
+/// 查询指定作用域中本节点的组成员并还原为 `Vec<Pid>`。
+get_local_pids(scope: atom, group: String): Result<Vec<Pid>,String> ->
+    raw = std::pg::local_members(scope,group)?,
+    out: Vec<Pid> = vec:new(),
+    for id in raw {
+        vec:push(out, __cel_proc_u64_to_pid(id))
+    },
+    Ok(out).

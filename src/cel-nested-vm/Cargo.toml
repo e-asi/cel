@@ -12,6 +12,7 @@ native-memory-audit = []
 glob = "0.3"
 redb = "3"
 cel-timer = { path = "../cel-timer" }
+cel-proc = { path = "../cel-proc" }
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 cel-table = { path = "../cel-table" }
 cel-tls = { path = "../cel-tls" }

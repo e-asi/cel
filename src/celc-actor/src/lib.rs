@@ -14,6 +14,7 @@ pub mod nested_plan;
 pub mod owned_actor;
 pub mod async_actor;
 pub mod local_actor;
+pub mod proc_lower;
 pub mod select;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
