@@ -156,6 +156,7 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
             };
 
             if let Some((dest, source, kind)) = candidate {
+                live.remove(&dest);
                 let same_kind = dest.0 < f.kinds.len()
                     && source.0 < f.kinds.len()
                     && f.kinds[dest.0] == f.kinds[source.0];
@@ -175,7 +176,6 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
                         1 => pending_stats.vec_clones_elided += 1,
                         _ => pending_stats.text_clones_elided += 1,
                     }
-                    live.remove(&dest);
                     live.insert(source);
                     continue;
                 }

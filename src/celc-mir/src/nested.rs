@@ -3561,7 +3561,7 @@ fn lower_captures_profile(
  let (mut functions,_)=lower_profiles(program,captures,actor_vm,None)?;
  crate::inline::inline_small_helpers(&mut functions);
  crate::alias_safety::refine_borrowed_params_interprocedural(&mut functions);
- for _ in 0..2 {
+ for _ in 0..16 {
   let s1 = crate::clone_elision::elide_redundant_clones(&mut functions);
   let s2 = crate::clone_elision::elide_readonly_borrow_clones(&mut functions);
   if s1.total() == 0 && s2.total() == 0 {

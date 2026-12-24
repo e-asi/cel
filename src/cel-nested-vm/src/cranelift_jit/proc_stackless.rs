@@ -5245,7 +5245,7 @@ fn build_opportunistic_inlined_mir<'a>(
         steps += 1;
     }
 
-    for _ in 0..2 {
+    for _ in 0..16 {
         let s1 = celc_mir::clone_elision::elide_redundant_clones(std::slice::from_mut(&mut work));
         let s2 = celc_mir::clone_elision::elide_readonly_borrow_clones(std::slice::from_mut(&mut work));
         if s1.total() == 0 && s2.total() == 0 {

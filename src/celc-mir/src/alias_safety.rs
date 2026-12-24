@@ -24,6 +24,10 @@ pub struct FunctionAliasFacts {
     pub field_origin: Vec<Option<(Reg, usize)>>,
     /// Direct `Op::Index` / `Op::Clone` container source (accounts for JIT `find_elided_clones` at call sites).
     pub elidable_read_source: Vec<Option<Reg>>,
+    /// Set of `dest` registers of `Op::Field { dest, source: parent, index: f_idx }` for which
+    /// no CFG path after that extraction (stopping at `parent`'s defining block) can reach either
+    /// a whole-value use of `parent` or any `Op::Field { source: parent, index: f_idx }`.
+    disjoint_field_extractions: HashSet<Reg>,
 }
 
 fn push_unique(vec: &mut Vec<Reg>, r: Reg) -> bool {
@@ -62,6 +66,80 @@ fn extend_roots_from_operand(
     changed
 }
 
+fn compute_dominators(bcount: usize, succs: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    if bcount == 0 {
+        return Vec::new();
+    }
+    let words = (bcount + 63) / 64;
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); bcount];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            if s < bcount {
+                preds[s].push(b);
+            }
+        }
+    }
+    // BFS reachability from entry block 0
+    let mut reachable = vec![false; bcount];
+    let mut queue = std::collections::VecDeque::new();
+    reachable[0] = true;
+    queue.push_back(0usize);
+    while let Some(u) = queue.pop_front() {
+        for &v in &succs[u] {
+            if v < bcount && !reachable[v] {
+                reachable[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    let all_ones = vec![!0u64; words];
+    let mut dom: Vec<Vec<u64>> = vec![all_ones; bcount];
+    dom[0] = vec![0u64; words];
+    dom[0][0] = 1u64;
+    let mut tmp = vec![0u64; words];
+    loop {
+        let mut changed = false;
+        for b in 1..bcount {
+            if !reachable[b] {
+                continue;
+            }
+            let mut first = true;
+            for &pr in &preds[b] {
+                if !reachable[pr] {
+                    continue;
+                }
+                if first {
+                    tmp.copy_from_slice(&dom[pr]);
+                    first = false;
+                } else {
+                    for w in 0..words {
+                        tmp[w] &= dom[pr][w];
+                    }
+                }
+            }
+            if first {
+                for w in 0..words {
+                    tmp[w] = 0;
+                }
+            }
+            tmp[b / 64] |= 1u64 << (b % 64);
+            if tmp != dom[b] {
+                dom[b].copy_from_slice(&tmp);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dom
+}
+
+#[inline]
+fn strictly_dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
+    a != b && b < dom.len() && ((dom[b][a / 64] >> (a % 64)) & 1) != 0
+}
+
 impl FunctionAliasFacts {
     pub fn analyze(function: &Function) -> Self {
         let n = function.kinds.len();
@@ -72,6 +150,7 @@ impl FunctionAliasFacts {
                 alias_roots: vec![Vec::new(); n],
                 field_origin: vec![None; n],
                 elidable_read_source: vec![None; n],
+                disjoint_field_extractions: HashSet::new(),
             };
         }
         let mut param_aliased = vec![false; n];
@@ -105,12 +184,45 @@ impl FunctionAliasFacts {
             }
         }
 
+        let bcount = function.blocks.len();
+        let mut def_block: Vec<Option<usize>> = vec![None; n];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); bcount];
+        for (b_idx, block) in function.blocks.iter().enumerate() {
+            for op in &block.operations {
+                for d in nested::defined_register_iter(op) {
+                    if d.0 < n {
+                        def_block[d.0] = Some(b_idx);
+                    }
+                }
+            }
+            if let Some(exit) = &block.exit {
+                match exit {
+                    Exit::Jump(t) => {
+                        if t.0 < bcount {
+                            succs[b_idx].push(t.0);
+                        }
+                    }
+                    Exit::Branch { yes, no, .. } => {
+                        if yes.0 < bcount {
+                            succs[b_idx].push(yes.0);
+                        }
+                        if no.0 < bcount && no.0 != yes.0 {
+                            succs[b_idx].push(no.0);
+                        }
+                    }
+                    Exit::Return(_) | Exit::ReturnCaptured { .. } | Exit::ReturnUnit | Exit::Trap => {}
+                }
+            }
+        }
+        let dom = compute_dominators(bcount, &succs);
+        let live_in_opt = compute_non_copy_liveness(function).map(|(li, _)| li);
+
         // Fixed-point propagation across all 44 `celc_mir::nested::Op` variants.
         // Intentionally written WITHOUT a wildcard `_ =>` arm so `rustc` forces explicit
         // classification whenever a new `Op` variant is added to Typed MIR.
         loop {
             let mut changed = false;
-            for block in &function.blocks {
+            for (b_idx, block) in function.blocks.iter().enumerate() {
                 for op in &block.operations {
                     match op {
                         // 1. Operations with no register destination.
@@ -170,7 +282,19 @@ impl FunctionAliasFacts {
                                     }
                                     let inherited = alias_roots[src.0].clone();
                                     for r in inherited {
-                                        if r != *dest && push_unique(&mut alias_roots[dest.0], r) {
+                                        if r == *dest {
+                                            continue;
+                                        }
+                                        // Temporal loop-carry precision: a register `r` defined strictly
+                                        // inside a loop body dominated by `b_idx` that is NOT live-in at
+                                        // `b_idx` belongs exclusively to the next iteration and cannot
+                                        // simultaneously alias the current iteration's `dest` Phi.
+                                        if let (Some(db), Some(li)) = (def_block[r.0], live_in_opt.as_ref()) {
+                                            if strictly_dominates(&dom, b_idx, db) && !li[b_idx].contains(&r) {
+                                                continue;
+                                            }
+                                        }
+                                        if push_unique(&mut alias_roots[dest.0], r) {
                                             changed = true;
                                         }
                                     }
@@ -260,11 +384,124 @@ impl FunctionAliasFacts {
             }
         }
 
+        let mut block_whole_uses: Vec<HashSet<Reg>> = vec![HashSet::new(); bcount];
+        let mut block_field_uses: Vec<HashSet<(Reg, usize)>> = vec![HashSet::new(); bcount];
+        let mut field_sites: Vec<(Reg, Reg, usize, usize, usize)> = Vec::new();
+
+        for (b_idx, block) in function.blocks.iter().enumerate() {
+            for (op_idx, op) in block.operations.iter().enumerate() {
+                if let Op::Field { dest, source, index } = op {
+                    if source.0 < n && is_non_copy[source.0] {
+                        block_field_uses[b_idx].insert((*source, *index));
+                        if dest.0 < n && is_non_copy[dest.0] {
+                            field_sites.push((*dest, *source, *index, b_idx, op_idx));
+                        }
+                    }
+                } else {
+                    for r in nested::operand_iter(op) {
+                        if r.0 < n && is_non_copy[r.0] {
+                            block_whole_uses[b_idx].insert(r);
+                        }
+                    }
+                }
+            }
+            if let Some(exit) = &block.exit {
+                match exit {
+                    Exit::Return(r) => {
+                        if r.0 < n && is_non_copy[r.0] {
+                            block_whole_uses[b_idx].insert(*r);
+                        }
+                    }
+                    Exit::ReturnCaptured { reply, values } => {
+                        for r in reply.iter().chain(values) {
+                            if r.0 < n && is_non_copy[r.0] {
+                                block_whole_uses[b_idx].insert(*r);
+                            }
+                        }
+                    }
+                    Exit::Jump(_) | Exit::Branch { .. } | Exit::ReturnUnit | Exit::Trap => {}
+                }
+            }
+        }
+
+        let mut disjoint_field_extractions = HashSet::new();
+        for (dest, parent, f_idx, use_b, use_op) in field_sites {
+            // 1. Check remaining operations and exit in `use_b` after `use_op`.
+            let block = &function.blocks[use_b];
+            let mut conflict = false;
+            for op in &block.operations[use_op + 1..] {
+                if let Op::Field { source, index, .. } = op {
+                    if *source == parent && *index == f_idx {
+                        conflict = true;
+                        break;
+                    }
+                } else if nested::operand_iter(op).any(|r| r == parent) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if !conflict {
+                if let Some(exit) = &block.exit {
+                    match exit {
+                        Exit::Return(r) if *r == parent => conflict = true,
+                        Exit::ReturnCaptured { reply, values }
+                            if reply.iter().chain(values).any(|&r| r == parent) =>
+                        {
+                            conflict = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if conflict {
+                continue;
+            }
+
+            // 2. DFS successor blocks without crossing `def_block[parent]` (where `parent` is redefined).
+            let p_def = def_block[parent.0];
+            let mut visited = vec![false; bcount];
+            let mut stack: Vec<usize> = succs[use_b].clone();
+            while let Some(cur) = stack.pop() {
+                // If `cur` redefines `parent` (e.g. loop header Phi), check only Phi edge uses
+                // coming from our predecessor? Wait: any Phi using `parent` in `cur` is already
+                // recorded in `block_whole_uses[cur]` — if `cur == p_def` and `parent` is NOT used
+                // in `cur`'s own Phi sources (normal loop-carried `st = Phi(init, next_st)`), then
+                // entering `cur` redefines `parent` cleanly.
+                if p_def == Some(cur) {
+                    let phi_reads_parent = function.blocks[cur].operations.iter().any(|op| {
+                        matches!(op, Op::Phi { sources, .. } if sources.iter().any(|&(_, s)| s == parent))
+                    });
+                    if phi_reads_parent {
+                        conflict = true;
+                        break;
+                    }
+                    continue;
+                }
+                if visited[cur] {
+                    continue;
+                }
+                visited[cur] = true;
+                if block_whole_uses[cur].contains(&parent)
+                    || block_field_uses[cur].contains(&(parent, f_idx))
+                {
+                    conflict = true;
+                    break;
+                }
+                for &nxt in &succs[cur] {
+                    stack.push(nxt);
+                }
+            }
+            if !conflict {
+                disjoint_field_extractions.insert(dest);
+            }
+        }
+
         Self {
             param_aliased,
             alias_roots,
             field_origin,
             elidable_read_source,
+            disjoint_field_extractions,
         }
     }
 
@@ -313,6 +550,32 @@ impl FunctionAliasFacts {
         false
     }
 
+    /// True iff `ancestor` is a strictly enclosing struct/tuple of `source` (via a pure `Op::Field`
+    /// chain) whose ONLY remaining uses in the function are disjoint sibling `Op::Field` reads:
+    /// - `ancestor` is never used as a whole value (never returned, called, cloned, stored, or in a Phi),
+    /// - the specific field `path[0]` leading to `source` is extracted by strictly ONE `Op::Field`
+    ///   instruction in the function, and
+    /// - that extraction cannot re-execute in a loop without redefining `ancestor`.
+    ///
+    /// Under these invariants, `ancestor` being live after an operation on `source` only keeps
+    /// disjoint sibling fields alive and can never observe or alias `source`'s handle again.
+    pub fn is_safe_disjoint_ancestor(&self, source: Reg, ancestor: Reg) -> bool {
+        if source == ancestor {
+            return false;
+        }
+        let mut cursor = source;
+        for _ in 0..32 {
+            let Some((parent, _)) = self.field_origin.get(cursor.0).copied().flatten() else {
+                return false;
+            };
+            if parent == ancestor {
+                return self.disjoint_field_extractions.contains(&cursor);
+            }
+            cursor = parent;
+        }
+        false
+    }
+
     /// True iff `dest = Clone/VecClone/TextClone(source)` can be safely replaced by `source`
     /// without creating shared handle aliasing with any caller frame, live aggregate root,
     /// or surviving projection of the same handle.
@@ -323,9 +586,11 @@ impl FunctionAliasFacts {
         {
             return false;
         }
-        !live_after
-            .iter()
-            .any(|&other| other != source && self.may_share_handle(source, other))
+        !live_after.iter().any(|&other| {
+            other != source
+                && !self.is_safe_disjoint_ancestor(source, other)
+                && self.may_share_handle(source, other)
+        })
     }
 
     /// True iff `source` uniquely owns its Arena buffer at an updating operation, accounting for
@@ -356,7 +621,10 @@ impl FunctionAliasFacts {
         }
 
         for &other in live_after {
-            if other == source || overwrite_chain.contains(&other) {
+            if other == source
+                || overwrite_chain.contains(&other)
+                || self.is_safe_disjoint_ancestor(source, other)
+            {
                 continue;
             }
             if self.may_share_handle(source, other) {
@@ -375,9 +643,13 @@ impl FunctionAliasFacts {
 }
 
 fn compute_non_copy_live_out(function: &Function) -> Option<Vec<HashSet<Reg>>> {
+    compute_non_copy_liveness(function).map(|(_, out)| out)
+}
+
+fn compute_non_copy_liveness(function: &Function) -> Option<(Vec<HashSet<Reg>>, Vec<HashSet<Reg>>)> {
     let count = function.blocks.len();
     if count == 0 {
-        return Some(Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
     let is_tracked = |r: Reg| r.0 < function.kinds.len() && !function.kinds[r.0].is_copy_value();
     let mut defs: Vec<HashSet<Reg>> = vec![HashSet::new(); count];
@@ -463,7 +735,7 @@ fn compute_non_copy_live_out(function: &Function) -> Option<Vec<HashSet<Reg>>> {
             break;
         }
     }
-    Some(live_out)
+    Some((live_in, live_out))
 }
 
 /// Refine each function's `borrowed_params` bitmask using whole-program call-site liveness.
@@ -623,9 +895,11 @@ pub fn refine_borrowed_params_interprocedural(functions: &mut [Function]) {
                                 let arg_live = live.contains(&arg);
                                 let arg_param_aliased =
                                     arg.0 < facts.param_aliased.len() && facts.param_aliased[arg.0];
-                                let shares_with_live = live
-                                    .iter()
-                                    .any(|&other| other != arg && facts.may_share_handle(arg, other));
+                                let shares_with_live = live.iter().any(|&other| {
+                                    other != arg
+                                        && !facts.is_safe_disjoint_ancestor(arg, other)
+                                        && facts.may_share_handle(arg, other)
+                                });
                                 let shares_with_other_arg =
                                     args.iter().enumerate().any(|(j, &oa)| {
                                         j != k && facts.may_share_handle(arg, oa)
@@ -672,5 +946,212 @@ pub fn refine_borrowed_params_interprocedural(functions: &mut [Function]) {
         for (i, f) in functions.iter_mut().enumerate() {
             f.borrowed_params = current[i].clone();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod disjoint_field_tests {
+    use super::*;
+    use crate::nested::{BasicBlock, Block, Exit, Function, Op, Reg, Signature};
+    use crate::sum_layout::{Value, ValueShape};
+
+    fn make_player_shape() -> ValueShape {
+        let map_shape = ValueShape::Map(Box::new(ValueShape::tuple([ValueShape::HeapText, ValueShape::U64])));
+        let vec_shape = ValueShape::Vector(Box::new(ValueShape::U64));
+        ValueShape::Struct {
+            name: "Player".into(),
+            fields: vec![
+                ("skills".into(), map_shape),
+                ("bag".into(), vec_shape),
+                ("name".into(), ValueShape::HeapText),
+            ],
+        }
+    }
+
+    #[test]
+    fn partial_move_disjoint_fields_allows_in_place_mutation() {
+        let player = make_player_shape();
+        let map_s = ValueShape::Map(Box::new(ValueShape::tuple([ValueShape::HeapText, ValueShape::U64])));
+        let vec_s = ValueShape::Vector(Box::new(ValueShape::U64));
+        let func = Function {
+            name: "step".into(),
+            signature: Signature {
+                parameters: vec![player.clone(), ValueShape::HeapText],
+                result: Some(player.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![
+                player.clone(),
+                ValueShape::HeapText,
+                map_s.clone(),
+                ValueShape::U64,
+                map_s,
+                vec_s,
+                ValueShape::HeapText,
+                player,
+            ],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Field { dest: Reg(2), source: Reg(0), index: 0 },
+                    Op::Const { dest: Reg(3), value: Value::U64(1) },
+                    Op::MapPut { dest: Reg(4), source: Reg(2), key: Reg(1), value: Reg(3) },
+                    Op::Field { dest: Reg(5), source: Reg(0), index: 1 },
+                    Op::Field { dest: Reg(6), source: Reg(0), index: 2 },
+                    Op::Record { dest: Reg(7), fields: vec![Reg(4), Reg(5), Reg(6)] },
+                ],
+                exit: Some(Exit::Return(Reg(7))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: vec![],
+            borrowed_params: vec![false, false],
+        };
+        let facts = FunctionAliasFacts::analyze(&func);
+        let mut live_after = HashSet::new();
+        live_after.insert(Reg(0)); // `st` is still live for fields 1 and 2
+        assert!(
+            facts.can_mutate_in_place(Reg(2), &live_after, &HashMap::new()),
+            "partial-moved field 0 must stay mutable in place when parent only reads disjoint fields"
+        );
+    }
+
+    #[test]
+    fn whole_struct_return_still_blocks_field_in_place_mutation() {
+        let player = make_player_shape();
+        let map_s = ValueShape::Map(Box::new(ValueShape::tuple([ValueShape::HeapText, ValueShape::U64])));
+        let func = Function {
+            name: "vuln1_return_parent".into(),
+            signature: Signature {
+                parameters: vec![player.clone(), ValueShape::HeapText],
+                result: Some(player.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![player, ValueShape::HeapText, map_s.clone(), ValueShape::U64, map_s],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Field { dest: Reg(2), source: Reg(0), index: 0 },
+                    Op::Const { dest: Reg(3), value: Value::U64(1) },
+                    Op::MapPut { dest: Reg(4), source: Reg(2), key: Reg(1), value: Reg(3) },
+                ],
+                exit: Some(Exit::Return(Reg(0))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: vec![],
+            borrowed_params: vec![false, false],
+        };
+        let facts = FunctionAliasFacts::analyze(&func);
+        let mut live_after = HashSet::new();
+        live_after.insert(Reg(0));
+        assert!(
+            !facts.can_mutate_in_place(Reg(2), &live_after, &HashMap::new()),
+            "whole-struct return must block in-place mutation of projected field"
+        );
+    }
+
+    #[test]
+    fn duplicate_same_field_read_still_blocks_in_place_mutation() {
+        let player = make_player_shape();
+        let map_s = ValueShape::Map(Box::new(ValueShape::tuple([ValueShape::HeapText, ValueShape::U64])));
+        let func = Function {
+            name: "dup_field_read".into(),
+            signature: Signature {
+                parameters: vec![player.clone(), ValueShape::HeapText],
+                result: Some(map_s.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![
+                player,
+                ValueShape::HeapText,
+                map_s.clone(),
+                ValueShape::U64,
+                map_s.clone(),
+                map_s,
+            ],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Field { dest: Reg(2), source: Reg(0), index: 0 },
+                    Op::Const { dest: Reg(3), value: Value::U64(1) },
+                    Op::MapPut { dest: Reg(4), source: Reg(2), key: Reg(1), value: Reg(3) },
+                    Op::Field { dest: Reg(5), source: Reg(0), index: 0 },
+                ],
+                exit: Some(Exit::Return(Reg(5))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: vec![],
+            borrowed_params: vec![false, false],
+        };
+        let facts = FunctionAliasFacts::analyze(&func);
+        let mut live_after = HashSet::new();
+        live_after.insert(Reg(0));
+        assert!(
+            !facts.can_mutate_in_place(Reg(2), &live_after, &HashMap::new()),
+            "second Op::Field on same field index must block in-place mutation"
+        );
+    }
+
+    #[test]
+    fn loop_invariant_parent_field_read_blocks_in_place_mutation() {
+        let player = make_player_shape();
+        let map_s = ValueShape::Map(Box::new(ValueShape::tuple([ValueShape::HeapText, ValueShape::U64])));
+        let func = Function {
+            name: "loop_field_read".into(),
+            signature: Signature {
+                parameters: vec![player.clone(), ValueShape::HeapText, ValueShape::Bool],
+                result: Some(ValueShape::U64),
+            },
+            parameters: vec![Reg(0), Reg(1), Reg(2)],
+            kinds: vec![
+                player,
+                ValueShape::HeapText,
+                ValueShape::Bool,
+                map_s.clone(),
+                ValueShape::U64,
+                map_s,
+            ],
+            blocks: vec![
+                BasicBlock {
+                    operations: vec![],
+                    exit: Some(Exit::Jump(Block(1))),
+                },
+                BasicBlock {
+                    operations: vec![
+                        Op::Field { dest: Reg(3), source: Reg(0), index: 0 },
+                        Op::Const { dest: Reg(4), value: Value::U64(1) },
+                        Op::MapPut { dest: Reg(5), source: Reg(3), key: Reg(1), value: Reg(4) },
+                    ],
+                    exit: Some(Exit::Branch {
+                        condition: Reg(2),
+                        yes: Block(1),
+                        no: Block(2),
+                    }),
+                },
+                BasicBlock {
+                    operations: vec![],
+                    exit: Some(Exit::Return(Reg(4))),
+                },
+            ],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: vec![],
+            borrowed_params: vec![false, false, false],
+        };
+        let facts = FunctionAliasFacts::analyze(&func);
+        let mut live_after = HashSet::new();
+        live_after.insert(Reg(0));
+        assert!(
+            !facts.can_mutate_in_place(Reg(3), &live_after, &HashMap::new()),
+            "loop-invariant parent field extraction must block in-place mutation"
+        );
     }
 }
