@@ -286,6 +286,7 @@ pub(crate) trait ScalarSendRoute {
 }
 pub(crate) type BoundScalarSend<'a>=Box<dyn ScalarSendRoute+'a>;
 pub(crate) trait DirectSendHost{
+ fn is_force_exiting(&self)->bool{false}
  fn bind_scalar_send(&self,_callee:&str,_domain:u64,_slot:u64,_options:&Options)->Result<Option<BoundScalarSend<'_>>,Fault>{Ok(None)}
  /// Return None when this host leaves point operations to the external driver.
  fn table_point(&self,_name:&str,_args:&mut [Value],_result:Option<&ValueShape>)->Result<Option<Value>,Fault>{Ok(None)}
@@ -462,6 +463,21 @@ pub(crate) enum ProcFastOp{
  CancelTimer,
  TimeoutI64,
  TimeoutAtom,
+ TcpListen,
+ TcpConnect,
+ TcpAccept,
+ TcpRead,
+ TcpReadExact,
+ TcpReadPacket,
+ TcpWrite,
+ TcpWritePacket,
+ TcpClose,
+ TcpLocalAddr,
+ TcpPeerAddr,
+ TcpNodelay,
+ TcpSetNodelay,
+ TcpSetActive,
+ TcpControllingProcess,
  Other,
 }
 
@@ -534,6 +550,21 @@ impl ProcFastOp{
    ps::PROC_CANCEL_TIMER=>Self::CancelTimer,
    "__cel_proc_timeout_i64"=>Self::TimeoutI64,
    "__cel_proc_timeout_atom"=>Self::TimeoutAtom,
+   ps::PROC_TCP_LISTEN=>Self::TcpListen,
+   ps::PROC_TCP_CONNECT=>Self::TcpConnect,
+   ps::PROC_TCP_ACCEPT=>Self::TcpAccept,
+   ps::PROC_TCP_READ=>Self::TcpRead,
+   ps::PROC_TCP_READ_EXACT=>Self::TcpReadExact,
+   ps::PROC_TCP_READ_PACKET=>Self::TcpReadPacket,
+   ps::PROC_TCP_WRITE=>Self::TcpWrite,
+   ps::PROC_TCP_WRITE_PACKET=>Self::TcpWritePacket,
+   ps::PROC_TCP_CLOSE=>Self::TcpClose,
+   ps::PROC_TCP_LOCAL_ADDR=>Self::TcpLocalAddr,
+   ps::PROC_TCP_PEER_ADDR=>Self::TcpPeerAddr,
+   ps::PROC_TCP_NODELAY=>Self::TcpNodelay,
+   ps::PROC_TCP_SET_NODELAY=>Self::TcpSetNodelay,
+   ps::PROC_TCP_SET_ACTIVE=>Self::TcpSetActive,
+   ps::PROC_TCP_CONTROLLING_PROCESS=>Self::TcpControllingProcess,
    _=>Self::Other,
   }
  }
@@ -2203,6 +2234,7 @@ impl Frame{
  )->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
+  self.deadline_check_countdown=0;
   if let Err(error)=self.check_control_throttled(){return self.fail(error);}
   if let Some(ticket)=self.fast_proc_wait{return Poll::Awaiting(ticket);}
   if let Some((ticket,_))=self.fast_stackless_wait{return Poll::Awaiting(ticket);}

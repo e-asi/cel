@@ -1,4 +1,51 @@
-//! C1M 200,000 Online Heavy Game Player Actor Benchmark (`c1m_game_player_bench.cer`).
+module main.
+behaviour(gen_server).
+export_all.
+
+struct State {
+    guild_buff: u64,
+    sync_calls: u64
+}
+
+enum Call {
+    QueryBuff(u64) -> u64,
+    GetStats -> {u64, u64}
+}
+
+enum Cast {
+    BoostBuff(u64)
+}
+
+init(initial_buff: u64): gen_server::Init<State> ->
+    gen_server:init_ok(State {
+        guild_buff: initial_buff,
+        sync_calls: 0
+    }).
+
+handle_call(req: Call, _from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->
+    case req of
+        Call::QueryBuff(level) ->
+            next_calls = state.sync_calls + 1,
+            bonus = state.guild_buff + (level % 8),
+            gen_server:reply(
+                bonus,
+                State {
+                    guild_buff: state.guild_buff,
+                    sync_calls: next_calls
+                }
+            );
+        Call::GetStats ->
+            gen_server:reply({state.guild_buff, state.sync_calls}, state)
+    end.
+
+handle_cast(msg: Cast, state: State): gen_server::CastResult<State> ->
+    case msg of
+        Cast::BoostBuff(delta) ->
+            gen_server:noreply(State {
+                guild_buff: state.guild_buff + delta,
+                sync_calls: state.sync_calls
+            })
+    end.
 
 struct Coord3D {
     map_id: u64,
@@ -17,22 +64,20 @@ struct PlayerState {
     id: u64,
     name: String,
     guild: String,
+    session_frame: Binary,
+    guild_srv: Pid,
     level: u64,
     exp: u64,
     gold: u64,
     hp: i64,
-    mp: i64,
     atk: u64,
-    def_val: u64,
-    crit: u64,
     pos: Coord3D,
     bag: Vec<BagItem>,
     skills: Map<String, u64>
 }
 
-struct PlayerTickCmd {
+struct FastTick {
     reply_to: Pid,
-    op: u64,
     dx: i64,
     dy: i64,
     exp_gain: u64,
@@ -40,7 +85,80 @@ struct PlayerTickCmd {
     skill_key: String
 }
 
-step_player_tick(st: PlayerState, cmd: PlayerTickCmd): {PlayerState, u64} ->
+struct SyncPacketTick {
+    reply_to: Pid,
+    dx: i64,
+    dy: i64,
+    exp_gain: u64,
+    gold_gain: u64,
+    skill_key: String,
+    pkt_frame: Binary
+}
+
+enum PlayerCmd {
+    Stop,
+    Fast(FastTick),
+    Heavy(SyncPacketTick)
+}
+
+compute_bag_power(bag: Vec<BagItem>, bonus: u64): u64 ->
+    n = len(bag),
+    idx: u64 = 0,
+    acc: u64 = 0,
+    while idx < n {
+        it = clone(bag[idx]),
+        acc = acc + it.item_id + it.count * it.grade + bonus,
+        idx = idx + 1
+    },
+    acc.
+
+init_player_state(i: u64, guild_srv: Pid): PlayerState ->
+    bag: Vec<BagItem> = vec_with_capacity(4),
+    vec_push(bag, BagItem { item_id: 10, count: 1, grade: 2 }),
+    vec_push(bag, BagItem { item_id: 20, count: 2, grade: 3 }),
+    vec_push(bag, BagItem { item_id: 30, count: 1, grade: 4 }),
+    vec_push(bag, BagItem { item_id: 40, count: 3, grade: 5 }),
+    sk0 = 1 + (i % 5),
+    skills: Map<String, u64> = #{
+        "slash" => sk0,
+        "shield" => 2,
+        "heal" => 1,
+        "ult" => 1
+    },
+    PlayerState {
+        id: i,
+        name: "hero_player",
+        guild: "dragon_clan",
+        session_frame: <<>>,
+        guild_srv: guild_srv,
+        level: 1 + (i % 10),
+        exp: 20,
+        gold: 100 + (i % 50),
+        hp: 1000,
+        atk: 50 + (i % 7),
+        pos: Coord3D { map_id: 1, x: 100, y: 200, z: 0 },
+        bag: bag,
+        skills: skills
+    }.
+
+stop_player_state(st: PlayerState): PlayerState ->
+    PlayerState {
+        id: st.id,
+        name: st.name,
+        guild: st.guild,
+        session_frame: st.session_frame,
+        guild_srv: st.guild_srv,
+        level: st.level,
+        exp: st.exp,
+        gold: st.gold,
+        hp: 0,
+        atk: st.atk,
+        pos: st.pos,
+        bag: st.bag,
+        skills: st.skills
+    }.
+
+step_fast_tick(st: PlayerState, cmd: FastTick): {PlayerState, u64} ->
     skey = cmd.skill_key,
     skills_mut = st.skills,
     prev_sk = maps:get_or(clone(skills_mut), clone(skey), 0),
@@ -57,15 +175,12 @@ step_player_tick(st: PlayerState, cmd: PlayerTickCmd): {PlayerState, u64} ->
     bag_in = st.bag,
     old_item = clone(bag_in[slot_idx]),
     upd_count = old_item.count + 1,
-    upd_item = BagItem {
+    bag_in[slot_idx] = BagItem {
         item_id: old_item.item_id,
         count: upd_count,
         grade: old_item.grade
     },
-    bag_in[slot_idx] = upd_item,
-    bag_mut2 = bag_in,
     bscore = old_item.item_id + upd_count + old_item.grade,
-
     nlen = len(clone(st.name)) + len(clone(st.guild)),
     cp = next_level * 100 + next_atk + next_sk * 10 + bscore + nlen,
 
@@ -73,189 +188,231 @@ step_player_tick(st: PlayerState, cmd: PlayerTickCmd): {PlayerState, u64} ->
         id: st.id,
         name: st.name,
         guild: st.guild,
+        session_frame: st.session_frame,
+        guild_srv: st.guild_srv,
         level: next_level,
         exp: new_exp % 100,
         gold: next_gold,
         hp: st.hp + 1,
-        mp: st.mp + 1,
         atk: next_atk,
-        def_val: st.def_val + lvl_up,
-        crit: st.crit,
         pos: Coord3D {
             map_id: st.pos.map_id,
             x: st.pos.x + cmd.dx,
             y: st.pos.y + cmd.dy,
             z: st.pos.z + 1
         },
-        bag: bag_mut2,
+        bag: bag_in,
         skills: skills_mut
     },
     {next_st, cp}.
 
-player_loop(st: PlayerState): bool ->
-    cmd: PlayerTickCmd = receive
-        m -> m
-    after 60000 ->
-        PlayerTickCmd {
-            reply_to: self(),
-            op: 0,
-            dx: 0,
-            dy: 0,
-            exp_gain: 0,
-            gold_gain: 0,
-            skill_key: "slash"
-        }
+dispatch_heavy_tick(st: PlayerState, cmd: SyncPacketTick): PlayerState ->
+    rep_to = cmd.reply_to,
+    q_lvl = st.level + (st.exp + cmd.exp_gain) / 100,
+    raw_b: u64 = case gen_server:call(st.guild_srv, Call::QueryBuff(q_lvl), 3000) of
+        Ok(b) -> b;
+        Err(_) -> 0
     end,
-    case cmd.op == 0 of
-        true -> true;
-        false ->
-            rep_to = cmd.reply_to,
-            {next_st, cp} = step_player_tick(st, cmd),
-            rep_to ! cp,
-            player_loop(next_st)
-    end.
-
-player_entry(i: u64): bool ->
-    bag: Vec<BagItem> = vec_with_capacity(4),
-    vec_push(bag, BagItem { item_id: 10, count: 1, grade: 2 }),
-    vec_push(bag, BagItem { item_id: 20, count: 2, grade: 3 }),
-    vec_push(bag, BagItem { item_id: 30, count: 1, grade: 4 }),
-    vec_push(bag, BagItem { item_id: 40, count: 3, grade: 5 }),
-    sk0 = 1 + (i % 5),
-    skills: Map<String, u64> = #{
-        "slash" => sk0,
-        "shield" => 2,
-        "heal" => 1,
-        "ult" => 1
+    gbonus = compute_bag_power(clone(st.bag), raw_b),
+    skey = cmd.skill_key,
+    skills_mut = st.skills,
+    prev_sk = maps:get_or(clone(skills_mut), clone(skey), 0),
+    next_sk = prev_sk + 1,
+    maps:put(skills_mut, clone(skey), next_sk),
+    dyn_cd_key = "cd_" + skey,
+    maps:put(skills_mut, clone(dyn_cd_key), next_sk * 3),
+    _ = maps:remove(skills_mut, dyn_cd_key),
+    pkt = cmd.pkt_frame,
+    frame_tag: u64 = case len(pkt) >= 2 of
+        true -> pkt[0] + pkt[1];
+        false -> 0
+    end,
+    nf = binary_new(),
+    binary_push(nf, (st.level + frame_tag) % 256),
+    binary_push(nf, (next_sk + gbonus) % 256),
+    cp = st.level * 100 + st.atk + next_sk * 10 + gbonus + frame_tag,
+    next_st = PlayerState {
+        id: st.id,
+        name: st.name,
+        guild: st.guild,
+        session_frame: nf,
+        guild_srv: st.guild_srv,
+        level: st.level,
+        exp: st.exp,
+        gold: st.gold + cmd.gold_gain,
+        hp: st.hp + 1,
+        atk: st.atk,
+        pos: Coord3D {
+            map_id: st.pos.map_id,
+            x: st.pos.x + cmd.dx,
+            y: st.pos.y + cmd.dy,
+            z: st.pos.z + 1
+        },
+        bag: st.bag,
+        skills: skills_mut
     },
-    st = PlayerState {
-        id: i,
-        name: "hero_player",
-        guild: "dragon_clan",
-        level: 1 + (i % 10),
-        exp: 20,
-        gold: 100 + (i % 50),
-        hp: 1000,
-        mp: 500,
-        atk: 50 + (i % 7),
-        def_val: 30,
-        crit: 5,
-        pos: Coord3D { map_id: 1, x: 100, y: 200, z: 0 },
-        bag: bag,
-        skills: skills
+    rep_to ! cp,
+    next_st.
+
+spawn_players(n: u64, guild_srv: Pid): Vec<Pid> ->
+    acc: Vec<Pid> = vec_with_capacity(n),
+    i: u64 = 1,
+    while i <= n {
+        p = spawn(fn[i: u64, guild_srv: Pid]() ->
+            st = init_player_state(i, guild_srv),
+            while st.hp > 0 {
+                cmd: PlayerCmd = receive
+                    m: PlayerCmd -> m
+                after 60000 ->
+                    PlayerCmd::Stop
+                end,
+                case cmd of
+                    PlayerCmd::Stop ->
+                        st = stop_player_state(st);
+                    PlayerCmd::Fast(ft) ->
+                        rep_to = ft.reply_to,
+                        {next_st, cp} = step_fast_tick(st, ft),
+                        st = next_st,
+                        rep_to ! cp;
+                    PlayerCmd::Heavy(ht) ->
+                        st = dispatch_heavy_tick(st, ht)
+                end
+            }
+        end),
+        vec_push(acc, p),
+        i = i + 1
     },
-    player_loop(st).
+    acc.
 
-spawn_players(i: u64, n: u64, acc: Vec<Pid>): Vec<Pid> ->
-    case i > n of
-        true -> acc;
-        false ->
-            p = spawn(fn[i: u64]() -> player_entry(i) end),
-            vec_push(acc, p),
-            spawn_players(i + 1, n, acc)
-    end.
-
-make_tick(me: Pid, step: u64): PlayerTickCmd ->
+make_fast_tick(me: Pid, step: u64): PlayerCmd ->
     skey = case (step % 2) == 0 of
         true -> "slash";
         false -> "shield"
     end,
-    PlayerTickCmd {
+    PlayerCmd::Fast(FastTick {
         reply_to: me,
-        op: 1,
         dx: 2,
         dy: -1,
         exp_gain: 35,
         gold_gain: 10,
         skill_key: skey
-    }.
+    }).
 
-tick_single(me: Pid, target: Pid, i: u64, rounds: u64, acc: u64): u64 ->
-    case i >= rounds of
-        true -> acc;
-        false ->
-            target ! make_tick(me, i),
-            cp: u64 = receive r -> r end,
-            tick_single(me, target, i + 1, rounds, acc + cp)
-    end.
+make_heavy_tick(me: Pid, step: u64): PlayerCmd ->
+    skey = case (step % 2) == 0 of
+        true -> "slash";
+        false -> "shield"
+    end,
+    PlayerCmd::Heavy(SyncPacketTick {
+        reply_to: me,
+        dx: 2,
+        dy: -1,
+        exp_gain: 35,
+        gold_gain: 10,
+        skill_key: skey,
+        pkt_frame: <<17, (step % 251)>>
+    }).
+
+tick_single_fast(me: Pid, target: Pid, rounds: u64): u64 ->
+    i: u64 = 0,
+    acc: u64 = 0,
+    while i < rounds {
+        target ! make_fast_tick(me, i),
+        cp: u64 = receive r: u64 -> r end,
+        acc = acc + cp,
+        i = i + 1
+    },
+    acc.
+
+tick_single_heavy(me: Pid, target: Pid, rounds: u64): u64 ->
+    i: u64 = 0,
+    acc: u64 = 0,
+    while i < rounds {
+        target ! make_heavy_tick(me, i),
+        cp: u64 = receive r: u64 -> r end,
+        acc = acc + cp,
+        i = i + 1
+    },
+    acc.
 
 active_target_idx(step: u64): u64 ->
-    150000 + ((step * 157 + 31) % 10000).
-
-seed_active(me: Pid, pids: Vec<Pid>, step: u64, win: u64): Vec<Pid> ->
-    case step >= win of
-        true -> pids;
-        false ->
-            idx = active_target_idx(step),
-            pids[idx] ! make_tick(me, step),
-            seed_active(me, pids, step + 1, win)
-    end.
-
-pump_active(me: Pid, pids: Vec<Pid>, sent: u64, total: u64, rem: u64, acc: u64): {Vec<Pid>, u64} ->
-    case rem == 0 of
-        true -> {pids, acc};
-        false ->
-            cp: u64 = receive r -> r end,
-            case sent < total of
-                true ->
-                    idx = active_target_idx(sent),
-                    pids[idx] ! make_tick(me, sent),
-                    pump_active(me, pids, sent + 1, total, rem - 1, acc + cp);
-                false ->
-                    pump_active(me, pids, sent, total, rem - 1, acc + cp)
-            end
-    end.
-
-blast_aoe(me: Pid, pids: Vec<Pid>, i: u64, burst: u64): Vec<Pid> ->
-    case i >= burst of
-        true -> pids;
-        false ->
-            idx = 100000 + i,
-            pids[idx] ! make_tick(me, i),
-            blast_aoe(me, pids, i + 1, burst)
-    end.
-
-collect_aoe(rem: u64, acc: u64): u64 ->
-    case rem == 0 of
-        true -> acc;
-        false ->
-            cp: u64 = receive r -> r end,
-            collect_aoe(rem - 1, acc + cp)
-    end.
+    900000 + ((step * 157 + 31) % 10000).
 
 main(): {u64, u64, u64, u64, u64, u64} ->
-    n: u64 = 200000,
+    n: u64 = 1000000,
     rounds: u64 = 5000,
     me = self(),
 
+    guild_srv = case start_link(15) of
+        Ok(pid) -> pid;
+        Err(_) -> me
+    end,
+    gen_server:cast(guild_srv, Cast::BoostBuff(5)),
+
     t0 = std::time::monotonic_us(),
-    pids0: Vec<Pid> = vec_with_capacity(200000),
-    pids1 = spawn_players(1, n, pids0),
+    pids = spawn_players(n, guild_srv),
     _ = receive after 80 -> true end,
     spawn_ms = (std::time::monotonic_us() - t0) / 1000,
 
-    p1 = pids1[0],
-    p200k = pids1[n - 1],
+    p1 = pids[0],
+    p1m = pids[n - 1],
 
-    _w1 = tick_single(me, p1, 0, 100, 0),
+    _w1 = tick_single_fast(me, p1, 100),
     t1 = std::time::monotonic_us(),
-    s1 = tick_single(me, p1, 0, rounds, 0),
+    s1 = tick_single_fast(me, p1, rounds),
     rtt_p1_us = std::time::monotonic_us() - t1,
 
-    _w2 = tick_single(me, p200k, 0, 100, 0),
+    _w2 = tick_single_fast(me, p1m, 100),
     t2 = std::time::monotonic_us(),
-    s2 = tick_single(me, p200k, 0, rounds, 0),
-    rtt_p200k_us = std::time::monotonic_us() - t2,
+    s2 = tick_single_fast(me, p1m, rounds),
+    rtt_p1m_us = std::time::monotonic_us() - t2,
+
+    _g1 = tick_single_heavy(me, p1, 64),
+    _g2 = tick_single_heavy(me, p1m, 64),
 
     t3 = std::time::monotonic_us(),
-    pids2 = seed_active(me, pids1, 0, 64),
-    {pids3, s3} = pump_active(me, pids2, 64, 32000, 32000, 0),
+    wi: u64 = 0,
+    while wi < 64 {
+        idx0 = active_target_idx(wi),
+        pids[idx0] ! make_fast_tick(me, wi),
+        wi = wi + 1
+    },
+    sent: u64 = 64,
+    rem: u64 = 32000,
+    s3: u64 = 0,
+    while rem > 0 {
+        cp: u64 = receive r: u64 -> r end,
+        s3 = s3 + cp,
+        case sent < 32000 of
+            true ->
+                idx1 = active_target_idx(sent),
+                cmd_out: PlayerCmd = case (sent % 64) == 0 of
+                    true -> make_heavy_tick(me, sent);
+                    false -> make_fast_tick(me, sent)
+                end,
+                pids[idx1] ! cmd_out,
+                sent = sent + 1;
+            false ->
+                true
+        end,
+        rem = rem - 1
+    },
     active_w64_us = std::time::monotonic_us() - t3,
 
     t4 = std::time::monotonic_us(),
-    _pids4 = blast_aoe(me, pids3, 0, 50000),
-    s4 = collect_aoe(50000, 0),
+    bi: u64 = 0,
+    while bi < 50000 {
+        pids[500000 + bi] ! make_fast_tick(me, bi),
+        bi = bi + 1
+    },
+    brem: u64 = 50000,
+    s4: u64 = 0,
+    while brem > 0 {
+        cp2: u64 = receive r: u64 -> r end,
+        s4 = s4 + cp2,
+        brem = brem - 1
+    },
     burst_50k_us = std::time::monotonic_us() - t4,
 
-    csum = s1 + s2 + s3 + s4,
-    {spawn_ms, rtt_p1_us, rtt_p200k_us, active_w64_us, burst_50k_us, csum}.
+    csum = s1 + s2 + s3 + s4 + _g1 + _g2,
+    {spawn_ms, rtt_p1_us, rtt_p1m_us, active_w64_us, burst_50k_us, csum}.

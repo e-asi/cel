@@ -181,6 +181,37 @@ pub(crate) fn constant_expression(expression:&celc_parser::Expr,shape:&ValueShap
  if celc_actor::local_actor::is_reference(shape){return Err(error("arguments","E_ARGUMENT_TYPE","Actor capabilities cannot be imported as request constants"));}
  value_wire::constant_value(shape,expression).map_err(|e|error("arguments","E_ARGUMENT_TYPE",e.0))
 }
+fn ast_mentions_io(ast:&Program)->bool{
+ fn check_expr(e:&celc_parser::Expr,found:&mut bool){
+  if *found{return;}
+  if let celc_parser::Expr::Call{callee,..}=e{
+   if let Some(name)=celc_parser::runtime_primitives::direct_callee(callee){
+    if builtins::is_io(name)||builtins::is_socket_control(name)||name.starts_with("std::net::")||name.starts_with("std::udp::")||name.starts_with("std::store::")||name.starts_with("std::ws::")||name.starts_with("std::http2::")||name.starts_with("std::http3::"){
+     *found=true;return;
+    }
+   }
+  }
+  let mut c=e.clone();
+  celc_parser::ast_walk::children(&mut c,&mut |ch|check_expr(ch,found));
+ }
+ fn check_block(b:&[Statement],found:&mut bool){
+  let mut c=b.to_vec();
+  celc_parser::ast_walk::block(&mut c,&mut |e|check_expr(e,found));
+ }
+ let mut found=false;
+ for it in &ast.items{
+  match it{
+   Item::Function(f)=>check_block(&f.body,&mut found),
+   Item::Actor(a)=>{
+    for sf in &a.state{check_expr(&sf.initial,&mut found);}
+    for h in &a.handlers{check_block(&h.body,&mut found);}
+   }
+  }
+  if found{return true;}
+ }
+ false
+}
+
 fn try_prepare_proc(
  ast:&Program,
  mode:Mode,
@@ -188,19 +219,38 @@ fn try_prepare_proc(
  runtime:&Runtime,
  image:Arc<CodeImage>,
 )->Result<Option<(cel_nested_vm::proc_engine::PreparedProcProgram,Program)>>{
- if runtime.actor.is_some()||runtime.service.is_some()||runtime.node.is_some(){
+ if runtime.actor.is_some()||runtime.service.is_some()||runtime.node.is_some()||runtime.service_update.is_some(){
   return Ok(None);
  }
+ let mut actor_lowered:Option<Program>=None;
  if !celc_actor::proc_lower::has_source_proc_ops(ast)&&!celc_actor::proc_lower::uses_proc_runtime(ast){
-  return Ok(None);
+  let has_valid_entry=ast.items.iter().any(|it|matches!(it,Item::Function(f) if f.name==entry&&f.params.is_empty()&&f.type_params.is_empty()))
+   &&!ast.items.iter().any(|it|match it{Item::Function(f)=>f.name.starts_with(ENTRY_ACTOR),Item::Actor(a)=>a.name.starts_with(ENTRY_ACTOR)});
+  if has_valid_entry
+   && ast.imports.is_empty()
+   && ast.items.iter().any(|it|matches!(it,Item::Actor(_)))
+   && (runtime.io.is_some() || !ast_mentions_io(ast))
+   && celc_actor::local_actor::prepare(ast).is_ok()
+  {
+   actor_lowered=celc_actor::actor_to_proc::try_lower_actors_to_proc(ast);
+  }
+  if actor_lowered.is_none(){
+   return Ok(None);
+  }
  }
+ let is_actor_lowered=actor_lowered.is_some();
+ let ast=actor_lowered.as_ref().unwrap_or(ast);
  if !ast.imports.is_empty(){return Err(error("link","E_IMPORTS","link async imports before evaluation"));}
  if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
  if runtime.max_actors==0{return Err(error("arguments","E_ARGUMENTS","Actor capacity must be >= 1"));}
  if runtime.shutdown_grace.is_zero()||runtime.shutdown_grace>Duration::from_secs(600){
   return Err(error("arguments","E_ARGUMENTS","shutdown grace must be 1ms..600s"));
  }
- let local=celc_actor::local_actor::prepare(ast).map_err(|e|error("actor","E_ACTOR_LANGUAGE",e.0))?;
+ let local=match celc_actor::local_actor::prepare(ast){
+  Ok(l)=>l,
+  Err(_) if is_actor_lowered=>return Ok(None),
+  Err(e)=>return Err(error("actor","E_ACTOR_LANGUAGE",e.0)),
+ };
  if !local.actors().is_empty(){
   return Ok(None);
  }
@@ -213,8 +263,11 @@ fn try_prepare_proc(
    function.output=output;
   }
  }
- let compiled=cel_nested_vm::proc_engine::PreparedProcProgram::compile(&lowered,entry,image)
-  .map_err(|msg|error("lower","E_ASYNC_MIR",celc_actor::local_actor::display_error(&msg)))?;
+ let compiled=match cel_nested_vm::proc_engine::PreparedProcProgram::compile(&lowered,entry,image){
+  Ok(c)=>c,
+  Err(_) if is_actor_lowered=>return Ok(None),
+  Err(msg)=>return Err(error("lower","E_ASYNC_MIR",celc_actor::local_actor::display_error(&msg))),
+ };
  Ok(Some((compiled,lowered)))
 }
 

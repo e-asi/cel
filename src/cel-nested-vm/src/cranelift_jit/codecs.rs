@@ -238,7 +238,7 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
             let entries = ctx.maps.get(slot as usize)?;
             let mut entry = |keys: &[u64], values: &[u64]| -> Option<()> {
                 if *key == ValueShape::HeapText {
-                    let text = ctx.map_strings.get_index(*keys.first()? as usize)?;
+                    let text = super::map::resolve_map_key_str(ctx, *keys.first()?)?;
                     add(size_of::<Value>() + text.len(), 1 + text.len() as u64);
                 } else {
                     let (size, cost) = measure(ctx, key, keys)?;

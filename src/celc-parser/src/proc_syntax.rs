@@ -68,6 +68,22 @@ pub const PROC_U64_TO_PID: &str = "__cel_proc_u64_to_pid";
 pub const PROC_SEND_AFTER: &str = "__cel_proc_send_after";
 pub const PROC_CANCEL_TIMER: &str = "__cel_proc_cancel_timer";
 
+pub const PROC_TCP_LISTEN: &str = "__cel_proc_tcp_listen";
+pub const PROC_TCP_CONNECT: &str = "__cel_proc_tcp_connect";
+pub const PROC_TCP_ACCEPT: &str = "__cel_proc_tcp_accept";
+pub const PROC_TCP_READ: &str = "__cel_proc_tcp_read";
+pub const PROC_TCP_READ_EXACT: &str = "__cel_proc_tcp_read_exact";
+pub const PROC_TCP_READ_PACKET: &str = "__cel_proc_tcp_read_packet";
+pub const PROC_TCP_WRITE: &str = "__cel_proc_tcp_write";
+pub const PROC_TCP_WRITE_PACKET: &str = "__cel_proc_tcp_write_packet";
+pub const PROC_TCP_CLOSE: &str = "__cel_proc_tcp_close";
+pub const PROC_TCP_LOCAL_ADDR: &str = "__cel_proc_tcp_local_addr";
+pub const PROC_TCP_PEER_ADDR: &str = "__cel_proc_tcp_peer_addr";
+pub const PROC_TCP_NODELAY: &str = "__cel_proc_tcp_nodelay";
+pub const PROC_TCP_SET_NODELAY: &str = "__cel_proc_tcp_set_nodelay";
+pub const PROC_TCP_SET_ACTIVE: &str = "__cel_proc_tcp_set_active";
+pub const PROC_TCP_CONTROLLING_PROCESS: &str = "__cel_proc_tcp_controlling_process";
+
 pub fn is_proc_intrinsic(name: &str) -> bool {
     name.starts_with(PROC_PREFIX)
 }
@@ -142,15 +158,105 @@ struct MailboxArm {
     body: Vec<Statement>,
 }
 
+fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Variable(v) => v == target,
+        Expr::Group(inner)
+        | Expr::Unary { operand: inner, .. }
+        | Expr::Field { base: inner, .. }
+        | Expr::Typed { expression: inner, .. } => expr_mentions_ident(inner, target),
+        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+            expr_mentions_ident(left, target) || expr_mentions_ident(right, target)
+        }
+        Expr::Slice { base, start, end } => {
+            expr_mentions_ident(base, target)
+                || start.as_deref().is_some_and(|e| expr_mentions_ident(e, target))
+                || end.as_deref().is_some_and(|e| expr_mentions_ident(e, target))
+        }
+        Expr::Call { callee, arguments } => {
+            expr_mentions_ident(callee, target)
+                || arguments.iter().any(|a| expr_mentions_ident(a, target))
+        }
+        Expr::Record { fields, .. } => fields.iter().any(|(_, v)| expr_mentions_ident(v, target)),
+        Expr::Array(items) => items.iter().any(|e| expr_mentions_ident(e, target)),
+        Expr::MapLiteral(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_mentions_ident(k, target) || expr_mentions_ident(v, target)),
+        Expr::Case { scrutinee, arms } => {
+            expr_mentions_ident(scrutinee, target)
+                || arms.iter().any(|a| stmts_mention_ident(&a.body, target))
+        }
+        Expr::BinaryLiteral(items) => items.iter().any(|e| expr_mentions_ident(e, target)),
+        Expr::Comprehension { .. } => crate::comprehension::children(expr)
+            .into_iter()
+            .any(|c| expr_mentions_ident(c, target)),
+        _ => false,
+    }
+}
+
+fn stmts_mention_ident(stmts: &[Statement], target: &str) -> bool {
+    for st in stmts {
+        let hit = match st {
+            Statement::Let { name, value, .. } => {
+                if expr_mentions_ident(value, target) {
+                    return true;
+                }
+                if name == target {
+                    return false;
+                }
+                false
+            }
+            Statement::Expr(e) | Statement::Return(Some(e)) => expr_mentions_ident(e, target),
+            Statement::Block(inner) => stmts_mention_ident(inner, target),
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                expr_mentions_ident(condition, target)
+                    || stmts_mention_ident(then_body, target)
+                    || stmts_mention_ident(else_body, target)
+            }
+            Statement::While { condition, body }
+            | Statement::For {
+                iterable: condition,
+                body,
+                ..
+            } => expr_mentions_ident(condition, target) || stmts_mention_ident(body, target),
+            Statement::Match { scrutinee, arms } => {
+                expr_mentions_ident(scrutinee, target)
+                    || arms.iter().any(|a| stmts_mention_ident(&a.body, target))
+            }
+            Statement::Return(None) | Statement::Break | Statement::Continue => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
 impl MailboxArm {
-    fn is_unconditional_discard(&self) -> bool {
-        self.guard.is_none()
-            && self.alias.is_none()
-            && self.explicit_ty.is_none()
-            && matches!(
+    fn is_wildcard_discard(&self) -> bool {
+        if self.explicit_ty.is_some()
+            || !matches!(
                 self.pattern,
                 list_patterns::CasePattern::Ordinary(Pattern::Wildcard)
             )
+        {
+            return false;
+        }
+        match &self.alias {
+            None => true,
+            Some(name) => {
+                name.starts_with('_')
+                    && !self
+                        .guard
+                        .as_ref()
+                        .is_some_and(|g| expr_mentions_ident(g, name))
+                    && !stmts_mention_ident(&self.body, name)
+            }
+        }
     }
 }
 
@@ -361,10 +467,18 @@ impl Parser<'_> {
                 Pattern::UnsignedInteger(arm_code)
             };
 
-            if arm.is_unconditional_discard() {
+            if arm.is_wildcard_discard() {
+                let choose_stmts = match arm.guard {
+                    None => vec![set_chosen],
+                    Some(g) => vec![Statement::If {
+                        condition: g,
+                        then_body: vec![set_chosen],
+                        else_body: Vec::new(),
+                    }],
+                };
                 loop_body.push(Statement::If {
                     condition: still_unmatched,
-                    then_body: vec![set_chosen],
+                    then_body: choose_stmts,
                     else_body: Vec::new(),
                 });
                 let mut exec_body = vec![Statement::Expr(mk_call(PROC_RECV_DROP, Vec::new()))];
@@ -852,48 +966,49 @@ impl Parser<'_> {
                 name: TUPLE_TYPE.into(),
                 arguments: vec![call_req_ty.clone(), from_any_ty.clone()],
             };
-            let mut call_body = Vec::new();
-            call_body.push(Statement::Let {
-                name: "__cel_gs_call_pair".into(),
-                ty: Some(pair_ty),
-                value: mk_call(PROC_GS_TAKE_CALL, Vec::new()),
-            });
-            call_body.push(Statement::Let {
-                name: "__cel_gs_req".into(),
-                ty: Some(call_req_ty),
-                value: Expr::Field {
-                    base: Box::new(Expr::Variable("__cel_gs_call_pair".into())),
-                    name: tuple_field(2, 0),
+            let mut call_body = vec![
+                Statement::Let {
+                    name: "__cel_gs_call_pair".into(),
+                    ty: Some(pair_ty),
+                    value: mk_call(PROC_GS_TAKE_CALL, Vec::new()),
                 },
-            });
-            call_body.push(Statement::Let {
-                name: "__cel_gs_from".into(),
-                ty: Some(from_any_ty),
-                value: Expr::Field {
-                    base: Box::new(Expr::Variable("__cel_gs_call_pair".into())),
-                    name: tuple_field(2, 1),
+                Statement::Let {
+                    name: "__cel_gs_req".into(),
+                    ty: Some(call_req_ty),
+                    value: Expr::Field {
+                        base: Box::new(Expr::Variable("__cel_gs_call_pair".into())),
+                        name: tuple_field(2, 0),
+                    },
                 },
-            });
-            call_body.push(Statement::Let {
-                name: "__cel_gs_kres".into(),
-                ty: Some(gs_type("CallResult", vec![state_ty.clone()])),
-                value: mk_call(
-                    "handle_call",
-                    vec![
-                        Expr::Variable("__cel_gs_req".into()),
-                        Expr::Variable("__cel_gs_from".into()),
-                        Expr::Variable(s_var.into()),
-                    ],
-                ),
-            });
-            call_body.push(Statement::Expr(Expr::Binary {
-                operator: "=".into(),
-                left: Box::new(Expr::Variable(s_var.into())),
-                right: Box::new(Expr::Field {
-                    base: Box::new(Expr::Variable("__cel_gs_kres".into())),
-                    name: "state".into(),
+                Statement::Let {
+                    name: "__cel_gs_from".into(),
+                    ty: Some(from_any_ty),
+                    value: Expr::Field {
+                        base: Box::new(Expr::Variable("__cel_gs_call_pair".into())),
+                        name: tuple_field(2, 1),
+                    },
+                },
+                Statement::Let {
+                    name: "__cel_gs_kres".into(),
+                    ty: Some(gs_type("CallResult", vec![state_ty.clone()])),
+                    value: mk_call(
+                        "handle_call",
+                        vec![
+                            Expr::Variable("__cel_gs_req".into()),
+                            Expr::Variable("__cel_gs_from".into()),
+                            Expr::Variable(s_var.into()),
+                        ],
+                    ),
+                },
+                Statement::Expr(Expr::Binary {
+                    operator: "=".into(),
+                    left: Box::new(Expr::Variable(s_var.into())),
+                    right: Box::new(Expr::Field {
+                        base: Box::new(Expr::Variable("__cel_gs_kres".into())),
+                        name: "state".into(),
+                    }),
                 }),
-            }));
+            ];
             // On StopReply, run `terminate` FIRST, then commit reply, then exit!
             let call_stop_r = "__cel_gs_kstop_r";
             let mut call_stop_body = Vec::new();

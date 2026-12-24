@@ -100,11 +100,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         state[7] = state[7].wrapping_add(h);
     };
 
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        process_block(&mut state, chunk.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        process_block(&mut state, chunk);
     }
-    let rem = chunks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
@@ -2763,11 +2762,11 @@ pub fn encode_ccm2_prepared(input: &Ccm2EncodeInput<'_>, prepared_prog_ref: &Pro
     let mut const_pool = ConstPoolBuilder::default();
     let module_name_id = strings.intern(input.module_name);
 
-    let sign_bytes = encode_sign_section(input, &prepared_prog, &mut strings);
+    let sign_bytes = encode_sign_section(input, prepared_prog, &mut strings);
     let mut tmir_bytes = Vec::new();
     {
         let mut cp_opt: Option<&mut ConstPoolBuilder> = Some(&mut const_pool);
-        encode_program_ir(&prepared_prog, &mut strings, &mut cp_opt, &mut tmir_bytes);
+        encode_program_ir(prepared_prog, &mut strings, &mut cp_opt, &mut tmir_bytes);
     }
     let line_bytes = if input.include_line_table {
         Some(encode_line_section(&prepared_prog.spans, input.deterministic, &mut strings))
@@ -2775,7 +2774,7 @@ pub fn encode_ccm2_prepared(input: &Ccm2EncodeInput<'_>, prepared_prog_ref: &Pro
         None
     };
     let locl_bytes = if input.include_debug_locals {
-        Some(encode_locl_section(&prepared_prog, &mut strings))
+        Some(encode_locl_section(prepared_prog, &mut strings))
     } else {
         None
     };

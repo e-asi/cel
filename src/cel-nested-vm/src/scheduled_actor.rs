@@ -3277,7 +3277,7 @@ impl ScheduledActor{
           if opcode==8{io.close_protocol_handle(*handle,"ws",self.id);}
           self.mark_used_io();
           let val=Value::Ok(Box::new(Value::Vector{
-           elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body.into())].into(),
+           elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body)].into(),
            capacity:2,
           }));
           return state.core.resume(request.ticket,Some(val)).map_err(|e|crate::async_actor::fault(&e));
@@ -3955,7 +3955,7 @@ impl ScheduledActor{
          if let Some(io)=self.env.io.as_ref(){io.close_protocol_handle(slot.handle,"ws",self.id);}
         }
         let val=Value::Ok(Box::new(Value::Vector{
-         elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body.into())].into(),
+         elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body)].into(),
          capacity:2,
         }));
         if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){

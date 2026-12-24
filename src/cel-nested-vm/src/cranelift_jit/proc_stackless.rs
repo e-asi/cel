@@ -216,17 +216,13 @@ pub(super) extern "C" fn jit_proc_push_ckpt(
 
 const INITIAL_GC_HANDLE_THRESHOLD: usize = 64;
 
-/// Per-actor native container heap (`String`, `Vec`, `Map`, `Binary`, `Heap<T>`/`Owned<T>`).
-///
-/// Allocated lazily ONLY when an actor actually creates heap containers after parking
-/// (`0` bytes allocated for pure-scalar actors!). Mounted into and unmounted from the
-/// worker-TLS `ProcJitRunner` via `O(1)` pointer/header swaps (`0` data copies).
-pub(crate) struct ActorJitHeap {
-    texts: text::TextArena,
-    vecs: Vec<vec::JitVec>,
-    vec_headers: Vec<vec::JitVecHeader>,
-    maps: Vec<map::JitMap>,
-    map_scalar_headers: Vec<map::ScalarMapHeader>,
+/// Inline continuation frame tail words inside `SlimActorHeap` (`16` PCB inline words + `4` tail
+/// words = `20` `u64` words (`160 B`) of zero-spill actor checkpoint state!).
+pub(crate) const SLIM_FRAME_TAIL_WORDS: usize = 2;
+
+/// Cold/infrequent sub-arenas allocated ONLY when an actor holds non-constant dynamic `Map<String,_>`
+/// keys, `Binary` values, `Heap<T>`/`Owned<T>` cells, runtime clone plans, or `> 20` frame words.
+pub(crate) struct SlimColdArenas {
     map_strings: indexmap::IndexSet<map::MapString<'static>>,
     binaries: binary::BinaryPool,
     binary_headers: Vec<vec::VecHeader<u8>>,
@@ -236,24 +232,12 @@ pub(crate) struct ActorJitHeap {
     host_vm_cells: HashMap<usize, Value>,
     runtime_clone_plans: Vec<Arc<ClonePlan>>,
     runtime_clone_shapes: Vec<ValueShape>,
-    heap_bytes: usize,
-    gc_threshold: usize,
+    pub(crate) frame_overflow: Vec<u64>,
 }
 
-// SAFETY: Every buffer inside `ActorJitHeap` is exclusively owned by one parked or
-// single-worker-mounted actor at a time; internal raw header pointers (`vec_headers`,
-// `map_scalar_headers`, `binary_headers`, `PinnedSlice`) point into heap allocations
-// moved together with `ActorJitHeap` and refreshed on mount.
-unsafe impl Send for ActorJitHeap {}
-
-impl ActorJitHeap {
-    pub(crate) fn new_empty() -> Self {
+impl SlimColdArenas {
+    fn new_empty() -> Self {
         Self {
-            texts: text::TextArena::new(),
-            vecs: Vec::new(),
-            vec_headers: Vec::new(),
-            maps: Vec::new(),
-            map_scalar_headers: Vec::new(),
             map_strings: indexmap::IndexSet::new(),
             binaries: binary::BinaryPool::new(),
             binary_headers: Vec::new(),
@@ -263,8 +247,162 @@ impl ActorJitHeap {
             host_vm_cells: HashMap::new(),
             runtime_clone_plans: Vec::new(),
             runtime_clone_shapes: Vec::new(),
+            frame_overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_completely_empty(&self) -> bool {
+        self.map_strings.is_empty()
+            && self.binaries.len() == 0
+            && self.binary_headers.is_empty()
+            && self.pinned_binary_buffers.is_empty()
+            && self.host_cells.is_empty()
+            && self.host_vm_cells.is_empty()
+            && self.runtime_clone_plans.is_empty()
+            && self.frame_overflow.is_empty()
+    }
+}
+
+/// Compact (`184 B`) per-actor native container heap (`String`, `Vec`, `Map`, plus lazy `SlimColdArenas`).
+///
+/// Allocated lazily ONLY when an actor creates heap containers or `17..=20` checkpoint words
+/// (`0` bytes allocated for `<= 16`-word pure-scalar actors!). Stored directly as a tagged pointer
+/// in `PCB.frame.spill_frame_ptr` (eliminating `ColdJitAux` `288B` + `spill_words` `160B`!).
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SlimColdPayload {
+    /// Actor holds exactly 1 unpinned `CowBinary` at handle `0` (`32 B` instead of `518 B` full arenas).
+    SingleBin0(binary::CowBinary),
+    Full(SlimColdArenas),
+}
+
+pub(crate) struct SlimActorHeap {
+    pub(crate) frame_tail: [u64; SLIM_FRAME_TAIL_WORDS],
+    texts: text::TextArena,
+    vecs: Vec<vec::JitVec>,
+    maps: Vec<map::JitMap>,
+    heap_bytes: usize,
+    gc_threshold: u32,
+    init_compacted: bool,
+    has_empty_bin0: bool,
+    pub(crate) cold: Option<Box<SlimColdPayload>>,
+    pub(crate) rare_aux_ptr: *mut (),
+}
+
+pub(crate) type ActorJitHeap = SlimActorHeap;
+
+const _: () = assert!(std::mem::size_of::<SlimActorHeap>() <= 128);
+
+// SAFETY: Every buffer inside `SlimActorHeap` is exclusively owned by one parked or
+// single-worker-mounted actor at a time; internal raw header pointers (`vec_headers`,
+// `map_scalar_headers`, `binary_headers`, `PinnedSlice`) point into heap allocations
+// moved together with `SlimActorHeap` and refreshed on mount.
+unsafe impl Send for SlimActorHeap {}
+
+impl SlimActorHeap {
+    pub(crate) fn new_empty() -> Self {
+        Self {
+            frame_tail: [0u64; SLIM_FRAME_TAIL_WORDS],
+            texts: text::TextArena::new(),
+            vecs: Vec::new(),
+            maps: Vec::new(),
             heap_bytes: 0,
-            gc_threshold: INITIAL_GC_HANDLE_THRESHOLD,
+            gc_threshold: INITIAL_GC_HANDLE_THRESHOLD as u32,
+            init_compacted: false,
+            has_empty_bin0: false,
+            cold: None,
+            rare_aux_ptr: std::ptr::null_mut(),
+        }
+    }
+
+    #[inline]
+    fn is_cold_full(&self) -> bool {
+        matches!(self.cold.as_deref(), Some(SlimColdPayload::Full(_)))
+    }
+
+    #[inline]
+    fn promote_cold_full(&mut self) -> &mut SlimColdArenas {
+        if !self.is_cold_full() {
+            let mut full = SlimColdArenas::new_empty();
+            if self.has_empty_bin0 {
+                self.has_empty_bin0 = false;
+                let view = binary::CowBinary::empty();
+                full.binaries.push(view);
+                let sl = full.binaries[0].as_slice();
+                full.binary_headers.push(vec::VecHeader {
+                    ptr: sl.as_ptr(),
+                    len: 0,
+                });
+                full.binary_caps.push(binary::INLINE_BIN_CAP as u64);
+            } else if let Some(boxed) = self.cold.take() {
+                if let SlimColdPayload::SingleBin0(view) = *boxed {
+                    let wcap = if matches!(&view, binary::CowBinary::Inline { .. }) {
+                        binary::INLINE_BIN_CAP as u64
+                    } else {
+                        0
+                    };
+                    full.binaries.push(view);
+                    let sl = full.binaries[0].as_slice();
+                    full.binary_headers.push(vec::VecHeader {
+                        ptr: sl.as_ptr(),
+                        len: sl.len() as u64,
+                    });
+                    full.binary_caps.push(wcap);
+                }
+            }
+            self.cold = Some(Box::new(SlimColdPayload::Full(full)));
+        }
+        match self.cold.as_deref_mut() {
+            Some(SlimColdPayload::Full(c)) => c,
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_any_containers(&self) -> bool {
+        !self.texts.is_empty()
+            || !self.vecs.is_empty()
+            || !self.maps.is_empty()
+            || self.has_empty_bin0
+            || match self.cold.as_deref() {
+                None => false,
+                Some(SlimColdPayload::SingleBin0(_)) => true,
+                Some(SlimColdPayload::Full(c)) => {
+                    !c.map_strings.is_empty()
+                        || c.binaries.len() > 0
+                        || !c.host_cells.is_empty()
+                        || !c.runtime_clone_plans.is_empty()
+                }
+            }
+    }
+
+    #[inline]
+    pub(crate) fn overflow_words(&self) -> &[u64] {
+        match self.cold.as_deref() {
+            Some(SlimColdPayload::Full(c)) => c.frame_overflow.as_slice(),
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_overflow_words(&mut self, tail_after_20: &[u64], shrink: bool) {
+        if tail_after_20.is_empty() {
+            if let Some(SlimColdPayload::Full(c)) = self.cold.as_deref_mut() {
+                c.frame_overflow.clear();
+                if shrink {
+                    c.frame_overflow.shrink_to_fit();
+                }
+                if c.is_completely_empty() && c.binaries.capacity() == 0 && c.map_strings.capacity() == 0 {
+                    self.cold = None;
+                }
+            }
+        } else {
+            let c = self.promote_cold_full();
+            c.frame_overflow.clear();
+            c.frame_overflow.extend_from_slice(tail_after_20);
+            if shrink {
+                c.frame_overflow.shrink_to_fit();
+            }
         }
     }
 
@@ -279,10 +417,20 @@ impl ActorJitHeap {
     }
 
     #[inline]
+    fn ctx_needs_cold_arenas(ctx: &JitContext<'_>) -> bool {
+        !ctx.map_strings.is_empty()
+            || ctx.binaries.len() > 0
+            || ctx.host_cells_len > 0
+            || !ctx.host_cells.is_empty()
+            || !ctx.runtime_clone_plans.is_empty()
+    }
+
+    #[inline]
     fn ctx_total_handles(ctx: &JitContext<'_>) -> usize {
         ctx.texts.len()
             + ctx.vecs.len()
             + ctx.maps.len()
+            + ctx.map_strings.len()
             + ctx.binaries.len()
             + ctx.host_cells_len
     }
@@ -296,50 +444,61 @@ impl ActorJitHeap {
         ctx.text_fast_cap = 0;
 
         std::mem::swap(&mut ctx.vecs, &mut self.vecs);
-        std::mem::swap(&mut ctx.vec_headers, &mut self.vec_headers);
+        ctx.vec_headers.clear();
+        if !ctx.vecs.is_empty() {
+            ctx.vec_headers.extend(ctx.vecs.iter().map(vec::JitVec::header));
+        }
         ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
         ctx.scratch_vec_handle = u64::MAX;
         ctx.scratch_vec_handle2 = u64::MAX;
 
         std::mem::swap(&mut ctx.maps, &mut self.maps);
-        std::mem::swap(&mut ctx.map_scalar_headers, &mut self.map_scalar_headers);
-        std::mem::swap(&mut ctx.map_strings, &mut self.map_strings);
-        ctx.map_scalar_headers_ptr = if ctx.map_scalar_headers.capacity() > 0 {
-            ctx.map_scalar_headers.as_ptr()
-        } else {
-            std::ptr::null()
-        };
-        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
-
-        std::mem::swap(&mut ctx.binaries, &mut self.binaries);
-        std::mem::swap(&mut ctx.binary_headers, &mut self.binary_headers);
-        std::mem::swap(&mut ctx.binary_caps, &mut self.binary_caps);
-        std::mem::swap(&mut ctx.pinned_binary_buffers, &mut self.pinned_binary_buffers);
-        ctx.binary_headers_ptr = if ctx.binary_headers.capacity() > 0 {
-            ctx.binary_headers.as_ptr()
-        } else {
-            std::ptr::null()
-        };
-        ctx.binary_caps_ptr = if ctx.binary_caps.capacity() > 0 {
-            ctx.binary_caps.as_ptr()
-        } else {
-            std::ptr::null()
-        };
+        ctx.map_scalar_headers.clear();
+        if !ctx.maps.is_empty() {
+            ctx.map_scalar_headers
+                .extend(ctx.maps.iter().map(map::JitMap::scalar_header));
+        }
+        ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+        ctx.clear_string_key_cache_if_dirty();
         ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
-        ctx.io_read_bin_slots = [None; 4];
+        ctx.clear_io_read_slots_if_dirty();
 
-        std::mem::swap(&mut ctx.host_cells, &mut self.host_cells);
-        std::mem::swap(&mut ctx.host_vm_cells, &mut self.host_vm_cells);
-        ctx.host_cells_len = ctx.host_cells.len();
-        ctx.host_cells_cap = ctx.host_cells.capacity();
-        ctx.host_cells_ptr = if ctx.host_cells_cap > 0 {
-            ctx.host_cells.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
-        };
+        if self.has_empty_bin0 {
+            self.has_empty_bin0 = false;
+            binary::mount_empty_slot0_fast(ctx);
+        } else if let Some(boxed) = self.cold.as_mut() {
+            match &mut **boxed {
+                SlimColdPayload::SingleBin0(b) => {
+                    let taken = std::mem::replace(b, binary::CowBinary::empty());
+                    let _ = binary::push_view(ctx, taken);
+                }
+                SlimColdPayload::Full(c) => {
+                    std::mem::swap(&mut ctx.map_strings, &mut c.map_strings);
+                    std::mem::swap(&mut ctx.binaries, &mut c.binaries);
+                    std::mem::swap(&mut ctx.binary_headers, &mut c.binary_headers);
+                    std::mem::swap(&mut ctx.binary_caps, &mut c.binary_caps);
+                    std::mem::swap(
+                        &mut ctx.pinned_binary_buffers,
+                        &mut c.pinned_binary_buffers,
+                    );
+                    ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+                    ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
 
-        std::mem::swap(&mut ctx.runtime_clone_plans, &mut self.runtime_clone_plans);
-        std::mem::swap(&mut ctx.runtime_clone_shapes, &mut self.runtime_clone_shapes);
+                    std::mem::swap(&mut ctx.host_cells, &mut c.host_cells);
+                    std::mem::swap(&mut ctx.host_vm_cells, &mut c.host_vm_cells);
+                    ctx.host_cells_len = ctx.host_cells.len();
+                    ctx.host_cells_cap = ctx.host_cells.capacity();
+                    ctx.host_cells_ptr = if ctx.host_cells_cap > 0 {
+                        ctx.host_cells.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+
+                    std::mem::swap(&mut ctx.runtime_clone_plans, &mut c.runtime_clone_plans);
+                    std::mem::swap(&mut ctx.runtime_clone_shapes, &mut c.runtime_clone_shapes);
+                }
+            }
+        }
         ctx.heap_bytes = self.heap_bytes;
     }
 
@@ -363,34 +522,68 @@ impl ActorJitHeap {
         ctx.text_fast_cap = 0;
 
         std::mem::swap(&mut self.vecs, &mut ctx.vecs);
-        std::mem::swap(&mut self.vec_headers, &mut ctx.vec_headers);
+        ctx.vec_headers.clear();
         ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
         ctx.scratch_vec_handle = u64::MAX;
         ctx.scratch_vec_handle2 = u64::MAX;
 
         std::mem::swap(&mut self.maps, &mut ctx.maps);
-        std::mem::swap(&mut self.map_scalar_headers, &mut ctx.map_scalar_headers);
-        std::mem::swap(&mut self.map_strings, &mut ctx.map_strings);
-        ctx.map_scalar_headers_ptr = std::ptr::null();
-        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
-
-        std::mem::swap(&mut self.binaries, &mut ctx.binaries);
-        std::mem::swap(&mut self.binary_headers, &mut ctx.binary_headers);
-        std::mem::swap(&mut self.binary_caps, &mut ctx.binary_caps);
-        std::mem::swap(&mut self.pinned_binary_buffers, &mut ctx.pinned_binary_buffers);
-        ctx.binary_headers_ptr = std::ptr::null();
-        ctx.binary_caps_ptr = std::ptr::null();
+        ctx.map_scalar_headers.clear();
+        ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+        ctx.clear_string_key_cache_if_dirty();
         ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
-        ctx.io_read_bin_slots = [None; 4];
+        ctx.clear_io_read_slots_if_dirty();
 
-        std::mem::swap(&mut self.host_cells, &mut ctx.host_cells);
-        std::mem::swap(&mut self.host_vm_cells, &mut ctx.host_vm_cells);
-        ctx.host_cells_ptr = std::ptr::null_mut();
-        ctx.host_cells_len = 0;
-        ctx.host_cells_cap = 0;
+        let single_unpinned_bin_only = !self.is_cold_full()
+            && ctx.map_strings.is_empty()
+            && ctx.binaries.len() == 1
+            && ctx.pinned_binary_buffers.is_empty()
+            && ctx.host_cells_len == 0
+            && ctx.host_cells.is_empty()
+            && ctx.host_vm_cells.is_empty()
+            && ctx.runtime_clone_plans.is_empty();
 
-        std::mem::swap(&mut self.runtime_clone_plans, &mut ctx.runtime_clone_plans);
-        std::mem::swap(&mut self.runtime_clone_shapes, &mut ctx.runtime_clone_shapes);
+        if single_unpinned_bin_only {
+            if matches!(&ctx.binaries[0], binary::CowBinary::Inline { len: 0, .. }) {
+                self.has_empty_bin0 = true;
+                self.cold = None;
+            } else {
+                let b = ctx.binaries[0].clone();
+                self.has_empty_bin0 = false;
+                if let Some(existing) = self.cold.as_mut() {
+                    **existing = SlimColdPayload::SingleBin0(b);
+                } else {
+                    self.cold = Some(Box::new(SlimColdPayload::SingleBin0(b)));
+                }
+            }
+            ctx.binaries.clear();
+            ctx.binary_headers.clear();
+            ctx.binary_caps.clear();
+            ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+            ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+        } else if self.is_cold_full() || Self::ctx_needs_cold_arenas(ctx) {
+            let c = self.promote_cold_full();
+            std::mem::swap(&mut c.map_strings, &mut ctx.map_strings);
+            std::mem::swap(&mut c.binaries, &mut ctx.binaries);
+            std::mem::swap(&mut c.binary_headers, &mut ctx.binary_headers);
+            std::mem::swap(&mut c.binary_caps, &mut ctx.binary_caps);
+            std::mem::swap(&mut c.pinned_binary_buffers, &mut ctx.pinned_binary_buffers);
+            ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+            ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+
+            std::mem::swap(&mut c.host_cells, &mut ctx.host_cells);
+            std::mem::swap(&mut c.host_vm_cells, &mut ctx.host_vm_cells);
+            ctx.host_cells_ptr = std::ptr::null_mut();
+            ctx.host_cells_len = 0;
+            ctx.host_cells_cap = 0;
+
+            std::mem::swap(&mut c.runtime_clone_plans, &mut ctx.runtime_clone_plans);
+            std::mem::swap(&mut c.runtime_clone_shapes, &mut ctx.runtime_clone_shapes);
+
+            if c.is_completely_empty() && c.binaries.capacity() == 0 && c.map_strings.capacity() == 0 {
+                self.cold = None;
+            }
+        }
         self.heap_bytes = ctx.heap_bytes;
         ctx.heap_bytes = 0;
     }
@@ -399,6 +592,23 @@ impl ActorJitHeap {
 // ---------------------------------------------------------------------------
 // Static-Root Watermark Mark-Compact GC (`O(live)` at Clean Suspend Boundaries)
 // ---------------------------------------------------------------------------
+
+fn collect_map_key_text_offsets(shape: &ValueShape, base: usize, out: &mut Vec<usize>) -> usize {
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            out.push(base);
+            1
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                cursor += collect_map_key_text_offsets(fs, base + cursor, out);
+            }
+            cursor
+        }
+        _ => slot_count(shape).unwrap_or(1),
+    }
+}
 
 struct MarkRemap {
     texts: Vec<u32>,
@@ -409,6 +619,9 @@ struct MarkRemap {
     next_vec: u32,
     maps: Vec<u32>,
     next_map: u32,
+    map_text_offsets: Vec<Vec<usize>>,
+    map_keys: Vec<u32>,
+    next_map_key: u32,
     host_cells: Vec<u32>,
     next_host_cell: u32,
 }
@@ -424,8 +637,24 @@ impl MarkRemap {
             next_vec: 0,
             maps: vec![u32::MAX; ctx.maps.len()],
             next_map: 0,
+            map_text_offsets: vec![Vec::new(); ctx.maps.len()],
+            map_keys: vec![u32::MAX; ctx.map_strings.len()],
+            next_map_key: 0,
             host_cells: vec![u32::MAX; ctx.host_cells_len],
             next_host_cell: 0,
+        }
+    }
+
+    #[inline]
+    fn mark_map_key_ordinal(&mut self, ord: u64) {
+        if (ord & map::CONST_MAP_KEY_BIT) != 0 {
+            return;
+        }
+        let idx = ord as usize;
+        if idx < self.map_keys.len() && self.map_keys[idx] == u32::MAX {
+            let nid = self.next_map_key;
+            self.next_map_key += 1;
+            self.map_keys[idx] = nid;
         }
     }
 }
@@ -563,9 +792,19 @@ fn mark_and_remap_slots(
             state.maps[old_idx] = new_id;
             slots[0] = u64::from(new_id);
 
-            let Ok((_k_shape, v_shape)) = shape.map_parts() else {
+            let Ok((k_shape, v_shape)) = shape.map_parts() else {
                 return;
             };
+            if !state.map_keys.is_empty() {
+                let mut text_offs = Vec::new();
+                collect_map_key_text_offsets(k_shape, 0, &mut text_offs);
+                if !text_offs.is_empty() {
+                    ctx.maps[old_idx].visit_text_key_ordinals(&text_offs, |ord| {
+                        state.mark_map_key_ordinal(ord);
+                    });
+                    state.map_text_offsets[old_idx] = text_offs;
+                }
+            }
             if !is_self_contained_flat_shape(v_shape) {
                 let mut taken = std::mem::replace(
                     &mut ctx.maps[old_idx],
@@ -578,7 +817,7 @@ fn mark_and_remap_slots(
                 match &mut taken {
                     map::JitMap::Scalar { entries, .. } => {
                         let st = Arc::make_mut(entries);
-                        for (_, val_word) in st.table.entries.iter_mut().flatten() {
+                        let _ = st.for_each_val_mut(|val_word| {
                             mark_and_remap_slots(
                                 ctx,
                                 table,
@@ -586,8 +825,8 @@ fn mark_and_remap_slots(
                                 v_shape,
                                 std::slice::from_mut(val_word),
                             );
-                        }
-                        st.sync_flat();
+                            true
+                        });
                     }
                     map::JitMap::Multi { entries, .. } => {
                         let mt = Arc::make_mut(entries);
@@ -678,7 +917,7 @@ fn compact_ctx_from_frame_roots(
 
     let mut live_bytes = 0usize;
 
-    // 1. Compact `texts` and clear `string_key_cache` so no stale handle->key_id survives.
+    // 1. Compact `texts` and clear `string_key_cache` if dirty so no stale handle->key_id survives.
     if !state.texts.is_empty() {
         let text_bytes = ctx
             .texts
@@ -688,7 +927,7 @@ fn compact_ctx_from_frame_roots(
         ctx.text_fast_ptr = std::ptr::null_mut();
         ctx.text_fast_len = 0;
         ctx.text_fast_cap = 0;
-        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+        ctx.clear_string_key_cache_if_dirty();
     }
 
     // 2. Compact `binaries`.
@@ -706,7 +945,7 @@ fn compact_ctx_from_frame_roots(
             ctx.vec_headers.clear();
             if shrink || ctx.vecs.capacity() > 64 {
                 ctx.vecs.shrink_to(0);
-                ctx.vec_headers.shrink_to(0);
+                // keep Worker-TLS vec_headers warm
             }
         } else if !shrink
             && new_n == ctx.vecs.len()
@@ -716,7 +955,7 @@ fn compact_ctx_from_frame_roots(
                 live_bytes = live_bytes.saturating_add(v.data.owned_capacity() * 8 + 64);
             }
         } else {
-            let cap = if shrink { new_n } else { new_n.max(4) };
+            let cap = if shrink { new_n } else { new_n.next_power_of_two() };
             let mut ordered: Vec<Option<vec::JitVec>> = (0..new_n).map(|_| None).collect();
             for (old_idx, v) in ctx.vecs.drain(..).enumerate() {
                 let dst = state.vecs[old_idx];
@@ -747,8 +986,8 @@ fn compact_ctx_from_frame_roots(
         ctx.recycled_vec = None;
     }
 
-    // 4. Compact `maps` & rebuild `map_scalar_headers`.
-    if !state.maps.is_empty() {
+    // 4. Compact `maps`, compact `map_strings` dead keys, & rebuild `map_scalar_headers`.
+    if !state.maps.is_empty() || !ctx.map_strings.is_empty() {
         let new_n = state.next_map as usize;
         let mut live_map_entries = 0usize;
         if new_n == 0 {
@@ -756,49 +995,110 @@ fn compact_ctx_from_frame_roots(
             ctx.map_scalar_headers.clear();
             if shrink || ctx.maps.capacity() > 64 {
                 ctx.maps.shrink_to(0);
-                ctx.map_scalar_headers.shrink_to(0);
+                // keep Worker-TLS map_scalar_headers warm
             }
             ctx.map_strings.clear();
-            if shrink || ctx.map_strings.capacity() > 64 {
+            if shrink || ctx.map_strings.capacity() > 16 {
                 ctx.map_strings.shrink_to(0);
             }
-        } else if !shrink
-            && new_n == ctx.maps.len()
-            && state.maps.iter().enumerate().all(|(i, &d)| d as usize == i)
-        {
-            for m in &ctx.maps {
-                live_map_entries = live_map_entries.saturating_add(m.len());
-                live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
-            }
         } else {
-            let cap = if shrink { new_n } else { new_n.max(4) };
-            let mut ordered: Vec<Option<map::JitMap>> = (0..new_n).map(|_| None).collect();
-            for (old_idx, m) in ctx.maps.drain(..).enumerate() {
-                let dst = state.maps[old_idx];
-                if dst != u32::MAX {
-                    ordered[dst as usize] = Some(m);
+            let new_key_n = state.next_map_key as usize;
+            let keys_identity = new_key_n == ctx.map_strings.len()
+                && state
+                    .map_keys
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &d)| d as usize == i);
+            let need_key_remap = !keys_identity;
+            if need_key_remap || shrink {
+                if new_key_n == 0 {
+                    ctx.map_strings.clear();
+                    if shrink || ctx.map_strings.capacity() > 16 {
+                        ctx.map_strings.shrink_to(0);
+                    }
+                } else if need_key_remap {
+                    let mut ordered_keys: Vec<Option<map::MapString<'static>>> =
+                        (0..new_key_n).map(|_| None).collect();
+                    let old_keys = std::mem::take(&mut ctx.map_strings);
+                    for (old_k, entry) in old_keys.into_iter().enumerate() {
+                        let dst = state.map_keys[old_k];
+                        if dst != u32::MAX {
+                            ordered_keys[dst as usize] = Some(entry);
+                        }
+                    }
+                    let key_cap = if shrink { new_key_n } else { new_key_n.next_power_of_two() };
+                    let mut rebuilt = indexmap::IndexSet::with_capacity(key_cap);
+                    for opt in ordered_keys {
+                        rebuilt.insert(opt.expect("mapped live MapString"));
+                    }
+                    if shrink {
+                        rebuilt.shrink_to_fit();
+                    }
+                    ctx.map_strings = rebuilt;
+                } else if shrink {
+                    ctx.map_strings.shrink_to_fit();
                 }
             }
-            let mut out_maps = Vec::with_capacity(cap);
-            let mut out_hdrs = Vec::with_capacity(cap);
-            for opt in ordered {
-                let m = opt.expect("mapped live JitMap");
-                live_map_entries = live_map_entries.saturating_add(m.len());
-                live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
-                let hdr = m.scalar_header();
-                out_maps.push(m);
-                out_hdrs.push(hdr);
+
+            let maps_identity = !shrink
+                && new_n == ctx.maps.len()
+                && state.maps.iter().enumerate().all(|(i, &d)| d as usize == i);
+            if maps_identity {
+                for (i, m) in ctx.maps.iter_mut().enumerate() {
+                    if (need_key_remap || shrink) && !state.map_text_offsets[i].is_empty() {
+                        m.remap_text_key_ordinals(
+                            &state.map_text_offsets[i],
+                            &state.map_keys,
+                            shrink,
+                        );
+                        ctx.map_scalar_headers[i] = m.scalar_header();
+                    }
+                    live_map_entries = live_map_entries.saturating_add(m.len());
+                    live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
+                }
+            } else {
+                let cap = if shrink { new_n } else { new_n.next_power_of_two() };
+                let mut ordered: Vec<Option<(map::JitMap, Vec<usize>)>> =
+                    (0..new_n).map(|_| None).collect();
+                for (old_idx, m) in ctx.maps.drain(..).enumerate() {
+                    let dst = state.maps[old_idx];
+                    if dst != u32::MAX {
+                        let offs = std::mem::take(&mut state.map_text_offsets[old_idx]);
+                        ordered[dst as usize] = Some((m, offs));
+                    }
+                }
+                let mut out_maps = Vec::with_capacity(cap);
+                let mut out_hdrs = Vec::with_capacity(cap);
+                for opt in ordered {
+                    let (mut m, offs) = opt.expect("mapped live JitMap");
+                    if (need_key_remap || shrink) && !offs.is_empty() {
+                        m.remap_text_key_ordinals(&offs, &state.map_keys, shrink);
+                    }
+                    live_map_entries = live_map_entries.saturating_add(m.len());
+                    live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
+                    let hdr = m.scalar_header();
+                    out_maps.push(m);
+                    out_hdrs.push(hdr);
+                }
+                ctx.maps = out_maps;
+                ctx.map_scalar_headers = out_hdrs;
             }
-            ctx.maps = out_maps;
-            ctx.map_scalar_headers = out_hdrs;
         }
-        live_bytes = live_bytes.saturating_add(live_map_entries * 16 + ctx.map_strings.len() * 24);
+        let key_str_bytes: usize = ctx
+            .map_strings
+            .iter()
+            .map(|ms| match ms {
+                map::MapString::Const(_, _) => 24,
+                map::MapString::Owned(s) => 24 + s.len(),
+            })
+            .sum();
+        live_bytes = live_bytes.saturating_add(live_map_entries * 16 + key_str_bytes);
         ctx.map_scalar_headers_ptr = if ctx.map_scalar_headers.capacity() > 0 {
             ctx.map_scalar_headers.as_ptr()
         } else {
             std::ptr::null()
         };
-        ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
+        ctx.clear_string_key_cache_if_dirty();
         ctx.recycled_multi_map = None;
     }
 
@@ -816,7 +1116,7 @@ fn compact_ctx_from_frame_roots(
             ctx.host_cells_len = 0;
             ctx.host_cells_cap = 0;
         } else {
-            let cap = if shrink { new_n } else { new_n.max(4) };
+            let cap = if shrink { new_n } else { new_n.next_power_of_two() };
             let mut out_cells = vec![
                 host_heap::FastHostCell {
                     meta: 0,
@@ -851,6 +1151,7 @@ fn compact_ctx_from_frame_roots(
         + (state.next_bin as usize)
         + (state.next_vec as usize)
         + (state.next_map as usize)
+        + ctx.map_strings.len()
         + (state.next_host_cell as usize)
 }
 
@@ -863,28 +1164,68 @@ const COMP_INLINE_TEXTS: usize = 4;
 const TLS_UNBOXED_COMP_POOL_CAP: usize = 128;
 
 #[derive(Clone, Debug)]
-struct UnboxedVecData {
-    elem_slots: usize,
-    capacity: usize,
-    words: Box<[u64]>,
+enum CompTextSlot {
+    /// Zero-`Arc` compile-time constant string literal (`Copy` payload, `0` atomic refcount ops!).
+    Const {
+        pool_id: u32,
+        idx: u32,
+        s: &'static str,
+    },
+    Shared(Arc<String>),
+}
+
+impl CompTextSlot {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Const { s, .. } => s,
+            Self::Shared(a) => a.as_str(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
-struct UnboxedMapData {
-    key_slots: usize,
-    val_slots: usize,
-    keys: Box<[u64]>,
-    vals: Box<[u64]>,
+enum UnboxedVecData {
+    /// Zero-copy `O(1)` `Arc<ArenaVec<u64>>` CoW transfer for flat-element `Vec`s (`Vec<u64>`, `Vec<BagItem>`, etc.).
+    SharedFlat {
+        elem_slots: usize,
+        capacity: usize,
+        buf: Arc<ArenaVec<u64>>,
+        start: usize,
+        end: usize,
+    },
+    Words {
+        elem_slots: usize,
+        capacity: usize,
+        words: Box<[u64]>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum UnboxedMapData {
+    /// Zero-copy `O(1)` `Arc<ScalarTable>` CoW transfer for flat scalar or constant-string-keyed maps.
+    SharedScalar {
+        pool_id: u32,
+        const_strs: Option<Arc<Vec<&'static str>>>,
+        entries: Arc<map::ScalarTable>,
+    },
+    Words {
+        key_slots: usize,
+        val_slots: usize,
+        keys: Box<[u64]>,
+        vals: Box<[u64]>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnboxedComposite {
     root_len: usize,
+    cold_used: bool,
     root_inline: [u64; COMP_INLINE_WORDS],
     root_overflow: Vec<u64>,
     texts_len: usize,
-    texts_inline: [Option<Arc<String>>; COMP_INLINE_TEXTS],
-    texts_overflow: Vec<Arc<String>>,
+    texts_inline: [Option<CompTextSlot>; COMP_INLINE_TEXTS],
+    texts_overflow: Vec<CompTextSlot>,
     binaries: Vec<VmSharedBytes>,
     vecs: Vec<UnboxedVecData>,
     maps: Vec<UnboxedMapData>,
@@ -895,14 +1236,18 @@ impl UnboxedComposite {
     #[inline]
     fn clear_for_pool(&mut self) {
         self.root_len = 0;
-        self.root_overflow.clear();
-        if self.root_overflow.capacity() > 64 {
-            self.root_overflow.shrink_to(0);
-        }
         for slot in &mut self.texts_inline[..self.texts_len.min(COMP_INLINE_TEXTS)] {
             *slot = None;
         }
         self.texts_len = 0;
+        if !self.cold_used {
+            return;
+        }
+        self.cold_used = false;
+        self.root_overflow.clear();
+        if self.root_overflow.capacity() > 64 {
+            self.root_overflow.shrink_to(0);
+        }
         self.texts_overflow.clear();
         if self.texts_overflow.capacity() > 16 {
             self.texts_overflow.shrink_to(0);
@@ -929,6 +1274,7 @@ impl UnboxedComposite {
     fn init_root_len(&mut self, n: usize) {
         self.root_len = n;
         if n > COMP_INLINE_WORDS {
+            self.cold_used = true;
             self.root_overflow.clear();
             self.root_overflow.resize(n, 0);
         } else {
@@ -946,19 +1292,25 @@ impl UnboxedComposite {
     }
 
     #[inline]
-    fn push_text(&mut self, arc: Arc<String>) -> u64 {
+    fn push_text_slot(&mut self, slot: CompTextSlot) -> u64 {
         let id = self.texts_len;
         self.texts_len += 1;
         if id < COMP_INLINE_TEXTS {
-            self.texts_inline[id] = Some(arc);
+            self.texts_inline[id] = Some(slot);
         } else {
-            self.texts_overflow.push(arc);
+            self.cold_used = true;
+            self.texts_overflow.push(slot);
         }
         id as u64
     }
 
     #[inline]
-    fn get_text(&self, idx: usize) -> Option<&Arc<String>> {
+    fn push_text(&mut self, arc: Arc<String>) -> u64 {
+        self.push_text_slot(CompTextSlot::Shared(arc))
+    }
+
+    #[inline]
+    fn get_text_slot(&self, idx: usize) -> Option<&CompTextSlot> {
         if idx >= self.texts_len {
             return None;
         }
@@ -970,7 +1322,7 @@ impl UnboxedComposite {
     }
 
     #[inline]
-    fn take_or_clone_text(&mut self, idx: usize) -> Option<Arc<String>> {
+    fn take_or_clone_text_slot(&mut self, idx: usize) -> Option<CompTextSlot> {
         if idx >= self.texts_len {
             return None;
         }
@@ -978,6 +1330,75 @@ impl UnboxedComposite {
             self.texts_inline[idx].take()
         } else {
             self.texts_overflow.get(idx - COMP_INLINE_TEXTS).cloned()
+        }
+    }
+}
+
+#[inline]
+fn export_ctx_text_slot(ctx: &mut JitContext<'_>, handle: u64) -> Option<CompTextSlot> {
+    if (handle & text::CONST_TEXT_TAG) != 0
+        && ctx.const_pool_id != 0
+        && !ctx.const_static_strs.is_null()
+    {
+        let idx = (handle & !text::CONST_TEXT_TAG) as usize;
+        let s = *(unsafe { &*ctx.const_static_strs }).get(idx)?;
+        return Some(CompTextSlot::Const {
+            pool_id: ctx.const_pool_id,
+            idx: idx as u32,
+            s,
+        });
+    }
+    text::export_shared_arc(ctx, handle).map(CompTextSlot::Shared)
+}
+
+#[inline]
+fn import_ctx_text_slot_owned(ctx: &mut JitContext<'_>, slot: CompTextSlot) -> Option<u64> {
+    match slot {
+        CompTextSlot::Const { pool_id, idx, s } => {
+            if ctx.const_pool_id != 0 && ctx.const_pool_id == pool_id {
+                Some(text::CONST_TEXT_TAG | u64::from(idx))
+            } else {
+                if !map::check_mem(ctx, s.len()) {
+                    return None;
+                }
+                let id = ctx.texts.len() as u64;
+                ctx.texts.push(s.to_owned());
+                Some(id)
+            }
+        }
+        CompTextSlot::Shared(arc) => {
+            if !map::check_mem(ctx, arc.len()) {
+                return None;
+            }
+            let id = ctx.texts.len() as u64;
+            ctx.texts.push_shared(arc);
+            Some(id)
+        }
+    }
+}
+
+#[inline]
+fn import_ctx_text_slot_ref(ctx: &mut JitContext<'_>, slot: &CompTextSlot) -> Option<u64> {
+    match slot {
+        CompTextSlot::Const { pool_id, idx, s } => {
+            if ctx.const_pool_id != 0 && ctx.const_pool_id == *pool_id {
+                Some(text::CONST_TEXT_TAG | u64::from(*idx))
+            } else {
+                if !map::check_mem(ctx, s.len()) {
+                    return None;
+                }
+                let id = ctx.texts.len() as u64;
+                ctx.texts.push((*s).to_owned());
+                Some(id)
+            }
+        }
+        CompTextSlot::Shared(arc) => {
+            if !map::check_mem(ctx, arc.len()) {
+                return None;
+            }
+            let id = ctx.texts.len() as u64;
+            ctx.texts.push_shared(Arc::clone(arc));
+            Some(id)
         }
     }
 }
@@ -1035,18 +1456,313 @@ impl Drop for UnboxedCompositeHandle {
     }
 }
 
+const TLS_SMALL_WORDS_POOL_CAP: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SmallWordsBuf {
+    len: u8,
+    active: u8,
+    words: [u64; COMP_INLINE_WORDS],
+}
+
+struct TlsSmallWordsStack {
+    len: std::cell::Cell<usize>,
+    ptrs: [std::cell::Cell<*mut SmallWordsBuf>; TLS_SMALL_WORDS_POOL_CAP],
+}
+
+impl TlsSmallWordsStack {
+    const fn new() -> Self {
+        Self {
+            len: std::cell::Cell::new(0),
+            ptrs: [const { std::cell::Cell::new(std::ptr::null_mut()) }; TLS_SMALL_WORDS_POOL_CAP],
+        }
+    }
+}
+
+impl Drop for TlsSmallWordsStack {
+    fn drop(&mut self) {
+        let n = self.len.get();
+        self.len.set(0);
+        for slot in &self.ptrs[..n] {
+            let p = slot.replace(std::ptr::null_mut());
+            if !p.is_null() {
+                unsafe { drop(Box::from_raw(p)) };
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SMALL_WORDS_POOL: TlsSmallWordsStack = const { TlsSmallWordsStack::new() };
+}
+
+pub(crate) struct SmallWordsHandle(std::ptr::NonNull<SmallWordsBuf>);
+
+unsafe impl Send for SmallWordsHandle {}
+unsafe impl Sync for SmallWordsHandle {}
+
+impl std::fmt::Debug for SmallWordsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl SmallWordsHandle {
+    #[inline(always)]
+    fn checkout(len: u8, active: u8) -> Self {
+        let ptr = TLS_SMALL_WORDS_POOL
+            .try_with(|pool| {
+                let n = pool.len.get();
+                if n > 0 {
+                    let idx = n - 1;
+                    pool.len.set(idx);
+                    Some(pool.ptrs[idx].get())
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                Box::into_raw(Box::new(SmallWordsBuf {
+                    len: 0,
+                    active: 0,
+                    words: [0u64; COMP_INLINE_WORDS],
+                }))
+            });
+        unsafe {
+            (*ptr).len = len;
+            (*ptr).active = active;
+            Self(std::ptr::NonNull::new_unchecked(ptr))
+        }
+    }
+
+    #[inline(always)]
+    fn from_slice(words: &[u64]) -> Self {
+        let n = words.len();
+        debug_assert!(n <= COMP_INLINE_WORDS);
+        let mut h = Self::checkout(n as u8, n as u8);
+        h.get_mut().words[..n].copy_from_slice(words);
+        h
+    }
+
+    #[inline(always)]
+    fn get(&self) -> &SmallWordsBuf {
+        unsafe { self.0.as_ref() }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut SmallWordsBuf {
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Clone for SmallWordsHandle {
+    #[inline]
+    fn clone(&self) -> Self {
+        let src = self.get();
+        let mut out = Self::checkout(src.len, src.active);
+        let aw = src.active as usize;
+        out.get_mut().words[..aw].copy_from_slice(&src.words[..aw]);
+        out
+    }
+}
+
+impl Drop for SmallWordsHandle {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let ptr = self.0.as_ptr();
+        let pushed = TLS_SMALL_WORDS_POOL
+            .try_with(|pool| {
+                let n = pool.len.get();
+                if n < TLS_SMALL_WORDS_POOL_CAP {
+                    pool.ptrs[n].set(ptr);
+                    pool.len.set(n + 1);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !pushed {
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
+}
+
 /// 24-byte (`<= 32B`) inline-envelope unboxed message carrier (`TAG_INLINE_MANAGED` inside
 /// `Envelope`, zero outer `Box<UnboxedProcMsg>`, zero `Value` tree round-trip!).
 #[derive(Clone, Debug)]
 pub(crate) enum UnboxedProcMsg {
+    SmallWords(SmallWordsHandle),
     FlatWords(Box<[u64]>),
+    ConstText {
+        pool_id: u32,
+        idx: u32,
+        s: &'static str,
+    },
     Text(Arc<String>),
     Composite(UnboxedCompositeHandle),
+}
+
+impl UnboxedProcMsg {
+    #[inline(always)]
+    pub(crate) fn into_user_envelope(self, sender: cel_proc::Pid, unboxed_tag: u32) -> cel_proc::Envelope {
+        if let Self::SmallWords(ref sw) = self {
+            let b = sw.get();
+            let aw = b.active as usize;
+            if let Some(env) = cel_proc::Envelope::try_user_info_small_words(
+                unboxed_tag,
+                b.len,
+                b.active,
+                &b.words[..aw],
+            ) {
+                return env;
+            }
+        }
+        cel_proc::Envelope::with_custom_tag(
+            cel_proc::EnvelopeKind::UserInfo,
+            0,
+            unboxed_tag,
+            sender.raw(),
+            0,
+            self,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_inline_small_envelope(env: &cel_proc::Envelope) -> Option<Self> {
+        let mut words = [0u64; COMP_INLINE_WORDS];
+        let (slot_len, active_len) = env.try_read_small_words(&mut words)?;
+        let aw = (active_len as usize).min(COMP_INLINE_WORDS);
+        let mut h = SmallWordsHandle::checkout(slot_len, active_len);
+        h.get_mut().words[..aw].copy_from_slice(&words[..aw]);
+        Some(Self::SmallWords(h))
+    }
+}
+
+#[inline(always)]
+pub(crate) fn unpack_inline_small_words_wakeup(
+    ctx: &mut JitContext<'_>,
+    plan_opt: Option<FastMsgPlan>,
+    shape: &ValueShape,
+    slot_len: u8,
+    active_len: u8,
+    words: &[u64; COMP_INLINE_WORDS],
+    out_words: &mut [u64],
+) -> Result<(), Fault> {
+    let buf = SmallWordsBuf {
+        len: slot_len,
+        active: active_len,
+        words: *words,
+    };
+    if let Some(plan) = plan_opt {
+        unpack_small_words_with_plan(ctx, plan, &buf, out_words)
+    } else {
+        unpack_small_words_by_shape(ctx, shape, &buf, out_words)
+    }
+}
+
+impl UnboxedProcMsg {
+    #[inline]
+    pub(crate) fn from_tcp_data(atom_raw: u64, sock: u64, bytes: VmSharedBytes) -> Self {
+        if let Some(inline_w) = encode_inline_bin_word(bytes.as_slice()) {
+            return Self::SmallWords(SmallWordsHandle::from_slice(&[atom_raw, sock, inline_w]));
+        }
+        let mut handle = UnboxedCompositeHandle::checkout();
+        let comp = handle.get_mut();
+        comp.init_root_len(3);
+        comp.cold_used = true;
+        comp.root_inline[0] = atom_raw;
+        comp.root_inline[1] = sock;
+        comp.root_inline[2] = 0;
+        comp.binaries.push(bytes);
+        Self::Composite(handle)
+    }
+
+    #[inline]
+    pub(crate) fn from_tcp_error(atom_raw: u64, sock: u64, reason: String) -> Self {
+        let mut handle = UnboxedCompositeHandle::checkout();
+        let comp = handle.get_mut();
+        comp.init_root_len(3);
+        comp.root_inline[0] = atom_raw;
+        comp.root_inline[1] = sock;
+        comp.root_inline[2] = comp.push_text_slot(CompTextSlot::Shared(Arc::new(reason)));
+        Self::Composite(handle)
+    }
 }
 
 const _: () = assert!(
     std::mem::size_of::<UnboxedProcMsg>() <= 32 && std::mem::align_of::<UnboxedProcMsg>() <= 8
 );
+
+const INLINE_MSG_BIN_TAG: u64 = 0x8000_0000_0000_0000;
+const COMP_INLINE_BINS: usize = 2;
+
+#[inline(always)]
+fn encode_inline_bin_word(bytes: &[u8]) -> Option<u64> {
+    let n = bytes.len();
+    if n > 7 {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    raw[..n].copy_from_slice(bytes);
+    raw[7] = 0x80 | (n as u8);
+    Some(u64::from_le_bytes(raw))
+}
+
+#[inline(always)]
+fn decode_inline_bin_word(word: u64) -> Option<([u8; 7], usize)> {
+    if (word & INLINE_MSG_BIN_TAG) == 0 {
+        return None;
+    }
+    let raw = word.to_le_bytes();
+    let n = (raw[7] & 0x7F) as usize;
+    if n > 7 {
+        return None;
+    }
+    let mut out = [0u8; 7];
+    out[..n].copy_from_slice(&raw[..n]);
+    Some((out, n))
+}
+
+#[inline]
+fn export_ctx_bin_word(
+    ctx: &mut JitContext<'_>,
+    handle: u64,
+    comp: &mut UnboxedComposite,
+) -> Option<u64> {
+    let idx = handle as usize;
+    binary::sync_binary_len(ctx, idx);
+    let b = ctx.binaries.get(idx)?;
+    if let Some(w) = encode_inline_bin_word(b.as_slice()) {
+        return Some(w);
+    }
+    comp.cold_used = true;
+    let bytes = b.to_shared_bytes();
+    let id = comp.binaries.len() as u64;
+    comp.binaries.push(bytes);
+    Some(id)
+}
+
+#[inline]
+fn import_ctx_bin_word(
+    ctx: &mut JitContext<'_>,
+    word: u64,
+    comp: &UnboxedComposite,
+) -> Option<u64> {
+    if let Some((buf7, n)) = decode_inline_bin_word(word) {
+        if !map::check_mem(ctx, n) {
+            return None;
+        }
+        return binary::push_view(ctx, binary::CowBinary::from_slice(&buf7[..n]));
+    }
+    let b = comp.binaries.get(word as usize)?;
+    if !map::check_mem(ctx, b.len()) {
+        return None;
+    }
+    binary::push_view(ctx, binary::CowBinary::from_shared(b))
+}
 
 fn pack_composite_slots(
     ctx: &mut JitContext<'_>,
@@ -1055,6 +1771,7 @@ fn pack_composite_slots(
     comp: &mut UnboxedComposite,
     dst: &mut [u64],
 ) -> Option<()> {
+    comp.cold_used = true;
     if is_self_contained_flat_shape(shape) {
         dst.copy_from_slice(src);
         return Some(());
@@ -1069,44 +1786,47 @@ fn pack_composite_slots(
     }
     match shape {
         ValueShape::Text | ValueShape::HeapText => {
-            let arc = text::export_shared_arc(ctx, src[0])?;
-            dst[0] = comp.push_text(arc);
+            let slot = export_ctx_text_slot(ctx, src[0])?;
+            dst[0] = comp.push_text_slot(slot);
             Some(())
         }
         ValueShape::Binary => {
-            let idx = src[0] as usize;
-            binary::sync_binary_len(ctx, idx);
-            let bytes = ctx.binaries.get(idx)?.to_shared_bytes();
-            let id = comp.binaries.len() as u64;
-            comp.binaries.push(bytes);
-            dst[0] = id;
+            dst[0] = export_ctx_bin_word(ctx, src[0], comp)?;
             Some(())
         }
         ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
             let idx = src[0] as usize;
+            if is_self_contained_flat_shape(elem) {
+                let (elem_slots, capacity, buf, start, end) = vec::share_flat_storage(ctx, idx)?;
+                let id = comp.vecs.len() as u64;
+                comp.vecs.push(UnboxedVecData::SharedFlat {
+                    elem_slots,
+                    capacity,
+                    buf,
+                    start,
+                    end,
+                });
+                dst[0] = id;
+                return Some(());
+            }
             vec::sync_vec_len(ctx, idx);
             let elem_slots = ctx.vecs.get(idx)?.elem_slots;
             let cap = ctx.vecs[idx].cap_elems();
             let vlen = ctx.vecs[idx].len();
             let total_words = vlen.checked_mul(elem_slots)?;
             let raw_words: Vec<u64> = ctx.vecs[idx].data.as_slice().get(..total_words)?.to_vec();
-            let packed_words = if is_self_contained_flat_shape(elem) {
-                raw_words.into_boxed_slice()
-            } else {
-                let mut out_w = vec![0u64; total_words];
-                for (src_chunk, dst_chunk) in raw_words
-                    .chunks_exact(elem_slots)
-                    .zip(out_w.chunks_exact_mut(elem_slots))
-                {
-                    pack_composite_slots(ctx, elem, src_chunk, comp, dst_chunk)?;
-                }
-                out_w.into_boxed_slice()
-            };
+            let mut out_w = vec![0u64; total_words];
+            for (src_chunk, dst_chunk) in raw_words
+                .chunks_exact(elem_slots)
+                .zip(out_w.chunks_exact_mut(elem_slots))
+            {
+                pack_composite_slots(ctx, elem, src_chunk, comp, dst_chunk)?;
+            }
             let id = comp.vecs.len() as u64;
-            comp.vecs.push(UnboxedVecData {
+            comp.vecs.push(UnboxedVecData::Words {
                 elem_slots,
                 capacity: cap.max(vlen),
-                words: packed_words,
+                words: out_w.into_boxed_slice(),
             });
             dst[0] = id;
             Some(())
@@ -1118,6 +1838,43 @@ fn pack_composite_slots(
             let key_slots = slot_count(&k_shape)?;
             let val_slots = slot_count(&v_shape)?;
             let idx = src[0] as usize;
+
+            // Zero-copy `O(1)` `Arc<ScalarTable>` CoW transfer for flat scalar maps and
+            // constant-string-keyed scalar maps!
+            if key_slots == 1 && val_slots == 1 && is_self_contained_flat_shape(&v_shape) {
+                let shared_scalar_opt = match ctx.maps.get(idx)? {
+                    map::JitMap::Scalar { entries, .. } => {
+                        if is_self_contained_flat_shape(&k_shape) {
+                            Some((0u32, None, Arc::clone(entries)))
+                        } else if matches!(k_shape, ValueShape::Text | ValueShape::HeapText)
+                            && ctx.const_pool_id != 0
+                            && !ctx.const_static_strs.is_null()
+                            && entries
+                                .iter()
+                                .all(|(&k, _)| (k & map::CONST_MAP_KEY_BIT) != 0)
+                        {
+                            let svec = unsafe { (&*ctx.const_static_strs).clone() };
+                            Some((ctx.const_pool_id, Some(Arc::new(svec)), Arc::clone(entries)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((pool_id, const_strs, entries)) = shared_scalar_opt {
+                    if let Some(hdr) = ctx.map_scalar_headers.get_mut(idx) {
+                        hdr.writable_cap = 0;
+                    }
+                    let id = comp.maps.len() as u64;
+                    comp.maps.push(UnboxedMapData::SharedScalar {
+                        pool_id,
+                        const_strs,
+                        entries,
+                    });
+                    dst[0] = id;
+                    return Some(());
+                }
+            }
 
             enum RawMapSnap {
                 Host(celc_mir::ordered_map::OrderedMap),
@@ -1191,7 +1948,7 @@ fn pack_composite_slots(
             };
 
             let id = comp.maps.len() as u64;
-            comp.maps.push(UnboxedMapData {
+            comp.maps.push(UnboxedMapData::Words {
                 key_slots,
                 val_slots,
                 keys: keys_box,
@@ -1255,7 +2012,23 @@ fn pack_map_key_slots(
 ) -> Option<()> {
     match shape {
         ValueShape::HeapText | ValueShape::Text => {
-            let ord = usize::try_from(src[0]).ok()?;
+            let raw_ord = src[0];
+            if (raw_ord & map::CONST_MAP_KEY_BIT) != 0 {
+                let cidx = (raw_ord & !map::CONST_MAP_KEY_BIT) as usize;
+                if ctx.const_pool_id != 0 && !ctx.const_static_strs.is_null() {
+                    let s = *(unsafe { &*ctx.const_static_strs }).get(cidx)?;
+                    dst[0] = comp.push_text_slot(CompTextSlot::Const {
+                        pool_id: ctx.const_pool_id,
+                        idx: cidx as u32,
+                        s,
+                    });
+                    return Some(());
+                }
+                let s = map::resolve_map_key_str(ctx, raw_ord)?;
+                dst[0] = comp.push_text(Arc::new(s.to_owned()));
+                return Some(());
+            }
+            let ord = usize::try_from(raw_ord).ok()?;
             let arc = match ctx.map_strings.get_index(ord)? {
                 map::MapString::Const(_, const_handle) => {
                     let idx = (*const_handle & !text::CONST_TEXT_TAG) as usize;
@@ -1299,6 +2072,7 @@ fn pack_value_into_composite(
     comp: &mut UnboxedComposite,
     dst: &mut [u64],
 ) -> Option<()> {
+    comp.cold_used = true;
     if is_self_contained_flat_shape(shape) {
         let mut buf = [0u64; 16];
         if dst.len() <= 16 {
@@ -1337,9 +2111,13 @@ fn pack_value_into_composite(
             Some(())
         }
         (ValueShape::Binary, Value::Bytes(b)) => {
-            let id = comp.binaries.len() as u64;
-            comp.binaries.push(b.clone());
-            dst[0] = id;
+            if let Some(w) = encode_inline_bin_word(b.as_slice()) {
+                dst[0] = w;
+            } else {
+                let id = comp.binaries.len() as u64;
+                comp.binaries.push(b.clone());
+                dst[0] = id;
+            }
             Some(())
         }
         (ValueShape::Vector(elem), Value::Vector { elements, capacity }) => {
@@ -1354,7 +2132,7 @@ fn pack_value_into_composite(
                 )?;
             }
             let id = comp.vecs.len() as u64;
-            comp.vecs.push(UnboxedVecData {
+            comp.vecs.push(UnboxedVecData::Words {
                 elem_slots,
                 capacity: (*capacity).max(elements.len()),
                 words: words.into_boxed_slice(),
@@ -1375,7 +2153,7 @@ fn pack_value_into_composite(
                 )?;
             }
             let id = comp.vecs.len() as u64;
-            comp.vecs.push(UnboxedVecData {
+            comp.vecs.push(UnboxedVecData::Words {
                 elem_slots,
                 capacity: elements.len(),
                 words: words.into_boxed_slice(),
@@ -1404,7 +2182,7 @@ fn pack_value_into_composite(
                 )?;
             }
             let id = comp.maps.len() as u64;
-            comp.maps.push(UnboxedMapData {
+            comp.maps.push(UnboxedMapData::Words {
                 key_slots,
                 val_slots,
                 keys: keys.into_boxed_slice(),
@@ -1480,123 +2258,216 @@ fn unpack_composite_slots(
     }
     match shape {
         ValueShape::Text | ValueShape::HeapText => {
-            let arc = comp.get_text(src[0] as usize)?;
-            if !map::check_mem(ctx, arc.len()) {
-                return None;
-            }
-            let id = ctx.texts.len() as u64;
-            ctx.texts.push_shared(Arc::clone(arc));
-            dst[0] = id;
+            let slot = comp.get_text_slot(src[0] as usize)?;
+            dst[0] = import_ctx_text_slot_ref(ctx, slot)?;
             Some(())
         }
         ValueShape::Binary => {
-            let b = comp.binaries.get(src[0] as usize)?;
-            if !map::check_mem(ctx, b.len()) {
-                return None;
-            }
-            dst[0] = binary::push_view(ctx, binary::CowBinary::from_shared(b))?;
+            dst[0] = import_ctx_bin_word(ctx, src[0], comp)?;
             Some(())
         }
         ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
-            let vd = comp.vecs.get(src[0] as usize)?;
-            let mut data = vec::try_alloc_words(ctx, vd.words.len())?;
-            if is_self_contained_flat_shape(elem) {
-                data.extend_from_slice(&vd.words);
-            } else {
-                let es = vd.elem_slots;
-                let mut tmp = vec![0u64; es];
-                for chunk in vd.words.chunks_exact(es) {
-                    unpack_composite_slots(ctx, elem, comp, chunk, &mut tmp)?;
-                    data.extend_from_slice(&tmp);
+            match comp.vecs.get(src[0] as usize)? {
+                UnboxedVecData::SharedFlat {
+                    elem_slots,
+                    capacity,
+                    buf,
+                    start,
+                    end,
+                } => {
+                    let word_len = end.saturating_sub(*start);
+                    if !map::check_mem(ctx, word_len.saturating_mul(8)) {
+                        return None;
+                    }
+                    let count = word_len / *elem_slots;
+                    let max_len = shape.sequence_capacity_verified().unwrap_or_else(|_| {
+                        celc_mir::sum_layout::max_container_items().max(count.max(1))
+                    });
+                    let cap = if matches!(shape, ValueShape::Vector(_)) {
+                        (*capacity).max(count)
+                    } else {
+                        count
+                    };
+                    dst[0] = vec::push_vec(
+                        ctx,
+                        vec::JitVec {
+                            elem_slots: *elem_slots,
+                            elem_shape_id: u32::MAX,
+                            max_len,
+                            capacity: cap,
+                            data: vec::VecStorage::Shared {
+                                buf: Arc::clone(buf),
+                                start: *start,
+                                end: *end,
+                            },
+                        },
+                    );
+                    Some(())
+                }
+                UnboxedVecData::Words {
+                    elem_slots,
+                    capacity,
+                    words,
+                } => {
+                    let mut data = vec::try_alloc_words(ctx, words.len())?;
+                    if is_self_contained_flat_shape(elem) {
+                        data.extend_from_slice(words);
+                    } else {
+                        let es = *elem_slots;
+                        let mut tmp = vec![0u64; es];
+                        for chunk in words.chunks_exact(es) {
+                            unpack_composite_slots(ctx, elem, comp, chunk, &mut tmp)?;
+                            data.extend_from_slice(&tmp);
+                        }
+                    }
+                    let elem_shape_id = register_runtime_clone_plan(ctx, elem);
+                    let count = words.len() / *elem_slots;
+                    let max_len = shape.sequence_capacity_verified().unwrap_or_else(|_| {
+                        celc_mir::sum_layout::max_container_items().max(count.max(1))
+                    });
+                    let cap = if matches!(shape, ValueShape::Vector(_)) {
+                        (*capacity).max(count)
+                    } else {
+                        count
+                    };
+                    dst[0] = vec::push_vec(
+                        ctx,
+                        vec::JitVec {
+                            elem_slots: *elem_slots,
+                            elem_shape_id,
+                            max_len,
+                            capacity: cap,
+                            data: vec::VecStorage::Owned(data),
+                        },
+                    );
+                    Some(())
                 }
             }
-            let elem_shape_id = register_runtime_clone_plan(ctx, elem);
-            let count = vd.words.len() / vd.elem_slots;
-            let max_len = shape
-                .sequence_capacity_verified()
-                .unwrap_or_else(|_| celc_mir::sum_layout::max_container_items().max(count.max(1)));
-            let cap = if matches!(shape, ValueShape::Vector(_)) {
-                vd.capacity.max(count)
-            } else {
-                count
-            };
-            dst[0] = vec::push_vec(
-                ctx,
-                vec::JitVec {
-                    elem_slots: vd.elem_slots,
-                    elem_shape_id,
-                    max_len,
-                    capacity: cap,
-                    data: vec::VecStorage::Owned(data),
-                },
-            );
-            Some(())
         }
         ValueShape::Map(_) => {
             let (k_shape, v_shape) = shape.map_parts().ok()?;
-            let md = comp.maps.get(src[0] as usize)?;
-            let k_slots = md.key_slots;
-            let v_slots = md.val_slots;
-            let n = if k_slots > 0 { md.keys.len() / k_slots } else { 0 };
             let max_len = shape
                 .sequence_capacity_verified()
                 .unwrap_or_else(|_| celc_mir::sum_layout::max_container_items());
-            let jmap = if k_slots == 1 && v_slots == 1 {
-                let mut hm = map::ScalarTable::new();
-                if !hm.reserve_slots(n, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
-                    ctx.fault = FAULT_MEMORY;
-                    return None;
+            let jmap = match comp.maps.get(src[0] as usize)? {
+                UnboxedMapData::SharedScalar {
+                    pool_id,
+                    const_strs,
+                    entries,
+                } => {
+                    if *pool_id == 0 || (ctx.const_pool_id != 0 && ctx.const_pool_id == *pool_id) {
+                        if !map::check_mem(ctx, entries.len().saturating_mul(16)) {
+                            return None;
+                        }
+                        map::JitMap::Scalar {
+                            max_len,
+                            val_shape_id: u32::MAX,
+                            entries: Arc::clone(entries),
+                        }
+                    } else {
+                        let strs = const_strs.as_ref()?;
+                        let mut hm = map::ScalarTable::new();
+                        if !hm.reserve_slots(
+                            entries.len(),
+                            0,
+                            &mut ctx.heap_bytes,
+                            ctx.max_memory_bytes,
+                        ) {
+                            ctx.fault = FAULT_MEMORY;
+                            return None;
+                        }
+                        for (&raw_k, &v) in entries.iter() {
+                            let cidx = (raw_k & !map::CONST_MAP_KEY_BIT) as usize;
+                            let s = *strs.get(cidx)?;
+                            let k_id = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+                            hm.insert(k_id, v);
+                        }
+                        hm.sync_flat();
+                        map::JitMap::Scalar {
+                            max_len,
+                            val_shape_id: u32::MAX,
+                            entries: Arc::new(hm),
+                        }
+                    }
                 }
-                let mut k_out = [0u64; 1];
-                let mut v_out = [0u64; 1];
-                for i in 0..n {
-                    unpack_map_key_slots(ctx, k_shape, comp, &md.keys[i..i + 1], &mut k_out)?;
-                    unpack_composite_slots(ctx, v_shape, comp, &md.vals[i..i + 1], &mut v_out)?;
-                    hm.insert(k_out[0], v_out[0]);
-                }
-                hm.sync_flat();
-                let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
-                map::JitMap::Scalar {
-                    max_len,
-                    val_shape_id,
-                    entries: Arc::new(hm),
-                }
-            } else {
-                let mut hm = map::OrderedTable::new();
-                let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
-                if !hm.reserve_slots(n, owned_words, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
-                    ctx.fault = FAULT_MEMORY;
-                    return None;
-                }
-                let mut k_out = vec![0u64; k_slots];
-                let mut v_out = vec![0u64; v_slots];
-                for i in 0..n {
-                    unpack_map_key_slots(
-                        ctx,
-                        k_shape,
-                        comp,
-                        &md.keys[i * k_slots..(i + 1) * k_slots],
-                        &mut k_out,
-                    )?;
-                    unpack_composite_slots(
-                        ctx,
-                        v_shape,
-                        comp,
-                        &md.vals[i * v_slots..(i + 1) * v_slots],
-                        &mut v_out,
-                    )?;
-                    hm.insert(
-                        map::SmallSlots::from_slice(&k_out),
-                        map::SmallSlots::from_slice(&v_out),
-                    );
-                }
-                let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
-                map::JitMap::Multi {
-                    key_slots: k_slots,
-                    val_slots: v_slots,
-                    max_len,
-                    val_shape_id,
-                    entries: Arc::new(map::MultiTable::from_table(hm)),
+                UnboxedMapData::Words {
+                    key_slots,
+                    val_slots,
+                    keys,
+                    vals,
+                } => {
+                    let k_slots = *key_slots;
+                    let v_slots = *val_slots;
+                    let n = keys.len().checked_div(k_slots).unwrap_or(0);
+                    if k_slots == 1 && v_slots == 1 {
+                        let mut hm = map::ScalarTable::new();
+                        if !hm.reserve_slots(n, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                            ctx.fault = FAULT_MEMORY;
+                            return None;
+                        }
+                        let mut k_out = [0u64; 1];
+                        let mut v_out = [0u64; 1];
+                        for i in 0..n {
+                            unpack_map_key_slots(ctx, k_shape, comp, &keys[i..i + 1], &mut k_out)?;
+                            unpack_composite_slots(
+                                ctx,
+                                v_shape,
+                                comp,
+                                &vals[i..i + 1],
+                                &mut v_out,
+                            )?;
+                            hm.insert(k_out[0], v_out[0]);
+                        }
+                        hm.sync_flat();
+                        let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
+                        map::JitMap::Scalar {
+                            max_len,
+                            val_shape_id,
+                            entries: Arc::new(hm),
+                        }
+                    } else {
+                        let mut hm = map::OrderedTable::new();
+                        let owned_words = k_slots.saturating_mul(2).saturating_add(v_slots);
+                        if !hm.reserve_slots(
+                            n,
+                            owned_words,
+                            &mut ctx.heap_bytes,
+                            ctx.max_memory_bytes,
+                        ) {
+                            ctx.fault = FAULT_MEMORY;
+                            return None;
+                        }
+                        let mut k_out = vec![0u64; k_slots];
+                        let mut v_out = vec![0u64; v_slots];
+                        for i in 0..n {
+                            unpack_map_key_slots(
+                                ctx,
+                                k_shape,
+                                comp,
+                                &keys[i * k_slots..(i + 1) * k_slots],
+                                &mut k_out,
+                            )?;
+                            unpack_composite_slots(
+                                ctx,
+                                v_shape,
+                                comp,
+                                &vals[i * v_slots..(i + 1) * v_slots],
+                                &mut v_out,
+                            )?;
+                            hm.insert(
+                                map::SmallSlots::from_slice(&k_out),
+                                map::SmallSlots::from_slice(&v_out),
+                            );
+                        }
+                        let val_shape_id = register_runtime_clone_plan(ctx, v_shape);
+                        map::JitMap::Multi {
+                            key_slots: k_slots,
+                            val_slots: v_slots,
+                            max_len,
+                            val_shape_id,
+                            entries: Arc::new(map::MultiTable::from_table(hm)),
+                        }
+                    }
                 }
             };
             dst[0] = ctx.push_map(jmap);
@@ -1663,13 +2534,12 @@ fn try_unpack_fast_owned(
     }
     match shape {
         ValueShape::Text | ValueShape::HeapText => {
-            let arc = comp.take_or_clone_text(src[0] as usize)?;
-            if !map::check_mem(ctx, arc.len()) {
-                return None;
-            }
-            let id = ctx.texts.len() as u64;
-            ctx.texts.push_shared(arc);
-            dst[0] = id;
+            let slot = comp.take_or_clone_text_slot(src[0] as usize)?;
+            dst[0] = import_ctx_text_slot_owned(ctx, slot)?;
+            Some(())
+        }
+        ValueShape::Binary => {
+            dst[0] = import_ctx_bin_word(ctx, src[0], comp)?;
             Some(())
         }
         ValueShape::Struct { fields, .. } => {
@@ -1727,8 +2597,21 @@ fn unpack_map_key_slots(
 ) -> Option<()> {
     match shape {
         ValueShape::HeapText | ValueShape::Text => {
-            let s = comp.get_text(src[0] as usize)?.as_str();
-            dst[0] = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+            match comp.get_text_slot(src[0] as usize)? {
+                CompTextSlot::Const { pool_id, idx, s } => {
+                    if ctx.const_pool_id != 0
+                        && ctx.const_pool_id == *pool_id
+                        && !ctx.const_text_index.is_null()
+                    {
+                        dst[0] = map::CONST_MAP_KEY_BIT | u64::from(*idx);
+                    } else {
+                        dst[0] = map::string_key_id(ctx, map::KeySource::Host(s), true)?;
+                    }
+                }
+                CompTextSlot::Shared(arc) => {
+                    dst[0] = map::string_key_id(ctx, map::KeySource::Host(arc.as_str()), true)?;
+                }
+            }
             Some(())
         }
         ValueShape::Struct { fields, .. } => {
@@ -1767,19 +2650,37 @@ fn composite_slots_to_value(
     }
     match shape {
         ValueShape::Text | ValueShape::HeapText => {
-            Some((Value::Text((**comp.get_text(src[0] as usize)?).clone()), 1))
+            Some((Value::Text(comp.get_text_slot(src[0] as usize)?.as_str().to_owned()), 1))
         }
-        ValueShape::Binary => Some((Value::Bytes(comp.binaries.get(src[0] as usize)?.clone()), 1)),
+        ValueShape::Binary => {
+            if let Some((buf7, n)) = decode_inline_bin_word(src[0]) {
+                return Some((Value::Bytes(VmSharedBytes::from(&buf7[..n])), 1));
+            }
+            Some((Value::Bytes(comp.binaries.get(src[0] as usize)?.clone()), 1))
+        }
         ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
-            let vd = comp.vecs.get(src[0] as usize)?;
-            let count = vd.words.len() / vd.elem_slots;
+            let (elem_slots, cap, slice): (usize, usize, &[u64]) = match comp.vecs.get(src[0] as usize)? {
+                UnboxedVecData::SharedFlat {
+                    elem_slots,
+                    capacity,
+                    buf,
+                    start,
+                    end,
+                } => (*elem_slots, *capacity, buf.get(*start..*end)?),
+                UnboxedVecData::Words {
+                    elem_slots,
+                    capacity,
+                    words,
+                } => (*elem_slots, *capacity, words),
+            };
+            let count = slice.len() / elem_slots;
             let mut elements = Vec::with_capacity(count);
-            for chunk in vd.words.chunks_exact(vd.elem_slots) {
+            for chunk in slice.chunks_exact(elem_slots) {
                 elements.push(composite_slots_to_value(elem, comp, chunk)?.0);
             }
             let val = match shape {
                 ValueShape::Vector(_) => Value::Vector {
-                    capacity: vd.capacity.max(elements.len()),
+                    capacity: cap.max(elements.len()),
                     elements: elements.into(),
                 },
                 ValueShape::Array(..) => Value::Array(elements),
@@ -1789,31 +2690,56 @@ fn composite_slots_to_value(
         }
         ValueShape::Map(_) => {
             let (k_shape, v_shape) = shape.map_parts().ok()?;
-            let md = comp.maps.get(src[0] as usize)?;
-            let n = if md.key_slots > 0 {
-                md.keys.len() / md.key_slots
-            } else {
-                0
-            };
-            let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
-                n,
-                (0..n).map(|i| {
-                    let kv = composite_slots_to_value(
-                        k_shape,
-                        comp,
-                        &md.keys[i * md.key_slots..(i + 1) * md.key_slots],
-                    )?
-                    .0;
-                    let vv = composite_slots_to_value(
-                        v_shape,
-                        comp,
-                        &md.vals[i * md.val_slots..(i + 1) * md.val_slots],
-                    )?
-                    .0;
-                    Some((kv, vv))
-                }),
-            )?;
-            Some((Value::Map(map), 1))
+            match comp.maps.get(src[0] as usize)? {
+                UnboxedMapData::SharedScalar {
+                    pool_id,
+                    const_strs,
+                    entries,
+                } => {
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        entries.len(),
+                        entries.iter().map(|(&raw_k, &raw_v)| {
+                            let kv = if *pool_id != 0 {
+                                let cidx = (raw_k & !map::CONST_MAP_KEY_BIT) as usize;
+                                let s = *const_strs.as_ref()?.get(cidx)?;
+                                Value::Text(s.to_owned())
+                            } else {
+                                decode_value(k_shape, &[raw_k])?.0
+                            };
+                            let vv = decode_value(v_shape, &[raw_v])?.0;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
+                }
+                UnboxedMapData::Words {
+                    key_slots,
+                    val_slots,
+                    keys,
+                    vals,
+                } => {
+                    let n = keys.len().checked_div(*key_slots).unwrap_or(0);
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        n,
+                        (0..n).map(|i| {
+                            let kv = composite_slots_to_value(
+                                k_shape,
+                                comp,
+                                &keys[i * *key_slots..(i + 1) * *key_slots],
+                            )?
+                            .0;
+                            let vv = composite_slots_to_value(
+                                v_shape,
+                                comp,
+                                &vals[i * *val_slots..(i + 1) * *val_slots],
+                            )?
+                            .0;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
+                }
+            }
         }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0usize;
@@ -1894,7 +2820,16 @@ impl UnboxedProcMsg {
 
     pub(crate) fn to_value(&self, shape: &ValueShape) -> Option<Value> {
         match self {
+            Self::SmallWords(sw) => {
+                let b = sw.get();
+                let n = b.len as usize;
+                let aw = (b.active as usize).min(n);
+                let mut full = [0u64; COMP_INLINE_WORDS];
+                full[..aw].copy_from_slice(&b.words[..aw]);
+                small_words_to_value(shape, &full[..n]).map(|(v, _)| v)
+            }
             Self::FlatWords(words) => decode_value(shape, words).map(|(v, _)| v),
+            Self::ConstText { s, .. } => Some(Value::Text((*s).to_owned())),
             Self::Text(s) => Some(Value::Text((**s).clone())),
             Self::Composite(handle) => {
                 let comp = handle.get();
@@ -1904,23 +2839,44 @@ impl UnboxedProcMsg {
     }
 }
 
-/// Precomputed flat-offset plan for structs/tuples `<= 12` words containing only self-contained
-/// scalar slots plus `0..=4` unconditional `String` (`Text` / `HeapText`) fields.
+const FAST_MSG_MAX_VARIANTS: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastVariantPlan {
+    pub(crate) active_words: u8,
+    pub(crate) text_count: u8,
+    pub(crate) text_offsets: [u8; COMP_INLINE_TEXTS],
+    pub(crate) bin_count: u8,
+    pub(crate) bin_offsets: [u8; COMP_INLINE_BINS],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FastMsgKind {
+    FlatRecord(FastVariantPlan),
+    Tagged {
+        variant_count: u8,
+        variants: [FastVariantPlan; FAST_MSG_MAX_VARIANTS],
+    },
+}
+
+/// Precomputed flat-offset plan for structs/tuples AND `Enum` / `Option` / `Result` (`<= 12` words,
+/// `<= 12` variants, `0..=4` `String` fields per active variant).
 /// Eliminates recursive `ValueShape` tree walks and heap `Box<[u64]>` allocations on hot sends/receives!
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FastMsgPlan {
     pub(crate) slot_words: u8,
-    pub(crate) text_count: u8,
-    pub(crate) text_offsets: [u8; COMP_INLINE_TEXTS],
+    pub(crate) kind: FastMsgKind,
 }
 
 impl FastMsgPlan {
     pub(crate) fn analyze(shape: &ValueShape) -> Option<Self> {
-        fn walk(
+        fn walk_flat(
             shape: &ValueShape,
             cursor: &mut usize,
             texts: &mut [u8; COMP_INLINE_TEXTS],
             t_len: &mut usize,
+            bins: &mut [u8; COMP_INLINE_BINS],
+            b_len: &mut usize,
         ) -> Option<()> {
             if is_heap_carrier(shape) {
                 return None;
@@ -1940,27 +2896,143 @@ impl FastMsgPlan {
                     *cursor += 1;
                     Some(())
                 }
+                ValueShape::Binary => {
+                    if *b_len >= COMP_INLINE_BINS || *cursor >= COMP_INLINE_WORDS {
+                        return None;
+                    }
+                    bins[*b_len] = *cursor as u8;
+                    *b_len += 1;
+                    *cursor += 1;
+                    Some(())
+                }
                 ValueShape::Struct { fields, .. } => {
                     for (_, fs) in fields {
-                        walk(fs, cursor, texts, t_len)?;
+                        walk_flat(fs, cursor, texts, t_len, bins, b_len)?;
                     }
                     Some(())
                 }
                 _ => None,
             }
         }
-        let mut cursor = 0usize;
-        let mut texts = [0u8; COMP_INLINE_TEXTS];
-        let mut t_len = 0usize;
-        walk(shape, &mut cursor, &mut texts, &mut t_len)?;
-        if cursor == 0 || cursor > COMP_INLINE_WORDS {
+
+        let total_words = slot_count(shape)?;
+        if total_words == 0 || total_words > COMP_INLINE_WORDS {
             return None;
         }
-        Some(Self {
-            slot_words: cursor as u8,
-            text_count: t_len as u8,
-            text_offsets: texts,
-        })
+
+        match shape {
+            ValueShape::Option(inner) => {
+                let mut vtable = [FastVariantPlan::default(); FAST_MSG_MAX_VARIANTS];
+                vtable[0] = FastVariantPlan {
+                    active_words: 1,
+                    ..FastVariantPlan::default()
+                };
+                let mut cur = 1usize;
+                let mut texts = [0u8; COMP_INLINE_TEXTS];
+                let mut t_len = 0usize;
+                let mut bins = [0u8; COMP_INLINE_BINS];
+                let mut b_len = 0usize;
+                walk_flat(inner, &mut cur, &mut texts, &mut t_len, &mut bins, &mut b_len)?;
+                vtable[1] = FastVariantPlan {
+                    active_words: cur as u8,
+                    text_count: t_len as u8,
+                    text_offsets: texts,
+                    bin_count: b_len as u8,
+                    bin_offsets: bins,
+                };
+                Some(Self {
+                    slot_words: total_words as u8,
+                    kind: FastMsgKind::Tagged {
+                        variant_count: 2,
+                        variants: vtable,
+                    },
+                })
+            }
+            ValueShape::Result(ok, err) => {
+                let mut vtable = [FastVariantPlan::default(); FAST_MSG_MAX_VARIANTS];
+                for (vi, br) in [ok.as_ref(), err.as_ref()].into_iter().enumerate() {
+                    let mut cur = 1usize;
+                    let mut texts = [0u8; COMP_INLINE_TEXTS];
+                    let mut t_len = 0usize;
+                    let mut bins = [0u8; COMP_INLINE_BINS];
+                    let mut b_len = 0usize;
+                    walk_flat(br, &mut cur, &mut texts, &mut t_len, &mut bins, &mut b_len)?;
+                    vtable[vi] = FastVariantPlan {
+                        active_words: cur as u8,
+                        text_count: t_len as u8,
+                        text_offsets: texts,
+                        bin_count: b_len as u8,
+                        bin_offsets: bins,
+                    };
+                }
+                Some(Self {
+                    slot_words: total_words as u8,
+                    kind: FastMsgKind::Tagged {
+                        variant_count: 2,
+                        variants: vtable,
+                    },
+                })
+            }
+            ValueShape::Enum { variants, .. } => {
+                if variants.is_empty() || variants.len() > FAST_MSG_MAX_VARIANTS {
+                    return None;
+                }
+                let mut vtable = [FastVariantPlan::default(); FAST_MSG_MAX_VARIANTS];
+                for (vi, (_, payload_opt)) in variants.iter().enumerate() {
+                    match payload_opt {
+                        None => {
+                            vtable[vi] = FastVariantPlan {
+                                active_words: 1,
+                                ..FastVariantPlan::default()
+                            };
+                        }
+                        Some(ps) => {
+                            let mut cur = 1usize;
+                            let mut texts = [0u8; COMP_INLINE_TEXTS];
+                            let mut t_len = 0usize;
+                            let mut bins = [0u8; COMP_INLINE_BINS];
+                            let mut b_len = 0usize;
+                            walk_flat(ps, &mut cur, &mut texts, &mut t_len, &mut bins, &mut b_len)?;
+                            vtable[vi] = FastVariantPlan {
+                                active_words: cur as u8,
+                                text_count: t_len as u8,
+                                text_offsets: texts,
+                                bin_count: b_len as u8,
+                                bin_offsets: bins,
+                            };
+                        }
+                    }
+                }
+                Some(Self {
+                    slot_words: total_words as u8,
+                    kind: FastMsgKind::Tagged {
+                        variant_count: variants.len() as u8,
+                        variants: vtable,
+                    },
+                })
+            }
+            _ => {
+                let mut cursor = 0usize;
+                let mut texts = [0u8; COMP_INLINE_TEXTS];
+                let mut t_len = 0usize;
+                let mut bins = [0u8; COMP_INLINE_BINS];
+                let mut b_len = 0usize;
+                walk_flat(shape, &mut cursor, &mut texts, &mut t_len, &mut bins, &mut b_len)?;
+                if cursor != total_words {
+                    return None;
+                }
+                Some(Self {
+                    slot_words: total_words as u8,
+                    kind: FastMsgKind::FlatRecord(FastVariantPlan {
+                        active_words: total_words as u8,
+                        text_count: t_len as u8,
+                        text_offsets: texts,
+                        bin_count: b_len as u8,
+                        bin_offsets: bins,
+                    }),
+                })
+            }
+        }
     }
 }
 
@@ -1971,6 +3043,16 @@ pub(crate) trait ProcJitWordCodec {
         plan: FastMsgPlan,
         words: &[u64],
     ) -> Result<UnboxedProcMsg, Fault>;
+    fn pack_user_env_fast(
+        &mut self,
+        plan: FastMsgPlan,
+        sender: cel_proc::Pid,
+        unboxed_tag: u32,
+        words: &[u64],
+    ) -> Result<cel_proc::Envelope, Fault> {
+        let msg = self.pack_msg_fast(plan, words)?;
+        Ok(msg.into_user_envelope(sender, unboxed_tag))
+    }
     fn unpack_msg(
         &mut self,
         shape: &ValueShape,
@@ -1981,6 +3063,15 @@ pub(crate) trait ProcJitWordCodec {
         &mut self,
         plan: FastMsgPlan,
         msg: UnboxedProcMsg,
+        out_words: &mut [u64],
+    ) -> Result<(), Fault>;
+    fn unpack_inline_small(
+        &mut self,
+        fast_plan: Option<FastMsgPlan>,
+        shape: &ValueShape,
+        slot_len: u8,
+        active_len: u8,
+        words: &[u64; COMP_INLINE_WORDS],
         out_words: &mut [u64],
     ) -> Result<(), Fault>;
     fn unpack_msg_ref(
@@ -1996,6 +3087,9 @@ pub(crate) trait ProcJitWordCodec {
         out_words: &mut [u64],
     ) -> Result<(), Fault>;
     fn alloc_text(&mut self, text: String) -> Result<u64, Fault>;
+    fn export_text(&mut self, handle: u64) -> Result<String, Fault>;
+    fn export_binary(&mut self, handle: u64) -> Result<VmSharedBytes, Fault>;
+    fn alloc_binary(&mut self, bytes: VmSharedBytes) -> Result<u64, Fault>;
     fn export_child_heap(
         &mut self,
         param_shapes: &[ValueShape],
@@ -2015,25 +3109,214 @@ impl ProcJitWordCodec for JitContext<'_> {
         if words.len() != n {
             return Err(Fault::InvalidValue("fast msg word length mismatch".into()));
         }
-        if plan.text_count == 1 && n == 1 {
-            let arc = text::export_shared_arc(self, words[0])
-                .ok_or_else(|| Fault::InvalidValue("invalid text handle in proc msg".into()))?;
-            return Ok(UnboxedProcMsg::Text(arc));
+        let vp = match plan.kind {
+            FastMsgKind::FlatRecord(vp) => vp,
+            FastMsgKind::Tagged {
+                variant_count,
+                variants,
+            } => {
+                let tag = words[0] as usize;
+                if tag >= variant_count as usize {
+                    return Err(Fault::InvalidValue("fast enum variant tag out of range".into()));
+                }
+                variants[tag]
+            }
+        };
+        if n == 1 && vp.text_count == 1 && matches!(plan.kind, FastMsgKind::FlatRecord(_)) {
+            return match export_ctx_text_slot(self, words[0])
+                .ok_or_else(|| Fault::InvalidValue("invalid text handle in proc msg".into()))?
+            {
+                CompTextSlot::Const { pool_id, idx, s } => {
+                    Ok(UnboxedProcMsg::ConstText { pool_id, idx, s })
+                }
+                CompTextSlot::Shared(arc) => Ok(UnboxedProcMsg::Text(arc)),
+            };
         }
+        let aw = vp.active_words as usize;
+        let tc = vp.text_count as usize;
+        let bc = vp.bin_count as usize;
+
+        // Fast `SmallWords` path (`0` `RefCell`, `0` `Vec`s, `104 B` L1 buffer): covers 100% of
+        // flat `> 40B` structs/enums, constant-string structs/enums, and `<= 7B` inline binaries!
+        let mut can_small = true;
+        let mut encoded_texts = [0u64; COMP_INLINE_TEXTS];
+        if tc > 0 {
+            let pid = self.const_pool_id;
+            if pid != 0 && !self.const_static_strs.is_null() {
+                let pool_len = unsafe { (*self.const_static_strs).len() };
+                for i in 0..tc {
+                    let h = words[vp.text_offsets[i] as usize];
+                    if (h & text::CONST_TEXT_TAG) == 0 {
+                        can_small = false;
+                        break;
+                    }
+                    let idx = (h & !text::CONST_TEXT_TAG) as usize;
+                    if idx >= pool_len || idx > u32::MAX as usize {
+                        return Err(Fault::InvalidValue(
+                            "const text handle out of bounds in fast msg".into(),
+                        ));
+                    }
+                    encoded_texts[i] = (u64::from(pid) << 32) | (idx as u64);
+                }
+            } else {
+                can_small = false;
+            }
+        }
+        let mut encoded_bins = [0u64; COMP_INLINE_BINS];
+        if can_small && bc > 0 {
+            for i in 0..bc {
+                let bidx = words[vp.bin_offsets[i] as usize] as usize;
+                binary::sync_binary_len(self, bidx);
+                let b = self.binaries.get(bidx).ok_or_else(|| {
+                    Fault::InvalidValue("invalid binary handle in fast msg".into())
+                })?;
+                if let Some(w) = encode_inline_bin_word(b.as_slice()) {
+                    encoded_bins[i] = w;
+                } else {
+                    can_small = false;
+                    break;
+                }
+            }
+        }
+        if can_small {
+            let mut sw = SmallWordsHandle::checkout(n as u8, aw as u8);
+            let dst = &mut sw.get_mut().words;
+            dst[..aw].copy_from_slice(&words[..aw]);
+            for i in 0..tc {
+                dst[vp.text_offsets[i] as usize] = encoded_texts[i];
+            }
+            for i in 0..bc {
+                dst[vp.bin_offsets[i] as usize] = encoded_bins[i];
+            }
+            return Ok(UnboxedProcMsg::SmallWords(sw));
+        }
+
         let mut handle = UnboxedCompositeHandle::checkout();
         let comp = handle.get_mut();
         comp.root_len = n;
-        comp.root_inline[..n].copy_from_slice(words);
-        let tc = plan.text_count as usize;
+        comp.root_inline[..aw].copy_from_slice(&words[..aw]);
+        if aw < n {
+            comp.root_inline[aw..n].fill(0);
+        }
         comp.texts_len = tc;
         for i in 0..tc {
-            let off = plan.text_offsets[i] as usize;
-            let arc = text::export_shared_arc(self, words[off])
+            let off = vp.text_offsets[i] as usize;
+            let slot = export_ctx_text_slot(self, words[off])
                 .ok_or_else(|| Fault::InvalidValue("invalid text handle in fast msg".into()))?;
-            comp.texts_inline[i] = Some(arc);
+            comp.texts_inline[i] = Some(slot);
             comp.root_inline[off] = i as u64;
         }
+        for &raw_off in vp.bin_offsets.iter().take(bc) {
+            let off = raw_off as usize;
+            comp.root_inline[off] = export_ctx_bin_word(self, words[off], comp)
+                .ok_or_else(|| Fault::InvalidValue("invalid binary handle in fast msg".into()))?;
+        }
         Ok(UnboxedProcMsg::Composite(handle))
+    }
+
+    #[inline(always)]
+    fn pack_user_env_fast(
+        &mut self,
+        plan: FastMsgPlan,
+        sender: cel_proc::Pid,
+        unboxed_tag: u32,
+        words: &[u64],
+    ) -> Result<cel_proc::Envelope, Fault> {
+        let n = plan.slot_words as usize;
+        if words.len() == n {
+            let vp_opt = match plan.kind {
+                FastMsgKind::FlatRecord(vp) => Some(vp),
+                FastMsgKind::Tagged {
+                    variant_count,
+                    variants,
+                } => {
+                    let tag = words[0] as usize;
+                    (tag < variant_count as usize).then(|| variants[tag])
+                }
+            };
+            if let Some(vp) = vp_opt {
+                let aw = vp.active_words as usize;
+                let tc = vp.text_count as usize;
+                let bc = vp.bin_count as usize;
+                if aw <= 7 || (aw == 8 && words[0] <= 0x0FFF && n <= 15) {
+                    let mut can_inline = true;
+                    let mut buf = [0u64; 8];
+                    buf[..aw].copy_from_slice(&words[..aw]);
+                    if tc > 0 {
+                        let pid = self.const_pool_id;
+                        if pid != 0 && !self.const_static_strs.is_null() {
+                            let pool_len = unsafe { (*self.const_static_strs).len() };
+                            for &raw_off in vp.text_offsets.iter().take(tc) {
+                                let off = raw_off as usize;
+                                let h = words[off];
+                                if (h & text::CONST_TEXT_TAG) == 0 {
+                                    can_inline = false;
+                                    break;
+                                }
+                                let idx = (h & !text::CONST_TEXT_TAG) as usize;
+                                if idx >= pool_len || idx > u32::MAX as usize {
+                                    return Err(Fault::InvalidValue(
+                                        "const text handle out of bounds in fast msg".into(),
+                                    ));
+                                }
+                                buf[off] = (u64::from(pid) << 32) | (idx as u64);
+                            }
+                        } else {
+                            can_inline = false;
+                        }
+                    }
+                    if can_inline && bc > 0 {
+                        for &raw_off in vp.bin_offsets.iter().take(bc) {
+                            let off = raw_off as usize;
+                            let bidx = words[off] as usize;
+                            binary::sync_binary_len(self, bidx);
+                            let b = self.binaries.get(bidx).ok_or_else(|| {
+                                Fault::InvalidValue("invalid binary handle in fast msg".into())
+                            })?;
+                            if let Some(w) = encode_inline_bin_word(b.as_slice()) {
+                                buf[off] = w;
+                            } else {
+                                can_inline = false;
+                                break;
+                            }
+                        }
+                    }
+                    if can_inline {
+                        if let Some(env) = cel_proc::Envelope::try_user_info_small_words(
+                            unboxed_tag,
+                            n as u8,
+                            aw as u8,
+                            &buf[..aw],
+                        ) {
+                            return Ok(env);
+                        }
+                    }
+                }
+            }
+        }
+        let msg = self.pack_msg_fast(plan, words)?;
+        Ok(msg.into_user_envelope(sender, unboxed_tag))
+    }
+
+    #[inline(always)]
+    fn unpack_inline_small(
+        &mut self,
+        fast_plan: Option<FastMsgPlan>,
+        shape: &ValueShape,
+        slot_len: u8,
+        active_len: u8,
+        words: &[u64; COMP_INLINE_WORDS],
+        out_words: &mut [u64],
+    ) -> Result<(), Fault> {
+        unpack_inline_small_words_wakeup(
+            self,
+            fast_plan,
+            shape,
+            slot_len,
+            active_len,
+            words,
+            out_words,
+        )
     }
 
     #[inline]
@@ -2048,39 +3331,78 @@ impl ProcJitWordCodec for JitContext<'_> {
             return Err(Fault::InvalidValue("fast unpack slot length mismatch".into()));
         }
         match msg {
+            UnboxedProcMsg::SmallWords(sw) => {
+                unpack_small_words_with_plan(self, plan, sw.get(), out_words)
+            }
             UnboxedProcMsg::Composite(mut handle) => {
                 let comp = handle.get_mut();
                 if comp.root_len != n {
                     return Err(Fault::InvalidValue("fast composite length mismatch".into()));
                 }
-                out_words.copy_from_slice(&comp.root_inline[..n]);
-                let tc = plan.text_count as usize;
+                let vp = match plan.kind {
+                    FastMsgKind::FlatRecord(vp) => vp,
+                    FastMsgKind::Tagged {
+                        variant_count,
+                        variants,
+                    } => {
+                        let tag = comp.root_inline[0] as usize;
+                        if tag >= variant_count as usize {
+                            return Err(Fault::InvalidValue(
+                                "fast unpack enum variant out of range".into(),
+                            ));
+                        }
+                        variants[tag]
+                    }
+                };
+                let aw = vp.active_words as usize;
+                out_words[..aw].copy_from_slice(&comp.root_inline[..aw]);
+                if aw < n {
+                    out_words[aw..n].fill(0);
+                }
+                let tc = vp.text_count as usize;
                 for i in 0..tc {
-                    let off = plan.text_offsets[i] as usize;
-                    let arc = comp.texts_inline[i].take().ok_or_else(|| {
+                    let off = vp.text_offsets[i] as usize;
+                    let slot = comp.texts_inline[i].take().ok_or_else(|| {
                         Fault::InvalidValue("missing fast text slot in composite".into())
                     })?;
-                    if !map::check_mem(self, arc.len()) {
+                    let id = import_ctx_text_slot_owned(self, slot).ok_or_else(|| {
                         self.fault = FAULT_MEMORY;
-                        return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
-                    }
-                    let id = self.texts.len() as u64;
-                    self.texts.push_shared(arc);
+                        Fault::InvalidValue("actor memory limit exceeded".into())
+                    })?;
+                    out_words[off] = id;
+                }
+                let bc = vp.bin_count as usize;
+                for &raw_off in vp.bin_offsets.iter().take(bc) {
+                    let off = raw_off as usize;
+                    let id = import_ctx_bin_word(self, comp.root_inline[off], comp).ok_or_else(
+                        || {
+                            self.fault = FAULT_MEMORY;
+                            Fault::InvalidValue("actor memory limit exceeded".into())
+                        },
+                    )?;
                     out_words[off] = id;
                 }
                 Ok(())
             }
-            UnboxedProcMsg::Text(arc) if n == 1 && plan.text_count == 1 => {
-                if !map::check_mem(self, arc.len()) {
-                    self.fault = FAULT_MEMORY;
-                    return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
-                }
-                let id = self.texts.len() as u64;
-                self.texts.push_shared(arc);
+            UnboxedProcMsg::ConstText { pool_id, idx, s } if n == 1 => {
+                let id = import_ctx_text_slot_owned(self, CompTextSlot::Const { pool_id, idx, s })
+                    .ok_or_else(|| {
+                        self.fault = FAULT_MEMORY;
+                        Fault::InvalidValue("actor memory limit exceeded".into())
+                    })?;
                 out_words[0] = id;
                 Ok(())
             }
-            UnboxedProcMsg::FlatWords(w) if plan.text_count == 0 => {
+            UnboxedProcMsg::Text(arc) if n == 1 => {
+                let id = import_ctx_text_slot_owned(self, CompTextSlot::Shared(arc))
+                    .ok_or_else(|| {
+                        self.fault = FAULT_MEMORY;
+                        Fault::InvalidValue("actor memory limit exceeded".into())
+                    })?;
+                out_words[0] = id;
+                Ok(())
+            }
+            UnboxedProcMsg::FlatWords(w) => {
                 if w.len() != n {
                     return Err(Fault::InvalidValue("flat word length mismatch".into()));
                 }
@@ -2097,11 +3419,19 @@ impl ProcJitWordCodec for JitContext<'_> {
     fn pack_msg(&mut self, shape: &ValueShape, words: &[u64]) -> Result<UnboxedProcMsg, Fault> {
         self.sync_text_fast();
         if matches!(shape, ValueShape::Text | ValueShape::HeapText) && words.len() == 1 {
-            let arc = text::export_shared_arc(self, words[0])
-                .ok_or_else(|| Fault::InvalidValue("invalid text handle in proc msg".into()))?;
-            return Ok(UnboxedProcMsg::Text(arc));
+            return match export_ctx_text_slot(self, words[0])
+                .ok_or_else(|| Fault::InvalidValue("invalid text handle in proc msg".into()))?
+            {
+                CompTextSlot::Const { pool_id, idx, s } => {
+                    Ok(UnboxedProcMsg::ConstText { pool_id, idx, s })
+                }
+                CompTextSlot::Shared(arc) => Ok(UnboxedProcMsg::Text(arc)),
+            };
         }
         if is_self_contained_flat_shape(shape) {
+            if words.len() <= COMP_INLINE_WORDS {
+                return Ok(UnboxedProcMsg::SmallWords(SmallWordsHandle::from_slice(words)));
+            }
             return Ok(UnboxedProcMsg::FlatWords(words.into()));
         }
         let n = words.len();
@@ -2129,6 +3459,9 @@ impl ProcJitWordCodec for JitContext<'_> {
         out_words: &mut [u64],
     ) -> Result<(), Fault> {
         match msg {
+            UnboxedProcMsg::SmallWords(sw) => {
+                unpack_small_words_by_shape(self, shape, sw.get(), out_words)
+            }
             UnboxedProcMsg::FlatWords(w) => {
                 if w.len() != out_words.len() {
                     return Err(Fault::InvalidValue("flat word length mismatch".into()));
@@ -2136,16 +3469,27 @@ impl ProcJitWordCodec for JitContext<'_> {
                 out_words.copy_from_slice(&w);
                 Ok(())
             }
+            UnboxedProcMsg::ConstText { pool_id, idx, s } => {
+                if out_words.len() != 1 {
+                    return Err(Fault::InvalidValue("text slot length mismatch".into()));
+                }
+                let id = import_ctx_text_slot_owned(self, CompTextSlot::Const { pool_id, idx, s })
+                    .ok_or_else(|| {
+                        self.fault = FAULT_MEMORY;
+                        Fault::InvalidValue("actor memory limit exceeded".into())
+                    })?;
+                out_words[0] = id;
+                Ok(())
+            }
             UnboxedProcMsg::Text(arc) => {
                 if out_words.len() != 1 {
                     return Err(Fault::InvalidValue("text slot length mismatch".into()));
                 }
-                if !map::check_mem(self, arc.len()) {
-                    self.fault = FAULT_MEMORY;
-                    return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
-                }
-                let id = self.texts.len() as u64;
-                self.texts.push_shared(arc);
+                let id = import_ctx_text_slot_owned(self, CompTextSlot::Shared(arc))
+                    .ok_or_else(|| {
+                        self.fault = FAULT_MEMORY;
+                        Fault::InvalidValue("actor memory limit exceeded".into())
+                    })?;
                 out_words[0] = id;
                 Ok(())
             }
@@ -2180,6 +3524,9 @@ impl ProcJitWordCodec for JitContext<'_> {
         out_words: &mut [u64],
     ) -> Result<(), Fault> {
         match msg {
+            UnboxedProcMsg::SmallWords(sw) => {
+                unpack_small_words_by_shape(self, shape, sw.get(), out_words)
+            }
             UnboxedProcMsg::FlatWords(w) => {
                 if w.len() != out_words.len() {
                     return Err(Fault::InvalidValue("flat word length mismatch".into()));
@@ -2187,16 +3534,34 @@ impl ProcJitWordCodec for JitContext<'_> {
                 out_words.copy_from_slice(w);
                 Ok(())
             }
+            UnboxedProcMsg::ConstText { pool_id, idx, s } => {
+                if out_words.len() != 1 {
+                    return Err(Fault::InvalidValue("text slot length mismatch".into()));
+                }
+                let id = import_ctx_text_slot_owned(
+                    self,
+                    CompTextSlot::Const {
+                        pool_id: *pool_id,
+                        idx: *idx,
+                        s,
+                    },
+                )
+                .ok_or_else(|| {
+                    self.fault = FAULT_MEMORY;
+                    Fault::InvalidValue("actor memory limit exceeded".into())
+                })?;
+                out_words[0] = id;
+                Ok(())
+            }
             UnboxedProcMsg::Text(arc) => {
                 if out_words.len() != 1 {
                     return Err(Fault::InvalidValue("text slot length mismatch".into()));
                 }
-                if !map::check_mem(self, arc.len()) {
-                    self.fault = FAULT_MEMORY;
-                    return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
-                }
-                let id = self.texts.len() as u64;
-                self.texts.push_shared(Arc::clone(arc));
+                let id = import_ctx_text_slot_ref(self, &CompTextSlot::Shared(Arc::clone(arc)))
+                    .ok_or_else(|| {
+                        self.fault = FAULT_MEMORY;
+                        Fault::InvalidValue("actor memory limit exceeded".into())
+                    })?;
                 out_words[0] = id;
                 Ok(())
             }
@@ -2228,6 +3593,7 @@ impl ProcJitWordCodec for JitContext<'_> {
     }
 
     fn alloc_text(&mut self, text: String) -> Result<u64, Fault> {
+        self.sync_text_fast();
         if !map::check_mem(self, text.len()) {
             self.fault = FAULT_MEMORY;
             return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
@@ -2235,6 +3601,34 @@ impl ProcJitWordCodec for JitContext<'_> {
         let id = self.texts.len() as u64;
         self.texts.push(text);
         Ok(id)
+    }
+
+    fn export_text(&mut self, handle: u64) -> Result<String, Fault> {
+        self.sync_text_fast();
+        export_ctx_text_slot(self, handle)
+            .map(|s| s.as_str().to_owned())
+            .ok_or_else(|| Fault::InvalidValue("invalid text handle".into()))
+    }
+
+    fn export_binary(&mut self, handle: u64) -> Result<VmSharedBytes, Fault> {
+        let idx = usize::try_from(handle)
+            .map_err(|_| Fault::InvalidValue("invalid binary handle".into()))?;
+        binary::sync_binary_len(self, idx);
+        self.binaries
+            .get(idx)
+            .map(|b| b.to_shared_bytes())
+            .ok_or_else(|| Fault::InvalidValue("binary handle out of bounds".into()))
+    }
+
+    fn alloc_binary(&mut self, bytes: VmSharedBytes) -> Result<u64, Fault> {
+        if !map::check_mem(self, bytes.len()) {
+            self.fault = FAULT_MEMORY;
+            return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+        }
+        binary::push_view(self, binary::CowBinary::from_shared(&bytes)).ok_or_else(|| {
+            self.fault = FAULT_MEMORY;
+            Fault::InvalidValue("actor binary pool limit exceeded".into())
+        })
     }
 
     fn export_child_heap(
@@ -2245,17 +3639,68 @@ impl ProcJitWordCodec for JitContext<'_> {
         if param_shapes.iter().all(is_self_contained_flat_shape) {
             return Ok((param_words.to_vec(), None));
         }
-        let synthetic_tuple = ValueShape::Struct {
-            name: String::new(),
-            fields: param_shapes
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (format!("f{i}"), s.clone()))
-                .collect(),
+        self.sync_text_fast();
+        let n = param_words.len();
+        let mut comp_handle = UnboxedCompositeHandle::checkout();
+        let comp = comp_handle.get_mut();
+        comp.init_root_len(n);
+        let mut packed_roots = vec![0u64; n];
+        let mut cursor = 0usize;
+        for shape in param_shapes {
+            let w = slot_count(shape)
+                .ok_or_else(|| Fault::InvalidValue("unsupported spawn capture layout".into()))?;
+            if cursor + w > n {
+                return Err(Fault::InvalidValue("spawn capture word count mismatch".into()));
+            }
+            pack_composite_slots(
+                self,
+                shape,
+                &param_words[cursor..cursor + w],
+                comp,
+                &mut packed_roots[cursor..cursor + w],
+            )
+            .ok_or_else(|| Fault::InvalidValue("failed to pack child spawn heap".into()))?;
+            cursor += w;
+        }
+        let runner_box = TLS_PROC_JIT_RUNNERS
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ProcJitRunner::new(256, 64));
+        let mut guard = RunnerCheckoutGuard {
+            runner: Some(runner_box),
+            arenas_unmounted: false,
         };
-        let packed = self.pack_msg(&synthetic_tuple, param_words)?;
-        let (child_words, child_heap) = build_initial_heap_from_unboxed(&synthetic_tuple, packed)?;
-        Ok((child_words, child_heap))
+        let runner = guard.runner.as_mut().unwrap();
+        runner.ctx.const_texts = self.const_texts;
+        runner.ctx.const_text_arcs = self.const_text_arcs;
+        runner.ctx.const_static_strs = self.const_static_strs;
+        runner.ctx.const_text_index = self.const_text_index;
+        runner.ctx.const_pool_id = self.const_pool_id;
+
+        let mut child_words = vec![0u64; n];
+        let mut u_cursor = 0usize;
+        let comp_ref = comp_handle.get();
+        for shape in param_shapes {
+            let w = slot_count(shape).unwrap();
+            unpack_composite_slots(
+                &mut runner.ctx,
+                shape,
+                comp_ref,
+                &packed_roots[u_cursor..u_cursor + w],
+                &mut child_words[u_cursor..u_cursor + w],
+            )
+            .ok_or_else(|| Fault::InvalidValue("failed to unpack child spawn heap".into()))?;
+            u_cursor += w;
+        }
+        let heap = if SlimActorHeap::ctx_has_any_heap(&runner.ctx) {
+            let mut h = Box::new(SlimActorHeap::new_empty());
+            h.unmount_from_ctx(&mut runner.ctx);
+            Some(h)
+        } else {
+            None
+        };
+        Ok((child_words, heap))
     }
 
     fn request_hibernate_gc(&mut self) {
@@ -2263,6 +3708,7 @@ impl ProcJitWordCodec for JitContext<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_initial_heap_from_unboxed(
     shape: &ValueShape,
     msg: UnboxedProcMsg,
@@ -2274,8 +3720,8 @@ pub(crate) fn build_initial_heap_from_unboxed(
         .ok()
         .flatten()
         .unwrap_or_else(|| ProcJitRunner::new(256, 64));
-    let mut guard = RunnerCheckoutGuard(Some(runner_box));
-    let runner = guard.0.as_mut().unwrap();
+    let mut guard = RunnerCheckoutGuard { runner: Some(runner_box), arenas_unmounted: false };
+    let runner = guard.runner.as_mut().unwrap();
     let mut out_words = vec![0u64; width];
     runner.ctx.unpack_msg(shape, msg, &mut out_words)?;
     let heap = if ActorJitHeap::ctx_has_any_heap(&runner.ctx) {
@@ -2303,8 +3749,8 @@ pub(crate) fn build_initial_heap_from_values(
         .ok()
         .flatten()
         .unwrap_or_else(|| ProcJitRunner::new(256, 64));
-    let mut guard = RunnerCheckoutGuard(Some(runner_box));
-    let runner = guard.0.as_mut().unwrap();
+    let mut guard = RunnerCheckoutGuard { runner: Some(runner_box), arenas_unmounted: false };
+    let runner = guard.runner.as_mut().unwrap();
     let mut out_words = Vec::new();
     for (shape, val) in param_shapes.iter().zip(param_values.iter()) {
         encode_entry_value(&mut runner.ctx, shape, val, &mut out_words)?;
@@ -2346,17 +3792,240 @@ pub(crate) struct StacklessProcEntry {
     pub(crate) result_shape: Option<ValueShape>,
 }
 
+static NEXT_CONST_POOL_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+static GLOBAL_CONST_STR_INTERNER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<&'static str>>,
+> = std::sync::OnceLock::new();
+type ConstPoolStrMap = HashMap<u32, Box<[&'static str]>>;
+static GLOBAL_CONST_POOL_STRS: std::sync::OnceLock<std::sync::RwLock<ConstPoolStrMap>> =
+    std::sync::OnceLock::new();
+
+#[cold]
+fn lookup_const_pool_static_str(pool_id: u32, idx: u32) -> Option<&'static str> {
+    let reg = GLOBAL_CONST_POOL_STRS.get()?;
+    let guard = reg.read().unwrap_or_else(|e| e.into_inner());
+    guard.get(&pool_id)?.get(idx as usize).copied()
+}
+
+#[inline(always)]
+fn unpack_small_words_with_plan(
+    ctx: &mut JitContext<'_>,
+    plan: FastMsgPlan,
+    buf: &SmallWordsBuf,
+    out_words: &mut [u64],
+) -> Result<(), Fault> {
+    let n = plan.slot_words as usize;
+    if buf.len as usize != n || out_words.len() != n {
+        return Err(Fault::InvalidValue("small words length mismatch".into()));
+    }
+    let vp = match plan.kind {
+        FastMsgKind::FlatRecord(vp) => vp,
+        FastMsgKind::Tagged {
+            variant_count,
+            variants,
+        } => {
+            let tag = buf.words[0] as usize;
+            if tag >= variant_count as usize {
+                return Err(Fault::InvalidValue(
+                    "small words enum variant out of range".into(),
+                ));
+            }
+            variants[tag]
+        }
+    };
+    let aw = (vp.active_words as usize).min(buf.active as usize);
+    out_words[..aw].copy_from_slice(&buf.words[..aw]);
+    if aw < n {
+        out_words[aw..n].fill(0);
+    }
+    let tc = vp.text_count as usize;
+    let cur_pid = ctx.const_pool_id;
+    for &raw_off in vp.text_offsets.iter().take(tc) {
+        let off = raw_off as usize;
+        let w = buf.words[off];
+        let pool_id = (w >> 32) as u32;
+        let idx = (w & 0xFFFF_FFFF) as u32;
+        if cur_pid != 0 && cur_pid == pool_id {
+            out_words[off] = text::CONST_TEXT_TAG | u64::from(idx);
+        } else {
+            let s = lookup_const_pool_static_str(pool_id, idx).ok_or_else(|| {
+                Fault::InvalidValue("unknown const pool id in small words".into())
+            })?;
+            if !map::check_mem(ctx, s.len()) {
+                ctx.fault = FAULT_MEMORY;
+                return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+            }
+            let id = ctx.texts.len() as u64;
+            ctx.texts.push(s.to_owned());
+            out_words[off] = id;
+        }
+    }
+    let bc = vp.bin_count as usize;
+    for &raw_off in vp.bin_offsets.iter().take(bc) {
+        let off = raw_off as usize;
+        let (buf7, blen) = decode_inline_bin_word(buf.words[off]).ok_or_else(|| {
+            Fault::InvalidValue("invalid inline binary in small words".into())
+        })?;
+        if !map::check_mem(ctx, blen) {
+            ctx.fault = FAULT_MEMORY;
+            return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+        }
+        let id = binary::push_view(ctx, binary::CowBinary::from_slice(&buf7[..blen])).ok_or_else(
+            || {
+                ctx.fault = FAULT_MEMORY;
+                Fault::InvalidValue("actor memory limit exceeded".into())
+            },
+        )?;
+        out_words[off] = id;
+    }
+    Ok(())
+}
+
+fn unpack_small_words_by_shape(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    buf: &SmallWordsBuf,
+    out_words: &mut [u64],
+) -> Result<(), Fault> {
+    if let Some(plan) = FastMsgPlan::analyze(shape) {
+        return unpack_small_words_with_plan(ctx, plan, buf, out_words);
+    }
+    let n = buf.len as usize;
+    if n != out_words.len() || !is_self_contained_flat_shape(shape) {
+        return Err(Fault::InvalidValue("small words shape mismatch".into()));
+    }
+    let aw = (buf.active as usize).min(n);
+    out_words[..aw].copy_from_slice(&buf.words[..aw]);
+    if aw < n {
+        out_words[aw..n].fill(0);
+    }
+    Ok(())
+}
+
+fn small_words_to_value(shape: &ValueShape, src: &[u64]) -> Option<(Value, usize)> {
+    if is_self_contained_flat_shape(shape) {
+        return decode_value(shape, src);
+    }
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            let w = *src.first()?;
+            let pool_id = (w >> 32) as u32;
+            let idx = (w & 0xFFFF_FFFF) as u32;
+            let s = lookup_const_pool_static_str(pool_id, idx)?;
+            Some((Value::Text(s.to_owned()), 1))
+        }
+        ValueShape::Binary => {
+            let (buf7, n) = decode_inline_bin_word(*src.first()?)?;
+            Some((Value::Bytes(VmSharedBytes::from(&buf7[..n])), 1))
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            let mut out = Vec::with_capacity(fields.len());
+            for (_, fs) in fields {
+                let w = slot_count(fs)?;
+                out.push(small_words_to_value(fs, &src[cursor..cursor + w])?.0);
+                cursor += w;
+            }
+            Some((Value::Record(out), cursor))
+        }
+        ValueShape::Option(inner) => {
+            let w = slot_count(shape)?;
+            if src[0] == 0 {
+                Some((Value::None, w))
+            } else {
+                Some((Value::Some(Box::new(small_words_to_value(inner, &src[1..])?.0)), w))
+            }
+        }
+        ValueShape::Result(ok, err) => {
+            let w = slot_count(shape)?;
+            if src[0] == 0 {
+                Some((Value::Ok(Box::new(small_words_to_value(ok, &src[1..])?.0)), w))
+            } else {
+                Some((Value::Err(Box::new(small_words_to_value(err, &src[1..])?.0)), w))
+            }
+        }
+        ValueShape::Enum { variants, .. } => {
+            let w = slot_count(shape)?;
+            let tag = u32::try_from(src[0]).ok()?;
+            let (_, ps_opt) = variants.get(tag as usize)?;
+            let payload = match ps_opt {
+                Some(ps) => Some(Box::new(small_words_to_value(ps, &src[1..])?.0)),
+                None => None,
+            };
+            Some((Value::Variant { tag, payload }, w))
+        }
+        _ => decode_value(shape, src),
+    }
+}
+
+fn intern_static_const_str(s: &str) -> &'static str {
+    if s.is_empty() {
+        return "";
+    }
+    let set = GLOBAL_CONST_STR_INTERNER
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
+
+/// Module-unified compile-time string literal pool shared identically between `main` and all
+/// `spawn`ed actors in a `PreparedProcProgram` (`same pool_id`, `0..K` indices valid everywhere).
+pub(crate) struct SharedConstTextPool {
+    pub(crate) pool_id: u32,
+    pub(crate) texts: Vec<String>,
+    pub(crate) static_strs: Vec<&'static str>,
+    pub(crate) arcs: Vec<Arc<String>>,
+    pub(crate) index: indexmap::IndexSet<Box<str>>,
+}
+
+impl SharedConstTextPool {
+    pub(crate) fn from_texts(texts: Vec<String>) -> Arc<Self> {
+        let mut pool_id =
+            NEXT_CONST_POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if pool_id == 0 {
+            pool_id = NEXT_CONST_POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let static_strs: Vec<&'static str> =
+            texts.iter().map(|s| intern_static_const_str(s)).collect();
+        if !static_strs.is_empty() {
+            let reg = GLOBAL_CONST_POOL_STRS
+                .get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+            reg.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pool_id, static_strs.clone().into_boxed_slice());
+        }
+        let arcs: Vec<Arc<String>> = texts.iter().cloned().map(Arc::new).collect();
+        let index: indexmap::IndexSet<Box<str>> = texts
+            .iter()
+            .map(|s| Box::<str>::from(s.as_str()))
+            .collect();
+        Arc::new(Self {
+            pool_id,
+            texts,
+            static_strs,
+            arcs,
+            index,
+        })
+    }
+}
+
 pub(crate) struct StacklessProcTable {
     _module: CodeMemory,
     scratch: slots::ScratchLayout,
-    const_texts: Vec<String>,
-    const_text_arcs: Vec<Arc<String>>,
+    const_pool: Arc<SharedConstTextPool>,
     const_bytes: Vec<Arc<[u8]>>,
     #[allow(clippy::vec_box)]
     _dispatch_tables: Vec<Box<super::branches::DispatchTable>>,
     clone_plans: Vec<ClonePlan>,
     host_heap_ops: host_heap::Operations,
     host_calls: host_call::Calls,
+    #[allow(dead_code)]
     pub(crate) closure_total_words: Option<usize>,
     funcs: Vec<CompiledStacklessFn>,
     variants: Vec<Option<StacklessProcEntry>>,
@@ -2380,27 +4049,53 @@ impl StacklessProcTable {
         self.variants.first()?.as_ref()
     }
 
-    pub(crate) fn try_compile(plan: &OwnedPlan) -> Option<Arc<Self>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::compile_spawn_inner(plan).ok()
-        }))
-        .ok()
-        .flatten()
-        .flatten()
-        .map(Arc::new)
+    pub(crate) fn install_shared_const_pool(&mut self, pool: Arc<SharedConstTextPool>) {
+        self.const_pool = pool;
     }
 
-    pub(crate) fn try_compile_main(plan: &OwnedPlan) -> Option<Arc<Self>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::compile_main_inner(plan).ok()
-        }))
-        .ok()
-        .flatten()
-        .flatten()
-        .map(Arc::new)
+    pub(crate) fn compile_pair(
+        main_plan: Option<&OwnedPlan>,
+        spawn_plan: Option<&OwnedPlan>,
+    ) -> (Option<Arc<Self>>, Option<Arc<Self>>) {
+        let mut shared_consts: Vec<String> = Vec::new();
+        let mut main_tbl = main_plan.and_then(|plan| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut local = shared_consts.clone();
+                let res = Self::compile_main_inner(plan, &mut local).ok().flatten();
+                if res.is_some() {
+                    shared_consts = local;
+                }
+                res
+            }))
+            .ok()
+            .flatten()
+        });
+        let mut spawn_tbl = spawn_plan.and_then(|plan| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut local = shared_consts.clone();
+                let res = Self::compile_spawn_inner(plan, &mut local).ok().flatten();
+                if res.is_some() {
+                    shared_consts = local;
+                }
+                res
+            }))
+            .ok()
+            .flatten()
+        });
+        let pool = SharedConstTextPool::from_texts(shared_consts);
+        if let Some(m) = main_tbl.as_mut() {
+            m.install_shared_const_pool(Arc::clone(&pool));
+        }
+        if let Some(s) = spawn_tbl.as_mut() {
+            s.install_shared_const_pool(pool);
+        }
+        (main_tbl.map(Arc::new), spawn_tbl.map(Arc::new))
     }
 
-    fn compile_main_inner(plan: &OwnedPlan) -> Result<Option<Self>, String> {
+    fn compile_main_inner(
+        plan: &OwnedPlan,
+        const_texts: &mut Vec<String>,
+    ) -> Result<Option<Self>, String> {
         if plan.segments().len() != 1
             || !matches!(plan.segments()[0].exit, SegmentExit::Complete)
         {
@@ -2415,10 +4110,15 @@ impl StacklessProcTable {
                 return Ok(None);
             }
         }
-        let helpers_by_name: HashMap<&str, &Function> = plan
+        let mut opt_helpers: Vec<Function> = plan
             .helpers()
             .iter()
             .filter(|f| !host_call::recognizes(&f.name) && print_builtin_kind(&f.name).is_none())
+            .cloned()
+            .collect();
+        let _ = celc_mir::clone_elision::elide_readonly_borrow_clones(&mut opt_helpers);
+        let helpers_by_name: HashMap<&str, &Function> = opt_helpers
+            .iter()
             .map(|f| (f.name.as_str(), f))
             .collect();
 
@@ -2438,10 +4138,14 @@ impl StacklessProcTable {
             None,
             &helpers_by_name,
             &reaches_suspend,
+            const_texts,
         )
     }
 
-    fn compile_spawn_inner(plan: &OwnedPlan) -> Result<Option<Self>, String> {
+    fn compile_spawn_inner(
+        plan: &OwnedPlan,
+        const_texts: &mut Vec<String>,
+    ) -> Result<Option<Self>, String> {
         if plan.segments().len() != 1
             || !matches!(plan.segments()[0].exit, SegmentExit::Complete)
         {
@@ -2463,10 +4167,15 @@ impl StacklessProcTable {
         }
         let closure_total_words = slot_count(closure_shape);
 
-        let helpers_by_name: HashMap<&str, &Function> = plan
+        let mut opt_helpers: Vec<Function> = plan
             .helpers()
             .iter()
             .filter(|f| !host_call::recognizes(&f.name) && print_builtin_kind(&f.name).is_none())
+            .cloned()
+            .collect();
+        let _ = celc_mir::clone_elision::elide_readonly_borrow_clones(&mut opt_helpers);
+        let helpers_by_name: HashMap<&str, &Function> = opt_helpers
+            .iter()
             .map(|f| (f.name.as_str(), f))
             .collect();
 
@@ -2510,6 +4219,7 @@ impl StacklessProcTable {
             closure_total_words,
             &helpers_by_name,
             &reaches_suspend,
+            const_texts,
         )
     }
 
@@ -2520,9 +4230,13 @@ impl StacklessProcTable {
         closure_total_words: Option<usize>,
         helpers_by_name: &HashMap<&'a str, &'a Function>,
         reaches_suspend: &HashSet<&'a str>,
+        const_texts: &mut Vec<String>,
     ) -> Result<Option<Self>, String> {
-        // Discover all reachable stackless sub-functions (`reaches_suspend`) and pure
-        // non-suspending helper functions across every candidate root.
+        // Discover all reachable stackless sub-functions (`needs_stackless_sub_fn`: functions
+        // reaching suspend OR containing loop back-edges / call-graph recursion, plus all their
+        // callers) vs bounded acyclic leaf helpers (`needed_helpers`).
+        let needs_stackless_sub_fn =
+            compute_needs_stackless_sub_fn(helpers_by_name, reaches_suspend);
         let mut stackless_sub_fns: HashMap<&'a str, &'a Function> = HashMap::new();
         let mut needed_helpers: HashMap<&'a str, &'a Function> = HashMap::new();
         let mut helper_edges: HashMap<&'a str, Vec<String>> = HashMap::new();
@@ -2548,7 +4262,7 @@ impl StacklessProcTable {
                     let Some(&cfn) = helpers_by_name.get(cname.as_str()) else {
                         return false;
                     };
-                    if reaches_suspend.contains(cname.as_str()) {
+                    if needs_stackless_sub_fn.contains(cname.as_str()) {
                         let Some(sub_callees) = collect_stackless_callees(cfn) else {
                             return false;
                         };
@@ -2685,7 +4399,6 @@ impl StacklessProcTable {
             sub_fn_map.insert(sname.to_owned(), (fn_id, fid));
         }
 
-        let mut const_texts = Vec::new();
         let mut const_bytes = Vec::new();
         let mut dispatch_tables = Vec::new();
         let mut clone_shapes: Vec<ValueShape> = Vec::new();
@@ -2720,7 +4433,7 @@ impl StacklessProcTable {
                 &empty_set,
                 &mut helper_ids,
                 &mut fn_ctx,
-                &mut const_texts,
+                const_texts,
                 &mut const_bytes,
                 &mut dispatch_tables,
                 &mut clone_shapes,
@@ -2761,7 +4474,7 @@ impl StacklessProcTable {
                 &sub_fn_map,
                 &needed_helpers,
                 &mut helper_ids,
-                &mut const_texts,
+                const_texts,
                 &mut const_bytes,
                 &mut clone_shapes,
                 &mut host_heap_ops,
@@ -2808,7 +4521,7 @@ impl StacklessProcTable {
                 &sub_fn_map,
                 &needed_helpers,
                 &mut helper_ids,
-                &mut const_texts,
+                const_texts,
                 &mut const_bytes,
                 &mut clone_shapes,
                 &mut host_heap_ops,
@@ -2848,7 +4561,7 @@ impl StacklessProcTable {
                     &sub_fn_map,
                     &needed_helpers,
                     &mut helper_ids,
-                    &mut const_texts,
+                    const_texts,
                     &mut const_bytes,
                     &mut clone_shapes,
                     &mut host_heap_ops,
@@ -2961,14 +4674,12 @@ impl StacklessProcTable {
             }
         });
 
-        let const_text_arcs: Vec<Arc<String>> =
-            const_texts.iter().cloned().map(Arc::new).collect();
+        let const_pool = SharedConstTextPool::from_texts(const_texts.clone());
 
         Ok(Some(Self {
             _module: memory,
             scratch,
-            const_texts,
-            const_text_arcs,
+            const_pool,
             const_bytes,
             _dispatch_tables: dispatch_tables,
             clone_plans,
@@ -3017,6 +4728,120 @@ fn compute_reaches_suspend<'a>(
     }
     let _ = entry_fn;
     reaches_suspend
+}
+
+fn function_has_cfg_cycle(func: &Function) -> bool {
+    let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let mut color = vec![0u8; n];
+    fn dfs(func: &Function, u: usize, color: &mut [u8]) -> bool {
+        color[u] = 1;
+        let mut succs = [0usize; 2];
+        let count = match &func.blocks[u].exit {
+            Some(Exit::Jump(t)) => {
+                succs[0] = t.0;
+                1
+            }
+            Some(Exit::Branch { yes, no, .. }) => {
+                succs[0] = yes.0;
+                succs[1] = no.0;
+                2
+            }
+            _ => 0,
+        };
+        for &v in &succs[..count] {
+            if v < func.blocks.len() {
+                if color[v] == 1 {
+                    return true;
+                }
+                if color[v] == 0 && dfs(func, v, color) {
+                    return true;
+                }
+            }
+        }
+        color[u] = 2;
+        false
+    }
+    for i in 0..n {
+        if color[i] == 0 && dfs(func, i, &mut color) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_needs_stackless_sub_fn<'a>(
+    helpers_by_name: &HashMap<&'a str, &'a Function>,
+    reaches_suspend: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
+    let mut needs: HashSet<&'a str> = reaches_suspend.clone();
+    let mut callees_of: HashMap<&'a str, Vec<&'a str>> =
+        HashMap::with_capacity(helpers_by_name.len());
+
+    for (&fname, &func) in helpers_by_name {
+        if function_has_cfg_cycle(func) && collect_stackless_callees(func).is_some() {
+            needs.insert(fname);
+        }
+        let mut edges = Vec::new();
+        for blk in &func.blocks {
+            for op in &blk.operations {
+                if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
+                    if let Some((&canon, _)) = helpers_by_name.get_key_value(name.as_str()) {
+                        edges.push(canon);
+                    }
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        callees_of.insert(fname, edges);
+    }
+
+    // Detect any function that can reach a call-graph cycle (`A ->+ A`), and promote it if eligible.
+    for (&fname, &func) in helpers_by_name {
+        if needs.contains(fname) || collect_stackless_callees(func).is_none() {
+            continue;
+        }
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        let mut stack: Vec<&'a str> = callees_of.get(fname).cloned().unwrap_or_default();
+        let mut on_cycle = false;
+        while let Some(cur) = stack.pop() {
+            if cur == fname {
+                on_cycle = true;
+                break;
+            }
+            if visited.insert(cur) {
+                if let Some(sub) = callees_of.get(cur) {
+                    stack.extend(sub.iter().copied());
+                }
+            }
+        }
+        if on_cycle {
+            needs.insert(fname);
+        }
+    }
+
+    // Upward closure: any eligible caller of a `needs` sub-function must also be stackless
+    // so multi-frame `OpSiteKind::SubCall` yields unwind all the way to the root frame cleanly.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (&fname, &func) in helpers_by_name {
+            if needs.contains(fname) || collect_stackless_callees(func).is_none() {
+                continue;
+            }
+            if callees_of
+                .get(fname)
+                .is_some_and(|es| es.iter().any(|c| needs.contains(c)))
+            {
+                needs.insert(fname);
+                changed = true;
+            }
+        }
+    }
+    needs
 }
 
 fn extract_spawn_variant_targets(
@@ -3297,18 +5122,55 @@ fn build_opportunistic_inlined_mir<'a>(
         }
     }
 
-    // 2. Opportunistically inline small non-recursive suspending callees AND compact pure
-    //    state-transition helpers (`<= 16` blocks, `<= 48` ops, stackless-clean) up to a
-    //    192-block budget; anything larger or recursive stays a native call / Multi-Frame sub-call!
-    let can_inline_pure_helper = |cname: &str| -> bool {
+    // 2. Opportunistically inline small non-recursive suspending callees AND loop-hot pure
+    //    state-transition helpers (`<= 16` blocks, `<= 128` ops inside CFG loops; `<= 4` blocks,
+    //    `<= 24` ops for cold non-loop setup so one-time init never bloats resume prologues)
+    //    up to a 192-block budget!
+    let block_in_cfg_cycle = |f: &Function, target_bi: usize| -> bool {
+        let n = f.blocks.len();
+        if target_bi >= n {
+            return false;
+        }
+        let mut seen = vec![false; n];
+        let mut q = std::collections::VecDeque::new();
+        let push_succs = |bi: usize, seen: &mut [bool], q: &mut std::collections::VecDeque<usize>| {
+            match &f.blocks[bi].exit {
+                Some(Exit::Jump(to)) if to.0 < n && !seen[to.0] => {
+                    seen[to.0] = true;
+                    q.push_back(to.0);
+                }
+                Some(Exit::Branch { yes, no, .. }) => {
+                    if yes.0 < n && !seen[yes.0] {
+                        seen[yes.0] = true;
+                        q.push_back(yes.0);
+                    }
+                    if no.0 < n && !seen[no.0] {
+                        seen[no.0] = true;
+                        q.push_back(no.0);
+                    }
+                }
+                _ => {}
+            }
+        };
+        push_succs(target_bi, &mut seen, &mut q);
+        while let Some(cur) = q.pop_front() {
+            if cur == target_bi {
+                return true;
+            }
+            push_succs(cur, &mut seen, &mut q);
+        }
+        false
+    };
+    let can_inline_pure_helper = |cname: &str, in_loop: bool| -> bool {
         let Some((&canon_name, &callee)) = helpers_by_name.get_key_value(cname) else {
             return false;
         };
-        if callee.blocks.len() > 16 {
+        let (max_blks, max_ops) = if in_loop { (16usize, 128usize) } else { (4usize, 24usize) };
+        if callee.blocks.len() > max_blks {
             return false;
         }
         let op_count: usize = callee.blocks.iter().map(|b| b.operations.len()).sum();
-        if op_count > 48 {
+        if op_count > max_ops {
             return false;
         }
         if collect_stackless_callees(callee).is_none() {
@@ -3355,7 +5217,7 @@ fn build_opportunistic_inlined_mir<'a>(
                     let eligible = if reaches_suspend.contains(name.as_str()) {
                         can_inline_suspending_callee(name.as_str(), helpers_by_name, reaches_suspend)
                     } else {
-                        can_inline_pure_helper(name.as_str())
+                        can_inline_pure_helper(name.as_str(), block_in_cfg_cycle(&work, bi))
                     };
                     if eligible {
                         let callee = helpers_by_name[name.as_str()];
@@ -3377,7 +5239,13 @@ fn build_opportunistic_inlined_mir<'a>(
         steps += 1;
     }
 
-    let _ = celc_mir::clone_elision::elide_redundant_clones(std::slice::from_mut(&mut work));
+    for _ in 0..2 {
+        let s1 = celc_mir::clone_elision::elide_redundant_clones(std::slice::from_mut(&mut work));
+        let s2 = celc_mir::clone_elision::elide_readonly_borrow_clones(std::slice::from_mut(&mut work));
+        if s1.total() == 0 && s2.total() == 0 {
+            break;
+        }
+    }
     work
 }
 
@@ -4701,9 +6569,29 @@ fn compile_stackless_fn(
                     Op::CallUnit { name, args } => (name.as_str(), args.as_slice(), None),
                     _ => unreachable!(),
                 };
+                let spawn_closure_arg_idx = celc_async_mir::owned::inline_proc_callee(name)
+                    .and_then(|c| match crate::owned_async::ProcFastOp::classify(c) {
+                        crate::owned_async::ProcFastOp::SpawnFn
+                        | crate::owned_async::ProcFastOp::SpawnLinkFn
+                        | crate::owned_async::ProcFastOp::SpawnMonitorFn
+                        | crate::owned_async::ProcFastOp::GsStartMonitor => Some(0usize),
+                        crate::owned_async::ProcFastOp::GsStart => Some(1usize),
+                        _ => None,
+                    });
                 let mut a_off = 0i32;
-                for &arg in args {
-                    for (&var, &ty) in reg_vars[arg.0].iter().zip(layouts[arg.0].iter()) {
+                for (arg_i, &arg) in args.iter().enumerate() {
+                    let take_slots = if spawn_closure_arg_idx == Some(arg_i) {
+                        known_variant_active_words(func, arg)
+                            .unwrap_or(reg_vars[arg.0].len())
+                            .min(reg_vars[arg.0].len())
+                    } else {
+                        reg_vars[arg.0].len()
+                    };
+                    for (&var, &ty) in reg_vars[arg.0]
+                        .iter()
+                        .zip(layouts[arg.0].iter())
+                        .take(take_slots)
+                    {
                         let v = builder.use_var(var);
                         let raw = pack_slot_to_i64(&mut builder, v, ty);
                         store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, a_off * 8, raw);
@@ -4975,9 +6863,29 @@ fn compile_stackless_fn(
                         .map_or(0u64, |vp| vp.call_move_mask(b_idx, op_idx));
                     let call_id =
                         host_call::intern(host_calls, name, func, args, dest, move_mask)?;
+                    let spawn_closure_arg_idx = celc_async_mir::owned::inline_proc_callee(name)
+                        .and_then(|c| match crate::owned_async::ProcFastOp::classify(c) {
+                            crate::owned_async::ProcFastOp::SpawnFn
+                            | crate::owned_async::ProcFastOp::SpawnLinkFn
+                            | crate::owned_async::ProcFastOp::SpawnMonitorFn
+                            | crate::owned_async::ProcFastOp::GsStartMonitor => Some(0usize),
+                            crate::owned_async::ProcFastOp::GsStart => Some(1usize),
+                            _ => None,
+                        });
                     let mut a_off = 0i32;
-                    for &arg in args {
-                        for (&var, &ty) in reg_vars[arg.0].iter().zip(layouts[arg.0].iter()) {
+                    for (arg_i, &arg) in args.iter().enumerate() {
+                        let take_slots = if spawn_closure_arg_idx == Some(arg_i) {
+                            known_variant_active_words(func, arg)
+                                .unwrap_or(reg_vars[arg.0].len())
+                                .min(reg_vars[arg.0].len())
+                        } else {
+                            reg_vars[arg.0].len()
+                        };
+                        for (&var, &ty) in reg_vars[arg.0]
+                            .iter()
+                            .zip(layouts[arg.0].iter())
+                            .take(take_slots)
+                        {
                             let v = builder.use_var(var);
                             let raw = pack_slot_to_i64(&mut builder, v, ty);
                             store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, a_off * 8, raw);
@@ -5429,7 +7337,12 @@ impl ProcJitRunner {
             stackless_proc_mode: true,
             proc_allow_yield: false,
             proc_hibernate_gc: false,
+            string_key_cache_dirty: false,
+            io_read_slots_dirty: false,
             const_text_arcs: std::ptr::null(),
+            const_static_strs: std::ptr::null(),
+            const_text_index: std::ptr::null(),
+            const_pool_id: 0,
         };
 
         let mut boxed = Box::new(Self {
@@ -5472,14 +7385,53 @@ impl ProcJitRunner {
             unsafe { std::mem::transmute::<slots::Slots<'_>, slots::Slots<'static>>(d) };
         self.ctx.host_heap_ops = &table.host_heap_ops;
         self.ctx.host_calls = &table.host_calls;
-        self.ctx.const_texts = &table.const_texts;
-        self.ctx.const_text_arcs = &table.const_text_arcs;
+        self.ctx.const_texts = &table.const_pool.texts;
+        self.ctx.const_text_arcs = &table.const_pool.arcs;
+        self.ctx.const_static_strs = &table.const_pool.static_strs;
+        self.ctx.const_text_index = &table.const_pool.index;
+        self.ctx.const_pool_id = table.const_pool.pool_id;
         self.ctx.const_bytes = &table.const_bytes;
         self.ctx.clone_plans = &table.clone_plans;
         self.bound_table_ptr = t_ptr;
     }
 
-    #[inline]
+    #[inline(always)]
+    fn scrub_host_refs_only(&mut self) {
+        self.pushed_ckpt.clear();
+        self.ctx.proc_hibernate_gc = false;
+        self.ctx.table_point_host = None;
+        self.ctx.pdict_cell = None;
+        self.ctx.table_slot_cell = None;
+        self.ctx.table_registry = None;
+        self.ctx.cancel_ptr = std::ptr::null();
+        self.ctx.cancel = None;
+        if self.ctx.cached_table_id != 0 || self.ctx.cached_table.is_some() {
+            self.ctx.cached_table = None;
+            self.ctx.cached_table_id = 0;
+        }
+        if self.ctx.cached_atomic_id != 0 || self.ctx.cached_atomic.is_some() {
+            self.ctx.cached_atomic = None;
+            self.ctx.cached_atomic_id = 0;
+            self.ctx.cached_atomic_closed_ptr = std::ptr::null();
+            self.ctx.cached_atomic_val_ptr = std::ptr::null();
+        }
+        if self.ctx.cached_mutex.is_some() || self.ctx.cached_mutex_scope.is_some() {
+            self.ctx.cached_mutex = None;
+            self.ctx.cached_mutex_scope = None;
+        }
+        if self.ctx.heap_cells_len != 0 || self.ctx.cons_bytes_len != 16 {
+            self.ctx.heap_cells.inline_data.clear();
+            self.ctx.heap_cells.meta.clear();
+            self.ctx.heap_cells.cons_data.truncate(1);
+            self.ctx.heap_cells_len = 0;
+            self.ctx.heap_pure_prefix = 0;
+            self.ctx.heap_pure_base_len = 0;
+            self.ctx.cons_bytes_len = 16;
+            self.ctx.cons_bytes_base = 16;
+        }
+        self.ctx.max_memory_bytes = usize::MAX;
+    }
+
     fn scrub_turn(&mut self) {
         self.pushed_ckpt.clear();
         self.ctx.proc_hibernate_gc = false;
@@ -5512,13 +7464,18 @@ impl ProcJitRunner {
             self.ctx.text_fast_cap = 0;
         }
         if self.ctx.binaries.len() != 0 {
-            self.ctx.binaries = binary::BinaryPool::new();
+            if self.ctx.binaries.capacity() > 64 {
+                self.ctx.binaries = binary::BinaryPool::new();
+            } else {
+                self.ctx.binaries.clear();
+            }
             self.ctx.binary_headers.clear();
             self.ctx.binary_caps.clear();
-            self.ctx.binary_headers_ptr = std::ptr::null();
-            self.ctx.binary_caps_ptr = std::ptr::null();
+            self.ctx.binary_headers_ptr = self.ctx.binary_headers.as_ptr();
+            self.ctx.binary_caps_ptr = self.ctx.binary_caps.as_ptr();
             self.ctx.pinned_binary_buffers.clear();
         }
+        self.ctx.clear_io_read_slots_if_dirty();
         if !self.ctx.vecs.is_empty() {
             self.ctx.vecs.clear();
             self.ctx.vec_headers.clear();
@@ -5527,12 +7484,12 @@ impl ProcJitRunner {
         if !self.ctx.maps.is_empty() {
             self.ctx.maps.clear();
             self.ctx.map_scalar_headers.clear();
-            self.ctx.map_scalar_headers_ptr = std::ptr::null();
+            self.ctx.map_scalar_headers_ptr = self.ctx.map_scalar_headers.as_ptr();
         }
         if !self.ctx.map_strings.is_empty() {
             self.ctx.map_strings.clear();
-            self.ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
         }
+        self.ctx.clear_string_key_cache_if_dirty();
         if self.ctx.host_cells_len != 0 || !self.ctx.host_cells.is_empty() {
             self.ctx.host_cells.clear();
             self.ctx.host_vm_cells.clear();
@@ -5559,24 +7516,151 @@ impl ProcJitRunner {
     }
 }
 
+fn known_variant_active_words(func: &Function, reg: Reg) -> Option<usize> {
+    if func.parameters.contains(&reg) {
+        return None;
+    }
+    let dest_shape = func.kinds.get(reg.0)?;
+    if !matches!(
+        dest_shape,
+        ValueShape::Enum { .. } | ValueShape::Option(_) | ValueShape::Result(_, _)
+    ) {
+        return None;
+    }
+    let mut active: Option<usize> = None;
+    for blk in &func.blocks {
+        for op in &blk.operations {
+            match op {
+                Op::Make { dest, variant, .. } if *dest == reg => {
+                    let (_, payload_shape) = ShapeLayout::variant_info(dest_shape, *variant)?;
+                    let w = match payload_shape {
+                        None => 1,
+                        Some(ps) => 1 + slot_count(ps)?,
+                    };
+                    if active.is_some() {
+                        return None;
+                    }
+                    active = Some(w);
+                }
+                _ => {
+                    if celc_mir::nested::defined_register_iter(op).any(|d| d == reg) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    active
+}
+
 thread_local! {
     #[allow(clippy::vec_box)]
     static TLS_PROC_JIT_RUNNERS: RefCell<Vec<Box<ProcJitRunner>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct RunnerCheckoutGuard(Option<Box<ProcJitRunner>>);
+struct TlsFastRunners([std::cell::Cell<(usize, *mut ProcJitRunner)>; 4]);
+
+impl TlsFastRunners {
+    const fn new() -> Self {
+        Self([
+            std::cell::Cell::new((0, std::ptr::null_mut())),
+            std::cell::Cell::new((0, std::ptr::null_mut())),
+            std::cell::Cell::new((0, std::ptr::null_mut())),
+            std::cell::Cell::new((0, std::ptr::null_mut())),
+        ])
+    }
+}
+
+impl Drop for TlsFastRunners {
+    fn drop(&mut self) {
+        for slot in &self.0 {
+            let (_, p) = slot.replace((0, std::ptr::null_mut()));
+            if !p.is_null() {
+                unsafe { drop(Box::from_raw(p)) };
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_PRIMARY_RUNNER: TlsFastRunners = const { TlsFastRunners::new() };
+}
+
+#[inline(always)]
+fn checkout_tls_runner(t_ptr: usize, scratch_words: usize, max_ckpt_words: usize) -> Box<ProcJitRunner> {
+    if let Ok(Some(r)) = TLS_PRIMARY_RUNNER.try_with(|slots| {
+        // 1. Exact `bound_table_ptr` hit (zero RefCell, zero re-bind even when main & spawn ping-pong!).
+        for cell in &slots.0 {
+            let (bt, p) = cell.get();
+            if !p.is_null() && (bt == t_ptr || t_ptr == 0) {
+                cell.set((0, std::ptr::null_mut()));
+                return Some(unsafe { Box::from_raw(p) });
+            }
+        }
+        None
+    }) {
+        return r;
+    }
+    if let Ok(Some(r)) = TLS_PROC_JIT_RUNNERS.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.iter()
+            .rposition(|r| r.bound_table_ptr == t_ptr)
+            .map(|pos| pool.swap_remove(pos))
+    }) {
+        return r;
+    }
+    if let Ok(Some(r)) = TLS_PRIMARY_RUNNER.try_with(|slots| {
+        // Only pull an unbound slot (or full 4-slot eviction) so existing bound tables stay warm!
+        let all_full = slots.0.iter().all(|c| !c.get().1.is_null());
+        if all_full {
+            let (_, p) = slots.0[3].replace((0, std::ptr::null_mut()));
+            return Some(unsafe { Box::from_raw(p) });
+        }
+        None
+    }) {
+        return r;
+    }
+    TLS_PROC_JIT_RUNNERS
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ProcJitRunner::new(scratch_words, max_ckpt_words))
+}
+
+struct RunnerCheckoutGuard {
+    runner: Option<Box<ProcJitRunner>>,
+    arenas_unmounted: bool,
+}
 
 impl Drop for RunnerCheckoutGuard {
     #[inline]
     fn drop(&mut self) {
-        if let Some(mut runner) = self.0.take() {
-            runner.scrub_turn();
-            let _ = TLS_PROC_JIT_RUNNERS.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.len() < TLS_PROC_RUNNER_POOL_CAP {
-                    pool.push(runner);
-                }
-            });
+        if let Some(mut runner) = self.runner.take() {
+            if self.arenas_unmounted {
+                runner.scrub_host_refs_only();
+            } else {
+                runner.scrub_turn();
+            }
+            let bt = runner.bound_table_ptr;
+            let leftover = TLS_PRIMARY_RUNNER
+                .try_with(|slots| {
+                    for cell in &slots.0 {
+                        if cell.get().1.is_null() {
+                            cell.set((bt, Box::into_raw(runner)));
+                            return None;
+                        }
+                    }
+                    Some(runner)
+                })
+                .unwrap_or(None);
+            if let Some(runner) = leftover {
+                let _ = TLS_PROC_JIT_RUNNERS.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < TLS_PROC_RUNNER_POOL_CAP {
+                        pool.push(runner);
+                    }
+                });
+            }
         }
     }
 }
@@ -5584,6 +7668,16 @@ impl Drop for RunnerCheckoutGuard {
 pub(crate) enum StacklessWakeup<'a> {
     None,
     Words(&'a [u64]),
+    InlineSmallWords {
+        slot_len: u8,
+        active_len: u8,
+        words: [u64; COMP_INLINE_WORDS],
+        shape: &'a ValueShape,
+        fast_plan: Option<FastMsgPlan>,
+        slot_words: usize,
+        prefix_tag: Option<u64>,
+        total_words: usize,
+    },
     UnboxedMsg {
         msg: UnboxedProcMsg,
         shape: &'a ValueShape,
@@ -5600,6 +7694,14 @@ pub(crate) enum StacklessWakeup<'a> {
     },
     GsCallServerExit {
         reason_text: String,
+        total_words: usize,
+    },
+    IoBinaryOk {
+        bytes: VmSharedBytes,
+        is_some_opt: bool,
+    },
+    IoErr {
+        err_text: String,
         total_words: usize,
     },
 }
@@ -5669,13 +7771,10 @@ pub(crate) fn run_stackless_proc_turn<FOut>(
 where
     FOut: FnOnce(&[u8]),
 {
-    let runner_box = TLS_PROC_JIT_RUNNERS
-        .try_with(|pool| pool.borrow_mut().pop())
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| ProcJitRunner::new(table.scratch.words(), entry.max_ckpt_words));
-    let mut guard = RunnerCheckoutGuard(Some(runner_box));
-    let runner = guard.0.as_mut().unwrap();
+    let t_ptr = (table as *const StacklessProcTable) as usize;
+    let runner_box = checkout_tls_runner(t_ptr, table.scratch.words(), entry.max_ckpt_words);
+    let mut guard = RunnerCheckoutGuard { runner: Some(runner_box), arenas_unmounted: false };
+    let runner = guard.runner.as_mut().unwrap();
 
     runner.bind_table(table, entry.max_ckpt_words);
     runner.pushed_ckpt.clear();
@@ -5751,6 +7850,64 @@ where
         StacklessWakeup::Words(rep) => {
             if !rep.is_empty() {
                 runner.ctx.ret_slots[..rep.len()].copy_from_slice(rep);
+            }
+        }
+        StacklessWakeup::InlineSmallWords {
+            slot_len,
+            active_len,
+            ref words,
+            shape,
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        } => {
+            let payload_off = match prefix_tag {
+                Some(tag) => {
+                    runner.ctx.ret_slots[0] = tag;
+                    1
+                }
+                None => 0,
+            };
+            let pw_opt = if slot_words > 0 {
+                Some(slot_words)
+            } else {
+                slot_count(shape)
+            };
+            if let Some(pw) = pw_opt {
+                if payload_off + pw < total_words {
+                    runner.ctx.ret_slots[payload_off + pw..total_words].fill(0);
+                }
+                let mut ret_buf = [0u64; COMP_INLINE_WORDS];
+                let dst_ptr = runner.ctx.ret_slots.as_mut_ptr();
+                if payload_off + pw <= runner.ctx.ret_slots.len() {
+                    let dst_slice = unsafe {
+                        std::slice::from_raw_parts_mut(dst_ptr.add(payload_off), pw)
+                    };
+                    if let Err(f) = unpack_inline_small_words_wakeup(
+                        &mut runner.ctx,
+                        fast_plan,
+                        shape,
+                        slot_len,
+                        active_len,
+                        words,
+                        dst_slice,
+                    ) {
+                        wakeup_err = Some(f.into());
+                    }
+                } else if let Err(f) = unpack_inline_small_words_wakeup(
+                    &mut runner.ctx,
+                    fast_plan,
+                    shape,
+                    slot_len,
+                    active_len,
+                    words,
+                    &mut ret_buf[..pw],
+                ) {
+                    wakeup_err = Some(f.into());
+                }
+            } else {
+                wakeup_err = Some(EvalError::InvalidValue("invalid inline small wakeup shape".into()));
             }
         }
         StacklessWakeup::UnboxedMsg {
@@ -5854,6 +8011,34 @@ where
                 Err(f) => wakeup_err = Some(f.into()),
             }
         }
+        StacklessWakeup::IoBinaryOk { bytes, is_some_opt } => {
+            match runner.ctx.alloc_binary(bytes) {
+                Ok(bh) => {
+                    if is_some_opt {
+                        runner.ctx.ret_slots[0] = 0;
+                        runner.ctx.ret_slots[1] = 1;
+                        runner.ctx.ret_slots[2] = bh;
+                    } else {
+                        runner.ctx.ret_slots[0] = 0;
+                        runner.ctx.ret_slots[1] = bh;
+                    }
+                }
+                Err(f) => wakeup_err = Some(f.into()),
+            }
+        }
+        StacklessWakeup::IoErr {
+            err_text,
+            total_words,
+        } => {
+            runner.ctx.ret_slots[..total_words].fill(0);
+            match runner.ctx.alloc_text(err_text) {
+                Ok(th) => {
+                    runner.ctx.ret_slots[0] = 1;
+                    runner.ctx.ret_slots[1] = th;
+                }
+                Err(f) => wakeup_err = Some(f.into()),
+            }
+        }
     }
 
     if let Some(err) = wakeup_err {
@@ -5899,6 +8084,15 @@ where
     //    inner frame returns `0` (`Completed`) with its return value in `ret_slots`,
     //    immediately pops and resumes the waiting caller frame in the same turn!
     let raw_status = loop {
+        let rem_depth = depth_u64.saturating_sub(outer_multi_frames.len() as u64);
+        if rem_depth == 0 {
+            runner.ctx.fault = FAULT_DEPTH;
+            break FAULT_DEPTH as i32;
+        }
+        runner.ctx.max_depth = rem_depth;
+        runner.ctx.peak_depth = runner.ctx.peak_depth.min(rem_depth);
+        runner.ctx.call_rem_depth = rem_depth;
+        runner.ctx.scalar_next_depth = rem_depth;
         let fn_meta = &table.funcs[cur_fn_id as usize];
         runner.ctx.proc_resume_site = u32::from(cur_site);
         runner.ctx.proc_ckpt_len = 0;
@@ -5909,7 +8103,7 @@ where
         };
         let st = if fn_meta.acyclic_stack_ok {
             runner.ctx.stack_floor = 0;
-            unsafe { (fn_meta.trampoline)(&mut runner.ctx, depth_u64) }
+            unsafe { (fn_meta.trampoline)(&mut runner.ctx, rem_depth) }
         } else {
             let avail = stacker::remaining_stack().unwrap_or(512 * 1024);
             fn_meta
@@ -6008,36 +8202,45 @@ where
                 .any(|f| site_has_roots(f.fn_id, f.site_id))
         };
         if has_any_heap && any_live_roots {
-            let cur_handles = ActorJitHeap::ctx_total_handles(&runner.ctx);
+            let cur_handles = SlimActorHeap::ctx_total_handles(&runner.ctx);
             let thresh = actor_heap
                 .as_ref()
-                .map_or(INITIAL_GC_HANDLE_THRESHOLD, |h| h.gc_threshold);
-            if force_shrink || cur_handles > thresh {
+                .map_or(INITIAL_GC_HANDLE_THRESHOLD, |h| h.gc_threshold as usize);
+            let first_park_compact =
+                is_parked && !actor_heap.as_ref().is_some_and(|h| h.init_compacted);
+            let do_shrink = force_shrink || first_park_compact;
+            if do_shrink || cur_handles > thresh {
                 let live_handles = if outer_multi_frames.is_empty() {
                     let root_slices = vec![(
                         entry.root_fn_id,
                         single_site,
                         &mut runner.ckpt_storage[..single_len],
                     )];
-                    compact_ctx_from_frame_roots(&mut runner.ctx, table, root_slices, force_shrink)
+                    compact_ctx_from_frame_roots(&mut runner.ctx, table, root_slices, do_shrink)
                 } else {
                     let root_slices: Vec<(u16, u16, &mut [u64])> = outer_multi_frames
                         .iter_mut()
                         .map(|f| (f.fn_id, f.site_id, f.words.as_mut_slice()))
                         .collect();
-                    compact_ctx_from_frame_roots(&mut runner.ctx, table, root_slices, force_shrink)
+                    compact_ctx_from_frame_roots(&mut runner.ctx, table, root_slices, do_shrink)
                 };
-                let next_thresh = (live_handles.saturating_mul(2)).max(INITIAL_GC_HANDLE_THRESHOLD);
-                if ActorJitHeap::ctx_has_any_heap(&runner.ctx) {
-                    let h = actor_heap.get_or_insert_with(|| Box::new(ActorJitHeap::new_empty()));
+                let next_thresh =
+                    (live_handles.saturating_mul(2)).clamp(INITIAL_GC_HANDLE_THRESHOLD, u32::MAX as usize) as u32;
+                if SlimActorHeap::ctx_has_any_heap(&runner.ctx) {
+                    let h = actor_heap.get_or_insert_with(|| Box::new(SlimActorHeap::new_empty()));
                     h.gc_threshold = next_thresh;
+                    if is_parked {
+                        h.init_compacted = true;
+                    }
                     h.unmount_from_ctx(&mut runner.ctx);
+                    guard.arenas_unmounted = true;
                 } else {
                     *actor_heap = None;
                 }
             } else {
-                let h = actor_heap.get_or_insert_with(|| Box::new(ActorJitHeap::new_empty()));
+                let h = actor_heap.get_or_insert_with(|| Box::new(SlimActorHeap::new_empty()));
                 h.unmount_from_ctx(&mut runner.ctx);
+                guard.arenas_unmounted = true;
             }
         } else {
             *actor_heap = None;

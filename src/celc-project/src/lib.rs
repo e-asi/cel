@@ -1532,7 +1532,7 @@ fn exports_for_into(modules:&[Module],entry:&str,native_entry:bool,unmangled:Opt
      function.type_params.iter().any(|name|reserved_linker(name)&&!celc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
-   let rpc_call = (module.name=="std.erpc" && function.name=="call") || module.name=="std.process" || (module.name=="std.gen_server" && function.name=="stop") || (module.name=="std.timer" && matches!(function.name.as_str(),"send_after"|"cancel"));
+   let rpc_call = (module.name=="std.erpc" && function.name=="call") || module.name=="std.process" || (module.name=="std.gen_server" && function.name=="stop") || (module.name=="std.timer" && matches!(function.name.as_str(),"send_after"|"cancel")) || (module.name=="std.tcp" && function.name=="controlling_process");
    if (builtin(&function.name)||!native_entry&&actor_operation(&function.name)) && !intrinsic && !rpc_call {
     return fail("module function uses a reserved compiler builtin name");
    }

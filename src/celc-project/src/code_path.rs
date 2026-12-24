@@ -215,6 +215,7 @@ pub fn which(directories: &[PathBuf], module: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum LoadedDiskModule {
     Precompiled(celc_parser::ccm_codec::DecodedCcm2),
     Source(String),

@@ -44,6 +44,8 @@ impl EnvelopeKind {
 
 const INLINE_COPY_MAX: usize = 40;
 const INLINE_MANAGED_MAX: usize = 32;
+pub const TAG_INLINE_WORDS56: u8 = 0xFC;
+pub const TAG_INLINE_TAGGED64: u8 = 0xFD;
 const TAG_INLINE_MANAGED: u8 = 0xFE;
 const TAG_HEAP_BOXED: u8 = 0xFF;
 
@@ -332,6 +334,109 @@ impl Envelope {
     #[inline]
     pub fn sys_parent_shutdown(parent: Pid, reason: ExitReason) -> Self {
         Self::new_typed(EnvelopeKind::SysControl, 1, parent.raw(), 0, reason)
+    }
+
+    /// Pack up to 7 arbitrary 64-bit words (or 8 words when `words[0] <= 0x0FFF` and `slot_len <= 15`)
+    /// directly inside the 64-byte `UserInfo` envelope (`sender_or_mref`, `reply_token`, `payload[0..40]`,
+    /// and `variant_tag`) with zero heap allocation and a no-op `Drop`.
+    #[inline(always)]
+    pub fn try_user_info_small_words(
+        type_tag_id: u32,
+        slot_len: u8,
+        active_len: u8,
+        words: &[u64],
+    ) -> Option<Self> {
+        let aw = active_len as usize;
+        if words.len() < aw {
+            return None;
+        }
+        if aw <= 7 {
+            let mut payload = [0u8; 40];
+            let s0 = if aw >= 1 { words[0] } else { 0 };
+            let s1 = if aw >= 2 { words[1] } else { 0 };
+            if aw > 2 {
+                let rem = aw - 2;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        words.as_ptr().add(2).cast::<u8>(),
+                        payload.as_mut_ptr(),
+                        rem * 8,
+                    );
+                }
+            }
+            return Some(Self {
+                kind: EnvelopeKind::UserInfo as u8,
+                inline_len: TAG_INLINE_WORDS56,
+                variant_tag: (slot_len as u16) | ((active_len as u16) << 8),
+                type_tag_id,
+                sender_or_mref: s0,
+                reply_token: s1,
+                payload,
+            });
+        }
+        if aw == 8 && words[0] <= 0x0FFF && slot_len <= 15 {
+            let mut payload = [0u8; 40];
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    words.as_ptr().add(3).cast::<u8>(),
+                    payload.as_mut_ptr(),
+                    40,
+                );
+            }
+            return Some(Self {
+                kind: EnvelopeKind::UserInfo as u8,
+                inline_len: TAG_INLINE_TAGGED64,
+                variant_tag: (words[0] as u16) | ((slot_len as u16) << 12),
+                type_tag_id,
+                sender_or_mref: words[1],
+                reply_token: words[2],
+                payload,
+            });
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn try_read_small_words(&self, out: &mut [u64; 12]) -> Option<(u8, u8)> {
+        match self.inline_len {
+            TAG_INLINE_WORDS56 => {
+                let slot_len = (self.variant_tag & 0xFF) as u8;
+                let active_len = (self.variant_tag >> 8) as u8;
+                let aw = (active_len as usize).min(7);
+                if aw >= 1 {
+                    out[0] = self.sender_or_mref;
+                }
+                if aw >= 2 {
+                    out[1] = self.reply_token;
+                }
+                if aw > 2 {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            self.payload.as_ptr(),
+                            out.as_mut_ptr().add(2).cast::<u8>(),
+                            (aw - 2) * 8,
+                        );
+                    }
+                }
+                Some((slot_len, active_len))
+            }
+            TAG_INLINE_TAGGED64 => {
+                let word0 = u64::from(self.variant_tag & 0x0FFF);
+                let slot_len = (self.variant_tag >> 12) as u8;
+                out[0] = word0;
+                out[1] = self.sender_or_mref;
+                out[2] = self.reply_token;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.payload.as_ptr(),
+                        out.as_mut_ptr().add(3).cast::<u8>(),
+                        40,
+                    );
+                }
+                Some((slot_len, 8))
+            }
+            _ => None,
+        }
     }
 
     /// User unstructured message (`target ! msg`).

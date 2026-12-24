@@ -3071,6 +3071,77 @@ impl Drop for DirectListener{
  }
 }
 impl DirectListener{
+ pub fn bind_direct(
+  addr:SocketAddr,
+  handle:u64,
+  slots:SocketSlots,
+  poller:Arc<DirectPoller>,
+ )->io::Result<Arc<Self>>{
+  #[cfg(target_os="linux")]
+  let mut listener={
+   use std::os::fd::FromRawFd;
+   let domain=if addr.is_ipv4(){libc::AF_INET}else{libc::AF_INET6};
+   let fd=unsafe{libc::socket(domain,libc::SOCK_STREAM|libc::SOCK_NONBLOCK|libc::SOCK_CLOEXEC,0)};
+   if fd<0{return Err(io::Error::last_os_error());}
+   let one:libc::c_int=1;
+   let _=unsafe{libc::setsockopt(fd,libc::SOL_SOCKET,libc::SO_REUSEADDR,(&one as *const libc::c_int).cast(),std::mem::size_of::<libc::c_int>() as libc::socklen_t)};
+   let bind_res=match addr{
+    SocketAddr::V4(v4)=>{
+     let sin=libc::sockaddr_in{
+      sin_family:libc::AF_INET as libc::sa_family_t,
+      sin_port:v4.port().to_be(),
+      sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(v4.ip().octets())},
+      sin_zero:[0;8],
+     };
+     unsafe{libc::bind(fd,(&sin as *const libc::sockaddr_in).cast(),std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)}
+    }
+    SocketAddr::V6(v6)=>{
+     let sin6=libc::sockaddr_in6{
+      sin6_family:libc::AF_INET6 as libc::sa_family_t,
+      sin6_port:v6.port().to_be(),
+      sin6_flowinfo:v6.flowinfo(),
+      sin6_addr:libc::in6_addr{s6_addr:v6.ip().octets()},
+      sin6_scope_id:v6.scope_id(),
+     };
+     unsafe{libc::bind(fd,(&sin6 as *const libc::sockaddr_in6).cast(),std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)}
+    }
+   };
+   if bind_res<0{
+    let e=io::Error::last_os_error();
+    unsafe{libc::close(fd);}
+    return Err(e);
+   }
+   if unsafe{libc::listen(fd,4096)}<0{
+    let e=io::Error::last_os_error();
+    unsafe{libc::close(fd);}
+    return Err(e);
+   }
+   let std_listener=unsafe{std::net::TcpListener::from_raw_fd(fd)};
+   TcpListener::from_std(std_listener)
+  };
+  #[cfg(not(target_os="linux"))]
+  let mut listener=TcpListener::bind(addr)?;
+  poller.register_listener(&mut listener,handle);
+  let out=Self::new(listener,true,slots,Some(poller));
+  out.handle.store(handle,Ordering::Release);
+  Ok(out)
+ }
+ pub fn close_now(&self)->bool{
+  if self.closed.swap(true,Ordering::AcqRel){return false;}
+  let handle=self.handle.load(Ordering::Acquire);
+  self.direct_enabled.store(false,Ordering::Release);
+  self.close_io_refs();
+  self.cancel_wheel_deadline(handle);
+  {
+   let mut guard=lock_direct(&self.inner);
+   if let Some(mut listener)=guard.take(){
+    if let Some(poller)=&self.poller{poller.deregister_listener(&mut listener,handle);}
+    drop(listener);
+   }
+  }
+  let _=self.wake_direct_acceptor(false,false);
+  true
+ }
  fn new(listener:TcpListener,direct_enabled:bool,slots:SocketSlots,poller:Option<Arc<DirectPoller>>)->Arc<Self>{
   Self::new_tls(listener,None,direct_enabled,slots,poller)
  }

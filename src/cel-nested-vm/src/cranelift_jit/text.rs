@@ -124,12 +124,23 @@ impl TextArena {
     }
 
     #[inline]
+    fn reserve_one_compact(&mut self) {
+        let len = self.slots.len();
+        let cap = self.slots.capacity();
+        if len == cap && cap < 4 {
+            let _ = self.slots.try_reserve_exact(cap.max(1));
+        }
+    }
+
+    #[inline]
     pub fn push(&mut self, s: String) {
+        self.reserve_one_compact();
         self.slots.push(TextSlot::Owned(s));
     }
 
     #[inline]
     pub(super) fn push_shared(&mut self, arc: Arc<String>) {
+        self.reserve_one_compact();
         self.slots.push(TextSlot::Shared(arc));
     }
 
@@ -206,6 +217,7 @@ impl TextArena {
             }
         };
         let id = self.slots.len() as u64;
+        self.reserve_one_compact();
         self.slots.push(TextSlot::Shared(arc));
         Some(id)
     }
@@ -275,7 +287,9 @@ impl TextArena {
         let cap = if shrink {
             new_len
         } else {
-            self.slots.capacity().clamp(new_len.max(4), max_keep_cap)
+            self.slots
+                .capacity()
+                .clamp(new_len.next_power_of_two(), max_keep_cap)
         };
         let mut next: Vec<Option<TextSlot>> = (0..new_len).map(|_| None).collect();
         for (old_idx, slot) in self.slots.drain(..).enumerate() {

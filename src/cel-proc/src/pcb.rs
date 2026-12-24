@@ -48,6 +48,7 @@ pub const CALL_LOCAL_SEQ_MASK: u64 = (1u64 << CALL_LOCAL_SEQ_BITS) - 1;
 const FAST_REPLY_COPY_MAX: usize = 24;
 const FAST_REPLY_MANAGED_MAX: usize = 16;
 const FAST_META_MANAGED: u8 = 0xFE;
+const FAST_META_ENV_ONLY: u8 = 0xFF;
 
 const CLOSED_PTR: *mut MsgHeader = usize::MAX as *mut MsgHeader;
 
@@ -183,6 +184,74 @@ pub fn alloc_msg_node(target_gen: u32, byte_len_kib: u32, env: Envelope) -> *mut
             byte_len_kib,
             env: MaybeUninit::new(env),
         });
+    }
+    ptr
+}
+
+static TAIL_SPLICE_TOMBSTONES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns total tail-splice tombstone nodes created across the process lifetime (invariant: 0).
+#[inline]
+pub fn tail_splice_tombstone_count() -> u64 {
+    TAIL_SPLICE_TOMBSTONES.load(Ordering::Relaxed)
+}
+
+/// Allocate an uninitialized sentinel `MsgNode` shell (`env` uninit) from the two-tier lock-free pool.
+#[inline]
+fn alloc_empty_sentinel_node() -> *mut MsgNode {
+    let raw = TLS_MSG_NODE_POOL
+        .try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if let Some(p) = pool.ptrs.pop() {
+                return Some(p);
+            }
+            let start = pool.shard_cursor;
+            for off in 0..GLOBAL_RECYCLE_SHARDS {
+                let idx = (start + off) & (GLOBAL_RECYCLE_SHARDS - 1);
+                let mut chain = GLOBAL_MSG_RECYCLE[idx]
+                    .head
+                    .swap(ptr::null_mut(), Ordering::AcqRel);
+                if !chain.is_null() {
+                    pool.shard_cursor = (idx + 1) & (GLOBAL_RECYCLE_SHARDS - 1);
+                    let first = chain.cast::<MsgNode>();
+                    chain = unsafe { (*chain).next.load(Ordering::Relaxed) };
+                    while !chain.is_null() {
+                        let next = unsafe { (*chain).next.load(Ordering::Relaxed) };
+                        if pool.ptrs.len() < TLS_NODE_POOL_CAP {
+                            pool.ptrs.push(chain.cast::<MsgNode>());
+                        } else {
+                            unsafe {
+                                std::alloc::dealloc(
+                                    chain.cast::<u8>(),
+                                    std::alloc::Layout::new::<MsgNode>(),
+                                );
+                            }
+                        }
+                        chain = next;
+                    }
+                    return Some(first);
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten();
+
+    let ptr = match raw {
+        Some(p) => p,
+        None => {
+            let layout = std::alloc::Layout::new::<MsgNode>();
+            let p = unsafe { std::alloc::alloc(layout) }.cast::<MsgNode>();
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            p
+        }
+    };
+    unsafe {
+        (*ptr).header.next = AtomicPtr::new(ptr::null_mut());
+        (*ptr).target_gen = 0;
+        (*ptr).byte_len_kib = 0;
     }
     ptr
 }
@@ -454,6 +523,19 @@ pub enum ScanOutcome {
     NoMatch,
 }
 
+const SKIP_LEN_MASK: u32 = 0x003F_FFFF; // 22 bits (0..4,194,303), wraps mod-16 above 2M
+const SKIP_LEN_WRAP_TO: u32 = 0x0020_0000;
+const JIT_WAIT_SHIFT: u32 = 22;
+const JIT_WAIT_MASK: u32 = 0xF; // 4 bits (0..15)
+const JIT_WORDS_SHIFT: u32 = 26;
+const JIT_WORDS_MASK: u32 = 0x3F; // 6 bits (0..63; 63 = heap overflow)
+
+const WORKER_IDX_MASK: u16 = 0x0FFF; // 12 bits (0..4095 workers)
+const RECV_MARK_CURSOR_BIT: u16 = 1 << 12;
+const RECV_MARK_MASK_SHIFT: u32 = 13;
+const RECV_MARK_MASK_BITS: u16 = 0b11 << RECV_MARK_MASK_SHIFT;
+const CODE_EPOCH_PINNED_BIT: u16 = 1 << 15;
+
 /// Consumer-exclusive Cache Line 1 fields (`56 Bytes`, offsets `64..120`).
 #[repr(C)]
 pub struct ConsumerZone {
@@ -462,22 +544,113 @@ pub struct ConsumerZone {
     pub save_prev: *mut MsgHeader,      // 8B (80..88)
     pub wait_timer_handle: u64,         // 8B (88..96): FULL 64-bit TimerHandle [gen:32 | slot:32]
     pub timer_epoch: u32,               // 4B (96..100): monotonic per-slot wakeup & spawn epoch
-    pub wait_timer_worker: u16,         // 2B (100..102): owner worker index of wait_timer_handle
-    pub recv_mark_cursor: u8,           // 1B (102..103): 2-slot bookmark ring write cursor
-    pub recv_mark_mask: u8,             // 1B (103..104): active bookmark bitmask (bits 0..1)
-    pub resume_state: u32,              // 4B (104..108): Stackless resume state & DropMap index
-    pub code_epoch: u32,                // 4B (108..112): pinned CodeImage epoch handle
+    pub skip_and_jit_meta: u32,         // 4B (100..104): [jit_words_len:6 | jit_wait_kind:4 | save_skipped_len:22]
+    pub resume_state: u32,              // 4B (104..108): [resume_site:16 | entry_idx:16] or generic state
+    pub wait_op_or_spill_cap: u16,      // 2B (108..110): wait_op_idx (ColdJit) or spill_frame_cap (DropMap)
+    pub worker_and_marks: u16,          // 2B (110..112): [code_pinned:1 | mark_mask:2 | mark_cursor:1 | timer_worker:12]
     pub resume_fn: Option<JitResumeFn>, // 8B (112..120)
 }
 
+impl ConsumerZone {
+    #[inline(always)]
+    pub fn wait_timer_worker(&self) -> u16 {
+        self.worker_and_marks & WORKER_IDX_MASK
+    }
+
+    #[inline(always)]
+    pub fn set_wait_timer_worker(&mut self, worker: u16) {
+        self.worker_and_marks =
+            (self.worker_and_marks & !WORKER_IDX_MASK) | (worker & WORKER_IDX_MASK);
+    }
+
+    #[inline(always)]
+    pub fn recv_mark_cursor(&self) -> u8 {
+        u8::from((self.worker_and_marks & RECV_MARK_CURSOR_BIT) != 0)
+    }
+
+    #[inline(always)]
+    pub fn set_recv_mark_cursor(&mut self, cur: u8) {
+        if (cur & 1) != 0 {
+            self.worker_and_marks |= RECV_MARK_CURSOR_BIT;
+        } else {
+            self.worker_and_marks &= !RECV_MARK_CURSOR_BIT;
+        }
+    }
+
+    #[inline(always)]
+    pub fn recv_mark_mask(&self) -> u8 {
+        ((self.worker_and_marks & RECV_MARK_MASK_BITS) >> RECV_MARK_MASK_SHIFT) as u8
+    }
+
+    #[inline(always)]
+    pub fn set_recv_mark_mask(&mut self, mask: u8) {
+        self.worker_and_marks = (self.worker_and_marks & !RECV_MARK_MASK_BITS)
+            | (((mask as u16) & 0b11) << RECV_MARK_MASK_SHIFT);
+    }
+
+    #[inline(always)]
+    pub fn set_code_epoch(&mut self, epoch: u32) {
+        if epoch != 0 {
+            self.worker_and_marks |= CODE_EPOCH_PINNED_BIT;
+        } else {
+            self.worker_and_marks &= !CODE_EPOCH_PINNED_BIT;
+        }
+    }
+
+    #[inline(always)]
+    pub fn save_skipped_len(&self) -> u32 {
+        self.skip_and_jit_meta & SKIP_LEN_MASK
+    }
+
+    #[inline(always)]
+    pub fn set_save_skipped_len(&mut self, len: u32) {
+        self.skip_and_jit_meta =
+            (self.skip_and_jit_meta & !SKIP_LEN_MASK) | (len & SKIP_LEN_MASK);
+    }
+
+    #[inline(always)]
+    pub fn inc_save_skipped_len(&mut self) -> u32 {
+        let cur = self.skip_and_jit_meta & SKIP_LEN_MASK;
+        let next = if cur >= 0x003F_FFF0 {
+            SKIP_LEN_WRAP_TO | ((cur.wrapping_add(1)) & 15)
+        } else {
+            cur + 1
+        };
+        self.skip_and_jit_meta = (self.skip_and_jit_meta & !SKIP_LEN_MASK) | next;
+        next
+    }
+
+    #[inline(always)]
+    pub fn jit_wait_kind(&self) -> u8 {
+        ((self.skip_and_jit_meta >> JIT_WAIT_SHIFT) & JIT_WAIT_MASK) as u8
+    }
+
+    #[inline(always)]
+    pub fn set_jit_wait_kind(&mut self, kind: u8) {
+        let cleared = self.skip_and_jit_meta & !(JIT_WAIT_MASK << JIT_WAIT_SHIFT);
+        self.skip_and_jit_meta = cleared | (((kind as u32) & JIT_WAIT_MASK) << JIT_WAIT_SHIFT);
+    }
+
+    #[inline(always)]
+    pub fn jit_words_len(&self) -> u8 {
+        ((self.skip_and_jit_meta >> JIT_WORDS_SHIFT) & JIT_WORDS_MASK) as u8
+    }
+
+    #[inline(always)]
+    pub fn set_jit_words_len(&mut self, len: u8) {
+        let cleared = self.skip_and_jit_meta & !(JIT_WORDS_MASK << JIT_WORDS_SHIFT);
+        self.skip_and_jit_meta = cleared | (((len as u32) & JIT_WORDS_MASK) << JIT_WORDS_SHIFT);
+    }
+}
+
 /// Consumer-exclusive Cache Lines 2..4 (`192 Bytes`, offsets `128..320`):
-/// 128B `inline_frame` (`128..256`) + 64B spill/telemetry/2-slot `recv_marks` (`256..320`).
+/// Full 16-word `inline_frame` (`128..256`) + 64B `spill_frame_ptr` / 64-bit `wait_deadline_us` /
+/// telemetry / 2-slot `recv_marks` (`256..320`).
 #[repr(C)]
 pub struct FrameZone {
-    pub inline_frame: [u64; 16],      // 128B (offsets 128..256)
-    pub spill_frame_ptr: *mut u64,    // 8B   (offset 256)
-    pub spill_frame_cap: u32,         // 4B   (offset 264)
-    pub save_skipped_len: u32,        // 4B   (offset 268)
+    pub inline_frame: [u64; 16],      // 128B (offsets 128..256): ALL 16 words for checkpoint state!
+    pub spill_frame_ptr: *mut u64,    // 8B   (offset 256): tagged SlimActorHeap / spill / rare_aux ptr
+    pub wait_deadline_us: u64,        // 8B   (offset 264): 64-bit monotonic deadline (us since start + 1)
     pub reductions_total: AtomicU64,  // 8B   (offset 272)
     pub max_mailbox_len: AtomicU32,   // 4B   (offset 280)
     pub approx_qbytes_kib: AtomicU32, // 4B   (offset 284; touched ONLY when msg >= 1 KiB)
@@ -580,7 +753,7 @@ impl ProcessSlot {
 
     #[inline(always)]
     pub fn save_skipped_len_relaxed(&self) -> u32 {
-        unsafe { (*self.frame.get()).save_skipped_len }
+        unsafe { (*self.consumer.get()).save_skipped_len() }
     }
 
     /// Return `&ProcessCold` if already allocated on this slot (without allocating).
@@ -702,18 +875,16 @@ impl ProcessSlot {
         cz.save_prev = stub;
         cz.wait_timer_handle = 0;
         cz.timer_epoch = cz.timer_epoch.wrapping_add(1).max(1);
-        cz.wait_timer_worker = home_worker;
-        cz.recv_mark_cursor = 0;
-        cz.recv_mark_mask = 0;
+        cz.skip_and_jit_meta = 0;
         cz.resume_state = 0;
-        cz.code_epoch = 0;
+        cz.wait_op_or_spill_cap = 0;
+        cz.worker_and_marks = home_worker & WORKER_IDX_MASK;
         cz.resume_fn = None;
 
         let fz = unsafe { self.frame_mut() };
         fz.inline_frame = [0; 16];
         fz.spill_frame_ptr = ptr::null_mut();
-        fz.spill_frame_cap = 0;
-        fz.save_skipped_len = 0;
+        fz.wait_deadline_us = u64::MAX;
         fz.reductions_total.store(0, Ordering::Relaxed);
         fz.max_mailbox_len.store(0, Ordering::Relaxed);
         fz.approx_qbytes_kib.store(0, Ordering::Relaxed);
@@ -859,13 +1030,14 @@ impl ProcessSlot {
         }
         let cz = unsafe { self.consumer_mut() };
         let fz = unsafe { self.frame_mut() };
-        let slot_idx = (cz.recv_mark_cursor as usize) & 1;
+        let cur = cz.recv_mark_cursor();
+        let slot_idx = (cur as usize) & 1;
         fz.recv_marks[slot_idx] = RecvMark {
             ref_id,
             prev_node: head_snapshot,
         };
-        cz.recv_mark_mask |= 1u8 << slot_idx;
-        cz.recv_mark_cursor = (cz.recv_mark_cursor.wrapping_add(1)) & 1;
+        cz.set_recv_mark_mask(cz.recv_mark_mask() | (1u8 << slot_idx));
+        cz.set_recv_mark_cursor((cur.wrapping_add(1)) & 1);
     }
 
     #[inline]
@@ -875,7 +1047,7 @@ impl ProcessSlot {
         replacement: *mut MsgHeader,
     ) {
         let cz = unsafe { self.consumer_mut() };
-        let mask = cz.recv_mark_mask;
+        let mask = cz.recv_mark_mask();
         if mask == 0 {
             return;
         }
@@ -892,29 +1064,23 @@ impl ProcessSlot {
     ///
     /// # Safety
     /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
-    /// Clear a matching `recv_marks` bookmark slot once consumed.
-    ///
-    /// # Safety
-    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     #[inline]
     pub unsafe fn clear_recv_mark(&self, ref_id: u64) {
         let cz = unsafe { self.consumer_mut() };
-        if cz.recv_mark_mask == 0 {
+        let mut mask = cz.recv_mark_mask();
+        if mask == 0 {
             return;
         }
         let fz = unsafe { self.frame_mut() };
-        if (cz.recv_mark_mask & 1) != 0 && fz.recv_marks[0].ref_id == ref_id {
-            cz.recv_mark_mask &= !1;
+        if (mask & 1) != 0 && fz.recv_marks[0].ref_id == ref_id {
+            mask &= !1;
         }
-        if (cz.recv_mark_mask & 2) != 0 && fz.recv_marks[1].ref_id == ref_id {
-            cz.recv_mark_mask &= !2;
+        if (mask & 2) != 0 && fz.recv_marks[1].ref_id == ref_id {
+            mask &= !2;
         }
+        cz.set_recv_mark_mask(mask);
     }
 
-    /// Reset selective `receive` cursor pointers back to `mailbox_tail`.
-    ///
-    /// # Safety
-    /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     /// Reset selective `receive` cursor pointers back to `mailbox_tail`.
     ///
     /// # Safety
@@ -922,10 +1088,9 @@ impl ProcessSlot {
     #[inline(always)]
     pub unsafe fn reset_save_cursor(&self) {
         let cz = unsafe { self.consumer_mut() };
-        let fz = unsafe { self.frame_mut() };
         cz.save_prev = cz.mailbox_tail;
         cz.save_cursor = cz.mailbox_tail;
-        fz.save_skipped_len = 0;
+        cz.set_save_skipped_len(0);
     }
 
     /// Fast sequential pop from the front of the mailbox (`gen_server` & head-matching `receive`),
@@ -938,7 +1103,6 @@ impl ProcessSlot {
         let stub = self.stub_ptr();
         let live_gen = self.generation.load(Ordering::Relaxed) & GEN_MASK;
         let cz = unsafe { self.consumer_mut() };
-        let fz = unsafe { self.frame_mut() };
         loop {
             let tail = cz.mailbox_tail;
             let next = unsafe { (*tail).next.load(Ordering::Acquire) };
@@ -954,7 +1118,7 @@ impl ProcessSlot {
             cz.mailbox_tail = next;
             cz.save_prev = next;
             cz.save_cursor = next;
-            fz.save_skipped_len = 0;
+            cz.set_save_skipped_len(0);
 
             if next == stub {
                 continue;
@@ -980,7 +1144,7 @@ impl ProcessSlot {
     #[inline]
     unsafe fn retire_matched_or_stale_at_cursor(
         &self,
-        prev: *mut MsgHeader,
+        mut prev: *mut MsgHeader,
         cand: *mut MsgHeader,
         data_node: *mut MsgNode,
         reset_cursor_on_done: bool,
@@ -1022,22 +1186,95 @@ impl ProcessSlot {
             return env;
         }
 
-        // Tail-end extraction: link `stub` if currently unlinked, or convert `cand` into a tombstone sentinel.
-        if (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) == 0 {
-            self.mailbox_stub
-                .next
-                .store(ptr::null_mut(), Ordering::Relaxed);
-            self.flags.fetch_or(FLAG_STUB_LINKED, Ordering::Relaxed);
-            let old_head = self.mailbox_head.swap(stub, Ordering::AcqRel);
-            if old_head != CLOSED_PTR {
-                unsafe { (*old_head).next.store(stub, Ordering::Release) };
+        // Protocol 5.2 (INV-1): Zero-spin, zero-tombstone Vyukov MPSC tail selective splice.
+        // Read `mailbox_head` FIRST before touching `stub` or spinning!
+        let head_now = self.mailbox_head.load(Ordering::Acquire);
+        if head_now == cand {
+            // `cand` is currently the true MPSC tail! If `&mailbox_stub` is linked earlier in the
+            // chain (front dummy sentinel or interior bookmark-jumped sentinel), retire `stub`
+            // first so we can swap `stub` onto `mailbox_head` and recycle `cand` immediately!
+            if (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) != 0 {
+                if cz.mailbox_tail == stub {
+                    let first_real = unsafe { (*stub).next.load(Ordering::Acquire) };
+                    debug_assert!(!first_real.is_null(), "prev != mailbox_tail implies stub.next != null");
+                    let dummy = alloc_empty_sentinel_node();
+                    let dummy_hdr = unsafe { &raw mut (*dummy).header };
+                    unsafe {
+                        (*dummy_hdr).next.store(first_real, Ordering::Relaxed);
+                        self.fixup_marks_on_node_retire(stub, dummy_hdr);
+                    }
+                    if cz.save_prev == stub {
+                        cz.save_prev = dummy_hdr;
+                    }
+                    if cz.save_cursor == stub {
+                        cz.save_cursor = dummy_hdr;
+                    }
+                    cz.mailbox_tail = dummy_hdr;
+                    self.flags.fetch_and(!FLAG_STUB_LINKED, Ordering::Relaxed);
+                } else {
+                    let mut before_stub = cz.mailbox_tail;
+                    while !before_stub.is_null() && before_stub != cand {
+                        let nxt = unsafe { (*before_stub).next.load(Ordering::Acquire) };
+                        if nxt == stub {
+                            let after_stub = unsafe { (*stub).next.load(Ordering::Acquire) };
+                            if !after_stub.is_null() {
+                                unsafe {
+                                    self.fixup_marks_on_node_retire(stub, before_stub);
+                                    (*before_stub).next.store(after_stub, Ordering::Relaxed);
+                                }
+                                if prev == stub {
+                                    prev = before_stub;
+                                }
+                                if cz.save_prev == stub {
+                                    cz.save_prev = before_stub;
+                                }
+                                if cz.save_cursor == stub {
+                                    cz.save_cursor = before_stub;
+                                }
+                                self.flags.fetch_and(!FLAG_STUB_LINKED, Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                        before_stub = nxt;
+                    }
+                }
+            }
+
+            if (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) == 0 {
+                self.mailbox_stub
+                    .next
+                    .store(ptr::null_mut(), Ordering::Relaxed);
+                self.flags.fetch_or(FLAG_STUB_LINKED, Ordering::Relaxed);
+                let old_head = self.mailbox_head.swap(stub, Ordering::AcqRel);
+                if old_head != CLOSED_PTR {
+                    unsafe { (*old_head).next.store(stub, Ordering::Release) };
+                }
+                if old_head == cand {
+                    let env = unsafe { (*data_node).env.assume_init_read() };
+                    unsafe {
+                        self.fixup_marks_on_node_retire(cand, prev);
+                        (*prev).next.store(stub, Ordering::Relaxed);
+                        recycle_empty_msg_node(data_node);
+                        if reset_cursor_on_done {
+                            self.reset_save_cursor();
+                        }
+                    }
+                    return env;
+                }
             }
         }
+
+        // Branch A (`head_now != cand` or concurrent producer raced `swap`): a producer ALREADY
+        // swapped `mailbox_head` away from `cand` and is guaranteed to publish `(*cand).next != null`.
         let mut next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
         let mut spins = 0u32;
-        while next_published.is_null() && spins < 128 {
-            std::hint::spin_loop();
-            spins += 1;
+        while next_published.is_null() && self.mailbox_head.load(Ordering::Acquire) != CLOSED_PTR {
+            if spins < 128 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
             next_published = unsafe { (*cand).next.load(Ordering::Acquire) };
         }
         if !next_published.is_null() {
@@ -1053,6 +1290,7 @@ impl ProcessSlot {
             return env;
         }
 
+        TAIL_SPLICE_TOMBSTONES.fetch_add(1, Ordering::Relaxed);
         let env = unsafe { (*data_node).env.assume_init_read() };
         unsafe {
             (*data_node).byte_len_kib = 0;
@@ -1089,9 +1327,10 @@ impl ProcessSlot {
         let fz = unsafe { self.frame_mut() };
 
         if let Some(target_ref) = mark_ref {
-            if cz.save_cursor == cz.mailbox_tail && cz.recv_mark_mask != 0 {
+            let mask = cz.recv_mark_mask();
+            if cz.save_cursor == cz.mailbox_tail && mask != 0 {
                 for (slot_idx, mark) in fz.recv_marks.iter().enumerate() {
-                    if (cz.recv_mark_mask & (1 << slot_idx)) != 0 && mark.ref_id == target_ref {
+                    if (mask & (1 << slot_idx)) != 0 && mark.ref_id == target_ref {
                         let jump_prev = mark.prev_node;
                         if !jump_prev.is_null() {
                             cz.save_prev = jump_prev;
@@ -1161,7 +1400,7 @@ impl ProcessSlot {
 
             cz.save_prev = cand;
             cz.save_cursor = cand;
-            fz.save_skipped_len = fz.save_skipped_len.saturating_add(1);
+            let _ = cz.inc_save_skipped_len();
             skipped_this_call += 1;
             if (skipped_this_call & 15) == 0 {
                 *reds_left -= 1;
@@ -1179,9 +1418,10 @@ impl ProcessSlot {
         if let Some(target_ref) = mark_ref.filter(|&r| r != 0) {
             let cz = unsafe { self.consumer_mut() };
             let fz = unsafe { self.frame_mut() };
-            if cz.recv_mark_mask != 0 {
+            let mask = cz.recv_mark_mask();
+            if mask != 0 {
                 for (slot_idx, mark) in fz.recv_marks.iter().enumerate() {
-                    if (cz.recv_mark_mask & (1 << slot_idx)) != 0 && mark.ref_id == target_ref {
+                    if (mask & (1 << slot_idx)) != 0 && mark.ref_id == target_ref {
                         let jump_prev = mark.prev_node;
                         if !jump_prev.is_null() {
                             cz.save_prev = jump_prev;
@@ -1277,15 +1517,15 @@ impl ProcessSlot {
     pub unsafe fn cursor_skip(&self) -> u32 {
         let stub = self.stub_ptr();
         let cz = unsafe { self.consumer_mut() };
-        let fz = unsafe { self.frame_mut() };
         let prev = cz.save_prev;
         let cand = unsafe { (*prev).next.load(Ordering::Acquire) };
         if !cand.is_null() && cand != stub {
             cz.save_prev = cand;
             cz.save_cursor = cand;
-            fz.save_skipped_len = fz.save_skipped_len.saturating_add(1);
+            cz.inc_save_skipped_len()
+        } else {
+            cz.save_skipped_len()
         }
-        fz.save_skipped_len
     }
 
     /// Re-insert embedded `mailbox_stub` before parking in `STATE_WAITING` when drained
@@ -1297,7 +1537,6 @@ impl ProcessSlot {
     pub unsafe fn restub_if_drained(&self) {
         let stub = self.stub_ptr();
         let cz = unsafe { self.consumer_mut() };
-        let fz = unsafe { self.frame_mut() };
         let tail = cz.mailbox_tail;
         if tail == stub || (self.flags.load(Ordering::Relaxed) & FLAG_STUB_LINKED) != 0 {
             return;
@@ -1325,7 +1564,7 @@ impl ProcessSlot {
             cz.mailbox_tail = stub;
             cz.save_prev = stub;
             cz.save_cursor = stub;
-            fz.save_skipped_len = 0;
+            cz.set_save_skipped_len(0);
         }
     }
 
@@ -1335,10 +1574,9 @@ impl ProcessSlot {
     /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`).
     pub unsafe fn flush_monitor_down(&self, mref_raw: u64) -> usize {
         let cz = unsafe { self.consumer_mut() };
-        let fz = unsafe { self.frame_mut() };
         let saved_prev = cz.save_prev;
         let saved_cur = cz.save_cursor;
-        let saved_skip = fz.save_skipped_len;
+        let saved_skip = cz.save_skipped_len();
         unsafe { self.reset_save_cursor() };
         let mut flushed = 0usize;
         let mut unlimited = i64::MAX;
@@ -1353,7 +1591,7 @@ impl ProcessSlot {
         if flushed == 0 {
             cz.save_prev = saved_prev;
             cz.save_cursor = saved_cur;
-            fz.save_skipped_len = saved_skip;
+            cz.set_save_skipped_len(saved_skip);
         }
         flushed
     }
@@ -1365,7 +1603,7 @@ impl ProcessSlot {
     /// # Safety
     /// Caller must hold exclusive consumer ownership (`STATE_RUNNING`) of `self`.
     #[inline(always)]
-    pub unsafe fn arm_call_waiting(&self) -> u64 {
+    pub unsafe fn alloc_call_token(&self, arm_fast_slot: bool) -> u64 {
         let mut cur = self.call_epoch.load(Ordering::Relaxed);
         if (cur & CALL_STATE_MASK) != CALL_IDLE {
             unsafe { self.cleanup_stale_fast_reply() };
@@ -1375,9 +1613,22 @@ impl ProcessSlot {
         let prev_local = (cur >> 2) & CALL_LOCAL_SEQ_MASK;
         let next_local = (prev_local.wrapping_add(1) & CALL_LOCAL_SEQ_MASK).max(1);
         let token = (caller_gen << CALL_LOCAL_SEQ_BITS) | next_local;
+        self.fast_reply_meta.store(
+            if arm_fast_slot { 0 } else { FAST_META_ENV_ONLY },
+            Ordering::Relaxed,
+        );
         self.call_epoch
             .store((token << 2) | CALL_WAITING, Ordering::Release);
         token
+    }
+
+    /// Arms `CALL_WAITING` with fast-reply slot enabled and returns the 48-bit call token.
+    ///
+    /// # Safety
+    /// Must be called exclusively by the worker currently executing `self`.
+    #[inline(always)]
+    pub unsafe fn arm_call_waiting(&self) -> u64 {
+        unsafe { self.alloc_call_token(true) }
     }
 
     pub fn try_write_fast_reply<R: Send + 'static>(
@@ -1385,6 +1636,9 @@ impl ProcessSlot {
         reply_token: u64,
         val: R,
     ) -> Result<bool, R> {
+        if self.fast_reply_meta.load(Ordering::Relaxed) == FAST_META_ENV_ONLY {
+            return Err(val);
+        }
         let can_copy = !needs_drop::<R>()
             && size_of::<R>() <= FAST_REPLY_COPY_MAX
             && align_of::<R>() <= 8;
@@ -1493,6 +1747,7 @@ impl ProcessSlot {
                         )
                         .is_ok()
                     {
+                        self.fast_reply_meta.store(0, Ordering::Relaxed);
                         return;
                     }
                 }
@@ -1533,15 +1788,17 @@ impl ProcessSlot {
         }
 
         let fz = unsafe { self.frame_mut() };
+        let mut has_static_drop_map = false;
         if let Some(cold) = self.cold_opt() {
             let g = cold.lock();
             if let Some(drop_map) = g.static_drop_map {
+                has_static_drop_map = true;
                 if let Some(entries) = drop_map.get(cz.resume_state as usize) {
                     for &(slot_idx, drop_fn) in *entries {
                         if (slot_idx as usize) < 16 {
                             unsafe { drop_fn(&raw mut fz.inline_frame[slot_idx as usize]) };
                         } else if !fz.spill_frame_ptr.is_null()
-                            && ((slot_idx as usize) - 16) < (fz.spill_frame_cap as usize)
+                            && ((slot_idx as usize) - 16) < (cz.wait_op_or_spill_cap as usize)
                         {
                             unsafe {
                                 drop_fn(fz.spill_frame_ptr.add((slot_idx as usize) - 16));
@@ -1552,11 +1809,12 @@ impl ProcessSlot {
             }
         }
 
-        if !fz.spill_frame_ptr.is_null() && fz.spill_frame_cap > 0 {
-            let layout = std::alloc::Layout::array::<u64>(fz.spill_frame_cap as usize).unwrap();
+        if has_static_drop_map && !fz.spill_frame_ptr.is_null() && cz.wait_op_or_spill_cap > 0 {
+            let layout =
+                std::alloc::Layout::array::<u64>(cz.wait_op_or_spill_cap as usize).unwrap();
             unsafe { std::alloc::dealloc(fz.spill_frame_ptr.cast::<u8>(), layout) };
             fz.spill_frame_ptr = ptr::null_mut();
-            fz.spill_frame_cap = 0;
+            cz.wait_op_or_spill_cap = 0;
         }
 
         let stub = self.stub_ptr();
@@ -1599,7 +1857,7 @@ impl ProcessSlot {
         cz.mailbox_tail = stub;
         cz.save_prev = stub;
         cz.save_cursor = stub;
-        cz.recv_mark_mask = 0;
+        cz.set_recv_mark_mask(0);
         self.approx_qlen.store(0, Ordering::Relaxed);
         fz.approx_qbytes_kib.store(0, Ordering::Relaxed);
     }
@@ -1612,11 +1870,19 @@ impl ProcessSlot {
         unsafe { self.restub_if_drained() };
         let cz = unsafe { self.consumer_mut() };
         let fz = unsafe { self.frame_mut() };
-        if !fz.spill_frame_ptr.is_null() && fz.spill_frame_cap > 0 && cz.resume_state == 0 {
-            let layout = std::alloc::Layout::array::<u64>(fz.spill_frame_cap as usize).unwrap();
+        let has_static_drop = self
+            .cold_opt()
+            .is_some_and(|c| c.lock().static_drop_map.is_some());
+        if has_static_drop
+            && !fz.spill_frame_ptr.is_null()
+            && cz.wait_op_or_spill_cap > 0
+            && cz.resume_state == 0
+        {
+            let layout =
+                std::alloc::Layout::array::<u64>(cz.wait_op_or_spill_cap as usize).unwrap();
             unsafe { std::alloc::dealloc(fz.spill_frame_ptr.cast::<u8>(), layout) };
             fz.spill_frame_ptr = ptr::null_mut();
-            fz.spill_frame_cap = 0;
+            cz.wait_op_or_spill_cap = 0;
         }
     }
 }

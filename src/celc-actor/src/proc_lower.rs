@@ -43,6 +43,30 @@ pub const GS_TAKE_CAST_SPEC_PREFIX: &str = "__cel_proc_gs_take_cast__";
 pub const GS_TAKE_INFO_TERM_SPEC_PREFIX: &str = "__cel_proc_gs_take_info_term__";
 pub const GS_TAKE_INFO_TYPED_SPEC_PREFIX: &str = "__cel_proc_gs_take_info_typed__";
 
+pub const E_AMBIGUOUS_RECV_TYPE: &str = "E_AMBIGUOUS_RECV_TYPE";
+pub const W_PERF_PIN_HEAP_SCAN: &str = "W_PERF_PIN_HEAP_SCAN";
+
+std::thread_local! {
+    static PROC_LOWER_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn last_proc_lower_warnings() -> Vec<String> {
+    PROC_LOWER_WARNINGS.with(|w| w.borrow().clone())
+}
+
+pub fn take_proc_lower_warnings() -> Vec<String> {
+    PROC_LOWER_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
+fn push_proc_lower_warning(msg: String) {
+    PROC_LOWER_WARNINGS.with(|w| {
+        let mut list = w.borrow_mut();
+        if !list.contains(&msg) {
+            list.push(msg);
+        }
+    });
+}
+
 fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(CodegenError(msg.into()))
 }
@@ -790,6 +814,13 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
                         .map(|a| self.rewrite_expr(a, typed_pids))
                         .collect::<Result<Vec<_>>>()?;
                     if let Some(name) = celc_parser::runtime_primitives::direct_callee(callee) {
+                        if (name == "tcp::controlling_process"
+                            || name.ends_with("_std_3_tcp__controlling_process")
+                            || name == ps::PROC_TCP_CONTROLLING_PROCESS)
+                            && args.len() == 2
+                        {
+                            return Ok(mk_call(ps::PROC_TCP_CONTROLLING_PROCESS, args));
+                        }
                         // Auto-type `gen_server:bind_from(req, from)` from active `Call::Variant -> ReplyTy`
                         if (name == "bind_from" || name.ends_with("_10_gen_server__bind_from"))
                             && args.len() == 2
@@ -1298,6 +1329,23 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
                 arguments: vec![pid_mref_tuple, plain(PROC_EXIT_REASON_TYPE)],
             }),
         ),
+        (
+            ps::PROC_TCP_CONTROLLING_PROCESS,
+            vec![
+                Parameter {
+                    name: "socket".into(),
+                    ty: plain("u64"),
+                },
+                Parameter {
+                    name: "new_owner".into(),
+                    ty: plain(ps::PROC_PID_TYPE),
+                },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("bool"), plain("String")],
+            }),
+        ),
     ] {
         if !declared_fns.contains(name) {
             program
@@ -1323,6 +1371,7 @@ struct TypeTables {
     generic_stage_reply_arg_idx: HashMap<String, usize>,
     call_error_ty: Type,
     has_local_ref_struct: bool,
+    retain_meta: bool,
 }
 
 impl TypeTables {
@@ -1442,6 +1491,7 @@ impl TypeTables {
             generic_stage_reply_arg_idx,
             call_error_ty,
             has_local_ref_struct,
+            retain_meta,
         }
     }
 
@@ -1687,6 +1737,9 @@ impl TypeTables {
                 }
                 if name == ps::PROC_SEND_AFTER {
                     return Some(plain(ps::PROC_TIMER_REF_TYPE));
+                }
+                if let Some(tcp_ret) = infer_proc_tcp_return_type(name) {
+                    return Some(tcp_ret);
                 }
                 if name == ps::PROC_GS_CALL && arguments.len() >= 2 {
                     if let Ok(reply_ty) = self.resolve_gs_call_reply(&arguments[1], locals) {
@@ -1985,26 +2038,29 @@ impl PartialTy {
         })
     }
 
-    fn finalize(self) -> Type {
+    fn try_finalize(self) -> Option<Type> {
         match self {
-            PartialTy::Unknown => plain("i64"),
-            PartialTy::Concrete(t) => t,
-            PartialTy::Tuple(xs) => Type {
+            PartialTy::Unknown => None,
+            PartialTy::Concrete(t) => Some(t),
+            PartialTy::Tuple(xs) => Some(Type {
                 name: TUPLE_TYPE.into(),
-                arguments: xs.into_iter().map(Self::finalize).collect(),
-            },
-            PartialTy::VecOf(x) => Type {
+                arguments: xs
+                    .into_iter()
+                    .map(Self::try_finalize)
+                    .collect::<Option<Vec<_>>>()?,
+            }),
+            PartialTy::VecOf(x) => Some(Type {
                 name: "Vec".into(),
-                arguments: vec![x.finalize()],
-            },
-            PartialTy::OptionOf(x) => Type {
+                arguments: vec![x.try_finalize()?],
+            }),
+            PartialTy::OptionOf(x) => Some(Type {
                 name: "Option".into(),
-                arguments: vec![x.finalize()],
-            },
-            PartialTy::ResultOf(a, b) => Type {
+                arguments: vec![x.try_finalize()?],
+            }),
+            PartialTy::ResultOf(a, b) => Some(Type {
                 name: "Result".into(),
-                arguments: vec![a.finalize(), b.finalize()],
-            },
+                arguments: vec![a.try_finalize()?, b.try_finalize()?],
+            }),
         }
     }
 }
@@ -2108,7 +2164,7 @@ fn infer_receive_arm_type(
     expected_arm_ret: Option<&Type>,
     tables: &TypeTables,
     sent_types: &[SentMsg],
-) -> Type {
+) -> Option<Type> {
     let mut root = PartialTy::Unknown;
     let mut paths: HashMap<String, Vec<ProjStep>> = HashMap::new();
     paths.insert(cand_var.to_owned(), Vec::new());
@@ -2756,6 +2812,36 @@ fn infer_receive_arm_type(
             }
         }
     }
+    if let (Some(tag), PartialTy::Tuple(elems)) = (&arm_lead_atom, &mut root) {
+        let has_conflicting_sent = sent_types.iter().any(|s| {
+            s.lead_atom.as_deref() == Some(tag.as_str())
+                && s.ty.name == TUPLE_TYPE
+                && s.ty.arguments.len() == elems.len()
+        });
+        if !has_conflicting_sent {
+            match (tag.as_str(), elems.len()) {
+                ("tcp", 3) => {
+                    elems[0].merge(PartialTy::Concrete(plain("atom")));
+                    elems[1].merge(PartialTy::Concrete(plain("u64")));
+                    if matches!(elems[2], PartialTy::Unknown) {
+                        elems[2] = PartialTy::Concrete(plain("Binary"));
+                    }
+                }
+                ("tcp_error", 3) => {
+                    elems[0].merge(PartialTy::Concrete(plain("atom")));
+                    elems[1].merge(PartialTy::Concrete(plain("u64")));
+                    if matches!(elems[2], PartialTy::Unknown) {
+                        elems[2] = PartialTy::Concrete(plain("String"));
+                    }
+                }
+                ("tcp_closed" | "tcp_passive", 2) => {
+                    elems[0].merge(PartialTy::Concrete(plain("atom")));
+                    elems[1].merge(PartialTy::Concrete(plain("u64")));
+                }
+                _ => {}
+            }
+        }
+    }
 
     // Prefer exact Erlang tagged-tuple (`{'tag', ...}`) unification before untagged tuple unification!
     if let (Some(tag), PartialTy::Tuple(elems)) = (&arm_lead_atom, &mut root) {
@@ -2787,7 +2873,7 @@ fn infer_receive_arm_type(
 
     let all_sent_tys: Vec<Type> = sent_types.iter().map(|s| s.ty.clone()).collect();
     root.unify_from_sent(&all_sent_tys);
-    root.finalize()
+    root.try_finalize()
 }
 
 /// Pre-monomorphization specialization of non-generic functions so `monomorphize::specialize`
@@ -2802,6 +2888,9 @@ pub fn post_specialize(program: &mut Program) -> Result<()> {
 }
 
 fn post_specialize_stage(program: &mut Program, retain_meta: bool) -> Result<()> {
+    if !retain_meta {
+        PROC_LOWER_WARNINGS.with(|w| w.borrow_mut().clear());
+    }
     if !has_source_proc_ops(program) && !uses_proc_runtime(program) {
         return Ok(());
     }
@@ -3058,18 +3147,18 @@ fn try_pre_resolve_receive_block(
     tables: &TypeTables,
     sent_types: &[SentMsg],
     arm_types_out: &mut HashMap<String, Type>,
-) {
+) -> Result<()> {
     let Expr::Case { scrutinee, arms } = expr else {
-        return;
+        return Ok(());
     };
     let Some([MatchArm {
         pattern: Pattern::Wildcard,
         body: stmts,
     }]) = matches!(scrutinee.as_ref(), Expr::Boolean(true)).then_some(arms.as_mut_slice())
     else {
-        return;
+        return Ok(());
     };
-    try_pre_resolve_receive_stmts(stmts, locals, expected_ret, tables, sent_types, arm_types_out);
+    try_pre_resolve_receive_stmts(stmts, locals, expected_ret, tables, sent_types, arm_types_out)
 }
 
 fn try_pre_resolve_receive_match_stmt(
@@ -3080,14 +3169,14 @@ fn try_pre_resolve_receive_match_stmt(
     tables: &TypeTables,
     sent_types: &[SentMsg],
     arm_types_out: &mut HashMap<String, Type>,
-) {
+) -> Result<()> {
     if matches!(scrutinee, Expr::Boolean(true)) {
         if let [MatchArm {
             pattern: Pattern::Wildcard,
             body: stmts,
         }] = arms
         {
-            try_pre_resolve_receive_stmts(
+            return try_pre_resolve_receive_stmts(
                 stmts,
                 locals,
                 expected_ret,
@@ -3097,6 +3186,7 @@ fn try_pre_resolve_receive_match_stmt(
             );
         }
     }
+    Ok(())
 }
 
 fn expr_contains_false_branch(expr: &Expr) -> bool {
@@ -3145,9 +3235,9 @@ fn try_pre_resolve_receive_stmts(
     tables: &TypeTables,
     sent_types: &[SentMsg],
     arm_types_out: &mut HashMap<String, Type>,
-) {
+) -> Result<()> {
     if stmts.len() < 4 {
-        return;
+        return Ok(());
     }
     let is_recv_rewind = matches!(
         &stmts[1],
@@ -3155,7 +3245,7 @@ fn try_pre_resolve_receive_stmts(
             if matches!(bare(callee), Expr::Variable(n) if n == ps::PROC_RECV_REWIND)
     );
     if !is_recv_rewind {
-        return;
+        return Ok(());
     }
 
     // Collect `(arm_uid, cand_var, test_expr)` from the scanner `while` loop (`stmts[3]`)
@@ -3225,8 +3315,20 @@ fn try_pre_resolve_receive_stmts(
                     if let Expr::String(uid) = &arguments[0] {
                         let uid = uid.clone();
                         let msg_var_owned = msg_var.clone();
-                        let resolved_ty = if let Some(exp) = explicit_ty.clone() {
-                            exp
+                        let user_bind_name = post_arm
+                            .body
+                            .get(1)
+                            .and_then(|st| match st {
+                                Statement::Let {
+                                    name,
+                                    value: Expr::Variable(src),
+                                    ..
+                                } if src == &msg_var_owned => Some(name.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| msg_var_owned.clone());
+                        let resolved_opt = if let Some(exp) = explicit_ty.clone() {
+                            Some(exp)
                         } else if let Some((cand_var, test_expr)) = test_map.get(&uid) {
                             infer_receive_arm_type(
                                 cand_var,
@@ -3239,12 +3341,24 @@ fn try_pre_resolve_receive_stmts(
                                 sent_types,
                             )
                         } else {
-                            plain("i64")
+                            None
                         };
-                        if let Some(Statement::Let { ty, .. }) = post_arm.body.first_mut() {
-                            *ty = Some(resolved_ty.clone());
+                        match resolved_opt {
+                            Some(resolved_ty) => {
+                                if let Some(Statement::Let { ty, .. }) = post_arm.body.first_mut() {
+                                    *ty = Some(resolved_ty.clone());
+                                }
+                                arm_types_out.insert(uid, resolved_ty);
+                            }
+                            None if tables.retain_meta => {
+                                // Defer unresolved receive arm until post_specialize after generic monomorphization.
+                            }
+                            None => {
+                                return fail(format!(
+                                    "{E_AMBIGUOUS_RECV_TYPE}: cannot uniquely infer static message type for receive arm `{user_bind_name}`; add an explicit `: Type` annotation or use `_` / `_unused` to discard"
+                                ));
+                            }
                         }
-                        arm_types_out.insert(uid, resolved_ty);
                     }
                 }
             }
@@ -3255,12 +3369,25 @@ fn try_pre_resolve_receive_stmts(
     // eliminates 4 redundant host calls per hop (`RecvRewind` + `RecvWait` + `RecvTryPeek` + `RecvTake`)
     // and 3 live temporaries (`timeout_var`, `chosen_var`, `tag_var`) on parked processes!
     if stmts.len() == 5 && test_map.len() == 1 {
-        let unpinned = matches!(
-            &stmts[1],
+        let unpinned = match &stmts[1] {
             Statement::Expr(Expr::Call { callee, arguments })
                 if matches!(bare(callee), Expr::Variable(n) if n == ps::PROC_RECV_REWIND)
-                    && matches!(arguments.as_slice(), [Expr::UnsignedInteger(0)])
-        );
+                    && arguments.len() == 1 =>
+            {
+                match bare(&arguments[0]) {
+                    Expr::UnsignedInteger(0) => true,
+                    Expr::Call {
+                        callee: mc,
+                        arguments: margs,
+                    } => {
+                        margs.is_empty()
+                            && matches!(bare(mc), Expr::Variable(mn) if mn == ps::PROC_MARK_REF)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
         let no_discard_in_loop = match &stmts[3] {
             Statement::While { body, .. } => {
                 // `loop_body` has: [Let tag_var, (optional If tag==0), Ifarm0, If skip] => len 3 (no after) or 4 (with after)
@@ -3281,7 +3408,16 @@ fn try_pre_resolve_receive_stmts(
                     .map(|(u, _)| u.clone());
                 if let Some(uid) = fuse_uid_opt {
                     if let Some(resolved_ty) = arm_types_out.get(&uid).cloned() {
-                        let is_inf = matches!(timeout_init, Expr::UnsignedInteger(u64::MAX));
+                        let is_inf = match bare(&timeout_init) {
+                            Expr::UnsignedInteger(u64::MAX) => true,
+                            Expr::Call { callee: tc, arguments: targs }
+                                if matches!(bare(tc), Expr::Variable(tn) if tn == ps::PROC_TIMEOUT_MS)
+                                    && targs.len() == 1 =>
+                            {
+                                matches!(bare(&targs[0]), Expr::Atom(a) if a == "infinity")
+                            }
+                            _ => false,
+                        };
                         let mut fused = false;
                         if let Some((scrutinee, post_arms)) = extract_post_case_mut(&mut stmts[4]) {
                             if is_inf && post_arms.len() == 1 {
@@ -3338,6 +3474,7 @@ fn try_pre_resolve_receive_stmts(
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3520,7 +3657,7 @@ fn specialize_stmts(
                     tables,
                     sent_types,
                     &mut arm_types,
-                );
+                )?;
                 specialize_expr(
                     scrutinee,
                     locals,
@@ -3586,7 +3723,7 @@ fn specialize_expr(
     arm_types: &mut HashMap<String, Type>,
     register_sig: &mut impl FnMut(&str, Vec<Parameter>, Option<Type>) -> String,
 ) -> Result<()> {
-    try_pre_resolve_receive_block(expr, locals, expected, tables, sent_types, arm_types);
+    try_pre_resolve_receive_block(expr, locals, expected, tables, sent_types, arm_types)?;
 
     match expr {
         Expr::Group(inner) => specialize_expr(
@@ -3659,10 +3796,8 @@ fn specialize_expr(
                 arm_types,
                 register_sig,
             )?;
-            let callee_name = match bare(callee) {
-                Expr::Variable(n) => Some(n.clone()),
-                _ => None,
-            };
+            let callee_name = celc_parser::runtime_primitives::direct_callee(callee)
+                .map(str::to_owned);
             let param_hints: Option<Vec<Type>> = callee_name
                 .as_ref()
                 .and_then(|n| tables.fn_sigs.get(n).map(|(p, _)| p.clone()));
@@ -3709,6 +3844,9 @@ fn specialize_expr(
             }
 
             if !ps::is_proc_intrinsic(&name) {
+                if !tables.retain_meta {
+                    try_specialize_proc_tcp_call(&name, callee, arguments, register_sig);
+                }
                 return Ok(());
             }
 
@@ -3729,17 +3867,29 @@ fn specialize_expr(
                     };
                 }
                 ps::PROC_MARK_REF => {
-                    if tables.has_local_ref_struct {
-                        let pinned = arguments.pop().unwrap();
-                        let pty = tables.infer_expr_type(&pinned, locals, None);
-                        if pty.as_ref().is_some_and(|t| t.name == REF_TYPE) {
+                    if let Some(pinned) = arguments.first() {
+                        let pty = tables.infer_expr_type(pinned, locals, None);
+                        if !tables.retain_meta {
+                            if let Some(t) = &pty {
+                                if matches!(t.name.as_str(), "Vec" | "Map" | "String" | "Binary") {
+                                    push_proc_lower_warning(format!(
+                                        "{W_PERF_PIN_HEAP_SCAN}: pinned receive expression of dynamic heap type `{}` disables O(1) recv_marks bookmark and performs deep heap comparison",
+                                        type_key(t)
+                                    ));
+                                }
+                            }
+                        }
+                        if tables.has_local_ref_struct && pty.as_ref().is_some_and(|t| t.name == REF_TYPE) {
+                            let pinned = arguments.pop().unwrap();
                             *expr = Expr::Field {
                                 base: Box::new(pinned),
                                 name: "__cel_local_serial".into(),
                             };
-                        } else {
+                        } else if !tables.retain_meta {
                             *expr = Expr::UnsignedInteger(0);
                         }
+                    } else {
+                        *expr = Expr::UnsignedInteger(0);
                     }
                 }
                 ps::PROC_TIMEOUT_MS => {
@@ -3807,10 +3957,14 @@ fn specialize_expr(
                     let Expr::String(uid) = &arguments[1] else {
                         return fail("internal receive try_peek missing arm uid");
                     };
-                    let msg_ty = arm_types
-                        .get(uid)
-                        .cloned()
-                        .unwrap_or_else(|| plain("i64"));
+                    let Some(msg_ty) = arm_types.get(uid).cloned() else {
+                        if tables.retain_meta {
+                            return Ok(());
+                        }
+                        return fail(format!(
+                            "{E_AMBIGUOUS_RECV_TYPE}: cannot uniquely infer static message type for receive arm"
+                        ));
+                    };
                     let spec = format!("{RECV_TRY_PEEK_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(
                         &spec,
@@ -3830,10 +3984,14 @@ fn specialize_expr(
                     let Expr::String(uid) = &arguments[0] else {
                         return fail("internal receive take missing arm uid");
                     };
-                    let msg_ty = arm_types
-                        .get(uid)
-                        .cloned()
-                        .unwrap_or_else(|| plain("i64"));
+                    let Some(msg_ty) = arm_types.get(uid).cloned() else {
+                        if tables.retain_meta {
+                            return Ok(());
+                        }
+                        return fail(format!(
+                            "{E_AMBIGUOUS_RECV_TYPE}: cannot uniquely infer static message type for receive arm"
+                        ));
+                    };
                     let spec = format!("{RECV_TAKE_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(&spec, Vec::new(), Some(msg_ty));
                     arguments.clear();
@@ -3843,10 +4001,14 @@ fn specialize_expr(
                     let Expr::String(uid) = &arguments[0] else {
                         return fail("internal receive wait_take missing arm uid");
                     };
-                    let msg_ty = arm_types
-                        .get(uid)
-                        .cloned()
-                        .unwrap_or_else(|| plain("i64"));
+                    let Some(msg_ty) = arm_types.get(uid).cloned() else {
+                        if tables.retain_meta {
+                            return Ok(());
+                        }
+                        return fail(format!(
+                            "{E_AMBIGUOUS_RECV_TYPE}: cannot uniquely infer static message type for receive arm"
+                        ));
+                    };
                     let spec = format!("{RECV_WAIT_TAKE_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(&spec, Vec::new(), Some(msg_ty));
                     arguments.clear();
@@ -3856,10 +4018,14 @@ fn specialize_expr(
                     let Expr::String(uid) = &arguments[1] else {
                         return fail("internal receive wait_take_opt missing arm uid");
                     };
-                    let msg_ty = arm_types
-                        .get(uid)
-                        .cloned()
-                        .unwrap_or_else(|| plain("i64"));
+                    let Some(msg_ty) = arm_types.get(uid).cloned() else {
+                        if tables.retain_meta {
+                            return Ok(());
+                        }
+                        return fail(format!(
+                            "{E_AMBIGUOUS_RECV_TYPE}: cannot uniquely infer static message type for receive arm"
+                        ));
+                    };
                     let spec = format!("{RECV_WAIT_TAKE_OPT_SPEC_PREFIX}{}", type_hash(&msg_ty));
                     register_sig(
                         &spec,
@@ -4269,7 +4435,11 @@ fn specialize_expr(
                         Some(plain("bool")),
                     );
                 }
-                _ => {}
+                other => {
+                    if !tables.retain_meta {
+                        try_specialize_proc_tcp_call(other, callee, arguments, register_sig);
+                    }
+                }
             }
             Ok(())
         }
@@ -4574,7 +4744,7 @@ fn specialize_stmts_with_arms(
                     tables,
                     sent_types,
                     arm_types,
-                );
+                )?;
                 specialize_expr(
                     scrutinee,
                     locals,
@@ -5260,3 +5430,335 @@ fn eliminate_self_tail_recursion(program: &mut Program) {
         f.body = new_body;
     }
 }
+
+fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
+    let res_ty = |ok: Type| Type {
+        name: "Result".into(),
+        arguments: vec![ok, plain("String")],
+    };
+    let opt_bin = || Type {
+        name: "Option".into(),
+        arguments: vec![plain("Binary")],
+    };
+    let base = celc_parser::runtime_primitives::timeout_base(name).unwrap_or(name);
+    match base {
+        ps::PROC_TCP_LISTEN
+        | ps::PROC_TCP_CONNECT
+        | ps::PROC_TCP_ACCEPT
+        | ps::PROC_TCP_WRITE
+        | ps::PROC_TCP_WRITE_PACKET
+        | "std::net::tcp_listen"
+        | "std::net::tcp_connect"
+        | "std::net::tcp_accept"
+        | "std::net::tcp_accept_or_shutdown"
+        | "std::net::tcp_write"
+        | "std::net::tcp_write_frame"
+        | "std::net::tcp_write_frame2"
+        | "std::net::tcp_write_line" => Some(res_ty(plain("u64"))),
+        ps::PROC_TCP_READ
+        | ps::PROC_TCP_READ_EXACT
+        | "std::net::tcp_read"
+        | "std::net::tcp_read_or_shutdown"
+        | "std::net::tcp_read_exact"
+        | "std::net::tcp_read_exact_or_shutdown"
+        | "std::net::tcp_exchange" => Some(res_ty(plain("Binary"))),
+        ps::PROC_TCP_READ_PACKET
+        | "std::net::tcp_read_frame"
+        | "std::net::tcp_read_frame_or_shutdown"
+        | "std::net::tcp_read_frame2"
+        | "std::net::tcp_read_frame2_or_shutdown"
+        | "std::net::tcp_read_line"
+        | "std::net::tcp_read_line_or_shutdown"
+        | "std::net::tcp_read_until"
+        | "std::net::tcp_read_until_or_shutdown" => Some(res_ty(opt_bin())),
+        ps::PROC_TCP_CLOSE
+        | ps::PROC_TCP_NODELAY
+        | ps::PROC_TCP_SET_NODELAY
+        | ps::PROC_TCP_SET_ACTIVE
+        | ps::PROC_TCP_CONTROLLING_PROCESS
+        | "std::net::tcp_close"
+        | "std::net::tcp_nodelay"
+        | "std::net::tcp_set_nodelay"
+        | "std::net::tcp_set_active" => Some(res_ty(plain("bool"))),
+        ps::PROC_TCP_LOCAL_ADDR
+        | ps::PROC_TCP_PEER_ADDR
+        | "std::net::tcp_local_addr"
+        | "std::net::tcp_peer_addr" => Some(res_ty(plain("String"))),
+        _ => None,
+    }
+}
+
+fn try_specialize_proc_tcp_call(
+    callee_name: &str,
+    callee: &mut Box<Expr>,
+    arguments: &mut Vec<Expr>,
+    register_sig: &mut impl FnMut(&str, Vec<Parameter>, Option<Type>) -> String,
+) {
+    let res_ty = |ok: Type| {
+        Some(Type {
+            name: "Result".into(),
+            arguments: vec![ok, plain("String")],
+        })
+    };
+    let opt_bin = || Type {
+        name: "Option".into(),
+        arguments: vec![plain("Binary")],
+    };
+    let param = |n: &str, t: &str| Parameter {
+        name: n.into(),
+        ty: plain(t),
+    };
+
+    if callee_name == ps::PROC_TCP_CONTROLLING_PROCESS && arguments.len() == 2 {
+        register_sig(
+            ps::PROC_TCP_CONTROLLING_PROCESS,
+            vec![param("socket", "u64"), param("new_owner", ps::PROC_PID_TYPE)],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+
+    let (base, has_timeout) = match celc_parser::runtime_primitives::timeout_base(callee_name) {
+        Some(b) => (b, true),
+        None => (callee_name, false),
+    };
+
+    match base {
+        "std::net::tcp_listen" => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_LISTEN,
+                vec![param("addr", "String"), param("timeout_ms", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_LISTEN.into());
+        }
+        "std::net::tcp_connect" => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_CONNECT,
+                vec![param("addr", "String"), param("timeout_ms", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_CONNECT.into());
+        }
+        "std::net::tcp_accept" | "std::net::tcp_accept_or_shutdown" => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_ACCEPT,
+                vec![param("listener", "u64"), param("timeout_ms", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_ACCEPT.into());
+        }
+        "std::net::tcp_read" | "std::net::tcp_read_or_shutdown" => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_READ,
+                vec![
+                    param("socket", "u64"),
+                    param("max_bytes", "u64"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("Binary")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_READ.into());
+        }
+        "std::net::tcp_read_exact" | "std::net::tcp_read_exact_or_shutdown" => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_READ_EXACT,
+                vec![
+                    param("socket", "u64"),
+                    param("bytes", "u64"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("Binary")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_READ_EXACT.into());
+        }
+        "std::net::tcp_read_line"
+        | "std::net::tcp_read_line_or_shutdown"
+        | "std::net::tcp_read_frame2"
+        | "std::net::tcp_read_frame2_or_shutdown"
+        | "std::net::tcp_read_frame"
+        | "std::net::tcp_read_frame_or_shutdown" => {
+            let mode_code = if base.contains("line") {
+                1u64
+            } else if base.contains("frame2") {
+                2u64
+            } else {
+                4u64
+            };
+            if arguments.len() >= 2 {
+                let sock = arguments[0].clone();
+                let max_b = arguments[1].clone();
+                let t_ms = if has_timeout && arguments.len() >= 3 {
+                    arguments[2].clone()
+                } else {
+                    Expr::UnsignedInteger(u64::MAX)
+                };
+                *arguments = vec![
+                    sock,
+                    Expr::UnsignedInteger(mode_code),
+                    Expr::BinaryLiteral(Vec::new()),
+                    max_b,
+                    t_ms,
+                ];
+                register_sig(
+                    ps::PROC_TCP_READ_PACKET,
+                    vec![
+                        param("socket", "u64"),
+                        param("mode_code", "u64"),
+                        param("delim", "Binary"),
+                        param("max_bytes", "u64"),
+                        param("timeout_ms", "u64"),
+                    ],
+                    res_ty(opt_bin()),
+                );
+                **callee = Expr::Variable(ps::PROC_TCP_READ_PACKET.into());
+            }
+        }
+        "std::net::tcp_read_until" | "std::net::tcp_read_until_or_shutdown" => {
+            if arguments.len() >= 3 {
+                let sock = arguments[0].clone();
+                let delim = arguments[1].clone();
+                let max_b = arguments[2].clone();
+                let t_ms = if has_timeout && arguments.len() >= 4 {
+                    arguments[3].clone()
+                } else {
+                    Expr::UnsignedInteger(u64::MAX)
+                };
+                *arguments = vec![sock, Expr::UnsignedInteger(8), delim, max_b, t_ms];
+                register_sig(
+                    ps::PROC_TCP_READ_PACKET,
+                    vec![
+                        param("socket", "u64"),
+                        param("mode_code", "u64"),
+                        param("delim", "Binary"),
+                        param("max_bytes", "u64"),
+                        param("timeout_ms", "u64"),
+                    ],
+                    res_ty(opt_bin()),
+                );
+                **callee = Expr::Variable(ps::PROC_TCP_READ_PACKET.into());
+            }
+        }
+        "std::net::tcp_write" => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_WRITE,
+                vec![
+                    param("socket", "u64"),
+                    param("bytes", "Binary"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_WRITE.into());
+        }
+        "std::net::tcp_write_line" | "std::net::tcp_write_frame2" | "std::net::tcp_write_frame" => {
+            let mode_code = if base.contains("line") {
+                1u64
+            } else if base.contains("frame2") {
+                2u64
+            } else {
+                4u64
+            };
+            if arguments.len() >= 2 {
+                let sock = arguments[0].clone();
+                let bytes = arguments[1].clone();
+                let t_ms = if has_timeout && arguments.len() >= 3 {
+                    arguments[2].clone()
+                } else {
+                    Expr::UnsignedInteger(u64::MAX)
+                };
+                *arguments = vec![sock, Expr::UnsignedInteger(mode_code), bytes, t_ms];
+                register_sig(
+                    ps::PROC_TCP_WRITE_PACKET,
+                    vec![
+                        param("socket", "u64"),
+                        param("mode_code", "u64"),
+                        param("bytes", "Binary"),
+                        param("timeout_ms", "u64"),
+                    ],
+                    res_ty(plain("u64")),
+                );
+                **callee = Expr::Variable(ps::PROC_TCP_WRITE_PACKET.into());
+            }
+        }
+        "std::net::tcp_close" => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_TCP_CLOSE,
+                vec![param("socket", "u64")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_CLOSE.into());
+        }
+        "std::net::tcp_local_addr" => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_TCP_LOCAL_ADDR,
+                vec![param("socket", "u64")],
+                res_ty(plain("String")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_LOCAL_ADDR.into());
+        }
+        "std::net::tcp_peer_addr" => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_TCP_PEER_ADDR,
+                vec![param("socket", "u64")],
+                res_ty(plain("String")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_PEER_ADDR.into());
+        }
+        "std::net::tcp_nodelay" => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_TCP_NODELAY,
+                vec![param("socket", "u64")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_NODELAY.into());
+        }
+        "std::net::tcp_set_nodelay" => {
+            arguments.truncate(2);
+            register_sig(
+                ps::PROC_TCP_SET_NODELAY,
+                vec![param("socket", "u64"), param("enabled", "bool")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_SET_NODELAY.into());
+        }
+        "std::net::tcp_set_active" if arguments.len() == 5 => {
+            register_sig(
+                ps::PROC_TCP_SET_ACTIVE,
+                vec![
+                    param("socket", "u64"),
+                    param("mode", "u64"),
+                    param("count", "u64"),
+                    param("packet_code", "u64"),
+                    param("max_bytes", "u64"),
+                ],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_SET_ACTIVE.into());
+        }
+        _ => {}
+    }
+}
+

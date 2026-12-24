@@ -28,13 +28,13 @@ pub use gen_server::{
 };
 pub use pcb::{
     FrameSlotDropFn, JitResumeFn, MsgHeader, MsgNode, OwnedResource, ProcessCold, ProcessSlot,
-    RecvMark, ScanOutcome, StaticDropMap, StepOutcome,
+    RecvMark, ScanOutcome, StaticDropMap, StepOutcome, FLAG_GEN_SERVER,
 };
 pub use pid::{
     ExitReason, MonitorRef, Pid, Timeout, TimerRef, TypedPid, MAX_LOCAL_SLOTS, TIMEOUT_INFINITY,
 };
-pub use runtime::{
-    BizTimer, CallPoll, ProcConfig, ProcContext, ProcError, ProcHandle, ProcRuntime, ProcessInfo,
-    ReceivePoll, RecvWait, CONTEXT_REDS,
+pub use runtime::{approx_now, 
+    set_last_step_outcome, BizTimer, CallPoll, ProcConfig, ProcContext, ProcError, ProcHandle,
+    ProcRuntime, ProcessInfo, ReceivePoll, RecvWait, CONTEXT_REDS,
 };
 pub use table::{AtomPidTable, ProcessGroups, ProcessTable, MAX_PAGES, PAGE_SLOTS};

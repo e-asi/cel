@@ -784,8 +784,7 @@ pub fn encode_cpl2_archive(
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
-    let mut payload = Vec::new();
-    payload.resize(CPL2_HEADER_BYTES, 0u8);
+    let mut payload = vec![0u8; CPL2_HEADER_BYTES];
 
     // 1. Manifest block + module name arena
     let manifest_offset = payload.len() as u32;
@@ -1632,7 +1631,7 @@ mod cpl2_security_tests {
 
             let mut future_ccm_body = ccm[..ccm.len() - 32].to_vec();
             future_ccm_body[4..6].copy_from_slice(&999u16.to_le_bytes());
-            fs::write(golden_dir.join("future_version.ccm"), &seal_cpl2(future_ccm_body)).unwrap();
+            fs::write(golden_dir.join("future_version.ccm"), seal_cpl2(future_ccm_body)).unwrap();
 
             let main_ccm = make_valid_ccm2("main", "module main.\nexport [main/0].\nmain(): i64 -> 42.\n");
             let cpl = make_valid_cpl2("golden_app", "0.1.0", "main", "main", &main_ccm);
@@ -1640,7 +1639,7 @@ mod cpl2_security_tests {
 
             let mut future_cpl_body = cpl[..cpl.len() - 32].to_vec();
             future_cpl_body[4..6].copy_from_slice(&999u16.to_le_bytes());
-            fs::write(golden_dir.join("future_version.cpl"), &seal_cpl2(future_cpl_body)).unwrap();
+            fs::write(golden_dir.join("future_version.cpl"), seal_cpl2(future_cpl_body)).unwrap();
         }
 
         let raw_ccm = fs::read(golden_dir.join("sample.ccm"))

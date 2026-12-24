@@ -174,35 +174,41 @@ impl MonitorRef {
     }
 }
 
-/// O(1) shard-routed business timer reference (`[worker: 12b | gen_low20: 20b | slot: 32b]`).
+/// O(1) shard-routed business timer reference (`[worker: 10b | odd_gen: 30b | slot: 24b]`).
+/// Because `odd_gen` always has bit 0 set (`bit 24 == 1` in the 64-bit word), every valid
+/// `(worker, odd_gen, wheel_slot)` tuple—including `(0, 1, 0)`—is structurally non-zero
+/// with zero `raw == 0` collision fixups and 536M anti-ABA cycles per slot.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerRef(pub NonZeroU64);
 
 impl TimerRef {
+    /// Unresolvable sentinel handle (`worker = 1023`, never matches any live shard).
+    pub const INVALID: Self = Self(NonZeroU64::MAX);
+
     #[inline(always)]
     pub fn encode(worker: u16, wheel_gen: u32, wheel_slot: u32) -> Self {
-        let w = ((worker & 0x0FFF) as u64) << 52;
-        // Ensure non-zero even if low 20 bits of generation & slot_index happen to be 0:
-        // wheel generations start at 1 and wrap to 1, and low 20 bits are forced odd/non-zero via `max(1)` when needed.
-        let g = ((wheel_gen & 0x000F_FFFF) as u64) << 32;
-        let raw = w | g | (wheel_slot as u64);
-        Self(NonZeroU64::new(if raw == 0 { 1u64 << 32 } else { raw }).unwrap())
+        let w = ((worker & 0x03FF) as u64) << 54;
+        let odd_g = (((wheel_gen & 0x3FFF_FFFF) | 1) as u64) << 24;
+        let s = (wheel_slot & 0x00FF_FFFF) as u64;
+        let raw = w | odd_g | s;
+        debug_assert_ne!(raw, 0);
+        Self(unsafe { NonZeroU64::new_unchecked(raw) })
     }
 
     #[inline(always)]
     pub const fn worker(self) -> usize {
-        ((self.0.get() >> 52) & 0x0FFF) as usize
+        ((self.0.get() >> 54) & 0x03FF) as usize
     }
 
     #[inline(always)]
-    pub const fn gen_low20(self) -> u32 {
-        ((self.0.get() >> 32) & 0x000F_FFFF) as u32
+    pub const fn odd_gen30(self) -> u32 {
+        ((self.0.get() >> 24) & 0x3FFF_FFFF) as u32
     }
 
     #[inline(always)]
     pub const fn wheel_slot(self) -> u32 {
-        self.0.get() as u32
+        (self.0.get() & 0x00FF_FFFF) as u32
     }
 
     #[inline(always)]
@@ -267,6 +273,8 @@ pub enum ExitReason {
     ShutdownWith(u64),
     /// `'noproc'` — emitted in `DOWN` when monitoring a non-existent or already-dead `Pid`.
     Noproc,
+    /// `'calling_self'` — synchronous `gen_server:call(self(), ...)` self-deadlock rejection.
+    CallingSelf,
     /// `'mailbox_overflow'` — emitted when `max_mailbox_len > 0` hard limit is exceeded.
     MailboxOverflow,
     /// Interned Cel `atom` ID.

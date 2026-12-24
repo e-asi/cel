@@ -384,6 +384,7 @@ where
     out.extend_from_slice(MAGIC);
     let mut nodes = 0usize;
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_node<C, F>(
         value: &Value,
         depth: usize,

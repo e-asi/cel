@@ -643,6 +643,11 @@ impl Registry {
             Self::dispose_resource_with(&quotas, &reclaimer, res);
         })
     }
+    #[inline(always)]
+    pub(crate) fn has_live_resources(&self) -> bool {
+        self.quotas.reserved.load(Ordering::Relaxed) > 0
+    }
+
     pub(crate) fn retire(&self, owner: u64) {
         let (pending_heirs, handles) = {
             let mut oshard = self.owner_shard(owner).write().unwrap_or_else(|e| e.into_inner());

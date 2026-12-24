@@ -55,6 +55,28 @@ pub fn elide_redundant_clones_with_switch(functions: &mut [Function], enabled: b
     stats
 }
 
+/// Elide read-only borrow clones (`Op::Clone`, `Op::VecClone`, `Op::TextClone`) along
+/// straight-line single-predecessor regions where `dest` is only consumed by pure
+/// read-only operations producing scalar/copy outputs (`!contains_heap() && is_copy_value()`)
+/// and `source` is never mutated before `dest`'s final read.
+pub fn elide_readonly_borrow_clones(functions: &mut [Function]) -> CloneElisionStats {
+    elide_readonly_borrow_clones_with_switch(functions, clone_elision_enabled())
+}
+
+pub fn elide_readonly_borrow_clones_with_switch(
+    functions: &mut [Function],
+    enabled: bool,
+) -> CloneElisionStats {
+    let mut stats = CloneElisionStats::default();
+    if !enabled {
+        return stats;
+    }
+    for f in functions {
+        elide_readonly_borrow_function(f, &mut stats);
+    }
+    stats
+}
+
 fn exit_uses(exit: &Exit, out: &mut HashSet<Reg>) {
     match exit {
         Exit::Return(r) => {
@@ -165,6 +187,263 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
         }
     }
 
+    apply_replacements_and_compact(f, &replacements, &removed_ops, pending_stats, stats);
+}
+
+fn resolve_reg(mut r: Reg, map: &HashMap<Reg, Reg>) -> Reg {
+    let mut steps = 0usize;
+    while let Some(&next) = map.get(&r) {
+        r = next;
+        steps += 1;
+        if steps > map.len() {
+            break;
+        }
+    }
+    r
+}
+
+fn is_pure_readonly_copy_out_op(op: &Op, kinds: &[ crate::sum_layout::ValueShape ]) -> bool {
+    let op_ok = matches!(
+        op,
+        Op::Len { .. }
+            | Op::Capacity { .. }
+            | Op::TextQuery { .. }
+            | Op::Equal { .. }
+            | Op::Binary { .. }
+            | Op::Unary { .. }
+            | Op::Test { .. }
+            | Op::Extract { .. }
+            | Op::Field { .. }
+            | Op::Index { .. }
+            | Op::MapGet { .. }
+    );
+    if !op_ok {
+        return false;
+    }
+    let mut has_def = false;
+    for d in nested::defined_register_iter(op) {
+        has_def = true;
+        let Some(shape) = kinds.get(d.0) else {
+            return false;
+        };
+        if !shape.is_copy_value() || shape.contains_heap() {
+            return false;
+        }
+    }
+    has_def
+}
+
+#[inline]
+fn op_preserves_source_immutably(op: &Op, kinds: &[ crate::sum_layout::ValueShape ]) -> bool {
+    matches!(
+        op,
+        Op::Clone { .. } | Op::VecClone { .. } | Op::TextClone { .. }
+    ) || is_pure_readonly_copy_out_op(op, kinds)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_elide_readonly_borrow(
+    f: &Function,
+    block_idx: usize,
+    op_idx: usize,
+    dest: Reg,
+    source: Reg,
+    live_out: &[HashSet<Reg>],
+    pred_counts: &[usize],
+    replacements: &HashMap<Reg, Reg>,
+    removed_ops: &HashSet<(usize, usize)>,
+) -> bool {
+    let root_src = resolve_reg(source, replacements);
+    if root_src == dest {
+        return false;
+    }
+    let mut cur_b = block_idx;
+    let mut start_op = op_idx + 1;
+    let mut seen_src_mutation = false;
+    let mut hops = 0usize;
+    let mut visited = [usize::MAX; 17];
+    visited[0] = cur_b;
+
+    loop {
+        let blk = &f.blocks[cur_b];
+        for (idx, op_j) in blk.operations.iter().enumerate().skip(start_op) {
+            if removed_ops.contains(&(cur_b, idx)) {
+                continue;
+            }
+            if nested::defined_register_iter(op_j)
+                .any(|d| d == dest || d == source || d == root_src)
+            {
+                return false;
+            }
+            let mut uses_dest = false;
+            let mut uses_src = false;
+            for u in nested::operand_iter(op_j) {
+                let ru = resolve_reg(u, replacements);
+                if ru == dest {
+                    uses_dest = true;
+                }
+                if ru == root_src || ru == source {
+                    uses_src = true;
+                }
+            }
+            if uses_dest && (seen_src_mutation || !is_pure_readonly_copy_out_op(op_j, &f.kinds)) {
+                return false;
+            }
+            if uses_src && !op_preserves_source_immutably(op_j, &f.kinds) {
+                seen_src_mutation = true;
+            }
+        }
+
+        let Some(exit) = &blk.exit else {
+            return false;
+        };
+        let mut exit_set = HashSet::new();
+        exit_uses(exit, &mut exit_set);
+        if exit_set
+            .into_iter()
+            .any(|r| resolve_reg(r, replacements) == dest)
+        {
+            return false;
+        }
+
+        let dest_live_out = live_out[cur_b]
+            .iter()
+            .any(|&r| resolve_reg(r, replacements) == dest);
+        if !dest_live_out {
+            return true;
+        }
+        if seen_src_mutation || hops >= 16 {
+            return false;
+        }
+        let Exit::Jump(next_blk) = exit else {
+            return false;
+        };
+        let nb = next_blk.0;
+        if nb >= f.blocks.len()
+            || pred_counts[nb] != 1
+            || visited[..=hops].contains(&nb)
+            || f.blocks[nb]
+                .operations
+                .iter()
+                .any(|op| matches!(op, Op::Phi { .. }))
+        {
+            return false;
+        }
+        hops += 1;
+        visited[hops] = nb;
+        cur_b = nb;
+        start_op = 0;
+    }
+}
+
+fn elide_readonly_borrow_function(f: &mut Function, stats: &mut CloneElisionStats) {
+    if f.blocks.is_empty() || f.kinds.is_empty() {
+        return;
+    }
+    let has_clone_candidate = f.blocks.iter().any(|b| {
+        b.operations
+            .iter()
+            .any(|op| matches!(op, Op::Clone { .. } | Op::VecClone { .. } | Op::TextClone { .. }))
+    });
+    if !has_clone_candidate {
+        return;
+    }
+
+    let mut def_counts = vec![0usize; f.kinds.len()];
+    for &p in &f.parameters {
+        if p.0 < def_counts.len() {
+            def_counts[p.0] += 1;
+        }
+    }
+    let mut pred_counts = vec![0usize; f.blocks.len()];
+    for block in &f.blocks {
+        for op in &block.operations {
+            for r in nested::defined_register_iter(op) {
+                if r.0 < def_counts.len() {
+                    def_counts[r.0] += 1;
+                }
+            }
+        }
+        match &block.exit {
+            Some(Exit::Jump(to)) => {
+                if to.0 < pred_counts.len() {
+                    pred_counts[to.0] += 1;
+                }
+            }
+            Some(Exit::Branch { yes, no, .. }) => {
+                if yes.0 < pred_counts.len() {
+                    pred_counts[yes.0] += 1;
+                }
+                if no.0 < pred_counts.len() {
+                    pred_counts[no.0] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(live_out) = compute_liveness(f) else {
+        return;
+    };
+
+    let mut pending_stats = CloneElisionStats::default();
+    let mut replacements: HashMap<Reg, Reg> = HashMap::new();
+    let mut removed_ops: HashSet<(usize, usize)> = HashSet::new();
+
+    for (block_idx, block) in f.blocks.iter().enumerate() {
+        for (op_idx, op) in block.operations.iter().enumerate().rev() {
+            let candidate = match op {
+                Op::Clone { dest, source } => Some((*dest, *source, 0u8)),
+                Op::VecClone { dest, source } => Some((*dest, *source, 1u8)),
+                Op::TextClone { dest, source } => Some((*dest, *source, 2u8)),
+                _ => None,
+            };
+            let Some((dest, source, kind)) = candidate else {
+                continue;
+            };
+            let same_kind = dest.0 < f.kinds.len()
+                && source.0 < f.kinds.len()
+                && f.kinds[dest.0] == f.kinds[source.0];
+            let ssa_ok = dest != source
+                && def_counts[dest.0] == 1
+                && def_counts[source.0] == 1
+                && !replacements.contains_key(&dest);
+            if same_kind
+                && ssa_ok
+                && can_elide_readonly_borrow(
+                    f,
+                    block_idx,
+                    op_idx,
+                    dest,
+                    source,
+                    &live_out,
+                    &pred_counts,
+                    &replacements,
+                    &removed_ops,
+                )
+            {
+                let target = resolve_reg(source, &replacements);
+                replacements.insert(dest, target);
+                removed_ops.insert((block_idx, op_idx));
+                match kind {
+                    0 => pending_stats.clones_elided += 1,
+                    1 => pending_stats.vec_clones_elided += 1,
+                    _ => pending_stats.text_clones_elided += 1,
+                }
+            }
+        }
+    }
+
+    apply_replacements_and_compact(f, &replacements, &removed_ops, pending_stats, stats);
+}
+
+fn apply_replacements_and_compact(
+    f: &mut Function,
+    replacements: &HashMap<Reg, Reg>,
+    removed_ops: &HashSet<(usize, usize)>,
+    pending_stats: CloneElisionStats,
+    stats: &mut CloneElisionStats,
+) {
     if replacements.is_empty() {
         return;
     }
@@ -972,4 +1251,141 @@ mod tests {
         assert_eq!(stats_second.total(), 0);
     }
 
+
+    #[test]
+    fn readonly_borrow_clone_elision_handles_jump_chain_and_rejects_prior_mutation() {
+        let map_shape = ValueShape::Map(Box::new(ValueShape::Struct {
+            name: "Entry".into(),
+            fields: vec![
+                ("key".into(), ValueShape::HeapText),
+                ("value".into(), ValueShape::U64),
+            ],
+        }));
+        let opt_u64 = ValueShape::Option(Box::new(ValueShape::U64));
+
+        // 1. Inlined `maps:get_or(clone(m), clone(k), 0)` Jump-chain pattern followed by `maps:put(m, k, 1)`:
+        // B0: r2 = Clone(r0), r3 = TextClone(r1), Jump(B1)
+        // B1: r4 = MapGet(r2, r3) [Option<u64>], r5 = Test(r4, Some), Branch(r5, B2, B3)
+        // B2: r6 = Extract(r4, Some), Jump(B4)
+        // B3: r7 = Const(0), Jump(B4)
+        // B4: r8 = Phi((B2, r6), (B3, r7)), r9 = MapPut(r0, r1, r8), Return(r9)
+        let mut jump_fn = Function {
+            name: "inlined_get_or_then_put".into(),
+            signature: Signature {
+                parameters: vec![map_shape.clone(), ValueShape::HeapText],
+                result: Some(map_shape.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![
+                map_shape.clone(),      // 0: m
+                ValueShape::HeapText,   // 1: k
+                map_shape.clone(),      // 2: clone(m)
+                ValueShape::HeapText,   // 3: clone(k)
+                opt_u64.clone(),        // 4: opt
+                ValueShape::Bool,       // 5: cond
+                ValueShape::U64,        // 6: v
+                ValueShape::U64,        // 7: 0
+                ValueShape::U64,        // 8: phi
+                map_shape.clone(),      // 9: updated map
+            ],
+            blocks: vec![
+                BasicBlock {
+                    operations: vec![
+                        Op::Clone { dest: Reg(2), source: Reg(0) },
+                        Op::TextClone { dest: Reg(3), source: Reg(1) },
+                    ],
+                    exit: Some(Exit::Jump(nested::Block(1))),
+                },
+                BasicBlock {
+                    operations: vec![
+                        Op::MapGet { dest: Reg(4), source: Reg(2), key: Reg(3) },
+                        Op::Test { dest: Reg(5), source: Reg(4), variant: crate::sum_layout::SumVariant::Some },
+                    ],
+                    exit: Some(Exit::Branch {
+                        condition: Reg(5),
+                        yes: nested::Block(2),
+                        no: nested::Block(3),
+                    }),
+                },
+                BasicBlock {
+                    operations: vec![Op::Extract {
+                        dest: Reg(6),
+                        source: Reg(4),
+                        variant: crate::sum_layout::SumVariant::Some,
+                    }],
+                    exit: Some(Exit::Jump(nested::Block(4))),
+                },
+                BasicBlock {
+                    operations: vec![Op::Const {
+                        dest: Reg(7),
+                        value: crate::sum_layout::Value::U64(0),
+                    }],
+                    exit: Some(Exit::Jump(nested::Block(4))),
+                },
+                BasicBlock {
+                    operations: vec![
+                        Op::Phi {
+                            dest: Reg(8),
+                            sources: vec![(nested::Block(2), Reg(6)), (nested::Block(3), Reg(7))],
+                        },
+                        Op::MapPut {
+                            dest: Reg(9),
+                            source: Reg(0),
+                            key: Reg(1),
+                            value: Reg(8),
+                        },
+                    ],
+                    exit: Some(Exit::Return(Reg(9))),
+                },
+            ],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+
+        let stats = elide_readonly_borrow_clones_with_switch(std::slice::from_mut(&mut jump_fn), true);
+        assert_eq!(stats.clones_elided, 1);
+        assert_eq!(stats.text_clones_elided, 1);
+        assert!(jump_fn.blocks[0].operations.is_empty());
+
+        // 2. Mutation BEFORE read must NOT elide clone:
+        // r2 = Clone(r0); r3 = Const(9); r4 = MapPut(r0, r1, r3); r5 = MapGet(r2, r1);
+        let mut mut_before_read = Function {
+            name: "mut_before_read".into(),
+            signature: Signature {
+                parameters: vec![map_shape.clone(), ValueShape::HeapText],
+                result: Some(opt_u64.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![
+                map_shape.clone(),
+                ValueShape::HeapText,
+                map_shape.clone(),
+                ValueShape::U64,
+                map_shape,
+                opt_u64,
+            ],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Clone { dest: Reg(2), source: Reg(0) },
+                    Op::Const { dest: Reg(3), value: crate::sum_layout::Value::U64(9) },
+                    Op::MapPut { dest: Reg(4), source: Reg(0), key: Reg(1), value: Reg(3) },
+                    Op::MapGet { dest: Reg(5), source: Reg(2), key: Reg(1) },
+                ],
+                exit: Some(Exit::Return(Reg(5))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+        };
+        let stats2 = elide_readonly_borrow_clones_with_switch(
+            std::slice::from_mut(&mut mut_before_read),
+            true,
+        );
+        assert_eq!(stats2.total(), 0, "must preserve clone when source is mutated before read");
+    }
 }

@@ -17,6 +17,13 @@ pub fn is_suspending_proc_callee(callee: &str) -> bool {
             | ast::proc_syntax::PROC_GS_START_MONITOR
             | ast::proc_syntax::PROC_EXIT_SELF
             | ast::proc_syntax::PROC_EXIT_SIGNAL
+            | ast::proc_syntax::PROC_TCP_CONNECT
+            | ast::proc_syntax::PROC_TCP_ACCEPT
+            | ast::proc_syntax::PROC_TCP_READ
+            | ast::proc_syntax::PROC_TCP_READ_EXACT
+            | ast::proc_syntax::PROC_TCP_READ_PACKET
+            | ast::proc_syntax::PROC_TCP_WRITE
+            | ast::proc_syntax::PROC_TCP_WRITE_PACKET
     ) || callee.starts_with("__cel_proc_gs_call__")
         || callee.starts_with("__cel_proc_recv_wait_take__")
         || callee.starts_with("__cel_proc_recv_wait_take_opt__")
@@ -266,7 +273,7 @@ fn table_point_index(name: &str) -> Option<usize> {
     POINTS.iter().position(|point| point.name == name)
 }
 
-fn forwarder_callee<'a>(function: &'a Function) -> Option<&'a str> {
+fn forwarder_callee(function: &Function) -> Option<&str> {
     if !function.is_async || !function.type_params.is_empty() || function.body.len() != 1 {
         return None;
     }

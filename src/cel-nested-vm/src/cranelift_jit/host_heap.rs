@@ -192,7 +192,7 @@ fn store_raw(ctx: &mut JitContext, words: [u64; FAST_MAX_WORDS], meta: u64, vm_v
     sync_len(ctx);
     let id = ctx.host_cells.len();
     if id == ctx.host_cells.capacity() {
-        let extra = if id == 0 { 64 } else { id };
+        let extra = if id == 0 { 2 } else { id };
         ctx.host_cells.reserve(extra);
     }
     ctx.host_cells.push(FastHostCell { meta, words });

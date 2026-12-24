@@ -30,6 +30,7 @@ impl<'a> MapString<'a> {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.as_str().len()
@@ -88,17 +89,52 @@ const _: () = assert!(
         && std::mem::offset_of!(ScalarMapHeader, writable_cap) == 12
 );
 
-pub(super) struct ScalarTable {
-    pub table: OrderedTable<u64, u64>,
+/// Bit 62 marks a `Map<String, _>` key ordinal referencing `const_texts[id & !CONST_MAP_KEY_BIT]`
+/// directly (`0 B` in `ctx.map_strings`, distinct from `u64::MAX` not-found sentinel).
+pub(in crate::cranelift_jit) const CONST_MAP_KEY_BIT: u64 = 1u64 << 62;
+
+pub(super) enum ScalarIter<'a> {
+    Flat(std::slice::Iter<'a, [u64; 2]>),
+    Table(std::iter::Flatten<std::slice::Iter<'a, Option<(u64, u64)>>>),
+}
+
+impl<'a> Iterator for ScalarIter<'a> {
+    type Item = (&'a u64, &'a u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Flat(it) => it.next().map(|pair| (&pair[0], &pair[1])),
+            Self::Table(it) => it.next().map(|(k, v)| (k, v)),
+        }
+    }
+}
+
+pub(in crate::cranelift_jit) struct ScalarTable {
+    pub table: Option<Box<OrderedTable<u64, u64>>>,
     pub flat: [[u64; 2]; 8],
     pub flat_len: u64,
     pub cow_detaches: u8,
+    pub flat_reserved: u8,
+}
+
+impl std::fmt::Debug for ScalarTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScalarTable")
+            .field("len", &self.len())
+            .field("flat_only", &self.table.is_none())
+            .finish()
+    }
 }
 
 impl PartialEq for ScalarTable {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.table == other.table
+        if self.flat_len <= 8 && other.flat_len <= 8 {
+            return self.flat_len == other.flat_len
+                && self.flat[..self.flat_len as usize] == other.flat[..other.flat_len as usize];
+        }
+        self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
 
@@ -109,46 +145,273 @@ impl Clone for ScalarTable {
             flat: self.flat,
             flat_len: self.flat_len,
             cow_detaches: self.cow_detaches,
+            flat_reserved: self.flat_reserved,
         }
-    }
-}
-
-impl std::ops::Deref for ScalarTable {
-    type Target = OrderedTable<u64, u64>;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.table
-    }
-}
-
-impl std::ops::DerefMut for ScalarTable {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.table
     }
 }
 
 impl ScalarTable {
+    #[inline]
     pub(super) fn new() -> Self {
         Self {
-            table: OrderedTable::new(),
+            table: None,
             flat: [[0; 2]; 8],
             flat_len: 0,
             cow_detaches: 0,
+            flat_reserved: 0,
         }
     }
 
     #[inline]
-    pub(super) fn update_flat_existing(&mut self, key: u64, val: u64) {
+    pub(super) fn len(&self) -> usize {
+        match &self.table {
+            Some(t) => t.len(),
+            None => self.flat_len as usize,
+        }
+    }
+
+    #[inline]
+    pub(super) fn raw_entries_len(&self) -> usize {
+        match &self.table {
+            Some(t) => t.entries.len(),
+            None => self.flat_len as usize,
+        }
+    }
+
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let res = match &self.table {
+            Some(t) => t.reserved,
+            None => self.flat_reserved as usize,
+        };
+        size_of::<OrderedTable<u64, u64>>()
+            + res.saturating_mul(OrderedTable::<u64, u64>::slot_bytes(0).unwrap())
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &u64) -> Option<&u64> {
         if self.flat_len <= 8 {
             let n = self.flat_len as usize;
-            for pair in &mut self.flat[..n] {
-                if pair[0] == key {
-                    pair[1] = val;
-                    return;
+            for pair in &self.flat[..n] {
+                if pair[0] == *key {
+                    return Some(&pair[1]);
                 }
             }
+            return None;
         }
+        self.table.as_ref()?.get(key)
+    }
+
+    #[inline]
+    pub(super) fn at(&self, index: usize) -> Option<((u64, u64), usize)> {
+        if self.flat_len <= 8 {
+            let n = self.flat_len as usize;
+            if index >= n {
+                return None;
+            }
+            let p = self.flat[index];
+            return Some(((p[0], p[1]), 1));
+        }
+        let (&pair, cost) = self.table.as_ref()?.at(index)?;
+        Some((pair, cost))
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> ScalarIter<'_> {
+        match &self.table {
+            Some(t) => ScalarIter::Table(t.entries.iter().flatten()),
+            None => ScalarIter::Flat(self.flat[..self.flat_len as usize].iter()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each_val_mut(&mut self, mut f: impl FnMut(&mut u64) -> bool) -> bool {
+        match &mut self.table {
+            Some(t) => {
+                let ok = t.entries.iter_mut().flatten().all(|(_, v)| f(v));
+                self.sync_flat();
+                ok
+            }
+            None => self.flat[..self.flat_len as usize]
+                .iter_mut()
+                .all(|pair| f(&mut pair[1])),
+        }
+    }
+
+    pub(super) fn reserve_slots(
+        &mut self,
+        needed: usize,
+        owned_words: usize,
+        heap_bytes: &mut usize,
+        limit: usize,
+    ) -> bool {
+        if needed <= 8 && self.table.is_none() {
+            let cur = self.flat_reserved as usize;
+            if needed <= cur {
+                return true;
+            }
+            let Some(stride) = OrderedTable::<u64, u64>::slot_bytes(owned_words) else {
+                return false;
+            };
+            let delta = needed - cur;
+            let available = limit.saturating_sub(*heap_bytes) / stride;
+            if delta > available {
+                return false;
+            }
+            let preferred = cur.saturating_mul(2).max(4).max(needed).min(8);
+            let target = if preferred - cur <= available {
+                preferred
+            } else {
+                needed
+            };
+            *heap_bytes = heap_bytes.saturating_add((target - cur) * stride);
+            self.flat_reserved = target as u8;
+            return true;
+        }
+        if self.table.is_none() {
+            let mut tbl = OrderedTable::new();
+            tbl.reserved = self.flat_reserved as usize;
+            let n = self.flat_len as usize;
+            if !tbl.reserve_slots(needed.max(n), owned_words, heap_bytes, limit) {
+                return false;
+            }
+            for &[k, v] in &self.flat[..n] {
+                tbl.insert(k, v);
+            }
+            self.table = Some(Box::new(tbl));
+            return true;
+        }
+        self.table
+            .as_mut()
+            .unwrap()
+            .reserve_slots(needed, owned_words, heap_bytes, limit)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: u64, val: u64) {
+        if let Some(tbl) = self.table.as_mut() {
+            let was_flat = self.flat_len <= 8;
+            tbl.insert(key, val);
+            if was_flat {
+                self.upsert_flat(key, val);
+            }
+            return;
+        }
+        let n = self.flat_len as usize;
+        for pair in &mut self.flat[..n] {
+            if pair[0] == key {
+                pair[1] = val;
+                return;
+            }
+        }
+        if n < 8 {
+            self.flat[n] = [key, val];
+            self.flat_len = (n + 1) as u64;
+        } else {
+            let mut tbl = OrderedTable::new();
+            for &[k, v] in &self.flat {
+                tbl.insert(k, v);
+            }
+            tbl.insert(key, val);
+            self.flat_len = u64::MAX;
+            self.table = Some(Box::new(tbl));
+        }
+    }
+
+    pub(super) fn try_put_checked(
+        &mut self,
+        key: u64,
+        val: u64,
+        max_len: usize,
+        heap_bytes: &mut usize,
+        max_memory_bytes: usize,
+    ) -> Result<bool, u32> {
+        if let Some(tbl) = self.table.as_mut() {
+            if tbl.entries.len() == tbl.reserved || tbl.len() >= max_len {
+                if let Some(existing) = tbl.get_mut(&key) {
+                    *existing = val;
+                    if self.flat_len <= 8 {
+                        let n = self.flat_len as usize;
+                        for pair in &mut self.flat[..n] {
+                            if pair[0] == key {
+                                pair[1] = val;
+                                break;
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
+                if tbl.len() >= max_len {
+                    return Err(FAULT_INVALID_VALUE);
+                }
+                let next_len = tbl.entries.len() + 1;
+                if !tbl.reserve_slots(next_len, 0, heap_bytes, max_memory_bytes) {
+                    return Err(FAULT_MEMORY);
+                }
+            }
+            let was_flat = self.flat_len <= 8;
+            tbl.insert(key, val);
+            if was_flat {
+                self.upsert_flat(key, val);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        let n = self.flat_len as usize;
+        for pair in &mut self.flat[..n] {
+            if pair[0] == key {
+                pair[1] = val;
+                return Ok(false);
+            }
+        }
+        if n >= max_len {
+            return Err(FAULT_INVALID_VALUE);
+        }
+        if n < 8 {
+            if n >= self.flat_reserved as usize
+                && !self.reserve_slots(n + 1, 0, heap_bytes, max_memory_bytes)
+            {
+                return Err(FAULT_MEMORY);
+            }
+            self.flat[n] = [key, val];
+            self.flat_len = (n + 1) as u64;
+            return Ok(true);
+        }
+
+        let mut tbl = OrderedTable::new();
+        tbl.reserved = self.flat_reserved as usize;
+        if !tbl.reserve_slots(9, 0, heap_bytes, max_memory_bytes) {
+            return Err(FAULT_MEMORY);
+        }
+        for &[k, v] in &self.flat {
+            tbl.insert(k, v);
+        }
+        tbl.insert(key, val);
+        self.flat_len = u64::MAX;
+        self.table = Some(Box::new(tbl));
+        Ok(true)
+    }
+
+    pub(super) fn remove(&mut self, key: &u64) -> Option<(u64, usize)> {
+        if let Some(tbl) = self.table.as_mut() {
+            let r = tbl.remove(key);
+            self.sync_flat();
+            return r;
+        }
+        let n = self.flat_len as usize;
+        for i in 0..n {
+            if self.flat[i][0] == *key {
+                let removed = self.flat[i][1];
+                if i + 1 < n {
+                    self.flat.copy_within(i + 1..n, i);
+                }
+                self.flat[n - 1] = [0, 0];
+                self.flat_len = (n - 1) as u64;
+                return Some((removed, 1));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -172,10 +435,13 @@ impl ScalarTable {
 
     #[inline]
     pub(super) fn sync_flat(&mut self) {
-        let n = self.table.len();
+        let Some(tbl) = self.table.as_ref() else {
+            return;
+        };
+        let n = tbl.len();
         if n <= 8 {
             let mut i = 0usize;
-            for slot in &self.table.entries {
+            for slot in &tbl.entries {
                 if let Some((k, v)) = *slot {
                     self.flat[i] = [k, v];
                     i += 1;
@@ -704,6 +970,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Some((entry, offset + 1))
     }
 
+    #[allow(dead_code)]
     pub(super) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
         self.entries.iter().flatten()
     }
@@ -1288,16 +1555,37 @@ impl PartialEq for PersistentScalarTable {
 }
 
 impl PersistentScalarTable {
-    fn from_scalar_table(mut st: ScalarTable) -> Self {
-        st.table.ensure_index();
-        let entries = EntryTree::from_vec(st.table.entries);
-        Self {
-            entries,
-            index: PersistentIndex::from_hashmap(&st.table.index),
-            ordinal_cursor: AtomicU64::new(st.table.ordinal_cursor.load(Ordering::Relaxed)),
-            reserved: st.table.reserved,
-            flat: st.flat,
-            flat_len: st.flat_len,
+    fn from_scalar_table(st: ScalarTable) -> Self {
+        match st.table {
+            Some(mut tbl) => {
+                tbl.ensure_index();
+                let entries = EntryTree::from_vec(tbl.entries);
+                Self {
+                    entries,
+                    index: PersistentIndex::from_hashmap(&tbl.index),
+                    ordinal_cursor: AtomicU64::new(tbl.ordinal_cursor.load(Ordering::Relaxed)),
+                    reserved: tbl.reserved,
+                    flat: st.flat,
+                    flat_len: st.flat_len,
+                }
+            }
+            None => {
+                let n = st.flat_len as usize;
+                let mut entries = EntryTree::new();
+                let mut index = PersistentIndex::new();
+                for (pos, &[k, v]) in st.flat[..n].iter().enumerate() {
+                    entries.push(Some((k, v)));
+                    index.insert(k, pos);
+                }
+                Self {
+                    entries,
+                    index,
+                    ordinal_cursor: AtomicU64::new(0),
+                    reserved: n,
+                    flat: st.flat,
+                    flat_len: st.flat_len,
+                }
+            }
         }
     }
 
@@ -1307,16 +1595,17 @@ impl PersistentScalarTable {
         let index = self.index.to_hashmap();
         let live_len = index.len();
         ScalarTable {
-            table: OrderedTable {
+            table: Some(Box::new(OrderedTable {
                 entries,
                 index,
                 live_len,
                 ordinal_cursor: AtomicU64::new(0),
                 reserved: self.reserved,
-            },
+            })),
             flat: self.flat,
             flat_len: self.flat_len,
             cow_detaches: 0,
+            flat_reserved: self.reserved.min(8) as u8,
         }
     }
 
@@ -1325,16 +1614,17 @@ impl PersistentScalarTable {
         let index = self.index.to_hashmap();
         let live_len = index.len();
         ScalarTable {
-            table: OrderedTable {
+            table: Some(Box::new(OrderedTable {
                 entries: self.entries.to_vec(),
                 index,
                 live_len,
                 ordinal_cursor: AtomicU64::new(0),
                 reserved: self.reserved,
-            },
+            })),
             flat: self.flat,
             flat_len: self.flat_len,
             cow_detaches: 0,
+            flat_reserved: self.reserved.min(8) as u8,
         }
     }
 
@@ -1501,10 +1791,21 @@ impl JitMap {
     #[inline]
     pub(super) fn scalar_header(&self) -> ScalarMapHeader {
         match self {
-            Self::Scalar { entries, .. } => ScalarMapHeader {
+            Self::Scalar {
+                max_len,
+                val_shape_id,
+                entries,
+            } => ScalarMapHeader {
                 ptr: entries.flat.as_ptr().cast::<u64>(),
                 len: entries.flat_len.min(u32::MAX as u64) as u32,
-                writable_cap: 0,
+                writable_cap: if *val_shape_id == u32::MAX
+                    && entries.table.is_none()
+                    && Arc::strong_count(entries) == 1
+                {
+                    (*max_len).min(8) as u32
+                } else {
+                    0
+                },
             },
             Self::ScalarPersistent { entries, .. } => ScalarMapHeader {
                 ptr: entries.flat.as_ptr().cast::<u64>(),
@@ -1529,6 +1830,179 @@ impl JitMap {
             },
         }
     }
+    pub(super) fn visit_text_key_ordinals(&self, text_offsets: &[usize], mut visit: impl FnMut(u64)) {
+        if text_offsets.is_empty() {
+            return;
+        }
+        match self {
+            Self::Scalar { entries, .. } => {
+                if text_offsets[0] == 0 {
+                    for (&k, _) in entries.iter() {
+                        visit(k);
+                    }
+                }
+            }
+            Self::ScalarPersistent { entries, .. } => {
+                if text_offsets[0] == 0 {
+                    for &(k, _) in entries.entries.iter() {
+                        visit(k);
+                    }
+                }
+            }
+            Self::Multi { entries, .. } => {
+                if entries.is_flat1x2() {
+                    if text_offsets[0] == 0 {
+                        let n = entries.flat1x2_len as usize;
+                        for row in entries.flat1x2.iter().take(n) {
+                            visit(row[0]);
+                        }
+                    }
+                } else {
+                    for (k_slots, _) in entries.table.entries.iter().flatten() {
+                        let ks = k_slots.as_slice();
+                        for &off in text_offsets {
+                            if let Some(&ord) = ks.get(off) {
+                                visit(ord);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Host { .. } => {}
+        }
+    }
+
+    pub(super) fn remap_text_key_ordinals(
+        &mut self,
+        text_offsets: &[usize],
+        key_remap: &[u32],
+        shrink: bool,
+    ) {
+        if text_offsets.is_empty() {
+            return;
+        }
+        let map_ord = |old_ord: u64| -> u64 {
+            if (old_ord & CONST_MAP_KEY_BIT) != 0 {
+                return old_ord;
+            }
+            key_remap
+                .get(old_ord as usize)
+                .copied()
+                .filter(|&d| d != u32::MAX)
+                .map_or(old_ord, u64::from)
+        };
+        match self {
+            Self::Scalar { entries, .. } => {
+                if text_offsets[0] != 0 {
+                    return;
+                }
+                let st = Arc::make_mut(entries);
+                match &mut st.table {
+                    Some(tbl) => {
+                        tbl.entries.retain(Option::is_some);
+                        for (k, _) in tbl.entries.iter_mut().flatten() {
+                            *k = map_ord(*k);
+                        }
+                        tbl.ordinal_cursor.store(0, Ordering::Relaxed);
+                        tbl.index.clear();
+                        if shrink && tbl.live_len <= 8 {
+                            let mut i = 0usize;
+                            for (k, v) in tbl.entries.iter().flatten() {
+                                st.flat[i] = [*k, *v];
+                                i += 1;
+                            }
+                            st.flat_len = i as u64;
+                            st.table = None;
+                        } else {
+                            if tbl.live_len > 8 {
+                                tbl.index.reserve(tbl.live_len);
+                                for (pos, (k, _)) in tbl.entries.iter().flatten().enumerate() {
+                                    tbl.index.insert(*k, pos);
+                                }
+                            } else if shrink {
+                                tbl.index.shrink_to_fit();
+                            }
+                            if shrink {
+                                tbl.entries.shrink_to_fit();
+                                tbl.reserved = tbl.entries.len();
+                            }
+                            st.sync_flat();
+                        }
+                    }
+                    None => {
+                        let n = st.flat_len as usize;
+                        for pair in &mut st.flat[..n] {
+                            pair[0] = map_ord(pair[0]);
+                        }
+                    }
+                }
+            }
+            Self::ScalarPersistent { entries, .. } => {
+                if text_offsets[0] != 0 {
+                    return;
+                }
+                let pst = Arc::make_mut(entries);
+                let mut new_entries = EntryTree::new();
+                let mut new_index = PersistentIndex::new();
+                let mut new_flat = [[0u64; 2]; 8];
+                let mut fi = 0usize;
+                for &(old_k, v) in pst.entries.iter() {
+                    let nk = map_ord(old_k);
+                    let pos = new_entries.len();
+                    new_entries.push(Some((nk, v)));
+                    new_index.insert(nk, pos);
+                    if fi < 8 {
+                        new_flat[fi] = [nk, v];
+                    }
+                    fi += 1;
+                }
+                pst.entries = new_entries;
+                pst.index = new_index;
+                pst.ordinal_cursor.store(0, Ordering::Relaxed);
+                pst.reserved = fi;
+                pst.flat = new_flat;
+                pst.flat_len = if fi <= 8 { fi as u64 } else { u64::MAX };
+            }
+            Self::Multi { entries, .. } => {
+                let mt = Arc::make_mut(entries);
+                if mt.is_flat1x2() {
+                    if text_offsets[0] == 0 {
+                        let n = mt.flat1x2_len as usize;
+                        for row in mt.flat1x2.iter_mut().take(n) {
+                            row[0] = map_ord(row[0]);
+                        }
+                    }
+                } else {
+                    mt.table.entries.retain(Option::is_some);
+                    for (k_slots, _) in mt.table.entries.iter_mut().flatten() {
+                        let mut ks: Vec<u64> = k_slots.as_slice().to_vec();
+                        for &off in text_offsets {
+                            if let Some(slot) = ks.get_mut(off) {
+                                *slot = map_ord(*slot);
+                            }
+                        }
+                        *k_slots = SmallSlots::from_slice(&ks);
+                    }
+                    mt.table.ordinal_cursor.store(0, Ordering::Relaxed);
+                    mt.table.index.clear();
+                    if mt.table.live_len > 8 {
+                        mt.table.index.reserve(mt.table.live_len);
+                        for (pos, (k, _)) in mt.table.entries.iter().flatten().enumerate() {
+                            mt.table.index.insert(k.clone(), pos);
+                        }
+                    } else if shrink {
+                        mt.table.index.shrink_to_fit();
+                    }
+                    if shrink {
+                        mt.table.entries.shrink_to_fit();
+                        mt.table.reserved = mt.table.entries.len();
+                    }
+                }
+            }
+            Self::Host { .. } => {}
+        }
+    }
+
     pub(super) fn is_unique(&self) -> bool {
         match self {
             Self::Scalar { entries, .. } => Arc::strong_count(entries) == 1,
@@ -1593,7 +2067,7 @@ impl JitMap {
     }
     pub(super) fn estimated_bytes(&self) -> usize {
         match self {
-            Self::Scalar { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
+            Self::Scalar { entries, .. } => entries.estimated_bytes(),
             Self::ScalarPersistent { entries, .. } => entries.reserved.saturating_mul(OrderedTable::<u64,u64>::slot_bytes(0).unwrap()),
             Self::Multi { key_slots, val_slots, entries, .. } => {
                 if entries.is_flat1x2() {
@@ -1678,7 +2152,7 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
             match ctx.maps.get(handle_idx)? {
                 JitMap::Host { entries, .. } => entries.len().checked_ilog2().map_or(1, |l| l as usize + 1),
                 JitMap::Scalar { entries, .. } => {
-                    let (&(key, value), cost) = entries.at(index)?;
+                    let ((key, value), cost) = entries.at(index)?;
                     ctx.vec_tmp[..2].copy_from_slice(&[key, value]);
                     cost
                 }
@@ -1702,17 +2176,27 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
             return None;
         }
         if text_key != 0 && !host_text_key_done {
-            let id = usize::try_from(ctx.vec_tmp[0]).ok()?;
-            match ctx.map_strings.get_index(id)? {
-                MapString::Const(_, const_handle) => {
-                    ctx.vec_tmp[0] = *const_handle;
+            let raw_id = ctx.vec_tmp[0];
+            if (raw_id & CONST_MAP_KEY_BIT) != 0 {
+                let cidx = (raw_id & !CONST_MAP_KEY_BIT) as usize;
+                let pool = unsafe { ctx.const_texts.as_ref()? };
+                if cidx >= pool.len() {
+                    return None;
                 }
-                MapString::Owned(s) => {
-                    let len = s.len();
-                    let text = s.to_string();
-                    if !check_mem(ctx, len) { return None; }
-                    ctx.vec_tmp[0] = ctx.texts.len() as u64;
-                    ctx.texts.push(text);
+                ctx.vec_tmp[0] = CONST_TEXT_TAG | (cidx as u64);
+            } else {
+                let id = usize::try_from(raw_id).ok()?;
+                match ctx.map_strings.get_index(id)? {
+                    MapString::Const(_, const_handle) => {
+                        ctx.vec_tmp[0] = *const_handle;
+                    }
+                    MapString::Owned(s) => {
+                        let len = s.len();
+                        let text = s.to_string();
+                        if !check_mem(ctx, len) { return None; }
+                        ctx.vec_tmp[0] = ctx.texts.len() as u64;
+                        ctx.texts.push(text);
+                    }
                 }
             }
         }
@@ -1740,6 +2224,56 @@ pub(super) enum KeySource<'a> {
     Text(u64),
 }
 
+/// Resolve any `Map<String, _>` key ordinal (`CONST_MAP_KEY_BIT` or dynamic `map_strings` index) to `&str`.
+#[inline]
+pub(in crate::cranelift_jit) fn resolve_map_key_str<'a>(
+    ctx: &'a JitContext<'_>,
+    raw_id: u64,
+) -> Option<&'a str> {
+    if (raw_id & CONST_MAP_KEY_BIT) != 0 {
+        let cidx = (raw_id & !CONST_MAP_KEY_BIT) as usize;
+        let pool = unsafe { ctx.const_texts.as_ref()? };
+        pool.get(cidx).map(String::as_str)
+    } else {
+        let id = usize::try_from(raw_id).ok()?;
+        ctx.map_strings.get_index(id).map(MapString::as_str)
+    }
+}
+
+/// Non-inserting lookup of an existing `Map<String, _>` key ordinal for `text_handle`.
+/// Returns `None` on invalid handle (setting `ctx.fault`), `Some(None)` when absent, or `Some(Some(id))`.
+#[inline]
+fn lookup_existing_text_key_id(ctx: &mut JitContext<'_>, text_handle: u64) -> Option<Option<u64>> {
+    if (text_handle & CONST_TEXT_TAG) != 0 {
+        if ctx.const_texts.is_null() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return None;
+        }
+        let idx = (text_handle & !CONST_TEXT_TAG) as usize;
+        let pool = unsafe { &*ctx.const_texts };
+        if idx >= pool.len() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return None;
+        }
+        if !ctx.const_text_index.is_null() {
+            return Some(Some(CONST_MAP_KEY_BIT | (idx as u64)));
+        }
+        let s = pool[idx].as_str();
+        return Some(ctx.map_strings.get_index_of(s).map(|i| i as u64));
+    }
+    let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return None;
+    };
+    if !ctx.const_text_index.is_null() {
+        let cset = unsafe { &*ctx.const_text_index };
+        if let Some(cidx) = cset.get_index_of(key_str) {
+            return Some(Some(CONST_MAP_KEY_BIT | (cidx as u64)));
+        }
+    }
+    Some(ctx.map_strings.get_index_of(key_str).map(|i| i as u64))
+}
+
 pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>, insert: bool) -> Option<u64> {
     let mut const_ref: Option<(&'a str, u64)> = None;
     let key: &str = match source {
@@ -1755,6 +2289,9 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
                 ctx.fault = FAULT_INVALID_VALUE;
                 return None;
             };
+            if !ctx.const_text_index.is_null() {
+                return Some(CONST_MAP_KEY_BIT | (idx as u64));
+            }
             const_ref = Some((s.as_str(), handle));
             s.as_str()
         }
@@ -1780,6 +2317,12 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
             }
         }
     };
+    if !ctx.const_text_index.is_null() {
+        let cset = unsafe { &*ctx.const_text_index };
+        if let Some(cidx) = cset.get_index_of(key) {
+            return Some(CONST_MAP_KEY_BIT | (cidx as u64));
+        }
+    }
     if let Some(index) = ctx.map_strings.get_index_of(key) {
         return Some(index as u64);
     }
@@ -1813,6 +2356,18 @@ pub(super) const KEY_CACHE_SIZE: usize = 8;
 
 pub(super) extern "C" fn jit_map_key_to_text(ctx: *mut JitContext, id: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if (id & CONST_MAP_KEY_BIT) != 0 {
+        let cidx = (id & !CONST_MAP_KEY_BIT) as usize;
+        let Some(pool) = (unsafe { ctx.const_texts.as_ref() }) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
+        if cidx >= pool.len() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        return CONST_TEXT_TAG | (cidx as u64);
+    }
     let Some(idx) = usize::try_from(id).ok() else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -1838,6 +2393,18 @@ pub(super) extern "C" fn jit_map_key_to_text(ctx: *mut JitContext, id: u64) -> u
 
 pub(super) extern "C" fn jit_map_string_key(ctx: *mut JitContext, text: u64, insert: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if (text & CONST_TEXT_TAG) != 0 && !ctx.const_text_index.is_null() {
+        let idx = (text & !CONST_TEXT_TAG) as usize;
+        let Some(pool) = (unsafe { ctx.const_texts.as_ref() }) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
+        if idx >= pool.len() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        return CONST_MAP_KEY_BIT | (idx as u64);
+    }
     if text == ctx.text_fast_handle {
         ctx.sync_text_fast();
     }
@@ -1850,6 +2417,7 @@ pub(super) extern "C" fn jit_map_string_key(ctx: *mut JitContext, text: u64, ins
     let Some(handle) = string_key_id(ctx, KeySource::Text(text), insert != 0) else { return 0; };
     if handle != u64::MAX {
         ctx.string_key_cache[index] = Some((text, handle));
+        ctx.string_key_cache_dirty = true;
     }
     handle
 }
@@ -1945,7 +2513,7 @@ fn promote_scalar_to_persistent(ctx: &mut JitContext, idx: usize) {
     let should_promote = matches!(
         ctx.maps.get(idx),
         Some(JitMap::Scalar { val_shape_id: u32::MAX, entries, .. })
-            if entries.table.entries.len() > RADIX_SIZE && Arc::strong_count(entries) == 1
+            if entries.raw_entries_len() > RADIX_SIZE && Arc::strong_count(entries) == 1
     );
     if !should_promote {
         return;
@@ -1981,7 +2549,7 @@ pub(super) extern "C" fn jit_map_clone(ctx: *mut JitContext, handle: u64) -> u64
     let should_eager_promote = matches!(
         ctx.maps.get(idx),
         Some(JitMap::Scalar { val_shape_id: u32::MAX, entries, .. })
-            if entries.table.entries.len() > RADIX_SIZE && entries.cow_detaches >= 1
+            if entries.raw_entries_len() > RADIX_SIZE && entries.cow_detaches >= 1
     );
     if should_eager_promote {
         promote_scalar_to_persistent(ctx, idx);
@@ -2104,30 +2672,20 @@ pub(super) extern "C" fn jit_map_put1(
     let Some(target_idx) = ensure_writable(ctx, idx, moved) else { return 0; };
     match &mut ctx.maps[target_idx] {
         JitMap::Scalar { max_len, entries, .. } => {
+            let max_l = *max_len;
             let Some(entries) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
-            if entries.entries.len() == entries.reserved || entries.len() >= *max_len {
-                if let Some(existing) = entries.get_mut(&key) {
-                    *existing = val;
-                    entries.update_flat_existing(key, val);
-                    return target_idx as u64;
+            match entries.try_put_checked(key, val, max_l, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
+                Ok(sync_hdr) => {
+                    if sync_hdr {
+                        ctx.sync_map_header(target_idx);
+                    }
+                    target_idx as u64
                 }
-                if entries.len() >= *max_len {
-                    ctx.fault = FAULT_INVALID_VALUE;
-                    return 0;
-                }
-                let next_len = entries.entries.len() + 1;
-                if !entries.reserve_slots(next_len, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
-                    ctx.fault = FAULT_MEMORY;
-                    return 0;
+                Err(fault) => {
+                    ctx.fault = fault;
+                    0
                 }
             }
-            let was_flat = entries.flat_len <= 8;
-            entries.insert(key, val);
-            if was_flat {
-                entries.upsert_flat(key, val);
-                ctx.sync_map_header(target_idx);
-            }
-            target_idx as u64
         }
         JitMap::ScalarPersistent { .. } | JitMap::Multi { .. } | JitMap::Host { .. } => {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -2227,26 +2785,28 @@ pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, te
                 }
             }
         }
-        Some(JitMap::Scalar { entries, .. }) => {
+        Some(JitMap::Scalar { .. }) => {
             let key_id = match cached_key_id {
                 Some(id) => id,
-                None => {
-                    let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
-                        ctx.fault = FAULT_INVALID_VALUE;
-                        return 0;
-                    };
-                    let Some(found) = ctx.map_strings.get_index_of(key_str) else {
+                None => match lookup_existing_text_key_id(ctx, text_handle) {
+                    None => return 0,
+                    Some(None) => {
                         ctx.wide_tmp[0] = 0;
                         return 0;
-                    };
-                    let id_u64 = found as u64;
-                    new_cache_entry = Some((text_handle, id_u64));
-                    id_u64
-                }
+                    }
+                    Some(Some(id_u64)) => {
+                        new_cache_entry = Some((text_handle, id_u64));
+                        id_u64
+                    }
+                },
+            };
+            let Some(JitMap::Scalar { entries, .. }) = ctx.maps.get(handle as usize) else {
+                unreachable!()
             };
             let hit = entries.get(&key_id).copied();
             if let Some(pair) = new_cache_entry {
                 ctx.string_key_cache[c_idx] = Some(pair);
+                ctx.string_key_cache_dirty = true;
             }
             match hit {
                 Some(v) => {
@@ -2259,16 +2819,19 @@ pub(super) extern "C" fn jit_map_get_text1(ctx: *mut JitContext, handle: u64, te
                 }
             }
         }
-        Some(JitMap::ScalarPersistent { entries, .. }) => {
-            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return 0;
+        Some(JitMap::ScalarPersistent { .. }) => {
+            let key_id = match lookup_existing_text_key_id(ctx, text_handle) {
+                None => return 0,
+                Some(None) => {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                }
+                Some(Some(id_u64)) => id_u64,
             };
-            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
-                ctx.wide_tmp[0] = 0;
-                return 0;
+            let Some(JitMap::ScalarPersistent { entries, .. }) = ctx.maps.get(handle as usize) else {
+                unreachable!()
             };
-            match entries.get(&(key_id as u64)) {
+            match entries.get(&key_id) {
                 Some(&v) => {
                     ctx.wide_tmp[0] = v;
                     return 1;
@@ -2310,15 +2873,15 @@ pub(super) extern "C" fn jit_map_get_text_tmp(ctx: *mut JitContext, handle: u64,
                 None => return 0,
             }
         }
-        Some(JitMap::Multi { key_slots: 1, entries, .. }) => {
-            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return 0;
+        Some(JitMap::Multi { key_slots: 1, .. }) => {
+            let key_id = match lookup_existing_text_key_id(ctx, text_handle) {
+                None | Some(None) => return 0,
+                Some(Some(id_u64)) => id_u64,
             };
-            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
-                return 0;
+            let Some(JitMap::Multi { entries, .. }) = ctx.maps.get(handle as usize) else {
+                unreachable!()
             };
-            let key_slot = [key_id as u64];
+            let key_slot = [key_id];
             return match entries.get(&key_slot[..]) {
                 Some(v) => {
                     ctx.vec_tmp[..v.len()].copy_from_slice(v);
@@ -2480,22 +3043,14 @@ fn resolve_text_remove_target(
                 return Some(Err(ctx.push_map(cloned)));
             }
             let target_idx = ensure_writable(ctx, idx, moved)?;
-            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
+            let Some(key_id) = lookup_existing_text_key_id(ctx, text_handle)? else {
                 ctx.fault = FAULT_INVALID_VALUE;
                 return None;
             };
-            let Some(key_id) = ctx.map_strings.get_index_of(key_str) else {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return None;
-            };
-            Some(Ok((target_idx, key_id as u64, 1)))
+            Some(Ok((target_idx, key_id, 1)))
         }
         Some(_) => {
-            let Some(key_str) = super::text::resolve_str(ctx, text_handle) else {
-                ctx.fault = FAULT_INVALID_VALUE;
-                return None;
-            };
-            let key_id = ctx.map_strings.get_index_of(key_str).map_or(u64::MAX, |i| i as u64);
+            let key_id = lookup_existing_text_key_id(ctx, text_handle)?.unwrap_or(u64::MAX);
             Some(Ok((idx, key_id, moved)))
         }
         None => {
@@ -2825,16 +3380,16 @@ pub(super) extern "C" fn jit_map_eq(ctx: *mut JitContext, left: u64, right: u64)
     }
     let (eq, work) = match (ctx.maps.get(li), ctx.maps.get(ri)) {
         (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {
-            (u8::from(a == b), a.entries.len().max(b.entries.len()))
+            (u8::from(a == b), a.raw_entries_len().max(b.raw_entries_len()))
         }
         (Some(JitMap::ScalarPersistent { entries: a, .. }), Some(JitMap::ScalarPersistent { entries: b, .. })) => {
             (u8::from(a == b), a.entries.len().max(b.entries.len()))
         }
         (Some(JitMap::Scalar { entries: a, .. }), Some(JitMap::ScalarPersistent { entries: b, .. })) => {
-            (u8::from(a.len() == b.len() && a.iter().eq(b.iter())), a.entries.len().max(b.entries.len()))
+            (u8::from(a.len() == b.len() && a.iter().map(|(&k, &v)| (k, v)).eq(b.iter().copied())), a.raw_entries_len().max(b.entries.len()))
         }
         (Some(JitMap::ScalarPersistent { entries: a, .. }), Some(JitMap::Scalar { entries: b, .. })) => {
-            (u8::from(a.len() == b.len() && a.iter().eq(b.iter())), a.entries.len().max(b.entries.len()))
+            (u8::from(a.len() == b.len() && a.iter().copied().eq(b.iter().map(|(&k, &v)| (k, v)))), a.entries.len().max(b.raw_entries_len()))
         }
         (
             Some(JitMap::Multi { key_slots: ak, val_slots: av, entries: a, .. }),
@@ -2883,7 +3438,7 @@ mod table_tests {
 
         let mut st = ScalarTable::new();
         for k in 0u64..1024 {
-            st.table.insert(k, k * 10);
+            st.insert(k, k * 10);
         }
         let p0 = PersistentScalarTable::from_scalar_table(st);
         let mut p1 = p0.clone();
@@ -2994,7 +3549,7 @@ mod table_tests {
         let mut st = ScalarTable::new();
         let mut oracle: Vec<(u64, u64)> = Vec::new();
         for k in 0u64..48 {
-            st.table.insert(k, k * 3 + 1);
+            st.insert(k, k * 3 + 1);
             oracle.push((k, k * 3 + 1));
         }
         let mut live = PersistentScalarTable::from_scalar_table(st);
@@ -3130,7 +3685,7 @@ pub(super) fn recycle_maps(
     }
     let taken_m = std::mem::take(maps);
     let taken_h = std::mem::take(headers);
-    MAP_POOL.with(|cell| {
+    let _ = MAP_POOL.try_with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_m.capacity() || (b.2.is_none() && spare.is_some())) {
             *slot = Some((taken_m, taken_h, spare));

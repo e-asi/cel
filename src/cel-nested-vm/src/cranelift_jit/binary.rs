@@ -273,10 +273,47 @@ impl Deref for CowBinary {
 const BIN_CHUNK_SHIFT: usize = 10;
 const BIN_CHUNK_SIZE: usize = 1 << BIN_CHUNK_SHIFT;
 const BIN_CHUNK_MASK: usize = BIN_CHUNK_SIZE - 1;
+const BIN_HEAD_CAPS: [usize; 6] = [1, 3, 12, 48, 192, 768];
+const BIN_HEAD_TOTALS: [usize; 7] = [0, 1, 4, 16, 64, 256, 1024];
 
-/// Segmented arena for `CowBinary` values with stable element addresses.
-/// Inline binary buffers (`CowBinary::Inline`) never relocate on growth, so
-/// `JitContext::binary_headers` pointers remain valid without O(N) fixups.
+#[inline(always)]
+const fn bin_chunk_cap(chunk_idx: usize) -> usize {
+    if chunk_idx < 6 {
+        BIN_HEAD_CAPS[chunk_idx]
+    } else {
+        BIN_CHUNK_SIZE
+    }
+}
+
+#[inline(always)]
+const fn bin_locate(idx: usize) -> (usize, usize) {
+    if idx == 0 {
+        (0, 0)
+    } else if idx < BIN_CHUNK_SIZE {
+        let bit_len = (63 - (idx as u64).leading_zeros()) as usize;
+        let p = bit_len >> 1;
+        let base = 1usize << (p << 1);
+        (p + 1, idx - base)
+    } else {
+        ((idx >> BIN_CHUNK_SHIFT) + 5, idx & BIN_CHUNK_MASK)
+    }
+}
+
+#[inline(always)]
+const fn bin_chunks_needed(target_len: usize) -> usize {
+    if target_len == 0 {
+        0
+    } else {
+        let (c, _) = bin_locate(target_len - 1);
+        c + 1
+    }
+}
+
+/// Segmented arena for `CowBinary` values with stable element addresses and
+/// exponential small-actor startup (`4 -> 16 -> 64 -> 256 -> 1024 -> +1024...`).
+/// Every sub-chunk is allocated at its exact permanent capacity and never
+/// reallocates, so `CowBinary::Inline` addresses in `JitContext::binary_headers`
+/// remain valid across growth while a 1-Binary actor uses only 4 slots (~160 B).
 #[derive(Default)]
 pub struct BinaryPool {
     chunks: Vec<Vec<CowBinary>>,
@@ -296,7 +333,12 @@ impl BinaryPool {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.chunks.len() << BIN_CHUNK_SHIFT
+        let n = self.chunks.len();
+        if n <= 6 {
+            BIN_HEAD_TOTALS[n]
+        } else {
+            BIN_CHUNK_SIZE + ((n - 6) << BIN_CHUNK_SHIFT)
+        }
     }
 
     #[inline]
@@ -304,7 +346,8 @@ impl BinaryPool {
         if idx >= self.len {
             return None;
         }
-        Some(&self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK])
+        let (c, off) = bin_locate(idx);
+        Some(&self.chunks[c][off])
     }
 
     #[inline]
@@ -312,14 +355,20 @@ impl BinaryPool {
         if idx >= self.len {
             return None;
         }
-        Some(&mut self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK])
+        let (c, off) = bin_locate(idx);
+        Some(&mut self.chunks[c][off])
     }
 
     #[inline]
     pub fn push(&mut self, value: CowBinary) {
-        let c = self.len >> BIN_CHUNK_SHIFT;
-        if c == self.chunks.len() {
-            self.chunks.push(Vec::with_capacity(BIN_CHUNK_SIZE));
+        let (c, _) = bin_locate(self.len);
+        while self.chunks.len() <= c {
+            let next_c = self.chunks.len();
+            let ccap = self.chunks.capacity();
+            if next_c == ccap && ccap < 4 {
+                let _ = self.chunks.try_reserve_exact(ccap.max(1));
+            }
+            self.chunks.push(Vec::with_capacity(bin_chunk_cap(next_c)));
         }
         self.chunks[c].push(value);
         self.len += 1;
@@ -330,8 +379,7 @@ impl BinaryPool {
     #[inline(always)]
     pub unsafe fn push_unchecked_ptr(&mut self, value: CowBinary) -> *const CowBinary {
         let id = self.len;
-        let c = id >> BIN_CHUNK_SHIFT;
-        let off = id & BIN_CHUNK_MASK;
+        let (c, off) = bin_locate(id);
         let chunk = self.chunks.get_unchecked_mut(c);
         let slot = chunk.as_mut_ptr().add(off);
         slot.write(value);
@@ -346,11 +394,17 @@ impl BinaryPool {
         if new_len >= self.len {
             return;
         }
-        let start_chunk = new_len >> BIN_CHUNK_SHIFT;
-        let start_off = new_len & BIN_CHUNK_MASK;
-        let end_chunk = (self.len - 1) >> BIN_CHUNK_SHIFT;
-        self.chunks[start_chunk].truncate(start_off);
-        for chunk in &mut self.chunks[start_chunk + 1..=end_chunk] {
+        let (end_chunk, _) = bin_locate(self.len - 1);
+        if new_len == 0 {
+            for chunk in &mut self.chunks[..=end_chunk] {
+                chunk.clear();
+            }
+            self.len = 0;
+            return;
+        }
+        let (last_live_chunk, last_live_off) = bin_locate(new_len - 1);
+        self.chunks[last_live_chunk].truncate(last_live_off + 1);
+        for chunk in &mut self.chunks[last_live_chunk + 1..=end_chunk] {
             chunk.clear();
         }
         self.len = new_len;
@@ -358,12 +412,21 @@ impl BinaryPool {
 
     pub fn try_reserve(&mut self, extra: usize) -> Result<(), std::collections::TryReserveError> {
         let target = self.len.saturating_add(extra);
-        let need_chunks = (target.saturating_add(BIN_CHUNK_MASK)) >> BIN_CHUNK_SHIFT;
+        let need_chunks = bin_chunks_needed(target);
         if need_chunks > self.chunks.len() {
-            self.chunks.try_reserve(need_chunks - self.chunks.len())?;
+            let add_chunks = need_chunks - self.chunks.len();
+            if self.chunks.capacity() < 4 && need_chunks <= 4 {
+                if need_chunks > self.chunks.capacity() {
+                    let want = need_chunks.next_power_of_two() - self.chunks.len();
+                    self.chunks.try_reserve_exact(want)?;
+                }
+            } else {
+                self.chunks.try_reserve(add_chunks)?;
+            }
             while self.chunks.len() < need_chunks {
+                let cap = bin_chunk_cap(self.chunks.len());
                 let mut v = Vec::new();
-                v.try_reserve_exact(BIN_CHUNK_SIZE)?;
+                v.try_reserve_exact(cap)?;
                 self.chunks.push(v);
             }
         }
@@ -372,17 +435,18 @@ impl BinaryPool {
 
     pub fn reserve(&mut self, extra: usize) {
         let target = self.len.saturating_add(extra);
-        let need_chunks = (target.saturating_add(BIN_CHUNK_MASK)) >> BIN_CHUNK_SHIFT;
+        let need_chunks = bin_chunks_needed(target);
         if need_chunks > self.chunks.len() {
             self.chunks.reserve(need_chunks - self.chunks.len());
             while self.chunks.len() < need_chunks {
-                self.chunks.push(Vec::with_capacity(BIN_CHUNK_SIZE));
+                let cap = bin_chunk_cap(self.chunks.len());
+                self.chunks.push(Vec::with_capacity(cap));
             }
         }
     }
 
     pub fn clear(&mut self) {
-        let used_chunks = (self.len + BIN_CHUNK_MASK) >> BIN_CHUNK_SHIFT;
+        let used_chunks = bin_chunks_needed(self.len);
         for chunk in self.chunks.iter_mut().take(used_chunks) {
             chunk.clear();
         }
@@ -399,17 +463,18 @@ impl std::ops::Index<usize> for BinaryPool {
     type Output = CowBinary;
     #[inline]
     fn index(&self, idx: usize) -> &Self::Output {
-        &self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK]
+        let (c, off) = bin_locate(idx);
+        &self.chunks[c][off]
     }
 }
 
 impl std::ops::IndexMut<usize> for BinaryPool {
     #[inline]
     fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
-        &mut self.chunks[idx >> BIN_CHUNK_SHIFT][idx & BIN_CHUNK_MASK]
+        let (c, off) = bin_locate(idx);
+        &mut self.chunks[c][off]
     }
 }
-
 #[inline]
 fn check_alloc(ctx: &mut JitContext, extra_bytes: usize) -> bool {
     if ctx.max_memory_bytes == usize::MAX {
@@ -556,6 +621,12 @@ pub(super) fn compact_binaries(
         ctx.pinned_binary_buffers.shrink_to_fit();
     }
     let mut new_pool = BinaryPool::new();
+    if new_len > 0 {
+        new_pool.reserve(new_len);
+        if shrink {
+            new_pool.chunks.shrink_to_fit();
+        }
+    }
     let mut new_hdrs = Vec::with_capacity(new_len);
     let mut new_caps = Vec::with_capacity(new_len);
     let mut live_bytes = 0usize;
@@ -600,29 +671,73 @@ pub(super) fn replace_view(ctx: &mut JitContext, slot: usize, view: CowBinary) {
 }
 
 #[inline]
+pub(super) fn mount_empty_slot0_fast(ctx: &mut JitContext) {
+    if ctx.binaries.len == 0
+        && !ctx.binaries.chunks.is_empty()
+        && ctx.binaries.chunks[0].is_empty()
+        && ctx.binaries.chunks[0].capacity() >= 1
+        && ctx.binary_headers.is_empty()
+        && ctx.binary_headers.capacity() >= 1
+        && ctx.binary_caps.is_empty()
+        && ctx.binary_caps.capacity() >= 1
+    {
+        unsafe {
+            let slot = ctx.binaries.push_unchecked_ptr(CowBinary::Inline {
+                len: 0,
+                buf: [0; INLINE_BIN_CAP],
+            });
+            let slice = (*slot).as_slice();
+            let hptr = ctx.binary_headers.as_mut_ptr();
+            hptr.write(super::vec::VecHeader {
+                ptr: slice.as_ptr(),
+                len: 0,
+            });
+            ctx.binary_headers.set_len(1);
+            ctx.binary_headers_ptr = hptr;
+            let cptr = ctx.binary_caps.as_mut_ptr();
+            cptr.write(0);
+            ctx.binary_caps.set_len(1);
+            ctx.binary_caps_ptr = cptr;
+        }
+        return;
+    }
+    let _ = push_view(ctx, CowBinary::empty());
+}
+
+#[inline]
 pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
     if !check_alloc(ctx, size_of::<super::vec::VecHeader<u8>>()) {
         return None;
     }
     let id = ctx.binaries.len();
     let wcap = compute_write_cap(&view);
-    if id == ctx.binaries.capacity() && ctx.binaries.try_reserve(BIN_CHUNK_SIZE).is_err() {
+    if id == ctx.binaries.capacity() && ctx.binaries.try_reserve(1).is_err() {
         ctx.fault = FAULT_MEMORY;
         return None;
     }
     ctx.binaries.push(view);
     let slice = ctx.binaries[id].as_slice();
-    let hdr_realloc = ctx.binary_headers.len() == ctx.binary_headers.capacity();
+    let hdr_len = ctx.binary_headers.len();
+    let hdr_cap = ctx.binary_headers.capacity();
+    let hdr_realloc = hdr_len == hdr_cap;
+    if hdr_realloc && hdr_cap < 4 {
+        let _ = ctx.binary_headers.try_reserve_exact(hdr_cap.max(1));
+    }
     ctx.binary_headers.push(super::vec::VecHeader {
         ptr: slice.as_ptr(),
         len: slice.len() as u64,
     });
-    if hdr_realloc {
+    if hdr_realloc || ctx.binary_headers_ptr.is_null() {
         ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
     }
-    let cap_realloc = ctx.binary_caps.len() == ctx.binary_caps.capacity();
+    let cap_len = ctx.binary_caps.len();
+    let cap_cap = ctx.binary_caps.capacity();
+    let cap_realloc = cap_len == cap_cap;
+    if cap_realloc && cap_cap < 4 {
+        let _ = ctx.binary_caps.try_reserve_exact(cap_cap.max(1));
+    }
     ctx.binary_caps.push(wcap);
-    if cap_realloc {
+    if cap_realloc || ctx.binary_caps_ptr.is_null() {
         ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
     }
     Some(id as u64)

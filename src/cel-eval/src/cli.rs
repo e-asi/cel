@@ -863,8 +863,10 @@ pub fn run_standalone_celx1(
  app_args: Vec<String>,
 ) -> i32 {
  crate::crash_dump::install_panic_dump_hook(Some(crate::crash_dump::DEFAULT_CRASH_DUMP_PATH));
- let mut runtime = Runtime::default();
- runtime.handle_signals = true;
+ let mut runtime = Runtime {
+  handle_signals: true,
+  ..Default::default()
+ };
  if (embedded.flags & celc_project::bundle::CELX1_FLAG_SERVICE) != 0 {
   runtime.service = Some(Default::default());
  }

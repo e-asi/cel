@@ -144,6 +144,7 @@ struct SharedRuntime {
     idle_bits: CachePadded<Box<[AtomicUsize]>>,
     has_io_hook: AtomicBool,
     io_hook: Mutex<Option<std::sync::Weak<dyn IdlePollHook>>>,
+    engine_ctx: std::sync::atomic::AtomicPtr<()>,
 }
 
 const MAX_DIRECT_STEP_DEPTH: u8 = 4;
@@ -152,14 +153,17 @@ type NextSlotItem = (u32, i64, u8);
 type ActiveWorkerCtx = (
     usize,
     usize,
-    u8,
     *mut Option<NextSlotItem>,
     *const Worker<u32>,
     *const Worker<u32>,
+    *mut HierarchicalWheel<RecvWait>,
 );
 
 thread_local! {
     static ACTIVE_PROC_WORKER: Cell<Option<ActiveWorkerCtx>> = const { Cell::new(None) };
+    /// Bit 0 = currently inside `step_fn`; bits 1..9 = `cur_chain_hops: u8`.
+    static ACTIVE_STEP_HOPS: Cell<u16> = const { Cell::new(0) };
+    static WORKER_CACHED_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
     static LAST_STEP_OUTCOME: Cell<Option<StepOutcome>> = const { Cell::new(None) };
     static DIRECT_STEP_DEPTH: Cell<u8> = const { Cell::new(0) };
     static INLINE_CALL_WAITER: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
@@ -174,11 +178,22 @@ struct DirectStepGuard {
 impl Drop for DirectStepGuard {
     #[inline]
     fn drop(&mut self) {
-        DIRECT_STEP_DEPTH.with(|c| c.set(self.prev_depth));
-        INLINE_CALL_WAITER.with(|c| c.set(self.prev_waiter));
+        let _ = DIRECT_STEP_DEPTH.try_with(|c| c.set(self.prev_depth));
+        let _ = INLINE_CALL_WAITER.try_with(|c| c.set(self.prev_waiter));
         let prev = self.prev_outcome.take();
-        LAST_STEP_OUTCOME.with(|c| c.set(prev));
+        let _ = LAST_STEP_OUTCOME.try_with(|c| c.set(prev));
     }
+}
+
+/// Fast worker-cached monotonic timestamp (refreshed at least every 8 scheduler steps and on
+/// every wheel/idle transition; falls back to `Instant::now()` outside worker threads).
+#[inline(always)]
+pub fn approx_now() -> Instant {
+    WORKER_CACHED_NOW
+        .try_with(|c| c.get())
+        .ok()
+        .flatten()
+        .unwrap_or_else(Instant::now)
 }
 
 impl SharedRuntime {
@@ -190,9 +205,11 @@ impl SharedRuntime {
     #[inline(always)]
     fn pick_worker_hint(&self) -> usize {
         let self_id = (self as *const Self) as usize;
-        if let Ok(Some((id, w_idx, ..))) = ACTIVE_PROC_WORKER.try_with(|c| c.get()) {
-            if id == self_id {
-                return w_idx;
+        if ACTIVE_STEP_HOPS.try_with(|c| c.get()).unwrap_or(0) != 0 {
+            if let Ok(Some((id, w_idx, ..))) = ACTIVE_PROC_WORKER.try_with(|c| c.get()) {
+                if id == self_id {
+                    return w_idx;
+                }
             }
         }
         self.next_affinity.fetch_add(1, Ordering::Relaxed) % self.worker_count()
@@ -214,18 +231,14 @@ impl SharedRuntime {
         let prev = word.fetch_and(!mask, Ordering::SeqCst);
         if (prev & mask) != 0 {
             self.parked_count.0.fetch_sub(1, Ordering::SeqCst);
-            let mut woke_io = false;
             if self.has_io_hook.load(Ordering::Acquire) {
                 if let Some(weak) = self.io_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     if let Some(h) = weak.upgrade() {
                         h.wake_worker(worker_idx);
-                        woke_io = true;
                     }
                 }
             }
-            if !woke_io {
-                threads[worker_idx].unpark();
-            }
+            threads[worker_idx].unpark();
         }
     }
 
@@ -256,10 +269,13 @@ impl SharedRuntime {
         let self_id = (self as *const Self) as usize;
         let home = (slot.home_worker.load(Ordering::Relaxed) as usize) % self.worker_count();
 
-        if let Ok(Some((id, w_idx, chain_hops, next_ptr, norm_ptr, high_ptr))) =
-            ACTIVE_PROC_WORKER.try_with(|c| c.get())
-        {
-            if id == self_id {
+        let step_hops = ACTIVE_STEP_HOPS.try_with(|c| c.get()).unwrap_or(0);
+        if (step_hops & 1) != 0 {
+            if let Ok(Some((id, w_idx, next_ptr, norm_ptr, high_ptr, _wheel_ptr))) =
+                ACTIVE_PROC_WORKER.try_with(|c| c.get())
+            {
+                let chain_hops = (step_hops >> 1) as u8;
+                if id == self_id {
                 let route_remote_caller = home != w_idx
                     && (slot.call_epoch.load(Ordering::Relaxed) & CALL_STATE_MASK) == CALL_READY;
                 if !route_remote_caller {
@@ -314,6 +330,7 @@ impl SharedRuntime {
                     self.wake_any_preferred(home);
                 }
                 return;
+                }
             }
         }
 
@@ -327,6 +344,62 @@ impl SharedRuntime {
         self.wake_any_preferred(home);
     }
 
+    #[inline(always)]
+    fn try_claim_into_local_next_slot(
+        &self,
+        slot_index: u32,
+        slot: &ProcessSlot,
+        cur: u32,
+        rem_reds: i64,
+    ) -> Option<bool> {
+        if rem_reds <= 64 || (cur & (FLAG_SYS_PRIO | FLAG_EXITING)) != 0 {
+            return None;
+        }
+        let step_hops = ACTIVE_STEP_HOPS.try_with(|c| c.get()).unwrap_or(0);
+        if (step_hops & 1) == 0 {
+            return None;
+        }
+        let (id, w_idx, next_ptr, norm_ptr, _high_ptr, _wheel_ptr) =
+            ACTIVE_PROC_WORKER.try_with(|c| c.get()).ok().flatten()?;
+        if id != (self as *const Self) as usize {
+            return None;
+        }
+        let home = (slot.home_worker.load(Ordering::Relaxed) as usize) % self.worker_count();
+        if home != w_idx
+            && (slot.call_epoch.load(Ordering::Relaxed) & CALL_STATE_MASK) == CALL_READY
+        {
+            return None;
+        }
+        let next_cell = unsafe { &mut *next_ptr };
+        if next_cell.is_some() {
+            return None;
+        }
+        let chain_hops = (step_hops >> 1) as u8;
+        let norm_empty = unsafe { (*norm_ptr).is_empty() }
+            && self.remote_queues[w_idx].0.ext_normal.is_empty();
+        let hop_cap = if norm_empty {
+            MAX_SOLO_NEXT_HOPS
+        } else {
+            MAX_NEXT_HOPS
+        };
+        if chain_hops >= hop_cap {
+            return None;
+        }
+        let desired = (cur & !(STATE_MASK | FLAG_NOTIFIED)) | STATE_RUNNING | FLAG_SCHEDULED;
+        match slot.flags.compare_exchange_weak(
+            cur,
+            desired,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                *next_cell = Some((slot_index, rem_reds, chain_hops + 1));
+                Some(true)
+            }
+            Err(_) => Some(false),
+        }
+    }
+
     #[inline]
     fn notify_slot(&self, slot_index: u32, slot: &ProcessSlot, allow_next_slot_reds: Option<i64>) {
         let mut cur = slot.flags.load(Ordering::Acquire);
@@ -336,6 +409,16 @@ impl SharedRuntime {
                 return;
             }
             if (cur & FLAG_SCHEDULED) == 0 && st == STATE_WAITING {
+                if let Some(rem_reds) = allow_next_slot_reds {
+                    match self.try_claim_into_local_next_slot(slot_index, slot, cur, rem_reds) {
+                        Some(true) => return,
+                        Some(false) => {
+                            cur = slot.flags.load(Ordering::Acquire);
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
                 let desired = (cur & !STATE_MASK) | STATE_RUNNABLE | FLAG_SCHEDULED | FLAG_NOTIFIED;
                 match slot.flags.compare_exchange_weak(
                     cur,
@@ -652,8 +735,18 @@ impl<'a> ProcContext<'a> {
     #[inline(always)]
     pub fn set_code_epoch(&mut self, epoch: u32) {
         unsafe {
-            self.slot.consumer_mut().code_epoch = epoch;
+            self.slot.consumer_mut().set_code_epoch(epoch);
         }
+    }
+
+    #[inline(always)]
+    pub fn engine_context(&self) -> *mut () {
+        self.shared.engine_ctx.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn pcb_slot(&self) -> &ProcessSlot {
+        self.slot
     }
 
     #[inline]
@@ -777,6 +870,9 @@ impl<'a> ProcContext<'a> {
         variant_tag: u16,
         req: Req,
     ) -> Result<(u64, Option<MonitorRef>), ExitReason> {
+        if server == self.pid {
+            return Err(ExitReason::CallingSelf);
+        }
         let dst = self.shared.table.resolve(server).ok_or(ExitReason::Noproc)?;
         let token = unsafe { self.slot.arm_call_waiting() };
         let env = Envelope::gen_call(self.pid, token, variant_tag, req);
@@ -1006,10 +1102,18 @@ impl<'a> ProcContext<'a> {
                     let self_shared_id = (self.shared as *const SharedRuntime) as usize;
                     let depth = DIRECT_STEP_DEPTH.with(|c| c.get());
                     if depth < MAX_DIRECT_STEP_DEPTH {
-                        if let Ok(Some((active_id, w_idx, _chain_hops, _next_ptr, norm_ptr, high_ptr))) =
-                            ACTIVE_PROC_WORKER.try_with(|c| c.get())
-                        {
-                            if active_id == self_shared_id {
+                        let step_hops = ACTIVE_STEP_HOPS.try_with(|c| c.get()).unwrap_or(0);
+                        if (step_hops & 1) != 0 {
+                            if let Ok(Some((
+                                active_id,
+                                w_idx,
+                                _next_ptr,
+                                norm_ptr,
+                                high_ptr,
+                                wheel_ptr,
+                            ))) = ACTIVE_PROC_WORKER.try_with(|c| c.get())
+                            {
+                                if active_id == self_shared_id {
                                 let desired = (cur & !(STATE_MASK | FLAG_NOTIFIED))
                                     | STATE_RUNNING
                                     | FLAG_SCHEDULED;
@@ -1031,7 +1135,9 @@ impl<'a> ProcContext<'a> {
                                         w_idx,
                                         norm_ptr,
                                         high_ptr,
+                                        wheel_ptr,
                                     );
+                                }
                                 }
                             }
                         }
@@ -1054,6 +1160,7 @@ impl<'a> ProcContext<'a> {
         w_idx: usize,
         norm_ptr: *const Worker<u32>,
         high_ptr: *const Worker<u32>,
+        wheel_ptr: *mut HierarchicalWheel<RecvWait>,
     ) -> Option<ExitReason> {
         let slot_idx = server.slot_index();
         let norm_q = unsafe { &*norm_ptr };
@@ -1125,9 +1232,11 @@ impl<'a> ProcContext<'a> {
             StepOutcome::Exited { reason, reds_used } => {
                 let spent = reds_used.max(1);
                 unsafe {
-                    dst.frame_mut()
-                        .reductions_total
-                        .fetch_add(spent as u64, Ordering::Relaxed);
+                    let rt_cell = &dst.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
+                        Ordering::Relaxed,
+                    );
                 }
                 self.reds_left -= spent;
                 let broadcast_r = reason.broadcast_reason();
@@ -1156,9 +1265,11 @@ impl<'a> ProcContext<'a> {
             StepOutcome::Yielded { reds_used } => {
                 let spent = reds_used.max(1);
                 unsafe {
-                    dst.frame_mut()
-                        .reductions_total
-                        .fetch_add(spent as u64, Ordering::Relaxed);
+                    let rt_cell = &dst.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
+                        Ordering::Relaxed,
+                    );
                 }
                 self.reds_left -= spent;
                 dst.sched_hops.store(0, Ordering::Relaxed);
@@ -1176,24 +1287,25 @@ impl<'a> ProcContext<'a> {
             }
             StepOutcome::Hibernate { reds_used } => {
                 let spent = reds_used.max(1);
-                let has_timer = unsafe {
-                    dst.frame_mut()
-                        .reductions_total
-                        .fetch_add(spent as u64, Ordering::Relaxed);
+                unsafe {
+                    let rt_cell = &dst.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
+                        Ordering::Relaxed,
+                    );
                     dst.hibernate_shrink();
-                    dst.consumer_mut().wait_timer_handle != 0
-                };
-                self.reds_left -= spent;
-                if !has_timer {
-                    park_or_reschedule_slot(slot_idx, dst, high_q, norm_q);
-                } else {
-                    dst.flags
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
-                            Some((f & !STATE_MASK) | STATE_RUNNABLE)
-                        })
-                        .ok();
-                    norm_q.push(slot_idx);
+                    let cz = dst.consumer_mut();
+                    let owner_w = cz.wait_timer_worker();
+                    release_wait_timer_on_worker(
+                        &mut cz.wait_timer_handle,
+                        owner_w,
+                        w_idx,
+                        &mut *wheel_ptr,
+                        self.shared,
+                    );
                 }
+                self.reds_left -= spent;
+                park_or_reschedule_slot(slot_idx, dst, high_q, norm_q);
                 None
             }
             StepOutcome::WaitReceive {
@@ -1204,28 +1316,30 @@ impl<'a> ProcContext<'a> {
                 timeout_ms,
                 reds_used,
             } => {
+                let is_wait_call = matches!(outcome, StepOutcome::WaitCall { .. });
                 let spent = reds_used.max(1);
                 let should_restub = self.shared.table.live_count() >= RESTUB_LIVE_WATERMARK;
-                let has_timer = unsafe {
-                    dst.frame_mut()
-                        .reductions_total
-                        .fetch_add(spent as u64, Ordering::Relaxed);
+                unsafe {
+                    let rt_cell = &dst.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
+                        Ordering::Relaxed,
+                    );
                     if should_restub {
                         dst.restub_if_drained();
                     }
-                    dst.consumer_mut().wait_timer_handle != 0
-                };
-                self.reds_left -= spent;
-                if timeout_ms == TIMEOUT_INFINITY && !has_timer {
-                    park_or_reschedule_slot(slot_idx, dst, high_q, norm_q);
-                } else {
-                    dst.flags
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
-                            Some((f & !STATE_MASK) | STATE_RUNNABLE)
-                        })
-                        .ok();
-                    norm_q.push(slot_idx);
+                    arm_or_release_wait_timer_on_worker(
+                        slot_idx,
+                        dst,
+                        is_wait_call,
+                        timeout_ms,
+                        w_idx,
+                        &mut *wheel_ptr,
+                        self.shared,
+                    );
                 }
+                self.reds_left -= spent;
+                park_or_reschedule_slot(slot_idx, dst, high_q, norm_q);
                 None
             }
         }
@@ -1240,6 +1354,9 @@ impl<'a> ProcContext<'a> {
         mut env: Envelope,
         timeout_ms: u64,
     ) -> Result<Result<FastT, (u64, Option<MonitorRef>)>, ExitReason> {
+        if server == self.pid {
+            return Err(ExitReason::CallingSelf);
+        }
         let dst = self.shared.table.resolve(server).ok_or(ExitReason::Noproc)?;
         let token = unsafe { self.slot.arm_call_waiting() };
         env.kind = EnvelopeKind::GenCall as u8;
@@ -1315,8 +1432,14 @@ impl<'a> ProcContext<'a> {
         mut env: Envelope,
         timeout_ms: u64,
     ) -> Result<Result<Envelope, (u64, Option<MonitorRef>)>, ExitReason> {
+        if server == self.pid {
+            return Err(ExitReason::CallingSelf);
+        }
         let dst = self.shared.table.resolve(server).ok_or(ExitReason::Noproc)?;
-        let token = unsafe { self.slot.arm_call_waiting() };
+        // Keep `call_epoch` in `CALL_IDLE` (`arm_fast_slot = false`) so every replier
+        // delivers a full typed `EnvelopeKind::GenReply` into the mailbox instead of
+        // stranding a `<= 24B` reply inside the untyped `fast_reply` slot!
+        let token = unsafe { self.slot.alloc_call_token(false) };
         env.kind = EnvelopeKind::GenCall as u8;
         env.sender_or_mref = self.pid.raw();
         env.reply_token = token;
@@ -1409,9 +1532,13 @@ impl<'a> ProcContext<'a> {
         &mut self,
         server: Pid,
         mut env: Envelope,
+        arm_fast_slot: bool,
     ) -> Result<(u64, Option<MonitorRef>), ExitReason> {
+        if server == self.pid {
+            return Err(ExitReason::CallingSelf);
+        }
         let dst = self.shared.table.resolve(server).ok_or(ExitReason::Noproc)?;
-        let token = unsafe { self.slot.arm_call_waiting() };
+        let token = unsafe { self.slot.alloc_call_token(arm_fast_slot) };
         env.kind = EnvelopeKind::GenCall as u8;
         env.sender_or_mref = self.pid.raw();
         env.reply_token = token;
@@ -1538,7 +1665,7 @@ impl<'a> ProcContext<'a> {
         };
         if let Some(fast_val) = fast_opt {
             if size_of::<FastT>() <= 24 && align_of::<FastT>() <= 8 {
-                return match caller_slot.try_write_fast_reply(reply_token, fast_val) {
+                match caller_slot.try_write_fast_reply(reply_token, fast_val) {
                     Ok(true) => {
                         if INLINE_CALL_WAITER.with(|c| c.get())
                             != Some((caller.raw(), reply_token))
@@ -1549,10 +1676,11 @@ impl<'a> ProcContext<'a> {
                                 Some(self.reds_left),
                             );
                         }
-                        true
+                        return true;
                     }
-                    Ok(false) | Err(_) => false,
-                };
+                    Ok(false) => return false,
+                    Err(_) => {}
+                }
             }
         }
         let expected = (reply_token << 2) | CALL_WAITING;
@@ -1669,6 +1797,12 @@ impl<'a> ProcContext<'a> {
 }
 
 // === Zero-Heap Inline-Frame Monomorphized Trampoline ===
+
+/// Store the `StepOutcome` produced by a raw `JitResumeFn` invoked via `spawn_raw_pcb`.
+#[inline(always)]
+pub fn set_last_step_outcome(outcome: StepOutcome) {
+    LAST_STEP_OUTCOME.with(|c| c.set(Some(outcome)));
+}
 
 struct InlineCell<S, F> {
     state: S,
@@ -2076,7 +2210,7 @@ fn cancel_biz_timer(shared: &SharedRuntime, tref: TimerRef) -> bool {
     let shard = &shared.biz_wheels[w_idx].0;
     let removed = {
         let mut wheel = shard.wheel.lock().unwrap_or_else(|e| e.into_inner());
-        wheel.remove_low20(tref.wheel_slot(), tref.gen_low20())
+        wheel.remove_gen30(tref.wheel_slot(), tref.odd_gen30())
     };
     if let Some(item) = removed {
         shard.count.fetch_sub(1, Ordering::Relaxed);
@@ -2137,7 +2271,7 @@ fn reap_process_on_worker(
         .ok();
 
     let cz = unsafe { slot.consumer_mut() };
-    let owner_w = cz.wait_timer_worker;
+    let owner_w = cz.wait_timer_worker();
     release_wait_timer_on_worker(
         &mut cz.wait_timer_handle,
         owner_w,
@@ -2271,8 +2405,30 @@ fn proc_worker_loop(
     let mut high_burst: u8 = 0;
     let mut last_wheel_tick = Instant::now();
     let mut rng_seed = (worker_idx.wrapping_mul(2654435761)) ^ 0x9E37_79B9;
+    let mut now_step_tick: u8 = 0;
+    let mut recent_wait_slots = [u32::MAX; 4];
+    let mut recent_wait_cursor: usize = 0;
+    WORKER_CACHED_NOW.with(|c| c.set(Some(Instant::now())));
 
     let shared_id = Arc::as_ptr(&shared) as usize;
+    struct WorkerTlsClearGuard;
+    impl Drop for WorkerTlsClearGuard {
+        fn drop(&mut self) {
+            let _ = ACTIVE_STEP_HOPS.try_with(|c| c.set(0));
+            let _ = ACTIVE_PROC_WORKER.try_with(|c| c.set(None));
+        }
+    }
+    let _worker_tls_guard = WorkerTlsClearGuard;
+    ACTIVE_PROC_WORKER.with(|c| {
+        c.set(Some((
+            shared_id,
+            worker_idx,
+            &raw mut next_slot,
+            &local_normal as *const Worker<u32>,
+            &local_high as *const Worker<u32>,
+            &raw mut recv_wheel,
+        )));
+    });
     let nw = shared.worker_count();
     let bpw = usize::BITS as usize;
     let idle_word = &shared.idle_bits.0[worker_idx / bpw];
@@ -2680,6 +2836,7 @@ fn proc_worker_loop(
             if (idle_word.fetch_and(!idle_mask, Ordering::SeqCst) & idle_mask) != 0 {
                 shared.parked_count.0.fetch_sub(1, Ordering::SeqCst);
             }
+            WORKER_CACHED_NOW.with(|c| c.set(Some(Instant::now())));
             continue;
         };
 
@@ -2687,18 +2844,27 @@ fn proc_worker_loop(
             continue;
         };
         slot.home_worker.store(worker_idx as u16, Ordering::Relaxed);
+        now_step_tick = now_step_tick.wrapping_add(1);
+        if (now_step_tick & 7) == 0 {
+            WORKER_CACHED_NOW.with(|c| c.set(Some(Instant::now())));
+        }
 
         {
             let cz = unsafe { slot.consumer_mut() };
             cz.timer_epoch = cz.timer_epoch.wrapping_add(1).max(1);
         }
 
-        let prev_flags = slot
-            .flags
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
-                Some((f & !(STATE_MASK | FLAG_NOTIFIED)) | STATE_RUNNING)
-            })
-            .unwrap_or(0);
+        let fast_cur = slot.flags.load(Ordering::Acquire);
+        let prev_flags =
+            if (fast_cur & (STATE_MASK | FLAG_NOTIFIED | FLAG_EXITING)) == STATE_RUNNING {
+                fast_cur
+            } else {
+                slot.flags
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                        Some((f & !(STATE_MASK | FLAG_NOTIFIED)) | STATE_RUNNING)
+                    })
+                    .unwrap_or(0)
+            };
 
         if (prev_flags & FLAG_EXITING) != 0 {
             let reason = if (prev_flags & FLAG_KILLED) != 0 {
@@ -2726,16 +2892,7 @@ fn proc_worker_loop(
             continue;
         };
 
-        ACTIVE_PROC_WORKER.with(|c| {
-            c.set(Some((
-                shared_id,
-                worker_idx,
-                cur_chain_hops,
-                &raw mut next_slot,
-                &local_normal as *const Worker<u32>,
-                &local_high as *const Worker<u32>,
-            )));
-        });
+        ACTIVE_STEP_HOPS.with(|c| c.set((u16::from(cur_chain_hops) << 1) | 1));
 
         let pcb_ptr = slot as *const ProcessSlot;
         let mut ctx = ProcContext {
@@ -2754,7 +2911,7 @@ fn proc_worker_loop(
             LAST_STEP_OUTCOME.with(|c| c.take())
         }));
 
-        ACTIVE_PROC_WORKER.with(|c| c.set(None));
+        ACTIVE_STEP_HOPS.with(|c| c.set(0));
 
         let outcome = match call_res {
             Ok(Some(out)) => out,
@@ -2771,18 +2928,22 @@ fn proc_worker_loop(
         match outcome {
             StepOutcome::Exited { reason, reds_used } => {
                 unsafe {
-                    slot.frame_mut()
-                        .reductions_total
-                        .fetch_add(reds_used.max(1) as u64, Ordering::Relaxed);
+                    let rt_cell = &slot.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(reds_used.max(1) as u64),
+                        Ordering::Relaxed,
+                    );
                 }
                 reds_since_tick += reds_used.max(1);
                 reap_process_on_worker(slot_idx, reason, worker_idx, &mut recv_wheel, &shared);
             }
             StepOutcome::Yielded { reds_used } => {
                 unsafe {
-                    slot.frame_mut()
-                        .reductions_total
-                        .fetch_add(reds_used.max(1) as u64, Ordering::Relaxed);
+                    let rt_cell = &slot.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(reds_used.max(1) as u64),
+                        Ordering::Relaxed,
+                    );
                 }
                 reds_since_tick += reds_used.max(1);
                 slot.sched_hops.store(0, Ordering::Relaxed);
@@ -2808,12 +2969,14 @@ fn proc_worker_loop(
             }
             StepOutcome::Hibernate { reds_used } => {
                 unsafe {
-                    slot.frame_mut()
-                        .reductions_total
-                        .fetch_add(reds_used.max(1) as u64, Ordering::Relaxed);
+                    let rt_cell = &slot.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(reds_used.max(1) as u64),
+                        Ordering::Relaxed,
+                    );
                     slot.hibernate_shrink();
                     let cz = slot.consumer_mut();
-                    let owner_w = cz.wait_timer_worker;
+                    let owner_w = cz.wait_timer_worker();
                     release_wait_timer_on_worker(
                         &mut cz.wait_timer_handle,
                         owner_w,
@@ -2834,84 +2997,128 @@ fn proc_worker_loop(
             } => {
                 let is_wait_call = matches!(outcome, StepOutcome::WaitCall { .. });
                 let spent = reds_used.max(1);
-                let should_restub = shared.table.live_count() >= RESTUB_LIVE_WATERMARK;
+                let is_hot_repeat = recent_wait_slots.contains(&slot_idx);
+                if !is_hot_repeat {
+                    recent_wait_slots[recent_wait_cursor] = slot_idx;
+                    recent_wait_cursor = (recent_wait_cursor + 1) & 3;
+                }
+                let should_restub =
+                    !is_hot_repeat && shared.table.live_count() >= RESTUB_LIVE_WATERMARK;
                 unsafe {
-                    slot.frame_mut()
-                        .reductions_total
-                        .fetch_add(spent as u64, Ordering::Relaxed);
+                    let rt_cell = &slot.frame_mut().reductions_total;
+                    rt_cell.store(
+                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
+                        Ordering::Relaxed,
+                    );
                     if should_restub {
                         slot.restub_if_drained();
                     }
                 }
                 reds_since_tick += spent;
 
-                // Protocol 5.2 step C2: Check `FLAG_NOTIFIED | FLAG_EXITING | CALL_READY` BEFORE
-                // touching `Instant::now()` or arming `recv_wheel`!
-                let cur_flags = slot.flags.load(Ordering::Acquire);
-                let already_woken = (cur_flags & (FLAG_NOTIFIED | FLAG_EXITING)) != 0
-                    || (is_wait_call
-                        && (slot.call_epoch.load(Ordering::Acquire) & CALL_STATE_MASK)
-                            == CALL_READY);
-
-                let cz = unsafe { slot.consumer_mut() };
-                if !already_woken {
-                    if timeout_ms == TIMEOUT_INFINITY {
-                        let owner_w = cz.wait_timer_worker;
-                        release_wait_timer_on_worker(
-                            &mut cz.wait_timer_handle,
-                            owner_w,
-                            worker_idx,
-                            &mut recv_wheel,
-                            &shared,
-                        );
-                    } else if timeout_ms > 0 {
-                        let now = Instant::now();
-                        let due = now + Duration::from_millis(timeout_ms);
-                        let new_epoch = cz.timer_epoch;
-                        let mut rescheduled = false;
-                        if cz.wait_timer_handle != 0 {
-                            let prev_w = cz.wait_timer_worker as usize;
-                            if let Some(prev_handle) = TimerHandle::from_raw(cz.wait_timer_handle) {
-                                if prev_w == worker_idx {
-                                    rescheduled =
-                                        recv_wheel.reschedule_in_place(prev_handle, due, |w| {
-                                            w.slot = slot_idx;
-                                            w.epoch = new_epoch;
-                                        });
-                                    if !rescheduled {
-                                        let _ = recv_wheel.remove(prev_handle);
-                                        cz.wait_timer_handle = 0;
-                                    }
-                                } else {
-                                    if prev_w < shared.remote_queues.len() {
-                                        shared.remote_queues[prev_w]
-                                            .0
-                                            .remote_cancels
-                                            .push(prev_handle);
-                                    }
-                                    cz.wait_timer_handle = 0;
-                                }
-                            } else {
-                                cz.wait_timer_handle = 0;
-                            }
-                        }
-                        if !rescheduled {
-                            let h = recv_wheel.insert_with_now(
-                                now,
-                                due,
-                                RecvWait {
-                                    slot: slot_idx,
-                                    epoch: new_epoch,
-                                },
-                            );
-                            cz.wait_timer_handle = h.raw();
-                            cz.wait_timer_worker = worker_idx as u16;
-                        }
-                    }
+                unsafe {
+                    arm_or_release_wait_timer_on_worker(
+                        slot_idx,
+                        slot,
+                        is_wait_call,
+                        timeout_ms,
+                        worker_idx,
+                        &mut recv_wheel,
+                        &shared,
+                    );
                 }
 
                 park_or_reschedule_slot(slot_idx, slot, &local_high, &local_normal);
             }
+        }
+    }
+}
+
+/// Shared Protocol 5.3 timer arming/rescheduling for both worker-loop turns and same-core
+/// `execute_claimed_target_inline` direct steps (eliminating the redundant 2nd `norm_q` turn!).
+///
+/// # Safety
+/// Caller must hold exclusive `FLAG_SCHEDULED` ownership of `slot` and unique access to `recv_wheel`.
+#[inline]
+unsafe fn arm_or_release_wait_timer_on_worker(
+    slot_idx: u32,
+    slot: &ProcessSlot,
+    is_wait_call: bool,
+    timeout_ms: u64,
+    worker_idx: usize,
+    recv_wheel: &mut HierarchicalWheel<RecvWait>,
+    shared: &SharedRuntime,
+) {
+    let cur_flags = slot.flags.load(Ordering::Acquire);
+    let already_woken = (cur_flags & (FLAG_NOTIFIED | FLAG_EXITING)) != 0
+        || (is_wait_call
+            && (slot.call_epoch.load(Ordering::Acquire) & CALL_STATE_MASK) == CALL_READY);
+
+    let cz = unsafe { slot.consumer_mut() };
+    if already_woken {
+        return;
+    }
+    if timeout_ms == TIMEOUT_INFINITY {
+        let owner_w = cz.wait_timer_worker();
+        release_wait_timer_on_worker(
+            &mut cz.wait_timer_handle,
+            owner_w,
+            worker_idx,
+            recv_wheel,
+            shared,
+        );
+    } else if timeout_ms == 0 {
+        let owner_w = cz.wait_timer_worker();
+        release_wait_timer_on_worker(
+            &mut cz.wait_timer_handle,
+            owner_w,
+            worker_idx,
+            recv_wheel,
+            shared,
+        );
+        slot.flags
+            .fetch_or(FLAG_TIMEOUT_FIRED | FLAG_NOTIFIED, Ordering::AcqRel);
+    } else {
+        let now = approx_now();
+        let due = now + Duration::from_millis(timeout_ms);
+        let new_epoch = cz.timer_epoch;
+        let mut rescheduled = false;
+        if cz.wait_timer_handle != 0 {
+            let prev_w = cz.wait_timer_worker() as usize;
+            if let Some(prev_handle) = TimerHandle::from_raw(cz.wait_timer_handle) {
+                if prev_w == worker_idx {
+                    rescheduled = recv_wheel.reschedule_in_place(prev_handle, due, |w| {
+                        w.slot = slot_idx;
+                        w.epoch = new_epoch;
+                    });
+                    if !rescheduled {
+                        let _ = recv_wheel.remove(prev_handle);
+                        cz.wait_timer_handle = 0;
+                    }
+                } else {
+                    if prev_w < shared.remote_queues.len() {
+                        shared.remote_queues[prev_w]
+                            .0
+                            .remote_cancels
+                            .push(prev_handle);
+                    }
+                    cz.wait_timer_handle = 0;
+                }
+            } else {
+                cz.wait_timer_handle = 0;
+            }
+        }
+        if !rescheduled {
+            let h = recv_wheel.insert_with_now(
+                now,
+                due,
+                RecvWait {
+                    slot: slot_idx,
+                    epoch: new_epoch,
+                },
+            );
+            cz.wait_timer_handle = h.raw();
+            cz.set_wait_timer_worker(worker_idx as u16);
         }
     }
 }
@@ -3020,6 +3227,7 @@ impl ProcRuntime {
             idle_bits: CachePadded(idle_bits),
             has_io_hook: AtomicBool::new(false),
             io_hook: Mutex::new(None),
+            engine_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         });
 
         let mut high_workers = Vec::with_capacity(nw);
@@ -3129,13 +3337,98 @@ impl ProcHandle {
         self.shared.table.resident_table_bytes()
     }
 
+    #[inline]
+    pub fn set_engine_context(&self, ptr: *mut ()) {
+        self.shared.engine_ctx.store(ptr, Ordering::Release);
+    }
+
+    /// Spawn a PCB-native process writing directly into `ProcessSlot` (`16`-word `inline_frame`,
+    /// `0` `InlineCell` / `Arc<EngineShared>` duplication!).
+    ///
+    /// # Safety
+    /// `resume_fn` must properly initialize and drop any state stored in `slot` when called with `ctx_ptr == null`.
+    pub unsafe fn spawn_raw_pcb(
+        &self,
+        initial_flags: u32,
+        cold_parent: Option<Option<Pid>>,
+        atomic_peer: Option<(Pid, bool)>,
+        want_monitor: bool,
+        resume_fn: crate::pcb::JitResumeFn,
+        init_slot: impl FnOnce(&ProcessSlot),
+    ) -> Result<(Pid, Option<MonitorRef>), ProcError> {
+        if self.shared.stopped.load(Ordering::Relaxed) {
+            return Err(ProcError::Stopped);
+        }
+        let w_idx = self.shared.pick_worker_hint();
+        let (pid, slot_ref) = self
+            .shared
+            .table
+            .spawn_slot(w_idx as u16, initial_flags, cold_parent)
+            .ok_or(ProcError::ProcessLimitReached)?;
+
+        init_slot(slot_ref);
+        unsafe {
+            slot_ref.consumer_mut().resume_fn = Some(resume_fn);
+        }
+
+        let mut created_mref = None;
+        let mut parent_already_dead = false;
+        if let Some((peer, is_link)) = atomic_peer {
+            if is_link {
+                if !link_between(&self.shared, peer, pid) {
+                    parent_already_dead = true;
+                }
+            } else if want_monitor {
+                created_mref = Some(monitor_between(&self.shared, peer, pid));
+            }
+        }
+
+        if parent_already_dead {
+            slot_ref
+                .flags
+                .fetch_or(FLAG_EXITING | FLAG_NOTIFIED, Ordering::AcqRel);
+            if let Some(c) = slot_ref.get_or_init_cold() {
+                c.lock().exit_reason = Some(ExitReason::Noproc);
+            }
+        }
+
+        let high = (initial_flags & FLAG_SYS_PRIO) != 0 || parent_already_dead;
+        self.shared
+            .schedule_claimed_slot(pid.slot_index(), slot_ref, high, None);
+        Ok((pid, created_mref))
+    }
+
     pub fn attach_io_hook(&self, hook: std::sync::Weak<dyn IdlePollHook>) {
         *self
             .shared
             .io_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
-        self.shared.has_io_hook.store(true, Ordering::Release);
+        self.shared.has_io_hook.store(true, Ordering::SeqCst);
+        if let Some(threads) = self.shared.threads.get() {
+            for t in threads {
+                t.unpark();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn wake_idle_for_io(&self, shard_hint: usize) {
+        if self.shared.parked_count.0.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let n = self.shared.worker_count();
+        if n == 0 {
+            return;
+        }
+        let w = shard_hint % n;
+        let bpw = usize::BITS as usize;
+        let mask = 1usize << (w % bpw);
+        if (self.shared.idle_bits.0[w / bpw].load(Ordering::Acquire) & mask) != 0 {
+            self.shared.wake_worker(w);
+        } else {
+            self.shared.wake_any_preferred(w);
+        }
     }
 
     /// Spawn a zero-heap inline-frame process (`cold == null` if virgin slot; reused in-place if recycled).
@@ -3328,6 +3621,45 @@ impl ProcHandle {
             }
             Err(_) => false,
         }
+    }
+
+    #[inline]
+    pub fn send_envelope_with_kib(&self, target: Pid, extra_kib: u32, env: Envelope) -> bool {
+        let Some(dst) = self.shared.table.resolve(target) else {
+            return false;
+        };
+        let target_gen = target.generation();
+        match dst.push_envelope_for_gen(target_gen, extra_kib, env) {
+            Ok((qlen, _qbytes_kib)) => {
+                let max_len = dst.max_mailbox_len_relaxed();
+                if max_len > 0 && qlen > max_len {
+                    self.shared.trigger_force_exit(
+                        target.slot_index(),
+                        dst,
+                        target_gen,
+                        ExitReason::MailboxOverflow,
+                        false,
+                    );
+                    false
+                } else {
+                    self.shared.notify_slot(target.slot_index(), dst, None);
+                    true
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn notify_io_ready(&self, pid: Pid) -> bool {
+        let Some(dst) = self.shared.table.resolve(pid) else {
+            return false;
+        };
+        if (dst.generation.load(Ordering::Acquire) & GEN_MASK) != pid.generation() {
+            return false;
+        }
+        self.shared.notify_slot(pid.slot_index(), dst, None);
+        true
     }
 
     #[inline]
@@ -3673,6 +4005,27 @@ impl ProcHandle {
             on_exit,
         });
         true
+    }
+
+    pub fn detach_owned_resource(&self, owner: Pid, resource_id: u64) -> bool {
+        let Some(slot) = self.shared.table.resolve(owner) else {
+            return false;
+        };
+        let ptr = slot.cold.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return false;
+        }
+        let cold = unsafe { &*ptr };
+        let mut g = cold.lock();
+        if !g.is_live_for(owner.generation()) {
+            return false;
+        }
+        if let Some(pos) = g.owned_resources.iter().position(|r| r.id == resource_id) {
+            g.owned_resources.swap_remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn process_info(&self, pid: Pid) -> Option<ProcessInfo> {

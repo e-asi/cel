@@ -1212,10 +1212,11 @@ mod tests{
   }
   impl IdlePollHook for DeadlineHook {
    fn poll_nonblocking(&self, _: usize) -> bool {
-    if !self.fired.load(Ordering::Acquire) && Instant::now() >= self.due {
-     if !self.fired.swap(true, Ordering::AcqRel) {
-      return self.handle.enqueue(Arc::new(NotifyDone(self.done.clone())));
-     }
+    if !self.fired.load(Ordering::Acquire)
+     && Instant::now() >= self.due
+     && !self.fired.swap(true, Ordering::AcqRel)
+    {
+     return self.handle.enqueue(Arc::new(NotifyDone(self.done.clone())));
     }
     false
    }

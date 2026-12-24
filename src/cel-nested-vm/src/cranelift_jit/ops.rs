@@ -10,10 +10,11 @@ use celc_parser::narrow::NarrowInt;
 use celc_parser::wide::WideInt;
 
 use super::lower::{load_slot, store_slot, store_slots, RuntimeHelperRefs};
+use super::map::CONST_MAP_KEY_BIT;
 use super::text::{BORROWED_TEXT_TAG, CONST_TEXT_TAG};
 use super::{
     encode_value, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
-    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_HEADERS_PTR,
+    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_CONST_TEXT_INDEX, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_HEADERS_PTR,
     OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
     WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
     WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
@@ -87,11 +88,37 @@ pub(super) fn check_ctx_fault(builder: &mut FunctionBuilder, ctx_ptr: ClifVal, f
 fn lower_map_key(builder: &mut FunctionBuilder, shape: &ValueShape, key: ClifVal, insert: bool,
     ctx: ClifVal, fault_block: Block, helpers: &mut RuntimeHelperRefs<'_>) -> ClifVal {
     if *shape == ValueShape::HeapText {
+        let ptr_ty = builder.func.dfg.value_type(ctx);
+        let cset_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx, OFF_CONST_TEXT_INDEX);
+        let has_cset = builder.ins().icmp_imm(IntCC::NotEqual, cset_ptr, 0);
+        let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, key, 0);
+        let can_fast = builder.ins().band(has_cset, is_const);
+
+        let fast_blk = builder.create_block();
+        let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
+        let merge_blk = builder.create_block();
+        let merge_h = builder.append_block_param(merge_blk, types::I64);
+
+        builder.ins().brif(can_fast, fast_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(fast_blk);
+        builder.seal_block(fast_blk);
+        let flip = builder.ins().iconst(types::I64, (CONST_TEXT_TAG | CONST_MAP_KEY_BIT) as i64);
+        let fast_h = builder.ins().bxor(key, flip);
+        builder.ins().jump(merge_blk, &[fast_h]);
+
+        builder.switch_to_block(slow_blk);
+        builder.seal_block(slow_blk);
         let create = builder.ins().iconst(types::I8, i64::from(insert));
         let call = helpers.call_map_string_key(builder, &[ctx, key, create]);
-        let handle = builder.inst_results(call)[0];
+        let slow_h = builder.inst_results(call)[0];
         check_ctx_fault(builder, ctx, fault_block);
-        handle
+        builder.ins().jump(merge_blk, &[slow_h]);
+
+        builder.switch_to_block(merge_blk);
+        builder.seal_block(merge_blk);
+        merge_h
     } else {
         let ty = builder.func.dfg.value_type(key);
         pack_slot_to_i64(builder, key, ty)
@@ -1221,6 +1248,69 @@ fn lower_single_op(
             let mut pk_slots = Vec::with_capacity(1);
             lower_map_key_slots(builder, k_shape, &regs[key.0], true, ctx_ptr, fault_block, helpers, &mut pk_slots)?;
             let pk = pk_slots[0];
+            if moved && v_layout.slots.len() == 1 && !needs_deep_clone(v_shape) {
+                let pv = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
+                let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                let handle = regs[source.0][0];
+                let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
+                let h_off = builder.ins().ishl_imm(handle, 4);
+                let hdr = builder.ins().iadd(hdrs, h_off);
+                let wcap = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
+                let can_inline = builder.ins().icmp_imm(IntCC::NotEqual, wcap, 0);
+
+                let fast_blk = builder.create_block();
+                let scan_hdr = builder.create_block();
+                let idx_param = builder.append_block_param(scan_hdr, types::I64);
+                let scan_body = builder.create_block();
+                let hit_blk = builder.create_block();
+                let scan_next = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let done_blk = builder.create_block();
+
+                builder.ins().brif(can_inline, fast_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fast_blk);
+                builder.seal_block(fast_blk);
+                let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                let zero64 = builder.ins().iconst(types::I64, 0);
+                builder.ins().jump(scan_hdr, &[zero64]);
+
+                builder.switch_to_block(scan_hdr);
+                let scan_done = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_param, len);
+                builder.ins().brif(scan_done, slow_blk, &[], scan_body, &[]);
+
+                builder.switch_to_block(scan_body);
+                builder.seal_block(scan_body);
+                let e_off = builder.ins().ishl_imm(idx_param, 4);
+                let slot_addr = builder.ins().iadd(data_ptr, e_off);
+                let ek = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                let hit = builder.ins().icmp(IntCC::Equal, ek, pk);
+                builder.ins().brif(hit, hit_blk, &[], scan_next, &[]);
+
+                builder.switch_to_block(hit_blk);
+                builder.seal_block(hit_blk);
+                builder.ins().store(MemFlags::trusted(), pv, slot_addr, 8);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(scan_next);
+                builder.seal_block(scan_next);
+                let next_idx = builder.ins().iadd_imm(idx_param, 1);
+                builder.ins().jump(scan_hdr, &[next_idx]);
+                builder.seal_block(scan_hdr);
+
+                builder.switch_to_block(slow_blk);
+                builder.seal_block(slow_blk);
+                let m_flag = builder.ins().iconst(types::I8, 1);
+                helpers.call_map_put1(builder, &[ctx_ptr, handle, pk, pv, m_flag]);
+                check_ctx_fault(builder, ctx_ptr, fault_block);
+                builder.ins().jump(done_blk, &[]);
+
+                builder.switch_to_block(done_blk);
+                builder.seal_block(done_blk);
+                return Ok(Some((*dest, vec![handle])));
+            }
             if moved && v_layout.slots.len() == 2 {
                 let pv0 = pack_slot_to_i64(builder, regs[value.0][0], v_layout.slots[0]);
                 let pv1 = pack_slot_to_i64(builder, regs[value.0][1], v_layout.slots[1]);
@@ -1357,11 +1447,81 @@ fn lower_single_op(
                 let handle = regs[source.0][0];
                 let text_key = regs[key.0][0];
                 if v_layout.slots.len() == 1 {
+                    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let cset_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_CONST_TEXT_INDEX);
+                    let has_cset = builder.ins().icmp_imm(IntCC::NotEqual, cset_ptr, 0);
+                    let is_const = builder.ins().icmp_imm(IntCC::SignedLessThan, text_key, 0);
+                    let can_fast = builder.ins().band(has_cset, is_const);
+
+                    let check_small_blk = builder.create_block();
+                    let scan_hdr = builder.create_block();
+                    let idx_param = builder.append_block_param(scan_hdr, types::I64);
+                    let scan_body = builder.create_block();
+                    let found_blk = builder.create_block();
+                    let scan_next = builder.create_block();
+                    let not_found_blk = builder.create_block();
+                    let slow_blk = builder.create_block();
+                    builder.set_cold_block(slow_blk);
+                    let merge_blk = builder.create_block();
+                    let merge_tag = builder.append_block_param(merge_blk, types::I8);
+                    let merge_val = builder.append_block_param(merge_blk, types::I64);
+
+                    builder.ins().brif(can_fast, check_small_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(check_small_blk);
+                    builder.seal_block(check_small_blk);
+                    let flip = builder.ins().iconst(types::I64, (CONST_TEXT_TAG | CONST_MAP_KEY_BIT) as i64);
+                    let pk = builder.ins().bxor(text_key, flip);
+                    let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, OFF_MAP_SCALAR_HEADERS_PTR);
+                    let h_off = builder.ins().ishl_imm(handle, 4);
+                    let hdr = builder.ins().iadd(hdrs, h_off);
+                    let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
+                    let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                    let is_small = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 8);
+                    let zero64 = builder.ins().iconst(types::I64, 0);
+                    builder.ins().brif(is_small, scan_hdr, &[zero64], slow_blk, &[]);
+
+                    builder.switch_to_block(scan_hdr);
+                    let done = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_param, len);
+                    builder.ins().brif(done, not_found_blk, &[], scan_body, &[]);
+
+                    builder.switch_to_block(scan_body);
+                    builder.seal_block(scan_body);
+                    let e_off = builder.ins().ishl_imm(idx_param, 4);
+                    let slot_addr = builder.ins().iadd(data_ptr, e_off);
+                    let k = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                    let hit = builder.ins().icmp(IntCC::Equal, k, pk);
+                    builder.ins().brif(hit, found_blk, &[], scan_next, &[]);
+
+                    builder.switch_to_block(found_blk);
+                    builder.seal_block(found_blk);
+                    let v = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 8);
+                    let one8 = builder.ins().iconst(types::I8, 1);
+                    builder.ins().jump(merge_blk, &[one8, v]);
+
+                    builder.switch_to_block(scan_next);
+                    builder.seal_block(scan_next);
+                    let next_idx = builder.ins().iadd_imm(idx_param, 1);
+                    builder.ins().jump(scan_hdr, &[next_idx]);
+                    builder.seal_block(scan_hdr);
+
+                    builder.switch_to_block(not_found_blk);
+                    builder.seal_block(not_found_blk);
+                    let z8 = builder.ins().iconst(types::I8, 0);
+                    let z64 = builder.ins().iconst(types::I64, 0);
+                    builder.ins().jump(merge_blk, &[z8, z64]);
+
+                    builder.switch_to_block(slow_blk);
+                    builder.seal_block(slow_blk);
                     let call = helpers.call_map_get_text1(builder, &[ctx_ptr, handle, text_key]);
-                    let tag = builder.inst_results(call)[0];
+                    let slow_tag = builder.inst_results(call)[0];
                     check_ctx_fault(builder, ctx_ptr, fault_block);
-                    let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
-                    vec![tag, val]
+                    let slow_val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                    builder.ins().jump(merge_blk, &[slow_tag, slow_val]);
+
+                    builder.switch_to_block(merge_blk);
+                    builder.seal_block(merge_blk);
+                    vec![merge_tag, merge_val]
                 } else {
                     let call = helpers.call_map_get_text_tmp(builder, &[ctx_ptr, handle, text_key]);
                     let tag = builder.inst_results(call)[0];

@@ -1191,8 +1191,10 @@ async fn main() -> i64 {
 
     #[test]
     fn hir_type_diagnostics_report_nonzero_byte_spans_and_arrow_body_lines() {
-        let mut check_rt = Runtime::default();
-        check_rt.check_only = true;
+        let check_rt = Runtime {
+            check_only: true,
+            ..Default::default()
+        };
 
         // 1. Multi-line Rust-style function: TypeMismatch on line 4 (`return x + y;`)
         let src_add = "fn main() -> i64 {\n    x: i64 = 1;\n    y: String = \"a\";\n    return x + y;\n}\n";
@@ -1227,8 +1229,10 @@ async fn main() -> i64 {
 
     #[test]
     fn pipe_last_enforces_ownership_move_on_lhs() {
-        let mut check_rt = Runtime::default();
-        check_rt.check_only = true;
+        let check_rt = Runtime {
+            check_only: true,
+            ..Default::default()
+        };
         let src = "bump(): u64 -> 10.\ntake(k: u64, xs: Vec<i64>): u64 -> k + len(xs).\nmain(): u64 ->\n    xs = vec_from([1, 2, 3]),\n    a = xs |>> take(bump()),\n    a + len(xs).\n";
         let Err(diags) = crate::evaluate_with_runtime(src, Mode::Program, Options::default(), check_rt) else {
             panic!("expected ownership move error after `xs |>> take(bump())`");
@@ -1241,8 +1245,10 @@ async fn main() -> i64 {
 
     #[test]
     fn request_ref_rejects_mismatched_payload_type() {
-        let mut check_rt = Runtime::default();
-        check_rt.check_only = true;
+        let check_rt = Runtime {
+            check_only: true,
+            ..Default::default()
+        };
         let src = "actor Worker {\n    Get(): i64 -> 42.\n}\nmain(): Result<bool, String> ->\n    w = spawn(Worker),\n    r: RequestRef<String> = request(w, Worker::Get()),\n    _ = cancel_request(r),\n    stop(w, Worker),\n    Ok(true).\n";
         let Err(diags) = crate::evaluate_with_runtime(src, Mode::Program, Options::default(), check_rt) else {
             panic!("expected RequestRef payload mismatch error");

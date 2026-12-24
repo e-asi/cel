@@ -253,7 +253,12 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) stackless_proc_mode: bool,
     pub(in crate::cranelift_jit) proc_allow_yield: bool,
     pub(in crate::cranelift_jit) proc_hibernate_gc: bool,
+    pub(in crate::cranelift_jit) string_key_cache_dirty: bool,
+    pub(in crate::cranelift_jit) io_read_slots_dirty: bool,
     pub(in crate::cranelift_jit) const_text_arcs: *const Vec<Arc<String>>,
+    pub(in crate::cranelift_jit) const_static_strs: *const Vec<&'static str>,
+    pub(in crate::cranelift_jit) const_text_index: *const indexmap::IndexSet<Box<str>>,
+    pub(in crate::cranelift_jit) const_pool_id: u32,
 }
 
 const _: () = {
@@ -267,6 +272,24 @@ const _: () = {
     assert!(offset_of!(JitContext<'_>, cached_atomic_val_ptr) < 128);
     assert!(offset_of!(JitContext<'_>, binary_headers_ptr) < 128);
 };
+
+impl JitContext<'_> {
+    #[inline(always)]
+    pub(in crate::cranelift_jit) fn clear_string_key_cache_if_dirty(&mut self) {
+        if self.string_key_cache_dirty {
+            self.string_key_cache = [None; map::KEY_CACHE_SIZE];
+            self.string_key_cache_dirty = false;
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::cranelift_jit) fn clear_io_read_slots_if_dirty(&mut self) {
+        if self.io_read_slots_dirty {
+            self.io_read_bin_slots = [None; 4];
+            self.io_read_slots_dirty = false;
+        }
+    }
+}
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
 pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
@@ -297,7 +320,14 @@ impl Drop for JitContext<'_> {
 impl JitContext<'_> {
     #[inline]
     pub(in crate::cranelift_jit) fn push_map(&mut self, map: map::JitMap) -> u64 {
-        let id = self.maps.len() as u64;
+        let len = self.maps.len();
+        let cap = self.maps.capacity();
+        if len == cap && cap < 4 {
+            let add = cap.max(1);
+            let _ = self.maps.try_reserve_exact(add);
+            let _ = self.map_scalar_headers.try_reserve_exact(add);
+        }
+        let id = len as u64;
         let hdr = map.scalar_header();
         self.maps.push(map);
         self.map_scalar_headers.push(hdr);
@@ -386,6 +416,7 @@ pub(super) const OFF_BINARY_HEADERS_PTR: i32 = offset_of!(JitContext, binary_hea
 pub(super) const OFF_BINARY_CAPS_PTR: i32 = offset_of!(JitContext, binary_caps_ptr) as i32;
 pub(super) const OFF_VEC_HEADERS_PTR: i32 = offset_of!(JitContext, vec_headers_ptr) as i32;
 pub(super) const OFF_MAP_SCALAR_HEADERS_PTR: i32 = offset_of!(JitContext, map_scalar_headers_ptr) as i32;
+pub(super) const OFF_CONST_TEXT_INDEX: i32 = offset_of!(JitContext, const_text_index) as i32;
 pub(super) const OFF_HEAP_INLINE_PTR: i32 = offset_of!(JitContext, heap_inline_ptr) as i32;
 pub(super) const OFF_HEAP_META_PTR: i32 = offset_of!(JitContext, heap_meta_ptr) as i32;
 pub(super) const OFF_HEAP_CELLS_LEN: i32 = offset_of!(JitContext, heap_cells_len) as i32;
@@ -513,6 +544,13 @@ pub(super) extern "C" fn jit_safepoint(ctx: *mut JitContext) -> u8 {
 
     ctx.fuel_used = ctx.fuel_used.saturating_add(consumed);
     if ctx.stackless_proc_mode {
+        if ctx
+            .table_point_host
+            .is_some_and(|host| host.is_force_exiting())
+        {
+            ctx.fault = FAULT_CANCELLED;
+            return FAULT_CANCELLED as u8;
+        }
         if !ctx.cancel_ptr.is_null() {
             let flag = unsafe { &*ctx.cancel_ptr };
             if flag.load(Ordering::Acquire) {
@@ -1135,11 +1173,8 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             // Keys are immutable. Detach only values, preserving the copied index and order.
             let ok = match &mut rebuilt {
                 map::JitMap::Scalar { entries, .. } => {
-                    let st = std::sync::Arc::get_mut(entries).expect("budgeted_clone returns unique Rc");
-                    let ok = st.entries.iter_mut().flatten()
-                        .all(|(_, value)| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value)));
-                    st.sync_flat();
-                    ok
+                    let st = std::sync::Arc::get_mut(entries).expect("budgeted_clone returns unique Arc");
+                    st.for_each_val_mut(|value| deep_clone_slots(ctx, v_shape, std::slice::from_mut(value)))
                 }
                 map::JitMap::Multi { entries, .. } => std::sync::Arc::get_mut(entries)
                     .expect("budgeted_clone returns unique Rc")
@@ -1348,10 +1383,7 @@ pub(in crate::cranelift_jit) fn deep_clone_map_values(
     match rebuilt {
         map::JitMap::Scalar { entries, .. } => {
             let st = Arc::get_mut(entries).expect("budgeted_clone returns unique Arc");
-            let ok = st.entries.iter_mut().flatten()
-                .all(|(_, value)| deep_clone_slots(ctx, plan, std::slice::from_mut(value)));
-            st.sync_flat();
-            ok
+            st.for_each_val_mut(|value| deep_clone_slots(ctx, plan, std::slice::from_mut(value)))
         }
         map::JitMap::Multi { entries, .. } => Arc::get_mut(entries)
             .expect("budgeted_clone returns unique Arc")
@@ -1877,6 +1909,7 @@ pub(crate) struct CompiledProgram {
     single_entry: Option<(String, EntryInfo)>,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
+    const_text_index: indexmap::IndexSet<Box<str>>,
     const_bytes: Vec<std::sync::Arc<[u8]>>,
     #[allow(clippy::vec_box)]
     _dispatch_tables: Vec<Box<branches::DispatchTable>>,
@@ -2274,9 +2307,32 @@ impl CompiledProgram {
         let mut simplified_storage: HashMap<&str, Function> = HashMap::new();
         let mut guarded_safe_map: HashMap<&str, std::collections::HashSet<celc_mir::nested::Reg>> = HashMap::new();
         for (&fname, &orig) in &by_name {
-            if orig.blocks.len() >= 3 {
+            let has_clone = orig.blocks.iter().any(|b| {
+                b.operations.iter().any(|op| {
+                    matches!(
+                        op,
+                        celc_mir::nested::Op::Clone { .. }
+                            | celc_mir::nested::Op::VecClone { .. }
+                            | celc_mir::nested::Op::TextClone { .. }
+                    )
+                })
+            });
+            if orig.blocks.len() >= 3 || has_clone {
                 let mut cloned = orig.clone();
-                let mut changed = celc_mir::simplify_cfg::simplify_acyclic_for_jit(&mut cloned);
+                let mut changed = if orig.blocks.len() >= 3 {
+                    celc_mir::simplify_cfg::simplify_acyclic_for_jit(&mut cloned)
+                } else {
+                    false
+                };
+                if has_clone
+                    && celc_mir::clone_elision::elide_readonly_borrow_clones(std::slice::from_mut(
+                        &mut cloned,
+                    ))
+                    .total()
+                        > 0
+                {
+                    changed = true;
+                }
                 if orig.blocks.len() >= 8 {
                     for _ in 0..4 {
                         if !celc_mir::simplify_cfg::fuse_vec_producer_consumer_for_jit(
@@ -2504,6 +2560,7 @@ impl CompiledProgram {
             host_calls,
             single_entry,
             entries,
+            const_text_index: const_texts.iter().map(|s| Box::<str>::from(s.as_str())).collect(),
             const_texts,
             const_bytes,
             _dispatch_tables: dispatch_tables,
@@ -2879,7 +2936,12 @@ impl CompiledProgram {
             stackless_proc_mode: false,
             proc_allow_yield: false,
             proc_hibernate_gc: false,
+            string_key_cache_dirty: false,
+            io_read_slots_dirty: false,
             const_text_arcs: std::ptr::null(),
+            const_static_strs: std::ptr::null(),
+            const_text_index: &self.const_text_index,
+            const_pool_id: 0,
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
@@ -3574,7 +3636,12 @@ impl CompiledProgram {
             stackless_proc_mode: false,
             proc_allow_yield: false,
             proc_hibernate_gc: false,
+            string_key_cache_dirty: false,
+            io_read_slots_dirty: false,
             const_text_arcs: std::ptr::null(),
+            const_static_strs: std::ptr::null(),
+            const_text_index: &self.const_text_index,
+            const_pool_id: 0,
         };
         let mut encoded = StackSlotBuf::new();
         let head_len = parameters.as_slice().len();
@@ -4208,8 +4275,8 @@ fn encode_map_key(ctx: &mut JitContext, shape: &ValueShape, key: &Value, out: &m
 fn decode_map_key_with_len(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Option<(Value, usize)> {
     match shape {
         ValueShape::HeapText => {
-            let id = usize::try_from(*slots.first()?).ok()?;
-            Some((Value::Text(ctx.map_strings.get_index(id)?.as_str().to_string()), 1))
+            let s = map::resolve_map_key_str(ctx, *slots.first()?)?;
+            Some((Value::Text(s.to_owned()), 1))
         }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0usize;
@@ -4516,7 +4583,12 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         stackless_proc_mode: false,
         proc_allow_yield: false,
         proc_hibernate_gc: false,
+            string_key_cache_dirty: false,
+            io_read_slots_dirty: false,
         const_text_arcs: std::ptr::null(),
+            const_static_strs: std::ptr::null(),
+        const_text_index: std::ptr::null(),
+        const_pool_id: 0,
     };
     f(&mut ctx)
 }

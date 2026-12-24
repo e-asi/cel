@@ -414,6 +414,7 @@ enum Target {
         fast_op: crate::owned_async::ProcFastOp,
         arg_words_len: usize,
         ret_words_len: usize,
+        spawn_variant_words: Option<Box<[u16]>>,
         result_arc: Option<Arc<ValueShape>>,
     },
     DirectSleepMs,
@@ -660,11 +661,41 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
     } else if let Some(callee) = celc_async_mir::owned::table_point_callee(name) {
         Target::TablePoint { callee, fast: FastTableOp::classify(callee) }
     } else if let Some(callee) = celc_async_mir::owned::inline_proc_callee(name) {
+        let fast_op = crate::owned_async::ProcFastOp::classify(callee);
+        let spawn_variant_words = match fast_op {
+            crate::owned_async::ProcFastOp::SpawnFn
+            | crate::owned_async::ProcFastOp::SpawnLinkFn
+            | crate::owned_async::ProcFastOp::SpawnMonitorFn
+            | crate::owned_async::ProcFastOp::GsStartMonitor => arguments.first().and_then(|(s, _)| {
+                let ValueShape::Enum { variants, .. } = s else { return None; };
+                variants
+                    .iter()
+                    .map(|(_, p)| match p {
+                        None => Some(1u16),
+                        Some(ps) => u16::try_from(1 + ShapeLayout::of(ps)?.slots.len()).ok(),
+                    })
+                    .collect::<Option<Vec<u16>>>()
+                    .map(Vec::into_boxed_slice)
+            }),
+            crate::owned_async::ProcFastOp::GsStart => arguments.get(1).and_then(|(s, _)| {
+                let ValueShape::Enum { variants, .. } = s else { return None; };
+                variants
+                    .iter()
+                    .map(|(_, p)| match p {
+                        None => Some(2u16),
+                        Some(ps) => u16::try_from(2 + ShapeLayout::of(ps)?.slots.len()).ok(),
+                    })
+                    .collect::<Option<Vec<u16>>>()
+                    .map(Vec::into_boxed_slice)
+            }),
+            _ => None,
+        };
         Target::DirectProc {
             callee: Arc::from(callee),
-            fast_op: crate::owned_async::ProcFastOp::classify(callee),
+            fast_op,
             arg_words_len: offset,
             ret_words_len,
+            spawn_variant_words,
             result_arc: result.as_ref().map(|s| Arc::new(s.clone())),
         }
     } else if celc_async_mir::owned::inline_packet4_callee(name) == Some(celc_async_mir::builtins::SLEEP_MS) {
@@ -2828,6 +2859,7 @@ fn finish_result_shared_bytes(
                     return FAULT_MEMORY as u8;
                 };
                 ctx.io_read_bin_slots[idx as usize] = Some(handle as usize);
+                ctx.io_read_slots_dirty = true;
                 ctx.ret_slots[0] = 0;
                 ctx.ret_slots[1] = handle;
             } else {
@@ -3850,7 +3882,7 @@ fn fast_direct_ws_recv(ctx: &mut JitContext<'_>) -> u8 {
     let deadline = ctx.has_deadline.then_some(ctx.deadline);
     match host.ws_recv_or_arm_inline(handle, ticket, deadline) {
         Ok(crate::owned_async::WsRecvInlineOutcome::Immediate { opcode, body }) => {
-            finish_result_vec_binaries(ctx, Ok(vec![vec![opcode].into(), body.into()]))
+            finish_result_vec_binaries(ctx, Ok(vec![vec![opcode].into(), body]))
         }
         Ok(crate::owned_async::WsRecvInlineOutcome::Err(msg)) => {
             finish_result_vec_binaries(ctx, Err(msg))
@@ -3976,6 +4008,7 @@ fn try_fast_direct_proc_words(
     callee: &str,
     arg_words_len: usize,
     ret_words_len: usize,
+    spawn_variant_words: Option<&[u16]>,
 ) -> Option<u8> {
     if !ctx.stackless_proc_mode {
         ctx.slice_fuel -= 1;
@@ -3990,51 +4023,131 @@ fn try_fast_direct_proc_words(
         ctx.codec_error = Some(format!("C1M process host not attached for {callee}"));
         return Some(FAULT_HOST_CALL as u8);
     };
-    if arg_words_len > ctx.arg_slots.len() || ret_words_len > ctx.ret_slots.len() {
+    let eff_arg_len = if let Some(vtable) = spawn_variant_words {
+        let tag_slot = if matches!(fast_op, crate::owned_async::ProcFastOp::GsStart) { 1 } else { 0 };
+        ctx.arg_slots
+            .get(tag_slot)
+            .and_then(|&t| vtable.get(t as usize))
+            .map_or(arg_words_len, |&w| (w as usize).min(arg_words_len))
+    } else {
+        arg_words_len
+    };
+    if eff_arg_len > ctx.arg_slots.len() || ret_words_len > ctx.ret_slots.len() {
         return Some(FAULT_INVALID_VALUE as u8);
     }
-    let mut arg_inline = [0u64; 16];
-    let mut arg_spill = Vec::new();
-    let arg_buf: &[u64] = if arg_words_len <= arg_inline.len() {
-        arg_inline[..arg_words_len].copy_from_slice(&ctx.arg_slots[..arg_words_len]);
-        &arg_inline[..arg_words_len]
-    } else {
-        arg_spill.extend_from_slice(&ctx.arg_slots[..arg_words_len]);
-        arg_spill.as_slice()
-    };
-    let mut ret_inline = [0u64; 16];
-    let mut ret_spill = Vec::new();
-    let ret_buf: &mut [u64] = if ret_words_len <= ret_inline.len() {
-        &mut ret_inline[..ret_words_len]
-    } else {
-        ret_spill.resize(ret_words_len, 0);
-        ret_spill.as_mut_slice()
-    };
-    let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
-    let mut ord = ctx.io_ordinal;
-    let ver = ctx.io_version;
-    let rel = ctx.io_release;
-    let mut alloc_ticket = || -> Option<crate::owned_async::AwaitTicket> {
-        if inv == 0 {
-            return None;
+    #[cold]
+    #[inline(never)]
+    fn call_large_proc_words(
+        ctx: &mut JitContext<'_>,
+        host: &dyn crate::owned_async::DirectSendHost,
+        fast_op: crate::owned_async::ProcFastOp,
+        callee: &str,
+        eff_arg_len: usize,
+        ret_words_len: usize,
+    ) -> Result<Result<crate::owned_async::ProcWordsOutcome, crate::Fault>, ()> {
+        let mut arg_spill = Vec::with_capacity(eff_arg_len);
+        arg_spill.extend_from_slice(&ctx.arg_slots[..eff_arg_len]);
+        let mut ret_spill = vec![0u64; ret_words_len];
+        let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
+        let mut ord = ctx.io_ordinal;
+        let ver = ctx.io_version;
+        let rel = ctx.io_release;
+        let mut alloc_ticket = || -> Option<crate::owned_async::AwaitTicket> {
+            if inv == 0 {
+                return None;
+            }
+            ord = ord.checked_add(1)?;
+            Some(crate::owned_async::AwaitTicket {
+                invocation: inv,
+                ordinal: ord,
+                version: ver,
+                release: rel,
+            })
+        };
+        let res = if ctx.stackless_proc_mode {
+            Ok(host.proc_op_words_inline(
+                fast_op,
+                callee,
+                arg_spill.as_slice(),
+                ret_spill.as_mut_slice(),
+                ctx,
+                &mut alloc_ticket,
+            ))
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                host.proc_op_words_inline(
+                    fast_op,
+                    callee,
+                    arg_spill.as_slice(),
+                    ret_spill.as_mut_slice(),
+                    ctx,
+                    &mut alloc_ticket,
+                )
+            }))
+            .map_err(|_| ())
+        }?;
+        ctx.io_ordinal = ord;
+        if matches!(res, Ok(crate::owned_async::ProcWordsOutcome::Ready { .. })) && ret_words_len > 0 {
+            ctx.ret_slots[..ret_words_len].copy_from_slice(&ret_spill[..ret_words_len]);
         }
-        ord = ord.checked_add(1)?;
-        Some(crate::owned_async::AwaitTicket {
-            invocation: inv,
-            ordinal: ord,
-            version: ver,
-            release: rel,
-        })
-    };
-    let Ok(words_res) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        host.proc_op_words_inline(fast_op, callee, arg_buf, ret_buf, ctx, &mut alloc_ticket)
-    })) else {
-        return Some(super::FAULT_TRAP as u8);
-    };
-    ctx.io_ordinal = ord;
-    if matches!(words_res, Ok(crate::owned_async::ProcWordsOutcome::Ready { .. })) && ret_words_len > 0 {
-        ctx.ret_slots[..ret_words_len].copy_from_slice(&ret_buf[..ret_words_len]);
+        Ok(res)
     }
+
+    let words_res = if eff_arg_len <= 16 && ret_words_len <= 16 {
+        let mut arg_small = [std::mem::MaybeUninit::<u64>::uninit(); 16];
+        let arg_buf: &[u64] = if eff_arg_len == 0 {
+            &[]
+        } else {
+            let src_ptr = ctx.arg_slots.as_ptr();
+            let dst_ptr = arg_small.as_mut_ptr().cast::<u64>();
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, eff_arg_len);
+                std::slice::from_raw_parts(dst_ptr, eff_arg_len)
+            }
+        };
+        let mut ret_small = [0u64; 16];
+        let ret_buf: &mut [u64] = if ret_words_len == 0 {
+            &mut []
+        } else {
+            &mut ret_small[..ret_words_len]
+        };
+        let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
+        let mut ord = ctx.io_ordinal;
+        let ver = ctx.io_version;
+        let rel = ctx.io_release;
+        let mut alloc_ticket = || -> Option<crate::owned_async::AwaitTicket> {
+            if inv == 0 {
+                return None;
+            }
+            ord = ord.checked_add(1)?;
+            Some(crate::owned_async::AwaitTicket {
+                invocation: inv,
+                ordinal: ord,
+                version: ver,
+                release: rel,
+            })
+        };
+        let res = if ctx.stackless_proc_mode {
+            host.proc_op_words_inline(fast_op, callee, arg_buf, ret_buf, ctx, &mut alloc_ticket)
+        } else {
+            let Ok(r) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                host.proc_op_words_inline(fast_op, callee, arg_buf, ret_buf, ctx, &mut alloc_ticket)
+            })) else {
+                return Some(super::FAULT_TRAP as u8);
+            };
+            r
+        };
+        ctx.io_ordinal = ord;
+        if matches!(res, Ok(crate::owned_async::ProcWordsOutcome::Ready { .. })) && ret_words_len > 0 {
+            ctx.ret_slots[..ret_words_len].copy_from_slice(&ret_buf[..ret_words_len]);
+        }
+        res
+    } else {
+        let Ok(res) = call_large_proc_words(ctx, host, fast_op, callee, eff_arg_len, ret_words_len) else {
+            return Some(super::FAULT_TRAP as u8);
+        };
+        res
+    };
     match words_res {
         Ok(crate::owned_async::ProcWordsOutcome::Ready { force_safepoint }) => {
             if force_safepoint {
@@ -4392,6 +4505,7 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
         fast_op,
         arg_words_len,
         ret_words_len,
+        ref spawn_variant_words,
         ..
     } = call.target
     {
@@ -4402,6 +4516,7 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
             callee,
             arg_words_len,
             ret_words_len,
+            spawn_variant_words.as_deref(),
         ) {
             return status;
         }

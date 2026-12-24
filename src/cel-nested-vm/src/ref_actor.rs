@@ -97,7 +97,7 @@ struct Inbox { queue:Arc<RefMailbox<Message>>,pending:usize,bytes:Arc<AtomicUsiz
 pub(super) struct StartReceipt { state:Arc<AtomicU8>,committed:bool }
 impl StartReceipt{pub(super) fn commit(mut self){self.state.store(1,Ordering::Release);self.committed=true;}}
 impl Drop for StartReceipt{fn drop(&mut self){if !self.committed{self.state.store(2,Ordering::Release);}}}
-#[expect(clippy::large_enum_variant)] // Keep local/remote request custody inline on the call path.
+#[allow(clippy::large_enum_variant)] // Keep local/remote request custody inline on the call path.
 enum Work{Local(Option<LocalCall>),Remote{binding:rpc::Binding,plan:Arc<Plan>,payload:Option<Vec<u8>>,pending:Option<rpc::Pending>,options:crate::owned_async::Options}}
 struct Request { caller:u64,reference:Reference,actor:u128,handler:u32,work:Work,_permit:Permit,bytes:Option<Bytes>,start:Arc<AtomicU8> }
 impl Drop for Request{fn drop(&mut self){if let Work::Local(Some(call))=&self.work{call.cancel();}}}

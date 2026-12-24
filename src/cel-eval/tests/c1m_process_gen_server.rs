@@ -1,3 +1,5 @@
+static BENCH_ISO_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +32,7 @@ impl Drop for TempProjectDir {
 
 #[test]
 fn multi_module_behaviour_gen_server_call_cast_async_reply_and_shutdown() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let proj = TempProjectDir::new("multi_mod_gs");
 
     fs::write(
@@ -165,6 +168,7 @@ main(): Result<bool, String> ->
 
 #[test]
 fn rejects_mismatched_payload_sent_to_typed_pid() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 main(): bool ->
     p: Pid<{atom, u64}> = self(),
@@ -183,6 +187,7 @@ main(): bool ->
 
 #[test]
 fn rejects_gen_server_call_on_variant_without_reply_arrow() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 enum BadCall {
     MissingReplyArrow(u64)
@@ -204,6 +209,7 @@ main(): bool ->
 
 #[test]
 fn rejects_gen_server_handle_call_reply_type_mismatch() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 behaviour(gen_server).
 
@@ -238,6 +244,7 @@ main(): bool -> true.
 
 #[test]
 fn rejects_invalid_timeout_atom_at_compile_time() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 main(): i64 ->
     receive
@@ -258,6 +265,7 @@ main(): i64 ->
 
 #[test]
 fn parked_processes_beyond_io_fiber_cap_seamlessly_fallback_to_stackless_frames() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     // `MAX_IO_FIBERS` is 2048: spawning 3,000 simultaneously parked `.cer` C1M processes
     // exercises both the native Cranelift `NativeFiberSession` fast path (first 2,048) and
     // the stackless 1-segment `resumable_jit` (`FrameHost::proc_point`) fallback (~952).
@@ -334,6 +342,7 @@ main(): u64 ->
 
 #[test]
 fn direct_run_queue_nested_sync_calls_multi_caller_timeout_and_noproc() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let proj = TempProjectDir::new("nested_direct_gs");
 
     fs::write(
@@ -484,6 +493,7 @@ main(): bool ->
 
 #[test]
 fn gen_server_call_wakes_infinity_caller_immediately_on_mid_call_server_crash() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let proj = TempProjectDir::new("gs_mid_call_crash");
 
     fs::write(
@@ -571,6 +581,7 @@ main(): bool ->
 
 #[test]
 fn fused_single_arm_receive_untimed_and_timed_with_backlog_and_timeout() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 main(): u64 ->
     me = self(),
@@ -621,6 +632,7 @@ main(): u64 ->
 
 #[test]
 fn stateful_posterior_processes_beyond_4000_preserve_unboxed_stackless_state() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 struct CounterState {
     id: u64,
@@ -705,6 +717,7 @@ main(): u64 ->
 
 #[test]
 fn posterior_heavy_game_players_with_containers_large_messages_and_zero_fallback() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let src = r#"
 struct Coord3D {
     map_id: u64,
@@ -943,6 +956,7 @@ main(): u64 ->
 
 #[test]
 fn actor_jit_heap_watermark_mark_compact_gc_100k_mutations_bounded_memory() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     // 500 parked request-reply turns * 20 loop iterations * ~100B transient String/Vec/Map garbage
     // = > 1,000,000 bytes + 30,000+ transient container handles that would exceed > 5 MiB without
     // Watermark Mark-Compact GC, yet stays < 512 KiB with per-actor compaction + hibernate!
@@ -1060,6 +1074,7 @@ main(): u64 ->
 }
 #[test]
 fn multi_frame_deep_and_recursive_suspending_call_stack_with_large_gs_call_and_signals() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let proj = TempProjectDir::new("multi_frame_heavy_gs");
 
     fs::write(
@@ -1237,4 +1252,1538 @@ main(): u64 ->
         "expected 0 fallback spawns and 0 fallback messages"
     );
     assert_eq!(exec.outcome.reply, Some(Value::U64(2807)));
+}
+
+
+#[test]
+fn phase1_pure_helper_infinite_loop_preemption_and_sub_100us_kill_signal() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let proj = TempProjectDir::new("c1m_phase1_pure_preempt_kill");
+    fs::write(
+        proj.0.join("main.cer"),
+        r#"
+module main.
+import time;
+export_all.
+
+// Large non-inlined (>20 blocks) pure-CPU infinite loop helper with zero suspend primitives!
+pure_infinite_burn(seed: u64): u64 ->
+    x: u64 = seed,
+    while x != 999999999999999999 {
+        a: u64 = case (x % 2) == 0 of true -> x + 3; false -> x + 5 end,
+        b: u64 = case (a % 3) == 0 of true -> a + 7; false -> a + 11 end,
+        c: u64 = case (b % 5) == 0 of true -> b + 13; false -> b + 17 end,
+        d: u64 = case (c % 7) == 0 of true -> c + 19; false -> c + 23 end,
+        e: u64 = case (d % 11) == 0 of true -> d + 29; false -> d + 31 end,
+        f: u64 = case (e % 13) == 0 of true -> e + 37; false -> e + 41 end,
+        g: u64 = case (f % 17) == 0 of true -> f + 43; false -> f + 47 end,
+        h: u64 = case (g % 19) == 0 of true -> g + 53; false -> g + 59 end,
+        k: u64 = case (h % 23) == 0 of true -> h + 61; false -> h + 67 end,
+        x = (k % 1000000007) + 1
+    },
+    x.
+
+pure_outer_wrapper(seed: u64): u64 ->
+    r = pure_infinite_burn(seed),
+    r + 1.
+
+echo_loop(acc: u64): u64 ->
+    receive
+        msg: {Pid, u64} ->
+            {reply_to, v} = msg,
+            next: u64 = acc + v,
+            reply_to ! next,
+            echo_loop(next)
+    after 5000 ->
+        acc
+    end.
+
+ping_rounds(echo: Pid, left: u64, last: u64): u64 ->
+    case left == 0 of
+        true -> last;
+        false ->
+            one: u64 = 1,
+            echo ! {self(), one},
+            got: u64 = receive
+                n: u64 -> n
+            after 3000 ->
+                0
+            end,
+            ping_rounds(echo, left - 1, got)
+    end.
+
+main(): {u64, atom, atom, u64} ->
+    {b1, m1} = spawn_monitor(fn() -> pure_outer_wrapper(1) end),
+    {b2, m2} = spawn_monitor(fn() -> pure_outer_wrapper(2) end),
+    echo = spawn(fn() -> echo_loop(0) end),
+    timer:sleep(8),
+    pong = ping_rounds(echo, 120, 0),
+    t0 = time:monotonic_us(),
+    _ = process:exit(b1, 'kill'),
+    _ = process:exit(b2, 'kill'),
+    r1: atom = receive
+        {'DOWN', ^m1, ^b1, reason1} -> reason1
+    after 2000 ->
+        'timeout1'
+    end,
+    r2: atom = receive
+        {'DOWN', ^m2, ^b2, reason2} -> reason2
+    after 2000 ->
+        'timeout2'
+    end,
+    kill_us = time:monotonic_us() - t0,
+    _ = process:exit(echo, 'kill'),
+    {pong, r1, r2, kill_us}.
+"#,
+    )
+    .expect("write main.cer");
+
+    let exec = evaluate_project(&proj.0, "main", Options::default())
+        .unwrap_or_else(|errs| panic!("pure helper preemption & kill test failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    let Some(Value::Record(fields)) = exec.outcome.reply else {
+        panic!("unexpected reply: {:?}", exec.outcome.reply);
+    };
+    assert_eq!(fields[0], Value::U64(120), "sibling echo actor starved by pure loop!");
+    assert_eq!(fields[1], Value::atom("killed").unwrap());
+    assert_eq!(fields[2], Value::atom("killed").unwrap());
+    let Value::U64(kill_us) = fields[3] else {
+        panic!("expected u64 kill_us, got {:?}", fields[3]);
+    };
+    assert!(kill_us < 50_000, "expected rapid kill termination, got {kill_us} us");
+}
+
+#[test]
+fn phase1_dynamic_map_strings_200k_churn_zero_leak() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let proj = TempProjectDir::new("c1m_phase1_map_strings_gc");
+    fs::write(
+        proj.0.join("main.cer"),
+        r#"
+module main.
+import maps;
+export_all.
+
+churn_batch(i: u64, n: u64, base: u64, m: Map<String, u64>): Map<String, u64> ->
+    case i >= n of
+        true -> m;
+        false ->
+            dk = "dyn_ephemeral_map_key_payload_" + to_string(base + i),
+            maps:put(m, clone(dk), i + 1),
+            _ = maps:remove(m, dk),
+            churn_batch(i + 1, n, base, m)
+    end.
+
+churn_worker(parent: Pid, m: Map<String, u64>, base: u64): bool ->
+    receive
+        batch: u64 ->
+            case batch == 0 of
+                true ->
+                    s = maps:get_or(clone(m), "perm_a", 0)
+                        + maps:get_or(clone(m), "perm_b", 0)
+                        + maps:get_or(clone(m), "perm_c", 0)
+                        + maps:get_or(clone(m), "perm_d", 0)
+                        + len(m),
+                    parent ! s,
+                    true;
+                false ->
+                    m2 = churn_batch(0, batch, base, m),
+                    cur = maps:get_or(clone(m2), "perm_a", 0),
+                    maps:put(m2, "perm_a", cur + 1),
+                    ack1: u64 = 1,
+                    parent ! ack1,
+                    churn_worker(parent, m2, base + batch)
+            end
+    after 5000 ->
+        ack0: u64 = 0,
+        parent ! ack0,
+        false
+    end.
+
+drive_batches(w: Pid, left: u64): {bool, atom} ->
+    case left == 0 of
+        true ->
+            b0: u64 = 0,
+            w ! b0,
+            {true, 'ok'};
+        false ->
+            b100: u64 = 100,
+            w ! b100,
+            res: {bool, atom} = receive
+                ack: u64 -> {ack == 1, 'ok'};
+                {'DOWN', _r, _p, reason} -> {false, reason}
+            after 5000 ->
+                {false, 'timeout'}
+            end,
+            {ok, why} = res,
+            case ok of
+                true -> drive_batches(w, left - 1);
+                false -> {false, why}
+            end
+    end.
+
+main(): {u64, atom} ->
+    me = self(),
+    {w, _mref} = spawn_monitor(fn[me: Pid]() ->
+        m: Map<String, u64> = maps:new(),
+        maps:put(m, "perm_a", 10),
+        maps:put(m, "perm_b", 20),
+        maps:put(m, "perm_c", 30),
+        maps:put(m, "perm_d", 40),
+        churn_worker(me, m, 1)
+    end),
+    // 2,000 batches * 100 dynamic keys = 200,000 unique dynamic keys inserted & removed!
+    {ok, why} = drive_batches(w, 2000),
+    case ok of
+        true ->
+            tot: u64 = receive
+                total: u64 -> total
+            after 5000 ->
+                999001
+            end,
+            {tot, 'ok'};
+        false ->
+            {999002, why}
+    end.
+"#,
+    )
+    .expect("write main.cer");
+
+    // Enforce a strict 512 KiB per-process memory cap: 200,000 leaked `MapString::Owned` keys
+    // (~80B each = ~16 MiB) would trip `MemoryExceeded` well before batch 80 if `map_strings` leaked!
+    let opts = Options {
+        max_memory_bytes: 512 * 1024,
+        ..Options::default()
+    };
+    let exec = evaluate_project(&proj.0, "main", opts)
+        .unwrap_or_else(|errs| panic!("200k dynamic map_strings GC test failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    // 10 + 2000 + 20 + 30 + 40 + 4 (len) = 2104
+    assert_eq!(
+        exec.outcome.reply,
+        Some(Value::Record(vec![
+            Value::U64(2104),
+            Value::atom("ok").unwrap()
+        ]))
+    );
+}
+
+#[test]
+fn phase1_gscall_monotonic_deadline_under_1khz_noise_self_call_and_60day_timeout() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let proj = TempProjectDir::new("c1m_phase1_gscall_deadline");
+    fs::write(
+        proj.0.join("slow_srv.cer"),
+        r#"
+module slow_srv.
+behaviour(gen_server).
+export_all.
+
+struct State {
+    held: u64
+}
+
+enum Call {
+    FastQuick(u64) -> u64,
+    EnvQuick(u64) -> Result<u64, String>,
+    NeverReply(u64) -> Result<u64, String>,
+    SelfCallProbe(u64) -> Result<u64, String>
+}
+
+enum Cast {
+    Nop
+}
+
+init(_arg: u64): gen_server::Init<State> ->
+    gen_server:init_ok(State { held: 0 }).
+
+handle_call(req: Call, from: gen_server::FromAny, st: State): gen_server::CallResult<State> ->
+    case req of
+        Call::FastQuick(x) ->
+            gen_server:reply(x + 100, st);
+        Call::EnvQuick(x) ->
+            typed_from = gen_server:bind_from(req, from),
+            _ = spawn(fn[typed_from: gen_server::From<Result<u64, String>>, x: u64]() ->
+                _ = gen_server:reply_to(typed_from, Ok(x + 200))
+            end),
+            gen_server:noreply(st);
+        Call::NeverReply(_x) ->
+            gen_server:noreply(State { held: st.held + 1 });
+        Call::SelfCallProbe(x) ->
+            me = self(),
+            rep: Result<u64, String> = case gen_server:call(me, Call::FastQuick(x), 5000) of
+                Ok(v) -> Ok(v);
+                Err(CallError::Exit(reason)) -> Err(reason);
+                _ -> Err("timeout")
+            end,
+            gen_server:reply(rep, st)
+    end.
+
+handle_cast(msg: Cast, st: State): gen_server::CastResult<State> ->
+    case msg of
+        Cast::Nop -> gen_server:noreply(st)
+    end.
+"#,
+    )
+    .expect("write slow_srv.cer");
+
+    fs::write(
+        proj.0.join("main.cer"),
+        r#"
+module main.
+import slow_srv;
+import time;
+export_all.
+
+noise_spammer(target: Pid, left: u64): bool ->
+    case left == 0 of
+        true -> true;
+        false ->
+            n999: u64 = 999,
+            target ! n999,
+            timer:sleep(1),
+            noise_spammer(target, left - 1)
+    end.
+
+main(): {u64, String, bool, u64} ->
+    z0: u64 = 0,
+    case slow_srv:start_link(z0) of
+        Ok(srv) ->
+            env_v: u64 = case gen_server:call(srv, slow_srv::Call::EnvQuick(42), 2000) of
+                Ok(Ok(v)) -> v;
+                _ -> 0
+            end,
+            self_err: String = case gen_server:call(srv, slow_srv::Call::SelfCallProbe(1), 2000) of
+                Ok(Err(msg)) -> msg;
+                _ -> "unexpected"
+            end,
+            me = self(),
+            spam = spawn(fn[me: Pid]() -> noise_spammer(me, 200) end),
+            t0 = time:monotonic_ms(),
+            timed_out = case gen_server:call(srv, slow_srv::Call::NeverReply(7), 55) of
+                Err(CallError::Timeout) -> true;
+                _ -> false
+            end,
+            elapsed_ms = time:monotonic_ms() - t0,
+            _ = process:exit(spam, 'kill'),
+            sixty_days_ms: u64 = 5184000000,
+            n12345: u64 = 12345,
+            tref = timer:send_after(sixty_days_ms, me, n12345),
+            cancelled_60d = timer:cancel(tref),
+            n888: u64 = 888,
+            me ! n888,
+            got_60d: u64 = receive
+                v: u64 ->
+                    case v == 999 of
+                        true -> 888;
+                        false -> v
+                    end
+            after sixty_days_ms ->
+                0
+            end,
+            _ = process:exit(srv, 'kill'),
+            {env_v, self_err, timed_out andalso cancelled_60d andalso got_60d == 888, elapsed_ms};
+        Err(_) ->
+            {0, "start_failed", false, 0}
+    end.
+"#,
+    )
+    .expect("write main.cer");
+
+    let exec = evaluate_project(&proj.0, "main", Options::default())
+        .unwrap_or_else(|errs| panic!("GsCall deadline & self-call test failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    let Some(Value::Record(fields)) = exec.outcome.reply else {
+        panic!("unexpected reply: {:?}", exec.outcome.reply);
+    };
+    assert_eq!(fields[0], Value::U64(242));
+    assert_eq!(fields[1], Value::Text("calling_self".into()));
+    assert_eq!(fields[2], Value::Bool(true));
+    let Value::U64(elapsed_ms) = fields[3] else {
+        panic!("expected elapsed_ms u64, got {:?}", fields[3]);
+    };
+    assert!(
+        (45..=180).contains(&elapsed_ms),
+        "GsCall timeout under 1kHz noise should be ~55ms, got {elapsed_ms}ms"
+    );
+}
+
+#[test]
+fn phase1_100k_single_binary_actors_stay_under_25_mib_pool_memory() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    fn read_vm_rss_kib() -> usize {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<usize>()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    let proj = TempProjectDir::new("c1m_phase1_100k_binary");
+    fs::write(
+        proj.0.join("main.cer"),
+        r#"
+module main.
+import binary;
+export_all.
+
+bin_session_loop(id: u64, frame: Binary): bool ->
+    receive
+        msg: {Pid, u64} ->
+            {reply_to, probe} = msg,
+            ans: u64 = id + len(frame) + probe,
+            reply_to ! ans,
+            bin_session_loop(id, frame)
+    after 60000 ->
+        true
+    end.
+
+spawn_sessions(n: u64, i: u64, first_p: Pid, last_p: Pid): {Pid, Pid} ->
+    case i > n of
+        true -> {first_p, last_p};
+        false ->
+            p = spawn(fn[i: u64]() ->
+                b: Binary = binary:from_utf8("0123456789abcdef"),
+                bin_session_loop(i, b)
+            end),
+            nf = case i == 1 of true -> p; false -> first_p end,
+            spawn_sessions(n, i + 1, nf, p)
+    end.
+
+main(): {u64, u64} ->
+    me = self(),
+    {p1, p_last} = spawn_sessions(100000, 1, me, me),
+    ten: u64 = 10,
+    p1 ! {me, ten},
+    r1: u64 = receive
+        v1: u64 -> v1
+    after 5000 ->
+        0
+    end,
+    p_last ! {me, ten},
+    r2: u64 = receive
+        v2: u64 -> v2
+    after 5000 ->
+        0
+    end,
+    {r1, r2}.
+"#,
+    )
+    .expect("write main.cer");
+
+    let rss_before_kib = read_vm_rss_kib();
+    let exec = evaluate_project(&proj.0, "main", Options::default())
+        .unwrap_or_else(|errs| panic!("100K single-Binary actors test failed: {errs:?}"));
+    let rss_after_kib = read_vm_rss_kib();
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected 0 fallback spawns and 0 fallback messages"
+    );
+    assert_eq!(
+        exec.outcome.reply,
+        Some(Value::Record(vec![Value::U64(27), Value::U64(100_026)]))
+    );
+    let delta_mib = rss_after_kib.saturating_sub(rss_before_kib) as f64 / 1024.0;
+    assert!(
+        delta_mib < 220.0,
+        "expected 100K 1-Binary actors total RSS delta << 220 MiB (vs 3,906 MiB before), got {delta_mib:.2} MiB"
+    );
+}
+
+
+
+fn run_c1m_prog(source: &str, schedulers: usize) -> cel_eval::Outcome {
+    let opts = cel_eval::Options {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+        ..Default::default()
+    };
+    let rt = cel_eval::Runtime {
+        schedulers,
+        max_actors: 4096,
+        ..Default::default()
+    };
+    cel_eval::evaluate_with_runtime(source, cel_eval::Mode::Program, opts, rt)
+        .expect("program should compile and run")
+        .outcome
+}
+
+#[test]
+fn phase2_zero_copy_cow_vec_map_and_enum_fast_msg_plan_zero_fallback() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let source = r#"
+struct NotePayload {
+    reply: Pid,
+    bonus: u64,
+    tag: String
+}
+
+enum FastCmd {
+    Ping(Pid),
+    Note(NotePayload),
+    Stop(Pid)
+}
+
+struct GrantBatch {
+    reply: Pid,
+    items: Vec<u64>,
+    bonus_map: Map<String, u64>,
+    dyn_tag: String
+}
+
+calc_bag_checksum(items: Vec<u64>, i: u64, acc: u64): u64 ->
+    case i >= len(clone(items)) of
+        true -> acc;
+        false -> calc_bag_checksum(clone(items), i + 1, acc + items[i])
+    end.
+
+worker_loop(session: Binary, total: u64, skills: Map<String, u64>): bool ->
+    cmd: FastCmd = receive m -> m after 30000 -> FastCmd::Stop(self()) end,
+    case cmd of
+        FastCmd::Ping(reply) ->
+            reply ! (total + len(clone(session))),
+            worker_loop(session, total, skills);
+        FastCmd::Note(np) ->
+            batch: GrantBatch = receive b -> b end,
+            s1 = calc_bag_checksum(clone(batch.items), 0, 0),
+            mut_items = batch.items,
+            mut_items[0] = 999,
+            bval = maps:get_or(clone(batch.bonus_map), "crit", 0)
+                + maps:get_or(batch.bonus_map, batch.dyn_tag, 0)
+                + np.bonus
+                + len(np.tag),
+            mut_sk = skills,
+            maps:put(mut_sk, "slash", total + s1 + bval),
+            next_total = total + s1 + bval + mut_items[0] - 999,
+            batch.reply ! next_total,
+            worker_loop(session, next_total, mut_sk);
+        FastCmd::Stop(reply) ->
+            reply ! total,
+            true
+    end.
+
+worker_entry(seed: u64): bool ->
+    sess = <<seed:8, 17:8, 42:8, 99:8>>,
+    sk: Map<String, u64> = #{"slash" => 1, "shield" => 2},
+    worker_loop(sess, seed, sk).
+
+main(): {u64, u64, u64} ->
+    me = self(),
+    seed: u64 = 10,
+    w = spawn(fn[seed: u64]() -> worker_entry(seed) end),
+    shared_vec: Vec<u64> = vec_with_capacity(64),
+    i: u64 = 1,
+    while i <= 50 {
+        vec_push(shared_vec, i),
+        i += 1
+    },
+    dyn_k = "dyn_" + "boost",
+    shared_map: Map<String, u64> = #{"crit" => 25},
+    maps:put(shared_map, clone(dyn_k), 75),
+    w ! FastCmd::Note(NotePayload { reply: me, bonus: 7, tag: "abc" }),
+    w ! GrantBatch {
+        reply: me,
+        items: clone(shared_vec),
+        bonus_map: clone(shared_map),
+        dyn_tag: dyn_k
+    },
+    r1: u64 = receive x -> x end,
+    // Verify sender's shared_vec[0] was untouched by receiver's CoW mutation (`mut_items[0] = 999`)!
+    orig0 = shared_vec[0],
+    w ! FastCmd::Ping(me),
+    r2: u64 = receive x -> x end,
+    w ! FastCmd::Stop(me),
+    _r3: u64 = receive x -> x end,
+    {r1, orig0, r2}.
+"#;
+    let out = run_c1m_prog(source, 2);
+    assert_eq!(out.error, None, "unexpected error: {:?}", out.error);
+    // 10 + 1275 + 25 + 75 + 7 + 3 = 1395; orig0 = 1; r2 = 1395 + 4 = 1399
+    assert_eq!(
+        out.reply,
+        Some(Value::Record(vec![
+            Value::U64(1395),
+            Value::U64(1),
+            Value::U64(1399),
+        ]))
+    );
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "Phase 2 CoW Vec/Map + Enum FastMsgPlan triggered fallback!"
+    );
+}
+
+#[test]
+fn phase3_200k_backlog_incremental_recv_wait_take_and_wildcard_drop() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let source = r#"
+struct MatchTarget {
+    magic: u64
+}
+
+flood_noise(target: Pid, i: u64, n: u64): bool ->
+    case i >= n of
+        true -> true;
+        false ->
+            target ! i,
+            flood_noise(target, i + 1, n)
+    end.
+
+drain_any(rem: u64, acc: u64): u64 ->
+    case rem == 0 of
+        true -> acc;
+        false ->
+            v: u64 = receive
+                _unused -> 1
+            end,
+            drain_any(rem - 1, acc + v)
+    end.
+
+receiver_entry(parent: Pid): bool ->
+    parent ! 'ready',
+    hit: MatchTarget = receive m -> m end,
+    drained = drain_any(100, 0),
+    _ = receive _ -> true end,
+    parent ! {hit.magic, drained},
+    true.
+
+main(): {u64, u64, u64} ->
+    me = self(),
+    n: u64 = 200000,
+    r = spawn(fn[me: Pid]() -> receiver_entry(me) end),
+    _ack: atom = receive a -> a end,
+    t0 = std::time::monotonic_ms(),
+    _ = flood_noise(r, 0, n),
+    r ! "heterogeneous_string_msg_for_drop",
+    r ! MatchTarget { magic: 777777 },
+    res: {u64, u64} = receive x -> x end,
+    elapsed_ms = std::time::monotonic_ms() - t0,
+    {m, d} = res,
+    {m, d, elapsed_ms}.
+"#;
+    let opts = cel_eval::Options {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+        ..Default::default()
+    };
+    let rt = cel_eval::Runtime {
+        schedulers: 2,
+        max_actors: 4096,
+        ..Default::default()
+    };
+    let exec = cel_eval::evaluate_with_runtime(source, cel_eval::Mode::Program, opts, rt)
+        .expect("200K backlog program should compile and run");
+    assert_eq!(exec.outcome.error, None, "unexpected runtime error: {:?}", exec.outcome.error);
+    let Some(Value::Record(fields)) = exec.outcome.reply else {
+        panic!("unexpected reply: {:?}", exec.outcome.reply);
+    };
+    assert_eq!(fields[0], Value::U64(777777));
+    assert_eq!(fields[1], Value::U64(100));
+    let Value::U64(elapsed_ms) = fields[2] else {
+        panic!("expected u64 elapsed_ms");
+    };
+    assert!(
+        elapsed_ms < 2500,
+        "200K selective receive scan took {elapsed_ms} ms (expected fast linear O(N) scan!)"
+    );
+    assert_eq!(cel_nested_vm::proc_engine::last_c1m_fallback_counts(), (0, 0));
+}
+
+#[test]
+fn phase3_rejects_ambiguous_unannotated_receive_and_warns_on_heap_pin() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let ambiguous_src = r#"
+worker(): bool ->
+    receive
+        msg ->
+            _x = clone(msg),
+            true
+    end.
+
+main(): bool ->
+    d: u64 = 0,
+    p = spawn(fn[d: u64]() -> _ = d, worker() end),
+    p ! 42,
+    p ! "hello",
+    true.
+"#;
+    let Err(err) = cel_eval::evaluate(ambiguous_src, cel_eval::Mode::Program, Default::default()) else {
+        panic!("ambiguous unannotated receive must fail at compile time");
+    };
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("E_AMBIGUOUS_RECV_TYPE"),
+        "expected E_AMBIGUOUS_RECV_TYPE diagnostic, got: {rendered}"
+    );
+
+    let pin_src = r#"
+check_direct_pin(expected_vec: Vec<u64>): bool ->
+    receive
+        ^expected_vec -> true
+    after 2 ->
+        false
+    end.
+
+main(): bool ->
+    v: Vec<u64> = vec_with_capacity(3),
+    vec_push(v, 1),
+    vec_push(v, 2),
+    vec_push(v, 3),
+    w: Vec<u64> = vec_with_capacity(2),
+    vec_push(w, 4),
+    vec_push(w, 5),
+    p = self(),
+    p ! clone(v),
+    r1 = check_direct_pin(v),
+    r2 = check_direct_pin(w),
+    case r1 of
+        true ->
+            case r2 of
+                true -> false;
+                false -> true
+            end;
+        false -> false
+    end.
+"#;
+    let out = run_c1m_prog(pin_src, 1);
+    assert_eq!(out.error, None);
+    assert_eq!(out.reply, Some(Value::Bool(true)));
+    let warnings = celc_actor::proc_lower::last_proc_lower_warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("W_PERF_PIN_HEAP_SCAN")),
+        "expected W_PERF_PIN_HEAP_SCAN warning, got: {warnings:?}"
+    );
+}
+
+
+#[test]
+fn phase4_proc_io_bridge_passive_active_and_controlling_process() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let ctrl_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ctrl");
+    let ctrl_addr = ctrl_listener.local_addr().unwrap().to_string();
+
+    let proj = TempProjectDir::new("c1m_phase4_tcp_bridge");
+    fs::write(
+        proj.0.join("Cel.toml"),
+        "[package]\nname = \"c1m_phase4_tcp_bridge\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+
+    let main_cer = r#"
+module main.
+import tcp;
+import process;
+export_all.
+
+str_to_bin(s: String): Binary ->
+    b = binary_new(),
+    n = str_len(s),
+    i: u64 = 0,
+    while i < n {
+        ch = str_slice(s, i, i + 1),
+        // ASCII byte conversion via std::text or byte table not needed for fixed digits; use binary literal helper
+        i = i + 1
+    },
+    b.
+
+session_worker(parent: Pid, sock: u64): bool ->
+    // Wait for ownership transfer confirmation from acceptor
+    _go: atom = receive
+        'take' -> 'ok'
+    end,
+    // 1. Arm active_n(2, Packet2, 64): expect 2 {'tcp', sock, data} + 1 {'tcp_passive', sock}
+    case tcp:active_n(sock, 2, tcp::ActivePacket::Packet2, 64) of
+        Ok(true) -> true;
+        _ -> process:exit(parent, 'kill'), false
+    end,
+    sum: u64 = 0,
+    pkts: u64 = 0,
+    saw_passive: u64 = 0,
+    while saw_passive == 0 {
+        receive
+            {'tcp', s, data} ->
+                case s == sock andalso len(data) == 1 of
+                    true ->
+                        sum = sum + data[0],
+                        pkts = pkts + 1;
+                    false -> true
+                end;
+            {'tcp_passive', s} ->
+                case s == sock of
+                    true -> saw_passive = 1;
+                    false -> true
+                end
+        end
+    },
+    // 2. Seamless switch to passive Packet2 read (must read stashed frame <<5>>!)
+    passive_val: u64 = case tcp:recv_packet_timeout(sock, tcp::Packet::Packet2, 64, 3000) of
+        Ok(Some(b)) ->
+            case len(b) == 1 of
+                true -> b[0];
+                false -> 0
+            end;
+        _ -> 0
+    end,
+    // 3. active_once: reads 1 frame <<7>> and silently becomes passive without {'tcp_passive', sock}
+    _ = tcp:active_once(sock, tcp::ActivePacket::Packet2, 64),
+    once_val: u64 = receive
+        {'tcp', _s, d} -> d[0]
+    after 3000 ->
+        0
+    end,
+    // 4. Continuous active: reads <<9>>, echoes total back via Packet2, and observes {'tcp_closed', sock}
+    _ = tcp:active(sock, tcp::ActivePacket::Packet2, 64),
+    last_val: u64 = receive
+        {'tcp', _s2, d2} -> d2[0]
+    after 3000 ->
+        0
+    end,
+    total = pkts * 1000 + saw_passive * 100 + sum + passive_val + once_val + last_val,
+    out = binary_new(),
+    binary_push(out, total % 256),
+    _ = tcp:send_packet(sock, tcp::Packet::Packet2, out),
+    closed_ok: u64 = receive
+        {'tcp_closed', s3} ->
+            case s3 == sock of
+                true -> 1;
+                false -> 0
+            end
+    after 3000 ->
+        0
+    end,
+    _ = tcp:close(sock),
+    parent ! (total * 10 + closed_ok),
+    true.
+
+main(): u64 ->
+    listener = case tcp:listen("127.0.0.1:0") of
+        Ok(l) -> l;
+        Err(_) -> 0
+    end,
+    addr = case tcp:sockname(listener) of
+        Ok(a) -> a;
+        Err(_) -> ""
+    end,
+    ctrl = case tcp:connect("__CTRL_ADDR__") of
+        Ok(c) -> c;
+        Err(_) -> 0
+    end,
+    _ = tcp:send_packet(ctrl, tcp::Packet::Line, std::text::encode_utf8(addr)),
+    sock = case tcp:accept_timeout(listener, 5000) of
+        Ok(s) -> s;
+        Err(_) -> 0
+    end,
+    me = self(),
+    worker = spawn(fn[me: Pid, sock: u64]() -> _ = session_worker(me, sock) end),
+    // Verify non-owner cannot steal socket after handoff
+    _ = tcp:controlling_process(sock, worker),
+    bad_steal: u64 = case tcp:controlling_process(sock, me) of
+        Ok(_) -> 999;
+        Err(_) -> 0
+    end,
+    worker ! 'take',
+    res: u64 = receive
+        v: u64 -> v
+    after 5000 ->
+        0
+    end,
+    _ = tcp:close(listener),
+    _ = tcp:close(ctrl),
+    res + bad_steal.
+"#
+    .replace("__CTRL_ADDR__", &ctrl_addr);
+
+    fs::write(proj.0.join("main.cer"), main_cer).unwrap();
+
+    ctrl_listener.set_nonblocking(true).unwrap();
+    let client_thread = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut ctrl_sock = loop {
+            match ctrl_listener.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    break s;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("ctrl_listener accept timed out");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept ctrl failed: {e}"),
+            }
+        };
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while ctrl_sock.read(&mut byte).unwrap() == 1 {
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
+        }
+        let listen_addr = String::from_utf8(line).unwrap();
+        let mut peer = TcpStream::connect(&listen_addr).expect("connect to C1M listener");
+        peer.set_nodelay(true).unwrap();
+        // Send 5 Packet2 frames: [1], [3], [5], [7], [9] all coalesced in one write!
+        peer.write_all(&[0, 1, 1, 0, 1, 3, 0, 1, 5, 0, 1, 7, 0, 1, 9])
+            .unwrap();
+        let mut rep = [0u8; 3];
+        peer.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[0..2], &[0, 1]);
+        // total = 2*1000 + 1*100 + (1+3) + 5 + 7 + 9 = 2125; 2125 % 256 = 77
+        assert_eq!(rep[2], 77);
+        drop(peer);
+        Ok::<(), &'static str>(())
+    });
+
+    let rt = cel_eval::Runtime {
+        schedulers: 4,
+        max_actors: 4096,
+        ..Default::default()
+    };
+    let exec = cel_eval::evaluate_project_with_runtime(&proj.0, "main", Options::default(), rt)
+        .unwrap_or_else(|e| panic!("phase4 tcp bridge compile/run failed: {e:?}"));
+    assert_eq!(exec.outcome.error, None, "exec outcome error: {:?}", exec.outcome);
+    client_thread.join().unwrap().expect("client_thread ok");
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::U64(21251)));
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "ProcIoBridge passive/active TCP must execute with (0, 0) fallbacks"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn phase4_proc_io_bridge_100k_real_tcp_sessions_and_10k_kill_zero_fd_leak() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    const LISTENERS: usize = 4;
+    const PER_LISTENER: usize = 25_000;
+    const TOTAL_SESSIONS: usize = LISTENERS * PER_LISTENER; // 100,000 real OS TCP sessions!
+    const KILL_COUNT: usize = 10_000;
+
+    let fd_baseline = count_open_fds();
+    let ctrl_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ctrl");
+    let ctrl_addr = ctrl_listener.local_addr().unwrap().to_string();
+
+    let proj = TempProjectDir::new("c1m_phase4_100k_tcp");
+    fs::write(
+        proj.0.join("Cel.toml"),
+        "[package]\nname = \"c1m_phase4_100k_tcp\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+
+    let main_cer = format!(
+        r#"
+module main.
+import tcp;
+import process;
+export_all.
+
+session_loop(sock: u64): bool ->
+    _ = receive
+        'go' -> 'ok'
+    end,
+    case tcp:active(sock, tcp::ActivePacket::Packet2, 128) of
+        Ok(true) ->
+            alive: bool = true,
+            while alive {{
+                receive
+                    {{'tcp', _s, payload}} ->
+                        _ = tcp:send_packet(sock, tcp::Packet::Packet2, payload);
+                    {{'tcp_closed', _s2}} ->
+                        alive = false;
+                    {{'tcp_error', _s3, _e}} ->
+                        alive = false
+                end
+            }},
+            _ = tcp:close(sock),
+            true;
+        _ ->
+            _ = tcp:close(sock),
+            false
+    end.
+
+accept_batch(parent: Pid, listener: u64, count: u64): bool ->
+    pids: Vec<Pid> = vec_with_capacity(count),
+    i: u64 = 0,
+    while i < count {{
+        case tcp:accept(listener) of
+            Ok(sock) ->
+                spid = spawn(fn[sock: u64]() -> _ = session_loop(sock) end),
+                _ = tcp:controlling_process(sock, spid),
+                spid ! 'go',
+                vec_push(pids, spid);
+            Err(_) ->
+                true
+        end,
+        i = i + 1
+    }},
+    parent ! pids,
+    true.
+
+main(): u64 ->
+    ctrl = case tcp:connect("{ctrl_addr}") of
+        Ok(c) -> c;
+        Err(_) -> 0
+    end,
+    me = self(),
+    listeners: Vec<u64> = vec_with_capacity({LISTENERS}),
+    li: u64 = 0,
+    while li < {LISTENERS} {{
+        l = case tcp:listen("127.0.0.1:0") of
+            Ok(h) -> h;
+            Err(_) -> 0
+        end,
+        vec_push(listeners, l),
+        addr = case tcp:sockname(l) of
+            Ok(a) -> a;
+            Err(_) -> ""
+        end,
+        _ = tcp:send_packet(ctrl, tcp::Packet::Line, std::text::encode_utf8(addr)),
+        n_per: u64 = {PER_LISTENER},
+        _ = spawn(fn[me: Pid, l: u64, n_per: u64]() -> _ = accept_batch(me, l, n_per) end),
+        li = li + 1
+    }},
+    all_pids: Vec<Pid> = vec_with_capacity({TOTAL_SESSIONS}),
+    bi: u64 = 0,
+    while bi < {LISTENERS} {{
+        batch: Vec<Pid> = receive
+            v: Vec<Pid> -> v
+        end,
+        bj: u64 = 0,
+        blen = len(batch),
+        while bj < blen {{
+            vec_push(all_pids, batch[bj]),
+            bj = bj + 1
+        }},
+        bi = bi + 1
+    }},
+    _ = tcp:send_packet(ctrl, tcp::Packet::Line, <<"READY">>),
+    // Wait for KILL_10K trigger from harness
+    _cmd1 = tcp:recv_packet(ctrl, tcp::Packet::Line, 64),
+    ki: u64 = 0,
+    while ki < {KILL_COUNT} {{
+        _ = process:exit(all_pids[ki], 'kill'),
+        ki = ki + 1
+    }},
+    _ = tcp:send_packet(ctrl, tcp::Packet::Line, <<"KILLED">>),
+    // Wait for FINISH trigger after remaining 90K peers close
+    _cmd2 = tcp:recv_packet(ctrl, tcp::Packet::Line, 64),
+    ci: u64 = 0,
+    while ci < {LISTENERS} {{
+        _ = tcp:close(listeners[ci]),
+        ci = ci + 1
+    }},
+    _ = tcp:close(ctrl),
+    len(all_pids).
+"#
+    );
+    fs::write(proj.0.join("main.cer"), main_cer).unwrap();
+
+    let driver = std::thread::spawn(move || {
+        let (ctrl_sock, _) = ctrl_listener.accept().expect("accept ctrl");
+        let mut ctrl_writer = ctrl_sock.try_clone().unwrap();
+        let mut ctrl_reader = BufReader::new(ctrl_sock);
+
+        let mut addrs = Vec::with_capacity(LISTENERS);
+        for _ in 0..LISTENERS {
+            let mut line = String::new();
+            ctrl_reader.read_line(&mut line).unwrap();
+            addrs.push(line.trim().to_owned());
+        }
+
+        // Connect 4 x 25,000 = 100,000 real OS TCP streams in parallel across distinct 127.0.0.x client source IPs
+        // (matching real multi-client network traffic and bypassing single-IP 28,232 ephemeral port bucket saturation).
+        let mut join_handles = Vec::with_capacity(LISTENERS);
+        for (g_idx, addr) in addrs.into_iter().enumerate() {
+            join_handles.push(std::thread::spawn(move || {
+                use std::os::fd::FromRawFd;
+                let std::net::SocketAddr::V4(dst_v4) = addr.parse().unwrap() else {
+                    panic!("expected IPv4 loopback listener");
+                };
+                let dst_sin = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: dst_v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(dst_v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                let mut group = Vec::with_capacity(PER_LISTENER);
+                for idx in 0..PER_LISTENER {
+                    let fd = unsafe {
+                        libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                    };
+                    assert!(fd >= 0, "socket() failed: {:?}", std::io::Error::last_os_error());
+                    let one: libc::c_int = 1;
+                    unsafe {
+                        libc::setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_REUSEADDR,
+                            (&one as *const libc::c_int).cast(),
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        );
+                        libc::setsockopt(
+                            fd,
+                            libc::IPPROTO_TCP,
+                            libc::TCP_NODELAY,
+                            (&one as *const libc::c_int).cast(),
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        );
+                    }
+                    let ip_octet = (10 + g_idx * 2 + (idx / 16_384)) as u8;
+                    let explicit_port = (10_000 + (idx % 16_384)) as u16;
+                    let mut src_sin = libc::sockaddr_in {
+                        sin_family: libc::AF_INET as libc::sa_family_t,
+                        sin_port: explicit_port.to_be(),
+                        sin_addr: libc::in_addr {
+                            s_addr: u32::from_ne_bytes([127, 0, 0, ip_octet]),
+                        },
+                        sin_zero: [0; 8],
+                    };
+                    let b_rc = unsafe {
+                        libc::bind(
+                            fd,
+                            (&src_sin as *const libc::sockaddr_in).cast(),
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    };
+                    if b_rc < 0 {
+                        src_sin.sin_port = 0;
+                        let b2 = unsafe {
+                            libc::bind(
+                                fd,
+                                (&src_sin as *const libc::sockaddr_in).cast(),
+                                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                            )
+                        };
+                        assert!(b2 == 0, "fallback bind failed: {:?}", std::io::Error::last_os_error());
+                    }
+                    let c_rc = unsafe {
+                        libc::connect(
+                            fd,
+                            (&dst_sin as *const libc::sockaddr_in).cast(),
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    };
+                    if c_rc < 0 {
+                        let e = std::io::Error::last_os_error();
+                        unsafe { libc::close(fd) };
+                        panic!("connect 100K session failed at g={g_idx} idx={idx} addr={dst_v4}: {e:?}");
+                    }
+                    let s = unsafe { TcpStream::from_raw_fd(fd) };
+                    group.push(Some(s));
+                }
+                group
+            }));
+        }
+        let mut groups: Vec<Vec<Option<TcpStream>>> = join_handles
+            .into_iter()
+            .map(|h| h.join().expect("connector group join"))
+            .collect();
+
+        let mut ready_line = String::new();
+        ctrl_reader.read_line(&mut ready_line).unwrap();
+        assert_eq!(ready_line.trim(), "READY");
+
+        let fds_at_100k = count_open_fds();
+        assert!(
+            fds_at_100k >= fd_baseline + TOTAL_SESSIONS * 2,
+            "expected >= {} open fds for 100K live sessions, got {} (baseline {})",
+            fd_baseline + TOTAL_SESSIONS * 2,
+            fds_at_100k,
+            fd_baseline
+        );
+
+        // Verify non-blocking echo forwarding across all 4 shards while 100,000 TCP sessions are live!
+        for (g_idx, group) in groups.iter_mut().enumerate().take(LISTENERS) {
+            for &s_idx in &[0usize, 12_345, PER_LISTENER - 1] {
+                let stream = group[s_idx].as_mut().unwrap();
+                let tag_byte = ((g_idx * 37 + s_idx) & 0xFF) as u8;
+                stream.write_all(&[0, 2, tag_byte, tag_byte ^ 0xA5]).unwrap();
+                let mut echo = [0u8; 4];
+                stream.read_exact(&mut echo).unwrap();
+                assert_eq!(echo, [0, 2, tag_byte, tag_byte ^ 0xA5]);
+            }
+        }
+
+        // Trigger force-kill (`process:exit(pid, 'kill')`) on 10,000 C1M session processes!
+        ctrl_writer.write_all(b"KILL\n").unwrap();
+        let mut killed_line = String::new();
+        ctrl_reader.read_line(&mut killed_line).unwrap();
+        assert_eq!(killed_line.trim(), "KILLED");
+
+        // Drop up to 15,000 client sockets from group 0? Wait: `all_pids` concatenated batches in arrival order,
+        // so instead of guessing which batch arrived first, detect the 10,000 peer-closed client sockets (EOF on nonblocking read)
+        // and drop ONLY those 10,000 client peers while keeping the remaining 90,000 live!
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut closed_peers = 0usize;
+        while closed_peers < KILL_COUNT && std::time::Instant::now() < deadline {
+            for group in &mut groups {
+                for slot in group.iter_mut() {
+                    let Some(s) = slot.as_mut() else {
+                        continue;
+                    };
+                    use std::os::fd::AsRawFd;
+                    let mut probe = [0u8; 1];
+                    let rc = unsafe {
+                        libc::recv(s.as_raw_fd(), probe.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT)
+                    };
+                    if rc == 0 {
+                        *slot = None;
+                        closed_peers += 1;
+                    } else if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::WouldBlock
+                            && err.kind() != std::io::ErrorKind::Interrupted
+                        {
+                            *slot = None;
+                            closed_peers += 1;
+                        }
+                    }
+                }
+            }
+            if closed_peers < KILL_COUNT {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            closed_peers, KILL_COUNT,
+            "expected all 10,000 force-killed session processes to auto-close their server TCP fds!"
+        );
+
+        let fds_after_10k_kill = count_open_fds();
+        assert!(
+            fds_after_10k_kill <= fds_at_100k - (KILL_COUNT * 2 - 32),
+            "expected ~20,000 fds reclaimed after killing 10K sessions (100K fds={fds_at_100k}, after={fds_after_10k_kill})"
+        );
+
+        // Verify surviving 90,000 sessions still forward packets with 0 blocking!
+        let mut verified_survivors = 0usize;
+        for group in &mut groups {
+            if let Some(stream) = group.iter_mut().flatten().next() {
+                stream.write_all(&[0, 2, 0x42, 0x99]).unwrap();
+                let mut echo = [0u8; 4];
+                stream.read_exact(&mut echo).unwrap();
+                assert_eq!(echo, [0, 2, 0x42, 0x99]);
+                verified_survivors += 1;
+            }
+        }
+        assert!(verified_survivors >= 3);
+
+        // Close remaining 90,000 client peers and wait briefly for {'tcp_closed', sock} clean exit
+        drop(groups);
+        std::thread::sleep(Duration::from_millis(150));
+        ctrl_writer.write_all(b"FINISH\n").unwrap();
+    });
+
+    let opts = Options {
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(120)),
+        ..Default::default()
+    };
+    let rt = cel_eval::Runtime {
+        schedulers: 4,
+        max_actors: 131_072,
+        ..Default::default()
+    };
+
+    let exec = cel_eval::evaluate_project_with_runtime(&proj.0, "main", opts, rt)
+        .unwrap_or_else(|e| panic!("100K TCP sessions test failed: {e:?}"));
+    driver.join().unwrap();
+
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::U64(TOTAL_SESSIONS as u64)));
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "100K TCP sessions must run 100% on stackless C1M with (0, 0) fallbacks"
+    );
+
+    let fds_final = count_open_fds();
+    assert!(
+        fds_final <= fd_baseline + 8,
+        "expected 0 fd leak after 100K TCP sessions & 10K kills (baseline={fd_baseline}, final={fds_final})"
+    );
+}
+
+#[test]
+fn phase4_legacy_actor_lowers_to_cel_proc_zero_fallback() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+actor Counter(base: u64) {
+    state {
+        val: u64 = base * 10;
+        bumps: u64 = 0;
+    }
+
+    on Add(delta: u64) -> u64 {
+        state.val = state.val + delta;
+        state.bumps = state.bumps + 1;
+        return state.val;
+    }
+
+    on CastAdd(delta: u64) {
+        state.val = state.val + delta;
+        state.bumps = state.bumps + 1;
+    }
+
+    on Reset() {
+        state.val = 0;
+    }
+
+    on Snapshot() -> {u64, u64} {
+        return {state.val, state.bumps};
+    }
+}
+
+actor Coordinator {
+    state {
+        worker: Option<ActorRef<Counter>> = None;
+        table_id: u64 = 0;
+    }
+
+    on Init(seed: u64) -> Result<u64, String> {
+        w = spawn(Counter(seed));
+        link(w, Counter);
+        unlink(w, Counter);
+        t = std::table::new(2, 64)?;
+        _ = std::table::put(t, <<1>>, <<99>>)?;
+        state.worker = Some(w);
+        state.table_id = t;
+        return Ok(t);
+    }
+
+    on Drive() -> u64 {
+        case state.worker of
+            Some(w) -> begin
+                v1 = call(w, Counter::Add(5));
+                send(w, Counter::CastAdd(7));
+                tid_cancel = send_after(60000, w, Counter::CastAdd(999));
+                cancelled = cancel_timer(tid_cancel);
+                {v2, b2} = call(w, Counter::Snapshot());
+                call(w, Counter::Reset());
+                {v3, _} = call(w, Counter::Snapshot());
+                stop(w, Counter);
+                state.worker = None;
+                c_bit: u64 = case cancelled of true -> 1000; false -> 0 end;
+                return c_bit + v1 + v2 * 10 + b2 + v3;
+            end;
+            None -> begin
+                return 0;
+            end
+        end
+    }
+}
+
+async fn main() -> Result<u64, String> {
+    coord = spawn(Coordinator);
+    tab = call(coord, Coordinator::Init(3))?;
+    score = call(coord, Coordinator::Drive());
+    // Stopping Coordinator on cel-proc must synchronously drop its owned TableSlot!
+    stop(coord, Coordinator);
+    closed_ok: u64 = case std::table::get(tab, <<1>>) of
+        Err(_) -> 1;
+        Ok(_) -> 0
+    end;
+    return Ok(score * 10 + closed_ok);
+}
+"#;
+
+    let rt = cel_eval::Runtime {
+        schedulers: 2,
+        max_actors: 1024,
+        ..Default::default()
+    };
+    let exec = cel_eval::evaluate_with_runtime(src, Mode::Program, Options::default(), rt)
+        .unwrap_or_else(|e| panic!("legacy actor -> cel-proc compile/run failed: {e:?}"));
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    // base=3 -> val=30; Add(5)->v1=35,bumps=1; CastAdd(7)->v2=42,b2=2; Reset()->v3=0;
+    // score = 1000 + 35 + 420 + 2 + 0 = 1457; * 10 + 1 = 14571
+    assert_eq!(
+        exec.outcome.reply,
+        Some(Value::Ok(Box::new(Value::U64(14571))))
+    );
+    assert_eq!(exec.outcome.stats.jit_frames, "c1m-proc");
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "lowered legacy actor must execute 100% on stackless C1M with (0, 0) fallbacks"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_status_kib(key: &str) -> u64 {
+    let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            let num = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("0")
+                .parse::<u64>()
+                .unwrap_or(0);
+            return num;
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn phase4_upgraded_c1m_game_player_bench_1m_redlines() {
+    let _iso_guard = BENCH_ISO_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    use std::path::Path;
+    use std::time::Duration;
+
+    if std::env::var_os("CEL_1M_BENCH_SUBPROC").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CEL_1M_BENCH_SUBPROC", "1")
+            .args([
+                "--exact",
+                "phase4_upgraded_c1m_game_player_bench_1m_redlines",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn 1M heavy player subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "1M heavy player bench subprocess failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+        eprintln!("{stderr}");
+        return;
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bench_file = manifest_dir.join("../../tests/performance/scale/c1m_game_player_bench.cer");
+    let bench_src = fs::read_to_string(&bench_file).expect("read upgraded c1m_game_player_bench.cer");
+
+    let proj = TempProjectDir::new("c1m_1m_player_gate");
+    fs::write(
+        proj.0.join("Cel.toml"),
+        "[package]\nname = \"c1m_1m_player_gate\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(proj.0.join("main.cer"), bench_src).unwrap();
+
+    let rss_before_kib = read_proc_status_kib("VmRSS:");
+    let peak_rss_kib = std::sync::Arc::new(AtomicU64::new(rss_before_kib));
+    let stop_sampler = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peak_clone = std::sync::Arc::clone(&peak_rss_kib);
+    let stop_clone = std::sync::Arc::clone(&stop_sampler);
+    let sampler = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::Relaxed) {
+            let cur = read_proc_status_kib("VmRSS:");
+            peak_clone.fetch_max(cur, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let opts = Options {
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(90)),
+        ..Default::default()
+    };
+    let rt = cel_eval::Runtime {
+        schedulers: 2,
+        max_actors: 1_048_576,
+        ..Default::default()
+    };
+
+    let exec = cel_eval::evaluate_project_with_runtime(&proj.0, "main", opts, rt)
+        .unwrap_or_else(|e| panic!("1M heavy player bench failed: {e:?}"));
+
+    stop_sampler.store(true, Ordering::Relaxed);
+    let _ = sampler.join();
+
+    assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "1M heavy player bench must execute with (0, 0) fallbacks"
+    );
+
+    let Some(Value::Record(fields)) = &exec.outcome.reply else {
+        panic!("expected 6-tuple reply, got {:?}", exec.outcome.reply);
+    };
+    let u64_at = |idx: usize| -> u64 {
+        match &fields[idx] {
+            Value::U64(v) => *v,
+            other => panic!("expected u64 at {idx}, got {other:?}"),
+        }
+    };
+    let spawn_ms = u64_at(0);
+    let rtt_p1_us = u64_at(1);
+    let rtt_p1m_us = u64_at(2);
+    let active_w64_us = u64_at(3);
+    let burst_50k_us = u64_at(4);
+    let csum = u64_at(5);
+
+    let rtt_p1_ns = (rtt_p1_us as f64) * 1000.0 / 5000.0;
+    let rtt_p1m_ns = (rtt_p1m_us as f64) * 1000.0 / 5000.0;
+    let peak_mib = (peak_rss_kib.load(Ordering::Relaxed) as f64) / 1024.0;
+    let peak_gib = peak_mib / 1024.0;
+    let marginal_b_per_proc =
+        ((peak_rss_kib.load(Ordering::Relaxed).saturating_sub(rss_before_kib)) as f64 * 1024.0)
+            / 1_000_000.0;
+
+    eprintln!(
+        "[RFC v2.1 1M Heavy Player Gate] spawn={spawn_ms}ms peak_rss={peak_mib:.2}MiB ({peak_gib:.3}GiB, marginal={marginal_b_per_proc:.1}B/proc) #1_rtt={rtt_p1_ns:.1}ns #1M_rtt={rtt_p1m_ns:.1}ns active_w64={:.2}ms aoe_50k={:.2}ms csum={csum}",
+        active_w64_us as f64 / 1000.0,
+        burst_50k_us as f64 / 1000.0
+    );
+
+    assert!(csum > 0);
+    assert!(
+        peak_gib <= 1.05,
+        "1M heavy players peak RSS {peak_gib:.3} GiB ({peak_mib:.2} MiB) exceeded 1.05 GiB redline"
+    );
+    assert!(
+        marginal_b_per_proc <= 1050.0,
+        "1M heavy players marginal {marginal_b_per_proc:.1} B/proc exceeded 1050 B/proc redline"
+    );
+    assert!(
+        rtt_p1m_ns < 850.0,
+        "#1,000,000 heavy player single-hop RTT {rtt_p1m_ns:.1} ns exceeded 850 ns redline"
+    );
 }

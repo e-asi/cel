@@ -285,7 +285,7 @@ impl<T> NodeSlab<T> {
             let chunk = &mut self.chunks[ci];
             let node = &mut chunk.nodes[offset];
             debug_assert!(node.is_occupied());
-            let generation = node.generation.checked_add(1).unwrap_or(1);
+            let generation = node.generation.wrapping_add(2) | 1;
             node.generation = generation;
             node.bucket = FREE_BUCKET;
             node.next = u32::from(chunk.free_head);
@@ -701,11 +701,10 @@ impl<T> HierarchicalWheel<T> {
             self.current_tick = 0;
             self.bitmaps = [0; LEVELS];
             if self.nodes.capacity() >= 4096 {
-                if let Some(generation) = self.highest_generation.checked_add(1) {
-                    self.first_generation = generation;
-                    self.highest_generation = generation;
-                    self.nodes = NodeSlab::new();
-                }
+                let generation = self.highest_generation.wrapping_add(2) | 1;
+                self.first_generation = generation;
+                self.highest_generation = generation;
+                self.nodes = NodeSlab::new();
             }
             return;
         }
@@ -720,9 +719,7 @@ impl<T> HierarchicalWheel<T> {
     }
 
     fn reclaim_empty_chunks(&mut self) {
-        let Some(generation) = self.highest_generation.checked_add(1) else {
-            return;
-        };
+        let generation = self.highest_generation.wrapping_add(2) | 1;
         if self.nodes.reclaim_empty_chunks(RECLAIM_CHUNK_BUDGET) > 0 {
             self.first_generation = generation;
             self.highest_generation = generation;
@@ -780,9 +777,43 @@ impl<T> HierarchicalWheel<T> {
         if node.generation != expected_gen || !node.is_occupied() {
             return false;
         }
+        let old_bucket = node.bucket;
+        let old_prev = node.prev;
+        let old_next = node.next;
         let new_at_ns = Self::offset_ns(origin, new_at);
         let new_tick = Self::tick_of_ns(new_at_ns);
         let new_bucket = Self::bucket_for(self.current_tick, new_tick);
+
+        if new_bucket == old_bucket
+            && new_bucket != OVERFLOW_BUCKET
+            && (new_bucket as usize) >= SLOTS
+        {
+            let level = (new_bucket as usize) / SLOTS;
+            let slot = (new_bucket as usize) % SLOTS;
+            {
+                let node_mut = &mut self.nodes[id as usize];
+                node_mut.at_ns = new_at_ns;
+                update(unsafe { node_mut.payload.assume_init_mut() });
+            }
+            *self.bucket_order[level][slot].get_mut() = UNKNOWN_ORDER;
+            let min_slot = self.bucket_min[level][slot].get_mut();
+            if *min_slot == id {
+                if old_prev != NONE || old_next != NONE {
+                    *min_slot = NONE;
+                }
+            } else if *min_slot != NONE && new_at_ns < self.nodes[*min_slot as usize].at_ns {
+                *min_slot = id;
+            }
+            let earliest = self.earliest.get_mut();
+            if *earliest == id {
+                if self.len > 1 {
+                    *earliest = NONE;
+                }
+            } else if *earliest != NONE && new_at_ns < self.nodes[*earliest as usize].at_ns {
+                *earliest = id;
+            }
+            return true;
+        }
 
         self.unlink_node(id);
         let tail = self.bucket_tail(new_bucket);
@@ -843,6 +874,20 @@ impl<T> HierarchicalWheel<T> {
     pub fn remove_low20(&mut self, id: u32, gen_low20: u32) -> Option<T> {
         let node = self.nodes.get(id as usize)?;
         if (node.generation & 0x000F_FFFF) != (gen_low20 & 0x000F_FFFF) || !node.is_occupied() {
+            return None;
+        }
+        self.unlink_node(id);
+        let payload = self.release_slot(id);
+        self.release_idle_storage();
+        Some(payload)
+    }
+
+    /// Remove a live slot matching its 24-bit `id` and 30-bit odd generation
+    /// (used by 64-bit `TimerRef` `[worker:10 | odd_gen:30 | slot:24]`).
+    #[inline]
+    pub fn remove_gen30(&mut self, id: u32, odd_gen30: u32) -> Option<T> {
+        let node = self.nodes.get(id as usize)?;
+        if (node.generation & 0x3FFF_FFFF) != (odd_gen30 & 0x3FFF_FFFF) || !node.is_occupied() {
             return None;
         }
         self.unlink_node(id);
@@ -1137,9 +1182,7 @@ impl<T> HierarchicalWheel<T> {
         {
             return;
         }
-        let Some(generation) = self.highest_generation.checked_add(1) else {
-            return;
-        };
+        let generation = self.highest_generation.wrapping_add(2) | 1;
         let origin = self.origin.expect("non-empty wheel must have origin");
         let mut items: Vec<(i64, T)> = Vec::with_capacity(self.len);
         for level in 0..LEVELS {

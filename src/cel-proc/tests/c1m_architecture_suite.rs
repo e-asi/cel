@@ -108,7 +108,9 @@ fn three_tier_receive_after_infinity_zero_finite_and_biz_timers() {
                         |e| e.try_take::<DropMsg>().unwrap(),
                     ) {
                         ReceivePoll::Matched(dm) => {
-                            let _ = tx.send(("infinity_woke", dm.0));
+                            let code = dm.0;
+                            drop(dm);
+                            let _ = tx.send(("infinity_woke", code));
                             return StepOutcome::Exited {
                                 reason: ExitReason::Normal,
                                 reds_used: ctx.reds_used(),
@@ -403,16 +405,21 @@ fn gen_server_monomorphized_continue_fast_reply_async_worker_and_parent_shutdown
         ..ProcConfig::default()
     });
 
-    // Spawn mock supervisor parent.
+    // Spawn mock supervisor parent and wait until `trap_exit(true)` is active.
+    let (sup_ready_tx, sup_ready_rx) = mpsc::channel();
     let sup = rt
-        .spawn_stateful((), |_, ctx| {
+        .spawn_stateful(Some(sup_ready_tx), |ready_opt, ctx| {
             ctx.trap_exit(true);
+            if let Some(rtx) = ready_opt.take() {
+                let _ = rtx.send(());
+            }
             StepOutcome::WaitReceive {
                 timeout_ms: TIMEOUT_INFINITY,
                 reds_used: 1,
             }
         })
         .unwrap();
+    sup_ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
     let term_log = Arc::new(AtomicUsize::new(0));
     let srv = rt
@@ -485,10 +492,14 @@ fn erlang_kill_downgrade_large_fanout_parallel_cascade_and_4000_reds_preemption(
     }
 
     let (sup_tx, sup_rx) = mpsc::channel();
+    let (sup_ready_tx, sup_ready_rx) = mpsc::channel();
     // Trapping supervisor watching a coordinator that links 1,000 infinite-loop / waiting workers!
     let supervisor = rt
-        .spawn_stateful(sup_tx, |tx, ctx| {
+        .spawn_stateful((sup_tx, Some(sup_ready_tx)), |(tx, ready_opt), ctx| {
             ctx.trap_exit(true);
+            if let Some(rtx) = ready_opt.take() {
+                let _ = rtx.send(());
+            }
             match ctx.receive_selective(
                 None,
                 Timeout::Infinity,
@@ -514,13 +525,18 @@ fn erlang_kill_downgrade_large_fanout_parallel_cascade_and_4000_reds_preemption(
             }
         })
         .unwrap();
+    sup_ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
     // Coordinator ALSO enables `trap_exit(true)`, proving `'kill'` ignores `trap_exit` on target
     // while downgrading to `'killed'` for both `supervisor` (trapping -> survives!) and 1,000 non-trapping
     // workers (non-trapping -> killed by `'killed'`!).
+    let (coord_ready_tx, coord_ready_rx) = mpsc::channel();
     let coordinator = rt
-        .spawn_link(supervisor, (), |_, ctx| {
+        .spawn_link(supervisor, Some(coord_ready_tx), |ready_opt, ctx| {
             ctx.trap_exit(true);
+            if let Some(rtx) = ready_opt.take() {
+                let _ = rtx.send(());
+            }
             // Spin in a CPU-bound loop charging reductions to prove loop-header `'kill'` preemption AND 4000-reds fairness!
             while ctx.charge_reds(64) {}
             if ctx.is_force_exiting() {
@@ -549,6 +565,7 @@ fn erlang_kill_downgrade_large_fanout_parallel_cascade_and_4000_reds_preemption(
 
     assert_eq!(rt.live_processes(), 2 + CHILDREN);
 
+    coord_ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     // Send untrappable `'kill'` to `coordinator`!
     rt.exit(Pid::INVALID, coordinator, ExitReason::Kill);
 
@@ -617,15 +634,8 @@ fn one_million_resident_actors_with_receive_after_timeouts_stay_within_360_mib()
 
     assert_eq!(rt.live_processes(), N);
 
-    // Wait briefly for workers to park all 1,000,000 processes into `recv_wheel` + `STATE_WAITING`.
-    let wait_park = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < wait_park {
-        // Sample the last spawned slot to see if workers caught up.
-        std::thread::sleep(Duration::from_millis(25));
-        break;
-    }
-    // Give workers enough time to drain all 1M initial steps into `recv_wheel`.
-    std::thread::sleep(Duration::from_millis(400));
+    // Give workers enough time to drain all 1,000,000 initial steps into `recv_wheel` + `STATE_WAITING`.
+    std::thread::sleep(Duration::from_millis(425));
 
     let table_mib = rt.resident_table_bytes() as f64 / (1024.0 * 1024.0);
     assert!(
@@ -1121,5 +1131,291 @@ fn inv5_inv7_system_signals_bypass_max_mailbox_len_and_preserve_causal_order() {
     let overflow_reason = down_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(overflow_reason, ExitReason::MailboxOverflow);
 
+    rt.shutdown();
+}
+
+
+#[test]
+fn phase1_timer_ref_30bit_odd_gen_worker0_slot0_and_60day_wheel_horizon() {
+    use cel_proc::TimerRef;
+    use cel_timer::wheel::HierarchicalWheel;
+
+    // 1. Verify `[worker:10 | odd_gen:30 | slot:24]` structural non-zero & 30-bit anti-ABA:
+    let t0 = TimerRef::encode(0, 1, 0);
+    assert_ne!(t0.raw(), 0);
+    assert_eq!(t0.worker(), 0);
+    assert_eq!(t0.wheel_slot(), 0);
+    assert_eq!(t0.odd_gen30(), 1);
+
+    // Generation `(1 << 20) + 1` previously collided with generation `1` under 20-bit `gen_low20`!
+    let t_high = TimerRef::encode(0, (1u32 << 20) + 1, 0);
+    assert_ne!(t0, t_high);
+    assert_eq!(t_high.odd_gen30(), (1u32 << 20) + 1);
+
+    // 2. Verify live `worker=0, slot=0` business timer cancel works 100% on 1-worker runtime:
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 1,
+        ..ProcConfig::default()
+    });
+    let (self_call_tx, self_call_rx) = mpsc::channel();
+    let target = rt
+        .spawn_stateful(Some(self_call_tx), |tx_opt, ctx| {
+            if let Some(tx) = tx_opt.take() {
+                let me = ctx.self_pid();
+                let r1 = ctx.call_gen_server_fast::<u64>(
+                    me,
+                    cel_proc::Envelope::user_info(me, 1u64),
+                    5_000,
+                );
+                let r2 = ctx.call_gen_server_envelope(
+                    me,
+                    cel_proc::Envelope::user_info(me, 2u64),
+                    5_000,
+                );
+                let _ = tx.send((r1.err(), r2.err()));
+            }
+            StepOutcome::WaitReceive {
+                timeout_ms: TIMEOUT_INFINITY,
+                reds_used: 1,
+            }
+        })
+        .unwrap();
+
+    // First timer ever allocated on worker 0 sits at `(worker=0, odd_gen=1, slot=0)`!
+    let first_tref = rt.send_after(60_000, target, 42u64).unwrap();
+    assert_eq!(first_tref.worker(), 0);
+    assert_eq!(first_tref.wheel_slot(), 0);
+    assert!(rt.cancel_timer(first_tref), "worker=0, slot=0 cancel must succeed");
+    assert!(!rt.cancel_timer(first_tref), "double cancel must return false");
+
+    // Re-insert into reused `(worker=0, slot=0)` (now `odd_gen = 3`): old `first_tref` must fail, new must cancel!
+    let second_tref = rt.send_after(60_000, target, 43u64).unwrap();
+    assert_eq!(second_tref.worker(), 0);
+    assert_eq!(second_tref.wheel_slot(), 0);
+    assert_eq!(second_tref.odd_gen30(), 3);
+    assert!(!rt.cancel_timer(first_tref));
+    assert!(rt.cancel_timer(second_tref));
+
+    // 3. Verify `call(self())` returns `Err(ExitReason::CallingSelf)` immediately without parking:
+    let (e1, e2) = self_call_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(e1, Some(ExitReason::CallingSelf));
+    assert_eq!(e2, Some(ExitReason::CallingSelf));
+    rt.shutdown();
+
+    // 4. Verify `HierarchicalWheel` handles 60-day (`5,184,000,000 ms > 2^32 ms`, beyond 49.71-day u32 wrap)
+    //    deadlines accurately with zero premature wraparound expiry!
+    let mut wheel = HierarchicalWheel::<u64>::new();
+    let t_origin = Instant::now();
+    let sixty_days = Duration::from_millis(60 * 86_400 * 1_000);
+    let h60 = wheel.insert_with_now(t_origin, t_origin + sixty_days, 60_000_000);
+    let mut fired = Vec::new();
+
+    // At 10 days and at `2^32 ms` (49.71 days), the 60-day timer MUST NOT wrap around or fire!
+    wheel.expire_due(t_origin + Duration::from_millis(10 * 86_400 * 1_000), 16, &mut fired);
+    assert!(fired.is_empty());
+    wheel.expire_due(t_origin + Duration::from_millis(u64::from(u32::MAX) + 5_000), 16, &mut fired);
+    assert!(fired.is_empty());
+    assert_eq!(wheel.len(), 1);
+
+    // At 60 days + 1 ms, it fires cleanly; cancelling after expiry returns None.
+    wheel.expire_due(t_origin + sixty_days + Duration::from_millis(1), 16, &mut fired);
+    assert_eq!(fired, vec![60_000_000]);
+    assert_eq!(wheel.remove(h60), None);
+}
+
+#[test]
+fn phase3_tail_selective_receive_1m_zero_tombstones_and_bookmark_stub_jump() {
+    use cel_proc::pcb::tail_splice_tombstone_count;
+
+    let tomb_before = tail_splice_tombstone_count();
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 1,
+        max_processes: 64,
+        ..ProcConfig::default()
+    });
+    let h = rt.handle();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    // Actor keeps 1 unmatched `u32` (999_999) pinned at head of mailbox while selectively
+    // receiving 1,000,000 tail `u64` messages (including periodic `make_ref()` bookmark jumps
+    // across retired/relinked `&mailbox_stub`), then finally consumes the head `u32`!
+    let _pid = rt
+        .spawn_stateful(Some(done_tx), move |tx_opt, ctx| {
+            let Some(tx) = tx_opt.take() else {
+                return StepOutcome::Exited {
+                    reason: ExitReason::Normal,
+                    reds_used: 1,
+                };
+            };
+            let me = ctx.self_pid();
+            assert!(h.send(me, 999_999u32));
+
+            let mut sum = 0u64;
+            for i in 1u64..=1_000_000 {
+                let mark = if (i & 1023) == 0 {
+                    Some(ctx.make_ref())
+                } else {
+                    None
+                };
+                assert!(h.send(me, i));
+                ctx.cursor_rewind(mark);
+                let mut matched = None;
+                while let Some(env) = ctx.cursor_peek() {
+                    if env.peek::<u64>().is_some() {
+                        matched = ctx.cursor_take(mark).and_then(|e| e.try_take::<u64>().ok());
+                        break;
+                    }
+                    ctx.cursor_skip();
+                }
+                sum = sum.wrapping_add(matched.expect("tail u64 message must match"));
+            }
+
+            // Now consume the original head `u32` message to prove front sentinel integrity!
+            ctx.cursor_rewind(None);
+            let head_u32 = ctx
+                .cursor_take(None)
+                .and_then(|e| e.try_take::<u32>().ok())
+                .expect("original head u32 message must remain intact");
+            let _ = tx.send((sum, head_u32));
+            StepOutcome::Exited {
+                reason: ExitReason::Normal,
+                reds_used: 1000,
+            }
+        })
+        .unwrap();
+
+    let (sum, head_u32) = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(head_u32, 999_999u32);
+    assert_eq!(sum, 1_000_000u64 * 1_000_001u64 / 2);
+    assert_eq!(
+        tail_splice_tombstone_count() - tomb_before,
+        0,
+        "1,000,000 tail selective splices must create 0 tombstones!"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn phase3_same_core_direct_step_timed_gen_server_arms_wheel_in_single_turn() {
+    use cel_proc::{Envelope, FromAny};
+
+    struct TimedEchoSrv;
+    impl GenServer for TimedEchoSrv {
+        type InitArg = (Arc<AtomicUsize>, mpsc::Sender<u64>);
+        type State = (Arc<AtomicUsize>, mpsc::Sender<u64>, u64);
+        type Call = u64;
+        type Cast = ();
+        type ContinueTag = u32;
+
+        fn init(
+            _ctx: &mut ProcContext<'_>,
+            arg: Self::InitArg,
+        ) -> Init<Self::State, Self::ContinueTag> {
+            Init::Ok((arg.0, arg.1, 0))
+        }
+
+        fn handle_call(
+            ctx: &mut ProcContext<'_>,
+            req: Self::Call,
+            from: FromAny,
+            mut st: Self::State,
+        ) -> CallResult<Self::State, Self::ContinueTag> {
+            st.0.fetch_add(1, Ordering::AcqRel);
+            st.2 += req;
+            let val = st.2;
+            // Finite 30ms timeout on reply! With Worker-TLS `recv_wheel` direct arming,
+            // same-core inline direct step arms `recv_wheel` in 1 pass with 0 empty re-runs!
+            CallResult::reply_timeout(ctx, from, val, st, 30)
+        }
+
+        fn handle_cast(
+            _ctx: &mut ProcContext<'_>,
+            _msg: Self::Cast,
+            st: Self::State,
+        ) -> CastResult<Self::State, Self::ContinueTag> {
+            CastResult::noreply(st)
+        }
+
+        fn handle_info(
+            _ctx: &mut ProcContext<'_>,
+            info: Info<Envelope>,
+            st: Self::State,
+        ) -> CastResult<Self::State, Self::ContinueTag> {
+            if matches!(info, Info::Timeout) {
+                let _ = st.1.send(st.2);
+                return CastResult::Stop(ExitReason::Normal, st);
+            }
+            CastResult::noreply(st)
+        }
+    }
+
+    let mut rt = ProcRuntime::start(ProcConfig {
+        workers: 1,
+        max_processes: 64,
+        ..ProcConfig::default()
+    });
+    let h = rt.handle();
+    let entries = Arc::new(AtomicUsize::new(0));
+    let (t_tx, t_rx) = mpsc::channel();
+    let srv = h
+        .spawn_gen_server::<TimedEchoSrv>(None, false, (Arc::clone(&entries), t_tx))
+        .unwrap();
+
+    // Wait briefly so `srv` finishes `init` and parks in `STATE_WAITING` on worker 0.
+    std::thread::sleep(Duration::from_millis(5));
+
+    let (c_tx, c_rx) = mpsc::channel();
+    let entries_c = Arc::clone(&entries);
+    let h_c = h.clone();
+    rt.spawn_stateful(Some(c_tx), move |tx_opt, ctx| {
+        if let Some(tx) = tx_opt.take() {
+            let r1: u64 = ctx
+                .call_gen_server_fast::<u64>(
+                    srv,
+                    Envelope::new_typed(cel_proc::EnvelopeKind::GenCall, 0, ctx.self_pid().raw(), 0, 10u64),
+                    1_000,
+                )
+                .unwrap()
+                .unwrap();
+            let r2: u64 = ctx
+                .call_gen_server_fast::<u64>(
+                    srv,
+                    Envelope::new_typed(cel_proc::EnvelopeKind::GenCall, 0, ctx.self_pid().raw(), 0, 25u64),
+                    1_000,
+                )
+                .unwrap()
+                .unwrap();
+            let info = h_c.process_info(srv).unwrap();
+            let _ = tx.send((
+                r1,
+                r2,
+                entries_c.load(Ordering::Acquire),
+                info.state,
+                info.reductions_total,
+            ));
+        }
+        StepOutcome::Exited {
+            reason: ExitReason::Normal,
+            reds_used: 2,
+        }
+    })
+    .unwrap();
+
+    let (r1, r2, call_count, srv_state, srv_reds) =
+        c_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!((r1, r2, call_count), (10, 35, 2));
+    assert_eq!(
+        srv_state,
+        cel_proc::pcb::STATE_WAITING,
+        "server must park directly in STATE_WAITING without norm_q re-push"
+    );
+    assert!(
+        srv_reds <= 12,
+        "server must not burn extra empty reschedule turns (reds={srv_reds})"
+    );
+
+    // And the 30ms timeout armed directly via Worker-TLS `recv_wheel` MUST fire accurately!
+    let fired_val = t_rx.recv_timeout(Duration::from_millis(500)).unwrap();
+    assert_eq!(fired_val, 35);
     rt.shutdown();
 }

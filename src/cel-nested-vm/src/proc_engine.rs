@@ -13,8 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cel_code_lifetime::CodeImage;
 use cel_proc::{
-    CallPoll, Envelope, EnvelopeKind, ExitReason, MonitorRef, Pid, ProcConfig, ProcContext,
-    ProcHandle, ProcRuntime, StepOutcome, Timeout, TimerRef, TIMEOUT_INFINITY,
+    set_last_step_outcome, CallPoll, Envelope, EnvelopeKind, ExitReason, MonitorRef, Pid,
+    ProcConfig, ProcContext, ProcHandle, ProcRuntime, ProcessSlot, StepOutcome, Timeout, TimerRef,
+    FLAG_GEN_SERVER, TIMEOUT_INFINITY,
 };
 use celc_actor::proc_lower as pl;
 use celc_async_mir::builtins;
@@ -25,11 +26,11 @@ use celc_mir::sum_layout::{
 };
 use celc_parser::{proc_syntax as ps, Item, Program};
 
+use crate::proc_io_bridge::{IoPollOutcome, PendingIoOp, ProcIoBridge, TcpSchemaTags};
 use crate::cranelift_jit::proc_stackless::{
     build_initial_heap_from_values, run_stackless_proc_turn, ActorJitHeap, FastMsgPlan,
-    ProcJitWordCodec,
-    SavedCkptFrame, SingleFrameCkptIo, StacklessProcTable, StacklessTurnExit, StacklessWakeup,
-    UnboxedProcMsg,
+    ProcJitWordCodec, SavedCkptFrame, SingleFrameCkptIo, SlimActorHeap, StacklessProcTable,
+    StacklessTurnExit, StacklessWakeup, UnboxedProcMsg, SLIM_FRAME_TAIL_WORDS,
 };
 use crate::owned_async::{
     self, AwaitTicket, DirectArgs, DirectSendHost, Executable, Frame, Options as FrameOptions,
@@ -39,6 +40,17 @@ use crate::Fault;
 
 const BASE_TAG_MASK: u32 = 0x3FFF_FFFF;
 const UNBOXED_TAG_BIT: u32 = 0x4000_0000;
+
+#[inline(always)]
+fn take_unboxed_from_env(env: Envelope, expected_unboxed_tag: u32) -> Result<UnboxedProcMsg, Envelope> {
+    if env.type_tag_id != expected_unboxed_tag {
+        return Err(env);
+    }
+    if let Some(msg) = UnboxedProcMsg::from_inline_small_envelope(&env) {
+        return Ok(msg);
+    }
+    env.try_take_with_tag::<UnboxedProcMsg>(expected_unboxed_tag)
+}
 const MANAGED_TAG_BIT: u32 = 0x8000_0000;
 const ROOT_MAIN_ENTRY_IDX: u16 = u16::MAX;
 
@@ -78,6 +90,7 @@ enum ProcOpMeta {
     SendAfter {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         shape: Arc<ValueShape>,
     },
@@ -90,12 +103,14 @@ enum ProcOpMeta {
     RecvTake {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         shape: Arc<ValueShape>,
     },
     RecvWaitTake {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         is_opt: bool,
         wait_op_idx: u32,
@@ -104,10 +119,12 @@ enum ProcOpMeta {
     GsCall {
         req_tag32: u32,
         req_fixed_words: Option<usize>,
+        req_fast_plan: Option<FastMsgPlan>,
         req_slot_words: usize,
         req_shape: Arc<ValueShape>,
         reply_tag32: u32,
         reply_fixed_words: Option<usize>,
+        reply_fast_plan: Option<FastMsgPlan>,
         reply_slot_words: usize,
         reply_can_fast_24: bool,
         reply_shape: Arc<ValueShape>,
@@ -115,30 +132,35 @@ enum ProcOpMeta {
     GsCast {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         shape: Arc<ValueShape>,
     },
     GsStageReply {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         shape: Arc<ValueShape>,
     },
     GsReplyTo {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         shape: Arc<ValueShape>,
     },
     GsTakeCall {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         req_shape: Arc<ValueShape>,
     },
     GsTakeCast {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         cast_shape: Arc<ValueShape>,
     },
@@ -149,6 +171,7 @@ enum ProcOpMeta {
     GsTakeInfoTyped {
         tag32: u32,
         fixed_words: Option<usize>,
+        fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
         info_shape: Arc<ValueShape>,
     },
@@ -239,6 +262,7 @@ pub struct PreparedProcProgram {
     op_meta: Arc<HashMap<String, ProcOpMeta>>,
     fast_ops: Arc<FastOpTable>,
     wait_take_ops: Arc<Vec<WaitTakeDesc>>,
+    tcp_tags: TcpSchemaTags,
     image: Arc<CodeImage>,
 }
 
@@ -275,9 +299,6 @@ impl PreparedProcProgram {
         let result_shape = main_owned.entry().result().cloned();
         let main_exec =
             Executable::prepare(Arc::new(main_owned)).map_err(|e| format!("{e:?}"))?;
-        let main_stackless_jit = main_exec
-            .entry_owned_plan()
-            .and_then(|plan| StacklessProcTable::try_compile_main(plan));
 
         let has_spawn_entry = ast
             .items
@@ -295,10 +316,13 @@ impl PreparedProcProgram {
         let spawn_oneshot_jit = spawn_exec
             .as_ref()
             .and_then(|exe| exe.direct_inline_host_acyclic_jit());
-        let spawn_stackless_jit = spawn_exec
-            .as_ref()
-            .and_then(|exe| exe.entry_owned_plan())
-            .and_then(|plan| StacklessProcTable::try_compile(plan));
+        let (main_stackless_jit, spawn_stackless_jit) = StacklessProcTable::compile_pair(
+            main_exec.entry_owned_plan().map(Arc::as_ref),
+            spawn_exec
+                .as_ref()
+                .and_then(|exe| exe.entry_owned_plan())
+                .map(Arc::as_ref),
+        );
 
         let mut recv_take_ty_by_hex: HashMap<&str, &celc_parser::Type> = HashMap::new();
         for item in &ast.items {
@@ -345,6 +369,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::SendAfter {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            fast_plan: FastMsgPlan::analyze(&shape),
                             slot_words,
                             shape: Arc::new(shape),
                         },
@@ -377,6 +402,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::RecvTake {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            fast_plan: FastMsgPlan::analyze(&shape),
                             slot_words,
                             shape: Arc::new(shape),
                         },
@@ -390,11 +416,12 @@ impl PreparedProcProgram {
                     let tag32 = shape_tag32(&shape);
                     let fixed_words = fixed_word_len(&shape);
                     let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
+                    let fast_plan = FastMsgPlan::analyze(&shape);
                     let wait_op_idx = wait_take_ops.len() as u32;
                     wait_take_ops.push(WaitTakeDesc {
                         tag32,
                         fixed_words,
-                        fast_plan: FastMsgPlan::analyze(&shape),
+                        fast_plan,
                         slot_words,
                         is_opt: false,
                         shape: Arc::clone(&shape),
@@ -404,6 +431,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::RecvWaitTake {
                             tag32,
                             fixed_words,
+                            fast_plan,
                             slot_words,
                             is_opt: false,
                             wait_op_idx,
@@ -424,11 +452,12 @@ impl PreparedProcProgram {
                     let tag32 = shape_tag32(&shape);
                     let fixed_words = fixed_word_len(&shape);
                     let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
+                    let fast_plan = FastMsgPlan::analyze(&shape);
                     let wait_op_idx = wait_take_ops.len() as u32;
                     wait_take_ops.push(WaitTakeDesc {
                         tag32,
                         fixed_words,
-                        fast_plan: FastMsgPlan::analyze(&shape),
+                        fast_plan,
                         slot_words,
                         is_opt: true,
                         shape: Arc::clone(&shape),
@@ -438,6 +467,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::RecvWaitTake {
                             tag32,
                             fixed_words,
+                            fast_plan,
                             slot_words,
                             is_opt: true,
                             wait_op_idx,
@@ -468,10 +498,12 @@ impl PreparedProcProgram {
                                 ProcOpMeta::GsCall {
                                     req_tag32: shape_tag32(&req_shape),
                                     req_fixed_words,
+                                    req_fast_plan: FastMsgPlan::analyze(&req_shape),
                                     req_slot_words,
                                     req_shape: Arc::new(req_shape),
                                     reply_tag32: shape_tag32(&reply_shape),
                                     reply_fixed_words,
+                                    reply_fast_plan: FastMsgPlan::analyze(&reply_shape),
                                     reply_slot_words,
                                     reply_can_fast_24,
                                     reply_shape: Arc::new(reply_shape),
@@ -490,6 +522,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::GsCast {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            fast_plan: FastMsgPlan::analyze(&shape),
                             slot_words,
                             shape: Arc::new(shape),
                         },
@@ -505,6 +538,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::GsStageReply {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            fast_plan: FastMsgPlan::analyze(&shape),
                             slot_words,
                             shape: Arc::new(shape),
                         },
@@ -520,6 +554,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::GsReplyTo {
                             tag32: shape_tag32(&shape),
                             fixed_words: fixed_word_len(&shape),
+                            fast_plan: FastMsgPlan::analyze(&shape),
                             slot_words,
                             shape: Arc::new(shape),
                         },
@@ -536,6 +571,7 @@ impl PreparedProcProgram {
                             ProcOpMeta::GsTakeCall {
                                 tag32: shape_tag32(&req_shape),
                                 fixed_words: fixed_word_len(&req_shape),
+                                fast_plan: FastMsgPlan::analyze(&req_shape),
                                 slot_words,
                                 req_shape: Arc::new(req_shape),
                             },
@@ -552,6 +588,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::GsTakeCast {
                             tag32: shape_tag32(&cast_shape),
                             fixed_words: fixed_word_len(&cast_shape),
+                            fast_plan: FastMsgPlan::analyze(&cast_shape),
                             slot_words,
                             cast_shape: Arc::new(cast_shape),
                         },
@@ -581,6 +618,7 @@ impl PreparedProcProgram {
                         ProcOpMeta::GsTakeInfoTyped {
                             tag32: shape_tag32(&info_shape),
                             fixed_words: fixed_word_len(&info_shape),
+                            fast_plan: FastMsgPlan::analyze(&info_shape),
                             slot_words,
                             info_shape: Arc::new(info_shape),
                         },
@@ -589,6 +627,7 @@ impl PreparedProcProgram {
             }
         }
 
+        let tcp_tags = assign_code_image_schema_type_ids(&mut op_meta, &mut wait_take_ops)?;
         let fast_ops = Arc::new(FastOpTable::from_op_meta(&op_meta));
         Ok(Self {
             main_exec,
@@ -600,6 +639,7 @@ impl PreparedProcProgram {
             op_meta: Arc::new(op_meta),
             fast_ops,
             wait_take_ops: Arc::new(wait_take_ops),
+            tcp_tags,
             image,
         })
     }
@@ -627,12 +667,184 @@ fn validate_executable(prog: &OwnedProgram) -> Result<(), String> {
     Ok(())
 }
 
-fn shape_tag32(shape: &ValueShape) -> u32 {
-    use sha2::{Digest, Sha256};
-    let repr = format!("{shape:?}");
-    let d = Sha256::digest(repr.as_bytes());
-    let raw = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-    (raw & BASE_TAG_MASK).max(1)
+fn canonical_shape_sig(shape: &ValueShape) -> String {
+    match shape {
+        ValueShape::I64 => "i64".into(),
+        ValueShape::U64 => "u64".into(),
+        ValueShape::Bool => "bool".into(),
+        ValueShape::Char => "char".into(),
+        ValueShape::Atom => "atom".into(),
+        ValueShape::HeapText => "String".into(),
+        ValueShape::Binary => "Binary".into(),
+        ValueShape::Narrow(k) => format!("narrow:{k:?}"),
+        ValueShape::Wide(w) => format!("wide:{w:?}"),
+        ValueShape::Float(fk) => format!("float:{fk:?}"),
+        ValueShape::Vector(inner) => format!("Vec<{}>", canonical_shape_sig(inner)),
+        ValueShape::Array(inner, len) => format!("Array<{};{len}>", canonical_shape_sig(inner)),
+        ValueShape::Map(entry) => format!("Map<{}>", canonical_shape_sig(entry)),
+        ValueShape::Option(inner) => format!("Option<{}>", canonical_shape_sig(inner)),
+        ValueShape::Result(ok, err) => format!(
+            "Result<{},{}>",
+            canonical_shape_sig(ok),
+            canonical_shape_sig(err)
+        ),
+        ValueShape::Struct { name, fields } => {
+            let fs = fields
+                .iter()
+                .map(|(fnm, fs)| format!("{fnm}:{}", canonical_shape_sig(fs)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("struct:{name}{{{fs}}}")
+        }
+        ValueShape::Enum { name, variants } => {
+            let vs = variants
+                .iter()
+                .map(|(vnm, ps)| match ps {
+                    None => vnm.clone(),
+                    Some(p) => format!("{vnm}({})", canonical_shape_sig(p)),
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            format!("enum:{name}[{vs}]")
+        }
+        other => format!("shape:{other:?}"),
+    }
+}
+
+fn shape_tag32(_shape: &ValueShape) -> u32 {
+    // Provisional placeholder replaced deterministically by `assign_code_image_schema_type_ids`.
+    1
+}
+
+/// Assigns collision-free 30-bit `SchemaTypeId` (`1..=0x3FFF_FFFF`, high 2 bits reserved for
+/// envelope modality) across the `CodeImage` in deterministic lexicographical order of
+/// canonical message type signatures.
+fn assign_code_image_schema_type_ids(
+    op_meta: &mut HashMap<String, ProcOpMeta>,
+    wait_take_ops: &mut [WaitTakeDesc],
+) -> Result<TcpSchemaTags, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mk_ty = |n: &str| celc_parser::Type {
+        name: n.into(),
+        arguments: Vec::new(),
+    };
+    let mk_tuple_shape = |elems: Vec<celc_parser::Type>| -> ValueShape {
+        ValueShape::parse_with_defs(
+            &celc_parser::Type {
+                name: celc_parser::TUPLE_TYPE.into(),
+                arguments: elems,
+            },
+            &[],
+        )
+        .expect("canonical active TCP tuple shape")
+    };
+    let tcp_data_shape = mk_tuple_shape(vec![mk_ty("atom"), mk_ty("u64"), mk_ty("Binary")]);
+    let tcp_error_shape = mk_tuple_shape(vec![mk_ty("atom"), mk_ty("u64"), mk_ty("String")]);
+    let tcp_status_shape = mk_tuple_shape(vec![mk_ty("atom"), mk_ty("u64")]);
+
+    let mut sigs = BTreeSet::new();
+    sigs.insert(canonical_shape_sig(&tcp_data_shape));
+    sigs.insert(canonical_shape_sig(&tcp_error_shape));
+    sigs.insert(canonical_shape_sig(&tcp_status_shape));
+    for meta in op_meta.values() {
+        match meta {
+            ProcOpMeta::Send { shape, .. }
+            | ProcOpMeta::SendAfter { shape, .. }
+            | ProcOpMeta::RecvTryPeek { shape, .. }
+            | ProcOpMeta::RecvTake { shape, .. }
+            | ProcOpMeta::RecvWaitTake { shape, .. }
+            | ProcOpMeta::GsCast { shape, .. }
+            | ProcOpMeta::GsStageReply { shape, .. }
+            | ProcOpMeta::GsReplyTo { shape, .. } => {
+                sigs.insert(canonical_shape_sig(shape));
+            }
+            ProcOpMeta::GsCall {
+                req_shape,
+                reply_shape,
+                ..
+            } => {
+                sigs.insert(canonical_shape_sig(req_shape));
+                sigs.insert(canonical_shape_sig(reply_shape));
+            }
+            ProcOpMeta::GsTakeCall { req_shape, .. } => {
+                sigs.insert(canonical_shape_sig(req_shape));
+            }
+            ProcOpMeta::GsTakeCast { cast_shape, .. } => {
+                sigs.insert(canonical_shape_sig(cast_shape));
+            }
+            ProcOpMeta::GsTakeInfoTyped { info_shape, .. } => {
+                sigs.insert(canonical_shape_sig(info_shape));
+            }
+            ProcOpMeta::GsTakeInfoTerm { .. } => {}
+        }
+    }
+    for wt in wait_take_ops.iter() {
+        sigs.insert(canonical_shape_sig(&wt.shape));
+    }
+    if sigs.len() > BASE_TAG_MASK as usize {
+        return Err(format!(
+            "CodeImage message schema count {} exceeds 30-bit SchemaTypeId capacity",
+            sigs.len()
+        ));
+    }
+    let mut id_by_sig = BTreeMap::new();
+    for (idx, sig) in sigs.into_iter().enumerate() {
+        id_by_sig.insert(sig, (idx as u32) + 1);
+    }
+    let lookup = |shape: &ValueShape| -> u32 {
+        *id_by_sig
+            .get(&canonical_shape_sig(shape))
+            .expect("registered canonical message shape")
+    };
+    for meta in op_meta.values_mut() {
+        match meta {
+            ProcOpMeta::Send { tag32, shape, .. }
+            | ProcOpMeta::SendAfter { tag32, shape, .. }
+            | ProcOpMeta::RecvTryPeek { tag32, shape, .. }
+            | ProcOpMeta::RecvTake { tag32, shape, .. }
+            | ProcOpMeta::RecvWaitTake { tag32, shape, .. }
+            | ProcOpMeta::GsCast { tag32, shape, .. }
+            | ProcOpMeta::GsStageReply { tag32, shape, .. }
+            | ProcOpMeta::GsReplyTo { tag32, shape, .. } => {
+                *tag32 = lookup(shape);
+            }
+            ProcOpMeta::GsCall {
+                req_tag32,
+                req_shape,
+                reply_tag32,
+                reply_shape,
+                ..
+            } => {
+                *req_tag32 = lookup(req_shape);
+                *reply_tag32 = lookup(reply_shape);
+            }
+            ProcOpMeta::GsTakeCall {
+                tag32, req_shape, ..
+            } => {
+                *tag32 = lookup(req_shape);
+            }
+            ProcOpMeta::GsTakeCast {
+                tag32, cast_shape, ..
+            } => {
+                *tag32 = lookup(cast_shape);
+            }
+            ProcOpMeta::GsTakeInfoTyped {
+                tag32, info_shape, ..
+            } => {
+                *tag32 = lookup(info_shape);
+            }
+            ProcOpMeta::GsTakeInfoTerm { .. } => {}
+        }
+    }
+    for wt in wait_take_ops.iter_mut() {
+        wt.tag32 = lookup(&wt.shape);
+    }
+    Ok(TcpSchemaTags {
+        data_tag32: lookup(&tcp_data_shape),
+        error_tag32: lookup(&tcp_error_shape),
+        status_tag32: lookup(&tcp_status_shape),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +1130,7 @@ fn make_words_envelope(
     reply_token: u64,
     base_tag32: u32,
     fixed_words: Option<usize>,
+    fast_plan: Option<FastMsgPlan>,
     shape: &ValueShape,
     words: &[u64],
     codec: &mut dyn ProcJitWordCodec,
@@ -935,8 +1148,18 @@ fn make_words_envelope(
             w40,
         ))
     } else {
-        let msg = codec.pack_msg(shape, words)?;
         let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+        if matches!(kind, EnvelopeKind::UserInfo) && reply_token == 0 {
+            if let Some(plan) = fast_plan {
+                return codec.pack_user_env_fast(plan, Pid::from_raw(sender), unboxed_tag, words);
+            }
+            let msg = codec.pack_msg(shape, words)?;
+            return Ok(msg.into_user_envelope(Pid::from_raw(sender), unboxed_tag));
+        }
+        let msg = match fast_plan {
+            Some(plan) => codec.pack_msg_fast(plan, words)?,
+            None => codec.pack_msg(shape, words)?,
+        };
         Ok(Envelope::with_custom_tag(
             kind,
             0,
@@ -975,6 +1198,11 @@ fn unpack_typed_envelope_peek_words(
         }
         Ok(false)
     } else if env.type_tag_id == unboxed_tag {
+        let mut inline_w = [0u64; 12];
+        if let Some((slot_len, active_len)) = env.try_read_small_words(&mut inline_w) {
+            codec.unpack_inline_small(None, shape, slot_len, active_len, &inline_w, out_words)?;
+            return Ok(true);
+        }
         let Some(msg) = env.peek_with_tag::<UnboxedProcMsg>(unboxed_tag) else {
             return Ok(false);
         };
@@ -995,6 +1223,7 @@ fn unpack_typed_envelope_take_words(
     env: Envelope,
     base_tag32: u32,
     fixed_words: Option<usize>,
+    fast_plan: Option<FastMsgPlan>,
     shape: &ValueShape,
     codec: &mut dyn ProcJitWordCodec,
     out_words: &mut [u64],
@@ -1012,10 +1241,24 @@ fn unpack_typed_envelope_take_words(
         out_words.copy_from_slice(&w.0[..nw]);
         Ok(())
     } else if env.type_tag_id == unboxed_tag {
+        let mut inline_w = [0u64; 12];
+        if let Some((slot_len, active_len)) = env.try_read_small_words(&mut inline_w) {
+            return codec.unpack_inline_small(
+                fast_plan,
+                shape,
+                slot_len,
+                active_len,
+                &inline_w,
+                out_words,
+            );
+        }
         let msg = env
             .try_take_with_tag::<UnboxedProcMsg>(unboxed_tag)
             .map_err(|_| Fault::InvalidValue("unboxed envelope tag mismatch".into()))?;
-        codec.unpack_msg(shape, msg, out_words)
+        match fast_plan {
+            Some(plan) => codec.unpack_msg_fast(plan, msg, out_words),
+            None => codec.unpack_msg(shape, msg, out_words),
+        }
     } else if env.type_tag_id == managed_tag {
         let val = env
             .try_take_with_tag::<Value>(managed_tag)
@@ -1030,6 +1273,7 @@ fn unpack_reply_envelope_words(
     env: Envelope,
     base_tag32: u32,
     fixed_words: Option<usize>,
+    fast_plan: Option<FastMsgPlan>,
     shape: &ValueShape,
     codec: &mut dyn ProcJitWordCodec,
     out_words: &mut [u64],
@@ -1045,7 +1289,15 @@ fn unpack_reply_envelope_words(
         out_words.copy_from_slice(&w24.0[..nw]);
         Ok(())
     } else {
-        unpack_typed_envelope_take_words(env, base_tag32, fixed_words, shape, codec, out_words)
+        unpack_typed_envelope_take_words(
+            env,
+            base_tag32,
+            fixed_words,
+            fast_plan,
+            shape,
+            codec,
+            out_words,
+        )
     }
 }
 
@@ -1061,6 +1313,9 @@ fn decode_typed_envelope_peek(
         let w = env.peek_with_tag::<InlineWords40>(fast_tag)?;
         Some(read_words(&w.0, shape)?.0)
     } else if env.type_tag_id == unboxed_tag {
+        if let Some(msg) = UnboxedProcMsg::from_inline_small_envelope(env) {
+            return msg.to_value(shape);
+        }
         let msg = env.peek_with_tag::<UnboxedProcMsg>(unboxed_tag)?;
         msg.to_value(shape)
     } else if env.type_tag_id == managed_tag {
@@ -1082,7 +1337,7 @@ fn decode_typed_envelope_take(
         let w = env.try_take_with_tag::<InlineWords40>(fast_tag).ok()?;
         Some(read_words(&w.0, shape)?.0)
     } else if env.type_tag_id == unboxed_tag {
-        let msg = env.try_take_with_tag::<UnboxedProcMsg>(unboxed_tag).ok()?;
+        let msg = take_unboxed_from_env(env, unboxed_tag).ok()?;
         msg.to_value(shape)
     } else if env.type_tag_id == managed_tag {
         env.try_take_with_tag::<Value>(managed_tag).ok()
@@ -1160,6 +1415,7 @@ fn exit_reason_atom_str(r: &ExitReason) -> &str {
         ExitReason::Kill => "kill",
         ExitReason::Killed => "killed",
         ExitReason::Noproc => "noproc",
+        ExitReason::CallingSelf => "calling_self",
         ExitReason::MailboxOverflow => "mailbox_overflow",
         ExitReason::Custom(s) => s.as_ref(),
         ExitReason::Atom(_) => "custom",
@@ -1194,6 +1450,12 @@ fn encode_exit_reason_enum(r: &ExitReason) -> Value {
                 Value::atom("noproc").unwrap_or(Value::Atom(AtomId::from("noproc"))),
             )),
         },
+        ExitReason::CallingSelf => Value::Variant {
+            tag: 5,
+            payload: Some(Box::new(
+                Value::atom("calling_self").unwrap_or(Value::Atom(AtomId::from("calling_self"))),
+            )),
+        },
         ExitReason::Custom(s) => {
             let atom_val =
                 Value::atom(s.as_ref()).unwrap_or_else(|_| Value::Atom(AtomId::from("error")));
@@ -1222,6 +1484,7 @@ fn format_exit_reason_for_call_error(reason: &ExitReason) -> String {
         ExitReason::Shutdown => "shutdown".into(),
         ExitReason::ShutdownWith(code) => format!("shutdown:{code}"),
         ExitReason::Noproc => "noproc".into(),
+        ExitReason::CallingSelf => "calling_self".into(),
         ExitReason::MailboxOverflow => "mailbox_overflow".into(),
         ExitReason::Atom(id) => AtomId::from_raw(u64::from(*id))
             .map(|a| a.as_str().to_owned())
@@ -1267,6 +1530,7 @@ fn decode_exit_reason(val: &Value) -> ExitReason {
                     "kill" => ExitReason::Kill,
                     "killed" => ExitReason::Killed,
                     "noproc" => ExitReason::Noproc,
+                    "calling_self" => ExitReason::CallingSelf,
                     "mailbox_overflow" => ExitReason::MailboxOverflow,
                     other => ExitReason::Custom(Arc::from(other)),
                 }
@@ -1280,6 +1544,7 @@ fn decode_exit_reason(val: &Value) -> ExitReason {
             "kill" => ExitReason::Kill,
             "killed" => ExitReason::Killed,
             "noproc" => ExitReason::Noproc,
+            "calling_self" => ExitReason::CallingSelf,
             "mailbox_overflow" => ExitReason::MailboxOverflow,
             other => ExitReason::Custom(Arc::from(other)),
         },
@@ -1327,6 +1592,7 @@ fn encode_exit_reason_enum_words(r: &ExitReason) -> [u64; 2] {
         ExitReason::Killed => [3, 0],
         ExitReason::MailboxOverflow => [4, 0],
         ExitReason::Noproc => [5, AtomId::from("noproc").raw()],
+        ExitReason::CallingSelf => [5, AtomId::from("calling_self").raw()],
         ExitReason::Custom(s) => {
             let atom_id = Value::atom(s.as_ref())
                 .ok()
@@ -1385,6 +1651,7 @@ fn decode_exit_reason_words(words: &[u64]) -> ExitReason {
             Some("kill") => ExitReason::Kill,
             Some("killed") => ExitReason::Killed,
             Some("noproc") => ExitReason::Noproc,
+            Some("calling_self") => ExitReason::CallingSelf,
             Some("mailbox_overflow") => ExitReason::MailboxOverflow,
             Some(other) => ExitReason::Custom(Arc::from(other)),
             None => ExitReason::Custom(Arc::from(fallback)),
@@ -1454,7 +1721,7 @@ fn try_synthesize_signal_words(
 fn decode_info_payload_enum(env: Envelope) -> Value {
     let tag_id = env.type_tag_id;
     if (tag_id & UNBOXED_TAG_BIT) != 0 {
-        if let Ok(unboxed) = env.try_take_with_tag::<UnboxedProcMsg>(tag_id) {
+        if let Ok(unboxed) = take_unboxed_from_env(env, tag_id) {
             return match unboxed {
                 UnboxedProcMsg::Text(s) => Value::Variant {
                     tag: 4,
@@ -1561,9 +1828,12 @@ impl RootSignal {
     }
 }
 
+type GsInitChildRef = (Pid, Option<MonitorRef>);
+type GsInitStatePair = (Option<GsInitChildRef>, Option<Result<(), ExitReason>>);
+
 struct GsInitAck {
     starter: Pid,
-    state: Mutex<(Option<(Pid, Option<MonitorRef>)>, Option<Result<(), ExitReason>>)>,
+    state: Mutex<GsInitStatePair>,
     handle: ProcHandle,
 }
 
@@ -1574,7 +1844,7 @@ impl GsInitAck {
         g.1.clone()
     }
 
-    fn poll_ready(&self) -> Option<((Pid, Option<MonitorRef>), Result<(), ExitReason>)> {
+    fn poll_ready(&self) -> Option<(GsInitChildRef, Result<(), ExitReason>)> {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match (g.0, g.1.clone()) {
             (Some(child), Some(out)) => Some((child, out)),
@@ -1603,6 +1873,15 @@ fn cleanup_concurrent_owner(_res_id: u64, dead_pid: Pid, _reason: &ExitReason) {
     }
 }
 
+#[repr(align(64))]
+struct AlignedFuelShard(AtomicU64);
+
+impl AlignedFuelShard {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+}
+
 struct EngineShared {
     handle: ProcHandle,
     code: Arc<CodeImage>,
@@ -1618,13 +1897,27 @@ struct EngineShared {
     start_instant: Instant,
     output: Mutex<Vec<u8>>,
     total_fuel: AtomicU64,
+    fuel_shards: [AlignedFuelShard; 16],
     peak_memory_bytes: AtomicUsize,
     max_depth: AtomicUsize,
     fallback_spawns: AtomicU64,
     root_signal: Arc<RootSignal>,
+    workers: usize,
+    tcp_tags: TcpSchemaTags,
+    io_bridge: OnceLock<Result<Arc<ProcIoBridge>, String>>,
 }
 
 impl EngineShared {
+    #[inline]
+    fn io_bridge(&self) -> Result<&Arc<ProcIoBridge>, String> {
+        match self.io_bridge.get_or_init(|| {
+            ProcIoBridge::start(self.handle.clone(), self.workers, self.tcp_tags)
+        }) {
+            Ok(b) => Ok(b),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     fn flush_frame_telemetry(&self, frame: &mut Frame) {
         let bytes = frame.take_output();
         if !bytes.is_empty() {
@@ -1660,6 +1953,7 @@ enum PendingWait {
         ticket: AwaitTicket,
         wait_op_idx: u32,
         timeout_ms: u64,
+        yield_budget: bool,
     },
     GsEvent {
         ticket: AwaitTicket,
@@ -1671,6 +1965,7 @@ enum PendingWait {
         call_monitor: Option<MonitorRef>,
         reply_tag32: u32,
         reply_fixed_words: Option<usize>,
+        reply_fast_plan: Option<FastMsgPlan>,
         reply_slot_words: usize,
         reply_can_fast_24: bool,
         reply_shape: Option<Arc<ValueShape>>,
@@ -1684,6 +1979,12 @@ enum PendingWait {
     Sleep {
         ticket: AwaitTicket,
         deadline: Instant,
+    },
+    IoWait {
+        ticket: AwaitTicket,
+        op: PendingIoOp,
+        timeout_ms: u64,
+        yield_more: bool,
     },
 }
 
@@ -1717,6 +2018,9 @@ struct VmProcessState {
 
 impl Drop for VmProcessState {
     fn drop(&mut self) {
+        if let PendingWait::IoWait { op, .. } = &self.pending {
+            op.abort();
+        }
         if let Some(lt) = self.lifetime.get() {
             lt.store(false, Ordering::Release);
         }
@@ -1760,6 +2064,11 @@ struct ProcDirectHost<'a, 'b> {
 }
 
 impl DirectSendHost for ProcDirectHost<'_, '_> {
+    #[inline]
+    fn is_force_exiting(&self) -> bool {
+        self.turn.borrow().ctx.is_force_exiting()
+    }
+
     fn send_inline(
         &self,
         _callee: &str,
@@ -1865,9 +2174,9 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             .lifetime
             .get_or_init(|| Arc::new(AtomicBool::new(true)));
         let weak_scope = Arc::downgrade(arc);
-        let expected_shape = result.and_then(|res| match res {
-            ValueShape::Result(ok, _) => Some(ok.as_ref()),
-            _ => Some(res),
+        let expected_shape = result.map(|res| match res {
+            ValueShape::Result(ok, _) => ok.as_ref(),
+            _ => res,
         }).or_else(|| {
             matches!(
                 output,
@@ -1962,19 +2271,17 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 0,
                                 w40,
                             )
-                        } else {
-                            let msg = match fast_plan {
-                                Some(plan) => codec.pack_msg_fast(*plan, payload_words)?,
-                                None => codec.pack_msg(shape, payload_words)?,
-                            };
-                            Envelope::with_custom_tag(
-                                EnvelopeKind::UserInfo,
-                                0,
+                        } else if let Some(plan) = fast_plan {
+                            codec.pack_user_env_fast(
+                                *plan,
+                                self.self_pid,
                                 fast_tag | UNBOXED_TAG_BIT,
-                                self.self_pid.raw(),
-                                0,
-                                msg,
-                            )
+                                payload_words,
+                            )?
+                        } else {
+                            codec
+                                .pack_msg(shape, payload_words)?
+                                .into_user_envelope(self.self_pid, fast_tag | UNBOXED_TAG_BIT)
                         };
                         turn.ctx.send_envelope(Pid::from_raw(arg_words[0]), env);
                         let force_safepoint =
@@ -1984,6 +2291,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::SendAfter {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         shape,
                     } if arg_words.len() == 2 + *slot_words && ret_words.len() == 1 => {
@@ -1993,6 +2301,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             0,
                             *tag32,
                             *fixed_words,
+                            *fast_plan,
                             shape,
                             &arg_words[2..2 + *slot_words],
                             codec,
@@ -2000,7 +2309,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         let tref = turn
                             .ctx
                             .send_envelope_after(arg_words[0], Pid::from_raw(arg_words[1]), env)
-                            .unwrap_or_else(|_| TimerRef::encode(0, 0, 0));
+                            .unwrap_or(TimerRef::INVALID);
                         ret_words[0] = tref.raw();
                         Ok(ProcWordsOutcome::Ready {
                             force_safepoint: false,
@@ -2057,6 +2366,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::RecvWaitTake {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         is_opt,
                         wait_op_idx,
@@ -2067,7 +2377,12 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         let sw = *slot_words;
                         *turn.active_mark_ref = None;
                         turn.ctx.cursor_rewind(None);
+                        let mut budget_exhausted = false;
                         loop {
+                            if turn.ctx.is_force_exiting() || turn.ctx.reds_left() <= 0 {
+                                budget_exhausted = true;
+                                break;
+                            }
                             match turn.ctx.cursor_peek() {
                                 Some(env) if env.kind == (EnvelopeKind::UserInfo as u8) => {
                                     if matches_typed_envelope_tag(env, *tag32) {
@@ -2084,6 +2399,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                                 taken,
                                                 *tag32,
                                                 *fixed_words,
+                                                *fast_plan,
                                                 shape,
                                                 codec,
                                                 &mut ret_words[1..1 + sw],
@@ -2093,14 +2409,15 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                                 taken,
                                                 *tag32,
                                                 *fixed_words,
+                                                *fast_plan,
                                                 shape,
                                                 codec,
                                                 &mut ret_words[..sw],
                                             )?;
                                         }
-                                        return Ok(ProcWordsOutcome::Ready {
-                                            force_safepoint: false,
-                                        });
+                                        let force_safepoint =
+                                            turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
+                                        return Ok(ProcWordsOutcome::Ready { force_safepoint });
                                     }
                                     turn.ctx.cursor_skip();
                                 }
@@ -2124,9 +2441,9 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         } else {
                                             ret_words[..sw].copy_from_slice(&sig_buf[..sw]);
                                         }
-                                        return Ok(ProcWordsOutcome::Ready {
-                                            force_safepoint: false,
-                                        });
+                                        let force_safepoint =
+                                            turn.ctx.reds_left() <= 0 || turn.ctx.is_force_exiting();
+                                        return Ok(ProcWordsOutcome::Ready { force_safepoint });
                                     }
                                     turn.ctx.cursor_skip();
                                 }
@@ -2145,18 +2462,22 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             *turn.recv_deadline = None;
                             TIMEOUT_INFINITY
                         } else if timeout_ms == 0 {
-                            *turn.recv_deadline = None;
-                            turn.ctx.cursor_rewind(None);
-                            ret_words.fill(0);
-                            return Ok(ProcWordsOutcome::Ready {
-                                force_safepoint: false,
-                            });
+                            if !budget_exhausted {
+                                *turn.recv_deadline = None;
+                                turn.ctx.cursor_rewind(None);
+                                ret_words.fill(0);
+                                return Ok(ProcWordsOutcome::Ready {
+                                    force_safepoint: false,
+                                });
+                            }
+                            *turn.recv_deadline = Some(cel_proc::approx_now());
+                            0
                         } else {
-                            let now = Instant::now();
+                            let now = cel_proc::approx_now();
                             let dl = *turn
                                 .recv_deadline
                                 .get_or_insert_with(|| now + Duration::from_millis(timeout_ms));
-                            if turn.ctx.take_timeout_fired() || now >= dl {
+                            if !budget_exhausted && (turn.ctx.take_timeout_fired() || now >= dl) {
                                 *turn.recv_deadline = None;
                                 turn.ctx.cursor_rewind(None);
                                 ret_words.fill(0);
@@ -2169,7 +2490,9 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
                                 as u64
                         };
-                        let _ = turn.ctx.take_timeout_fired();
+                        if !budget_exhausted {
+                            let _ = turn.ctx.take_timeout_fired();
+                        }
                         let Some(ticket) = ticket_fn() else {
                             return Err(Fault::InvalidValue("await ticket exhausted".into()));
                         };
@@ -2177,12 +2500,14 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             ticket,
                             wait_op_idx: *wait_op_idx,
                             timeout_ms: rem_ms,
+                            yield_budget: budget_exhausted,
                         };
                         Ok(ProcWordsOutcome::Parked { ticket })
                     }
                     ProcOpMeta::RecvTake {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         shape,
                     } if ret_words.len() == *slot_words => {
@@ -2196,6 +2521,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 env,
                                 *tag32,
                                 *fixed_words,
+                                *fast_plan,
                                 shape,
                                 codec,
                                 ret_words,
@@ -2214,10 +2540,12 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsCall {
                         req_tag32,
                         req_fixed_words,
+                        req_fast_plan,
                         req_slot_words,
                         req_shape,
                         reply_tag32,
                         reply_fixed_words,
+                        reply_fast_plan,
                         reply_slot_words,
                         reply_can_fast_24,
                         reply_shape,
@@ -2232,6 +2560,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             0,
                             *req_tag32,
                             *req_fixed_words,
+                            *req_fast_plan,
                             req_shape,
                             &arg_words[1..1 + *req_slot_words],
                             codec,
@@ -2297,12 +2626,19 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                             "await ticket exhausted".into(),
                                         ));
                                     };
+                                    let _ = turn.ctx.take_timeout_fired();
+                                    *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
+                                        None
+                                    } else {
+                                        Some(Instant::now() + Duration::from_millis(timeout_ms))
+                                    };
                                     *turn.pending = PendingWait::GsCall {
                                         ticket,
                                         reply_token,
                                         call_monitor,
                                         reply_tag32: *reply_tag32,
                                         reply_fixed_words: Some(rep_nw),
+                                        reply_fast_plan: *reply_fast_plan,
                                         reply_slot_words: *reply_slot_words,
                                         reply_can_fast_24: true,
                                         reply_shape: Some(Arc::clone(reply_shape)),
@@ -2326,6 +2662,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         rep_env,
                                         *reply_tag32,
                                         *reply_fixed_words,
+                                        *reply_fast_plan,
                                         reply_shape,
                                         codec,
                                         &mut ret_words[1..1 + rep_sw],
@@ -2347,6 +2684,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                                     rep_env,
                                                     *reply_tag32,
                                                     *reply_fixed_words,
+                                                    *reply_fast_plan,
                                                     reply_shape,
                                                     codec,
                                                     &mut ret_words[1..1 + rep_sw],
@@ -2372,12 +2710,19 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                             "await ticket exhausted".into(),
                                         ));
                                     };
+                                    let _ = turn.ctx.take_timeout_fired();
+                                    *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
+                                        None
+                                    } else {
+                                        Some(Instant::now() + Duration::from_millis(timeout_ms))
+                                    };
                                     *turn.pending = PendingWait::GsCall {
                                         ticket,
                                         reply_token,
                                         call_monitor,
                                         reply_tag32: *reply_tag32,
                                         reply_fixed_words: *reply_fixed_words,
+                                        reply_fast_plan: *reply_fast_plan,
                                         reply_slot_words: rep_sw,
                                         reply_can_fast_24: false,
                                         reply_shape: Some(Arc::clone(reply_shape)),
@@ -2397,6 +2742,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsCast {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         shape,
                     } if arg_words.len() == 1 + *slot_words => {
@@ -2406,6 +2752,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             0,
                             *tag32,
                             *fixed_words,
+                            *fast_plan,
                             shape,
                             &arg_words[1..1 + *slot_words],
                             codec,
@@ -2418,6 +2765,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsStageReply {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         shape,
                     } if arg_words.len() == *slot_words => {
@@ -2426,7 +2774,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             w24.0[..nw].copy_from_slice(arg_words);
                             *turn.staged_gs_reply = StagedGsReply::Fast24(*tag32, w24);
                         } else {
-                            let msg = codec.pack_msg(shape, arg_words)?;
+                            let msg = match fast_plan {
+                                Some(plan) => codec.pack_msg_fast(*plan, arg_words)?,
+                                None => codec.pack_msg(shape, arg_words)?,
+                            };
                             *turn.staged_gs_reply = StagedGsReply::Unboxed(*tag32, msg);
                         }
                         Ok(ProcWordsOutcome::Ready {
@@ -2436,6 +2787,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsReplyTo {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         shape,
                     } if arg_words.len() == 2 + *slot_words && ret_words.len() == 1 => {
@@ -2465,7 +2817,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 },
                             )
                         } else {
-                            let msg = codec.pack_msg(shape, payload_words)?;
+                            let msg = match fast_plan {
+                                Some(plan) => codec.pack_msg_fast(*plan, payload_words)?,
+                                None => codec.pack_msg(shape, payload_words)?,
+                            };
                             let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
                             turn.ctx.reply_to_fast_or_env::<InlineReply24>(
                                 caller,
@@ -2491,6 +2846,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsTakeCall {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         req_shape,
                     } if ret_words.len() == *slot_words + 2 => {
@@ -2504,6 +2860,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             env,
                             *tag32,
                             *fixed_words,
+                            *fast_plan,
                             req_shape,
                             codec,
                             &mut ret_words[..*slot_words],
@@ -2517,6 +2874,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsTakeCast {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         cast_shape,
                     } if ret_words.len() == *slot_words => {
@@ -2527,6 +2885,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             env,
                             *tag32,
                             *fixed_words,
+                            *fast_plan,
                             cast_shape,
                             codec,
                             ret_words,
@@ -2551,6 +2910,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ProcOpMeta::GsTakeInfoTyped {
                         tag32,
                         fixed_words,
+                        fast_plan,
                         slot_words,
                         info_shape,
                     } if ret_words.len() == *slot_words => {
@@ -2561,6 +2921,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             env,
                             *tag32,
                             *fixed_words,
+                            *fast_plan,
                             info_shape,
                             codec,
                             ret_words,
@@ -2595,7 +2956,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let Some(table) = self.shared.spawn_stackless_jit.as_ref() else {
                     return Ok(ProcWordsOutcome::UseValuePath);
                 };
-                if table.closure_total_words != Some(arg_words.len()) || arg_words.is_empty() {
+                if arg_words.is_empty() {
                     return Ok(ProcWordsOutcome::UseValuePath);
                 }
                 let tag = arg_words[0] as u32;
@@ -2613,46 +2974,39 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     &arg_words[1..1 + entry.param_words]
                 };
-                let child_proc = if entry.params_have_heap {
-                    let (exported, child_heap) =
-                        codec.export_child_heap(&entry.param_shapes, raw_pwords)?;
-                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
-                        Arc::clone(self.shared),
-                        tag as u16,
-                        &exported,
-                        None,
-                        child_heap,
-                    ))
+                let (exported_storage, child_heap) = if entry.params_have_heap {
+                    let (exp, ch) = codec.export_child_heap(&entry.param_shapes, raw_pwords)?;
+                    (Some(exp), ch)
                 } else {
-                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
-                        Arc::clone(self.shared),
-                        tag as u16,
-                        raw_pwords,
-                        None,
-                        None,
-                    ))
+                    (None, None)
                 };
+                let init_words = exported_storage.as_deref().unwrap_or(raw_pwords);
+                let (cold_parent, atomic_peer) = if is_link {
+                    (Some(Some(self.self_pid)), Some((self.self_pid, true)))
+                } else if is_mon {
+                    (Some(None), Some((self.self_pid, false)))
+                } else {
+                    (None, None)
+                };
+                let spawn_res = spawn_pcb_native_jit(
+                    &self.shared.handle,
+                    0,
+                    cold_parent,
+                    atomic_peer,
+                    is_mon,
+                    tag as u16,
+                    init_words,
+                    None,
+                    child_heap,
+                );
                 if is_mon {
-                    let (pid, mref) = self
-                        .shared
-                        .handle
-                        .spawn_monitor(self.self_pid, child_proc, compact_vm_proc_step)
+                    let (pid, mref) = spawn_res
+                        .map(|(p, m)| (p, m.expect("monitor ref")))
                         .unwrap_or_else(|_| (Pid::INVALID, MonitorRef::from_raw(1).unwrap()));
                     ret_words[0] = pid.raw();
                     ret_words[1] = mref.raw();
-                } else if is_link {
-                    let pid = self
-                        .shared
-                        .handle
-                        .spawn_link(self.self_pid, child_proc, compact_vm_proc_step)
-                        .unwrap_or(Pid::INVALID);
-                    ret_words[0] = pid.raw();
                 } else {
-                    let pid = self
-                        .shared
-                        .handle
-                        .spawn_stateful(child_proc, compact_vm_proc_step)
-                        .unwrap_or(Pid::INVALID);
+                    let pid = spawn_res.map(|(p, _)| p).unwrap_or(Pid::INVALID);
                     ret_words[0] = pid.raw();
                 }
                 Ok(ProcWordsOutcome::Ready {
@@ -2682,9 +3036,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     }
                     (arg_words[0] == 1, &arg_words[1..])
                 };
-                if table.closure_total_words != Some(closure_words.len())
-                    || closure_words.is_empty()
-                {
+                if closure_words.is_empty() {
                     return Ok(ProcWordsOutcome::UseValuePath);
                 }
                 let tag = closure_words[0] as u32;
@@ -2707,31 +3059,30 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     state: Mutex::new((None, None)),
                     handle: self.shared.handle.clone(),
                 });
-                let child_proc = if entry.params_have_heap {
-                    let (exported, child_heap) =
-                        codec.export_child_heap(&entry.param_shapes, raw_pwords)?;
-                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
-                        Arc::clone(self.shared),
-                        tag as u16,
-                        &exported,
-                        Some(Arc::clone(&ack)),
-                        child_heap,
-                    ))
+                let (exported_storage, child_heap) = if entry.params_have_heap {
+                    let (exp, ch) = codec.export_child_heap(&entry.param_shapes, raw_pwords)?;
+                    (Some(exp), ch)
                 } else {
-                    CompactVmProc::Jit(ColdJitProc::new_unstarted(
-                        Arc::clone(self.shared),
-                        tag as u16,
-                        raw_pwords,
-                        Some(Arc::clone(&ack)),
-                        None,
-                    ))
+                    (None, None)
                 };
-                match self.shared.handle.spawn_gs_stateful(
-                    Some(self.self_pid),
-                    link,
+                let init_words = exported_storage.as_deref().unwrap_or(raw_pwords);
+                let atomic_peer = if link {
+                    Some((self.self_pid, true))
+                } else if is_monitor {
+                    Some((self.self_pid, false))
+                } else {
+                    None
+                };
+                match spawn_pcb_native_jit(
+                    &self.shared.handle,
+                    FLAG_GEN_SERVER,
+                    Some(Some(self.self_pid)),
+                    atomic_peer,
                     is_monitor,
-                    child_proc,
-                    compact_vm_proc_step,
+                    tag as u16,
+                    init_words,
+                    Some(Arc::clone(&ack)),
+                    child_heap,
                 ) {
                     Ok((cpid, cmref)) => {
                         if let Some(res) = ack.set_child(cpid, cmref) {
@@ -2869,6 +3220,11 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     });
                 }
                 let _ = turn.ctx.take_timeout_fired();
+                *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(timeout_ms))
+                };
                 let Some(ticket) = ticket_fn() else {
                     return Err(Fault::InvalidValue("await ticket exhausted".into()));
                 };
@@ -3175,6 +3531,23 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     ))
                 }
             }
+            ProcFastOp::TcpListen
+            | ProcFastOp::TcpConnect
+            | ProcFastOp::TcpAccept
+            | ProcFastOp::TcpRead
+            | ProcFastOp::TcpReadExact
+            | ProcFastOp::TcpReadPacket
+            | ProcFastOp::TcpWrite
+            | ProcFastOp::TcpWritePacket
+            | ProcFastOp::TcpClose
+            | ProcFastOp::TcpLocalAddr
+            | ProcFastOp::TcpPeerAddr
+            | ProcFastOp::TcpNodelay
+            | ProcFastOp::TcpSetNodelay
+            | ProcFastOp::TcpSetActive
+            | ProcFastOp::TcpControllingProcess => {
+                self.exec_tcp_words_inline(fast_op, arg_words, ret_words, codec, ticket_fn)
+            }
             _ => {
                 let _ = callee;
                 Ok(ProcWordsOutcome::UseValuePath)
@@ -3263,7 +3636,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         let tref = turn
                             .ctx
                             .send_envelope_after(ms, target, env)
-                            .unwrap_or_else(|_| TimerRef::encode(0, 0, 0));
+                            .unwrap_or(TimerRef::INVALID);
                         return Ok(ProcInlineOutcome::Ready(Some(encode_tref(tref))));
                     }
                     ProcOpMeta::RecvTryPeek { tag32, shape, .. } => {
@@ -3367,6 +3740,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             ticket,
                             wait_op_idx: *wait_op_idx,
                             timeout_ms: rem_ms,
+                            yield_budget: false,
                         };
                         return Ok(ProcInlineOutcome::Parked { ticket });
                     }
@@ -3417,7 +3791,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                             req_val,
                         );
                         let (reply_token, mut call_monitor) =
-                            match turn.ctx.start_gen_call_envelope(server, env) {
+                            match turn.ctx.start_gen_call_envelope(server, env, *reply_can_fast_24) {
                                 Ok(pair) => pair,
                                 Err(reason) => {
                                     return Ok(ProcInlineOutcome::Ready(Some(Value::Err(
@@ -3489,12 +3863,18 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         "await ticket exhausted".into(),
                                     ));
                                 };
+                                *turn.recv_deadline = if park_ms == TIMEOUT_INFINITY {
+                                    None
+                                } else {
+                                    Some(Instant::now() + Duration::from_millis(park_ms))
+                                };
                                 *turn.pending = PendingWait::GsCall {
                                     ticket,
                                     reply_token,
                                     call_monitor,
                                     reply_tag32: *reply_tag32,
                                     reply_fixed_words: *reply_fixed_words,
+                                    reply_fast_plan: None,
                                     reply_slot_words: *reply_slot_words,
                                     reply_can_fast_24: *reply_can_fast_24,
                                     reply_shape: Some(Arc::clone(reply_shape)),
@@ -3759,6 +4139,11 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     return Ok(ProcInlineOutcome::Ready(Some(Value::U64(2))));
                 }
                 let _ = turn.ctx.take_timeout_fired();
+                *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(timeout_ms))
+                };
                 let Some(ticket) = ticket_fn() else {
                     return Err(Fault::InvalidValue("await ticket exhausted".into()));
                 };
@@ -4005,6 +4390,23 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     "timeout atom must be `'infinity'`".into(),
                 )),
             },
+            ps::PROC_TCP_LISTEN
+            | ps::PROC_TCP_CONNECT
+            | ps::PROC_TCP_ACCEPT
+            | ps::PROC_TCP_READ
+            | ps::PROC_TCP_READ_EXACT
+            | ps::PROC_TCP_READ_PACKET
+            | ps::PROC_TCP_WRITE
+            | ps::PROC_TCP_WRITE_PACKET
+            | ps::PROC_TCP_CLOSE
+            | ps::PROC_TCP_LOCAL_ADDR
+            | ps::PROC_TCP_PEER_ADDR
+            | ps::PROC_TCP_NODELAY
+            | ps::PROC_TCP_SET_NODELAY
+            | ps::PROC_TCP_SET_ACTIVE
+            | ps::PROC_TCP_CONTROLLING_PROCESS => {
+                self.exec_tcp_value_inline(fast_op, args, ticket_fn)
+            }
             _ => {
                 if let Some(reply) = self.table_point(callee, args, result_shape)? {
                     return Ok(ProcInlineOutcome::Ready(Some(reply)));
@@ -4014,6 +4416,465 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     None => Err(Fault::InvalidValue("await ticket exhausted".into())),
                 }
             }
+        }
+    }
+}
+
+impl ProcDirectHost<'_, '_> {
+    fn park_io_words(
+        &self,
+        op: PendingIoOp,
+        timeout_ms: u64,
+        yield_more: bool,
+        ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
+    ) -> Result<ProcWordsOutcome, Fault> {
+        let Some(ticket) = ticket_fn() else {
+            op.abort();
+            return Err(Fault::InvalidValue("await ticket exhausted".into()));
+        };
+        let mut turn = self.turn.borrow_mut();
+        let _ = turn.ctx.take_timeout_fired();
+        *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        };
+        *turn.pending = PendingWait::IoWait {
+            ticket,
+            op,
+            timeout_ms,
+            yield_more,
+        };
+        Ok(ProcWordsOutcome::Parked { ticket })
+    }
+
+    fn finish_io_poll_words(
+        &self,
+        outcome: IoPollOutcome,
+        timeout_ms: u64,
+        ret_words: &mut [u64],
+        codec: &mut dyn ProcJitWordCodec,
+        ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
+    ) -> Result<ProcWordsOutcome, Fault> {
+        match outcome {
+            IoPollOutcome::ReadyU64(Ok(v)) => {
+                ret_words[0] = 0;
+                ret_words[1] = v;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyU64(Err(msg)) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(msg)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyBytes(Ok(bytes)) => {
+                ret_words[0] = 0;
+                ret_words[1] = codec.alloc_binary(bytes)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyBytes(Err(msg)) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(msg)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyOptBytes(Ok(None)) => {
+                ret_words.fill(0);
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyOptBytes(Ok(Some(bytes))) => {
+                ret_words.fill(0);
+                ret_words[0] = 0;
+                ret_words[1] = 1;
+                ret_words[2] = codec.alloc_binary(bytes)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyOptBytes(Err(msg)) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(msg)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::Armed(op) => self.park_io_words(op, timeout_ms, false, ticket_fn),
+            IoPollOutcome::YieldMore(op) => self.park_io_words(op, timeout_ms, true, ticket_fn),
+        }
+    }
+
+    fn exec_tcp_words_inline(
+        &self,
+        fast_op: ProcFastOp,
+        arg_words: &[u64],
+        ret_words: &mut [u64],
+        codec: &mut dyn ProcJitWordCodec,
+        ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
+    ) -> Result<ProcWordsOutcome, Fault> {
+        let write_res_u64 =
+            |res: Result<u64, String>, ret: &mut [u64], c: &mut dyn ProcJitWordCodec| -> Result<ProcWordsOutcome, Fault> {
+                ret.fill(0);
+                match res {
+                    Ok(v) => {
+                        ret[0] = 0;
+                        ret[1] = v;
+                    }
+                    Err(e) => {
+                        ret[0] = 1;
+                        ret[1] = c.alloc_text(e)?;
+                    }
+                }
+                Ok(ProcWordsOutcome::Ready { force_safepoint: false })
+            };
+        let write_res_bool =
+            |res: Result<bool, String>, ret: &mut [u64], c: &mut dyn ProcJitWordCodec| -> Result<ProcWordsOutcome, Fault> {
+                write_res_u64(res.map(u64::from), ret, c)
+            };
+        let write_res_str =
+            |res: Result<String, String>, ret: &mut [u64], c: &mut dyn ProcJitWordCodec| -> Result<ProcWordsOutcome, Fault> {
+                ret.fill(0);
+                match res {
+                    Ok(s) => {
+                        ret[0] = 0;
+                        ret[1] = c.alloc_text(s)?;
+                    }
+                    Err(e) => {
+                        ret[0] = 1;
+                        ret[1] = c.alloc_text(e)?;
+                    }
+                }
+                Ok(ProcWordsOutcome::Ready { force_safepoint: false })
+            };
+
+        let bridge = match self.shared.io_bridge() {
+            Ok(b) => b,
+            Err(e) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(e)?;
+                return Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                });
+            }
+        };
+
+        match fast_op {
+            ProcFastOp::TcpListen if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let addr = codec.export_text(arg_words[0])?;
+                let res = bridge.listen(self.self_pid, &addr);
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                write_res_u64(res, ret_words, codec)
+            }
+            ProcFastOp::TcpConnect if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let addr = codec.export_text(arg_words[0])?;
+                let timeout_ms = arg_words[1];
+                let out = bridge.connect_start(self.self_pid, &addr, timeout_ms);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpAccept if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[1];
+                let out = bridge.accept_start(self.self_pid, arg_words[0], timeout_ms);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_))) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpRead if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[2];
+                let out =
+                    bridge.read_start(self.self_pid, arg_words[0], arg_words[1], timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpReadExact if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[2];
+                let out = bridge.read_exact_start(
+                    self.self_pid,
+                    arg_words[0],
+                    arg_words[1],
+                    timeout_ms,
+                );
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpReadPacket if arg_words.len() == 5 && ret_words.len() == 3 => {
+                let delim = codec.export_binary(arg_words[2])?;
+                let timeout_ms = arg_words[4];
+                let out = bridge.read_packet_start(
+                    self.self_pid,
+                    arg_words[0],
+                    arg_words[1],
+                    delim.as_slice(),
+                    arg_words[3],
+                    timeout_ms,
+                );
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpWrite if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let bytes = codec.export_binary(arg_words[1])?;
+                let timeout_ms = arg_words[2];
+                let out = bridge.write_start(self.self_pid, arg_words[0], bytes, timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpWritePacket if arg_words.len() == 4 && ret_words.len() == 2 => {
+                let bytes = codec.export_binary(arg_words[2])?;
+                let timeout_ms = arg_words[3];
+                let out = bridge.write_packet_start(
+                    self.self_pid,
+                    arg_words[0],
+                    arg_words[1],
+                    bytes,
+                    timeout_ms,
+                );
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TcpClose if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.close(self.self_pid, arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::TcpLocalAddr if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_str(bridge.local_addr(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::TcpPeerAddr if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_str(bridge.peer_addr(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::TcpNodelay if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.nodelay(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::TcpSetNodelay if arg_words.len() == 2 && ret_words.len() == 2 => {
+                write_res_bool(
+                    bridge.set_nodelay(arg_words[0], arg_words[1] != 0),
+                    ret_words,
+                    codec,
+                )
+            }
+            ProcFastOp::TcpSetActive if arg_words.len() == 5 && ret_words.len() == 2 => {
+                write_res_bool(
+                    bridge.set_active(
+                        self.self_pid,
+                        arg_words[0],
+                        arg_words[1],
+                        arg_words[2],
+                        arg_words[3],
+                        arg_words[4],
+                    ),
+                    ret_words,
+                    codec,
+                )
+            }
+            ProcFastOp::TcpControllingProcess if arg_words.len() == 2 && ret_words.len() == 2 => {
+                write_res_bool(
+                    bridge.controlling_process(
+                        self.self_pid,
+                        arg_words[0],
+                        Pid::from_raw(arg_words[1]),
+                    ),
+                    ret_words,
+                    codec,
+                )
+            }
+            _ => Ok(ProcWordsOutcome::UseValuePath),
+        }
+    }
+
+    fn exec_tcp_value_inline(
+        &self,
+        fast_op: ProcFastOp,
+        args: &mut [Value],
+        ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>,
+    ) -> Result<ProcInlineOutcome, Fault> {
+        let mk_ok = |v: Value| ProcInlineOutcome::Ready(Some(Value::Ok(Box::new(v))));
+        let mk_err = |e: String| ProcInlineOutcome::Ready(Some(Value::Err(Box::new(Value::Text(e)))));
+        let bridge = match self.shared.io_bridge() {
+            Ok(b) => b,
+            Err(e) => return Ok(mk_err(e)),
+        };
+        let finish_poll = |out: IoPollOutcome,
+                           timeout_ms: u64,
+                           ticket_fn: &mut dyn FnMut() -> Option<AwaitTicket>|
+         -> Result<ProcInlineOutcome, Fault> {
+            match out {
+                IoPollOutcome::ReadyU64(Ok(v)) => Ok(mk_ok(Value::U64(v))),
+                IoPollOutcome::ReadyU64(Err(e)) => Ok(mk_err(e)),
+                IoPollOutcome::ReadyBytes(Ok(b)) => Ok(mk_ok(Value::Bytes(b))),
+                IoPollOutcome::ReadyBytes(Err(e)) => Ok(mk_err(e)),
+                IoPollOutcome::ReadyOptBytes(Ok(None)) => Ok(mk_ok(Value::None)),
+                IoPollOutcome::ReadyOptBytes(Ok(Some(b))) => {
+                    Ok(mk_ok(Value::Some(Box::new(Value::Bytes(b)))))
+                }
+                IoPollOutcome::ReadyOptBytes(Err(e)) => Ok(mk_err(e)),
+                IoPollOutcome::Armed(op) | IoPollOutcome::YieldMore(op) => {
+                    let yield_more = false;
+                    let Some(ticket) = ticket_fn() else {
+                        op.abort();
+                        return Err(Fault::InvalidValue("await ticket exhausted".into()));
+                    };
+                    let mut turn = self.turn.borrow_mut();
+                    let _ = turn.ctx.take_timeout_fired();
+                    *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_millis(timeout_ms))
+                    };
+                    *turn.pending = PendingWait::IoWait {
+                        ticket,
+                        op,
+                        timeout_ms,
+                        yield_more,
+                    };
+                    Ok(ProcInlineOutcome::Parked { ticket })
+                }
+            }
+        };
+        let u64_at = |a: &[Value], i: usize| -> u64 {
+            match a.get(i) {
+                Some(Value::U64(v)) => *v,
+                Some(Value::I64(v)) => (*v).max(0) as u64,
+                _ => 0,
+            }
+        };
+        let str_at = |a: &[Value], i: usize| -> String {
+            match a.get(i) {
+                Some(Value::Text(s)) => s.clone(),
+                _ => String::new(),
+            }
+        };
+        let bin_at = |a: &[Value], i: usize| -> SharedBytes {
+            match a.get(i) {
+                Some(Value::Bytes(b)) => b.clone(),
+                _ => SharedBytes::default(),
+            }
+        };
+
+        match fast_op {
+            ProcFastOp::TcpListen => {
+                let res = bridge.listen(self.self_pid, &str_at(args, 0));
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                Ok(match res {
+                    Ok(h) => mk_ok(Value::U64(h)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::TcpConnect => {
+                let t = u64_at(args, 1);
+                let out = bridge.connect_start(self.self_pid, &str_at(args, 0), t);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpAccept => {
+                let t = u64_at(args, 1);
+                let out = bridge.accept_start(self.self_pid, u64_at(args, 0), t);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_))) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpRead => {
+                let t = u64_at(args, 2);
+                let out = bridge.read_start(self.self_pid, u64_at(args, 0), u64_at(args, 1), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpReadExact => {
+                let t = u64_at(args, 2);
+                let out =
+                    bridge.read_exact_start(self.self_pid, u64_at(args, 0), u64_at(args, 1), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpReadPacket => {
+                let t = u64_at(args, 4);
+                let d = bin_at(args, 2);
+                let out = bridge.read_packet_start(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    u64_at(args, 1),
+                    d.as_slice(),
+                    u64_at(args, 3),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpWrite => {
+                let t = u64_at(args, 2);
+                let out = bridge.write_start(self.self_pid, u64_at(args, 0), bin_at(args, 1), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpWritePacket => {
+                let t = u64_at(args, 3);
+                let out = bridge.write_packet_start(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    u64_at(args, 1),
+                    bin_at(args, 2),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpClose => Ok(match bridge.close(self.self_pid, u64_at(args, 0)) {
+                Ok(b) => mk_ok(Value::Bool(b)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::TcpLocalAddr => Ok(match bridge.local_addr(u64_at(args, 0)) {
+                Ok(s) => mk_ok(Value::Text(s)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::TcpPeerAddr => Ok(match bridge.peer_addr(u64_at(args, 0)) {
+                Ok(s) => mk_ok(Value::Text(s)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::TcpNodelay => Ok(match bridge.nodelay(u64_at(args, 0)) {
+                Ok(b) => mk_ok(Value::Bool(b)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::TcpSetNodelay => Ok(
+                match bridge.set_nodelay(
+                    u64_at(args, 0),
+                    matches!(args.get(1), Some(Value::Bool(true))),
+                ) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                },
+            ),
+            ProcFastOp::TcpSetActive => Ok(
+                match bridge.set_active(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    u64_at(args, 1),
+                    u64_at(args, 2),
+                    u64_at(args, 3),
+                    u64_at(args, 4),
+                ) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                },
+            ),
+            ProcFastOp::TcpControllingProcess => {
+                let target = decode_pid(&args[1]).unwrap_or(Pid::INVALID);
+                Ok(
+                    match bridge.controlling_process(self.self_pid, u64_at(args, 0), target) {
+                        Ok(b) => mk_ok(Value::Bool(b)),
+                        Err(e) => mk_err(e),
+                    },
+                )
+            }
+            _ => Err(Fault::InvalidValue("unexpected TCP op".into())),
         }
     }
 }
@@ -4071,9 +4932,17 @@ impl VmProcessState {
         self.owns_resources = false;
     }
 
+    #[inline]
+    fn retire_concurrent_if_needed(&self, pid: Pid) {
+        if self.shared.concurrent.has_live_resources() {
+            self.shared.concurrent.retire(pid.raw());
+        }
+    }
+
     fn step(&mut self, ctx: &mut ProcContext<'_>) -> StepOutcome {
         if ctx.is_force_exiting() {
             let reason = ctx.take_forced_exit_reason();
+            self.retire_concurrent_if_needed(ctx.self_pid());
             self.shared
                 .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
             if let Some(ack) = self.gs_init_ack.take() {
@@ -4099,6 +4968,7 @@ impl VmProcessState {
                 ticket,
                 wait_op_idx,
                 timeout_ms,
+                ..
             } => {
                 let (desc_tag32, desc_fixed_words, desc_is_opt) = {
                     let d = &self.shared.wait_take_ops[wait_op_idx as usize];
@@ -4109,6 +4979,24 @@ impl VmProcessState {
                 while let Some((env_kind, env_tag)) =
                     ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
                 {
+                    if ctx.is_force_exiting() {
+                        let reason = ctx.take_forced_exit_reason();
+                        return StepOutcome::Exited {
+                            reason,
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                    if ctx.reds_left() <= 0 {
+                        self.pending = PendingWait::RecvWaitTake {
+                            ticket,
+                            wait_op_idx,
+                            timeout_ms,
+                            yield_budget: true,
+                        };
+                        return StepOutcome::Yielded {
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
                     if env_kind == (EnvelopeKind::UserInfo as u8) {
                         if let Some(nw) = desc_fixed_words.filter(|&n| n <= 5) {
                             if env_tag == fast_tag {
@@ -4227,6 +5115,7 @@ impl VmProcessState {
                             ticket,
                             wait_op_idx,
                             timeout_ms: rem_ms,
+                            yield_budget: false,
                         };
                         return StepOutcome::WaitReceive {
                             timeout_ms: rem_ms,
@@ -4276,22 +5165,36 @@ impl VmProcessState {
             PendingWait::GsEvent { ticket, timeout_ms } => {
                 match poll_gs_front_event(ctx) {
                     Some(ev_code) => {
+                        self.recv_deadline = None;
                         if !self.frame.resume_inline_words(ticket, &[ev_code]) {
                             let _ =
                                 self.frame.resume_trusted(ticket, Some(Value::U64(ev_code)));
                         }
                     }
                     None => {
-                        if timeout_ms == 0
-                            || (timeout_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired())
-                        {
+                        let now = Instant::now();
+                        let expired = timeout_ms == 0
+                            || (timeout_ms != TIMEOUT_INFINITY
+                                && (ctx.take_timeout_fired()
+                                    || self.recv_deadline.is_some_and(|dl| now >= dl)));
+                        if expired {
+                            self.recv_deadline = None;
                             if !self.frame.resume_inline_words(ticket, &[2]) {
                                 let _ = self.frame.resume_trusted(ticket, Some(Value::U64(2)));
                             }
                         } else {
-                            self.pending = PendingWait::GsEvent { ticket, timeout_ms };
+                            let rem_ms = match self.recv_deadline {
+                                Some(dl) if timeout_ms != TIMEOUT_INFINITY => {
+                                    remaining_ms_until(dl, now)
+                                }
+                                _ => timeout_ms,
+                            };
+                            self.pending = PendingWait::GsEvent {
+                                ticket,
+                                timeout_ms: rem_ms,
+                            };
                             return StepOutcome::WaitReceive {
-                                timeout_ms,
+                                timeout_ms: rem_ms,
                                 reds_used: ctx.reds_used(),
                             };
                         }
@@ -4304,11 +5207,24 @@ impl VmProcessState {
                 mut call_monitor,
                 reply_tag32,
                 reply_fixed_words,
+                reply_fast_plan,
                 reply_slot_words,
                 reply_can_fast_24,
                 reply_shape,
                 timeout_ms,
             } => {
+                let eff_timeout_ms = if timeout_ms == TIMEOUT_INFINITY {
+                    TIMEOUT_INFINITY
+                } else if let Some(dl) = self.recv_deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        0
+                    } else {
+                        remaining_ms_until(dl, now)
+                    }
+                } else {
+                    timeout_ms
+                };
                 if let Some(park_ms) = self.try_complete_gs_call(
                     ctx,
                     ticket,
@@ -4318,7 +5234,7 @@ impl VmProcessState {
                     reply_fixed_words,
                     reply_can_fast_24,
                     reply_shape.as_deref(),
-                    timeout_ms,
+                    eff_timeout_ms,
                 ) {
                     self.pending = PendingWait::GsCall {
                         ticket,
@@ -4326,16 +5242,18 @@ impl VmProcessState {
                         call_monitor,
                         reply_tag32,
                         reply_fixed_words,
+                        reply_fast_plan,
                         reply_slot_words,
                         reply_can_fast_24,
                         reply_shape,
-                        timeout_ms,
+                        timeout_ms: park_ms,
                     };
                     return StepOutcome::WaitCall {
                         timeout_ms: park_ms,
                         reds_used: ctx.reds_used(),
                     };
                 }
+                self.recv_deadline = None;
             }
             PendingWait::GsStart {
                 ticket,
@@ -4386,6 +5304,93 @@ impl VmProcessState {
                         timeout_ms: rem_ms,
                         reds_used: ctx.reds_used(),
                     };
+                }
+            }
+            PendingWait::IoWait {
+                ticket,
+                op,
+                timeout_ms,
+                ..
+            } => {
+                let is_accept = matches!(op, PendingIoOp::Accept { .. });
+                let rem_ms = if timeout_ms == TIMEOUT_INFINITY {
+                    TIMEOUT_INFINITY
+                } else if let Some(dl) = self.recv_deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        0
+                    } else {
+                        remaining_ms_until(dl, now)
+                    }
+                } else {
+                    timeout_ms
+                };
+                let timed_out =
+                    rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired());
+                let Ok(bridge) = self.shared.io_bridge() else {
+                    op.abort();
+                    let _ = self.frame.resume_trusted(
+                        ticket,
+                        Some(Value::Err(Box::new(Value::Text("io bridge unavailable".into())))),
+                    );
+                    self.recv_deadline = None;
+                    return StepOutcome::Yielded {
+                        reds_used: ctx.reds_used(),
+                    };
+                };
+                match bridge.resume_pending_op(ctx.self_pid(), op, timed_out) {
+                    IoPollOutcome::ReadyU64(res) => {
+                        if is_accept && res.is_ok() {
+                            self.owns_resources = true;
+                        }
+                        self.recv_deadline = None;
+                        let val = match res {
+                            Ok(v) => Value::Ok(Box::new(Value::U64(v))),
+                            Err(e) => Value::Err(Box::new(Value::Text(e))),
+                        };
+                        let _ = self.frame.resume_trusted(ticket, Some(val));
+                    }
+                    IoPollOutcome::ReadyBytes(res) => {
+                        self.recv_deadline = None;
+                        let val = match res {
+                            Ok(b) => Value::Ok(Box::new(Value::Bytes(b))),
+                            Err(e) => Value::Err(Box::new(Value::Text(e))),
+                        };
+                        let _ = self.frame.resume_trusted(ticket, Some(val));
+                    }
+                    IoPollOutcome::ReadyOptBytes(res) => {
+                        self.recv_deadline = None;
+                        let val = match res {
+                            Ok(None) => Value::Ok(Box::new(Value::None)),
+                            Ok(Some(b)) => Value::Ok(Box::new(Value::Some(Box::new(Value::Bytes(b))))),
+                            Err(e) => Value::Err(Box::new(Value::Text(e))),
+                        };
+                        let _ = self.frame.resume_trusted(ticket, Some(val));
+                    }
+                    IoPollOutcome::YieldMore(next_op) => {
+                        self.pending = PendingWait::IoWait {
+                            ticket,
+                            op: next_op,
+                            timeout_ms: rem_ms,
+                            yield_more: true,
+                        };
+                        return StepOutcome::Yielded {
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
+                    IoPollOutcome::Armed(next_op) => {
+                        let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
+                        self.pending = PendingWait::IoWait {
+                            ticket,
+                            op: next_op,
+                            timeout_ms: park_ms,
+                            yield_more: false,
+                        };
+                        return StepOutcome::WaitReceive {
+                            timeout_ms: park_ms,
+                            reds_used: ctx.reds_used(),
+                        };
+                    }
                 }
             }
         }
@@ -4463,6 +5468,7 @@ impl VmProcessState {
                     }
                 }
                 Poll::Complete(reply) => {
+                    self.retire_concurrent_if_needed(ctx.self_pid());
                     self.shared
                         .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
                     if let Some(ack) = self.gs_init_ack.take() {
@@ -4477,6 +5483,7 @@ impl VmProcessState {
                     };
                 }
                 Poll::Failed(err) => {
+                    self.retire_concurrent_if_needed(ctx.self_pid());
                     self.shared
                         .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
                     let eval_err = map_frame_error(err);
@@ -4494,6 +5501,7 @@ impl VmProcessState {
                 }
                 Poll::Awaiting(_ticket) => {
                     if let Some(reason) = self.pending_self_exit.take() {
+                        self.retire_concurrent_if_needed(ctx.self_pid());
                         self.shared
                             .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
                         if let Some(ack) = self.gs_init_ack.take() {
@@ -4514,6 +5522,13 @@ impl VmProcessState {
                         };
                     }
                     match &self.pending {
+                        PendingWait::RecvWaitTake {
+                            yield_budget: true, ..
+                        } => {
+                            return StepOutcome::Yielded {
+                                reds_used: ctx.reds_used(),
+                            };
+                        }
                         PendingWait::Recv { timeout_ms, .. }
                         | PendingWait::RecvWaitTake { timeout_ms, .. }
                         | PendingWait::GsEvent { timeout_ms, .. } => {
@@ -4542,6 +5557,21 @@ impl VmProcessState {
                                 as u64;
                             return StepOutcome::WaitReceive {
                                 timeout_ms: rem_ms,
+                                reds_used: ctx.reds_used(),
+                            };
+                        }
+                        PendingWait::IoWait {
+                            timeout_ms,
+                            yield_more,
+                            ..
+                        } => {
+                            if *yield_more {
+                                return StepOutcome::Yielded {
+                                    reds_used: ctx.reds_used(),
+                                };
+                            }
+                            return StepOutcome::WaitReceive {
+                                timeout_ms: *timeout_ms,
                                 reds_used: ctx.reds_used(),
                             };
                         }
@@ -4726,6 +5756,7 @@ impl VmProcessState {
             }
             Ok(ProcInlineOutcome::Parked { .. }) => {
                 if let Some(reason) = self.pending_self_exit.take() {
+                    self.retire_concurrent_if_needed(ctx.self_pid());
                     self.shared
                         .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
                     if let Some(ack) = self.gs_init_ack.take() {
@@ -4746,6 +5777,11 @@ impl VmProcessState {
                     });
                 }
                 match &self.pending {
+                    PendingWait::RecvWaitTake {
+                        yield_budget: true, ..
+                    } => Some(StepOutcome::Yielded {
+                        reds_used: ctx.reds_used(),
+                    }),
                     PendingWait::Recv { timeout_ms, .. }
                     | PendingWait::RecvWaitTake { timeout_ms, .. }
                     | PendingWait::GsEvent { timeout_ms, .. } => Some(StepOutcome::WaitReceive {
@@ -4771,6 +5807,22 @@ impl VmProcessState {
                             reds_used: ctx.reds_used(),
                         })
                     }
+                    PendingWait::IoWait {
+                        timeout_ms,
+                        yield_more,
+                        ..
+                    } => {
+                        if *yield_more {
+                            Some(StepOutcome::Yielded {
+                                reds_used: ctx.reds_used(),
+                            })
+                        } else {
+                            Some(StepOutcome::WaitReceive {
+                                timeout_ms: *timeout_ms,
+                                reds_used: ctx.reds_used(),
+                            })
+                        }
+                    }
                     PendingWait::None => None,
                 }
             }
@@ -4782,6 +5834,7 @@ impl VmProcessState {
     }
 
     fn fail_process(&mut self, ctx: &mut ProcContext<'_>, msg: &str) -> StepOutcome {
+        self.retire_concurrent_if_needed(ctx.self_pid());
         let err = crate::eval::Error::InvalidValue(msg.to_owned());
         let reason = ExitReason::Custom(Arc::from(msg));
         if let Some(ack) = self.gs_init_ack.take() {
@@ -4947,16 +6000,80 @@ const INLINE_VAL_PRESENT_BIT: u32 = 1 << 31;
 /// Holds up to 2 8-byte call-stack frames, 2 unboxed 64-bit scalar registers, AND 1 zero-copy
 /// `PackedValue8` (`32 Bytes`, preserving `Pid`, tuples, `gen_server` `State` structs, or `Vec`/`Map`
 /// across parks with **0 `malloc`/`free` churn**)!
+const WAIT_DEADLINE_ZERO: u64 = 0;
+const WAIT_DEADLINE_INF: u64 = u64::MAX;
+
+#[inline]
+fn remaining_ms_until(dl: Instant, now: Instant) -> u64 {
+    let rem_us = dl.saturating_duration_since(now).as_micros();
+    if rem_us == 0 {
+        1
+    } else {
+        rem_us
+            .saturating_add(999)
+            .div_euclid(1000)
+            .clamp(1, (TIMEOUT_INFINITY - 1) as u128) as u64
+    }
+}
+
+#[inline]
+fn encode_wait_deadline_us(
+    start: Instant,
+    timeout_ms: u64,
+    existing_dl: Option<Instant>,
+) -> u64 {
+    if timeout_ms == TIMEOUT_INFINITY {
+        WAIT_DEADLINE_INF
+    } else if timeout_ms == 0 {
+        WAIT_DEADLINE_ZERO
+    } else {
+        let dl = existing_dl.unwrap_or_else(|| {
+            let now = Instant::now();
+            now.checked_add(Duration::from_millis(timeout_ms))
+                .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 100))
+        });
+        let us = dl
+            .saturating_duration_since(start)
+            .as_micros()
+            .min((WAIT_DEADLINE_INF - 2) as u128) as u64;
+        us + 1
+    }
+}
+
+#[inline]
+fn decode_wait_deadline_us(start: Instant, wait_deadline_us: u64) -> Option<Instant> {
+    if wait_deadline_us == WAIT_DEADLINE_ZERO || wait_deadline_us == WAIT_DEADLINE_INF {
+        None
+    } else {
+        Some(start + Duration::from_micros(wait_deadline_us - 1))
+    }
+}
+
+#[inline]
+fn wait_deadline_remaining_ms(start: Instant, wait_deadline_us: u64, now: Instant) -> u64 {
+    if wait_deadline_us == WAIT_DEADLINE_INF {
+        TIMEOUT_INFINITY
+    } else if wait_deadline_us == WAIT_DEADLINE_ZERO {
+        0
+    } else {
+        let dl = start + Duration::from_micros(wait_deadline_us - 1);
+        if now >= dl {
+            0
+        } else {
+            remaining_ms_until(dl, now)
+        }
+    }
+}
+
 struct ColdParkedVm {
     shared: Arc<EngineShared>,
     spill: Option<Box<ColdSpill>>,
     frames_inline: [crate::call_stack::CompactFrameMeta; 2],
     inline_val: std::mem::MaybeUninit<PackedValue8>,
     inline_bits: [u64; COLD_INLINE_SCALARS],
+    wait_deadline_us: u64,
     inline_meta: [u32; COLD_INLINE_SCALARS],
     inline_val_meta: u32,
-    timeout_ms_enc: u32,
-    deadline_ms_p1: u32,
     wait_op_idx: u32,
     segment: u16,
     frame_count: u8,
@@ -4993,52 +6110,13 @@ impl ColdParkedVm {
     const TAG_SOME_RECORD1_U64: u8 = 14;
 
     #[inline]
-    fn encode_timeout(ms: u64) -> u32 {
-        if ms == TIMEOUT_INFINITY {
-            u32::MAX
-        } else {
-            ms.min((u32::MAX - 1) as u64) as u32
-        }
-    }
-
-    #[inline]
-    fn timeout_ms(&self) -> u64 {
-        if self.timeout_ms_enc == u32::MAX {
-            TIMEOUT_INFINITY
-        } else {
-            u64::from(self.timeout_ms_enc)
-        }
-    }
-
-    #[inline]
-    fn set_timeout_ms(&mut self, ms: u64) {
-        self.timeout_ms_enc = Self::encode_timeout(ms);
-    }
-
-    #[inline]
-    fn encode_deadline(start: Instant, dl: Option<Instant>) -> u32 {
-        match dl {
-            None => 0,
-            Some(inst) => {
-                let off = inst
-                    .saturating_duration_since(start)
-                    .as_millis()
-                    .min((u32::MAX - 1) as u128) as u32;
-                off + 1
-            }
-        }
+    fn timeout_ms(&self, now: Instant) -> u64 {
+        wait_deadline_remaining_ms(self.shared.start_instant, self.wait_deadline_us, now)
     }
 
     #[inline]
     fn recv_deadline(&self) -> Option<Instant> {
-        if self.deadline_ms_p1 == 0 {
-            None
-        } else {
-            Some(
-                self.shared.start_instant
-                    + Duration::from_millis(u64::from(self.deadline_ms_p1 - 1)),
-            )
-        }
+        decode_wait_deadline_us(self.shared.start_instant, self.wait_deadline_us)
     }
 
     /// True zero-allocation unboxed scalars (never allocate on decode!).
@@ -5184,18 +6262,17 @@ impl ColdParkedVm {
                 heap_regs,
             }))
         };
-        let timeout_ms_enc = Self::encode_timeout(timeout_ms);
-        let deadline_ms_p1 = Self::encode_deadline(shared.start_instant, recv_deadline);
+        let wait_deadline_us =
+            encode_wait_deadline_us(shared.start_instant, timeout_ms, recv_deadline);
         Self {
             shared,
             spill,
             frames_inline: dm.frames_inline,
             inline_val,
             inline_bits,
+            wait_deadline_us,
             inline_meta,
             inline_val_meta,
-            timeout_ms_enc,
-            deadline_ms_p1,
             wait_op_idx,
             segment,
             frame_count: dm.frame_count,
@@ -5212,7 +6289,7 @@ impl ColdParkedVm {
             return Err(ExitReason::Noproc);
         };
         let dl = self.recv_deadline();
-        let t_ms = self.timeout_ms();
+        let t_ms = self.timeout_ms(Instant::now());
         let wait_kind = self.wait_kind;
         let wait_op_idx = self.wait_op_idx;
         let segment = self.segment;
@@ -5297,6 +6374,7 @@ impl ColdParkedVm {
                 ticket,
                 wait_op_idx,
                 timeout_ms: t_ms,
+                yield_budget: false,
             },
             ColdWaitKind::GsEvent => PendingWait::GsEvent {
                 ticket,
@@ -5322,6 +6400,25 @@ enum JitWaitKind {
     Sleep = 5,
     GsStart = 6,
     GsCall = 7,
+    IoWait = 8,
+}
+
+impl JitWaitKind {
+    #[inline(always)]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Unstarted,
+            1 => Self::Yielded,
+            2 => Self::RecvWaitTake,
+            3 => Self::Recv,
+            4 => Self::GsEvent,
+            5 => Self::Sleep,
+            6 => Self::GsStart,
+            7 => Self::GsCall,
+            8 => Self::IoWait,
+            _ => Self::Unstarted,
+        }
+    }
 }
 
 struct GsCallWaitState {
@@ -5329,12 +6426,253 @@ struct GsCallWaitState {
     call_monitor: Option<MonitorRef>,
     reply_tag32: u32,
     reply_fixed_words: Option<usize>,
+    reply_fast_plan: Option<FastMsgPlan>,
     reply_slot_words: usize,
     reply_can_fast_24: bool,
     reply_shape: Option<Arc<ValueShape>>,
 }
 
 const COLD_JIT_INLINE_WORDS: usize = 10;
+const PCB_INLINE_WORDS: usize = 16;
+const PCB_PLUS_TAIL_WORDS: usize = PCB_INLINE_WORDS + SLIM_FRAME_TAIL_WORDS; // 20 words!
+const PCB_WORDS_OVERFLOW_SENTINEL: u8 = 63;
+
+const SPILL_TAG_MASK: usize = 0b11;
+const SPILL_TAG_SLIM_HEAP: usize = 0b01;
+const SPILL_TAG_RARE_AUX: usize = 0b10;
+
+/// Rare auxiliary state allocated ONLY when a PCB-native stackless JIT actor suspends across
+/// multi-frame stack continuations, `gen_server:call`, `gen_server:start*`, `init` ack,
+/// `make_ref` bookmarks, `process_dict`, ETS tables, or `> 16` pure-scalar words without a heap.
+/// `0 Bytes` allocated for 1,000,000 parked heavy game players!
+struct ColdJitRareAux {
+    multi_frames: Vec<SavedCkptFrame>,
+    scalar_spill: Vec<u64>,
+    active_mark_ref: Option<u64>,
+    current_gs_from: Option<(Pid, u64)>,
+    staged_gs_reply: StagedGsReply,
+    gs_init_ack: Option<Arc<GsInitAck>>,
+    gs_start_wait: Option<(Arc<GsInitAck>, bool)>,
+    gs_call_wait: Option<GsCallWaitState>,
+    io_wait: Option<PendingIoOp>,
+    process_dict: RefCell<Option<Box<crate::process_dict::Dictionary>>>,
+    table_slot: RefCell<Option<crate::concurrent::TableSlot>>,
+    owns_resources: bool,
+    lifetime: OnceLock<Arc<AtomicBool>>,
+}
+
+impl ColdJitRareAux {
+    fn new_empty() -> Self {
+        Self {
+            multi_frames: Vec::new(),
+            scalar_spill: Vec::new(),
+            active_mark_ref: None,
+            current_gs_from: None,
+            staged_gs_reply: StagedGsReply::None,
+            gs_init_ack: None,
+            gs_start_wait: None,
+            gs_call_wait: None,
+            io_wait: None,
+            process_dict: RefCell::new(None),
+            table_slot: RefCell::new(None),
+            owns_resources: false,
+            lifetime: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn is_clean_and_unused(&self) -> bool {
+        self.multi_frames.is_empty()
+            && self.scalar_spill.is_empty()
+            && self.active_mark_ref.is_none()
+            && self.current_gs_from.is_none()
+            && matches!(self.staged_gs_reply, StagedGsReply::None)
+            && self.gs_init_ack.is_none()
+            && self.gs_start_wait.is_none()
+            && self.gs_call_wait.is_none()
+            && self.io_wait.is_none()
+            && !self.owns_resources
+            && self.lifetime.get().is_none()
+            && self.process_dict.borrow().is_none()
+            && self.table_slot.borrow().is_none()
+    }
+}
+
+impl Drop for ColdJitRareAux {
+    fn drop(&mut self) {
+        if let Some(op) = self.io_wait.take() {
+            op.abort();
+        }
+        if let Some(ack) = self.gs_init_ack.take() {
+            ack.resolve(Err(ExitReason::Killed));
+        }
+        if let Some(lt) = self.lifetime.take() {
+            lt.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+unsafe fn take_pcb_jit_attachments(
+    slot: &ProcessSlot,
+) -> (Option<Box<SlimActorHeap>>, Option<Box<ColdJitRareAux>>) {
+    let fz = unsafe { slot.frame_mut() };
+    let raw = fz.spill_frame_ptr as usize;
+    fz.spill_frame_ptr = std::ptr::null_mut();
+    if raw == 0 {
+        return (None, None);
+    }
+    let tag = raw & SPILL_TAG_MASK;
+    let ptr = raw & !SPILL_TAG_MASK;
+    match tag {
+        SPILL_TAG_SLIM_HEAP => {
+            let mut heap = unsafe { Box::from_raw(ptr as *mut SlimActorHeap) };
+            let rare = if !heap.rare_aux_ptr.is_null() {
+                let rptr = heap.rare_aux_ptr.cast::<ColdJitRareAux>();
+                heap.rare_aux_ptr = std::ptr::null_mut();
+                Some(unsafe { Box::from_raw(rptr) })
+            } else {
+                None
+            };
+            (Some(heap), rare)
+        }
+        SPILL_TAG_RARE_AUX => {
+            let rare = unsafe { Box::from_raw(ptr as *mut ColdJitRareAux) };
+            (None, Some(rare))
+        }
+        _ => (None, None),
+    }
+}
+
+#[inline]
+unsafe fn store_pcb_jit_state(
+    slot: &ProcessSlot,
+    entry_idx: u16,
+    resume_site: u16,
+    wait_kind: JitWaitKind,
+    wait_op_idx: u16,
+    wait_deadline_us: u64,
+    ckpt_words: &[u64],
+    mut slim_heap: Option<Box<SlimActorHeap>>,
+    mut rare_aux: Option<Box<ColdJitRareAux>>,
+    shrink: bool,
+) {
+    let cz = unsafe { slot.consumer_mut() };
+    let fz = unsafe { slot.frame_mut() };
+    cz.resume_state = (u32::from(resume_site) << 16) | u32::from(entry_idx);
+    cz.wait_op_or_spill_cap = wait_op_idx;
+    cz.set_jit_wait_kind(wait_kind as u8);
+    fz.wait_deadline_us = wait_deadline_us;
+
+    let n = ckpt_words.len();
+    if n <= PCB_INLINE_WORDS {
+        if n > 0 {
+            fz.inline_frame[..n].copy_from_slice(ckpt_words);
+        }
+        cz.set_jit_words_len(n as u8);
+        if let Some(h) = slim_heap.as_mut() {
+            h.set_overflow_words(&[], shrink);
+            if !h.has_any_containers() {
+                slim_heap = None;
+            }
+        }
+        if let Some(r) = rare_aux.as_mut() {
+            r.scalar_spill.clear();
+            if shrink {
+                r.scalar_spill.shrink_to_fit();
+            }
+        }
+    } else if slim_heap.is_some() || n <= PCB_PLUS_TAIL_WORDS {
+        let h = slim_heap.get_or_insert_with(|| Box::new(SlimActorHeap::new_empty()));
+        fz.inline_frame.copy_from_slice(&ckpt_words[..PCB_INLINE_WORDS]);
+        if n <= PCB_PLUS_TAIL_WORDS {
+            let tail_n = n - PCB_INLINE_WORDS;
+            h.frame_tail[..tail_n].copy_from_slice(&ckpt_words[PCB_INLINE_WORDS..n]);
+            h.set_overflow_words(&[], shrink);
+            cz.set_jit_words_len(n as u8);
+        } else {
+            h.frame_tail
+                .copy_from_slice(&ckpt_words[PCB_INLINE_WORDS..PCB_PLUS_TAIL_WORDS]);
+            h.set_overflow_words(&ckpt_words[PCB_PLUS_TAIL_WORDS..], shrink);
+            cz.set_jit_words_len(PCB_WORDS_OVERFLOW_SENTINEL);
+        }
+        if let Some(r) = rare_aux.as_mut() {
+            r.scalar_spill.clear();
+            if shrink {
+                r.scalar_spill.shrink_to_fit();
+            }
+        }
+    } else {
+        // Pure-scalar actor with `> 20` checkpoint words and zero containers:
+        let r = rare_aux.get_or_insert_with(|| Box::new(ColdJitRareAux::new_empty()));
+        r.scalar_spill.clear();
+        r.scalar_spill.extend_from_slice(ckpt_words);
+        if shrink {
+            r.scalar_spill.shrink_to_fit();
+        }
+        cz.set_jit_words_len(PCB_WORDS_OVERFLOW_SENTINEL);
+    }
+
+    if rare_aux.as_ref().is_some_and(|r| r.is_clean_and_unused()) {
+        rare_aux = None;
+    }
+
+    fz.spill_frame_ptr = match (slim_heap, rare_aux) {
+        (Some(mut h), r_opt) => {
+            if let Some(r) = r_opt {
+                h.rare_aux_ptr = Box::into_raw(r).cast::<()>();
+            }
+            ((Box::into_raw(h) as usize) | SPILL_TAG_SLIM_HEAP) as *mut u64
+        }
+        (None, Some(r)) => ((Box::into_raw(r) as usize) | SPILL_TAG_RARE_AUX) as *mut u64,
+        (None, None) => std::ptr::null_mut(),
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_pcb_native_jit(
+    handle: &ProcHandle,
+    initial_flags: u32,
+    cold_parent: Option<Option<Pid>>,
+    atomic_peer: Option<(Pid, bool)>,
+    want_monitor: bool,
+    entry_idx: u16,
+    init_words: &[u64],
+    gs_init_ack: Option<Arc<GsInitAck>>,
+    initial_heap: Option<Box<SlimActorHeap>>,
+) -> Result<(Pid, Option<MonitorRef>), cel_proc::ProcError> {
+    let mut rare = None;
+    if gs_init_ack.is_some() {
+        let mut r = Box::new(ColdJitRareAux::new_empty());
+        r.gs_init_ack = gs_init_ack;
+        rare = Some(r);
+    }
+    let mut rare_slot = rare;
+    let mut heap_slot = initial_heap;
+    unsafe {
+        handle.spawn_raw_pcb(
+            initial_flags,
+            cold_parent,
+            atomic_peer,
+            want_monitor,
+            pcb_cold_jit_trampoline,
+            |slot| {
+                store_pcb_jit_state(
+                    slot,
+                    entry_idx,
+                    0,
+                    JitWaitKind::Unstarted,
+                    0,
+                    WAIT_DEADLINE_INF,
+                    init_words,
+                    heap_slot.take(),
+                    rare_slot.take(),
+                    false,
+                );
+            },
+        )
+    }
+}
 
 struct ColdJitAux {
     heap: Option<Box<ActorJitHeap>>,
@@ -5346,6 +6684,7 @@ struct ColdJitAux {
     gs_init_ack: Option<Arc<GsInitAck>>,
     gs_start_wait: Option<(Arc<GsInitAck>, bool)>,
     gs_call_wait: Option<GsCallWaitState>,
+    io_wait: Option<PendingIoOp>,
     process_dict: RefCell<Option<Box<crate::process_dict::Dictionary>>>,
     table_slot: RefCell<Option<crate::concurrent::TableSlot>>,
     owns_resources: bool,
@@ -5364,6 +6703,7 @@ impl ColdJitAux {
             gs_init_ack: None,
             gs_start_wait: None,
             gs_call_wait: None,
+            io_wait: None,
             process_dict: RefCell::new(None),
             table_slot: RefCell::new(None),
             owns_resources: false,
@@ -5382,6 +6722,7 @@ impl ColdJitAux {
             && self.gs_init_ack.is_none()
             && self.gs_start_wait.is_none()
             && self.gs_call_wait.is_none()
+            && self.io_wait.is_none()
             && !self.owns_resources
             && self.lifetime.get().is_none()
             && self.process_dict.borrow().is_none()
@@ -5391,6 +6732,9 @@ impl ColdJitAux {
 
 impl Drop for ColdJitAux {
     fn drop(&mut self) {
+        if let Some(op) = self.io_wait.take() {
+            op.abort();
+        }
         if let Some(ack) = self.gs_init_ack.take() {
             ack.resolve(Err(ExitReason::Killed));
         }
@@ -5405,12 +6749,12 @@ impl Drop for ColdJitAux {
 ///
 /// NOTE: `aux` MUST be declared before `shared` so `ActorJitHeap.map_strings` (`MapString::Const`)
 /// always drops before `StacklessProcTable::const_texts` inside `shared`.
+#[allow(dead_code)]
 struct ColdJitProc {
     aux: Option<Box<ColdJitAux>>,
     shared: Arc<EngineShared>,
     inline_words: [u64; COLD_JIT_INLINE_WORDS],
-    timeout_ms_enc: u32,
-    deadline_ms_p1: u32,
+    wait_deadline_us: u64,
     entry_idx: u16,
     resume_site: u16,
     wait_op_idx: u16,
@@ -5422,6 +6766,7 @@ const _: () = assert!(
     std::mem::size_of::<ColdJitProc>() == 112 && std::mem::align_of::<ColdJitProc>() == 8
 );
 
+#[allow(dead_code)]
 impl ColdJitProc {
     #[inline]
     fn new_unstarted(
@@ -5452,8 +6797,7 @@ impl ColdJitProc {
             aux,
             shared,
             inline_words,
-            timeout_ms_enc: u32::MAX,
-            deadline_ms_p1: 0,
+            wait_deadline_us: WAIT_DEADLINE_INF,
             entry_idx,
             resume_site: 0,
             wait_op_idx: 0,
@@ -5463,32 +6807,17 @@ impl ColdJitProc {
     }
 
     #[inline]
-    fn timeout_ms(&self) -> u64 {
-        if self.timeout_ms_enc == u32::MAX {
-            TIMEOUT_INFINITY
-        } else {
-            u64::from(self.timeout_ms_enc)
-        }
-    }
-
-    #[inline]
-    fn set_timeout_ms(&mut self, ms: u64) {
-        self.timeout_ms_enc = ColdParkedVm::encode_timeout(ms);
+    fn remaining_timeout_ms(&self, now: Instant) -> u64 {
+        wait_deadline_remaining_ms(self.shared.start_instant, self.wait_deadline_us, now)
     }
 
     #[inline]
     fn recv_deadline(&self) -> Option<Instant> {
-        if self.deadline_ms_p1 == 0 {
-            None
-        } else {
-            Some(
-                self.shared.start_instant
-                    + Duration::from_millis(u64::from(self.deadline_ms_p1 - 1)),
-            )
-        }
+        decode_wait_deadline_us(self.shared.start_instant, self.wait_deadline_us)
     }
 }
 
+#[allow(dead_code)]
 enum CompactVmProc {
     Empty,
     Unstarted(UnstartedVmProc),
@@ -5589,7 +6918,7 @@ impl VmProcessState {
                 self.recv_deadline,
             )),
             PendingWait::GsEvent { timeout_ms, .. } => {
-                Some((ColdWaitKind::GsEvent, 0, timeout_ms, None))
+                Some((ColdWaitKind::GsEvent, 0, timeout_ms, self.recv_deadline))
             }
             PendingWait::Sleep { deadline, .. } => {
                 let rem = deadline
@@ -5688,8 +7017,8 @@ impl VmProcessState {
             Some(sp)
         };
 
-        let timeout_ms_enc = ColdParkedVm::encode_timeout(timeout_ms);
-        let deadline_ms_p1 = ColdParkedVm::encode_deadline(self.shared.start_instant, deadline_opt);
+        let wait_deadline_us =
+            encode_wait_deadline_us(self.shared.start_instant, timeout_ms, deadline_opt);
         let shared = salvaged_shared.unwrap_or_else(|| Arc::clone(&self.shared));
         Some(ColdParkedVm {
             shared,
@@ -5697,10 +7026,9 @@ impl VmProcessState {
             frames_inline,
             inline_val,
             inline_bits,
+            wait_deadline_us,
             inline_meta,
             inline_val_meta,
-            timeout_ms_enc,
-            deadline_ms_p1,
             wait_op_idx,
             segment: seg_u16,
             frame_count,
@@ -5779,6 +7107,7 @@ fn finish_mounted_step(
     outcome
 }
 
+#[allow(dead_code)]
 fn try_make_cold_jit_proc_from_closure(
     shared: &Arc<EngineShared>,
     closure_val: &Value,
@@ -5891,6 +7220,16 @@ enum OwnedWakeup<'a> {
         len: usize,
     },
     WordsHeap(Vec<u64>),
+    InlineSmallWords {
+        slot_len: u8,
+        active_len: u8,
+        words: [u64; 12],
+        shape: WakeupShape<'a>,
+        fast_plan: Option<FastMsgPlan>,
+        slot_words: usize,
+        prefix_tag: Option<u64>,
+        total_words: usize,
+    },
     UnboxedMsg {
         msg: UnboxedProcMsg,
         shape: WakeupShape<'a>,
@@ -5909,9 +7248,18 @@ enum OwnedWakeup<'a> {
         reason_text: String,
         total_words: usize,
     },
+    IoBinaryOk {
+        bytes: SharedBytes,
+        is_some_opt: bool,
+    },
+    IoErr {
+        err_text: String,
+        total_words: usize,
+    },
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(dead_code)]
 fn step_cold_jit_proc(
     cold: &mut ColdJitProc,
     ctx: &mut ProcContext<'_>,
@@ -5957,9 +7305,30 @@ fn step_cold_jit_proc(
             while let Some((env_kind, env_tag)) =
                 ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
             {
+                if ctx.is_force_exiting() {
+                    let reason = ctx.take_forced_exit_reason();
+                    if let Some(aux) = cold.aux.as_mut() {
+                        if let Some(ack) = aux.gs_init_ack.take() {
+                            ack.resolve(Err(reason.clone()));
+                        }
+                    }
+                    if is_root {
+                        cold.shared
+                            .root_signal
+                            .complete(Err(crate::eval::Error::InvalidValue(format!(
+                                "root process exited: {reason:?}"
+                            ))));
+                    }
+                    return Err(reason);
+                }
+                if ctx.reds_left() <= 0 {
+                    return Ok(StepOutcome::Yielded {
+                        reds_used: ctx.reds_used(),
+                    });
+                }
                 if env_kind == (EnvelopeKind::UserInfo as u8) {
                     if d.fixed_words.is_some_and(|n| n <= 5) && env_tag == fast_tag {
-                        cold.deadline_ms_p1 = 0;
+                        cold.wait_deadline_us = WAIT_DEADLINE_INF;
                         let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
                         if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
                             let mut buf = [0u64; 8];
@@ -5977,9 +7346,23 @@ fn step_cold_jit_proc(
                             break;
                         }
                     } else if env_tag == unboxed_tag {
-                        cold.deadline_ms_p1 = 0;
+                        cold.wait_deadline_us = WAIT_DEADLINE_INF;
                         let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
-                        if let Ok(msg) = taken.try_take_with_tag::<UnboxedProcMsg>(unboxed_tag) {
+                        let mut inline_w = [0u64; 12];
+                        if let Some((slot_len, active_len)) = taken.try_read_small_words(&mut inline_w) {
+                            owned_wakeup = OwnedWakeup::InlineSmallWords {
+                                slot_len,
+                                active_len,
+                                words: inline_w,
+                                shape: WakeupShape::Borrowed(&d.shape),
+                                fast_plan: d.fast_plan,
+                                slot_words: sw,
+                                prefix_tag,
+                                total_words: total_rep,
+                            };
+                            resumed = true;
+                            break;
+                        } else if let Ok(msg) = taken.try_take_with_tag::<UnboxedProcMsg>(unboxed_tag) {
                             owned_wakeup = OwnedWakeup::UnboxedMsg {
                                 msg,
                                 shape: WakeupShape::Borrowed(&d.shape),
@@ -5992,7 +7375,7 @@ fn step_cold_jit_proc(
                             break;
                         }
                     } else if env_tag == managed_tag {
-                        cold.deadline_ms_p1 = 0;
+                        cold.wait_deadline_us = WAIT_DEADLINE_INF;
                         let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
                         if let Ok(val) = taken.try_take_with_tag::<Value>(managed_tag) {
                             owned_wakeup = OwnedWakeup::ValueMsg {
@@ -6016,7 +7399,7 @@ fn step_cold_jit_proc(
                             try_synthesize_signal_words(e, &d.shape, &mut sig_buf[..sw]) == Some(sw)
                         });
                     if matched_sig {
-                        cold.deadline_ms_p1 = 0;
+                        cold.wait_deadline_us = WAIT_DEADLINE_INF;
                         let _ = ctx.cursor_take(None);
                         if total_rep <= 8 {
                             let mut buf = [0u64; 8];
@@ -6050,15 +7433,12 @@ fn step_cold_jit_proc(
             }
 
             if !resumed {
-                let cur_timeout = cold.timeout_ms();
-                let cur_dl = cold.recv_deadline();
-                let now = Instant::now();
+                let now = cel_proc::approx_now();
+                let rem_ms = cold.remaining_timeout_ms(now);
                 let expired = desc_is_opt
-                    && (cur_timeout == 0
-                        || (cur_timeout != TIMEOUT_INFINITY
-                            && (ctx.take_timeout_fired() || cur_dl.is_some_and(|dl| now >= dl))));
+                    && (rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired()));
                 if expired {
-                    cold.deadline_ms_p1 = 0;
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     ctx.cursor_rewind(None);
                     if total_rep <= 8 {
                         owned_wakeup = OwnedWakeup::WordsInline {
@@ -6069,17 +7449,9 @@ fn step_cold_jit_proc(
                         owned_wakeup = OwnedWakeup::WordsHeap(vec![0u64; total_rep]);
                     }
                 } else {
-                    let rem_ms = match cur_dl {
-                        Some(dl) if cur_timeout != TIMEOUT_INFINITY => dl
-                            .saturating_duration_since(now)
-                            .as_millis()
-                            .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
-                            as u64,
-                        _ => cur_timeout,
-                    };
-                    cold.set_timeout_ms(rem_ms);
+                    let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
                     return Ok(StepOutcome::WaitReceive {
-                        timeout_ms: rem_ms,
+                        timeout_ms: park_ms,
                         reds_used: ctx.reds_used(),
                     });
                 }
@@ -6092,29 +7464,18 @@ fn step_cold_jit_proc(
                 buf[0] = tag;
                 owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
             } else {
-                let cur_timeout = cold.timeout_ms();
-                let cur_dl = cold.recv_deadline();
-                let now = Instant::now();
-                let expired = cur_timeout == 0
-                    || (cur_timeout != TIMEOUT_INFINITY
-                        && (ctx.take_timeout_fired() || cur_dl.is_some_and(|dl| now >= dl)));
+                let now = cel_proc::approx_now();
+                let rem_ms = cold.remaining_timeout_ms(now);
+                let expired =
+                    rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired());
                 if expired {
-                    cold.deadline_ms_p1 = 0;
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     ctx.cursor_rewind(None);
                     owned_wakeup = OwnedWakeup::WordsInline {
                         buf: [0u64; 8],
                         len: 1,
                     };
                 } else {
-                    let rem_ms = match cur_dl {
-                        Some(dl) if cur_timeout != TIMEOUT_INFINITY => dl
-                            .saturating_duration_since(now)
-                            .as_millis()
-                            .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
-                            as u64,
-                        _ => cur_timeout,
-                    };
-                    cold.set_timeout_ms(rem_ms);
                     return Ok(StepOutcome::WaitReceive {
                         timeout_ms: rem_ms,
                         reds_used: ctx.reds_used(),
@@ -6124,42 +7485,37 @@ fn step_cold_jit_proc(
         }
         JitWaitKind::GsEvent => {
             if let Some(ev_code) = poll_gs_front_event(ctx) {
+                cold.wait_deadline_us = WAIT_DEADLINE_INF;
                 let mut buf = [0u64; 8];
                 buf[0] = ev_code;
                 owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
             } else {
-                let cur_timeout = cold.timeout_ms();
-                if cur_timeout == 0
-                    || (cur_timeout != TIMEOUT_INFINITY && ctx.take_timeout_fired())
-                {
+                let now = cel_proc::approx_now();
+                let rem_ms = cold.remaining_timeout_ms(now);
+                if rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired()) {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     let mut buf = [0u64; 8];
                     buf[0] = 2;
                     owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
                 } else {
                     return Ok(StepOutcome::WaitReceive {
-                        timeout_ms: cur_timeout,
+                        timeout_ms: rem_ms,
                         reds_used: ctx.reds_used(),
                     });
                 }
             }
         }
         JitWaitKind::Sleep => {
-            let now = Instant::now();
-            let cur_dl = cold.recv_deadline();
-            if cur_dl.is_none_or(|dl| now >= dl) {
+            let now = cel_proc::approx_now();
+            let rem_ms = cold.remaining_timeout_ms(now);
+            if rem_ms == 0 || rem_ms == TIMEOUT_INFINITY {
                 let _ = ctx.take_timeout_fired();
-                cold.deadline_ms_p1 = 0;
+                cold.wait_deadline_us = WAIT_DEADLINE_INF;
                 owned_wakeup = OwnedWakeup::WordsInline {
                     buf: [0u64; 8],
                     len: 0,
                 };
             } else {
-                let rem_ms = cur_dl
-                    .unwrap()
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .clamp(1, (TIMEOUT_INFINITY - 1) as u128) as u64;
-                cold.set_timeout_ms(rem_ms);
                 return Ok(StepOutcome::WaitReceive {
                     timeout_ms: rem_ms,
                     reds_used: ctx.reds_used(),
@@ -6201,11 +7557,12 @@ fn step_cold_jit_proc(
             }
         }
         JitWaitKind::GsCall => {
-            let cur_timeout = cold.timeout_ms();
-            let timeout = if cur_timeout == TIMEOUT_INFINITY {
+            let now = cel_proc::approx_now();
+            let rem_ms = cold.remaining_timeout_ms(now);
+            let timeout = if rem_ms == TIMEOUT_INFINITY {
                 Timeout::Infinity
             } else {
-                Timeout::Ms(cur_timeout)
+                Timeout::Ms(rem_ms)
             };
             let Some(aux_mut) = cold.aux.as_mut() else {
                 return Err(ExitReason::Custom(Arc::from("missing GsCall aux state")));
@@ -6250,7 +7607,6 @@ fn step_cold_jit_proc(
                     }
                     CallPoll::Park(park_ms) => {
                         aux_mut.gs_call_wait = Some(cw);
-                        cold.set_timeout_ms(park_ms);
                         return Ok(StepOutcome::WaitCall {
                             timeout_ms: park_ms,
                             reds_used: ctx.reds_used(),
@@ -6274,7 +7630,7 @@ fn step_cold_jit_proc(
                             owned_wakeup = OwnedWakeup::UnboxedMsg {
                                 msg,
                                 shape: WakeupShape::Owned(shape),
-                                fast_plan: None,
+                                fast_plan: cw.reply_fast_plan,
                                 slot_words: cw.reply_slot_words,
                                 prefix_tag: Some(0),
                                 total_words: total_ret,
@@ -6332,12 +7688,100 @@ fn step_cold_jit_proc(
                     }
                     CallPoll::Park(park_ms) => {
                         aux_mut.gs_call_wait = Some(cw);
-                        cold.set_timeout_ms(park_ms);
                         return Ok(StepOutcome::WaitCall {
                             timeout_ms: park_ms,
                             reds_used: ctx.reds_used(),
                         });
                     }
+                }
+            }
+            cold.wait_deadline_us = WAIT_DEADLINE_INF;
+        }
+        JitWaitKind::IoWait => {
+            let now = cel_proc::approx_now();
+            let rem_ms = cold.remaining_timeout_ms(now);
+            let timed_out =
+                rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired());
+            let Some(aux_mut) = cold.aux.as_mut() else {
+                return Err(ExitReason::Custom(Arc::from("missing IoWait aux state")));
+            };
+            let Some(op) = aux_mut.io_wait.take() else {
+                return Err(ExitReason::Custom(Arc::from("missing IoWait pending op")));
+            };
+            let is_accept = matches!(op, PendingIoOp::Accept { .. });
+            let bridge = match cold.shared.io_bridge() {
+                Ok(b) => b,
+                Err(e) => {
+                    op.abort();
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    return Err(ExitReason::Custom(Arc::from(e)));
+                }
+            };
+            match bridge.resume_pending_op(ctx.self_pid(), op, timed_out) {
+                IoPollOutcome::ReadyU64(Ok(v)) => {
+                    if is_accept {
+                        aux_mut.owns_resources = true;
+                    }
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    let mut buf = [0u64; 8];
+                    buf[1] = v;
+                    owned_wakeup = OwnedWakeup::WordsInline { buf, len: 2 };
+                }
+                IoPollOutcome::ReadyU64(Err(e)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoErr {
+                        err_text: e,
+                        total_words: 2,
+                    };
+                }
+                IoPollOutcome::ReadyBytes(Ok(bytes)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoBinaryOk {
+                        bytes,
+                        is_some_opt: false,
+                    };
+                }
+                IoPollOutcome::ReadyBytes(Err(e)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoErr {
+                        err_text: e,
+                        total_words: 2,
+                    };
+                }
+                IoPollOutcome::ReadyOptBytes(Ok(None)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::WordsInline {
+                        buf: [0u64; 8],
+                        len: 3,
+                    };
+                }
+                IoPollOutcome::ReadyOptBytes(Ok(Some(bytes))) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoBinaryOk {
+                        bytes,
+                        is_some_opt: true,
+                    };
+                }
+                IoPollOutcome::ReadyOptBytes(Err(e)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoErr {
+                        err_text: e,
+                        total_words: 3,
+                    };
+                }
+                IoPollOutcome::YieldMore(next_op) => {
+                    aux_mut.io_wait = Some(next_op);
+                    return Ok(StepOutcome::Yielded {
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+                IoPollOutcome::Armed(next_op) => {
+                    aux_mut.io_wait = Some(next_op);
+                    let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: park_ms,
+                        reds_used: ctx.reds_used(),
+                    });
                 }
             }
         }
@@ -6420,6 +7864,25 @@ fn step_cold_jit_proc(
         OwnedWakeup::None => StacklessWakeup::None,
         OwnedWakeup::WordsInline { ref buf, len } => StacklessWakeup::Words(&buf[..len]),
         OwnedWakeup::WordsHeap(ref v) => StacklessWakeup::Words(v.as_slice()),
+        OwnedWakeup::InlineSmallWords {
+            slot_len,
+            active_len,
+            words,
+            ref shape,
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        } => StacklessWakeup::InlineSmallWords {
+            slot_len,
+            active_len,
+            words,
+            shape: shape.as_shape(),
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        },
         OwnedWakeup::UnboxedMsg {
             msg,
             ref shape,
@@ -6451,6 +7914,16 @@ fn step_cold_jit_proc(
             total_words,
         } => StacklessWakeup::GsCallServerExit {
             reason_text,
+            total_words,
+        },
+        OwnedWakeup::IoBinaryOk { bytes, is_some_opt } => {
+            StacklessWakeup::IoBinaryOk { bytes, is_some_opt }
+        }
+        OwnedWakeup::IoErr {
+            err_text,
+            total_words,
+        } => StacklessWakeup::IoErr {
+            err_text,
             total_words,
         },
     };
@@ -6550,6 +8023,9 @@ fn step_cold_jit_proc(
                             local_lt: &OnceLock<Arc<AtomicBool>>,
                             gs_init_ack: &mut Option<Arc<GsInitAck>>,
                             reason: &ExitReason| {
+        if cold.shared.concurrent.has_live_resources() {
+            cold.shared.concurrent.retire(self_pid.raw());
+        }
         if let Some(ack) = gs_init_ack.take() {
             ack.resolve(Err(reason.clone()));
         }
@@ -6579,7 +8055,10 @@ fn step_cold_jit_proc(
             Err(reason)
         }
         StacklessTurnExit::Failed(eval_err) => {
-            let reason = ExitReason::Custom(Arc::from(format!("{eval_err:?}")));
+            let forced = pending_self_exit
+                .take()
+                .or_else(|| ctx.is_force_exiting().then(|| ctx.take_forced_exit_reason()));
+            let reason = forced.unwrap_or_else(|| ExitReason::Custom(Arc::from(format!("{eval_err:?}"))));
             cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
             if is_root {
                 cold.shared.root_signal.complete(Err(eval_err));
@@ -6589,8 +8068,10 @@ fn step_cold_jit_proc(
         StacklessTurnExit::Yielded { resume_site } => {
             cold.resume_site = resume_site;
             cold.wait_kind = JitWaitKind::Yielded;
-            cold.deadline_ms_p1 =
-                ColdParkedVm::encode_deadline(cold.shared.start_instant, recv_deadline);
+            cold.wait_deadline_us = match recv_deadline {
+                Some(dl) => encode_wait_deadline_us(cold.shared.start_instant, 1, Some(dl)),
+                None => WAIT_DEADLINE_INF,
+            };
 
             let local_has_state = local_pdict.borrow().is_some()
                 || local_tslot.borrow().is_some()
@@ -6651,43 +8132,51 @@ fn step_cold_jit_proc(
 
             let mut gs_start_wait: Option<(Arc<GsInitAck>, bool)> = None;
             let mut gs_call_wait: Option<GsCallWaitState> = None;
+            let mut io_wait_state: Option<PendingIoOp> = None;
             let mut is_wait_call = false;
+            let mut is_yield_scan = false;
             let wait_timeout_ms = match pending {
                 PendingWait::RecvWaitTake {
                     wait_op_idx,
                     timeout_ms,
+                    yield_budget,
                     ..
                 } => {
                     cold.wait_kind = JitWaitKind::RecvWaitTake;
                     cold.wait_op_idx = wait_op_idx as u16;
-                    cold.set_timeout_ms(timeout_ms);
-                    cold.deadline_ms_p1 =
-                        ColdParkedVm::encode_deadline(cold.shared.start_instant, recv_deadline);
+                    cold.wait_deadline_us = encode_wait_deadline_us(
+                        cold.shared.start_instant,
+                        timeout_ms,
+                        recv_deadline,
+                    );
+                    is_yield_scan = yield_budget;
                     timeout_ms
                 }
                 PendingWait::Recv { timeout_ms, .. } => {
                     cold.wait_kind = JitWaitKind::Recv;
-                    cold.set_timeout_ms(timeout_ms);
-                    cold.deadline_ms_p1 =
-                        ColdParkedVm::encode_deadline(cold.shared.start_instant, recv_deadline);
+                    cold.wait_deadline_us = encode_wait_deadline_us(
+                        cold.shared.start_instant,
+                        timeout_ms,
+                        recv_deadline,
+                    );
                     timeout_ms
                 }
                 PendingWait::GsEvent { timeout_ms, .. } => {
                     cold.wait_kind = JitWaitKind::GsEvent;
-                    cold.set_timeout_ms(timeout_ms);
-                    cold.deadline_ms_p1 = 0;
+                    cold.wait_deadline_us = encode_wait_deadline_us(
+                        cold.shared.start_instant,
+                        timeout_ms,
+                        recv_deadline,
+                    );
                     timeout_ms
                 }
                 PendingWait::Sleep { deadline, .. } => {
-                    let rem_ms = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
-                        as u64;
+                    let now = cel_proc::approx_now();
+                    let rem_ms = remaining_ms_until(deadline, now);
                     cold.wait_kind = JitWaitKind::Sleep;
-                    cold.set_timeout_ms(rem_ms);
-                    cold.deadline_ms_p1 = ColdParkedVm::encode_deadline(
+                    cold.wait_deadline_us = encode_wait_deadline_us(
                         cold.shared.start_instant,
+                        rem_ms,
                         Some(deadline),
                     );
                     rem_ms
@@ -6696,8 +8185,7 @@ fn step_cold_jit_proc(
                     ack, with_monitor, ..
                 } => {
                     cold.wait_kind = JitWaitKind::GsStart;
-                    cold.set_timeout_ms(TIMEOUT_INFINITY);
-                    cold.deadline_ms_p1 = 0;
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     gs_start_wait = Some((ack, with_monitor));
                     TIMEOUT_INFINITY
                 }
@@ -6706,6 +8194,7 @@ fn step_cold_jit_proc(
                     call_monitor,
                     reply_tag32,
                     reply_fixed_words,
+                    reply_fast_plan,
                     reply_slot_words,
                     reply_can_fast_24,
                     reply_shape,
@@ -6713,18 +8202,38 @@ fn step_cold_jit_proc(
                     ..
                 } => {
                     cold.wait_kind = JitWaitKind::GsCall;
-                    cold.set_timeout_ms(timeout_ms);
-                    cold.deadline_ms_p1 = 0;
+                    cold.wait_deadline_us = encode_wait_deadline_us(
+                        cold.shared.start_instant,
+                        timeout_ms,
+                        recv_deadline,
+                    );
                     is_wait_call = true;
                     gs_call_wait = Some(GsCallWaitState {
                         reply_token,
                         call_monitor,
                         reply_tag32,
                         reply_fixed_words,
+                        reply_fast_plan,
                         reply_slot_words,
                         reply_can_fast_24,
                         reply_shape,
                     });
+                    timeout_ms
+                }
+                PendingWait::IoWait {
+                    op,
+                    timeout_ms,
+                    yield_more,
+                    ..
+                } => {
+                    cold.wait_kind = JitWaitKind::IoWait;
+                    cold.wait_deadline_us = encode_wait_deadline_us(
+                        cold.shared.start_instant,
+                        timeout_ms,
+                        recv_deadline,
+                    );
+                    is_yield_scan = yield_more;
+                    io_wait_state = Some(op);
                     timeout_ms
                 }
                 PendingWait::None => {
@@ -6755,6 +8264,7 @@ fn step_cold_jit_proc(
                 || gs_init_ack.is_some()
                 || gs_start_wait.is_some()
                 || gs_call_wait.is_some()
+                || io_wait_state.is_some()
                 || owns_resources
             {
                 let mut a = existing_aux.unwrap_or_else(|| {
@@ -6775,13 +8285,18 @@ fn step_cold_jit_proc(
                 a.gs_init_ack = gs_init_ack;
                 a.gs_start_wait = gs_start_wait;
                 a.gs_call_wait = gs_call_wait;
+                a.io_wait = io_wait_state;
                 a.owns_resources = owns_resources;
                 if !a.is_clean_and_unused() {
                     cold.aux = Some(a);
                 }
             }
 
-            if is_wait_call {
+            if is_yield_scan {
+                Ok(StepOutcome::Yielded {
+                    reds_used: ctx.reds_used(),
+                })
+            } else if is_wait_call {
                 Ok(StepOutcome::WaitCall {
                     timeout_ms: wait_timeout_ms,
                     reds_used: ctx.reds_used(),
@@ -6798,6 +8313,1404 @@ fn step_cold_jit_proc(
             }
         }
     }
+}
+
+unsafe fn pcb_cold_jit_trampoline(
+    pcb: *const ProcessSlot,
+    ctx_ptr: *mut (),
+    _reds_left: i64,
+) -> i64 {
+    let slot = unsafe { &*pcb };
+    if ctx_ptr.is_null() {
+        let _ = unsafe { take_pcb_jit_attachments(slot) };
+        return 0;
+    }
+    ensure_worker_drop_offload_armed();
+    let ctx = unsafe { &mut *ctx_ptr.cast::<ProcContext<'_>>() };
+    let eng_ptr = ctx.engine_context().cast::<Arc<EngineShared>>();
+    if eng_ptr.is_null() {
+        let _ = unsafe { take_pcb_jit_attachments(slot) };
+        set_last_step_outcome(StepOutcome::Exited {
+            reason: ExitReason::Noproc,
+            reds_used: 1,
+        });
+        return 0;
+    }
+    let shared = unsafe { &*eng_ptr };
+    let outcome = match unsafe { step_pcb_cold_jit_proc(slot, shared, ctx) } {
+        Ok(out) => out,
+        Err(reason) => {
+            let _ = unsafe { take_pcb_jit_attachments(slot) };
+            StepOutcome::Exited {
+                reason,
+                reds_used: ctx.reds_used().max(1),
+            }
+        }
+    };
+    set_last_step_outcome(outcome);
+    0
+}
+
+#[allow(clippy::too_many_lines)]
+unsafe fn step_pcb_cold_jit_proc(
+    slot: &ProcessSlot,
+    shared: &Arc<EngineShared>,
+    ctx: &mut ProcContext<'_>,
+) -> Result<StepOutcome, ExitReason> {
+    let (entry_idx, mut resume_site, mut wait_kind, mut wait_op_idx, mut wait_deadline_us) = {
+        let cz = unsafe { slot.consumer_mut() };
+        let fz = unsafe { slot.frame_mut() };
+        let rs = cz.resume_state;
+        (
+            (rs & 0xFFFF) as u16,
+            (rs >> 16) as u16,
+            JitWaitKind::from_u8(cz.jit_wait_kind()),
+            cz.wait_op_or_spill_cap,
+            fz.wait_deadline_us,
+        )
+    };
+    let is_root = entry_idx == ROOT_MAIN_ENTRY_IDX;
+
+    if ctx.is_force_exiting() {
+        let reason = ctx.take_forced_exit_reason();
+        if shared.concurrent.has_live_resources() { shared.concurrent.retire(ctx.self_pid().raw()); }
+        let (_heap, mut rare) = unsafe { take_pcb_jit_attachments(slot) };
+        if let Some(r) = rare.as_mut() {
+            if let Some(ack) = r.gs_init_ack.take() {
+                ack.resolve(Err(reason.clone()));
+            }
+        }
+        if is_root {
+            shared
+                .root_signal
+                .complete(Err(crate::eval::Error::InvalidValue(format!(
+                    "root process exited: {reason:?}"
+                ))));
+        }
+        return Err(reason);
+    }
+
+    let mut owned_wakeup = OwnedWakeup::None;
+
+    match wait_kind {
+        JitWaitKind::Unstarted => {
+            ctx.set_code_epoch((shared.code.version as u32).max(1));
+        }
+        JitWaitKind::Yielded => {}
+        JitWaitKind::RecvWaitTake => {
+            let d = &shared.wait_take_ops[wait_op_idx as usize];
+            let desc_tag32 = d.tag32;
+            let nw = d.fixed_words.unwrap_or(0);
+            let sw = d.slot_words;
+            let desc_is_opt = d.is_opt;
+            let fast_tag = (desc_tag32 & BASE_TAG_MASK).max(1);
+            let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+            let managed_tag = fast_tag | MANAGED_TAG_BIT;
+            let total_rep = if desc_is_opt { 1 + sw } else { sw };
+            let prefix_tag = desc_is_opt.then_some(1u64);
+            let mut resumed = false;
+
+            while let Some((env_kind, env_tag)) =
+                ctx.cursor_peek().map(|e| (e.kind, e.type_tag_id))
+            {
+                if ctx.is_force_exiting() {
+                    let reason = ctx.take_forced_exit_reason();
+                    if shared.concurrent.has_live_resources() { shared.concurrent.retire(ctx.self_pid().raw()); }
+        let (_heap, mut rare) = unsafe { take_pcb_jit_attachments(slot) };
+                    if let Some(r) = rare.as_mut() {
+                        if let Some(ack) = r.gs_init_ack.take() {
+                            ack.resolve(Err(reason.clone()));
+                        }
+                    }
+                    if is_root {
+                        shared
+                            .root_signal
+                            .complete(Err(crate::eval::Error::InvalidValue(format!(
+                                "root process exited: {reason:?}"
+                            ))));
+                    }
+                    return Err(reason);
+                }
+                if ctx.reds_left() <= 0 {
+                    return Ok(StepOutcome::Yielded {
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+                if env_kind == (EnvelopeKind::UserInfo as u8) {
+                    if d.fixed_words.is_some_and(|n| n <= 5) && env_tag == fast_tag {
+                        wait_deadline_us = WAIT_DEADLINE_INF;
+                        unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                        let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                        if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
+                            let mut buf = [0u64; 8];
+                            if desc_is_opt {
+                                buf[0] = 1;
+                                buf[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                            } else {
+                                buf[..nw].copy_from_slice(&w.0[..nw]);
+                            }
+                            owned_wakeup = OwnedWakeup::WordsInline {
+                                buf,
+                                len: total_rep,
+                            };
+                            resumed = true;
+                            break;
+                        }
+                    } else if env_tag == unboxed_tag {
+                        wait_deadline_us = WAIT_DEADLINE_INF;
+                        unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                        let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                        let mut inline_w = [0u64; 12];
+                        if let Some((slot_len, active_len)) = taken.try_read_small_words(&mut inline_w) {
+                            owned_wakeup = OwnedWakeup::InlineSmallWords {
+                                slot_len,
+                                active_len,
+                                words: inline_w,
+                                shape: WakeupShape::Borrowed(&d.shape),
+                                fast_plan: d.fast_plan,
+                                slot_words: sw,
+                                prefix_tag,
+                                total_words: total_rep,
+                            };
+                            resumed = true;
+                            break;
+                        } else if let Ok(msg) = taken.try_take_with_tag::<UnboxedProcMsg>(unboxed_tag) {
+                            owned_wakeup = OwnedWakeup::UnboxedMsg {
+                                msg,
+                                shape: WakeupShape::Borrowed(&d.shape),
+                                fast_plan: d.fast_plan,
+                                slot_words: sw,
+                                prefix_tag,
+                                total_words: total_rep,
+                            };
+                            resumed = true;
+                            break;
+                        }
+                    } else if env_tag == managed_tag {
+                        wait_deadline_us = WAIT_DEADLINE_INF;
+                        unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                        let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
+                        if let Ok(val) = taken.try_take_with_tag::<Value>(managed_tag) {
+                            owned_wakeup = OwnedWakeup::ValueMsg {
+                                val,
+                                shape: WakeupShape::Borrowed(&d.shape),
+                                prefix_tag,
+                                total_words: total_rep,
+                            };
+                            resumed = true;
+                            break;
+                        }
+                    }
+                    ctx.cursor_skip();
+                } else if matches!(
+                    EnvelopeKind::from_u8(env_kind),
+                    Some(EnvelopeKind::SysExit | EnvelopeKind::SysDown)
+                ) {
+                    let mut sig_buf = [0u64; 8];
+                    let matched_sig = sw <= sig_buf.len()
+                        && ctx.cursor_peek().is_some_and(|e| {
+                            try_synthesize_signal_words(e, &d.shape, &mut sig_buf[..sw]) == Some(sw)
+                        });
+                    if matched_sig {
+                        wait_deadline_us = WAIT_DEADLINE_INF;
+                        unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                        let _ = ctx.cursor_take(None);
+                        if total_rep <= 8 {
+                            let mut buf = [0u64; 8];
+                            if desc_is_opt {
+                                buf[0] = 1;
+                                buf[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                            } else {
+                                buf[..sw].copy_from_slice(&sig_buf[..sw]);
+                            }
+                            owned_wakeup = OwnedWakeup::WordsInline {
+                                buf,
+                                len: total_rep,
+                            };
+                        } else {
+                            let mut hv = vec![0u64; total_rep];
+                            if desc_is_opt {
+                                hv[0] = 1;
+                                hv[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                            } else {
+                                hv[..sw].copy_from_slice(&sig_buf[..sw]);
+                            }
+                            owned_wakeup = OwnedWakeup::WordsHeap(hv);
+                        }
+                        resumed = true;
+                        break;
+                    }
+                    ctx.cursor_skip();
+                } else {
+                    ctx.cursor_skip();
+                }
+            }
+
+            if !resumed {
+                let now = cel_proc::approx_now();
+                let rem_ms = wait_deadline_remaining_ms(shared.start_instant, wait_deadline_us, now);
+                let expired = desc_is_opt
+                    && (rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired()));
+                if expired {
+                    wait_deadline_us = WAIT_DEADLINE_INF;
+                    unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                    ctx.cursor_rewind(None);
+                    if total_rep <= 8 {
+                        owned_wakeup = OwnedWakeup::WordsInline {
+                            buf: [0u64; 8],
+                            len: total_rep,
+                        };
+                    } else {
+                        owned_wakeup = OwnedWakeup::WordsHeap(vec![0u64; total_rep]);
+                    }
+                } else {
+                    let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: park_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        JitWaitKind::Recv => {
+            if let Some(env) = ctx.cursor_peek() {
+                let tag = (((env.kind as u64) << 32) | (env.type_tag_id as u64)).max(1);
+                let mut buf = [0u64; 8];
+                buf[0] = tag;
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
+            } else {
+                let now = cel_proc::approx_now();
+                let rem_ms = wait_deadline_remaining_ms(shared.start_instant, wait_deadline_us, now);
+                let expired =
+                    rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired());
+                if expired {
+                    wait_deadline_us = WAIT_DEADLINE_INF;
+                    unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                    ctx.cursor_rewind(None);
+                    owned_wakeup = OwnedWakeup::WordsInline {
+                        buf: [0u64; 8],
+                        len: 1,
+                    };
+                } else {
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: rem_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        JitWaitKind::GsEvent => {
+            if let Some(ev_code) = poll_gs_front_event(ctx) {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                let mut buf = [0u64; 8];
+                buf[0] = ev_code;
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
+            } else {
+                let now = cel_proc::approx_now();
+                let rem_ms = wait_deadline_remaining_ms(shared.start_instant, wait_deadline_us, now);
+                if rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired()) {
+                    wait_deadline_us = WAIT_DEADLINE_INF;
+                    unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                    let mut buf = [0u64; 8];
+                    buf[0] = 2;
+                    owned_wakeup = OwnedWakeup::WordsInline { buf, len: 1 };
+                } else {
+                    return Ok(StepOutcome::WaitReceive {
+                        timeout_ms: rem_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        JitWaitKind::Sleep => {
+            let now = cel_proc::approx_now();
+            let rem_ms = wait_deadline_remaining_ms(shared.start_instant, wait_deadline_us, now);
+            if rem_ms == 0 || rem_ms == TIMEOUT_INFINITY {
+                let _ = ctx.take_timeout_fired();
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::WordsInline {
+                    buf: [0u64; 8],
+                    len: 0,
+                };
+            } else {
+                return Ok(StepOutcome::WaitReceive {
+                    timeout_ms: rem_ms,
+                    reds_used: ctx.reds_used(),
+                });
+            }
+        }
+        JitWaitKind::GsStart | JitWaitKind::GsCall | JitWaitKind::IoWait => {}
+    }
+
+    if ctx.reds_left() <= 0 {
+        return Ok(StepOutcome::Yielded {
+            reds_used: ctx.reds_used(),
+        });
+    }
+
+    // Take attachments out of `slot.frame.spill_frame_ptr` for the turn (`O(1)` pointer read).
+    let (mut actor_heap, mut existing_rare) = unsafe { take_pcb_jit_attachments(slot) };
+
+    // Handle `GsStart` / `GsCall` polls that inspect `existing_rare`:
+    if wait_kind == JitWaitKind::GsStart {
+        let ready_opt = existing_rare
+            .as_ref()
+            .and_then(|r| r.gs_start_wait.as_ref())
+            .and_then(|(ack, wm)| ack.poll_ready().map(|res| (res, *wm)));
+        if let Some((((cpid, cmref), res), with_monitor)) = ready_opt {
+            if let Some(r) = existing_rare.as_mut() {
+                r.gs_start_wait = None;
+            }
+            let mut buf = [0u64; 8];
+            match res {
+                Ok(()) => {
+                    buf[0] = 0;
+                    buf[1] = cpid.raw();
+                    if with_monitor {
+                        buf[2] = cmref.expect("monitor ref").raw();
+                    }
+                }
+                Err(reason) => {
+                    let r_w = encode_exit_reason_enum_words(&reason);
+                    buf[0] = 1;
+                    buf[1] = r_w[0];
+                    buf[2] = r_w[1];
+                }
+            }
+            owned_wakeup = OwnedWakeup::WordsInline { buf, len: 3 };
+        } else {
+            let fz = unsafe { slot.frame_mut() };
+            fz.spill_frame_ptr = match (actor_heap, existing_rare) {
+                (Some(mut h), r_opt) => {
+                    if let Some(r) = r_opt {
+                        h.rare_aux_ptr = Box::into_raw(r).cast::<()>();
+                    }
+                    ((Box::into_raw(h) as usize) | SPILL_TAG_SLIM_HEAP) as *mut u64
+                }
+                (None, Some(r)) => ((Box::into_raw(r) as usize) | SPILL_TAG_RARE_AUX) as *mut u64,
+                (None, None) => std::ptr::null_mut(),
+            };
+            return Ok(StepOutcome::WaitReceive {
+                timeout_ms: TIMEOUT_INFINITY,
+                reds_used: ctx.reds_used(),
+            });
+        }
+    } else if wait_kind == JitWaitKind::IoWait {
+        let now = cel_proc::approx_now();
+        let rem_ms = wait_deadline_remaining_ms(shared.start_instant, wait_deadline_us, now);
+        let timed_out =
+            rem_ms == 0 || (rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired());
+        let Some(rare_mut) = existing_rare.as_mut() else {
+            return Err(ExitReason::Custom(Arc::from("missing IoWait rare state")));
+        };
+        let Some(op) = rare_mut.io_wait.take() else {
+            return Err(ExitReason::Custom(Arc::from("missing IoWait pending op")));
+        };
+        let is_accept = matches!(op, PendingIoOp::Accept { .. });
+        let bridge = match shared.io_bridge() {
+            Ok(b) => b,
+            Err(e) => {
+                op.abort();
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                return Err(ExitReason::Custom(Arc::from(e)));
+            }
+        };
+        let reattach_and_return =
+            |actor_heap: Option<Box<SlimActorHeap>>,
+             existing_rare: Option<Box<ColdJitRareAux>>,
+             outcome: StepOutcome|
+             -> Result<StepOutcome, ExitReason> {
+                let fz = unsafe { slot.frame_mut() };
+                fz.spill_frame_ptr = match (actor_heap, existing_rare) {
+                    (Some(mut h), r_opt) => {
+                        if let Some(r) = r_opt {
+                            h.rare_aux_ptr = Box::into_raw(r).cast::<()>();
+                        }
+                        ((Box::into_raw(h) as usize) | SPILL_TAG_SLIM_HEAP) as *mut u64
+                    }
+                    (None, Some(r)) => ((Box::into_raw(r) as usize) | SPILL_TAG_RARE_AUX) as *mut u64,
+                    (None, None) => std::ptr::null_mut(),
+                };
+                Ok(outcome)
+            };
+        match bridge.resume_pending_op(ctx.self_pid(), op, timed_out) {
+            IoPollOutcome::ReadyU64(Ok(v)) => {
+                if is_accept {
+                    rare_mut.owns_resources = true;
+                }
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                let mut buf = [0u64; 8];
+                buf[1] = v;
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 2 };
+            }
+            IoPollOutcome::ReadyU64(Err(e)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoErr {
+                    err_text: e,
+                    total_words: 2,
+                };
+            }
+            IoPollOutcome::ReadyBytes(Ok(bytes)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoBinaryOk {
+                    bytes,
+                    is_some_opt: false,
+                };
+            }
+            IoPollOutcome::ReadyBytes(Err(e)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoErr {
+                    err_text: e,
+                    total_words: 2,
+                };
+            }
+            IoPollOutcome::ReadyOptBytes(Ok(None)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::WordsInline {
+                    buf: [0u64; 8],
+                    len: 3,
+                };
+            }
+            IoPollOutcome::ReadyOptBytes(Ok(Some(bytes))) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoBinaryOk {
+                    bytes,
+                    is_some_opt: true,
+                };
+            }
+            IoPollOutcome::ReadyOptBytes(Err(e)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoErr {
+                    err_text: e,
+                    total_words: 3,
+                };
+            }
+            IoPollOutcome::YieldMore(next_op) => {
+                rare_mut.io_wait = Some(next_op);
+                return reattach_and_return(
+                    actor_heap,
+                    existing_rare,
+                    StepOutcome::Yielded {
+                        reds_used: ctx.reds_used(),
+                    },
+                );
+            }
+            IoPollOutcome::Armed(next_op) => {
+                rare_mut.io_wait = Some(next_op);
+                let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
+                return reattach_and_return(
+                    actor_heap,
+                    existing_rare,
+                    StepOutcome::WaitReceive {
+                        timeout_ms: park_ms,
+                        reds_used: ctx.reds_used(),
+                    },
+                );
+            }
+        }
+    } else if wait_kind == JitWaitKind::GsCall {
+        let now = cel_proc::approx_now();
+        let rem_ms = wait_deadline_remaining_ms(shared.start_instant, wait_deadline_us, now);
+        let timeout = if rem_ms == TIMEOUT_INFINITY {
+            Timeout::Infinity
+        } else {
+            Timeout::Ms(rem_ms)
+        };
+        let Some(rare_mut) = existing_rare.as_mut() else {
+            return Err(ExitReason::Custom(Arc::from("missing GsCall rare state")));
+        };
+        let Some(mut cw) = rare_mut.gs_call_wait.take() else {
+            return Err(ExitReason::Custom(Arc::from("missing GsCall wait state")));
+        };
+        let fast_tag = (cw.reply_tag32 & BASE_TAG_MASK).max(1);
+        let total_ret = 1 + cw.reply_slot_words.max(2);
+
+        if cw.reply_can_fast_24 {
+            let rep_nw = cw.reply_fixed_words.unwrap_or(cw.reply_slot_words).min(3);
+            match ctx.poll_gen_call_with_tag::<InlineReply24, InlineReply24>(
+                cw.reply_token,
+                &mut cw.call_monitor,
+                fast_tag,
+                timeout,
+                true,
+                |w24| w24,
+            ) {
+                CallPoll::Ready(w24) => {
+                    let mut buf = [0u64; 8];
+                    buf[1..1 + rep_nw].copy_from_slice(&w24.0[..rep_nw]);
+                    owned_wakeup = OwnedWakeup::WordsInline {
+                        buf,
+                        len: total_ret,
+                    };
+                }
+                CallPoll::TimedOut => {
+                    let mut buf = [0u64; 8];
+                    buf[0] = 1;
+                    owned_wakeup = OwnedWakeup::WordsInline {
+                        buf,
+                        len: total_ret,
+                    };
+                }
+                CallPoll::ServerExited(reason) => {
+                    owned_wakeup = OwnedWakeup::GsCallServerExit {
+                        reason_text: format_exit_reason_for_call_error(&reason),
+                        total_words: total_ret,
+                    };
+                }
+                CallPoll::Park(park_ms) => {
+                    rare_mut.gs_call_wait = Some(cw);
+                    let fz = unsafe { slot.frame_mut() };
+                    fz.spill_frame_ptr = match (actor_heap, existing_rare) {
+                        (Some(mut h), r_opt) => {
+                            if let Some(r) = r_opt {
+                                h.rare_aux_ptr = Box::into_raw(r).cast::<()>();
+                            }
+                            ((Box::into_raw(h) as usize) | SPILL_TAG_SLIM_HEAP) as *mut u64
+                        }
+                        (None, Some(r)) => {
+                            ((Box::into_raw(r) as usize) | SPILL_TAG_RARE_AUX) as *mut u64
+                        }
+                        (None, None) => std::ptr::null_mut(),
+                    };
+                    return Ok(StepOutcome::WaitCall {
+                        timeout_ms: park_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        } else {
+            let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
+            let managed_tag = fast_tag | MANAGED_TAG_BIT;
+            match ctx.poll_gen_call_envelope(cw.reply_token, &mut cw.call_monitor, timeout) {
+                CallPoll::Ready(rep_env) => {
+                    let Some(shape) = cw.reply_shape.take() else {
+                        return Err(ExitReason::Custom(Arc::from("missing GsCall reply shape")));
+                    };
+                    if rep_env.type_tag_id == unboxed_tag {
+                        let msg = rep_env
+                            .try_take_with_tag::<UnboxedProcMsg>(unboxed_tag)
+                            .map_err(|_| {
+                                ExitReason::Custom(Arc::from("GsCall unboxed reply mismatch"))
+                            })?;
+                        owned_wakeup = OwnedWakeup::UnboxedMsg {
+                            msg,
+                            shape: WakeupShape::Owned(shape),
+                            fast_plan: cw.reply_fast_plan,
+                            slot_words: cw.reply_slot_words,
+                            prefix_tag: Some(0),
+                            total_words: total_ret,
+                        };
+                    } else if rep_env.type_tag_id == managed_tag {
+                        let val = rep_env
+                            .try_take_with_tag::<Value>(managed_tag)
+                            .map_err(|_| {
+                                ExitReason::Custom(Arc::from("GsCall managed reply mismatch"))
+                            })?;
+                        owned_wakeup = OwnedWakeup::ValueMsg {
+                            val,
+                            shape: WakeupShape::Owned(shape),
+                            prefix_tag: Some(0),
+                            total_words: total_ret,
+                        };
+                    } else if rep_env.type_tag_id == fast_tag {
+                        let w24 = rep_env
+                            .try_take_with_tag::<InlineReply24>(fast_tag)
+                            .map_err(|_| {
+                                ExitReason::Custom(Arc::from("GsCall fast reply mismatch"))
+                            })?;
+                        let rep_nw = cw.reply_slot_words.min(3);
+                        let mut buf = [0u64; 8];
+                        buf[1..1 + rep_nw].copy_from_slice(&w24.0[..rep_nw]);
+                        owned_wakeup = OwnedWakeup::WordsInline {
+                            buf,
+                            len: total_ret,
+                        };
+                    } else {
+                        return Err(ExitReason::Custom(Arc::from(
+                            "GsCall unexpected reply envelope tag",
+                        )));
+                    }
+                }
+                CallPoll::TimedOut => {
+                    if total_ret <= 8 {
+                        let mut buf = [0u64; 8];
+                        buf[0] = 1;
+                        owned_wakeup = OwnedWakeup::WordsInline {
+                            buf,
+                            len: total_ret,
+                        };
+                    } else {
+                        let mut hv = vec![0u64; total_ret];
+                        hv[0] = 1;
+                        owned_wakeup = OwnedWakeup::WordsHeap(hv);
+                    }
+                }
+                CallPoll::ServerExited(reason) => {
+                    owned_wakeup = OwnedWakeup::GsCallServerExit {
+                        reason_text: format_exit_reason_for_call_error(&reason),
+                        total_words: total_ret,
+                    };
+                }
+                CallPoll::Park(park_ms) => {
+                    rare_mut.gs_call_wait = Some(cw);
+                    let fz = unsafe { slot.frame_mut() };
+                    fz.spill_frame_ptr = match (actor_heap, existing_rare) {
+                        (Some(mut h), r_opt) => {
+                            if let Some(r) = r_opt {
+                                h.rare_aux_ptr = Box::into_raw(r).cast::<()>();
+                            }
+                            ((Box::into_raw(h) as usize) | SPILL_TAG_SLIM_HEAP) as *mut u64
+                        }
+                        (None, Some(r)) => {
+                            ((Box::into_raw(r) as usize) | SPILL_TAG_RARE_AUX) as *mut u64
+                        }
+                        (None, None) => std::ptr::null_mut(),
+                    };
+                    return Ok(StepOutcome::WaitCall {
+                        timeout_ms: park_ms,
+                        reds_used: ctx.reds_used(),
+                    });
+                }
+            }
+        }
+        wait_deadline_us = WAIT_DEADLINE_INF;
+    }
+
+    // Reconstruct single-frame checkpoint words onto stack `[u64; 64]` (or `spill_words` if `> 64`)
+    // with ZERO heap allocations for `<= 64` words!
+    const STACK_CKPT_CAP: usize = 64;
+    let mut stack_ckpt_small = [0u64; PCB_PLUS_TAIL_WORDS];
+    let mut stack_ckpt_large: Option<[u64; STACK_CKPT_CAP]> = None;
+    let mut ckpt_words_len: u8;
+    let mut spill_words: Vec<u64>;
+    {
+        let cz = unsafe { slot.consumer_mut() };
+        let fz = unsafe { slot.frame_mut() };
+        let wlen = cz.jit_words_len();
+        if wlen <= PCB_INLINE_WORDS as u8 {
+            let n = wlen as usize;
+            if n > 0 {
+                stack_ckpt_small[..n].copy_from_slice(&fz.inline_frame[..n]);
+            }
+            ckpt_words_len = wlen;
+            spill_words = existing_rare
+                .as_mut()
+                .map(|r| std::mem::take(&mut r.scalar_spill))
+                .unwrap_or_default();
+            spill_words.clear();
+        } else if wlen <= PCB_PLUS_TAIL_WORDS as u8 {
+            let n = wlen as usize;
+            stack_ckpt_small[..PCB_INLINE_WORDS].copy_from_slice(&fz.inline_frame);
+            if let Some(h) = actor_heap.as_ref() {
+                stack_ckpt_small[PCB_INLINE_WORDS..n]
+                    .copy_from_slice(&h.frame_tail[..n - PCB_INLINE_WORDS]);
+            }
+            ckpt_words_len = wlen;
+            spill_words = existing_rare
+                .as_mut()
+                .map(|r| std::mem::take(&mut r.scalar_spill))
+                .unwrap_or_default();
+            spill_words.clear();
+        } else if let Some(h) = actor_heap.as_mut() {
+            let ov = h.overflow_words();
+            let total = PCB_PLUS_TAIL_WORDS + ov.len();
+            if total <= STACK_CKPT_CAP {
+                let large = stack_ckpt_large.insert([0u64; STACK_CKPT_CAP]);
+                large[..PCB_INLINE_WORDS].copy_from_slice(&fz.inline_frame);
+                large[PCB_INLINE_WORDS..PCB_PLUS_TAIL_WORDS]
+                    .copy_from_slice(&h.frame_tail);
+                large[PCB_PLUS_TAIL_WORDS..total].copy_from_slice(ov);
+                ckpt_words_len = total as u8;
+                spill_words = existing_rare
+                    .as_mut()
+                    .map(|r| std::mem::take(&mut r.scalar_spill))
+                    .unwrap_or_default();
+                spill_words.clear();
+            } else {
+                spill_words = Vec::with_capacity(total);
+                spill_words.extend_from_slice(&fz.inline_frame);
+                spill_words.extend_from_slice(&h.frame_tail);
+                spill_words.extend_from_slice(ov);
+                ckpt_words_len = u8::MAX;
+            }
+        } else {
+            spill_words = existing_rare
+                .as_mut()
+                .map(|r| std::mem::take(&mut r.scalar_spill))
+                .unwrap_or_default();
+            ckpt_words_len = u8::MAX;
+        }
+    }
+
+    let local_pdict = RefCell::new(None);
+    let local_tslot = RefCell::new(None);
+    let local_lifetime = OnceLock::new();
+
+    let (
+        mut outer_multi_frames,
+        mut active_mark_ref,
+        mut current_gs_from,
+        mut staged_gs_reply,
+        mut gs_init_ack,
+        mut owns_resources,
+    ) = match existing_rare.as_mut() {
+        Some(r) => (
+            std::mem::take(&mut r.multi_frames),
+            r.active_mark_ref.take(),
+            r.current_gs_from.take(),
+            std::mem::replace(&mut r.staged_gs_reply, StagedGsReply::None),
+            r.gs_init_ack.take(),
+            r.owns_resources,
+        ),
+        None => (Vec::new(), None, None, StagedGsReply::None, None, false),
+    };
+
+    let mut recv_deadline = decode_wait_deadline_us(shared.start_instant, wait_deadline_us);
+    let mut pending = PendingWait::None;
+    let mut pending_self_exit: Option<ExitReason> = None;
+    let mut last_inline_call_exit: Option<ExitReason> = None;
+    let mut hibernate_requested = false;
+
+    let slice_budget = (ctx.reds_left().clamp(1, 4000)) as u64;
+    let self_pid = ctx.self_pid();
+    let max_out = shared.frame_opts.available_output(0);
+    let mut output_overflow = false;
+
+    let (table, entry) = if is_root {
+        let Some(t) = shared.main_stackless_jit.as_ref() else {
+            return Err(ExitReason::Noproc);
+        };
+        let Some(e) = t.main_entry() else {
+            return Err(ExitReason::Noproc);
+        };
+        (t.as_ref(), e)
+    } else {
+        let Some(t) = shared.spawn_stackless_jit.as_ref() else {
+            return Err(ExitReason::Noproc);
+        };
+        let Some(e) = t.entry_for_variant(u32::from(entry_idx)) else {
+            return Err(ExitReason::Noproc);
+        };
+        (t.as_ref(), e)
+    };
+
+    let wakeup = match owned_wakeup {
+        OwnedWakeup::None => StacklessWakeup::None,
+        OwnedWakeup::WordsInline { ref buf, len } => StacklessWakeup::Words(&buf[..len]),
+        OwnedWakeup::WordsHeap(ref v) => StacklessWakeup::Words(v.as_slice()),
+        OwnedWakeup::InlineSmallWords {
+            slot_len,
+            active_len,
+            words,
+            ref shape,
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        } => StacklessWakeup::InlineSmallWords {
+            slot_len,
+            active_len,
+            words,
+            shape: shape.as_shape(),
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        },
+        OwnedWakeup::UnboxedMsg {
+            msg,
+            ref shape,
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        } => StacklessWakeup::UnboxedMsg {
+            msg,
+            shape: shape.as_shape(),
+            fast_plan,
+            slot_words,
+            prefix_tag,
+            total_words,
+        },
+        OwnedWakeup::ValueMsg {
+            val,
+            ref shape,
+            prefix_tag,
+            total_words,
+        } => StacklessWakeup::ValueMsg {
+            val,
+            shape: shape.as_shape(),
+            prefix_tag,
+            total_words,
+        },
+        OwnedWakeup::GsCallServerExit {
+            reason_text,
+            total_words,
+        } => StacklessWakeup::GsCallServerExit {
+            reason_text,
+            total_words,
+        },
+        OwnedWakeup::IoBinaryOk { bytes, is_some_opt } => {
+            StacklessWakeup::IoBinaryOk { bytes, is_some_opt }
+        }
+        OwnedWakeup::IoErr {
+            err_text,
+            total_words,
+        } => StacklessWakeup::IoErr {
+            err_text,
+            total_words,
+        },
+    };
+
+    let inline_ckpt_slice: &mut [u64] = match stack_ckpt_large.as_mut() {
+        Some(large) => &mut large[..],
+        None => &mut stack_ckpt_small[..],
+    };
+    let mut single_ckpt = SingleFrameCkptIo {
+        inline_words: inline_ckpt_slice,
+        words_len: &mut ckpt_words_len,
+        spill_words: &mut spill_words,
+    };
+
+    let report = {
+        let (pdict_ref, tslot_ref, lt_ref) = match existing_rare.as_ref() {
+            Some(r) => (&r.process_dict, &r.table_slot, &r.lifetime),
+            None => (&local_pdict, &local_tslot, &local_lifetime),
+        };
+        let direct_host = ProcDirectHost {
+            shared,
+            self_pid,
+            process_dict: pdict_ref,
+            table_slot: tslot_ref,
+            lifetime: lt_ref,
+            turn: RefCell::new(ProcTurnBorrow {
+                ctx,
+                active_mark_ref: &mut active_mark_ref,
+                recv_deadline: &mut recv_deadline,
+                pending: &mut pending,
+                pending_self_exit: &mut pending_self_exit,
+                last_inline_call_exit: &mut last_inline_call_exit,
+                hibernate_requested: &mut hibernate_requested,
+                current_gs_from: &mut current_gs_from,
+                staged_gs_reply: &mut staged_gs_reply,
+                gs_init_ack: &mut gs_init_ack,
+                owns_resources: &mut owns_resources,
+            }),
+        };
+        run_stackless_proc_turn(
+            table,
+            entry,
+            resume_site,
+            &mut single_ckpt,
+            &mut outer_multi_frames,
+            &mut actor_heap,
+            wakeup,
+            slice_budget,
+            shared.frame_opts.max_depth,
+            shared.frame_opts.max_memory_bytes,
+            max_out,
+            shared.frame_opts.cancel.as_ref(),
+            shared.frame_opts.deadline,
+            &direct_host,
+            |out_bytes| {
+                if shared.frame_opts.charge_output(out_bytes.len()).is_err() {
+                    shared.frame_opts.fail_output_exceeded();
+                    output_overflow = true;
+                } else {
+                    shared
+                        .output
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(out_bytes);
+                }
+            },
+        )
+    };
+
+    let fshard = &shared.fuel_shards[ctx.worker_index() & 15].0;
+    if shared.workers <= 16 {
+        fshard.store(
+            fshard.load(Ordering::Relaxed).wrapping_add(report.fuel_used),
+            Ordering::Relaxed,
+        );
+    } else {
+        fshard.fetch_add(report.fuel_used, Ordering::Relaxed);
+    }
+    if report.peak_memory_bytes > shared.peak_memory_bytes.load(Ordering::Relaxed) {
+        shared
+            .peak_memory_bytes
+            .fetch_max(report.peak_memory_bytes, Ordering::Relaxed);
+    }
+    if report.max_depth > shared.max_depth.load(Ordering::Relaxed) {
+        shared
+            .max_depth
+            .fetch_max(report.max_depth, Ordering::Relaxed);
+    }
+    let _ = ctx.charge_reds(report.fuel_used as i64);
+
+    if output_overflow {
+        let reason = ExitReason::Custom(Arc::from("OutputExceeded"));
+        if let Some(ack) = gs_init_ack.take() {
+            ack.resolve(Err(reason.clone()));
+        }
+        if is_root {
+            shared
+                .root_signal
+                .complete(Err(crate::eval::Error::OutputExceeded));
+        }
+        return Err(reason);
+    }
+
+    let cleanup_terminal = |existing_rare: &mut Option<Box<ColdJitRareAux>>,
+                            local_lt: &OnceLock<Arc<AtomicBool>>,
+                            gs_init_ack: &mut Option<Arc<GsInitAck>>,
+                            reason: &ExitReason| {
+        if shared.concurrent.has_live_resources() {
+            shared.concurrent.retire(self_pid.raw());
+        }
+        if let Some(ack) = gs_init_ack.take() {
+            ack.resolve(Err(reason.clone()));
+        }
+        if let Some(lt) = local_lt.get() {
+            lt.store(false, Ordering::Release);
+        }
+        if let Some(mut r) = existing_rare.take() {
+            if let Some(lt) = r.lifetime.take() {
+                lt.store(false, Ordering::Release);
+            }
+        }
+    };
+
+    let saved_ckpt_slice: &[u64] = if ckpt_words_len == u8::MAX {
+        spill_words.as_slice()
+    } else if let Some(ref large) = stack_ckpt_large {
+        &large[..ckpt_words_len as usize]
+    } else {
+        &stack_ckpt_small[..ckpt_words_len as usize]
+    };
+
+    match report.exit {
+        StacklessTurnExit::Completed(ret_val) => {
+            let reason = pending_self_exit.unwrap_or(ExitReason::Normal);
+            cleanup_terminal(&mut existing_rare, &local_lifetime, &mut gs_init_ack, &reason);
+            if is_root {
+                if matches!(reason, ExitReason::Normal) {
+                    shared.root_signal.complete(Ok(ret_val));
+                } else {
+                    shared.root_signal.complete(Err(
+                        crate::eval::Error::InvalidValue(format!("process exited: {reason:?}")),
+                    ));
+                }
+            }
+            Err(reason)
+        }
+        StacklessTurnExit::Failed(eval_err) => {
+            let forced = pending_self_exit
+                .take()
+                .or_else(|| ctx.is_force_exiting().then(|| ctx.take_forced_exit_reason()));
+            let reason =
+                forced.unwrap_or_else(|| ExitReason::Custom(Arc::from(format!("{eval_err:?}"))));
+            cleanup_terminal(&mut existing_rare, &local_lifetime, &mut gs_init_ack, &reason);
+            if is_root {
+                shared.root_signal.complete(Err(eval_err));
+            }
+            Err(reason)
+        }
+        StacklessTurnExit::Yielded { resume_site: next_site } => {
+            resume_site = next_site;
+            wait_kind = JitWaitKind::Yielded;
+            wait_deadline_us = match recv_deadline {
+                Some(dl) => encode_wait_deadline_us(shared.start_instant, 1, Some(dl)),
+                None => WAIT_DEADLINE_INF,
+            };
+
+            let local_has_state = local_pdict.borrow().is_some()
+                || local_tslot.borrow().is_some()
+                || local_lifetime.get().is_some();
+            if existing_rare.is_some()
+                || local_has_state
+                || !outer_multi_frames.is_empty()
+                || active_mark_ref.is_some()
+                || current_gs_from.is_some()
+                || !matches!(staged_gs_reply, StagedGsReply::None)
+                || gs_init_ack.is_some()
+                || owns_resources
+            {
+                let mut r = existing_rare.unwrap_or_else(|| {
+                    let mut fresh = Box::new(ColdJitRareAux::new_empty());
+                    fresh.process_dict = local_pdict;
+                    fresh.table_slot = local_tslot;
+                    if let Some(lt) = local_lifetime.get() {
+                        let _ = fresh.lifetime.set(Arc::clone(lt));
+                    }
+                    fresh
+                });
+                r.multi_frames = outer_multi_frames;
+                r.active_mark_ref = active_mark_ref;
+                r.current_gs_from = current_gs_from;
+                r.staged_gs_reply = staged_gs_reply;
+                r.gs_init_ack = gs_init_ack;
+                r.owns_resources = owns_resources;
+                existing_rare = Some(r);
+            }
+
+            unsafe {
+                store_pcb_jit_state(
+                    slot,
+                    entry_idx,
+                    resume_site,
+                    wait_kind,
+                    wait_op_idx,
+                    wait_deadline_us,
+                    saved_ckpt_slice,
+                    actor_heap,
+                    existing_rare,
+                    false,
+                );
+            }
+            Ok(StepOutcome::Yielded {
+                reds_used: ctx.reds_used(),
+            })
+        }
+        StacklessTurnExit::Parked { resume_site: next_site } => {
+            if let Some(reason) = pending_self_exit.take() {
+                cleanup_terminal(&mut existing_rare, &local_lifetime, &mut gs_init_ack, &reason);
+                if is_root {
+                    if matches!(reason, ExitReason::Normal) {
+                        shared.root_signal.complete(Ok(None));
+                    } else {
+                        shared.root_signal.complete(Err(
+                            crate::eval::Error::InvalidValue(format!(
+                                "process exited: {reason:?}"
+                            )),
+                        ));
+                    }
+                }
+                return Err(reason);
+            }
+            resume_site = next_site;
+
+            let mut gs_start_wait: Option<(Arc<GsInitAck>, bool)> = None;
+            let mut gs_call_wait: Option<GsCallWaitState> = None;
+            let mut io_wait_state: Option<PendingIoOp> = None;
+            let mut is_wait_call = false;
+            let mut is_yield_scan = false;
+            let wait_timeout_ms = match pending {
+                PendingWait::RecvWaitTake {
+                    wait_op_idx: widx,
+                    timeout_ms,
+                    yield_budget,
+                    ..
+                } => {
+                    wait_kind = JitWaitKind::RecvWaitTake;
+                    wait_op_idx = widx as u16;
+                    wait_deadline_us =
+                        encode_wait_deadline_us(shared.start_instant, timeout_ms, recv_deadline);
+                    is_yield_scan = yield_budget;
+                    timeout_ms
+                }
+                PendingWait::Recv { timeout_ms, .. } => {
+                    wait_kind = JitWaitKind::Recv;
+                    wait_deadline_us =
+                        encode_wait_deadline_us(shared.start_instant, timeout_ms, recv_deadline);
+                    timeout_ms
+                }
+                PendingWait::GsEvent { timeout_ms, .. } => {
+                    wait_kind = JitWaitKind::GsEvent;
+                    wait_deadline_us =
+                        encode_wait_deadline_us(shared.start_instant, timeout_ms, recv_deadline);
+                    timeout_ms
+                }
+                PendingWait::Sleep { deadline, .. } => {
+                    let now = cel_proc::approx_now();
+                    let rem_ms = remaining_ms_until(deadline, now);
+                    wait_kind = JitWaitKind::Sleep;
+                    wait_deadline_us =
+                        encode_wait_deadline_us(shared.start_instant, rem_ms, Some(deadline));
+                    rem_ms
+                }
+                PendingWait::GsStart {
+                    ack, with_monitor, ..
+                } => {
+                    wait_kind = JitWaitKind::GsStart;
+                    wait_deadline_us = WAIT_DEADLINE_INF;
+                    gs_start_wait = Some((ack, with_monitor));
+                    TIMEOUT_INFINITY
+                }
+                PendingWait::GsCall {
+                    reply_token,
+                    call_monitor,
+                    reply_tag32,
+                    reply_fixed_words,
+                    reply_fast_plan,
+                    reply_slot_words,
+                    reply_can_fast_24,
+                    reply_shape,
+                    timeout_ms,
+                    ..
+                } => {
+                    wait_kind = JitWaitKind::GsCall;
+                    wait_deadline_us =
+                        encode_wait_deadline_us(shared.start_instant, timeout_ms, recv_deadline);
+                    is_wait_call = true;
+                    gs_call_wait = Some(GsCallWaitState {
+                        reply_token,
+                        call_monitor,
+                        reply_tag32,
+                        reply_fixed_words,
+                        reply_fast_plan,
+                        reply_slot_words,
+                        reply_can_fast_24,
+                        reply_shape,
+                    });
+                    timeout_ms
+                }
+                PendingWait::IoWait {
+                    op,
+                    timeout_ms,
+                    yield_more,
+                    ..
+                } => {
+                    wait_kind = JitWaitKind::IoWait;
+                    wait_deadline_us =
+                        encode_wait_deadline_us(shared.start_instant, timeout_ms, recv_deadline);
+                    is_yield_scan = yield_more;
+                    io_wait_state = Some(op);
+                    timeout_ms
+                }
+                PendingWait::None => {
+                    let reason = ExitReason::Custom(Arc::from("unexpected stackless park state"));
+                    cleanup_terminal(&mut existing_rare, &local_lifetime, &mut gs_init_ack, &reason);
+                    if is_root {
+                        shared.root_signal.complete(Err(
+                            crate::eval::Error::InvalidValue(
+                                "unexpected stackless park state".into(),
+                            ),
+                        ));
+                    }
+                    return Err(reason);
+                }
+            };
+
+            let local_has_state = local_pdict.borrow().is_some()
+                || local_tslot.borrow().is_some()
+                || local_lifetime.get().is_some();
+            if existing_rare.is_some()
+                || local_has_state
+                || !outer_multi_frames.is_empty()
+                || active_mark_ref.is_some()
+                || current_gs_from.is_some()
+                || !matches!(staged_gs_reply, StagedGsReply::None)
+                || gs_init_ack.is_some()
+                || gs_start_wait.is_some()
+                || gs_call_wait.is_some()
+                || io_wait_state.is_some()
+                || owns_resources
+            {
+                let mut r = existing_rare.unwrap_or_else(|| {
+                    let mut fresh = Box::new(ColdJitRareAux::new_empty());
+                    fresh.process_dict = local_pdict;
+                    fresh.table_slot = local_tslot;
+                    if let Some(lt) = local_lifetime.get() {
+                        let _ = fresh.lifetime.set(Arc::clone(lt));
+                    }
+                    fresh
+                });
+                r.multi_frames = outer_multi_frames;
+                r.active_mark_ref = active_mark_ref;
+                r.current_gs_from = current_gs_from;
+                r.staged_gs_reply = staged_gs_reply;
+                r.gs_init_ack = gs_init_ack;
+                r.gs_start_wait = gs_start_wait;
+                r.gs_call_wait = gs_call_wait;
+                r.io_wait = io_wait_state;
+                r.owns_resources = owns_resources;
+                existing_rare = Some(r);
+            }
+
+            unsafe {
+                store_pcb_jit_state(
+                    slot,
+                    entry_idx,
+                    resume_site,
+                    wait_kind,
+                    wait_op_idx,
+                    wait_deadline_us,
+                    saved_ckpt_slice,
+                    actor_heap,
+                    existing_rare,
+                    hibernate_requested,
+                );
+            }
+
+            if is_yield_scan {
+                Ok(StepOutcome::Yielded {
+                    reds_used: ctx.reds_used(),
+                })
+            } else if is_wait_call {
+                Ok(StepOutcome::WaitCall {
+                    timeout_ms: wait_timeout_ms,
+                    reds_used: ctx.reds_used(),
+                })
+            } else if hibernate_requested && wait_timeout_ms == TIMEOUT_INFINITY {
+                Ok(StepOutcome::Hibernate {
+                    reds_used: ctx.reds_used(),
+                })
+            } else {
+                Ok(StepOutcome::WaitReceive {
+                    timeout_ms: wait_timeout_ms,
+                    reds_used: ctx.reds_used(),
+                })
+            }
+        }
+    }
+}
+
+fn try_spawn_pcb_jit_from_closure(
+    shared: &EngineShared,
+    parent: Pid,
+    closure_val: &Value,
+    link: bool,
+    monitor: bool,
+    gs_ack: Option<Arc<GsInitAck>>,
+) -> Option<Result<(Pid, Option<MonitorRef>), ExitReason>> {
+    if shared
+        .frame_opts
+        .shared
+        .as_ref()
+        .is_some_and(|b| b.is_control())
+    {
+        return None;
+    }
+    let table = shared.spawn_stackless_jit.as_ref()?;
+    let Value::Variant { tag, payload } = closure_val else {
+        return None;
+    };
+    let entry = table.entry_for_variant(*tag)?;
+    let is_gs = gs_ack.is_some();
+    let initial_flags = if is_gs { FLAG_GEN_SERVER } else { 0 };
+    let atomic_peer = if link {
+        Some((parent, true))
+    } else if monitor {
+        Some((parent, false))
+    } else {
+        None
+    };
+    let cold_parent = if is_gs || link {
+        Some(Some(parent))
+    } else if monitor {
+        Some(None)
+    } else {
+        None
+    };
+
+    if entry.uses_general_closure {
+        let (pwords, child_heap) =
+            build_initial_heap_from_values(&entry.param_shapes, std::slice::from_ref(closure_val))?;
+        return Some(
+            spawn_pcb_native_jit(
+                &shared.handle,
+                initial_flags,
+                cold_parent,
+                atomic_peer,
+                monitor,
+                *tag as u16,
+                &pwords,
+                gs_ack,
+                child_heap,
+            )
+            .map_err(|_| ExitReason::Noproc),
+        );
+    }
+    if entry.param_shapes.is_empty() {
+        if payload.is_some() {
+            return None;
+        }
+        return Some(
+            spawn_pcb_native_jit(
+                &shared.handle,
+                initial_flags,
+                cold_parent,
+                atomic_peer,
+                monitor,
+                *tag as u16,
+                &[],
+                gs_ack,
+                None,
+            )
+            .map_err(|_| ExitReason::Noproc),
+        );
+    }
+    let p_box = payload.as_ref()?;
+    let Value::Record(fields) = p_box.as_ref() else {
+        return None;
+    };
+    if fields.len() != entry.param_shapes.len() {
+        return None;
+    }
+    if !entry.params_have_heap {
+        let mut stack_words = [0u64; 32];
+        let mut heap_words: Vec<u64> = Vec::new();
+        let dst: &mut [u64] = if entry.param_words <= stack_words.len() {
+            &mut stack_words[..entry.param_words]
+        } else {
+            heap_words.resize(entry.param_words, 0);
+            heap_words.as_mut_slice()
+        };
+        let mut cursor = 0usize;
+        let mut all_flat_ok = true;
+        for (fval, fshape) in fields.iter().zip(entry.param_shapes.iter()) {
+            if let Some(used) = dst
+                .get_mut(cursor..)
+                .and_then(|s| write_words(fval, fshape, s))
+            {
+                cursor += used;
+            } else {
+                all_flat_ok = false;
+                break;
+            }
+        }
+        if all_flat_ok && cursor == entry.param_words {
+            return Some(
+                spawn_pcb_native_jit(
+                    &shared.handle,
+                    initial_flags,
+                    cold_parent,
+                    atomic_peer,
+                    monitor,
+                    *tag as u16,
+                    dst,
+                    gs_ack,
+                    None,
+                )
+                .map_err(|_| ExitReason::Noproc),
+            );
+        }
+    }
+    let (pwords, child_heap) = build_initial_heap_from_values(&entry.param_shapes, fields)?;
+    Some(
+        spawn_pcb_native_jit(
+            &shared.handle,
+            initial_flags,
+            cold_parent,
+            atomic_peer,
+            monitor,
+            *tag as u16,
+            &pwords,
+            gs_ack,
+            child_heap,
+        )
+        .map_err(|_| ExitReason::Noproc),
+    )
 }
 
 fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>) -> StepOutcome {
@@ -6928,6 +9841,9 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                             .max_depth
                             .fetch_max(outcome.stats.max_depth, Ordering::Relaxed);
                         let _ = ctx.charge_reds(fuel as i64);
+                        if shared.concurrent.has_live_resources() {
+                            shared.concurrent.retire(self_pid.raw());
+                        }
                         let reason = match outcome.error {
                             None => pending_self_exit.unwrap_or(ExitReason::Normal),
                             Some(err) => ExitReason::Custom(Arc::from(format!("{err:?}"))),
@@ -6988,6 +9904,9 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
         }
         CompactVmProc::Cold(cold) => {
             if ctx.is_force_exiting() {
+                if cold.shared.concurrent.has_live_resources() {
+                    cold.shared.concurrent.retire(ctx.self_pid().raw());
+                }
                 let reason = ctx.take_forced_exit_reason();
                 *proc_cell = CompactVmProc::Empty;
                 return StepOutcome::Exited {
@@ -6995,64 +9914,34 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                     reds_used: 1,
                 };
             }
-            let cur_timeout = cold.timeout_ms();
-            let cur_dl = cold.recv_deadline();
+            let now = cel_proc::approx_now();
+            let rem_ms = cold.timeout_ms(now);
             let ready = match cold.wait_kind {
                 ColdWaitKind::Recv | ColdWaitKind::RecvWaitTake => {
-                    if ctx.cursor_peek().is_some() || cur_timeout == 0 {
+                    if ctx.cursor_peek().is_some() || rem_ms == 0 {
                         true
-                    } else if cur_timeout != TIMEOUT_INFINITY {
-                        let now = Instant::now();
-                        if ctx.take_timeout_fired() || cur_dl.is_some_and(|dl| now >= dl) {
-                            cold.set_timeout_ms(0);
-                            true
-                        } else {
-                            if let Some(dl) = cur_dl {
-                                cold.set_timeout_ms(
-                                    dl.saturating_duration_since(now)
-                                        .as_millis()
-                                        .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
-                                        as u64,
-                                );
-                            }
-                            false
-                        }
+                    } else if rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired() {
+                        cold.wait_deadline_us = WAIT_DEADLINE_ZERO;
+                        true
                     } else {
                         false
                     }
                 }
                 ColdWaitKind::GsEvent => {
-                    if poll_gs_front_event(ctx).is_some() {
+                    if poll_gs_front_event(ctx).is_some() || rem_ms == 0 {
                         true
-                    } else if cur_timeout == 0
-                        || (cur_timeout != TIMEOUT_INFINITY && ctx.take_timeout_fired())
-                    {
-                        cold.set_timeout_ms(0);
+                    } else if rem_ms != TIMEOUT_INFINITY && ctx.take_timeout_fired() {
+                        cold.wait_deadline_us = WAIT_DEADLINE_ZERO;
                         true
                     } else {
                         false
                     }
                 }
-                ColdWaitKind::Sleep => {
-                    let now = Instant::now();
-                    if cur_dl.is_none_or(|dl| now >= dl) {
-                        true
-                    } else {
-                        cold.set_timeout_ms(
-                            cur_dl
-                                .unwrap()
-                                .saturating_duration_since(now)
-                                .as_millis()
-                                .clamp(1, (TIMEOUT_INFINITY - 1) as u128)
-                                as u64,
-                        );
-                        false
-                    }
-                }
+                ColdWaitKind::Sleep => rem_ms == 0 || rem_ms == TIMEOUT_INFINITY,
             };
             if !ready {
                 return StepOutcome::WaitReceive {
-                    timeout_ms: cold.timeout_ms(),
+                    timeout_ms: rem_ms,
                     reds_used: ctx.reds_used(),
                 };
             }
@@ -7146,19 +10035,18 @@ fn spawn_child_vm_shared(
         return Err(ExitReason::Noproc);
     }
     let is_gs = gs_ack.is_some();
-    let child_proc = if let Some(jit_proc) =
-        try_make_cold_jit_proc_from_closure(shared, &closure_val, gs_ack.as_ref())
+    if let Some(res) =
+        try_spawn_pcb_jit_from_closure(shared, parent, &closure_val, link, monitor, gs_ack.clone())
     {
         drop(closure_val);
-        CompactVmProc::Jit(jit_proc)
-    } else {
-        shared.fallback_spawns.fetch_add(1, Ordering::Relaxed);
-        CompactVmProc::Unstarted(UnstartedVmProc {
-            shared: Arc::clone(shared),
-            closure_val: PackedValue8::new(closure_val),
-            gs_init_ack: gs_ack,
-        })
-    };
+        return res;
+    }
+    shared.fallback_spawns.fetch_add(1, Ordering::Relaxed);
+    let child_proc = CompactVmProc::Unstarted(UnstartedVmProc {
+        shared: Arc::clone(shared),
+        closure_val: PackedValue8::new(closure_val),
+        gs_init_ack: gs_ack,
+    });
 
     if is_gs {
         shared
@@ -7411,25 +10299,36 @@ pub fn execute_prepared(
         start_instant: Instant::now(),
         output: Mutex::new(Vec::new()),
         total_fuel: AtomicU64::new(0),
+        fuel_shards: [const { AlignedFuelShard::new() }; 16],
         peak_memory_bytes: AtomicUsize::new(0),
         max_depth: AtomicUsize::new(1),
         fallback_spawns: AtomicU64::new(0),
         root_signal: Arc::new(RootSignal::new()),
+        workers: workers.max(1),
+        tcp_tags: prepared.tcp_tags,
+        io_bridge: OnceLock::new(),
     });
+
+    handle.set_engine_context((&shared as *const Arc<EngineShared>).cast_mut().cast::<()>());
 
     let prev_reg = ACTIVE_CONCURRENT_REG.swap(
         (&*shared.concurrent as *const crate::concurrent::Registry).cast_mut(),
         Ordering::AcqRel,
     );
 
-    let root_proc = if !is_control_mode && prepared.main_stackless_jit.is_some() {
-        CompactVmProc::Jit(ColdJitProc::new_unstarted(
-            Arc::clone(&shared),
+    let root_spawn_res = if !is_control_mode && prepared.main_stackless_jit.is_some() {
+        spawn_pcb_native_jit(
+            &handle,
+            0,
+            None,
+            None,
+            false,
             ROOT_MAIN_ENTRY_IDX,
             &[],
             None,
             None,
-        ))
+        )
+        .map(|(p, _)| p)
     } else {
         if !is_control_mode {
             shared.fallback_spawns.fetch_add(1, Ordering::Relaxed);
@@ -7443,19 +10342,22 @@ pub fn execute_prepared(
         ) {
             Ok(f) => f,
             Err((e, _)) => {
+                handle.set_engine_context(std::ptr::null_mut());
                 ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
                 proc_rt.shutdown();
                 return (None, Vec::new(), Default::default(), Some(map_frame_error(e)));
             }
         };
-        CompactVmProc::Hot(Box::new(VmProcessState::new(
+        let root_proc = CompactVmProc::Hot(Box::new(VmProcessState::new(
             root_frame,
             Arc::clone(&shared),
             true,
             None,
-        )))
+        )));
+        handle.spawn_stateful(root_proc, compact_vm_proc_step)
     };
-    if let Err(e) = handle.spawn_stateful(root_proc, compact_vm_proc_step) {
+    if let Err(e) = root_spawn_res {
+        handle.set_engine_context(std::ptr::null_mut());
         ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
         proc_rt.shutdown();
         return (
@@ -7489,6 +10391,10 @@ pub fn execute_prepared(
     };
 
     proc_rt.shutdown();
+    if let Some(Ok(bridge)) = shared.io_bridge.get() {
+        bridge.shutdown_all();
+    }
+    handle.set_engine_context(std::ptr::null_mut());
     ACTIVE_CONCURRENT_REG.store(prev_reg, Ordering::Release);
     LAST_C1M_FALLBACK_SPAWNS.store(
         shared.fallback_spawns.load(Ordering::Relaxed),
@@ -7501,7 +10407,12 @@ pub fn execute_prepared(
             .lock()
             .unwrap_or_else(|e| e.into_inner()),
     );
-    let total_fuel = shared.total_fuel.load(Ordering::Relaxed);
+    let total_fuel = shared.total_fuel.load(Ordering::Relaxed)
+        + shared
+            .fuel_shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum::<u64>();
     let stats = crate::eval::Stats {
         fuel_used: total_fuel,
         steps: total_fuel,

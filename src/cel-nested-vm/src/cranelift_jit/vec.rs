@@ -263,11 +263,52 @@ pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
         len: v.len() as u32,
         fast_cap: fast_cap_u32(&v),
     };
-    let id = ctx.vecs.len() as u64;
+    let len = ctx.vecs.len();
+    let cap = ctx.vecs.capacity();
+    if len == cap && cap < 4 {
+        let add = cap.max(1);
+        let _ = ctx.vecs.try_reserve_exact(add);
+        let _ = ctx.vec_headers.try_reserve_exact(add);
+    }
+    let id = len as u64;
     ctx.vecs.push(v);
     ctx.vec_headers.push(hdr);
     ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
     id
+}
+
+/// Promote a flat-element `JitVec` to `VecStorage::Shared` (`fast_cap = 0` CoW) and return an
+/// `O(1)` shared `Arc<ArenaVec<u64>>` slice view without copying payload words.
+pub(super) type SharedFlatVecView = (usize, usize, Arc<ArenaVec<u64>>, usize, usize);
+
+pub(super) fn share_flat_storage(
+    ctx: &mut JitContext,
+    idx: usize,
+) -> Option<SharedFlatVecView> {
+    sync_vec_len(ctx, idx);
+    if ctx.fault != FAULT_NONE {
+        return None;
+    }
+    let v = ctx.vecs.get_mut(idx)?;
+    let elem_slots = v.elem_slots;
+    let logical_cap = v.cap_elems().max(v.len());
+    let (arc, start, end) = match &mut v.data {
+        VecStorage::Shared { buf, start, end } => (Arc::clone(buf), *start, *end),
+        VecStorage::Owned(owned) => {
+            let taken = std::mem::replace(owned, ArenaVec::new_in(Arena));
+            let end = taken.len();
+            let arc = Arc::new(taken);
+            let cloned = Arc::clone(&arc);
+            v.data = VecStorage::Shared {
+                buf: arc,
+                start: 0,
+                end,
+            };
+            (cloned, 0, end)
+        }
+    };
+    sync_vec_header(ctx, idx);
+    Some((elem_slots, logical_cap, arc, start, end))
 }
 
 pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
@@ -282,11 +323,23 @@ pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
 }
 
 impl JitVec {
+    #[inline]
     pub(super) fn len(&self) -> usize {
         self.data.len() / self.elem_slots
     }
+    #[inline]
     pub(super) fn cap_elems(&self) -> usize {
         self.capacity
+    }
+    #[inline]
+    pub(super) fn header(&self) -> JitVecHeader {
+        let len = self.len();
+        debug_assert!(len <= u32::MAX as usize, "JitVec length {len} exceeds u32::MAX");
+        JitVecHeader {
+            ptr: self.data.as_ptr(),
+            len: len as u32,
+            fast_cap: fast_cap_u32(self),
+        }
     }
 }
 
@@ -1883,7 +1936,7 @@ pub(super) fn recycle_vecs(
     }
     let taken_v = std::mem::take(vecs);
     let taken_h = std::mem::take(headers);
-    VEC_POOL.with(|cell| {
+    let _ = VEC_POOL.try_with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|b| b.0.capacity() < taken_v.capacity() || (b.2.is_none() && spare.is_some())) {
             *slot = Some((taken_v, taken_h, spare));

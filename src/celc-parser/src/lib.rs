@@ -3012,8 +3012,9 @@ fn parse_shell_tokens(
  }else{ReplySelectors::new()};
  Ok((program,parser.macros.definitions,selectors))
 }
+pub type MigrationEdit = (std::ops::Range<usize>, &'static str);
 std::thread_local!{
- static MIGRATE_EDITS:std::cell::RefCell<Option<Vec<(std::ops::Range<usize>,&'static str)>>>=const{std::cell::RefCell::new(None)};
+ static MIGRATE_EDITS:std::cell::RefCell<Option<Vec<MigrationEdit>>>=const{std::cell::RefCell::new(None)};
 }
 fn apply_migration_edits(source:&str,mut edits:Vec<(std::ops::Range<usize>,&'static str)>)->Option<String>{
  edits.retain(|(span,_)|span.start<=span.end&&span.end<=source.len());
@@ -3151,7 +3152,7 @@ fn migrate_with_wrapper(
 }
 fn migrate_edits_with_wrapper(
  source:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
-)->Result<(Option<String>,Vec<(std::ops::Range<usize>,&'static str)>),Vec<Diagnostic>>{
+)->Result<(Option<String>,Vec<MigrationEdit>),Vec<Diagnostic>>{
  let wrapped=if prefix.is_empty()&&suffix.is_empty(){
   std::borrow::Cow::Borrowed(source)
  }else{
