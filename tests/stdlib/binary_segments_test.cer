@@ -72,7 +72,7 @@ test_binary_varlen_sticky_packet_stream(): bool ->
     cur = stream,
     done = false,
     while not done {
-        case clone(cur) of
+        case cur of
             <<0xBEEF:16/big, cmd, n:16/big, body:n/binary, rest/binary>> -> {
                 vec:push(cmds, cmd);
                 vec:push(lens, len(body));
@@ -147,8 +147,8 @@ test_binary_multi_arm_protocol_dispatch(): bool ->
 
 test_cow_subbinary_nested_slices_and_isolation(): bool ->
     orig = <<10, 20, 30, 40, 50, 60>>,
-    sub1 = binary_slice(clone(orig), 1, 5),
-    sub2 = binary_slice(clone(sub1), 1, 3),
+    sub1 = binary_slice(orig, 1, 5),
+    sub2 = binary_slice(sub1, 1, 3),
     // 修改 orig 和 sub1 都不应影响彼此和 sub2（COW 写时复制）
     binary:push(orig, 70),
     binary:push(sub1, 99),
@@ -209,11 +209,11 @@ test_review2_dup_varlen_float_exhaustive_and_utf8_len(): bool ->
         andalso (not match_len_and_dup(<<2, 9, 10, 20, 8>>)),
     // #3: /float 字面量按 IEEE-754 浮点值比较，不再把整数位模式当作浮点字面量
     f1 = <<1.0:32/float>>,
-    float_lit_ok = case clone(f1) of
+    float_lit_ok = case f1 of
         <<1.0:32/float>> -> true;
         _ -> false
     end,
-    float_int_ok = case clone(f1) of
+    float_int_ok = case f1 of
         <<1:32/float>> -> true;
         _ -> false
     end,
@@ -340,7 +340,7 @@ whole_u64(bytes:Binary): bool ->
 
 test_exact_unsigned_word_preserves_high_bit_and_length_guard(): bool ->
     bytes=<<255,238,221,204,187,170,153,136>>,
-    <<little:64/little>> = clone(bytes),
-    whole_u64(clone(bytes)) andalso little==0x8899aabbccddeeff
+    <<little:64/little>> = bytes,
+    whole_u64(bytes) andalso little==0x8899aabbccddeeff
         andalso (not whole_u64(<<255,238,221,204,187,170,153>>))
         andalso (not whole_u64(<<255,238,221,204,187,170,153,136,0>>)).

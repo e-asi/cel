@@ -69,7 +69,7 @@ fn tc_parallel(workers: u64, iterations: u64, timeout_ms: u64, job: Fn<Result<u6
     if workers == 0 orelse iterations == 0 orelse timeout_ms == 0 -> begin return Err("parallel benchmark settings must be positive"); end end
     pool: Vec<ActorRef<MeasureWorker>> = vec_with_capacity(workers);
     while len(pool) < workers { vec_push(pool, spawn(MeasureWorker)) }
-    defer { stop_workers(clone(pool)) }
+    defer { stop_workers(pool) }
     pending: Vec<Ref> = vec_with_capacity(workers);
     durations: Vec<u64> = vec_with_capacity(workers * iterations);
     start = time:monotonic_ns();
@@ -107,8 +107,8 @@ fn summarize(durations: Vec<u64>, wall: u64) -> Result<Stats, String> {
     return Ok(Stats {
         count: count, wall_ns: wall, min_ns: sorted[0], max_ns: sorted[count - 1],
         sum_ns: sum, avg_ns: sum / count,
-        p50_ns: percentile(clone(sorted), count, 50), p90_ns: percentile(clone(sorted), count, 90),
-        p95_ns: percentile(clone(sorted), count, 95), p99_ns: percentile(sorted, count, 99),
+        p50_ns: percentile(sorted, count, 50), p90_ns: percentile(sorted, count, 90),
+        p95_ns: percentile(sorted, count, 95), p99_ns: percentile(sorted, count, 99),
         ops_per_second: rate
     });
 }

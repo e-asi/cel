@@ -8,7 +8,7 @@ actor H3Server {
             req_id = http3:accept_request_timeout(session, 5000)?,
             msg: Vec<Binary> = http3:read_request(req_id)?,
             fields: Vec<Binary> = vec:new(),
-            http3:respond(req_id, 200, fields, clone(msg[2]))?,
+            http3:respond(req_id, 200, fields, msg[2])?,
             i += 1
         }
         return Ok(i);

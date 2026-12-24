@@ -42,7 +42,7 @@ response_headers(content_type: String, keep_alive: bool): Json ->
 
 asset_headers(content_type: String, keep_alive: bool, is_gzip: bool, cache_control: String, etag: String): Json ->
     conn = if keep_alive -> "keep-alive"; _ -> "close" end,
-    has_etag = string:length(clone(etag)) > 0,
+    has_etag = string:length(etag) > 0,
     if is_gzip andalso has_etag ->
         json:object(#{
             "Content-Type" => json:str(content_type),
@@ -100,8 +100,8 @@ send_not_modified(socket: u64, keep_alive: bool, cache_control: String, etag: St
     http1:send_response(socket, 304, hdrs, binary:from_utf8(""), 30000).
 
 send_asset(socket: u64, status: u64, content_type: String, body: Binary, keep_alive: bool, try_gzip: bool, cache_control: String): Result<u64, String> ->
-    if try_gzip andalso len(clone(body)) >= 512 ->
-        case zlib:gzip(clone(body)) of
+    if try_gzip andalso len(body) >= 512 ->
+        case zlib:gzip(body) of
             Ok(compressed) ->
                 http1:send_response(socket, status, asset_headers(content_type, keep_alive, true, cache_control, ""), compressed, 30000);
             Err(_) ->

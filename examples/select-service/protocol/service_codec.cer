@@ -8,7 +8,7 @@ trait AuditedSource:Decode<Item=Record>+CodecInfo{}
 trait ServiceCodec:RecordSource+AuditedSource
 where Self::Item:Validate+Encode{
     read(codec:Self,text:String): Result<Self::Item,String> ->
-        assert(len(ServiceCodec::name(clone(codec)))>0),
+        assert(len(ServiceCodec::name(codec))>0),
         ServiceCodec::checked(codec,text).
     callback(codec:Self): Fn<String,Result<Self::Item,String>> ->
         fn[codec:Self](text:String): Result<Self::Item,String> -> ServiceCodec::read(codec,text) end.

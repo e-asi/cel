@@ -221,7 +221,7 @@ fn linked_list(size: u64) -> Result<Batch, String> {
     i = size;
     sum: u64 = 0;
     start = time:monotonic_ns();
-    while i > 0 { sum += keyed_read(clone(entries), i), i -= 1 }
+    while i > 0 { sum += keyed_read(entries, i), i -= 1 }
     read_ns = time:monotonic_ns() - start;
     assert(sum == sum_keys(size));
 
@@ -327,7 +327,7 @@ fn fifo(size: u64) -> Result<Batch, String> {
     i = 0;
     sum: u64 = 0;
     start = time:monotonic_ns();
-    while i < size { sum += value_or_fail(queue:peek(clone(queue))), i += 1 }
+    while i < size { sum += value_or_fail(queue:peek(queue)), i += 1 }
     read_ns = time:monotonic_ns() - start;
     assert(sum == size);
 
@@ -386,7 +386,7 @@ fn hash_set(size: u64) -> Result<Batch, String> {
     hits: u64 = 0;
     start = time:monotonic_ns();
     while i <= size {
-        if sets:is_element(clone(items), i) -> begin hits += 1; end end,
+        if sets:is_element(items, i) -> begin hits += 1; end end,
         i += 1
     }
     read_ns = time:monotonic_ns() - start;
@@ -419,7 +419,7 @@ fn ordered_set(size: u64) -> Result<Batch, String> {
     hits: u64 = 0;
     start = time:monotonic_ns();
     while i <= size {
-        if ordsets:is_element(clone(items), i) -> begin hits += 1; end end,
+        if ordsets:is_element(items, i) -> begin hits += 1; end end,
         i += 1
     }
     read_ns = time:monotonic_ns() - start;
@@ -1130,7 +1130,7 @@ fn add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String) -> Result<
     times: Vec<u64> = vec:with_capacity(len(batches));
     total: u64 = 0;
     for batch in batches {
-        duration: Option<u64> = case clone(operation) of
+        duration: Option<u64> = case operation of
             "insert" -> Some(batch.insert_ns);
             "read" -> batch.read_ns;
             "update" -> batch.update_ns;
@@ -1139,7 +1139,7 @@ fn add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String) -> Result<
             _ -> None
         end,
         case duration of
-            Some(ns) -> begin total += clone(ns); vec:push(times, ns); end;
+            Some(ns) -> begin total += ns; vec:push(times, ns); end;
             None -> _ = 0
         end
     }
@@ -1159,10 +1159,10 @@ fn measure(kind: String, size: u64, rounds: u64) -> Result<Vec<Phase>, String> {
     while i < rounds { vec:push(batches, sample(clone(kind), size)?), i += 1 }
 
     phases: Vec<Phase> = vec:with_capacity(5);
-    phases = add_phase(phases, clone(batches), "insert")?;
-    phases = add_phase(phases, clone(batches), "read")?;
-    phases = add_phase(phases, clone(batches), "update")?;
-    phases = add_phase(phases, clone(batches), "traverse")?;
+    phases = add_phase(phases, batches, "insert")?;
+    phases = add_phase(phases, batches, "read")?;
+    phases = add_phase(phases, batches, "update")?;
+    phases = add_phase(phases, batches, "traverse")?;
     return add_phase(phases, batches, "delete");
 }
 
@@ -1170,7 +1170,7 @@ fn main() -> Result<Vec<Phase>, String> {
     args = os:args();
     if len(args) == 0 -> begin return measure("vector", 8, 2); end end
     if len(args) != 3 -> begin return Err("expected DATA_STRUCTURE REPETITIONS SIZE"); end end
-    rounds = measure_args:number(clone(args[1]), 10000)?;
-    size = measure_args:number(clone(args[2]), 65536)?;
-    return measure(clone(args[0]), size, rounds);
+    rounds = measure_args:number(args[1], 10000)?;
+    size = measure_args:number(args[2], 65536)?;
+    return measure(args[0], size, rounds);
 }

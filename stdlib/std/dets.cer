@@ -14,8 +14,8 @@ open_file(path: String, keypos: u64): Result<Table, String> ->
 
 /// 在同一事务插入或覆盖对象。对象必须是含主键位置的元组。
 insert(table: Table, row: Term): Result<bool, String> ->
-    case clone(row) of
-        Term::Tuple(_) -> case term:at(clone(row), table.keypos - 1)? of
+    case row of
+        Term::Tuple(_) -> case term:at(row, table.keypos - 1)? of
             Some(key) -> std::store::put(table.handle, term:term_to_binary(key)?, term:term_to_binary(row)?);
             None -> Err("row has no key field")
         end;

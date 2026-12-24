@@ -9,19 +9,19 @@ where C:Decode<Item=Record>+CodecInfo,C::Item:Validate+Encode{
     state{codec:Option<C>=None;last:Option<C::Item>=None;}
     Configure(codec:C): bool -> state.codec=Some(codec), true.
     Handle(text:String): Result<String,String> ->
-        case clone(state.codec) of
+        case state.codec of
             Some(codec) -> begin
-                value:Record=decode_record(clone(codec),text)?;
+                value:Record=decode_record(codec,text)?;
                 checked:Validated<C>=Validated::Value(Batch{codec:codec,value:value});
                 case checked of Validated::Value(batch) -> 
-                    response=Encode::encode(clone(batch.value)),
+                    response=Encode::encode(batch.value),
                     state.last=Some(batch.value),
                     return Ok(response)
                 end
             end; None -> return Err("codec not configured")
         end.
-    Snapshot(): Option<Record> -> clone(state.last).
+    Snapshot(): Option<Record> -> state.last.
     Count(): Result<u64,String> ->
-        case clone(state.last) of Some(value) -> return Ok(value.count); None -> return Err("no record") end.
+        case state.last of Some(value) -> return Ok(value.count); None -> return Err("no record") end.
     Clear(): bool -> state.last=None, true.
 }

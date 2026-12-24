@@ -128,6 +128,7 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
     }
 
     let Some(live_out) = compute_liveness(f) else { return; };
+    let alias_facts = crate::alias_safety::FunctionAliasFacts::analyze(f);
 
     let mut pending_stats=CloneElisionStats::default();
     let mut replacements: HashMap<Reg, Reg> = HashMap::new();
@@ -162,8 +163,10 @@ fn elide_function(f: &mut Function, stats: &mut CloneElisionStats) {
                     && def_counts[dest.0] == 1
                     && def_counts[source.0] == 1
                     && !replacements.contains_key(&dest)
-                    && !replaced_sources.contains(&source);
-                if same_kind && ssa_ok && !live.contains(&source) {
+                    && !replaced_sources
+                        .iter()
+                        .any(|&prev| prev == source || alias_facts.may_share_handle(prev, source));
+                if same_kind && ssa_ok && alias_facts.can_elide_clone(source, &live) {
                     replacements.insert(dest, source);
                     replaced_sources.insert(source);
                     removed_ops.insert((block_idx, op_idx));
@@ -250,6 +253,7 @@ fn can_elide_readonly_borrow(
     source: Reg,
     live_out: &[HashSet<Reg>],
     pred_counts: &[usize],
+    alias_facts: &crate::alias_safety::FunctionAliasFacts,
     replacements: &HashMap<Reg, Reg>,
     removed_ops: &HashSet<(usize, usize)>,
 ) -> bool {
@@ -282,7 +286,7 @@ fn can_elide_readonly_borrow(
                 if ru == dest {
                     uses_dest = true;
                 }
-                if ru == root_src || ru == source {
+                if ru == root_src || ru == source || alias_facts.may_share_handle(ru, root_src) {
                     uses_src = true;
                 }
             }
@@ -385,6 +389,7 @@ fn elide_readonly_borrow_function(f: &mut Function, stats: &mut CloneElisionStat
     let Some(live_out) = compute_liveness(f) else {
         return;
     };
+    let alias_facts = crate::alias_safety::FunctionAliasFacts::analyze(f);
 
     let mut pending_stats = CloneElisionStats::default();
     let mut replacements: HashMap<Reg, Reg> = HashMap::new();
@@ -418,6 +423,7 @@ fn elide_readonly_borrow_function(f: &mut Function, stats: &mut CloneElisionStat
                     source,
                     &live_out,
                     &pred_counts,
+                    &alias_facts,
                     &replacements,
                     &removed_ops,
                 )
@@ -895,7 +901,7 @@ mod tests {
             captures: vec![],
             recoverable: false,
             file: None,
-            locations: vec![],const_tables:Vec::new(),
+            locations: vec![],const_tables:Vec::new(),borrowed_params:Vec::new(),
         };
         let mut st = CloneElisionStats::default();
         elide_function(&mut live_fn, &mut st);
@@ -926,7 +932,7 @@ mod tests {
             captures: vec![],
             recoverable: false,
             file: None,
-            locations: vec![],const_tables:Vec::new(),
+            locations: vec![],const_tables:Vec::new(),borrowed_params:Vec::new(),
         };
         elide_function(&mut dead_fn, &mut st);
         assert_eq!(st.vec_clones_elided, 1, "must elide last-use VecClone");
@@ -962,7 +968,7 @@ mod tests {
             recoverable: false,
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
         };
         elide_function(&mut text_fn, &mut st);
         assert_eq!(st.text_clones_elided, 1);
@@ -989,7 +995,7 @@ mod tests {
             recoverable: false,
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
         };
         elide_function(&mut map_fn, &mut st);
         assert_eq!(st.clones_elided, 1);
@@ -1041,7 +1047,7 @@ mod tests {
             recoverable: false,
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
         };
         let mut st = CloneElisionStats::default();
         elide_function(&mut loop_fn, &mut st);
@@ -1092,7 +1098,7 @@ mod tests {
             recoverable: false,
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
         };
         let mut st = CloneElisionStats::default();
         elide_function(&mut phi_fn, &mut st);
@@ -1120,7 +1126,7 @@ mod tests {
             recoverable: false,
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
         };
         let mut st = CloneElisionStats::default();
         elide_function(&mut chain_fn, &mut st);
@@ -1180,7 +1186,7 @@ mod tests {
                 recoverable: false,
                 file: None,
                 locations: vec![],
-                const_tables: Vec::new(),
+                const_tables: Vec::new(), borrowed_params: Vec::new(),
             },
             Function {
                 name: "f_live_only".into(),
@@ -1203,7 +1209,7 @@ mod tests {
                 recoverable: false,
                 file: None,
                 locations: vec![],
-                const_tables: Vec::new(),
+                const_tables: Vec::new(), borrowed_params: Vec::new(),
             },
         ];
 
@@ -1343,6 +1349,7 @@ mod tests {
             file: None,
             locations: vec![],
             const_tables: Vec::new(),
+            borrowed_params: Vec::new(),
         };
 
         let stats = elide_readonly_borrow_clones_with_switch(std::slice::from_mut(&mut jump_fn), true);
@@ -1364,8 +1371,8 @@ mod tests {
                 ValueShape::HeapText,
                 map_shape.clone(),
                 ValueShape::U64,
-                map_shape,
-                opt_u64,
+                map_shape.clone(),
+                opt_u64.clone(),
             ],
             blocks: vec![BasicBlock {
                 operations: vec![
@@ -1381,11 +1388,65 @@ mod tests {
             file: None,
             locations: vec![],
             const_tables: Vec::new(),
+            borrowed_params: Vec::new(),
         };
         let stats2 = elide_readonly_borrow_clones_with_switch(
             std::slice::from_mut(&mut mut_before_read),
             true,
         );
         assert_eq!(stats2.total(), 0, "must preserve clone when source is mutated before read");
+
+        // 3. Mutation through a sibling Field projection sharing the same underlying handle
+        //    BEFORE read must also NOT elide clone:
+        // r2 = Field(r0, 0); r3 = Clone(r2); r4 = Field(r0, 0); r5 = Const(9);
+        // r6 = MapPut(r4, r1, r5); r7 = MapGet(r3, r1);
+        let holder_shape = ValueShape::Struct {
+            name: "Holder".into(),
+            fields: vec![("m".into(), map_shape.clone())],
+        };
+        let mut alias_mut_before_read = Function {
+            name: "alias_mut_before_read".into(),
+            signature: Signature {
+                parameters: vec![holder_shape.clone(), ValueShape::HeapText],
+                result: Some(opt_u64.clone()),
+            },
+            parameters: vec![Reg(0), Reg(1)],
+            kinds: vec![
+                holder_shape,
+                ValueShape::HeapText,
+                map_shape.clone(),
+                map_shape.clone(),
+                map_shape.clone(),
+                ValueShape::U64,
+                map_shape,
+                opt_u64,
+            ],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Field { dest: Reg(2), source: Reg(0), index: 0 },
+                    Op::Clone { dest: Reg(3), source: Reg(2) },
+                    Op::Field { dest: Reg(4), source: Reg(0), index: 0 },
+                    Op::Const { dest: Reg(5), value: crate::sum_layout::Value::U64(9) },
+                    Op::MapPut { dest: Reg(6), source: Reg(4), key: Reg(1), value: Reg(5) },
+                    Op::MapGet { dest: Reg(7), source: Reg(3), key: Reg(1) },
+                ],
+                exit: Some(Exit::Return(Reg(7))),
+            }],
+            captures: vec![],
+            recoverable: false,
+            file: None,
+            locations: vec![],
+            const_tables: Vec::new(),
+            borrowed_params: Vec::new(),
+        };
+        let stats3 = elide_readonly_borrow_clones_with_switch(
+            std::slice::from_mut(&mut alias_mut_before_read),
+            true,
+        );
+        assert_eq!(
+            stats3.total(),
+            0,
+            "must preserve clone when sibling projection sharing handle is mutated before read"
+        );
     }
 }

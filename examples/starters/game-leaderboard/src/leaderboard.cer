@@ -49,12 +49,12 @@ run_snapshot_and_bench(snapshot_file: String): Result<String, String> ->
     row0 = term:empty_tuple(),
     row1 = term:tuple_push(row0, term:bin(<<"top1">>))?,
     row = term:tuple_push(row1, term:bin(<<"p_199:9999">>))?,
-    _ = dets:insert(clone(dt), row)?,
-    _ = dets:sync(clone(dt))?,
+    _ = dets:insert(dt, row)?,
+    _ = dets:sync(dt)?,
     _ = dets:close(dt)?,
 
     dt2 = dets:open_file(snapshot_file, 1)?,
-    loaded = dets:lookup(clone(dt2), term:bin(<<"top1">>))?,
+    loaded = dets:lookup(dt2, term:bin(<<"top1">>))?,
     _ = dets:close(dt2)?,
     case loaded of
         Some(_) -> Ok("players=200,top10=${top10_len},elapsed_ms=${elapsed_ms},snapshot=ok");

@@ -1,8 +1,8 @@
 check(value: term::Term, expected: Binary, name: atom): Result<bool, String> ->
-    wire = term:term_to_binary(clone(value))?,
-    if len(wire) != len(expected) orelse not binary:starts_with(clone(wire), expected) -> return Ok(false) end,
-    restored = term:binary_to_term(clone(wire))?,
-    if term:tag(clone(restored)) != name -> return Ok(false) end,
+    wire = term:term_to_binary(value)?,
+    if len(wire) != len(expected) orelse not binary:starts_with(wire, expected) -> return Ok(false) end,
+    restored = term:binary_to_term(wire)?,
+    if term:tag(restored) != name -> return Ok(false) end,
     again = term:term_to_binary(restored)?,
     Ok(len(wire) == len(again) andalso binary:starts_with(wire, again)).
 
@@ -21,7 +21,7 @@ extended(): Result<bool, String> ->
     assert(check(term:f32(-0.0), <<85,67,84,1,19,0,0,0,128>>, 'f32')?),
     assert(check(term:char(c'😀'), <<85,67,84,1,20,0,246,1,0>>, 'char')?),
     nan_bits = <<85,67,84,1,19,177,7,192,127>>,
-    nan = term:binary_to_term(clone(nan_bits))?,
+    nan = term:binary_to_term(nan_bits)?,
     assert(check(nan, nan_bits, 'f32')?),
     surrogate = term:binary_to_term(<<85,67,84,1,20,0,216,0,0>>),
     assert(case surrogate of Err(_) -> true; _ -> false end),
@@ -29,7 +29,7 @@ extended(): Result<bool, String> ->
     list = term:push(list, term:char(c'λ'))?,
     bytes = term:term_to_binary(list)?,
     restored = term:binary_to_term(bytes)?,
-    item = term:at(clone(restored), 0)?,
+    item = term:at(restored, 0)?,
     assert(case item of Some(term::Term::U128(n)) -> n == 340282366920938463463374607431768211455; _ -> false end),
     item2 = term:at(restored, 1)?,
     Ok(case item2 of Some(term::Term::Char(c)) -> c == c'λ'; _ -> false end).

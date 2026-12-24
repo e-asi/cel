@@ -24,13 +24,13 @@ actor Store {
         result:Result<Json,String>=decode_reply(request(decoder,Decoder::Parse(text))),
         stop(decoder,Decoder),
         decoded:Decoded=Decoded{document:result?,label:Some(label())},
-        case clone(decoded).label of Some(note) -> print(note); None -> begin end end,
+        case decoded.label of Some(note) -> print(note); None -> begin end end,
         vec_push(state.values,decoded.document),
-        Ok(json:array(clone(state.values))).
-    Snapshot(): Json -> json:array(clone(state.values)).
+        Ok(json:array(state.values)).
+    Snapshot(): Json -> json:array(state.values).
     Log(text:String): u64 -> size:u64=len(text), print(text), size.
     Lookup(index:u64): Option<String> ->
-        value:Json=json:at(json:array(clone(state.values)),index)?,
+        value:Json=json:at(json:array(state.values),index)?,
         Some(json:stringify(maybe_document(value)?)).
     Fair(n:u64): u64 ->
         summer:ActorRef<Summer>=spawn(Summer), probe:ActorRef<Probe>=spawn(Probe),

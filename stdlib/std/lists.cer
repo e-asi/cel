@@ -399,7 +399,7 @@ map<A, B>(xs: Vec<A>, f: Fn<A, B>): Vec<B> ->
 /// 保留使谓词为真的元素。
 filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     out: Vec<T> = vec:new(),
-    for x in xs { if pred(clone(x)) -> vec:push(out, x) end },
+    for x in xs { if pred(x) -> vec:push(out, x) end },
     out.
 
 /// 从左到右折叠，回调接收元素和累加值。空输入返回初值。
@@ -412,7 +412,7 @@ foldl<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
 foldr<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     acc = initial,
     i = len(xs),
-    while i > 0 { i -= 1, acc = f(acc, clone(xs[i])) },
+    while i > 0 { i -= 1, acc = f(acc, xs[i]) },
     acc.
 
 /// 按输入顺序调用副作用回调。
@@ -433,7 +433,7 @@ all<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
 partition<T>(xs: Vec<T>, pred: Fn<T, bool>): {Vec<T>, Vec<T>} ->
     yes: Vec<T> = vec:new(),
     no: Vec<T> = vec:new(),
-    for x in xs { if pred(clone(x)) -> vec:push(yes, x); _ -> vec:push(no, x) end },
+    for x in xs { if pred(x) -> vec:push(yes, x); _ -> vec:push(no, x) end },
     {yes, no}.
 
 /// 拼接每个输入经回调产生的向量。
@@ -450,19 +450,19 @@ filtermap<A, B>(xs: Vec<A>, f: Fn<A, Option<B>>): Vec<B> ->
 
 /// 返回首个匹配元素，空向量或全部失配返回 None。
 search<T>(xs: Vec<T>, pred: Fn<T, bool>): Option<T> ->
-    for x in xs { if pred(clone(x)) -> return Some(x) end },
+    for x in xs { if pred(x) -> return Some(x) end },
     None.
 
 /// 取连续满足谓词的前缀，首个失配处停止。
 takewhile<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     out: Vec<T> = vec:new(),
-    for x in xs { if not pred(clone(x)) -> break end, vec:push(out, x) },
+    for x in xs { if not pred(x) -> break end, vec:push(out, x) },
     out.
 
 /// 跳过满足谓词的前缀，保留从首个失配处开始的所有元素。
 dropwhile<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     i: u64 = 0,
-    while i < len(xs) { if not pred(clone(xs[i])) -> break end, i += 1 },
+    while i < len(xs) { if not pred(xs[i]) -> break end, i += 1 },
     nthtail(xs, i).
 
 /// 按比较函数稳定排序。before(a,b) 在 a 应排在 b 前面或两者相等时返回 true。

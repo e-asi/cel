@@ -54,8 +54,8 @@ fn main() -> Result<Sample,String> {
     if len(args) != 3 -> return Err("expected unique|retained SIZE UPDATES") end
     mode = clone(args[0]);
     if mode != "unique" andalso mode != "retained" -> return Err("unknown mode") end
-    n = measure_args:number(clone(args[1]), 1024)?;
-    updates = measure_args:number(clone(args[2]), 16384)?;
+    n = measure_args:number(args[1], 1024)?;
+    updates = measure_args:number(args[2], 16384)?;
     retain = mode == "retained";
     _ = sample(n, 2 * n, retain);
     return Ok(sample(n, updates, retain));

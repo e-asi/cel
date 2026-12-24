@@ -311,7 +311,7 @@ fn main() {
         adds.push_str(&format!("    sum = sum + v{i};\n"));
     }
     let large_async_src = format!(
-        "async fn ping() -> i64 {{ return 1; }}\nasync fn main() -> i64 {{\n{lets}    total = 0;\n    k = 0;\n    while k < 1000 {{\n        total = total + await ping();\n        k = k + 1;\n    }}\n    sum = 0;\n{adds}    return total + sum;\n}}\n"
+        "async fn ping() -> i64 {{ return 1; }}\nasync fn main() -> i64 {{\n{lets}    total = 0;\n    k = 0;\n    while k < 1000 {{\n        total = total + await ping(),\n        k = k + 1\n    }}\n    sum = 0;\n{adds}    return total + sum;\n}}\n"
     );
     bench_eval("p4_large_async_frame_70_slots (1k await)", &large_async_src, 1_000, 1_070);
 }

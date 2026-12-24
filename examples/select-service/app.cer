@@ -12,7 +12,7 @@ main(): Result<u64,String> ->
     args:Vec<String>=os:args(), if len(args)!=1 -> return Err("pass listener IP:port after --") end,
     listener:u64=0,
     // The winner's new listener must survive cleanup of its scoped task.
-    case select(open(clone(args)[0]),give_up()) of Ok(value) -> listener=value; Err(error) -> return Err(error) end,
+    case select(open(args[0]),give_up()) of Ok(value) -> listener=value; Err(error) -> return Err(error) end,
     session:ActorRef<Session>=spawn(Session), index:u64=0, handled:u64=0,
     while index<2{
         case serve(session,listener) of Ok(count) -> handled+=count; Err(error) -> tcp:close(listener),return Err(error) end,

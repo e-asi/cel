@@ -67,7 +67,7 @@ with<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
     i: u64 = 0,
     while i < n {
         k = clone(ks[i]),
-        case maps:get(m, clone(k)) of
+        case maps:get(m, k) of
             Some(v) -> maps:put(out, k, v);
             None -> {}
         end,
@@ -80,20 +80,20 @@ without<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        _ = maps:remove(m, clone(ks[i])),
+        _ = maps:remove(m, ks[i]),
         i += 1
     },
     m.
 
 /// 只更新已有键，缺键时返回 `Err`。
 update<K, V>(m: Map<K, V>, key: K, value: V): Result<Map<K, V>, String> ->
-    if not maps:has(m, clone(key)) -> return Err("missing map key") end,
+    if not maps:has(m, key) -> return Err("missing map key") end,
     maps:put(m, key, value),
     Ok(m).
 
 /// 对已有值原地应用回调，缺键时返回 `Err`。
 update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String> ->
-    case maps:get(m, clone(key)) of
+    case maps:get(m, key) of
         Some(old) -> {
             maps:put(m, key, f(old));
             Ok(m)
@@ -103,7 +103,7 @@ update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String> 
 
 /// 缺键时直接插入 `initial`，命中时调用 `f(old)` 原地更新并返回 `m`。
 update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>, initial: V): Map<K, V> ->
-    v = case maps:get(m, clone(key)) of Some(old) -> f(old); None -> initial end,
+    v = case maps:get(m, key) of Some(old) -> f(old); None -> initial end,
     maps:put(m, key, v),
     m.
 
@@ -111,7 +111,7 @@ update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>, initial: V): Map<K, V> ->
 merge_with<K, V>(left: Map<K, V>, right: Map<K, V>, f: Fn<K, V, V, V>): Map<K, V> ->
     for entry in to_list(right) {
         {k, v} = entry,
-        merged = case maps:get(left, clone(k)) of Some(old) -> f(clone(k), old, v); None -> v end,
+        merged = case maps:get(left, k) of Some(old) -> f(k, old, v); None -> v end,
         maps:put(left, k, merged)
     },
     left.
@@ -127,7 +127,7 @@ filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V> ->
     out: Map<K, V> = maps:new(),
     for entry in to_list(m) {
         {k, v} = entry,
-        if f(clone(k), clone(v)) -> maps:put(out, k, v) end
+        if f(k, v) -> maps:put(out, k, v) end
     },
     out.
 

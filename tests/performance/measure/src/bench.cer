@@ -20,7 +20,7 @@ fn map_cycle(size: u64) -> Result<u64, String> {
     i = 0;
     total: u64 = 0;
     while i < size {
-        total += maps:get_or(clone(items), i, 0),
+        total += maps:get_or(items, i, 0),
         maps:put(items, i, i + 1),
         maps:remove(items, i),
         i += 1
@@ -33,7 +33,7 @@ fn queue_cycle(size: u64) -> Result<u64, String> {
     i: u64 = 0;
     while i < size { queue = queue:push(queue, i), i += 1 }
     total: u64 = 0;
-    while not queue:is_empty(clone(queue)) {
+    while not queue:is_empty(queue) {
         {next, item} = queue:pop(queue),
         queue = next,
         total += case item of Some(value) -> value; None -> 0 end
@@ -47,7 +47,7 @@ fn set_cycle(size: u64) -> Result<u64, String> {
     while i < size { items = sets:add_element(items, i), i += 1 }
     i = 0;
     while i < size {
-        assert(sets:is_element(clone(items), i)),
+        assert(sets:is_element(items, i)),
         items = sets:del_element(items, i),
         i += 1
     }
@@ -117,12 +117,12 @@ fn run(case_name: String, rounds: u64, size: u64) -> Result<utTc::Stats, String>
         end;
         "glock" -> begin
             pool = glock:new(64)?;
-            defer { _ = glock:close(clone(pool)) }
+            defer { _ = glock:close(pool) }
             return utTc:tc(rounds, 4, fn_ref(lock_cycle, clone(pool), size));
         end;
         "glock_batch" -> begin
             pool = glock:new(64)?;
-            defer { _ = glock:close(clone(pool)) }
+            defer { _ = glock:close(pool) }
             return utTc:tc(rounds, 4, fn_ref(lock_batch, clone(pool), size));
         end;
         _ -> begin return Err("unknown benchmark case"); end
@@ -133,5 +133,5 @@ fn main() -> Result<utTc::Stats, String> {
     args = os:args();
     if len(args) == 0 -> begin return run("vector", 4, 8); end end
     if len(args) != 3 -> begin return Err("expected CASE REPETITIONS SIZE"); end end
-    return run(clone(args[0]), measure_args:number(clone(args[1]), 10000)?, measure_args:number(clone(args[2]), 65536)?);
+    return run(clone(args[0]), measure_args:number(args[1], 10000)?, measure_args:number(args[2], 65536)?);
 }

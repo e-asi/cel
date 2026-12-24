@@ -24,7 +24,7 @@ split<T>(tree: Tree<T>): Result<Option<{T, Tree<T>, Tree<T>}>, String> ->
         Tree::Empty -> Ok(None);
         Tree::Node(branch) ->
             value = clone(branch.value),
-            left: Tree<T> = heap_unbox(clone(branch.left))?,
+            left: Tree<T> = heap_unbox(branch.left)?,
             right: Tree<T> = heap_unbox(branch.right)?,
             Ok(Some({value, left, right}))
     end.
@@ -34,7 +34,7 @@ size<T>(tree: Tree<T>): Result<u64, String> ->
     case tree of
         Tree::Empty -> Ok(0);
         Tree::Node(branch) ->
-            left: Tree<T> = heap_unbox(clone(branch.left))?,
+            left: Tree<T> = heap_unbox(branch.left)?,
             right: Tree<T> = heap_unbox(branch.right)?,
             Ok(1 + size(left)? + size(right)?)
     end.
@@ -44,7 +44,7 @@ fold<T, A>(root: Tree<T>, acc: A, f: Fn<A, T, A>): Result<A, String> ->
     case split(root)? of
         None -> Ok(acc);
         Some({value, left, right}) ->
-            previous = fold(left, acc, clone(f))?,
+            previous = fold(left, acc, f)?,
             next = f(previous, value),
             fold(right, next, f)
     end.

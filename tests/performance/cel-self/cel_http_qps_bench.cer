@@ -22,7 +22,7 @@ actor HttpConn {
                             end
                         end
                     end; true -> begin
-                        _ = tcp:write(sock, clone(resp_close));
+                        _ = tcp:write(sock, resp_close);
                         _ = tcp:close(sock);
                         return;
                     end end
@@ -163,10 +163,10 @@ actor HttpClient {
                 buf = binary:concat(buf, chunk)?
             },
             if len(buf) != 66 -> begin return Err("bad http response length"); end end,
-            if binary:starts_with(clone(buf), clone(expected)) == false -> begin
+            if binary:starts_with(buf, expected) == false -> begin
                 return Err("bad http response content");
             end end,
-            head = binary:read_i64(clone(buf), 0, 32, true),
+            head = binary:read_i64(buf, 0, 32, true),
             body = binary:read_i64(buf, 62, 32, true),
             total += head + body,
             i += 1
@@ -187,10 +187,10 @@ actor HttpClient {
         }
         _ = tcp:close(sock);
         if len(buf) != 61 -> begin return Err("bad http response length"); end end
-        if binary:starts_with(clone(buf), expected) == false -> begin
+        if binary:starts_with(buf, expected) == false -> begin
             return Err("bad http response content");
         end end
-        head = binary:read_i64(clone(buf), 0, 32, true);
+        head = binary:read_i64(buf, 0, 32, true);
         body = binary:read_i64(buf, 57, 32, true);
         return Ok(head + body);
     }
@@ -211,10 +211,10 @@ actor HttpClient {
             },
             _ = tcp:close(sock),
             if len(buf) != 61 -> begin return Err("bad http response length"); end end,
-            if binary:starts_with(clone(buf), clone(expected)) == false -> begin
+            if binary:starts_with(buf, expected) == false -> begin
                 return Err("bad http response content");
             end end,
-            head = binary:read_i64(clone(buf), 0, 32, true),
+            head = binary:read_i64(buf, 0, 32, true),
             body = binary:read_i64(buf, 57, 32, true),
             total += head + body,
             i += 1
@@ -253,10 +253,10 @@ actor HttpClient {
             _ = tcp:close(sock),
             state.cli_close_ns += time:monotonic_ns() - t,
             if len(buf) != 61 -> begin return Err("bad http response length"); end end,
-            if binary:starts_with(clone(buf), clone(expected)) == false -> begin
+            if binary:starts_with(buf, expected) == false -> begin
                 return Err("bad http response content");
             end end,
-            head = binary:read_i64(clone(buf), 0, 32, true),
+            head = binary:read_i64(buf, 0, 32, true),
             body = binary:read_i64(buf, 57, 32, true),
             total += head + body,
             i += 1

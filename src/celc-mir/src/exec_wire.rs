@@ -1294,6 +1294,10 @@ pub fn encode_sync_functions(functions: &[Function], include_locations: bool) ->
             None => body.push(0),
         }
         encode_reg_vec(&f.parameters, &mut body);
+        put_var_u32(&mut body, f.borrowed_params.len() as u32);
+        for &b in &f.borrowed_params {
+            body.push(u8::from(b));
+        }
         put_var_u32(&mut body, f.kinds.len() as u32);
         for k in &f.kinds {
             encode_shape(k, &mut strings, &mut body);
@@ -1409,6 +1413,14 @@ pub fn decode_sync_functions(raw: &[u8]) -> Result<Vec<Function>, String> {
             None
         };
         let parameters = decode_reg_vec(body, &mut bpos)?;
+        let bp_n = get_var_u32(body, &mut bpos)? as usize;
+        if bp_n > 65536 {
+            return Err("CEXE borrowed_params count exceeds limit".into());
+        }
+        let mut borrowed_params = Vec::with_capacity(bp_n);
+        for _ in 0..bp_n {
+            borrowed_params.push(read_u8(body, &mut bpos)? != 0);
+        }
         let kinds_n = get_var_u32(body, &mut bpos)? as usize;
         if kinds_n > MAX_WIRE_ITEMS {
             return Err("CEXE kinds count exceeds limit".into());
@@ -1483,6 +1495,7 @@ pub fn decode_sync_functions(raw: &[u8]) -> Result<Vec<Function>, String> {
             file,
             locations,
             const_tables,
+            borrowed_params,
         });
     }
     if bpos != body.len() {

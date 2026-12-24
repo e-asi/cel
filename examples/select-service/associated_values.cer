@@ -14,7 +14,7 @@ impl Check for Pair{
     check(value:Self): bool -> value.left<100 andalso value.right<100.
 }
 checked<T:Extract+Check>(value:T): T::Item ->
-    assert(Check::check(clone(value))),
+    assert(Check::check(value)),
     Extract::extract(value).
 main(): Result<u64,String> ->
     assert(checked(Pair{left:7,right:8})?==15),

@@ -108,7 +108,7 @@ add(left: BigInt, right: BigInt): BigInt ->
     if left.negative == right.negative ->
         return normalized(left.negative, add_magnitude(left.digits, right.digits))
     end,
-    order = compare_magnitude(clone(left.digits), clone(right.digits)),
+    order = compare_magnitude(left.digits, right.digits),
     if order >= 0 ->
         normalized(left.negative, subtract_magnitude(left.digits, right.digits));
     _ ->
@@ -166,8 +166,8 @@ divmod(numerator: BigInt, denominator: BigInt): Result<{BigInt, BigInt}, String>
         remainder = normalized(false, extended).digits,
 
         digit: u64 = 0,
-        while compare_magnitude(clone(remainder), clone(denominator.digits)) >= 0 {
-            remainder = normalized(false, subtract_magnitude(remainder, clone(denominator.digits))).digits,
+        while compare_magnitude(remainder, denominator.digits) >= 0 {
+            remainder = normalized(false, subtract_magnitude(remainder, denominator.digits)).digits,
             digit = digit + 1
         },
         vec:push(quotient, digit)

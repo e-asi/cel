@@ -12,5 +12,5 @@ actor DocumentHolder{
     state{read:Option<Fn<Result<Document,String>>>=None;}
     Put(read:Fn<Result<Document,String>>): bool -> state.read=Some(read), true.
     Read(): Result<Document,String> ->
-        case clone(state.read) of Some(read) -> return read(); None -> return Err("empty") end.
+        case state.read of Some(read) -> return read(); None -> return Err("empty") end.
 }

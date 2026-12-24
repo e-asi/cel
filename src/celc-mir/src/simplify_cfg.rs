@@ -1779,7 +1779,7 @@ mod tests {
                 parameters: vec![Reg(0)],
                 kinds: vec![ValueShape::U64, ValueShape::U64, ValueShape::U64, record],
                 blocks: if first == Block(1) { vec![entry, forward, pack] } else { vec![entry, pack, forward] },
-                captures: vec![], recoverable: false, file: None, locations: vec![], const_tables: vec![],
+                captures: vec![], recoverable: false, file: None, locations: vec![], const_tables: vec![], borrowed_params: vec![],
             };
             let signatures = HashMap::from([(func.name.clone(), func.signature.clone())]);
             verify(&func, &signatures).unwrap();

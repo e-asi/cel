@@ -14,26 +14,26 @@ test_gb_trees_avl_rotations_delete_and_sorted_iter(): Result<bool, String> ->
         t = gb_trees:enter(t, j, j * 10),
         j -= 1
     },
-    assert(gb_trees:size(clone(t)) == 200),
-    assert((gb_trees:lookup(clone(t), 1) ?? -1) == 10),
-    assert((gb_trees:lookup(clone(t), 100) ?? -1) == 1000),
-    assert((gb_trees:lookup(clone(t), 200) ?? -1) == 2000),
-    assert((gb_trees:lookup(clone(t), 999) ?? -1) == -1),
+    assert(gb_trees:size(t) == 200),
+    assert((gb_trees:lookup(t, 1) ?? -1) == 10),
+    assert((gb_trees:lookup(t, 100) ?? -1) == 1000),
+    assert((gb_trees:lookup(t, 200) ?? -1) == 2000),
+    assert((gb_trees:lookup(t, 999) ?? -1) == -1),
     // Overwrite existing key
     t = gb_trees:enter(t, 50, 5555),
-    assert(gb_trees:size(clone(t)) == 200),
-    assert((gb_trees:lookup(clone(t), 50) ?? -1) == 5555),
+    assert(gb_trees:size(t) == 200),
+    assert((gb_trees:lookup(t, 50) ?? -1) == 5555),
     // Delete every even key (exercises leaf, 1-child, 2-child, and root deletions + rebalancing)
     d: i64 = 2,
     while d <= 200 {
         t = gb_trees:delete(t, d)?,
         d += 2
     },
-    assert(gb_trees:size(clone(t)) == 100),
-    assert((gb_trees:lookup(clone(t), 50) ?? -1) == -1),
-    assert((gb_trees:lookup(clone(t), 51) ?? -1) == 510),
+    assert(gb_trees:size(t) == 100),
+    assert((gb_trees:lookup(t, 50) ?? -1) == -1),
+    assert((gb_trees:lookup(t, 51) ?? -1) == 510),
     // Verify in-order iterator yields strictly increasing odd keys 1, 3, ..., 199
-    it = gb_trees:iterator(clone(t)),
+    it = gb_trees:iterator(t),
     expected_key: i64 = 1,
     count: i64 = 0,
     while true {
@@ -65,15 +65,15 @@ test_csv_toml_yaml_xml_template(): Result<bool, String> ->
 
     // 2. TOML
     cfg = toml:parse("# comment\ntitle = \"cel\"\n[server]\nhost = \"127.0.0.1\" # inline\nport = 8080\n")?,
-    assert((toml:get(clone(cfg), "title") ?? "") == "cel"),
-    assert((toml:get(clone(cfg), "server.host") ?? "") == "127.0.0.1"),
-    assert((toml:get(clone(cfg), "server.port") ?? "") == "8080"),
+    assert((toml:get(cfg, "title") ?? "") == "cel"),
+    assert((toml:get(cfg, "server.host") ?? "") == "127.0.0.1"),
+    assert((toml:get(cfg, "server.port") ?? "") == "8080"),
 
     // 3. YAML
     y = yaml:parse_flat("# app config\napp:\n  name: ucell\n  workers: 8\ndebug: true\n")?,
-    assert(maps:get_or(clone(y), "app.name", "") == "ucell"),
-    assert(maps:get_or(clone(y), "app.workers", "") == "8"),
-    assert(maps:get_or(clone(y), "debug", "") == "true"),
+    assert(maps:get_or(y, "app.name", "") == "ucell"),
+    assert(maps:get_or(y, "app.workers", "") == "8"),
+    assert(maps:get_or(y, "debug", "") == "true"),
 
     // 4. XML
     el = xml:element("msg", "a < b & \"c\""),
@@ -88,9 +88,9 @@ test_csv_toml_yaml_xml_template(): Result<bool, String> ->
     vars: Map<String, String> = maps:new(),
     maps:put(vars, "user", "Ada"),
     maps:put(vars, "role", "admin"),
-    rendered = template:render("Hello {{ user }} ({{! ignore }}{{role}}){{missing}}!", clone(vars)),
+    rendered = template:render("Hello {{ user }} ({{! ignore }}{{role}}){{missing}}!", vars),
     assert(rendered == "Hello Ada (admin)!"),
-    strict_ok = template:render_strict("Hi {{user}}", clone(vars))?,
+    strict_ok = template:render_strict("Hi {{user}}", vars)?,
     assert(strict_ok == "Hi Ada"),
     strict_err = template:render_strict("Hi {{nope}}", vars),
     _ = test:assert_err(strict_err, "missing template key should error")?,

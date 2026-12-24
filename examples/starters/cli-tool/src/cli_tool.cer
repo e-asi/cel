@@ -17,8 +17,8 @@ format_output(env_name: String, total: i64, as_json: bool): String ->
 main(): Result<String, String> ->
     args = os:args(),
     env_name = os:getenv("CEL_ENV", "dev")?,
-    as_json = if len(args) >= 1 -> clone(args)[0] == "--json"; _ -> false end,
-    if len(args) >= 1 andalso clone(args)[0] == "--fail" ->
+    as_json = if len(args) >= 1 -> args[0] == "--json"; _ -> false end,
+    if len(args) >= 1 andalso args[0] == "--fail" ->
         return Err("forced_cli_error")
     end,
     total = summarize(lists:seq(1, 3)),

@@ -5,16 +5,16 @@ import service.heap_report;
 
 numbers(text:String): Result<Vec<u64>,String> ->
     input:Json=json:parse(text)?, values:Vec<u64>=vec_new(),
-    if not str_starts_with(json:stringify(clone(input)),"[") -> return Err("array required") end,
-    case json:size(clone(input)) of
+    if not str_starts_with(json:stringify(input),"[") -> return Err("array required") end,
+    case json:size(input) of
         Some(count) -> begin i:u64=0;while i<count{
-            case json:at(clone(input),i) of Some(item) -> begin case json:as_u64(item) of Some(value) -> vec_push(values,value); None -> return Err("unsigned numbers required") end end; None -> return Err("array required") end,
+            case json:at(input,i) of Some(item) -> begin case json:as_u64(item) of Some(value) -> vec_push(values,value); None -> return Err("unsigned numbers required") end end; None -> return Err("array required") end,
             i+=1
         } end; None -> return Err("array required")
     end,
     Ok(values).
 main(): Result<u64,String> ->
-    input:String="[2,3,5]", args=os:args(), if len(args)>0 -> input=clone(args[0]) end,
+    input:String="[2,3,5]", args=os:args(), if len(args)>0 -> input=args[0] end,
     list:Heap<List<u64>>=heap_list(numbers(input)?)?,
     report=spawn(Report::<Heap<List<u64>>>),
     pending=request(report,Report::<Heap<List<u64>>>::Put(list)),

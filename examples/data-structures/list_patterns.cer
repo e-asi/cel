@@ -21,12 +21,12 @@ is_empty(items: List<String>): bool ->
 
 main(): Result<String, String> ->
     empty: List<String> = list:new(),
-    assert(is_empty(clone(empty))),
+    assert(is_empty(empty)),
     one = list:cons("tail", empty)?,
     two = list:cons("head", one)?,
-    assert(not is_empty(clone(two))),
-    assert(length(clone(two)) == 2),
-    assert(str_eq(take_head(clone(two)), "head")),
+    assert(not is_empty(two)),
+    assert(length(two) == 2),
+    assert(str_eq(take_head(two), "head")),
     result = case two of
         [head | tail] -> begin
             rest = case tail of

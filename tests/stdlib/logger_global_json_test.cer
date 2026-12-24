@@ -24,7 +24,7 @@ main(): Result<bool, String> ->
     fields: Vec<{String, String}> = vec_new(),
     fields.push({"req_id", "abc-123"}),
     line = logger:format_json(logger:level_info(), "http", "served", fields),
-    parsed = json:parse(clone(line))?,
+    parsed = json:parse(line)?,
     assert(option:is_some(json:keys(parsed))),
     assert(line.contains("\"level\":\"INFO\"")),
     assert(line.contains("\"tag\":\"http\"")),

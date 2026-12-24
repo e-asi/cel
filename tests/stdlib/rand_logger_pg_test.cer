@@ -2,13 +2,13 @@
 
 test_rand_deterministic_and_ops(): bool ->
     s0 = rand:seed(42),
-    {a1, s1} = rand:uniform_n(100, clone(s0)),
+    {a1, s1} = rand:uniform_n(100, s0),
     {a2, _} = rand:uniform_n(100, s0),
     {r, s2} = rand:uniform_range(10, 20, s1),
     {ok100, s3} = rand:chance(100, s2),
     {ok0, s4} = rand:chance(0, s3),
     {shuffled, s5} = rand:shuffle(vec_from([1, 2, 3, 4, 5]), s4),
-    {picked, _} = rand:pick(clone(shuffled), s5),
+    {picked, _} = rand:pick(shuffled, s5),
     a1 == a2
         andalso a1 >= 1 andalso a1 <= 100
         andalso r >= 10 andalso r <= 20

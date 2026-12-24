@@ -14,7 +14,7 @@ singleton<T>(value:T): Vec<T> ->
 empty<T>(): Vec<T> -> vec_new().
 
 copy_items<T>(values:Vec<T>): Vec<T> ->
- [clone(item) || item <- values].
+ [item || item <- values].
 
 increment<T:Integer>(value:T): T -> value+1.
 scalar_identity<T:Scalar>(value:T): T -> value.
@@ -24,10 +24,10 @@ main(): u64 ->
  title:String=relay("owned generics\n"),
  print(title),
  words:Vec<String>=singleton(clone(title)),
- copied:Vec<String>=copy_items(clone(words)),
+ copied:Vec<String>=copy_items(words),
  blank:Vec<String>=empty(),
 
- dictionary:Map<String,Vec<String>>=identity(#{clone(title)=>clone(copied)}),
+ dictionary:Map<String,Vec<String>>=identity(#{title=>clone(copied)}),
  owned_map=relay(clone(dictionary)),
  bytes:Binary=relay(<<0,127,255>>),
  prefix:Binary=binary_slice(bytes,0,2),

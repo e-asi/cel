@@ -79,7 +79,7 @@ fn test_grant_after_fault_and_holder_snapshot() -> Result<bool, String> {
 }
 
 fn insert(table: u64, values: Vec<Option<Binary>>) -> Result<std_glock::Txn<bool>, String> {
-    assert(byte_is(clone(values[0]), 0));
+    assert(byte_is(values[0], 0));
     assert(case values[1] of None -> true; Some(_) -> false end);
     writes = two_writes(table);
     return Ok(std_glock::Txn::Write({true, writes}));
@@ -100,7 +100,7 @@ fn test_transaction_writes_only_locked_rows() -> Result<bool, String> {
     vec_push(both, second);
     assert(std_glock:txn(clone(pool), clone(both), fn_ref(insert, table), 1000)?);
     values = std_glock:lock_get(clone(pool), both, 1000)?;
-    assert(byte_is(clone(values[0]), 9) andalso byte_is(clone(values[1]), 8));
+    assert(byte_is(values[0], 9) andalso byte_is(values[1], 8));
     std_table:close(table)?;
     return std_glock:close(pool);
 }

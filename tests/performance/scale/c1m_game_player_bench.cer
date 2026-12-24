@@ -106,7 +106,7 @@ compute_bag_power(bag: Vec<BagItem>, bonus: u64): u64 ->
     idx: u64 = 0,
     acc: u64 = 0,
     while idx < n {
-        it = clone(bag[idx]),
+        it = bag[idx],
         acc = acc + it.item_id + it.count * it.grade + bonus,
         idx = idx + 1
     },
@@ -161,7 +161,7 @@ stop_player_state(st: PlayerState): PlayerState ->
 step_fast_tick(st: PlayerState, cmd: FastTick): {PlayerState, u64} ->
     skey = cmd.skill_key,
     skills_mut = st.skills,
-    prev_sk = maps:get_or(clone(skills_mut), clone(skey), 0),
+    prev_sk = maps:get_or(skills_mut, skey, 0),
     next_sk = prev_sk + 1,
     maps:put(skills_mut, skey, next_sk),
 
@@ -173,7 +173,7 @@ step_fast_tick(st: PlayerState, cmd: FastTick): {PlayerState, u64} ->
 
     slot_idx = next_level % 4,
     bag_in = st.bag,
-    old_item = clone(bag_in[slot_idx]),
+    old_item = bag_in[slot_idx],
     upd_count = old_item.count + 1,
     bag_in[slot_idx] = BagItem {
         item_id: old_item.item_id,
@@ -181,7 +181,7 @@ step_fast_tick(st: PlayerState, cmd: FastTick): {PlayerState, u64} ->
         grade: old_item.grade
     },
     bscore = old_item.item_id + upd_count + old_item.grade,
-    nlen = len(clone(st.name)) + len(clone(st.guild)),
+    nlen = len(st.name) + len(st.guild),
     cp = next_level * 100 + next_atk + next_sk * 10 + bscore + nlen,
 
     next_st = PlayerState {
@@ -213,14 +213,14 @@ dispatch_heavy_tick(st: PlayerState, cmd: SyncPacketTick): PlayerState ->
         Ok(b) -> b;
         Err(_) -> 0
     end,
-    gbonus = compute_bag_power(clone(st.bag), raw_b),
+    gbonus = compute_bag_power(st.bag, raw_b),
     skey = cmd.skill_key,
     skills_mut = st.skills,
-    prev_sk = maps:get_or(clone(skills_mut), clone(skey), 0),
+    prev_sk = maps:get_or(skills_mut, skey, 0),
     next_sk = prev_sk + 1,
-    maps:put(skills_mut, clone(skey), next_sk),
+    maps:put(skills_mut, skey, next_sk),
     dyn_cd_key = "cd_" + skey,
-    maps:put(skills_mut, clone(dyn_cd_key), next_sk * 3),
+    maps:put(skills_mut, dyn_cd_key, next_sk * 3),
     _ = maps:remove(skills_mut, dyn_cd_key),
     pkt = cmd.pkt_frame,
     frame_tag: u64 = case len(pkt) >= 2 of

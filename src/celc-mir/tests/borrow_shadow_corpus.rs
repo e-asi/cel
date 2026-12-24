@@ -85,10 +85,18 @@ fn shadow_checker_corpus_zero_false_positives_on_valid_lowered_cer() {
 
 #[test]
 fn shadow_checker_end_to_end_lowered_cer_positive_and_negative() {
-    // Valid .cer program with Vec/String/Map mutations, loops, clones, and branches.
+    // Valid .cer program with Vec/String/Map mutations, loops, clones, read-only borrows, and consuming moves.
     let valid_src = r#"
-consume(s: String) -> u64 {
+inspect(s: String) -> u64 {
     return len(s);
+}
+inspect_two(a: String, b: String) -> u64 {
+    return len(a) + len(b);
+}
+consume(s: String) -> u64 {
+    v: Vec<String> = vec_new();
+    vec_push(v, s);
+    return len(v);
 }
 main() -> u64 {
     v: Vec<i64> = vec_new();
@@ -98,11 +106,13 @@ main() -> u64 {
         i = i + 1
     }
     s: String = "hello";
+    r1: u64 = inspect(s);
+    r2: u64 = inspect_two(s, s);
     s2: String = clone(s);
     a: u64 = consume(s2);
     b: u64 = len(s);
     c: u64 = len(v);
-    return a + b + c;
+    return r1 + r2 + a + b + c;
 }
 "#;
     let ast = celc_parser::parse(valid_src).expect("parse valid");
@@ -114,10 +124,12 @@ main() -> u64 {
         report.diagnostics
     );
 
-    // Invalid .cer program that lowers to MIR with a use-after-move of String.
+    // Invalid .cer program that lowers to MIR with a genuine use-after-move of String.
     let invalid_src = r#"
 consume(s: String) -> u64 {
-    return len(s);
+    v: Vec<String> = vec_new();
+    vec_push(v, s);
+    return len(v);
 }
 main() -> u64 {
     s: String = "moved";
@@ -143,7 +155,11 @@ main() -> u64 {
 fn shadow_checker_detects_branch_loop_and_double_move_on_lowered_cer() {
     // 1. Conditional branch move followed by use at join.
     let branch_src = r#"
-consume(s: String) -> u64 { return len(s); }
+consume(s: String) -> u64 {
+    v: Vec<String> = vec_new();
+    vec_push(v, s);
+    return len(v);
+}
 main(flag: bool) -> u64 {
     s: String = "branch";
     if flag -> begin
@@ -166,7 +182,11 @@ main(flag: bool) -> u64 {
 
     // 2. Move of outer String inside a loop body.
     let loop_src = r#"
-consume(s: String) -> u64 { return len(s); }
+consume(s: String) -> u64 {
+    v: Vec<String> = vec_new();
+    vec_push(v, s);
+    return len(v);
+}
 main(n: i64) -> u64 {
     s: String = "loop";
     i: i64 = 0;
@@ -190,9 +210,14 @@ main(n: i64) -> u64 {
         report.diagnostics
     );
 
-    // 3. Double move of the same String in a single call.
+    // 3. Double move of the same String in a single consuming call.
     let dbl_src = r#"
-take_two(a: String, b: String) -> u64 { return len(a) + len(b); }
+take_two(a: String, b: String) -> u64 {
+    v: Vec<String> = vec_new();
+    vec_push(v, a);
+    vec_push(v, b);
+    return len(v);
+}
 main() -> u64 {
     s: String = "dup";
     return take_two(s, s);

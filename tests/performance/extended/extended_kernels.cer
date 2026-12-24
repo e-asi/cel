@@ -150,7 +150,7 @@ fn codecs_zlib_roundtrip(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        z = zlib:compress(clone(big))?,
+        z = zlib:compress(big)?,
         uz = zlib:uncompress(z)?,
         total = mix(total, zlib:crc32(uz)),
         i += 1
@@ -164,8 +164,8 @@ fn codecs_crypto_sha256(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        d = crypto:sha256(clone(msg))?,
-        mac = crypto:hmac_sha256(clone(key), clone(msg))?,
+        d = crypto:sha256(msg)?,
+        mac = crypto:hmac_sha256(key, msg)?,
         total = mix(total, d[0] + mac[0]),
         i += 1
     }
@@ -177,7 +177,7 @@ fn codecs_re_match(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        rep = re:replace_all(clone(subj), "[0-9]+", "N")?,
+        rep = re:replace_all(subj, "[0-9]+", "N")?,
         total = mix(total, len(rep)),
         i += 1
     }
@@ -189,7 +189,7 @@ fn codecs_json_parse(n: u64, seed: u64) -> Result<u64, String> {
     total: u64 = seed % 1000000007;
     i: u64 = 0;
     while i < n {
-        doc = json:parse(clone(payload))?,
+        doc = json:parse(payload)?,
         ks = json:keys(doc),
         total = mix(total, if option:is_some(ks) -> 1; _ -> 0 end),
         i += 1

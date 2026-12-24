@@ -22,7 +22,7 @@ impl Decode for JsonRecordCodec{
         time:sleep_ms(0),
         document=json:parse(text)?,
         name:String="", count:u64=0,
-        case json:get(clone(document),"name") of
+        case json:get(document,"name") of
             Some(field) -> begin case json:as_str(field) of Some(label) -> name=label; None -> return Err("name must be text") end end;
             None -> return Err("name required")
         end,

@@ -8,6 +8,6 @@ impl Extract for Pair{
 impl Check for Pair{check(value:Self): bool -> value.left<100 andalso value.right<100.}
 checked<T,U>(value:T): T::Item
 where T:Extract<Item=Result<U,String>>+Check,U:Integer ->
-    assert(Check::check(clone(value))),
+    assert(Check::check(value)),
     Extract::extract(value).
 main(): Result<u64,String> -> assert(checked(Pair{left:7,right:8})?==15), Ok(0).

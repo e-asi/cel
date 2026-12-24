@@ -195,7 +195,7 @@ match_object(table: u64, pattern: Term): Result<Vec<Term>, String> ->
     rows = tab2list(table)?,
     out: Vec<Term> = vec:new(),
     for row in rows {
-        if matches_object(clone(pattern), clone(row))? -> vec:push(out,row) end
+        if matches_object(pattern, row)? -> vec:push(out,row) end
     },
     Ok(out).
 
@@ -206,7 +206,7 @@ matches_object(pattern: Term, value: Term): Result<bool, String> ->
 
 /// OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 atom。
 is_match_variable(name: atom): bool ->
-    bytes = term:atom_to_binary(name), n = binary:length(clone(bytes)),
+    bytes = term:atom_to_binary(name), n = binary:length(bytes),
     if n<2 orelse bytes[0]!=36 orelse (n>2 andalso bytes[1]==48) -> return false end,
     i:u64=1,
     while i<n {
@@ -216,7 +216,7 @@ is_match_variable(name: atom): bool ->
 
 /// 递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。
 bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Option<Map<atom,Binary>>,String> ->
-    name = term:as_atom(clone(pattern)) ?? 'nil',
+    name = term:as_atom(pattern) ?? 'nil',
     if name=='_' -> return Ok(Some(bindings)) end,
     if is_match_variable(name) ->
         encoded=term:term_to_binary(value)?,
@@ -225,7 +225,7 @@ bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Opti
             None -> maps:put(bindings,name,encoded), return Ok(Some(bindings))
         end
     end,
-    if term:tag(clone(pattern))!=term:tag(clone(value)) -> return Ok(None) end,
+    if term:tag(pattern)!=term:tag(value) -> return Ok(None) end,
     case clone(pattern) of
         Term::List(items) -> bind_sequence(items,value,bindings);
         Term::Tuple(items) -> bind_sequence(items,value,bindings);
@@ -233,10 +233,10 @@ bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Opti
             pairs: Vec<{atom,Heap<Term>}> = [{key,item} || key := item <- entries];
             for pair in pairs {
                 {key,item} = pair,
-                found = term:get(clone(value),key)?,
+                found = term:get(value,key)?,
                 case found of
                     None -> return Ok(None);
-                    Some(v) -> case bind_object(heap_unbox(item)?,v,clone(bindings))? of
+                    Some(v) -> case bind_object(heap_unbox(item)?,v,bindings)? of
                         Some(next) -> bindings=next;
                         None -> return Ok(None)
                     end
@@ -250,13 +250,13 @@ bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Opti
 
 /// 按字段顺序传递同一组变量绑定，遇到不匹配立即停止。
 bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom,Binary>): Result<Option<Map<atom,Binary>>,String> ->
-    n = lists:length(clone(items)),
-    if n != (term:size(clone(value)) ?? 0) -> return Ok(None) end,
+    n = lists:length(items),
+    if n != (term:size(value) ?? 0) -> return Ok(None) end,
     i:u64=0,
     while i<n {
         expected: Term = heap_unbox(clone(items[i]))?,
-        case term:at(clone(value),i)? of
-            Some(v) -> case bind_object(expected,v,clone(bindings))? of
+        case term:at(value,i)? of
+            Some(v) -> case bind_object(expected,v,bindings)? of
                 Some(next) -> bindings=next;
                 None -> return Ok(None)
             end;

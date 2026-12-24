@@ -111,7 +111,7 @@ divide(left: Decimal, right: Decimal, scale: u64): Result<Decimal, String> ->
     _ ->
         b = bigint:shift_decimal(b, left_scale - difference)
     end,
-    {quotient, remainder} = bigint:divmod(a, clone(b))?,
+    {quotient, remainder} = bigint:divmod(a, b)?,
     odd = len(quotient.digits) > 0 andalso quotient.digits[0] % 2 == 1,
     twice_remainder = bigint:add(clone(remainder), remainder),
     order = bigint:compare(twice_remainder, b),

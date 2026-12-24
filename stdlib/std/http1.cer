@@ -54,7 +54,7 @@ chunks(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String
     while true {
         size_line = line(socket, metadata, start, timeout)?,
         metadata -= len(size_line),
-        n = http:chunk_size(clone(size_line))?,
+        n = http:chunk_size(size_line)?,
         vec:push(parts, size_line),
         if n == 0 -> break end,
         if n > left -> return Err("HTTP body exceeds limit") end,
@@ -68,17 +68,17 @@ chunks(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String
     while true {
         trailer = line(socket, trailer_limit, start, timeout)?,
         trailer_limit -= len(trailer),
-        last = crypto:hash_equals(clone(trailer), <<13,10>>),
+        last = crypto:hash_equals(trailer, <<13,10>>),
         vec:push(parts, trailer),
         if last -> break end
     },
     http:decode_chunked(binary:concat_parts(parts)?, limit).
 
 body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: u64): Result<Binary, String> ->
-    case http:header(clone(head), "transfer-encoding") of
+    case http:header(head, "transfer-encoding") of
         Some(te) -> {
             te_low = string:lowercase(te);
-            if string:contains(clone(te_low), "chunked") ->
+            if string:contains(te_low, "chunked") ->
                 return chunks(socket, limit, start, timeout)
             end;
             if string:trim(te_low) != "identity" ->
@@ -87,7 +87,7 @@ body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: 
         };
         None -> {}
     end,
-    if option:is_some(http:header(clone(head), "content-length")) ->
+    if option:is_some(http:header(head, "content-length")) ->
         length = json:get(head, "content_length") ?? json:null(),
         n = json:as_u64(length) ?? 0,
         return fixed_body(socket, n, limit, start, timeout)
@@ -121,7 +121,7 @@ recv_response(socket: u64, method: String, max_body: u64, timeout_ms: u64): Resu
     case recv_response_head(socket, timeout_ms)? of
         None -> Ok(None);
         Some(head) ->
-            field = json:get(clone(head), "status") ?? json:null(),
+            field = json:get(head, "status") ?? json:null(),
             status = json:as_u64(field) ?? 0,
             m_up = string:uppercase(method),
             empty = m_up == "HEAD" orelse status < 200 orelse status == 204 orelse status == 304

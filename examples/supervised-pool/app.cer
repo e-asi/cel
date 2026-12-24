@@ -6,7 +6,7 @@ main(): Result<u64,String> ->
     args:Vec<String>=os:args(),
     if len(args)!=1 -> return Err("pass echo peer IP:port after --") end,
     pool:ActorRef<Pool>=spawn(Pool),
-    case call(pool,Pool::Init(clone(args)[0],2,500,30)) of Ok(value) -> begin end; Err(error) -> return Err(error) end,
+    case call(pool,Pool::Init(args[0],2,500,30)) of Ok(value) -> begin end; Err(error) -> return Err(error) end,
     case call(pool,Pool::Checkout()) of Ok(first) -> begin
     case call(pool,Pool::Checkout()) of Ok(second) -> begin
     case call(pool,Pool::Checkout()) of Ok(lease) -> assert(false); Err(error) -> assert(str_contains(error,"exhausted")) end

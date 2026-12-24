@@ -6,7 +6,7 @@ impl Total for Heap<Tree>{
     total(value:Self): Result<u64,String> ->
         case heap_unbox(value)? of
             Tree::Leaf(number) -> return Ok(number);
-            Tree::Branch(children) -> return Ok(Total::total(clone(children.left))?+Total::total(children.right)?)
+            Tree::Branch(children) -> return Ok(Total::total(children.left)?+Total::total(children.right)?)
         end.
 }
 main(): Result<u64,String> ->

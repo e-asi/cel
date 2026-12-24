@@ -25,16 +25,16 @@ actor Server {
         index:u64=0,
         while index<2{worker:ActorRef<Worker>=spawn(Worker),vec_push(state.workers,worker),index+=1},
         state.listener=Some(listener), state.acceptor=Some(acceptor), state.counter=Some(counter),
-        send(acceptor,Acceptor::Run(listener,clone(state.workers),counter,lines)),
+        send(acceptor,Acceptor::Run(listener,state.workers,counter,lines)),
         Ok(true).
     Stop(): u64 ->
         // First stop admission, then wait at mailbox barriers. No Actor is
         // killed while its current request is still running.
         case state.listener of Some(listener) -> tcp:close(listener),state.listener=None; None -> begin end end,
-        case clone(state.acceptor) of Some(acceptor) -> call(acceptor,Acceptor::Done()),stop(acceptor,Acceptor),state.acceptor=None; None -> begin end end,
+        case state.acceptor of Some(acceptor) -> call(acceptor,Acceptor::Done()),stop(acceptor,Acceptor),state.acceptor=None; None -> begin end end,
         for worker in state.workers{call(worker,Worker::Done()),stop(worker,Worker)},
         vec_clear(state.workers),
         total:u64=0,
-        case clone(state.counter) of Some(counter) -> total=call(counter,Counter::Total()),stop(counter,Counter),state.counter=None; None -> begin end end,
+        case state.counter of Some(counter) -> total=call(counter,Counter::Total()),stop(counter,Counter),state.counter=None; None -> begin end end,
         total.
 }

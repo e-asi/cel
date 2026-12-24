@@ -10,7 +10,7 @@ input(): Event ->
 
 main(): i64 ->
     event = input(),
-    selected = case clone(event) of
+    selected = case event of
         Event::Data(#{'missing' := [a, a]}) -> 0;
         Event::Data(#{'items' := [a, a]}) -> a;
         _ -> 0

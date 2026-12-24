@@ -22,7 +22,7 @@ actor SampleNetwork {
     Init(reader: ActorRef<TcpReader>): Result<{String, u64}, String> ->
         state.listener = tcp:listen("127.0.0.1:0")?,
         state.address = tcp:sockname(state.listener)?,
-        state.active = tcp:connect_timeout(clone(state.address), 1500)?,
+        state.active = tcp:connect_timeout(state.address, 1500)?,
         accepted = tcp:accept_timeout(state.listener, 1500)?,
         controlling_process(reader, TcpReader, accepted)?,
         state.ws_listener = ws:listen("127.0.0.1:0", "", "")?,
@@ -36,7 +36,7 @@ actor SampleNetwork {
                     current > count + 32 -> current - 32;
                     _ -> count end,
         while len(state.pairs) < target {
-            left = tcp:connect_timeout(clone(state.address), 1500)?,
+            left = tcp:connect_timeout(state.address, 1500)?,
             case tcp:accept_timeout(state.listener, 1500) of
                 Ok(right) -> vec_push(state.pairs, {left, right});
                 Err(error) -> tcp:close(left)?, return Err(error)

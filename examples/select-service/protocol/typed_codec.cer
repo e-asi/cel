@@ -12,7 +12,7 @@ trait Decode{
     decode(codec:Self,text:String): Result<Self::Item,String>;
     checked(codec:Self,text:String): Result<Self::Item,String> ->
         value=Decode::decode(codec,text)?,
-        if not Validate::validate(clone(value))? -> return Err("validation rejected") end,
+        if not Validate::validate(value)? -> return Err("validation rejected") end,
         Ok(value).
 }
 trait CodecInfo{
@@ -21,5 +21,5 @@ trait CodecInfo{
 enum Decoded<C:Decode+CodecInfo>{Item(C::Item)}
 
 decode_request<C:Decode+CodecInfo>(codec:C,text:String): Result<C::Item,String> ->
-    assert(len(CodecInfo::name(clone(codec)))>0),
+    assert(len(CodecInfo::name(codec))>0),
     Decode::checked(codec,text).

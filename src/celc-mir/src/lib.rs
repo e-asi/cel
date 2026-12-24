@@ -20,6 +20,7 @@ pub mod helpers;
 pub mod tagged;
 pub mod nested;
 pub mod heap_ownership;
+pub mod alias_safety;
 pub mod vector_liveness;
 pub mod borrow_shadow;
 pub mod simplify_cfg;

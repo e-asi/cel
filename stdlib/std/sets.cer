@@ -61,7 +61,7 @@ intersection_iter<T>(small: Set<T>, large: Set<T>): Set<T> ->
     i: u64 = 0,
     while i < n {
         k = clone(ks[i]),
-        if maps:has(large.entries, clone(k)) -> maps:put(entries, k, true) end,
+        if maps:has(large.entries, k) -> maps:put(entries, k, true) end,
         i += 1
     },
     Set { entries }.
@@ -78,7 +78,7 @@ subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        maps:remove(a.entries, clone(ks[i])),
+        maps:remove(a.entries, ks[i]),
         i += 1
     },
     a.
@@ -90,7 +90,7 @@ is_subset<T>(a: Set<T>, b: Set<T>): bool ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if not maps:has(b.entries, clone(ks[i])) -> return false end,
+        if not maps:has(b.entries, ks[i]) -> return false end,
         i += 1
     },
     true.
@@ -100,7 +100,7 @@ disjoint_iter<T>(small: Set<T>, large: Set<T>): bool ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        if maps:has(large.entries, clone(ks[i])) -> return false end,
+        if maps:has(large.entries, ks[i]) -> return false end,
         i += 1
     },
     true.

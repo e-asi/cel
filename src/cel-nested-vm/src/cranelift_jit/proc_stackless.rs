@@ -4187,9 +4187,11 @@ impl StacklessProcTable {
         for (tag, target_opt) in variant_targets.iter().enumerate() {
             if let Some(target_name) = target_opt {
                 if let Some(&target_fn) = helpers_by_name.get(target_name.as_str()) {
+                    let mut root_base = target_fn.clone();
+                    root_base.borrowed_params.clear();
                     let inlined = build_opportunistic_inlined_mir(
                         &format!("__cel_ps_variant_{tag}"),
-                        target_fn,
+                        &root_base,
                         false,
                         &helpers_by_name,
                         &reaches_suspend,
@@ -4202,9 +4204,11 @@ impl StacklessProcTable {
         }
 
         let general_fn = if need_general_fallback {
+            let mut gen_base = seg_fn.clone();
+            gen_base.borrowed_params.clear();
             Some(build_opportunistic_inlined_mir(
                 "__cel_ps_general_spawn",
-                seg_fn,
+                &gen_base,
                 false,
                 &helpers_by_name,
                 &reaches_suspend,
@@ -4942,7 +4946,9 @@ fn extract_spawn_variant_targets(
                     field_of_reg.insert(*dest, *index);
                 }
                 Op::Clone { dest, source } => {
-                    if let Some(&fidx) = field_of_reg.get(source) {
+                    if Some(*source) == extracted_env {
+                        extracted_env = Some(*dest);
+                    } else if let Some(&fidx) = field_of_reg.get(source) {
                         field_of_reg.insert(*dest, fidx);
                     } else {
                         arm_clean = false;

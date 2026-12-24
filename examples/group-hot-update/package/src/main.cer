@@ -6,10 +6,10 @@ actor Counter{
 actor Manager{
  state{target:Option<ActorRef<Counter>>=None}
  Add(value:i64): i64 ->
-  case clone(state.target) of
+  case state.target of
    Some(target) -> return call(target,Counter::Add(value));
    None -> target:ActorRef<Counter>=spawn(Counter),state.target=Some(target),return call(target,Counter::Add(value))
   end.
  Total(): i64 ->
-  case clone(state.target) of Some(target) -> return call(target,Counter::Total()); None -> return 0 end.
+  case state.target of Some(target) -> return call(target,Counter::Total()); None -> return 0 end.
 }

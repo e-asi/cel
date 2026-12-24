@@ -46,7 +46,7 @@ actor ObserverLab {
         workers = number(state.idle_count),
         rows = number(state.rows),
         pairs = number(state.pairs),
-        ws_addr = clone(state.ws_address),
+        ws_addr = state.ws_address,
         load = case state.driver of Some(driver) -> "on"; None -> "off" end,
         Ok("worker=${id} idle=${workers} rows=${rows} tcp_pairs=${pairs} ws=${ws_addr} load=${load}").
 
@@ -160,7 +160,7 @@ resize(lab: ActorRef<ObserverLab>, resource: atom, count: u64): Result<String, S
     Ok("${label}: ${n}").
 
 read_number(input: Json, key: String): Result<u64, String> ->
-    case json:get(input, clone(key)) of
+    case json:get(input, key) of
         Some(value) -> case json:as_u64(value) of
             Some(number) -> return Ok(number);
             None -> return Err("expected unsigned integer: ${key}")
@@ -169,19 +169,19 @@ read_number(input: Json, key: String): Result<u64, String> ->
     end.
 
 command(lab: ActorRef<ObserverLab>, input: Json): Result<String, String> ->
-    case json:get(clone(input), "op") of
+    case json:get(input, "op") of
         Some(value) -> begin
             case json:as_str(value) of
                 Some(op) -> if
-                    str_eq(clone(op), "status") -> return call(lab, ObserverLab::Status());
-                    str_eq(clone(op), "actors") -> return resize(lab, 'actors', read_number(input, "count")?);
-                    str_eq(clone(op), "rows") -> return resize(lab, 'rows', read_number(input, "count")?);
-                    str_eq(clone(op), "sockets") -> return resize(lab, 'sockets', read_number(input, "count")?);
-                    str_eq(clone(op), "queue") -> return call(lab, ObserverLab::Queue(read_number(clone(input), "ms")?, read_number(input, "count")?));
-                    str_eq(clone(op), "burst") -> return call(lab, ObserverLab::Burst(read_number(input, "count")?));
-                    str_eq(clone(op), "crash") -> return call(lab, ObserverLab::Crash());
-                    str_eq(clone(op), "pulse") -> return call(lab, ObserverLab::Pulse());
-                    str_eq(clone(op), "load_on") -> begin
+                    str_eq(op, "status") -> return call(lab, ObserverLab::Status());
+                    str_eq(op, "actors") -> return resize(lab, 'actors', read_number(input, "count")?);
+                    str_eq(op, "rows") -> return resize(lab, 'rows', read_number(input, "count")?);
+                    str_eq(op, "sockets") -> return resize(lab, 'sockets', read_number(input, "count")?);
+                    str_eq(op, "queue") -> return call(lab, ObserverLab::Queue(read_number(input, "ms")?, read_number(input, "count")?));
+                    str_eq(op, "burst") -> return call(lab, ObserverLab::Burst(read_number(input, "count")?));
+                    str_eq(op, "crash") -> return call(lab, ObserverLab::Crash());
+                    str_eq(op, "pulse") -> return call(lab, ObserverLab::Pulse());
+                    str_eq(op, "load_on") -> begin
                         send(lab, ObserverLab::Load(true));
                         return Ok("background load on");
                     end;
@@ -231,7 +231,7 @@ main(): Result<u64, String> ->
     args = os:args(),
     if len(args) != 2 -> return Err("start with launch.mjs") end,
     address = clone(args)[0],
-    if not str_starts_with(clone(address), "127.0.0.1:") -> return Err("expected a loopback console") end,
+    if not str_starts_with(address, "127.0.0.1:") -> return Err("expected a loopback console") end,
     socket = tcp:connect_timeout(address, 5000)?,
     // Long-lived subscriptions and child specifications belong to the service,
     // so start them without inheriting a synchronous Actor call's deadline.
@@ -252,6 +252,6 @@ main(): Result<u64, String> ->
     send(reader, TcpReader::Start(accepted)),
     console = spawn(Console),
     controlling_process(console, Console, socket)?,
-    send(console, Console::Start(socket, lab, clone(args)[1])),
+    send(console, Console::Start(socket, lab, args[1])),
     application:wait_shutdown(),
     Ok(0).

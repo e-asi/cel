@@ -2,9 +2,9 @@
 
 test_filename(): bool ->
     joined = filename:join("/usr/local", "bin/cel.cer"),
-    string:eq(filename:basename(clone(joined)), "cel.cer")
-        andalso string:eq(filename:dirname(clone(joined)), "/usr/local/bin")
-        andalso string:eq(filename:extension(clone(joined)), ".cer")
+    string:eq(filename:basename(joined), "cel.cer")
+        andalso string:eq(filename:dirname(joined), "/usr/local/bin")
+        andalso string:eq(filename:extension(joined), ".cer")
         andalso string:eq(filename:rootname(clone(joined)), "/usr/local/bin/cel")
         andalso string:eq(filename:pathtype(joined), "absolute").
 
@@ -18,7 +18,7 @@ test_calendar_and_rfc3339(): bool ->
 
 test_uri_string(): Result<bool, String> ->
     parsed = uri_string:parse("https://user@example.com:8443/a/b?x=1#top"),
-    rebuilt = uri_string:recompose(clone(parsed)),
+    rebuilt = uri_string:recompose(parsed),
     enc = uri_string:percent_encode("hello world/中文"),
     dec = uri_string:percent_decode(enc)?,
     qp: Vec<{String, String}> = vec:new(),
@@ -38,7 +38,7 @@ test_re_matching_and_replace(): Result<bool, String> ->
 
 test_json_alias(): Result<bool, String> ->
     j = json:parse("{\"k\":7,\"ok\":true}")?,
-    k = json:as_i64(json:get(clone(j), "k") ?? json:null()) ?? 0,
+    k = json:as_i64(json:get(j, "k") ?? json:null()) ?? 0,
     ok = json:as_bool(json:get(j, "ok") ?? json:null()) ?? false,
     Ok(k == 7 andalso ok).
 

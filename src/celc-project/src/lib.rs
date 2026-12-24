@@ -929,7 +929,7 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
         Expr::Variable(v) => resolver.locals.contains(v)
          || celc_parser::is_anonymous_name(v)
          || resolver.functions_of(&resolver.module.name).is_some_and(|t| t.contains_key(v))
-         || resolver.type_export(v).is_err(),
+         || (resolver.type_export(v).is_err() && resolver.function(std::slice::from_ref(v)).is_ok()),
         _ => true,
        },
        _ => false,

@@ -8,7 +8,7 @@ actor H2Server {
             stream = http2:accept_request_timeout(session, 5000)?,
             req = http2:read_request(stream)?,
             headers: Vec<Binary> = vec:new(),
-            _ = http2:respond_timeout(stream, 200, headers, clone(req[2]), 5000)?,
+            _ = http2:respond_timeout(stream, 200, headers, req[2], 5000)?,
             i += 1
         }
         _ = http2:close(session)?;

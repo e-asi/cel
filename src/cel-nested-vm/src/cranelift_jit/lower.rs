@@ -13296,10 +13296,10 @@ struct BinarySlicePlan {
 
 fn collect_exit_binary_reads(func: &Function, exit: &Option<Exit>, out: &mut Vec<Reg>) {
     match exit {
-        Some(Exit::Return(r)) if func.kinds[r.0] == ValueShape::Binary => out.push(*r),
+        Some(Exit::Return(r)) if !func.kinds[r.0].is_copy_value() => out.push(*r),
         Some(Exit::ReturnCaptured { reply, values }) => {
             for r in reply.iter().chain(values) {
-                if func.kinds[r.0] == ValueShape::Binary { out.push(*r); }
+                if !func.kinds[r.0].is_copy_value() { out.push(*r); }
             }
         }
         _ => {}
@@ -13472,9 +13472,9 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                 }
                 for op in &func.blocks[s].operations {
                     if let Op::Phi { dest, sources } = op {
-                        if func.kinds[dest.0] == ValueShape::Binary {
+                        if !func.kinds[dest.0].is_copy_value() {
                             for &(pred, reg) in sources {
-                                if pred.0 == b_idx {
+                                if pred.0 == b_idx && !func.kinds[reg.0].is_copy_value() {
                                     out_set.insert(reg);
                                 }
                             }
@@ -13495,7 +13495,7 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                     cur.remove(&d);
                 }
                 for r in celc_mir::nested::operand_iter(op) {
-                    if func.kinds[r.0] == ValueShape::Binary { cur.insert(r); }
+                    if !func.kinds[r.0].is_copy_value() { cur.insert(r); }
                 }
             }
             if out_set != live_out[b_idx] || cur != live_in[b_idx] {
@@ -13506,10 +13506,11 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
         }
     }
 
-    // 3. Unique ownership for Binary registers.
+    // 3. Unique ownership for Binary registers (gated by borrowed_params + FunctionAliasFacts).
+    let alias_facts = celc_mir::alias_safety::FunctionAliasFacts::analyze(func);
     let mut unique: HashSet<Reg> = HashSet::new();
-    for &p in &func.parameters {
-        if func.kinds[p.0] == ValueShape::Binary {
+    for (idx, &p) in func.parameters.iter().enumerate() {
+        if !func.is_param_borrowed(idx) && func.kinds[p.0] == ValueShape::Binary {
             unique.insert(p);
         }
     }
@@ -13575,28 +13576,29 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
         unique.remove(r);
     }
 
-    // 4. Mark non-ephemeral Binary Op::Slice as moved if source is uniquely owned and dead after op_idx.
+    // 4. Mark non-ephemeral Binary Op::Slice as moved if source is uniquely owned and alias-free after op_idx.
+    let empty_pending = HashMap::new();
     for (b_idx, block) in func.blocks.iter().enumerate() {
         let mut live_after = live_out[b_idx].clone();
         exit_reads.clear();
         collect_exit_binary_reads(func, &block.exit, &mut exit_reads);
         for &r in &exit_reads { live_after.insert(r); }
         for (op_idx, op) in block.operations.iter().enumerate().rev() {
+            for d in celc_mir::nested::defined_register_iter(op) {
+                live_after.remove(&d);
+            }
             if let Op::Slice { source, .. } = op {
                 if func.kinds[source.0] == ValueShape::Binary
                     && !plan.ephemeral.contains(&(b_idx, op_idx))
                     && unique.contains(source)
-                    && !live_after.contains(source)
+                    && alias_facts.can_mutate_in_place(*source, &live_after, &empty_pending)
                 {
                     plan.moved.insert((b_idx, op_idx));
                 }
             }
-            for d in celc_mir::nested::defined_register_iter(op) {
-                live_after.remove(&d);
-            }
             if !matches!(op, Op::Phi { .. }) {
                 for r in celc_mir::nested::operand_iter(op) {
-                    if func.kinds[r.0] == ValueShape::Binary { live_after.insert(r); }
+                    if !func.kinds[r.0].is_copy_value() { live_after.insert(r); }
                 }
             }
         }

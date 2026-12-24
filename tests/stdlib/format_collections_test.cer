@@ -15,17 +15,17 @@ test_format_nested(): Result<bool, String> ->
 test_fold_order(): bool ->
     combine = fn (acc: i64, v: i64): i64 -> 10 * acc + v end,
     xs = lists:seq(1, 3),
-    lists:foldl(clone(xs), 0, clone(combine)) == 123 andalso lists:foldr(xs, 0, combine) == 321.
+    lists:foldl(xs, 0, combine) == 123 andalso lists:foldr(xs, 0, combine) == 321.
 
 test_update_missing(): bool ->
     inc = fn (v: i64): i64 -> v + 1 end,
     m: Map<i64, i64> = maps:new(),
-    m2 = maps:update_with(m, 7, clone(inc), 40),
+    m2 = maps:update_with(m, 7, inc, 40),
     maps:get_or(m2, 7, -1) == 40.
 
 test_unicode(): bool ->
     input = "e\u{301}",
-    string:length(clone(input)) == 3 andalso string:grapheme_length(clone(input)) == 1
+    string:length(input) == 3 andalso string:grapheme_length(input) == 1
     andalso string:casefold("Straße") == "strasse"
     andalso binary:to_hex(unicode:characters_to_nfc_binary(input)) == "c3a9".
 
@@ -56,10 +56,10 @@ test_hash_stream(): Result<bool, String> ->
     algs: Vec<String> = vec:new(),
     vec:push(algs, "sha1"), vec:push(algs, "sha256"), vec:push(algs, "sha384"), vec:push(algs, "sha512"),
     for alg in algs {
-        h = crypto:hash_update(crypto:hash_init(clone(alg))?, <<1,2>>)?,
-        left = crypto:hash_final(clone(h))?,
+        h = crypto:hash_update(crypto:hash_init(alg)?, <<1,2>>)?,
+        left = crypto:hash_final(h)?,
         right = crypto:hash_final(crypto:hash_update(h, <<3>> )?)?,
-        if not crypto:hash_equals(left, crypto:hash(clone(alg), <<1,2>>)?) orelse not crypto:hash_equals(right, crypto:hash(alg, <<1,2,3>>)?) -> return Ok(false) end
+        if not crypto:hash_equals(left, crypto:hash(alg, <<1,2>>)?) orelse not crypto:hash_equals(right, crypto:hash(alg, <<1,2,3>>)?) -> return Ok(false) end
     },
     Ok(true).
 
@@ -73,7 +73,7 @@ test_time_and_binary(): Result<bool, String> ->
     epoch = calendar:rfc3339_to_system_time("1969-12-31T23:59:59.999Z",'millisecond')?,
     bytes = binary:encode_unsigned(258,'little')?,
     {offset, length} = binary:match(<<1,2,3>>, <<2,3>>) ?? {0,0},
-    Ok(epoch == -1 andalso crypto:hash_equals(clone(bytes), <<2,1>>) andalso binary:decode_unsigned(bytes,'little')? == 258
+    Ok(epoch == -1 andalso crypto:hash_equals(bytes, <<2,1>>) andalso binary:decode_unsigned(bytes,'little')? == 258
         andalso offset == 1 andalso length == 2).
 
 test_linked_callbacks(): Result<bool, String> ->

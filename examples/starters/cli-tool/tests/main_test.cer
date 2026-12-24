@@ -3,7 +3,7 @@ import test;
 
 test_summarize(): Result<bool, String> ->
     xs = lists:seq(1, 3),
-    case test:assert_eq_i64(cli_tool:summarize(clone(xs)), 6, "sum") of
+    case test:assert_eq_i64(cli_tool:summarize(xs), 6, "sum") of
         Ok(_) -> test:assert_eq_u64(cli_tool:count_items(xs), 3, "len");
         Err(e) -> Err(e)
     end.

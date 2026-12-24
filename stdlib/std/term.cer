@@ -129,7 +129,7 @@ get(term: Term, key: atom): Result<Option<Term>, String> ->
         Term::Map(entries) ->
             case maps:get(entries, key) of
                 Some(boxed) ->
-                    decoded: Term = heap_unbox(clone(boxed))?,
+                    decoded: Term = heap_unbox(boxed)?,
                     Ok(Some(decoded));
                 None -> Ok(None)
             end;

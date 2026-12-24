@@ -29,7 +29,7 @@ main(): i64 ->
     print("; source length="),
     print_u64(len(source)),
     print("\n"),
-    print_u64(count_values(clone(source))),
+    print_u64(count_values(source)),
     print("\n"),
 
     docs:Vec<Document>=vec_new(),

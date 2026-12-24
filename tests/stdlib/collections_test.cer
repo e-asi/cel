@@ -4,8 +4,8 @@ test_lists(): bool ->
     seq = lists:seq(1, 5),
     rev = lists:reverse(clone(seq)),
     {l, r} = lists:split(vec_from([10, 20, 30, 40]), 2),
-    lists:sum(clone(seq)) == 15
-        andalso (lists:nth(clone(rev), 1) ?? 0) == 5
+    lists:sum(seq) == 15
+        andalso (lists:nth(rev, 1) ?? 0) == 5
         andalso len(lists:usort(vec_from([3, 1, 2, 1, 3]))) == 3
         andalso lists:member(seq, 4)
         andalso len(l) == 2 andalso len(r) == 2
@@ -16,9 +16,9 @@ test_lists_key_ops(): bool ->
     kvs: Vec<{String, i64}> = vec:new(),
     vec:push(kvs, {"a", 1}),
     vec:push(kvs, {"b", 2}),
-    kvs2 = lists:keyreplace(clone(kvs), "b", {"b", 99}),
-    kvs3 = lists:keydelete(clone(kvs2), "a"),
-    found_val = case lists:keyfind(clone(kvs2), "b") of Some({_, v}) -> v; None -> 0 end,
+    kvs2 = lists:keyreplace(kvs, "b", {"b", 99}),
+    kvs3 = lists:keydelete(kvs2, "a"),
+    found_val = case lists:keyfind(kvs2, "b") of Some({_, v}) -> v; None -> 0 end,
     lists:keymember(kvs2, "b") andalso found_val == 99 andalso len(kvs3) == 1.
 
 test_maps(): bool ->
@@ -27,9 +27,9 @@ test_maps(): bool ->
     maps:put(m2, "b", 2),
     m3 = clone(m2),
     _ = maps:remove(m3, "a"),
-    maps:size(clone(m2)) == 2
-        andalso maps:get_or(clone(m2), "b", 0) == 2
-        andalso maps:get_or(clone(m2), "z", 99) == 99
+    maps:size(m2) == 2
+        andalso maps:get_or(m2, "b", 0) == 2
+        andalso maps:get_or(m2, "z", 99) == 99
         andalso len(maps:keys(m2)) == 2
         andalso maps:size(m3) == 1.
 
@@ -38,25 +38,25 @@ test_proplists(): bool ->
     vec:push(pl, {"port", 8080}),
     vec:push(pl, {"port", 9090}),
     vec:push(pl, {"tls", 1}),
-    proplists:get_value(clone(pl), "port", 0) == 8080
-        andalso len(proplists:get_all_values(clone(pl), "port")) == 2
-        andalso proplists:is_defined(clone(pl), "tls")
+    proplists:get_value(pl, "port", 0) == 8080
+        andalso len(proplists:get_all_values(pl, "port")) == 2
+        andalso proplists:is_defined(pl, "tls")
         andalso len(proplists:delete(pl, "port")) == 1.
 
 test_sets(): bool ->
     s1 = sets:from_list(vec_from([1, 2, 3])),
     s2 = sets:from_list(vec_from([3, 4])),
-    sets:size(sets:union(clone(s1), clone(s2))) == 4
-        andalso sets:size(sets:intersection(clone(s1), clone(s2))) == 1
-        andalso sets:size(sets:subtract(clone(s1), clone(s2))) == 2
+    sets:size(sets:union(clone(s1), s2)) == 4
+        andalso sets:size(sets:intersection(s1, s2)) == 1
+        andalso sets:size(sets:subtract(clone(s1), s2)) == 2
         andalso (not sets:is_disjoint(s1, s2)).
 
 test_ordsets(): bool ->
     o1 = ordsets:from_list(vec_from([5, 1, 3, 1])),
     o2 = ordsets:from_list(vec_from([3, 4, 5])),
-    ordsets:size(clone(o1)) == 3
-        andalso ordsets:is_element(clone(o1), 3)
-        andalso ordsets:size(ordsets:intersection(clone(o1), clone(o2))) == 2
+    ordsets:size(o1) == 3
+        andalso ordsets:is_element(o1, 3)
+        andalso ordsets:size(ordsets:intersection(o1, o2)) == 2
         andalso ordsets:size(ordsets:subtract(o1, o2)) == 1.
 
 test_queue_erlang_api(): bool ->
@@ -67,7 +67,7 @@ test_queue_erlang_api(): bool ->
     {tail_v, q4} = queue:out_r(q3),
     (head_v ?? -1) == 0
         andalso (tail_v ?? -1) == 2
-        andalso (queue:peek(clone(q4)) ?? -1) == 1
+        andalso (queue:peek(q4) ?? -1) == 1
         andalso queue:member(q4, 1).
 
 test_queue_drains_both_ends_without_changing_snapshot(): bool ->
@@ -101,7 +101,7 @@ test_merge_sort_odd_length_and_duplicates(): bool ->
         vec:push(values, (64 - i) % 7),
         i += 1
     },
-    sorted = lists:sort(clone(values)),
+    sorted = lists:sort(values),
     i = 1,
     while i < len(sorted) {
         if sorted[i - 1] > sorted[i] -> begin return false; end end,
@@ -121,15 +121,15 @@ test_lists_keysort_non_comparable_payload(): bool ->
     vec:push(ys, {KeysortPayload { tag: "x", val: 100 }, 10}),
     ok1 = case lists:keysort(clone(xs), 1) of
         Ok(sorted) ->
-            {k0, p0} = clone(sorted[0]),
-            {k2, p2} = clone(sorted[2]),
+            {k0, p0} = sorted[0],
+            {k2, p2} = sorted[2],
             k0 == 1 andalso p0.val == 10 andalso k2 == 3 andalso p2.val == 30;
         Err(_) -> false
     end,
     ok2 = case lists:keysort(ys, 2) of
         Ok(sorted) ->
-            {p0, k0} = clone(sorted[0]),
-            {p1, k1} = clone(sorted[1]),
+            {p0, k0} = sorted[0],
+            {p1, k1} = sorted[1],
             k0 == 10 andalso p0.val == 100 andalso k1 == 20 andalso p1.val == 200;
         Err(_) -> false
     end,
@@ -145,7 +145,7 @@ actor MapRemoveStateActor {
         wide: Map<String, KeysortPayload> = maps:new()
     }
     Put(k: String, v: String, n: i64): bool ->
-        maps:put(state.single, clone(k), clone(v)),
+        maps:put(state.single, k, clone(v)),
         maps:put(state.wide, k, KeysortPayload { tag: v, val: n }),
         true.
     RemoveSingle(k: String): Option<String> -> maps:remove(state.single, k).

@@ -782,6 +782,7 @@ name = "celc-mir"
 version = "0.0.1"
 dependencies = [
  "base64ct",
+ "celc-ownership",
  "celc-parser",
  "chrono",
  "hmac",

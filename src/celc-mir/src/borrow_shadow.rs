@@ -10,7 +10,7 @@
 //!    (`1`/`true`/`on` for diagnostic summary, `verbose`/`2` for full stats,
 //!    unset/`0`/`false`/`off` for zero-overhead bypass).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use crate::codecs;
@@ -283,6 +283,7 @@ impl RegBitSet {
 fn is_readonly_callee(name: &str) -> bool {
     codecs::is_builtin(name)
         || celc_parser::value_builtins::signature(name).is_some()
+        || celc_parser::runtime_primitives::is_builtin(name)
         || matches!(
             name,
             "print"
@@ -299,28 +300,58 @@ fn is_readonly_callee(name: &str) -> bool {
                 | "vec_clone"
                 | "vec_capacity"
                 | "vec_from"
+                | "vec_get"
+                | "vec_len"
                 | "vec_is_empty"
                 | "clone"
                 | "map_get"
                 | "map_has"
                 | "map_is_empty"
+                | "map_keys"
+                | "map_values"
+                | "map_entries"
                 | "binary_concat"
                 | "binary_slice"
+                | "binary_len"
+                | "binary_is_empty"
+                | "binary_eq"
                 | "str_contains"
                 | "str_starts_with"
                 | "str_ends_with"
                 | "str_find"
                 | "str_is_empty"
+                | "to_string"
+                | "__cel_format_values"
+                | "__cel_list_pattern_case_bind"
+                | "__cel_list_pattern_bind"
                 | STACKTRACE
                 | CODE_APPLY
+                | celc_parser::list_patterns::MATCH_SUBJECT
+                | celc_parser::list_patterns::VARIANT_PROBE
+                | celc_parser::list_patterns::MATCH_UNWRAP
+                | celc_parser::list_patterns::MATCH_SHAPE
+                | celc_parser::list_patterns::MATCH_EQUAL
+                | celc_parser::list_patterns::SCAN
+                | celc_parser::list_patterns::SEQUENCE_INPUT
+                | celc_parser::list_patterns::SEQUENCE_LEN
+                | celc_parser::list_patterns::SEQUENCE_COVERAGE
+                | celc_parser::list_patterns::SEQUENCE_ITEM
+                | celc_parser::list_patterns::SEQUENCE_TAIL
                 | celc_parser::list_patterns::MATCH_INDEXED_ITEM
                 | celc_parser::list_patterns::MATCH_INDEXED_TAIL
         )
+        || name.starts_with("__cel_proc_tcp_")
+        || crate::const_table::is_const_table(name)
 }
 
 /// Visit every operand of `op` (excluding `Op::Phi`, which is handled on
 /// predecessor edges) with its language-level `Access` mode.
-fn visit_op_operands(op: &Op, kinds: &[ValueShape], mut f: impl FnMut(Reg, Access)) {
+fn visit_op_operands(
+    op: &Op,
+    kinds: &[ValueShape],
+    callees: Option<&HashMap<&str, &[bool]>>,
+    mut f: impl FnMut(Reg, Access),
+) {
     match op {
         Op::Const { .. } | Op::MapNew { .. } | Op::BinaryNew { .. } | Op::Phi { .. } => {}
         Op::Len { source, .. }
@@ -465,12 +496,17 @@ fn visit_op_operands(op: &Op, kinds: &[ValueShape], mut f: impl FnMut(Reg, Acces
             }
         }
         Op::Call { name, args, .. } | Op::CallUnit { name, args } => {
-            let mode = if is_readonly_callee(name) {
-                Access::Read
-            } else {
-                Access::Move
-            };
-            for &arg in args {
+            let all_ro = is_readonly_callee(name);
+            let callee_bp = callees.and_then(|m| m.get(name.as_str())).copied();
+            for (idx, &arg) in args.iter().enumerate() {
+                let param_ro = callee_bp
+                    .and_then(|bp| bp.get(idx).copied())
+                    .unwrap_or(false);
+                let mode = if all_ro || param_ro {
+                    Access::Read
+                } else {
+                    Access::Move
+                };
                 f(arg, mode);
             }
         }
@@ -480,7 +516,7 @@ fn visit_op_operands(op: &Op, kinds: &[ValueShape], mut f: impl FnMut(Reg, Acces
 /// Compute transitively live SSA registers so dead SSA merge Phis (emitted for
 /// out-of-scope or already-moved locals at join blocks) do not spuriously
 /// consume their incoming operands.
-fn compute_live_regs(function: &Function) -> RegBitSet {
+fn compute_live_regs(function: &Function, callees: Option<&HashMap<&str, &[bool]>>) -> RegBitSet {
     let mut live = RegBitSet::new(function.kinds.len());
     let mut phis: Vec<(Reg, &[(Block, Reg)])> = Vec::new();
     for block in &function.blocks {
@@ -489,7 +525,7 @@ fn compute_live_regs(function: &Function) -> RegBitSet {
                 phis.push((*dest, sources.as_slice()));
                 continue;
             }
-            visit_op_operands(op, &function.kinds, |reg, _| live.set(reg));
+            visit_op_operands(op, &function.kinds, callees, |reg, _| live.set(reg));
         }
         if let Some(exit) = &block.exit {
             match exit {
@@ -529,6 +565,7 @@ fn compute_live_regs(function: &Function) -> RegBitSet {
 fn compute_borrow_liveness(
     function: &Function,
     is_borrow: &[bool],
+    callees: Option<&HashMap<&str, &[bool]>>,
 ) -> (Vec<RegBitSet>, Vec<RegBitSet>) {
     let num_blocks = function.blocks.len();
     let num_regs = function.kinds.len();
@@ -597,7 +634,7 @@ fn compute_borrow_liveness(
                 for dest in defined_register_iter(op) {
                     cur.clear(dest);
                 }
-                visit_op_operands(op, &function.kinds, |reg, _| {
+                visit_op_operands(op, &function.kinds, callees, |reg, _| {
                     if is_borrow.get(reg.0).copied().unwrap_or(false) {
                         cur.set(reg);
                     }
@@ -617,6 +654,7 @@ fn compute_borrow_roots(
     function: &Function,
     is_owned: &[bool],
     is_borrow: &[bool],
+    callees: Option<&HashMap<&str, &[bool]>>,
 ) -> Vec<RegBitSet> {
     let num_regs = function.kinds.len();
     let mut roots: Vec<RegBitSet> = (0..num_regs).map(|_| RegBitSet::new(num_regs)).collect();
@@ -656,7 +694,7 @@ fn compute_borrow_roots(
                     if !is_borrow.get(dest.0).copied().unwrap_or(false) {
                         continue;
                     }
-                    visit_op_operands(op, &function.kinds, |src, _| {
+                    visit_op_operands(op, &function.kinds, callees, |src, _| {
                         if is_borrow.get(src.0).copied().unwrap_or(false) {
                             let src_roots = roots[src.0].clone();
                             if roots[dest.0].union_with(&src_roots) {
@@ -684,10 +722,11 @@ fn check_borrow_regions(
     reachable: &[bool],
     is_owned: &[bool],
     is_borrow: &[bool],
+    callees: Option<&HashMap<&str, &[bool]>>,
     diagnostics: &mut Vec<BorrowDiagnostic>,
 ) {
-    let (_, live_out) = compute_borrow_liveness(function, is_borrow);
-    let roots = compute_borrow_roots(function, is_owned, is_borrow);
+    let (_, live_out) = compute_borrow_liveness(function, is_borrow, callees);
+    let roots = compute_borrow_roots(function, is_owned, is_borrow, callees);
     let mut is_param = RegBitSet::new(function.kinds.len());
     for &p in &function.parameters {
         is_param.set(p);
@@ -757,7 +796,7 @@ fn check_borrow_regions(
             for dest in defined_register_iter(op) {
                 cur.clear(dest);
             }
-            visit_op_operands(op, &function.kinds, |reg, _| {
+            visit_op_operands(op, &function.kinds, callees, |reg, _| {
                 if is_borrow.get(reg.0).copied().unwrap_or(false) {
                     cur.set(reg);
                 }
@@ -772,7 +811,7 @@ fn check_borrow_regions(
                 continue;
             }
             let live_borrows = &live_after[op_idx];
-            visit_op_operands(op, &function.kinds, |reg, access| {
+            visit_op_operands(op, &function.kinds, callees, |reg, access| {
                 if !access.consumes() || !is_owned.get(reg.0).copied().unwrap_or(false) {
                     return;
                 }
@@ -815,6 +854,15 @@ fn check_borrow_regions(
 /// Analyze a single Typed MIR function in shadow mode and return all detected
 /// move/borrow diagnostics. Never mutates or rejects the function.
 pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
+    check_function_with_callees(function, None)
+}
+
+/// Analyze a single Typed MIR function with an optional inter-procedural table of
+/// callee `borrowed_params` bitmasks so read-only user/stdlib calls are treated as `Access::Read`.
+pub fn check_function_with_callees(
+    function: &Function,
+    callees: Option<&HashMap<&str, &[bool]>>,
+) -> Vec<BorrowDiagnostic> {
     if function.blocks.is_empty() || function.kinds.is_empty() {
         return Vec::new();
     }
@@ -827,7 +875,7 @@ pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
         return Vec::new();
     }
 
-    let live_regs = compute_live_regs(function);
+    let live_regs = compute_live_regs(function, callees);
     let num_blocks = function.blocks.len();
     let num_regs = function.kinds.len();
     let mut reachable = vec![false; num_blocks];
@@ -850,7 +898,7 @@ pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
                 state.clear(*dest);
                 continue;
             }
-            visit_op_operands(op, &function.kinds, |reg, access| {
+            visit_op_operands(op, &function.kinds, callees, |reg, access| {
                 if access.consumes() && is_owned.get(reg.0).copied().unwrap_or(false) {
                     state.set(reg);
                 }
@@ -901,7 +949,7 @@ pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
                 }
                 // Phase A: evaluate all Read operands in the pre-instruction state
                 // before Move/Mutate operands consume receivers (e.g. vec_extend(v, v)).
-                visit_op_operands(op, &function.kinds, |reg, access| {
+                visit_op_operands(op, &function.kinds, callees, |reg, access| {
                     if access != Access::Read || !is_owned.get(reg.0).copied().unwrap_or(false) {
                         return;
                     }
@@ -922,7 +970,7 @@ pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
                 });
                 // Phase B: check and apply Move/Mutate operands sequentially so
                 // duplicate moves in the same op (e.g. f(x, x)) are still caught.
-                visit_op_operands(op, &function.kinds, |reg, access| {
+                visit_op_operands(op, &function.kinds, callees, |reg, access| {
                     if !access.consumes() || !is_owned.get(reg.0).copied().unwrap_or(false) {
                         return;
                     }
@@ -976,7 +1024,7 @@ pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
 
     // Step 3: NLL region borrow analysis (skipped completely when no borrow-shaped regs exist).
     if has_borrows {
-        check_borrow_regions(function, &reachable, &is_owned, &is_borrow, &mut diagnostics);
+        check_borrow_regions(function, &reachable, &is_owned, &is_borrow, callees, &mut diagnostics);
     }
 
     diagnostics
@@ -984,6 +1032,10 @@ pub fn check_function(function: &Function) -> Vec<BorrowDiagnostic> {
 
 /// Analyze a slice of Typed MIR functions and return an aggregate report.
 pub fn check_functions(functions: &[Function]) -> ShadowReport {
+    let callees: HashMap<&str, &[bool]> = functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.borrowed_params.as_slice()))
+        .collect();
     let mut report = ShadowReport {
         functions_checked: functions.len(),
         ..Default::default()
@@ -999,7 +1051,9 @@ pub fn check_functions(functions: &[Function]) -> ShadowReport {
             .iter()
             .filter(|shape| is_borrow_shape(shape))
             .count();
-        report.diagnostics.extend(check_function(function));
+        report
+            .diagnostics
+            .extend(check_function_with_callees(function, Some(&callees)));
     }
     report
 }
@@ -1186,7 +1240,7 @@ mod tests {
             captures: Vec::new(),
             recoverable: false,
             file: None,
-            locations: Vec::new(),const_tables:Vec::new(),
+            locations: Vec::new(),const_tables:Vec::new(),borrowed_params:Vec::new(),
         }
     }
 

@@ -2,5 +2,5 @@ actor Counter{
  state{total:i64=0 label:String="kept"}
  Add(value:i64): i64 -> state.total+=value, state.total.
  Total(): i64 -> state.total.
- Label(): String -> clone(state.label).
+ Label(): String -> state.label.
 }

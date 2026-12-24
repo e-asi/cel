@@ -4,7 +4,7 @@ trait Left:Extract<Item=u64>{}
 trait Right:Extract+Check{}
 trait Service:Left+Right where Self::Item:Integer{
     checked(value:Self): Self::Item ->
-        assert(Service::check(clone(value))),
+        assert(Service::check(value)),
         Service::extract(value).
 }
 struct Pair{left:u64,right:u64}

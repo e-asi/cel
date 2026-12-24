@@ -3,8 +3,8 @@ import test;
 
 async test_cluster_hmac_and_failover(): Result<bool, String> ->
     cookie = <<"test-cookie">>,
-    sig = cluster_node:sign_discovery_token(clone(cookie), "node-1@127.0.0.1:9101")?,
-    ok1 = cluster_node:verify_discovery_token(clone(cookie), "node-1@127.0.0.1:9101", clone(sig))?,
+    sig = cluster_node:sign_discovery_token(cookie, "node-1@127.0.0.1:9101")?,
+    ok1 = cluster_node:verify_discovery_token(cookie, "node-1@127.0.0.1:9101", sig)?,
     ok2 = cluster_node:verify_discovery_token(cookie, "node-2@127.0.0.1:9102", sig)?,
     res = await cluster_node:run_cluster_failover(),
     summary = res?,

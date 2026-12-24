@@ -9,7 +9,7 @@ actor Holder<T> {
         Ok(true).
 
     Read(): Result<T, String> ->
-        case clone(state.item) of
+        case state.item of
             Some(item) -> Ok(item.value);
             None -> Err("empty")
         end.

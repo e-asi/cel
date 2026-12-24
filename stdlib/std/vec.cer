@@ -103,7 +103,7 @@ dedup<T>(xs: Vec<T>): Vec<T> ->
     i: u64 = 0,
     while i < n {
         item = clone(xs[i]),
-        if not contains(clone(out), clone(item)) ->
+        if not contains(out, item) ->
             vec:push(out, item)
         ; _ -> _ = false
         end,
@@ -141,7 +141,7 @@ map<T, U>(xs: Vec<T>, f: Fn<T, U>): Vec<U> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        vec:push(out, f(clone(xs[i]))),
+        vec:push(out, f(xs[i])),
         i += 1
     },
     out.
@@ -153,7 +153,7 @@ filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     i: u64 = 0,
     while i < n {
         item = clone(xs[i]),
-        if pred(clone(item)) -> vec:push(out, item) ; _ -> _ = false end,
+        if pred(item) -> vec:push(out, item) ; _ -> _ = false end,
         i += 1
     },
     out.
@@ -164,7 +164,7 @@ fold<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        acc = f(acc, clone(xs[i])),
+        acc = f(acc, xs[i]),
         i += 1
     },
     acc.
@@ -175,7 +175,7 @@ find<T>(xs: Vec<T>, pred: Fn<T, bool>): Option<T> ->
     i: u64 = 0,
     while i < n {
         item = clone(xs[i]),
-        if pred(clone(item)) -> return Some(item) end,
+        if pred(item) -> return Some(item) end,
         i += 1
     },
     None.
@@ -185,7 +185,7 @@ any<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if pred(clone(xs[i])) -> return true end,
+        if pred(xs[i]) -> return true end,
         i += 1
     },
     false.
@@ -195,7 +195,7 @@ all<T>(xs: Vec<T>, pred: Fn<T, bool>): bool ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        if not pred(clone(xs[i])) -> return false end,
+        if not pred(xs[i]) -> return false end,
         i += 1
     },
     true.

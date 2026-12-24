@@ -6,7 +6,7 @@ import service.record_gateway;
 
 main(): Result<String,String> ->
     text:String="{\"name\":\"demo\",\"count\":3}",
-    args=os:args(), if len(args)>0 -> text=clone(args[0]) end,
+    args=os:args(), if len(args)>0 -> text=args[0] end,
     records=spawn(Gateway::<Strict<JsonRecordCodec>>),
     configure=request(records,Gateway::<Strict<JsonRecordCodec>>::Configure(Strict{inner:JsonRecordCodec{limit:100}})),
     case receive(configure,Gateway::<Strict<JsonRecordCodec>>::Configure,1000)? of

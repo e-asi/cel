@@ -166,7 +166,7 @@ fn final_map_index_checks_the_fuel_used_by_ordinal_lookup() {
     let program = Program::new(vec![Function {
         name: "last_entry".into(),
         file: None,
-        locations: vec![],const_tables:Vec::new(),
+        locations: vec![],const_tables:Vec::new(),borrowed_params:Vec::new(),
         signature: Signature {
             parameters: vec![map.clone(), ValueShape::U64],
             result: Some(entry.clone()),
@@ -2445,7 +2445,7 @@ fn phi_copy_edge_isolates_vec_handle_in_cranelift_jit() {
     let func = Function {
         name: "phi_vec_copy".into(),
         file: None,
-        locations: vec![],const_tables:Vec::new(),
+        locations: vec![],const_tables:Vec::new(),borrowed_params:Vec::new(),
         signature: Signature {
             parameters: vec![ValueShape::Bool],
             result: Some(ValueShape::U64),
@@ -3313,7 +3313,7 @@ fn vec_cow_detach_deep_clones_nested_handles_across_mutators() {
             name: name.into(),
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
             signature: Signature { parameters: vec![], result: Some(ValueShape::U64) },
             parameters: vec![],
             kinds,
@@ -3367,7 +3367,7 @@ fn map_cow_detach_deep_clones_nested_values() {
         name: "map_scalar_cow".into(),
         file: None,
         locations: vec![],
-        const_tables: Vec::new(),
+        const_tables: Vec::new(), borrowed_params: Vec::new(),
         signature: Signature { parameters: vec![], result: Some(ValueShape::U64) },
         parameters: vec![],
         kinds: vec![
@@ -3450,7 +3450,7 @@ fn map_cow_detach_deep_clones_nested_values() {
         name: "map_multi_cow".into(),
         file: None,
         locations: vec![],
-        const_tables: Vec::new(),
+        const_tables: Vec::new(), borrowed_params: Vec::new(),
         signature: Signature { parameters: vec![], result: Some(ValueShape::U64) },
         parameters: vec![],
         kinds: vec![
@@ -3567,7 +3567,7 @@ fn diff_nested_struct_enum_vec_map_roundtrip_and_text_eq_matches_mir() {
         name: "nested_agg".into(),
         file: None,
         locations: vec![],
-        const_tables: Vec::new(),
+        const_tables: Vec::new(), borrowed_params: Vec::new(),
         signature: Signature { parameters: vec![], result: Some(out_ty.clone()) },
         parameters: vec![],
         kinds: vec![
@@ -3822,7 +3822,7 @@ fn diff_random_mir_programs_vec_map_cow_phi_matches_mir() {
             name: format!("diff_prog_{seed_idx}"),
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
             signature: Signature { parameters: vec![ValueShape::Bool], result: Some(summary_ty.clone()) },
             parameters: vec![flag],
             kinds,
@@ -3919,7 +3919,7 @@ fn mir_vs_cranelift_jit_differential_wide_ints_binary_text_and_fuel() {
             name: format!("diff_wide_{case_idx}"),
             file: None,
             locations: vec![],
-            const_tables: Vec::new(),
+            const_tables: Vec::new(), borrowed_params: Vec::new(),
             signature: Signature {
                 parameters: vec![
                     i128_ty.clone(),

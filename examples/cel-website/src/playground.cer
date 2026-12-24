@@ -25,11 +25,11 @@ forward_api(runner_url: String, body: Binary): {u64, String, Binary} ->
             case json:parse(text) of
                 Err(_) -> {400, "application/json; charset=utf-8", problem_json("请求正文须为 JSON。")};
                 Ok(data) ->
-                    source = json:as_str(json:get(clone(data), "source") ?? json:null()) ?? "",
-                    mode = json:as_str(json:get(clone(data), "mode") ?? json:null()) ?? "",
-                    if string:is_empty(clone(source)) ->
+                    source = json:as_str(json:get(data, "source") ?? json:null()) ?? "",
+                    mode = json:as_str(json:get(data, "mode") ?? json:null()) ?? "",
+                    if string:is_empty(source) ->
                         {400, "application/json; charset=utf-8", problem_json("请先输入源码。")};
-                       string:length(clone(source)) > 32768 ->
+                       string:length(source) > 32768 ->
                         {413, "application/json; charset=utf-8", problem_json("源码上限为 32 KiB。")};
                        mode != "program" andalso mode != "snippet" ->
                         {400, "application/json; charset=utf-8", problem_json("未知运行模式。")};

@@ -39,9 +39,9 @@ route(path: String, metrics_text: String): {u64, String, String} ->
     end.
 
 extract_path(req_line: String): String ->
-    if string:contains(clone(req_line), " /healthz ") -> "/healthz";
-    string:contains(clone(req_line), " /readyz ") -> "/readyz";
-    string:contains(clone(req_line), " /metrics ") -> "/metrics";
+    if string:contains(req_line, " /healthz ") -> "/healthz";
+    string:contains(req_line, " /readyz ") -> "/readyz";
+    string:contains(req_line, " /metrics ") -> "/metrics";
     _ -> "/unknown"
     end.
 

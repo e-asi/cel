@@ -72,14 +72,14 @@ actor Controller {
 
     Load(definition: Definition): Result<bool,String> ->
         name = clone(definition.app.name),
-        if maps:has(state.catalog,clone(name)) -> return Err("application already loaded") end,
+        if maps:has(state.catalog,name) -> return Err("application already loaded") end,
         maps:put(state.catalog,name,definition), Ok(true).
 
     Ensure(name: String): Result<Vec<String>,String> ->
         order = launch_order(name,clone(state.catalog),clone(state.running))?,
         started: Vec<String> = vec:new(),
         for item in order {
-            def = maps:fetch(clone(state.catalog),clone(item))?,
+            def = maps:fetch(state.catalog,item)?,
             run = clone(def.launch),
             outcome = run(),
             case outcome of
@@ -88,7 +88,7 @@ actor Controller {
                     reason = case outcome of Err(error) -> error; _ -> "application refused to start" end,
                     while len(started)>0 {
                         old = vec:pop(started) ?? "",
-                        previous = maps:fetch(clone(state.catalog),clone(old))?,
+                        previous = maps:fetch(state.catalog,old)?,
                         halt = clone(previous.shutdown),
                         case halt() of
                             Ok(true) -> _ = maps:remove(state.running,old);
@@ -99,15 +99,15 @@ actor Controller {
             end
         }, Ok(started).
 
-    List(): Vec<{String,String}> -> maps:to_list(clone(state.running)).
+    List(): Vec<{String,String}> -> maps:to_list(state.running).
 
     Halt(name: String): Result<bool,String> ->
-        if not maps:has(state.running,clone(name)) -> return Ok(false) end,
-        for other in maps:keys(clone(state.running)) {
-            def = maps:fetch(clone(state.catalog),other)?,
-            if lists:member(def.dependencies,clone(name)) -> return Err("application is required by a running dependent") end
+        if not maps:has(state.running,name) -> return Ok(false) end,
+        for other in maps:keys(state.running) {
+            def = maps:fetch(state.catalog,other)?,
+            if lists:member(def.dependencies,name) -> return Err("application is required by a running dependent") end
         },
-        def = maps:fetch(clone(state.catalog),clone(name))?,
+        def = maps:fetch(state.catalog,name)?,
         halt = clone(def.shutdown),
         closed = halt()?,
         if not closed -> return Ok(false) end,
@@ -122,12 +122,12 @@ launch_order(name: String, catalog: Map<String,Definition>, running: Map<String,
         {item,finished} = vec:pop(stack) ?? {"",false},
         if finished ->
             maps:put(visited,clone(item),true), vec:push(order,item);
-           not maps:has(running,clone(item)) ->
-            case maps:get(visited,clone(item)) of
+           not maps:has(running,item) ->
+            case maps:get(visited,item) of
                 Some(false) -> return Err(string:concat("cyclic application dependency: ",item));
                 Some(true) -> {};
                 None ->
-                    def = maps:fetch(clone(catalog),clone(item))?,
+                    def = maps:fetch(catalog,item)?,
                     maps:put(visited,clone(item),false), vec:push(stack,{item,true}),
                     deps = def.dependencies, vec_reverse(deps),
                     for dependency in deps { vec:push(stack,{dependency,false}) }

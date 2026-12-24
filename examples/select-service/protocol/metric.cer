@@ -14,7 +14,7 @@ impl<T:Metric> Metric for Heap<List<T>>{
         while not done{
             case heap_unbox(nodes)? of
                 List::End -> done=true,nodes=heap_new(List::End)?;
-                List::Next(link) -> begin measured:u64=Metric::metric(clone(link.head))?;if measured>18446744073709551615-total -> return Err("metric overflow") end total+=measured;nodes=link.tail; end
+                List::Next(link) -> begin measured:u64=Metric::metric(link.head)?;if measured>18446744073709551615-total -> return Err("metric overflow") end total+=measured;nodes=link.tail; end
             end
         },
         Ok(total).

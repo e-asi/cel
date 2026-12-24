@@ -51,7 +51,7 @@ actor H2Acceptor {
             case http2:accept_timeout(listener, 3000) of
                 Ok(session) ->
                     workers: Vec<ActorRef<H2StreamWorker>> = [spawn(H2StreamWorker) || index <- lists:seq(1, 4)],
-                    for worker in clone(workers) {
+                    for worker in workers {
                         send(worker, H2StreamWorker::Serve(session, cache, clone(runner_url), clone(alt_svc)))
                     },
                     for worker in workers {
@@ -89,7 +89,7 @@ actor H3Acceptor {
             case http3:accept_timeout(listener, 3000) of
                 Ok(session) ->
                     workers: Vec<ActorRef<H3StreamWorker>> = [spawn(H3StreamWorker) || index <- lists:seq(1, 4)],
-                    for worker in clone(workers) {
+                    for worker in workers {
                         send(worker, H3StreamWorker::Serve(session, cache, clone(runner_url)))
                     },
                     for worker in workers {
@@ -107,16 +107,16 @@ actor H3Acceptor {
 // Derives Alt-Svc header value from the configured HTTPS/QUIC listen address.
 build_alt_svc(address: String): String ->
     parts = string:split(address, ":"),
-    n = len(clone(parts)),
+    n = len(parts),
     port = if n >= 2 -> string:trim(parts[n - 1]); _ -> "443" end,
-    effective = if string:length(clone(port)) == 0 -> "443"; _ -> port end,
+    effective = if string:length(port) == 0 -> "443"; _ -> port end,
     string:concat("h3=\":", string:concat(effective, "\"; ma=86400")).
 
 run_http1_only(address: String, runner_url: String): Result<u64, String> ->
     cache = table:new(2048, 67108864)?,
     listener = tcp:listen(address)?,
     workers: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 64)],
-    for worker in clone(workers) {
+    for worker in workers {
         send(worker, Acceptor::Listen(listener, cache, clone(runner_url)))
     },
     application:wait_shutdown(),
@@ -129,28 +129,28 @@ run_http1_only(address: String, runner_url: String): Result<u64, String> ->
     Ok(0).
 
 open_extra_http(http_address: String): Result<Option<u64>, String> ->
-    if string:length(clone(http_address)) == 0 -> Ok(None);
+    if string:length(http_address) == 0 -> Ok(None);
        _ -> Ok(Some(tcp:listen(http_address)?))
     end.
 
 run_modern_https(address: String, http_address: String, runner_url: String, tls_cert: String, tls_key: String): Result<u64, String> ->
     cache = table:new(2048, 67108864)?,
-    alt_svc = build_alt_svc(clone(address)),
+    alt_svc = build_alt_svc(address),
     h2_listener = http2:listen(clone(address), clone(tls_cert), clone(tls_key))?,
     h3_listener = http3:listen(address, tls_cert, tls_key)?,
     h2_acceptors: Vec<ActorRef<H2Acceptor>> = [spawn(H2Acceptor) || index <- lists:seq(1, 32)],
-    for acc in clone(h2_acceptors) {
+    for acc in h2_acceptors {
         send(acc, H2Acceptor::Listen(h2_listener, cache, clone(runner_url), clone(alt_svc)))
     },
     h3_acceptors: Vec<ActorRef<H3Acceptor>> = [spawn(H3Acceptor) || index <- lists:seq(1, 32)],
-    for acc in clone(h3_acceptors) {
+    for acc in h3_acceptors {
         send(acc, H3Acceptor::Listen(h3_listener, cache, clone(runner_url)))
     },
     extra_http = open_extra_http(http_address)?,
-    http_acceptors: Vec<ActorRef<Acceptor>> = case clone(extra_http) of
+    http_acceptors: Vec<ActorRef<Acceptor>> = case extra_http of
         Some(http_listener) ->
             ws: Vec<ActorRef<Acceptor>> = [spawn(Acceptor) || index <- lists:seq(1, 32)],
-            for worker in clone(ws) {
+            for worker in ws {
                 send(worker, Acceptor::Listen(http_listener, cache, clone(runner_url)))
             },
             ws;
@@ -186,9 +186,9 @@ main(): Result<u64, String> ->
     tls_cert = os:getenv("CEL_WEBSITE_TLS_CERT", "")?,
     tls_key = os:getenv("CEL_WEBSITE_TLS_KEY", "")?,
     http_address = os:getenv("CEL_WEBSITE_HTTP_ADDRESS", "")?,
-    if string:length(clone(tls_cert)) == 0 ->
+    if string:length(tls_cert) == 0 ->
         run_http1_only(address, runner_url);
-       string:length(clone(tls_key)) == 0 ->
+       string:length(tls_key) == 0 ->
         run_http1_only(address, runner_url);
        _ ->
         run_modern_https(address, http_address, runner_url, tls_cert, tls_key)

@@ -771,7 +771,7 @@ merge_loot(bag: Vec<BagItem>, loot: Vec<BagItem>, idx: u64): Vec<BagItem> ->
     case idx >= len(loot) of
         true -> bag;
         false ->
-            it = clone(loot[idx]),
+            it = loot[idx],
             vec_push(bag, it),
             merge_loot(bag, loot, idx + 1)
     end.
@@ -780,7 +780,7 @@ bag_score(bag: Vec<BagItem>, idx: u64, acc: u64): u64 ->
     case idx >= len(bag) of
         true -> acc;
         false ->
-            it = clone(bag[idx]),
+            it = bag[idx],
             bag_score(bag, idx + 1, acc + it.item_id * it.count + it.grade)
     end.
 
@@ -788,7 +788,7 @@ step_player(st: PlayerState, cmd: GameCmd): PlayerState ->
     skey = cmd.skill_key,
     new_bag = merge_loot(st.bag, cmd.loot, 0),
     skills_mut = st.skills,
-    prev_lv = maps:get_or(clone(skills_mut), clone(skey), 0),
+    prev_lv = maps:get_or(skills_mut, skey, 0),
     maps:put(skills_mut, skey, prev_lv + 1),
     new_exp = st.exp + cmd.exp_gain,
     lvl_up = new_exp / 100,
@@ -813,7 +813,7 @@ step_player(st: PlayerState, cmd: GameCmd): PlayerState ->
 
 snap_player(st: PlayerState, skey: String): PlayerSnap ->
     sk = maps:get_or(st.skills, skey, 0),
-    blen = len(clone(st.bag)),
+    blen = len(st.bag),
     bscore = bag_score(st.bag, 0, 0),
     PlayerSnap {
         id: st.id,
@@ -972,11 +972,11 @@ churn_iter(i: u64, n: u64, seed: u64, tag: String, m: Map<String, u64>): {String
     case i >= n of
         true -> {tag, m};
         false ->
-            tmp_s = clone(tag) + "_ephemeral_garbage_string_payload_for_watermark_gc_test",
+            tmp_s = tag + "_ephemeral_garbage_string_payload_for_watermark_gc_test",
             tmp_v: Vec<u64> = vec_with_capacity(16),
             vec_push(tmp_v, seed + i),
             vec_push(tmp_v, len(tmp_s)),
-            cur = maps:get_or(clone(m), "hot", 0),
+            cur = maps:get_or(m, "hot", 0),
             maps:put(m, "hot", cur + tmp_v[0] % 7 + 1),
             churn_iter(i + 1, n, seed, tag, m)
     end.
@@ -1007,7 +1007,7 @@ step_gc_state(st: GcState, op: u64): GcState ->
 
 finish_gc_state(st: GcState): u64 ->
     hot = maps:get_or(st.counters, "hot", 0),
-    hlen = len(clone(st.hist)),
+    hlen = len(st.hist),
     hsum = st.hist[0] + st.hist[hlen - 1],
     hot + hsum + len(st.tag) + st.rounds.
 
@@ -1128,7 +1128,7 @@ sum_vec(xs: Vec<u64>, i: u64, acc: u64): u64 ->
     end.
 
 build_sync_reply(r: BigReq, pfx: String, next_calls: u64): BigRep ->
-    vsum = sum_vec(clone(r.items), 0, 0),
+    vsum = sum_vec(r.items, 0, 0),
     total = r.a + r.b + r.c + r.d + r.e + vsum + next_calls,
     meta: Map<String, u64> = #{"total" => total},
     BigRep {
@@ -1154,7 +1154,7 @@ handle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::Cal
             next_calls = state.calls + 1,
             pfx = clone(state.prefix),
             next_state = State { prefix: state.prefix, calls: next_calls },
-            vsum = sum_vec(clone(r.items), 0, 0),
+            vsum = sum_vec(r.items, 0, 0),
             total = r.a + r.b + r.c + r.d + r.e + vsum + next_calls,
             _ = spawn(fn[typed_from: gen_server::From<BigRep>, r: BigReq, total: u64, next_calls: u64, pfx: String]() ->
                 _ = receive after 5 -> true end,
@@ -1374,7 +1374,7 @@ churn_batch(i: u64, n: u64, base: u64, m: Map<String, u64>): Map<String, u64> ->
         true -> m;
         false ->
             dk = "dyn_ephemeral_map_key_payload_" + to_string(base + i),
-            maps:put(m, clone(dk), i + 1),
+            maps:put(m, dk, i + 1),
             _ = maps:remove(m, dk),
             churn_batch(i + 1, n, base, m)
     end.
@@ -1384,16 +1384,16 @@ churn_worker(parent: Pid, m: Map<String, u64>, base: u64): bool ->
         batch: u64 ->
             case batch == 0 of
                 true ->
-                    s = maps:get_or(clone(m), "perm_a", 0)
-                        + maps:get_or(clone(m), "perm_b", 0)
-                        + maps:get_or(clone(m), "perm_c", 0)
-                        + maps:get_or(clone(m), "perm_d", 0)
+                    s = maps:get_or(m, "perm_a", 0)
+                        + maps:get_or(m, "perm_b", 0)
+                        + maps:get_or(m, "perm_c", 0)
+                        + maps:get_or(m, "perm_d", 0)
                         + len(m),
                     parent ! s,
                     true;
                 false ->
                     m2 = churn_batch(0, batch, base, m),
-                    cur = maps:get_or(clone(m2), "perm_a", 0),
+                    cur = maps:get_or(m2, "perm_a", 0),
                     maps:put(m2, "perm_a", cur + 1),
                     ack1: u64 = 1,
                     parent ! ack1,
@@ -1755,23 +1755,23 @@ struct GrantBatch {
 }
 
 calc_bag_checksum(items: Vec<u64>, i: u64, acc: u64): u64 ->
-    case i >= len(clone(items)) of
+    case i >= len(items) of
         true -> acc;
-        false -> calc_bag_checksum(clone(items), i + 1, acc + items[i])
+        false -> calc_bag_checksum(items, i + 1, acc + items[i])
     end.
 
 worker_loop(session: Binary, total: u64, skills: Map<String, u64>): bool ->
     cmd: FastCmd = receive m -> m after 30000 -> FastCmd::Stop(self()) end,
     case cmd of
         FastCmd::Ping(reply) ->
-            reply ! (total + len(clone(session))),
+            reply ! (total + len(session)),
             worker_loop(session, total, skills);
         FastCmd::Note(np) ->
             batch: GrantBatch = receive b -> b end,
-            s1 = calc_bag_checksum(clone(batch.items), 0, 0),
+            s1 = calc_bag_checksum(batch.items, 0, 0),
             mut_items = batch.items,
             mut_items[0] = 999,
-            bval = maps:get_or(clone(batch.bonus_map), "crit", 0)
+            bval = maps:get_or(batch.bonus_map, "crit", 0)
                 + maps:get_or(batch.bonus_map, batch.dyn_tag, 0)
                 + np.bonus
                 + len(np.tag),
@@ -1802,7 +1802,7 @@ main(): {u64, u64, u64} ->
     },
     dyn_k = "dyn_" + "boost",
     shared_map: Map<String, u64> = #{"crit" => 25},
-    maps:put(shared_map, clone(dyn_k), 75),
+    maps:put(shared_map, dyn_k, 75),
     w ! FastCmd::Note(NotePayload { reply: me, bonus: 7, tag: "abc" }),
     w ! GrantBatch {
         reply: me,
@@ -2785,5 +2785,95 @@ fn phase4_upgraded_c1m_game_player_bench_1m_redlines() {
     assert!(
         rtt_p1m_ns < 850.0,
         "#1,000,000 heavy player single-hop RTT {rtt_p1m_ns:.1} ns exceeded 850 ns redline"
+    );
+}
+
+#[test]
+fn stackless_actor_jit_heap_zero_clone_readonly_helpers_nll_case_views_and_proc_tcp() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+enum Envelope {
+    Tag(String),
+    Empty
+}
+
+measure_vec_and_tag(xs: Vec<u64>, env: Envelope): u64 ->
+    tlen: u64 = case env of
+        Envelope::Tag(s) -> len(s);
+        Envelope::Empty -> 0
+    end,
+    n = len(xs),
+    i: u64 = 0,
+    acc: u64 = 0,
+    while i < n {
+        acc = acc + xs[i],
+        i = i + 1
+    },
+    acc + tlen.
+
+worker_loop(parent: Pid, bag: Vec<u64>, env: Envelope, bind_addr: String): bool ->
+    receive
+        delta: u64 ->
+            // Read-only helper borrows `bag` and `env` with 0 `clone()`,
+            // then NLL case destructuring borrows `env` and expires before `bag` is mutated!
+            base = measure_vec_and_tag(bag, env),
+            extra: u64 = case env of
+                Envelope::Tag(t) -> len(t);
+                Envelope::Empty -> 0
+            end,
+            // Verify `__cel_proc_tcp_listen` preserves Stage-1/Stage-2 read-only `String` parity!
+            port_ok: u64 = case std::net::tcp_listen(bind_addr) of
+                Ok(l) ->
+                    _ = std::net::tcp_close(l),
+                    1;
+                Err(_) -> 0
+            end,
+            vec_push(bag, delta),
+            // Send an aliased field/element projection while `env` remains live across `!`
+            tag_copy: String = case env of
+                Envelope::Tag(t) -> t + "!";
+                Envelope::Empty -> "none"
+            end,
+            parent ! {base + extra + delta + port_ok, len(tag_copy)},
+            case delta == 99 of
+                true -> true;
+                false -> worker_loop(parent, bag, env, bind_addr)
+            end
+    after 5000 ->
+        false
+    end.
+
+main(): {u64, u64} ->
+    me = self(),
+    w = spawn(fn[me: Pid]() ->
+        v: Vec<u64> = vec_with_capacity(4),
+        vec_push(v, 10),
+        vec_push(v, 20),
+        addr = "127.0.0.1:0",
+        worker_loop(me, v, Envelope::Tag("dragon"), addr)
+    end),
+    d1: u64 = 5,
+    w ! d1,
+    r1: {u64, u64} = receive x -> x end,
+    d2: u64 = 99,
+    w ! d2,
+    r2: {u64, u64} = receive x -> x end,
+    {a1, b1} = r1,
+    {a2, b2} = r2,
+    {a1 + a2, b1 + b2}.
+"#;
+    let out = run_c1m_prog(src, 2);
+    assert_eq!(out.error, None, "{:?}", out);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected (0, 0) fallbacks on stackless zero-clone + NLL view + proc_tcp worker"
+    );
+    // Turn 1: base=(30+6)=36, extra=6, delta=5, port_ok=1 -> a1=48, b1=7
+    // Turn 2: bag=[10,20,5], base=(35+6)=41, extra=6, delta=99, port_ok=1 -> a2=147, b2=7
+    // Totals: (48+147, 7+7) = (195, 14)
+    assert_eq!(
+        out.reply,
+        Some(Value::Record(vec![Value::U64(195), Value::U64(14)]))
     );
 }

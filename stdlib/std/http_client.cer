@@ -16,14 +16,14 @@ perform(method: String, url: String, headers: Json, data: Binary): Result<http1:
     if scheme != "http" andalso scheme != "https" -> return Err("expected http or https") end,
     if maps:has(parts, "userinfo") -> return Err("URL userinfo is unsupported") end,
     host = maps:get(parts, "host") ?? "",
-    if string:is_empty(clone(host)) -> return Err("URL needs a host") end,
+    if string:is_empty(host) -> return Err("URL needs a host") end,
     default_port: u64 = if scheme == "https" -> 443; _ -> 80 end,
     port = case maps:get(parts, "port") of
         None -> default_port;
         Some(raw) -> parse_port(raw)?
     end,
     host_header = if port == default_port -> clone(host); _ -> io_lib:format("~s:~B",[clone(host),port]) end,
-    dns_name = if string:starts_with(clone(host), "[") -> string:slice(clone(host), 1, string:len(clone(host))-1); _ -> clone(host) end,
+    dns_name = if string:starts_with(host, "[") -> string:slice(clone(host), 1, string:len(host)-1); _ -> clone(host) end,
     addresses = dns:resolve_timeout(clone(dns_name), port, left(start)?)?,
     socket = connect(addresses, dns_name, scheme == "https", start)?,
     defer { _ = tcp:close(socket) },
@@ -35,7 +35,7 @@ perform(method: String, url: String, headers: Json, data: Binary): Result<http1:
         packet = http1:recv_response(socket, clone(method), 524288, left(start)?)?,
         case packet of
             Some(msg) -> {
-                status = json:as_u64(json:get(clone(msg.head), "status") ?? json:null()) ?? 0;
+                status = json:as_u64(json:get(msg.head, "status") ?? json:null()) ?? 0;
                 if status == 101 orelse status >= 200 -> return Ok(msg) end
             };
             None -> return Err("EOF before final response")

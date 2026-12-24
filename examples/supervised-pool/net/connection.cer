@@ -9,7 +9,7 @@ actor Connection {
     }
     Init(address:String,timeout:u64): Result<bool,String> ->
         state.address=address, state.connect_ms=timeout,
-        case tcp:connect_timeout(clone(state.address),timeout) of
+        case tcp:connect_timeout(state.address,timeout) of
             Ok(socket) -> state.socket=Some(socket),return Ok(true); Err(error) -> return Err(error)
         end.
     Grant(token:u64): Result<bool,String> ->

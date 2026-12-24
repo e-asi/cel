@@ -6,19 +6,19 @@ main(): i64 ->
         Ok(value) -> request = value;
         Err(error) -> return 1
     end,
-    method: String = config:string(clone(request), "method", ""),
-    target: String = config:string(clone(request), "target", ""),
+    method: String = config:string(request, "method", ""),
+    target: String = config:string(request, "target", ""),
     host: String = "",
-    case http:header(clone(request), "HOST") of
+    case http:header(request, "HOST") of
         Some(value) -> host = value;
         None -> return 2
     end,
     payload: Binary = binary:from_utf8(""),
-    case binary:from_hex(config:string(clone(request), "body", "")) of
+    case binary:from_hex(config:string(request, "body", "")) of
         Ok(value) -> payload = value;
         Err(error) -> return 3
     end,
-    assert(str_eq(binary:to_hex(clone(payload)), "6869")),
+    assert(str_eq(binary:to_hex(payload), "6869")),
     headers: Json = json:null(),
     case json:parse("{\"Content-Type\":\"application/json\"}") of
         Ok(value) -> headers = value;

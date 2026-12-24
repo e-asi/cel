@@ -20,7 +20,7 @@ main(): i64 ->
     assert(length(empty) == 0),
 
     values = [1 | typed_tail()],
-    assert(first_or(clone(values), 0) == 1),
+    assert(first_or(values, 0) == 1),
     assert(length(values) == 3),
     assert(first_or([20, 21], 0) == 20),
     assert(first_or([], 42) == 42),

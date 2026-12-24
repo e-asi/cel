@@ -2234,8 +2234,8 @@ impl Frame{
  )->Poll{
   if let Some(error)=self.terminal_error.take(){return Poll::Failed(error);}
   if self.finished{return Poll::Failed(Error::AlreadyFinished);}
-  self.deadline_check_countdown=0;
-  if let Err(error)=self.check_control_throttled(){return self.fail(error);}
+  if let Err(error)=self.check_control(){return self.fail(error);}
+  self.deadline_check_countdown=63;
   if let Some(ticket)=self.fast_proc_wait{return Poll::Awaiting(ticket);}
   if let Some((ticket,_))=self.fast_stackless_wait{return Poll::Awaiting(ticket);}
   if let Some(waiting)=&self.waiting{return Poll::Awaiting(waiting.ticket);}
@@ -2813,7 +2813,8 @@ impl Frame{
   if let Some((wait_ticket,dest))=self.fast_stackless_wait{
    if wait_ticket!=ticket{return Err(Error::StaleTicket);}
    if self.request.is_some(){return Err(Error::RequestNotTaken);}
-   if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
+   if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+   self.deadline_check_countdown=63;
    if self.options.max_memory_bytes==usize::MAX{
     if let Err(error)=self.charge(1){self.finished=true;self.clear();return Err(error);}
    }else{
@@ -2837,7 +2838,8 @@ impl Frame{
   if self.fast_proc_wait.is_some(){
    return self.resume_inner(ticket,reply,false);
   }
-  if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
+  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  self.deadline_check_countdown=63;
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
   if self.request.is_some(){return Err(Error::RequestNotTaken);}
@@ -2873,7 +2875,8 @@ impl Frame{
    return self.resume_inner(ticket,Some(Value::Ok(crate::box_value(Value::Bytes(bytes)))),true);
   }
   if self.finished{return Err(Error::AlreadyFinished);}
-  if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
+  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  self.deadline_check_countdown=63;
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
   if self.request.is_some(){return Err(Error::RequestNotTaken);}
@@ -2953,7 +2956,8 @@ impl Frame{
  }
  fn resume_inner(&mut self,ticket:AwaitTicket,reply:Option<Value>,external:bool)->Result<(),Error>{
   if self.finished{return Err(Error::AlreadyFinished);}
-  if let Err(error)=self.check_control_throttled(){self.finished=true;self.clear();return Err(error);}
+  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  self.deadline_check_countdown=63;
   if !external && self.fast_proc_wait==Some(ticket) && self.native_fiber.is_some(){
    let bytes=boundary_bytes(reply.iter())?;
    let loading=1+(bytes as u64)/64;

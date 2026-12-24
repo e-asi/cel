@@ -1670,7 +1670,7 @@ mod vector_tests{
   let constant=|dest,value|Op::Const{dest:Reg(dest),value:Value::U64(value)};
   let program=Program::new(vec![Function{
    name:"entry".into(),signature:Signature{parameters:vec![],result:Some(ValueShape::U64)},
-   parameters:vec![],kinds:vec![ValueShape::U64;4],captures:vec![],recoverable:false,file:None,locations:vec![],const_tables:Vec::new(),
+   parameters:vec![],kinds:vec![ValueShape::U64;4],captures:vec![],recoverable:false,file:None,locations:vec![],const_tables:Vec::new(),borrowed_params:Vec::new(),
    blocks:vec![
     BasicBlock{operations:vec![constant(0,10),constant(1,20)],exit:Some(Exit::Jump(Block(1)))},
     BasicBlock{operations:vec![constant(2,30),constant(3,42)],exit:Some(Exit::Return(Reg(3)))},

@@ -73,7 +73,7 @@ async fn main() -> Result<u64, String> {
     c12 = await spawn(TlsClient); r12 = await request(c12, TlsClient::Run(clone(addr), clone(ca), reqs));
     c13 = await spawn(TlsClient); r13 = await request(c13, TlsClient::Run(clone(addr), clone(ca), reqs));
     c14 = await spawn(TlsClient); r14 = await request(c14, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c15 = await spawn(TlsClient); r15 = await request(c15, TlsClient::Run(clone(addr), clone(ca), reqs));
+    c15 = await spawn(TlsClient); r15 = await request(c15, TlsClient::Run(addr, ca, reqs));
     _ = (await receive(r0, TlsClient::Run, 10000))?;
     _ = (await receive(r1, TlsClient::Run, 10000))?;
     _ = (await receive(r2, TlsClient::Run, 10000))?;

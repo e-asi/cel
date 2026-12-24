@@ -12,10 +12,10 @@ actor FsWorker {
             if len(data) != plen -> begin
                 return Err("fs length mismatch");
             end end,
-            if binary:starts_with(clone(data), clone(payload)) == false -> begin
+            if binary:starts_with(data, payload) == false -> begin
                 return Err("fs content mismatch");
             end end,
-            head = binary:read_i64(clone(data), 0, 32, true),
+            head = binary:read_i64(data, 0, 32, true),
             tail = binary:read_i64(data, plen - 4, 32, true),
             total += head + tail,
             i += 1

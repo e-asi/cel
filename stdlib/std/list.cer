@@ -47,7 +47,7 @@ scan_pattern_prefix<T>(list: List<T>, limit: u64): {List<T>, Vec<T>} ->
                     vec:push(heads, link.head),
                     return {list, heads}
                  end
-                next = read_pattern_tail(clone(link.tail));
+                next = read_pattern_tail(link.tail);
                 vec:push(heads, link.head);
                 rest = next;
             }

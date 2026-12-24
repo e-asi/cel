@@ -6,18 +6,18 @@ actor Records<C:Decode+CodecInfo>{
     state{codec:Option<C>=None;last:Option<C::Item>=None;}
     Configure(codec:C): bool -> state.codec=Some(codec), true.
     Handle(text:String): Result<String,String> ->
-        case clone(state.codec) of
+        case state.codec of
             Some(codec) -> begin
                 decoded:Decoded<C>=Decoded::Item(decode_request(codec,text)?);
                 case decoded of Decoded::Item(value) -> 
-                    response=Encode::encode(clone(value)),
+                    response=Encode::encode(value),
                     state.last=Some(value),
                     return Ok(response)
                 end
             end; None -> return Err("codec not configured")
         end.
-    Snapshot(): Option<C::Item> -> clone(state.last).
+    Snapshot(): Option<C::Item> -> state.last.
     Json(): Result<String,String> ->
-        case clone(state.last) of Some(value) -> return Ok(Encode::encode(value)); None -> return Err("no record") end.
+        case state.last of Some(value) -> return Ok(Encode::encode(value)); None -> return Err("no record") end.
     Clear(): bool -> state.last=None, true.
 }

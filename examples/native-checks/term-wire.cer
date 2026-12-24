@@ -11,12 +11,12 @@ roundtrip(): Result<bool, String> ->
     list = term:push(term:empty_list(), tuple)?,
     root = term:put(term:empty_map(), 'custom', list)?,
     wire = term:term_to_binary(root)?,
-    case term:binary_to_term(clone(wire)) of
+    case term:binary_to_term(wire) of
         Ok(_) -> return Ok(false); Err(_) -> begin end
     end,
     allowed: Vec<atom> = vec_new(),
     vec_push(allowed, 'custom'),
-    restored = term:binary_to_term_with_atoms(clone(wire), allowed)?,
+    restored = term:binary_to_term_with_atoms(wire, allowed)?,
     again = term:term_to_binary(restored)?,
     Ok(case term:binary_to_term(<<85, 67, 84, 1, 0, 0>>) of
         Ok(_) -> false; Err(_) -> len(wire) == len(again) andalso binary:starts_with(wire, again) end).

@@ -8,7 +8,7 @@ roundtrip(text:String): Result<String,String> ->
     end.
 main(): u64 ->
     text:String="你好 🌍\n",
-    case roundtrip(clone(text)) of Ok(value) -> assert(str_eq(value,text)); Err(error) -> assert(false) end,
+    case roundtrip(text) of Ok(value) -> assert(str_eq(value,text)); Err(error) -> assert(false) end,
     assert(str_eq(binary:to_hex(binary:from_utf8("")),"")),
     case binary:to_utf8(<<255>>) of Ok(value) -> assert(false); Err(error) -> assert(str_contains(error,"UTF-8")) end,
     case binary:from_hex("abc") of Ok(value) -> assert(false); Err(error) -> begin end end,

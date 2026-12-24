@@ -17,7 +17,7 @@ fn test_dictionary_operations_and_snapshots() -> Result<bool, String> {
     assert(is_byte(std_process_dict:put(<<1>>, <<8>>)?, 9));
     before = std_process_dict:get()?;
     assert(len(before) == 1);
-    {key, value} = clone(before[0]);
+    {key, value} = before[0];
     assert(key[0] == 1 andalso value[0] == 8);
     assert(is_byte(std_process_dict:erase(<<1>>)?, 8));
     assert(case std_process_dict:erase(<<1>>)? of None -> true; Some(_) -> false end);

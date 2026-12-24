@@ -236,7 +236,7 @@ fn read_all(reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> {
     for item in reads {
         value = case item.target.table of
             None -> item.fallback;
-            Some(table) -> case table:get(table, clone(item.target.bytes))? of
+            Some(table) -> case table:get(table, item.target.bytes)? of
                 Some(bytes) -> Some(bytes);
                 None -> item.fallback
             end
@@ -253,7 +253,7 @@ fn read_slots(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<u64>, String> 
 
 /// 在给定毫秒期限内获得读取所需的锁槽，按请求顺序返回各键的可选值。
 fn lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64) -> Result<Vec<Option<Binary>>, String> {
-    handles = read_slots(pool, clone(reads))?;
+    handles = read_slots(pool, reads)?;
     read: Fn<Result<Vec<Option<Binary>>, String>> = fn_ref(read_all, reads);
     return apply_many(handles, read, timeout_ms);
 }
@@ -273,7 +273,7 @@ fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
             _ -> false
         end,
         if same_table andalso len(this_bytes) == len(bytes)
-            andalso binary:starts_with(this_bytes, clone(bytes)) -> begin return true; end end
+            andalso binary:starts_with(this_bytes, bytes) -> begin return true; end end
     }
     return false;
 }
@@ -285,7 +285,7 @@ fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>
         Txn::Write(batch) -> begin
             {value, writes} = batch;
             for write in clone(writes) {
-                if not write_allowed(clone(reads), write.target) -> begin return Err("transaction write requires a locked key"); end end
+                if not write_allowed(reads, write.target) -> begin return Err("transaction write requires a locked key"); end end
             }
             for write in writes {
                 target = clone(write.target),
@@ -306,7 +306,7 @@ fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>
 
 /// 在给定毫秒期限内获得锁，按回调的 Keep 或 Write 决定返回或依次更新已锁定的表键。
 fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64) -> Result<T, String> {
-    handles = read_slots(pool, clone(reads))?;
+    handles = read_slots(pool, reads)?;
     run: Fn<Result<T, String>> = fn_ref(update, reads, action);
     return apply_many(handles, run, timeout_ms);
 }

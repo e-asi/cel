@@ -17,7 +17,7 @@ main(): i64 ->
     library:Vec<app::model::Document>=vec_new(),
     vec_push(library,revised),
     str_push(library[0].title," project"),
-    print_u64(app.edit.title_bytes(clone(library))),
+    print_u64(app.edit.title_bytes(library)),
     print("\n"),
     event:app::model::Event=app.edit.finish(vec_remove(library,0)),
     case event of

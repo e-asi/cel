@@ -38,7 +38,7 @@ parse(text: String): Result<Map<String, String>, String> ->
                 end,
                 section = string:trim(string:slice(clean, 1, len(clean) - 1));
             _ ->
-                eq = string:find(clone(clean), "="),
+                eq = string:find(clean, "="),
                 case eq of
                     None -> return Err("invalid TOML line (missing '='): ${clean}");
                     Some(pos) ->
@@ -64,7 +64,7 @@ stringify(doc: Map<String, String>): String ->
     i: u64 = 0,
     while i < len(keys) {
         k = clone(keys[i]),
-        v = maps:get_or(clone(doc), clone(k), ""),
+        v = maps:get_or(doc, k, ""),
         if i > 0 -> out = string:concat(out, "\n") end,
         escaped = string:replace(v, "\"", "\\\"", 'all'),
         out = string:concat(out, "${k} = \"${escaped}\""),

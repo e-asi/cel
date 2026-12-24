@@ -12,11 +12,11 @@ main(): Result<u64,String> ->
     stop_after:u64=0,
     if len(arguments)>0 -> address=clone(arguments)[0] end,
     if len(arguments)>1 -> begin
-        if str_eq(clone(arguments)[1],"line") -> lines=true;
-         _ -> begin if not str_eq(clone(arguments)[1],"length") -> return Err("protocol must be length or line") end  end end
+        if str_eq(arguments[1],"line") -> lines=true;
+         _ -> begin if not str_eq(arguments[1],"length") -> return Err("protocol must be length or line") end  end end
      end end,
     if len(arguments)>2 -> begin
-        case json:parse(clone(arguments)[2]) of
+        case json:parse(arguments[2]) of
             Ok(value) -> begin case json:as_u64(value) of Some(ms) -> stop_after=ms; None -> return Err("stop-after-ms must be an unsigned integer") end end;
             Err(error) -> return Err(error)
         end

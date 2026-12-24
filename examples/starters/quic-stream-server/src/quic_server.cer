@@ -8,8 +8,8 @@ export [main/0, route_stream/2, run_quic_loopback/3].
 
 /// 纯函数流路由：区分流式数据上传与健康探针。
 route_stream(uri: String, payload: String): {u64, String} ->
-    if string:contains(clone(uri), "/healthz") -> {200, "ok"};
-    string:contains(clone(uri), "/stream") -> {200, string:concat("quic-ack:", payload)};
+    if string:contains(uri, "/healthz") -> {200, "ok"};
+    string:contains(uri, "/stream") -> {200, string:concat("quic-ack:", payload)};
     _ -> {404, "not_found"}
     end.
 
@@ -18,7 +18,7 @@ actor QuicEndpoint {
         session = http3:accept_timeout(listener, 5000)?;
         req = http3:accept_request_timeout(session, 5000)?;
         parts = http3:read_request_timeout(req, 5000)?;
-        uri = binary:to_utf8(clone(parts)[1])?;
+        uri = binary:to_utf8(parts[1])?;
         body = binary:to_utf8(parts[2])?;
         {status, reply_body} = route_stream(uri, body);
         hdrs: Vec<Binary> = vec:new();
@@ -40,7 +40,7 @@ async fn run_quic_loopback(ca_file: String, cert_file: String, key_file: String)
     client = http3:connect_timeout(addr, "localhost", ca_pem, 5000)?;
     hdrs: Vec<Binary> = vec:new();
     resp = http3:send_request_timeout(client, "POST", "https://localhost/stream", hdrs, <<"ping-quic">>, 5000)?;
-    status_txt = binary:to_utf8(clone(resp)[0])?;
+    status_txt = binary:to_utf8(resp[0])?;
     body_txt = binary:to_utf8(resp[1])?;
     _ = http3:close(client);
     _ = http3:close(listener);

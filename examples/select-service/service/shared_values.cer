@@ -9,13 +9,13 @@ actor ValueCell<T> {
         true.
 
     Read(): Result<T, String> ->
-        case clone(state.value) of
+        case state.value of
             Some(current) -> Ok(current);
             None -> Err("cell is empty")
         end.
 
     Swap(value: T): Result<T, String> ->
-        case clone(state.value) of
+        case state.value of
             Some(current) -> state.value = Some(value), Ok(current);
             None -> Err("cell is empty")
         end.

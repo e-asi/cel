@@ -146,8 +146,8 @@ fn test_multi_element_list_prefix_direct_scan() -> bool {
 fn test_binary_tlv_moved_slice_isolation() -> bool {
     p = <<1:8, 2:8, 3:8, 4:8>>;
     s = <<0xBEEF:16/big, 3:8, 4:16/big, p/binary, 0xBEEF:16/big, 5:8, 4:16/big, p/binary>>;
-    r1 = parse_tlv_isolated(clone(s));
-    r2 = parse_tlv_isolated(clone(s));
+    r1 = parse_tlv_isolated(s);
+    r2 = parse_tlv_isolated(s);
     // Original s must remain completely intact after in-place moved slicing of clones
     return r1 == 16 andalso r2 == 16 andalso len(s) == 18;
 }

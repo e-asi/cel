@@ -2,14 +2,14 @@
 
 test_zlib_compress_gzip_raw(): Result<bool, String> ->
     raw = std_string:to_bytes("hello erlang zlib! hello erlang zlib! hello erlang zlib!"),
-    z = zlib:compress(clone(raw))?,
+    z = zlib:compress(raw)?,
     uz = zlib:uncompress(z)?,
-    gz = zlib:gzip(clone(raw))?,
+    gz = zlib:gzip(raw)?,
     ugz = zlib:gunzip(gz)?,
-    rz = zlib:zip(clone(raw))?,
+    rz = zlib:zip(raw)?,
     urz = zlib:unzip(rz)?,
-    Ok(zlib:crc32(clone(raw)) == zlib:crc32(uz)
-        andalso zlib:adler32(clone(raw)) == zlib:adler32(ugz)
+    Ok(zlib:crc32(raw) == zlib:crc32(uz)
+        andalso zlib:adler32(raw) == zlib:adler32(ugz)
         andalso len(urz) == len(raw)).
 
 test_zip_archive_roundtrip(): Result<bool, String> ->
@@ -17,18 +17,18 @@ test_zip_archive_roundtrip(): Result<bool, String> ->
     vec:push(files, {"docs/readme.txt", std_string:to_bytes("cel zip archive")}),
     vec:push(files, {"empty.bin", <<>>}),
     arc = zip:create(files)?,
-    dir = zip:table(clone(arc))?,
-    has_it = zip:contains(clone(arc), "docs/readme.txt")?,
-    names = zip:entry_names(clone(arc))?,
+    dir = zip:table(arc)?,
+    has_it = zip:contains(arc, "docs/readme.txt")?,
+    names = zip:entry_names(arc)?,
     txt = zip:extract_text(arc, "docs/readme.txt")?,
     Ok(len(dir) == 2 andalso has_it andalso len(names) == 2
         andalso string:eq(txt ?? "", "cel zip archive")).
 
 test_base64(): Result<bool, String> ->
     raw = std_string:to_bytes("erlang-base64-roundtrip"),
-    b64 = base64:encode(clone(raw)),
+    b64 = base64:encode(raw),
     back = base64:decode(b64)?,
-    url = base64:encode_url(clone(raw)),
+    url = base64:encode_url(raw),
     url_back = base64:decode_url(url)?,
     Ok(len(back) == len(raw) andalso len(url_back) == len(raw)).
 
@@ -43,16 +43,16 @@ test_crypto_aead_and_pbkdf2(): Result<bool, String> ->
     iv = std_string:to_bytes("123456789012"),
     aad = std_string:to_bytes("meta"),
     msg = std_string:to_bytes("secret-payload"),
-    {ct, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(iv), clone(msg), clone(aad))?,
-    plain = crypto:aes_256_gcm_decrypt(clone(key), clone(iv), clone(ct), clone(aad), clone(tag))?,
+    {ct, tag} = crypto:aes_256_gcm_encrypt(key, iv, msg, aad)?,
+    plain = crypto:aes_256_gcm_decrypt(key, iv, ct, aad, tag)?,
     bad = crypto:aes_256_gcm_decrypt(key, iv, ct, std_string:to_bytes("tampered"), tag),
     Ok(len(plain) == len(msg) andalso std_result:is_err(bad)).
 
 test_binary_search_split_replace(): Result<bool, String> ->
     msg = std_string:to_bytes("hello-erlang-world"),
-    ms = binary:matches(clone(msg), std_string:to_bytes("-")),
-    sp = binary:split_all(clone(msg), std_string:to_bytes("-")),
-    rp = binary:replace_all(clone(msg), std_string:to_bytes("-"), std_string:to_bytes("_"))?,
+    ms = binary:matches(msg, std_string:to_bytes("-")),
+    sp = binary:split_all(msg, std_string:to_bytes("-")),
+    rp = binary:replace_all(msg, std_string:to_bytes("-"), std_string:to_bytes("_"))?,
     cp = binary:copy(std_string:to_bytes("xy"), 3)?,
     lcp = binary:longest_common_prefix(std_string:to_bytes("abcdef"), std_string:to_bytes("abcxyz")),
     lcs = binary:longest_common_suffix(std_string:to_bytes("hello.cer"), std_string:to_bytes("world.cer")),

@@ -25,14 +25,14 @@ definition(name: String, deps: Vec<String>, good: bool): application::Definition
 test_statem_timeout_replacement(): bool ->
     worker=spawn(Counter),
     machine:gen_statem::Machine<u64,u64>=gen_statem:new(0),
-    first:u64=gen_statem:timeout_generation(clone(machine)),
+    first:u64=gen_statem:timeout_generation(machine),
     t1:u64=send_after(2000,worker,Counter::Add(1)),
     machine=gen_statem:arm_timeout(t1,machine),
-    second:u64=gen_statem:timeout_generation(clone(machine)),
+    second:u64=gen_statem:timeout_generation(machine),
     t2:u64=send_after(2000,worker,Counter::Add(2)),
     machine=gen_statem:arm_timeout(t2,machine),
     changed: gen_statem::Machine<u64,u64> = gen_statem:next_state(1,clone(machine)),
-    not gen_statem:accepts_timeout(first,clone(machine)) andalso gen_statem:accepts_timeout(second,machine)
+    not gen_statem:accepts_timeout(first,machine) andalso gen_statem:accepts_timeout(second,machine)
         andalso not gen_statem:accepts_timeout(second,changed).
 
 test_application_dependencies(): Result<bool,String> ->
@@ -60,4 +60,4 @@ test_erpc_local_and_missing_peer(): Result<bool,String> ->
     replies = erpc:multicall(nodes,'demo','add',args,2000)?,
     stop(server,erpc::Endpoint),
     Ok((term:as_int(ok) ?? 0)==11 andalso result:is_err(denied) andalso len(replies)==2
-        andalso result:is_ok(clone(replies[0])) andalso result:is_err(clone(replies[1]))).
+        andalso result:is_ok(replies[0]) andalso result:is_err(replies[1])).

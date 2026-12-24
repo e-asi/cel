@@ -12,7 +12,7 @@ read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
     parts:Vec<Binary>=vec_new(), batch:Binary=<<>>, wire_bytes:u64=0, decoded:u64=0, chunks:u64=0, done:bool=false,
     while not done{
         header=read_line(socket,256,deadline)?,
-        size=http:chunk_size(clone(header))?,
+        size=http:chunk_size(header)?,
         wire_bytes+=len(header),
         if wire_bytes>98304 -> return Err("chunked wire budget exceeded") end,
         binary_extend(batch,header),
@@ -59,13 +59,13 @@ actor Records{
                 parsed=binary:to_utf8(body);
                 case parsed of
                     Ok(text) -> begin case json:parse(text) of
-                        Ok(value) -> reply=json_response(200,clone(value),close)?,state.last=Some(value),return Ok(reply);
+                        Ok(value) -> reply=json_response(200,value,close)?,state.last=Some(value),return Ok(reply);
                         Err(error) -> return text_response(400,"invalid JSON\n",close)
                     end end; Err(error) -> return text_response(400,"invalid UTF-8\n",close)
                 end
              end end
             if str_eq(method,"GET") -> begin
-                case clone(state.last) of Some(value) -> return json_response(200,value,close); None -> return text_response(404,"no record\n",close) end
+                case state.last of Some(value) -> return json_response(200,value,close); None -> return text_response(404,"no record\n",close) end
              end end
             if str_eq(method,"DELETE") -> state.last=None,return text_response(200,"cleared\n",close) end
             return text_response(405,"method not allowed\n",close);
@@ -82,7 +82,7 @@ actor Records{
         if str_eq(target,"/") -> return text_response(200,"cel http service\n",close) end,
         if str_eq(target,"/health") -> return json_response(200,json:object(#{"ok"=>json:bool(true)}),close) end,
         if str_eq(target,"/stats") -> begin
-            present:bool=false;case clone(state.last) of Some(value) -> present=true; None -> begin end end
+            present:bool=false;case state.last of Some(value) -> present=true; None -> begin end end
             return json_response(200,json:object(#{"requests"=>json:uint(state.requests),"record"=>json:bool(present)}),close);
          end end,
         text_response(404,"not found\n",close).
@@ -115,13 +115,13 @@ serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request
     end,
     message:Json=json:null(),
     case http:parse_head(head) of Ok(value) -> message=value; Err(error) -> return send_close(socket,400,"bad request\n",write_ms) end,
-    method=config:string(clone(message),"method",""),
-    target=config:string(clone(message),"target",""),
-    keep=config:boolean(clone(message),"keep_alive",false)?,
+    method=config:string(message,"method",""),
+    target=config:string(message,"target",""),
+    keep=config:boolean(message,"keep_alive",false)?,
     length:u64=0,
-    case json:get(clone(message),"content_length") of Some(field) -> begin case json:as_u64(field) of Some(n) -> length=n; None -> begin end end end; None -> begin end end,
+    case json:get(message,"content_length") of Some(field) -> begin case json:as_u64(field) of Some(n) -> length=n; None -> begin end end end; None -> begin end end,
     if length>1048576 -> return send_close(socket,413,"request body is too large\n",write_ms) end,
-    case http:header(clone(message),"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms) end end; None -> begin end end,
+    case http:header(message,"expect") of Some(value) -> begin if len(value)>0 -> return send_close(socket,417,"expectation not supported\n",write_ms) end end; None -> begin end end,
     body:Binary=<<>>,
     encoding=config:string(message,"transfer_encoding",""),
     if not str_eq(encoding,"") -> begin
@@ -211,27 +211,27 @@ actor Server{
         if len(failure)>0 -> return Err(failure) end, Ok(0).
 }
 setting(config:Json,name:String,fallback:String,max:u64): Result<u64,String> ->
-    text=config:string(config,clone(name),fallback),
+    text=config:string(config,name,fallback),
     parsed:Json=json:null(),
     case json:parse(text) of Ok(value) -> parsed=value; Err(error) -> return Err(str_concat("invalid service setting: ",name)) end,
     case json:as_u64(parsed) of Some(n) -> begin if n>0 andalso n<=max -> return Ok(n) end end; None -> begin end end,
     Err(str_concat("invalid service setting: ",name)).
 run(): Result<u64,String> ->
     path:String="examples/http-service/service.conf", args=os:args(),
-    if len(args)>1 -> return Err("expected at most one configuration path") end, if len(args)==1 -> path=clone(args[0]) end,
+    if len(args)>1 -> return Err("expected at most one configuration path") end, if len(args)==1 -> path=args[0] end,
     config=config:parse(fs:read_text_limited(path,4096)?)?,
-    host=config:string(clone(config),"server.host","127.0.0.1"),
-    port=config:string(clone(config),"server.port","4050"),
+    host=config:string(config,"server.host","127.0.0.1"),
+    port=config:string(config,"server.port","4050"),
     address=str_concat(str_concat(host,":"),port),
-    workers=setting(clone(config),"service.workers","2",256)?,
-    request_ms=setting(clone(config),"service.request_ms","5000",60000)?,
-    write_ms=setting(clone(config),"service.write_ms","1000",5000)?,
-    secure=config:boolean(clone(config),"server.tls",false)?,
-    node=config:string(clone(config),"records.node",""),
-    export=config:string(clone(config),"records.export","records"),
+    workers=setting(config,"service.workers","2",256)?,
+    request_ms=setting(config,"service.request_ms","5000",60000)?,
+    write_ms=setting(config,"service.write_ms","1000",5000)?,
+    secure=config:boolean(config,"server.tls",false)?,
+    node=config:string(config,"records.node",""),
+    export=config:string(config,"records.export","records"),
     certificate:String="", key:String="",
     if secure -> 
-        certificate=fs:read_text_limited(config:required(clone(config),"server.cert")?,65536)?,
+        certificate=fs:read_text_limited(config:required(config,"server.cert")?,65536)?,
         key=fs:read_text_limited(config:required(config,"server.key")?,65536)?
      end,
     server=spawn(Server), pending=request(server,Server::Run(address,secure,certificate,key,workers,request_ms,write_ms,node,export)),

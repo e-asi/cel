@@ -67,7 +67,7 @@ fetch(address: String, server_name: String, ca_path: String, target: String): Re
         Ok(value) -> response = value;
         Err(error) -> return Err(error)
     end,
-    status: u64 = status_of(clone(response)),
+    status: u64 = status_of(response),
     if status != 200  -> 
         tcp:close(socket),
         return Err("unexpected status")

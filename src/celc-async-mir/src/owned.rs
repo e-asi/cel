@@ -533,15 +533,16 @@ mod tests {
 /// `await` suspension boundary (`BorrowAcrossSuspend`).
 pub fn check_plan_shadow(plan: &OwnedPlan) -> celc_mir::borrow_shadow::ShadowReport {
  use celc_mir::borrow_shadow::{
-  check_function, is_borrow_shape, is_copy_shape, BorrowDiagnostic, BorrowDiagnosticKind,
-  ShadowReport,
+  check_functions, is_borrow_shape, BorrowDiagnostic, BorrowDiagnosticKind,
  };
- let mut report = ShadowReport::default();
+ let all_fns: Vec<nested::Function> = plan
+  .segments()
+  .iter()
+  .map(|s| s.function.clone())
+  .chain(plan.helpers().iter().cloned())
+  .collect();
+ let mut report = check_functions(&all_fns);
  for (seg_idx, segment) in plan.segments().iter().enumerate() {
-  report.functions_checked += 1;
-  report.non_copy_registers += segment.function.kinds.iter().filter(|s| !is_copy_shape(s)).count();
-  report.borrow_registers += segment.function.kinds.iter().filter(|s| is_borrow_shape(s)).count();
-  report.diagnostics.extend(check_function(&segment.function));
   if let SegmentExit::Await { callee, arguments, carry, .. } = &segment.exit {
    for (arg_idx, shape) in arguments.iter().enumerate() {
     if is_borrow_shape(shape) {
@@ -576,12 +577,6 @@ pub fn check_plan_shadow(plan: &OwnedPlan) -> celc_mir::borrow_shadow::ShadowRep
     }
    }
   }
- }
- for helper in plan.helpers() {
-  report.functions_checked += 1;
-  report.non_copy_registers += helper.kinds.iter().filter(|s| !is_copy_shape(s)).count();
-  report.borrow_registers += helper.kinds.iter().filter(|s| is_borrow_shape(s)).count();
-  report.diagnostics.extend(check_function(helper));
  }
  report
 }
@@ -641,7 +636,7 @@ async main() -> u64 {
    recoverable: false,
    file: None,
    locations: vec![],
-   const_tables:vec![],
+   const_tables:vec![],borrowed_params:vec![],
   };
   let plan = OwnedPlan {
    name: "bad_async".into(),

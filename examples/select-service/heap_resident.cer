@@ -21,7 +21,7 @@ impl<T:Metric> Metric for Heap<List<T>>{
         while not done{
             case heap_unbox(nodes)? of
                 List::End -> done=true,nodes=heap_new(List::End)?;
-                List::Next(link) -> begin measured:u64=Metric::metric(clone(link.head))?;if measured>18446744073709551615-total -> return Err("metric overflow") end total+=measured;nodes=link.tail; end
+                List::Next(link) -> begin measured:u64=Metric::metric(link.head)?;if measured>18446744073709551615-total -> return Err("metric overflow") end total+=measured;nodes=link.tail; end
             end
         },
         Ok(total).
@@ -32,16 +32,16 @@ actor Report<T:Metric>{
     state{value:Option<T>=None;}
     Put(value:T): bool -> state.value=Some(value), true.
     Score(): Result<u64,String> ->
-        case clone(state.value) of Some(value) -> return Metric::checked(value); None -> return Err("empty report") end.
+        case state.value of Some(value) -> return Metric::checked(value); None -> return Err("empty report") end.
     Clear(): bool -> state.value=None, true.
 }
 
 numbers(text:String): Result<Vec<u64>,String> ->
     input:Json=json:parse(text)?, values:Vec<u64>=vec_new(),
-    if not str_starts_with(json:stringify(clone(input)),"[") -> return Err("array required") end,
-    case json:size(clone(input)) of
+    if not str_starts_with(json:stringify(input),"[") -> return Err("array required") end,
+    case json:size(input) of
         Some(count) -> begin i:u64=0;while i<count{
-            case json:at(clone(input),i) of Some(item) -> begin case json:as_u64(item) of Some(value) -> vec_push(values,value); None -> return Err("unsigned numbers required") end end; None -> return Err("array required") end,
+            case json:at(input,i) of Some(item) -> begin case json:as_u64(item) of Some(value) -> vec_push(values,value); None -> return Err("unsigned numbers required") end end; None -> return Err("array required") end,
             i+=1
         } end; None -> return Err("array required")
     end,

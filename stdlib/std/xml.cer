@@ -40,12 +40,12 @@ element_with_attrs(tag: String, attrs: Vec<{String, String}>, body: String): Str
 extract_tag(doc: String, tag: String): Option<String> ->
     open = "<${tag}>",
     close = "</${tag}>",
-    case string:find(clone(doc), clone(open)) of
+    case string:find(doc, open) of
         None -> None;
         Some(start) ->
             after_open = start + len(open),
             tail = string:slice(doc, after_open, len(doc)),
-            case string:find(clone(tail), close) of
+            case string:find(tail, close) of
                 None -> None;
                 Some(rel_end) -> Some(unescape(string:slice(tail, 0, rel_end)))
             end

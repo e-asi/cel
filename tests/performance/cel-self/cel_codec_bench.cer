@@ -7,7 +7,7 @@ bench_json_parse(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     acc: u64 = 0,
     while i < iters {
-        doc = json:parse(clone(payload))?,
+        doc = json:parse(payload)?,
         acc += string:len(json:stringify(doc)),
         i += 1
     },
@@ -22,7 +22,7 @@ bench_regex_run(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     hits: u64 = 0,
     while i < iters {
-        m = re:run(clone(text), clone(pat), 0)?,
+        m = re:run(text, pat, 0)?,
         case m of
             Some(_) -> begin hits += 1; end;
             None -> begin end
@@ -39,7 +39,7 @@ bench_zlib_roundtrip(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        z = zlib:compress(clone(chunk))?,
+        z = zlib:compress(chunk)?,
         back = zlib:uncompress(z)?,
         total += len(back),
         i += 1
@@ -54,7 +54,7 @@ bench_crypto_sha256(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        d = crypto:sha256(clone(msg))?,
+        d = crypto:sha256(msg)?,
         total += len(d),
         i += 1
     },
@@ -71,8 +71,8 @@ bench_crypto_aead(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        {ct, tag} = crypto:aes_256_gcm_encrypt(clone(key), clone(iv), clone(msg), clone(aad))?,
-        pt = crypto:aes_256_gcm_decrypt(clone(key), clone(iv), ct, clone(aad), tag)?,
+        {ct, tag} = crypto:aes_256_gcm_encrypt(key, iv, msg, aad)?,
+        pt = crypto:aes_256_gcm_decrypt(key, iv, ct, aad, tag)?,
         total += len(pt),
         i += 1
     },
@@ -86,7 +86,7 @@ bench_base64_roundtrip(iters: u64): Result<u64, String> ->
     i: u64 = 0,
     total: u64 = 0,
     while i < iters {
-        enc = base64:encode(clone(raw)),
+        enc = base64:encode(raw),
         dec = base64:decode(enc)?,
         total += len(dec),
         i += 1

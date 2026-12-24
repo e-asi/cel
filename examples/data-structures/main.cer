@@ -18,7 +18,7 @@ main(): Result<String, String> ->
     assert(case first of Some(value) -> value == 1; None -> false end),
     assert(case second of Some(value) -> value == 2; None -> false end),
     assert(case third of Some(value) -> value == 3; None -> false end),
-    assert(queue:size(clone(empty_queue)) == 0),
+    assert(queue:size(empty_queue) == 0),
     {same_queue, absent} = queue:pop(empty_queue),
     assert(case absent of None -> true; Some(_) -> false end),
 
@@ -32,8 +32,8 @@ main(): Result<String, String> ->
     set: sets::Set<atom> = sets:new(),
     set = sets:add_element(set, 'ready'),
     set = sets:add_element(set, 'ready'),
-    assert(sets:size(clone(set)) == 1),
-    assert(sets:is_element(clone(set), 'ready')),
+    assert(sets:size(set) == 1),
+    assert(sets:is_element(set, 'ready')),
     set = sets:del_element(set, 'ready'),
     assert(sets:size(set) == 0),
 

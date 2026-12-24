@@ -27,7 +27,7 @@ decode_frame(frame: Binary): Result<{String, String}, String> ->
                     case binary:to_utf8(body) of
                         Ok(text) ->
                             if text == "PING:" -> Ok({"PING", ""});
-                            string:starts_with(clone(text), "ECHO:") -> Ok({"ECHO", string:slice(text, 5, string:len(clone(text)))});
+                            string:starts_with(text, "ECHO:") -> Ok({"ECHO", string:slice(text, 5, string:len(text))});
                             _ -> Ok({"DATA", text})
                             end;
                         Err(e) -> Err(e)

@@ -17,12 +17,12 @@ check_quota(bytes_len: u64, max_bytes: u64): Result<u64, String> ->
 /// 将两段分块落盘到 `filename`，并同时流式计算 SHA-256，再读回磁盘校验摘要一致。
 upload_and_verify(filename: String, chunk2: Binary): Result<String, String> ->
     chunk1 = <<"cel-upload-header:">>,
-    total_len = binary:length(clone(chunk1)) + binary:length(clone(chunk2)),
+    total_len = binary:length(chunk1) + binary:length(chunk2),
     _ = check_quota(total_len, 1048576)?,
 
     h0 = crypto:hash_init("sha256")?,
-    h1 = crypto:hash_update(h0, clone(chunk1))?,
-    h2 = crypto:hash_update(h1, clone(chunk2))?,
+    h1 = crypto:hash_update(h0, chunk1)?,
+    h2 = crypto:hash_update(h1, chunk2)?,
     expected_digest = crypto:hash_final(h2)?,
 
     _ = fs:write(clone(filename), chunk1)?,
@@ -30,7 +30,7 @@ upload_and_verify(filename: String, chunk2: Binary): Result<String, String> ->
 
     stored = fs:read(filename)?,
     actual_digest = crypto:hash("sha256", stored)?,
-    matched = crypto:hash_equals(clone(expected_digest), actual_digest),
+    matched = crypto:hash_equals(expected_digest, actual_digest),
     digest_hex = hex:encode(expected_digest),
     if matched -> Ok("bytes=${total_len},sha256=${digest_hex},verified=true");
     _ -> Err("sha256_mismatch")

@@ -111,7 +111,7 @@ mod tests{
         Function{name:name.into(),signature:Signature{parameters:vec![],result:None},
             parameters:vec![],kinds:vec![],captures:vec![],recoverable:false,
             blocks:vec![BasicBlock{operations:callees.iter().map(|name|Op::CallUnit{name:(*name).into(),args:vec![]}).collect(),exit:Some(Exit::ReturnUnit)}],
-            file:None,locations:vec![],const_tables:vec![]}
+            file:None,locations:vec![],const_tables:vec![],borrowed_params:vec![]}
     }
     #[test]
     fn recursive_calls_propagate_external_effects_and_unknown_calls_fail_closed(){

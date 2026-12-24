@@ -81,7 +81,7 @@ async run_input(command: String, args: Vec<String>, stdin_text: String, timeout_
     raw = await std::port::run_timeout(command, args, stdin_text, timeout_ms),
     parts = raw?,
     if len(parts) < 3 -> return Err("invalid port:run response") end,
-    code: i64 = case std::text::to_integer(clone(parts[0])) of
+    code: i64 = case std::text::to_integer(parts[0]) of
         Ok({n, _}) -> n;
         Err(_) -> -1
     end,

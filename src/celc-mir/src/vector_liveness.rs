@@ -445,26 +445,6 @@ pub fn updated_source(op: &Op) -> Option<Reg> {
     }
 }
 
-fn native_update_source(function: &Function, op: &Op, reuse_heap_updates: bool) -> Option<Reg> {
-    match op {
-        Op::VecPush { source, .. } => Some(*source),
-        Op::VecInsert { source, .. } if reuse_heap_updates => Some(*source),
-        Op::WithIndex { source, .. }
-            if reuse_heap_updates && matches!(function.kinds[source.0], ValueShape::Vector(_)) =>
-        {
-            Some(*source)
-        }
-        Op::TextConcat { left, .. }
-            if reuse_heap_updates && function.kinds[left.0] == ValueShape::HeapText =>
-        {
-            Some(*left)
-        }
-        Op::BinaryPush { source, .. } | Op::BinaryConcat { left: source, .. } if reuse_heap_updates => Some(*source),
-        Op::MapPut { source, .. } | Op::MapRemove { source, .. } if reuse_heap_updates => Some(*source),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum Transfer {
     Copy,
@@ -489,7 +469,6 @@ pub struct VectorPlan {
     updates: HashSet<(usize, usize)>,
     call_moves: HashMap<(usize, usize), u64>,
     field_steals: HashSet<(usize, usize)>,
-    retire: HashMap<(usize, usize), Vec<Reg>>,
 }
 
 impl VectorPlan {
@@ -519,39 +498,22 @@ impl VectorPlan {
     }
 
     pub fn build(function: &Function, retained: Option<&HashMap<usize, Vec<Reg>>>) -> Option<Self> {
-        Self::analyze(function, retained, false, false)
-    }
-
-    pub fn for_native(function: &Function, reuse_heap_updates: bool) -> Option<Self> {
-        Self::analyze(function, None, true, reuse_heap_updates)
-    }
-
-    pub fn dead_slots_for_native_update(&self, block: usize, operation: usize) -> Option<&[Reg]> {
-        self.retire.get(&(block, operation)).map(Vec::as_slice)
+        Self::analyze(function, retained)
     }
 
     fn analyze(
         function: &Function,
         retained: Option<&HashMap<usize, Vec<Reg>>>,
-        native: bool,
-        reuse_heap_updates: bool,
     ) -> Option<Self> {
         let tracked = function
             .kinds
             .iter()
-            .map(|kind| {
-                if native {
-                    matches!(kind, ValueShape::Vector(_))
-                        || (reuse_heap_updates
-                            && matches!(kind, ValueShape::HeapText | ValueShape::Binary | ValueShape::Map(_)))
-                } else {
-                    !kind.is_copy_value()
-                }
-            })
+            .map(|kind| !kind.is_copy_value())
             .collect::<Vec<_>>();
         if !tracked.iter().any(|tracked| *tracked) {
             return None;
         }
+        let alias_facts = crate::alias_safety::FunctionAliasFacts::analyze(function);
         let is_tracked = |reg: Reg| tracked[reg.0];
         let count = function.blocks.len();
         let mut blocks = (0..count).map(|_| BlockUses::default()).collect::<Vec<_>>();
@@ -597,17 +559,6 @@ impl VectorPlan {
             uses.extend(exit.iter().copied().filter(|reg| !defs.contains(reg)));
         }
         let mut plan = Self::default();
-        let buffer_slots = if native {
-            function
-                .kinds
-                .iter()
-                .enumerate()
-                .map(|(index, _)| Reg(index))
-                .filter(|reg| is_tracked(*reg))
-                .collect()
-        } else {
-            Vec::new()
-        };
         for (block, entries) in incoming.into_iter().enumerate() {
             for (from, dest, source) in entries {
                 plan.phis
@@ -669,40 +620,17 @@ impl VectorPlan {
                     live.remove(&reg);
                     pending_with_field.remove(&reg);
                 }
-                if native {
-                    if let Some(source) = native_update_source(function, op, reuse_heap_updates) {
-                        let operands = operand_iter(op).collect::<Vec<_>>();
-                        if !live.contains(&source)
-                            && operands.iter().filter(|reg| **reg == source).count() == 1
-                        {
-                            work = work.saturating_add(buffer_slots.len());
-                            if work <= 4_194_304 {
-                                let shape = &function.kinds[source.0];
-                                let dead = buffer_slots
-                                    .iter()
-                                    .copied()
-                                    .filter(|slot| {
-                                        let slot_shape = &function.kinds[slot.0];
-                                        (slot_shape == shape
-                                            || (matches!(op, Op::VecPush { .. })
-                                                && matches!(slot_shape, ValueShape::Vector(_))))
-                                            && !operands.contains(slot)
-                                            && !live.contains(slot)
-                                    })
-                                    .collect();
-                                plan.retire.insert((index, operation), dead);
-                            }
-                        }
-                    }
-                } else {
+                {
                     if let Op::VecPush { source, value, .. } = op {
-                        if source != value && !live.contains(source) {
+                        if source != value
+                            && alias_facts.can_mutate_in_place(*source, live, &pending_with_field)
+                        {
                             plan.pushes.insert((index, operation));
                         }
                     }
                     if let Some(source) = updated_source(op) {
                         if is_tracked(source)
-                            && !live.contains(&source)
+                            && alias_facts.can_mutate_in_place(source, live, &pending_with_field)
                             && operand_iter(op).filter(|reg| *reg == source).count() == 1
                         {
                             plan.updates.insert((index, operation));
@@ -715,8 +643,10 @@ impl VectorPlan {
                                 if arg_idx < 64
                                     && is_tracked(arg)
                                     && owns_heap_container(&function.kinds[arg.0])
-                                    && !live.contains(&arg)
-                                    && args.iter().filter(|r| **r == arg).count() == 1
+                                    && alias_facts.can_elide_clone(arg, live)
+                                    && !args.iter().enumerate().any(|(j, &other)| {
+                                        j != arg_idx && (other == arg || alias_facts.may_share_handle(arg, other))
+                                    })
                                 {
                                     mask |= 1u64 << arg_idx;
                                 }
@@ -728,8 +658,9 @@ impl VectorPlan {
                         Op::WithField { source, value, .. } => {
                             if is_tracked(*value)
                                 && owns_heap_container(&function.kinds[value.0])
-                                && !live.contains(value)
+                                && alias_facts.can_elide_clone(*value, live)
                                 && value != source
+                                && !alias_facts.may_share_handle(*value, *source)
                             {
                                 plan.call_moves.insert((index, operation), 1);
                             }
@@ -737,16 +668,18 @@ impl VectorPlan {
                         Op::Make { payload: Some(r), .. } => {
                             if is_tracked(*r)
                                 && owns_heap_container(&function.kinds[r.0])
-                                && !live.contains(r)
+                                && alias_facts.can_elide_clone(*r, live)
                             {
                                 plan.call_moves.insert((index, operation), 1);
                             }
                         }
                         Op::Field { source, index: field_idx, .. } => {
                             if is_tracked(*source) && owns_heap_container(&function.kinds[source.0]) {
-                                if !live.contains(source) {
+                                if alias_facts.can_elide_clone(*source, live) {
                                     plan.call_moves.insert((index, operation), 1);
-                                } else if pending_with_field.get(source) == Some(field_idx) {
+                                } else if pending_with_field.get(source) == Some(field_idx)
+                                    && alias_facts.can_mutate_in_place(*source, live, &pending_with_field)
+                                {
                                     plan.field_steals.insert((index, operation));
                                 }
                             }
@@ -887,7 +820,7 @@ mod guard_tests{
                 block(vec![Op::Index{dest:Reg(6),source:Reg(0),index:Reg(1)}],Exit::Jump(Block(4))),
                 block(vec![Op::Index{dest:Reg(7),source:Reg(0),index:Reg(1)}],Exit::ReturnUnit),
             ],
-            captures:vec![],recoverable:false,file:None,locations:vec![],const_tables:vec![],
+            captures:vec![],recoverable:false,file:None,locations:vec![],const_tables:vec![],borrowed_params:vec![],
         };
         let guards=guarded_indices(&f);
         assert_eq!(guards.get(&Reg(5)),Some(&Reg(3)));

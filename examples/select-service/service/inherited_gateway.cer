@@ -8,17 +8,17 @@ actor InheritedGateway<C:ServiceCodec>{
     state{codec:Option<C>=None;last:Option<C::Item>=None;}
     Configure(codec:C): bool -> state.codec=Some(codec), true.
     Handle(text:String): Result<String,String> ->
-        case clone(state.codec) of Some(codec) -> begin
-            value:C::Item=read_record(clone(codec),text)?;
+        case state.codec of Some(codec) -> begin
+            value:C::Item=read_record(codec,text)?;
             accepted:Accepted<C>=Accepted::Record(ServiceRecord{codec:codec,value:value});
             case accepted of Accepted::Record(record) -> 
-                response=Encode::encode(clone(record.value)),
+                response=Encode::encode(record.value),
                 state.last=Some(record.value),
                 return Ok(response)
             end
         end; None -> return Err("codec not configured") end.
-    Snapshot(): Option<Record> -> clone(state.last).
+    Snapshot(): Option<Record> -> state.last.
     Count(): Result<u64,String> ->
-        case clone(state.last) of Some(value) -> return Ok(value.count); None -> return Err("no record") end.
+        case state.last of Some(value) -> return Ok(value.count); None -> return Err("no record") end.
     Clear(): bool -> state.last=None, true.
 }

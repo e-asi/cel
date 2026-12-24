@@ -81,31 +81,31 @@ parse(uri: String): Map<String, String> ->
     out: Map<String, String> = maps:new(),
     rest = uri,
     // 1. fragment (#...)
-    case string:find(clone(rest), "#") of
+    case string:find(rest, "#") of
         Some(pos) -> {
-            maps:put(out, "fragment", string:slice(clone(rest), pos + 1, string:len(clone(rest))));
+            maps:put(out, "fragment", string:slice(clone(rest), pos + 1, string:len(rest)));
             rest = string:slice(rest, 0, pos);
         };
         None -> {}
     end,
     // 2. query (?...)
-    case string:find(clone(rest), "?") of
+    case string:find(rest, "?") of
         Some(pos) -> {
-            maps:put(out, "query", string:slice(clone(rest), pos + 1, string:len(clone(rest))));
+            maps:put(out, "query", string:slice(clone(rest), pos + 1, string:len(rest)));
             rest = string:slice(rest, 0, pos);
         };
         None -> {}
     end,
     // 3. scheme (scheme:...)
-    case string:find(clone(rest), ":") of
+    case string:find(rest, ":") of
         Some(pos) -> {
             if pos > 0 -> begin
-                prefix = string:slice(clone(rest), 0, pos);
-                slash = string:find(clone(prefix), "/");
+                prefix = string:slice(rest, 0, pos);
+                slash = string:find(prefix, "/");
                 case slash of
                     None -> {
                         maps:put(out, "scheme", prefix);
-                        rest = string:slice(rest, pos + 1, string:len(clone(rest)));
+                        rest = string:slice(rest, pos + 1, string:len(rest));
                     };
                     Some(_) -> {}
                 end
@@ -114,11 +114,11 @@ parse(uri: String): Map<String, String> ->
         None -> {}
     end,
     // 4. authority (//userinfo@host:port)
-    if string:starts_with(clone(rest), "//") ->
-        after_slashes = string:slice(rest, 2, string:len(clone(rest))),
-        auth = case string:find(clone(after_slashes), "/") of
+    if string:starts_with(rest, "//") ->
+        after_slashes = string:slice(rest, 2, string:len(rest)),
+        auth = case string:find(after_slashes, "/") of
             Some(pos) -> {
-                rest = string:slice(clone(after_slashes), pos, string:len(clone(after_slashes)));
+                rest = string:slice(clone(after_slashes), pos, string:len(after_slashes));
                 string:slice(after_slashes, 0, pos)
             };
             None -> {
@@ -126,20 +126,20 @@ parse(uri: String): Map<String, String> ->
                 after_slashes
             }
         end,
-        hostport = case string:find(clone(auth), "@") of
+        hostport = case string:find(auth, "@") of
             Some(pos) -> {
-                maps:put(out, "userinfo", string:slice(clone(auth), 0, pos));
-                string:slice(auth, pos + 1, string:len(clone(auth)))
+                maps:put(out, "userinfo", string:slice(auth, 0, pos));
+                string:slice(auth, pos + 1, string:len(auth))
             };
             None -> auth
         end,
-        bracketed = string:starts_with(clone(hostport), "["),
+        bracketed = string:starts_with(hostport, "["),
         delimiter = if bracketed -> "]:"; _ -> ":" end,
-        case string:find(clone(hostport), delimiter) of
+        case string:find(hostport, delimiter) of
             Some(start) -> {
                 pos = if bracketed -> start + 1; _ -> start end;
-                maps:put(out, "host", string:slice(clone(hostport), 0, pos));
-                maps:put(out, "port", string:slice(hostport, pos + 1, string:len(clone(hostport))));
+                maps:put(out, "host", string:slice(hostport, 0, pos));
+                maps:put(out, "port", string:slice(hostport, pos + 1, string:len(hostport)));
             };
             None -> { maps:put(out, "host", hostport); }
         end
@@ -173,7 +173,7 @@ recompose(parts: Map<String, String>): String ->
     end end,
     case maps:get(parts, "path") of
         Some(p) -> {
-            if has_host andalso string:len(clone(p)) > 0 andalso not string:starts_with(clone(p), "/") ->
+            if has_host andalso string:len(p) > 0 andalso not string:starts_with(p, "/") ->
                 begin out = string:concat(out, "/"); end
             end;
             out = string:concat(out, p);
@@ -246,7 +246,7 @@ percent_decode_binary(bytes: Binary): Result<String, String> ->
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->
     out: Vec<{String, String}> = vec:new(),
-    if string:is_empty(clone(query)) -> return Ok(out) end,
+    if string:is_empty(query) -> return Ok(out) end,
     bytes = std::text::encode_utf8(query),
     n = len(bytes),
     kbuf = binary:new(),

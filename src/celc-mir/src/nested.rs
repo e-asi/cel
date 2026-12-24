@@ -229,16 +229,21 @@ pub struct Function{
  pub locations:Vec<Vec<Option<SourceLoc>>>,
  /// Immutable constants pinned for exactly this MIR/code-image lifetime.
  pub const_tables:Vec<(String,std::sync::Arc<crate::const_table::ConstTable>)>,
+ /// Per-parameter read-only borrow bitmask aligned with `parameters` (`true` => caller may retain handle).
+ pub borrowed_params:Vec<bool>,
 }
 impl PartialEq for Function{
  fn eq(&self,other:&Self)->bool{
   self.name==other.name&&self.signature==other.signature&&self.parameters==other.parameters
    &&self.kinds==other.kinds&&self.blocks==other.blocks&&self.captures==other.captures
-   &&self.recoverable==other.recoverable
+   &&self.recoverable==other.recoverable&&self.borrowed_params==other.borrowed_params
  }
 }
 impl Eq for Function{}
 impl Function{
+ pub fn is_param_borrowed(&self,idx:usize)->bool{
+  self.borrowed_params.get(idx).copied().unwrap_or(false)
+ }
  pub fn const_table(&self,name:&str)->Option<&std::sync::Arc<crate::const_table::ConstTable>>{
   self.const_tables.iter().find(|(symbol,_)|symbol==name).map(|(_,table)|table)
  }
@@ -3555,6 +3560,7 @@ fn lower_captures_profile(
 )->Result<Vec<Function>>{
  let (mut functions,_)=lower_profiles(program,captures,actor_vm,None)?;
  crate::inline::inline_small_helpers(&mut functions);
+ crate::alias_safety::refine_borrowed_params_interprocedural(&mut functions);
  for _ in 0..2 {
   let s1 = crate::clone_elision::elide_redundant_clones(&mut functions);
   let s2 = crate::clone_elision::elide_readonly_borrow_clones(&mut functions);
@@ -3585,14 +3591,23 @@ fn lower_profiles(
    return fail(format!("capture table names unknown native function {name}"));
   }
  }
+ let readonly_table=celc_ownership::infer_readonly_params(program);
  let functions:Vec<_>=program.items.iter().filter_map(|item|{
   let Item::Function(function)=item else{unreachable!()};
   (function.name!=CODE_APPLY).then_some(function)
  }).collect();
  let retains=|name:&str|retained.filter(|(entry,_)|*entry==name).map(|(_,names)|names);
+ let borrowed_for=|fn_name:&str,param_len:usize|->Vec<bool>{
+  if captures.contains_key(fn_name)||retains(fn_name).is_some(){
+   vec![false;param_len]
+  }else{
+   readonly_table.get(fn_name).cloned().filter(|v|v.len()==param_len).unwrap_or_else(||vec![false;param_len])
+  }
+ };
  let mut result=Vec::new();let mut returns=Vec::new();
  for f in &functions{
-  let (lowered,sites)=lower_entry(f,program,(&signatures,&shape_cache),captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[])?;
+  let bp=borrowed_for(&f.name,f.params.len());
+  let (lowered,sites)=lower_entry(f,program,(&signatures,&shape_cache),captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[],bp)?;
   result.push(lowered);
   returns.extend(sites);
  }
@@ -3613,7 +3628,8 @@ fn lower_profiles(
   if blocks>MAX_BLOCKS||registers>MAX_REGS||operations>MAX_OPS{continue;}
   let combined=group.iter().map(|&index|{
    let partners=group.iter().copied().filter(|&peer|peer!=index).map(|peer|functions[peer]).collect::<Vec<_>>();
-   lower_entry(functions[index],program,(&signatures,&shape_cache),None,None,actor_vm,&partners).map(|(function,_)|function)
+   let bp=borrowed_for(&functions[index].name,functions[index].params.len());
+   lower_entry(functions[index],program,(&signatures,&shape_cache),None,None,actor_vm,&partners,bp).map(|(function,_)|function)
   }).collect::<Result<Vec<_>>>();
   // The original functions have already passed verification. A size or
   // control-flow limit on the combined graph cannot reject valid source.
@@ -3637,6 +3653,7 @@ fn lower_profiles(
 fn lower_entry(
  f:&celc_parser::Function,program:&Program,context:(&HashMap<String,Signature>,&ShapeCache),
  captures:Option<&[String]>,retained:Option<&[String]>,actor_vm:bool,partners:&[&celc_parser::Function],
+ borrowed_params:Vec<bool>,
  )->Result<(Function,Vec<session::ReturnSite>)>{
   let (signatures,shape_cache)=context;
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
@@ -3696,6 +3713,7 @@ fn lower_entry(
    name:f.name.clone(),signature,
    parameters:builder.parameters,kinds:builder.kinds,blocks:builder.blocks,
    captures:captured,recoverable,file,locations:builder.locations,const_tables:builder.const_tables,
+   borrowed_params,
   };
   verify(&lowered,signatures)?;
   Ok((lowered,returns))

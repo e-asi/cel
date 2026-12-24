@@ -5,6 +5,6 @@ export [inspect/1].
 /// 返回当前节点名与目标对端连接状态摘要。
 inspect(target_peer: String): String ->
     snap = distributed:snapshot(),
-    connected = distributed:is_connected(clone(target_peer)),
+    connected = distributed:is_connected(target_peer),
     status = if connected -> "connected"; _ -> "disconnected" end,
     "node=${snap.local_node},target=${target_peer},status=${status}".
