@@ -93,11 +93,11 @@ flowchart TD
 3. **整数范围（`IntegerRange`）**：
    - 解析期用 `i128` 校验区间非空、未反转，且拒绝下界 `< 0` 同时上界 `> i64::MAX` 的跨符号无公共类型区间；降级为单次求值主题后的 `v >= start && v <= end`（或 `<`）。
 
-4. **二进制模式（`list_patterns/bytes.rs` & `seg_spec.rs`）**：
+4. **二进制与任意位域模式（`list_patterns/bytes.rs` & `seg_spec.rs`，Scheme A）**：
    - **纯字节快路径**：不含任何 `:Size`/`/Spec` 时，直接按 `len(bin) == N`（或 `>= N`）加平衡二分树组织的字节相等判断（`literal_tests`）降级，避免深层右倾 `&&` 链。
-   - **分段模式（Segmented）**：支持 `integer`（8/16/32/64 位，大端/小端/本机序，有符号/无符号）、`float`（32/64 位）、`binary`/`bytes`（定长、前置绑定变量 `Var` 指定长度、或末尾无界尾段）、`utf8`。
-   - **静态前缀折叠**：扫描到首个动态段（变长 `binary` 或 `utf8`）之前，将所有定宽段折叠为单次长度检查 `len >= static_prefix_bytes` 与常量偏移解码；若后续仅有可选无界尾段，直接走无状态变量 `pos_var` 的快速路径。
-   - **动态段安全边界检查**：对变长 `binary` 段使用 `var <= (len - pos) / factor` 的防溢出比较（避免 `pos + var * factor` 溢出）；前置绑定作为后续段长度变量时，通过 `PatternSizes` 在测试阶段开辟 `u64` 临时槽位并在词法序上仅允许引用更早的无符号绑定或外层变量。
+   - **分段与 `1..=64` 位任意位域模式（Segmented & Bitfields）**：在不改变 `SharedBytes` 布局与 44 条 MIR `Op` 的前提下，支持整字节边界内的 `1..=64` 位任意整数位域（`bit_slices_in_group` 自动按 Erlang 大端/小端/本机位序切分跨字节掩码与移位，覆盖亚字节字段与 `24/40/48/56` 位整数）、`1..=63` 位有符号字段 2 指令无分支算术移位符号扩展（`(raw_i bsl (64 - bits)) bsr (64 - bits)` -> Cranelift `ishl_imm` + `sshr_imm`）、`float`（32/64 位）、`binary`/`bytes`（定长、任意前置无符号位域/UTF 绑定驱动的 `:Var/binary` 变长切片、或末尾无界尾段）以及纯内联 `Op::BinaryGet` 解码的 `/utf8`（完整 RFC 3629 校验）、`/utf16`（BMP + 代理对）与 `/utf32`（零 `clone(subject)`、零 C-ABI 调用）。
+   - **构造端头部寄存器融合**：`lower_segmented_binary` 将编译期常量位域组直接折叠为字节序列，并将动态段的前置求值提升至 `binary_new()` 之前，使前导 `<= 8` 字节协议头在同一基本块内由 Cranelift `PendingBinary` 打包进单个 64 位寄存器并与后续 `payload/binary` 通过 `call_binary_from_u64_concat` 单次分配融合。
+   - **静态前缀折叠与动态段防溢出检查**：扫描到首个动态段（`:Var/binary` 或 `/utf8`/`/utf16`/`/utf32`）之前，将所有定宽字节与位域组折叠为单次长度检查 `len >= static_prefix_bytes` 与常量偏移位域解码；对变长 `binary` 段采用 `var <= (len - pos) / factor` 防溢出比较，并通过 `PatternSizes` 在测试阶段缓存前置无符号位域/UTF 长度槽位；分段二进制推导式 `<<... || <<pat>> <= bin>>` 自动复用相同的前端测试与捕获游标推进管线。
 
 5. **序列/列表模式（`lower_list_prefixes` 与 `sequence_patterns.rs`）**：
    - 计算所有分支的最大截断深度 `cutoff = max(heads.len() + usize::from(tail.is_none()))`。长度 `>= cutoff` 的输入对所有长度测试等价。
@@ -137,7 +137,7 @@ flowchart TD
 | 普通/单列多子句 | 任何无守卫全通配符子句之后若还有子句，直接报错 `unreachable clause after unconditional catch-all`。 |
 | 变体模式（`variant_dispatch`） | 按变体名分组；对组内负载追踪 `bool`（`true`/`false` 齐备）、字符串/字符去重、`BinaryCoverage`、`LengthCoverage`，并支持递归嵌套变体穷尽证明；若某组负载未覆盖完备且无最终 `_`，且不是定长数组可延迟证明的场景，则报 `refutable payload patterns ... require a covering branch or a final _`。 |
 | 序列/列表模式 | 在 `0..=cutoff` 的长度桶上模拟填充 `selections`；带约束或守卫的分支不标记桶为已覆盖，但通过 `(list.test_key(), repetitions)` 检测完全相同的无守卫重复分支；若某分支在任何长度桶都不可达则报错。 |
-| 二进制模式（`BinaryCoverage`） | 追踪精确字节长度集合 `exact` 与无约束尾段覆盖起点 `from`，连续收缩 `from`；当 `from == Some(0)` 时判定穷尽（例如 `<<>>` 与 `<<_, _/binary>>` 组合）。 |
+| 二进制与位域模式（`BinaryCoverage`） | 追踪无约束定宽字节/位域组前缀的精确字节长度集合 `exact` 与无约束尾段覆盖起点 `from`，连续收缩 `from`；当 `from == Some(0)` 时判定穷尽（例如 `<<>>` 与 `<<hi:4, lo:4, rest/binary>>` 组合）。 |
 | MIR 兜底检查（`nested.rs`） | 对最终基础 `Match` 校验 `Bool`（真假全覆盖）与 `Enum`（全变体覆盖）；非穷尽且无 `_` 报 `nonexhaustive nested match requires final wildcard`，已穷尽又带 `_` 报 `unreachable nested wildcard after exhaustive match`。 |
 
 ### 3.3 常量表提取优化与分级回退（`celc-mir/src/nested.rs` & `const_table.rs`）

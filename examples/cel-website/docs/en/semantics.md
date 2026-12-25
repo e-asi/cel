@@ -53,7 +53,7 @@ From highest to lowest, use parentheses to override this grouping.
 - Annotations, parameters, and return types supply literal context. Empty collections, `None`, and generic calls sometimes need annotations. Integers keep their checked width and sign.
 - A bracket literal uses fixed-array inference without list context. `[head \| tail]` explicitly constructs a list. Arrays use zero-based indices and half-open slices. Tuples have positions. Structs and enums have nominal identity and can be specialized by concrete type arguments.
 - Check clauses, `case`, and `receive` top to bottom. Evaluate the subject once. A successful pattern introduces bindings for its guard. Guard failure allows the next clause. Required unguarded coverage or an explicit fallback completes the match.
-- `String` is UTF-8, `Binary` is bytes, and `char` is a Unicode scalar. Binary segments carry width, sign, byte order, or size where supported.
+- `String` is UTF-8, `Binary` is bytes, and `char` is a Unicode scalar. Binary segments support arbitrary `1..=64`-bit integer bitfields within 8-bit byte-aligned boundaries (`signed`/`unsigned`, `big`/`little`/`native`), 32/64-bit floats, UTF-8/UTF-16/UTF-32 scalars, and fixed or dynamic sub-binary slices.
 - Generics and traits are statically specialized. Associated type bounds and equality constraints participate in resolution. Recursive values can use `Heap<T>`. `fn_ref` and explicitly capturing closures yield typed `Fn` values. Named and default arguments resolve to the target parameter list.
 
 ## Ownership and cross-boundary values

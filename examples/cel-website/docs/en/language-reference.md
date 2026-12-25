@@ -140,7 +140,7 @@ Tuple, struct, map, sequence, and variant patterns can nest. Map key requirement
 
 ### String, character, and binary patterns
 
-`"ready"` matches the full string and `c'λ'` matches a scalar. Binary segments support sizes and specifiers for integer width, signedness, endianness, float, UTF-8, and nested binary data. A final `rest/binary` captures the remainder. An earlier unsigned length can size a later segment.
+`"ready"` matches the full string and `c'λ'` matches a scalar. Binary segments support arbitrary `1..=64`-bit integer bitfields within 8-bit byte-aligned boundaries (including sub-byte fields such as `<<fin:1, rsv:3, op:4>>` and `24/40/48/56`-bit integers), signedness (`unsigned`/`signed`), endianness (`big`/`little`/`native`), 32/64-bit IEEE-754 `float`, `/utf8`, `/utf16`, `/utf32`, and fixed or dynamic `:n/binary` sub-binaries. A final `rest/binary` captures the remainder, and any earlier unsigned bitfield or UTF scalar binding can size a later `/binary` segment.
 
 ```cer
 main(): u64 ->
@@ -199,7 +199,7 @@ Inline dimensions and nested fields contribute to the value's layout limit. Nati
 | Map | `[v \|\| k := v <- m]` | `#{k => v \|\| k := v <- m}` | `<<v \|\| k := v <- m>>` |
 | Binary | `[b \|\| <<b>> <= bin]` | `#{b => b \|\| <<b>> <= bin}` | `<<b \|\| <<b>> <= bin>>` |
 
-The outer delimiters choose the result type. Binary output requires values in byte range. A single pure, copyable generator without a filter can allow the compiler to optimize `len` of its result to the input length.
+The outer delimiters choose the result type. Binary generators accept either single bytes (`<<b>> <= bin`) or arbitrary byte-aligned multi-segment patterns (`<<tag:4, n:12/big, body:n/binary>> <= bin`, stopping cleanly when trailing bytes are shorter than one frame), and binary comprehension heads likewise support arbitrary byte-aligned bitfield and UTF segments (`<<lo:4, hi:4 || <<hi:4, lo:4>> <= raw>>`). A single pure, copyable generator without a filter can allow the compiler to optimize `len` of its result to the input length.
 
 ### Dynamic terms
 

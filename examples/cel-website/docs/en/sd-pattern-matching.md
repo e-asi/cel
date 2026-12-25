@@ -24,7 +24,7 @@ In `celc-mir/src/const_table.rs`, pure constant-key-to-constant-value dispatch c
 
 #### Lowering Details for Composite Patterns
 
-Composite patterns (nested lists, records, tuples, maps, and binary segments) are lowered left-to-right into explicit shape checks, length/key probes, and temporary bindings, preserving exact source-order evaluation and ensuring failed partial matches fall through cleanly to the next clause.
+Composite patterns (nested lists, records, tuples, maps, and Scheme A `1..=64`-bit byte-aligned binary bitfield/UTF-8/16/32 segments) are lowered left-to-right into explicit shape checks, static-prefix length folds, pure inline `Op::BinaryGet` bit-slice/UTF decoders, 2-instruction arithmetic-shift sign extensions, and temporary bindings, preserving exact source-order evaluation and zero-copy `SharedBytes` semantics.
 
 ### 3.2 Multi-Clause Functions, `when` Guards, and Exhaustiveness/Reachability
 

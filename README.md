@@ -6,7 +6,7 @@ cel 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`）�
 
 ## 核心特性
 
-- **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、**多子句函数头模式匹配**（配置表自动 O(1) `ConstTable` 查表 / 动态分支 O(log₂ N) 二分树）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、**字节对齐二进制段语法**（`<<Magic:16/big, Len:16/big, Body:Len/binary, Rest/binary>>`、`CowBinary` 零拷贝切片与 Appendable Binary 原地追加）、**表达式级块** `( a = o + 1, a + 2 )`、3×3 跨容器推导式、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
+- **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、**多子句函数头模式匹配**（配置表自动 O(1) `ConstTable` 查表 / 动态分支 O(log₂ N) 二分树）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、**Erlang 风格二进制位域与段语法**（整字节边界内 `1..=64` 位任意位宽位域 `<<Fin:1, Rsv:3, Op:4, Len:24/big, Body:Len/binary, Rest/binary>>`、有符号/无符号、`utf8`/`utf16`/`utf32`、`CowBinary` 零拷贝切片与 `PendingBinary` 头部寄存器融合）、**表达式级块** `( a = o + 1, a + 2 )`、3×3 跨容器与分段二进制推导式（`<<... || <<...>> <= bin>>`）、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
 - **VM 默认使用 Cranelift JIT**。从首次调用起，普通函数、Actor 计算段和 Shell 提交都执行机器码；MIR 与字节码解释器供显式对照测试。网络层支持 `std::net::tcp_write_vectored` 零拷贝向量写（`writev`/`WSASend`）。[执行器契约](docs/architecture/执行器共同约束与后端契约.md)
 - **统一工程与内置工具**。支持 `cel.config`、Git／路径依赖和 `cel.lock`。工具链提供测试、源码格式化、API 文档生成、增量模块 `.ccm`、便携包 `.cpl`、脚本包 `.cps` 与签名发布包 `.cpr`。[构建和部署](docs/deployment/README.md)
 - **Rust NIF 原生扩展（`cel-nif`）**：在 `cel.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。

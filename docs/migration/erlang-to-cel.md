@@ -16,6 +16,7 @@
 - **模块与导出**：`module foo.` + `export [bar/1].`（或 `export_all.`）与 Erlang `-module` / `-export` 一一对应。
 - **默认内置函数（自动导入）**：`std/cel.cer` 自动以最低优先级导入 `hd/1`、`tl/1`、`length/1`、`reverse/1`、`append/2`、`member/2`、`max/2`、`min/2`、`abs/1`；模块内同名定义自动覆盖。
 - **布尔运算**：推荐 `andalso` / `orelse` / `not`（亦可使用 `cel fix --style erlang` 自动将 `&&`/`||` 转为 `andalso`/`orelse`）。
+- **二进制位语法与推导式**：完整支持 Erlang 风格的整字节边界内 `1..=64` 位任意位宽位域构造与模式匹配（如 `<<Fin:1, Rsv:3, Op:4, Len:24/big, Delta:12/big-signed, Pad:4, Body:Len/binary>>`）、`big`/`little`/`native`、`/utf8`、`/utf16`、`/utf32` 以及分段二进制推导式 `<<Out || <<Pat>> <= Bin>>`（要求连续整数位域组总位数为 8 的倍数）。
 - **交互式 Shell**：`cel shell` 启动时自动加载当前目录或 `$HOME/.cel/` 下的 `user_default.cer`，并提供 `h()`、`q()`、`l(Mod)`、`pwd()`、`ls()`、`cd(Dir)`、`memory()` 快捷别名。
 
 ## 3. OTP 行为模式对照

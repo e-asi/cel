@@ -5,6 +5,10 @@ All notable changes to Cel / UCell are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Erlang-Style Scheme A Binary Bitfields (`1..=64`-bit), UTF-16/UTF-32, Segmented Binary Comprehensions & Inline JIT Lowering**:
+  - Added arbitrary `1..=64`-bit integer bitfield construction and pattern matching within 8-bit byte-aligned boundaries (`sub-byte` fields, `24/40/48/56`-bit integers, `big`/`little`/`native`, `unsigned`/`signed` two's-complement truncation and sign extension, bitfield-sized `:len/binary` slices, nonlinear duplicates, and `BinaryCoverage` exhaustiveness) with zero `SharedBytes` overhead.
+  - Added `/utf16` and `/utf32` (`big`/`little`/`native`) string and Unicode scalar construction/matching alongside segmented binary/list/map comprehensions (`<<out || <<pat>> <= bin>>`).
+  - Lowered `/utf8` (RFC 3629), `/utf16`, `/utf32`, and `1..=64`-bit signed pattern segments to pure inline `Op::BinaryGet` loads and 2-instruction arithmetic shifts, and hoisted dynamic pre-evaluation for Cranelift `PendingBinary` `<= 8`-byte header + `call_binary_from_u64_concat` fusion.
 - **Distributed Tracing & Custom Wire Fast Path**:
   - Added `cel_distributed::trace` (`RequestContext`, W3C `traceparent`/`tracestate`, JSON log line formatter).
   - Kept custom lightweight `CELACT06` wire format as the zero-overhead default fast path; added `CELACT07` TLV + 4-byte CRC32 frame encoding when `trace: Some(...)` is explicitly attached.

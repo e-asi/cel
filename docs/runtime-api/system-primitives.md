@@ -603,11 +603,15 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::binary::pack_i64(value: i64, little: bool) -> Binary` | 将有符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
 | `std::binary::pack_u64(value: u64, little: bool) -> Binary` | 将无符号 64 位整数按大端或小端编码为 8 字节 Binary。 |
 | `std::binary::unpack_u64(data: Binary, little: bool) -> u64` | 将 8 字节 Binary 按大端或小端解码为无符号 64 位整数。 |
-| `std::binary::read_i64(data: Binary, offset: u64, bits: u64, little: bool) -> i64` | 从指定偏移按 8/16/32/64 位大端或小端读取有符号整数。 |
+| `std::binary::read_i64(data: Binary, offset: u64, bits: u64, little: bool) -> i64` | 从指定偏移按 8/16/24/32/40/48/56/64 位大端或小端读取有符号整数并执行二补数符号扩展。 |
 | `std::binary::encode_float(value: f64, bits: u64, little: bool) -> Binary` | 将浮点数按 32/64 位大端或小端 IEEE-754 编码为字节串。 |
 | `std::binary::read_f64(data: Binary, offset: u64, bits: u64, little: bool) -> f64` | 从指定偏移按 32/64 位大端或小端 IEEE-754 读取浮点数。 |
-| `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 码点编码为 1–4 字节 UTF-8 字节串。 |
-| `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |
+| `std::binary::encode_utf8_char(codepoint: u64) -> Binary` | 将 Unicode 标量码点编码为 1–4 字节 UTF-8 字节串（非法标量触发值错误）。 |
+| `std::binary::read_utf8_char(data: Binary, offset: u64) -> Option<{u64, u64}>` | 从指定偏移按 RFC 3629 解码单个 UTF-8 码点，返回 `Some({codepoint, byte_len})`。 |
+| `std::binary::encode_utf16_char(codepoint: u64, little: bool) -> Binary` | 将 Unicode 标量码点按大端或小端编码为 2 或 4 字节 UTF-16 字节串。 |
+| `std::binary::read_utf16_char(data: Binary, offset: u64, little: bool) -> Option<{u64, u64}>` | 从指定偏移按大端或小端解码单个 UTF-16 码点（含代理对），返回 `Some({codepoint, byte_len})`。 |
+| `std::binary::encode_utf32_char(codepoint: u64, little: bool) -> Binary` | 将 Unicode 标量码点按大端或小端编码为 4 字节 UTF-32 字节串。 |
+| `std::binary::read_utf32_char(data: Binary, offset: u64, little: bool) -> Option<{u64, u64}>` | 从指定偏移按大端或小端解码单个 UTF-32 标量码点，返回 `Some({codepoint, 4})`。 |
 
 ### 原子与整数编码
 
