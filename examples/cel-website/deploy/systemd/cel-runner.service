@@ -1,0 +1,59 @@
+[Unit]
+Description=Cel Native HTTP/H2/H3 Sandboxed Playground Runner Node (Zero Nginx, CPU/RAM/bwrap Air-Gapped)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=celrunner
+Group=celrunner
+WorkingDirectory=/opt/cel-runner
+
+# Cel's `runner_main.cer` directly serves TLS 1.3 HTTP/2 (TCP) + HTTP/3 QUIC (UDP) on 443 (or HTTP/1.1 on 4817)
+Environment=CEL_BIN=/usr/local/bin/cel
+Environment=CEL_RUNNER_ADDRESS=0.0.0.0:443
+Environment=CEL_RUNNER_TLS_CERT=/etc/cel-tls/runner/fullchain.pem
+Environment=CEL_RUNNER_TLS_KEY=/etc/cel-tls/runner/privkey.pem
+Environment=CEL_RUNNER_ALLOWED_ORIGINS=https://cel-lang.org,https://www.cel-lang.org
+Environment=CEL_RUNNER_MAX_CONCURRENT=4
+Environment=CEL_RUNNER_MAX_PER_IP_CONCURRENT=1
+Environment=CEL_RUNNER_RATE_LIMIT_PER_MIN=20
+Environment=CEL_RUNNER_TIMEOUT_MS=3500
+# Every user-code execution worker runs inside `bwrap --unshare-all` (`--unshare-net` air-gapped network namespace)
+Environment=CEL_RUNNER_SANDBOX=bwrap
+
+ExecStart=/usr/bin/node /opt/cel-runner/runner.mjs
+
+Restart=always
+RestartSec=2s
+
+# Grant CAP_NET_BIND_SERVICE only so non-root `celrunner` binds port 443 TCP/UDP directly without Nginx
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Hard cgroup v2 CPU / RAM / PID ceilings so infinite loops or heavy compiles never starve the host or swap
+CPUQuota=150%
+# On a shared 4-core host, pin Runner exclusively to cores 2-3 while Website uses cores 0-1:
+# CPUAffinity=2 3
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=64
+LimitNPROC=64
+LimitNOFILE=512
+LimitFSIZE=1048576
+
+# Filesystem & privilege hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 NETLINK
+
+[Install]
+WantedBy=multi-user.target

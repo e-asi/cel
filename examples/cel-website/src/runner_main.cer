@@ -1,0 +1,528 @@
+// Standalone Public Playground Runner HTTP/1.1 + HTTP/2 (TLS) + HTTP/3 (QUIC) Entry.
+// Terminates public HTTP/HTTPS/QUIC directly in Cel without Nginx, enforces CORS origin allowlist
+// and atomic bulkhead limits, and dispatches validated jobs over loopback to the sandboxed worker pool.
+module runner_main.
+import std.application;
+import std.binary;
+import std.http;
+import std.http1;
+import std.http2;
+import std.http3;
+import std.http_client;
+import std.json;
+import std.lists;
+import std.os;
+import std.string;
+import std.table;
+import std.tcp;
+export [main/0].
+
+problem_body(message: String): Binary ->
+    diagnostic = json:object(#{
+        "stage" => json:str("runner"),
+        "code" => json:str("E_RUNNER"),
+        "message" => json:str(message)
+    }),
+    issues = lists:duplicate(1, diagnostic),
+    error = json:object(#{"ok" => json:bool(false), "diagnostics" => json:array(issues)}),
+    binary:from_utf8(json:stringify(error)).
+
+extract_path(raw_uri: String): String ->
+    no_query = string:split(raw_uri, "?")[0],
+    if string:starts_with(no_query, "/") ->
+        no_query;
+       string:contains(no_query, "://") ->
+        after_scheme = string:split(no_query, "://")[1],
+        segs = string:split(after_scheme, "/"),
+        if len(segs) <= 1 -> "/";
+           _ ->
+            host_len = string:length(segs[0]),
+            string:slice(after_scheme, host_len, string:length(after_scheme))
+        end;
+       _ -> "/"
+    end.
+
+strip_peer_port(peer: String): String ->
+    if string:starts_with(peer, "[") andalso string:contains(peer, "]:") ->
+        string:split(peer, "]:")[0];
+       string:contains(peer, ":") ->
+        parts = string:split(peer, ":"),
+        if len(parts) == 2 -> parts[0]; _ -> peer end;
+       _ ->
+        peer
+    end.
+
+// Checks Request `Origin` against comma-separated `allowed_csv`.
+// Returns:
+// - Some("") when no Origin header was sent (non-browser / direct curl)
+// - Some("*") or Some(origin) when Origin is explicitly permitted
+// - None when Origin is present and not permitted
+resolve_cors_origin(origin: String, allowed_csv: String): Option<String> ->
+    clean_origin = string:trim(origin),
+    if string:length(clean_origin) == 0 ->
+        Some("");
+       _ ->
+        clean_allowed = string:trim(allowed_csv),
+        if clean_allowed == "*" ->
+            Some("*");
+           string:length(clean_allowed) == 0 ->
+            None;
+           _ ->
+            items = string:split(clean_allowed, ","),
+            n = len(items),
+            i: u64 = 0,
+            matched: bool = false,
+            while i < n {
+                if string:trim(items[i]) == clean_origin ->
+                    matched = true;
+                   _ ->
+                    _ = false
+                end,
+                i += 1
+            },
+            if matched -> Some(clean_origin); _ -> None end
+        end
+    end.
+
+build_h1_headers(content_type: String, keep_alive: bool, cors_origin: String): Json ->
+    conn = if keep_alive -> "keep-alive"; _ -> "close" end,
+    has_ct = string:length(content_type) > 0,
+    has_cors = string:length(cors_origin) > 0,
+    if has_ct andalso has_cors ->
+        json:object(#{
+            "Content-Type" => json:str(content_type),
+            "Cache-Control" => json:str("no-store"),
+            "Connection" => json:str(conn),
+            "Keep-Alive" => json:str("timeout=15, max=60"),
+            "X-Content-Type-Options" => json:str("nosniff"),
+            "Access-Control-Allow-Origin" => json:str(cors_origin),
+            "Access-Control-Allow-Methods" => json:str("POST, OPTIONS"),
+            "Access-Control-Allow-Headers" => json:str("Content-Type"),
+            "Access-Control-Max-Age" => json:str("86400"),
+            "Vary" => json:str("Origin")
+        });
+       has_cors ->
+        json:object(#{
+            "Cache-Control" => json:str("max-age=86400"),
+            "Connection" => json:str(conn),
+            "Keep-Alive" => json:str("timeout=15, max=60"),
+            "Access-Control-Allow-Origin" => json:str(cors_origin),
+            "Access-Control-Allow-Methods" => json:str("POST, OPTIONS"),
+            "Access-Control-Allow-Headers" => json:str("Content-Type"),
+            "Access-Control-Max-Age" => json:str("86400"),
+            "Vary" => json:str("Origin")
+        });
+       has_ct ->
+        json:object(#{
+            "Content-Type" => json:str(content_type),
+            "Cache-Control" => json:str("no-store"),
+            "Connection" => json:str(conn),
+            "Keep-Alive" => json:str("timeout=15, max=60"),
+            "X-Content-Type-Options" => json:str("nosniff")
+        });
+       _ ->
+        json:object(#{
+            "Cache-Control" => json:str("no-store"),
+            "Connection" => json:str(conn)
+        })
+    end.
+
+build_modern_headers(content_type: String, cors_origin: String, alt_svc: String): Vec<Binary> ->
+    out: Vec<Binary> = vec:new(),
+    if string:length(content_type) > 0 ->
+        vec:push(out, binary:from_utf8("content-type")),
+        vec:push(out, binary:from_utf8(content_type));
+       _ -> _ = false
+    end,
+    vec:push(out, binary:from_utf8("cache-control")),
+    vec:push(out, binary:from_utf8("no-store")),
+    vec:push(out, binary:from_utf8("x-content-type-options")),
+    vec:push(out, binary:from_utf8("nosniff")),
+    if string:length(cors_origin) > 0 ->
+        vec:push(out, binary:from_utf8("access-control-allow-origin")),
+        vec:push(out, binary:from_utf8(cors_origin)),
+        vec:push(out, binary:from_utf8("access-control-allow-methods")),
+        vec:push(out, binary:from_utf8("POST, OPTIONS")),
+        vec:push(out, binary:from_utf8("access-control-allow-headers")),
+        vec:push(out, binary:from_utf8("Content-Type")),
+        vec:push(out, binary:from_utf8("access-control-max-age")),
+        vec:push(out, binary:from_utf8("86400")),
+        vec:push(out, binary:from_utf8("vary")),
+        vec:push(out, binary:from_utf8("Origin"));
+       _ -> _ = false
+    end,
+    if string:length(alt_svc) > 0 ->
+        vec:push(out, binary:from_utf8("alt-svc")),
+        vec:push(out, binary:from_utf8(alt_svc));
+       _ -> _ = false
+    end,
+    out.
+
+gate_key(): Binary ->
+    binary:from_utf8("gate:runner_inflight").
+
+try_acquire_slot(state_tbl: u64, max_slots: i64): bool ->
+    key = gate_key(),
+    _ = table:init_counter(state_tbl, clone(key), 0),
+    case table:update_counter(state_tbl, clone(key), 1) of
+        Ok(inflight) ->
+            if inflight > max_slots ->
+                _ = table:update_counter(state_tbl, key, -1),
+                false;
+               _ -> true
+            end;
+        Err(_) -> true
+    end.
+
+release_slot(state_tbl: u64): bool ->
+    key = gate_key(),
+    case table:update_counter(state_tbl, clone(key), -1) of
+        Ok(rem) ->
+            if rem < 0 ->
+                _ = table:put(state_tbl, key, <<0:64/big-signed-integer>>),
+                true;
+               _ -> true
+            end;
+        Err(_) -> false
+    end.
+
+forward_to_sandbox(state_tbl: u64, internal_url: String, client_ip: String, body: Binary): {u64, Binary} ->
+    case binary:to_utf8(body) of
+        Err(_) -> {400, problem_body("源码须使用 UTF-8 编码。")};
+        Ok(text) ->
+            case json:parse(text) of
+                Err(_) -> {400, problem_body("请求正文须为 JSON。")};
+                Ok(data) ->
+                    source = json:as_str(json:get(data, "source") ?? json:null()) ?? "",
+                    mode = json:as_str(json:get(data, "mode") ?? json:null()) ?? "",
+                    if string:is_empty(source) ->
+                        {400, problem_body("请先输入源码。")};
+                       string:length(source) > 32768 ->
+                        {413, problem_body("源码上限为 32 KiB。")};
+                       mode != "program" andalso mode != "snippet" ->
+                        {400, problem_body("未知运行模式。")};
+                       not try_acquire_slot(state_tbl, 8) ->
+                        {429, problem_body("运行服务正忙，请稍后重试。")};
+                       _ ->
+                        payload = json:object(#{"source" => json:str(source), "mode" => json:str(mode)}),
+                        req_body = binary:from_utf8(json:stringify(payload)),
+                        hdrs = json:object(#{
+                            "Content-Type" => json:str("application/json"),
+                            "Connection" => json:str("close"),
+                            "X-Cel-Client-Ip" => json:str(client_ip)
+                        }),
+                        outcome = case http_client:request("POST", internal_url, hdrs, req_body) of
+                            Ok(resp) ->
+                                st = json:as_u64(json:get(resp.head, "status") ?? json:null()) ?? 502,
+                                {st, resp.body};
+                            Err(_) ->
+                                {503, problem_body("运行沙箱暂不可用，请稍后重试。")}
+                        end,
+                        _ = release_slot(state_tbl),
+                        outcome
+                    end
+            end
+    end.
+
+dispatch_request(
+    state_tbl: u64,
+    internal_url: String,
+    allowed_origins: String,
+    method: String,
+    target: String,
+    origin: String,
+    content_type: String,
+    client_ip: String,
+    body: Binary
+): {u64, String, String, Binary} ->
+    if (method == "GET" orelse method == "HEAD") andalso target == "/api/health" ->
+        reply = if method == "HEAD" -> binary:from_utf8(""); _ -> binary:from_utf8("{\"ok\":true}") end,
+        {200, "application/json", "", reply};
+       _ ->
+        case resolve_cors_origin(origin, allowed_origins) of
+            None ->
+                {403, "application/json; charset=utf-8", "", problem_body("不允许来自当前域名的跨域调用。")};
+            Some(cors_origin) ->
+                if method == "OPTIONS" andalso (target == "/api/run" orelse target == "/run") ->
+                    {204, "", cors_origin, binary:from_utf8("")};
+                   target != "/api/run" andalso target != "/run" ->
+                    {404, "application/json; charset=utf-8", cors_origin, problem_body("未知接口，在线执行请请求 POST /api/run。")};
+                   method != "POST" ->
+                    {405, "application/json; charset=utf-8", cors_origin, problem_body("请使用 POST 提交代码。")};
+                   _ ->
+                    media = string:lower_ascii(string:trim(string:split(content_type, ";")[0])),
+                    if media != "application/json" ->
+                        {415, "application/json; charset=utf-8", cors_origin, problem_body("请使用 application/json 提交源码。")};
+                       _ ->
+                        {st, out_body} = forward_to_sandbox(state_tbl, internal_url, client_ip, body),
+                        {st, "application/json; charset=utf-8", cors_origin, out_body}
+                    end
+                end
+        end
+    end.
+
+serve_h1_one(socket: u64, state_tbl: u64, internal_url: String, allowed_origins: String, client_ip: String, timeout_ms: u64, allow_ka: bool): Result<bool, String> ->
+    case http1:recv_request(socket, 98304, timeout_ms) of
+        Ok(None) -> Ok(false);
+        Err(reason) ->
+            if string:contains(reason, "exceeds limit") ->
+                _ = http1:send_response(socket, 413, build_h1_headers("application/json; charset=utf-8", false, ""), problem_body("请求正文过大。"), 10000),
+                Ok(false);
+               string:contains(reason, "timed out") ->
+                Ok(false);
+               _ ->
+                _ = http1:send_response(socket, 400, build_h1_headers("application/json; charset=utf-8", false, ""), problem_body("无法读取 HTTP 请求。"), 10000),
+                Ok(false)
+            end;
+        Ok(Some(request)) ->
+            method = json:as_str(json:get(request.head, "method") ?? json:null()) ?? "",
+            raw_target = json:as_str(json:get(request.head, "target") ?? json:null()) ?? "",
+            target = extract_path(raw_target),
+            origin = http:header(request.head, "origin") ?? "",
+            ct_in = http:header(request.head, "content-type") ?? "",
+            conn_hdr = string:lower_ascii(http:header(request.head, "connection") ?? ""),
+            keep_alive = allow_ka andalso (not string:contains(conn_hdr, "close")),
+            {status, out_ct, cors_origin, out_body} = dispatch_request(
+                state_tbl, internal_url, allowed_origins, method, target, origin, ct_in, client_ip, request.body
+            ),
+            _ = http1:send_response(socket, status, build_h1_headers(out_ct, keep_alive, cors_origin), out_body, 15000)?,
+            Ok(keep_alive)
+    end.
+
+serve_h1_connection(socket: u64, state_tbl: u64, internal_url: String, allowed_origins: String): Result<u64, String> ->
+    client_ip = case tcp:peername(socket) of
+        Ok(addr) -> strip_peer_port(addr);
+        Err(_) -> "unknown"
+    end,
+    count: u64 = 0,
+    keep: bool = true,
+    while keep andalso count < 60 {
+        timeout_ms: u64 = if count == 0 -> 5000; _ -> 15000 end,
+        keep = case serve_h1_one(socket, state_tbl, clone(internal_url), clone(allowed_origins), clone(client_ip), timeout_ms, count + 1 < 60) of
+            Ok(next) -> next;
+            Err(_) -> false
+        end,
+        count += 1
+    },
+    Ok(count).
+
+extract_modern_meta(parts: Vec<Binary>): {String, String, String} ->
+    n = len(parts),
+    i: u64 = 3,
+    origin = "",
+    content_type = "",
+    xff = "",
+    while i + 1 < n {
+        name = case binary:to_utf8(parts[i]) of Ok(s) -> string:lower_ascii(s); Err(_) -> "" end,
+        if name == "origin" ->
+            origin = case binary:to_utf8(parts[i + 1]) of Ok(v) -> v; Err(_) -> "" end;
+           name == "content-type" ->
+            content_type = case binary:to_utf8(parts[i + 1]) of Ok(v) -> v; Err(_) -> "" end;
+           name == "x-forwarded-for" ->
+            xff = case binary:to_utf8(parts[i + 1]) of Ok(v) -> string:trim(string:split(v, ",")[0]); Err(_) -> "" end;
+           _ -> _ = false
+        end,
+        i += 2
+    },
+    ip = if string:length(xff) > 0 -> xff; _ -> "h2h3-session" end,
+    {origin, content_type, ip}.
+
+dispatch_modern_runner(parts: Vec<Binary>, state_tbl: u64, internal_url: String, allowed_origins: String, alt_svc: String): {u64, Vec<Binary>, Binary} ->
+    if len(parts) < 3 ->
+        {400, build_modern_headers("application/json; charset=utf-8", "", alt_svc), problem_body("无法读取 HTTP 请求。")};
+       _ ->
+        method = case binary:to_utf8(parts[0]) of Ok(s) -> s; Err(_) -> "" end,
+        raw_uri = case binary:to_utf8(parts[1]) of Ok(s) -> s; Err(_) -> "" end,
+        target = extract_path(raw_uri),
+        req_body = clone(parts[2]),
+        {origin, ct_in, client_ip} = extract_modern_meta(parts),
+        {status, out_ct, cors_origin, out_body} = dispatch_request(
+            state_tbl, internal_url, allowed_origins, method, target, origin, ct_in, client_ip, req_body
+        ),
+        {status, build_modern_headers(out_ct, cors_origin, alt_svc), out_body}
+    end.
+
+actor RunnerAcceptor {
+    Listen(listener: u64, state_tbl: u64, internal_url: String, allowed_origins: String) ->
+        running: bool = true,
+        while running {
+            case tcp:accept_or_shutdown(listener) of
+                Ok(socket) ->
+                    _ = serve_h1_connection(socket, state_tbl, clone(internal_url), clone(allowed_origins)),
+                    _ = tcp:close(socket);
+                Err(_) ->
+                    if application:is_shutdown_requested() -> running = false; _ -> _ = false end
+            end
+        }.
+    Done() -> return.
+}
+
+actor RunnerH2Worker {
+    Serve(session: u64, state_tbl: u64, internal_url: String, allowed_origins: String, alt_svc: String) ->
+        alive: bool = true,
+        while alive {
+            case http2:accept_request_timeout(session, 15000) of
+                Ok(req) ->
+                    case http2:read_request_timeout(req, 5000) of
+                        Ok(parts) ->
+                            {st, hdrs, body} = dispatch_modern_runner(parts, state_tbl, clone(internal_url), clone(allowed_origins), clone(alt_svc)),
+                            _ = http2:respond_timeout(req, st, hdrs, body, 15000);
+                        Err(_) ->
+                            _ = http2:close(req)
+                    end;
+                Err(_) -> alive = false
+            end
+        }.
+    Done() -> return.
+}
+
+actor RunnerH2Acceptor {
+    Listen(listener: u64, state_tbl: u64, internal_url: String, allowed_origins: String, alt_svc: String) ->
+        running: bool = true,
+        while running {
+            case http2:accept_timeout(listener, 3000) of
+                Ok(session) ->
+                    workers: Vec<ActorRef<RunnerH2Worker>> = [spawn(RunnerH2Worker) || index <- lists:seq(1, 2)],
+                    for w in workers {
+                        send(w, RunnerH2Worker::Serve(session, state_tbl, clone(internal_url), clone(allowed_origins), clone(alt_svc)))
+                    },
+                    for w in workers {
+                        call(w, RunnerH2Worker::Done()),
+                        stop(w, RunnerH2Worker)
+                    },
+                    _ = http2:close(session);
+                Err(_) ->
+                    if application:is_shutdown_requested() -> running = false; _ -> _ = false end
+            end
+        }.
+    Done() -> return.
+}
+
+actor RunnerH3Worker {
+    Serve(session: u64, state_tbl: u64, internal_url: String, allowed_origins: String) ->
+        alive: bool = true,
+        while alive {
+            case http3:accept_request_timeout(session, 15000) of
+                Ok(req) ->
+                    case http3:read_request_timeout(req, 5000) of
+                        Ok(parts) ->
+                            {st, hdrs, body} = dispatch_modern_runner(parts, state_tbl, clone(internal_url), clone(allowed_origins), ""),
+                            _ = http3:respond_timeout(req, st, hdrs, body, 15000);
+                        Err(_) ->
+                            _ = http3:close(req)
+                    end;
+                Err(_) -> alive = false
+            end
+        }.
+    Done() -> return.
+}
+
+actor RunnerH3Acceptor {
+    Listen(listener: u64, state_tbl: u64, internal_url: String, allowed_origins: String) ->
+        running: bool = true,
+        while running {
+            case http3:accept_timeout(listener, 3000) of
+                Ok(session) ->
+                    workers: Vec<ActorRef<RunnerH3Worker>> = [spawn(RunnerH3Worker) || index <- lists:seq(1, 2)],
+                    for w in workers {
+                        send(w, RunnerH3Worker::Serve(session, state_tbl, clone(internal_url), clone(allowed_origins)))
+                    },
+                    for w in workers {
+                        call(w, RunnerH3Worker::Done()),
+                        stop(w, RunnerH3Worker)
+                    },
+                    _ = http3:close(session);
+                Err(_) ->
+                    if application:is_shutdown_requested() -> running = false; _ -> _ = false end
+            end
+        }.
+    Done() -> return.
+}
+
+build_alt_svc(address: String): String ->
+    parts = string:split(address, ":"),
+    n = len(parts),
+    port = if n >= 2 -> string:trim(parts[n - 1]); _ -> "443" end,
+    effective = if string:length(port) == 0 -> "443"; _ -> port end,
+    string:concat("h3=\":", string:concat(effective, "\"; ma=86400")).
+
+run_h1(address: String, internal_url: String, allowed_origins: String): Result<u64, String> ->
+    state_tbl = table:new(256, 1048576)?,
+    listener = tcp:listen(address)?,
+    workers: Vec<ActorRef<RunnerAcceptor>> = [spawn(RunnerAcceptor) || index <- lists:seq(1, 16)],
+    for w in workers {
+        send(w, RunnerAcceptor::Listen(listener, state_tbl, clone(internal_url), clone(allowed_origins)))
+    },
+    application:wait_shutdown(),
+    for w in workers {
+        call(w, RunnerAcceptor::Done()),
+        stop(w, RunnerAcceptor)
+    },
+    _ = tcp:close(listener)?,
+    _ = table:close(state_tbl),
+    Ok(0).
+
+open_extra_http(http_address: String): Result<Option<u64>, String> ->
+    if string:length(http_address) == 0 -> Ok(None);
+       _ -> Ok(Some(tcp:listen(http_address)?))
+    end.
+
+run_https_h2_h3(address: String, http_address: String, internal_url: String, allowed_origins: String, tls_cert: String, tls_key: String): Result<u64, String> ->
+    state_tbl = table:new(256, 1048576)?,
+    alt_svc = build_alt_svc(address),
+    h2_listener = http2:listen(clone(address), clone(tls_cert), clone(tls_key))?,
+    h3_listener = http3:listen(address, tls_cert, tls_key)?,
+    h2_acc: Vec<ActorRef<RunnerH2Acceptor>> = [spawn(RunnerH2Acceptor) || index <- lists:seq(1, 16)],
+    for acc in h2_acc {
+        send(acc, RunnerH2Acceptor::Listen(h2_listener, state_tbl, clone(internal_url), clone(allowed_origins), clone(alt_svc)))
+    },
+    h3_acc: Vec<ActorRef<RunnerH3Acceptor>> = [spawn(RunnerH3Acceptor) || index <- lists:seq(1, 16)],
+    for acc in h3_acc {
+        send(acc, RunnerH3Acceptor::Listen(h3_listener, state_tbl, clone(internal_url), clone(allowed_origins)))
+    },
+    extra_http = open_extra_http(http_address)?,
+    h1_acc: Vec<ActorRef<RunnerAcceptor>> = case extra_http of
+        Some(http_listener) ->
+            ws: Vec<ActorRef<RunnerAcceptor>> = [spawn(RunnerAcceptor) || index <- lists:seq(1, 16)],
+            for w in ws {
+                send(w, RunnerAcceptor::Listen(http_listener, state_tbl, clone(internal_url), clone(allowed_origins)))
+            },
+            ws;
+        None ->
+            empty: Vec<ActorRef<RunnerAcceptor>> = vec:new(),
+            empty
+    end,
+    application:wait_shutdown(),
+    _ = http2:close(h2_listener),
+    _ = http3:close(h3_listener),
+    case extra_http of
+        Some(http_listener) -> _ = tcp:close(http_listener);
+        None -> _ = true
+    end,
+    for acc in h2_acc {
+        call(acc, RunnerH2Acceptor::Done()),
+        stop(acc, RunnerH2Acceptor)
+    },
+    for acc in h3_acc {
+        call(acc, RunnerH3Acceptor::Done()),
+        stop(acc, RunnerH3Acceptor)
+    },
+    for acc in h1_acc {
+        call(acc, RunnerAcceptor::Done()),
+        stop(acc, RunnerAcceptor)
+    },
+    _ = table:close(state_tbl),
+    Ok(0).
+
+main(): Result<u64, String> ->
+    address = os:getenv("CEL_RUNNER_ADDRESS", "127.0.0.1:4817")?,
+    internal_url = os:getenv("CEL_RUNNER_INTERNAL_URL", "http://127.0.0.1:4818/run")?,
+    allowed_origins = os:getenv("CEL_RUNNER_ALLOWED_ORIGINS", "")?,
+    tls_cert = os:getenv("CEL_RUNNER_TLS_CERT", "")?,
+    tls_key = os:getenv("CEL_RUNNER_TLS_KEY", "")?,
+    http_address = os:getenv("CEL_RUNNER_HTTP_ADDRESS", "")?,
+    if string:length(tls_cert) == 0 orelse string:length(tls_key) == 0 ->
+        run_h1(address, internal_url, allowed_origins);
+       _ ->
+        run_https_h2_h3(address, http_address, internal_url, allowed_origins, tls_cert, tls_key)
+    end.

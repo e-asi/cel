@@ -1542,7 +1542,7 @@ main(): i64 ->
         if (isEditorHydrated())
             return Promise.resolve();
         if (!editorLoading) {
-            editorLoading = Promise.all([loadStyle("/editor.css", "ceStyle"), loadScript("editor.js")]).then(() => {
+            editorLoading = Promise.all([loadStyle("/editor.css", "ceStyle"), loadScript("editor.js?v=2")]).then(() => {
                 stubEdge = null;
                 if (isEditorHydrated())
                     window.CelEditor.setLanguage(lang);

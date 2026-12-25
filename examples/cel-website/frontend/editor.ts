@@ -376,8 +376,12 @@
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 9000);
     try {
-      const response = await fetch('/api/run', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const endpoint = (typeof window.CEL_RUNNER_URL === 'string' && window.CEL_RUNNER_URL.trim())
+        || document.querySelector<HTMLMetaElement>('meta[name="cel-runner-url"]')?.content.trim()
+        || '/api/run';
+      const response = await fetch(endpoint, {
+        method: 'POST', mode: 'cors', credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(submitted), signal: abort.signal
       });
       if (response.status === 429) item.report = { ok: false, localError: 'busy' };

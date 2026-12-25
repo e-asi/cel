@@ -1,0 +1,97 @@
+# Pure Cel Dual-Node Isolated Deployment (Zero Nginx — Both Nodes Use Native Cel HTTP/1.1 + HTTP/2 TLS + HTTP/3 QUIC)
+# Run from repository root after building `target/release/cel`:
+#   docker compose -f examples/cel-website/deploy/docker-compose.isolated.yml up -d --build
+
+services:
+  # 1. Website Node (`src/main.cer`):
+  #    - Directly serves HTTP/1.1, TLS 1.3 HTTP/2, and QUIC UDP HTTP/3 from Cel (no Nginx).
+  #    - `CEL_WEBSITE_RUNNER_URL=disabled`: zero code-execution workers, zero proxy blocking.
+  cel-website:
+    build:
+      context: ../../..
+      dockerfile: examples/cel-website/deploy/Dockerfile.website
+    image: cel-website:latest
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cpus: "2.0"
+    # Uncomment on a >=4-core host to pin Website to cores 0-1:
+    # cpuset: "0,1"
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "4816:4816/tcp"
+      # When mounting TLS certs (`CEL_WEBSITE_TLS_CERT` / `CEL_WEBSITE_TLS_KEY`), expose 443 TCP (H2) + 443 UDP (H3 QUIC):
+      # - "443:443/tcp"
+      # - "443:443/udp"
+      # - "80:80/tcp"
+    environment:
+      CEL_WEBSITE_ADDRESS: "0.0.0.0:4816"
+      CEL_WEBSITE_RUNNER_URL: "disabled"
+    networks:
+      - website_net
+
+  # 2. Isolated Code Execution Runner Node (`src/runner_main.cer` + `runner.mjs`):
+  #    - Directly serves `POST /api/run` & `OPTIONS /api/run` via Cel's native HTTP/1.1 + HTTP/2 TLS + HTTP/3 QUIC (no Nginx).
+  #    - Placed on its own separate bridge `runner_net` so it cannot reach `cel-website`.
+  #    - Every user-code execution worker runs with `--no-io` (and `CEL_RUNNER_SANDBOX=bwrap` `--unshare-net`
+  #      when user namespaces are enabled on the host), plus strict CPU (`1.5`), RAM (`512m`, zero swap),
+  #      fork-bomb (`pids_limit: 64`), and `noexec` tmpfs caps.
+  #    - To block outbound internet at the host kernel firewall for `runner_net` while allowing inbound replies:
+  #      `sudo iptables -I DOCKER-USER -s 172.31.250.0/24 -m conntrack --ctstate NEW -j DROP`
+  cel-runner:
+    build:
+      context: ../../..
+      dockerfile: examples/cel-website/deploy/Dockerfile.runner
+    image: cel-runner:latest
+    restart: unless-stopped
+    read_only: true
+    user: "10002:10002"
+    cpus: "1.5"
+    # Uncomment on a >=4-core host to pin Runner exclusively to cores 2-3:
+    # cpuset: "2,3"
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    ulimits:
+      nproc: 64
+      nofile:
+        soft: 256
+        hard: 256
+      fsize: 1048576
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "4817:4817/tcp"
+      # When mounting TLS certs (`CEL_RUNNER_TLS_CERT` / `CEL_RUNNER_TLS_KEY`), expose native H2 (TCP) + H3 QUIC (UDP):
+      # - "8443:8443/tcp"
+      # - "8443:8443/udp"
+    environment:
+      CEL_RUNNER_ADDRESS: "0.0.0.0:4817"
+      CEL_RUNNER_ALLOWED_ORIGINS: "${CEL_RUNNER_ALLOWED_ORIGINS:-http://localhost:4816,https://cel-lang.org}"
+      CEL_RUNNER_MAX_CONCURRENT: "4"
+      CEL_RUNNER_MAX_PER_IP_CONCURRENT: "1"
+      CEL_RUNNER_RATE_LIMIT_PER_MIN: "20"
+      CEL_RUNNER_TIMEOUT_MS: "3500"
+      # Enable per-worker Linux network/PID/mount namespace air-gapping (`bwrap --unshare-all`) when host permits userns:
+      CEL_RUNNER_SANDBOX: "${CEL_RUNNER_SANDBOX:-none}"
+    networks:
+      - runner_net
+
+networks:
+  website_net:
+    driver: bridge
+  runner_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24

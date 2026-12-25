@@ -166,7 +166,7 @@ serve_one(socket: u64, cache: u64, runner_url: String, timeout_ms: u64, allow_ke
             target = extract_path(raw_target),
             keep_alive = allow_keep_alive andalso wants_keep_alive(request.head),
             if target == "/api/run" ->
-                _ = playground:submit_keep_alive(socket, runner_url, method, request.head, request.body, keep_alive)?,
+                _ = playground:submit_keep_alive_gated(socket, cache, runner_url, method, request.head, request.body, keep_alive)?,
                 Ok(keep_alive);
                method != "GET" andalso method != "HEAD" ->
                 _ = web_reply:send_problem(socket, 405, "此页面只接受 GET 请求。")?,
@@ -327,7 +327,7 @@ dispatch_modern(parts: Vec<Binary>, cache: u64, runner_url: String, alt_svc: Str
         req_body = clone(parts[2]),
         {accept_encoding, content_type_in, if_none_match} = extract_modern_headers(parts),
         if target == "/api/run" ->
-            {status, mime, reply_body} = playground:run_api(runner_url, method, content_type_in, req_body),
+            {status, mime, reply_body} = playground:run_api_gated(cache, runner_url, method, content_type_in, req_body),
             {status, build_modern_headers(mime, false, "no-store", "", alt_svc), reply_body};
            method != "GET" andalso method != "HEAD" ->
             {405, build_modern_headers("application/json; charset=utf-8", false, "no-store", "", alt_svc), problem_body("此页面只接受 GET 请求。")};

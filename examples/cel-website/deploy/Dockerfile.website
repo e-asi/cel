@@ -1,0 +1,35 @@
+# Isolated Website Node image (native Cel HTTP/1.1 + HTTP/2 TLS + HTTP/3 QUIC; zero Nginx).
+# Build from repository root:
+#   docker build -f examples/cel-website/deploy/Dockerfile.website -t cel-website:latest .
+
+FROM debian:bookworm-slim
+
+RUN groupadd --gid 10001 celweb \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin celweb
+
+WORKDIR /srv/cel-website
+
+COPY target/release/cel /usr/local/bin/cel
+COPY examples/cel-website/cel.config /srv/cel-website/cel.config
+COPY examples/cel-website/src /srv/cel-website/src
+COPY examples/cel-website/public /srv/cel-website/public
+
+RUN /usr/local/bin/cel compile /srv/cel-website \
+    && chown -R root:root /srv/cel-website \
+    && chmod -R a+rX,go-w /srv/cel-website
+
+USER 10001:10001
+
+ENV CEL_WEBSITE_ADDRESS="0.0.0.0:4816" \
+    CEL_WEBSITE_RUNNER_URL="disabled"
+
+# Expose 4816 (or 443/tcp + 443/udp + 80/tcp when CEL_WEBSITE_TLS_CERT & CEL_WEBSITE_TLS_KEY are mounted)
+EXPOSE 4816/tcp 443/tcp 443/udp 80/tcp
+
+CMD ["/usr/local/bin/cel", "run-project", "/srv/cel-website", "main", "--service", \
+     "--allow-io", "--io-root", "/srv/cel-website/public", \
+     "--allow-env", "CEL_WEBSITE_ADDRESS", \
+     "--allow-env", "CEL_WEBSITE_RUNNER_URL", \
+     "--allow-env", "CEL_WEBSITE_TLS_CERT", \
+     "--allow-env", "CEL_WEBSITE_TLS_KEY", \
+     "--allow-env", "CEL_WEBSITE_HTTP_ADDRESS"]

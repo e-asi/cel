@@ -1,0 +1,39 @@
+# Isolated Sandboxed Playground Runner Node image (native Cel HTTP/1.1 + HTTP/2 TLS + HTTP/3 QUIC; zero Nginx).
+# Build from repository root:
+#   docker build -f examples/cel-website/deploy/Dockerfile.runner -t cel-runner:latest .
+
+FROM node:20-bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10002 celrunner \
+    && useradd --uid 10002 --gid 10002 --no-create-home --shell /usr/sbin/nologin celrunner
+
+WORKDIR /srv/cel-runner
+
+COPY target/release/cel /usr/local/bin/cel
+COPY examples/cel-website/cel.config /srv/cel-runner/cel.config
+COPY examples/cel-website/src /srv/cel-runner/src
+COPY examples/cel-website/runner.mjs /srv/cel-runner/runner.mjs
+COPY examples/cel-website/scripts/playground-options.mjs /srv/cel-runner/scripts/playground-options.mjs
+
+# Precompile `runner_main.cer` into `cbin/` so the container rootfs can stay read-only at runtime.
+RUN mkdir -p /srv/cel-runner/public \
+    && /usr/local/bin/cel compile /srv/cel-runner \
+    && chown -R root:root /srv/cel-runner \
+    && chmod -R a+rX,go-w /srv/cel-runner
+
+USER 10002:10002
+
+ENV CEL_BIN="/usr/local/bin/cel" \
+    CEL_RUNNER_ADDRESS="0.0.0.0:4817" \
+    CEL_RUNNER_MAX_CONCURRENT="4" \
+    CEL_RUNNER_MAX_PER_IP_CONCURRENT="1" \
+    CEL_RUNNER_RATE_LIMIT_PER_MIN="20" \
+    CEL_RUNNER_TIMEOUT_MS="3500"
+
+# Expose 4817 (or 443/tcp + 443/udp when CEL_RUNNER_TLS_CERT & CEL_RUNNER_TLS_KEY are mounted)
+EXPOSE 4817/tcp 443/tcp 443/udp
+
+CMD ["node", "/srv/cel-runner/runner.mjs"]

@@ -32,6 +32,7 @@ interface CelFxHub {
 }
 
 interface Window {
+  CEL_RUNNER_URL?: string;
   CelCode?: (source: string) => string;
   CelReading: ReadingEntry[];
   CelPerformanceReading: ReadingEntry[];

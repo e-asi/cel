@@ -6,7 +6,8 @@ import std.binary;
 import std.json;
 import std.lists;
 import std.string;
-export [submit/5, submit_keep_alive/6, run_api/4].
+import std.table;
+export [submit/5, submit_keep_alive/6, submit_keep_alive_gated/7, run_api/4, run_api_gated/5].
 
 problem_json(message: String): Binary ->
     diagnostic = json:object(#{
@@ -18,36 +19,93 @@ problem_json(message: String): Binary ->
     error = json:object(#{"ok" => json:bool(false), "diagnostics" => json:array(issues)}),
     binary:from_utf8(json:stringify(error)).
 
-forward_api(runner_url: String, body: Binary): {u64, String, Binary} ->
-    case binary:to_utf8(body) of
-        Err(_) -> {400, "application/json; charset=utf-8", problem_json("源码须使用 UTF-8 编码。")};
-        Ok(text) ->
-            case json:parse(text) of
-                Err(_) -> {400, "application/json; charset=utf-8", problem_json("请求正文须为 JSON。")};
-                Ok(data) ->
-                    source = json:as_str(json:get(data, "source") ?? json:null()) ?? "",
-                    mode = json:as_str(json:get(data, "mode") ?? json:null()) ?? "",
-                    if string:is_empty(source) ->
-                        {400, "application/json; charset=utf-8", problem_json("请先输入源码。")};
-                       string:length(source) > 32768 ->
-                        {413, "application/json; charset=utf-8", problem_json("源码上限为 32 KiB。")};
-                       mode != "program" andalso mode != "snippet" ->
-                        {400, "application/json; charset=utf-8", problem_json("未知运行模式。")};
-                       _ ->
-                        payload = json:object(#{"source" => json:str(source), "mode" => json:str(mode)}),
-                        request_body = binary:from_utf8(json:stringify(payload)),
-                        case http_client:request("POST", runner_url, web_reply:headers("application/json"), request_body) of
-                            Ok(response) ->
-                                status = json:as_u64(json:get(response.head, "status") ?? json:null()) ?? 502,
-                                {status, "application/json; charset=utf-8", response.body};
-                            Err(_) ->
-                                {503, "application/json; charset=utf-8", problem_json("运行服务暂不可用，请稍后重试。")}
-                        end
-                    end
-            end
+is_runner_disabled(runner_url: String): bool ->
+    trimmed = string:lower_ascii(string:trim(runner_url)),
+    string:length(trimmed) == 0
+        orelse trimmed == "disabled"
+        orelse trimmed == "none"
+        orelse trimmed == "off".
+
+gate_key(): Binary ->
+    binary:from_utf8("gate:runner_inflight").
+
+// Atomic bulkhead gate: caps concurrent upstream /api/run forwards on the website node to 4
+// so slow or malicious submissions can never starve static-page Acceptor workers.
+try_acquire_slot(cache: u64): bool ->
+    if cache == 0 ->
+        true;
+       _ ->
+        key = gate_key(),
+        _ = table:init_counter(cache, clone(key), 0),
+        case table:update_counter(cache, clone(key), 1) of
+            Ok(inflight) ->
+                if inflight > 4 ->
+                    _ = table:update_counter(cache, key, -1),
+                    false;
+                   _ ->
+                    true
+                end;
+            Err(_) ->
+                true
+        end
     end.
 
-run_api(runner_url: String, method: String, content_type: String, body: Binary): {u64, String, Binary} ->
+release_slot(cache: u64): bool ->
+    if cache == 0 ->
+        false;
+       _ ->
+        key = gate_key(),
+        case table:update_counter(cache, clone(key), -1) of
+            Ok(rem) ->
+                if rem < 0 ->
+                    _ = table:put(cache, key, <<0:64/big-signed-integer>>),
+                    true;
+                   _ ->
+                    true
+                end;
+            Err(_) ->
+                false
+        end
+    end.
+
+forward_api(cache: u64, runner_url: String, body: Binary): {u64, String, Binary} ->
+    if is_runner_disabled(clone(runner_url)) ->
+        {503, "application/json; charset=utf-8", problem_json("当前主站节点已关闭内置执行代理，请通过独立在线执行接口运行代码。")};
+       _ ->
+        case binary:to_utf8(body) of
+            Err(_) -> {400, "application/json; charset=utf-8", problem_json("源码须使用 UTF-8 编码。")};
+            Ok(text) ->
+                case json:parse(text) of
+                    Err(_) -> {400, "application/json; charset=utf-8", problem_json("请求正文须为 JSON。")};
+                    Ok(data) ->
+                        source = json:as_str(json:get(data, "source") ?? json:null()) ?? "",
+                        mode = json:as_str(json:get(data, "mode") ?? json:null()) ?? "",
+                        if string:is_empty(source) ->
+                            {400, "application/json; charset=utf-8", problem_json("请先输入源码。")};
+                           string:length(source) > 32768 ->
+                            {413, "application/json; charset=utf-8", problem_json("源码上限为 32 KiB。")};
+                           mode != "program" andalso mode != "snippet" ->
+                            {400, "application/json; charset=utf-8", problem_json("未知运行模式。")};
+                           not try_acquire_slot(cache) ->
+                            {429, "application/json; charset=utf-8", problem_json("运行服务正忙，请稍后重试。")};
+                           _ ->
+                            payload = json:object(#{"source" => json:str(source), "mode" => json:str(mode)}),
+                            request_body = binary:from_utf8(json:stringify(payload)),
+                            outcome = case http_client:request("POST", runner_url, web_reply:headers("application/json"), request_body) of
+                                Ok(response) ->
+                                    status = json:as_u64(json:get(response.head, "status") ?? json:null()) ?? 502,
+                                    {status, "application/json; charset=utf-8", response.body};
+                                Err(_) ->
+                                    {503, "application/json; charset=utf-8", problem_json("运行服务暂不可用，请稍后重试。")}
+                            end,
+                            _ = release_slot(cache),
+                            outcome
+                        end
+                end
+        end
+    end.
+
+run_api_gated(cache: u64, runner_url: String, method: String, content_type: String, body: Binary): {u64, String, Binary} ->
     if method != "POST" ->
         {405, "application/json; charset=utf-8", problem_json("请使用 POST 提交代码。")};
        _ ->
@@ -55,14 +113,20 @@ run_api(runner_url: String, method: String, content_type: String, body: Binary):
         if string:lower_ascii(string:trim(media_type)) != "application/json" ->
             {415, "application/json; charset=utf-8", problem_json("请使用 application/json 提交源码。")};
            _ ->
-            forward_api(runner_url, body)
+            forward_api(cache, runner_url, body)
         end
     end.
 
-submit(socket: u64, runner_url: String, method: String, head: Json, body: Binary): Result<u64, String> ->
-    submit_keep_alive(socket, runner_url, method, head, body, false).
+run_api(runner_url: String, method: String, content_type: String, body: Binary): {u64, String, Binary} ->
+    run_api_gated(0, runner_url, method, content_type, body).
+
+submit_keep_alive_gated(socket: u64, cache: u64, runner_url: String, method: String, head: Json, body: Binary, keep_alive: bool): Result<u64, String> ->
+    content_type = http:header(head, "content-type") ?? "",
+    {status, mime, reply_body} = run_api_gated(cache, runner_url, method, content_type, body),
+    web_reply:send_response_keep_alive(socket, status, mime, reply_body, keep_alive).
 
 submit_keep_alive(socket: u64, runner_url: String, method: String, head: Json, body: Binary, keep_alive: bool): Result<u64, String> ->
-    content_type = http:header(head, "content-type") ?? "",
-    {status, mime, reply_body} = run_api(runner_url, method, content_type, body),
-    web_reply:send_response_keep_alive(socket, status, mime, reply_body, keep_alive).
+    submit_keep_alive_gated(socket, 0, runner_url, method, head, body, keep_alive).
+
+submit(socket: u64, runner_url: String, method: String, head: Json, body: Binary): Result<u64, String> ->
+    submit_keep_alive_gated(socket, 0, runner_url, method, head, body, false).
