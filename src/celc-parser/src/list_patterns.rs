@@ -2500,6 +2500,47 @@ mod tests {
     }
 
     #[test]
+    fn scheme_a_bitfields_utf16_utf32_and_alignment_diagnostics() {
+        for ok_src in [
+            "fn main() -> Binary { return <<1:1, 0:3, 2:4, 1:1, 125:7>>; }",
+            "fn main(a: i64, b: u64) -> Binary { return <<a:4/signed, b:12/big, 0x123456:24/little, -42:48/signed>>; }",
+            r#"fn main(cp: u64) -> Binary { return <<"hi🚀"/utf16-little, cp/utf16-big, "中"/utf32-big, cp/utf32-little>>; }"#,
+            "fn main(raw: Binary) -> Binary { return <<lo:4, hi:4 || <<hi:4, lo:4>> <= raw>>; }",
+            "fn main(raw: Binary) -> u64 { case raw of <<f:4, n:12, body:n/binary, -3:4/signed, tag:4>> -> f + len(body) + tag; _ -> 0 end }",
+        ] {
+            assert!(parse(ok_src).is_ok(), "unexpectedly rejected: {ok_src}");
+        }
+
+        for bad_src in [
+            "fn main() -> Binary { return <<1:3>>; }",
+            "fn main(b: Binary) -> Binary { return <<1:4, b/binary>>; }",
+            "fn main() -> Binary { return <<1:5, 1.5:32/float>>; }",
+            r#"fn main() -> Binary { return <<1:4, "a"/utf8>>; }"#,
+            "fn main(cp: u64) -> Binary { return <<1:2, cp/utf16>>; }",
+            "fn main() -> Binary { return <<1:65>>; }",
+            "fn main() -> Binary { return <<1:9/unit:8>>; }",
+            "fn main() -> Binary { return <<1:0>>; }",
+            r#"fn main() -> Binary { return <<"hi":4/utf16>>; }"#,
+            r#"fn main() -> Binary { return <<"hi"/utf16-unit:8>>; }"#,
+            "fn main(cp: u64) -> Binary { return <<cp/utf16-signed>>; }",
+            r#"fn main() -> Binary { return <<"hi":4/utf32>>; }"#,
+            r#"fn main() -> Binary { return <<"hi"/utf32-unit:8>>; }"#,
+            "fn main(cp: u64) -> Binary { return <<cp/utf32-signed>>; }",
+            r#"fn main() -> Binary { return <<"hi"/binary>>; }"#,
+            "fn main(x: Binary) -> u64 { case x of <<a:3>> -> a; _ -> 0 end }",
+            "fn main(x: Binary) -> u64 { case x of <<a:4, rest/binary>> -> a; _ -> 0 end }",
+            "fn main(x: Binary) -> u64 { case x of <<0xD800/utf16>> -> 1; _ -> 0 end }",
+            "fn main(x: Binary) -> u64 { case x of <<0x110000/utf32>> -> 1; _ -> 0 end }",
+            "fn main(x: Binary) -> u64 { case x of <<-1/utf16>> -> 1; _ -> 0 end }",
+            "fn main(raw: Binary) -> Binary { return <<1:3 || <<b>> <= raw>>; }",
+            "fn main(raw: Binary) -> Binary { return <<b || <<>> <= raw>>; }",
+            "fn main(raw: Binary) -> Binary { return <<b || <<b:8, rest/binary>> <= raw>>; }",
+        ] {
+            assert!(parse(bad_src).is_err(), "unexpectedly accepted invalid Scheme A syntax: {bad_src}");
+        }
+    }
+
+    #[test]
     fn list_patterns_support_more_than_60_prefix_elements() {
         let prefix = vec!["_"; 75].join(", ");
         let source = |suffix: &str| format!("fn main()->i64 {{ case items of [{prefix} | {suffix}] -> 1; _ -> 0 end }}");

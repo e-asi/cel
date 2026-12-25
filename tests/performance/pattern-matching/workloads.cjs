@@ -151,6 +151,172 @@ nested(Value) ->
             otpValues: `{none, {some, {1, ${one}}}, {some, {1, ${two}}}, {some, {2, ${four}}}}`,
         });
 
+
+    // Paired Binary vs Scheme A Bitfield / Signed 12+24-bit / UTF-8 vs UTF-16 pattern dispatch
+    definitions.cel.push(`fn match_byte_tlv(pkt: Binary) -> i64 {
+    return case pkt of
+        <<202, blen, word:16/big, body:blen/binary, rest/binary>> when blen == 3 ->
+            ((word + body[0] * 3 + body[2] * 5 + len(rest)) as? i64) ?? 0;
+        _ -> 0
+    end;
+}
+fn match_bitfield_tlv(pkt: Binary) -> i64 {
+    return case pkt of
+        <<1:1, 5:3, blen:4, word:16/big, body:blen/binary, rest/binary>> when blen == 3 ->
+            ((word + body[0] * 3 + body[2] * 5 + len(rest)) as? i64) ?? 0;
+        _ -> 0
+    end;
+}
+fn match_signed_aligned(pkt: Binary) -> i64 {
+    return case pkt of
+        <<7, delta:32/little-signed, trl>> -> delta + (((trl) as? i64) ?? 0);
+        _ -> 0
+    end;
+}
+fn match_signed_bitfield(pkt: Binary) -> i64 {
+    return case pkt of
+        <<7:4, s12:12/big-signed, s24:24/little-signed, trl>> -> s12 + s24 + (((trl) as? i64) ?? 0);
+        _ -> 0
+    end;
+}
+fn match_utf8_head(pkt: Binary) -> i64 {
+    return case pkt of
+        <<"OK"/utf8, cp/utf8, tail:2/binary>> -> ((cp + tail[0]) as? i64) ?? 0;
+        _ -> 0
+    end;
+}
+fn match_utf16_head(pkt: Binary) -> i64 {
+    return case pkt of
+        <<"OK"/utf16-little, cp/utf16-little, tail:2/binary>> -> ((cp + tail[0]) as? i64) ?? 0;
+        _ -> 0
+    end;
+}`);
+
+    definitions.otp.push(`match_byte_tlv(Pkt) ->
+    case Pkt of
+        <<202, Blen, Word:16/big, Body:Blen/binary, Rest/binary>> when Blen =:= 3 ->
+            <<B0, _, B2>> = Body,
+            Word + B0 * 3 + B2 * 5 + byte_size(Rest);
+        _ -> 0
+    end.
+match_bitfield_tlv(Pkt) ->
+    case Pkt of
+        <<1:1, 5:3, Blen:4, Word:16/big, Body:Blen/binary, Rest/binary>> when Blen =:= 3 ->
+            <<B0, _, B2>> = Body,
+            Word + B0 * 3 + B2 * 5 + byte_size(Rest);
+        _ -> 0
+    end.
+match_signed_aligned(Pkt) ->
+    case Pkt of
+        <<7, Delta:32/little-signed, Trl>> -> Delta + Trl;
+        _ -> 0
+    end.
+match_signed_bitfield(Pkt) ->
+    case Pkt of
+        <<7:4, S12:12/big-signed, S24:24/little-signed, Trl>> -> S12 + S24 + Trl;
+        _ -> 0
+    end.
+match_utf8_head(Pkt) ->
+    case Pkt of
+        <<"OK"/utf8, Cp/utf8, T0, _>> -> Cp + T0;
+        _ -> 0
+    end.
+match_utf16_head(Pkt) ->
+    case Pkt of
+        <<"OK"/utf16-little, Cp/utf16-little, T0, _>> -> Cp + T0;
+        _ -> 0
+    end.`);
+
+    const byteTlvSetup = `w0: u64 = ((seed band 255) as? u64) ?? 0;
+    p0: Binary = <<202, 3, (w0 + 256):16/big, w0, 11, 19, 99>>;
+    p1: Binary = <<203, 3, 256:16/big, 1, 11, 19, 99>>;
+    p2: Binary = <<202, 3, (w0 + 512):16/big, (w0 + 1), 11, 23, 99>>;
+    p3: Binary = <<202, 6, 256:16/big, 1, 11, 19, 99>>;`;
+    const otpByteTlv = `{<<202, 3, ((Seed band 255) + 256):16/big, (Seed band 255), 11, 19, 99>>, <<203, 3, 256:16/big, 1, 11, 19, 99>>, <<202, 3, ((Seed band 255) + 512):16/big, ((Seed band 255) + 1), 11, 23, 99>>, <<202, 6, 256:16/big, 1, 11, 19, 99>>}`;
+    add('binary_byte_tlv',
+        'match_byte_tlv(case slot band 3 of 0 -> p0; 1 -> p1; 2 -> p2; _ -> p3 end)',
+        'match_byte_tlv(element((Slot band 3) + 1, Values))',
+        (_, slot, seed) => {
+            const w0 = seed & 255;
+            return [(w0 + 256) + w0 * 3 + 19 * 5 + 1, 0, (w0 + 512) + (w0 + 1) * 3 + 23 * 5 + 1, 0][slot & 3];
+        },
+        { cel: byteTlvSetup, otpValues: otpByteTlv });
+
+    const bitfieldTlvSetup = `w0: u64 = ((seed band 255) as? u64) ?? 0;
+    p0: Binary = <<1:1, 5:3, 3:4, (w0 + 256):16/big, w0, 11, 19, 99>>;
+    p1: Binary = <<1:1, 6:3, 3:4, 256:16/big, 1, 11, 19, 99>>;
+    p2: Binary = <<1:1, 5:3, 3:4, (w0 + 512):16/big, (w0 + 1), 11, 23, 99>>;
+    p3: Binary = <<1:1, 5:3, 6:4, 256:16/big, 1, 11, 19, 99>>;`;
+    const otpBitfieldTlv = `{<<1:1, 5:3, 3:4, ((Seed band 255) + 256):16/big, (Seed band 255), 11, 19, 99>>, <<1:1, 6:3, 3:4, 256:16/big, 1, 11, 19, 99>>, <<1:1, 5:3, 3:4, ((Seed band 255) + 512):16/big, ((Seed band 255) + 1), 11, 23, 99>>, <<1:1, 5:3, 6:4, 256:16/big, 1, 11, 19, 99>>}`;
+    add('binary_bitfield_tlv',
+        'match_bitfield_tlv(case slot band 3 of 0 -> p0; 1 -> p1; 2 -> p2; _ -> p3 end)',
+        'match_bitfield_tlv(element((Slot band 3) + 1, Values))',
+        (_, slot, seed) => {
+            const w0 = seed & 255;
+            return [(w0 + 256) + w0 * 3 + 19 * 5 + 1, 0, (w0 + 512) + (w0 + 1) * 3 + 23 * 5 + 1, 0][slot & 3];
+        },
+        { cel: bitfieldTlvSetup, otpValues: otpBitfieldTlv });
+
+    const signedAlignedSetup = `b: i64 = seed band 63;
+    s0: Binary = <<7, (-101000 - b):32/little-signed, 9>>;
+    s1: Binary = <<8, 500:32/little-signed, 9>>;
+    s2: Binary = <<7, (50500 + b):32/little-signed, 5>>;
+    s3: Binary = <<7, 1, 2>>;`;
+    const otpSignedAligned = `{<<7, (-101000 - (Seed band 63)):32/little-signed, 9>>, <<8, 500:32/little-signed, 9>>, <<7, (50500 + (Seed band 63)):32/little-signed, 5>>, <<7, 1, 2>>}`;
+    add('binary_signed_aligned',
+        'match_signed_aligned(case slot band 3 of 0 -> s0; 1 -> s1; 2 -> s2; _ -> s3 end)',
+        'match_signed_aligned(element((Slot band 3) + 1, Values))',
+        (_, slot, seed) => {
+            const b = seed & 63;
+            return [-101000 - b + 9, 0, 50500 + b + 5, 0][slot & 3];
+        },
+        { cel: signedAlignedSetup, otpValues: otpSignedAligned });
+
+    const signedBitfieldSetup = `b: i64 = seed band 63;
+    s0: Binary = <<7:4, (-1000 - b):12/big-signed, (-100000):24/little-signed, 9>>;
+    s1: Binary = <<8:4, 500:12/big-signed, 100:24/little-signed, 9>>;
+    s2: Binary = <<7:4, (500 + b):12/big-signed, 50000:24/little-signed, 5>>;
+    s3: Binary = <<7, 1, 2>>;`;
+    const otpSignedBitfield = `{<<7:4, (-1000 - (Seed band 63)):12/big-signed, (-100000):24/little-signed, 9>>, <<8:4, 500:12/big-signed, 100:24/little-signed, 9>>, <<7:4, (500 + (Seed band 63)):12/big-signed, 50000:24/little-signed, 5>>, <<7, 1, 2>>}`;
+    add('binary_signed_bitfield',
+        'match_signed_bitfield(case slot band 3 of 0 -> s0; 1 -> s1; 2 -> s2; _ -> s3 end)',
+        'match_signed_bitfield(element((Slot band 3) + 1, Values))',
+        (_, slot, seed) => {
+            const b = seed & 63;
+            return [-101000 - b + 9, 0, 50500 + b + 5, 0][slot & 3];
+        },
+        { cel: signedBitfieldSetup, otpValues: otpSignedBitfield });
+
+    const utf8Setup = `t: u64 = ((seed band 31) as? u64) ?? 0;
+    u0: Binary = <<"OK"/utf8, 955/utf8, t, 1>>;
+    u1: Binary = <<"OK"/utf8, 0xFF, 0xFE, t, 1>>;
+    u2: Binary = <<"OK"/utf8, 128640/utf8, (t + 3), 1>>;
+    u3: Binary = <<"NO"/utf8, 65/utf8, t, 1>>;`;
+    const otpUtf8 = `{<<"OK"/utf8, 955/utf8, (Seed band 31), 1>>, <<"OK"/utf8, 255, 254, (Seed band 31), 1>>, <<"OK"/utf8, 128640/utf8, ((Seed band 31) + 3), 1>>, <<"NO"/utf8, 65/utf8, (Seed band 31), 1>>}`;
+    add('binary_utf8_match',
+        'match_utf8_head(case slot band 3 of 0 -> u0; 1 -> u1; 2 -> u2; _ -> u3 end)',
+        'match_utf8_head(element((Slot band 3) + 1, Values))',
+        (_, slot, seed) => {
+            const t = seed & 31;
+            return [955 + t, 0, 128640 + t + 3, 0][slot & 3];
+        },
+        { cel: utf8Setup, otpValues: otpUtf8 });
+
+    const utf16Setup = `t: u64 = ((seed band 31) as? u64) ?? 0;
+    u0: Binary = <<"OK"/utf16-little, 20013/utf16-little, t, 1>>;
+    u1: Binary = <<"OK"/utf16-little, 0x00, 0xD8, t, 1>>;
+    u2: Binary = <<"OK"/utf16-little, 128640/utf16-little, (t + 3), 1>>;
+    u3: Binary = <<"NO"/utf16-little, 65/utf16-little, t, 1>>;`;
+    const otpUtf16 = `{<<"OK"/utf16-little, 20013/utf16-little, (Seed band 31), 1>>, <<"OK"/utf16-little, 0, 216, (Seed band 31), 1>>, <<"OK"/utf16-little, 128640/utf16-little, ((Seed band 31) + 3), 1>>, <<"NO"/utf16-little, 65/utf16-little, (Seed band 31), 1>>}`;
+    add('binary_utf16_match',
+        'match_utf16_head(case slot band 3 of 0 -> u0; 1 -> u1; 2 -> u2; _ -> u3 end)',
+        'match_utf16_head(element((Slot band 3) + 1, Values))',
+        (_, slot, seed) => {
+            const t = seed & 31;
+            return [20013 + t, 0, 128640 + t + 3, 0][slot & 3];
+        },
+        { cel: utf16Setup, otpValues: otpUtf16 });
+
     return { definitions, cases };
 }
 

@@ -141,7 +141,7 @@ fn main() {
         use cel_nested_vm::eval::{Engine, Options, Program};
         use celc_mir::sum_layout::Value;
         let binary_case = args.get(1).is_some_and(|name| matches!(
-            name.as_str(), "binary_match" | "binary_construct" | "binary_append_byte" | "binary_append_chunk"
+            name.as_str(), "binary_match" | "binary_construct" | "binary_append_byte" | "binary_append_chunk" | "bitfield_match" | "bitfield_construct"
         ));
         let mut source_text = String::from(include_str!("kernels.cer"));
         if binary_case && args[0] != "emit-library-mir" {

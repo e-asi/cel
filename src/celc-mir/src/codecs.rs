@@ -740,6 +740,46 @@ pub fn pack_word(word: u64, little: bool) -> Result<[u8; 8]> {
  Ok(if little { word.to_le_bytes() } else { word.to_be_bytes() })
 }
 
+pub fn read_signed_bytes(b: &[u8], offset: u64, bits: u64, little: bool) -> Option<i64> {
+ if !(8..=64).contains(&bits) || bits % 8 != 0 { return None; }
+ let nbytes = (bits / 8) as usize;
+ let s = usize::try_from(offset).ok().and_then(|off| b.get(off..)).and_then(|r| r.get(..nbytes))?;
+ let mut acc = 0u64;
+ if little {
+  for (i, &byte) in s.iter().enumerate() { acc |= u64::from(byte) << (i * 8); }
+ } else {
+  for &byte in s { acc = (acc << 8) | u64::from(byte); }
+ }
+ let shift = 64 - bits as u32;
+ Some(((acc << shift) as i64) >> shift)
+}
+
+pub fn decode_utf16_char(b: &[u8], offset: u64, little: bool) -> Option<(u64, u64)> {
+ let rest = usize::try_from(offset).ok().and_then(|off| b.get(off..))?;
+ let b0 = *rest.first()?;
+ let b1 = *rest.get(1)?;
+ let u1 = if little { u16::from_le_bytes([b0, b1]) } else { u16::from_be_bytes([b0, b1]) };
+ if (0xD800..=0xDBFF).contains(&u1) {
+  let b2 = *rest.get(2)?;
+  let b3 = *rest.get(3)?;
+  let u2 = if little { u16::from_le_bytes([b2, b3]) } else { u16::from_be_bytes([b2, b3]) };
+  if !(0xDC00..=0xDFFF).contains(&u2) { return None; }
+  let cp = 0x10000u32 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+  Some((u64::from(cp), 4))
+ } else if (0xDC00..=0xDFFF).contains(&u1) {
+  None
+ } else {
+  Some((u64::from(u1), 2))
+ }
+}
+
+pub fn decode_utf32_char(b: &[u8], offset: u64, little: bool) -> Option<(u64, u64)> {
+ let s = usize::try_from(offset).ok().and_then(|off| b.get(off..)).and_then(|r| r.get(..4))?;
+ let raw = if little { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) };
+ let ch = char::from_u32(raw)?;
+ Some((u64::from(ch as u32), 4))
+}
+
 pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
  match(builtin,args){
   (ValueBuiltin::UriNormalize,[s]) => Ok(success(text_ops::uri(text(s)?,None))),
@@ -821,23 +861,8 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   }
   (ValueBuiltin::BinaryReadI64,[data,Value::U64(offset),Value::U64(bits),Value::Bool(little)]) => {
    let b=bytes(data)?;
-   let rest=usize::try_from(*offset).ok().and_then(|off| b.get(off..));
-   let val=match *bits {
-    8 => rest.and_then(|s| s.first()).map(|&x| (x as i8) as i64),
-    16 => rest.and_then(|s| s.get(..2)).map(|s| {
-     let arr=[s[0],s[1]];
-     (if *little { i16::from_le_bytes(arr) } else { i16::from_be_bytes(arr) }) as i64
-    }),
-    32 => rest.and_then(|s| s.get(..4)).map(|s| {
-     let arr=[s[0],s[1],s[2],s[3]];
-     (if *little { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) }) as i64
-    }),
-    64 => rest.and_then(|s| s.get(..8)).map(|s| {
-     let arr=[s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7]];
-     if *little { i64::from_le_bytes(arr) } else { i64::from_be_bytes(arr) }
-    }),
-    _ => None,
-   }.ok_or_else(|| "binary read_i64 out of bounds or invalid bit width".to_string())?;
+   let val=read_signed_bytes(b,*offset,*bits,*little)
+    .ok_or_else(|| "binary read_i64 out of bounds or invalid bit width".to_string())?;
    Ok(Value::I64(val))
   }
   (ValueBuiltin::BinaryEncodeFloat,[Value::Float(FloatValue::F64(bits_f64)),Value::U64(bits),Value::Bool(little)]) => {
@@ -876,8 +901,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   }
   (ValueBuiltin::BinaryReadUtf8Char,[data,Value::U64(offset)]) => {
    let b=bytes(data)?;
-   let off=*offset as usize;
-   let decoded=b.get(off..).and_then(|rest| {
+   let decoded=usize::try_from(*offset).ok().and_then(|off| b.get(off..)).and_then(|rest| {
     let first=*rest.first()?;
     let width=if first < 0x80 { 1 } else if first & 0xE0 == 0xC0 { 2 } else if first & 0xF0 == 0xE0 { 3 } else if first & 0xF8 == 0xF0 { 4 } else { return None };
     let slice=rest.get(..width)?;
@@ -886,6 +910,36 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
     if ch.len_utf8() != width { return None; }
     Some(Value::Record(vec![Value::U64(ch as u64), Value::U64(width as u64)]))
    });
+   Ok(some(decoded))
+  }
+  (ValueBuiltin::BinaryEncodeUtf16Char,[Value::U64(cp),Value::Bool(little)]) => {
+   let ch=u32::try_from(*cp).ok().and_then(char::from_u32)
+    .ok_or_else(|| "invalid Unicode scalar value for utf16 segment".to_string())?;
+   let mut units=[0u16; 2];
+   let enc=ch.encode_utf16(&mut units);
+   let mut out=Vec::with_capacity(enc.len()*2);
+   for u in enc.iter().copied() {
+    out.extend_from_slice(&if *little { u.to_le_bytes() } else { u.to_be_bytes() });
+   }
+   Ok(Value::Bytes(out.into()))
+  }
+  (ValueBuiltin::BinaryReadUtf16Char,[data,Value::U64(offset),Value::Bool(little)]) => {
+   let b=bytes(data)?;
+   let decoded=decode_utf16_char(b,*offset,*little)
+    .map(|(cp,w)| Value::Record(vec![Value::U64(cp), Value::U64(w)]));
+   Ok(some(decoded))
+  }
+  (ValueBuiltin::BinaryEncodeUtf32Char,[Value::U64(cp),Value::Bool(little)]) => {
+   let ch=u32::try_from(*cp).ok().and_then(char::from_u32)
+    .ok_or_else(|| "invalid Unicode scalar value for utf32 segment".to_string())?;
+   let raw=ch as u32;
+   let out=if *little { raw.to_le_bytes().to_vec() } else { raw.to_be_bytes().to_vec() };
+   Ok(Value::Bytes(out.into()))
+  }
+  (ValueBuiltin::BinaryReadUtf32Char,[data,Value::U64(offset),Value::Bool(little)]) => {
+   let b=bytes(data)?;
+   let decoded=decode_utf32_char(b,*offset,*little)
+    .map(|(cp,w)| Value::Record(vec![Value::U64(cp), Value::U64(w)]));
    Ok(some(decoded))
   }
   (ValueBuiltin::BinaryConcat,[left,right])=>

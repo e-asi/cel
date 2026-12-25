@@ -458,3 +458,44 @@
 2. **【P1】`cel_store` 只读快照缓存与批量读事务**：当前每次 `dets_get` 经过 Actor 边界与独立读事务封装，若支持只读快照句柄短期复用，可将点查吞吐进一步逼近底层 `redb`。
 3. **【P2】`OrderedMap` 在保留历史快照（`retained = true`）下的结构共享**：当前独占原地更新比 OTP 快 `1.6x–2.5x`，但显式保留旧快照后的 CoW 分叉比 OTP HAMT 慢 `1.55x–2.30x`，对高频快照分叉场景可引入块级/子树级结构共享。
 4. **【P2】Cranelift JIT 紧循环数值 `Vec` SIMD 向量化**：在纯数值数组遍历与算术规约中生成 128/256-bit SIMD 指令，缩小与 Rust/C++ LLVM 自动向量化的差距。
+
+## 四、Scheme A 二进制任意位域（`1..=64` bit）、UTF-16/UTF-32 与 JIT 内联优化实测
+
+### 4.1 架构与编译器内联优化摘要
+
+1. **零 `SharedBytes` 损耗的整字节边界内 `1..=64` bit 任意位域（方案 A）**：保持 `SharedBytes` 布局与 44 条 MIR `Op` 完全不变，支持亚字节位域（`1, 3, 4, 7, 12, ...`）、非 2 次幂字节宽度（`24, 40, 48, 56`）、`big` / `little` / `native` 端序、`unsigned` / `signed` 二补数截断与符号扩展、位域长度驱动动态切片 `:len/binary`、非线性重复绑定、穷尽性检查（`BinaryCoverage`）、`/utf16` 与 `/utf32`（`big`/`little`/`native` 字符串与标量码点）以及分段二进制/列表/Map 推导式 `<< out || <<pat>> <= bin >>`。
+2. **纯内联 UTF-8 (RFC 3629) / UTF-16 / UTF-32 与 2 指令无分支有符号解码（`bytes.rs`）**：将原先 `test` + `capture` 两次跨 C-ABI 的 `std::binary::read_utf*_char(clone(subject), pos)` / `read_i64(clone(subject), ...)` 全部下沉为基于 `Op::BinaryGet` 的纯内联寄存器字节索引与位运算；`1..=63` bit 有符号字段直接生成 `(raw_i bsl (64 - bits)) bsr (64 - bits)`（Cranelift `ishl_imm` + `sshr_imm`），零 `clone`、零 C-ABI 调用、零临时元组分配。
+3. **构造端前置求值提升与 `PendingBinary` 8 字节头部融合（`seg_spec.rs` + `cranelift_jit/lower.rs`）**：将动态段求值提升至 `binary_new()` 之前，对变量型 `payload/binary` 原位借用传入 `binary_extend`，使 `<= 8` 字节前导协议头在单直通基本块内完成寄存器打包并与负载单次 `call_binary_from_u64_concat` 融合分配；同时修复 `PendingBinary` 与 `FusedConstBinConcat` 常量拼接守卫。
+
+### 4.2 `pattern-matching` 套件：Cel Cranelift JIT vs Erlang/OTP 25 BEAM（21 样本中位数 `ns/op`）
+
+| 用例 | 优化前 Cel JIT | 优化后 Cel JIT | Erlang BEAM | Cel MIR | Cel JIT 相对 Erlang 加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `binary_byte_tlv` | 26.87 ns | **7.40 ns** | 34.10 ns | 1,443.91 ns | **4.61x** |
+| `binary_bitfield_tlv` (`1+3+4`b + `:blen/binary`) | 27.75 ns | **7.53 ns** | 39.20 ns | 1,611.39 ns | **5.20x**（位域仅 +1.7%） |
+| `binary_signed_aligned` (`32/little-signed`) | 17.18 ns | **7.42 ns** | 15.07 ns | 1,260.09 ns | **2.03x** |
+| `binary_signed_bitfield` (`4 + 12/signed + 24/signed`) | 18.19 ns | **8.32 ns** | 24.44 ns | 1,650.09 ns | **2.94x** |
+| `binary_utf8_match` (`"OK"/utf8, cp/utf8, tail:2/binary`) | 55.76 ns | **10.30 ns** | 16.20 ns | 2,005.86 ns | **1.57x**（自身提速 5.41x） |
+| `binary_utf16_match` (`"OK"/utf16-little, cp/utf16-little, ...`) | 50.53 ns | **9.55 ns** | 18.13 ns | 1,994.32 ns | **1.90x**（自身提速 5.29x） |
+
+### 4.3 `four-language --group binary` 五语言对比（`N = 2048` 包中位数耗时 `us` / 单次 `ns`）
+
+| 用例 | Cel JIT | Erlang OTP 25 | Go 1.19.8 | Rust 1.100.1 | C++ (`-O3`) | Cel 相对 Erlang |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `binary_match` | **10.02 us (4.89 ns)** | 49.44 us (24.14 ns) | 2.51 us (1.22 ns) | 3.13 us (1.53 ns) | 2.65 us (1.30 ns) | **快 4.93x** |
+| `bitfield_match` (`4+4+24/le+len/bin`) | **10.18 us (4.97 ns)** | 76.50 us (37.35 ns) | 5.31 us (2.59 ns) | 3.21 us (1.57 ns) | 2.65 us (1.29 ns) | **快 7.52x** |
+| `binary_construct` | **124.84 us (60.96 ns)** | 205.01 us (100.10 ns) | 31.20 us (15.24 ns) | 31.60 us (15.43 ns) | 28.99 us (14.16 ns) | **快 1.64x** |
+| `bitfield_construct` | **130.58 us (63.76 ns)** | 221.95 us (108.37 ns) | 33.70 us (16.46 ns) | 35.87 us (17.52 ns) | 29.45 us (14.38 ns) | **快 1.70x** |
+| `binary_append_byte` | **12.32 us (6.01 ns)** | 50.65 us (24.73 ns) | 14.06 us (6.87 ns) | 8.40 us (4.10 ns) | 8.47 us (4.14 ns) | **快 4.11x（快于 Go）** |
+| `binary_append_chunk` | **39.50 us (19.29 ns)** | 114.80 us (56.05 ns) | 53.29 us (26.02 ns) | 26.04 us (12.72 ns) | 41.14 us (20.09 ns) | **快 2.91x（快于 Go/C++）** |
+
+### 4.4 `feature_opt_bench` 纯内核吞吐微基准（200,000 次迭代，Release）
+
+| 微基准用例 | 优化前延迟 | 优化后延迟 | 优化后吞吐 | 优化提速比 |
+| --- | ---: | ---: | ---: | ---: |
+| `p5_binary_aligned_tlv` | 3.03 ns/op | **2.91 ns/op** | 343.43 Mops/s | 1.04x |
+| `p5_binary_bitfield_tlv` (`1+3+12` bit) | 3.58 ns/op | **3.45 ns/op** | 290.01 Mops/s | 1.04x（仅对齐版 1.18x） |
+| `p5_binary_aligned_signed` (`16+32+64` signed) | 41.45 ns/op | **8.51 ns/op** | 117.52 Mops/s | **4.87x** |
+| `p5_binary_bitfield_signed_24_48` (`4+12+24+48` signed) | 32.46 ns/op | **7.92 ns/op** | 126.29 Mops/s | **4.10x** |
+| `p5_binary_utf8_decode` (`"OK"` + 3B + 4B UTF-8) | 74.85 ns/op | **15.10 ns/op** | 66.22 Mops/s | **4.96x** |
+| `p5_binary_utf16_utf32_decode` (`"OK"` + UTF-16LE + UTF-32BE) | 50.17 ns/op | **9.58 ns/op** | 104.39 Mops/s | **5.24x** |

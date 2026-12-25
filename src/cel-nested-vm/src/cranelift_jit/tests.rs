@@ -678,7 +678,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                 ("std::binary::read_i64", 2) => 8,
                 ("std::binary::encode_float", 1) => 64,
                 ("std::binary::read_f64", 2) => 32,
-                ("std::binary::encode_utf8_char", 0) => 65,
+                ("std::binary::encode_utf8_char" | "std::binary::encode_utf16_char" | "std::binary::encode_utf32_char", 0) => 65,
                 _ => 0,
             }),
             "atom" => Value::Atom(match name {

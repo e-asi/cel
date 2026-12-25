@@ -35,5 +35,27 @@ module.exports = mix => {
             }
             return digest(bytes);
         }),
+        workload('bitfield_match', 'packets', (n, seed) => {
+            // Same 7-byte frame size as binary_match, using sub-byte 4+4 bitfields + 24-bit LE int + bitfield-sized body:
+            // <<13:4, length:4, word24:24/little, body:length/binary>> (2 valid + 2 rejected per 4 iterations).
+            const w0 = (seed * 257) % 16777216;
+            const w1 = ((seed + 1) * 257) % 16777216;
+            const value = w => w + (w % 256) * 3 + 201 * 5 + 17 * 7;
+            const expected = [value(w0), 0, value(w1), 0];
+            let total = 0;
+            for (let i = 0; i < n; i++) total += expected[(i + seed) % 4];
+            return total;
+        }),
+        workload('bitfield_construct', 'packets', (n, seed) => {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                const w = (i * 65793 + seed) % 16777216;
+                const b0 = w % 256;
+                const b1 = Math.floor(w / 256) % 256;
+                const b2 = Math.floor(w / 65536) % 256;
+                total = mix(total, digest([0xD3, b0, b1, b2, b0, 201, 17]));
+            }
+            return total;
+        }),
     ];
 };

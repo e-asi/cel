@@ -1,0 +1,17 @@
+fn decode_u8(pkt: Binary) -> u64 {
+    return case pkt of
+        <<"OK"/utf8, c1/utf8, c2/utf8>> -> c1 + c2;
+        _ -> 0
+    end;
+}
+
+fn main() -> i64 {
+    frame = <<"OK中🚀"/utf8>>;
+    i = 0;
+    acc: u64 = 0;
+    while i < 200000 {
+        acc += decode_u8(frame),
+        i += 1
+    }
+    return (acc as? i64) ?? 0;
+}

@@ -418,4 +418,62 @@ fn main() {
         "async fn ping() -> i64 {{ return 1; }}\nasync fn main() -> i64 {{\n{lets}    total = 0;\n    k = 0;\n    while k < 1000 {{\n        total = total + await ping(),\n        k = k + 1\n    }}\n    sum = 0;\n{adds}    return total + sum;\n}}\n"
     );
     bench_eval("p4_large_async_frame_70_slots (1k await)", &large_async_src, 1_000, 1_070);
+
+    // 12. Scheme A Binary Bitfields (1..=64 bit, signed 12/24/48-bit, UTF-16/UTF-32) vs Byte-Aligned Binary Matching
+    let bin_aligned_tlv_ns = bench_compiled(
+        "p5_binary_aligned_tlv (200k)",
+        include_str!("feature_opt/p5_binary_aligned_tlv_200k.cer"),
+        200_000,
+        202_400_000,
+    );
+    let bin_bitfield_tlv_ns = bench_compiled(
+        "p5_binary_bitfield_tlv (200k)",
+        include_str!("feature_opt/p5_binary_bitfield_tlv_200k.cer"),
+        200_000,
+        202_400_000,
+    );
+    if !jsonl {
+        println!(
+            "  -> Scheme A sub-byte bitfield (1+3+12 bit) vs byte-aligned TLV ratio: {:.2}x",
+            bin_bitfield_tlv_ns / bin_aligned_tlv_ns
+        );
+    }
+
+    let bin_aligned_signed_ns = bench_compiled(
+        "p5_binary_aligned_signed (200k)",
+        include_str!("feature_opt/p5_binary_aligned_signed_200k.cer"),
+        200_000,
+        1_000_000,
+    );
+    let bin_bitfield_signed_ns = bench_compiled(
+        "p5_binary_bitfield_signed_24_48 (200k)",
+        include_str!("feature_opt/p5_binary_bitfield_signed_24_48_200k.cer"),
+        200_000,
+        1_000_000,
+    );
+    if !jsonl {
+        println!(
+            "  -> Scheme A signed 4+12+24+48-bit vs byte-aligned 16+32+64-bit ratio: {:.2}x",
+            bin_bitfield_signed_ns / bin_aligned_signed_ns
+        );
+    }
+
+    let bin_utf8_ns = bench_compiled(
+        "p5_binary_utf8_decode (200k)",
+        include_str!("feature_opt/p5_binary_utf8_decode_200k.cer"),
+        200_000,
+        (20013 + 128640) * 200_000,
+    );
+    let bin_utf16_u32_ns = bench_compiled(
+        "p5_binary_utf16_utf32_decode (200k)",
+        include_str!("feature_opt/p5_binary_utf16_utf32_decode_200k.cer"),
+        200_000,
+        (20013 + 128640) * 200_000,
+    );
+    if !jsonl {
+        println!(
+            "  -> Scheme A UTF-16LE + UTF-32BE vs UTF-8 decode ratio: {:.2}x",
+            bin_utf16_u32_ns / bin_utf8_ns
+        );
+    }
 }

@@ -25,6 +25,8 @@ kernel("binary_match") -> fun binary_match/2;
 kernel("binary_construct") -> fun binary_construct/2;
 kernel("binary_append_byte") -> fun binary_append_byte/2;
 kernel("binary_append_chunk") -> fun binary_append_chunk/2;
+kernel("bitfield_match") -> fun bitfield_match/2;
+kernel("bitfield_construct") -> fun bitfield_construct/2;
 kernel(Name) -> scalar_kernel(Name).
 
 -include("scalar_kernels.hrl").

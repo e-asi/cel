@@ -2075,34 +2075,12 @@ impl Parser<'_>{
   }
   if stmts.len()==1{stmts.pop().unwrap()}else{Statement::Block(stmts)}
  }
- fn qualifiers(&mut self,close:&str)->Result<Vec<Qualifier>,Diagnostic>{
-  let mut qualifiers=Vec::new();
-  while !self.at(close)&&!self.eof(){
-   let next=self.tokens.get(self.pos+1).map(|token|token.kind.clone());
-   let qualifier=if self.eat("<<"){
-    let name=self.name()?;self.expect(">>")?;self.expect("<=")?;
-    Qualifier::BinaryGenerate{name,iterable:self.expression(0)?}
-   }else if matches!(next,Some(Kind::Symbol("<-"))){
-    let name=self.name()?;self.expect("<-")?;
-    let (expr,moved_tmp)=self.parse_traversal_iterable(false)?;
-    let iterable=match moved_tmp{Some(tmp)=>Self::wrap_move_iterable_expr(expr,tmp),None=>expr};
-    Qualifier::Generate{name,iterable}
-   }else if matches!(next,Some(Kind::Symbol(":="))){
-    let key=self.name()?;self.expect(":=")?;let value=self.name()?;self.expect("<-")?;
-    let (expr,moved_tmp)=self.parse_traversal_iterable(false)?;
-    let iterable=match moved_tmp{Some(tmp)=>Self::wrap_move_iterable_expr(expr,tmp),None=>expr};
-    Qualifier::MapGenerate{key,value,iterable}
-   }else{Qualifier::Filter(self.expression(0)?)};
-   qualifiers.push(qualifier);
-   if !self.eat(","){break;}
-  }
-  self.expect(close)?;Ok(qualifiers)
- }
+
  fn list_expression(&mut self)->Result<Expr,Diagnostic>{
   if self.eat("]"){return Ok(Expr::Array(Vec::new()));}
   let first=self.expression(0)?;
   if self.eat("||"){
-   return Ok(Expr::Comprehension{output:ComprehensionOutput::List(Box::new(first)),qualifiers:self.qualifiers("]")?});
+   return self.lower_list_comprehension(first);
   }
   if self.eat(";"){
    let count=match self.current().kind{
@@ -2156,7 +2134,7 @@ impl Parser<'_>{
   if self.eat("}"){return Ok(Expr::MapLiteral(Vec::new()));}
   let key=self.expression(0)?;self.expect("=>")?;let value=self.expression(0)?;
   if self.eat("||"){
-   return Ok(Expr::Comprehension{output:ComprehensionOutput::Map{key:Box::new(key),value:Box::new(value)},qualifiers:self.qualifiers("}")?});
+   return self.lower_map_comprehension(key,value);
   }
   let mut values=vec![(key,value)];
   while self.eat(",")&&!self.at("}"){
@@ -2172,14 +2150,10 @@ impl Parser<'_>{
     if !has_segmented{
      return Ok(Expr::BinaryLiteral(segments.into_iter().map(|(e,_,_)|e).collect()));
     }
-    return Ok(self.lower_segmented_binary(segments));
+    return self.lower_segmented_binary(segments);
    }
    if self.eat("||"){
-    if has_segmented{
-     return self.fail("binary comprehension output elements cannot use segment specifiers yet");
-    }
-    let values=segments.into_iter().map(|(e,_,_)|e).collect();
-    return Ok(Expr::Comprehension{output:ComprehensionOutput::Binary(values),qualifiers:self.qualifiers(">>")?});
+    return self.lower_binary_comprehension(segments,has_segmented);
    }
    let value=self.binary_segment_value()?;
    let is_str=matches!(value,Expr::String(_));

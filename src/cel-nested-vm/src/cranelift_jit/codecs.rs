@@ -339,24 +339,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let offset = ctx.arg_slots[1];
             let bits = ctx.arg_slots[2];
             let little = ctx.arg_slots[3] != 0;
-            let rest = usize::try_from(offset).ok().and_then(|off| bin.get(off..));
-            let val = match bits {
-                8 => rest.and_then(|s| s.first()).map(|&x| (x as i8) as i64),
-                16 => rest.and_then(|s| s.get(..2)).map(|s| {
-                    let arr = [s[0], s[1]];
-                    (if little { i16::from_le_bytes(arr) } else { i16::from_be_bytes(arr) }) as i64
-                }),
-                32 => rest.and_then(|s| s.get(..4)).map(|s| {
-                    let arr = [s[0], s[1], s[2], s[3]];
-                    (if little { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) }) as i64
-                }),
-                64 => rest.and_then(|s| s.get(..8)).map(|s| {
-                    let arr = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
-                    if little { i64::from_le_bytes(arr) } else { i64::from_be_bytes(arr) }
-                }),
-                _ => None,
-            };
-            let Some(val) = val else {
+            let Some(val) = celc_mir::codecs::read_signed_bytes(bin, offset, bits, little) else {
                 ctx.codec_error = Some("binary read_i64 out of bounds or invalid bit width".into());
                 return FAULT_CODEC as u8;
             };
@@ -424,6 +407,34 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                     }
                     Some((ch as u64, width as u64))
                 });
+            match decoded {
+                Some((cp, width)) => {
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = cp;
+                    ctx.ret_slots[2] = width;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                    ctx.ret_slots[2] = 0;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryReadUtf16Char | ValueBuiltin::BinaryReadUtf32Char => {
+            if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
+                return status;
+            }
+            let Some(bin) = super::binary::binary_slice(ctx, ctx.arg_slots[0] as usize) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let offset = ctx.arg_slots[1];
+            let little = ctx.arg_slots[2] != 0;
+            let decoded = if *op == ValueBuiltin::BinaryReadUtf16Char {
+                celc_mir::codecs::decode_utf16_char(bin, offset, little)
+            } else {
+                celc_mir::codecs::decode_utf32_char(bin, offset, little)
+            };
             match decoded {
                 Some((cp, width)) => {
                     ctx.ret_slots[0] = 1;

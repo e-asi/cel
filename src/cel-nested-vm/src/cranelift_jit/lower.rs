@@ -10429,8 +10429,10 @@ pub(super) fn compile_function(
                             && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
                             && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx))
                     }
-                    Op::BinaryConcat { left, right, .. } => {
-                        *left == pb.reg
+                    Op::BinaryConcat { dest, left, right } => {
+                        !fused_const_bin_concats.contains_key(&dest.0)
+                            && !ephemeral_blobs.contains_key(&dest.0)
+                            && *left == pb.reg
                             && *right != pb.reg
                             && pb.base.is_none()
                             && !pb.bytes.is_empty()
@@ -10479,8 +10481,10 @@ pub(super) fn compile_function(
             if !deferred_bins.is_empty() {
                 let will_fuse = matches!(
                     op,
-                    Op::BinaryConcat { left, right, .. }
-                        if pending_bin.as_ref().is_some_and(|pb| pb.reg == *left && pb.base.is_none() && !pb.bytes.is_empty())
+                    Op::BinaryConcat { dest, left, right }
+                        if !fused_const_bin_concats.contains_key(&dest.0)
+                            && !ephemeral_blobs.contains_key(&dest.0)
+                            && pending_bin.as_ref().is_some_and(|pb| pb.reg == *left && pb.base.is_none() && !pb.bytes.is_empty())
                             && *right != *left
                             && deferred_bins.contains_key(right)
                             && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx))
@@ -10783,7 +10787,9 @@ pub(super) fn compile_function(
                     });
                 }
                 Op::BinaryConcat { dest, left, right }
-                    if pending_bin.as_ref().is_some_and(|pb| pb.reg == *left && pb.base.is_none() && !pb.bytes.is_empty())
+                    if !fused_const_bin_concats.contains_key(&dest.0)
+                        && !ephemeral_blobs.contains_key(&dest.0)
+                        && pending_bin.as_ref().is_some_and(|pb| pb.reg == *left && pb.base.is_none() && !pb.bytes.is_empty())
                         && *right != *left
                         && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
                 {

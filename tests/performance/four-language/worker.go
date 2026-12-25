@@ -428,6 +428,51 @@ func binaryAppendChunk(n, seed uint64) uint64 {
 	return digestBytes(data)
 }
 
+func makeBitfieldPacket(word24 uint32) []byte {
+	b0 := byte(word24)
+	b1 := byte(word24 >> 8)
+	b2 := byte(word24 >> 16)
+	return []byte{(13 << 4) | 3, b0, b1, b2, b0, 201, 17}
+}
+
+func decodeBitfieldPacket(data []byte) uint64 {
+	if len(data) < 4 {
+		return 0
+	}
+	magic := data[0] >> 4
+	length := int(data[0] & 0x0F)
+	if magic != 13 || length != 3 || len(data) != 4+length {
+		return 0
+	}
+	word24 := uint64(data[1]) | (uint64(data[2]) << 8) | (uint64(data[3]) << 16)
+	return word24 + uint64(data[4])*3 + uint64(data[5])*5 + uint64(data[6])*7
+}
+
+func bitfieldMatch(n, seed uint64) uint64 {
+	w0 := uint32((seed * 257) & 0xFFFFFF)
+	w1 := uint32(((seed + 1) * 257) & 0xFFFFFF)
+	packets := [4][]byte{
+		makeBitfieldPacket(w0),
+		{0xE3, 0, 0, 0, 1, 201, 17},
+		makeBitfieldPacket(w1),
+		{0xD4, 0, 0, 0, 1, 201, 17},
+	}
+	var sum uint64
+	for i := uint64(0); i < n; i++ {
+		sum += decodeBitfieldPacket(packets[(i+seed)&3])
+	}
+	return sum
+}
+
+func bitfieldConstruct(n, seed uint64) uint64 {
+	var sum uint64
+	for i := uint64(0); i < n; i++ {
+		data := makeBitfieldPacket(uint32((i*65793 + seed) & 0xFFFFFF))
+		sum = mix(sum, digestBytes(data))
+	}
+	return sum
+}
+
 // --- Scalar & branch kernels ---
 
 func opIntAdd(n, seed uint64) uint64 {
@@ -851,6 +896,8 @@ var kernels = map[string]func(uint64, uint64) uint64{
 	"binary_construct":      binaryConstruct,
 	"binary_append_byte":    binaryAppendByte,
 	"binary_append_chunk":   binaryAppendChunk,
+	"bitfield_match":        bitfieldMatch,
+	"bitfield_construct":    bitfieldConstruct,
 	"op_int_add":            opIntAdd,
 	"op_int_sub":            opIntSub,
 	"op_int_mul":            opIntMul,

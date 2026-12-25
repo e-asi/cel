@@ -326,6 +326,8 @@ pub fn kernel(name: &str) -> fn(u64, u64) -> u64 {
         "binary_construct" => binary_kernels::binary_construct,
         "binary_append_byte" => binary_kernels::binary_append_byte,
         "binary_append_chunk" => binary_kernels::binary_append_chunk,
+        "bitfield_match" => binary_kernels::bitfield_match,
+        "bitfield_construct" => binary_kernels::bitfield_construct,
         _ => scalar_kernels::kernel(name).unwrap_or_else(|| panic!("unknown kernel {name}")),
     }
 }

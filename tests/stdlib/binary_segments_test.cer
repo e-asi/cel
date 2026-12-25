@@ -344,3 +344,375 @@ test_exact_unsigned_word_preserves_high_bit_and_length_guard(): bool ->
     whole_u64(bytes) andalso little==0x8899aabbccddeeff
         andalso (not whole_u64(<<255,238,221,204,187,170,153>>))
         andalso (not whole_u64(<<255,238,221,204,187,170,153,136,0>>)).
+
+// ============================================================================
+// 方案 A：整字节边界内 1..=64 bit 任意位宽位域、24/40/48/56 bit 整数、有符号位域、
+// /utf16 & /utf32 以及分段二进制推导式完整测试
+// ============================================================================
+
+pack_ws_header(fin: u64, rsv: u64, opcode: u64, masked: u64, payload_len: u64): Binary ->
+    if payload_len < 126 ->
+        <<fin:1, rsv:3, opcode:4, masked:1, payload_len:7>>;
+    payload_len <= 65535 ->
+        <<fin:1, rsv:3, opcode:4, masked:1, 126:7, payload_len:16/big>>;
+    _ ->
+        <<fin:1, rsv:3, opcode:4, masked:1, 127:7, payload_len:64/big>>
+    end.
+
+unpack_ws_len(hdr: Binary): u64 ->
+    case hdr of
+        <<1:1, 0:3, 2:4, _:1, 126:7, ext:16/big>> -> ext;
+        <<1:1, 0:3, 2:4, _:1, 127:7, ext:64/big>> -> ext;
+        <<1:1, 0:3, 2:4, _:1, short_len:7>> -> short_len;
+        _ -> 0
+    end.
+
+test_scheme_a_subbyte_websocket_and_ipv4_headers(): bool ->
+    // 1. WebSocket RFC 6455 1/3/4/1/7 bit 帧头构造与模式匹配（分支优先级：126/127 先于通配 7-bit）
+    ws_short = pack_ws_header(1, 0, 2, 1, 125),
+    ws_med = pack_ws_header(1, 0, 2, 0, 4096),
+    ws_long = pack_ws_header(1, 0, 2, 1, 70000),
+    ws_ok = (case ws_short of <<0x82, 0xFD>> -> true; _ -> false end)
+        andalso len(ws_med) == 4
+        andalso len(ws_long) == 10
+        andalso unpack_ws_len(ws_short) == 125
+        andalso unpack_ws_len(ws_med) == 4096
+        andalso unpack_ws_len(ws_long) == 70000,
+
+    // 2. IPv4 20 字节首部（4+4, 6+2, 16, 16, 3+13, 8, 8, 16, 32, 32 bits）
+    ver: u64 = 4,
+    ihl: u64 = 5,
+    dscp: u64 = 46,
+    ecn: u64 = 2,
+    tot_len: u64 = 576,
+    ident: u64 = 0x1A2B,
+    flags: u64 = 2,
+    frag_off: u64 = 0x01F4,
+    ttl: u64 = 64,
+    proto: u64 = 6,
+    csum: u64 = 0xB1E6,
+    src_ip: u64 = 0xC0A80101,
+    dst_ip: u64 = 0x08080808,
+    ipv4 = <<ver:4, ihl:4, dscp:6, ecn:2, tot_len:16/big, ident:16/big,
+             flags:3, frag_off:13/big, ttl:8, proto:8, csum:16/big, src_ip:32/big, dst_ip:32/big>>,
+    <<4:4, o_ihl:4, o_dscp:6, o_ecn:2, o_tot:16/big, o_id:16/big,
+      o_fl:3, o_frag:13/big, o_ttl:8, o_proto:8, o_csum:16/big, o_src:32/big, o_dst:32/big>> = ipv4,
+    ipv4_ok = len(ipv4) == 20
+        andalso o_ihl == 5 andalso o_dscp == 46 andalso o_ecn == 2
+        andalso o_tot == 576 andalso o_id == 0x1A2B
+        andalso o_fl == 2 andalso o_frag == 0x01F4
+        andalso o_ttl == 64 andalso o_proto == 6 andalso o_csum == 0xB1E6
+        andalso o_src == 0xC0A80101 andalso o_dst == 0x08080808,
+    ws_ok andalso ipv4_ok.
+
+test_scheme_a_24_40_48_56_and_signed_bitfields(): bool ->
+    // 24 / 40 / 48 / 56 bit 有符号与无符号整数（big / little / native）
+    u24_in: u64 = 0x123456,
+    s24_min: i64 = -8388608,
+    s24_neg: i64 = -123456,
+    u40_in: u64 = 0xAABBCCDDEE,
+    s48_neg: i64 = -140737488355320,
+    s56_neg: i64 = -36028797018963960,
+    bytes = <<u24_in:24/big, u24_in:24/little, s24_min:24/big-signed, s24_neg:24/little-signed,
+              u40_in:40/little, s48_neg:48/big-signed, s48_neg:48/native-signed, s56_neg:56/little-signed>>,
+    <<u24_be:24/big, u24_le:24/little, o_s24_min:24/big-signed, o_s24_neg:24/little-signed,
+      o_u40:40/little, o_s48_be:48/big-signed, o_s48_nat:48/native-signed, o_s56_le:56/little-signed>> = bytes,
+
+    // 1 / 3 / 4 / 5 / 12 / 64 bit 跨字节有符号位域与 Erlang little-endian 非整字节位域
+    s1: i64 = -1,
+    s3: i64 = -4,
+    s4: i64 = 7,
+    s12: i64 = -2048,
+    min64: i64 = -9223372036854775807 - 1,
+    le12 = <<0x123:12/little, 0xF:4>>,
+    le_unaligned = <<0xF:4, 0x1234:16/little, 0xA:4>>,
+    <<o_le12:12/little, o_nib:4>> = le12,
+    <<o_h:4, o_u16_le:16/little, o_t:4>> = le_unaligned,
+    signed_bits = <<s1:1/signed, s3:3/signed, s4:4/signed, -5:4/signed, s12:12/big-signed, 3:4, min64:64/big-signed, -2:4/signed>>,
+    <<o_s1:1/signed, o_s3:3/signed, o_s4:4/signed, -5:4/signed, o_s12:12/big-signed, 3:4, o_min64:64/big-signed, o_end:4/signed>> = signed_bits,
+
+    len(bytes) == 36
+        andalso u24_be == 0x123456 andalso u24_le == 0x123456
+        andalso o_s24_min == -8388608 andalso o_s24_neg == -123456
+        andalso o_u40 == 0xAABBCCDDEE
+        andalso o_s48_be == s48_neg andalso o_s48_nat == s48_neg
+        andalso o_s56_le == s56_neg
+        andalso (case le12 of <<0x23, 0x1F>> -> true; _ -> false end) andalso o_le12 == 0x123 andalso o_nib == 0xF
+        andalso (case le_unaligned of <<0xF3, 0x41, 0x2A>> -> true; _ -> false end) andalso o_h == 0xF andalso o_u16_le == 0x1234 andalso o_t == 0xA
+        andalso o_s1 == -1 andalso o_s3 == -4 andalso o_s4 == 7 andalso o_s12 == -2048
+        andalso o_min64 == min64 andalso o_end == -2.
+
+test_scheme_a_bitfield_varlen_and_nonlinear_duplicates(): bool ->
+    // 12-bit 与 24-bit 长度位域驱动零拷贝 /binary 切片 + 重复位域变量非线性匹配
+    p1 = <<1:4, 5:12/big, "hello"/utf8>>,
+    p2 = <<2:4, 3:12/big, "cel"/utf8>>,
+    stream = <<p1/binary, p2/binary>>,
+    <<t1:4, n1:12/big, b1:n1/binary, t2:4, n2:12/big, b2:n2/binary>> = stream,
+    s1 = case string:from_binary(b1) of Ok(s) -> s; Err(_) -> "" end,
+    s2 = case string:from_binary(b2) of Ok(s) -> s; Err(_) -> "" end,
+
+    dup_ok = case <<0xA:4, 3:12/big, "abc"/utf8, 0xA:4, 3:12/big>> of
+        <<k:4, m:12/big, mid:m/binary, k:4, m:12/big>> -> len(mid) == 3 andalso k == 0xA andalso m == 3;
+        _ -> false
+    end,
+    dup_mismatch = case <<0xA:4, 3:12/big, "abc"/utf8, 0xB:4, 3:12/big>> of
+        <<k:4, m:12/big, _:m/binary, k:4, m:12/big>> -> false;
+        _ -> true
+    end,
+    len24_pkt = <<4:24/big, "zero"/utf8, 0x7F:8>>,
+    <<n24:24/big, sub24:n24/binary, trailer:8>> = len24_pkt,
+    t1 == 1 andalso n1 == 5 andalso string:eq(s1, "hello")
+        andalso t2 == 2 andalso n2 == 3 andalso string:eq(s2, "cel")
+        andalso dup_ok andalso dup_mismatch
+        andalso n24 == 4 andalso len(sub24) == 4 andalso trailer == 0x7F.
+
+test_scheme_a_utf16_and_utf32_segments(): bool ->
+    cp_ascii: u64 = 65,
+    cp_bmp: u64 = 20013,
+    cp_astral: u64 = 128640,
+    cp_max: u64 = 0x10FFFF,
+
+    u16_be = <<"hi中🚀"/utf16-big, cp_ascii/utf16, cp_astral/utf16-big, cp_max/utf16-big>>,
+    u16_le = <<"hi中🚀"/utf16-little, cp_bmp/utf16-little, cp_astral/utf16-little>>,
+    u32_be = <<"A🚀"/utf32-big, cp_bmp/utf32, cp_max/utf32-big>>,
+    u32_le = <<"A🚀"/utf32-little, cp_astral/utf32-little>>,
+
+    <<"hi中🚀"/utf16-big, 65/utf16-big, r1/utf16-big, m1/utf16-big>> = u16_be,
+    <<"hi中"/utf16-little, 128640/utf16-little, b1/utf16-little, r2/utf16-little>> = u16_le,
+    <<"A"/utf32-big, 128640/utf32-big, b2/utf32-big, m2/utf32-big>> = u32_be,
+    <<65/utf32-little, r3/utf32-little, r4/utf32-little>> = u32_le,
+
+    // 非法代理对、截断字节与超界 UTF-32 码点必须安全匹配失败并回退
+    bad1 = case <<0xD8, 0x00>> of <<_/utf16-big>> -> false; _ -> true end,
+    bad2 = case <<0xDC, 0x00, 0xD8, 0x00>> of <<_/utf16-big, _/binary>> -> false; _ -> true end,
+    bad3 = case <<0x00, 0xD8, 0x41, 0x00>> of <<_/utf16-little, _/binary>> -> false; _ -> true end,
+    bad4 = case <<0x41>> of <<_/utf16-big>> -> false; _ -> true end,
+    bad5 = case <<0x00, 0x00, 0xDF, 0xFF>> of <<_/utf32-big>> -> false; _ -> true end,
+    bad6 = case <<0x00, 0x00, 0x11, 0x00>> of <<_/utf32-little>> -> false; _ -> true end,
+    bad7 = case <<0x00, 0x00, 0x41>> of <<_/utf32-big>> -> false; _ -> true end,
+
+    r1 == 128640 andalso m1 == 0x10FFFF
+        andalso b1 == 20013 andalso r2 == 128640
+        andalso b2 == 20013 andalso m2 == 0x10FFFF
+        andalso r3 == 128640 andalso r4 == 128640
+        andalso bad1 andalso bad2 andalso bad3 andalso bad4 andalso bad5 andalso bad6 andalso bad7.
+
+test_scheme_a_segmented_binary_comprehensions(): bool ->
+    // 1. Nibble 交换（4-bit 生成器 + 4-bit 输出构造）
+    swapped = <<lo:4, hi:4 || <<hi:4, lo:4>> <= <<0x12, 0x34, 0xAB>>>>,
+    // 2. UTF-16BE 流转码为 UTF-8 二进制（含 BMP 与 emoji 代理对）
+    u16_src = <<"Hi世界🚀"/utf16-big>>,
+    u8_out = <<cp/utf8 || <<cp/utf16-big>> <= u16_src>>,
+    u8_str = case string:from_binary(u8_out) of Ok(s) -> s; Err(_) -> "" end,
+    // 3. 24-bit 大端转小端并过滤 0
+    w24_src = <<10:24/big, 0:24/big, 0x010203:24/big>>,
+    w24_le = <<x:24/little || <<x:24/big>> <= w24_src, x > 0>>,
+    // 4. 变长位域 TLV 流在列表推导与 Map 推导中的零拷贝提取
+    tlv_clean = <<1:4, 2:12/big, "ok"/utf8, 0:4, 4:12/big, "skip"/utf8, 1:4, 3:12/big, "yes"/utf8>>,
+    kept = [body || <<tag:4, n:12/big, body:n/binary>> <= tlv_clean, tag == 1],
+    kv_bin = <<1:8, 100:24/big, 2:8, 250:24/big>>,
+    kv_map = #{k => v || <<k:8, v:24/big>> <= kv_bin},
+    v2 = case map_get(kv_map, 2) of Some(v) -> v; None -> 0 end,
+
+    (case swapped of <<0x21, 0x43, 0xBA>> -> true; _ -> false end)
+        andalso string:eq(u8_str, "Hi世界🚀")
+        andalso (case w24_le of <<10, 0, 0, 3, 2, 1>> -> true; _ -> false end)
+        andalso len(kept) == 2 andalso (case kept[0] of <<"ok"/utf8>> -> true; _ -> false end) andalso (case kept[1] of <<"yes"/utf8>> -> true; _ -> false end)
+        andalso v2 == 250.
+
+classify_bit_packet(<<1:1, 0:3, op:4, n:24/big, body:n/binary>>): i64 when op == 7 ->
+    ((len(body) as? i64) ?? 0) + 700;
+classify_bit_packet(<<0:1, s3:3/signed, op:4, rest/binary>>): i64 ->
+    s3 * 100 + ((op as? i64) ?? 0) + ((len(rest) as? i64) ?? 0);
+classify_bit_packet(_: Binary): i64 ->
+    -999.
+
+exhaustive_nibble_head(raw: Binary): u64 ->
+    case raw of
+        <<hi:4, lo:4, rest/binary>> -> hi * 16 + lo + len(rest);
+        <<>> -> 0
+    end.
+
+test_scheme_a_post_dynamic_multiclause_and_exhaustiveness(): bool ->
+    // 1. 变长段（utf16 / utf32 / var-binary）之后的跨字节位域组、有符号字面量与第二段变长切片
+    complex = <<"🚀"/utf16-little, 2:4, 3:12/big, "cel"/utf8, -3:4/signed, 2:12/big, "ok"/utf8, -500000:24/big-signed, "中"/utf32-little>>,
+    post_ok = case complex of
+        <<cp1/utf16-little, f1:4, n1:12/big, b1:n1/binary, -3:4/signed, n2:12/big, b2:n2/binary, s24:24/big-signed, cp2/utf32-little>> ->
+            cp1 == 128640 andalso f1 == 2 andalso len(b1) == 3 andalso len(b2) == 2
+                andalso b2[0] == 111 andalso b2[1] == 107
+                andalso s24 == -500000 andalso cp2 == 20013;
+        _ -> false
+    end,
+    // 变长段后位域组截断 1 字节必须安全失败并落入 _ 分支
+    short_after_dyn = <<"🚀"/utf16-little, 2:4, 3:12/big, "cel"/utf8, 0xFF:8>>,
+    short_rejected = case short_after_dyn of
+        <<_/utf16-little, _:4, n1:12/big, _:n1/binary, _:4, _:12/big>> -> false;
+        _ -> true
+    end,
+
+    // 2. 多子句函数头位域匹配 + 无 `_` 穷尽性覆盖验证
+    c1 = classify_bit_packet(<<1:1, 0:3, 7:4, 4:24/big, "data"/utf8>>),
+    c2 = classify_bit_packet(<<0:1, -2:3/signed, 5:4, 99:8>>),
+    c3 = classify_bit_packet(<<1:1, 1:3, 0:4>>),
+    e1 = exhaustive_nibble_head(<<>>),
+    e2 = exhaustive_nibble_head(<<0xA5, 1, 2>>),
+
+    post_ok andalso short_rejected
+        andalso c1 == 704 andalso c2 == -194 andalso c3 == -999
+        andalso e1 == 0 andalso e2 == 167.
+
+struct BitEnvelope {
+    route: u64,
+    frame: Binary,
+}
+
+test_scheme_a_truncation_overflow_and_unit_multipliers(): bool ->
+    // 1. 构造端超界正数与负数按位截断（Erlang two's-complement bit truncation）与 unit:N 乘数
+    over_u4: u64 = 0xABC,
+    over_s4: i64 = -9,
+    over_u24: u64 = 0x99ABCDEF,
+    unit_s24: i64 = -500,
+    built = <<over_u4:4, over_s4:4/signed, over_u24:24/big, 0xABC:3/unit:4, 0xF:1/unit:4, unit_s24:3/little-signed-unit:8>>,
+    // over_u4 低 4 bit = 0xC (12); -9 低 4 bit = 0b0111 (+7)
+    <<u4:4, s4:4/signed, u24:24/big, u12:12/big, nib:4, s24:24/little-signed>> = built,
+
+    // 2. 模式端超出位宽表示范围的整数字面量必须安全匹配失败并落入 _ 分支
+    one_byte = <<0xFF>>,
+    out_of_range_rejected =
+        (case one_byte of <<16:4, _:4>> -> false; _ -> true end)
+        andalso (case one_byte of <<8:4/signed, _:4>> -> false; _ -> true end)
+        andalso (case one_byte of <<-9:4/signed, _:4>> -> false; _ -> true end)
+        andalso (case <<0x12, 0x34, 0x56>> of <<0x1123456:24/big>> -> false; _ -> true end),
+
+    u4 == 0xC andalso s4 == 7 andalso u24 == 0xABCDEF
+        andalso u12 == 0xABC andalso nib == 0xF andalso s24 == -500
+        andalso out_of_range_rejected.
+
+test_scheme_a_nested_aggregates_and_guards(): bool ->
+    // Option / Result / Tuple / Struct / Map 嵌套位域模式匹配 + when 守卫
+    opt_pkt: Option<Binary> = Some(<<1:1, -3:3/signed, 12:4, 0x010203:24/big>>),
+    opt_ok = case opt_pkt of
+        Some(<<1:1, delta:3/signed, tag:4, seq:24/big>>) when delta < 0 andalso tag == 12 ->
+            seq == 0x010203 andalso delta == -3;
+        _ -> false
+    end,
+
+    res_pkt: Result<Binary, String> = Ok(<<"中"/utf16-little, 5:4, 3:12/big, "cel"/utf8>>),
+    res_ok = case res_pkt of
+        Ok(<<cp/utf16-little, fl:4, n:12/big, body:n/binary>>) when cp == 20013 andalso fl == 5 ->
+            len(body) == 3 andalso body[0] == 99;
+        _ -> false
+    end,
+
+    env = BitEnvelope { route: 7, frame: <<9:4, 2:12/big, 0xAA, 0xBB>> },
+    struct_ok = case env of
+        BitEnvelope { route: 7, frame: <<hdr_tag:4, plen:12/big, payload:plen/binary>> } ->
+            hdr_tag == 9 andalso plen == 2 andalso payload[1] == 0xBB;
+        _ -> false
+    end,
+
+    mp: Map<u64, Binary> = #{1 => <<0xF:4, -20:12/big-signed>>, 2 => <<0, 0>>},
+    map_ok = case mp of
+        #{1 := <<0xF:4, s12:12/big-signed>>} when s12 == -20 -> true;
+        _ -> false
+    end,
+
+    opt_ok andalso res_ok andalso struct_ok andalso map_ok.
+
+test_scheme_a_utf16_utf32_native_and_boundaries(): bool ->
+    // Unicode 边界标量值：U+0000, U+007F, U+07FF, U+D7FF (代理区前), U+E000 (代理区后), U+FFFF, U+10000, U+10FFFF
+    c0: u64 = 0,
+    c1: u64 = 0x7F,
+    c2: u64 = 0x7FF,
+    c3: u64 = 0xD7FF,
+    c4: u64 = 0xE000,
+    c5: u64 = 0xFFFF,
+    c6: u64 = 0x10000,
+    c7: u64 = 0x10FFFF,
+    u16_nat = <<"λ🚀"/utf16-native, c0/utf16-native, c3/utf16-native, c4/utf16-native, c5/utf16-native, c6/utf16-native, c7/utf16-native>>,
+    u32_nat = <<"λ🚀"/utf32-native, c1/utf32-native, c2/utf32-native, c3/utf32-native, c4/utf32-native, c6/utf32-native, c7/utf32-native>>,
+
+    <<955/utf16-native, 128640/utf16-native, o0/utf16-native, o3/utf16-native, o4/utf16-native, o5/utf16-native, o6/utf16-native, o7/utf16-native>> = u16_nat,
+    <<955/utf32-native, 128640/utf32-native, p1/utf32-native, p2/utf32-native, p3/utf32-native, p4/utf32-native, p6/utf32-native, p7/utf32-native>> = u32_nat,
+
+    o0 == 0 andalso o3 == 0xD7FF andalso o4 == 0xE000 andalso o5 == 0xFFFF andalso o6 == 0x10000 andalso o7 == 0x10FFFF
+        andalso p1 == 0x7F andalso p2 == 0x7FF andalso p3 == 0xD7FF andalso p4 == 0xE000 andalso p6 == 0x10000 andalso p7 == 0x10FFFF.
+
+test_scheme_a_trailing_partial_and_nested_comprehensions(): bool ->
+    // 1. 末尾不足一个步长（5 字节输入按 24-bit 步进：只匹配第 1 帧 3 字节，剩余 2 字节安全停止，同 Erlang）
+    five_bytes = <<0x010203:24/big, 0xAA, 0xBB>>,
+    only_full = [x || <<x:24/big>> <= five_bytes],
+    // 2. 列表生成器 × 分段位域二进制生成器 笛卡尔组合 + 过滤条件
+    frames = <<1:4, 10:12/big, 0:4, 99:12/big, 1:4, 25:12/big>>,
+    scales: [u64; 2] = [1, 2],
+    scaled = <<scale:4, (v * scale):12/big || scale <- scales, <<flag:4, v:12/big>> <= frames, flag == 1>>,
+    <<s1:4, v1:12/big, s2:4, v2:12/big, s3:4, v3:12/big, s4:4, v4:12/big>> = scaled,
+
+    len(only_full) == 1 andalso only_full[0] == 0x010203
+        andalso s1 == 1 andalso v1 == 10 andalso s2 == 1 andalso v2 == 25
+        andalso s3 == 2 andalso v3 == 20 andalso s4 == 2 andalso v4 == 50.
+
+test_scheme_a_c1m_process_bitfield_mailbox_protocol(): bool ->
+    me = self(),
+    worker = spawn(fn[me: Pid]() ->
+        raw: Binary = receive
+            msg: Binary -> msg
+        after 1000 ->
+            <<>>
+        end,
+        case raw of
+            <<1:1, 0:3, op:4, seq:24/big, cp/utf16-little, plen:16/big, body:plen/binary>> ->
+                reply = <<1:1, 1:3, op:4, (seq + 1):24/big, (cp + 1)/utf16-little, (len(body)):16/big, body/binary>>,
+                me ! reply;
+            _ ->
+                me ! <<>>
+        end
+    end),
+    req = <<1:1, 0:3, 6:4, 0x102030:24/big, 955/utf16-little, 4:16/big, "ping"/utf8>>,
+    worker ! req,
+    resp: Binary = receive
+        r: Binary -> r
+    after 1000 ->
+        <<>>
+    end,
+    _ = worker,
+    case resp of
+        <<1:1, 1:3, op:4, seq:24/big, cp/utf16-little, plen:16/big, body:plen/binary>> ->
+            s = case string:from_binary(body) of Ok(t) -> t; Err(_) -> "" end,
+            op == 6 andalso seq == 0x102031 andalso cp == 956 andalso plen == 4 andalso string:eq(s, "ping");
+        _ -> false
+    end.
+
+test_scheme_a_inline_utf_rfc3629_rejections(): bool ->
+    // RFC 3629 非法 UTF-8（孤立续字节、2/3/4 字节过长编码、UTF-8 编码的代理项、> U+10FFFF、截断序列）
+    u8_bad =
+        (case <<0x80>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xC0, 0xAF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xC1, 0xBF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xE0, 0x80, 0xAF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xE0, 0x9F, 0xBF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xED, 0xA0, 0x80>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xED, 0xBF, 0xBF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xF0, 0x80, 0x80, 0xAF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xF0, 0x8F, 0xBF, 0xBF>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xF4, 0x90, 0x80, 0x80>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xF5, 0x80, 0x80, 0x80>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xC2>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xE4, 0xB8>> of <<_/utf8, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xF0, 0x9F, 0x9A>> of <<_/utf8, _/binary>> -> false; _ -> true end),
+    // UTF-16 孤立高低代理、截断代理对与非法低代理 + UTF-32 代理区与 > U+10FFFF
+    u16_bad =
+        (case <<0xD8, 0x00>> of <<_/utf16-big, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xDC, 0x00>> of <<_/utf16-big, _/binary>> -> false; _ -> true end)
+        andalso (case <<0xD8, 0x00, 0x00, 0x41>> of <<_/utf16-big, _/binary>> -> false; _ -> true end)
+        andalso (case <<0x3D, 0xD8, 0x80>> of <<_/utf16-little, _/binary>> -> false; _ -> true end),
+    u32_bad =
+        (case <<0x00, 0x00, 0xD8, 0x00>> of <<_/utf32-big, _/binary>> -> false; _ -> true end)
+        andalso (case <<0x00, 0x11, 0x00, 0x00>> of <<_/utf32-big, _/binary>> -> false; _ -> true end),
+    // 使用 UTF 码点作为动态长度变量 `:cp/binary` 的协同路径验证
+    cp_sized_ok = case <<3/utf8, "cel"/utf8, 2/utf16-little, "ok"/utf8>> of
+        <<n1/utf8, b1:n1/binary, n2/utf16-little, b2:n2/binary>> ->
+            n1 == 3 andalso len(b1) == 3 andalso n2 == 2 andalso len(b2) == 2 andalso b2[0] == 111;
+        _ -> false
+    end,
+    u8_bad andalso u16_bad andalso u32_bad andalso cp_sized_ok.

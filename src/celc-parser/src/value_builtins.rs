@@ -151,6 +151,10 @@ value_builtins! {
  StringToAtom => "std::cel::string_to_atom",
  StringToExistingAtom => "std::cel::string_to_existing_atom",
  AtomCount => "std::cel::atom_count",
+ BinaryEncodeUtf16Char => "std::binary::encode_utf16_char",
+ BinaryReadUtf16Char => "std::binary::read_utf16_char",
+ BinaryEncodeUtf32Char => "std::binary::encode_utf32_char",
+ BinaryReadUtf32Char => "std::binary::read_utf32_char",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -318,6 +322,11 @@ impl ValueBuiltin{
   Self::BinaryEncodeUtf8Char => (vec![ty("u64")], ty("Binary")),
   Self::BinaryReadUtf8Char => (
    vec![ty("Binary"), ty("u64")],
+   container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
+  ),
+  Self::BinaryEncodeUtf16Char | Self::BinaryEncodeUtf32Char => (vec![ty("u64"), ty("bool")], ty("Binary")),
+  Self::BinaryReadUtf16Char | Self::BinaryReadUtf32Char => (
+   vec![ty("Binary"), ty("u64"), ty("bool")],
    container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
   ),
  };

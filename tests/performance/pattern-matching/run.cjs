@@ -161,6 +161,9 @@ for (const mode of backends) {
     comparisons.push(...compare('guarded_guard_false', mode, 'guarded_hit', mode));
     comparisons.push(...compare('string_miss', mode, 'string_hit', mode));
     comparisons.push(...compare('string_mixed', mode, 'string_hit', mode));
+    comparisons.push(...compare('binary_bitfield_tlv', mode, 'binary_byte_tlv', mode));
+    comparisons.push(...compare('binary_signed_bitfield', mode, 'binary_signed_aligned', mode));
+    comparisons.push(...compare('binary_utf16_match', mode, 'binary_utf8_match', mode));
 }
 
 function writeCsv(file, rows, fields) {

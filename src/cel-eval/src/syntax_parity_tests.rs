@@ -1073,3 +1073,180 @@ fn jit_vec_with_huge_capacity_rejects_before_allocation_under_small_memory_budge
  let jit=evaluate(source,Mode::Program,opts).expect("jit compile");
  assert_eq!(jit.outcome.error,Some(cel_nested_vm::eval::Error::MemoryExceeded));
 }
+
+#[test]
+fn scheme_a_arbitrary_bitfields_utf16_utf32_and_comprehensions_have_backend_parity() {
+    let source = r#"
+fn main(): i64 ->
+    // 1. Sub-byte WebSocket/IPv4-style bitfields + signed bitfields + 24/40/48/56-bit integers
+    fin: u64 = 1,
+    rsv: i64 = -3,
+    opcode: u64 = 2,
+    s12: i64 = -1234,
+    u24: u64 = 0xABCDEF,
+    s24: i64 = -654321,
+    s48: i64 = -123456789012,
+    u56: u64 = 0x01020304050607,
+    pkt = <<fin:1, rsv:3/signed, opcode:4, -5:4/signed, s12:12/little-signed, u24:24/big, s24:24/little-signed, s48:48/big-signed, u56:56/little>>,
+    <<o_fin:1, o_rsv:3/signed, o_op:4, -5:4/signed, o_s12:12/little-signed, o_u24:24/big, o_s24:24/little-signed, o_s48:48/big-signed, o_u56:56/little>> = pkt,
+
+    // 2. 72-bit unaligned 64-bit signed field + narrow integer construction
+    n_i8: i8 = -3,
+    n_u16: u16 = 0xBEEF,
+    min64: i64 = -9223372036854775807 - 1,
+    wide_grp = <<n_i8:4/signed, min64:64/big-signed, n_u16:12/big>>,
+    <<g_i8:4/signed, g_min:64/big-signed, g_u12:12/big>> = wide_grp,
+
+    // 3. Bitfield dynamic binary length + nonlinear duplicate matching
+    tlv = <<5:4, 3:12/big, "xyz"/utf8, 5:4, 3:12/big>>,
+    tlv_ok = case tlv of
+        <<tag:4, blen:12/big, body:blen/binary, tag:4, blen:12/big>> ->
+            tag == 5 andalso blen == 3 andalso body[0] == 120 andalso body[2] == 122;
+        _ -> false
+    end,
+
+    // 4. UTF-16 & UTF-32 (BE & LE, BMP & astral surrogate pairs, invalid surrogate rejection)
+    rocket: u64 = 128640,
+    han: u64 = 20013,
+    ubuf = <<"A🚀"/utf16-little, han/utf16-big, "B🚀"/utf32-big, rocket/utf32-little>>,
+    <<65/utf16-little, u16_r/utf16-little, u16_h/utf16-big, 66/utf32-big, u32_r1/utf32-big, u32_r2/utf32-little>> = ubuf,
+    bad_u16_hi = <<0xD8, 0x00, 0x00, 0x41>>,
+    bad_u16_lo = <<0xDC, 0x00>>,
+    bad_u32_sur = <<0x00, 0x00, 0xD8, 0x00>>,
+    bad_u32_oob = <<0x00, 0x11, 0x00, 0x00>>,
+    surrogates_rejected =
+        (case bad_u16_hi of <<_/utf16-big, _/binary>> -> false; _ -> true end)
+        andalso (case bad_u16_lo of <<_/utf16-big, _/binary>> -> false; _ -> true end)
+        andalso (case bad_u32_sur of <<_/utf32-big, _/binary>> -> false; _ -> true end)
+        andalso (case bad_u32_oob of <<_/utf32-big, _/binary>> -> false; _ -> true end),
+
+    // 5. Segmented binary, list, and map comprehensions
+    nib_swapped = <<lo:4, hi:4 || <<hi:4, lo:4>> <= <<0x12, 0xAB>>>>,
+    words24 = <<x:24/little || <<x:24/big>> <= <<0, 0, 1, 0, 1, 2, 0, 0, 0>>, x > 0>>,
+    sums = [hi + lo || <<hi:4, lo:4>> <= <<0x12, 0x34>>, hi > 0],
+
+    ok = o_fin == 1
+        andalso o_rsv == -3
+        andalso o_op == 2
+        andalso o_s12 == -1234
+        andalso o_u24 == 0xABCDEF
+        andalso o_s24 == -654321
+        andalso o_s48 == -123456789012
+        andalso o_u56 == 0x01020304050607
+        andalso g_i8 == -3
+        andalso g_min == min64
+        andalso g_u12 == 0xEEF
+        andalso tlv_ok
+        andalso u16_r == 128640
+        andalso u16_h == 20013
+        andalso u32_r1 == 128640
+        andalso u32_r2 == 128640
+        andalso surrogates_rejected
+        andalso (case nib_swapped of <<0x21, 0xBA>> -> true; _ -> false end)
+        andalso (case words24 of <<1, 0, 0, 2, 1, 0>> -> true; _ -> false end)
+        andalso len(sums) == 2 andalso sums[0] == 3 andalso sums[1] == 7,
+    if ok -> 1; _ -> 0 end.
+"#;
+    let (i, b, j) = run_sync_engines(source);
+    for result in [i, b, j] {
+        assert_eq!(result.reply, Some(V::I64(1)));
+    }
+}
+
+#[test]
+fn scheme_a_all_64_bit_widths_signed_unsigned_big_little_parity() {
+    // Exhaustively test every single width W in 1..=64 (unsigned & signed, big & little)
+    // in 8-width batches so each CFG stays compact in unoptimized debug builds.
+    for chunk_start in (1usize..=64).step_by(8) {
+        let chunk_end = (chunk_start + 7).min(64);
+        let mut fns = Vec::new();
+        let mut calls = Vec::new();
+        for w in chunk_start..=chunk_end {
+            let pad = (8 - (w % 8)) % 8;
+            let min_s: i64 = if w == 64 { i64::MIN } else { -(1i64 << (w - 1)) };
+            let max_s: i64 = if w == 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
+            let min_expr = if min_s == i64::MIN {
+                "(-9223372036854775807 - 1)".to_string()
+            } else {
+                format!("({min_s})")
+            };
+            for (endian, suf) in [("big", "be"), ("little", "le")] {
+                let fname = format!("chk_{w}_{suf}");
+                calls.push(format!("    r_{w}_{suf} = {fname}(sample_{w}, {min_expr}, ({max_s})),\n    if r_{w}_{suf} != 0 -> return r_{w}_{suf}; _ -> 0 end,"));
+                if pad == 0 {
+                    fns.push(format!(
+                        "fn {fname}(su: u64, smin: i64, smax: i64): i64 ->\n    \
+                         <<u:{w}/{endian}>> = <<su:{w}/{endian}>>,\n    \
+                         <<mn:{w}/{endian}-signed, mx:{w}/{endian}-signed, n1:{w}/{endian}-signed>> = <<smin:{w}/{endian}-signed, smax:{w}/{endian}-signed, (-1):{w}/{endian}-signed>>,\n    \
+                         if u != sample_{w} orelse mn != smin orelse mx != smax orelse n1 != -1 -> {w}; _ -> 0 end.",
+                    ).replace(&format!("sample_{w}"), "su"));
+                } else {
+                    let pad_val = (w as u64) & ((1u64 << pad) - 1);
+                    let rem_bits = (3 * w) % 8;
+                    let pad3_rem = (8 - rem_bits) % 8;
+                    let signed_pack = if pad3_rem == 0 {
+                        format!(
+                            "<<mn:{w}/{endian}-signed, mx:{w}/{endian}-signed, n1:{w}/{endian}-signed>> = <<smin:{w}/{endian}-signed, smax:{w}/{endian}-signed, (-1):{w}/{endian}-signed>>,"
+                        )
+                    } else {
+                        format!(
+                            "<<mn:{w}/{endian}-signed, mx:{w}/{endian}-signed, n1:{w}/{endian}-signed, p2:{pad3_rem}>> = <<smin:{w}/{endian}-signed, smax:{w}/{endian}-signed, (-1):{w}/{endian}-signed, 0:{pad3_rem}>>,"
+                        )
+                    };
+                    fns.push(format!(
+                        "fn {fname}(su: u64, smin: i64, smax: i64): i64 ->\n    \
+                         <<u:{w}/{endian}, p1:{pad}>> = <<su:{w}/{endian}, {pad_val}:{pad}>>,\n    \
+                         {signed_pack}\n    \
+                         if u != su orelse p1 != {pad_val} orelse mn != smin orelse mx != smax orelse n1 != -1 -> {w}; _ -> 0 end."
+                    ));
+                }
+            }
+        }
+        let sample_lets: Vec<String> = (chunk_start..=chunk_end)
+            .map(|w| {
+                let mask_u: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                let sample_u: u64 = 0xD35A_9C7E_4B1F_862Du64 & mask_u;
+                format!("    sample_{w}: u64 = {sample_u},")
+            })
+            .collect();
+        let source = format!(
+            "{}\nfn main(): i64 ->\n{}\n{}\n    0.\n",
+            fns.join("\n\n"),
+            sample_lets.join("\n"),
+            calls.join("\n"),
+        );
+        let (i, b, j) = run_sync_engines(&source);
+        for result in [i, b, j] {
+            assert_eq!(result.reply, Some(V::I64(0)), "failed in batch {chunk_start}..={chunk_end}");
+        }
+    }
+}
+
+#[test]
+fn scheme_a_async_post_dynamic_and_exhaustiveness_parity() {
+    let async_src = r#"
+async fn transcode_and_check(stream: Binary) -> i64 {
+    swapped = <<lo:4, hi:4 || <<hi:4, lo:4>> <= stream>>;
+    exhaust = case swapped of
+        <<a:4, b:4, rest/binary>> -> a * 10 + b + len(rest);
+        <<>> -> 0
+    end;
+    pkt = <<"🚀"/utf16-little, 3:4, 2:12/big, "ok"/utf8, -5:4/signed, 0xABC:12/big, -42:24/little-signed>>;
+    post_dyn = case pkt of
+        <<cp/utf16-little, t1:4, n1:12/big, b1:n1/binary, -5:4/signed, tag2:12/big, s24:24/little-signed>> ->
+            if cp == 128640 andalso t1 == 3 andalso len(b1) == 2 andalso tag2 == 0xABC andalso s24 == -42 -> 100;
+            _ -> -1
+            end;
+        _ -> -2
+    end;
+    return ((exhaust as? i64) ?? 0) + post_dyn;
+}
+
+async fn main() -> i64 {
+    return await transcode_and_check(<<0x12, 0x34>>);
+}
+"#;
+    let res = evaluate(async_src, Mode::Program, Options::default()).expect("async evaluate");
+    assert_eq!(res.outcome.error, None, "async outcome: {:?}", res.outcome);
+    assert_eq!(res.outcome.reply, Some(V::I64(122)));
+}
