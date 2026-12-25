@@ -119,6 +119,7 @@ function collectMetrics(outputDir, manifest = {}) {
                     ['cold_us', 'us'],
                     ['reload_us', 'us'],
                     ['elapsed_ms', 'ms'],
+                    ['compile_ms', 'ms'],
                     ['drain_ms', 'ms'],
                     ['rss_bytes', 'bytes'],
                     ['slope_ratio', 'ratio'],

@@ -138,7 +138,7 @@ json_decode_compat(Bin) ->
 j_ws(<<C, R/binary>>) when C =:= $\s; C =:= $\t; C =:= $\n; C =:= $\r -> j_ws(R);
 j_ws(B) -> B.
 
-j_val(<<$", R/binary>>) -> j_str(R, <<>>);
+j_val(<<$", R/binary>>) -> j_str(R, 0, R, []);
 j_val(<<${, R0/binary>>) ->
     case j_ws(R0) of
         <<$}, R1/binary>> -> {#{}, R1};
@@ -152,18 +152,40 @@ j_val(<<$[, R0/binary>>) ->
 j_val(<<"true", R/binary>>) -> {true, R};
 j_val(<<"false", R/binary>>) -> {false, R};
 j_val(<<"null", R/binary>>) -> {null, R};
-j_val(B) -> j_num(B, 0).
+j_val(B) -> j_num(B, 0, false).
 
-j_str(<<$", R/binary>>, Acc) -> {Acc, R};
-j_str(<<$\\, C, R/binary>>, Acc) -> j_str(R, <<Acc/binary, C>>);
-j_str(<<C, R/binary>>, Acc) -> j_str(R, <<Acc/binary, C>>).
+j_str(<<$", R/binary>>, Len, Orig, []) ->
+    {binary:part(Orig, 0, Len), R};
+j_str(<<$", R/binary>>, Len, Orig, Parts) ->
+    Tail = binary:part(Orig, 0, Len),
+    {iolist_to_binary(lists:reverse([Tail | Parts])), R};
+j_str(<<$\\, E, R/binary>>, Len, Orig, Parts) ->
+    Esc = case E of
+        $n -> $\n; $r -> $\r; $t -> $\t; $b -> $\b; $f -> $\f;
+        $" -> $"; $\\ -> $\\; $/ -> $/; _ -> E
+    end,
+    Chunk = binary:part(Orig, 0, Len),
+    j_str(R, 0, R, [Esc, Chunk | Parts]);
+j_str(<<_, R/binary>>, Len, Orig, Parts) ->
+    j_str(R, Len + 1, Orig, Parts).
 
-j_num(<<D, R/binary>>, Acc) when D >= $0, D =< $9 -> j_num(R, Acc * 10 + (D - $0));
-j_num(R, Acc) -> {Acc, R}.
+j_num(B, Len, IsFloat) ->
+    case B of
+        <<_:Len/binary, C, _/binary>> when (C >= $0 andalso C =< $9) orelse C =:= $- orelse C =:= $+ ->
+            j_num(B, Len + 1, IsFloat);
+        <<_:Len/binary, C, _/binary>> when C =:= $. orelse C =:= $e orelse C =:= $E ->
+            j_num(B, Len + 1, true);
+        <<NumBin:Len/binary, Rest/binary>> ->
+            Val = case IsFloat of
+                true -> binary_to_float(NumBin);
+                false -> binary_to_integer(NumBin)
+            end,
+            {Val, Rest}
+    end.
 
 j_obj(B0, Acc) ->
     <<$", R0/binary>> = j_ws(B0),
-    {K, R1} = j_str(R0, <<>>),
+    {K, R1} = j_str(R0, 0, R0, []),
     <<$:, R2/binary>> = j_ws(R1),
     {V, R3} = j_val(j_ws(R2)),
     Acc1 = Acc#{K => V},

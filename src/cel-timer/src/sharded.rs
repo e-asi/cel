@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const LEASE_CHUNK: usize = 64;
-const FIRE_BATCH: usize = 128;
+const LEASE_CHUNK: usize = 512;
+const FIRE_BATCH: usize = 512;
 
 type Action = Box<dyn FnOnce() + Send + 'static>;
 type TicketHandler = Arc<dyn Fn(u64) + Send + Sync + 'static>;
@@ -283,10 +283,11 @@ impl ShardedTimerService {
         } else {
             worker_idx % count
         };
+        let now = Instant::now();
         let shard = &self.shared.shards[shard_idx];
         let (result, wake) = match self.shared.acquire_slot(shard_idx) {
             Ok(mut state) => {
-                let handle = state.wheel.insert(deadline, TimerEntry::Ticket(ticket));
+                let handle = state.wheel.insert_with_now(now, deadline, TimerEntry::Ticket(ticket));
                 let seq = shard.insert_seq.load(Ordering::Relaxed);
                 shard.insert_seq.store(seq.wrapping_add(1), Ordering::Release);
                 let wake = match state.sleep {
@@ -515,26 +516,29 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
         }
         if !fired.is_empty() {
             hot = true;
-            for entry in fired.drain(..) {
-                if shared.stopping.load(Ordering::Acquire) {
-                    if let TimerEntry::Action(action) = entry {
-                        discard_untrusted(action);
-                    }
-                    continue;
-                }
-                match entry {
-                    TimerEntry::Action(action) => {
-                        if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
-                            discard_untrusted(payload);
+            let mut drain_it = fired.drain(..);
+            loop {
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    while let Some(entry) = drain_it.next() {
+                        if shared.stopping.load(Ordering::Acquire) {
+                            if let TimerEntry::Action(action) = entry {
+                                discard_untrusted(action);
+                            }
+                            continue;
                         }
-                    }
-                    TimerEntry::Ticket(ticket) => {
-                        if let Some(handler) = &shared.on_ticket {
-                            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(ticket))) {
-                                discard_untrusted(payload);
+                        match entry {
+                            TimerEntry::Action(action) => action(),
+                            TimerEntry::Ticket(ticket) => {
+                                if let Some(handler) = &shared.on_ticket {
+                                    handler(ticket);
+                                }
                             }
                         }
                     }
+                }));
+                match res {
+                    Ok(()) => break,
+                    Err(payload) => discard_untrusted(payload),
                 }
             }
         }

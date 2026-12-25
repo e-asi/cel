@@ -14,10 +14,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_STREAMS: u32 = 4096;
 const HEAD_LIMIT: u32 = 256 * 1024;
-const MAX_FRAME_SIZE: u32 = 256 * 1024;
-const INITIAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
-const SEND_BUFFER: usize = 2 * 1024 * 1024;
+const MAX_FRAME_SIZE: u32 = 1024 * 1024;
+const INITIAL_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+const INITIAL_CONN_WINDOW: u32 = 32 * 1024 * 1024;
+const SEND_BUFFER: usize = 8 * 1024 * 1024;
 
 fn error(e: impl Display) -> String {
     e.to_string()
@@ -105,10 +105,18 @@ impl Listener {
                         loop {
                             match connection.poll_accept(tcx) {
                                 Poll::Ready(Some(Ok((req, response)))) => {
+                                    let (head, stream) = req.into_parts();
+                                    let content_length = http_fields::content_length_hint(&head.headers);
                                     let incoming = Incoming {
-                                        method: req.method().clone(),
+                                        method: head.method.clone(),
                                         inbox: Arc::clone(&inbox_drv),
-                                        request: std::sync::Mutex::new(Some(req)),
+                                        request: std::sync::Mutex::new(Some(ServerReadPhase::Body {
+                                            head,
+                                            stream,
+                                            content_length,
+                                            pooled: None,
+                                            plain: Vec::new(),
+                                        })),
                                         response: std::sync::Mutex::new(ResponseState::Pending(response)),
                                     };
                                     let mut expired = Vec::new();
@@ -401,23 +409,29 @@ impl ClientInFlight {
                                 ));
                             }
                             let chunk_len = chunk.len();
-                            if cur_len == 0 && stream.is_end_stream() {
-                                let body = if chunk_len <= 65536 {
+                            let ended = stream.is_end_stream();
+                            if cur_len == 0 && ended {
+                                let body = if chunk_len <= 4096 {
                                     SharedBytes::from_slice_pooled(&chunk)
                                 } else {
-                                    SharedBytes::from_vec(chunk.into())
+                                    SharedBytes::from_owner(chunk)
                                 };
                                 if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
                                     self.phase = InFlightPhase::Done;
                                     return Some(Err(error(e)));
                                 }
-                                let InFlightPhase::AwaitingBody { head, stream, .. } =
+                                let InFlightPhase::AwaitingBody { head, .. } =
                                     std::mem::replace(&mut self.phase, InFlightPhase::Done)
                                 else {
                                     unreachable!()
                                 };
-                                self.phase = InFlightPhase::AwaitingTrailers { head, stream, body };
-                                break;
+                                let res = http_fields::check_body(
+                                    &head.headers,
+                                    body.len(),
+                                    Some((&self.method, head.status)),
+                                )
+                                .map(|()| http_fields::response(head.status, &head.headers, body));
+                                return Some(res);
                             }
                             if cur_len == 0 {
                                 let hint = content_length
@@ -426,7 +440,7 @@ impl ClientInFlight {
                                     })
                                     .min(self.limit)
                                     .min(4 * 1024 * 1024);
-                                if hint > 65536 && hint <= 2 * 1024 * 1024 {
+                                if hint > 65536 && hint <= 4 * 1024 * 1024 {
                                     *pooled = Some(SharedBytes::take_large_buf(hint));
                                 } else if hint > 0 {
                                     plain.reserve(hint);
@@ -440,6 +454,25 @@ impl ClientInFlight {
                             if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
                                 self.phase = InFlightPhase::Done;
                                 return Some(Err(error(e)));
+                            }
+                            if ended {
+                                let InFlightPhase::AwaitingBody { head, pooled, plain, .. } =
+                                    std::mem::replace(&mut self.phase, InFlightPhase::Done)
+                                else {
+                                    unreachable!()
+                                };
+                                let body = if let Some(p) = pooled {
+                                    SharedBytes::from_large_pooled(p)
+                                } else {
+                                    SharedBytes::from_vec(plain)
+                                };
+                                let res = http_fields::check_body(
+                                    &head.headers,
+                                    body.len(),
+                                    Some((&self.method, head.status)),
+                                )
+                                .map(|()| http_fields::response(head.status, &head.headers, body));
+                                return Some(res);
                             }
                         }
                         Poll::Ready(Some(Err(e))) => {
@@ -544,105 +577,134 @@ enum ServerReadPhase {
     },
     Done,
 }
-struct ServerReadInFlight {
-    waiter: super::ProtoWaiter,
-    cx: Context,
-    limit: usize,
-    phase: ServerReadPhase,
-}
-impl ServerReadInFlight {
-    fn poll_progress(&mut self, tcx: &mut std::task::Context<'_>, released: &mut bool) -> Option<Result<Value, String>> {
+impl ServerReadPhase {
+    fn poll_step(
+        &mut self,
+        limit: usize,
+        tcx: &mut std::task::Context<'_>,
+        released: &mut bool,
+    ) -> Option<Result<Value, String>> {
         loop {
-            match &mut self.phase {
+            match self {
                 ServerReadPhase::Body {
                     stream,
                     content_length,
                     pooled,
                     plain,
                     ..
-                } => loop {
-                    match stream.poll_data(tcx) {
-                        Poll::Ready(Some(Ok(chunk))) => {
-                            let cur_len = pooled.as_ref().map_or(plain.len(), |p| p.len());
-                            if chunk.len() > self.limit - cur_len {
-                                self.phase = ServerReadPhase::Done;
-                                return Some(Err(
-                                    "HTTP/2 received body exceeds the byte limit".into(),
-                                ));
-                            }
-                            let chunk_len = chunk.len();
-                            if cur_len == 0 && stream.is_end_stream() {
-                                let body = if chunk_len <= 65536 {
-                                    SharedBytes::from_slice_pooled(&chunk)
+                } => {
+                    if pooled.is_none() && plain.is_empty() && stream.is_end_stream() {
+                        let ServerReadPhase::Body { head, .. } =
+                            std::mem::replace(self, ServerReadPhase::Done)
+                        else {
+                            unreachable!()
+                        };
+                        let res = http_fields::check_body(&head.headers, 0, None)
+                            .map(|()| http_fields::request(&head.method, &head.uri, &head.headers, SharedBytes::default()));
+                        return Some(res);
+                    }
+                    loop {
+                        match stream.poll_data(tcx) {
+                            Poll::Ready(Some(Ok(chunk))) => {
+                                let cur_len = pooled.as_ref().map_or(plain.len(), |p| p.len());
+                                if chunk.len() > limit - cur_len {
+                                    *self = ServerReadPhase::Done;
+                                    return Some(Err(
+                                        "HTTP/2 received body exceeds the byte limit".into(),
+                                    ));
+                                }
+                                let chunk_len = chunk.len();
+                                let ended = stream.is_end_stream();
+                                if cur_len == 0 && ended {
+                                    let body = if chunk_len <= 4096 {
+                                        SharedBytes::from_slice_pooled(&chunk)
+                                    } else {
+                                        SharedBytes::from_owner(chunk)
+                                    };
+                                    if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
+                                        *self = ServerReadPhase::Done;
+                                        return Some(Err(error(e)));
+                                    }
+                                    *released = true;
+                                    let ServerReadPhase::Body { head, .. } =
+                                        std::mem::replace(self, ServerReadPhase::Done)
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let res = http_fields::check_body(&head.headers, body.len(), None)
+                                        .map(|()| http_fields::request(&head.method, &head.uri, &head.headers, body));
+                                    return Some(res);
+                                }
+                                if cur_len == 0 {
+                                    let hint = content_length
+                                        .unwrap_or_else(|| {
+                                            (chunk_len * 16).clamp(64 * 1024, 1024 * 1024)
+                                        })
+                                        .min(limit)
+                                        .min(4 * 1024 * 1024);
+                                    if hint > 65536 && hint <= 4 * 1024 * 1024 {
+                                        *pooled = Some(SharedBytes::take_large_buf(hint));
+                                    } else if hint > 0 {
+                                        plain.reserve(hint);
+                                    }
+                                }
+                                if let Some(p) = pooled.as_mut() {
+                                    Arc::get_mut(p).unwrap().extend_from_slice(&chunk);
                                 } else {
-                                    SharedBytes::from_vec(chunk.into())
-                                };
+                                    plain.extend_from_slice(&chunk);
+                                }
                                 if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
-                                    self.phase = ServerReadPhase::Done;
+                                    *self = ServerReadPhase::Done;
                                     return Some(Err(error(e)));
                                 }
-                                let ServerReadPhase::Body { head, stream, .. } =
-                                    std::mem::replace(&mut self.phase, ServerReadPhase::Done)
+                                *released = true;
+                                if ended {
+                                    let ServerReadPhase::Body { head, pooled, plain, .. } =
+                                        std::mem::replace(self, ServerReadPhase::Done)
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let body = if let Some(p) = pooled {
+                                        SharedBytes::from_large_pooled(p)
+                                    } else {
+                                        SharedBytes::from_vec(plain)
+                                    };
+                                    let res = http_fields::check_body(&head.headers, body.len(), None)
+                                        .map(|()| http_fields::request(&head.method, &head.uri, &head.headers, body));
+                                    return Some(res);
+                                }
+                            }
+                            Poll::Ready(Some(Err(e))) => {
+                                *self = ServerReadPhase::Done;
+                                return Some(Err(error(e)));
+                            }
+                            Poll::Ready(None) => {
+                                let ServerReadPhase::Body {
+                                    head,
+                                    stream,
+                                    pooled,
+                                    plain,
+                                    ..
+                                } = std::mem::replace(self, ServerReadPhase::Done)
                                 else {
                                     unreachable!()
                                 };
-                                self.phase = ServerReadPhase::Trailers { head, stream, body };
+                                let body = if let Some(p) = pooled {
+                                    SharedBytes::from_large_pooled(p)
+                                } else {
+                                    SharedBytes::from_vec(plain)
+                                };
+                                *self = ServerReadPhase::Trailers { head, stream, body };
                                 break;
                             }
-                            if cur_len == 0 {
-                                let hint = content_length
-                                    .unwrap_or_else(|| {
-                                        (chunk_len * 16).clamp(64 * 1024, 1024 * 1024)
-                                    })
-                                    .min(self.limit)
-                                    .min(4 * 1024 * 1024);
-                                if hint > 65536 && hint <= 2 * 1024 * 1024 {
-                                    *pooled = Some(SharedBytes::take_large_buf(hint));
-                                } else if hint > 0 {
-                                    plain.reserve(hint);
-                                }
-                            }
-                            if let Some(p) = pooled.as_mut() {
-                                Arc::get_mut(p).unwrap().extend_from_slice(&chunk);
-                            } else {
-                                plain.extend_from_slice(&chunk);
-                            }
-                            if let Err(e) = stream.flow_control().release_capacity(chunk_len) {
-                                self.phase = ServerReadPhase::Done;
-                                return Some(Err(error(e)));
-                            }
-                            *released = true;
+                            Poll::Pending => return None,
                         }
-                        Poll::Ready(Some(Err(e))) => {
-                            self.phase = ServerReadPhase::Done;
-                            return Some(Err(error(e)));
-                        }
-                        Poll::Ready(None) => {
-                            let ServerReadPhase::Body {
-                                head,
-                                stream,
-                                pooled,
-                                plain,
-                                ..
-                            } = std::mem::replace(&mut self.phase, ServerReadPhase::Done)
-                            else {
-                                unreachable!()
-                            };
-                            let body = if let Some(p) = pooled {
-                                SharedBytes::from_large_pooled(p)
-                            } else {
-                                SharedBytes::from_vec(plain)
-                            };
-                            self.phase = ServerReadPhase::Trailers { head, stream, body };
-                            break;
-                        }
-                        Poll::Pending => return None,
                     }
-                },
+                }
                 ServerReadPhase::Trailers { stream, .. } => match stream.poll_trailers(tcx) {
                     Poll::Ready(Ok(_)) => {
                         let ServerReadPhase::Trailers { head, body, .. } =
-                            std::mem::replace(&mut self.phase, ServerReadPhase::Done)
+                            std::mem::replace(self, ServerReadPhase::Done)
                         else {
                             unreachable!()
                         };
@@ -651,7 +713,7 @@ impl ServerReadInFlight {
                         return Some(res);
                     }
                     Poll::Ready(Err(e)) => {
-                        self.phase = ServerReadPhase::Done;
+                        *self = ServerReadPhase::Done;
                         return Some(Err(error(e)));
                     }
                     Poll::Pending => return None,
@@ -659,6 +721,19 @@ impl ServerReadInFlight {
                 ServerReadPhase::Done => return None,
             }
         }
+    }
+}
+
+struct ServerReadInFlight {
+    waiter: super::ProtoWaiter,
+    cx: Context,
+    limit: usize,
+    phase: ServerReadPhase,
+}
+impl ServerReadInFlight {
+    #[inline]
+    fn poll_progress(&mut self, tcx: &mut std::task::Context<'_>, released: &mut bool) -> Option<Result<Value, String>> {
+        self.phase.poll_step(self.limit, tcx, released)
     }
 }
 struct ServerInboxState {
@@ -701,7 +776,7 @@ enum ResponseState {
 struct Incoming {
     method: Method,
     inbox: Arc<ServerInbox>,
-    request: std::sync::Mutex<Option<Request<RecvStream>>>,
+    request: std::sync::Mutex<Option<ServerReadPhase>>,
     response: std::sync::Mutex<ResponseState>,
 }
 
@@ -961,17 +1036,17 @@ async fn receive_body(
             return Err("HTTP/2 received body exceeds the byte limit".into());
         }
         let chunk_len = chunk.len();
-        if cur_len == 0 && stream.is_end_stream() {
-            let out = if chunk_len <= 65536 {
+        let ended = stream.is_end_stream();
+        if cur_len == 0 && ended {
+            let out = if chunk_len <= 4096 {
                 SharedBytes::from_slice_pooled(&chunk)
             } else {
-                SharedBytes::from_vec(chunk.into())
+                SharedBytes::from_owner(chunk)
             };
             stream
                 .flow_control()
                 .release_capacity(chunk_len)
                 .map_err(error)?;
-            stream.trailers().await.map_err(error)?;
             return Ok(out);
         }
         if cur_len == 0 {
@@ -979,7 +1054,7 @@ async fn receive_body(
                 .unwrap_or_else(|| (chunk_len * 16).clamp(64 * 1024, 1024 * 1024))
                 .min(limit)
                 .min(4 * 1024 * 1024);
-            if hint > 65536 && hint <= 2 * 1024 * 1024 {
+            if hint > 65536 && hint <= 4 * 1024 * 1024 {
                 pooled = Some(SharedBytes::take_large_buf(hint));
             } else if hint > 0 {
                 data.reserve(hint);
@@ -994,6 +1069,13 @@ async fn receive_body(
             .flow_control()
             .release_capacity(chunk_len)
             .map_err(error)?;
+        if ended {
+            return if let Some(p) = pooled {
+                Ok(SharedBytes::from_large_pooled(p))
+            } else {
+                Ok(SharedBytes::from_vec(data))
+            };
+        }
     }
     stream.trailers().await.map_err(error)?;
     if let Some(p) = pooled {
@@ -1020,44 +1102,43 @@ fn request_head(method: &str, uri: &str, headers: HeaderMap) -> Result<Request<(
 
 impl Incoming {
     async fn read(&self, limit: usize) -> Result<Value, String> {
-        let request = self
+        let mut phase = self
             .request
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or("HTTP/2 request body already consumed")?;
-        let (head, stream) = request.into_parts();
-        let hint = http_fields::content_length_hint(&head.headers);
-        let body = receive_body(stream, limit, hint).await?;
-        http_fields::check_body(&head.headers, body.len(), None)?;
-        Ok(http_fields::request(
-            &head.method,
-            &head.uri,
-            &head.headers,
-            body,
-        ))
+        poll_fn(|tcx| {
+            let mut released = false;
+            let out = phase.poll_step(limit, tcx, &mut released);
+            if released {
+                self.inbox.driver_notify.notify_one();
+            }
+            match out {
+                Some(res) => Poll::Ready(res),
+                None => Poll::Pending,
+            }
+        })
+        .await
     }
 
-    fn try_read_sync(&self) -> Option<Result<Value, String>> {
+    fn try_read_sync(&self, limit: usize) -> Option<Result<Value, String>> {
         let mut guard = self.request.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(req) = guard.as_ref() else {
+        let Some(phase) = guard.as_mut() else {
             return Some(Err("HTTP/2 request body already consumed".into()));
         };
-        if !req.body().is_end_stream() {
-            return None;
+        let waker = std::task::Waker::noop();
+        let mut tcx = std::task::Context::from_waker(waker);
+        let mut released = false;
+        let out = phase.poll_step(limit, &mut tcx, &mut released);
+        if out.is_some() {
+            *guard = None;
         }
-        let req = guard.take().unwrap();
         drop(guard);
-        let (head, _stream) = req.into_parts();
-        if let Err(e) = http_fields::check_body(&head.headers, 0, None) {
-            return Some(Err(e));
+        if released {
+            self.inbox.driver_notify.notify_one();
         }
-        Some(Ok(http_fields::request(
-            &head.method,
-            &head.uri,
-            &head.headers,
-            SharedBytes::default(),
-        )))
+        out
     }
 
     fn try_respond_sync(
@@ -1232,29 +1313,21 @@ pub(super) fn try_park_read_request_waiter(
     let Ok(incoming) = cx.get::<Incoming>(*id) else {
         return Err(());
     };
-    let req = {
+    let phase = {
         let mut guard = incoming.request.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
     };
-    let Some(req) = req else {
+    let Some(phase) = phase else {
         return Ok(super::ParkOutcome::Immediate(Err(
             "HTTP/2 request body already consumed".into(),
         )));
     };
     let limit = cx.limit();
-    let (head, stream) = req.into_parts();
-    let content_length = http_fields::content_length_hint(&head.headers);
     let mut in_flight = ServerReadInFlight {
         waiter,
         cx,
         limit,
-        phase: ServerReadPhase::Body {
-            head,
-            stream,
-            content_length,
-            pooled: None,
-            plain: Vec::new(),
-        },
+        phase,
     };
     let waker = std::task::Waker::noop();
     let mut tcx = std::task::Context::from_waker(waker);
@@ -1298,17 +1371,15 @@ pub(super) fn try_park_read_request(
     let Ok(incoming) = cx.get::<Incoming>(*id) else {
         return Err((cx, job));
     };
-    let req = {
+    let phase = {
         let mut guard = incoming.request.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
     };
-    let Some(req) = req else {
+    let Some(phase) = phase else {
         hub.finish_job(job, Err("HTTP/2 request body already consumed".into()), Some(cx));
         return Ok(());
     };
     let limit = cx.limit();
-    let (head, stream) = req.into_parts();
-    let content_length = http_fields::content_length_hint(&head.headers);
     let mut in_flight = ServerReadInFlight {
         waiter: super::ProtoWaiter::Job {
             hub,
@@ -1318,13 +1389,7 @@ pub(super) fn try_park_read_request(
         },
         cx,
         limit,
-        phase: ServerReadPhase::Body {
-            head,
-            stream,
-            content_length,
-            pooled: None,
-            plain: Vec::new(),
-        },
+        phase,
     };
     let waker = std::task::Waker::noop();
     let mut tcx = std::task::Context::from_waker(waker);
@@ -1697,7 +1762,7 @@ pub(super) fn try_run_sync(
                 Ok(inc) => inc,
                 Err(e) => return Some(Err(e)),
             };
-            incoming.try_read_sync()
+            incoming.try_read_sync(cx.limit())
         }
         ("respond", [Value::U64(id), Value::U64(status), headers, Value::Bytes(body)]) => {
             if body.len() > cx.limit() {

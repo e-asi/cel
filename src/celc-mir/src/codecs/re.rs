@@ -7,13 +7,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
+use crate::const_table::FastBuildHasher;
 use crate::sum_layout::Value;
 
 type Result<T> = std::result::Result<T, String>;
 
 const MAX_PATTERN_BYTES: usize = 4096;
-const TLS_CACHE_CAP: usize = 256;
-const GLOBAL_TOTAL_CAP: usize = 2048;
+const TLS_CACHE_CAP: usize = 2048;
+const GLOBAL_TOTAL_CAP: usize = 4096;
 const GLOBAL_TOTAL_BYTE_BUDGET: usize = 16 * 1024 * 1024; // 16 MiB total across all shards
 const MIN_SHARDS: usize = 16;
 const MAX_SHARDS: usize = 64;
@@ -31,7 +32,7 @@ struct CacheEntry {
 /// Hits only perform a hash lookup and set a single `referenced` byte—no shifting or scanning.
 struct ClockCache {
     entries: Vec<CacheEntry>,
-    index: HashMap<String, usize>,
+    index: HashMap<String, usize, FastBuildHasher>,
     hand: usize,
     cap: usize,
     used_bytes: usize,
@@ -42,7 +43,7 @@ impl ClockCache {
     fn new(cap: usize, byte_budget: usize) -> Self {
         Self {
             entries: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::with_hasher(FastBuildHasher::default()),
             hand: 0,
             cap: cap.max(1),
             used_bytes: 0,

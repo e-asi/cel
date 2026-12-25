@@ -672,8 +672,15 @@ impl CacheTable {
                     }
                 };
                 if !reclaimed {
-                    need_reclaim = true;
-                    break (fresh, needed);
+                    let global_bytes = self.used_bytes();
+                    let global_rows = if fresh { self.len() } else { 0 };
+                    let truly_full = (fresh && global_rows >= self.max_entries)
+                        || global_bytes.saturating_add(needed) > self.max_bytes;
+                    if !truly_full {
+                        need_reclaim = true;
+                        break (fresh, needed);
+                    }
+                    reclaimed = true;
                 }
                 if remaining == 0 {
                     return Err(Error::ByteLimit);
@@ -706,33 +713,56 @@ impl CacheTable {
             let still_full = |r: usize, b: usize| {
                 (fresh && r >= self.max_entries) || b > byte_target
             };
-            for offset in 1..self.shards.len() {
+            let start_off = self.sweep_cursor.0.fetch_add(1, Ordering::Relaxed);
+            for blocking_pass in [false, true] {
                 if !still_full(est_rows, est_bytes) || remaining == 0 {
                     break;
                 }
-                let other_slot = &self.shards[(idx + offset) & self.shard_mask].0;
-                if other_slot.live.rows.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                let mut other = other_slot.lock.write().unwrap_or_else(|e| e.into_inner());
-                while remaining > 0 && still_full(est_rows, est_bytes) {
-                    let Some((freed, expired, val)) = other.evict_one_sampled(now, None) else {
+                for step in 1..self.shards.len() {
+                    if !still_full(est_rows, est_bytes) || remaining == 0 {
                         break;
+                    }
+                    let peer_idx = (idx + ((start_off + step) & self.shard_mask)) & self.shard_mask;
+                    if peer_idx == idx {
+                        continue;
+                    }
+                    let other_slot = &self.shards[peer_idx].0;
+                    if other_slot.live.rows.load(Ordering::Relaxed) == 0 {
+                        continue;
+                    }
+                    let mut other = if blocking_pass {
+                        other_slot.lock.write().unwrap_or_else(|e| e.into_inner())
+                    } else {
+                        match other_slot.lock.try_write() {
+                            Ok(g) => g,
+                            Err(_) => continue,
+                        }
                     };
-                    other_slot.live.rows.store(other.entries.len(), Ordering::Release);
-                    other_slot.live.bytes.store(other.payload_bytes, Ordering::Release);
-                    self.byte_quota.release(&mut other.byte_lease, freed);
-                    self.row_quota.release(&mut other.row_lease, 1);
-                    self.record_victim(expired);
-                    dropped.push(val);
-                    remaining -= 1;
-                    est_rows = est_rows.saturating_sub(1);
-                    est_bytes = est_bytes.saturating_sub(freed);
+                    let per_shard_byte_goal = needed.div_ceil(4).max(1024);
+                    let mut shard_freed = 0usize;
+                    while remaining > 0
+                        && still_full(est_rows, est_bytes)
+                        && (blocking_pass || shard_freed < per_shard_byte_goal)
+                    {
+                        let Some((freed, expired, val)) = other.evict_one_sampled(now, None) else {
+                            break;
+                        };
+                        other_slot.live.rows.store(other.entries.len(), Ordering::Release);
+                        other_slot.live.bytes.store(other.payload_bytes, Ordering::Release);
+                        self.byte_quota.release(&mut other.byte_lease, freed);
+                        self.row_quota.release(&mut other.row_lease, 1);
+                        self.record_victim(expired);
+                        dropped.push(val);
+                        remaining -= 1;
+                        shard_freed += freed;
+                        est_rows = est_rows.saturating_sub(1);
+                        est_bytes = est_bytes.saturating_sub(freed);
+                    }
+                    self.row_quota.flush(&mut other.row_lease);
+                    self.byte_quota.flush(&mut other.byte_lease);
+                    drop(other);
+                    dropped.clear();
                 }
-                self.row_quota.flush(&mut other.row_lease);
-                self.byte_quota.flush(&mut other.byte_lease);
-                drop(other);
-                dropped.clear();
             }
         }
         if self.len() >= self.max_entries {

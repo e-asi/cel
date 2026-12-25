@@ -1924,7 +1924,7 @@ impl ProtocolHub {
             let out = http2::try_run_sync(&mut cx, op, args);
             if out.is_some() && op == "respond" {
                 if let Ok((_, shard_idx)) = self.protocol_runtime(shard_key) {
-                    self.notify_tokio_shard(shard_idx);
+                    self.try_pump_tokio_shard(shard_idx);
                 }
             }
             out
@@ -1951,11 +1951,7 @@ impl ProtocolHub {
                 }
             };
             if out.is_some() && matches!(op, "respond") {
-                if module == "http2" {
-                    self.notify_tokio_shard(shard_idx);
-                } else {
-                    self.try_pump_tokio_shard(shard_idx);
-                }
+                self.try_pump_tokio_shard(shard_idx);
             }
             out
         };
@@ -2015,7 +2011,7 @@ impl ProtocolHub {
         };
         match parked {
             Ok(ParkOutcome::Parked) => {
-                if op == "request" && module != "http2" {
+                if op == "request" {
                     self.try_pump_tokio_shard(shard_idx);
                 } else {
                     self.notify_tokio_shard(shard_idx);

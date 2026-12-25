@@ -179,7 +179,7 @@ impl Catalog{
  }
  fn compile_profile(source:&Prepared,image:Arc<CodeImage>,shell:bool,compile_plan:fn(&celc_parser::Program,&str,u32)->Result<Plan,Fault>)->Result<Self,Fault>{
   let mut schemas=BTreeMap::new();
-  let program=Arc::new(source.program().clone());
+  let program=source.program_arc();
   for item in &program.items{match item{
    celc_parser::Item::Actor(actor) if actor.name.starts_with("__cel_shared_")=>return Err(Fault::InvalidPlan(celc_async_mir::shared::DISABLED_MESSAGE.into())),
    celc_parser::Item::Function(function) if function.name.starts_with("__cel_shared_")=>return Err(Fault::InvalidPlan(celc_async_mir::shared::DISABLED_MESSAGE.into())),

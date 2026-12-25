@@ -12,6 +12,30 @@ use std::sync::Arc;
 use celc_mir::heap_codec::{self, Prepared};
 
 const FAST_MAX_WORDS: usize = 3;
+/// Low-32-bit sentinel for invocation-local flat scalar `Term` (`[tag, w0, w1]`).
+/// Bit 0 is `0` (so Cranelift's inline `expected_meta_low` check always routes to `unpack`),
+/// and `!= 0` (so it never collides with `host_vm_cells` `meta == 0`).
+/// Upper 32 bits store `shape_id` in `ops.shapes` for lazy `export()`.
+pub(in crate::cranelift_jit) const META_LOCAL_TERM_LOW: u64 = 2;
+
+#[inline]
+pub(in crate::cranelift_jit) fn is_local_term_meta(meta: u64) -> bool {
+    (meta & 0xFFFF_FFFF) == META_LOCAL_TERM_LOW
+}
+
+pub(in crate::cranelift_jit) fn is_std_term_shape(shape: &ValueShape) -> bool {
+    let ValueShape::Enum { variants, .. } = shape else {
+        return false;
+    };
+    variants.len() == 21
+        && variants[0].0 == "Nil"
+        && variants[6].0 == "Str"
+        && variants[7].0 == "Bin"
+        && variants[8].0 == "List"
+        && variants[9].0 == "Tuple"
+        && variants[17].0 == "I128"
+        && variants[20].0 == "Char"
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -25,6 +49,7 @@ pub(super) struct HostHeapOp {
     op_code: u8,
     owned: bool,
     compact_tag: bool,
+    is_std_term: bool,
     shape_id: u32,
     fast_len: u8,
 }
@@ -33,6 +58,7 @@ pub(super) struct HostHeapOp {
 pub(super) struct Operations {
     entries: IndexMap<String, HostHeapOp>,
     shapes: Vec<ValueShape>,
+    term_packs: Vec<Option<Arc<Prepared>>>,
 }
 
 fn shape_is_fast_carrier_only(shape: &ValueShape) -> bool {
@@ -107,7 +133,13 @@ pub(super) fn intern_shape_id(ops: &mut Operations, shape: &ValueShape) -> u32 {
         pos as u32
     } else {
         let id = ops.shapes.len() as u32;
+        let lazy_pack = is_std_term_shape(shape).then(|| {
+            heap_codec::name(shape, false)
+                .ok()
+                .and_then(|n| heap_codec::prepared(&n).ok())
+        }).flatten();
         ops.shapes.push(shape.clone());
+        ops.term_packs.push(lazy_pack);
         id
     }
 }
@@ -132,6 +164,7 @@ pub(super) fn intern(ops: &mut Operations, name: &str) -> Result<u32, String> {
             let shape = prepared.shape();
             let shape_id = intern_shape_id(ops, shape);
             let (fast_len, compact_tag) = fast_slot_info(shape);
+            let is_std_term = is_std_term_shape(shape);
             ops.entries
                 .insert_full(
                     name.to_owned(),
@@ -140,6 +173,7 @@ pub(super) fn intern(ops: &mut Operations, name: &str) -> Result<u32, String> {
                         op_code,
                         owned,
                         compact_tag,
+                        is_std_term,
                         shape_id,
                         fast_len,
                     },
@@ -155,7 +189,7 @@ pub(super) fn fast_cell_shape(
     ops: &Operations,
     meta: u64,
 ) -> Option<(&ValueShape, usize, bool)> {
-    if meta == 0 {
+    if meta == 0 || is_local_term_meta(meta) {
         return None;
     }
     let op_id = (meta >> 32) as u32;
@@ -219,12 +253,36 @@ pub(super) fn import(ctx: &mut JitContext, value: &Value) -> Option<u64> {
     Some(store_raw(ctx, [0; FAST_MAX_WORDS], 0, Some(retained)))
 }
 
+#[inline]
+pub(super) fn store_local_term(ctx: &mut JitContext, shape_id: u32, words: [u64; FAST_MAX_WORDS]) -> u64 {
+    let meta = (u64::from(shape_id) << 32) | META_LOCAL_TERM_LOW;
+    store_raw(ctx, words, meta, None)
+}
+
+pub(super) fn read_local_term(ctx: &JitContext, slot: u64) -> Option<[u64; FAST_MAX_WORDS]> {
+    let idx = slot as usize;
+    if idx >= ctx.host_cells_len {
+        return None;
+    }
+    let cell = unsafe { *ctx.host_cells_ptr.add(idx) };
+    is_local_term_meta(cell.meta).then_some(cell.words)
+}
+
 pub(super) fn cell_bytes(ctx: &JitContext, slot: u64) -> Option<usize> {
     let idx = slot as usize;
     if idx >= ctx.host_cells_len {
         return None;
     }
     let meta = unsafe { (*ctx.host_cells_ptr.add(idx)).meta };
+    if is_local_term_meta(meta) {
+        let words = unsafe { (*ctx.host_cells_ptr.add(idx)).words };
+        let extra = match words[0] {
+            6 => super::text::resolve_len_and_cap(ctx, words[1])?.1,
+            7 => super::binary::binary_slice(ctx, words[1] as usize)?.len(),
+            _ => 0,
+        };
+        return Some(32usize.saturating_add(extra));
+    }
     if meta == 0 {
         let v = ctx.host_vm_cells.get(&idx)?;
         return logical_value_bytes(v).ok();
@@ -245,6 +303,24 @@ pub(super) fn export(ctx: &JitContext, slot: u64) -> Option<Value> {
         return None;
     }
     let meta = unsafe { (*ctx.host_cells_ptr.add(idx)).meta };
+    if is_local_term_meta(meta) {
+        let shape_id = (meta >> 32) as usize;
+        let ops = unsafe { &*ctx.host_heap_ops };
+        let term_shape = ops.shapes.get(shape_id)?;
+        let words = unsafe { (*ctx.host_cells_ptr.add(idx)).words };
+        let (decoded, _) = decode_entry_value(ctx, term_shape, &words)?;
+        let prepared = match ops.term_packs.get(shape_id).and_then(|p| p.as_ref()) {
+            Some(p) => Arc::clone(p),
+            None => {
+                let pack_name = heap_codec::name(term_shape, false).ok()?;
+                heap_codec::prepared(&pack_name).ok()?
+            }
+        };
+        return match prepared.execute_lazy(&[&decoded]).ok()? {
+            Value::Ok(field) => Some(*field),
+            _ => None,
+        };
+    }
     if meta == 0 {
         return ctx.host_vm_cells.get(&idx).cloned();
     }
@@ -347,12 +423,59 @@ fn pack(ctx: &mut JitContext, id: u32, entry: &HostHeapOp) -> Result<(), u32> {
         ctx.ret_slots[1] = cell_id;
         return Ok(());
     }
+    if !entry.owned && entry.op_code == 0 && entry.is_std_term {
+        let tag = ctx.arg_slots[0];
+        if tag <= 7 || (11..=20).contains(&tag) {
+            let mut w0 = ctx.arg_slots[1];
+            let w1 = ctx.arg_slots[2];
+            let extra = match tag {
+                6 => {
+                    let s = super::text::resolve_str(ctx, w0).ok_or(FAULT_INVALID_VALUE)?.to_owned();
+                    let cap = s.capacity();
+                    if !map::check_mem(ctx, 32usize.saturating_add(cap)) {
+                        return Err(FAULT_MEMORY);
+                    }
+                    w0 = ctx.texts.len() as u64;
+                    ctx.texts.push(s);
+                    0
+                }
+                7 => {
+                    let b = ctx.binaries.get(w0 as usize).ok_or(FAULT_INVALID_VALUE)?.clone();
+                    let blen = b.len();
+                    if !map::check_mem(ctx, 32usize.saturating_add(blen)) {
+                        return Err(FAULT_MEMORY);
+                    }
+                    w0 = super::binary::push_view(ctx, b).ok_or(FAULT_MEMORY)?;
+                    0
+                }
+                _ => 32,
+            };
+            if extra > 0 && !map::check_mem(ctx, extra) {
+                return Err(FAULT_MEMORY);
+            }
+            ctx.slice_fuel -= 1;
+            if ctx.slice_fuel <= 0 {
+                let fault = jit_safepoint(ctx);
+                if fault != 0 {
+                    return Err(u32::from(fault));
+                }
+            }
+            let meta = (u64::from(entry.shape_id) << 32) | META_LOCAL_TERM_LOW;
+            let cell_id = store_raw(ctx, [tag, w0, w1], meta, None);
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = cell_id;
+            return Ok(());
+        }
+    }
     sync_len(ctx);
+    super::binary::sync_all_binary_lens(ctx);
     let op = &entry.prepared;
     let shape = op.shape();
     let (bytes, work) = codecs::measure(ctx, shape, &ctx.arg_slots).ok_or(FAULT_INVALID_VALUE)?;
     preflight(ctx, bytes.saturating_mul(2), work)?;
-    let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots).ok_or(FAULT_INVALID_VALUE)?;
+    let decoded = decode_entry_value(ctx, shape, &ctx.arg_slots);
+    super::binary::refresh_shared_write_caps(ctx);
+    let (value, _) = decoded.ok_or(FAULT_INVALID_VALUE)?;
     let result = op.execute_lazy(&[&value]).map_err(|msg| {
         ctx.codec_error = Some(msg);
         FAULT_CODEC
@@ -380,6 +503,42 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
         return Err(FAULT_INVALID_VALUE);
     }
     let meta = ctx.host_cells[slot].meta;
+    if !entry.owned && is_local_term_meta(meta) && ((meta >> 32) as u32 == entry.shape_id) {
+        let [tag, mut w0, w1] = ctx.host_cells[slot].words;
+        if ctx.ret_slots.len() < 4 {
+            return Err(FAULT_INVALID_VALUE);
+        }
+        match tag {
+            6 => {
+                let s = super::text::resolve_str(ctx, w0).ok_or(FAULT_INVALID_VALUE)?.to_owned();
+                if !map::check_mem(ctx, s.capacity()) {
+                    return Err(FAULT_MEMORY);
+                }
+                w0 = ctx.texts.len() as u64;
+                ctx.texts.push(s);
+            }
+            7 => {
+                let b = ctx.binaries.get(w0 as usize).ok_or(FAULT_INVALID_VALUE)?.clone();
+                if !map::check_mem(ctx, std::mem::size_of::<super::vec::VecHeader<u8>>()) {
+                    return Err(FAULT_MEMORY);
+                }
+                w0 = super::binary::push_view(ctx, b).ok_or(FAULT_MEMORY)?;
+            }
+            _ => {}
+        }
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let fault = jit_safepoint(ctx);
+            if fault != 0 {
+                return Err(u32::from(fault));
+            }
+        }
+        ctx.ret_slots[0] = 0;
+        ctx.ret_slots[1] = tag;
+        ctx.ret_slots[2] = w0;
+        ctx.ret_slots[3] = w1;
+        return Ok(());
+    }
     let low_mask = if entry.compact_tag { 0x00FF_FFFF } else { 0xFFFF_FFFF };
     if meta != 0 && (meta & low_mask) == expected_meta_low(entry.shape_id, entry.owned, entry.compact_tag) {
         let len = entry.fast_len as usize;

@@ -58,8 +58,8 @@ const SHARED_BYTES_POOL_MIN_BYTES: usize = 64;
 const SHARED_BYTES_POOL_MAX_BYTES: usize = 8192;
 const MEDIUM_BYTES_POOL_CAP: usize = 4;
 const MEDIUM_BYTES_POOL_MAX_BYTES: usize = 65536;
-const LARGE_BYTES_POOL_CAP: usize = 4;
-const LARGE_BYTES_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
+const LARGE_BYTES_POOL_CAP: usize = 16;
+const LARGE_BYTES_POOL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 struct ThreadBytesPool {
     small: Vec<Arc<Vec<u8>>>,
@@ -296,8 +296,17 @@ impl SharedBytes {
         }
     }
 
-    #[inline] pub fn len(&self) -> usize { self.as_slice().len() }
-    #[inline] pub fn is_empty(&self) -> bool { self.as_slice().is_empty() }
+    #[inline] pub fn len(&self) -> usize {
+        match &self.0 {
+            ByteStorage::Empty => 0,
+            ByteStorage::Vector(v) | ByteStorage::Pooled(v) => v.len(),
+            ByteStorage::Word(_) => 8,
+            ByteStorage::Snapshot(v) => v.data.len(),
+            ByteStorage::Owner(v) => v.data.as_ref().len(),
+            ByteStorage::BatchSlice { batch, index } => batch.slices[*index as usize].1 as usize,
+        }
+    }
+    #[inline] pub fn is_empty(&self) -> bool { self.len() == 0 }
     #[inline] pub fn capacity(&self) -> usize {
         match &self.0 {
             ByteStorage::Empty => 0,

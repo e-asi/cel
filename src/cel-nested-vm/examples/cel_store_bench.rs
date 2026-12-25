@@ -264,7 +264,17 @@ fn run_cel_store(put_n: u64, get_n: u64, conc_workers: usize, conc_per_worker: u
         put_n as f64 / elapsed.as_secs_f64()
     );
 
-    // 2. dets_get_seq
+    // 2. dets_get_seq (1-op warmup so cold Cranelift JIT compile is not conflated with 5k read throughput)
+    let _ = unwrap_ok_u64(call_handler(
+        &worker,
+        &plan,
+        "DetsGet",
+        vec![
+            Value::U64(dets_handle),
+            Value::bytes(0u64.to_be_bytes().to_vec()),
+            Value::U64(1),
+        ],
+    ));
     let t0 = Instant::now();
     let got = unwrap_ok_u64(call_handler(
         &worker,
@@ -353,7 +363,17 @@ fn run_cel_store(put_n: u64, get_n: u64, conc_workers: usize, conc_per_worker: u
         put_n as f64 / elapsed.as_secs_f64()
     );
 
-    // 5. disk_log_read_seq
+    // 5. disk_log_read_seq (1-op warmup)
+    let _ = unwrap_ok_u64(call_handler(
+        &worker,
+        &plan,
+        "LogRead",
+        vec![
+            Value::U64(log_handle),
+            Value::U64(put_n),
+            Value::U64(1),
+        ],
+    ));
     let t0 = Instant::now();
     let got = unwrap_ok_u64(call_handler(
         &worker,

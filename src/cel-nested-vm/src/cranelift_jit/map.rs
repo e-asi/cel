@@ -2265,13 +2265,18 @@ fn lookup_existing_text_key_id(ctx: &mut JitContext<'_>, text_handle: u64) -> Op
         ctx.fault = FAULT_INVALID_VALUE;
         return None;
     };
+    Some(lookup_existing_str_key_id(ctx, key_str))
+}
+
+#[inline(always)]
+fn lookup_existing_str_key_id(ctx: &JitContext<'_>, key_str: &str) -> Option<u64> {
     if !ctx.const_text_index.is_null() {
         let cset = unsafe { &*ctx.const_text_index };
         if let Some(cidx) = cset.get_index_of(key_str) {
-            return Some(Some(CONST_MAP_KEY_BIT | (cidx as u64)));
+            return Some(CONST_MAP_KEY_BIT | (cidx as u64));
         }
     }
-    Some(ctx.map_strings.get_index_of(key_str).map(|i| i as u64))
+    ctx.map_strings.get_index_of(key_str).map(|i| i as u64)
 }
 
 pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>, insert: bool) -> Option<u64> {
@@ -2351,6 +2356,9 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
     };
     Some(ctx.map_strings.insert_full(entry).0 as u64)
 }
+
+pub(in crate::cranelift_jit) type FastIndexSet<T> =
+    indexmap::IndexSet<T, celc_mir::const_table::FastBuildHasher>;
 
 pub(super) const KEY_CACHE_SIZE: usize = 8;
 
@@ -2905,6 +2913,249 @@ pub(super) extern "C" fn jit_map_get_text_tmp(ctx: *mut JitContext, handle: u64,
         return 1;
     }
     0
+}
+
+#[inline(always)]
+fn with_ephemeral_concat_str<R>(
+    ctx: &mut JitContext<'_>,
+    left_handle: u64,
+    right_handle: u64,
+    f: impl FnOnce(&mut JitContext<'_>, &str) -> R,
+) -> Option<R> {
+    if left_handle == ctx.text_fast_handle || right_handle == ctx.text_fast_handle {
+        ctx.sync_text_fast();
+    }
+    let (total_len, stack_opt, heap_opt) = {
+        let left_s = super::text::resolve_str(ctx, left_handle)?;
+        let right_s = super::text::resolve_str(ctx, right_handle)?;
+        let total = left_s.len().checked_add(right_s.len())?;
+        let avail = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes);
+        if total > avail {
+            ctx.fault = FAULT_MEMORY;
+            return None;
+        }
+        if total <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..left_s.len()].copy_from_slice(left_s.as_bytes());
+            buf[left_s.len()..total].copy_from_slice(right_s.as_bytes());
+            (total, Some(buf), None)
+        } else {
+            let mut s = String::with_capacity(total);
+            s.push_str(left_s);
+            s.push_str(right_s);
+            (total, None, Some(s))
+        }
+    };
+    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes.saturating_add(total_len));
+    if let Some(ref buf) = stack_opt {
+        let key_str = unsafe { std::str::from_utf8_unchecked(&buf[..total_len]) };
+        Some(f(ctx, key_str))
+    } else {
+        let s = heap_opt.unwrap();
+        Some(f(ctx, s.as_str()))
+    }
+}
+
+pub(super) extern "C" fn jit_map_get_concat_text1(
+    ctx: *mut JitContext,
+    handle: u64,
+    left_handle: u64,
+    right_handle: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    // Fast path for two immutable compile-time string constants hitting string_key_cache.
+    let both_const = (left_handle & right_handle & CONST_TEXT_TAG) != 0;
+    let pair_token = if both_const {
+        let l_idx = left_handle & !CONST_TEXT_TAG;
+        let r_idx = right_handle & !CONST_TEXT_TAG;
+        if l_idx <= 0x3FFF_FFFF && r_idx <= 0x3FFF_FFFF {
+            Some((1u64 << 62) | (l_idx << 30) | r_idx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(tok) = pair_token {
+        let c_idx = (tok as usize ^ ((tok >> 30) as usize)) % KEY_CACHE_SIZE;
+        if let Some((_, key_id)) = ctx.string_key_cache[c_idx].filter(|&(src, _)| src == tok) {
+            let idx = handle as usize;
+            if let Some(hdr) = ctx.map_scalar_headers.get(idx) {
+                if !hdr.ptr.is_null() && hdr.len <= 8 {
+                    let slice = unsafe { std::slice::from_raw_parts(hdr.ptr as *const [u64; 2], hdr.len as usize) };
+                    for &[k, v] in slice {
+                        if k == key_id {
+                            ctx.wide_tmp[0] = v;
+                            return 1;
+                        }
+                    }
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                }
+            }
+            match ctx.maps.get(idx) {
+                Some(JitMap::Scalar { entries, .. }) => {
+                    return match entries.get(&key_id) {
+                        Some(&v) => { ctx.wide_tmp[0] = v; 1 }
+                        None => { ctx.wide_tmp[0] = 0; 0 }
+                    };
+                }
+                Some(JitMap::ScalarPersistent { entries, .. }) => {
+                    return match entries.get(&key_id) {
+                        Some(&v) => { ctx.wide_tmp[0] = v; 1 }
+                        None => { ctx.wide_tmp[0] = 0; 0 }
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(res) = with_ephemeral_concat_str(ctx, left_handle, right_handle, |ctx, key_str| {
+        let idx = handle as usize;
+        let host_fallback = match ctx.maps.get(idx) {
+            Some(JitMap::Host { shapes, val_slots: 1, entries, .. }) => {
+                let val_shape = &shapes.1;
+                match entries.get_text(key_str) {
+                    Some(v) => {
+                        if let Some(slot) = super::encode_pure_scalar(val_shape, v) {
+                            ctx.wide_tmp[0] = slot;
+                            return 1;
+                        }
+                        Some((val_shape.clone(), v.clone()))
+                    }
+                    None => {
+                        ctx.wide_tmp[0] = 0;
+                        return 0;
+                    }
+                }
+            }
+            Some(JitMap::Scalar { .. }) => {
+                let Some(key_id) = lookup_existing_str_key_id(ctx, key_str) else {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                };
+                if let Some(tok) = pair_token {
+                    let c_idx = (tok as usize ^ ((tok >> 30) as usize)) % KEY_CACHE_SIZE;
+                    ctx.string_key_cache[c_idx] = Some((tok, key_id));
+                    ctx.string_key_cache_dirty = true;
+                }
+                if let Some(hdr) = ctx.map_scalar_headers.get(idx) {
+                    if !hdr.ptr.is_null() && hdr.len <= 8 {
+                        let slice = unsafe { std::slice::from_raw_parts(hdr.ptr as *const [u64; 2], hdr.len as usize) };
+                        for &[k, v] in slice {
+                            if k == key_id {
+                                ctx.wide_tmp[0] = v;
+                                return 1;
+                            }
+                        }
+                        ctx.wide_tmp[0] = 0;
+                        return 0;
+                    }
+                }
+                let Some(JitMap::Scalar { entries, .. }) = ctx.maps.get(idx) else {
+                    unreachable!()
+                };
+                match entries.get(&key_id) {
+                    Some(&v) => { ctx.wide_tmp[0] = v; return 1; }
+                    None => { ctx.wide_tmp[0] = 0; return 0; }
+                }
+            }
+            Some(JitMap::ScalarPersistent { .. }) => {
+                let Some(key_id) = lookup_existing_str_key_id(ctx, key_str) else {
+                    ctx.wide_tmp[0] = 0;
+                    return 0;
+                };
+                if let Some(tok) = pair_token {
+                    let c_idx = (tok as usize ^ ((tok >> 30) as usize)) % KEY_CACHE_SIZE;
+                    ctx.string_key_cache[c_idx] = Some((tok, key_id));
+                    ctx.string_key_cache_dirty = true;
+                }
+                let Some(JitMap::ScalarPersistent { entries, .. }) = ctx.maps.get(idx) else {
+                    unreachable!()
+                };
+                match entries.get(&key_id) {
+                    Some(&v) => { ctx.wide_tmp[0] = v; return 1; }
+                    None => { ctx.wide_tmp[0] = 0; return 0; }
+                }
+            }
+            _ => {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            }
+        };
+        if let Some((val_shape, val)) = host_fallback {
+            let mut out = Vec::with_capacity(1);
+            if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
+                if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+                return 0;
+            }
+            ctx.wide_tmp[0] = out[0];
+            return 1;
+        }
+        0
+    }) else {
+        if ctx.fault == 0 {
+            ctx.fault = FAULT_INVALID_VALUE;
+        }
+        return 0;
+    };
+    res
+}
+
+pub(super) extern "C" fn jit_map_get_concat_text_tmp(
+    ctx: *mut JitContext,
+    handle: u64,
+    left_handle: u64,
+    right_handle: u64,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(res) = with_ephemeral_concat_str(ctx, left_handle, right_handle, |ctx, key_str| {
+        let host_found = match ctx.maps.get(handle as usize) {
+            Some(JitMap::Host { shapes, key_slots: 1, entries, .. }) => {
+                let val_shape = &shapes.1;
+                match entries.get_text(key_str) {
+                    Some(v) => Some((val_shape.clone(), v.clone())),
+                    None => return 0,
+                }
+            }
+            Some(JitMap::Multi { key_slots: 1, .. }) => {
+                let Some(key_id) = lookup_existing_str_key_id(ctx, key_str) else {
+                    return 0;
+                };
+                let Some(JitMap::Multi { entries, .. }) = ctx.maps.get(handle as usize) else {
+                    unreachable!()
+                };
+                let key_slot = [key_id];
+                return match entries.get(&key_slot[..]) {
+                    Some(v) => {
+                        ctx.vec_tmp[..v.len()].copy_from_slice(v);
+                        1
+                    }
+                    None => 0,
+                };
+            }
+            _ => {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return 0;
+            }
+        };
+        if let Some((val_shape, val)) = host_found {
+            let mut out = Vec::with_capacity(4);
+            if super::encode_entry_value(ctx, &val_shape, &val, &mut out).is_none() {
+                if ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+                return 0;
+            }
+            ctx.vec_tmp[..out.len()].copy_from_slice(&out);
+            return 1;
+        }
+        0
+    }) else {
+        if ctx.fault == 0 {
+            ctx.fault = FAULT_INVALID_VALUE;
+        }
+        return 0;
+    };
+    res
 }
 
 pub(super) extern "C" fn jit_map_remove1(

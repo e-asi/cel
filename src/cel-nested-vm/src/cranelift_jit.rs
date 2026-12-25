@@ -128,6 +128,28 @@ pub(super) fn print_builtin_kind(name: &str) -> Option<u8> {
 ///   (heap cells, cons cells, host cells, text fast buffer, scratch handles).
 /// - Tail (cold): Rust-only pools, arenas, `IndexSet`/`HashMap`, caches, and error state.
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(in crate::cranelift_jit) struct AtomicCacheSlot {
+    pub id: u64,
+    pub closed_ptr: *const u8,
+    pub val_ptr: *const u64,
+    pub _pad: u64,
+}
+const _: () = assert!(size_of::<AtomicCacheSlot>() == 32);
+// SAFETY: Raw pointers inside `AtomicCacheSlot` are dereferenced only while the
+// matching `TableSlot` (`Arc<SlotEntry<Resource>>`) is pinned in `atomic_cache_pins`
+// on the owning single-threaded `JitContext`.
+unsafe impl Send for AtomicCacheSlot {}
+unsafe impl Sync for AtomicCacheSlot {}
+
+pub(in crate::cranelift_jit) static EMPTY_ATOMIC_SLOT: AtomicCacheSlot = AtomicCacheSlot {
+    id: 0,
+    closed_ptr: std::ptr::null(),
+    val_ptr: std::ptr::null(),
+    _pad: 0,
+};
+
+#[repr(C)]
 pub(super) struct JitContext<'a> {
     // --- Hot Tier 1 (bytes 0..128: single-byte disp8 in x86-64 JIT code) ---
     pub slice_fuel: i64,
@@ -144,9 +166,8 @@ pub(super) struct JitContext<'a> {
     // allocate. Its next new depth starts exactly one frame below its peak.
     scalar_next_depth: u64,
     scalar_peak_bytes: usize,
-    pub(in crate::cranelift_jit) cached_atomic_id: u64,
-    pub(in crate::cranelift_jit) cached_atomic_closed_ptr: *const u8,
-    pub(in crate::cranelift_jit) cached_atomic_val_ptr: *const u64,
+    pub(in crate::cranelift_jit) atomic_cache_ptr: *const AtomicCacheSlot,
+    pub(in crate::cranelift_jit) atomic_cache_mask: u64,
     vec_headers_ptr: *const vec::JitVecHeader,
     map_scalar_headers_ptr: *const map::ScalarMapHeader,
     binary_headers_ptr: *const vec::VecHeader<u8>,
@@ -216,7 +237,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) borrowed_texts_len: usize,
     pub(in crate::cranelift_jit) allow_borrowed_entry_texts: bool,
     // Append-only: maps and the lookup cache hold indices into this invocation's immutable keys.
-    map_strings: indexmap::IndexSet<map::MapString<'a>>,
+    map_strings: map::FastIndexSet<map::MapString<'a>>,
     string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
     pub output: Vec<u8>,
     pub max_output_bytes: usize,
@@ -227,7 +248,9 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) table_slot_cell: Option<&'a std::cell::RefCell<Option<crate::concurrent::TableSlot>>>,
     pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
     pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
-    pub(in crate::cranelift_jit) cached_atomic: Option<crate::concurrent::TableSlot>,
+    pub(in crate::cranelift_jit) atomic_cache_slots: Vec<AtomicCacheSlot>,
+    pub(in crate::cranelift_jit) atomic_cache_pins: Vec<Option<crate::concurrent::TableSlot>>,
+    pub(in crate::cranelift_jit) atomic_cache_populated: usize,
     pub(in crate::cranelift_jit) last_atomic_miss_id: u64,
     pub(in crate::cranelift_jit) used_resumable_bridge: bool,
     pub(in crate::cranelift_jit) cancel: Option<&'a Arc<AtomicBool>>,
@@ -257,7 +280,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) io_read_slots_dirty: bool,
     pub(in crate::cranelift_jit) const_text_arcs: *const Vec<Arc<String>>,
     pub(in crate::cranelift_jit) const_static_strs: *const Vec<&'static str>,
-    pub(in crate::cranelift_jit) const_text_index: *const indexmap::IndexSet<Box<str>>,
+    pub(in crate::cranelift_jit) const_text_index: *const map::FastIndexSet<Box<str>>,
     pub(in crate::cranelift_jit) const_pool_id: u32,
 }
 
@@ -269,7 +292,7 @@ const _: () = {
     assert!(offset_of!(JitContext<'_>, fault) < 128);
     assert!(offset_of!(JitContext<'_>, heap_bytes) < 128);
     assert!(offset_of!(JitContext<'_>, max_memory_bytes) < 128);
-    assert!(offset_of!(JitContext<'_>, cached_atomic_val_ptr) < 128);
+    assert!(offset_of!(JitContext<'_>, atomic_cache_mask) < 128);
     assert!(offset_of!(JitContext<'_>, binary_headers_ptr) < 128);
 };
 
@@ -289,14 +312,39 @@ impl JitContext<'_> {
             self.io_read_slots_dirty = false;
         }
     }
+
+    #[inline(always)]
+    pub(in crate::cranelift_jit) fn invalidate_atomic_cache_id(&mut self, id: u64) {
+        if id != 0 && self.atomic_cache_populated != 0 && !self.atomic_cache_slots.is_empty() {
+            let idx = (id as usize) & (self.atomic_cache_mask as usize);
+            if self.atomic_cache_slots[idx].id == id {
+                self.atomic_cache_slots[idx] = EMPTY_ATOMIC_SLOT;
+                self.atomic_cache_pins[idx] = None;
+                self.atomic_cache_populated -= 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::cranelift_jit) fn clear_atomic_cache(&mut self) {
+        if self.atomic_cache_populated != 0 {
+            for i in 0..self.atomic_cache_slots.len() {
+                if self.atomic_cache_slots[i].id != 0 {
+                    self.atomic_cache_slots[i] = EMPTY_ATOMIC_SLOT;
+                    self.atomic_cache_pins[i] = None;
+                }
+            }
+            self.atomic_cache_populated = 0;
+        }
+        self.last_atomic_miss_id = 0;
+    }
 }
 
 pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32;
 pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
-pub(super) const OFF_CACHED_ATOMIC_ID: i32 = offset_of!(JitContext, cached_atomic_id) as i32;
-pub(super) const OFF_CACHED_ATOMIC_CLOSED_PTR: i32 = offset_of!(JitContext, cached_atomic_closed_ptr) as i32;
-pub(super) const OFF_CACHED_ATOMIC_VAL_PTR: i32 = offset_of!(JitContext, cached_atomic_val_ptr) as i32;
+pub(super) const OFF_ATOMIC_CACHE_PTR: i32 = offset_of!(JitContext, atomic_cache_ptr) as i32;
+pub(super) const OFF_ATOMIC_CACHE_MASK: i32 = offset_of!(JitContext, atomic_cache_mask) as i32;
 pub(super) const OFF_CALL_REM_DEPTH: i32 = offset_of!(JitContext, call_rem_depth) as i32;
 impl Drop for JitContext<'_> {
     fn drop(&mut self) {
@@ -1909,7 +1957,7 @@ pub(crate) struct CompiledProgram {
     single_entry: Option<(String, EntryInfo)>,
     entries: HashMap<String, EntryInfo>,
     const_texts: Vec<String>,
-    const_text_index: indexmap::IndexSet<Box<str>>,
+    const_text_index: map::FastIndexSet<Box<str>>,
     const_bytes: Vec<std::sync::Arc<[u8]>>,
     #[allow(clippy::vec_box)]
     _dispatch_tables: Vec<Box<branches::DispatchTable>>,
@@ -2138,6 +2186,8 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
                 "cel_jit_map_get1" => Some(map::jit_map_get1 as *const u8),
                 "cel_jit_map_get_text1" => Some(map::jit_map_get_text1 as *const u8),
                 "cel_jit_map_get_text_tmp" => Some(map::jit_map_get_text_tmp as *const u8),
+                "cel_jit_map_get_concat_text1" => Some(map::jit_map_get_concat_text1 as *const u8),
+                "cel_jit_map_get_concat_text_tmp" => Some(map::jit_map_get_concat_text_tmp as *const u8),
                 "cel_jit_map_remove1" => Some(map::jit_map_remove1 as *const u8),
                 "cel_jit_map_remove_text1" => Some(map::jit_map_remove_text1 as *const u8),
                 "cel_jit_map_remove_text_tmp" => Some(map::jit_map_remove_text_tmp as *const u8),
@@ -2440,6 +2490,10 @@ impl CompiledProgram {
                     trampoline_ids.push((name.to_string(), tramp_id, func));
                 }
             }
+        }
+
+        if use_host_cells {
+            host_call::bind_uct_term_shapes(&mut host_calls, &mut host_heap_ops);
         }
 
         module
@@ -2890,7 +2944,7 @@ impl CompiledProgram {
             text_fast_ptr: std::ptr::null_mut(),
             text_fast_len: 0,
             text_fast_cap: 0,
-            map_strings: indexmap::IndexSet::new(),
+            map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             output: Vec::new(),
             max_output_bytes: options.max_output_bytes,
@@ -2906,10 +2960,11 @@ impl CompiledProgram {
             table_slot_cell: None,
             pdict_cell: None,
             table_registry: None,
-            cached_atomic: None,
-            cached_atomic_id: 0,
-            cached_atomic_closed_ptr: std::ptr::null(),
-            cached_atomic_val_ptr: std::ptr::null(),
+            atomic_cache_ptr: &EMPTY_ATOMIC_SLOT,
+            atomic_cache_mask: 0,
+            atomic_cache_slots: Vec::new(),
+            atomic_cache_pins: Vec::new(),
+            atomic_cache_populated: 0,
             last_atomic_miss_id: 0,
             call_rem_depth: options.max_depth as u64,
             used_resumable_bridge: false,
@@ -3272,6 +3327,9 @@ impl CompiledProgram {
             backend: "cranelift-jit",
             jit_frames: "native-stack",
         };
+        if !ctx.binary_caps.is_empty() {
+            binary::sync_all_binary_lens(&mut ctx);
+        }
         let src_slots = if can_batch { &ctx.arg_slots[..state_slots] } else { &ctx.ret_slots[..] };
         let mut decoded: [Option<Value>; 8] = Default::default();
         let mut cursor = 0;
@@ -3590,7 +3648,7 @@ impl CompiledProgram {
             text_fast_ptr: std::ptr::null_mut(),
             text_fast_len: 0,
             text_fast_cap: 0,
-            map_strings: indexmap::IndexSet::new(),
+            map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             output: Vec::new(),
             max_output_bytes: options.max_output_bytes,
@@ -3606,10 +3664,11 @@ impl CompiledProgram {
             table_slot_cell,
             pdict_cell: table_point_host.and_then(|h| h.pdict_cell()),
             table_registry: table_reg_owner,
-            cached_atomic: None,
-            cached_atomic_id: 0,
-            cached_atomic_closed_ptr: std::ptr::null(),
-            cached_atomic_val_ptr: std::ptr::null(),
+            atomic_cache_ptr: &EMPTY_ATOMIC_SLOT,
+            atomic_cache_mask: 0,
+            atomic_cache_slots: Vec::new(),
+            atomic_cache_pins: Vec::new(),
+            atomic_cache_populated: 0,
             last_atomic_miss_id: 0,
             call_rem_depth: options.max_depth as u64,
             used_resumable_bridge: false,
@@ -3795,6 +3854,9 @@ impl CompiledProgram {
                     | ValueShape::Bool | ValueShape::Atom)) {
                 if !ctx.vecs.is_empty() {
                     vec::sync_all_vec_lens(&mut ctx);
+                }
+                if !ctx.binary_caps.is_empty() {
+                    binary::sync_all_binary_lens(&mut ctx);
                 }
                 if self.carrier_abi || shape.contains_heap() {
                     if let Err(fault) = host_heap::check_result(&mut ctx, shape) {
@@ -4537,7 +4599,7 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         text_fast_ptr: std::ptr::null_mut(),
         text_fast_len: 0,
         text_fast_cap: 0,
-        map_strings: indexmap::IndexSet::new(),
+        map_strings: map::FastIndexSet::default(),
         string_key_cache: [None; map::KEY_CACHE_SIZE],
         output: Vec::new(),
         max_output_bytes: 16 * 1024 * 1024,
@@ -4553,10 +4615,11 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         table_slot_cell: None,
         pdict_cell: None,
         table_registry: None,
-        cached_atomic: None,
-        cached_atomic_id: 0,
-        cached_atomic_closed_ptr: std::ptr::null(),
-        cached_atomic_val_ptr: std::ptr::null(),
+        atomic_cache_ptr: &EMPTY_ATOMIC_SLOT,
+        atomic_cache_mask: 0,
+        atomic_cache_slots: Vec::new(),
+        atomic_cache_pins: Vec::new(),
+        atomic_cache_populated: 0,
         last_atomic_miss_id: 0,
         call_rem_depth: 256,
         used_resumable_bridge: false,

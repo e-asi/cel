@@ -15,6 +15,7 @@ use crate::{Diagnostic,Execution,Mode,Options,Outcome,Runtime,Result};
 const ENTRY_ACTOR:&str="__cel_dynamic_entry";
 fn error(stage:&'static str,code:&str,message:impl Into<String>)->Vec<Diagnostic>{vec![Diagnostic::new(stage,code,message)]}
 pub(super) fn empty_outcome()->Outcome{Outcome{reply:None,output:Vec::new(),stats:Default::default(),error:None}}
+#[derive(Clone)]
 pub(crate) struct Prepared{pub(crate) plan:Arc<Plan>,pub(crate) handler:u32,pub(crate) arguments:Vec<Value>,pub(crate) result:Option<ValueShape>,pub(crate) catalog:Option<Arc<cel_nested_vm::local_actor::Catalog>>,pub(crate) image:Arc<CodeImage>,pub(crate) service:Option<cel_nested_vm::scheduled_actor::ServicePolicy>}
 fn prepare(ast:Program,mode:Mode,entry:&str,runtime:&Runtime)->Result<Prepared>{
  if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
@@ -423,4 +424,68 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
  if let Some(status)=&mut status{status.events(&service,(&prepared).into());}
  if let Some(status)=&mut status{status.emit("service_stopped",&service,(&prepared).into(),outcome.error.as_ref());}
  Ok(Execution{outcome,result_type:prepared.result,checked_only:false})
+}
+
+pub(crate) enum CompiledManaged {
+ Proc(std::sync::Arc<cel_nested_vm::proc_engine::PreparedProcProgram>),
+ Async(Prepared),
+}
+pub(crate) fn compile_managed_entry(ast:Program,mode:Mode,entry:&str,runtime:&Runtime)->Result<CompiledManaged>{
+ let image=Arc::new(CodeImage::new(1,[0;32],runtime.schema_version.max(1),()));
+ if runtime.schema_version==0{return Err(error("arguments","E_SCHEMA_VERSION","Schema version must be positive"));}
+ if let Some((proc_prog,_))=try_prepare_proc(&ast,mode,entry,runtime,image)?{
+  return Ok(CompiledManaged::Proc(Arc::new(proc_prog)));
+ }
+ Ok(CompiledManaged::Async(prepare(ast,mode,entry,runtime)?))
+}
+pub(crate) fn execute_compiled_managed(compiled:&CompiledManaged,mut options:Options,mut runtime:Runtime)->Result<Execution>{
+ match compiled{
+  CompiledManaged::Proc(proc_prog)=>{
+   let result_type=proc_prog.result_shape().cloned();
+   if runtime.check_only{
+    return Ok(Execution{outcome:empty_outcome(),result_type,checked_only:true});
+   }
+   let _signals=if runtime.handle_signals{
+    let guard=crate::shutdown_signals::Guard::install().map_err(|message|error("runtime","E_SIGNAL",message))?;
+    runtime.process=runtime.process.with_shutdown_signal(crate::shutdown_signals::flag());Some(guard)
+   }else{None};
+   if options.deadline.is_none(){
+    options.deadline=Some(Instant::now()+Duration::from_secs(30));
+   }
+   let mut stopping=None;
+   let control=||{
+    if options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){
+     Some(cel_nested_vm::eval::Error::Cancelled)
+    }else{
+     let now=Instant::now();
+     if runtime.process.requested()&&stopping.is_none(){stopping=Some(now+runtime.shutdown_grace);}
+     if stopping.is_some_and(|deadline|now>=deadline){Some(cel_nested_vm::eval::Error::ShutdownTimeout)}
+     else if options.deadline.is_some_and(|deadline|now>=deadline){Some(cel_nested_vm::eval::Error::DeadlineExceeded)}
+     else{None}
+    }
+   };
+   let frame_opts=owned_async::Options{
+    deadline:options.deadline,
+    cancel:options.cancel.clone(),
+    max_depth:options.max_depth,
+    max_memory_bytes:options.max_memory_bytes,
+    max_output_bytes:options.max_output_bytes,
+    shared:None,
+    shared_output:None,
+   };
+   let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared(
+    proc_prog,
+    runtime.schedulers.max(1),
+    runtime.max_actors.max(65_536),
+    frame_opts,
+    control,
+   );
+   Ok(Execution{
+    outcome:Outcome{reply,output,stats,error:err},
+    result_type,
+    checked_only:false,
+   })
+  }
+  CompiledManaged::Async(prepared)=>execute_prepared(prepared.clone(),options,runtime),
+ }
 }

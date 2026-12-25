@@ -44,7 +44,7 @@ impl H3BodyBuf {
     }
 
     fn with_hint(prealloc: usize) -> Self {
-        if prealloc > 65536 && prealloc <= 2 * 1024 * 1024 {
+        if prealloc > 65536 && prealloc <= 4 * 1024 * 1024 {
             Self {
                 pooled: Some(SharedBytes::take_large_buf(prealloc)),
                 plain: Vec::new(),
@@ -73,7 +73,7 @@ impl H3BodyBuf {
         if !self.is_empty() || prealloc == 0 {
             return;
         }
-        if prealloc > 65536 && prealloc <= 2 * 1024 * 1024 {
+        if prealloc > 65536 && prealloc <= 4 * 1024 * 1024 {
             self.pooled = Some(SharedBytes::take_large_buf(prealloc));
         } else {
             self.plain.reserve(prealloc);
@@ -85,14 +85,16 @@ impl H3BodyBuf {
         if rem > limit.saturating_sub(self.len()) {
             return Err("HTTP/3 body exceeds byte limit".into());
         }
-        if self.pooled.is_none() && self.plain.len().saturating_add(rem) > 65536 && limit > 65536 {
-            let cap = limit.min(1024 * 1024).max(self.plain.len().saturating_add(rem));
-            if cap <= 2 * 1024 * 1024 {
+        let next_len = self.plain.len().saturating_add(rem);
+        if self.pooled.is_none() && next_len > 8192 && limit > 65536 {
+            let cap = limit.min(1024 * 1024).max(next_len);
+            if cap <= 4 * 1024 * 1024 {
                 let mut large = SharedBytes::take_large_buf(cap);
                 let buf = Arc::get_mut(&mut large).unwrap();
-                buf.extend_from_slice(&self.plain);
-                self.plain.clear();
-                self.plain.shrink_to_fit();
+                if !self.plain.is_empty() {
+                    buf.extend_from_slice(&self.plain);
+                    self.plain = Vec::new();
+                }
                 self.pooled = Some(large);
             }
         }
@@ -125,9 +127,9 @@ fn transport() -> Arc<TransportConfig> {
     transport
         .max_concurrent_bidi_streams(MAX_STREAMS.into())
         .max_concurrent_uni_streams(8u32.into())
-        .stream_receive_window((2 * 1024 * 1024u32).into())
-        .receive_window((16 * 1024 * 1024u32).into())
-        .send_window(16 * 1024 * 1024)
+        .stream_receive_window((8 * 1024 * 1024u32).into())
+        .receive_window((32 * 1024 * 1024u32).into())
+        .send_window(32 * 1024 * 1024)
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0);
     Arc::new(transport)

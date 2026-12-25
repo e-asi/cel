@@ -10,9 +10,10 @@ fn main() -> i64 {
     while i < 20000 {
         cur = case maps:get(m, "k7") of Some(v) -> v; None -> 0 end,
         tmp = "loop_body_temp_key",
-        acc = acc + cur + len(tmp),
-        m = clone(m),
+        snap = clone(m),
         maps:put(m, "k7", cur + 1),
+        snap_v = case maps:get(snap, "k0") of Some(v) -> v; None -> 0 end,
+        acc = acc + cur + len(tmp) + snap_v,
         i = i + 1
     }
     if acc == 200490000 -> begin return 200490000; end end;

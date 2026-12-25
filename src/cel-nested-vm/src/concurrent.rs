@@ -460,6 +460,11 @@ impl Registry {
     /// MEM-16 + W3-04: Collect live memory attribution across all tables and
     /// resources using atomic resource counters and per-shard table_ids scans
     /// (skipping atomics/mutexes and never holding a global registry lock).
+    #[inline]
+    pub(crate) fn live_atomic_count(&self) -> usize {
+        self.quotas.atomic_count.load(Ordering::Relaxed)
+    }
+
     pub fn memory_attribution(&self) -> TableMemoryAttribution {
         let (_, rows, bytes) = self.quotas.snapshot_quotas();
         let mut out = TableMemoryAttribution {

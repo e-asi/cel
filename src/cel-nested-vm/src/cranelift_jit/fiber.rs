@@ -378,10 +378,6 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     ctx.cached_table = None;
     ctx.cached_table_id = 0;
     ctx.table_slot_cell = None;
-    ctx.cached_atomic = None;
-    ctx.cached_atomic_id = 0;
-    ctx.cached_atomic_closed_ptr = std::ptr::null();
-    ctx.cached_atomic_val_ptr = std::ptr::null();
     ctx.cached_mutex = None;
     ctx.cached_mutex_scope = None;
 
@@ -454,12 +450,7 @@ pub(super) fn suspend_for_io(
         ctx.cached_table = None;
         ctx.cached_table_id = 0;
     }
-    if ctx.cached_atomic_id != 0 || ctx.cached_atomic.is_some() {
-        ctx.cached_atomic = None;
-        ctx.cached_atomic_id = 0;
-        ctx.cached_atomic_closed_ptr = std::ptr::null();
-        ctx.cached_atomic_val_ptr = std::ptr::null();
-    }
+    ctx.clear_atomic_cache();
     if ctx.cached_mutex.is_some() || ctx.cached_mutex_scope.is_some() {
         ctx.cached_mutex = None;
         ctx.cached_mutex_scope = None;

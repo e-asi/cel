@@ -28,14 +28,11 @@ impl CloneElisionStats {
     }
 }
 
-fn clone_elision_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("CEL_CLONE_ELISION").as_deref(),
-            Ok("0" | "false" | "FALSE" | "off" | "OFF")
-        )
-    })
+pub fn clone_elision_enabled() -> bool {
+    !matches!(
+        std::env::var("CEL_CLONE_ELISION").as_deref(),
+        Ok("0" | "false" | "FALSE" | "off" | "OFF")
+    )
 }
 
 /// Run last-use clone elision across all lowered MIR functions.

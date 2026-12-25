@@ -2,37 +2,47 @@
 //! atomically with immediate durability; uncommitted pages are recovered by
 //! redb when reopening a database after an unclean process exit.
 use super::*;
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use celc_mir::sum_layout::SharedBytes;
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
-use std::sync::RwLock;
+use redb::{Database, ReadOnlyTable, ReadableDatabase, ReadableTable, TableDefinition};
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("cel.meta.v1");
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cel.rows.v1");
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("cel.log.v1");
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+enum CachedReadTable {
+    Rows(ReadOnlyTable<&'static [u8], &'static [u8]>),
+    Log(ReadOnlyTable<u64, &'static [u8]>),
+}
+
 struct CachedReadTxn {
     gen: u64,
-    txn: ReadTransaction,
+    table: CachedReadTable,
 }
+
 enum PendingWriteOp {
     Put { key: Vec<u8>, value: Vec<u8> },
     Remove { key: Vec<u8> },
     Append { value: Vec<u8> },
 }
+
 enum PendingWriteReply {
     Bool(bool),
     Seq(u64),
 }
+
 struct PendingWrite {
     op: PendingWriteOp,
     result: Arc<crate::OneShotSlot<Result<PendingWriteReply, String>>>,
 }
+
 #[derive(Default)]
 struct WriteQueue {
     items: Vec<PendingWrite>,
     has_next_leader: bool,
 }
+
 struct Store {
     db: Database,
     log: bool,
@@ -42,35 +52,81 @@ struct Store {
     commit_lock: Mutex<()>,
     write_queue: Mutex<WriteQueue>,
 }
+
 impl Store {
-    #[inline]
-    fn get_read_txn(&self) -> Result<Arc<CachedReadTxn>, Error> {
-        let gen = self.write_gen.load(Ordering::Acquire);
-        let cur = self.cached_read.load();
-        if let Some(cached) = cur.as_ref() {
-            if cached.gen == gen {
-                return Ok(Arc::clone(cached));
-            }
-        }
+    #[cold]
+    fn refresh_read_txn(&self, gen: u64) -> Result<Arc<CachedReadTxn>, Error> {
         let txn = self.db.begin_read()?;
-        let fresh = Arc::new(CachedReadTxn { gen, txn });
+        let table = if self.log {
+            CachedReadTable::Log(txn.open_table(LOG)?)
+        } else {
+            CachedReadTable::Rows(txn.open_table(ROWS)?)
+        };
+        let fresh = Arc::new(CachedReadTxn { gen, table });
         // Only cache if no concurrent write raced while opening the read transaction.
         if self.write_gen.load(Ordering::Acquire) == gen {
             self.cached_read.store(Some(Arc::clone(&fresh)));
         }
         Ok(fresh)
     }
+
+    #[inline(always)]
+    fn with_rows_table<R>(
+        &self,
+        f: impl FnOnce(&ReadOnlyTable<&'static [u8], &'static [u8]>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let gen = self.write_gen.load(Ordering::Acquire);
+        let cur = self.cached_read.load();
+        if let Some(cached) = cur.as_ref() {
+            if cached.gen == gen {
+                if let CachedReadTable::Rows(table) = &cached.table {
+                    return f(table);
+                }
+            }
+        }
+        drop(cur);
+        let fresh = self.refresh_read_txn(gen)?;
+        match &fresh.table {
+            CachedReadTable::Rows(table) => f(table),
+            CachedReadTable::Log(_) => Err("operation does not match store type".into()),
+        }
+    }
+
+    #[inline(always)]
+    fn with_log_table<R>(
+        &self,
+        f: impl FnOnce(&ReadOnlyTable<u64, &'static [u8]>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let gen = self.write_gen.load(Ordering::Acquire);
+        let cur = self.cached_read.load();
+        if let Some(cached) = cur.as_ref() {
+            if cached.gen == gen {
+                if let CachedReadTable::Log(table) = &cached.table {
+                    return f(table);
+                }
+            }
+        }
+        drop(cur);
+        let fresh = self.refresh_read_txn(gen)?;
+        match &fresh.table {
+            CachedReadTable::Log(table) => f(table),
+            CachedReadTable::Rows(_) => Err("operation does not match store type".into()),
+        }
+    }
+
     #[inline]
     fn release_read_cache_if_present(&self) {
         if self.cached_read.load().is_some() {
             self.cached_read.store(None);
         }
     }
+
     #[inline]
     fn bump_write_gen(&self) {
         self.write_gen.fetch_add(1, Ordering::AcqRel);
         self.release_read_cache_if_present();
     }
+
     #[allow(clippy::type_complexity)]
     fn commit_batch_locked(
         &self,
@@ -98,7 +154,9 @@ impl Store {
                 let mut table = txn.open_table(LOG).map_err(|e| e.to_string())?;
                 let mut seq = self.next_log_seq.load(Ordering::Acquire);
                 if let Some((val, _, true)) = direct {
-                    let next = seq.checked_add(1).ok_or_else(|| "log index exhausted".to_string())?;
+                    let next = seq
+                        .checked_add(1)
+                        .ok_or_else(|| "log index exhausted".to_string())?;
                     table.insert(seq, val).map_err(|e| e.to_string())?;
                     direct_reply = Some(PendingWriteReply::Seq(seq));
                     seq = next;
@@ -107,8 +165,12 @@ impl Store {
                     let PendingWriteOp::Append { value } = &item.op else {
                         return Err("operation does not match store type".to_string());
                     };
-                    let next = seq.checked_add(1).ok_or_else(|| "log index exhausted".to_string())?;
-                    table.insert(seq, value.as_slice()).map_err(|e| e.to_string())?;
+                    let next = seq
+                        .checked_add(1)
+                        .ok_or_else(|| "log index exhausted".to_string())?;
+                    table
+                        .insert(seq, value.as_slice())
+                        .map_err(|e| e.to_string())?;
                     batch_replies.push(PendingWriteReply::Seq(seq));
                     seq = next;
                 }
@@ -169,6 +231,7 @@ impl Store {
         }
         Ok(direct_reply)
     }
+
     fn execute_write_group_commit(
         &self,
         direct: (&[u8], Option<&[u8]>, bool),
@@ -224,24 +287,49 @@ impl Store {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Stores {
-    entries: RwLock<HashMap<u64, Arc<Store>>>,
+    entries: ArcSwap<HashMap<u64, Arc<Store>>>,
+    write_lock: Mutex<()>,
 }
+
+impl Default for Stores {
+    fn default() -> Self {
+        Self {
+            entries: ArcSwap::from_pointee(HashMap::new()),
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
 impl Stores {
     pub(super) fn close(&self, id: u64) -> bool {
-        self.entries.write().unwrap_or_else(|e| e.into_inner()).remove(&id).is_some()
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.entries.load();
+        if !cur.contains_key(&id) {
+            return false;
+        }
+        let mut next = (**cur).clone();
+        let removed = next.remove(&id);
+        self.entries.store(Arc::new(next));
+        if let Some(store) = removed {
+            store.bump_write_gen();
+        }
+        true
     }
+
     pub(super) fn close_all(&self) -> usize {
-        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        let count = entries.len();
-        entries.clear();
-        count
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.entries.swap(Arc::new(HashMap::new()));
+        for store in prev.values() {
+            store.bump_write_gen();
+        }
+        prev.len()
     }
+
     fn open(&self, shared: &Shared, name: &str, log: bool, keypos: u64) -> Result<Value, Error> {
         // Reserve admission before creating or modifying a file. Open is rare
         // and serialized so concurrent callers cannot both take the final slot.
-        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let root = &shared.config.root;
         let path = filesystem::relative(root, name, true)?;
         let dir = filesystem::root_dir(shared)?;
@@ -288,13 +376,15 @@ impl Stores {
         } else {
             0
         };
+        let cur = self.entries.load();
         let id = loop {
             let id = getrandom::u64()?;
-            if !entries.contains_key(&id) {
+            if !cur.contains_key(&id) {
                 break id;
             }
         };
-        entries.insert(
+        let mut next = (**cur).clone();
+        next.insert(
             id,
             Arc::new(Store {
                 db,
@@ -306,8 +396,10 @@ impl Stores {
                 write_queue: Mutex::new(WriteQueue::default()),
             }),
         );
+        self.entries.store(Arc::new(next));
         Ok(Value::U64(id))
     }
+
     pub(super) fn try_read_inline(
         &self,
         shared: &Shared,
@@ -320,88 +412,88 @@ impl Stores {
         }
         Some(self.run(shared, op, args).map_err(|e| e.to_string()))
     }
+
+    #[inline]
     pub(super) fn try_get_inline_raw(
         &self,
         shared: &Shared,
         id: u64,
         key: &[u8],
     ) -> Result<Option<SharedBytes>, String> {
-        let store = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let entries = self.entries.load();
+        let store = entries
             .get(&id)
-            .cloned()
             .ok_or_else(|| "closed store handle".to_string())?;
         if store.log {
             return Err("operation does not match store type".into());
         }
-        let cached = store.get_read_txn().map_err(|e| e.to_string())?;
-        let table = cached.txn.open_table(ROWS).map_err(|e| e.to_string())?;
-        let value = table.get(key).map_err(|e| e.to_string())?;
-        match value {
-            Some(v) if v.value().len() > shared.config.max_bytes => {
-                Err("stored record exceeds I/O budget".into())
-            }
-            Some(v) => {
-                let raw = v.value();
-                let bytes = if raw.len() <= 65536 {
-                    SharedBytes::from_slice_pooled(raw)
-                } else {
-                    SharedBytes::from_vec(raw.to_vec())
-                };
-                Ok(Some(bytes))
-            }
-            None => Ok(None),
-        }
+        let max_bytes = shared.config.max_bytes;
+        store
+            .with_rows_table(|table| {
+                match table.get(key)? {
+                    Some(v) if v.value().len() > max_bytes => {
+                        Err("stored record exceeds I/O budget".into())
+                    }
+                    Some(v) => {
+                        let raw = v.value();
+                        let bytes = if raw.len() <= 65536 {
+                            SharedBytes::from_slice_pooled(raw)
+                        } else {
+                            SharedBytes::from_vec(raw.to_vec())
+                        };
+                        Ok(Some(bytes))
+                    }
+                    None => Ok(None),
+                }
+            })
+            .map_err(|e| e.to_string())
     }
+
+    #[inline]
     pub(super) fn try_read_seq_inline_raw(
         &self,
         shared: &Shared,
         id: u64,
         index: u64,
     ) -> Result<Option<SharedBytes>, String> {
-        let store = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let entries = self.entries.load();
+        let store = entries
             .get(&id)
-            .cloned()
             .ok_or_else(|| "closed store handle".to_string())?;
         if !store.log {
             return Err("operation does not match store type".into());
         }
-        let cached = store.get_read_txn().map_err(|e| e.to_string())?;
-        let table = cached.txn.open_table(LOG).map_err(|e| e.to_string())?;
-        let value = table.get(index).map_err(|e| e.to_string())?;
-        match value {
-            Some(v) if v.value().len() > shared.config.max_bytes => {
-                Err("stored record exceeds I/O budget".into())
-            }
-            Some(v) => {
-                let raw = v.value();
-                let bytes = if raw.len() <= 65536 {
-                    SharedBytes::from_slice_pooled(raw)
-                } else {
-                    SharedBytes::from_vec(raw.to_vec())
-                };
-                Ok(Some(bytes))
-            }
-            None => Ok(None),
-        }
+        let max_bytes = shared.config.max_bytes;
+        store
+            .with_log_table(|table| {
+                match table.get(index)? {
+                    Some(v) if v.value().len() > max_bytes => {
+                        Err("stored record exceeds I/O budget".into())
+                    }
+                    Some(v) => {
+                        let raw = v.value();
+                        let bytes = if raw.len() <= 65536 {
+                            SharedBytes::from_slice_pooled(raw)
+                        } else {
+                            SharedBytes::from_vec(raw.to_vec())
+                        };
+                        Ok(Some(bytes))
+                    }
+                    None => Ok(None),
+                }
+            })
+            .map_err(|e| e.to_string())
     }
+
     pub(super) fn try_put_inline_raw(
         &self,
         id: u64,
         key: &[u8],
         value: &[u8],
     ) -> Result<bool, String> {
-        let store = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let entries = self.entries.load();
+        let store = entries
             .get(&id)
-            .cloned()
             .ok_or_else(|| "closed store handle".to_string())?;
         if store.log {
             return Err("operation does not match store type".into());
@@ -414,13 +506,11 @@ impl Stores {
             PendingWriteReply::Seq(_) => Err("store reply type mismatch".into()),
         }
     }
+
     pub(super) fn try_remove_inline_raw(&self, id: u64, key: &[u8]) -> Result<bool, String> {
-        let store = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let entries = self.entries.load();
+        let store = entries
             .get(&id)
-            .cloned()
             .ok_or_else(|| "closed store handle".to_string())?;
         if store.log {
             return Err("operation does not match store type".into());
@@ -432,13 +522,11 @@ impl Stores {
             PendingWriteReply::Seq(_) => Err("store reply type mismatch".into()),
         }
     }
+
     pub(super) fn try_append_inline_raw(&self, id: u64, value: &[u8]) -> Result<u64, String> {
-        let store = self
-            .entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let entries = self.entries.load();
+        let store = entries
             .get(&id)
-            .cloned()
             .ok_or_else(|| "closed store handle".to_string())?;
         if !store.log {
             return Err("operation does not match store type".into());
@@ -450,10 +538,12 @@ impl Stores {
             PendingWriteReply::Bool(_) => Err("store reply type mismatch".into()),
         }
     }
+
     pub(super) fn execute(&self, shared: &Shared, op: &str, args: &[Value]) -> io::Result<Value> {
         self.run(shared, op, args)
             .map_err(|e| io::Error::other(e.to_string()))
     }
+
     fn run(&self, shared: &Shared, op: &str, args: &[Value]) -> Result<Value, Error> {
         use builtins::*;
         if let (STORE_OPEN, [Value::Text(name), Value::Atom(mode), Value::U64(pos)]) = (op, args) {
@@ -470,12 +560,8 @@ impl Stores {
         if op == STORE_CLOSE {
             return Ok(Value::Bool(self.close(*id)));
         }
-        let store = self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
-            .ok_or("closed store handle")?;
+        let entries = self.entries.load();
+        let store = entries.get(id).ok_or("closed store handle")?;
         let reply = |value: Option<redb::AccessGuard<&[u8]>>| -> Result<Value, Error> {
             match value {
                 Some(v) if v.value().len() > shared.config.max_bytes => {
@@ -495,12 +581,10 @@ impl Stores {
         };
         match (store.log, op, rest) {
             (false, STORE_GET, [Value::Bytes(key)]) => {
-                let cached = store.get_read_txn()?;
-                reply(cached.txn.open_table(ROWS)?.get(key.as_ref())?)
+                store.with_rows_table(|table| reply(table.get(key.as_ref())?))
             }
             (true, STORE_READ, [Value::U64(index)]) => {
-                let cached = store.get_read_txn()?;
-                reply(cached.txn.open_table(LOG)?.get(*index)?)
+                store.with_log_table(|table| reply(table.get(*index)?))
             }
             (false, STORE_PUT, [Value::Bytes(key), Value::Bytes(value)]) => {
                 match store.execute_write_group_commit(

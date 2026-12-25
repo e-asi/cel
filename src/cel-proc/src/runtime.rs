@@ -27,7 +27,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 pub const CONTEXT_REDS: i64 = 4000;
-pub const MAX_NEXT_HOPS: u8 = 4;
+pub const MAX_NEXT_HOPS: u8 = 16;
 const MAX_SOLO_NEXT_HOPS: u8 = 64;
 /// Maximum consecutive `high_runq` / `signal_chunks` dispatches before forcing a `normal_runq` turn + wheel tick.
 pub const HIGH_RUNQ_BURST_LIMIT: u8 = 8;
@@ -150,10 +150,32 @@ struct SharedRuntime {
 const MAX_DIRECT_STEP_DEPTH: u8 = 4;
 
 type NextSlotItem = (u32, i64, u8);
+
+#[derive(Default)]
+struct LocalSchedSlots {
+    next: Option<NextSlotItem>,
+    lookahead: Option<u32>,
+}
+
+#[inline(always)]
+fn prefetch_pcb_slot(table: &ProcessTable, slot_idx: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(slot) = table.slot_by_index(slot_idx) {
+        let base = (slot as *const ProcessSlot).cast::<i8>();
+        unsafe {
+            core::arch::x86_64::_mm_prefetch(base, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(base.add(64), core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(base.add(128), core::arch::x86_64::_MM_HINT_T0);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (table, slot_idx);
+}
+
 type ActiveWorkerCtx = (
     usize,
     usize,
-    *mut Option<NextSlotItem>,
+    *mut LocalSchedSlots,
     *const Worker<u32>,
     *const Worker<u32>,
     *mut HierarchicalWheel<RecvWait>,
@@ -282,26 +304,26 @@ impl SharedRuntime {
                     if !high_prio {
                         if let Some(rem_reds) = allow_next_slot_reds {
                             if rem_reds > 64 {
-                                let norm_empty = unsafe { (*norm_ptr).is_empty() }
+                                let sched_slots = unsafe { &mut *next_ptr };
+                                let norm_empty = sched_slots.lookahead.is_none()
+                                    && unsafe { (*norm_ptr).is_empty() }
                                     && self.remote_queues[w_idx].0.ext_normal.is_empty();
                                 let hop_cap = if norm_empty {
                                     MAX_SOLO_NEXT_HOPS
                                 } else {
                                     MAX_NEXT_HOPS
                                 };
-                                if chain_hops < hop_cap {
-                                    let next_cell = unsafe { &mut *next_ptr };
-                                    if next_cell.is_none() {
-                                        *next_cell = Some((slot_index, rem_reds, chain_hops + 1));
-                                        return;
-                                    }
+                                if chain_hops < hop_cap && sched_slots.next.is_none() {
+                                    sched_slots.next = Some((slot_index, rem_reds, chain_hops + 1));
+                                    return;
                                 }
                             }
                         }
                     }
                     let had_pending_work = high_prio
                         || unsafe {
-                            (*next_ptr).is_some()
+                            (*next_ptr).next.is_some()
+                                || (*next_ptr).lookahead.is_some()
                                 || !(*norm_ptr).is_empty()
                                 || !(*high_ptr).is_empty()
                         };
@@ -370,12 +392,13 @@ impl SharedRuntime {
         {
             return None;
         }
-        let next_cell = unsafe { &mut *next_ptr };
-        if next_cell.is_some() {
+        let sched_slots = unsafe { &mut *next_ptr };
+        if sched_slots.next.is_some() {
             return None;
         }
         let chain_hops = (step_hops >> 1) as u8;
-        let norm_empty = unsafe { (*norm_ptr).is_empty() }
+        let norm_empty = sched_slots.lookahead.is_none()
+            && unsafe { (*norm_ptr).is_empty() }
             && self.remote_queues[w_idx].0.ext_normal.is_empty();
         let hop_cap = if norm_empty {
             MAX_SOLO_NEXT_HOPS
@@ -393,7 +416,7 @@ impl SharedRuntime {
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                *next_cell = Some((slot_index, rem_reds, chain_hops + 1));
+                sched_slots.next = Some((slot_index, rem_reds, chain_hops + 1));
                 Some(true)
             }
             Err(_) => Some(false),
@@ -2399,7 +2422,7 @@ fn proc_worker_loop(
     let mut recv_wheel: HierarchicalWheel<RecvWait> = HierarchicalWheel::new();
     let mut fired_recv: Vec<RecvWait> = Vec::with_capacity(256);
     let mut fired_biz: Vec<BizTimer> = Vec::with_capacity(BIZ_FIRE_BATCH);
-    let mut next_slot: Option<NextSlotItem> = None;
+    let mut next_slot = LocalSchedSlots::default();
     let mut steps_since_tick: u32 = 0;
     let mut reds_since_tick: i64 = 0;
     let mut high_burst: u8 = 0;
@@ -2551,7 +2574,7 @@ fn proc_worker_loop(
         }
     };
 
-    let pop_next_work = |next_slot: &mut Option<NextSlotItem>,
+    let pop_next_work = |next_slot: &mut LocalSchedSlots,
                          local_high: &Worker<u32>,
                          local_normal: &Worker<u32>,
                          high_burst: &mut u8,
@@ -2562,7 +2585,10 @@ fn proc_worker_loop(
         // Enforce `HIGH_RUNQ_BURST_LIMIT = 8` anti-starvation interleaving:
         // if 8 high-priority turns ran consecutively and normal work is waiting, yield 1 slot to normal work!
         let force_normal_interleave = *high_burst >= HIGH_RUNQ_BURST_LIMIT
-            && (next_slot.is_some() || !local_normal.is_empty() || !rq.ext_normal.is_empty());
+            && (next_slot.next.is_some()
+                || next_slot.lookahead.is_some()
+                || !local_normal.is_empty()
+                || !rq.ext_normal.is_empty());
 
         if !force_normal_interleave {
             if !rq.signal_chunks.is_empty() {
@@ -2580,15 +2606,22 @@ fn proc_worker_loop(
                 if chunks_run > 0 {
                     *high_burst = high_burst.saturating_add(chunks_run);
                     if *high_burst >= HIGH_RUNQ_BURST_LIMIT
-                        && (next_slot.is_some()
+                        && (next_slot.next.is_some()
+                            || next_slot.lookahead.is_some()
                             || !local_normal.is_empty()
                             || !rq.ext_normal.is_empty())
                     {
                         *high_burst = 0;
-                        if let Some(pair) = next_slot.take() {
+                        if let Some(pair) = next_slot.next.take() {
                             return Some(pair);
                         }
-                        if let Some(s) = local_normal.pop() {
+                        if let Some(s) = next_slot.lookahead.take().or_else(|| local_normal.pop()) {
+                            if !local_normal.is_empty() {
+                                if let Some(nxt) = local_normal.pop() {
+                                    prefetch_pcb_slot(&shared.table, nxt);
+                                    next_slot.lookahead = Some(nxt);
+                                }
+                            }
                             return Some((s, CONTEXT_REDS, 0));
                         }
                     }
@@ -2616,16 +2649,30 @@ fn proc_worker_loop(
         }
 
         *high_burst = 0;
-        if let Some(pair) = next_slot.take() {
+        if let Some(pair) = next_slot.next.take() {
             return Some(pair);
         }
 
-        if let Some(s) = local_normal.pop() {
+        if let Some(s) = next_slot.lookahead.take().or_else(|| local_normal.pop()) {
+            if !local_normal.is_empty() {
+                if let Some(nxt) = local_normal.pop() {
+                    prefetch_pcb_slot(&shared.table, nxt);
+                    next_slot.lookahead = Some(nxt);
+                }
+            }
             return Some((s, CONTEXT_REDS, 0));
         }
         loop {
             match rq.ext_normal.steal_batch_and_pop(local_normal) {
-                Steal::Success(s) => return Some((s, CONTEXT_REDS, 0)),
+                Steal::Success(s) => {
+                    if !local_normal.is_empty() {
+                        if let Some(nxt) = local_normal.pop() {
+                            prefetch_pcb_slot(&shared.table, nxt);
+                            next_slot.lookahead = Some(nxt);
+                        }
+                    }
+                    return Some((s, CONTEXT_REDS, 0));
+                }
                 Steal::Retry => continue,
                 Steal::Empty => break,
             }
@@ -2754,7 +2801,7 @@ fn proc_worker_loop(
                 &mut high_burst,
                 &mut rng_seed,
             ) {
-                next_slot = Some(work);
+                next_slot.next = Some(work);
                 continue;
             }
 
@@ -2778,7 +2825,7 @@ fn proc_worker_loop(
                 if (idle_word.fetch_and(!idle_mask, Ordering::SeqCst) & idle_mask) != 0 {
                     shared.parked_count.0.fetch_sub(1, Ordering::SeqCst);
                 }
-                next_slot = Some(work);
+                next_slot.next = Some(work);
                 continue;
             }
 
@@ -2953,7 +3000,7 @@ fn proc_worker_loop(
                     })
                     .ok();
                 let had_other =
-                    next_slot.is_some() || !local_normal.is_empty() || !local_high.is_empty();
+                    next_slot.next.is_some() || next_slot.lookahead.is_some() || !local_normal.is_empty() || !local_high.is_empty();
                 if (slot.flags.load(Ordering::Relaxed) & (FLAG_SYS_PRIO | FLAG_EXITING)) != 0 {
                     local_high.push(slot_idx);
                 } else {

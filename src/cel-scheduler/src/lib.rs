@@ -21,6 +21,8 @@ thread_local! {
  static EXTERNAL_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
  static HOST_REPLY: Cell<bool> = const { Cell::new(false) };
  static BATCH_DEFER_WAKE: Cell<bool> = const { Cell::new(false) };
+ static RUNNEXT_SLOT: Cell<*mut Option<(Job, u8)>> = const { Cell::new(std::ptr::null_mut()) };
+ static RUNNEXT_CUR_HOPS: Cell<u8> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -60,6 +62,8 @@ struct WorkerGuard;
 impl Drop for WorkerGuard {
  fn drop(&mut self) {
   let _ = ACTIVE_WORKER.try_with(|cell| cell.set(None));
+  let _ = RUNNEXT_SLOT.try_with(|cell| cell.set(std::ptr::null_mut()));
+  let _ = RUNNEXT_CUR_HOPS.try_with(|cell| cell.set(0));
  }
 }
 struct BatchDeferWakeGuard;
@@ -338,10 +342,29 @@ impl SchedulerHandle{
   let local_ptr=ACTIVE_WORKER.try_with(|cell|cell.get().and_then(|(id,ptr)|(id==shared_id).then_some(ptr))).ok().flatten();
   if let Some(ptr)=local_ptr{
    if self.shared.is_stopped(){return false;}
+   let defer_wake=BATCH_DEFER_WAKE.try_with(|c|c.get()).unwrap_or(false);
+   if !defer_wake{
+    let rn_ptr=RUNNEXT_SLOT.try_with(|c|c.get()).unwrap_or(std::ptr::null_mut());
+    if !rn_ptr.is_null(){
+     let cur_hops=RUNNEXT_CUR_HOPS.try_with(|c|c.get()).unwrap_or(0);
+     let hop_cap=if unsafe{(*ptr).is_empty()} && !self.shared.has_external_work(){64}else{7};
+     if cur_hops<hop_cap{
+      let rn=unsafe{&mut *rn_ptr};
+      if let Some((displaced,_))=rn.replace((job,cur_hops+1)){
+       unsafe{(*ptr).push(displaced);}
+       if self.shared.threads.get().is_some_and(|threads|threads.len()>1){
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.shared.wake_idle();
+       }
+      }
+      return true;
+     }
+    }
+   }
    // SAFETY: `ptr` is valid for the entire duration of `task.run` on this thread
    // and `Worker::push` is called exclusively by the owning worker thread.
    unsafe{(*ptr).push(job);}
-   if !BATCH_DEFER_WAKE.try_with(|c|c.get()).unwrap_or(false)
+   if !defer_wake
     && self.shared.threads.get().is_some_and(|threads|threads.len()>1)
     && unsafe{(*ptr).len()>1}
    {
@@ -411,8 +434,13 @@ impl SchedulerHandle{
  pub fn has_ready_backlog(&self)->bool{
   let id=Arc::as_ptr(&self.shared) as usize;
   let local=ACTIVE_WORKER.try_with(|cell|cell.get().and_then(|(owner,ptr)|(owner==id).then_some(ptr))).ok().flatten();
+  let has_rn=local.is_some() && RUNNEXT_SLOT.try_with(|c|{
+   let p=c.get();
+   !p.is_null() && unsafe{(*p).is_some()}
+  }).unwrap_or(false);
   // The TLS pointer is installed only during this thread's worker run.
-  local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})
+  has_rn
+   ||local.is_some_and(|ptr|unsafe{!(*ptr).is_empty()})
    ||self.shared.has_external_work()
  }
  pub fn is_stopped(&self)->bool{self.shared.is_stopped()}
@@ -424,7 +452,7 @@ pub struct Scheduler{
 impl Scheduler{
  pub fn new(worker_count:usize,budget:usize)->Self{
   assert!(worker_count>0&&budget>0);
-  let ext_shards=worker_count.next_power_of_two().clamp(1,256);
+  let ext_shards=if worker_count<=1{1}else{worker_count.saturating_mul(2).next_power_of_two().clamp(2,256)};
   let external=(0..ext_shards).map(|_|ExternalShard{
    injector:Injector::new(),
    admission:AtomicUsize::new(0),
@@ -624,6 +652,7 @@ fn worker_loop(
  shared:Arc<Shared>,budget:usize
 ){
  let _clock_exit_guard=WorkerExitClockGuard(&shared);
+ let mut runnext:Option<(Job,u8)>=None;
  let mut local_slices=0usize;
  let mut balance_slices=0usize;
  let mut ran_last=false;
@@ -678,12 +707,17 @@ fn worker_loop(
    peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}
    Some(peer)
   }else{None};
+  if poll_external||donor.is_some(){
+   if let Some((pending,_))=runnext.take(){
+    local.push(pending);
+   }
+  }
   // When the local deque empties, harvest ready I/O events from this worker's
   // own home epoll shard BEFORE stealing from peers. This preserves actor/fiber
   // core affinity and prevents cross-worker stealing & wake storms under
   // multi-connection I/O concurrency while keeping full work-stealing fallback
   // whenever the home shard has no ready events.
-  if donor.is_none()&&local.is_empty()&&(!poll_external||shared.external_nonempty.0.iter().all(|w|w.load(Ordering::Relaxed)==0)){
+  if donor.is_none()&&runnext.is_none()&&local.is_empty()&&(!poll_external||shared.external_nonempty.0.iter().all(|w|w.load(Ordering::Relaxed)==0)){
    let ver=shared.idle_poll_version.0.load(Ordering::Acquire);
    if ver!=local_poll_version{
     local_poll_version=ver;
@@ -718,7 +752,10 @@ fn worker_loop(
     }
    }
   }
-  let task=try_steal(index,&local,&peers,&shared,poll_external,donor,&mut probe_seed).or_else(||{
+  let (task,cur_hops)=if let Some((rn_job,hops))=runnext.take(){
+   (Some(rn_job),hops)
+  }else{
+   let stolen=try_steal(index,&local,&peers,&shared,poll_external,donor,&mut probe_seed).or_else(||{
    let ver=shared.idle_poll_version.0.load(Ordering::Acquire);
    if ver!=local_poll_version{
     local_poll_version=ver;
@@ -757,7 +794,8 @@ fn worker_loop(
     // this spin. Keep a short window for work arriving from peers.
     static CPUS:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
     let cpus=*CPUS.get_or_init(||std::thread::available_parallelism().map_or(1,|n|n.get()));
-    let spin_us=if std::mem::take(&mut replied_to_host)||peers.len()>=cpus{0}else{30};
+    let was_host_reply=std::mem::take(&mut replied_to_host);
+    let spin_us=if was_host_reply||peers.len()>=cpus{0}else{30};
     if spin_us>0{
      let until=std::time::Instant::now()+Duration::from_micros(spin_us);
      let mut spins=0u32;
@@ -768,6 +806,12 @@ fn worker_loop(
       pause_iters=(pause_iters<<1).min(32);
       spins=spins.wrapping_add(1);
       if spins&7==0&&std::time::Instant::now()>=until{break;}
+     }
+    }else if !was_host_reply{
+     for _ in 0..20u32{
+      for _ in 0..4{std::hint::spin_loop();}
+      if shared.is_stopped(){break;}
+      if let Some(t)=try_steal(index,&local,&peers,&shared,true,None,&mut probe_seed){return Some(t);}
      }
     }
     ran_last=false;
@@ -847,7 +891,9 @@ fn worker_loop(
    };
    if (idle.fetch_and(!bit,Ordering::SeqCst)&bit)!=0{shared.parked_count.0.fetch_sub(1,Ordering::SeqCst);}
    next
-  });
+   });
+   (stolen,0)
+  };
   if let Some(task)=task{
    ran_last=true;
    // A batch steal can expose work just before this worker enters a long
@@ -865,6 +911,8 @@ fn worker_loop(
    // One bad native Runnable must not permanently kill a scheduler
    // worker and strand unrelated Actors in the ready queue.
    let _ = ACTIVE_WORKER.try_with(|cell| cell.set(Some((Arc::as_ptr(&shared) as usize, &local as *const Worker<Job>))));
+   let _ = RUNNEXT_SLOT.try_with(|cell| cell.set(&raw mut runnext));
+   let _ = RUNNEXT_CUR_HOPS.try_with(|cell| cell.set(cur_hops));
    let _guard=WorkerGuard;
    let outcome=catch_unwind(AssertUnwindSafe(||task.run(budget)));
    drop(_guard);
@@ -888,6 +936,7 @@ fn worker_loop(
    }
   }
  }
+ if let Some((job,_))=runnext.take(){dispose_untrusted(job);}
  while let Some(job)=local.pop(){dispose_untrusted(job);}
 }
 #[cfg(test)]

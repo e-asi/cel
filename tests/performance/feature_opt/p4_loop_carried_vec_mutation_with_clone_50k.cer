@@ -11,10 +11,10 @@ fn main() -> i64 {
         idx = i % 256,
         prev = v[idx],
         tag = "iter_payload_temp",
-        acc = acc + prev + len(tag),
-        v = clone(v),
+        snap = clone(v),
         vec:pop(v),
         vec:push(v, prev + 1),
+        acc = acc + prev + len(tag) + len(snap) - 256,
         i = i + 1
     }
     if acc > 0 -> begin return 50000; end end;

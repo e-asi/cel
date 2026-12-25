@@ -315,6 +315,7 @@ pub(super) struct IndexRead {
     pub guarded: bool,
     pub same_elem_base: Option<Reg>,
     pub elide_clone: bool,
+    pub concat_key_pair: Option<(ClifVal, ClifVal)>,
 }
 
 /// Lower a non-Call, non-Phi MIR operation, writing its defined register(s) into `regs`.
@@ -1443,6 +1444,27 @@ fn lower_single_op(
                     vals.push(raw);
                 }
                 vals
+            } else if *k_shape == ValueShape::HeapText && index_read.concat_key_pair.is_some() {
+                let handle = regs[source.0][0];
+                let (lh, rh) = index_read.concat_key_pair.unwrap();
+                if v_layout.slots.len() == 1 {
+                    let call = helpers.call_map_get_concat_text1(builder, &[ctx_ptr, handle, lh, rh]);
+                    let tag = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    let val = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_WIDE_TMP);
+                    vec![tag, val]
+                } else {
+                    let call = helpers.call_map_get_concat_text_tmp(builder, &[ctx_ptr, handle, lh, rh]);
+                    let tag = builder.inst_results(call)[0];
+                    check_ctx_fault(builder, ctx_ptr, fault_block);
+                    let mut vals = Vec::with_capacity(1 + v_layout.slots.len());
+                    vals.push(tag);
+                    for i in 0..v_layout.slots.len() {
+                        let raw = load_slot(builder, ctx_ptr, OFF_VEC_TMP, (i as i32) * 8);
+                        vals.push(raw);
+                    }
+                    vals
+                }
             } else if *k_shape == ValueShape::HeapText {
                 let handle = regs[source.0][0];
                 let text_key = regs[key.0][0];

@@ -158,10 +158,54 @@ pub(crate) struct Session {
     reader: Mutex<SplitStream<Stream>>,
     writer: Mutex<SplitSink<Stream, Message>>,
     handshake: Vec<Vec<u8>>,
-    /// Exact message queued by `try_send_sync` via `start_send` when `poll_flush`
+    /// O(1) tag of the message queued by `try_send_sync` via `start_send` when `poll_flush`
     /// returned `Pending`, guarded by `has_pending_send` so the common path stays lock-free.
     has_pending_send: std::sync::atomic::AtomicBool,
-    pending_send: std::sync::Mutex<Option<Message>>,
+    pending_send: std::sync::Mutex<Option<PendingSendTag>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingSendTag {
+    kind: u8,
+    len: usize,
+    ptr: usize,
+}
+
+#[inline]
+fn message_tag(message: &Message) -> PendingSendTag {
+    match message {
+        Message::Text(s) => PendingSendTag {
+            kind: 1,
+            len: s.len(),
+            ptr: if s.is_empty() { 0 } else { s.as_ptr() as usize },
+        },
+        Message::Binary(b) => PendingSendTag {
+            kind: 2,
+            len: b.len(),
+            ptr: if b.is_empty() { 0 } else { b.as_ptr() as usize },
+        },
+        Message::Ping(b) => PendingSendTag {
+            kind: 9,
+            len: b.len(),
+            ptr: if b.is_empty() { 0 } else { b.as_ptr() as usize },
+        },
+        Message::Pong(b) => PendingSendTag {
+            kind: 10,
+            len: b.len(),
+            ptr: if b.is_empty() { 0 } else { b.as_ptr() as usize },
+        },
+        Message::Close(None) => PendingSendTag { kind: 8, len: 0, ptr: 0 },
+        Message::Close(Some(frame)) => PendingSendTag {
+            kind: 8,
+            len: 2 + frame.reason.len(),
+            ptr: u16::from(frame.code) as usize,
+        },
+        Message::Frame(f) => PendingSendTag {
+            kind: 0,
+            len: f.payload().len(),
+            ptr: f.payload().as_ptr() as usize,
+        },
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -267,9 +311,9 @@ fn negotiate(request: &Request, protocols: &[&str]) -> Result<Option<HeaderValue
 
 fn config(limit: usize) -> WebSocketConfig {
     WebSocketConfig::default()
-        .read_buffer_size(limit.clamp(128, 256 * 1024))
+        .read_buffer_size(limit.clamp(128, 1024 * 1024))
         .write_buffer_size(0)
-        .max_write_buffer_size(limit.max(125) + 256)
+        .max_write_buffer_size(limit.max(125).saturating_add(65536))
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit))
 }
@@ -519,7 +563,7 @@ impl Session {
         let mut writer = self.writer.lock().await;
         if self.has_pending_send.swap(false, Ordering::AcqRel) {
             let pending = self.pending_send.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if pending.as_ref() == Some(&message) {
+            if pending == Some(message_tag(&message)) {
                 return writer.flush().await.map_err(error);
             }
             writer.flush().await.map_err(error)?;
@@ -611,12 +655,13 @@ impl Session {
         let _guard = DirectSyncGuard::enter();
         let waker = Waker::noop();
         let mut tcx = TaskContext::from_waker(waker);
+        let tag = message_tag(&message);
         if self.has_pending_send.load(Ordering::Acquire) {
             match Pin::new(&mut *writer).poll_flush(&mut tcx) {
                 Poll::Ready(Ok(())) => {
                     let pending = self.pending_send.lock().unwrap_or_else(|e| e.into_inner()).take();
                     self.has_pending_send.store(false, Ordering::Release);
-                    if pending.as_ref() == Some(&message) {
+                    if pending == Some(tag) {
                         return Some(Ok(()));
                     }
                 }
@@ -633,7 +678,6 @@ impl Session {
             Poll::Ready(Err(e)) => return Some(Err(error(e))),
             Poll::Ready(Ok(())) => {}
         }
-        let backup = message.clone();
         if let Err(e) = Pin::new(&mut *writer).start_send(message) {
             return Some(Err(error(e)));
         }
@@ -641,7 +685,7 @@ impl Session {
             Poll::Ready(Ok(())) => Some(Ok(())),
             Poll::Ready(Err(e)) => Some(Err(error(e))),
             Poll::Pending => {
-                *self.pending_send.lock().unwrap_or_else(|e| e.into_inner()) = Some(backup);
+                *self.pending_send.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
                 self.has_pending_send.store(true, Ordering::Release);
                 None
             }
@@ -756,7 +800,7 @@ pub(super) fn try_run_sync(
             }
         }
         ("send", [Value::U64(id), Value::U64(opcode), Value::Bytes(body)]) => {
-            if body.len() > 64 * 1024 {
+            if body.len() > 4 * 1024 * 1024 {
                 return None;
             }
             let session = match get_session(cx, *id) {

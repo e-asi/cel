@@ -223,7 +223,7 @@ pub(crate) const SLIM_FRAME_TAIL_WORDS: usize = 2;
 /// Cold/infrequent sub-arenas allocated ONLY when an actor holds non-constant dynamic `Map<String,_>`
 /// keys, `Binary` values, `Heap<T>`/`Owned<T>` cells, runtime clone plans, or `> 20` frame words.
 pub(crate) struct SlimColdArenas {
-    map_strings: indexmap::IndexSet<map::MapString<'static>>,
+    map_strings: map::FastIndexSet<map::MapString<'static>>,
     binaries: binary::BinaryPool,
     binary_headers: Vec<vec::VecHeader<u8>>,
     binary_caps: Vec<u64>,
@@ -238,7 +238,7 @@ pub(crate) struct SlimColdArenas {
 impl SlimColdArenas {
     fn new_empty() -> Self {
         Self {
-            map_strings: indexmap::IndexSet::new(),
+            map_strings: map::FastIndexSet::default(),
             binaries: binary::BinaryPool::new(),
             binary_headers: Vec::new(),
             binary_caps: Vec::new(),
@@ -685,6 +685,21 @@ fn mark_and_remap_slots(
         slots[0] = u64::from(new_id);
 
         let cell = ctx.host_cells[old_idx];
+        if host_heap::is_local_term_meta(cell.meta) {
+            let mut h_slot = [cell.words[1]];
+            match cell.words[0] {
+                6 => {
+                    mark_and_remap_slots(ctx, table, state, &ValueShape::HeapText, &mut h_slot);
+                    ctx.host_cells[old_idx].words[1] = h_slot[0];
+                }
+                7 => {
+                    mark_and_remap_slots(ctx, table, state, &ValueShape::Binary, &mut h_slot);
+                    ctx.host_cells[old_idx].words[1] = h_slot[0];
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some((inner_shape, fast_len, compact_tag)) =
             host_heap::fast_cell_shape(&table.host_heap_ops, cell.meta)
         {
@@ -1031,7 +1046,7 @@ fn compact_ctx_from_frame_roots(
                         }
                     }
                     let key_cap = if shrink { new_key_n } else { new_key_n.next_power_of_two() };
-                    let mut rebuilt = indexmap::IndexSet::with_capacity(key_cap);
+                    let mut rebuilt = map::FastIndexSet::with_capacity_and_hasher(key_cap, Default::default());
                     for opt in ordered_keys {
                         rebuilt.insert(opt.expect("mapped live MapString"));
                     }
@@ -1747,7 +1762,7 @@ fn export_ctx_bin_word(
         return Some(w);
     }
     comp.cold_used = true;
-    let bytes = b.to_shared_bytes();
+    let bytes = binary::export_shared_bytes(ctx, idx);
     let id = comp.binaries.len() as u64;
     comp.binaries.push(bytes);
     Some(id)
@@ -3621,11 +3636,10 @@ impl ProcJitWordCodec for JitContext<'_> {
     fn export_binary(&mut self, handle: u64) -> Result<VmSharedBytes, Fault> {
         let idx = usize::try_from(handle)
             .map_err(|_| Fault::InvalidValue("invalid binary handle".into()))?;
-        binary::sync_binary_len(self, idx);
-        self.binaries
-            .get(idx)
-            .map(|b| b.to_shared_bytes())
-            .ok_or_else(|| Fault::InvalidValue("binary handle out of bounds".into()))
+        if idx >= self.binaries.len() {
+            return Err(Fault::InvalidValue("binary handle out of bounds".into()));
+        }
+        Ok(binary::export_shared_bytes(self, idx))
     }
 
     fn alloc_binary(&mut self, bytes: VmSharedBytes) -> Result<u64, Fault> {
@@ -3989,7 +4003,7 @@ pub(crate) struct SharedConstTextPool {
     pub(crate) texts: Vec<String>,
     pub(crate) static_strs: Vec<&'static str>,
     pub(crate) arcs: Vec<Arc<String>>,
-    pub(crate) index: indexmap::IndexSet<Box<str>>,
+    pub(crate) index: map::FastIndexSet<Box<str>>,
 }
 
 impl SharedConstTextPool {
@@ -4009,7 +4023,7 @@ impl SharedConstTextPool {
                 .insert(pool_id, static_strs.clone().into_boxed_slice());
         }
         let arcs: Vec<Arc<String>> = texts.iter().cloned().map(Arc::new).collect();
-        let index: indexmap::IndexSet<Box<str>> = texts
+        let index: map::FastIndexSet<Box<str>> = texts
             .iter()
             .map(|s| Box::<str>::from(s.as_str()))
             .collect();
@@ -4124,7 +4138,14 @@ impl StacklessProcTable {
             .filter(|f| !host_call::recognizes(&f.name) && print_builtin_kind(&f.name).is_none())
             .cloned()
             .collect();
-        let _ = celc_mir::clone_elision::elide_readonly_borrow_clones(&mut opt_helpers);
+        for _ in 0..8 {
+            let dp = eliminate_dead_phis(&mut opt_helpers);
+            let s1 = celc_mir::clone_elision::elide_redundant_clones(&mut opt_helpers);
+            let s2 = celc_mir::clone_elision::elide_readonly_borrow_clones(&mut opt_helpers);
+            if dp == 0 && s1.total() == 0 && s2.total() == 0 {
+                break;
+            }
+        }
         let helpers_by_name: HashMap<&str, &Function> = opt_helpers
             .iter()
             .map(|f| (f.name.as_str(), f))
@@ -4181,7 +4202,14 @@ impl StacklessProcTable {
             .filter(|f| !host_call::recognizes(&f.name) && print_builtin_kind(&f.name).is_none())
             .cloned()
             .collect();
-        let _ = celc_mir::clone_elision::elide_readonly_borrow_clones(&mut opt_helpers);
+        for _ in 0..8 {
+            let dp = eliminate_dead_phis(&mut opt_helpers);
+            let s1 = celc_mir::clone_elision::elide_redundant_clones(&mut opt_helpers);
+            let s2 = celc_mir::clone_elision::elide_readonly_borrow_clones(&mut opt_helpers);
+            if dp == 0 && s1.total() == 0 && s2.total() == 0 {
+                break;
+            }
+        }
         let helpers_by_name: HashMap<&str, &Function> = opt_helpers
             .iter()
             .map(|f| (f.name.as_str(), f))
@@ -4686,6 +4714,9 @@ impl StacklessProcTable {
             }
         });
 
+        if use_host_cells {
+            host_call::bind_uct_term_shapes(&mut host_calls, &mut host_heap_ops);
+        }
         let const_pool = SharedConstTextPool::from_texts(const_texts.clone());
 
         Ok(Some(Self {
@@ -5085,6 +5116,91 @@ fn can_inline_suspending_callee<'a>(
 /// so common shallow actors (`echo_loop`, `player_loop`, `gen_server` loop) run at depth 1
 /// (`0` continuation frame headers), while leaving deep, large, or recursive suspending calls
 /// intact as Multi-Frame Stackless sub-calls (zero compile failure!).
+fn eliminate_dead_phis(functions: &mut [Function]) -> usize {
+    let mut removed_total = 0usize;
+    for f in functions.iter_mut() {
+        let n_regs = f.kinds.len();
+        if n_regs == 0 {
+            continue;
+        }
+        loop {
+            let mut used = vec![false; n_regs];
+            for blk in &f.blocks {
+                if let Some(exit) = &blk.exit {
+                    match exit {
+                        Exit::Return(r) | Exit::Branch { condition: r, .. } => {
+                            if r.0 < n_regs {
+                                used[r.0] = true;
+                            }
+                        }
+                        Exit::ReturnCaptured { reply, values } => {
+                            if let Some(r) = reply {
+                                if r.0 < n_regs {
+                                    used[r.0] = true;
+                                }
+                            }
+                            for r in values {
+                                if r.0 < n_regs {
+                                    used[r.0] = true;
+                                }
+                            }
+                        }
+                        Exit::ReturnUnit | Exit::Jump(_) | Exit::Trap => {}
+                    }
+                }
+                for op in &blk.operations {
+                    if let Op::Phi { dest, sources } = op {
+                        for &(_, src) in sources {
+                            if src != *dest && src.0 < n_regs {
+                                used[src.0] = true;
+                            }
+                        }
+                    } else {
+                        for u in celc_mir::nested::operand_iter(op) {
+                            if u.0 < n_regs {
+                                used[u.0] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut changed = false;
+            for (bi, blk) in f.blocks.iter_mut().enumerate() {
+                let has_dead = blk.operations.iter().any(|op| {
+                    matches!(op, Op::Phi { dest, .. } if dest.0 < n_regs && !used[dest.0])
+                });
+                if !has_dead {
+                    continue;
+                }
+                let old_len = blk.operations.len();
+                let sync_locs = bi < f.locations.len() && f.locations[bi].len() == old_len;
+                let mut new_ops = Vec::with_capacity(old_len);
+                let mut new_locs = Vec::with_capacity(if sync_locs { old_len } else { 0 });
+                for (oi, op) in blk.operations.drain(..).enumerate() {
+                    let drop_phi = matches!(&op, Op::Phi { dest, .. } if dest.0 < n_regs && !used[dest.0]);
+                    if drop_phi {
+                        changed = true;
+                        removed_total += 1;
+                    } else {
+                        new_ops.push(op);
+                        if sync_locs {
+                            new_locs.push(f.locations[bi][oi]);
+                        }
+                    }
+                }
+                blk.operations = new_ops;
+                if sync_locs {
+                    f.locations[bi] = new_locs;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    removed_total
+}
+
 fn build_opportunistic_inlined_mir<'a>(
     new_name: &str,
     target_fn: &'a Function,
@@ -5254,9 +5370,10 @@ fn build_opportunistic_inlined_mir<'a>(
     }
 
     for _ in 0..16 {
+        let dp = eliminate_dead_phis(std::slice::from_mut(&mut work));
         let s1 = celc_mir::clone_elision::elide_redundant_clones(std::slice::from_mut(&mut work));
         let s2 = celc_mir::clone_elision::elide_readonly_borrow_clones(std::slice::from_mut(&mut work));
-        if s1.total() == 0 && s2.total() == 0 {
+        if dp == 0 && s1.total() == 0 && s2.total() == 0 {
             break;
         }
     }
@@ -6872,6 +6989,135 @@ fn compile_stackless_fn(
                         Op::Call { dest, .. } => Some(*dest),
                         _ => None,
                     };
+                    if let Some(dop) = host_call::direct_table_op(name) {
+                        use host_call::DirectTableOp;
+                        if matches!(
+                            dop,
+                            DirectTableOp::AtomicLoadU64
+                                | DirectTableOp::AtomicStoreU64
+                                | DirectTableOp::AtomicFetchAddU64
+                        ) {
+                            let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                            let id = builder.use_var(reg_vars[args[0].0][0]);
+                            let arg_val = match dop {
+                                DirectTableOp::AtomicLoadU64 => builder.ins().iconst(types::I64, 0),
+                                DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64 => {
+                                    builder.use_var(reg_vars[args[1].0][0])
+                                }
+                                _ => unreachable!(),
+                            };
+                            let op_code: i64 = match dop {
+                                DirectTableOp::AtomicLoadU64 => 0,
+                                DirectTableOp::AtomicStoreU64 => 1,
+                                DirectTableOp::AtomicFetchAddU64 => 2,
+                                _ => unreachable!(),
+                            };
+                            let cache_base = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_ATOMIC_CACHE_PTR);
+                            let cache_mask = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_ATOMIC_CACHE_MASK);
+                            let slot_idx = builder.ins().band(id, cache_mask);
+                            let slot_off = builder.ins().ishl_imm(slot_idx, 5);
+                            let slot_ptr = builder.ins().iadd(cache_base, slot_off);
+                            let cached_id = builder.ins().load(types::I64, MemFlags::trusted(), slot_ptr, 0);
+                            let has_id = builder.ins().icmp_imm(IntCC::NotEqual, id, 0);
+                            let id_eq = builder.ins().icmp(IntCC::Equal, cached_id, id);
+                            let fast_ok = builder.ins().band(has_id, id_eq);
+                            let check_slot_blk = builder.create_block();
+                            let fast_op_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            builder.set_cold_block(slow_blk);
+                            let slow_ok_blk = builder.create_block();
+                            let done_blk = builder.create_block();
+                            builder.append_block_param(done_blk, types::I8);
+                            builder.append_block_param(done_blk, types::I64);
+                            builder.ins().brif(fast_ok, check_slot_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(check_slot_blk);
+                            let closed_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), slot_ptr, 8);
+                            let closed = builder.ins().load(types::I8, MemFlags::trusted(), closed_ptr, 0);
+                            if !cfg!(target_arch = "x86_64") {
+                                builder.ins().fence();
+                            }
+                            let is_open = builder.ins().icmp_imm(IntCC::Equal, closed, 0);
+                            builder.ins().brif(is_open, fast_op_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(fast_op_blk);
+                            let val_addr = builder.ins().load(ptr_ty, MemFlags::trusted(), slot_ptr, 16);
+                            let zero_tag = builder.ins().iconst(types::I8, 0);
+                            match dop {
+                                DirectTableOp::AtomicLoadU64 => {
+                                    if !cfg!(target_arch = "x86_64") {
+                                        builder.ins().fence();
+                                    }
+                                    let loaded = builder.ins().load(types::I64, MemFlags::trusted(), val_addr, 0);
+                                    if !cfg!(target_arch = "x86_64") {
+                                        builder.ins().fence();
+                                    }
+                                    builder.ins().jump(done_blk, &[zero_tag, loaded]);
+                                }
+                                DirectTableOp::AtomicStoreU64 => {
+                                    let _ = builder.ins().atomic_rmw(
+                                        types::I64,
+                                        MemFlags::trusted(),
+                                        cranelift_codegen::ir::AtomicRmwOp::Xchg,
+                                        val_addr,
+                                        arg_val,
+                                    );
+                                    let one = builder.ins().iconst(types::I64, 1);
+                                    builder.ins().jump(done_blk, &[zero_tag, one]);
+                                }
+                                DirectTableOp::AtomicFetchAddU64 => {
+                                    let cas_loop = builder.create_block();
+                                    let cas_try = builder.create_block();
+                                    builder.append_block_param(cas_loop, types::I64);
+                                    let init_old = builder.ins().load(types::I64, MemFlags::trusted(), val_addr, 0);
+                                    builder.ins().jump(cas_loop, &[init_old]);
+
+                                    builder.switch_to_block(cas_loop);
+                                    let old = builder.block_params(cas_loop)[0];
+                                    let (sum, ovf) = builder.ins().uadd_overflow(old, arg_val);
+                                    builder.ins().brif(ovf, slow_blk, &[], cas_try, &[]);
+
+                                    builder.switch_to_block(cas_try);
+                                    let got = builder.ins().atomic_cas(MemFlags::trusted(), val_addr, old, sum);
+                                    let ok = builder.ins().icmp(IntCC::Equal, got, old);
+                                    builder.ins().brif(ok, done_blk, &[zero_tag, old], cas_loop, &[got]);
+                                }
+                                _ => unreachable!(),
+                            }
+
+                            builder.switch_to_block(slow_blk);
+                            let op_c = builder.ins().iconst(types::I8, op_code);
+                            let call = helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val]);
+                            let status = builder.inst_results(call)[0];
+                            builder.ins().brif(status, fault_block, &[status], slow_ok_blk, &[]);
+
+                            builder.switch_to_block(slow_ok_blk);
+                            let raw_tag = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
+                            let slow_tag = builder.ins().ireduce(types::I8, raw_tag);
+                            let slow_val = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 8);
+                            builder.ins().jump(done_blk, &[slow_tag, slow_val]);
+
+                            builder.switch_to_block(done_blk);
+                            let cur_f = fuel.get(&mut builder);
+                            let next_f = builder.ins().iadd_imm(cur_f, -1);
+                            fuel.set(&mut builder, next_f);
+                            if let Some(d) = dest {
+                                let d_tag = builder.block_params(done_blk)[0];
+                                let d_val = builder.block_params(done_blk)[1];
+                                for (i, (&ty, &var)) in layouts[d.0].iter().zip(reg_vars[d.0].iter()).enumerate() {
+                                    let v = if i == 0 {
+                                        if ty == types::I8 { d_tag } else { builder.ins().uextend(ty, d_tag) }
+                                    } else if i == 1 {
+                                        unpack_slot_from_i64(&mut builder, d_val, ty)
+                                    } else {
+                                        builder.ins().iconst(ty, 0)
+                                    };
+                                    builder.def_var(var, v);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let move_mask = vector_plan
                         .as_ref()
                         .map_or(0u64, |vp| vp.call_move_mask(b_idx, op_idx));
@@ -7025,12 +7271,14 @@ fn compile_stackless_fn(
                             guarded: guarded_indices.contains_key(dest),
                             same_elem_base: None,
                             elide_clone: elided_clones.contains(dest),
+                            concat_key_pair: None,
                         },
                         Op::WithIndex { dest, .. } => super::ops::IndexRead {
                             view: None,
                             guarded: guarded_indices.contains_key(dest),
                             same_elem_base: None,
                             elide_clone: false,
+                            concat_key_pair: None,
                         },
                         _ => super::ops::IndexRead::default(),
                     };
@@ -7247,9 +7495,8 @@ impl ProcJitRunner {
             peak_heap_bytes: 0,
             scalar_next_depth: 0,
             scalar_peak_bytes: 0,
-            cached_atomic_id: 0,
-            cached_atomic_closed_ptr: std::ptr::null(),
-            cached_atomic_val_ptr: std::ptr::null(),
+            atomic_cache_ptr: &super::EMPTY_ATOMIC_SLOT,
+            atomic_cache_mask: 0,
             vec_headers_ptr,
             map_scalar_headers_ptr,
             binary_headers_ptr,
@@ -7314,7 +7561,7 @@ impl ProcJitRunner {
             borrowed_texts: [BorrowedText::EMPTY; 8],
             borrowed_texts_len: 0,
             allow_borrowed_entry_texts: false,
-            map_strings: indexmap::IndexSet::new(),
+            map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             output: Vec::new(),
             max_output_bytes: usize::MAX,
@@ -7325,7 +7572,9 @@ impl ProcJitRunner {
             table_slot_cell: None,
             pdict_cell: None,
             table_registry: None,
-            cached_atomic: None,
+            atomic_cache_slots: Vec::new(),
+            atomic_cache_pins: Vec::new(),
+            atomic_cache_populated: 0,
             last_atomic_miss_id: 0,
             used_resumable_bridge: false,
             cancel: None,
@@ -7423,12 +7672,7 @@ impl ProcJitRunner {
             self.ctx.cached_table = None;
             self.ctx.cached_table_id = 0;
         }
-        if self.ctx.cached_atomic_id != 0 || self.ctx.cached_atomic.is_some() {
-            self.ctx.cached_atomic = None;
-            self.ctx.cached_atomic_id = 0;
-            self.ctx.cached_atomic_closed_ptr = std::ptr::null();
-            self.ctx.cached_atomic_val_ptr = std::ptr::null();
-        }
+        self.ctx.clear_atomic_cache();
         if self.ctx.cached_mutex.is_some() || self.ctx.cached_mutex_scope.is_some() {
             self.ctx.cached_mutex = None;
             self.ctx.cached_mutex_scope = None;
@@ -7459,12 +7703,7 @@ impl ProcJitRunner {
             self.ctx.cached_table = None;
             self.ctx.cached_table_id = 0;
         }
-        if self.ctx.cached_atomic_id != 0 || self.ctx.cached_atomic.is_some() {
-            self.ctx.cached_atomic = None;
-            self.ctx.cached_atomic_id = 0;
-            self.ctx.cached_atomic_closed_ptr = std::ptr::null();
-            self.ctx.cached_atomic_val_ptr = std::ptr::null();
-        }
+        self.ctx.clear_atomic_cache();
         if self.ctx.cached_mutex.is_some() || self.ctx.cached_mutex_scope.is_some() {
             self.ctx.cached_mutex = None;
             self.ctx.cached_mutex_scope = None;

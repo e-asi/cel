@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use cel_code_lifetime::CodeImage;
-use cel_eval::{Mode, Options, PreparedSyncProgram, evaluate};
+use cel_eval::{Options, PreparedProgram, PreparedSyncProgram};
 use cel_nested_vm::wait_registry::{WaitRegistry, WaitSource};
 use cel_scheduler::{Runnable, Scheduler};
 use celc_mir::sum_layout::Value;
@@ -107,16 +107,28 @@ fn bench_compiled(name: &str, source: &str, ops_per_run: u64, expected: i64) -> 
     ns_per_op
 }
 
-fn bench_eval(name: &str, source: &str, ops_per_run: u64, expected: i64) -> f64 {
-    const WARMUP: usize = 1;
-    const SAMPLES: usize = 5;
+fn bench_compiled_no_elision(name: &str, source: &str, ops_per_run: u64, expected: i64) -> f64 {
+    let prev = std::env::var_os("CEL_CLONE_ELISION");
+    std::env::set_var("CEL_CLONE_ELISION", "0");
+    let t_compile = Instant::now();
+    let compiled = PreparedSyncProgram::compile_standalone(source, "<bench>")
+        .unwrap_or_else(|e| panic!("{name} compile failed: {e:?}"))
+        .unwrap_or_else(|| panic!("{name} did not produce a compiled program"));
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
+    match prev {
+        Some(v) => std::env::set_var("CEL_CLONE_ELISION", v),
+        None => std::env::remove_var("CEL_CLONE_ELISION"),
+    }
 
+    const WARMUP: usize = 2;
+    const SAMPLES: usize = 7;
     let mut samples_us = Vec::with_capacity(SAMPLES);
     for trial in 0..WARMUP + SAMPLES {
         let start = Instant::now();
         let exec = black_box(
-            evaluate(source, Mode::Program, bench_options())
-                .unwrap_or_else(|e| panic!("{name} eval failed: {e:?}")),
+            compiled
+                .run_entry("main", bench_options())
+                .unwrap_or_else(|e| panic!("{name} run failed: {e:?}")),
         );
         let us = start.elapsed().as_secs_f64() * 1e6;
         assert_eq!(exec.outcome.error, None, "{name}: {:?}", exec.outcome);
@@ -129,10 +141,47 @@ fn bench_eval(name: &str, source: &str, ops_per_run: u64, expected: i64) -> f64 
     let ns_per_op = (med_us * 1e3) / (ops_per_run as f64);
     let mops = (ops_per_run as f64) / med_us;
     if is_jsonl_mode() {
-        emit_feature_opt_jsonl(name, ops_per_run, med_us, ns_per_op, mops, None);
+        emit_feature_opt_jsonl(name, ops_per_run, med_us, ns_per_op, mops, Some(compile_ms));
     } else {
         println!(
-            "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | (includes eval)"
+            "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | compile {compile_ms:>5.1} ms"
+        );
+    }
+    ns_per_op
+}
+
+fn bench_compiled_managed(name: &str, source: &str, ops_per_run: u64, expected: i64) -> f64 {
+    const WARMUP: usize = 1;
+    const SAMPLES: usize = 5;
+
+    let t_compile = Instant::now();
+    let compiled = PreparedProgram::compile_standalone(source, "<bench>")
+        .unwrap_or_else(|e| panic!("{name} compile failed: {e:?}"));
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
+
+    let mut samples_us = Vec::with_capacity(SAMPLES);
+    for trial in 0..WARMUP + SAMPLES {
+        let start = Instant::now();
+        let exec = black_box(
+            compiled
+                .run_main(bench_options())
+                .unwrap_or_else(|e| panic!("{name} run failed: {e:?}")),
+        );
+        let us = start.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(exec.outcome.error, None, "{name}: {:?}", exec.outcome);
+        assert_eq!(exec.outcome.reply, Some(Value::I64(expected)), "{name}");
+        if trial >= WARMUP {
+            samples_us.push(us);
+        }
+    }
+    let med_us = median(samples_us);
+    let ns_per_op = (med_us * 1e3) / (ops_per_run as f64);
+    let mops = (ops_per_run as f64) / med_us;
+    if is_jsonl_mode() {
+        emit_feature_opt_jsonl(name, ops_per_run, med_us, ns_per_op, mops, Some(compile_ms));
+    } else {
+        println!(
+            "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | compile {compile_ms:>5.1} ms"
         );
     }
     ns_per_op
@@ -250,7 +299,7 @@ fn main() {
         100_000,
         7_200_000,
     );
-    let ro_with_clone = bench_compiled(
+    let ro_with_clone = bench_compiled_no_elision(
         "p2_readonly_explicit_clone (100k)", include_str!("feature_opt/p2_readonly_explicit_clone_100k.cer"),
         100_000,
         7_200_000,
@@ -268,7 +317,7 @@ fn main() {
         10_000,
         10_000_000,
     );
-    let vec_ro_with_clone = bench_compiled(
+    let vec_ro_with_clone = bench_compiled_no_elision(
         "p2_vec_readonly_explicit_clone (10k x 1k)", include_str!("feature_opt/p2_vec_readonly_explicit_clone_10k_x_1k.cer"),
         10_000,
         10_000_000,
@@ -286,7 +335,7 @@ fn main() {
         50_000,
         2_450_000,
     );
-    let field_with_clone = bench_compiled(
+    let field_with_clone = bench_compiled_no_elision(
         "p4_disjoint_field_move_with_clone (50k)", include_str!("feature_opt/p4_disjoint_field_move_with_clone_50k.cer"),
         50_000,
         2_450_000,
@@ -304,7 +353,7 @@ fn main() {
         50_000,
         50_000,
     );
-    let loop_vec_with_clone = bench_compiled(
+    let loop_vec_with_clone = bench_compiled_no_elision(
         "p4_loop_carried_vec_with_clone (50k)", include_str!("feature_opt/p4_loop_carried_vec_mutation_with_clone_50k.cer"),
         50_000,
         50_000,
@@ -321,7 +370,7 @@ fn main() {
         20_000,
         200_490_000,
     );
-    let loop_map_with_clone = bench_compiled(
+    let loop_map_with_clone = bench_compiled_no_elision(
         "p4_loop_carried_map_with_clone (20k)", include_str!("feature_opt/p4_loop_carried_map_mutation_with_clone_20k.cer"),
         20_000,
         200_490_000,
@@ -401,7 +450,7 @@ fn main() {
     );
 
     // 10. P2.2: Actor constructor spawn(Counter(a, b)) + 5k calls
-    bench_eval(
+    bench_compiled_managed(
         "p2_actor_ctor_spawn_and_5k_calls", include_str!("feature_opt/p2_actor_ctor_spawn_and_5k_calls.cer"),
         5_000,
         5_010,
@@ -417,7 +466,7 @@ fn main() {
     let large_async_src = format!(
         "async fn ping() -> i64 {{ return 1; }}\nasync fn main() -> i64 {{\n{lets}    total = 0;\n    k = 0;\n    while k < 1000 {{\n        total = total + await ping(),\n        k = k + 1\n    }}\n    sum = 0;\n{adds}    return total + sum;\n}}\n"
     );
-    bench_eval("p4_large_async_frame_70_slots (1k await)", &large_async_src, 1_000, 1_070);
+    bench_compiled_managed("p4_large_async_frame_70_slots (1k await)", &large_async_src, 1_000, 1_070);
 
     // 12. Scheme A Binary Bitfields (1..=64 bit, signed 12/24/48-bit, UTF-16/UTF-32) vs Byte-Aligned Binary Matching
     let bin_aligned_tlv_ns = bench_compiled(

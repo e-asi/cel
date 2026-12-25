@@ -732,13 +732,16 @@ fn jit_value_codec_slow(ctx: &mut JitContext, op: ValueBuiltin, signature: &Sign
         let Some(right) = super::binary::binary_slice(ctx, ctx.arg_slots[1] as usize) else { return FAULT_INVALID_VALUE as u8; };
         celc_mir::codecs::binary_match(*op, left, right)
     } else {
+        super::binary::sync_all_binary_lens(ctx);
         let mut values = Vec::with_capacity(signature.parameters.len());
         for (shape, slot) in signature.parameters.iter().zip(ctx.arg_slots.iter()) {
             let Some((value, _)) = decode_entry_value(ctx, shape, std::slice::from_ref(slot)) else {
+                super::binary::refresh_shared_write_caps(ctx);
                 return FAULT_INVALID_VALUE as u8;
             };
             values.push(value);
         }
+        super::binary::refresh_shared_write_caps(ctx);
         let values: Vec<_> = values.iter().collect();
         celc_mir::codecs::execute_builtin(*op, &values)
     };

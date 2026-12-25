@@ -144,6 +144,7 @@ serve_one(socket:u64,records:ActorRef<Records>,node:String,export:String,request
     Ok(keep andalso not stop).
 actor Conn{
     Serve(socket:u64,records:ActorRef<Records>,node:String,export:String,request_ms:u64,write_ms:u64) ->
+        _ = tcp:set_nodelay(socket,true),
         open:bool=true,
         while open andalso not application:is_shutdown_requested(){
             case serve_one(socket,records,clone(node),clone(export),request_ms,write_ms) of Ok(keep) -> open=keep; Err(error) -> open=false end

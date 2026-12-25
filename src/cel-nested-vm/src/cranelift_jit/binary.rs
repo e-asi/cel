@@ -53,11 +53,53 @@ impl SharedBytes {
     }
     #[inline]
     fn is_pinned(&self) -> bool {
-        self.0.pinned.load(Ordering::Relaxed)
+        self.0.pinned.load(Ordering::Acquire)
     }
     #[inline]
     fn mark_pinned(&self) {
-        self.0.pinned.store(true, Ordering::Relaxed);
+        self.0.pinned.store(true, Ordering::Release);
+    }
+}
+
+struct PinnedSharedSlice {
+    inner: Arc<SharedInner>,
+    start: usize,
+    end: usize,
+}
+
+unsafe impl Send for PinnedSharedSlice {}
+unsafe impl Sync for PinnedSharedSlice {}
+
+impl AsRef<[u8]> for PinnedSharedSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        unsafe { &(&*self.inner.buf.get())[self.start..self.end] }
+    }
+}
+
+struct ExternalSubSlice {
+    data: celc_mir::sum_layout::SharedBytes,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for ExternalSubSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.data.as_slice()[self.start..self.end]
+    }
+}
+
+struct ArcSubSlice {
+    data: Arc<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for ArcSubSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.data[self.start..self.end]
     }
 }
 
@@ -168,14 +210,45 @@ impl CowBinary {
 
     #[inline]
     pub fn to_shared_bytes(&self) -> celc_mir::sum_layout::SharedBytes {
+        let len = self.len();
+        if len == 0 {
+            return celc_mir::sum_layout::SharedBytes::new();
+        }
+        if len <= INLINE_BIN_CAP {
+            return celc_mir::sum_layout::SharedBytes::from_slice_pooled(self.as_slice());
+        }
         match self {
-            Self::External { data, start, end } if *start == 0 && *end == data.len() => {
-                data.clone()
+            Self::Shared { data, start, end } => {
+                data.mark_pinned();
+                celc_mir::sum_layout::SharedBytes::from_owner(PinnedSharedSlice {
+                    inner: Arc::clone(&data.0),
+                    start: *start,
+                    end: *end,
+                })
             }
-            Self::ArcSlice { data, start, end } if *start == 0 && *end == data.len() => {
-                celc_mir::sum_layout::SharedBytes::from(Arc::clone(data))
+            Self::External { data, start, end } => {
+                if *start == 0 && *end == data.len() {
+                    data.clone()
+                } else {
+                    celc_mir::sum_layout::SharedBytes::from_owner(ExternalSubSlice {
+                        data: data.clone(),
+                        start: *start,
+                        end: *end,
+                    })
+                }
             }
-            _ => celc_mir::sum_layout::SharedBytes::from(self.as_slice()),
+            Self::ArcSlice { data, start, end } => {
+                if *start == 0 && *end == data.len() {
+                    celc_mir::sum_layout::SharedBytes::from(Arc::clone(data))
+                } else {
+                    celc_mir::sum_layout::SharedBytes::from_owner(ArcSubSlice {
+                        data: Arc::clone(data),
+                        start: *start,
+                        end: *end,
+                    })
+                }
+            }
+            _ => celc_mir::sum_layout::SharedBytes::from_slice_pooled(self.as_slice()),
         }
     }
 
@@ -532,7 +605,9 @@ pub(super) fn binary_slice<'a>(ctx: &'a JitContext, idx: usize) -> Option<&'a [u
 #[inline]
 fn compute_write_cap(view: &CowBinary) -> u64 {
     match view {
-        CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+        CowBinary::Shared { data, start, end }
+            if *start == 0 && data.strong_count() == 1 && !data.is_pinned() =>
+        {
             let vec = unsafe { &*data.get() };
             if vec.len() == *end {
                 vec.capacity().min(max_heap_bytes()) as u64
@@ -655,6 +730,28 @@ fn invalidate_binary_cap(ctx: &mut JitContext, idx: usize) {
     sync_binary_len(ctx, idx);
     if let Some(cap) = ctx.binary_caps.get_mut(idx) {
         *cap = 0;
+    }
+}
+
+#[inline]
+pub(super) fn export_shared_bytes(
+    ctx: &mut JitContext,
+    idx: usize,
+) -> celc_mir::sum_layout::SharedBytes {
+    invalidate_binary_cap(ctx, idx);
+    ctx.binaries[idx].to_shared_bytes()
+}
+
+#[inline]
+pub(super) fn refresh_shared_write_caps(ctx: &mut JitContext) {
+    for idx in 0..ctx.binary_caps.len() {
+        if ctx.binary_caps[idx] != 0 {
+            if let Some(CowBinary::Shared { data, .. }) = ctx.binaries.get(idx) {
+                if data.is_pinned() || data.strong_count() != 1 {
+                    ctx.binary_caps[idx] = 0;
+                }
+            }
+        }
     }
 }
 
@@ -1474,7 +1571,9 @@ pub(super) extern "C" fn jit_binary_push(
                 ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
                 return handle;
             }
-            CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+            CowBinary::Shared { data, start, end }
+                if *start == 0 && data.strong_count() == 1 && !data.is_pinned() =>
+            {
                 let data_ptr = data.get();
                 let (vec_len, old_cap) = unsafe {
                     let v = &*data_ptr;
@@ -1578,7 +1677,9 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
             ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
             return Some(idx as u64);
         }
-        CowBinary::Shared { data, start, end } if *start == 0 && data.strong_count() == 1 => {
+        CowBinary::Shared { data, start, end }
+            if *start == 0 && data.strong_count() == 1 && !data.is_pinned() =>
+        {
             let data_ptr = data.get();
             let (vec_len, old_cap) = unsafe {
                 let v = &*data_ptr;

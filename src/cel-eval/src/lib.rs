@@ -351,6 +351,38 @@ impl PreparedSyncProgram{
   Ok(Execution{outcome,result_type,checked_only:false})
  }
 }
+/// Pre-compiled standalone program (synchronous, stackless C1M process, or async Actor)
+/// so callers and benchmarks can amortize parsing, linking, MIR lowering, and JIT codegen.
+pub struct PreparedProgram {
+ inner: PreparedProgramKind,
+}
+enum PreparedProgramKind {
+ Sync(PreparedSyncProgram),
+ Managed(asynchronous::CompiledManaged),
+}
+impl PreparedProgram {
+ pub fn compile_standalone(source: &str, file: &str) -> Result<Self> {
+  Self::compile_standalone_with_runtime(source, file, &Runtime::default())
+ }
+ pub fn compile_standalone_with_runtime(source: &str, file: &str, runtime: &Runtime) -> Result<Self> {
+  let ast = parse_checked_program(source, file)?;
+  let ast = celc_project::link_standard_imports(ast).map_err(|e| vec![Diagnostic::new("link", "E_LINK", e.0)])?;
+  if let Some(sync_prog) = PreparedSyncProgram::from_linked(ast.clone())? {
+   return Ok(Self { inner: PreparedProgramKind::Sync(sync_prog) });
+  }
+  let managed = asynchronous::compile_managed_entry(ast, Mode::Program, "main", runtime)?;
+  Ok(Self { inner: PreparedProgramKind::Managed(managed) })
+ }
+ pub fn run_main(&self, options: Options) -> Result<Execution> {
+  self.run_main_with_runtime(options, Runtime::default())
+ }
+ pub fn run_main_with_runtime(&self, options: Options, runtime: Runtime) -> Result<Execution> {
+  match &self.inner {
+   PreparedProgramKind::Sync(s) => s.run_entry("main", options),
+   PreparedProgramKind::Managed(m) => asynchronous::execute_compiled_managed(m, options, runtime),
+  }
+ }
+}
 /// Build the `CPL2` / `CPS2` / `CELX1` `EXEC` pre-linked fast-path image:
 /// - Synchronous applications emit pre-lowered `CEXE` SSA MIR (`Vec<nested::Function>`).
 /// - Async / Actor applications emit pre-linked `CLNK` binary `Program`.

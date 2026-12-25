@@ -185,6 +185,7 @@ pub(super) fn checked_induction_ops(f: &Function, predecessors: &[usize]) -> Has
 /// Proves `Add`, `Subtract`, `Multiply` cannot overflow/underflow,
 /// `ShiftLeft`/`ShiftRight` shift amount is `< 64`, and non-constant
 /// `Divide`/`Remainder` cannot divide by zero.
+#[derive(Clone)]
 pub(super) struct U64RangeInfo {
     pub regs: Vec<Option<(u64, u64)>>,
     pub record_fields: std::collections::HashMap<(Reg, usize), (u64, u64)>,
@@ -978,8 +979,10 @@ pub(super) fn select_diamond(
     let op_admissible = |op: &Op, local_consts: &std::collections::HashMap<Reg, u64>| -> bool {
         match op {
             Op::Const { dest, value } => {
-                matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Bool)
-                    && matches!(value, Value::I64(_) | Value::U64(_) | Value::Bool(_))
+                (matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Bool)
+                    && matches!(value, Value::I64(_) | Value::U64(_) | Value::Bool(_)))
+                    || (matches!(f.kinds[dest.0], ValueShape::Float(_))
+                        && matches!(value, Value::Float(_)))
             }
             Op::Clone { source, .. } => is_scalar_cmp(&f.kinds[source.0]),
             Op::Equal { left, .. } => is_scalar_cmp(&f.kinds[left.0]),
@@ -1079,8 +1082,10 @@ pub(super) fn select_diamond(
             && f.blocks[b].operations.iter().all(|op| matches!(
                 op,
                 Op::Const { dest, value }
-                    if matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Bool)
-                        && matches!(value, Value::I64(_) | Value::U64(_) | Value::Bool(_))
+                    if (matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Bool)
+                        && matches!(value, Value::I64(_) | Value::U64(_) | Value::Bool(_)))
+                        || (matches!(f.kinds[dest.0], ValueShape::Float(_))
+                            && matches!(value, Value::Float(_)))
             ))
         {
             *shared_leaf_visits.entry(b).or_insert(0) += 1;
@@ -1305,6 +1310,12 @@ pub(super) fn select_diamond(
                             v
                         }
                         Value::Bool(x) => { const_ints[dest.0] = Some(u64::from(*x)); builder.ins().iconst(types::I8, i64::from(*x)) }
+                        Value::Float(celc_mir::sum_layout::FloatValue::F64(bits)) => {
+                            builder.ins().f64const(f64::from_bits(*bits))
+                        }
+                        Value::Float(celc_mir::sum_layout::FloatValue::F32(bits)) => {
+                            builder.ins().f32const(f32::from_bits(*bits))
+                        }
                         _ => unreachable!(),
                     };
                     regs[dest.0] = vec![v];

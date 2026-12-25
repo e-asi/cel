@@ -28,27 +28,20 @@ push<T>(queue: Queue<T>, value: T): Queue<T> ->
 pop<T>(queue: Queue<T>): {Queue<T>, Option<T>} ->
     if len(queue.outgoing) == 0 ->
         n = len(queue.incoming),
-        if n <= 1 ->
-            outgoing = queue.incoming,
-            value = vec:pop(outgoing),
-            {Queue { incoming: vec:new(), outgoing: outgoing }, value}
+        if n == 0 ->
+            {queue, None}
         ; _ ->
-            half = (n + 1) / 2,
-            keep = n - half,
-            src = queue.incoming,
-            back: Vec<T> = vec:new(),
-            i: u64 = 0,
-            while i < keep {
-                case vec:pop(src) of
-                    Some(v) -> vec:push(back, v);
-                    None -> break
-                end,
-                i += 1
-            },
-            vec_reverse(back),
-            vec_reverse(src),
-            value = vec:pop(src),
-            {Queue { incoming: back, outgoing: src }, value}
+            if n == 1 ->
+                value = vec:pop(queue.incoming),
+                {queue, value}
+            ; _ ->
+                case queue of
+                    Queue { incoming, outgoing } ->
+                        vec_reverse(incoming),
+                        value = vec:pop(incoming),
+                        {Queue { incoming: outgoing, outgoing: incoming }, value}
+                end
+            end
         end
     ; _ ->
         value = vec:pop(queue.outgoing),
@@ -74,27 +67,31 @@ out<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
 out_r<T>(q: Queue<T>): {Option<T>, Queue<T>} ->
     if len(q.incoming) == 0 ->
         n = len(q.outgoing),
-        if n <= 1 ->
-            incoming = q.outgoing,
-            value = vec:pop(incoming),
-            {value, Queue { incoming: incoming, outgoing: vec:new() }}
+        if n == 0 ->
+            {None, q}
         ; _ ->
-            half = (n + 1) / 2,
-            keep = n - half,
-            src = q.outgoing,
-            front: Vec<T> = vec:new(),
-            i: u64 = 0,
-            while i < keep {
-                case vec:pop(src) of
-                    Some(v) -> vec:push(front, v);
-                    None -> break
-                end,
-                i += 1
-            },
-            vec_reverse(front),
-            vec_reverse(src),
-            value = vec:pop(src),
-            {value, Queue { incoming: src, outgoing: front }}
+            if n == 1 ->
+                value = vec:pop(q.outgoing),
+                {value, q}
+            ; _ ->
+                case q of
+                    Queue { incoming: front, outgoing: src } ->
+                        half = (n + 1) / 2,
+                        keep = n - half,
+                        i: u64 = 0,
+                        while i < keep {
+                            case vec:pop(src) of
+                                Some(v) -> vec:push(front, v);
+                                None -> break
+                            end,
+                            i += 1
+                        },
+                        vec_reverse(front),
+                        vec_reverse(src),
+                        value = vec:pop(src),
+                        {value, Queue { incoming: src, outgoing: front }}
+                end
+            end
         end
     ; _ ->
         value = vec:pop(q.incoming),

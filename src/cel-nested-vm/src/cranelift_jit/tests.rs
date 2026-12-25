@@ -4427,3 +4427,287 @@ fn loop_arena_rewind_bounds_memory_for_temporary_binaries_and_texts() {
     assert_eq!(out.error, None, "loop arena rewind must prevent MemoryExceeded, got {:?}", out.error);
     assert_eq!(out.reply, Some(Value::U64(1000 * (96 + 72))));
 }
+
+#[test]
+fn batch4_fused_concat_map_get_matches_mir_across_const_dyn_and_large_keys() {
+    let program = build_program(r#"
+        struct PairVal { a: u64, b: u64 }
+
+        fn lookup_loop(p1: String, p2: String, n: u64) -> i64 {
+            m: Map<String, i64> = #{"alpha" => 10, "beta" => 20, "gamma" => 30, "delta" => 40};
+            acc: i64 = 0;
+            i: u64 = 0;
+            while i < n {
+                c1 = str_concat("gam", "ma"),
+                d1 = str_concat(clone(p1), clone(p2)),
+                v1 = case map_get(m, c1) of Some(v) -> v; None -> 0 end,
+                v2 = case map_get(m, d1) of Some(v) -> v; None -> -1 end,
+                acc = acc + v1 + v2,
+                i += 1
+            }
+            return acc;
+        }
+
+        fn lookup_multi_slot_and_long(prefix: String, suffix: String) -> u64 {
+            long_k = str_concat(clone(prefix), clone(suffix));
+            m: Map<String, PairVal> = #{
+                long_k => PairVal { a: 7, b: 11 },
+                "short_key" => PairVal { a: 3, b: 5 }
+            };
+            k1 = str_concat(clone(prefix), clone(suffix));
+            k2 = str_concat("short_", "key");
+            k3 = str_concat("missing_", "key");
+            s1 = case map_get(m, k1) of Some(p) -> p.a + p.b; None -> 0 end;
+            s2 = case map_get(m, k2) of Some(p) -> p.a * p.b; None -> 0 end;
+            s3 = case map_get(m, k3) of Some(p) -> p.a; None -> 100 end;
+            return s1 + s2 + s3;
+        }
+    "#);
+
+    assert_matches_mir(
+        &program,
+        "lookup_loop",
+        &[Value::Text("alp".into()), Value::Text("ha".into()), Value::U64(64)],
+    );
+    assert_matches_mir(
+        &program,
+        "lookup_loop",
+        &[Value::Text("no".into()), Value::Text("pe".into()), Value::U64(25)],
+    );
+    let long_a = "a".repeat(180);
+    let long_b = "b".repeat(160);
+    assert_matches_mir(
+        &program,
+        "lookup_multi_slot_and_long",
+        &[Value::Text(long_a), Value::Text(long_b)],
+    );
+}
+
+#[test]
+fn batch4_unrolled_speculative_overflow_struct_sroa_float_select_and_vec_update_match_mir() {
+    let program = build_program(r#"
+        struct Row3 { id: u64, val: u64, gen: u64 }
+
+        fn row_digest(r: Row3) -> u64 {
+            return r.id + 3 * r.val + 11 * r.gen;
+        }
+
+        fn build_and_process_rows(n: u64, bump: u64) -> u64 {
+            rows: Vec<Row3> = vec_with_capacity(n);
+            k: u64 = 1;
+            while k <= n {
+                vec_push(rows, Row3 { id: k, val: 2 * k, gen: 0 }),
+                k += 1
+            }
+            // VectorUpdateLoop with WithField (leaves `id` untouched!)
+            i: u64 = 0;
+            while i < len(rows) {
+                r = rows[i],
+                r.val = r.val + bump,
+                r.gen = r.gen + 1,
+                rows[i] = r,
+                i += 1
+            }
+            // UnrolledScalarLoop with header Op::Len, flat Struct SROA, InlineScalarCall, and TreeReduction!
+            total: u64 = 0;
+            j: u64 = 0;
+            while j < len(rows) {
+                total += row_digest(rows[j]),
+                j += 1
+            }
+            return total;
+        }
+
+        fn float_one_sided_select_kernel(n: u64, seed: u64) -> u64 {
+            x: f64 = 0.0;
+            total: u64 = 0;
+            i: u64 = 0;
+            while i < n {
+                x += 0.25,
+                if x == 8.0 -> begin x = 0.0; end end,
+                y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
+                total += case (x + y) > 2.5 of true -> 1; false -> 0 end,
+                i += 1
+            }
+            return total;
+        }
+
+        fn sum_with_step(n: u64, step: u64) -> u64 {
+            total: u64 = 0;
+            i: u64 = 0;
+            while i < n {
+                total += step,
+                i += 1
+            }
+            return total;
+        }
+    "#);
+
+    for &n in &[0u64, 1, 3, 4, 7, 16, 53] {
+        assert_matches_mir(&program, "build_and_process_rows", &[Value::U64(n), Value::U64(5)]);
+        assert_matches_mir(&program, "float_one_sided_select_kernel", &[Value::U64(n), Value::U64(17)]);
+    }
+
+    // Overflow mid-batch inside 4x unrolled VectorUpdateLoop (`r.val + bump` overflows at index 5 inside batch 4..8)
+    let mir_vu_ovf = program.run_with_engine(
+        "build_and_process_rows",
+        &[Value::U64(12), Value::U64(u64::MAX - 9)],
+        Options::default(),
+        Engine::Mir,
+    );
+    let jit_vu_ovf = program.run_with_engine(
+        "build_and_process_rows",
+        &[Value::U64(12), Value::U64(u64::MAX - 9)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert!(mir_vu_ovf.error.is_some());
+    assert_eq!(jit_vu_ovf.error, mir_vu_ovf.error);
+
+    // Overflow mid-batch inside 4x unrolled TreeReduction (`total += step` overflows on iteration 14 inside batch 12..16)
+    let step = u64::MAX / 13;
+    let mir_tr_ovf = program.run_with_engine(
+        "sum_with_step",
+        &[Value::U64(20), Value::U64(step)],
+        Options::default(),
+        Engine::Mir,
+    );
+    let jit_tr_ovf = program.run_with_engine(
+        "sum_with_step",
+        &[Value::U64(20), Value::U64(step)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert!(mir_tr_ovf.error.is_some());
+    assert_eq!(jit_tr_ovf.error, mir_tr_ovf.error);
+}
+
+#[test]
+fn batch4_binary_match_call_select_diamond_and_large_packet_match_mir() {
+    let program = build_program(r#"
+        fn make_pkt7(word: u64) -> Binary {
+            tag = word band 255;
+            body: Binary = <<tag, 201, 17>>;
+            return <<202, 3, word:16/little, body/binary>>;
+        }
+
+        fn decode_pkt(data: Binary) -> u64 {
+            return case data of
+                <<202, length, word:16/little, body:length/binary>> when length == 3 ->
+                    word + body[0] * 3 + body[1] * 5 + body[2] * 7;
+                _ -> 0
+            end;
+        }
+
+        fn run_packed_select(n: u64, seed: u64) -> u64 {
+            first = make_pkt7(seed);
+            second = make_pkt7(seed + 1);
+            bad_tag: Binary = <<203, 3, 0, 0, 1, 201, 17>>;
+            bad_len: Binary = <<202, 4, 0, 0, 1, 201, 17>>;
+            i: u64 = 0;
+            total: u64 = 0;
+            while i < n {
+                v = case (i + seed) band 3 of
+                    0 -> decode_pkt(first);
+                    1 -> decode_pkt(bad_tag);
+                    2 -> decode_pkt(second);
+                    _ -> decode_pkt(bad_len)
+                end,
+                total += v,
+                i += 1
+            }
+            return total;
+        }
+
+        fn decode_large_pkt(data: Binary) -> u64 {
+            return case data of
+                <<170, length, seq:16/little, body:length/binary, _rest/binary>> when length == 4 ->
+                    seq + body[0] + body[1] * 2 + body[2] * 3 + body[3] * 4;
+                _ -> 999
+            end;
+        }
+
+        fn run_heap_select(n: u64) -> u64 {
+            p_ok: Binary = <<170, 4, 500:16/little, 10, 20, 30, 40, 1, 2, 3, 4, 5, 6>>;
+            p_bad: Binary = <<170, 5, 500:16/little, 10, 20, 30, 40, 50, 1, 2, 3>>;
+            i: u64 = 0;
+            acc: u64 = 0;
+            while i < n {
+                acc += case i band 1 of
+                    0 -> decode_large_pkt(p_ok);
+                    _ -> decode_large_pkt(p_bad)
+                end,
+                i += 1
+            }
+            return acc;
+        }
+    "#);
+
+    assert_matches_mir(&program, "run_packed_select", &[Value::U64(67), Value::U64(12345)]);
+    assert_matches_mir(&program, "run_heap_select", &[Value::U64(35)]);
+}
+
+#[test]
+fn batch4_multi_handle_atomic_cache_1024_handles_close_and_reuse_safety() {
+    use std::sync::{atomic::AtomicBool, OnceLock};
+    static TEST_REG: OnceLock<crate::concurrent::Registry> = OnceLock::new();
+    let reg: &'static crate::concurrent::Registry =
+        TEST_REG.get_or_init(crate::concurrent::Registry::default);
+    let scope = Arc::new(AtomicBool::new(true));
+    let weak = Arc::downgrade(&scope);
+
+    super::with_test_ctx(|ctx| {
+        ctx.table_registry = Some((1, reg));
+        for round in 0..4u64 {
+            let mut handles = Vec::with_capacity(1024);
+            let mut owns = false;
+            for _ in 0..1024 {
+                let crate::concurrent::Action::Reply(Value::U64(id)) = reg
+                    .execute(1, &weak, "atomic", "new_u64", &mut [Value::U64(0)], &mut owns)
+                    .expect("new_u64")
+                else {
+                    panic!("expected atomic u64 handle");
+                };
+                handles.push(id);
+            }
+            let raw_ctx = ctx as *mut super::JitContext<'_>;
+            for (i, &id) in handles.iter().enumerate() {
+                let st = super::host_call::jit_atomic_u64(raw_ctx, 1, id, (i as u64) + round + 1);
+                assert_eq!(st, 0);
+                assert_eq!(ctx.ret_slots[0], 0);
+            }
+            assert!(ctx.atomic_cache_slots.len() >= 1024);
+            assert_eq!(ctx.atomic_cache_populated, 1024);
+
+            let mask = ctx.atomic_cache_mask as usize;
+            for (i, &id) in handles.iter().enumerate() {
+                let slot = unsafe { *ctx.atomic_cache_ptr.add((id as usize) & mask) };
+                assert_eq!(slot.id, id, "handle {i} must hit direct-mapped cache without collision");
+                assert_eq!(unsafe { *slot.closed_ptr }, 0);
+                let cur = unsafe { &*(slot.val_ptr as *const std::sync::atomic::AtomicU64) }
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(cur, (i as u64) + round + 1);
+                let st = super::host_call::jit_atomic_u64(raw_ctx, 2, id, 2);
+                assert_eq!(st, 0);
+                assert_eq!(ctx.ret_slots[0], 0);
+                assert_eq!(ctx.ret_slots[1], (i as u64) + round + 1);
+            }
+
+            let stale = handles[513];
+            for id in handles {
+                ctx.invalidate_atomic_cache_id(id);
+                let closed = reg
+                    .execute(1, &weak, "atomic", "close", &mut [Value::U64(id)], &mut owns)
+                    .expect("close");
+                assert!(matches!(closed, crate::concurrent::Action::Reply(Value::Bool(true))));
+            }
+            assert_eq!(ctx.atomic_cache_populated, 0);
+            let st_stale = super::host_call::jit_atomic_u64(raw_ctx, 0, stale, 0);
+            assert_eq!(st_stale, 0);
+            assert_eq!(ctx.ret_slots[0], 1, "closed handle must return Err");
+            assert_eq!(reg.memory_attribution().atomic_count, 0);
+        }
+        ctx.clear_atomic_cache();
+        ctx.table_registry = None;
+    });
+}

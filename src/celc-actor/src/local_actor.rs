@@ -21,9 +21,10 @@ use celc_parser::runtime_primitives::actor_operation as operation;
 pub fn is_remote_operation(kind:Kind)->bool{matches!(kind,Kind::NodeInfo|Kind::NodeName|Kind::Nodes|Kind::ConnectNode|Kind::DisconnectNode|Kind::Remote|Kind::RemoteRequest|Kind::MonitorNode|Kind::NodeDown|Kind::DemonitorNode|Kind::MonitorRemote|Kind::RemoteDown|Kind::DemonitorRemote|Kind::LinkRemote|Kind::UnlinkRemote|Kind::ReceiveRemoteExit|Kind::RemoteSpawn|Kind::RemoteSpawnStart|Kind::RemoteStop|Kind::RemoteGroupJoin|Kind::RemoteGroupLeave|Kind::RemoteGroupMembers)}
 #[derive(Clone,Debug)]
 pub struct Operation{pub actor:String,pub handler:Option<u32>,pub kind:Kind}
-pub struct Prepared{program:Program,operations:BTreeMap<String,Operation>,actors:Vec<String>,generated_types:std::collections::BTreeSet<String>,code_changes:BTreeMap<String,Vec<celc_parser::UpgradeDecl>>}
+pub struct Prepared{program:std::sync::Arc<Program>,operations:BTreeMap<String,Operation>,actors:Vec<String>,generated_types:std::collections::BTreeSet<String>,code_changes:BTreeMap<String,Vec<celc_parser::UpgradeDecl>>}
 impl Prepared{
  pub fn program(&self)->&Program{&self.program}
+ pub fn program_arc(&self)->std::sync::Arc<Program>{std::sync::Arc::clone(&self.program)}
  pub fn operations(&self)->&BTreeMap<String,Operation>{&self.operations}
  pub fn actors(&self)->&[String]{&self.actors}
  pub fn code_changes(&self,name:&str)->&[celc_parser::UpgradeDecl]{self.code_changes.get(name).map_or(&[],Vec::as_slice)}
@@ -789,11 +790,10 @@ fn desugar_actor_constructors(program:&mut Program)->Result<()>{
 fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Option<&Prepared>,shell_entry:Option<&str>)->Result<Prepared>{
  let mut program_owned=program.clone();
  desugar_actor_constructors(&mut program_owned)?;
- let program=&program_owned;
  // Generic callbacks need typed Actor-operation signatures during inference.
- let deferred=program.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty()));
- let callable=if deferred||ready{program.clone()}else{celc_async_mir::callables::prepare(program).map_err(|e|CodegenError(e.0))?};let program=&callable;
- let expanded=if previous.is_some(){program.clone()}else{crate::select::expand_with_shell_entry(program,shell_entry)?};let program=&expanded;
+ let deferred=program_owned.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty()));
+ let callable=if deferred||ready{program_owned}else{celc_async_mir::callables::prepare(&program_owned).map_err(|e|CodegenError(e.0))?};
+ let expanded=if previous.is_some(){callable}else{crate::select::expand_with_shell_entry(&callable,shell_entry)?};let program=&expanded;
  let actors=program.items.iter().filter_map(|item|match item{Item::Actor(actor)=>Some((actor.name.clone(),actor.clone())),_=>None}).collect::<BTreeMap<_,_>>();
  let rewrite=Rewrite{actors,trusted_operations:previous.map(|p|p.operations.keys().cloned().collect()).unwrap_or_default(),trusted_types:previous.map(|p|p.generated_types.clone()).unwrap_or_default()};let mut result=program.clone();
  let prior_types=previous.map(|p|p.generated_types.clone()).unwrap_or_default();
@@ -1017,7 +1017,7 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   }else{result.items.push(signature);}
  }
  let generated_types=result.types.iter().map(|t|match t{TypeDecl::Struct(s)=>s.name.clone(),TypeDecl::Enum(e)=>e.name.clone()}).filter(|name|!original_types.contains(name)||prior_types.contains(name)).collect();
- if signatures_only{return Ok(Prepared{program:result,operations,actors:rewrite.actors.keys().cloned().collect(),generated_types,code_changes:BTreeMap::new()});}
+ if signatures_only{return Ok(Prepared{program:std::sync::Arc::new(result),operations,actors:rewrite.actors.keys().cloned().collect(),generated_types,code_changes:BTreeMap::new()});}
  if deferred&&!ready{result=celc_async_mir::callables::prepare(&result).map_err(|e|CodegenError(e.0))?;}
  receive_calls::prepare(&mut result)?;
  if crate::proc_lower::uses_proc_runtime(&result)||crate::proc_lower::has_source_proc_ops(&result){
@@ -1029,7 +1029,7 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   crate::proc_lower::post_specialize(&mut result)?;
   receive_calls::prepare(&mut result)?;
  }
- Ok(Prepared{program:result,operations,actors:rewrite.actors.keys().cloned().collect(),generated_types,code_changes:BTreeMap::new()})
+ Ok(Prepared{program:std::sync::Arc::new(result),operations,actors:rewrite.actors.keys().cloned().collect(),generated_types,code_changes:BTreeMap::new()})
 }
 /// Ordinary Shell helpers share the same implicit suspension fixed point.
 pub fn infer_suspension(program:&mut Program)->Result<()>{receive_calls::prepare(program)}

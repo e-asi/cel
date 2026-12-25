@@ -384,7 +384,10 @@ enum Target {
     Nif { module: String, function: String },
     TablePoint { callee: &'static str, fast: FastTableOp },
     DirectSend { name: String, move_mask: u64, inline_scalars: Option<(u32, usize, usize)>, flat_desc: Option<Arc<super::flat_msg::FlatMsgDesc>> },
-    Pattern(Arc<heap_codec::Prepared>),
+    Pattern {
+        op: Arc<heap_codec::Prepared>,
+        uct_term_shape_id: Option<u32>,
+    },
     ConstTable(Arc<ConstTable>),
     FlatConstTable(Arc<FlatConstTable>),
     ResumableBridge {
@@ -474,7 +477,7 @@ pub(super) fn scan_call_pools(
                 super::scan_shape_pools(res, bin, vec, map, heap);
             }
         }
-        Target::Pattern(_) => {
+        Target::Pattern { .. } => {
             *heap = true;
             for (shape, _) in &call.arguments {
                 super::scan_shape_pools(shape, bin, vec, map, heap);
@@ -773,11 +776,31 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
             Target::ConstTable(table)
         }
     } else {
-        Target::Pattern(heap_codec::prepared(name)?)
+        Target::Pattern {
+            op: heap_codec::prepared(name)?,
+            uct_term_shape_id: None,
+        }
     };
     let index = u32::try_from(calls.len()).map_err(|_| "too many host calls")?;
     calls.push(Call { target, arguments, result });
     Ok(index)
+}
+
+pub(super) fn bind_uct_term_shapes(
+    calls: &mut Calls,
+    ops: &mut super::host_heap::Operations,
+) {
+    for call in calls.iter_mut() {
+        if let Target::Pattern { op, uct_term_shape_id } = &mut call.target {
+            if op.operation_code() == 12 {
+                if let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() {
+                    if super::host_heap::is_std_term_shape(ok_shape) {
+                        *uct_term_shape_id = Some(super::host_heap::intern_shape_id(ops, ok_shape));
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn intern_resumable_bridge(
@@ -903,10 +926,12 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         if inline_scalars.is_none() {
             ctx.sync_text_fast();
             super::vec::sync_all_vec_lens(ctx);
+            super::binary::sync_all_binary_lens(ctx);
         }
     } else {
         ctx.sync_text_fast();
         super::vec::sync_all_vec_lens(ctx);
+        super::binary::sync_all_binary_lens(ctx);
         if !matches!(call.target, Target::ResumableBridge { .. }) {
             let mut bytes = 0usize;
             let mut work = 0u64;
@@ -931,6 +956,11 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
             })?
         }
         Target::TablePoint { callee, .. } => {
+            if *callee == "std::atomic::close" {
+                if let Some(&id) = ctx.arg_slots.first() {
+                    ctx.invalidate_atomic_cache_id(id);
+                }
+            }
             let Some(host) = ctx.table_point_host else {
                 ctx.codec_error = Some(format!("table point host not attached for {callee}"));
                 return Err(FAULT_HOST_CALL as u8);
@@ -1210,14 +1240,25 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         | Target::DirectSleepMs => {
             unreachable!("handled in invoke fast path")
         }
-        Target::Pattern(op) => {
+        Target::Pattern { op, uct_term_shape_id } => {
+            let op_code = op.operation_code();
+            if matches!(op_code, 10 | 12) {
+                if let Some(res) = try_fast_uct_pattern(ctx, call, op_code, *uct_term_shape_id) {
+                    return res;
+                }
+            }
             let mut args = Vec::with_capacity(call.arguments.len());
             for (shape, range) in &call.arguments {
                 let (value, _) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]).ok_or(invalid)?;
                 args.push(value);
             }
             let refs = args.iter().collect::<Vec<_>>();
-            Some(op.execute(&refs).map_err(|msg| { ctx.codec_error = Some(msg); FAULT_CODEC as u8 })?)
+            let out = if matches!(op_code, 10..=12) {
+                op.execute_lazy(&refs)
+            } else {
+                op.execute(&refs)
+            };
+            Some(out.map_err(|msg| { ctx.codec_error = Some(msg); FAULT_CODEC as u8 })?)
         }
         Target::ResumableBridge { callee, caller_frame } => {
             let Some(host) = ctx.resumable_host else {
@@ -1282,7 +1323,10 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
     match (&call.result, result) {
         (None, None) => {},
         (Some(shape), Some(value)) => {
-            shape.validate_value(&value).map_err(|e| { ctx.codec_error = Some(e.0); FAULT_CODEC as u8 })?;
+            let skip_validate = matches!(&call.target, Target::Pattern { op, .. } if matches!(op.operation_code(), 10..=12));
+            if !skip_validate {
+                shape.validate_value(&value).map_err(|e| { ctx.codec_error = Some(e.0); FAULT_CODEC as u8 })?;
+            }
             let bytes = crate::eval::typed_logical_bytes(&value, shape).map_err(|_| FAULT_MEMORY as u8)?;
             if bytes > ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) { return Err(FAULT_MEMORY as u8); }
             match value {
@@ -1314,6 +1358,595 @@ fn execute(ctx: &mut JitContext, call: &Call) -> Result<(), u8> {
         if control != 0 { return Err(control); }
     }
     Ok(())
+}
+
+
+fn try_fast_uct_pattern(
+    ctx: &mut JitContext<'_>,
+    call: &Call,
+    op_code: u8,
+    uct_term_shape_id: Option<u32>,
+) -> Option<Result<(), u8>> {
+    let max_bytes = celc_mir::codecs::max_codec_bytes();
+    if op_code == 10 {
+        // UctEncode: Term ([tag, w0, w1]) -> Result<Binary, String> ([0, bin_h])
+        if call.arguments.len() != 1 || call.arguments[0].1 != (0..3) || ctx.ret_slots.len() < 2 {
+            return None;
+        }
+        let tag = ctx.arg_slots[0];
+        let w0 = ctx.arg_slots[1];
+        let w1 = ctx.arg_slots[2];
+        let push_encoded = |ctx: &mut JitContext<'_>, view: super::binary::CowBinary, total_len: usize| -> Result<(), u8> {
+            if !super::map::check_mem(ctx, total_len) {
+                return Err(FAULT_MEMORY as u8);
+            }
+            let Some(bin_h) = super::binary::push_view(ctx, view) else {
+                return Err(FAULT_MEMORY as u8);
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = bin_h;
+            ctx.slice_fuel -= 1 + (total_len as i64 >> 6);
+            if ctx.slice_fuel <= 0 {
+                let st = super::jit_safepoint(ctx);
+                if st != 0 {
+                    return Err(st);
+                }
+            }
+            Ok(())
+        };
+        let mut inline_buf = [0u8; super::binary::INLINE_BIN_CAP];
+        inline_buf[..4].copy_from_slice(b"UCT\x01");
+        let inline_len: Option<usize> = match tag {
+            0 => {
+                inline_buf[4] = 0;
+                Some(5)
+            }
+            1 => {
+                inline_buf[4] = 1;
+                inline_buf[5] = u8::from(w0 != 0);
+                Some(6)
+            }
+            2..=4 => {
+                inline_buf[4] = tag as u8;
+                inline_buf[5..13].copy_from_slice(&w0.to_le_bytes());
+                Some(13)
+            }
+            11 => {
+                let v = i8::try_from(w0 as i64).ok()?;
+                inline_buf[4] = 11;
+                inline_buf[5] = v as u8;
+                Some(6)
+            }
+            12 => {
+                let v = u8::try_from(w0).ok()?;
+                inline_buf[4] = 12;
+                inline_buf[5] = v;
+                Some(6)
+            }
+            13 => {
+                let v = i16::try_from(w0 as i64).ok()?;
+                inline_buf[4] = 13;
+                inline_buf[5..7].copy_from_slice(&v.to_le_bytes());
+                Some(7)
+            }
+            14 => {
+                let v = u16::try_from(w0).ok()?;
+                inline_buf[4] = 14;
+                inline_buf[5..7].copy_from_slice(&v.to_le_bytes());
+                Some(7)
+            }
+            15 => {
+                let v = i32::try_from(w0 as i64).ok()?;
+                inline_buf[4] = 15;
+                inline_buf[5..9].copy_from_slice(&v.to_le_bytes());
+                Some(9)
+            }
+            16 => {
+                let v = u32::try_from(w0).ok()?;
+                inline_buf[4] = 16;
+                inline_buf[5..9].copy_from_slice(&v.to_le_bytes());
+                Some(9)
+            }
+            17 | 18 => {
+                inline_buf[4] = tag as u8;
+                inline_buf[5..13].copy_from_slice(&w0.to_le_bytes());
+                inline_buf[13..21].copy_from_slice(&w1.to_le_bytes());
+                Some(21)
+            }
+            19 => {
+                inline_buf[4] = 19;
+                inline_buf[5..9].copy_from_slice(&(w0 as u32).to_le_bytes());
+                Some(9)
+            }
+            20 => {
+                let c = char::from_u32(u32::try_from(w0).ok()?)?;
+                inline_buf[4] = 20;
+                inline_buf[5..9].copy_from_slice(&u32::from(c).to_le_bytes());
+                Some(9)
+            }
+            _ => None,
+        };
+        if let Some(total_len) = inline_len {
+            if total_len > max_bytes {
+                return None;
+            }
+            return Some(push_encoded(
+                ctx,
+                super::binary::CowBinary::Inline {
+                    len: total_len as u8,
+                    buf: inline_buf,
+                },
+                total_len,
+            ));
+        }
+        if matches!(tag, 5..=7) {
+            let atom_val;
+            let payload: &[u8] = match tag {
+                5 => {
+                    atom_val = super::lookup_atom(w0)?;
+                    let b = atom_val.as_bytes();
+                    if b.len() > celc_mir::sum_layout::MAX_ATOM_BYTES {
+                        return None;
+                    }
+                    b
+                }
+                6 => super::text::resolve_str(ctx, w0)?.as_bytes(),
+                7 => ctx.binaries.get(w0 as usize)?.as_slice(),
+                _ => unreachable!(),
+            };
+            let plen = u32::try_from(payload.len()).ok()?;
+            let total_len = 9usize.checked_add(payload.len())?;
+            if total_len > max_bytes {
+                return None;
+            }
+            let view = if total_len <= super::binary::INLINE_BIN_CAP {
+                inline_buf[4] = tag as u8;
+                inline_buf[5..9].copy_from_slice(&plen.to_le_bytes());
+                inline_buf[9..total_len].copy_from_slice(payload);
+                super::binary::CowBinary::Inline {
+                    len: total_len as u8,
+                    buf: inline_buf,
+                }
+            } else if total_len <= 128 {
+                let mut stack = [0u8; 128];
+                stack[..4].copy_from_slice(b"UCT\x01");
+                stack[4] = tag as u8;
+                stack[5..9].copy_from_slice(&plen.to_le_bytes());
+                stack[9..total_len].copy_from_slice(payload);
+                let shared = celc_mir::sum_layout::SharedBytes::from_slice_pooled(&stack[..total_len]);
+                super::binary::CowBinary::from_owned_shared(shared)
+            } else {
+                let mut vec = Vec::with_capacity(total_len);
+                vec.extend_from_slice(b"UCT\x01");
+                vec.push(tag as u8);
+                vec.extend_from_slice(&plen.to_le_bytes());
+                vec.extend_from_slice(payload);
+                super::binary::CowBinary::from_vec(vec)
+            };
+            return Some(push_encoded(ctx, view, total_len));
+        }
+        if matches!(tag, 8 | 9) {
+            super::host_heap::sync_host_cells_len(ctx);
+            let v_idx = w0 as usize;
+            let v = ctx.vecs.get(v_idx)?;
+            let vlen = ctx.vec_headers.get(v_idx).map_or(v.len(), |h| h.len as usize);
+            if v.elem_slots == 1 && vlen <= 64 && vlen <= v.data.readable_cap() {
+                let mut total_len = 9usize;
+                let mut items_buf = [[0u64; 3]; 64];
+                let mut items_len = 0usize;
+                let slice = &v.data.as_slice()[..vlen];
+                for &cell_slot in slice {
+                    let cw = super::host_heap::read_local_term(ctx, cell_slot)?;
+                    let ctag = cw[0];
+                    let elem_bytes = match ctag {
+                        0 => 1,
+                        1 | 11 | 12 => 2,
+                        13 | 14 => 3,
+                        15 | 16 | 19 => 5,
+                        20 => {
+                            let _ = char::from_u32(u32::try_from(cw[1]).ok()?)?;
+                            5
+                        }
+                        2..=4 => 9,
+                        17 | 18 => 17,
+                        5 => {
+                            let a = super::lookup_atom(cw[1])?;
+                            let bl = a.as_bytes().len();
+                            if bl > celc_mir::sum_layout::MAX_ATOM_BYTES {
+                                return None;
+                            }
+                            5 + bl
+                        }
+                        6 => 5 + super::text::resolve_str(ctx, cw[1])?.len(),
+                        7 => 5 + ctx.binaries.get(cw[1] as usize)?.len(),
+                        _ => return None,
+                    };
+                    total_len = total_len.checked_add(elem_bytes)?;
+                    if total_len > max_bytes {
+                        return None;
+                    }
+                    items_buf[items_len] = cw;
+                    items_len += 1;
+                }
+                let mut out = Vec::with_capacity(total_len);
+                out.extend_from_slice(b"UCT\x01");
+                out.push(tag as u8);
+                out.extend_from_slice(&(vlen as u32).to_le_bytes());
+                for &[ct, cw0, cw1] in &items_buf[..items_len] {
+                    out.push(ct as u8);
+                    match ct {
+                        0 => {}
+                        1 => out.push(u8::from(cw0 != 0)),
+                        2..=4 => out.extend_from_slice(&cw0.to_le_bytes()),
+                        5 => {
+                            let a = super::lookup_atom(cw0)?;
+                            let b = a.as_bytes();
+                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                            out.extend_from_slice(b);
+                        }
+                        6 => {
+                            let b = super::text::resolve_str(ctx, cw0)?.as_bytes();
+                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                            out.extend_from_slice(b);
+                        }
+                        7 => {
+                            let b = ctx.binaries.get(cw0 as usize)?.as_slice();
+                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                            out.extend_from_slice(b);
+                        }
+                        11 => out.push(i8::try_from(cw0 as i64).ok()? as u8),
+                        12 => out.push(u8::try_from(cw0).ok()?),
+                        13 => out.extend_from_slice(&i16::try_from(cw0 as i64).ok()?.to_le_bytes()),
+                        14 => out.extend_from_slice(&u16::try_from(cw0).ok()?.to_le_bytes()),
+                        15 => out.extend_from_slice(&i32::try_from(cw0 as i64).ok()?.to_le_bytes()),
+                        16 => out.extend_from_slice(&u32::try_from(cw0).ok()?.to_le_bytes()),
+                        17 | 18 => {
+                            out.extend_from_slice(&cw0.to_le_bytes());
+                            out.extend_from_slice(&cw1.to_le_bytes());
+                        }
+                        19 => out.extend_from_slice(&(cw0 as u32).to_le_bytes()),
+                        20 => out.extend_from_slice(&u32::from(char::from_u32(cw0 as u32)?).to_le_bytes()),
+                        _ => return None,
+                    }
+                }
+                return Some(push_encoded(ctx, super::binary::CowBinary::from_vec(out), total_len));
+            }
+        }
+        return None;
+    }
+
+    if op_code == 12 {
+        // UctDecodeDefault: Binary -> Result<Term, String> ([0, tag, w0, w1])
+        if call.arguments.len() != 1 || call.arguments[0].1 != (0..1) || ctx.ret_slots.len() < 4 {
+            return None;
+        }
+        let bin_idx = ctx.arg_slots[0] as usize;
+        let bin = ctx.binaries.get(bin_idx)?;
+        let raw = bin.as_slice();
+        let raw_len = raw.len();
+        if raw_len < 5 || raw_len > max_bytes || &raw[..4] != b"UCT\x01" {
+            return None;
+        }
+        let tag = raw[4];
+        let (t, w0, w1): (u64, u64, u64) = match tag {
+            0 if raw.len() == 5 => (0, 0, 0),
+            1 if raw.len() == 6 && raw[5] <= 1 => (1, u64::from(raw[5]), 0),
+            2..=4 if raw.len() == 13 => (
+                u64::from(tag),
+                u64::from_le_bytes(raw[5..13].try_into().unwrap()),
+                0,
+            ),
+            5 if raw.len() >= 9 => {
+                let n = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
+                if raw.len() != 9usize.checked_add(n)? {
+                    return None;
+                }
+                let name = match &raw[9..] {
+                    b"nil" => "nil",
+                    b"true" => "true",
+                    b"false" => "false",
+                    b"ok" => "ok",
+                    b"error" => "error",
+                    b"undefined" => "undefined",
+                    _ => return None,
+                };
+                let aid = celc_mir::atom::AtomId::try_intern(name).ok()?;
+                (5, aid.raw(), 0)
+            }
+            6 if raw.len() >= 9 => {
+                let n = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
+                if raw.len() != 9usize.checked_add(n)? {
+                    return None;
+                }
+                let s = std::str::from_utf8(&raw[9..]).ok()?;
+                let owned = s.to_owned();
+                if !super::map::check_mem(ctx, owned.capacity()) {
+                    return Some(Err(FAULT_MEMORY as u8));
+                }
+                let th = ctx.texts.len() as u64;
+                ctx.texts.push(owned);
+                (6, th, 0)
+            }
+            7 if raw.len() >= 9 => {
+                let n = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
+                if raw.len() != 9usize.checked_add(n)? {
+                    return None;
+                }
+                let sub = bin.slice_view(9, 9 + n)?;
+                if !super::map::check_mem(ctx, std::mem::size_of::<super::vec::VecHeader<u8>>()) {
+                    return Some(Err(FAULT_MEMORY as u8));
+                }
+                let Some(bh) = super::binary::push_view(ctx, sub) else {
+                    return Some(Err(FAULT_MEMORY as u8));
+                };
+                (7, bh, 0)
+            }
+            11 if raw.len() == 6 => (11, ((raw[5] as i8) as i64) as u64, 0),
+            12 if raw.len() == 6 => (12, u64::from(raw[5]), 0),
+            13 if raw.len() == 7 => (
+                13,
+                (i16::from_le_bytes([raw[5], raw[6]]) as i64) as u64,
+                0,
+            ),
+            14 if raw.len() == 7 => (14, u64::from(u16::from_le_bytes([raw[5], raw[6]])), 0),
+            15 if raw.len() == 9 => (
+                15,
+                (i32::from_le_bytes(raw[5..9].try_into().unwrap()) as i64) as u64,
+                0,
+            ),
+            16 if raw.len() == 9 => (
+                16,
+                u64::from(u32::from_le_bytes(raw[5..9].try_into().unwrap())),
+                0,
+            ),
+            17 | 18 if raw.len() == 21 => (
+                u64::from(tag),
+                u64::from_le_bytes(raw[5..13].try_into().unwrap()),
+                u64::from_le_bytes(raw[13..21].try_into().unwrap()),
+            ),
+            19 if raw.len() == 9 => (
+                19,
+                u64::from(u32::from_le_bytes(raw[5..9].try_into().unwrap())),
+                0,
+            ),
+            20 if raw.len() == 9 => {
+                let c = char::from_u32(u32::from_le_bytes(raw[5..9].try_into().unwrap()))?;
+                (20, u64::from(c as u32), 0)
+            }
+            8 | 9 if raw_len >= 9 => {
+                let count = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
+                if count > 64 {
+                    return None;
+                }
+                let term_shape_id = uct_term_shape_id?;
+                let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() else {
+                    return None;
+                };
+                let term_shape = ok_shape.as_ref();
+                let ValueShape::Enum { variants, .. } = term_shape else {
+                    return None;
+                };
+                let Some((_, Some(ValueShape::Vector(heap_term_shape)))) = variants.get(tag as usize) else {
+                    return None;
+                };
+                #[derive(Clone, Copy)]
+                enum ParsedElem {
+                    Words(u64, u64, u64),
+                    Str(usize, usize),
+                    Bin(usize, usize),
+                }
+                let mut parsed_buf = [ParsedElem::Words(0, 0, 0); 64];
+                let mut parsed_len = 0usize;
+                let mut cur = 9usize;
+                for _ in 0..count {
+                    if cur >= raw_len {
+                        return None;
+                    }
+                    let ct = raw[cur];
+                    cur += 1;
+                    let elem = match ct {
+                        0 => ParsedElem::Words(0, 0, 0),
+                        1 => {
+                            if cur >= raw_len || raw[cur] > 1 {
+                                return None;
+                            }
+                            let b = raw[cur];
+                            cur += 1;
+                            ParsedElem::Words(1, u64::from(b), 0)
+                        }
+                        2..=4 => {
+                            let end = cur.checked_add(8)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let v = u64::from_le_bytes(raw[cur..end].try_into().unwrap());
+                            cur = end;
+                            ParsedElem::Words(u64::from(ct), v, 0)
+                        }
+                        5 => {
+                            let hdr_end = cur.checked_add(4)?;
+                            if hdr_end > raw_len {
+                                return None;
+                            }
+                            let n = u32::from_le_bytes(raw[cur..hdr_end].try_into().unwrap()) as usize;
+                            let end = hdr_end.checked_add(n)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let name = match &raw[hdr_end..end] {
+                                b"nil" => "nil",
+                                b"true" => "true",
+                                b"false" => "false",
+                                b"ok" => "ok",
+                                b"error" => "error",
+                                b"undefined" => "undefined",
+                                _ => return None,
+                            };
+                            cur = end;
+                            let aid = celc_mir::atom::AtomId::try_intern(name).ok()?;
+                            ParsedElem::Words(5, aid.raw(), 0)
+                        }
+                        6 => {
+                            let hdr_end = cur.checked_add(4)?;
+                            if hdr_end > raw_len {
+                                return None;
+                            }
+                            let n = u32::from_le_bytes(raw[cur..hdr_end].try_into().unwrap()) as usize;
+                            let end = hdr_end.checked_add(n)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let _ = std::str::from_utf8(&raw[hdr_end..end]).ok()?;
+                            cur = end;
+                            ParsedElem::Str(hdr_end, end)
+                        }
+                        7 => {
+                            let hdr_end = cur.checked_add(4)?;
+                            if hdr_end > raw_len {
+                                return None;
+                            }
+                            let n = u32::from_le_bytes(raw[cur..hdr_end].try_into().unwrap()) as usize;
+                            let end = hdr_end.checked_add(n)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            cur = end;
+                            ParsedElem::Bin(hdr_end, end)
+                        }
+                        11 => {
+                            if cur >= raw_len {
+                                return None;
+                            }
+                            let v = ((raw[cur] as i8) as i64) as u64;
+                            cur += 1;
+                            ParsedElem::Words(11, v, 0)
+                        }
+                        12 => {
+                            if cur >= raw_len {
+                                return None;
+                            }
+                            let v = u64::from(raw[cur]);
+                            cur += 1;
+                            ParsedElem::Words(12, v, 0)
+                        }
+                        13 => {
+                            let end = cur.checked_add(2)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let v = (i16::from_le_bytes([raw[cur], raw[cur + 1]]) as i64) as u64;
+                            cur = end;
+                            ParsedElem::Words(13, v, 0)
+                        }
+                        14 => {
+                            let end = cur.checked_add(2)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let v = u64::from(u16::from_le_bytes([raw[cur], raw[cur + 1]]));
+                            cur = end;
+                            ParsedElem::Words(14, v, 0)
+                        }
+                        15 => {
+                            let end = cur.checked_add(4)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let v = (i32::from_le_bytes(raw[cur..end].try_into().unwrap()) as i64) as u64;
+                            cur = end;
+                            ParsedElem::Words(15, v, 0)
+                        }
+                        16 | 19 => {
+                            let end = cur.checked_add(4)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let v = u64::from(u32::from_le_bytes(raw[cur..end].try_into().unwrap()));
+                            cur = end;
+                            ParsedElem::Words(u64::from(ct), v, 0)
+                        }
+                        17 | 18 => {
+                            let end = cur.checked_add(16)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let lo = u64::from_le_bytes(raw[cur..cur + 8].try_into().unwrap());
+                            let hi = u64::from_le_bytes(raw[cur + 8..end].try_into().unwrap());
+                            cur = end;
+                            ParsedElem::Words(u64::from(ct), lo, hi)
+                        }
+                        20 => {
+                            let end = cur.checked_add(4)?;
+                            if end > raw_len {
+                                return None;
+                            }
+                            let c = char::from_u32(u32::from_le_bytes(raw[cur..end].try_into().unwrap()))?;
+                            cur = end;
+                            ParsedElem::Words(20, u64::from(c as u32), 0)
+                        }
+                        _ => return None,
+                    };
+                    parsed_buf[parsed_len] = elem;
+                    parsed_len += 1;
+                }
+                if cur != raw_len {
+                    return None;
+                }
+                let src_bin = bin.clone();
+                if !super::map::check_mem(ctx, raw_len.saturating_add(count * 40)) {
+                    return Some(Err(FAULT_MEMORY as u8));
+                }
+                let mut handles = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
+                for &elem in &parsed_buf[..parsed_len] {
+                    let words = match elem {
+                        ParsedElem::Words(et, ew0, ew1) => [et, ew0, ew1],
+                        ParsedElem::Str(s, e) => {
+                            let text_str = unsafe { std::str::from_utf8_unchecked(&src_bin.as_slice()[s..e]) }.to_owned();
+                            let th = ctx.texts.len() as u64;
+                            ctx.texts.push(text_str);
+                            [6, th, 0]
+                        }
+                        ParsedElem::Bin(s, e) => {
+                            let sub = src_bin.slice_view(s, e)?;
+                            let Some(bh) = super::binary::push_view(ctx, sub) else {
+                                return Some(Err(FAULT_MEMORY as u8));
+                            };
+                            [7, bh, 0]
+                        }
+                    };
+                    handles.push(super::host_heap::store_local_term(ctx, term_shape_id, words));
+                }
+                let elem_shape_id = super::register_runtime_clone_plan(ctx, heap_term_shape);
+                let max_len = celc_mir::sum_layout::max_container_items();
+                let vec_h = super::vec::push_vec(
+                    ctx,
+                    super::vec::JitVec {
+                        elem_slots: 1,
+                        elem_shape_id,
+                        max_len,
+                        capacity: count,
+                        data: super::vec::VecStorage::Owned(handles),
+                    },
+                );
+                (u64::from(tag), vec_h, 0)
+            }
+            _ => return None,
+        };
+        ctx.ret_slots[0] = 0;
+        ctx.ret_slots[1] = t;
+        ctx.ret_slots[2] = w0;
+        ctx.ret_slots[3] = w1;
+        ctx.slice_fuel -= 1 + (raw_len as i64 >> 6);
+        if ctx.slice_fuel <= 0 {
+            let st = super::jit_safepoint(ctx);
+            if st != 0 {
+                return Some(Err(st));
+            }
+        }
+        return Some(Ok(()));
+    }
+
+    None
 }
 
 #[inline]
@@ -3369,7 +4002,7 @@ fn fast_direct_store_get(ctx: &mut JitContext<'_>) -> u8 {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
     };
-    let shared_key = ctx.binaries[key_handle].to_shared_bytes();
+    let shared_key = super::binary::export_shared_bytes(ctx, key_handle);
     let result_shape = Arc::new(ValueShape::Result(
         Box::new(ValueShape::Option(Box::new(ValueShape::Binary))),
         Box::new(ValueShape::HeapText),
@@ -3448,8 +4081,8 @@ fn fast_direct_store_put(ctx: &mut JitContext<'_>) -> u8 {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
     };
-    let shared_key = ctx.binaries[key_handle].to_shared_bytes();
-    let shared_val = ctx.binaries[val_handle].to_shared_bytes();
+    let shared_key = super::binary::export_shared_bytes(ctx, key_handle);
+    let shared_val = super::binary::export_shared_bytes(ctx, val_handle);
     let result_shape = Arc::new(ValueShape::Result(
         Box::new(ValueShape::Bool),
         Box::new(ValueShape::HeapText),
@@ -3494,7 +4127,7 @@ fn fast_direct_store_append(ctx: &mut JitContext<'_>) -> u8 {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
     };
-    let shared_val = ctx.binaries[val_handle].to_shared_bytes();
+    let shared_val = super::binary::export_shared_bytes(ctx, val_handle);
     let result_shape = Arc::new(ValueShape::Result(
         Box::new(ValueShape::U64),
         Box::new(ValueShape::HeapText),
@@ -3535,7 +4168,7 @@ fn fast_direct_store_remove(ctx: &mut JitContext<'_>) -> u8 {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
     };
-    let shared_key = ctx.binaries[key_handle].to_shared_bytes();
+    let shared_key = super::binary::export_shared_bytes(ctx, key_handle);
     let result_shape = Arc::new(ValueShape::Result(
         Box::new(ValueShape::Bool),
         Box::new(ValueShape::HeapText),
@@ -3651,7 +4284,7 @@ fn fast_direct_udp_send(ctx: &mut JitContext<'_>) -> u8 {
                 return FAULT_HOST_CALL as u8;
             };
             let ip_owned = super::text::resolve_str(ctx, ip_handle).unwrap_or("").to_owned();
-            let shared_bytes = ctx.binaries[bin_handle].to_shared_bytes();
+            let shared_bytes = super::binary::export_shared_bytes(ctx, bin_handle);
             let result_shape = Arc::new(ValueShape::Result(
                 Box::new(ValueShape::U64),
                 Box::new(ValueShape::HeapText),
@@ -3810,7 +4443,7 @@ fn finish_ws_recv_reply(
 }
 
 fn fast_direct_ws_send(ctx: &mut JitContext<'_>) -> u8 {
-    let Some(host) = ctx.table_point_host else {
+    let Some(_host) = ctx.table_point_host else {
         ctx.codec_error = Some("direct ws host not attached".into());
         return FAULT_HOST_CALL as u8;
     };
@@ -3818,16 +4451,14 @@ fn fast_direct_ws_send(ctx: &mut JitContext<'_>) -> u8 {
     let opcode = ctx.arg_slots[1];
     let bin_handle = ctx.arg_slots[2] as usize;
     ctx.slice_fuel -= 1;
-    let Some(bin) = ctx.binaries.get(bin_handle) else {
+    if bin_handle >= ctx.binaries.len() {
         return FAULT_INVALID_VALUE as u8;
-    };
-    let shared_body = bin.to_shared_bytes();
-    // Large payloads (> 64 KiB, e.g. 1 MiB frames) cannot flush synchronously in a single
-    // nonblocking write on typical socket SNDBUFs; bypass the speculative `try_send_inline`
-    // + fingerprint check and hand directly to async flush to avoid double work.
-    let outcome = if shared_body.len() > 65_536 {
+    }
+    let shared_body = super::binary::export_shared_bytes(ctx, bin_handle);
+    let outcome = if shared_body.len() > 4 * 1024 * 1024 {
         Ok(crate::owned_async::WsSendInlineOutcome::Fallback)
     } else {
+        let host = ctx.table_point_host.unwrap();
         host.ws_send_inline(handle, opcode, &shared_body)
     };
     match outcome {
@@ -4218,29 +4849,39 @@ fn fast_direct_proc_value_fallback(
 ) -> u8 {
     ctx.sync_text_fast();
     super::vec::sync_all_vec_lens(ctx);
-    let Some(host) = ctx.table_point_host else {
+    super::binary::sync_all_binary_lens(ctx);
+    if ctx.table_point_host.is_none() {
         return FAULT_HOST_CALL as u8;
-    };
+    }
     const EMPTY_VAL: super::Value = super::Value::None;
     let mut stack_args = [EMPTY_VAL; 4];
     let mut heap_args = Vec::new();
     let argc = call.arguments.len();
-    let args_slice: &mut [super::Value] = if argc <= stack_args.len() {
+    if argc <= stack_args.len() {
         for (i, (shape, range)) in call.arguments.iter().enumerate() {
             let Some((val, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                super::binary::refresh_shared_write_caps(ctx);
                 return FAULT_INVALID_VALUE as u8;
             };
             stack_args[i] = val;
         }
-        &mut stack_args[..argc]
     } else {
         heap_args.reserve(argc);
         for (shape, range) in &call.arguments {
             let Some((val, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                super::binary::refresh_shared_write_caps(ctx);
                 return FAULT_INVALID_VALUE as u8;
             };
             heap_args.push(val);
         }
+    }
+    super::binary::refresh_shared_write_caps(ctx);
+    let Some(host) = ctx.table_point_host else {
+        return FAULT_HOST_CALL as u8;
+    };
+    let args_slice: &mut [super::Value] = if argc <= stack_args.len() {
+        &mut stack_args[..argc]
+    } else {
         heap_args.as_mut_slice()
     };
     let inv = if ctx.stackless_proc_mode { ctx.io_invocation.max(1) } else { ctx.io_invocation };
@@ -4337,14 +4978,17 @@ fn fast_direct_proc_value_fallback(
 }
 
 fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static str) -> u8 {
-    let Some(host) = ctx.table_point_host else {
+    if ctx.table_point_host.is_none() {
         ctx.codec_error = Some("direct protocol host not attached".into());
         return FAULT_HOST_CALL as u8;
-    };
+    }
     let Some(result_shape_ref) = call.result.as_ref() else {
         return FAULT_INVALID_VALUE as u8;
     };
     ctx.slice_fuel -= 1;
+    ctx.sync_text_fast();
+    super::vec::sync_all_vec_lens(ctx);
+    super::binary::sync_all_binary_lens(ctx);
     const EMPTY_ARG: celc_mir::sum_layout::Value = celc_mir::sum_layout::Value::Bool(false);
     let mut stack_args = [EMPTY_ARG; 6];
     let mut heap_args = Vec::new();
@@ -4352,6 +4996,7 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
     if argc <= stack_args.len() {
         for (i, (shape, range)) in call.arguments.iter().enumerate() {
             let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                super::binary::refresh_shared_write_caps(ctx);
                 return FAULT_INVALID_VALUE as u8;
             };
             stack_args[i] = value;
@@ -4360,11 +5005,17 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
         heap_args.reserve(argc);
         for (shape, range) in &call.arguments {
             let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                super::binary::refresh_shared_write_caps(ctx);
                 return FAULT_INVALID_VALUE as u8;
             };
             heap_args.push(value);
         }
     }
+    super::binary::refresh_shared_write_caps(ctx);
+    let Some(host) = ctx.table_point_host else {
+        ctx.codec_error = Some("direct protocol host not attached".into());
+        return FAULT_HOST_CALL as u8;
+    };
     let args_slice: &[celc_mir::sum_layout::Value] = if argc <= stack_args.len() {
         &stack_args[..argc]
     } else {
@@ -4449,7 +5100,7 @@ fn fast_direct_tcp_write(ctx: &mut JitContext<'_>) -> u8 {
             }
         }
         Ok(crate::owned_async::TcpWriteInlineOutcome::Fallback(partial)) => {
-            let shared_bytes = ctx.binaries[bin_handle].to_shared_bytes();
+            let shared_bytes = super::binary::export_shared_bytes(ctx, bin_handle);
             let result_shape = Arc::new(ValueShape::Result(
                 Box::new(ValueShape::U64),
                 Box::new(ValueShape::HeapText),
@@ -4523,7 +5174,9 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
     }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Target::DirectSend { .. } = &call.target {
-            return execute(ctx, call).err().unwrap_or(0);
+            let res = execute(ctx, call);
+            super::binary::refresh_shared_write_caps(ctx);
+            return res.err().unwrap_or(0);
         }
         if let Target::DirectTcpRead { reuse_slot } = call.target {
             return fast_direct_tcp_read(ctx, reuse_slot);
@@ -4596,7 +5249,9 @@ pub(super) extern "C" fn invoke(raw: *mut JitContext, index: u32) -> u8 {
                 return status;
             }
         }
-        execute(ctx, call).err().unwrap_or(0)
+        let res = execute(ctx, call);
+        super::binary::refresh_shared_write_caps(ctx);
+        res.err().unwrap_or(0)
     })) {
         Ok(status) => status,
         Err(_) => super::FAULT_TRAP as u8,
@@ -5390,36 +6045,76 @@ pub(super) extern "C" fn jit_atomic_u64(
         1 => crate::concurrent::AtomicU64Op::Store,
         _ => crate::concurrent::AtomicU64Op::FetchAdd,
     };
-    let res = if ctx.last_atomic_miss_id == id {
-        if let Some((slot, closed_ptr, val_ptr)) = reg.clone_atomic_u64_slot(id) {
-            let r = match slot.value() {
-                crate::concurrent::Resource::Atomic(cell) => cell.execute_u64(aop, arg),
-                _ => Err("closed, foreign or incorrect shared resource handle".into()),
-            };
-            ctx.cached_atomic = Some(slot);
-            ctx.cached_atomic_id = id;
-            ctx.cached_atomic_closed_ptr = closed_ptr;
-            ctx.cached_atomic_val_ptr = val_ptr;
-            r
-        } else {
-            if ctx.cached_atomic_id == id {
-                ctx.cached_atomic = None;
-                ctx.cached_atomic_id = 0;
-                ctx.cached_atomic_closed_ptr = std::ptr::null();
-                ctx.cached_atomic_val_ptr = std::ptr::null();
+    let res = if let Some((slot, closed_ptr, val_ptr)) = reg.clone_atomic_u64_slot(id) {
+        let r = match slot.value() {
+            crate::concurrent::Resource::Atomic(cell) => cell.execute_u64(aop, arg),
+            _ => Err("closed, foreign or incorrect shared resource handle".into()),
+        };
+        if r.is_ok() {
+            let raw_slot_idx = (id & 0xFFFFF) as usize;
+            let target_cap = reg
+                .live_atomic_count()
+                .max(raw_slot_idx.saturating_add(1))
+                .max(16)
+                .next_power_of_two()
+                .min(16384);
+            if ctx.atomic_cache_slots.len() < target_cap {
+                let new_mask = target_cap - 1;
+                let mut new_slots = vec![super::EMPTY_ATOMIC_SLOT; target_cap];
+                let mut new_pins: Vec<Option<crate::concurrent::TableSlot>> = vec![None; target_cap];
+                let mut populated = 0usize;
+                for (old_s, old_p) in ctx
+                    .atomic_cache_slots
+                    .drain(..)
+                    .zip(ctx.atomic_cache_pins.drain(..))
+                {
+                    if old_s.id != 0 {
+                        if let Some(pin) = old_p {
+                            if !pin.is_closed() {
+                                let dst = (old_s.id as usize) & new_mask;
+                                if new_slots[dst].id == 0 {
+                                    populated += 1;
+                                }
+                                new_slots[dst] = old_s;
+                                new_pins[dst] = Some(pin);
+                            }
+                        }
+                    }
+                }
+                ctx.atomic_cache_slots = new_slots;
+                ctx.atomic_cache_pins = new_pins;
+                ctx.atomic_cache_ptr = ctx.atomic_cache_slots.as_ptr();
+                ctx.atomic_cache_mask = new_mask as u64;
+                ctx.atomic_cache_populated = populated;
             }
-            Err("closed, foreign or incorrect shared resource handle".into())
-        }
-    } else {
-        ctx.last_atomic_miss_id = id;
-        let r = reg.atomic_u64(aop, id, arg);
-        if r.is_err() && ctx.cached_atomic_id == id {
-            ctx.cached_atomic = None;
-            ctx.cached_atomic_id = 0;
-            ctx.cached_atomic_closed_ptr = std::ptr::null();
-            ctx.cached_atomic_val_ptr = std::ptr::null();
+            let idx = (id as usize) & (ctx.atomic_cache_mask as usize);
+            let cur_id = ctx.atomic_cache_slots[idx].id;
+            let can_install = if cur_id == 0 {
+                ctx.atomic_cache_populated += 1;
+                true
+            } else if cur_id == id || ctx.last_atomic_miss_id == id {
+                true
+            } else {
+                unsafe { *ctx.atomic_cache_slots[idx].closed_ptr != 0 }
+            };
+            if can_install {
+                ctx.atomic_cache_slots[idx] = super::AtomicCacheSlot {
+                    id,
+                    closed_ptr,
+                    val_ptr,
+                    _pad: 0,
+                };
+                ctx.atomic_cache_pins[idx] = Some(slot);
+            } else {
+                ctx.last_atomic_miss_id = id;
+            }
+        } else {
+            ctx.invalidate_atomic_cache_id(id);
         }
         r
+    } else {
+        ctx.invalidate_atomic_cache_id(id);
+        Err("closed, foreign or incorrect shared resource handle".into())
     };
     write_result_u64_unmetered(ctx, res)
 }
