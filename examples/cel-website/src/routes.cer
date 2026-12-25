@@ -34,6 +34,7 @@ find_asset(target: String): Option<{String, String}> ->
         "/editor.css" -> Some({"editor.css", "text/css; charset=utf-8"});
         "/site.js" -> Some({"site.js", "text/javascript; charset=utf-8"});
         "/brand.js" -> Some({"brand.js", "text/javascript; charset=utf-8"});
+        "/fx-worker.js" -> Some({"fx-worker.js", "text/javascript; charset=utf-8"});
         "/performance-reading.js" -> Some({"performance-reading.js", "text/javascript; charset=utf-8"});
         "/reading.js" -> Some({"reading.js", "text/javascript; charset=utf-8"});
         "/guide.js" -> Some({"guide.js", "text/javascript; charset=utf-8"});

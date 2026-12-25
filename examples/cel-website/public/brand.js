@@ -9,7 +9,7 @@
         running: { color: "#5eabff", core: "#eef6ff", zh: "蓝色 · 运行", en: "Blue · running" },
         done: { color: "#76f763", core: "#f4ffe0", zh: "绿色 · 完成", en: "Green · complete" }
     };
-    // Coordinates calibrated to the square cel-signal.webp art in 0..100 space.
+    // Fallback main-thread coordinates & draw routines (only used if OffscreenCanvas Worker is unavailable).
     const die = { x: 49.5, y: 69.0 };
     const hub = { x: 50.0, y: 33.0 };
     const orange = { x: 18.5, y: 19.0 };
@@ -25,22 +25,14 @@
         { pos: blue, color: states.running.color, r: 12, phase: 3.6 },
         { pos: green, color: states.done.color, r: 12, phase: 4.5 }
     ];
-    // Continuous color-matched signal balls gliding along the artwork's glowing arcs & chip traces.
     const ambientPaths = [
-        // Upper sweeping violet-blue orbit: Orange -> Blue
         { p0: orange, p1: { x: 49, y: 10 }, p2: blue, color: "#d494ff", core: "#ffffff", speed: 0.52, offset: 0.00 },
-        // Left sweeping warm amber orbit: Orange -> Green
         { p0: orange, p1: { x: 15, y: 44 }, p2: green, color: "#ffad3b", core: "#fff6d6", speed: 0.46, offset: 0.28 },
-        // Lower sweeping electric cyan orbit: Cyan -> Blue
         { p0: cyan, p1: { x: 54, y: 52 }, p2: blue, color: "#3cf4ff", core: "#ebffff", speed: 0.56, offset: 0.54 },
-        // Right emerald orbit: Blue -> Green
         { p0: blue, p1: { x: 81, y: 45 }, p2: green, color: "#76f763", core: "#f4ffe0", speed: 0.60, offset: 0.78 },
-        // Chip gold circuit trace: Die -> Left gold pad
         { p0: die, p1: { x: 33, y: 63 }, p2: { x: 20, y: 71 }, color: "#ffca4f", core: "#fff8db", speed: 0.64, offset: 0.16 },
-        // Chip cyan circuit trace: Die -> Right-bottom cyan pad
         { p0: die, p1: { x: 71, y: 70 }, p2: { x: 44, y: 79 }, color: "#42f6ff", core: "#ebffff", speed: 0.64, offset: 0.66 }
     ];
-    // Radial broadcast paths triggered on click / hover.
     const burstSpokes = [
         { p0: hub, p1: { x: 35, y: 23 }, p2: orange, color: states.waiting.color, core: states.waiting.core, delay: 0.12 },
         { p0: hub, p1: { x: 39, y: 32 }, p2: silver, color: states.idle.color, core: states.idle.core, delay: 0.16 },
@@ -80,14 +72,12 @@
         ctx.fillRect(x - r, y - r, r * 2, r * 2);
         ctx.restore();
     }
-    // Draw a crisp, high-contrast glowing signal ball with a luminous comet tail.
     function drawSignalBall(ctx, p0, p1, p2, t, color, core, radius, tailLen, alpha = 1) {
         if (t <= 0 || t >= 1 || alpha <= 0.01)
             return;
         const fade = Math.min(1, t * 8, (1 - t) * 8) * alpha;
         if (fade <= 0.01)
             return;
-        // Tapered glowing comet tail
         const steps = 8;
         ctx.save();
         ctx.lineCap = "round";
@@ -111,22 +101,18 @@
         }
         ctx.restore();
         const head = quadAt(p0, p1, p2, t);
-        // Outer colored bloom
         glow(ctx, head.x, head.y, radius * 3.1, color, 0.9 * fade);
-        // Subtle dark contrast rim so the ball stays unmistakable over bright artwork
         ctx.save();
         ctx.globalAlpha = 0.55 * fade;
         ctx.fillStyle = "#120a24";
         ctx.beginPath();
         ctx.arc(head.x, head.y, radius * 1.18, 0, Math.PI * 2);
         ctx.fill();
-        // Vivid colored bead
         ctx.globalAlpha = fade;
         ctx.fillStyle = color;
         ctx.beginPath();
         ctx.arc(head.x, head.y, radius, 0, Math.PI * 2);
         ctx.fill();
-        // Hot white specular center
         ctx.fillStyle = core;
         ctx.beginPath();
         ctx.arc(head.x - radius * 0.18, head.y - radius * 0.18, radius * 0.58, 0, Math.PI * 2);
@@ -140,26 +126,21 @@
         ctx.clearRect(0, 0, 100, 100);
         const breath = 0.5 + 0.5 * Math.sin(ambientSec * 2.0);
         const burstActive = burstProgress < 1;
-        // 1. Breathing glow on chip die & orbs
         const dieFlash = burstActive ? Math.sin(Math.PI * ramp(burstProgress, 0, 0.35)) : 0;
         glow(ctx, die.x, die.y, 16 + 8 * dieFlash, "#7ef6ff", 0.18 + 0.14 * breath + 0.55 * dieFlash);
         for (const orb of orbList) {
             const b = 0.5 + 0.5 * Math.sin(ambientSec * 1.8 + orb.phase);
             glow(ctx, orb.pos.x, orb.pos.y, orb.r, orb.color, 0.08 + 0.10 * b);
         }
-        // 2. Continuous ambient color-matched signal balls gliding along the rings & chip traces
         for (const path of ambientPaths) {
             const cycle = (ambientSec * path.speed + path.offset) % 1;
             drawSignalBall(ctx, path.p0, path.p1, path.p2, cycle, path.color, path.core, 3.3, 0.28, 0.95);
         }
-        // 3. Click / Hover burst sequence: Die -> Hub -> 5 colored balls out -> Orbit relay!
         if (burstActive) {
-            // Phase A: Chip die shoots a bright cyan-violet pulse up into the Purple Hub
             const upT = ramp(burstProgress, 0.0, 0.24);
             if (upT > 0 && upT < 1) {
                 drawSignalBall(ctx, die, { x: 50, y: 51 }, hub, upT, "#7ef6ff", "#ffffff", 4.4, 0.34, 1);
             }
-            // Expanding bright energy ring from chip die
             const ringT = ramp(burstProgress, 0.0, 0.48);
             if (ringT > 0 && ringT < 1) {
                 const ease = 1 - (1 - ringT) ** 2;
@@ -173,10 +154,8 @@
                 ctx.stroke();
                 ctx.restore();
             }
-            // Hub flash
             const hubFlash = Math.sin(Math.PI * ramp(burstProgress, 0.15, 0.42));
             glow(ctx, hub.x, hub.y, 24, states.broadcasting.color, 0.85 * hubFlash);
-            // Phase B: 5 bright color-matched signal balls shoot from Hub to each orb
             for (const spoke of burstSpokes) {
                 const t = ramp(burstProgress, spoke.delay, spoke.delay + 0.34);
                 if (t > 0 && t < 1) {
@@ -187,7 +166,6 @@
                     glow(ctx, spoke.p2.x, spoke.p2.y, 18, spoke.color, 0.88 * arrive);
                 }
             }
-            // Phase C: Fast relay signal balls racing around the outer colored rings + chip traces
             const relayT = ramp(burstProgress, 0.44, 0.96);
             if (relayT > 0 && relayT < 1) {
                 drawSignalBall(ctx, orange, { x: 49, y: 10 }, blue, relayT, "#ffbe4d", "#ffffff", 4.0, 0.34, 1);
@@ -197,7 +175,6 @@
                 drawSignalBall(ctx, die, { x: 71, y: 70 }, { x: 44, y: 79 }, relayT, "#44f8ff", "#ffffff", 3.6, 0.30, 1);
             }
         }
-        // 4. Twinkling stardust glints
         ctx.save();
         ctx.globalCompositeOperation = "lighter";
         for (const s of sparkles) {
@@ -227,7 +204,10 @@
     class CelSignal extends HTMLElement {
         img = document.createElement("img");
         canvas = document.createElement("canvas");
-        ctx = this.canvas.getContext("2d");
+        ctx = null;
+        worker = null;
+        workerId = 0;
+        transferred = false;
         frame = 0;
         link = null;
         observer = null;
@@ -242,19 +222,62 @@
                 const legend = Object.values(states).map(state => state[lang]).join(lang === "zh" ? "，" : ", ");
                 this.link.setAttribute("aria-description", legend);
             }
+            const inHeader = Boolean(this.closest("header"));
             this.img.className = "cel-signal-art";
             this.img.src = "/cel-signal.webp";
             this.img.alt = "";
             this.img.decoding = "async";
+            this.img.loading = inHeader ? "eager" : "lazy";
+            // If this custom element was re-connected after transferControlToOffscreen, allocate a fresh canvas.
+            if (this.transferred) {
+                this.canvas = document.createElement("canvas");
+                this.transferred = false;
+            }
             this.canvas.className = "cel-signal-fx";
             const dpr = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
-            this.canvas.width = this.canvas.height = Math.round(96 * dpr);
+            const size = Math.round(96 * dpr);
             this.replaceChildren(this.img, this.canvas);
-            if (!this.ctx)
-                return;
+            const initialBurst = !introduced && inHeader;
+            if (initialBurst)
+                introduced = true;
+            const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            // Prefer running all continuous radial-gradient & comet-tail rendering on the dedicated background Worker thread.
+            const hub = window.CelFx;
+            if (hub && typeof this.canvas.transferControlToOffscreen === "function") {
+                const worker = hub.acquire();
+                if (worker) {
+                    try {
+                        const offscreen = this.canvas.transferControlToOffscreen();
+                        this.transferred = true;
+                        this.worker = worker;
+                        this.workerId = hub.nextId();
+                        worker.postMessage({
+                            type: "init-signal",
+                            id: this.workerId,
+                            canvas: offscreen,
+                            size,
+                            burst: initialBurst,
+                            reducedMotion
+                        }, [offscreen]);
+                    }
+                    catch {
+                        this.worker = null;
+                        this.workerId = 0;
+                    }
+                }
+            }
+            if (!this.worker && !this.transferred) {
+                this.canvas.width = this.canvas.height = size;
+                this.ctx = this.canvas.getContext("2d");
+                if (!this.ctx)
+                    return;
+                if (initialBurst && !reducedMotion) {
+                    this.burstStart = performance.now();
+                }
+            }
             const target = this.link ?? this;
-            target.addEventListener("pointerenter", this.triggerBurst);
-            target.addEventListener("pointerdown", this.restartBurst);
+            target.addEventListener("pointerenter", this.triggerBurst, { passive: true });
+            target.addEventListener("pointerdown", this.restartBurst, { passive: true });
             target.addEventListener("focus", this.triggerBurst);
             document.addEventListener("visibilitychange", this.onPolicyChange);
             if ("IntersectionObserver" in window) {
@@ -264,13 +287,14 @@
                 }, { threshold: 0.05 });
                 this.observer.observe(this);
             }
-            if (!introduced && this.closest("header")) {
-                introduced = true;
-                this.burstStart = performance.now();
-            }
             this.syncLoop();
         }
         disconnectedCallback() {
+            if (this.worker && this.workerId) {
+                this.worker.postMessage({ type: "dispose", id: this.workerId });
+                this.worker = null;
+                this.workerId = 0;
+            }
             this.stopLoop();
             this.observer?.disconnect();
             this.observer = null;
@@ -290,14 +314,20 @@
             this.syncLoop();
         };
         triggerBurst = () => {
-            if (!this.ctx)
+            if (this.worker && this.workerId) {
+                this.worker.postMessage({ type: "signal-burst", id: this.workerId, restart: false });
                 return;
-            if (this.burstStart !== null)
+            }
+            if (!this.ctx || this.burstStart !== null)
                 return;
             this.burstStart = performance.now();
             this.syncLoop();
         };
         restartBurst = () => {
+            if (this.worker && this.workerId) {
+                this.worker.postMessage({ type: "signal-burst", id: this.workerId, restart: true });
+                return;
+            }
             if (!this.ctx)
                 return;
             this.burstStart = performance.now();
@@ -306,6 +336,15 @@
             }
         };
         syncLoop() {
+            if (this.worker && this.workerId) {
+                this.worker.postMessage({
+                    type: "signal-state",
+                    id: this.workerId,
+                    visible: this.visible,
+                    hidden: document.hidden
+                });
+                return;
+            }
             if (!this.ctx)
                 return;
             if (document.hidden || !this.visible) {
@@ -328,8 +367,7 @@
                     this.burstStart = null;
                 }
             }
-            // Ambient motion is decorative: 30 fps keeps it smooth while halving paint work.
-            if (this.burstStart === null && now - this.lastDraw < 30) {
+            if (this.burstStart === null && now - this.lastDraw < 32) {
                 this.frame = requestAnimationFrame(this.tick);
                 return;
             }

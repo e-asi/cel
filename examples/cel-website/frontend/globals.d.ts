@@ -25,13 +25,21 @@ interface EditorOptions {
   mode?: ExecutionMode;
 }
 
+interface CelFxHub {
+  acquire(): Worker | null;
+  nextId(): number;
+  onDelivered(id: number, callback: () => void): () => void;
+}
+
 interface Window {
   CelCode?: (source: string) => string;
   CelReading: ReadingEntry[];
   CelPerformanceReading: ReadingEntry[];
   CelStdlib: Record<string, Record<string, string>>;
   CelGuide: { render(view: { lang: SiteLanguage; path: string; root: HTMLElement }): void };
+  CelFx?: CelFxHub;
   CelEditor: {
+    __stub?: boolean;
     open(source?: string, options?: EditorOptions): void;
     setLanguage(lang: SiteLanguage): void;
   };

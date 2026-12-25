@@ -560,108 +560,217 @@ main(): i64 ->
 
   function mountMap(figure: HTMLElement) {
     const canvas = figure.querySelector("canvas")!;
-    const context = canvas.getContext("2d");
-    if (!context) return null;
-    const ct = context;
     const legend = figure.querySelector(".map-legend")!;
-    let frame = 0;
-    let started = 0;
-    const nodes = [
-      { x: -1.85, y: 1.35, h: 21, w: .71, name: "client", label: [-37, 23] },
-      { x: -.25, y: -.60, h: 53, w: .94, name: "scheduler", label: [-41, -8] },
-      { x: 1.70, y: -1.80, h: 22, w: .70, name: "worker_a", label: [-25, -9] },
-      { x: 2.03, y: 1.00, h: 28, w: .72, name: "worker_b", label: [11, 19] }
-    ];
-    const project = (x: number, y: number, z=0): Point => [266 + 51 * (x-y), 188 + 25 * (x+y)-z];
-    function line(points: Point[], color: string, width = 1) {
-      ct.beginPath(); points.forEach(([x,y],i) => i ? ct.lineTo(x,y) : ct.moveTo(x,y)); ct.strokeStyle = color; ct.lineWidth = width; ct.stroke();
-    }
-    function face(points: Point[], fill: string, stroke?: string) {
-      ct.beginPath(); points.forEach(([x,y],i) => i ? ct.lineTo(x,y) : ct.moveTo(x,y)); ct.closePath();
-      ct.fillStyle = fill; ct.fill(); if (stroke) { ct.strokeStyle = stroke; ct.lineWidth = 1; ct.stroke(); }
-    }
-    function square(x: number, y: number, w: number, z: number) {
-      return [[-1,-1],[1,-1],[1,1],[-1,1]].map(([dx,dy]) => project(x+dx*w/2,y+dy*w/2,z));
-    }
-    function block(x: number, y: number, w: number, h: number, base: number, palette: string[]) {
-      const upper = square(x,y,w,base+h), lower = square(x,y,w,base);
-      face([upper[1],upper[2],lower[2],lower[1]],palette[1],palette[3]);
-      face([upper[2],upper[3],lower[3],lower[2]],palette[2],palette[3]);
-      face(upper,palette[0],palette[3]);
-    }
-    function draw(time = 0) {
+    const pulse = figure.querySelector<HTMLButtonElement>(".map-pulse")!;
+    let disposed = false;
+    let bootFrame = 0;
+    let bootIdle = 0;
+    let pendingSend = false;
+    let worker: Worker | null = null;
+    let workerId = 0;
+    let offDelivered: (() => void) | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let visObserver: IntersectionObserver | null = null;
+    let onVisChange: (() => void) | null = null;
+    let fallbackCancel: (() => void) | null = null;
+    let fallbackSend: (() => void) | null = null;
+
+    const measureCanvas = (): [number, number] => {
       const box = canvas.getBoundingClientRect();
-      if (!box.width || !box.height) return;
-      const dpr = Math.min(window.devicePixelRatio || 1,2);
-      const width = Math.round(box.width*dpr), height = Math.round(box.height*dpr);
-      if (canvas.width !== width || canvas.height !== height) { canvas.width=width; canvas.height=height; }
-      ct.setTransform(width/545,0,0,height/337,0,0); ct.clearRect(0,0,545,337);
-      for (let i=-12;i<=12;i+=.5) {
-        const color = Number.isInteger(i) ? "#7499e02a" : "#7499e010";
-        line([project(i,-12),project(i,12)],color,.8); line([project(-12,i),project(12,i)],color,.8);
-      }
-      const paths: Point[][] = [
-        [[-1.85,1.35],[-1.85,-.60],[-.25,-.60]],
-        [[-.25,-.60],[-.25,-1.80],[1.70,-1.80]],
-        [[-.25,-.60],[2.03,-.60],[2.03,1.00]]
+      if (!box.width || !box.height) return [0, 0];
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      return [Math.round(box.width * dpr), Math.round(box.height * dpr)];
+    };
+
+    function mountMainThreadFallback() {
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      const ct = context;
+      let frame = 0;
+      let started = 0;
+      const nodes = [
+        { x: -1.85, y: 1.35, h: 21, w: .71, name: "client", label: [-37, 23] },
+        { x: -.25, y: -.60, h: 53, w: .94, name: "scheduler", label: [-41, -8] },
+        { x: 1.70, y: -1.80, h: 22, w: .70, name: "worker_a", label: [-25, -9] },
+        { x: 2.03, y: 1.00, h: 28, w: .72, name: "worker_b", label: [11, 19] }
       ];
-      const inMotion = started > 0 && time >= started;
-      const progress = inMotion ? Math.min((time-started)/1450,1) : -.1;
-      paths.forEach((path,i) => {
-        const pts = path.map(p => project(p[0],p[1],2));
-        line(pts,"#285877",3.8); ct.setLineDash([4,4]); line(pts,"#7fe8ff",1.5); ct.setLineDash([]);
-        const position = i === 0 ? progress*2 : (progress-.5)*2;
-        const p = Math.min(1,Math.max(0,position));
-        if (position > 0 && position < 1) {
-          const segment = p < .5 ? 0 : 1; const f = (p*2)%1;
-          const a = pts[segment], b = pts[segment+1];
-          const px = a[0]+(b[0]-a[0])*f, py=a[1]+(b[1]-a[1])*f;
-          ct.shadowBlur=15; ct.shadowColor="#70dfff"; face([[px,py-4],[px+7,py],[px,py+4],[px-7,py]],"#d8fbff"); ct.shadowBlur=0;
-        }
-      });
-      for (const n of [...nodes].sort((a,b) => a.x+a.y-b.x-b.y)) {
-        const isHot = n.name === "scheduler";
-        const palette = isHot ? ["#a189ff","#3c2d70","#5949a0","#a28aff"] : ["#5cbedc","#153e60","#245e83","#74d5ff"];
-        const depth = isHot ? 4 : 3;
-        block(n.x,n.y,n.w*1.27,4,0,["#254468","#162b4a","#1c385d","#577ba3"]);
-        for (let j=0;j<depth;j++) block(n.x,n.y,n.w,n.h/depth-2,6+j*n.h/depth,palette);
-        const z=6+n.h, top = square(n.x,n.y,n.w*.71,z);
-        face(top,isHot?"#c4b5fd":"#9beeff",isHot?"#e2d7ff":"#c6f9ff");
-        for(let i=0;i<4;i++) {
-          const x=n.x-n.w*.20+i*n.w*.13;
-          line([project(x,n.y-n.w*.19,z+1),project(x,n.y+n.w*.13,z+1)],isHot?"#6250a2":"#2586a6",1.35);
-        }
-        const [lx,ly] = project(n.x,n.y,isHot?n.h+28:n.h+19);
-        const tx=lx+n.label[0], ty=ly+n.label[1];
-        ct.font="11px Consolas, monospace";
-        const labelWidth=ct.measureText(n.name).width;
-        const labelY=(n.name==="client"||n.name==="worker_b") ? project(n.x,n.y)[1]+n.label[1]+6 : ty;
-        ct.fillStyle="#0b1427ed"; ct.fillRect(tx-5,labelY-11,labelWidth+10,16);
-        ct.fillStyle=isHot?"#d8caff":"#d7f4ff"; ct.fillText(n.name,tx,labelY+1);
+      const project = (x: number, y: number, z=0): Point => [266 + 51 * (x-y), 188 + 25 * (x+y)-z];
+      function line(points: Point[], color: string, width = 1) {
+        ct.beginPath(); points.forEach(([x,y],i) => i ? ct.lineTo(x,y) : ct.moveTo(x,y)); ct.strokeStyle = color; ct.lineWidth = width; ct.stroke();
       }
-      if(inMotion && progress < 1) frame=requestAnimationFrame(draw);
-      else {
-        if (inMotion) legend.textContent = t("已转发给两个 Worker","Delivered to two workers");
-        frame=0; started=0;
+      function face(points: Point[], fill: string, stroke?: string) {
+        ct.beginPath(); points.forEach(([x,y],i) => i ? ct.lineTo(x,y) : ct.moveTo(x,y)); ct.closePath();
+        ct.fillStyle = fill; ct.fill(); if (stroke) { ct.strokeStyle = stroke; ct.lineWidth = 1; ct.stroke(); }
+      }
+      function square(x: number, y: number, w: number, z: number) {
+        return [[-1,-1],[1,-1],[1,1],[-1,1]].map(([dx,dy]) => project(x+dx*w/2,y+dy*w/2,z));
+      }
+      function block(x: number, y: number, w: number, h: number, base: number, palette: string[]) {
+        const upper = square(x,y,w,base+h), lower = square(x,y,w,base);
+        face([upper[1],upper[2],lower[2],lower[1]],palette[1],palette[3]);
+        face([upper[2],upper[3],lower[3],lower[2]],palette[2],palette[3]);
+        face(upper,palette[0],palette[3]);
+      }
+      function draw(time = 0) {
+        const [width, height] = measureCanvas();
+        if (!width || !height) return;
+        if (canvas.width !== width || canvas.height !== height) { canvas.width=width; canvas.height=height; }
+        ct.setTransform(width/545,0,0,height/337,0,0); ct.clearRect(0,0,545,337);
+        for (let i=-12;i<=12;i+=.5) {
+          const color = Number.isInteger(i) ? "#7499e02a" : "#7499e010";
+          line([project(i,-12),project(i,12)],color,.8); line([project(-12,i),project(12,i)],color,.8);
+        }
+        const paths: Point[][] = [
+          [[-1.85,1.35],[-1.85,-.60],[-.25,-.60]],
+          [[-.25,-.60],[-.25,-1.80],[1.70,-1.80]],
+          [[-.25,-.60],[2.03,-.60],[2.03,1.00]]
+        ];
+        const inMotion = started > 0 && time >= started;
+        const progress = inMotion ? Math.min((time-started)/1450,1) : -.1;
+        paths.forEach((pItem,i) => {
+          const pts = pItem.map(p => project(p[0],p[1],2));
+          line(pts,"#285877",3.8); ct.setLineDash([4,4]); line(pts,"#7fe8ff",1.5); ct.setLineDash([]);
+          const position = i === 0 ? progress*2 : (progress-.5)*2;
+          const p = Math.min(1,Math.max(0,position));
+          if (position > 0 && position < 1) {
+            const segment = p < .5 ? 0 : 1; const f = (p*2)%1;
+            const a = pts[segment], b = pts[segment+1];
+            const px = a[0]+(b[0]-a[0])*f, py=a[1]+(b[1]-a[1])*f;
+            ct.shadowBlur=15; ct.shadowColor="#70dfff"; face([[px,py-4],[px+7,py],[px,py+4],[px-7,py]],"#d8fbff"); ct.shadowBlur=0;
+          }
+        });
+        for (const n of [...nodes].sort((a,b) => a.x+a.y-b.x-b.y)) {
+          const isHot = n.name === "scheduler";
+          const palette = isHot ? ["#a189ff","#3c2d70","#5949a0","#a28aff"] : ["#5cbedc","#153e60","#245e83","#74d5ff"];
+          const depth = isHot ? 4 : 3;
+          block(n.x,n.y,n.w*1.27,4,0,["#254468","#162b4a","#1c385d","#577ba3"]);
+          for (let j=0;j<depth;j++) block(n.x,n.y,n.w,n.h/depth-2,6+j*n.h/depth,palette);
+          const z=6+n.h, top = square(n.x,n.y,n.w*.71,z);
+          face(top,isHot?"#c4b5fd":"#9beeff",isHot?"#e2d7ff":"#c6f9ff");
+          for(let i=0;i<4;i++) {
+            const x=n.x-n.w*.20+i*n.w*.13;
+            line([project(x,n.y-n.w*.19,z+1),project(x,n.y+n.w*.13,z+1)],isHot?"#6250a2":"#2586a6",1.35);
+          }
+          const [lx,ly] = project(n.x,n.y,isHot?n.h+28:n.h+19);
+          const tx=lx+n.label[0], ty=ly+n.label[1];
+          ct.font="11px Consolas, monospace";
+          const labelWidth=ct.measureText(n.name).width;
+          const labelY=(n.name==="client"||n.name==="worker_b") ? project(n.x,n.y)[1]+n.label[1]+6 : ty;
+          ct.fillStyle="#0b1427ed"; ct.fillRect(tx-5,labelY-11,labelWidth+10,16);
+          ct.fillStyle=isHot?"#d8caff":"#d7f4ff"; ct.fillText(n.name,tx,labelY+1);
+        }
+        if(inMotion && progress < 1) frame=requestAnimationFrame(draw);
+        else {
+          if (inMotion) legend.textContent = t("已转发给两个 Worker","Delivered to two workers");
+          frame=0; started=0;
+        }
+      }
+      resizeObserver = new ResizeObserver(() => { if (!frame) draw(); });
+      resizeObserver.observe(canvas);
+      fallbackSend = () => {
+        if (frame) cancelAnimationFrame(frame);
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          started=0;
+          draw();
+          legend.textContent = t("已转发给两个 Worker","Delivered to two workers");
+          return;
+        }
+        legend.textContent = t("正在转发…","Routing…");
+        started=performance.now();
+        frame=requestAnimationFrame(draw);
+      };
+      fallbackCancel = () => { cancelAnimationFrame(frame); };
+      if (pendingSend) {
+        pendingSend = false;
+        fallbackSend();
+      } else {
+        draw();
       }
     }
-    const observer = new ResizeObserver(() => { if (!frame) draw(); });
-    observer.observe(canvas);
+
+    function bootCanvas() {
+      if (disposed || !canvas.isConnected) return;
+      canvas.classList.add("is-ready");
+      const hub = window.CelFx;
+      if (hub && typeof canvas.transferControlToOffscreen === "function") {
+        const w = hub.acquire();
+        if (w) {
+          try {
+            const [width, height] = measureCanvas();
+            const offscreen = canvas.transferControlToOffscreen();
+            worker = w;
+            workerId = hub.nextId();
+            const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            const sendNow = pendingSend;
+            pendingSend = false;
+            offDelivered = hub.onDelivered(workerId, () => {
+              if (!disposed) legend.textContent = t("已转发给两个 Worker", "Delivered to two workers");
+            });
+            w.postMessage(
+              { type: "init-map", id: workerId, canvas: offscreen, width, height, sendNow, reducedMotion },
+              [offscreen]
+            );
+            resizeObserver = new ResizeObserver(() => {
+              if (!worker || !workerId) return;
+              const [nw, nh] = measureCanvas();
+              if (nw > 0 && nh > 0) worker.postMessage({ type: "map-resize", id: workerId, width: nw, height: nh });
+            });
+            resizeObserver.observe(canvas);
+            let isVisible = true;
+            const syncState = () => {
+              worker?.postMessage({ type: "map-state", id: workerId, visible: isVisible, hidden: document.hidden });
+            };
+            if ("IntersectionObserver" in window) {
+              visObserver = new IntersectionObserver(entries => {
+                isVisible = entries.some(e => e.isIntersecting);
+                syncState();
+              }, { threshold: 0.05 });
+              visObserver.observe(canvas);
+            }
+            onVisChange = syncState;
+            document.addEventListener("visibilitychange", onVisChange);
+            return;
+          } catch {
+            worker = null;
+            workerId = 0;
+          }
+        }
+      }
+      mountMainThreadFallback();
+    }
+
     function send() {
-      if (frame) cancelAnimationFrame(frame);
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        started=0;
-        draw();
-        legend.textContent = t("已转发给两个 Worker","Delivered to two workers");
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (worker && workerId) {
+        if (!reducedMotion) legend.textContent = t("正在转发…", "Routing…");
+        worker.postMessage({ type: "map-send", id: workerId, reducedMotion });
         return;
       }
-      legend.textContent = t("正在转发…","Routing…");
-      started=performance.now();
-      frame=requestAnimationFrame(draw);
+      if (fallbackSend) {
+        fallbackSend();
+        return;
+      }
+      pendingSend = true;
+      if (!reducedMotion) legend.textContent = t("正在转发…", "Routing…");
     }
-    figure.querySelector<HTMLButtonElement>(".map-pulse")!.addEventListener("click",send);
-    draw();
-    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
+
+    pulse.addEventListener("click", send);
+    bootFrame = requestAnimationFrame(() => {
+      bootFrame = 0;
+      bootIdle = scheduleIdle(bootCanvas, 120);
+    });
+
+    return () => {
+      disposed = true;
+      if (bootFrame) cancelAnimationFrame(bootFrame);
+      if (bootIdle) cancelIdle(bootIdle);
+      offDelivered?.();
+      resizeObserver?.disconnect();
+      visObserver?.disconnect();
+      if (onVisChange) document.removeEventListener("visibilitychange", onVisChange);
+      if (worker && workerId) worker.postMessage({ type: "dispose", id: workerId });
+      fallbackCancel?.();
+    };
   }
   function start(step: string | null) {
     const title = t("快速开始","Get started");
@@ -1178,6 +1287,92 @@ main(): i64 ->
     const title = t("找不到此页","Page not found");
     page.innerHTML = `<div class="site-wrap sub-wrap">${crumbs(title)}${pageHead(title,"")}${routeButton("",t("回到首页","Back to home"),true)}</div>`;
   }
+  // Idle-callback scheduler & shared background OffscreenCanvas Worker hub
+  type IdleWindow = Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    cancelIdleCallback?: (handle: number) => void;
+  };
+  function scheduleIdle(task: () => void, timeout = 800, delay = 0): number {
+    const win = window as IdleWindow;
+    if (delay > 0) {
+      return window.setTimeout(() => {
+        if (typeof win.requestIdleCallback === "function") win.requestIdleCallback(task, { timeout });
+        else task();
+      }, delay);
+    }
+    if (typeof win.requestIdleCallback === "function") return win.requestIdleCallback(task, { timeout });
+    return window.setTimeout(task, 16);
+  }
+  function cancelIdle(handle: number) {
+    const win = window as IdleWindow;
+    if (typeof win.cancelIdleCallback === "function") win.cancelIdleCallback(handle);
+    clearTimeout(handle);
+  }
+
+  let fxWorker: Worker | null = null;
+  let fxWorkerFailed = false;
+  let fxNextSurfaceId = 1;
+  const fxDeliveredCallbacks = new Map<number, () => void>();
+  window.CelFx = {
+    acquire() {
+      if (fxWorkerFailed || typeof Worker === "undefined") return null;
+      if (!fxWorker) {
+        try {
+          fxWorker = new Worker("/fx-worker.js");
+          fxWorker.addEventListener("message", (ev: MessageEvent<{ type?: string; id?: number }>) => {
+            if (ev.data?.type === "map-delivered" && typeof ev.data.id === "number") {
+              fxDeliveredCallbacks.get(ev.data.id)?.();
+            }
+          });
+          fxWorker.addEventListener("error", () => {
+            fxWorkerFailed = true;
+            fxWorker = null;
+          });
+        } catch {
+          fxWorkerFailed = true;
+          fxWorker = null;
+        }
+      }
+      return fxWorker;
+    },
+    nextId() {
+      return fxNextSurfaceId++;
+    },
+    onDelivered(id: number, callback: () => void) {
+      fxDeliveredCallbacks.set(id, callback);
+      return () => { fxDeliveredCallbacks.delete(id); };
+    }
+  };
+
+  // Off-thread decorative hero background WebP pre-decoder
+  const decodedBackdrops = new Set<string>();
+  const pendingBackdrops = new Set<string>();
+  function warmSectionBackdrop(sectionName: string) {
+    const key = sectionName || "home";
+    const asset = key === "home" ? "/actor-lightpaths.webp" : key === "start" ? "/start-lightpaths.webp" : "";
+    if (!asset) return;
+    if (decodedBackdrops.has(key)) {
+      page.dataset.bgReady = key;
+      return;
+    }
+    delete page.dataset.bgReady;
+    if (pendingBackdrops.has(key)) return;
+    pendingBackdrops.add(key);
+    scheduleIdle(() => {
+      const img = new Image();
+      img.decoding = "async";
+      (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority = "low";
+      img.src = asset;
+      const done = () => {
+        pendingBackdrops.delete(key);
+        decodedBackdrops.add(key);
+        if ((page.dataset.section || "home") === key) page.dataset.bgReady = key;
+      };
+      if (typeof img.decode === "function") img.decode().then(done, done);
+      else { img.onload = done; img.onerror = done; }
+    }, 600, 60);
+  }
+
   const scriptLoads = new Map<string, Promise<void>>();
   function loadScript(src: string): Promise<void> {
     let pending = scriptLoads.get(src);
@@ -1185,7 +1380,7 @@ main(): i64 ->
       pending = new Promise((resolve, reject) => {
         const script = document.createElement("script");
         script.src = src;
-        script.async = false;
+        script.async = true;
         script.onload = () => resolve();
         script.onerror = () => {
           scriptLoads.delete(src);
@@ -1197,23 +1392,33 @@ main(): i64 ->
     }
     return pending;
   }
-  const styleLoads = new Set<string>();
-  function loadStyle(href: string) {
-    if (styleLoads.has(href)) return;
-    styleLoads.add(href);
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = href;
-    document.head.appendChild(link);
+  const stylePromises = new Map<string, Promise<void>>();
+  function loadStyle(href: string, markerAttr?: string): Promise<void> {
+    let pending = stylePromises.get(href);
+    if (!pending) {
+      pending = new Promise(resolve => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = href;
+        if (markerAttr) link.dataset[markerAttr] = "true";
+        let settled = false;
+        const finish = () => { if (!settled) { settled = true; resolve(); } };
+        link.onload = finish;
+        link.onerror = finish;
+        window.setTimeout(finish, 180);
+        document.head.appendChild(link);
+      });
+      stylePromises.set(href, pending);
+    }
+    return pending;
   }
   async function ensureStdlib(): Promise<void> {
     if (!window.CelStdlib) await loadScript("stdlib-data.js");
   }
   async function ensureGuide(): Promise<void> {
-    loadStyle("guide.css");
+    void loadStyle("guide.css");
     if (!window.CelGuide) {
-      await loadScript("guide-data.js");
-      await loadScript("guide-workshop.js");
+      await Promise.all([loadScript("guide-data.js"), loadScript("guide-workshop.js")]);
       await loadScript("guide.js");
     }
   }
@@ -1222,14 +1427,64 @@ main(): i64 ->
       await Promise.all([loadScript("performance-reading.js"), loadScript("reading.js")]);
     }
   }
+  const isEditorHydrated = () => Boolean(window.CelEditor && !window.CelEditor.__stub);
   let editorLoading: Promise<void> | null = null;
   let brandLoading: Promise<void> | null = null;
   let enhancementsScheduled = false;
+
+  // Lightweight 0 ms right-edge editor handle stub so editor.js (26 KB) + editor.css (7 KB)
+  // stay completely off the critical path and hydrate smoothly in background idle time or on demand.
+  const editorRoot = document.getElementById("cel-editor")!;
+  let stubEdge: HTMLButtonElement | null = null;
+  function syncEditorStubLanguage() {
+    if (!stubEdge || isEditorHydrated()) return;
+    const label = stubEdge.querySelector<HTMLElement>("[data-stub-title]");
+    if (label) label.textContent = lang === "en" ? "Code editor" : "代码编辑器";
+    stubEdge.setAttribute("aria-label", lang === "en" ? "Open code editor" : "展开代码编辑器");
+  }
+  function mountEditorStub() {
+    if (isEditorHydrated() || stubEdge) return;
+    editorRoot.innerHTML = `<button class="ce-edge" type="button" aria-expanded="false"><span aria-hidden="true">‹/›</span><span data-stub-title></span></button>`;
+    stubEdge = editorRoot.querySelector<HTMLButtonElement>(".ce-edge");
+    syncEditorStubLanguage();
+    stubEdge?.addEventListener("pointerenter", () => { void ensureEditor().catch(() => {}); }, { passive: true });
+    stubEdge?.addEventListener("focus", () => { void ensureEditor().catch(() => {}); });
+    stubEdge?.addEventListener("click", () => { window.CelEditor.open(); });
+  }
+  window.CelEditor = {
+    __stub: true,
+    open(source?: string, options?: EditorOptions) {
+      stubEdge?.setAttribute("aria-busy", "true");
+      void ensureEditor()
+        .then(() => {
+          if (isEditorHydrated()) window.CelEditor.open(source, options);
+        })
+        .catch(() => {})
+        .finally(() => { stubEdge?.removeAttribute("aria-busy"); });
+    },
+    setLanguage(nextLang: SiteLanguage) {
+      lang = nextLang === "en" ? "en" : "zh";
+      syncEditorStubLanguage();
+    }
+  };
+  mountEditorStub();
+
+  function wasEditorPreviouslyOpen(): boolean {
+    try {
+      const raw = localStorage.getItem("cel.website.editor.v1");
+      if (!raw || !raw.includes('"open":true')) return false;
+      return JSON.parse(raw)?.open === true;
+    } catch {
+      return false;
+    }
+  }
+
   function ensureEditor(): Promise<void> {
-    if (window.CelEditor) return Promise.resolve();
+    if (isEditorHydrated()) return Promise.resolve();
     if (!editorLoading) {
-      editorLoading = loadScript("editor.js").then(() => {
-        window.CelEditor?.setLanguage(lang);
+      editorLoading = Promise.all([loadStyle("/editor.css", "ceStyle"), loadScript("editor.js")]).then(() => {
+        stubEdge = null;
+        if (isEditorHydrated()) window.CelEditor.setLanguage(lang);
       }).catch(error => {
         editorLoading = null;
         throw error;
@@ -1248,15 +1503,23 @@ main(): i64 ->
     return brandLoading;
   }
   function scheduleEnhancements() {
-    const run = () => {
-      // Keep the editor entry handle visible on the first visit; editor.js is
-      // still deferred until after load so it stays off the critical path.
-      void ensureEditor().catch(() => {});
-      void ensureBrand().catch(() => {});
+    const startQueue = () => {
+      const restoreOpenEditor = wasEditorPreviouslyOpen();
+      if (restoreOpenEditor) {
+        scheduleIdle(() => { void ensureEditor().catch(() => {}); }, 250, 0);
+      }
+      scheduleIdle(() => {
+        void ensureBrand().catch(() => {});
+      }, 900, 260);
+      const saveData = Boolean((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData);
+      if (!restoreOpenEditor && !saveData) {
+        scheduleIdle(() => {
+          void ensureEditor().catch(() => {});
+        }, 2400, 1100);
+      }
     };
-    const whenIdle = () => { setTimeout(run, 0); };
-    if (document.readyState === "complete") whenIdle();
-    else window.addEventListener("load", whenIdle, { once: true });
+    if (document.readyState === "complete") startQueue();
+    else window.addEventListener("load", startQueue, { once: true });
   }
   function updateTitle(section: string) {
     const title = page.querySelector("h1")?.textContent?.trim();
@@ -1297,7 +1560,9 @@ main(): i64 ->
     chrome();
     const [route, query = ""] = path.split("?");
     const [section,part,...rest] = route.split("/");
-    page.dataset.section = section || "home";
+    const activeSection = section || "home";
+    page.dataset.section = activeSection;
+    warmSectionBackdrop(activeSection);
     shell.classList.toggle("reading-view", section === "docs" && part === "read");
     if (!section) home();
     else if (section === "learn") {
@@ -1324,7 +1589,7 @@ main(): i64 ->
     else missing();
     updateTitle(section);
     document.querySelector<HTMLMetaElement>('meta[name="description"]')!.content = t("Cel 编程语言的学习指南、语言参考、标准库与在线代码编辑器。","The Cel language guide, documentation, standard library, and online code editor.");
-    if (window.CelEditor) window.CelEditor.setLanguage(lang);
+    window.CelEditor.setLanguage(lang);
     if (!enhancementsScheduled) { enhancementsScheduled = true; scheduleEnhancements(); }
     if (mounted) { page.focus({preventScroll:true}); window.scrollTo(0,0); }
     if (section === "start" && !part) {
@@ -1346,9 +1611,13 @@ main(): i64 ->
     if (trigger) {
       const id = trigger.dataset.sample || "", sample = samples[id];
       if (sample) {
-        const open = () => window.CelEditor?.open(sample.source, {id:`site-${id}`,title:pair(sample.title),titles:{zh:sample.title[0],en:sample.title[1]},filename:sample.file,mode:"program"});
-        if (window.CelEditor) open();
-        else void ensureEditor().then(open).catch(() => {});
+        window.CelEditor.open(sample.source, {
+          id:`site-${id}`,
+          title:pair(sample.title),
+          titles:{zh:sample.title[0],en:sample.title[1]},
+          filename:sample.file,
+          mode:"program"
+        });
       }
     }
     const copy = event.target.closest<HTMLButtonElement>("[data-copy-command]");
@@ -1361,8 +1630,8 @@ main(): i64 ->
     if (event.target.closest("#skip")) { event.preventDefault(); page.focus(); page.scrollIntoView(); }
   });
   const warmEditor = (event: Event) => {
-    if (!(event.target instanceof Element) || window.CelEditor) return;
-    if (event.target.closest("[data-sample]")) void ensureEditor().catch(() => {});
+    if (!(event.target instanceof Element) || isEditorHydrated()) return;
+    if (event.target.closest("[data-sample], .api-open, .code-edit")) void ensureEditor().catch(() => {});
   };
   shell.addEventListener("pointerover", warmEditor, { passive: true });
   shell.addEventListener("focusin", warmEditor);

@@ -63,10 +63,14 @@
   let timer: number | undefined;
   let opener: HTMLElement | null = null;
 
-  const css = document.createElement('link');
-  css.rel = 'stylesheet';
-  css.href = '/editor.css';
-  document.head.append(css);
+  let css = document.querySelector<HTMLLinkElement>('link[data-ce-style]');
+  if (!css) {
+    css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = '/editor.css';
+    css.dataset.ceStyle = 'true';
+    document.head.append(css);
+  }
   const root = document.getElementById('cel-editor') || document.body.appendChild(document.createElement('div'));
   root.id = 'cel-editor';
   root.innerHTML = `
