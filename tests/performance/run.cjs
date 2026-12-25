@@ -29,6 +29,7 @@ const suites = {
     extended,
     scale,
     'tcp-steady': tcpSteady,
+    'feature-opt': featureOpt,
     'cel-self': celSelf,
     soak,
 };
@@ -259,6 +260,63 @@ function distributed() {
     run('cel-dist-rpc-cer', cel, ['run', script('cel-self/cel_dist_rpc_bench.cer')]);
 }
 
+function runPairedContainersCrossPlatform(cel) {
+    const outDir = stamp('paired-containers');
+    fs.mkdirSync(outDir, { recursive: true });
+    const rustBin = path.join(outDir, 'rust-crud' + suffix);
+    const cppBin = path.join(outDir, 'cpp-struct-crud' + suffix);
+    run('paired-rust-build', 'rustc', ['--edition=2021', '-O', '-C', 'target-cpu=native', script('measure/rust/paired_crud.rs'), '-o', rustBin], 300_000, outDir);
+    const cxx = process.env.CXX || 'g++';
+    run('paired-cpp-build', cxx, ['-std=c++20', '-O3', '-march=native', script('measure/struct_crud.cpp'), '-o', cppBin], 300_000, outDir);
+
+    const size = quick ? 64 : 1024;
+    const reps = quick ? 4 : 64;
+    const items = reps * size;
+    const cases = quick
+        ? ['struct', 'vector', 'map', 'ordered_table']
+        : ['struct', 'vector', 'map', 'set', 'queue', 'table', 'ordered_table', 'atomic'];
+    const rows = [];
+
+    for (const c of cases) {
+        const celOut = run(`paired-cel-${c}`, cel, ['run-project', script('measure'), 'crud', '--json', '--', c, reps, size], 300_000, outDir);
+        const pkt = JSON.parse(fs.readFileSync(celOut, 'utf8'));
+        for (const phase of pkt?.result?.value?.value || []) {
+            const wallNs = Number(phase.stats.wall_ns);
+            const nsPerItem = wallNs / items;
+            rows.push(JSON.stringify({
+                suite: 'containers', backend: 'cel', scenario: `paired_${c}_${phase.operation}`,
+                size, samples: reps, p50_ns: +nsPerItem.toFixed(3),
+                mops: wallNs > 0 ? +((items * 1e3) / wallNs).toFixed(4) : 0,
+            }));
+        }
+        const rustOut = run(`paired-rust-${c}`, rustBin, [c, reps, size], 300_000, outDir);
+        for (const line of fs.readFileSync(rustOut, 'utf8').trim().split(/\r?\n/).filter(Boolean)) {
+            const st = JSON.parse(line);
+            const wallNs = Number(st.wall_ns);
+            const nsPerItem = wallNs / items;
+            rows.push(JSON.stringify({
+                suite: 'containers', backend: 'rust', scenario: `paired_${c}_${st.operation}`,
+                size, samples: reps, p50_ns: +nsPerItem.toFixed(3),
+                mops: wallNs > 0 ? +((items * 1e3) / wallNs).toFixed(4) : 0,
+            }));
+        }
+        if (c === 'struct') {
+            const cppOut = run('paired-cpp-struct', cppBin, [reps, size], 300_000, outDir);
+            for (const line of fs.readFileSync(cppOut, 'utf8').trim().split(/\r?\n/).filter(Boolean)) {
+                const st = JSON.parse(line);
+                const wallNs = Number(st.wall_ns);
+                const nsPerItem = wallNs / items;
+                rows.push(JSON.stringify({
+                    suite: 'containers', backend: 'cpp', scenario: `paired_struct_${st.operation}`,
+                    size, samples: reps, p50_ns: +nsPerItem.toFixed(3),
+                    mops: wallNs > 0 ? +((items * 1e3) / wallNs).toFixed(4) : 0,
+                }));
+            }
+        }
+    }
+    fs.writeFileSync(stamp('paired-containers.jsonl'), rows.join('\n') + '\n');
+}
+
 function containers() {
     const cel = ensureCelBin();
     run('crud-cel', process.execPath, [script('measure/run-crud.cjs'), '--json', ...(quick ? ['--quick'] : [])]);
@@ -273,6 +331,8 @@ function containers() {
             '-Size', quick ? 64 : 256, '-Trials', quick ? 1 : 5, '-Repetitions', quick ? 2 : 30,
             '-Schedulers', 1, '-Output', stamp('paired-containers.ndjson')]);
         pwsh('collection-comparison', 'collection-comparison-windows.ps1', ['-OutputDirectory', stamp('collection')]);
+    } else {
+        runPairedContainersCrossPlatform(cel);
     }
     run('retained-map', process.execPath, [script('retained-map.mjs'), stamp('retained-map.jsonl')]);
 }
@@ -321,10 +381,14 @@ function timers() {
     run('timer-per-worker', example('t26b_per_worker_bench'), []);
 }
 
-function handlers() {
-    buildExamples('vm-control-build', ['cel-eval'], ['vm_control_bench', 'feature_opt_bench']);
+function featureOpt() {
+    buildExamples('feature-opt-build', ['cel-eval'], ['vm_control_bench', 'feature_opt_bench']);
     run('vm-control', example('vm_control_bench'), []);
-    run('feature-opt', example('feature_opt_bench'), []);
+    const featOut = run('feature-opt', example('feature_opt_bench'), ['--jsonl']);
+    fs.copyFileSync(featOut, stamp('feature-opt.jsonl'));
+}
+
+function handlers() {
     run('handler-build', process.execPath, [script('handler-jit/build.mjs'), '--out', stamp('handler-bin')]);
     run('handler-jit', process.execPath, [script('handler-jit/run.mjs'), '--bin', stamp('handler-bin'),
         '--out', stamp('handler-jit'), ...(quick ? ['--quick'] : [])]);
@@ -347,11 +411,66 @@ function patterns() {
         ...(quick ? ['--quick'] : [])]);
 }
 
+function parseC1mTupleStdout(stdoutPath) {
+    const raw = fs.readFileSync(stdoutPath, 'utf8').trim();
+    const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (lines[i].startsWith('[') && lines[i].endsWith(']')) {
+            return JSON.parse(lines[i]).map(Number);
+        }
+    }
+    throw Error(`Unable to parse C1M JSON tuple from ${stdoutPath}: ${raw.slice(0, 200)}`);
+}
+
+function parseMaxRssBytes(stderrPath) {
+    if (!fs.existsSync(stderrPath)) return null;
+    const m = fs.readFileSync(stderrPath, 'utf8').match(/MAX_RSS_KB=(\d+)/);
+    return m ? Number(m[1]) * 1024 : null;
+}
+
+function runC1mScript(label, relPath, logDir) {
+    const cel = ensureCelBin();
+    const hasGnuTime = process.platform === 'linux' && fs.existsSync('/usr/bin/time');
+    const out = hasGnuTime
+        ? run(label, '/usr/bin/time', ['-f', 'MAX_RSS_KB=%M', cel, 'run', script(relPath)], 900_000, logDir)
+        : run(label, cel, ['run', script(relPath)], 900_000, logDir);
+    const stderrPath = out.replace(/\.stdout$/, '.stderr');
+    return { values: parseC1mTupleStdout(out), rssBytes: parseMaxRssBytes(stderrPath) };
+}
+
 function scale() {
     buildExamples('scale-build', ['cel-eval'], ['scale_bench']);
+    const scaleDir = stamp('scale');
     const args = ['--workers', workers, ...(quick ? ['--quick'] : [])];
-    const out = run('scale-bench', example('scale_bench'), args, 900_000, stamp('scale'));
-    fs.copyFileSync(out, stamp('scale.jsonl'));
+    const out = run('scale-bench', example('scale_bench'), args, 900_000, scaleDir);
+    const lines = [fs.readFileSync(out, 'utf8').trim()].filter(Boolean);
+
+    if (!quick) {
+        const gp = runC1mScript('c1m-game-player', 'scale/c1m_game_player_bench.cer', scaleDir);
+        const [spawnMs, rttP1Us, rttP1mUs, activeW64Us, burst50kUs] = gp.values;
+        const gpRows = [
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_game_player_spawn', ops: 1_000_000, elapsed_ms: spawnMs, mops: spawnMs > 0 ? +(1_000 / spawnMs).toFixed(4) : 0, rss_bytes: gp.rssBytes },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_game_player_rtt_p1', ops: 5_000, elapsed_ms: +(rttP1Us / 1000).toFixed(3), p50_ns: +((rttP1Us * 1000) / 5_000).toFixed(2), mops: rttP1Us > 0 ? +(5_000 / rttP1Us).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_game_player_rtt_p1m', ops: 5_000, elapsed_ms: +(rttP1mUs / 1000).toFixed(3), p50_ns: +((rttP1mUs * 1000) / 5_000).toFixed(2), mops: rttP1mUs > 0 ? +(5_000 / rttP1mUs).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_game_player_active_w64', ops: 32_000, elapsed_ms: +(activeW64Us / 1000).toFixed(3), p50_ns: +((activeW64Us * 1000) / 32_000).toFixed(2), mops: activeW64Us > 0 ? +(32_000 / activeW64Us).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_game_player_burst_50k', ops: 50_000, elapsed_ms: +(burst50kUs / 1000).toFixed(3), p50_ns: +((burst50kUs * 1000) / 50_000).toFixed(2), mops: burst50kUs > 0 ? +(50_000 / burst50kUs).toFixed(4) : 0 },
+        ];
+        for (const row of gpRows) lines.push(JSON.stringify(row));
+
+        const ma = runC1mScript('c1m-mass-active', 'scale/c1m_mass_active_bench.cer', scaleDir);
+        const [maSpawnMs, maRtt1Us, maRtt1mUs, maScatterUs, maParetoUs, maBurstUs] = ma.values;
+        const maRows = [
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_mass_active_spawn', ops: 1_000_000, elapsed_ms: maSpawnMs, mops: maSpawnMs > 0 ? +(1_000 / maSpawnMs).toFixed(4) : 0, rss_bytes: ma.rssBytes },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_mass_active_rtt_first', ops: 10_000, elapsed_ms: +(maRtt1Us / 1000).toFixed(3), p50_ns: +((maRtt1Us * 1000) / 10_000).toFixed(2), mops: maRtt1Us > 0 ? +(10_000 / maRtt1Us).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_mass_active_rtt_millionth', ops: 10_000, elapsed_ms: +(maRtt1mUs / 1000).toFixed(3), p50_ns: +((maRtt1mUs * 1000) / 10_000).toFixed(2), mops: maRtt1mUs > 0 ? +(10_000 / maRtt1mUs).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_mass_active_scatter_1m', ops: 10_000, elapsed_ms: +(maScatterUs / 1000).toFixed(3), p50_ns: +((maScatterUs * 1000) / 10_000).toFixed(2), mops: maScatterUs > 0 ? +(10_000 / maScatterUs).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_mass_active_pareto_w64', ops: 64_000, elapsed_ms: +(maParetoUs / 1000).toFixed(3), p50_ns: +((maParetoUs * 1000) / 64_000).toFixed(2), mops: maParetoUs > 0 ? +(64_000 / maParetoUs).toFixed(4) : 0 },
+            { suite: 'scale', backend: 'cel', scenario: 'c1m_mass_active_burst_100k', ops: 100_000, elapsed_ms: +(maBurstUs / 1000).toFixed(3), p50_ns: +((maBurstUs * 1000) / 100_000).toFixed(2), mops: maBurstUs > 0 ? +(100_000 / maBurstUs).toFixed(4) : 0 },
+        ];
+        for (const row of maRows) lines.push(JSON.stringify(row));
+    }
+
+    fs.writeFileSync(stamp('scale.jsonl'), lines.join('\n') + '\n');
 }
 
 function celSelf() {

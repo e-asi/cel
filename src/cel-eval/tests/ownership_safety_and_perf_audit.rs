@@ -704,3 +704,69 @@ fn p0_1_sibling_scope_type_collision_blocks_silent_corruption_and_cloned_call_is
         ])
     );
 }
+
+#[test]
+fn loop_carried_inplace_mutation_with_loop_temporaries_preserves_zero_clone() {
+    let source = r#"
+        fn main() -> u64 {
+            v: Vec<u64> = vec:new();
+            k: u64 = 0;
+            while k < 16 {
+                vec:push(v, k),
+                k = k + 1
+            }
+            m: Map<String, u64> = #{"a" => 1, "b" => 2, "c" => 3};
+            acc: u64 = 0;
+            i: u64 = 0;
+            while i < 64 {
+                idx = i % 16,
+                prev = v[idx],
+                cur = case maps:get(m, "b") of Some(x) -> x; None -> 0 end,
+                tmp = "loop_temp_string",
+                acc = acc + prev + cur + len(tmp),
+                vec:pop(v),
+                vec:push(v, prev + 1),
+                maps:put(m, "b", cur + 1),
+                i = i + 1
+            }
+            return acc;
+        }
+    "#;
+
+    let got = run_all_three_engines_and_ab_clone_elision(source);
+    assert!(
+        matches!(got, Value::U64(v) if v > 0),
+        "expected positive U64 result, got {got:?}"
+    );
+
+    // Verify MIR clone-elision leaves zero Op::Clone AND preserves moved=1 on loop-carried Vec/Map ops.
+    let parsed = celc_parser::parse(source).expect("parse");
+    let linked = celc_project::link_standard_imports(parsed).expect("link");
+    let lowered = nested::lower(&linked).expect("lower");
+    let main_fn = lowered
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main function in MIR");
+    let plan = VectorPlan::build(main_fn, None).expect("VectorPlan::build");
+    let mut clone_count = 0usize;
+    let mut checked_mut_ops = 0usize;
+    for (bi, block) in main_fn.blocks.iter().enumerate() {
+        for (oi, op) in block.operations.iter().enumerate() {
+            if matches!(op, Op::Clone { .. }) {
+                clone_count += 1;
+            }
+            if matches!(op, Op::VecPush { .. } | Op::MapPut { .. }) {
+                checked_mut_ops += 1;
+                assert!(
+                    plan.moves_update_source(bi, oi),
+                    "loop-carried mutation regression: main block {bi} op {oi} ({op:?}) lost moved=1!"
+                );
+            }
+        }
+    }
+    assert!(checked_mut_ops >= 2, "expected VecPush and MapPut ops in main");
+    assert_eq!(
+        clone_count, 0,
+        "loop-carried Vec/Map in-place mutation should elide all clones, found {clone_count}"
+    );
+}

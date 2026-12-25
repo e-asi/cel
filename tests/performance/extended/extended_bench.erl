@@ -126,11 +126,64 @@ codecs_re_match(N, Seed) ->
     ).
 
 
+json_decode_compat(Bin) ->
+    case erlang:function_exported(json, decode, 1) of
+        true -> erlang:apply(json, decode, [Bin]);
+        false ->
+            {Val, Rest} = j_val(j_ws(Bin)),
+            <<>> = j_ws(Rest),
+            Val
+    end.
+
+j_ws(<<C, R/binary>>) when C =:= $\s; C =:= $\t; C =:= $\n; C =:= $\r -> j_ws(R);
+j_ws(B) -> B.
+
+j_val(<<$", R/binary>>) -> j_str(R, <<>>);
+j_val(<<${, R0/binary>>) ->
+    case j_ws(R0) of
+        <<$}, R1/binary>> -> {#{}, R1};
+        R1 -> j_obj(R1, #{})
+    end;
+j_val(<<$[, R0/binary>>) ->
+    case j_ws(R0) of
+        <<$], R1/binary>> -> {[], R1};
+        R1 -> j_arr(R1, [])
+    end;
+j_val(<<"true", R/binary>>) -> {true, R};
+j_val(<<"false", R/binary>>) -> {false, R};
+j_val(<<"null", R/binary>>) -> {null, R};
+j_val(B) -> j_num(B, 0).
+
+j_str(<<$", R/binary>>, Acc) -> {Acc, R};
+j_str(<<$\\, C, R/binary>>, Acc) -> j_str(R, <<Acc/binary, C>>);
+j_str(<<C, R/binary>>, Acc) -> j_str(R, <<Acc/binary, C>>).
+
+j_num(<<D, R/binary>>, Acc) when D >= $0, D =< $9 -> j_num(R, Acc * 10 + (D - $0));
+j_num(R, Acc) -> {Acc, R}.
+
+j_obj(B0, Acc) ->
+    <<$", R0/binary>> = j_ws(B0),
+    {K, R1} = j_str(R0, <<>>),
+    <<$:, R2/binary>> = j_ws(R1),
+    {V, R3} = j_val(j_ws(R2)),
+    Acc1 = Acc#{K => V},
+    case j_ws(R3) of
+        <<$,, R4/binary>> -> j_obj(R4, Acc1);
+        <<$}, R4/binary>> -> {Acc1, R4}
+    end.
+
+j_arr(B0, Acc) ->
+    {V, R1} = j_val(j_ws(B0)),
+    case j_ws(R1) of
+        <<$,, R2/binary>> -> j_arr(R2, [V | Acc]);
+        <<$], R2/binary>> -> {lists:reverse([V | Acc]), R2}
+    end.
+
 codecs_json_parse(N, Seed) ->
     Payload = <<"{\"service\":\"cel-gateway\",\"ok\":true,\"status\":200,\"tags\":[\"actor\",\"jit\",\"ets\"],\"metrics\":{\"p50\":12,\"p99\":48,\"qps\":125000}}">>,
     lists:foldl(
         fun(_, Total) ->
-            Doc = json:decode(Payload),
+            Doc = json_decode_compat(Payload),
             Ks = maps:keys(Doc),
             Hit = case is_list(Ks) of true -> 1; false -> 0 end,
             mix(Total, Hit)

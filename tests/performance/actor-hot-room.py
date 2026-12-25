@@ -65,8 +65,9 @@ def main():
     erl_base = [erl, "+S", f"{args.workers}:{args.workers}", "-noshell"]
     version = run(erl_base + ["-eval", 'io:format("~s ~s",[erlang:system_info(otp_release),'
                               'erlang:system_info(version)]),halt().'], env, 30, True).strip()
-    if not version.startswith("29 "):
-        parser.error(f"OTP 29 required, got {version!r}")
+    otp_major = int(version.split()[0]) if version and version.split()[0].isdigit() else 0
+    if otp_major < 25:
+        parser.error(f"OTP 25+ required, got {version!r}")
     rust = run(["rustc", "--version"], env, 30, True).strip()
     revision = run(["git", "rev-parse", "HEAD"], env, 30, True).strip()
     dirty = bool(run(["git", "status", "--porcelain"], env, 30, True).strip())

@@ -120,7 +120,7 @@ function build(output, needsMicro, withNative, withGo) {
                 .map(file => path.dirname(file))
         );
         for (const crate of ['cel_nested_vm', 'celc_mir', 'celc_parser', 'cel_allocator']) {
-            const files = artifacts.filter(x => x.target.name.replaceAll('-', '_') === crate)
+            const files = artifacts.filter(x => x.target.name.replaceAll('-', '_') === crate && x.profile?.opt_level !== '0')
                 .flatMap(x => x.filenames).filter(file => file.endsWith('.rlib'));
             if (files.length !== 1) throw new Error(`expected one Release library for ${crate}`);
             flags.push('--extern', `${crate}=${files[0]}`);

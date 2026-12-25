@@ -24,6 +24,46 @@ fn bench_options() -> Options {
     Options::default()
 }
 
+
+fn is_jsonl_mode() -> bool {
+    std::env::args().any(|a| a == "--jsonl")
+}
+
+fn slug_scenario(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_us = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn emit_feature_opt_jsonl(
+    name: &str,
+    ops: u64,
+    med_us: f64,
+    ns_per_op: f64,
+    mops: f64,
+    compile_ms: Option<f64>,
+) {
+    let scenario = slug_scenario(name);
+    let compile_str = compile_ms
+        .map(|v| format!("{v:.3}"))
+        .unwrap_or_else(|| "null".to_string());
+    println!(
+        "{{\"suite\":\"feature-opt\",\"backend\":\"cel\",\"scenario\":\"{scenario}\",\"ops\":{ops},\"median_us\":{med_us:.3},\"p50_ns\":{ns_per_op:.3},\"mops\":{mops:.4},\"compile_ms\":{compile_str}}}"
+    );
+}
+
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
@@ -57,9 +97,13 @@ fn bench_compiled(name: &str, source: &str, ops_per_run: u64, expected: i64) -> 
     let med_us = median(samples_us);
     let ns_per_op = (med_us * 1e3) / (ops_per_run as f64);
     let mops = (ops_per_run as f64) / med_us;
-    println!(
-        "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | compile {compile_ms:>5.1} ms"
-    );
+    if is_jsonl_mode() {
+        emit_feature_opt_jsonl(name, ops_per_run, med_us, ns_per_op, mops, Some(compile_ms));
+    } else {
+        println!(
+            "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | compile {compile_ms:>5.1} ms"
+        );
+    }
     ns_per_op
 }
 
@@ -84,9 +128,13 @@ fn bench_eval(name: &str, source: &str, ops_per_run: u64, expected: i64) -> f64 
     let med_us = median(samples_us);
     let ns_per_op = (med_us * 1e3) / (ops_per_run as f64);
     let mops = (ops_per_run as f64) / med_us;
-    println!(
-        "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | (includes eval)"
-    );
+    if is_jsonl_mode() {
+        emit_feature_opt_jsonl(name, ops_per_run, med_us, ns_per_op, mops, None);
+    } else {
+        println!(
+            "{name:<40} | {med_us:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | (includes eval)"
+        );
+    }
     ns_per_op
 }
 
@@ -140,21 +188,28 @@ fn bench_wait_registry(threads: usize, ops_per_thread: u64, sharded_timers: bool
         threads,
         if sharded_timers { "sharded_timer" } else { "rpc_shard" }
     );
-    println!(
-        "{label:<40} | {:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | {total_ops} ops",
-        elapsed_s * 1e6
-    );
+    if is_jsonl_mode() {
+        emit_feature_opt_jsonl(&label, total_ops, elapsed_s * 1e6, ns_per_op, mops, None);
+    } else {
+        println!(
+            "{label:<40} | {:>9.1} us | {ns_per_op:>8.2} ns/op | {mops:>7.2} Mops/s | {total_ops} ops",
+            elapsed_s * 1e6
+        );
+    }
     registry.close();
     scheduler.shutdown();
 }
 
 fn main() {
-    println!("=== Cel Feature & Optimization Microbenchmark Suite (Release) ===");
-    println!(
-        "{:<40} | {:>12} | {:>14} | {:>14} | Notes",
-        "Benchmark", "Median Time", "Latency", "Throughput"
-    );
-    println!("{}", "-".repeat(108));
+    let jsonl = is_jsonl_mode();
+    if !jsonl {
+        println!("=== Cel Feature & Optimization Microbenchmark Suite (Release) ===");
+        println!(
+            "{:<40} | {:>12} | {:>14} | {:>14} | Notes",
+            "Benchmark", "Median Time", "Latency", "Throughput"
+        );
+        println!("{}", "-".repeat(108));
+    }
 
     // 1. P0: MapString::Const vs dynamic string keys
     let map_const_ns = bench_compiled(
@@ -167,10 +222,12 @@ fn main() {
         100_000,
         300_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> P0 MapString::Const speedup vs dynamic concat key: {:.2}x",
         map_dyn_ns / map_const_ns
-    );
+            );
+    }
 
     // 2. P1.1: 16-shard WaitRegistry + ShardedTimerService scaling
     bench_wait_registry(1, 50_000, false);
@@ -198,10 +255,12 @@ fn main() {
         100_000,
         7_200_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> P2.1 Auto read-only borrow speedup vs clone(): {:.2}x",
         ro_with_clone / ro_no_clone
-    );
+            );
+    }
 
     // 4b. P2.1: Auto read-only borrows on Vec<i64> (1000 elems) vs explicit clone(v)
     let vec_ro_no_clone = bench_compiled(
@@ -214,10 +273,12 @@ fn main() {
         10_000,
         10_000_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> P2.1 Vec<i64>(1k) Auto read-only borrow speedup vs clone(): {:.2}x",
         vec_ro_with_clone / vec_ro_no_clone
-    );
+            );
+    }
 
     // 5. Phase 4: Disjoint struct field partial move (no clone) vs clone
     let field_no_clone = bench_compiled(
@@ -230,10 +291,47 @@ fn main() {
         50_000,
         2_450_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> Phase 4 Field-level partial move speedup vs clone(): {:.2}x",
         field_with_clone / field_no_clone
+            );
+    }
+
+    // 5b. Phase 4: Loop-carried in-place Vec & Map mutation across back-edges (no clone) vs clone
+    let loop_vec_no_clone = bench_compiled(
+        "p4_loop_carried_vec_no_clone (50k)", include_str!("feature_opt/p4_loop_carried_vec_mutation_no_clone_50k.cer"),
+        50_000,
+        50_000,
     );
+    let loop_vec_with_clone = bench_compiled(
+        "p4_loop_carried_vec_with_clone (50k)", include_str!("feature_opt/p4_loop_carried_vec_mutation_with_clone_50k.cer"),
+        50_000,
+        50_000,
+    );
+    if !jsonl {
+        println!(
+            "  -> Phase 4 Loop-carried Vec in-place mutation speedup vs clone(): {:.2}x",
+            loop_vec_with_clone / loop_vec_no_clone
+        );
+    }
+
+    let loop_map_no_clone = bench_compiled(
+        "p4_loop_carried_map_no_clone (20k)", include_str!("feature_opt/p4_loop_carried_map_mutation_no_clone_20k.cer"),
+        20_000,
+        200_490_000,
+    );
+    let loop_map_with_clone = bench_compiled(
+        "p4_loop_carried_map_with_clone (20k)", include_str!("feature_opt/p4_loop_carried_map_mutation_with_clone_20k.cer"),
+        20_000,
+        200_490_000,
+    );
+    if !jsonl {
+        println!(
+            "  -> Phase 4 Loop-carried Map in-place mutation speedup vs clone(): {:.2}x",
+            loop_map_with_clone / loop_map_no_clone
+        );
+    }
 
     // 6. P2.4 + Phase 2: Auto-captured Fn vs Explicit-captured Fn in Vec dispatch
     let fn_auto_ns = bench_compiled(
@@ -246,10 +344,12 @@ fn main() {
         200_000,
         1_200_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> Phase 2 Auto-capture vs Explicit-capture ratio: {:.2}x (1.00x = zero overhead)",
         fn_auto_ns / fn_explicit_ns
-    );
+            );
+    }
 
     // 7. Phase 3: Turbofish generic call & fn_ref(id::<i64>) vs direct concrete fn
     let turbo_ns = bench_compiled(
@@ -262,10 +362,12 @@ fn main() {
         200_000,
         300_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> Phase 3 Turbofish vs Non-generic ratio: {:.2}x (1.00x = zero overhead)",
         turbo_ns / direct_ns
-    );
+            );
+    }
 
     // 8. Phase 1: const Range pattern vs literal Range pattern
     let const_range_ns = bench_compiled(
@@ -278,10 +380,12 @@ fn main() {
         200_000,
         140_000,
     );
-    println!(
+    if !jsonl {
+        println!(
         "  -> Phase 1 const Range vs literal Range ratio: {:.2}x (1.00x = zero overhead)",
         const_range_ns / lit_range_ns
-    );
+            );
+    }
 
     // 9. P2 + Phase 3: Direct variable Map pattern #{k := v} (read-only in loop!), Zero-field struct, Trait generic method where
     bench_compiled(
