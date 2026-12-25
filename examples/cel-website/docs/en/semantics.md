@@ -92,3 +92,11 @@ Actor initialization uses the permitted safe effects. General suspension, I/O, a
 | `CEL_MAX_CODEC_BYTES` | 64 MiB for applicable codecs |
 
 The layout configuration is fixed on first use. Rust hosts can set it before initialization. Protocol lengths and caller-supplied limits also apply. See [CLI runtime options](../guide/cli.md#common-runtime-options) and the [layout implementation](../../src/celc-parser/src/value_limits.rs).
+
+### Per-call memory model (arena cumulative allocation)
+
+Within a single synchronous VM invocation, managed heap buffers grow inside the invocation arena bounded by `--memory-bytes`, while stackless C1M Actor turns reclaim transient per-turn allocations via watermark compaction at suspension points.
+
+### Complexity comparison with Erlang equivalents
+
+`Binary` slicing (`binary_slice` and `rest/binary`), `clone(bin)`, and exclusive tail appends are O(1) or amortized O(1); `Vec<T>` indexing is O(1); `List<T>` prepending `[h | t]` is O(1) while length/indexing is O(N).

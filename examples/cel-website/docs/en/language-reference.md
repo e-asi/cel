@@ -350,6 +350,10 @@ main(): i64 ->
 
 Put the return type before the arrow. End a named function with a period. Give a pipeline stage a call shape even when it has no additional arguments. Use a compatible surrounding return type for `?`. Move or clone owned values according to the target signature. Use an explicit selector when a ref's origin is unavailable. Actor operations and general I/O require an eligible managed entry.
 
+#### Explicit non-goals and idiomatic alternatives
+
+General mutable borrows (`&mut T`), owned elements inside fixed-size arrays (`[String; N]`), const generics, and arbitrary compile-time function evaluation (`const fn`) are intentionally omitted to keep ownership and compilation predictable; use Actor state or ETS tables, `Vec<T>` / tuples / structs, `Slice<T>` / `Binary`, and `persistent_term` instead.
+
 ### Format source files
 
 ```sh
