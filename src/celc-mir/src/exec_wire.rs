@@ -28,6 +28,10 @@ use crate::ordered_map::OrderedMap;
 use crate::sum_layout::{SharedBytes, SharedVec, SumVariant, Value, ValueShape};
 
 pub const CEXE_MAGIC: &[u8; 4] = b"CEXE";
+/// Increment whenever `encode_sync_functions` changes the `CEXE` MIR wire layout
+/// (v2 adds per-function `borrowed_params` flags).
+pub const CEXE_FORMAT_VERSION: u16 = 2;
+pub const CEXE_WIRE_ABI: u32 = COMPILER_ABI ^ ((CEXE_FORMAT_VERSION as u32) << 16);
 const MAX_WIRE_ITEMS: usize = 4_000_000;
 
 #[inline]
@@ -1349,7 +1353,7 @@ pub fn encode_sync_functions(functions: &[Function], include_locations: bool) ->
     let strt = strings.finish();
     let mut out = Vec::with_capacity(16 + strt.len() + body.len());
     out.extend_from_slice(CEXE_MAGIC);
-    out.extend_from_slice(&COMPILER_ABI.to_le_bytes());
+    out.extend_from_slice(&CEXE_WIRE_ABI.to_le_bytes());
     put_var_u32(&mut out, strt.len() as u32);
     put_var_u32(&mut out, body.len() as u32);
     out.extend_from_slice(&strt);
@@ -1363,9 +1367,9 @@ pub fn decode_sync_functions(raw: &[u8]) -> Result<Vec<Function>, String> {
         return Err("invalid CEXE pre-lowered MIR header".into());
     }
     let abi = u32::from_le_bytes(raw[4..8].try_into().unwrap());
-    if abi != COMPILER_ABI {
+    if abi != CEXE_WIRE_ABI {
         return Err(format!(
-            "incompatible CEXE compiler ABI 0x{abi:08x} (expected 0x{COMPILER_ABI:08x})"
+            "incompatible CEXE wire ABI 0x{abi:08x} (expected 0x{CEXE_WIRE_ABI:08x}, format v{CEXE_FORMAT_VERSION})"
         ));
     }
     let mut pos = 8usize;
@@ -1531,5 +1535,11 @@ main(): i64 ->
         assert!(encoded.starts_with(CEXE_MAGIC));
         let decoded = decode_sync_functions(&encoded).unwrap();
         assert_eq!(decoded, functions);
+
+        // Legacy v1 CEXE header (bare COMPILER_ABI without CEXE_FORMAT_VERSION) must be rejected cleanly.
+        let mut legacy_v1 = encoded.clone();
+        legacy_v1[4..8].copy_from_slice(&COMPILER_ABI.to_le_bytes());
+        let err = decode_sync_functions(&legacy_v1).unwrap_err();
+        assert!(err.contains("incompatible CEXE wire ABI"), "unexpected error: {err}");
     }
 }

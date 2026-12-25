@@ -61,11 +61,9 @@ fn table_key(table: u64, bytes: Binary) -> LockKey {
 }
 
 fn key_bytes(target: LockKey) -> Binary {
-    table_id = clone(target).table;
-    bytes = target.bytes;
-    return case table_id of
-        None -> bytes;
-        Some(table) -> <<table:64/big, bytes/binary>>
+    return case target.table of
+        None -> clone(target.bytes);
+        Some(table) -> binary_concat(<<table:64/big>>, target.bytes)
     end;
 }
 

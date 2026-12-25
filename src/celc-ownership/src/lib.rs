@@ -55,6 +55,50 @@ impl Kind {
             Self::Tuple(elements)
         }
     }
+
+    /// Sound upper-bound join (`⊔`) across heterogeneous or sibling-scope bindings sharing
+    /// a variable name. `Self::Owned` is the conservative top element (`⊤`) where `is_owned()`
+    /// is `true` and every projection (`field`, `index`, `slice`, `payload`) yields `Self::Owned`.
+    fn join_sound(&self, other: &Self) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        match (self, other) {
+            (Self::Vector(a), Self::Vector(b)) => Self::Vector(Box::new(a.join_sound(b))),
+            (Self::Map(k1, v1), Self::Map(k2, v2)) => {
+                Self::Map(Box::new(k1.join_sound(k2)), Box::new(v1.join_sound(v2)))
+            }
+            (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.join_sound(b))),
+            (Self::Result(o1, e1), Self::Result(o2, e2)) => {
+                Self::Result(Box::new(o1.join_sound(o2)), Box::new(e1.join_sound(e2)))
+            }
+            (Self::Tuple(xs), Self::Tuple(ys)) if xs.len() == ys.len() => Self::tuple(
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| x.join_sound(y))
+                    .collect(),
+            ),
+            _ => Self::Owned,
+        }
+    }
+}
+
+fn upsert_local_kind(locals: &mut HashMap<String, Kind>, name: &str, kind: Kind) -> bool {
+    if name == "_" {
+        return false;
+    }
+    if let Some(existing) = locals.get_mut(name) {
+        let joined = existing.join_sound(&kind);
+        if *existing != joined {
+            *existing = joined;
+            true
+        } else {
+            false
+        }
+    } else {
+        locals.insert(name.to_owned(), kind);
+        true
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -398,12 +442,17 @@ impl Scanner {
 
     fn root_closure_for(&self, root_name: &str) -> Vec<String> {
         let mut roots = vec![root_name.to_owned()];
-        if let Some(rb) = self.bindings.get(root_name) {
-            for r in &rb.borrowed_from {
-                if !roots.contains(r) {
-                    roots.push(r.clone());
+        let mut idx = 0usize;
+        while idx < roots.len() {
+            let cur = roots[idx].clone();
+            if let Some(rb) = self.bindings.get(&cur) {
+                for r in &rb.borrowed_from {
+                    if !roots.contains(r) {
+                        roots.push(r.clone());
+                    }
                 }
             }
+            idx += 1;
         }
         roots
     }
@@ -1584,7 +1633,7 @@ impl Scanner {
                                 {
                                     existing.kind = rhs.clone();
                                 }
-                                existing.moved = false;
+                                existing.moved = consume && existing.kind.is_owned();
                                 existing.moved_fields.clear();
                                 existing.borrowed_view = false;
                                 existing.borrowed_from = if Self::has_borrow(&rhs) {
@@ -1593,6 +1642,22 @@ impl Scanner {
                                     Vec::new()
                                 };
                             }
+                        } else if operator == "=" && name != "_" {
+                            self.bindings.insert(
+                                name.to_owned(),
+                                Binding {
+                                    kind: rhs.clone(),
+                                    moved: consume && rhs.is_owned(),
+                                    moved_fields: HashSet::new(),
+                                    borrowed_from: if Self::has_borrow(&rhs) {
+                                        roots
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    borrowed_view: false,
+                                    decl_depth: self.scope_depth,
+                                },
+                            );
                         }
                     } else if operator == "=" && field_path(left).is_some() {
                         field_reinit = true;
@@ -2185,12 +2250,16 @@ impl Scanner {
             self.bindings = initial.clone();
             self.scope_depth += 1;
             let arm_depth = self.scope_depth;
+            let mut shadowed_pattern_binding: Option<(String, Binding)> = None;
             if let celc_parser::Pattern::Variant {
                 name,
                 binding: Some(binding),
             } = &arm.pattern
             {
                 if binding != "_" {
+                    if let Some(prev) = initial.get(binding) {
+                        shadowed_pattern_binding = Some((binding.clone(), prev.clone()));
+                    }
                     let payload_kind = scrutinee_kind.payload(name, &self.types);
                     let is_view = root_closure.is_some() && payload_kind.is_owned();
                     self.bindings.insert(
@@ -2233,10 +2302,16 @@ impl Scanner {
             };
             self.scope_depth -= 1;
             if continues {
-                let visible: HashSet<String> = initial.keys().cloned().collect();
+                let mut visible: HashSet<String> = initial.keys().cloned().collect();
+                if let Some((ref sname, _)) = shadowed_pattern_binding {
+                    visible.remove(sname);
+                }
                 let after = self.bindings.clone();
                 self.warn_escaping_roots(&after, &visible);
                 self.bindings.retain(|name, _| initial.contains_key(name));
+                if let Some((sname, prev)) = shadowed_pattern_binding {
+                    self.bindings.insert(sname, prev);
+                }
                 let state = self.bindings.clone();
                 if let Some(join) = live.as_mut() {
                     Self::union(join, &state);
@@ -2406,7 +2481,16 @@ fn is_scalar_result_readonly_builtin(name: &str) -> bool {
 /// Per-parameter read-only contract for compiler builtins and Rust host primitives.
 /// Note: `str_concat(left, right)` and `binary_concat(left, right)` consume `left` (`arg_idx == 0`)
 /// as the in-place buffer growth target while borrowing `right` (`arg_idx == 1`) strictly read-only.
+fn is_dynamic_code_apply(name: &str) -> bool {
+    name == celc_parser::runtime_primitives::CODE_APPLY
+        || matches!(name, "std::code::apply" | "std_code::apply" | "code::apply")
+        || name.ends_with("3_std_4_code__apply")
+}
+
 fn is_readonly_builtin_arg(name: &str, _arg_idx: usize) -> bool {
+    if is_dynamic_code_apply(name) {
+        return false;
+    }
     if matches!(name, "str_concat" | "binary_concat") {
         return true;
     }
@@ -2442,6 +2526,9 @@ fn is_readonly_builtin_arg(name: &str, _arg_idx: usize) -> bool {
 /// non-refcounted Arena handle). Pattern projection intrinsics (`MATCH_UNWRAP`, `MATCH_SUBJECT`, etc.)
 /// are intentionally EXCLUDED here because their output aliases the scrutinee handle.
 fn is_fresh_snapshot_builtin(name: &str) -> bool {
+    if is_dynamic_code_apply(name) {
+        return false;
+    }
     if celc_parser::value_builtins::signature(name).is_some()
         || celc_parser::runtime_primitives::is_builtin(name)
         || name.starts_with("__cel_codec_")
@@ -2813,16 +2900,15 @@ fn expr_produces_tainted_alias(
             }
         }
         Expr::Case { arms, .. } => arms.iter().any(|arm| {
-            arm.body.last().is_some_and(|stmt| match stmt {
-                Statement::Expr(val) | Statement::Return(Some(val)) => expr_produces_tainted_alias(
-                    val,
+            arm.body.last().is_some_and(|stmt| {
+                stmt_tail_produces_tainted_alias(
+                    stmt,
                     tainted,
                     locals,
                     readonly_map,
                     returns,
                     types,
-                ),
-                _ => false,
+                )
             })
         }),
         Expr::Call { callee, arguments } => {
@@ -2861,8 +2947,57 @@ fn expr_produces_tainted_alias(
         Expr::MapLiteral(entries) => entries.iter().any(|(_, v)| {
             expr_produces_tainted_alias(v, tainted, locals, readonly_map, returns, types)
         }),
-        Expr::Comprehension { output, qualifiers } => comprehension_any(output, qualifiers, |v| {
-            expr_produces_tainted_alias(v, tainted, locals, readonly_map, returns, types)
+        Expr::Comprehension { output, .. } => match output {
+            ComprehensionOutput::List(v) => {
+                expr_produces_tainted_alias(v, tainted, locals, readonly_map, returns, types)
+            }
+            ComprehensionOutput::Map { key, value } => {
+                expr_produces_tainted_alias(key, tainted, locals, readonly_map, returns, types)
+                    || expr_produces_tainted_alias(
+                        value,
+                        tainted,
+                        locals,
+                        readonly_map,
+                        returns,
+                        types,
+                    )
+            }
+            ComprehensionOutput::Binary(_) => false,
+        },
+        _ => false,
+    }
+}
+
+fn stmt_tail_produces_tainted_alias(
+    stmt: &Statement,
+    tainted: &HashSet<String>,
+    locals: &HashMap<String, Kind>,
+    readonly_map: &HashMap<String, Vec<bool>>,
+    returns: &HashMap<String, Kind>,
+    types: &AggregateTypes,
+) -> bool {
+    match stmt {
+        Statement::Expr(val) | Statement::Return(Some(val)) => {
+            expr_produces_tainted_alias(val, tainted, locals, readonly_map, returns, types)
+        }
+        Statement::Block(stmts) => stmts.last().is_some_and(|s| {
+            stmt_tail_produces_tainted_alias(s, tainted, locals, readonly_map, returns, types)
+        }),
+        Statement::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            then_body.last().is_some_and(|s| {
+                stmt_tail_produces_tainted_alias(s, tainted, locals, readonly_map, returns, types)
+            }) || else_body.last().is_some_and(|s| {
+                stmt_tail_produces_tainted_alias(s, tainted, locals, readonly_map, returns, types)
+            })
+        }
+        Statement::Match { arms, .. } => arms.iter().any(|a| {
+            a.body.last().is_some_and(|s| {
+                stmt_tail_produces_tainted_alias(s, tainted, locals, readonly_map, returns, types)
+            })
         }),
         _ => false,
     }
@@ -2880,11 +3015,6 @@ fn collect_locals_and_taint_step(
     for stmt in stmts {
         match stmt {
             Statement::Let { name, ty, value } => {
-                let kind = ty
-                    .as_ref()
-                    .map(|t| Scanner::ty(t, types))
-                    .unwrap_or_else(|| infer_expr_kind(value, locals, returns, types));
-                locals.entry(name.clone()).or_insert_with(|| kind.clone());
                 changed |= collect_expr_taint_step(
                     value,
                     tainted,
@@ -2893,6 +3023,11 @@ fn collect_locals_and_taint_step(
                     returns,
                     types,
                 );
+                let kind = ty
+                    .as_ref()
+                    .map(|t| Scanner::ty(t, types))
+                    .unwrap_or_else(|| infer_expr_kind(value, locals, returns, types));
+                changed |= upsert_local_kind(locals, name, kind.clone());
                 if kind.is_owned()
                     && expr_produces_tainted_alias(
                         value,
@@ -2990,9 +3125,7 @@ fn collect_locals_and_taint_step(
                     _ => Kind::Owned,
                 };
                 if name != "_" {
-                    locals
-                        .entry(name.clone())
-                        .or_insert_with(|| elem_kind.clone());
+                    changed |= upsert_local_kind(locals, name, elem_kind.clone());
                     if elem_kind.is_owned()
                         && expr_produces_tainted_alias(
                             iterable,
@@ -3054,7 +3187,7 @@ fn collect_match_taint_step(
         {
             if b != "_" {
                 let pkind = scrut_kind.payload(name, types);
-                locals.entry(b.clone()).or_insert_with(|| pkind.clone());
+                changed |= upsert_local_kind(locals, b, pkind.clone());
                 if scrut_tainted && pkind.is_owned() && tainted.insert(b.clone()) {
                     changed = true;
                 }
@@ -3111,6 +3244,8 @@ fn collect_expr_taint_step(
                 collect_expr_taint_step(right, tainted, locals, readonly_map, returns, types);
             if operator == "=" {
                 if let Some(lhs) = Scanner::assigned_local(left) {
+                    let rhs_kind = infer_expr_kind(right, locals, returns, types);
+                    changed |= upsert_local_kind(locals, lhs, rhs_kind);
                     let kind = locals.get(lhs).cloned().unwrap_or(Kind::Owned);
                     if kind.is_owned()
                         && expr_produces_tainted_alias(
@@ -3173,11 +3308,134 @@ fn collect_expr_taint_step(
             }
         }
         Expr::Comprehension { output, qualifiers } => {
-            let _ = comprehension_any(output, qualifiers, |v| {
-                changed |=
-                    collect_expr_taint_step(v, tainted, locals, readonly_map, returns, types);
-                false
-            });
+            for q in qualifiers {
+                match q {
+                    Qualifier::Generate { name, iterable } => {
+                        changed |= collect_expr_taint_step(
+                            iterable,
+                            tainted,
+                            locals,
+                            readonly_map,
+                            returns,
+                            types,
+                        );
+                        let elem_kind = match infer_expr_kind(iterable, locals, returns, types) {
+                            Kind::Copy => Kind::Copy,
+                            Kind::Vector(el) => *el,
+                            _ => Kind::Owned,
+                        };
+                        changed |= upsert_local_kind(locals, name, elem_kind.clone());
+                        if name != "_"
+                            && elem_kind.is_owned()
+                            && expr_produces_tainted_alias(
+                                iterable,
+                                tainted,
+                                locals,
+                                readonly_map,
+                                returns,
+                                types,
+                            )
+                            && tainted.insert(name.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                    Qualifier::MapGenerate {
+                        key,
+                        value,
+                        iterable,
+                    } => {
+                        changed |= collect_expr_taint_step(
+                            iterable,
+                            tainted,
+                            locals,
+                            readonly_map,
+                            returns,
+                            types,
+                        );
+                        let (k_kind, v_kind) =
+                            match infer_expr_kind(iterable, locals, returns, types) {
+                                Kind::Map(k, v) => (*k, *v),
+                                _ => (Kind::Owned, Kind::Owned),
+                            };
+                        let iter_tainted = expr_produces_tainted_alias(
+                            iterable,
+                            tainted,
+                            locals,
+                            readonly_map,
+                            returns,
+                            types,
+                        );
+                        changed |= upsert_local_kind(locals, key, k_kind.clone());
+                        if key != "_"
+                            && k_kind.is_owned()
+                            && iter_tainted
+                            && tainted.insert(key.clone())
+                        {
+                            changed = true;
+                        }
+                        changed |= upsert_local_kind(locals, value, v_kind.clone());
+                        if value != "_"
+                            && v_kind.is_owned()
+                            && iter_tainted
+                            && tainted.insert(value.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                    Qualifier::BinaryGenerate { name, iterable } => {
+                        changed |= collect_expr_taint_step(
+                            iterable,
+                            tainted,
+                            locals,
+                            readonly_map,
+                            returns,
+                            types,
+                        );
+                        changed |= upsert_local_kind(locals, name, Kind::Copy);
+                    }
+                    Qualifier::Filter(cond) => {
+                        changed |= collect_expr_taint_step(
+                            cond,
+                            tainted,
+                            locals,
+                            readonly_map,
+                            returns,
+                            types,
+                        );
+                    }
+                }
+            }
+            match output {
+                ComprehensionOutput::List(v) => {
+                    changed |=
+                        collect_expr_taint_step(v, tainted, locals, readonly_map, returns, types);
+                }
+                ComprehensionOutput::Map { key, value } => {
+                    changed |=
+                        collect_expr_taint_step(key, tainted, locals, readonly_map, returns, types);
+                    changed |= collect_expr_taint_step(
+                        value,
+                        tainted,
+                        locals,
+                        readonly_map,
+                        returns,
+                        types,
+                    );
+                }
+                ComprehensionOutput::Binary(vs) => {
+                    for v in vs {
+                        changed |= collect_expr_taint_step(
+                            v,
+                            tainted,
+                            locals,
+                            readonly_map,
+                            returns,
+                            types,
+                        );
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -3201,6 +3459,7 @@ fn local_is_strictly_readonly_in_scope(
     let mut tainted: HashSet<String> = HashSet::new();
     tainted.insert(target.to_owned());
 
+    let mut converged = false;
     for _ in 0..64 {
         let mut step = collect_locals_and_taint_step(
             body,
@@ -3221,8 +3480,12 @@ fn local_is_strictly_readonly_in_scope(
             );
         }
         if !step {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return false;
     }
 
     let expr_has_await = |root: &Expr| -> bool {
@@ -3289,12 +3552,92 @@ fn local_is_strictly_readonly_in_scope(
         go(root, suspending_fns)
     };
 
-    fn stmt_mentions_tainted(stmt: &Statement, tainted: &HashSet<String>) -> bool {
-        tainted.iter().any(|v| stmt_mentions_ident(stmt, v))
+    fn expr_mentions_tainted(expr: &Expr, tainted: &HashSet<String>) -> bool {
+        match expr {
+            Expr::Variable(name) => tainted.contains(name),
+            Expr::Typed { expression, .. }
+            | Expr::Group(expression)
+            | Expr::Field { base: expression, .. }
+            | Expr::Unary { operand: expression, .. } => expr_mentions_tainted(expression, tainted),
+            Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+                expr_mentions_tainted(left, tainted) || expr_mentions_tainted(right, tainted)
+            }
+            Expr::Slice { base, start, end } => {
+                expr_mentions_tainted(base, tainted)
+                    || start
+                        .as_deref()
+                        .is_some_and(|e| expr_mentions_tainted(e, tainted))
+                    || end
+                        .as_deref()
+                        .is_some_and(|e| expr_mentions_tainted(e, tainted))
+            }
+            Expr::Call { callee, arguments } => {
+                expr_mentions_tainted(callee, tainted)
+                    || arguments.iter().any(|a| expr_mentions_tainted(a, tainted))
+            }
+            Expr::Record { fields, .. } => {
+                fields.iter().any(|(_, v)| expr_mentions_tainted(v, tainted))
+            }
+            Expr::Array(items) | Expr::BinaryLiteral(items) => {
+                items.iter().any(|v| expr_mentions_tainted(v, tainted))
+            }
+            Expr::MapLiteral(entries) => entries
+                .iter()
+                .any(|(k, v)| expr_mentions_tainted(k, tainted) || expr_mentions_tainted(v, tainted)),
+            Expr::Case { scrutinee, arms } => {
+                expr_mentions_tainted(scrutinee, tainted)
+                    || arms
+                        .iter()
+                        .any(|a| a.body.iter().any(|s| stmt_mentions_tainted(s, tainted)))
+            }
+            Expr::Comprehension { output, qualifiers } => {
+                comprehension_any(output, qualifiers, |e| expr_mentions_tainted(e, tainted))
+            }
+            Expr::Integer(_)
+            | Expr::UnsignedInteger(_)
+            | Expr::WideInteger(_)
+            | Expr::Char(_)
+            | Expr::Float(_)
+            | Expr::Boolean(_)
+            | Expr::String(_)
+            | Expr::Atom(_) => false,
+        }
     }
 
-    fn expr_mentions_tainted(expr: &Expr, tainted: &HashSet<String>) -> bool {
-        tainted.iter().any(|v| expr_mentions_ident(expr, v))
+    fn stmt_mentions_tainted(stmt: &Statement, tainted: &HashSet<String>) -> bool {
+        match stmt {
+            Statement::Let { value, .. } | Statement::Expr(value) => {
+                expr_mentions_tainted(value, tainted)
+            }
+            Statement::Return(value) => value
+                .as_ref()
+                .is_some_and(|e| expr_mentions_tainted(e, tainted)),
+            Statement::Block(body) => body.iter().any(|s| stmt_mentions_tainted(s, tainted)),
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                expr_mentions_tainted(condition, tainted)
+                    || then_body.iter().any(|s| stmt_mentions_tainted(s, tainted))
+                    || else_body.iter().any(|s| stmt_mentions_tainted(s, tainted))
+            }
+            Statement::While { condition, body } => {
+                expr_mentions_tainted(condition, tainted)
+                    || body.iter().any(|s| stmt_mentions_tainted(s, tainted))
+            }
+            Statement::For { iterable, body, .. } => {
+                expr_mentions_tainted(iterable, tainted)
+                    || body.iter().any(|s| stmt_mentions_tainted(s, tainted))
+            }
+            Statement::Match { scrutinee, arms } => {
+                expr_mentions_tainted(scrutinee, tainted)
+                    || arms
+                        .iter()
+                        .any(|a| a.body.iter().any(|s| stmt_mentions_tainted(s, tainted)))
+            }
+            Statement::Break | Statement::Continue => false,
+        }
     }
 
     fn stmt_has_suspend(stmt: &Statement, expr_susp: &dyn Fn(&Expr) -> bool) -> bool {
@@ -3327,9 +3670,12 @@ fn local_is_strictly_readonly_in_scope(
         tainted: &HashSet<String>,
         expr_has_await: &dyn Fn(&Expr) -> bool,
     ) -> bool {
+        let mut suffix_mentions = vec![after_mentions; stmts.len() + 1];
+        for k in (0..stmts.len()).rev() {
+            suffix_mentions[k] = suffix_mentions[k + 1] || stmt_mentions_tainted(&stmts[k], tainted);
+        }
         for (i, s) in stmts.iter().enumerate() {
-            let rest_mentions = after_mentions
-                || stmts[i + 1..].iter().any(|rs| stmt_mentions_tainted(rs, tainted));
+            let rest_mentions = suffix_mentions[i + 1];
             if stmt_has_suspend(s, expr_has_await) && rest_mentions {
                 return true;
             }
@@ -3401,14 +3747,19 @@ fn local_is_strictly_readonly_in_scope(
         false
     }
 
-    let tail_mentions = tail.is_some_and(|t| stmt_mentions_tainted(t, &tainted));
-    if !require_read
-        && (stmts_cross_await(body, tail_mentions, &tainted, &expr_has_await)
-            || tail.is_some_and(|t| {
-                stmts_cross_await(std::slice::from_ref(t), false, &tainted, &expr_has_await)
-            }))
-    {
-        return false;
+    if !require_read {
+        let any_suspend = body.iter().any(|s| stmt_has_suspend(s, &expr_has_await))
+            || tail.is_some_and(|t| stmt_has_suspend(t, &expr_has_await));
+        if any_suspend {
+            let tail_mentions = tail.is_some_and(|t| stmt_mentions_tainted(t, &tainted));
+            if stmts_cross_await(body, tail_mentions, &tainted, &expr_has_await)
+                || tail.is_some_and(|t| {
+                    stmts_cross_await(std::slice::from_ref(t), false, &tainted, &expr_has_await)
+                })
+            {
+                return false;
+            }
+        }
     }
 
     struct Verifier<'a> {
@@ -3861,14 +4212,13 @@ fn collect_direct_callees(stmts: &[Statement], out: &mut HashSet<String>) {
     }
 }
 
-fn infer_program_facts(
-    program: &Program,
-    types: &AggregateTypes,
-) -> (
+type ProgramFacts = (
     HashMap<String, Kind>,
     HashMap<String, Vec<bool>>,
     HashSet<String>,
-) {
+);
+
+fn infer_program_facts(program: &Program, types: &AggregateTypes) -> ProgramFacts {
     let mut returns = HashMap::new();
     let mut fn_items: Vec<&Function> = Vec::new();
     let mut callees_map: HashMap<String, HashSet<String>> = HashMap::new();
@@ -3945,9 +4295,20 @@ fn infer_program_facts(
     }
 
     // Monotone contraction until Greatest Fixed-Point is reached.
+    // On rounds > 0, only re-evaluate functions that directly call a callee whose
+    // `readonly_map` flags contracted in the previous round.
+    let mut dirty_callees: Option<HashSet<String>> = None;
     loop {
-        let mut changed = false;
+        let mut next_dirty = HashSet::new();
         for f in &fn_items {
+            if let Some(ref prev_dirty) = dirty_callees {
+                let calls_dirty = callees_map
+                    .get(&f.name)
+                    .is_some_and(|cs| cs.iter().any(|c| prev_dirty.contains(c)));
+                if !calls_dirty {
+                    continue;
+                }
+            }
             let current_flags = readonly_map[&f.name].clone();
             if !current_flags.iter().any(|&b| b) {
                 continue;
@@ -3975,16 +4336,17 @@ fn infer_program_facts(
                     types,
                 ) {
                     next_flags[idx] = false;
-                    changed = true;
                 }
             }
             if next_flags != current_flags {
                 readonly_map.insert(f.name.clone(), next_flags);
+                next_dirty.insert(f.name.clone());
             }
         }
-        if !changed {
+        if next_dirty.is_empty() {
             break;
         }
+        dirty_callees = Some(next_dirty);
     }
 
     (returns, readonly_map, suspending)
@@ -4805,5 +5167,128 @@ mod tests{
   "#).unwrap();
   let errors=check(&ast);
   assert!(errors.is_empty(),"{errors:?}");
+ }
+
+ #[test]
+ fn p0_1_sibling_scope_copy_to_owned_collision_never_marks_escaping_param_readonly() {
+  // Exact P0-1 collision: sibling arm binds `x: i64 = 0` (Copy), subsequent arm binds `MyOpt::Val(x) -> x` (Owned)
+  let ast = parse(r#"
+   enum MyOpt { Val(String), Empty }
+   leak(p: MyOpt, flag: bool): String ->
+       _ = case flag of
+           true -> x: i64 = 0, x;
+           false -> 0
+       end,
+       case p of
+           MyOpt::Val(x) -> x;
+           MyOpt::Empty -> ""
+       end.
+   main(): {String, String} ->
+       s = "hello" + "_world",
+       opt = MyOpt::Val(s),
+       r = leak(opt, true),
+       r2 = str_concat(r, "_CORRUPTED"),
+       orig = case opt of
+           MyOpt::Val(inner) -> clone(inner);
+           MyOpt::Empty -> "none"
+       end,
+       {orig, r2}.
+  "#).unwrap();
+  let ro = infer_readonly_params(&ast);
+  assert_eq!(ro.get("leak"), Some(&vec![false, false]), "escaping p must not be inferred readonly");
+  let errors = check(&ast);
+  assert!(errors.iter().any(|e| e.code == "UseAfterMove"), "expected UseAfterMove on opt, got {errors:?}");
+
+  // Structural Vec<i64> -> Vec<String> collision across sibling scopes
+  let vec_collision = parse(r#"
+   enum VecOpt { Val(Vec<String>), Empty }
+   fn leak_elem(p: VecOpt, flag: bool) -> String {
+       if flag -> begin x: Vec<i64> = vec_new(); _ = len(x); end; _ -> begin end end
+       return case p of
+           VecOpt::Val(x) -> x[0];
+           VecOpt::Empty -> ""
+       end;
+   }
+  "#).unwrap();
+  let ro_vec = infer_readonly_params(&vec_collision);
+  assert_eq!(ro_vec.get("leak_elem"), Some(&vec![false, false]));
+ }
+
+ #[test]
+ fn expr_assignment_binding_and_comprehension_taint_are_tracked_soundly() {
+  // Expression-position `(x = s)` new variable binding cannot be moved twice,
+  // and consuming `y = (x = s)` marks `x` moved so `x` and `y` cannot alias unmoved.
+  let dbl_move = parse(r#"
+   fn take(s: String) {}
+   fn main() {
+       s: String = "hello";
+       _ = (x = s);
+       take(x);
+       take(x);
+   }
+  "#).unwrap();
+  assert!(check(&dbl_move).iter().any(|e| e.code == "UseAfterMove"));
+
+  let consume_assign = parse(r#"
+   fn take(s: String) {}
+   fn main() {
+       s: String = "hello";
+       y = (x = s);
+       take(x);
+       take(y);
+   }
+  "#).unwrap();
+  assert!(check(&consume_assign).iter().any(|e| e.code == "UseAfterMove"));
+
+  // Comprehension `[x || x <- xs]` escapes Owned elements (not readonly), while `[len(x) || x <- xs]` is readonly!
+  let comp_prog = parse(r#"
+   id_comp(xs: Vec<String>): Vec<String> -> [x || x <- xs].
+   len_comp(xs: Vec<String>): Vec<u64> -> [str_len(x) || x <- xs].
+  "#).unwrap();
+  let ro = infer_readonly_params(&comp_prog);
+  assert_eq!(ro.get("id_comp"), Some(&vec![false]));
+  assert_eq!(ro.get("len_comp"), Some(&vec![true]));
+ }
+
+ #[test]
+ fn non_converging_65_hop_loop_alias_chain_fails_closed_and_shadowed_match_restores_initial() {
+  // Build a 66-hop reverse local assignment chain inside a `while` loop (`v66 = v65; ...; v1 = p`)
+  // requiring > 64 iterations to reach `v66`, verifying fail-closed `readonly = false`.
+  let mut body = String::from("fn deep_leak(p: String, n: i64) -> String {
+");
+  for i in 1..=66 {
+   body.push_str(&format!("    v{i}: String = \"\";\n"));
+  }
+  body.push_str("    i: i64 = 0;\n    while i < n {\n");
+  for i in (2..=66).rev() {
+   body.push_str(&format!("        v{i} = v{},\n", i - 1));
+  }
+  body.push_str("        v1 = p,\n        i = i + 1\n    }\n    return v66;\n}\n");
+  let ast = parse(&body).unwrap();
+  let ro = infer_readonly_params(&ast);
+  assert_eq!(
+   ro.get("deep_leak"),
+   Some(&vec![false, false]),
+   "66-hop reverse loop alias chain exceeding 64 taint rounds must fail closed"
+  );
+
+  // `scan_match_with_mode` shadowing outer moved binding `x` in `Some(x)` must restore outer `x.moved == true`
+  let shadow_ast = parse(r#"
+   fn take(s: String) {}
+   fn main(opt: Option<String>) {
+       x: String = "outer";
+       take(x);
+       case opt of
+           Some(x) -> begin print(x); end;
+           None -> begin end
+       end
+       print(x);
+   }
+  "#).unwrap();
+  let diags = check(&shadow_ast);
+  assert!(
+   diags.iter().any(|d| d.code == "UseAfterMove"),
+   "inner pattern `Some(x)` must not resurrect outer moved `x` after match exit: {diags:?}"
+  );
  }
 }

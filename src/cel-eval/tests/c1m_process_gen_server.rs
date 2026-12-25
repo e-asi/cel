@@ -2877,3 +2877,80 @@ main(): {u64, u64} ->
         Some(Value::Record(vec![Value::U64(195), Value::U64(14)]))
     );
 }
+
+#[test]
+fn p0_2_watermark_gc_refreshes_vec_and_map_headers_after_cow_detach() {
+    let _iso_guard = BENCH_ISO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+burn_temp_strings(n: u64, acc: u64): u64 ->
+    i: u64 = 0,
+    total: u64 = acc,
+    while i < n {
+        tmp: String = "temp_gc_churn_payload_" + to_string(i),
+        total = total + str_len(tmp),
+        i = i + 1
+    },
+    total.
+
+cow_gc_worker(parent: Pid, v1: Vec<String>, m1: Map<u64, String>): bool ->
+    // 1st receive: triggers initial suspension (`init_compacted = true`, `shrink = true`).
+    step1: u64 = receive x: u64 -> x after 5000 -> 0 end,
+    // Clone both non-flat containers into `VecStorage::Shared` and shared `Arc<ScalarTable>`,
+    // then allocate 240 temporary strings before suspending at the 2nd receive so Watermark GC
+    // runs on the identity-index (`shrink = false`, `vecs == [0, 1]`, `maps == [0, 1]`) path!
+    v2 = clone(v1),
+    m2 = clone(m1),
+    churn = burn_temp_strings(240, step1),
+    parent ! churn,
+    step2: u64 = receive y: u64 -> y after 5000 -> 0 end,
+    // Post-GC reads AND CoW mutations must hit valid refreshed `vec_headers` & `map_scalar_headers`
+    // without dangling pointers or cross-clone corruption!
+    vec_push(v2, "vec_mut_" + to_string(step2)),
+    k1: u64 = 1,
+    map_put(m2, k1, "map_mut_" + to_string(step2)),
+    m1_v = case map_get(m1, k1) of Some(s) -> clone(s); None -> "missing1" end,
+    m2_v = case map_get(m2, k1) of Some(s) -> clone(s); None -> "missing2" end,
+    parent ! {clone(v1[0]), clone(v2[0]), len(v1), len(v2), m1_v, m2_v},
+    true.
+
+main(): {String, String, u64, u64, String, String} ->
+    me = self(),
+    w = spawn(fn[me: Pid]() ->
+        v: Vec<String> = vec_new(),
+        vec_push(v, "alpha_" + "item"),
+        m: Map<u64, String> = map_new(),
+        k1: u64 = 1,
+        map_put(m, k1, "skill_" + "fire"),
+        cow_gc_worker(me, v, m)
+    end),
+    one: u64 = 1,
+    w ! one,
+    _ack: u64 = receive c: u64 -> c after 5000 -> 0 end,
+    two: u64 = 2,
+    w ! two,
+    res: {String, String, u64, u64, String, String} = receive
+        r -> r
+    after 5000 ->
+        {"TIMEOUT", "TIMEOUT", 0, 0, "TIMEOUT", "TIMEOUT"}
+    end,
+    res.
+"#;
+    let out = run_c1m_prog(src, 2);
+    assert_eq!(out.error, None, "{:?}", out);
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "expected (0, 0) fallbacks on Watermark GC CoW Vec<String> + Map<u64, String> worker"
+    );
+    assert_eq!(
+        out.reply,
+        Some(Value::Record(vec![
+            Value::Text("alpha_item".into()),
+            Value::Text("alpha_item".into()),
+            Value::U64(1),
+            Value::U64(2),
+            Value::Text("skill_fire".into()),
+            Value::Text("map_mut_2".into()),
+        ]))
+    );
+}

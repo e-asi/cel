@@ -951,8 +951,12 @@ fn compact_ctx_from_frame_roots(
             && new_n == ctx.vecs.len()
             && state.vecs.iter().enumerate().all(|(i, &d)| d as usize == i)
         {
-            for v in &ctx.vecs {
-                live_bytes = live_bytes.saturating_add(v.data.owned_capacity() * 8 + 64);
+            // Refresh `vec_headers[i]` unconditionally: `mark_and_remap_slots` may have
+            // detached a non-flat `VecStorage::Shared` slice into a fresh `Owned` buffer
+            // (freeing the previous `Arc<ArenaVec<u64>>`), or a sibling clone may have died.
+            for (i, v) in ctx.vecs.iter().enumerate() {
+                ctx.vec_headers[i] = vec::make_vec_header(v);
+                live_bytes = live_bytes.saturating_add(v.data.readable_cap() * 8 + 64);
             }
         } else {
             let cap = if shrink { new_n } else { new_n.next_power_of_two() };
@@ -972,7 +976,7 @@ fn compact_ctx_from_frame_roots(
                         buf.shrink_to_fit();
                     }
                 }
-                live_bytes = live_bytes.saturating_add(v.data.owned_capacity() * 8 + 64);
+                live_bytes = live_bytes.saturating_add(v.data.readable_cap() * 8 + 64);
                 let hdr = vec::make_vec_header(&v);
                 out_vecs.push(v);
                 out_hdrs.push(hdr);
@@ -1051,8 +1055,12 @@ fn compact_ctx_from_frame_roots(
                             &state.map_keys,
                             shrink,
                         );
-                        ctx.map_scalar_headers[i] = m.scalar_header();
                     }
+                    // Refresh `map_scalar_headers[i]` unconditionally: `mark_and_remap_slots`
+                    // calls `Arc::make_mut` on non-flat `JitMap::Scalar` / `JitMap::Multi(1x2)`
+                    // tables (reallocating `flat` / `flat1x2`), and dropping dead clones restores
+                    // `Arc::strong_count == 1` (`writable_cap > 0`).
+                    ctx.map_scalar_headers[i] = m.scalar_header();
                     live_map_entries = live_map_entries.saturating_add(m.len());
                     live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
                 }

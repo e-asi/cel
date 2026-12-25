@@ -3650,6 +3650,7 @@ fn lower_profiles(
  }
  Ok((result,returns))
 }
+#[allow(clippy::too_many_arguments)]
 fn lower_entry(
  f:&celc_parser::Function,program:&Program,context:(&HashMap<String,Signature>,&ShapeCache),
  captures:Option<&[String]>,retained:Option<&[String]>,actor_vm:bool,partners:&[&celc_parser::Function],

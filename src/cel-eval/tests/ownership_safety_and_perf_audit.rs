@@ -389,7 +389,7 @@ fn readonly_gfp_and_nll_case_views_allow_ergonomic_reads_and_block_mutations_or_
     ] {
         let err = evaluate(bad, Mode::Program, Options::default())
             .err()
-            .expect(&format!("expected ownership error for unsafe case:\n{bad}"));
+            .unwrap_or_else(|| panic!("expected ownership error for unsafe case:\n{bad}"));
         assert!(
             err.iter().any(|d| d.stage == "ownership"),
             "expected stage == ownership for unsafe case, got: {err:?}\nsource:\n{bad}"
@@ -640,4 +640,67 @@ fn same_call_readonly_plus_move_overlap_is_rejected_while_disjoint_fields_and_cl
     "#;
     // sq = 49, snap = 7, l2 = 2, disj = 34 -> 92
     assert_eq!(run_all_three_engines_and_ab_clone_elision(valid_src), Value::U64(92));
+}
+
+#[test]
+fn p0_1_sibling_scope_type_collision_blocks_silent_corruption_and_cloned_call_is_isolated() {
+    let exploit = r#"
+        enum MyOpt { Val(String), Empty }
+        leak(p: MyOpt, flag: bool): String ->
+            _ = case flag of
+                true -> x: i64 = 0, x;
+                false -> 0
+            end,
+            case p of
+                MyOpt::Val(x) -> x;
+                MyOpt::Empty -> ""
+            end.
+        main(): {String, String} ->
+            s = "hello" + "_world",
+            opt = MyOpt::Val(s),
+            r = leak(opt, true),
+            r2 = str_concat(r, "_CORRUPTED"),
+            orig = case opt of
+                MyOpt::Val(inner) -> clone(inner);
+                MyOpt::Empty -> "none"
+            end,
+            {orig, r2}.
+    "#;
+    let err = evaluate(exploit, Mode::Program, Options::default())
+        .err()
+        .expect("sibling-scope Copy->Owned collision must be rejected by ownership checker");
+    assert!(
+        err.iter().any(|d| d.stage == "ownership"),
+        "expected ownership rejection on P0-1 exploit, got: {err:?}"
+    );
+
+    let safe_cloned = r#"
+        enum MyOpt { Val(String), Empty }
+        leak(p: MyOpt, flag: bool): String ->
+            _ = case flag of
+                true -> x: i64 = 0, x;
+                false -> 0
+            end,
+            case p of
+                MyOpt::Val(x) -> x;
+                MyOpt::Empty -> ""
+            end.
+        main(): {String, String} ->
+            s = "hello" + "_world",
+            opt = MyOpt::Val(s),
+            r = leak(clone(opt), true),
+            r2 = str_concat(r, "_SAFE"),
+            orig = case opt of
+                MyOpt::Val(inner) -> clone(inner);
+                MyOpt::Empty -> "none"
+            end,
+            {orig, r2}.
+    "#;
+    assert_eq!(
+        run_all_three_engines_and_ab_clone_elision(safe_cloned),
+        Value::Record(vec![
+            Value::Text("hello_world".into()),
+            Value::Text("hello_world_SAFE".into()),
+        ])
+    );
 }
