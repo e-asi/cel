@@ -380,6 +380,16 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
   .module-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
   .module-link { padding: 9px; }.module-link small { font-size: 10px; }
 }
+.docs-lead {
+  display: flex; flex-direction: column; align-items: flex-start;
+  margin-bottom: 18px; border-color: #365672;
+  background: linear-gradient(125deg, #1b2842 0%, var(--surface) 46%, var(--panel) 100%);
+  box-shadow: 0 12px 32px #07031059, inset 0 1px #77e9f41f;
+}
+.docs-lead:hover .portal-action { color: var(--accent); }
+.docs-lead-kicker { display: inline-flex; align-items: center; gap: 6px; margin-top: 14px; font: 600 12px/1.4 var(--mono); color: var(--accent); letter-spacing: .02em; }
+.docs-lead h3 { margin: 8px 0; font-size: clamp(21px, 2.2vw, 26px); }
+.docs-lead p { max-width: 82ch; }
 .docs-portals { align-items: stretch; }
 .docs-finder { margin-block: 4px 25px; max-width: 650px; }
 .docs-finder label { display: block; margin-bottom: 7px; font-size: 14px; font-weight: 650; }
@@ -490,7 +500,8 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
     background-position: center, center, 70% center;
   }
   .portal { padding: 17px 44px 17px 64px; }.portal-icon { position: absolute; left: 14px; top: 17px; }.portal h3 { margin: 0 0 4px; font-size: 18px; }.portal p { font-size: 14px; }
-  .feature-grid .portal { padding-inline-end: 17px; }
+  .feature-grid .portal, .docs-lead.portal { padding-inline-end: 17px; }
+  .docs-lead-kicker { margin-top: 0; margin-bottom: 4px; }
   .portal-action { padding-top: 9px; }
   .efficiency-grid { grid-template-columns: 1fr; gap: 10px; }
   .map-name { top: 11px; left: 13px; font-size: 10px; }.actor-figure figcaption { padding: 8px 12px; }.map-legend { font-size: 11px; }

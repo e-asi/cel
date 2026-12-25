@@ -9,6 +9,7 @@ import MarkdownIt from 'markdown-it';
 const project = fileURLToPath(new URL('../', import.meta.url));
 const root = path.resolve(project, '../..');
 const sources = {
+  'why-cel': 'docs/architecture/为什么设计Cel语言.md',
   'project-guide': 'docs/guide/README.md',
   cli: 'docs/guide/cli.md',
   shell: 'docs/guide/Shell.md',

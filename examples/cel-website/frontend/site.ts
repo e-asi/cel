@@ -507,7 +507,7 @@ main(): i64 ->
       <section class="hero"><div class="hero-copy"><span class="version">Cel 1.0.0-rc.1</span>
       <h1>${t('用 <em>Cel</em> 构建<br>高并发服务。','Build concurrent<br> services with <em>Cel.</em>')}</h1>
       ${para("Cel 是一门静态类型的 Actor 编程语言。用简洁的语法写业务逻辑，用所有权管理数据，靠消息和监督组织并发服务。","Cel is a statically typed actor language. Write business logic with concise syntax, manage data through ownership, and coordinate concurrent services with messages and supervision.")}
-      <div class="hero-actions">${routeButton("start",t("快速开始","Get started"),true)}<button class="site-btn" type="button" data-sample="actors"><span aria-hidden="true">▷</span> ${t("在线试用","Try online")}</button></div></div>
+      <div class="hero-actions">${routeButton("start",t("快速开始","Get started"),true)}${routeButton("docs/read/why-cel",t("为什么设计 Cel","Why Cel"))}<button class="site-btn" type="button" data-sample="actors"><span aria-hidden="true">▷</span> ${t("在线试用","Try online")}</button></div></div>
       <figure class="actor-figure"><div class="actor-stage"><span class="map-name">${t("Actor 消息演示","Actor message demo")}</span><canvas role="img" aria-label="${t("客户端把消息发给调度 Actor，再由调度 Actor 转发给两个 Worker。","A client sends a message to a scheduler actor, which forwards it to two workers.")}"></canvas></div><figcaption><span class="map-legend" role="status">${t("客户端 → 调度 → Worker","Client → Scheduler → Workers")}</span><button class="map-pulse" type="button">${t("发送消息","Send message")} <span aria-hidden="true">▷</span></button></figcaption></figure></section>
       <section class="home-section" aria-labelledby="cel-features"><div class="section-title">
       <h2 id="cel-features">${t("Cel 的语言特点","Cel language features")}</h2><a class="section-link" href="${href("docs/performance")}">${t("查看性能实测","See benchmarks")} ${arrow}</a></div>
@@ -535,7 +535,7 @@ main(): i64 ->
         [["docs/read/hot-update",t("查看热更新指南","Live update guide")],
          ["docs/read/project-guide",t("查看工程工作流","Project workflow")]])}</div></section>
       <section class="home-section efficiency" aria-labelledby="cel-efficiency">
-        <div class="section-title"><h2 id="cel-efficiency">${t("高并发下的内存、性能与服务器成本","Memory, performance, and server cost")}</h2></div>
+        <div class="section-title"><h2 id="cel-efficiency">${t("高并发下的内存、性能与服务器成本","Memory, performance, and server cost")}</h2><a class="section-link" href="${href("docs/read/why-cel")}">${t("阅读《为什么设计 Cel》","Read Why Cel")} ${arrow}</a></div>
         <div class="efficiency-grid">
           <a class="efficiency-metric" href="${href("docs/read/benchmarks?section="+encodeURIComponent("historical-windows-x86-64-baseline"))}">
             <strong>1,110.1 <span>B</span></strong>
@@ -798,7 +798,7 @@ main(): i64 ->
       <div class="docs-finder"><label for="docs-query">${t("查找文档","Find a document")}</label>
       <input id="docs-query" type="search" placeholder="${t("搜索标题、章节或主题","Search titles, sections and topics")}" autocomplete="off" aria-controls="docs-matches">
       <output aria-live="polite"></output></div><div id="docs-matches" hidden></div>
-      <div class="docs-browse"><div class="portal-grid docs-portals">${groups.map(group => {
+      <div class="docs-browse"><a class="portal docs-lead" href="${href("docs/read/why-cel")}"><span class="portal-icon" aria-hidden="true">★</span><span class="docs-lead-kicker">${t("首篇导读 · 语言设计初衷","Featured · Why Cel exists")}</span><h3>${t("为什么设计 Cel：打破高并发服务端开发的“不可能三角”","Why Cel: Breaking the Stateful Backend Trilemma")}</h3><p>${t("对比 Erlang、Go 与 Rust 的工程取舍，解析 Cel 如何兼顾敏捷语法与长期易维护扩展性、毫秒级编译与极低磁盘占用，并以高 CPU 与内存效率显著降低研发成本与物理服务器租用费用。","Compare the engineering trade-offs of Erlang, Go, and Rust, and see how Cel pairs maintainable syntax, millisecond builds, and tiny artifacts with native CPU and memory efficiency to cut both engineering and physical server costs.")}</p><span class="portal-action">${t("阅读全文","Read essay")} ${arrow}</span></a><div class="portal-grid docs-portals">${groups.map(group => {
         const item = collections[group];
         return portal(`docs/${group}`, item.icon, pair(item.title), pair(item.intro));
       }).join("")}</div>
@@ -1424,7 +1424,7 @@ main(): i64 ->
   }
   async function ensureReading(): Promise<void> {
     if (!window.CelReading) {
-      await Promise.all([loadScript("performance-reading.js"), loadScript("reading.js")]);
+      await Promise.all([loadScript("performance-reading.js"), loadScript("reading.js?v=2")]);
     }
   }
   const isEditorHydrated = () => Boolean(window.CelEditor && !window.CelEditor.__stub);

@@ -2,10 +2,13 @@
 
 Cel 是一门静态类型的 Actor 语言。源码使用 `.cer`，工具链的主入口是 `cel`，节点发现由 `cel-noded` 提供。
 
+首篇导读：[《为什么设计 Cel：打破高并发服务端开发的“不可能三角”》](architecture/为什么设计Cel语言.md)——对比 Erlang、Go 与 Rust 的工程取舍，阐述 Cel 如何兼顾敏捷语法与长期可维护性、毫秒级编译与极低磁盘占用，并以高 CPU 与内存效率显著降低研发与物理服务器成本。
+
 第一次使用 Cel？从[《Cel 趣学指南》](tutorial/README.md)开始，一步步做一个定时任务服务。
 
 | 想做什么 | 从哪里读 |
 | --- | --- |
+| 了解语言初衷、跨语言取舍与服务器成本账 | [为什么设计 Cel：打破高并发服务端开发的“不可能三角”](architecture/为什么设计Cel语言.md) |
 | 安装、创建项目、检查和调试代码 | [快速开始与工程工具](guide/README.md) · [完整命令行参考](guide/cli.md) · [Shell](guide/Shell.md) |
 | 核对语法和程序行为 | [语言参考索引](language/README.md) · [.cer 语言参考](language/语言参考.md) · [类型、所有权与挂起](language/语义契约.md) |
 | 写 Actor、网络服务或多节点程序 | [Actor 与服务开发](services/README.md) · [Actor、监督与请求](services/actor.md) · [网络、服务与节点](services/network.md) |

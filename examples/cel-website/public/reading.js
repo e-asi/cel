@@ -4,6 +4,15 @@
     const source = (key, zh, en) => ({ key, label: text(zh, en) });
     window.CelReading = [
         {
+            id: "why-cel",
+            group: "design",
+            title: text("为什么还要从头设计 Cel 语言，它能帮团队省下哪些研发与物理服务器成本？", "Why build Cel from scratch, and how does it cut both engineering and physical server costs?"),
+            summary: text("对照 Erlang、Go 与 Rust 的工程取舍，解析 Cel 如何兼顾敏捷语法与长期易维护扩展性、毫秒级编译与极低磁盘占用，并凭借原生级 CPU 吞吐与无 GC 高密度内存布局显著降低研发成本与物理服务器租用账单。", "Compare the engineering trade-offs of Erlang, Go, and Rust, and examine how Cel combines maintainable syntax, millisecond builds, and tiny artifacts with native CPU throughput and GC-free memory density to lower both engineering and physical server rental bills."),
+            sources: [
+                source("why-cel", "为什么设计 Cel：打破高并发服务端开发的“不可能三角”", "Why Cel: Breaking the Stateful Backend Trilemma")
+            ]
+        },
+        {
             id: "first-project",
             group: "guides",
             title: text("怎样从 Shell 里的一行代码走到第一个项目？", "How do I turn a shell experiment into a project?"),
