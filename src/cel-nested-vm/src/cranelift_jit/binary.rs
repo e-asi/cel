@@ -390,7 +390,7 @@ const fn bin_chunks_needed(target_len: usize) -> usize {
 #[derive(Default)]
 pub struct BinaryPool {
     chunks: Vec<Vec<CowBinary>>,
-    len: usize,
+    pub(in crate::cranelift_jit) len: usize,
 }
 
 impl BinaryPool {
@@ -1092,6 +1092,55 @@ pub(super) extern "C" fn jit_loop_arena_rewind(
 /// `ctx.binary_headers` / `ctx.binary_caps` and pre-checked `ctx.heap_bytes`.
 /// For >23-byte heap values, shares the underlying `Arc<[u8]>` via `CowBinary::ArcSlice`
 /// with zero heap allocation and zero byte copy.
+#[inline]
+pub(super) fn push_u64_pairs_prechecked<'a>(
+    ctx: &mut JitContext,
+    iter: impl Iterator<Item = &'a (u64, u64)>,
+    pair_count: usize,
+    data: &mut super::arena::ArenaVec<u64>,
+) {
+    if pair_count == 0 {
+        return;
+    }
+    let extra = pair_count * 2;
+    let base_id = ctx.binaries.len();
+    let old_data_len = data.len();
+    ctx.binary_caps.resize(base_id + extra, 0);
+    unsafe {
+        let mut hdr_ptr = ctx.binary_headers.as_mut_ptr().add(base_id);
+        let mut out_ptr = data.as_mut_ptr().add(old_data_len);
+        let mut cur_id = base_id as u64;
+        for &(ek, ev) in iter {
+            let mut kbuf = [0u8; INLINE_BIN_CAP];
+            (kbuf.as_mut_ptr() as *mut u64).write_unaligned(ek);
+            let kslot = ctx.binaries.push_unchecked_ptr(CowBinary::Inline { len: 8, buf: kbuf });
+            let kptr = match &*kslot {
+                CowBinary::Inline { buf, .. } => buf.as_ptr(),
+                _ => std::hint::unreachable_unchecked(),
+            };
+            hdr_ptr.write(super::vec::VecHeader { ptr: kptr, len: 8 });
+            out_ptr.write(cur_id);
+
+            let mut vbuf = [0u8; INLINE_BIN_CAP];
+            (vbuf.as_mut_ptr() as *mut u64).write_unaligned(ev);
+            let vslot = ctx.binaries.push_unchecked_ptr(CowBinary::Inline { len: 8, buf: vbuf });
+            let vptr = match &*vslot {
+                CowBinary::Inline { buf, .. } => buf.as_ptr(),
+                _ => std::hint::unreachable_unchecked(),
+            };
+            hdr_ptr.add(1).write(super::vec::VecHeader { ptr: vptr, len: 8 });
+            out_ptr.add(1).write(cur_id + 1);
+
+            hdr_ptr = hdr_ptr.add(2);
+            out_ptr = out_ptr.add(2);
+            cur_id += 2;
+        }
+        let written = (cur_id as usize) - base_id;
+        ctx.binary_headers.set_len(base_id + written);
+        data.set_len(old_data_len + written);
+    }
+}
+
 #[inline(always)]
 pub(super) fn push_small_bytes_ref_prechecked(
     ctx: &mut JitContext,

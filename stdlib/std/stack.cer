@@ -1,6 +1,6 @@
 //! 后进先出（LIFO）栈模块。
 module stack.
-export [Stack, new/0, size/1, push/2, pop/1].
+export [Stack, new/0, size/1, is_empty/1, peek/1, push/2, pop/1, to_list/1].
 
 /// 基于动态向量实现的后进先出栈。
 struct Stack<T> { values: Vec<T> }
@@ -13,6 +13,15 @@ new<T>(): Stack<T> ->
 size<T>(stack: Stack<T>): u64 ->
     len(stack.values).
 
+/// 判断栈是否为空。
+is_empty<T>(stack: Stack<T>): bool ->
+    len(stack.values) == 0.
+
+/// 读取栈顶元素但不弹出，空栈返回 `None`。
+peek<T>(stack: Stack<T>): Option<T> ->
+    n = len(stack.values),
+    if n == 0 -> None; _ -> Some(clone(stack.values[n - 1])) end.
+
 /// 将元素压入栈顶，返回更新后的栈。
 push<T>(stack: Stack<T>, value: T): Stack<T> ->
     vec:push(stack.values, value),
@@ -22,3 +31,13 @@ push<T>(stack: Stack<T>, value: T): Stack<T> ->
 pop<T>(stack: Stack<T>): {Stack<T>, Option<T>} ->
     value = vec:pop(stack.values),
     {stack, value}.
+
+/// 按从栈顶到栈底（LIFO）顺序导出元素列表。
+to_list<T>(stack: Stack<T>): Vec<T> ->
+    i = len(stack.values),
+    out: Vec<T> = vec:with_capacity(i),
+    while i > 0 {
+        i -= 1,
+        vec:push(out, clone(stack.values[i]))
+    },
+    out.

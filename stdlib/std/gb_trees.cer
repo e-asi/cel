@@ -1,6 +1,23 @@
-//! 按键升序的平衡二叉搜索树（AVL），查找、插入、删除均为 O(log n)。
+//! 按键升序的平衡二叉搜索树（AVL），查找、插入、原地更新与删除均为 O(log n)。
 module gb_trees.
-export [Tree, Iterator, Node, empty/0, is_empty/1, size/1, lookup/2, enter/3, delete/2, iterator/1, next/1].
+export [
+    Tree,
+    Iterator,
+    Node,
+    empty/0,
+    is_empty/1,
+    size/1,
+    lookup/2,
+    enter/3,
+    update/3,
+    delete/2,
+    delete_any/2,
+    to_list/1,
+    keys/1,
+    values/1,
+    iterator/1,
+    next/1
+].
 
 struct Node<K, V> {
     key: K,
@@ -10,11 +27,13 @@ struct Node<K, V> {
     height: i64,
 }
 
-/// 同一个键最多对应一个值，使用数组承载的 AVL 平衡树实现。
+/// 同一个键最多对应一个值，使用连续节点池 + 空闲链表 + 复用路径栈承载的 AVL 平衡树实现。
 struct Tree<K, V> {
     nodes: Vec<Node<K, V>>,
     root: u64,
     count: u64,
+    free_head: u64,
+    scratch: Vec<u64>,
 }
 
 /// 按键升序消费的惰性中序迭代器快照。
@@ -27,7 +46,13 @@ nil_idx(): u64 -> 4294967295.
 
 /// 创建空字典。
 empty<K, V>(): Tree<K, V> ->
-    Tree { nodes: vec:new(), root: nil_idx(), count: 0 }.
+    Tree {
+        nodes: vec:new(),
+        root: nil_idx(),
+        count: 0,
+        free_head: nil_idx(),
+        scratch: vec:with_capacity(24),
+    }.
 
 /// 查询是否为空。
 is_empty<K, V>(tree: Tree<K, V>): bool ->
@@ -40,40 +65,30 @@ size<K, V>(tree: Tree<K, V>): u64 ->
 max_i64(a: i64, b: i64): i64 ->
     if a > b -> a; _ -> b end.
 
-update_height<K, V>(nodes: Vec<Node<K, V>>, idx: u64): Vec<Node<K, V>> ->
-    n = clone(nodes[idx]),
-    hl = if n.left == nil_idx() -> 0; _ -> nodes[n.left].height end,
-    hr = if n.right == nil_idx() -> 0; _ -> nodes[n.right].height end,
-    nodes[idx] = Node {
-        key: n.key,
-        value: n.value,
-        left: n.left,
-        right: n.right,
-        height: 1 + max_i64(hl, hr),
-    },
-    nodes.
+node_height<K, V>(nodes: Vec<Node<K, V>>, idx: u64): i64 ->
+    if idx == nil_idx() -> 0; _ -> nodes[idx].height end.
 
 rotate_right<K, V>(nodes: Vec<Node<K, V>>, y: u64): {Vec<Node<K, V>>, u64} ->
     yn = clone(nodes[y]),
     x = yn.left,
     xn = clone(nodes[x]),
     t2 = xn.right,
+    yh = 1 + max_i64(node_height(nodes, t2), node_height(nodes, yn.right)),
     nodes[y] = Node {
         key: yn.key,
         value: yn.value,
         left: t2,
         right: yn.right,
-        height: yn.height,
+        height: yh,
     },
-    nodes = update_height(nodes, y),
+    xh = 1 + max_i64(node_height(nodes, xn.left), yh),
     nodes[x] = Node {
         key: xn.key,
         value: xn.value,
         left: xn.left,
         right: y,
-        height: xn.height,
+        height: xh,
     },
-    nodes = update_height(nodes, x),
     {nodes, x}.
 
 rotate_left<K, V>(nodes: Vec<Node<K, V>>, x: u64): {Vec<Node<K, V>>, u64} ->
@@ -81,155 +96,269 @@ rotate_left<K, V>(nodes: Vec<Node<K, V>>, x: u64): {Vec<Node<K, V>>, u64} ->
     y = xn.right,
     yn = clone(nodes[y]),
     t2 = yn.left,
+    xh = 1 + max_i64(node_height(nodes, xn.left), node_height(nodes, t2)),
     nodes[x] = Node {
         key: xn.key,
         value: xn.value,
         left: xn.left,
         right: t2,
-        height: xn.height,
+        height: xh,
     },
-    nodes = update_height(nodes, x),
+    yh = 1 + max_i64(xh, node_height(nodes, yn.right)),
     nodes[y] = Node {
         key: yn.key,
         value: yn.value,
         left: x,
         right: yn.right,
-        height: yn.height,
+        height: yh,
     },
-    nodes = update_height(nodes, y),
     {nodes, y}.
 
 balance_node<K, V>(nodes: Vec<Node<K, V>>, idx: u64): {Vec<Node<K, V>>, u64} ->
-    nodes = update_height(nodes, idx),
-    n = clone(nodes[idx]),
-    hl = if n.left == nil_idx() -> 0; _ -> nodes[n.left].height end,
-    hr = if n.right == nil_idx() -> 0; _ -> nodes[n.right].height end,
+    l_idx = nodes[idx].left,
+    r_idx = nodes[idx].right,
+    hl = node_height(nodes, l_idx),
+    hr = node_height(nodes, r_idx),
     bf = hl - hr,
     if bf > 1 ->
-        ln = clone(nodes[n.left]),
-        lhl = if ln.left == nil_idx() -> 0; _ -> nodes[ln.left].height end,
-        lhr = if ln.right == nil_idx() -> 0; _ -> nodes[ln.right].height end,
+        lhl = node_height(nodes, nodes[l_idx].left),
+        lhr = node_height(nodes, nodes[l_idx].right),
         if lhl < lhr ->
-            {nodes2, new_left} = rotate_left(nodes, n.left),
+            {nodes2, new_left} = rotate_left(nodes, l_idx),
             cur = clone(nodes2[idx]),
-            nodes2[idx] = Node { key: cur.key, value: cur.value, left: new_left, right: cur.right, height: cur.height },
+            nodes2[idx] = Node {
+                key: cur.key,
+                value: cur.value,
+                left: new_left,
+                right: cur.right,
+                height: cur.height,
+            },
             rotate_right(nodes2, idx);
         _ ->
             rotate_right(nodes, idx)
         end;
     bf < -1 ->
-        rn = clone(nodes[n.right]),
-        rhl = if rn.left == nil_idx() -> 0; _ -> nodes[rn.left].height end,
-        rhr = if rn.right == nil_idx() -> 0; _ -> nodes[rn.right].height end,
+        rhl = node_height(nodes, nodes[r_idx].left),
+        rhr = node_height(nodes, nodes[r_idx].right),
         if rhr < rhl ->
-            {nodes2, new_right} = rotate_right(nodes, n.right),
+            {nodes2, new_right} = rotate_right(nodes, r_idx),
             cur = clone(nodes2[idx]),
-            nodes2[idx] = Node { key: cur.key, value: cur.value, left: cur.left, right: new_right, height: cur.height },
+            nodes2[idx] = Node {
+                key: cur.key,
+                value: cur.value,
+                left: cur.left,
+                right: new_right,
+                height: cur.height,
+            },
             rotate_left(nodes2, idx);
         _ ->
             rotate_left(nodes, idx)
         end;
     _ ->
+        nh = 1 + max_i64(hl, hr),
+        if nodes[idx].height != nh ->
+            cur = clone(nodes[idx]),
+            nodes[idx] = Node {
+                key: cur.key,
+                value: cur.value,
+                left: l_idx,
+                right: r_idx,
+                height: nh,
+            }
+        end,
         {nodes, idx}
     end.
 
-rebalance_path<K, V>(nodes: Vec<Node<K, V>>, path: Vec<u64>, dirs: Vec<bool>, child: u64): {Vec<Node<K, V>>, u64} ->
+rebalance_path<K, V>(nodes: Vec<Node<K, V>>, path: Vec<u64>, child: u64): {Vec<Node<K, V>>, Vec<u64>, u64} ->
+    n_path = len(path),
+    if n_path == 0 ->
+        return {nodes, path, child}
+    end,
+    top_root = path[0] bsr 1,
     cur = child,
-    i = len(path),
+    i = n_path,
     while i > 0 {
         i -= 1,
-        parent = path[i],
-        go_left = dirs[i],
-        pn = clone(nodes[parent]),
-        updated_pn = if go_left ->
-            Node { key: pn.key, value: pn.value, left: cur, right: pn.right, height: pn.height };
-        _ ->
-            Node { key: pn.key, value: pn.value, left: pn.left, right: cur, height: pn.height }
+        packed = path[i],
+        parent = packed bsr 1,
+        go_left = (packed band 1) != 0,
+        old_h = nodes[parent].height,
+        old_child = if go_left -> nodes[parent].left; _ -> nodes[parent].right end,
+        if cur != old_child ->
+            pn = clone(nodes[parent]),
+            nodes[parent] = if go_left ->
+                Node { key: pn.key, value: pn.value, left: cur, right: pn.right, height: old_h };
+            _ ->
+                Node { key: pn.key, value: pn.value, left: pn.left, right: cur, height: old_h }
+            end
         end,
-        nodes[parent] = updated_pn,
         {nodes2, balanced} = balance_node(nodes, parent),
         nodes = nodes2,
-        cur = balanced
+        cur = balanced,
+        if i > 0 andalso balanced == parent andalso nodes[balanced].height == old_h ->
+            cur = top_root,
+            break
+        end
     },
-    {nodes, cur}.
+    {nodes, path, cur}.
 
 /// 查找键，缺失返回 None，时间复杂度 O(log n)。
 lookup<K, V>(tree: Tree<K, V>, key: K): Option<V> ->
     cur = tree.root,
     while cur != nil_idx() {
-        n = clone(tree.nodes[cur]),
-        if key == n.key -> return Some(n.value) end,
-        if key < n.key -> cur = n.left; _ -> cur = n.right end
+        if key == tree.nodes[cur].key ->
+            return Some(clone(tree.nodes[cur].value))
+        end,
+        if key < tree.nodes[cur].key ->
+            cur = tree.nodes[cur].left;
+        _ ->
+            cur = tree.nodes[cur].right
+        end
     },
     None.
+
+/// 原地更新已有键对应的值（零路径分配、零重平衡），若键不存在则自动插入，时间复杂度 O(log n)。
+update<K, V>(tree: Tree<K, V>, key: K, value: V): Tree<K, V> ->
+    cur = tree.root,
+    while cur != nil_idx() {
+        if key == tree.nodes[cur].key ->
+            nodes = tree.nodes,
+            hit = clone(nodes[cur]),
+            nodes[cur] = Node {
+                key: hit.key,
+                value,
+                left: hit.left,
+                right: hit.right,
+                height: hit.height,
+            },
+            return Tree {
+                nodes,
+                root: tree.root,
+                count: tree.count,
+                free_head: tree.free_head,
+                scratch: tree.scratch,
+            }
+        end,
+        if key < tree.nodes[cur].key ->
+            cur = tree.nodes[cur].left;
+        _ ->
+            cur = tree.nodes[cur].right
+        end
+    },
+    enter(tree, key, value).
 
 /// 插入新键或覆盖已有键，返回更新后的 AVL 树，时间复杂度 O(log n)。
 enter<K, V>(tree: Tree<K, V>, key: K, value: V): Tree<K, V> ->
     nodes = tree.nodes,
-    if tree.root == nil_idx() ->
-        vec:push(nodes, Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 }),
-        return Tree { nodes, root: 0, count: 1 };
-    _ -> 0
-    end,
-    path: Vec<u64> = vec:new(),
-    dirs: Vec<bool> = vec:new(),
-    cur = tree.root,
-    while cur != nil_idx() {
-        n = clone(nodes[cur]),
-        if key == n.key ->
-            nodes[cur] = Node { key, value, left: n.left, right: n.right, height: n.height },
-            return Tree { nodes, root: tree.root, count: tree.count }
+    root = tree.root,
+    count = tree.count,
+    free_head = tree.free_head,
+    scratch = tree.scratch,
+    if root == nil_idx() ->
+        if free_head != nil_idx() ->
+            next_free = nodes[free_head].left,
+            nodes[free_head] = Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 },
+            return Tree { nodes, root: free_head, count: 1, free_head: next_free, scratch }
         end,
-        vec:push(path, cur),
-        if key < n.key ->
-            vec:push(dirs, true),
-            cur = n.left;
+        idx = len(nodes),
+        vec:push(nodes, Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 }),
+        return Tree { nodes, root: idx, count: 1, free_head, scratch }
+    end,
+    // Fast zero-path probe: if key already exists, overwrite value in place without touching scratch.
+    probe = root,
+    while probe != nil_idx() {
+        if key == nodes[probe].key ->
+            hit = clone(nodes[probe]),
+            nodes[probe] = Node {
+                key: hit.key,
+                value,
+                left: hit.left,
+                right: hit.right,
+                height: hit.height,
+            },
+            return Tree { nodes, root, count, free_head, scratch }
+        end,
+        if key < nodes[probe].key ->
+            probe = nodes[probe].left;
         _ ->
-            vec:push(dirs, false),
-            cur = n.right
+            probe = nodes[probe].right
         end
     },
-    new_idx = len(nodes),
-    vec:push(nodes, Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 }),
-    {nodes2, new_root} = rebalance_path(nodes, path, dirs, new_idx),
-    Tree { nodes: nodes2, root: new_root, count: tree.count + 1 }.
+    vec:clear(scratch),
+    if vec:capacity(scratch) < 24 ->
+        vec:reserve(scratch, 24)
+    end,
+    cur = root,
+    while cur != nil_idx() {
+        if key < nodes[cur].key ->
+            vec:push(scratch, (cur bsl 1) bor 1),
+            cur = nodes[cur].left;
+        _ ->
+            vec:push(scratch, cur bsl 1),
+            cur = nodes[cur].right
+        end
+    },
+    new_idx: u64 = 0,
+    if free_head != nil_idx() ->
+        new_idx = free_head,
+        free_head = nodes[new_idx].left,
+        nodes[new_idx] = Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 };
+    _ ->
+        new_idx = len(nodes),
+        vec:push(nodes, Node { key, value, left: nil_idx(), right: nil_idx(), height: 1 })
+    end,
+    {nodes2, scratch2, new_root} = rebalance_path(nodes, scratch, new_idx),
+    Tree {
+        nodes: nodes2,
+        root: new_root,
+        count: count + 1,
+        free_head,
+        scratch: scratch2,
+    }.
 
-/// 删除已有键，缺键时返回 Err，时间复杂度 O(log n)。
-delete<K, V>(tree: Tree<K, V>, key: K): Result<Tree<K, V>, String> ->
+delete_inner<K, V>(tree: Tree<K, V>, key: K): {Tree<K, V>, bool} ->
     nodes = tree.nodes,
-    path: Vec<u64> = vec:new(),
-    dirs: Vec<bool> = vec:new(),
-    cur = tree.root,
+    root = tree.root,
+    count = tree.count,
+    free_head = tree.free_head,
+    scratch = tree.scratch,
+    if root == nil_idx() ->
+        return {Tree { nodes, root, count, free_head, scratch }, false}
+    end,
+    vec:clear(scratch),
+    if vec:capacity(scratch) < 24 ->
+        vec:reserve(scratch, 24)
+    end,
+    cur = root,
     found: bool = false,
     while cur != nil_idx() {
-        n = clone(nodes[cur]),
-        if key == n.key ->
+        if key == nodes[cur].key ->
             found = true,
             break
         end,
-        vec:push(path, cur),
-        if key < n.key ->
-            vec:push(dirs, true),
-            cur = n.left;
+        if key < nodes[cur].key ->
+            vec:push(scratch, (cur bsl 1) bor 1),
+            cur = nodes[cur].left;
         _ ->
-            vec:push(dirs, false),
-            cur = n.right
+            vec:push(scratch, cur bsl 1),
+            cur = nodes[cur].right
         end
     },
-    if not found -> return Err("missing tree key") end,
+    if not found ->
+        return {Tree { nodes, root, count, free_head, scratch }, false}
+    end,
     target = clone(nodes[cur]),
     replacement: u64 = nil_idx(),
+    freed_idx: u64 = cur,
     if target.left == nil_idx() ->
         replacement = target.right;
     target.right == nil_idx() ->
         replacement = target.left;
     _ ->
-        vec:push(path, cur),
-        vec:push(dirs, false),
+        vec:push(scratch, cur bsl 1),
         succ = target.right,
         while nodes[succ].left != nil_idx() {
-            vec:push(path, succ),
-            vec:push(dirs, true),
+            vec:push(scratch, (succ bsl 1) bor 1),
             succ = nodes[succ].left
         },
         sn = clone(nodes[succ]),
@@ -240,14 +369,125 @@ delete<K, V>(tree: Tree<K, V>, key: K): Result<Tree<K, V>, String> ->
             right: target.right,
             height: target.height,
         },
-        replacement = sn.right
+        replacement = sn.right,
+        freed_idx = succ
     end,
-    {nodes2, new_root} = rebalance_path(nodes, path, dirs, replacement),
-    Ok(Tree { nodes: nodes2, root: new_root, count: tree.count - 1 }).
+    {nodes2, scratch2, new_root} = rebalance_path(nodes, scratch, replacement),
+    next_count = count - 1,
+    if next_count == 0 ->
+        vec:clear(nodes2),
+        return {
+            Tree {
+                nodes: nodes2,
+                root: nil_idx(),
+                count: 0,
+                free_head: nil_idx(),
+                scratch: scratch2,
+            },
+            true
+        }
+    end,
+    dead = clone(nodes2[freed_idx]),
+    nodes2[freed_idx] = Node {
+        key: dead.key,
+        value: dead.value,
+        left: free_head,
+        right: nil_idx(),
+        height: 0,
+    },
+    {
+        Tree {
+            nodes: nodes2,
+            root: new_root,
+            count: next_count,
+            free_head: freed_idx,
+            scratch: scratch2,
+        },
+        true
+    }.
+
+/// 删除已有键，缺键时返回 Err，时间复杂度 O(log n)。
+delete<K, V>(tree: Tree<K, V>, key: K): Result<Tree<K, V>, String> ->
+    {next_tree, removed} = delete_inner(tree, key),
+    if not removed -> Err("missing tree key"); _ -> Ok(next_tree) end.
+
+/// 删除键（若不存在则保持原树不变，对齐 Erlang `gb_trees:delete_any/2`），时间复杂度 O(log n)。
+delete_any<K, V>(tree: Tree<K, V>, key: K): Tree<K, V> ->
+    {next_tree, _} = delete_inner(tree, key),
+    next_tree.
+
+/// 按键升序导出全部 `{K, V}` 列表（单次预分配，无节点池克隆），时间复杂度 O(n)。
+to_list<K, V>(tree: Tree<K, V>): Vec<{K, V}> ->
+    out: Vec<{K, V}> = vec:with_capacity(tree.count),
+    if tree.root == nil_idx() ->
+        return out
+    end,
+    stack: Vec<u64> = vec:with_capacity(24),
+    cur = tree.root,
+    while cur != nil_idx() orelse len(stack) > 0 {
+        while cur != nil_idx() {
+            vec:push(stack, cur),
+            cur = tree.nodes[cur].left
+        },
+        case vec:pop(stack) of
+            Some(idx) ->
+                vec:push(out, {clone(tree.nodes[idx].key), clone(tree.nodes[idx].value)}),
+                cur = tree.nodes[idx].right;
+            None ->
+                break
+        end
+    },
+    out.
+
+/// 按键升序导出全部键列表，时间复杂度 O(n)。
+keys<K, V>(tree: Tree<K, V>): Vec<K> ->
+    out: Vec<K> = vec:with_capacity(tree.count),
+    if tree.root == nil_idx() ->
+        return out
+    end,
+    stack: Vec<u64> = vec:with_capacity(24),
+    cur = tree.root,
+    while cur != nil_idx() orelse len(stack) > 0 {
+        while cur != nil_idx() {
+            vec:push(stack, cur),
+            cur = tree.nodes[cur].left
+        },
+        case vec:pop(stack) of
+            Some(idx) ->
+                vec:push(out, clone(tree.nodes[idx].key)),
+                cur = tree.nodes[idx].right;
+            None ->
+                break
+        end
+    },
+    out.
+
+/// 按键升序导出全部值列表，时间复杂度 O(n)。
+values<K, V>(tree: Tree<K, V>): Vec<V> ->
+    out: Vec<V> = vec:with_capacity(tree.count),
+    if tree.root == nil_idx() ->
+        return out
+    end,
+    stack: Vec<u64> = vec:with_capacity(24),
+    cur = tree.root,
+    while cur != nil_idx() orelse len(stack) > 0 {
+        while cur != nil_idx() {
+            vec:push(stack, cur),
+            cur = tree.nodes[cur].left
+        },
+        case vec:pop(stack) of
+            Some(idx) ->
+                vec:push(out, clone(tree.nodes[idx].value)),
+                cur = tree.nodes[idx].right;
+            None ->
+                break
+        end
+    },
+    out.
 
 /// 从最小键开始遍历当前快照，初始化为 O(log n)。
 iterator<K, V>(tree: Tree<K, V>): Iterator<K, V> ->
-    stack: Vec<u64> = vec:new(),
+    stack: Vec<u64> = vec:with_capacity(24),
     cur = tree.root,
     while cur != nil_idx() {
         vec:push(stack, cur),

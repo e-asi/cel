@@ -369,6 +369,7 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     // so the suspended session is 100% sound to migrate via work-stealing.
     ctx.table_point_host = None;
     ctx.pdict_cell = None;
+    ctx.clear_pdict_fast();
     ctx.table_registry = None;
     ctx.cancel_ptr = std::ptr::null();
     ctx.cancel = None;
@@ -400,6 +401,7 @@ pub(super) fn suspend_at_safepoint(ctx: &mut JitContext<'_>) -> u8 {
     // Rebind transient host pointers for the new polling worker turn.
     ctx.table_point_host = resume.table_point_host.map(|p| unsafe { &*p });
     ctx.pdict_cell = resume.pdict_cell.map(|p| unsafe { &*p });
+    ctx.sync_pdict_fast_ptr();
     ctx.table_registry = resume
         .table_registry
         .map(|(owner, reg)| (owner, unsafe { &*reg }));
@@ -439,6 +441,7 @@ pub(super) fn suspend_for_io(
     }
     ctx.table_point_host = None;
     ctx.pdict_cell = None;
+    ctx.clear_pdict_fast();
     ctx.table_registry = None;
     ctx.cancel_ptr = std::ptr::null();
     if ctx.cancel.is_some() {
@@ -480,6 +483,7 @@ pub(super) fn suspend_for_io(
 
     ctx.table_point_host = resume.table_point_host.map(|p| unsafe { &*p });
     ctx.pdict_cell = resume.pdict_cell.map(|p| unsafe { &*p });
+    ctx.sync_pdict_fast_ptr();
     ctx.table_registry = resume
         .table_registry
         .map(|(owner, reg)| (owner, unsafe { &*reg }));

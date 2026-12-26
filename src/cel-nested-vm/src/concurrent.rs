@@ -77,6 +77,27 @@ impl TableEntry {
     }
 
     #[inline(always)]
+    pub(crate) fn ets_ordered_set(&self) -> Option<&cel_table::ets::EtsOrderedSet> {
+        match &self.table {
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_tab2list(
+        &self,
+    ) -> Option<(&cel_table::ets::RowSchema, Vec<cel_table::ets::RowPayload>)> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some((t.schema(), t.tab2list())),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some((t.schema(), t.tab2list())),
+            reclaim::ManagedTable::EtsBag(t) => Some((t.schema(), t.tab2list())),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => Some((t.schema(), t.tab2list())),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn check_access_fast(&self, caller: u64, creator: u64, is_write: bool) -> bool {
         if caller == creator {
             return true;
@@ -204,10 +225,20 @@ struct NameShard {
 
 pub(crate) type TableSlot = Arc<slot_dir::SlotEntry<Resource>>;
 
-#[derive(Default)]
 struct Constants {
-    values: HashMap<Vec<u8>, celc_mir::sum_layout::SharedBytes>,
+    hasher: cel_table::FastBuildHasher,
+    values: cel_table::hashbrown::HashTable<(cel_table::SmallBytes, cel_table::SmallBytes)>,
     bytes: usize,
+}
+
+impl Default for Constants {
+    fn default() -> Self {
+        Self {
+            hasher: cel_table::FastBuildHasher::new(),
+            values: cel_table::hashbrown::HashTable::new(),
+            bytes: 0,
+        }
+    }
 }
 struct LogHandler { minimum: u64, kind: u64, handle: u64 }
 
@@ -319,7 +350,7 @@ pub(crate) fn accepts(output: &str, shape: Option<&ValueShape>) -> bool {
         ("{u64,Vec<{String,Vec<{String,u64,u64}>}>}",s)=>*s==S::tuple([S::U64,S::Vector(Box::new(S::tuple([S::HeapText,S::Vector(Box::new(pg_identity()))])))]),
         ("Option<{String,String,{String,u64,u64},u64}>",S::Option(s))=>**s==S::tuple([S::HeapText,S::HeapText,pg_identity(),S::U64]),
         ("String", S::HeapText) => true,
-        ("{u64,u64}", shape) => *shape==S::tuple([S::U64,S::U64]),
+        ("{u64,u64}" | "{u64, u64}", shape) => *shape==S::tuple([S::U64,S::U64]),
         ("Vec<{u64,u64,String}>", S::Vector(item)) => **item==S::tuple([S::U64,S::U64,S::HeapText]),
         ("u64", S::U64) | ("bool", S::Bool) | ("i64", S::I64) => true,
         ("f64", S::Float(celc_mir::sum_layout::FloatKind::F64)) => true,
@@ -827,7 +858,8 @@ impl Registry {
         &self, owner: u64, scope: &Weak<AtomicBool>, point: &celc_async_mir::owned::TablePoint, args: &mut [Value],
         owns_resources: &mut bool, expected: Option<&ValueShape>,
     ) -> Result<Value, String> {
-        if point.operation == "new"
+        if point.module == "persistent_term"
+            || point.operation == "new"
             || point.operation.starts_with("new_")
             || point.operation == "close"
             || point.operation == "scan"
@@ -1680,6 +1712,115 @@ impl Registry {
     }
 
     #[inline]
+    pub(crate) fn clone_atomic_u64_array_slot(
+        &self,
+        id: u64,
+    ) -> Option<(TableSlot, *const u8, *const u64, usize)> {
+        let slot = self.slots.clone_arc(id)?;
+        let Resource::Atomic(cell) = slot.value() else {
+            return None;
+        };
+        let (ptr, len) = cell.unsigned_array_ptr_len()?;
+        let closed_ptr = slot.closed_ptr();
+        Some((slot, closed_ptr, ptr, len))
+    }
+
+    #[inline]
+    pub(crate) fn pterm_get(&self, key: &[u8]) -> Option<cel_table::SmallBytes> {
+        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
+        let hash = state.hasher.hash_bytes(key);
+        state
+            .values
+            .find(hash, |(k, _)| k.eq_slice(key))
+            .map(|(_, v)| v.clone())
+    }
+
+    #[inline]
+    pub(crate) fn pterm_get_u64(&self, key: &[u8], little: bool) -> Option<(u64, u64)> {
+        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
+        let hash = state.hasher.hash_bytes(key);
+        state.values.find(hash, |(k, _)| k.eq_slice(key)).map(|(_, v)| {
+            let s = v.as_slice();
+            let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
+                if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
+            } else {
+                0
+            };
+            (s.len() as u64, val)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn pterm_put(&self, key: &[u8], value: &[u8]) -> Result<bool, String> {
+        use cel_table::hashbrown::hash_table::Entry;
+        let mut state = self.constants.write().unwrap_or_else(|e| e.into_inner());
+        let hasher = state.hasher;
+        let hash = hasher.hash_bytes(key);
+        let cur_bytes = state.bytes;
+        let cur_len = state.values.len();
+        let max_bytes = celc_mir::sum_layout::max_heap_bytes();
+        match state.values.entry(
+            hash,
+            |(k, _)| k.eq_slice(key),
+            |(k, _)| hasher.hash_bytes(k.as_slice()),
+        ) {
+            Entry::Occupied(mut occ) => {
+                let old_val_len = occ.get().1.len();
+                let next_bytes = cur_bytes
+                    .saturating_sub(old_val_len)
+                    .saturating_add(value.len());
+                if next_bytes > max_bytes {
+                    return Err("persistent term budget exceeded".into());
+                }
+                let slot = &mut occ.get_mut().1;
+                if !slot.try_overwrite_in_place(value) {
+                    *slot = cel_table::SmallBytes::from_slice(value);
+                }
+                state.bytes = next_bytes;
+                Ok(true)
+            }
+            Entry::Vacant(vac) => {
+                let next_bytes = cur_bytes
+                    .saturating_add(key.len())
+                    .saturating_add(value.len());
+                if next_bytes > max_bytes || cur_len >= MAX_RESOURCES {
+                    return Err("persistent term budget exceeded".into());
+                }
+                vac.insert((
+                    cel_table::SmallBytes::from_slice(key),
+                    cel_table::SmallBytes::from_slice(value),
+                ));
+                state.bytes = next_bytes;
+                Ok(true)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pterm_erase(&self, key: &[u8]) -> bool {
+        let mut state = self.constants.write().unwrap_or_else(|e| e.into_inner());
+        let hash = state.hasher.hash_bytes(key);
+        if let Ok(occ) = state.values.find_entry(hash, |(k, _)| k.eq_slice(key)) {
+            let ((_, old_v), _) = occ.remove();
+            state.bytes = state.bytes.saturating_sub(key.len() + old_v.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn pterm_entries(&self) -> Vec<(cel_table::SmallBytes, cel_table::SmallBytes)> {
+        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
+        state.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    #[inline]
+    pub(crate) fn pterm_info(&self) -> (u64, u64) {
+        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
+        (state.values.len() as u64, state.bytes as u64)
+    }
+
+    #[inline]
     pub(crate) fn cache_get_on_slot(
         slot_entry: &slot_dir::SlotEntry<Resource>,
         owner: u64,
@@ -2039,6 +2180,36 @@ impl Registry {
         };
         cell.execute_u64(op, arg)
     }
+
+    pub(crate) fn atomic_array_u64(
+        &self,
+        op: AtomicU64Op,
+        id: u64,
+        index: u64,
+        arg: u64,
+    ) -> Result<u64, String> {
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Atomic(cell) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        cell.execute_array_u64(op, index, arg)
+    }
+
+    pub(crate) fn atomic_array_len(&self, id: u64) -> Result<u64, String> {
+        let Some(slot_entry) = self.slots.read(id) else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        let Resource::Atomic(cell) = slot_entry.value() else {
+            return Err("closed, foreign or incorrect shared resource handle".into());
+        };
+        match cell {
+            atomic::Atomic::UnsignedArray(a) => Ok(a.len() as u64),
+            atomic::Atomic::SignedArray(a) => Ok(a.len() as u64),
+            _ => Err("atomic operation does not match the cell type or arguments".into()),
+        }
+    }
     pub(crate) fn execute(
         &self,
         owner: u64,
@@ -2087,28 +2258,61 @@ impl Registry {
             return Ok(Action::Reply(reply));
         }
         if module == "persistent_term" {
-            let Some(Value::Bytes(key))=args.first() else {return Err("expected binary constant key".into());};
-            if op=="get" {
-                let state=self.constants.read().unwrap_or_else(|e|e.into_inner());
-                return Ok(Action::Reply(state.values.get(key.as_slice()).map_or(Value::None,
-                    |value|Value::Some(Box::new(Value::Bytes(value.clone()))))));
-            }
-            let mut state=self.constants.write().unwrap_or_else(|e|e.into_inner());
-            let changed=match (op,&args[1..]) {
-                ("erase",[])=>if let Some(old)=state.values.remove(key.as_slice()){
-                    state.bytes-=key.len()+old.len(); true
-                } else { false },
-                ("put",[Value::Bytes(value)])=>{
-                    let previous=state.values.get(key.as_slice()).map(|v|v.len()+key.len());
-                    let size=state.bytes.saturating_sub(previous.unwrap_or(0)).saturating_add(key.len()).saturating_add(value.len());
-                    if size>celc_mir::sum_layout::max_heap_bytes() || (previous.is_none() && state.values.len()>=MAX_RESOURCES) {
-                        return Err("persistent term budget exceeded".into());
-                    }
-                    state.values.insert(key.to_vec(),value.clone()); state.bytes=size; true
+            let sb_to_shared = |sb: &cel_table::SmallBytes| -> celc_mir::sum_layout::SharedBytes {
+                if let Some(arc) = sb.as_heap_arc() {
+                    celc_mir::sum_layout::SharedBytes::from(Arc::clone(arc))
+                } else if let Ok(word) = <[u8; 8]>::try_from(sb.as_slice()) {
+                    celc_mir::sum_layout::SharedBytes::from(word)
+                } else {
+                    celc_mir::sum_layout::SharedBytes::from(sb.as_slice())
                 }
-                _=>return Err("invalid persistent term operation".into()),
             };
-            return Ok(Action::Reply(Value::Bool(changed)));
+            match (op, &*args) {
+                ("entries", []) => {
+                    let entries = self.pterm_entries();
+                    let items: Vec<Value> = entries
+                        .iter()
+                        .map(|(k, v)| {
+                            Value::Record(vec![
+                                Value::Bytes(sb_to_shared(k)),
+                                Value::Bytes(sb_to_shared(v)),
+                            ])
+                        })
+                        .collect();
+                    return Ok(Action::Reply(Value::Vector {
+                        capacity: items.len(),
+                        elements: items.into(),
+                    }));
+                }
+                ("info", []) => {
+                    let (count, bytes) = self.pterm_info();
+                    return Ok(Action::Reply(Value::Record(vec![
+                        Value::U64(count),
+                        Value::U64(bytes),
+                    ])));
+                }
+                ("get", [Value::Bytes(key)]) => {
+                    let found = self.pterm_get(key.as_slice());
+                    return Ok(Action::Reply(found.map_or(Value::None, |v| {
+                        Value::Some(Box::new(Value::Bytes(sb_to_shared(&v))))
+                    })));
+                }
+                ("erase", [Value::Bytes(key)]) => {
+                    return Ok(Action::Reply(Value::Bool(self.pterm_erase(key.as_slice()))));
+                }
+                ("put", [Value::Bytes(key), Value::Bytes(value)]) => {
+                    let ok = self.pterm_put(key.as_slice(), value.as_slice())?;
+                    return Ok(Action::Reply(Value::Bool(ok)));
+                }
+                _ => {
+                    if args.first().is_none_or(|v| !matches!(v, Value::Bytes(_)))
+                        && matches!(op, "get" | "put" | "erase")
+                    {
+                        return Err("expected binary constant key".into());
+                    }
+                    return Err("invalid persistent term operation".into());
+                }
+            }
         }
         if op == "new" || op.starts_with("new_") {
             let resource = match module {

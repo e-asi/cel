@@ -212,11 +212,126 @@ fn canonical_term_shapes() -> &'static [ValueShape; 3] {
     })
 }
 
+fn canonical_term_digests() -> &'static [[u8; 16]; 3] {
+    static DIGESTS: OnceLock<[[u8; 16]; 3]> = OnceLock::new();
+    DIGESTS.get_or_init(|| {
+        let shapes = canonical_term_shapes();
+        [
+            celc_mir::value_wire::descriptor_digest(
+                celc_mir::value_wire::descriptor(&shapes[0]).expect("term0").as_bytes(),
+            ),
+            celc_mir::value_wire::descriptor_digest(
+                celc_mir::value_wire::descriptor(&shapes[1]).expect("term1").as_bytes(),
+            ),
+            celc_mir::value_wire::descriptor_digest(
+                celc_mir::value_wire::descriptor(&shapes[2]).expect("term2").as_bytes(),
+            ),
+        ]
+    })
+}
+
+fn resolve_term_digest(term_shape: &ValueShape) -> Result<[u8; 16], String> {
+    if let ValueShape::Enum { name, variants } = term_shape {
+        if variants.len() == 21 {
+            let digests = canonical_term_digests();
+            match name.as_str() {
+                "__cel_type_3_std_4_term_4_Term" if *term_shape == canonical_term_shapes()[0] => {
+                    return Ok(digests[0]);
+                }
+                "__cel_mod_3_std_4_term__Term" if *term_shape == canonical_term_shapes()[1] => {
+                    return Ok(digests[1]);
+                }
+                "Term" if *term_shape == canonical_term_shapes()[2] => {
+                    return Ok(digests[2]);
+                }
+                _ => {}
+            }
+        }
+    }
+    let desc = celc_mir::value_wire::descriptor(term_shape).map_err(|e| e.0)?;
+    if celc_mir::owned_boundary::descriptor_has_carrier(&desc) {
+        return Err("unexpected process-local carrier in Term shape".into());
+    }
+    Ok(celc_mir::value_wire::descriptor_digest(desc.as_bytes()))
+}
+
 pub(crate) fn default_term_shape() -> &'static ValueShape {
     &canonical_term_shapes()[0]
 }
 
+#[inline]
+fn box_term_heap_digested(
+    term_shape: &ValueShape,
+    digest: &[u8; 16],
+    term_val: &Value,
+) -> Result<Value, String> {
+    const MAGIC2: &[u8; 8] = b"CELVAL02";
+    if let Value::Variant { tag, payload } = term_val {
+        match (*tag, payload.as_deref()) {
+            (0, None) => {
+                let mut buf = [0u8; 29];
+                buf[..8].copy_from_slice(MAGIC2);
+                buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+                buf[12..28].copy_from_slice(digest);
+                buf[28] = 0;
+                return Ok(Value::Record(vec![Value::Bytes(SharedBytes::from(&buf[..]))]));
+            }
+            (1, Some(Value::Bool(b))) => {
+                let mut buf = [0u8; 30];
+                buf[..8].copy_from_slice(MAGIC2);
+                buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+                buf[12..28].copy_from_slice(digest);
+                buf[28] = 1;
+                buf[29] = u8::from(*b);
+                return Ok(Value::Record(vec![Value::Bytes(SharedBytes::from(&buf[..]))]));
+            }
+            (2, Some(Value::I64(n))) => {
+                let mut buf = [0u8; 37];
+                buf[..8].copy_from_slice(MAGIC2);
+                buf[8..12].copy_from_slice(&9u32.to_le_bytes());
+                buf[12..28].copy_from_slice(digest);
+                buf[28] = 2;
+                buf[29..37].copy_from_slice(&n.to_le_bytes());
+                return Ok(Value::Record(vec![Value::Bytes(SharedBytes::from(&buf[..]))]));
+            }
+            (3, Some(Value::U64(n))) => {
+                let mut buf = [0u8; 37];
+                buf[..8].copy_from_slice(MAGIC2);
+                buf[8..12].copy_from_slice(&9u32.to_le_bytes());
+                buf[12..28].copy_from_slice(digest);
+                buf[28] = 3;
+                buf[29..37].copy_from_slice(&n.to_le_bytes());
+                return Ok(Value::Record(vec![Value::Bytes(SharedBytes::from(&buf[..]))]));
+            }
+            (4, Some(Value::Float(FloatValue::F64(bits)))) => {
+                let mut buf = [0u8; 37];
+                buf[..8].copy_from_slice(MAGIC2);
+                buf[8..12].copy_from_slice(&9u32.to_le_bytes());
+                buf[12..28].copy_from_slice(digest);
+                buf[28] = 4;
+                buf[29..37].copy_from_slice(&bits.to_le_bytes());
+                return Ok(Value::Record(vec![Value::Bytes(SharedBytes::from(&buf[..]))]));
+            }
+            (20, Some(Value::Char(c))) => {
+                let mut buf = [0u8; 33];
+                buf[..8].copy_from_slice(MAGIC2);
+                buf[8..12].copy_from_slice(&5u32.to_le_bytes());
+                buf[12..28].copy_from_slice(digest);
+                buf[28] = 20;
+                buf[29..33].copy_from_slice(&(*c as u32).to_le_bytes());
+                return Ok(Value::Record(vec![Value::Bytes(SharedBytes::from(&buf[..]))]));
+            }
+            _ => {}
+        }
+    }
+    let wire = celc_mir::value_wire::encode_digested(term_shape, digest, term_val).map_err(|e| e.0)?;
+    Ok(Value::Record(vec![Value::Bytes(wire.into())]))
+}
+
 fn box_term_heap(term_shape: &ValueShape, term_val: &Value) -> Result<Value, String> {
+    if let Ok(digest) = resolve_term_digest(term_shape) {
+        return box_term_heap_digested(term_shape, &digest, term_val);
+    }
     let wire = celc_mir::value_wire::encode(term_shape, term_val).map_err(|e| e.0)?;
     Ok(Value::Record(vec![Value::Bytes(wire.into())]))
 }
@@ -347,6 +462,19 @@ pub(super) fn row_to_value(
     row: &RowPayload,
     term_shape: Option<&ValueShape>,
 ) -> Result<Value, String> {
+    let digest = match term_shape {
+        Some(ts) => resolve_term_digest(ts).ok(),
+        None => None,
+    };
+    row_to_value_with_digest(schema, row, term_shape, digest.as_ref())
+}
+
+fn row_to_value_with_digest(
+    schema: &RowSchema,
+    row: &RowPayload,
+    term_shape: Option<&ValueShape>,
+    digest: Option<&[u8; 16]>,
+) -> Result<Value, String> {
     let mut fields = Vec::with_capacity(schema.cols.len());
     for desc in schema.cols.iter() {
         let v = match desc.slot {
@@ -354,7 +482,13 @@ pub(super) fn row_to_value(
             ColSlot::Var { slot, kind } => var_to_value(kind, row.var_at(slot as usize))?,
         };
         if let Some(ts) = term_shape {
-            fields.push(box_term_heap(ts, &raw_to_term(v))?);
+            let tv = raw_to_term(v);
+            let boxed = if let Some(d) = digest {
+                box_term_heap_digested(ts, d, &tv)?
+            } else {
+                box_term_heap(ts, &tv)?
+            };
+            fields.push(boxed);
         } else {
             fields.push(v);
         }

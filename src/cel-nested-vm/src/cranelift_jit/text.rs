@@ -100,27 +100,30 @@ impl TextSlot {
 #[derive(Default)]
 pub struct TextArena {
     slots: Vec<TextSlot>,
+    pub(in crate::cranelift_jit) len_cached: usize,
 }
 
 impl TextArena {
     #[inline]
     pub fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self { slots: Vec::new(), len_cached: 0 }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.slots.len()
+        debug_assert_eq!(self.len_cached, self.slots.len());
+        self.len_cached
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.len_cached == 0
     }
 
     #[inline]
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.len_cached = 0;
     }
 
     #[inline]
@@ -136,12 +139,14 @@ impl TextArena {
     pub fn push(&mut self, s: String) {
         self.reserve_one_compact();
         self.slots.push(TextSlot::Owned(s));
+        self.len_cached = self.slots.len();
     }
 
     #[inline]
     pub(super) fn push_shared(&mut self, arc: Arc<String>) {
         self.reserve_one_compact();
         self.slots.push(TextSlot::Shared(arc));
+        self.len_cached = self.slots.len();
     }
 
     #[inline]
@@ -219,6 +224,7 @@ impl TextArena {
         let id = self.slots.len() as u64;
         self.reserve_one_compact();
         self.slots.push(TextSlot::Shared(arc));
+        self.len_cached = self.slots.len();
         Some(id)
     }
 
@@ -234,6 +240,7 @@ impl TextArena {
             freed = freed.saturating_add(slot.unique_capacity());
         }
         self.slots.truncate(new_len);
+        self.len_cached = new_len;
         freed
     }
 
@@ -243,6 +250,7 @@ impl TextArena {
         debug_assert_eq!(remap.len(), self.slots.len());
         if new_len == 0 {
             self.slots.clear();
+            self.len_cached = 0;
             if shrink || self.slots.capacity() > 64 {
                 self.slots.shrink_to(0);
             }
@@ -281,6 +289,7 @@ impl TextArena {
                     }
                     keep
                 });
+                self.len_cached = self.slots.len();
                 return bytes;
             }
         }
@@ -311,6 +320,7 @@ impl TextArena {
             out.push(slot);
         }
         self.slots = out;
+        self.len_cached = self.slots.len();
         bytes
     }
 }

@@ -1,4 +1,5 @@
 module measure_test.
+import ds_test.
 
 ready(): Result<u64, String> -> return Ok(7) .
 used_table_bytes(): Result<u64, String> -> return utTc:table_bytes() .
@@ -70,4 +71,98 @@ test_table_memory_and_parallel_samples(): Result<bool, String> ->
     table:close(table)?,
     parallel = utTc:tc_parallel(2, 3, 3000, fn_ref(ready))?,
     return Ok(parallel.count == 6 andalso parallel.p99_ns >= parallel.p50_ns)
+.
+
+test_completed_stdlib_container_apis(): Result<bool, String> ->
+    // 1. stack: is_empty, peek, to_list
+    st: stack::Stack<u64> = stack:new(),
+    assert(stack:is_empty(clone(st))),
+    assert(option:is_none(stack:peek(clone(st)))),
+    st = stack:push(stack:push(stack:push(st, 10), 20), 30),
+    assert(not stack:is_empty(clone(st))),
+    assert((stack:peek(clone(st)) ?? 0) == 30),
+    listed = stack:to_list(clone(st)),
+    assert(len(listed) == 3 andalso listed[0] == 30 andalso listed[1] == 20 andalso listed[2] == 10),
+
+    // 2. gb_trees: update, delete_any, to_list, keys, values
+    tr: gb_trees::Tree<u64, u64> = gb_trees:empty(),
+    tr = gb_trees:enter(gb_trees:enter(gb_trees:enter(tr, 20, 2), 10, 1), 30, 3),
+    tr = gb_trees:update(tr, 20, 22),
+    assert((gb_trees:lookup(clone(tr), 20) ?? 0) == 22),
+    pairs = gb_trees:to_list(clone(tr)),
+    ks = gb_trees:keys(clone(tr)),
+    vs = gb_trees:values(clone(tr)),
+    assert(len(pairs) == 3 andalso ks[0] == 10 andalso ks[1] == 20 andalso ks[2] == 30),
+    assert(vs[0] == 1 andalso vs[1] == 22 andalso vs[2] == 3),
+    tr = gb_trees:delete_any(tr, 999),
+    assert(gb_trees:size(clone(tr)) == 3),
+    tr = gb_trees:delete_any(tr, 20),
+    assert(gb_trees:size(clone(tr)) == 2 andalso option:is_none(gb_trees:lookup(tr, 20))),
+
+    // 3. list: length, keyfind, keyreplace, keydelete
+    kv: list::List<{u64, u64}> = list:new(),
+    kv = list:cons({1, 10}, list:cons({2, 20}, list:cons({3, 30}, kv)?)?)?,
+    assert(list:length(clone(kv))? == 3),
+    assert(case list:keyfind(clone(kv), 2)? of Some({_, v}) -> v == 20; None -> false end),
+    kv = list:keyreplace(kv, 2, 222)?,
+    assert(case list:keyfind(clone(kv), 2)? of Some({_, v}) -> v == 222; None -> false end),
+    kv = list:keydelete(kv, 2)?,
+    assert(list:length(clone(kv))? == 2 andalso option:is_none(list:keyfind(kv, 2)?)),
+
+    // 4. persistent_term: get/0 & info/0
+    _ = persistent_term:put(<<"__mt_k1">>, <<11:64/big>>)?,
+    _ = persistent_term:put(<<"__mt_k2">>, <<22:64/big>>)?,
+    {pt_cnt, pt_bytes} = persistent_term:info()?,
+    assert(pt_cnt >= 2 andalso pt_bytes >= 30),
+    pt_all = persistent_term:get()?,
+    assert(len(pt_all) == pt_cnt),
+    _ = persistent_term:erase(<<"__mt_k1">>)?,
+    _ = persistent_term:erase(<<"__mt_k2">>)?,
+
+    // 5. atomic: contiguous u64 & i64 arrays beyond 4,096 slots
+    uarr = atomic:new_u64_array(8192)?,
+    defer { _ = atomic:close(uarr) },
+    assert(atomic:array_len(uarr)? == 8192),
+    _ = atomic:array_store_u64(uarr, 0, 100)?,
+    _ = atomic:array_store_u64(uarr, 8191, 900)?,
+    assert(atomic:array_fetch_add_u64(uarr, 8191, 99)? == 900),
+    assert(atomic:array_load_u64(uarr, 8191)? == 999),
+    assert(atomic:array_compare_exchange_u64(uarr, 0, 100, 105)?),
+    assert(atomic:array_exchange_u64(uarr, 0, 200)? == 105),
+
+    iarr = atomic:new_i64_array(16)?,
+    defer { _ = atomic:close(iarr) },
+    _ = atomic:array_store_i64(iarr, 15, -40)?,
+    assert(atomic:array_fetch_sub_i64(iarr, 15, 2)? == -40),
+    assert(atomic:array_load_i64(iarr, 15)? == -42),
+
+    return Ok(true)
+.
+
+test_ds_test_simple_and_complex_containers(): Result<bool, String> ->
+    for ds_name in ds_test:default_ds_list() {
+        sample = ds_test:run_one(clone(ds_name), 16, 128)?,
+        assert(ds_test:metric_is_ns(clone(sample.insert))),
+        if ds_name == "SStackDs" -> begin
+            assert(ds_test:metric_is_ns(clone(sample.read)))
+        end end,
+        if ds_name == "SPTermDs" -> begin
+            assert(ds_test:metric_is_ns(clone(sample.traverse))),
+            assert(ds_test:size_bytes_or(sample.term_size, 0) == 256)
+        end end
+    },
+    // Verify SAtomicsDs scales cleanly past 4,096 (e.g., 8,192 slots) with exact byte size
+    atom_8k = ds_test:run_one("SAtomicsDs", 8192, 128)?,
+    assert(ds_test:metric_is_ns(atom_8k.insert)),
+    assert(ds_test:size_bytes_or(atom_8k.term_size, 0) == 65536),
+
+    for cds_name in ds_test:complex_ds_list() {
+        csample = ds_test:run_one(clone(cds_name), 16, 128)?,
+        assert(ds_test:metric_is_ns(clone(csample.insert))),
+        if cds_name == "PTermDs" -> begin
+            assert(ds_test:metric_is_ns(clone(csample.traverse))),
+            assert(ds_test:size_bytes_or(csample.term_size, 0) > 0)
+        end end
+    },
+    return Ok(true)
 .

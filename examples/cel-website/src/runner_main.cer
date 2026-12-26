@@ -68,7 +68,7 @@ resolve_cors_origin(origin: String, allowed_csv: String): Option<String> ->
            string:length(clean_allowed) == 0 ->
             None;
            _ ->
-            items = string:split(clean_allowed, ","),
+            items = string:split(clean_allowed, ",", 'all'),
             n = len(items),
             i: u64 = 0,
             matched: bool = false,

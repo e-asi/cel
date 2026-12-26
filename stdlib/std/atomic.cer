@@ -1,47 +1,24 @@
-//! 跨 Actor 共享的顺序一致（SeqCst）原子量，支持 bool、i64、u64。
+//! 跨 Actor 共享的顺序一致（SeqCst）原子量与连续原子数组，支持 bool、i64、u64。
 //!
-//! 多个 Actor 需要竞争同一个计数器或开关时，可创建一个 `bool`、`i64` 或 `u64` 原子量，把返回的 `u64` 句柄放进消息。接收方操作同一个值。每个实例只保存一个固定宽度标量，创建、读写和关闭均通过受管 Actor 宿主执行，无需 I/O 权限。
+//! 多个 Actor 需要竞争同一个计数器、开关或大批量固定宽度计数器槽位时，可创建单值原子量（`new_bool`、`new_i64`、`new_u64`）
+//! 或单句柄连续原子数组（`new_u64_array`、`new_i64_array`，对齐 Erlang `atomics:new/2`），把返回的 `u64` 句柄放进消息。
+//! 接收方操作同一份存储，无需为每个槽位分别分配句柄，也不会受单域句柄数上限约束。
 //!
 //! | 调用 | 参数 | 成功结果 |
 //! | --- | --- | --- |
-//! | `new_bool`、`new_i64`、`new_u64` | 初值 | 新句柄 |
+//! | `new_bool`、`new_i64`、`new_u64` | 初值 | 新单值句柄 |
+//! | `new_i64_array`、`new_u64_array` | 槽位数量 `size`（初值全 `0`） | 新原子数组句柄 |
+//! | `array_len` | 数组句柄 | 数组槽位总数 |
 //! | `load_bool`、`load_i64`、`load_u64` | 句柄 | 读到的值 |
+//! | `array_load_i64`、`array_load_u64` | 数组句柄、零基下标 | 读到的槽位值 |
 //! | `store_bool`、`store_i64`、`store_u64` | 句柄、新值 | `true` |
+//! | `array_store_i64`、`array_store_u64` | 数组句柄、零基下标、新值 | `true` |
 //! | `exchange_bool`、`exchange_i64`、`exchange_u64` | 句柄、新值 | 替换前的值 |
-//! | `compare_exchange_bool`、`compare_exchange_i64`、`compare_exchange_u64` | 句柄、期望值、新值 | 相等并完成写入时为 `true`，失配时为 `false` |
-//! | `fetch_add_i64`、`fetch_add_u64` | 句柄、加数 | 加法之前的值 |
-//! | `fetch_sub_i64`、`fetch_sub_u64` | 句柄、减数 | 减法之前的值 |
+//! | `array_exchange_i64`、`array_exchange_u64` | 数组句柄、零基下标、新值 | 替换前的槽位值 |
+//! | `compare_exchange_*` / `array_compare_exchange_*` | 句柄、（零基下标、）期望值、新值 | 相等并完成写入时为 `true`，失配时为 `false` |
+//! | `fetch_add_*` / `array_fetch_add_*` | 句柄、（零基下标、）加数 | 加法之前的值 |
+//! | `fetch_sub_*` / `array_fetch_sub_*` | 句柄、（零基下标、）减数 | 减法之前的值 |
 //! | `close` | 句柄 | 创建者关闭资源 |
-//!
-//! 每个函数都返回 `Result<成功类型, String>`。句柄与操作后缀选择的类型须一致。整数加减会检查溢出或下溢，失败的调用返回 `Err`，不会写入结果。`shared_add` 的成功结果是新值，`fetch_add_*` 的成功结果是旧值。[系统原语完整签名](../runtime-api/system-primitives.md#原子量)
-//!
-//! 一次调用经过 Actor 执行段边界，宿主在读锁下查找句柄，随后直接操作 Rust 原子量并将结果交回当前帧。已关闭的句柄执行读写会得到 `Err`，重复关闭返回 `Ok(false)`。只有一个 Actor 更新的局部计数器可以直接对私有标量进行加法，省去每次宿主调用。[宿主分派](../../src/cel-nested-vm/src/concurrent.rs) · [原子操作实现](../../src/cel-nested-vm/src/concurrent/atomic.rs)
-//!
-//! ## 并发顺序与生命周期
-//!
-//! 所有读写、交换和比较交换都使用顺序一致内存序（`SeqCst`）。一次比较交换会在同一次原子操作中比较并按条件写入。多个 Actor 申请同一个由 `false` 变 `true` 的开关时，在开关重置前只有一个调用能成功。独立的 `load` 和 `store` 之间允许其他调用插入。复合状态、多个句柄及调用者的 Actor 状态各自提交。
-//!
-//! 原子量属于创建它的 Actor 所在的本地运行域。创建者显式关闭或退出后，现有句柄均失效。丢弃最后一个句柄后，资源仍由创建者管理。其载荷不会进入 `Shared<T>` 的可达性扫描。同一运行域的 Actor 仍可能因其他数据触发的 Shared GC 暂停。[Actor 数据所有权与回收](../language/Actor数据所有权与回收.md)
-//!
-//! ```cer
-//! actor Worker {
-//!     on Claim(flag: u64) -> Result<bool, String> {
-//!         return atomic:compare_exchange_bool(flag, false, true);
-//!     }
-//! }
-//!
-//! fn main() -> Result<bool, String> {
-//!     flag = atomic:new_bool(false)?;
-//!     worker = spawn(Worker);
-//!     first = call(worker, Worker::Claim(flag))?;
-//!     second = call(worker, Worker::Claim(flag))?;
-//!     stop(worker, Worker);
-//!     atomic:close(flag)?;
-//!     return Ok(first andalso not second);
-//! }
-//! ```
-//! 同一运行域的 Actor 可通过 u64 句柄访问同一份值。创建者关闭或退出时回收，载荷不进入 Shared 的追踪式 GC。
-//! 每次操作通过 Actor 宿主访问一个标量。exchange、fetch_add 和 fetch_sub 返回旧值，比较交换返回是否成功。
 module atomic.
 export_all.
 
@@ -121,6 +98,66 @@ fetch_add_u64(handle: u64, delta: u64): Result<u64, String> ->
 fetch_sub_u64(handle: u64, delta: u64): Result<u64, String> ->
     std::atomic::fetch_sub_u64(handle, delta).
 
-/// 创建者关闭原子量，所有别名同时失效。
+/// 创建长度为 size、初值全 0 的连续 u64 原子数组，返回单句柄（对应 Erlang `atomics:new/2` 无符号模式）。
+new_u64_array(size: u64): Result<u64, String> ->
+    std::atomic::new_u64_array(size).
+
+/// 创建长度为 size、初值全 0 的连续 i64 原子数组，返回单句柄（对应 Erlang `atomics:new/2` 有符号模式）。
+new_i64_array(size: u64): Result<u64, String> ->
+    std::atomic::new_i64_array(size).
+
+/// 返回原子数组长度。
+array_len(handle: u64): Result<u64, String> ->
+    std::atomic::array_len(handle).
+
+/// 读取 u64 原子数组零基下标 index 处的值。
+array_load_u64(handle: u64, index: u64): Result<u64, String> ->
+    std::atomic::array_load_u64(handle, index).
+
+/// 向 u64 原子数组零基下标 index 写入 value。
+array_store_u64(handle: u64, index: u64, value: u64): Result<bool, String> ->
+    std::atomic::array_store_u64(handle, index, value).
+
+/// 原子替换 u64 原子数组零基下标 index 处的值并返回旧值。
+array_exchange_u64(handle: u64, index: u64, value: u64): Result<u64, String> ->
+    std::atomic::array_exchange_u64(handle, index, value).
+
+/// 比较并交换 u64 原子数组零基下标 index 处的值。
+array_compare_exchange_u64(handle: u64, index: u64, expected: u64, value: u64): Result<bool, String> ->
+    std::atomic::array_compare_exchange_u64(handle, index, expected, value).
+
+/// 对 u64 原子数组零基下标 index 加上 delta 并返回旧值（溢出返回 Err）。
+array_fetch_add_u64(handle: u64, index: u64, delta: u64): Result<u64, String> ->
+    std::atomic::array_fetch_add_u64(handle, index, delta).
+
+/// 对 u64 原子数组零基下标 index 减去 delta 并返回旧值（下溢返回 Err）。
+array_fetch_sub_u64(handle: u64, index: u64, delta: u64): Result<u64, String> ->
+    std::atomic::array_fetch_sub_u64(handle, index, delta).
+
+/// 读取 i64 原子数组零基下标 index 处的值。
+array_load_i64(handle: u64, index: u64): Result<i64, String> ->
+    std::atomic::array_load_i64(handle, index).
+
+/// 向 i64 原子数组零基下标 index 写入 value。
+array_store_i64(handle: u64, index: u64, value: i64): Result<bool, String> ->
+    std::atomic::array_store_i64(handle, index, value).
+
+/// 原子替换 i64 原子数组零基下标 index 处的值并返回旧值。
+array_exchange_i64(handle: u64, index: u64, value: i64): Result<i64, String> ->
+    std::atomic::array_exchange_i64(handle, index, value).
+
+/// 比较并交换 i64 原子数组零基下标 index 处的值。
+array_compare_exchange_i64(handle: u64, index: u64, expected: i64, value: i64): Result<bool, String> ->
+    std::atomic::array_compare_exchange_i64(handle, index, expected, value).
+
+/// 对 i64 原子数组零基下标 index 加上 delta 并返回旧值（溢出返回 Err）。
+array_fetch_add_i64(handle: u64, index: u64, delta: i64): Result<i64, String> ->
+    std::atomic::array_fetch_add_i64(handle, index, delta).
+
+/// 对 i64 原子数组零基下标 index 减去 delta 并返回旧值（溢出返回 Err）。
+array_fetch_sub_i64(handle: u64, index: u64, delta: i64): Result<i64, String> ->
+    std::atomic::array_fetch_sub_i64(handle, index, delta).
+
+/// 创建者关闭原子量或原子数组，所有别名同时失效。
 close(handle: u64): Result<bool, String> ->
     std::atomic::close(handle).

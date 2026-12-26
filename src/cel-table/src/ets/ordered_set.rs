@@ -679,7 +679,29 @@ impl EtsOrderedSet {
     }
 
     pub fn delete(&self, key: KeyRef<'_>) -> bool {
-        self.take(key).is_some()
+        if self.schema.validate_key_ref(key).is_err() {
+            return false;
+        }
+        let (removed_ok, empty_part) = self.with_part_write_ref(key, |part, entries| {
+            let Ok(idx) = self.bsearch_ref(entries, key) else {
+                return (false, None);
+            };
+            let removed = entries.remove(idx);
+            let old_bytes = removed.row.approx_bytes() as u64;
+            let empty_part = if entries.is_empty() && part.min_row.is_some() {
+                Some(Arc::clone(part))
+            } else {
+                None
+            };
+            self.bump_mutation_epoch();
+            self.total_len.fetch_sub(1, AtomicOrdering::Relaxed);
+            self.sub_bytes(old_bytes);
+            (true, empty_part)
+        });
+        if let Some(part) = empty_part {
+            self.try_remove_empty_partition(&part);
+        }
+        removed_ok
     }
 
     pub fn delete_object(&self, row: &RowPayload) -> bool {

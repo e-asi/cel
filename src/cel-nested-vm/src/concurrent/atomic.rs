@@ -1,11 +1,14 @@
-//! Actor-visible atomic scalars. The resource registry enforces handle lifetime.
+//! Actor-visible atomic scalars and contiguous atomic arrays.
+//! The resource registry enforces handle lifetime.
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
-use celc_mir::sum_layout::Value;
+use celc_mir::sum_layout::{max_container_items, max_heap_bytes, Value};
 
 pub(crate) enum Atomic {
     Bool(AtomicBool),
     Signed(AtomicI64),
     Unsigned(AtomicU64),
+    SignedArray(Box<[AtomicI64]>),
+    UnsignedArray(Box<[AtomicU64]>),
 }
 
 #[derive(Clone, Copy)]
@@ -26,11 +29,38 @@ impl AtomicU64Op {
     }
 }
 
+fn validate_array_size(size: u64) -> Result<usize, String> {
+    let len = usize::try_from(size).map_err(|_| "atomic array size overflow".to_string())?;
+    let bytes = len
+        .checked_mul(std::mem::size_of::<u64>())
+        .ok_or_else(|| "atomic array byte size overflow".to_string())?;
+    if len > max_container_items() || bytes > max_heap_bytes() {
+        return Err("atomic array size exceeds container/heap quota".into());
+    }
+    Ok(len)
+}
+
 pub(super) fn create(op: &str, args: &[Value]) -> Result<Atomic, String> {
     match (op, args) {
         ("new_bool", [Value::Bool(initial)]) => Ok(Atomic::Bool(AtomicBool::new(*initial))),
         ("new_i64", [Value::I64(initial)]) => Ok(Atomic::Signed(AtomicI64::new(*initial))),
         ("new_u64", [Value::U64(initial)]) => Ok(Atomic::Unsigned(AtomicU64::new(*initial))),
+        ("new_i64_array", [Value::U64(size)]) => {
+            let len = validate_array_size(*size)?;
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(len)
+                .map_err(|_| "atomic array allocation failed".to_string())?;
+            vec.resize_with(len, || AtomicI64::new(0));
+            Ok(Atomic::SignedArray(vec.into_boxed_slice()))
+        }
+        ("new_u64_array", [Value::U64(size)]) => {
+            let len = validate_array_size(*size)?;
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(len)
+                .map_err(|_| "atomic array allocation failed".to_string())?;
+            vec.resize_with(len, || AtomicU64::new(0));
+            Ok(Atomic::UnsignedArray(vec.into_boxed_slice()))
+        }
         _ => Err("invalid atomic constructor or initial value".into()),
     }
 }
@@ -46,7 +76,22 @@ impl Atomic {
 
     #[inline]
     pub(super) fn unsigned_cell_ptr(&self) -> Option<*const u64> {
-        self.unsigned_cell().map(|cell| cell as *const AtomicU64 as *const u64)
+        self.unsigned_cell()
+            .map(|cell| cell as *const AtomicU64 as *const u64)
+    }
+
+    #[inline]
+    pub(crate) fn unsigned_array_slice(&self) -> Option<&[AtomicU64]> {
+        match self {
+            Self::UnsignedArray(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn unsigned_array_ptr_len(&self) -> Option<(*const u64, usize)> {
+        self.unsigned_array_slice()
+            .map(|arr| (arr.as_ptr() as *const u64, arr.len()))
     }
 
     #[inline]
@@ -60,13 +105,47 @@ impl Atomic {
                 cell.store(arg, SeqCst);
                 Ok(1)
             }
-            AtomicU64Op::FetchAdd => cell.try_update(SeqCst, SeqCst, |n| n.checked_add(arg))
+            AtomicU64Op::FetchAdd => cell
+                .try_update(SeqCst, SeqCst, |n| n.checked_add(arg))
+                .map_err(|_| "atomic u64 addition overflow".into()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn execute_array_u64(
+        &self,
+        op: AtomicU64Op,
+        index: u64,
+        arg: u64,
+    ) -> Result<u64, String> {
+        let Some(arr) = self.unsigned_array_slice() else {
+            return Err("atomic operation does not match the cell type or arguments".into());
+        };
+        let idx = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < arr.len())
+            .ok_or_else(|| "atomic array index out of bounds".to_string())?;
+        let cell = &arr[idx];
+        match op {
+            AtomicU64Op::Load => Ok(cell.load(SeqCst)),
+            AtomicU64Op::Store => {
+                cell.store(arg, SeqCst);
+                Ok(1)
+            }
+            AtomicU64Op::FetchAdd => cell
+                .try_update(SeqCst, SeqCst, |n| n.checked_add(arg))
                 .map_err(|_| "atomic u64 addition overflow".into()),
         }
     }
 
     pub(super) fn execute(&self, op: &str, args: &[Value]) -> Result<Value, String> {
         use Value::{Bool, I64, U64};
+        let idx_of = |idx: u64, len: usize| -> Result<usize, String> {
+            usize::try_from(idx)
+                .ok()
+                .filter(|&i| i < len)
+                .ok_or_else(|| "atomic array index out of bounds".into())
+        };
         Ok(match (self, op, args) {
             (Self::Bool(cell), "load_bool", []) => Bool(cell.load(SeqCst)),
             (Self::Signed(cell), "load_i64", []) => I64(cell.load(SeqCst)),
@@ -84,7 +163,9 @@ impl Atomic {
             }
             (Self::Bool(cell), "exchange_bool", [Bool(value)]) => Bool(cell.swap(*value, SeqCst)),
             (Self::Signed(cell), "exchange_i64", [I64(value)]) => I64(cell.swap(*value, SeqCst)),
-            (Self::Unsigned(_), "exchange_u64", [U64(value)]) => U64(self.unsigned_cell().unwrap().swap(*value, SeqCst)),
+            (Self::Unsigned(_), "exchange_u64", [U64(value)]) => {
+                U64(self.unsigned_cell().unwrap().swap(*value, SeqCst))
+            }
             (Self::Bool(cell), "compare_exchange_bool", [Bool(expected), Bool(value)]) => Bool(
                 cell.compare_exchange(*expected, *value, SeqCst, SeqCst)
                     .is_ok(),
@@ -94,7 +175,9 @@ impl Atomic {
                     .is_ok(),
             ),
             (Self::Unsigned(_), "compare_exchange_u64", [U64(expected), U64(value)]) => Bool(
-                self.unsigned_cell().unwrap().compare_exchange(*expected, *value, SeqCst, SeqCst)
+                self.unsigned_cell()
+                    .unwrap()
+                    .compare_exchange(*expected, *value, SeqCst, SeqCst)
                     .is_ok(),
             ),
             (Self::Signed(cell), "fetch_add_i64", [I64(delta)]) => I64(cell
@@ -103,10 +186,72 @@ impl Atomic {
             (Self::Signed(cell), "fetch_sub_i64", [I64(delta)]) => I64(cell
                 .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
                 .map_err(|_| "atomic i64 subtraction overflow")?),
-            (Self::Unsigned(_), "fetch_add_u64", [U64(delta)]) => U64(self.execute_u64(AtomicU64Op::FetchAdd, *delta)?),
-            (Self::Unsigned(_), "fetch_sub_u64", [U64(delta)]) => U64(self.unsigned_cell().unwrap()
+            (Self::Unsigned(_), "fetch_add_u64", [U64(delta)]) => {
+                U64(self.execute_u64(AtomicU64Op::FetchAdd, *delta)?)
+            }
+            (Self::Unsigned(_), "fetch_sub_u64", [U64(delta)]) => U64(self
+                .unsigned_cell()
+                .unwrap()
                 .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
                 .map_err(|_| "atomic u64 subtraction underflow")?),
+
+            (Self::UnsignedArray(arr), "array_len", []) => U64(arr.len() as u64),
+            (Self::SignedArray(arr), "array_len", []) => U64(arr.len() as u64),
+            (Self::UnsignedArray(_), "array_load_u64", [U64(index)]) => {
+                U64(self.execute_array_u64(AtomicU64Op::Load, *index, 0)?)
+            }
+            (Self::UnsignedArray(_), "array_store_u64", [U64(index), U64(value)]) => {
+                Bool(self.execute_array_u64(AtomicU64Op::Store, *index, *value)? != 0)
+            }
+            (Self::UnsignedArray(arr), "array_exchange_u64", [U64(index), U64(value)]) => {
+                U64(arr[idx_of(*index, arr.len())?].swap(*value, SeqCst))
+            }
+            (
+                Self::UnsignedArray(arr),
+                "array_compare_exchange_u64",
+                [U64(index), U64(expected), U64(value)],
+            ) => Bool(
+                arr[idx_of(*index, arr.len())?]
+                    .compare_exchange(*expected, *value, SeqCst, SeqCst)
+                    .is_ok(),
+            ),
+            (Self::UnsignedArray(_), "array_fetch_add_u64", [U64(index), U64(delta)]) => {
+                U64(self.execute_array_u64(AtomicU64Op::FetchAdd, *index, *delta)?)
+            }
+            (Self::UnsignedArray(arr), "array_fetch_sub_u64", [U64(index), U64(delta)]) => U64(
+                arr[idx_of(*index, arr.len())?]
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
+                    .map_err(|_| "atomic u64 subtraction underflow")?,
+            ),
+            (Self::SignedArray(arr), "array_load_i64", [U64(index)]) => {
+                I64(arr[idx_of(*index, arr.len())?].load(SeqCst))
+            }
+            (Self::SignedArray(arr), "array_store_i64", [U64(index), I64(value)]) => {
+                arr[idx_of(*index, arr.len())?].store(*value, SeqCst);
+                Bool(true)
+            }
+            (Self::SignedArray(arr), "array_exchange_i64", [U64(index), I64(value)]) => {
+                I64(arr[idx_of(*index, arr.len())?].swap(*value, SeqCst))
+            }
+            (
+                Self::SignedArray(arr),
+                "array_compare_exchange_i64",
+                [U64(index), I64(expected), I64(value)],
+            ) => Bool(
+                arr[idx_of(*index, arr.len())?]
+                    .compare_exchange(*expected, *value, SeqCst, SeqCst)
+                    .is_ok(),
+            ),
+            (Self::SignedArray(arr), "array_fetch_add_i64", [U64(index), I64(delta)]) => I64(
+                arr[idx_of(*index, arr.len())?]
+                    .try_update(SeqCst, SeqCst, |n| n.checked_add(*delta))
+                    .map_err(|_| "atomic i64 addition overflow")?,
+            ),
+            (Self::SignedArray(arr), "array_fetch_sub_i64", [U64(index), I64(delta)]) => I64(
+                arr[idx_of(*index, arr.len())?]
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(*delta))
+                    .map_err(|_| "atomic i64 subtraction overflow")?,
+            ),
             _ => return Err("atomic operation does not match the cell type or arguments".into()),
         })
     }
@@ -149,6 +294,18 @@ mod tests {
             );
             assert_eq!(cell.execute(&load, &[]), Ok(second));
         }
+    }
+
+    #[test]
+    fn atomic_array_supports_large_contiguous_slots_and_bounds_checks() {
+        let arr = create("new_u64_array", &[U64(16_384)]).unwrap();
+        assert_eq!(arr.execute("array_len", &[]), Ok(U64(16_384)));
+        assert_eq!(arr.execute("array_store_u64", &[U64(0), U64(41)]), Ok(Bool(true)));
+        assert_eq!(arr.execute("array_fetch_add_u64", &[U64(0), U64(1)]), Ok(U64(41)));
+        assert_eq!(arr.execute("array_load_u64", &[U64(0)]), Ok(U64(42)));
+        assert_eq!(arr.execute("array_store_u64", &[U64(16_383), U64(99)]), Ok(Bool(true)));
+        assert_eq!(arr.execute("array_load_u64", &[U64(16_383)]), Ok(U64(99)));
+        assert!(arr.execute("array_load_u64", &[U64(16_384)]).is_err());
     }
 
     #[test]

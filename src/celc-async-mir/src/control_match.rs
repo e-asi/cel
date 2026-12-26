@@ -8,7 +8,7 @@ pub(crate) fn binding(ty:&Type,pattern:&ast::Pattern,types:&[ast::TypeDecl])->Re
   ("Option","Some")|("Result","Ok")=>ty.arguments.first().cloned(),
   ("Result","Err")=>ty.arguments.get(1).cloned(),
   _=>types.iter().find_map(|definition|match definition{
-   ast::TypeDecl::Enum(definition) if definition.name==ty.name=>definition.variants.iter().find(|variant|format!("{}::{}",definition.name,variant.name)==*name).and_then(|variant|variant.payload.clone()),_=>None,
+   ast::TypeDecl::Enum(definition) if definition.name==ty.name=>{let vname=name.rsplit_once("::").map_or(name.as_str(),|(_,v)|v);definition.variants.iter().find(|variant|variant.name==vname).and_then(|variant|variant.payload.clone())},_=>None,
   }),
  }.ok_or_else(||Error("async match payload type is missing".into()))?;
  Ok(Some(Parameter{name:binding.clone(),ty:payload}))

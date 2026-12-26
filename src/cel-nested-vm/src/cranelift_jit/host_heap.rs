@@ -259,6 +259,29 @@ pub(super) fn store_local_term(ctx: &mut JitContext, shape_id: u32, words: [u64;
     store_raw(ctx, words, meta, None)
 }
 
+#[inline]
+pub(super) fn reserve_local_terms(ctx: &mut JitContext, additional: usize) {
+    sync_len(ctx);
+    ctx.host_cells.reserve(additional);
+    ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
+    ctx.host_cells_cap = ctx.host_cells.capacity();
+}
+
+#[inline]
+pub(super) fn push_local_term_reserved(ctx: &mut JitContext, meta: u64, words: [u64; FAST_MAX_WORDS]) -> u64 {
+    let id = ctx.host_cells.len();
+    ctx.host_cells.push(FastHostCell { meta, words });
+    ctx.host_cells_len = id + 1;
+    id as u64
+}
+
+#[inline]
+pub(super) fn finish_local_terms_batch(ctx: &mut JitContext) {
+    ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
+    ctx.host_cells_len = ctx.host_cells.len();
+    ctx.host_cells_cap = ctx.host_cells.capacity();
+}
+
 pub(super) fn read_local_term(ctx: &JitContext, slot: u64) -> Option<[u64; FAST_MAX_WORDS]> {
     let idx = slot as usize;
     if idx >= ctx.host_cells_len {

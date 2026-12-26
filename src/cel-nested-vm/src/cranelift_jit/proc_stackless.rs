@@ -6996,20 +6996,41 @@ fn compile_stackless_fn(
                             DirectTableOp::AtomicLoadU64
                                 | DirectTableOp::AtomicStoreU64
                                 | DirectTableOp::AtomicFetchAddU64
+                                | DirectTableOp::AtomicArrayLoadU64
+                                | DirectTableOp::AtomicArrayStoreU64
+                                | DirectTableOp::AtomicArrayFetchAddU64
                         ) {
+                            let is_array = matches!(
+                                dop,
+                                DirectTableOp::AtomicArrayLoadU64
+                                    | DirectTableOp::AtomicArrayStoreU64
+                                    | DirectTableOp::AtomicArrayFetchAddU64
+                            );
                             let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
                             let id = builder.use_var(reg_vars[args[0].0][0]);
+                            let idx_val = if is_array {
+                                builder.use_var(reg_vars[args[1].0][0])
+                            } else {
+                                builder.ins().iconst(types::I64, 0)
+                            };
                             let arg_val = match dop {
-                                DirectTableOp::AtomicLoadU64 => builder.ins().iconst(types::I64, 0),
+                                DirectTableOp::AtomicLoadU64 | DirectTableOp::AtomicArrayLoadU64 => {
+                                    builder.ins().iconst(types::I64, 0)
+                                }
                                 DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64 => {
                                     builder.use_var(reg_vars[args[1].0][0])
+                                }
+                                DirectTableOp::AtomicArrayStoreU64
+                                | DirectTableOp::AtomicArrayFetchAddU64 => {
+                                    builder.use_var(reg_vars[args[2].0][0])
                                 }
                                 _ => unreachable!(),
                             };
                             let op_code: i64 = match dop {
-                                DirectTableOp::AtomicLoadU64 => 0,
-                                DirectTableOp::AtomicStoreU64 => 1,
-                                DirectTableOp::AtomicFetchAddU64 => 2,
+                                DirectTableOp::AtomicLoadU64 | DirectTableOp::AtomicArrayLoadU64 => 0,
+                                DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicArrayStoreU64 => 1,
+                                DirectTableOp::AtomicFetchAddU64
+                                | DirectTableOp::AtomicArrayFetchAddU64 => 2,
                                 _ => unreachable!(),
                             };
                             let cache_base = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_ATOMIC_CACHE_PTR);
@@ -7038,13 +7059,26 @@ fn compile_stackless_fn(
                                 builder.ins().fence();
                             }
                             let is_open = builder.ins().icmp_imm(IntCC::Equal, closed, 0);
-                            builder.ins().brif(is_open, fast_op_blk, &[], slow_blk, &[]);
+                            let cached_len = builder.ins().load(types::I64, MemFlags::trusted(), slot_ptr, 24);
+                            let shape_ok = if is_array {
+                                builder.ins().icmp(IntCC::UnsignedLessThan, idx_val, cached_len)
+                            } else {
+                                builder.ins().icmp_imm(IntCC::Equal, cached_len, 0)
+                            };
+                            let open_and_valid = builder.ins().band(is_open, shape_ok);
+                            builder.ins().brif(open_and_valid, fast_op_blk, &[], slow_blk, &[]);
 
                             builder.switch_to_block(fast_op_blk);
-                            let val_addr = builder.ins().load(ptr_ty, MemFlags::trusted(), slot_ptr, 16);
+                            let base_addr = builder.ins().load(ptr_ty, MemFlags::trusted(), slot_ptr, 16);
+                            let val_addr = if is_array {
+                                let elem_off = builder.ins().ishl_imm(idx_val, 3);
+                                builder.ins().iadd(base_addr, elem_off)
+                            } else {
+                                base_addr
+                            };
                             let zero_tag = builder.ins().iconst(types::I8, 0);
-                            match dop {
-                                DirectTableOp::AtomicLoadU64 => {
+                            match op_code {
+                                0 => {
                                     if !cfg!(target_arch = "x86_64") {
                                         builder.ins().fence();
                                     }
@@ -7054,7 +7088,7 @@ fn compile_stackless_fn(
                                     }
                                     builder.ins().jump(done_blk, &[zero_tag, loaded]);
                                 }
-                                DirectTableOp::AtomicStoreU64 => {
+                                1 => {
                                     let _ = builder.ins().atomic_rmw(
                                         types::I64,
                                         MemFlags::trusted(),
@@ -7065,7 +7099,7 @@ fn compile_stackless_fn(
                                     let one = builder.ins().iconst(types::I64, 1);
                                     builder.ins().jump(done_blk, &[zero_tag, one]);
                                 }
-                                DirectTableOp::AtomicFetchAddU64 => {
+                                2 => {
                                     let cas_loop = builder.create_block();
                                     let cas_try = builder.create_block();
                                     builder.append_block_param(cas_loop, types::I64);
@@ -7087,7 +7121,11 @@ fn compile_stackless_fn(
 
                             builder.switch_to_block(slow_blk);
                             let op_c = builder.ins().iconst(types::I8, op_code);
-                            let call = helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val]);
+                            let call = if is_array {
+                                helpers.call_atomic_array_u64(&mut builder, &[ctx_ptr, op_c, id, idx_val, arg_val])
+                            } else {
+                                helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val])
+                            };
                             let status = builder.inst_results(call)[0];
                             builder.ins().brif(status, fault_block, &[status], slow_ok_blk, &[]);
 
@@ -7571,6 +7609,9 @@ impl ProcJitRunner {
             cached_table_id: 0,
             table_slot_cell: None,
             pdict_cell: None,
+            pdict_fast_ptr: std::ptr::null_mut(),
+            pdict_slots_ptr: std::ptr::null_mut(),
+            pdict_mask: 0,
             table_registry: None,
             atomic_cache_slots: Vec::new(),
             atomic_cache_pins: Vec::new(),
@@ -7664,6 +7705,7 @@ impl ProcJitRunner {
         self.ctx.proc_hibernate_gc = false;
         self.ctx.table_point_host = None;
         self.ctx.pdict_cell = None;
+        self.ctx.clear_pdict_fast();
         self.ctx.table_slot_cell = None;
         self.ctx.table_registry = None;
         self.ctx.cancel_ptr = std::ptr::null();
@@ -7695,6 +7737,7 @@ impl ProcJitRunner {
         self.ctx.proc_hibernate_gc = false;
         self.ctx.table_point_host = None;
         self.ctx.pdict_cell = None;
+        self.ctx.clear_pdict_fast();
         self.ctx.table_slot_cell = None;
         self.ctx.table_registry = None;
         self.ctx.cancel_ptr = std::ptr::null();
@@ -8071,6 +8114,7 @@ where
                 &'static RefCell<Option<Box<crate::process_dict::Dictionary>>>,
             >(c)
         });
+        ctx.sync_pdict_fast_ptr();
         ctx.table_slot_cell = host.table_slot_cell().map(|c| unsafe {
             std::mem::transmute::<
                 &RefCell<Option<crate::concurrent::TableSlot>>,

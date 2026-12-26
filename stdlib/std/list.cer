@@ -1,6 +1,22 @@
 //! 不可变单向链表模块，配合 `[a, b | tail]` 字面量与模式匹配使用。
 module list.
-export [List, Link, new/0, cons/2, uncons/1, from_vec/1, to_vec/1, foldl/3, foldr/3, map/2, filter/2].
+export [
+    List,
+    Link,
+    new/0,
+    cons/2,
+    uncons/1,
+    length/1,
+    keyfind/2,
+    keyreplace/3,
+    keydelete/2,
+    from_vec/1,
+    to_vec/1,
+    foldl/3,
+    foldr/3,
+    map/2,
+    filter/2
+].
 
 /// 递归单向链表：`Empty` 为空表，`Cons` 为表头与尾部链接。
 enum List<T> { Empty, Cons(Link<T>) }
@@ -25,6 +41,93 @@ uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String> ->
             unboxed: List<T> = heap_unbox(tail)?,
             Ok(Some({head, unboxed}))
     end.
+
+/// 计算链表长度，时间复杂度 O(n)。
+length<T>(xs: List<T>): Result<u64, String> ->
+    cur = xs,
+    n: u64 = 0,
+    while true {
+        case cur of
+            List::Empty -> return Ok(n);
+            List::Cons(link) ->
+                n += 1,
+                cur = heap_unbox(link.tail)?
+        end
+    },
+    Ok(n).
+
+/// 在 `{K, V}` 键值链表中按首元查找匹配项，对齐 Erlang `lists:keyfind/3`。
+keyfind<K, V>(xs: List<{K, V}>, key: K): Result<Option<{K, V}>, String> ->
+    cur = xs,
+    while true {
+        case cur of
+            List::Empty -> return Ok(None);
+            List::Cons(link) ->
+                {k, v} = link.head,
+                if k == clone(key) ->
+                    return Ok(Some({k, v}))
+                end,
+                cur = heap_unbox(link.tail)?
+        end
+    },
+    Ok(None).
+
+/// 在 `{K, V}` 键值链表中替换首个键等于 `key` 的项为 `{key, new_value}`，未命中则原样返回。
+keyreplace<K, V>(xs: List<{K, V}>, key: K, new_value: V): Result<List<{K, V}>, String> ->
+    rem = xs,
+    prefix: Vec<{K, V}> = vec:new(),
+    found = false,
+    while true {
+        case rem of
+            List::Empty -> rem = List::Empty, break;
+            List::Cons(link) ->
+                {k, v} = link.head,
+                tail: List<{K, V}> = heap_unbox(link.tail)?,
+                if k == clone(key) ->
+                    rem = cons({key, new_value}, tail)?,
+                    found = true,
+                    break;
+                _ ->
+                    vec:push(prefix, {k, v}),
+                    rem = tail
+                end
+        end
+    },
+    if not found ->
+        return from_vec(prefix)
+    end,
+    i = len(prefix),
+    while i > 0 {
+        i -= 1,
+        rem = cons(clone(prefix[i]), rem)?
+    },
+    Ok(rem).
+
+/// 在 `{K, V}` 键值链表中删除首个键等于 `key` 的项，对齐 Erlang `lists:keydelete/3`。
+keydelete<K, V>(xs: List<{K, V}>, key: K): Result<List<{K, V}>, String> ->
+    rem = xs,
+    prefix: Vec<{K, V}> = vec:new(),
+    while true {
+        case rem of
+            List::Empty -> rem = List::Empty, break;
+            List::Cons(link) ->
+                {k, v} = link.head,
+                tail: List<{K, V}> = heap_unbox(link.tail)?,
+                if k == clone(key) ->
+                    rem = tail,
+                    break;
+                _ ->
+                    vec:push(prefix, {k, v}),
+                    rem = tail
+                end
+        end
+    },
+    i = len(prefix),
+    while i > 0 {
+        i -= 1,
+        rem = cons(clone(prefix[i]), rem)?
+    },
+    Ok(rem).
 
 // Private linker target for the compiler-generated tail binding.
 read_pattern_tail<T>(storage: Heap<List<T>>): List<T> ->

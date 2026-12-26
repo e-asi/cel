@@ -83,3 +83,19 @@ $env:CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT = '0'
 
 
 `phases.ndjson` 保留逐阶段数据。`summary.json` 先在每轮内将各阶段每项耗时相加，再给出跨轮中位数和范围。只有各阶段收齐且复核输入及二进制未变化，`manifest.json` 才会标记为 `complete`。中断的目录可用于诊断，重跑时另选目录。比较候选配置时保持相同用例、规模和硬件设置，按实验要求设置开关；基线数据本身不能说明某项优化的收益。
+
+## 全容器多尺度矩阵基准（`ds_test.cer`，对齐 `DsTestSimple` / `DsTest`）
+
+`src/ds_test.cer` 与 `run-ds-test.cjs` 按 `erlang/DsTestSimple/utSTestDs.erl` 和 `erlang/DsTest/utTestDs.erl` 的口径输出分尺度逐项耗时与内存表（`DsName / V_Num / insert/per / read/per / update/per / for/per / delete/per / termSize`）：默认覆盖 `V_Num = [8, 16, 32, 64, 128, 256, 516, 1024, 2048, 4096, 8192, 16384]`、每尺度采样 `Cnt = 12` 轮并剔除最大与最小值后求截尾均值；覆盖 `SPdDs`、`STupleDs`、`SVecDs`、`SStructDs`、`SListsDs`、`SMapsDs`、`SQueueDs`、`SStackDs`、`SSetsDs`、`SOrdsetsDs`、`SGb_treesDs`、`SEtsSetDs`、`SEtsOrdDs`、`STableSetDs`、`STableOrdDs`、`SBagTableDs`、`SDupBagDs`、`SCacheTblDs`、`SZsetTblDs`、`SPTermDs`、`SAtomicsDs` 共 21 类简单键值容器及 7 类复杂异构 `Term` 键值容器（`--complex`）。
+
+```sh
+# 完整 12 轮 * 12 尺度矩阵（也可直接在 Cel 代码中调用 ds_test:start()）
+node tests/performance/measure/run-ds-test.cjs
+
+# 快速预览并与本机原始 Erlang DsTestSimple 同机同尺度对照
+node tests/performance/measure/run-ds-test.cjs --quick --compare-erlang
+
+# 打印逐轮明细（--detail）或测试复杂混合 Term 负载（--complex）
+node tests/performance/measure/run-ds-test.cjs --detail --cnt=5 --sizes=8,64,516 --only=SPdDs,SVecDs,SMapsDs,SEtsSetDs
+node tests/performance/measure/run-ds-test.cjs --complex --quick
+```

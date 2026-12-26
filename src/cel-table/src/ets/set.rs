@@ -742,9 +742,83 @@ impl EtsSet {
         Ok(Some(removed.row.to_payload()))
     }
 
-    /// Delete row by key (`ets:delete/2`).
+    /// Direct-JIT single-u64-key delete without cloning the removed row payload.
+    #[inline]
+    pub fn delete_u64_fast(&self, key: u64) -> Option<bool> {
+        let KeyKind::SingleU64 { slot: key_slot } = self.schema.key_kind else {
+            return None;
+        };
+        let ks = key_slot as usize;
+        let h = hash_u64(key, self.seed);
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
+        let shard = &mut *shard_guard;
+        if fixed {
+            let Some(existing) = shard
+                .table
+                .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)
+            else {
+                return Some(false);
+            };
+            let old_bytes = existing.row.approx_bytes() as u64;
+            existing.set_version(0);
+            shard.live -= 1;
+            shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+            shard.has_tombstones = true;
+            return Some(true);
+        }
+        let Ok(entry) = shard
+            .table
+            .find_entry(h, |e| e.hash == h && !e.is_tombstone() && e.row.fixed_at(ks) == key)
+        else {
+            return Some(false);
+        };
+        let (removed, _) = entry.remove();
+        shard.live -= 1;
+        let old_bytes = removed.row.approx_bytes() as u64;
+        shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+        Some(true)
+    }
+
+    /// Delete row by key (`ets:delete/2`) without cloning the removed payload.
     pub fn delete(&self, key: KeyRef<'_>) -> Result<bool, EtsError> {
-        Ok(self.take(key)?.is_some())
+        if let KeyRef::U64(k) = key {
+            if let Some(ok) = self.delete_u64_fast(k) {
+                return Ok(ok);
+            }
+        }
+        let h = self.hash_key_ref(key)?;
+        let fixed = self.fix_count.load(Ordering::Acquire) > 0;
+        let mut shard_guard = self.shards[self.shard_idx(h)].0.write();
+        shard_guard.bump_epoch_mut();
+        let shard = &mut *shard_guard;
+        let schema = &self.schema;
+        if fixed {
+            let Some(existing) = shard
+                .table
+                .find_mut(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+            else {
+                return Ok(false);
+            };
+            let old_bytes = existing.row.approx_bytes() as u64;
+            existing.set_version(0);
+            shard.live -= 1;
+            shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+            shard.has_tombstones = true;
+            return Ok(true);
+        }
+        let Ok(entry) = shard
+            .table
+            .find_entry(h, |e| e.hash == h && !e.is_tombstone() && e.row.key_eq_ref(schema, key))
+        else {
+            return Ok(false);
+        };
+        let (removed, _) = entry.remove();
+        shard.live -= 1;
+        let old_bytes = removed.row.approx_bytes() as u64;
+        shard.approx_bytes = shard.approx_bytes.saturating_sub(old_bytes);
+        Ok(true)
     }
 
     /// Delete row only if the entire stored row matches `row` (`ets:delete_object/2`).

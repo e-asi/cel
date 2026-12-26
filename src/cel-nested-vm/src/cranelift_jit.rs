@@ -247,6 +247,9 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) cached_table_id: u64,
     pub(in crate::cranelift_jit) table_slot_cell: Option<&'a std::cell::RefCell<Option<crate::concurrent::TableSlot>>>,
     pub(in crate::cranelift_jit) pdict_cell: Option<&'a std::cell::RefCell<Option<Box<crate::process_dict::Dictionary>>>>,
+    pub(in crate::cranelift_jit) pdict_fast_ptr: *mut crate::process_dict::PdictU64Fast,
+    pub(in crate::cranelift_jit) pdict_slots_ptr: *mut (u64, u64),
+    pub(in crate::cranelift_jit) pdict_mask: u64,
     pub(in crate::cranelift_jit) table_registry: Option<(u64, &'a crate::concurrent::Registry)>,
     pub(in crate::cranelift_jit) atomic_cache_slots: Vec<AtomicCacheSlot>,
     pub(in crate::cranelift_jit) atomic_cache_pins: Vec<Option<crate::concurrent::TableSlot>>,
@@ -326,6 +329,40 @@ impl JitContext<'_> {
     }
 
     #[inline(always)]
+    pub(in crate::cranelift_jit) fn clear_pdict_fast(&mut self) {
+        self.pdict_fast_ptr = std::ptr::null_mut();
+        self.pdict_slots_ptr = std::ptr::null_mut();
+        self.pdict_mask = 0;
+    }
+
+    #[inline(always)]
+    pub(in crate::cranelift_jit) fn set_pdict_fast(
+        &mut self,
+        dict: Option<&mut crate::process_dict::Dictionary>,
+    ) {
+        if let Some(d) = dict {
+            self.pdict_slots_ptr = d.fast.slots;
+            self.pdict_mask = d.fast.mask;
+            self.pdict_fast_ptr = &mut d.fast as *mut crate::process_dict::PdictU64Fast;
+        } else {
+            self.clear_pdict_fast();
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::cranelift_jit) fn sync_pdict_fast_ptr(&mut self) {
+        let Some(cell) = self.pdict_cell else {
+            self.clear_pdict_fast();
+            return;
+        };
+        let Ok(mut g) = cell.try_borrow_mut() else {
+            self.clear_pdict_fast();
+            return;
+        };
+        self.set_pdict_fast(g.as_deref_mut());
+    }
+
+    #[inline(always)]
     pub(in crate::cranelift_jit) fn clear_atomic_cache(&mut self) {
         if self.atomic_cache_populated != 0 {
             for i in 0..self.atomic_cache_slots.len() {
@@ -344,6 +381,11 @@ pub(super) const OFF_SLICE_FUEL: i32 = offset_of!(JitContext, slice_fuel) as i32
 pub(super) const OFF_STACK_FLOOR: i32 = offset_of!(JitContext, stack_floor) as i32;
 pub(super) const OFF_PEAK_DEPTH: i32 = offset_of!(JitContext, peak_depth) as i32;
 pub(super) const OFF_ATOMIC_CACHE_PTR: i32 = offset_of!(JitContext, atomic_cache_ptr) as i32;
+pub(super) const OFF_PDICT_FAST_PTR: i32 = offset_of!(JitContext, pdict_fast_ptr) as i32;
+pub(super) const OFF_CTX_PDICT_SLOTS_PTR: i32 = offset_of!(JitContext, pdict_slots_ptr) as i32;
+pub(super) const OFF_CTX_PDICT_MASK: i32 = offset_of!(JitContext, pdict_mask) as i32;
+pub(super) const OFF_BINARIES_LEN: i32 = (offset_of!(JitContext, binaries) + offset_of!(binary::BinaryPool, len)) as i32;
+pub(super) const OFF_TEXTS_LEN: i32 = (offset_of!(JitContext, texts) + offset_of!(text::TextArena, len_cached)) as i32;
 pub(super) const OFF_ATOMIC_CACHE_MASK: i32 = offset_of!(JitContext, atomic_cache_mask) as i32;
 pub(super) const OFF_CALL_REM_DEPTH: i32 = offset_of!(JitContext, call_rem_depth) as i32;
 impl Drop for JitContext<'_> {
@@ -1185,24 +1227,27 @@ fn deep_clone_slots(ctx: &mut JitContext, plan: &ClonePlan, slots: &mut [u64]) -
             if !matches!(elem.action, CloneAction::Copy) {
                 let idx = new_h as usize;
                 vec::sync_vec_len(ctx, idx);
-                let elem_slots = ctx.vecs[idx].elem_slots;
-                // jit_vec_clone allocated a separate Owned buffer. Move it out while
-                // cloning children, which may append new handles to ctx.vecs.
-                let Some(mut data) = ctx.vecs[idx].data.take_owned() else {
-                    ctx.fault = FAULT_INVALID_VALUE;
-                    return false;
-                };
-                let count = data.len() / elem_slots;
-                for i in 0..count {
-                    let start = i * elem_slots;
-                    if !deep_clone_slots(ctx, elem, &mut data[start..start + elem_slots]) {
-                        ctx.vecs[idx].data = vec::VecStorage::Owned(data);
-                        vec::sync_vec_header(ctx, idx);
+                // When `words > 16`, `jit_vec_clone` returns a `VecStorage::Shared` CoW view
+                // whose `elem_shape_id` detaches and deep-clones children lazily on write/pop;
+                // only inline `VecStorage::Owned` clones (`words <= 16`) need child cloning here.
+                if !ctx.vecs[idx].data.is_shared() {
+                    let elem_slots = ctx.vecs[idx].elem_slots;
+                    let Some(mut data) = ctx.vecs[idx].data.take_owned() else {
+                        ctx.fault = FAULT_INVALID_VALUE;
                         return false;
+                    };
+                    let count = data.len() / elem_slots;
+                    for i in 0..count {
+                        let start = i * elem_slots;
+                        if !deep_clone_slots(ctx, elem, &mut data[start..start + elem_slots]) {
+                            ctx.vecs[idx].data = vec::VecStorage::Owned(data);
+                            vec::sync_vec_header(ctx, idx);
+                            return false;
+                        }
                     }
+                    ctx.vecs[idx].data = vec::VecStorage::Owned(data);
+                    vec::sync_vec_header(ctx, idx);
                 }
-                ctx.vecs[idx].data = vec::VecStorage::Owned(data);
-                vec::sync_vec_header(ctx, idx);
             }
             slots[0] = new_h;
             true
@@ -2230,7 +2275,16 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
                 "cel_jit_ets_update_counter_u64" => Some(host_call::jit_ets_update_counter_u64 as *const u8),
                 "cel_jit_ets_update_element_u64" => Some(host_call::jit_ets_update_element_u64 as *const u8),
                 "cel_jit_ets_member_u64" => Some(host_call::jit_ets_member_u64 as *const u8),
+                "cel_jit_ets_delete_u64" => Some(host_call::jit_ets_delete_u64 as *const u8),
+                "cel_jit_pterm_get_bytes" => Some(host_call::jit_pterm_get_bytes as *const u8),
+                "cel_jit_pterm_get_u64_bytes" => Some(host_call::jit_pterm_get_u64_bytes as *const u8),
+                "cel_jit_pterm_put_bytes" => Some(host_call::jit_pterm_put_bytes as *const u8),
+                "cel_jit_pterm_erase_bytes" => Some(host_call::jit_pterm_erase_bytes as *const u8),
+                "cel_jit_atomic_array_u64" => Some(host_call::jit_atomic_array_u64 as *const u8),
                 "cel_jit_pdict_get_u64_bytes" => Some(host_call::jit_pdict_get_u64_bytes as *const u8),
+                "cel_jit_pdict_get_k8_u64" => Some(host_call::jit_pdict_get_k8_u64 as *const u8),
+                "cel_jit_pdict_put_k8_v8_discard" => Some(host_call::jit_pdict_put_k8_v8_discard as *const u8),
+                "cel_jit_pdict_erase_k8_discard" => Some(host_call::jit_pdict_erase_k8_discard as *const u8),
                 "cel_jit_table_get_u64_bytes" => Some(host_call::jit_table_get_u64_bytes as *const u8),
                 "cel_jit_table_get_len_bytes" => Some(host_call::jit_table_get_len_bytes as *const u8),
                 "cel_jit_cache_get_bytes" => Some(host_call::jit_cache_get_bytes as *const u8),
@@ -2959,6 +3013,9 @@ impl CompiledProgram {
             cached_table_id: 0,
             table_slot_cell: None,
             pdict_cell: None,
+            pdict_fast_ptr: std::ptr::null_mut(),
+            pdict_slots_ptr: std::ptr::null_mut(),
+            pdict_mask: 0,
             table_registry: None,
             atomic_cache_ptr: &EMPTY_ATOMIC_SLOT,
             atomic_cache_mask: 0,
@@ -3663,6 +3720,9 @@ impl CompiledProgram {
             cached_table_id: 0,
             table_slot_cell,
             pdict_cell: table_point_host.and_then(|h| h.pdict_cell()),
+            pdict_fast_ptr: std::ptr::null_mut(),
+            pdict_slots_ptr: std::ptr::null_mut(),
+            pdict_mask: 0,
             table_registry: table_reg_owner,
             atomic_cache_ptr: &EMPTY_ATOMIC_SLOT,
             atomic_cache_mask: 0,
@@ -3702,6 +3762,7 @@ impl CompiledProgram {
             const_text_index: &self.const_text_index,
             const_pool_id: 0,
         };
+        ctx.sync_pdict_fast_ptr();
         let mut encoded = StackSlotBuf::new();
         let head_len = parameters.as_slice().len();
         let in_place_state = parameters.is_in_place();
@@ -4614,6 +4675,9 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         cached_table_id: 0,
         table_slot_cell: None,
         pdict_cell: None,
+        pdict_fast_ptr: std::ptr::null_mut(),
+        pdict_slots_ptr: std::ptr::null_mut(),
+        pdict_mask: 0,
         table_registry: None,
         atomic_cache_ptr: &EMPTY_ATOMIC_SLOT,
         atomic_cache_mask: 0,

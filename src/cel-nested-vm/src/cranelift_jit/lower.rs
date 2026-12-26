@@ -142,7 +142,16 @@ pub(super) struct RuntimeHelperIds {
     ets_update_counter_u64: Option<FuncId>,
     ets_update_element_u64: Option<FuncId>,
     ets_member_u64: Option<FuncId>,
+    ets_delete_u64: Option<FuncId>,
+    pterm_get_bytes: Option<FuncId>,
+    pterm_get_u64_bytes: Option<FuncId>,
+    pterm_put_bytes: Option<FuncId>,
+    pterm_erase_bytes: Option<FuncId>,
+    atomic_array_u64: Option<FuncId>,
     pdict_get_u64_bytes: Option<FuncId>,
+    pdict_get_k8_u64: Option<FuncId>,
+    pdict_put_k8_v8_discard: Option<FuncId>,
+    pdict_erase_k8_discard: Option<FuncId>,
     table_get_u64_bytes: Option<FuncId>,
     cache_get_bytes: Option<FuncId>,
     cache_get_u64_bytes: Option<FuncId>,
@@ -266,7 +275,16 @@ impl RuntimeHelperIds {
             ets_update_counter_u64: None,
             ets_update_element_u64: None,
             ets_member_u64: None,
+            ets_delete_u64: None,
+            pterm_get_bytes: None,
+            pterm_get_u64_bytes: None,
+            pterm_put_bytes: None,
+            pterm_erase_bytes: None,
+            atomic_array_u64: None,
             pdict_get_u64_bytes: None,
+            pdict_get_k8_u64: None,
+            pdict_put_k8_v8_discard: None,
+            pdict_erase_k8_discard: None,
             table_get_u64_bytes: None,
             cache_get_bytes: None,
             cache_get_u64_bytes: None,
@@ -692,9 +710,45 @@ impl RuntimeHelperIds {
         let ptr_ty = module.target_config().pointer_type();
         *self.ets_member_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_member_u64", &[ptr_ty, types::I64, types::I64], &[types::I8]))
     }
+    fn id_ets_delete_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = module.target_config().pointer_type();
+        *self.ets_delete_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_ets_delete_u64", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_pterm_get_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pterm_get_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pterm_get_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_pterm_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pterm_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pterm_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_pterm_put_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pterm_put_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pterm_put_bytes", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_pterm_erase_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pterm_erase_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pterm_erase_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_atomic_array_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.atomic_array_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_atomic_array_u64", &[ptr_ty, types::I8, types::I64, types::I64, types::I64], &[types::I8]))
+    }
     fn id_pdict_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.pdict_get_u64_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_get_u64_bytes", &[ptr_ty, ptr_ty, ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_pdict_get_k8_u64(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_get_k8_u64.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_get_k8_u64", &[ptr_ty, types::I64, types::I8], &[types::I8]))
+    }
+    fn id_pdict_put_k8_v8_discard(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_put_k8_v8_discard.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_put_k8_v8_discard", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+    }
+    fn id_pdict_erase_k8_discard(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pdict_erase_k8_discard.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pdict_erase_k8_discard", &[ptr_ty, types::I64], &[types::I8]))
     }
     fn id_table_get_len_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -861,7 +915,16 @@ pub(super) struct RuntimeHelperRefs<'a> {
     ets_update_counter_u64: Option<FuncRef>,
     ets_update_element_u64: Option<FuncRef>,
     ets_member_u64: Option<FuncRef>,
+    ets_delete_u64: Option<FuncRef>,
+    pterm_get_bytes: Option<FuncRef>,
+    pterm_get_u64_bytes: Option<FuncRef>,
+    pterm_put_bytes: Option<FuncRef>,
+    pterm_erase_bytes: Option<FuncRef>,
+    atomic_array_u64: Option<FuncRef>,
     pdict_get_u64_bytes: Option<FuncRef>,
+    pdict_get_k8_u64: Option<FuncRef>,
+    pdict_put_k8_v8_discard: Option<FuncRef>,
+    pdict_erase_k8_discard: Option<FuncRef>,
     table_get_u64_bytes: Option<FuncRef>,
     cache_get_bytes: Option<FuncRef>,
     cache_get_u64_bytes: Option<FuncRef>,
@@ -985,7 +1048,16 @@ impl<'a> RuntimeHelperRefs<'a> {
             ets_update_counter_u64: None,
             ets_update_element_u64: None,
             ets_member_u64: None,
+            ets_delete_u64: None,
+            pterm_get_bytes: None,
+            pterm_get_u64_bytes: None,
+            pterm_put_bytes: None,
+            pterm_erase_bytes: None,
+            atomic_array_u64: None,
             pdict_get_u64_bytes: None,
+            pdict_get_k8_u64: None,
+            pdict_put_k8_v8_discard: None,
+            pdict_erase_k8_discard: None,
             table_get_u64_bytes: None,
             cache_get_bytes: None,
             cache_get_u64_bytes: None,
@@ -2114,6 +2186,60 @@ impl<'a> RuntimeHelperRefs<'a> {
         };
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn call_ets_delete_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.ets_delete_u64 { r } else {
+            let id = self.ids.id_ets_delete_u64(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.ets_delete_u64 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_pterm_get_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.pterm_get_bytes { r } else {
+            let id = self.ids.id_pterm_get_bytes(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.pterm_get_bytes = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_pterm_get_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.pterm_get_u64_bytes { r } else {
+            let id = self.ids.id_pterm_get_u64_bytes(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.pterm_get_u64_bytes = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_pterm_put_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.pterm_put_bytes { r } else {
+            let id = self.ids.id_pterm_put_bytes(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.pterm_put_bytes = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_pterm_erase_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.pterm_erase_bytes { r } else {
+            let id = self.ids.id_pterm_erase_bytes(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.pterm_erase_bytes = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_atomic_array_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.atomic_array_u64 { r } else {
+            let id = self.ids.id_atomic_array_u64(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.atomic_array_u64 = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
 
     #[inline] pub(super) fn pdict_get_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.pdict_get_u64_bytes { return r; }
@@ -2124,6 +2250,39 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_pdict_get_u64_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.pdict_get_u64_bytes(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn pdict_get_k8_u64(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_get_k8_u64 { return r; }
+        let id = self.ids.id_pdict_get_k8_u64(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_get_k8_u64 = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_get_k8_u64(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_get_k8_u64(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn pdict_put_k8_v8_discard(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_put_k8_v8_discard { return r; }
+        let id = self.ids.id_pdict_put_k8_v8_discard(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_put_k8_v8_discard = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_put_k8_v8_discard(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_put_k8_v8_discard(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn pdict_erase_k8_discard(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.pdict_erase_k8_discard { return r; }
+        let id = self.ids.id_pdict_erase_k8_discard(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.pdict_erase_k8_discard = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_pdict_erase_k8_discard(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.pdict_erase_k8_discard(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn table_get_u64_bytes(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -5971,7 +6130,7 @@ fn find_fused_get_unpack_u64(
             if let Op::Call { dest, name, .. } = op {
                 if matches!(
                     super::host_call::direct_table_op(name),
-                    Some(DirectTableOp::PdictGet | DirectTableOp::TableGet { .. } | DirectTableOp::CacheGet)
+                    Some(DirectTableOp::PdictGet | DirectTableOp::PtermGet | DirectTableOp::TableGet { .. } | DirectTableOp::CacheGet)
                 ) {
                     get_sites.push(dest.0);
                 }
@@ -6885,8 +7044,8 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
                 {
                     let dop = super::host_call::direct_table_op(name).unwrap();
                     let bin_indices: &[usize] = match dop {
-                        DirectTableOp::PdictGet | DirectTableOp::PdictErase => &[0],
-                        DirectTableOp::PdictPut => &[0, 1],
+                        DirectTableOp::PdictGet | DirectTableOp::PdictErase | DirectTableOp::PtermGet | DirectTableOp::PtermErase => &[0],
+                        DirectTableOp::PdictPut | DirectTableOp::PtermPut => &[0, 1],
                         DirectTableOp::TableGet { .. }
                         | DirectTableOp::TableRemove { .. }
                         | DirectTableOp::OrderedNext
@@ -6903,11 +7062,15 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
                         | DirectTableOp::AtomicLoadU64
                         | DirectTableOp::AtomicStoreU64
                         | DirectTableOp::AtomicFetchAddU64
+                        | DirectTableOp::AtomicArrayLoadU64
+                        | DirectTableOp::AtomicArrayStoreU64
+                        | DirectTableOp::AtomicArrayFetchAddU64
                         | DirectTableOp::EtsInsertU64_4
                         | DirectTableOp::EtsLookupElementU64
                         | DirectTableOp::EtsUpdateCounterU64
                         | DirectTableOp::EtsUpdateElementU64
-                        | DirectTableOp::EtsMemberU64 => &[],
+                        | DirectTableOp::EtsMemberU64
+                        | DirectTableOp::EtsDeleteU64 => &[],
                     };
                     for (idx, r) in args.iter().enumerate() {
                         if bin_indices.contains(&idx) {
@@ -6945,6 +7108,68 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
         }
     }
     out
+}
+
+fn emit_pdict_hash_u64_swapped(
+    builder: &mut FunctionBuilder,
+    k_ne: ClifVal,
+    k_swapped: Option<ClifVal>,
+) -> ClifVal {
+    let r1 = builder.ins().rotl_imm(k_ne, 1);
+    let kb = k_swapped.unwrap_or_else(|| builder.ins().bswap(k_ne));
+    let folded = builder.ins().bxor(r1, kb);
+    let x = builder.ins().imul_imm(folded, crate::process_dict::PDICT_H1 as i64);
+    let s32 = builder.ins().ushr_imm(x, 32);
+    builder.ins().bxor(x, s32)
+}
+
+fn try_emit_ephemeral_u64_pair(
+    builder: &mut FunctionBuilder,
+    reg: Reg,
+    regs: &[Vec<ClifVal>],
+    const_ints: &[Option<u64>],
+    ephemeral_pack_u64: &std::collections::HashMap<usize, (Reg, Reg)>,
+) -> Option<(ClifVal, ClifVal)> {
+    let &(word_reg, little_reg) = ephemeral_pack_u64.get(&reg.0)?;
+    let word = regs[word_reg.0][0];
+    let pair = match const_ints[little_reg.0] {
+        Some(0) => {
+            let sw = builder.ins().bswap(word);
+            if cfg!(target_endian = "little") {
+                (sw, word)
+            } else {
+                (word, sw)
+            }
+        }
+        Some(_) => {
+            let sw = builder.ins().bswap(word);
+            if cfg!(target_endian = "little") {
+                (word, sw)
+            } else {
+                (sw, word)
+            }
+        }
+        None => {
+            let sw = builder.ins().bswap(word);
+            let l = regs[little_reg.0][0];
+            if cfg!(target_endian = "little") {
+                (builder.ins().select(l, word, sw), builder.ins().select(l, sw, word))
+            } else {
+                (builder.ins().select(l, sw, word), builder.ins().select(l, word, sw))
+            }
+        }
+    };
+    Some(pair)
+}
+
+fn try_emit_ephemeral_u64_ne(
+    builder: &mut FunctionBuilder,
+    reg: Reg,
+    regs: &[Vec<ClifVal>],
+    const_ints: &[Option<u64>],
+    ephemeral_pack_u64: &std::collections::HashMap<usize, (Reg, Reg)>,
+) -> Option<ClifVal> {
+    try_emit_ephemeral_u64_pair(builder, reg, regs, const_ints, ephemeral_pack_u64).map(|(k, _)| k)
 }
 
 fn emit_binary_slice_args(
@@ -7425,8 +7650,8 @@ fn find_fused_const_binary_concats(
                     {
                         let dop = super::host_call::direct_table_op(name).unwrap();
                         let bin_indices: &[usize] = match dop {
-                            DirectTableOp::PdictGet | DirectTableOp::PdictErase => &[0],
-                            DirectTableOp::PdictPut => &[0, 1],
+                            DirectTableOp::PdictGet | DirectTableOp::PdictErase | DirectTableOp::PtermGet | DirectTableOp::PtermErase => &[0],
+                            DirectTableOp::PdictPut | DirectTableOp::PtermPut => &[0, 1],
                             DirectTableOp::TableGet { .. }
                             | DirectTableOp::TableRemove { .. }
                             | DirectTableOp::OrderedNext
@@ -10749,8 +10974,50 @@ pub(super) fn compile_function(
                 func.kinds[source.0],
                 ValueShape::Binary | ValueShape::Text | ValueShape::HeapText
             ),
-            Op::Call { name, .. } | Op::CallUnit { name, .. } => {
-                super::host_call::recognizes(name) || super::codecs::operation(name).is_some()
+            Op::Call { dest, name, .. } => {
+                if ephemeral_pack_u64.contains_key(&dest.0)
+                    || ephemeral_blobs.contains_key(&dest.0)
+                {
+                    false
+                } else if matches!(
+                    super::codecs::operation(name),
+                    Some(super::codecs::Codec::Value(
+                        celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64
+                    ))
+                ) {
+                    false
+                } else if let Some(dop) = super::host_call::direct_table_op(name) {
+                    use super::host_call::DirectTableOp;
+                    match dop {
+                        DirectTableOp::PdictGet | DirectTableOp::PtermGet => {
+                            !fused_get_map.contains_key(&dest.0)
+                        }
+                        DirectTableOp::PdictPut
+                        | DirectTableOp::PdictErase
+                        | DirectTableOp::PtermPut
+                        | DirectTableOp::PtermErase => {
+                            !(matches!(func.kinds[dest.0], ValueShape::Result(..)) && dead_ok_results[dest.0])
+                        }
+                        _ => true,
+                    }
+                } else {
+                    super::host_call::recognizes(name) || super::codecs::operation(name).is_some()
+                }
+            }
+            Op::CallUnit { name, .. } => {
+                if matches!(
+                    super::host_call::direct_table_op(name),
+                    Some(
+                        super::host_call::DirectTableOp::PdictPut
+                            | super::host_call::DirectTableOp::PdictErase
+                            | super::host_call::DirectTableOp::PtermPut
+                            | super::host_call::DirectTableOp::PtermErase
+                    )
+                ) {
+                    false
+                } else {
+                    super::host_call::recognizes(name) || super::codecs::operation(name).is_some()
+                }
             }
             _ => false,
         })
@@ -12522,18 +12789,44 @@ pub(super) fn compile_function(
                     if let Some(dop) = super::host_call::direct_table_op(name) {
                         use super::host_call::DirectTableOp;
                         let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
-                        if matches!(dop, DirectTableOp::AtomicLoadU64 | DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64) {
+                        if matches!(
+                            dop,
+                            DirectTableOp::AtomicLoadU64
+                                | DirectTableOp::AtomicStoreU64
+                                | DirectTableOp::AtomicFetchAddU64
+                                | DirectTableOp::AtomicArrayLoadU64
+                                | DirectTableOp::AtomicArrayStoreU64
+                                | DirectTableOp::AtomicArrayFetchAddU64
+                        ) {
                             if let Some(st) = jit_stats.as_mut() { st.atomic_inlined += 1; }
+                            let is_array = matches!(
+                                dop,
+                                DirectTableOp::AtomicArrayLoadU64
+                                    | DirectTableOp::AtomicArrayStoreU64
+                                    | DirectTableOp::AtomicArrayFetchAddU64
+                            );
                             let id = regs[args[0].0][0];
+                            let idx_val = if is_array {
+                                regs[args[1].0][0]
+                            } else {
+                                builder.ins().iconst(types::I64, 0)
+                            };
                             let arg_val = match dop {
-                                DirectTableOp::AtomicLoadU64 => builder.ins().iconst(types::I64, 0),
-                                DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64 => regs[args[1].0][0],
+                                DirectTableOp::AtomicLoadU64 | DirectTableOp::AtomicArrayLoadU64 => {
+                                    builder.ins().iconst(types::I64, 0)
+                                }
+                                DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicFetchAddU64 => {
+                                    regs[args[1].0][0]
+                                }
+                                DirectTableOp::AtomicArrayStoreU64
+                                | DirectTableOp::AtomicArrayFetchAddU64 => regs[args[2].0][0],
                                 _ => unreachable!(),
                             };
                             let op_code: i64 = match dop {
-                                DirectTableOp::AtomicLoadU64 => 0,
-                                DirectTableOp::AtomicStoreU64 => 1,
-                                DirectTableOp::AtomicFetchAddU64 => 2,
+                                DirectTableOp::AtomicLoadU64 | DirectTableOp::AtomicArrayLoadU64 => 0,
+                                DirectTableOp::AtomicStoreU64 | DirectTableOp::AtomicArrayStoreU64 => 1,
+                                DirectTableOp::AtomicFetchAddU64
+                                | DirectTableOp::AtomicArrayFetchAddU64 => 2,
                                 _ => unreachable!(),
                             };
                             let cache_base = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_ATOMIC_CACHE_PTR);
@@ -12562,13 +12855,26 @@ pub(super) fn compile_function(
                                 builder.ins().fence();
                             }
                             let is_open = builder.ins().icmp_imm(IntCC::Equal, closed, 0);
-                            builder.ins().brif(is_open, fast_op_blk, &[], slow_blk, &[]);
+                            let cached_len = builder.ins().load(types::I64, MemFlags::trusted(), slot_ptr, 24);
+                            let shape_ok = if is_array {
+                                builder.ins().icmp(IntCC::UnsignedLessThan, idx_val, cached_len)
+                            } else {
+                                builder.ins().icmp_imm(IntCC::Equal, cached_len, 0)
+                            };
+                            let open_and_valid = builder.ins().band(is_open, shape_ok);
+                            builder.ins().brif(open_and_valid, fast_op_blk, &[], slow_blk, &[]);
 
                             builder.switch_to_block(fast_op_blk);
-                            let val_addr = builder.ins().load(ptr_ty, MemFlags::trusted(), slot_ptr, 16);
+                            let base_addr = builder.ins().load(ptr_ty, MemFlags::trusted(), slot_ptr, 16);
+                            let val_addr = if is_array {
+                                let elem_off = builder.ins().ishl_imm(idx_val, 3);
+                                builder.ins().iadd(base_addr, elem_off)
+                            } else {
+                                base_addr
+                            };
                             let zero_tag = builder.ins().iconst(types::I8, 0);
-                            match dop {
-                                DirectTableOp::AtomicLoadU64 => {
+                            match op_code {
+                                0 => {
                                     if !cfg!(target_arch = "x86_64") {
                                         builder.ins().fence();
                                     }
@@ -12578,7 +12884,7 @@ pub(super) fn compile_function(
                                     }
                                     builder.ins().jump(done_blk, &[zero_tag, loaded]);
                                 }
-                                DirectTableOp::AtomicStoreU64 => {
+                                1 => {
                                     let _ = builder.ins().atomic_rmw(
                                         types::I64,
                                         MemFlags::trusted(),
@@ -12589,7 +12895,7 @@ pub(super) fn compile_function(
                                     let one = builder.ins().iconst(types::I64, 1);
                                     builder.ins().jump(done_blk, &[zero_tag, one]);
                                 }
-                                DirectTableOp::AtomicFetchAddU64 => {
+                                2 => {
                                     let cas_loop = builder.create_block();
                                     let cas_try = builder.create_block();
                                     builder.append_block_param(cas_loop, types::I64);
@@ -12611,7 +12917,11 @@ pub(super) fn compile_function(
 
                             builder.switch_to_block(slow_blk);
                             let op_c = builder.ins().iconst(types::I8, op_code);
-                            let call = helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val]);
+                            let call = if is_array {
+                                helpers.call_atomic_array_u64(&mut builder, &[ctx_ptr, op_c, id, idx_val, arg_val])
+                            } else {
+                                helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val])
+                            };
                             let status = builder.inst_results(call)[0];
                             builder.ins().brif(status, fault_block, &[status], slow_ok_blk, &[]);
 
@@ -12641,6 +12951,551 @@ pub(super) fn compile_function(
                             }
                             continue;
                         }
+                        // Inline single-array linear-probing Cranelift fast paths for PdictGet (fused u64),
+                        // PdictPut (discard, 8B->8B), and PdictErase (discard, 8B) via direct JitContext slots/mask.
+                        if dop == DirectTableOp::PdictGet {
+                            if let Some((dest_r, &(bin_r, little))) = dest.and_then(|d| fused_get_map.get(&d.0).map(|v| (d, v))) {
+                                if let Some(st) = jit_stats.as_mut() {
+                                    st.host_direct += 1;
+                                    st.host_fused_u64 += 1;
+                                    if ephemeral_pack_u64.contains_key(&args[0].0) {
+                                        st.host_ephemeral_pack += 1;
+                                    }
+                                }
+
+                                let mask = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_CTX_PDICT_MASK);
+                                let has_mask = builder.ins().icmp_imm(IntCC::NotEqual, mask, 0);
+
+                                let probe_blk = builder.create_block();
+                                builder.append_block_param(probe_blk, types::I64);
+                                builder.append_block_param(probe_blk, types::I64);
+                                let init_probe_blk = builder.create_block();
+                                let hit01_blk = builder.create_block();
+                                builder.append_block_param(hit01_blk, ptr_ty);
+                                let hit_blk = builder.create_block();
+                                builder.append_block_param(hit_blk, types::I64);
+                                let after_01_blk = builder.create_block();
+                                let loop_blk = builder.create_block();
+                                builder.append_block_param(loop_blk, types::I64);
+                                let other_k_blk = builder.create_block();
+                                let step_blk = builder.create_block();
+                                let miss_blk = builder.create_block();
+                                let ret_none_blk = builder.create_block();
+                                let slow_blk = builder.create_block();
+                                builder.set_cold_block(slow_blk);
+                                let slow_fault_blk = builder.create_block();
+                                builder.set_cold_block(slow_fault_blk);
+                                builder.append_block_param(slow_fault_blk, types::I8);
+                                let slow_ok_blk = builder.create_block();
+                                let done_blk = builder.create_block();
+                                builder.append_block_param(done_blk, types::I64);
+                                builder.append_block_param(done_blk, types::I64);
+                                builder.append_block_param(done_blk, types::I64);
+                                builder.append_block_param(done_blk, types::I64);
+
+                                let ephem_pair = try_emit_ephemeral_u64_pair(&mut builder, args[0], &regs, &const_ints, &ephemeral_pack_u64);
+                                let slice_args = if let Some((k_ne, k_sw)) = ephem_pair {
+                                    builder.ins().brif(has_mask, probe_blk, &[k_ne, k_sw], slow_blk, &[]);
+                                    None
+                                } else {
+                                    let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                    let is_len8 = builder.ins().icmp_imm(IntCC::Equal, kl, 8);
+                                    let can_load_k = builder.ins().band(has_mask, is_len8);
+                                    let load_k_blk = builder.create_block();
+                                    builder.ins().brif(can_load_k, load_k_blk, &[], slow_blk, &[]);
+                                    builder.switch_to_block(load_k_blk);
+                                    let loaded_k = builder.ins().load(types::I64, MemFlags::new().with_notrap(), kp, 0);
+                                    let loaded_sw = builder.ins().bswap(loaded_k);
+                                    builder.ins().jump(probe_blk, &[loaded_k, loaded_sw]);
+                                    Some((kp, kl))
+                                };
+
+                                builder.switch_to_block(probe_blk);
+                                let k_ne = builder.block_params(probe_blk)[0];
+                                let k_sw = builder.block_params(probe_blk)[1];
+                                let norm_k = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, k_ne, 2);
+                                builder.ins().brif(norm_k, init_probe_blk, &[], slow_blk, &[]);
+
+                                builder.switch_to_block(init_probe_blk);
+                                let slots = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_CTX_PDICT_SLOTS_PTR);
+                                let hash = emit_pdict_hash_u64_swapped(&mut builder, k_ne, Some(k_sw));
+                                let idx0 = builder.ins().band(hash, mask);
+                                let idx0_ptr = if ptr_ty == types::I64 { idx0 } else { builder.ins().ireduce(ptr_ty, idx0) };
+                                let off0 = builder.ins().ishl_imm(idx0_ptr, 4);
+                                let slot0 = builder.ins().iadd(slots, off0);
+                                let ek0 = builder.ins().load(types::I64, MemFlags::trusted(), slot0, 0);
+
+                                // Partner slot `idx0 ^ 1` is guaranteed inside the exact same 32-byte half-cache-line!
+                                let idx1 = builder.ins().bxor_imm(idx0, 1);
+                                let idx1_ptr = if ptr_ty == types::I64 { idx1 } else { builder.ins().ireduce(ptr_ty, idx1) };
+                                let off1 = builder.ins().ishl_imm(idx1_ptr, 4);
+                                let slot1 = builder.ins().iadd(slots, off1);
+                                let ek1 = builder.ins().load(types::I64, MemFlags::trusted(), slot1, 0);
+
+                                let eq0 = builder.ins().icmp(IntCC::Equal, ek0, k_ne);
+                                let eq1 = builder.ins().icmp(IntCC::Equal, ek1, k_ne);
+                                let hit01 = builder.ins().bor(eq0, eq1);
+                                let hit_slot = builder.ins().select(eq0, slot0, slot1);
+                                builder.ins().brif(hit01, hit01_blk, &[hit_slot], after_01_blk, &[]);
+
+                                builder.switch_to_block(hit01_blk);
+                                let hs = builder.block_params(hit01_blk)[0];
+                                let ev01 = builder.ins().load(types::I64, MemFlags::trusted(), hs, 8);
+                                builder.ins().jump(hit_blk, &[ev01]);
+
+                                builder.switch_to_block(after_01_blk);
+                                let z0 = builder.ins().icmp_imm(IntCC::Equal, ek0, 0);
+                                let z1 = builder.ins().icmp_imm(IntCC::Equal, ek1, 0);
+                                let any_z = builder.ins().bor(z0, z1);
+                                let idx0_or1 = builder.ins().bor_imm(idx0, 1);
+                                let idx2_raw = builder.ins().iadd_imm(idx0_or1, 1);
+                                let idx2 = builder.ins().band(idx2_raw, mask);
+                                builder.ins().brif(any_z, miss_blk, &[], loop_blk, &[idx2]);
+
+                                builder.switch_to_block(loop_blk);
+                                let idx64 = builder.block_params(loop_blk)[0];
+                                let idx_ptr = if ptr_ty == types::I64 { idx64 } else { builder.ins().ireduce(ptr_ty, idx64) };
+                                let slot_off = builder.ins().ishl_imm(idx_ptr, 4);
+                                let slot_addr = builder.ins().iadd(slots, slot_off);
+                                let ek = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                                let k_eq = builder.ins().icmp(IntCC::Equal, ek, k_ne);
+                                builder.ins().brif(k_eq, hit01_blk, &[slot_addr], other_k_blk, &[]);
+
+                                builder.switch_to_block(other_k_blk);
+                                let is_zero = builder.ins().icmp_imm(IntCC::Equal, ek, 0);
+                                builder.ins().brif(is_zero, miss_blk, &[], step_blk, &[]);
+
+                                builder.switch_to_block(step_blk);
+                                let idx_next_raw = builder.ins().iadd_imm(idx64, 1);
+                                let idx_next = builder.ins().band(idx_next_raw, mask);
+                                builder.ins().jump(loop_blk, &[idx_next]);
+
+                                builder.switch_to_block(miss_blk);
+                                let hdr_m = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_PDICT_FAST_PTR);
+                                let gen_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr_m, crate::process_dict::OFF_PDICT_GEN_LEN);
+                                let has_gen = builder.ins().icmp_imm(IntCC::NotEqual, gen_len, 0);
+                                builder.ins().brif(has_gen, slow_blk, &[], ret_none_blk, &[]);
+
+                                builder.switch_to_block(ret_none_blk);
+                                let z_none = builder.ins().iconst(types::I64, 0);
+                                builder.ins().jump(done_blk, &[z_none, z_none, z_none, z_none]);
+
+                                builder.switch_to_block(hit_blk);
+                                let ev = builder.block_params(hit_blk)[0];
+                                let unpacked = if (little != 0) == cfg!(target_endian = "little") {
+                                    ev
+                                } else {
+                                    builder.ins().bswap(ev)
+                                };
+                                let c0 = builder.ins().iconst(types::I64, 0);
+                                let c1 = builder.ins().iconst(types::I64, 1);
+                                let c8 = builder.ins().iconst(types::I64, 8);
+                                builder.ins().jump(done_blk, &[c0, c1, unpacked, c8]);
+
+                                builder.switch_to_block(slow_blk);
+                                let lflag = builder.ins().iconst(types::I8, i64::from(little));
+                                let call = if let Some((k_reg, _)) = ephem_pair {
+                                    helpers.call_pdict_get_k8_u64(&mut builder, &[ctx_ptr, k_reg, lflag])
+                                } else {
+                                    let (kp, kl) = slice_args.unwrap();
+                                    helpers.call_pdict_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag])
+                                };
+                                let status = builder.inst_results(call)[0];
+                                builder.ins().brif(status, slow_fault_blk, &[status], slow_ok_blk, &[]);
+
+                                builder.switch_to_block(slow_fault_blk);
+                                let f_st = builder.block_params(slow_fault_blk)[0];
+                                let cf_err = fuel.get(&mut builder);
+                                let nf_err = builder.ins().iadd_imm(cf_err, -2);
+                                fuel.set(&mut builder, nf_err);
+                                builder.ins().jump(fault_block, &[f_st]);
+
+                                builder.switch_to_block(slow_ok_blk);
+                                let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
+                                let s0 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 0);
+                                let s1 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 8);
+                                let s2 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 16);
+                                let s3 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 24);
+                                builder.ins().jump(done_blk, &[s0, s1, s2, s3]);
+
+                                builder.switch_to_block(done_blk);
+                                let cur_f = fuel.get(&mut builder);
+                                let next_f = builder.ins().iadd_imm(cur_f, -2);
+                                fuel.set(&mut builder, next_f);
+                                let d_params = builder.block_params(done_blk).to_vec();
+                                fused_get_actual_len.insert(bin_r, d_params[3]);
+                                let layout = ShapeLayout::of(&func.kinds[dest_r.0]).ok_or("unsupported host result")?;
+                                regs[dest_r.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                                    unpack_slot_from_i64(&mut builder, d_params[i], ty)
+                                }).collect();
+                                continue;
+                            }
+                        }
+
+                        if dop == DirectTableOp::PdictPut
+                            && dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0])
+                            && ephemeral_pack_u64.contains_key(&args[0].0)
+                            && ephemeral_pack_u64.contains_key(&args[1].0)
+                        {
+                            if let Some(st) = jit_stats.as_mut() {
+                                st.host_direct += 1;
+                                st.host_ephemeral_pack += 1;
+                                st.host_discard_ok += 1;
+                            }
+
+                            let (k_ne, k_sw) = try_emit_ephemeral_u64_pair(&mut builder, args[0], &regs, &const_ints, &ephemeral_pack_u64).unwrap();
+                            let v_ne = try_emit_ephemeral_u64_ne(&mut builder, args[1], &regs, &const_ints, &ephemeral_pack_u64).unwrap();
+                            let mask = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_CTX_PDICT_MASK);
+                            let has_mask = builder.ins().icmp_imm(IntCC::NotEqual, mask, 0);
+                            let norm_k = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, k_ne, 2);
+                            let can_fast = builder.ins().band(has_mask, norm_k);
+
+                            let hdr_ok_blk = builder.create_block();
+                            let init_probe_blk = builder.create_block();
+                            let ow_blk = builder.create_block();
+                            builder.append_block_param(ow_blk, ptr_ty);
+                            let check_01_ins_blk = builder.create_block();
+                            let try_emp0_blk = builder.create_block();
+                            let try_emp1_blk = builder.create_block();
+                            let loop_blk = builder.create_block();
+                            builder.append_block_param(loop_blk, types::I64);
+                            builder.append_block_param(loop_blk, types::I64);
+                            let other_k_blk = builder.create_block();
+                            let step_other_blk = builder.create_block();
+                            let check_ins_blk = builder.create_block();
+                            builder.append_block_param(check_ins_blk, ptr_ty);
+                            builder.append_block_param(check_ins_blk, types::I64);
+                            let ins_blk = builder.create_block();
+                            builder.append_block_param(ins_blk, ptr_ty);
+                            let slow_blk = builder.create_block();
+                            builder.set_cold_block(slow_blk);
+                            let slow_fault_blk = builder.create_block();
+                            builder.set_cold_block(slow_fault_blk);
+                            builder.append_block_param(slow_fault_blk, types::I8);
+                            let slow_ok_blk = builder.create_block();
+                            let done_blk = builder.create_block();
+                            builder.append_block_param(done_blk, types::I64);
+                            builder.append_block_param(done_blk, types::I64);
+
+                            builder.ins().brif(can_fast, hdr_ok_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(hdr_ok_blk);
+                            let hdr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_PDICT_FAST_PTR);
+                            let slots = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_CTX_PDICT_SLOTS_PTR);
+                            let gen_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_GEN_LEN);
+                            let no_gen = builder.ins().icmp_imm(IntCC::Equal, gen_len, 0);
+                            builder.ins().brif(no_gen, init_probe_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(init_probe_blk);
+                            let hash = emit_pdict_hash_u64_swapped(&mut builder, k_ne, Some(k_sw));
+                            let idx0 = builder.ins().band(hash, mask);
+                            let idx0_ptr = if ptr_ty == types::I64 { idx0 } else { builder.ins().ireduce(ptr_ty, idx0) };
+                            let off0 = builder.ins().ishl_imm(idx0_ptr, 4);
+                            let slot0 = builder.ins().iadd(slots, off0);
+                            let ek0 = builder.ins().load(types::I64, MemFlags::trusted(), slot0, 0);
+
+                            let idx1 = builder.ins().bxor_imm(idx0, 1);
+                            let idx1_ptr = if ptr_ty == types::I64 { idx1 } else { builder.ins().ireduce(ptr_ty, idx1) };
+                            let off1 = builder.ins().ishl_imm(idx1_ptr, 4);
+                            let slot1 = builder.ins().iadd(slots, off1);
+                            let ek1 = builder.ins().load(types::I64, MemFlags::trusted(), slot1, 0);
+
+                            let eq0 = builder.ins().icmp(IntCC::Equal, ek0, k_ne);
+                            let eq1 = builder.ins().icmp(IntCC::Equal, ek1, k_ne);
+                            let hit01 = builder.ins().bor(eq0, eq1);
+                            let ow_slot = builder.ins().select(eq0, slot0, slot1);
+                            builder.ins().brif(hit01, ow_blk, &[ow_slot], check_01_ins_blk, &[]);
+
+                            builder.switch_to_block(ow_blk);
+                            let target_ow = builder.block_params(ow_blk)[0];
+                            builder.ins().store(MemFlags::trusted(), v_ne, target_ow, 8);
+                            let z0 = builder.ins().iconst(types::I64, 0);
+                            builder.ins().jump(done_blk, &[z0, z0]);
+
+                            builder.switch_to_block(check_01_ins_blk);
+                            let emp0 = builder.ins().icmp_imm(IntCC::Equal, ek0, 0);
+                            builder.ins().brif(emp0, try_emp0_blk, &[], try_emp1_blk, &[]);
+
+                            builder.switch_to_block(try_emp0_blk);
+                            let z_saw0 = builder.ins().iconst(types::I64, 0);
+                            builder.ins().jump(check_ins_blk, &[slot0, z_saw0]);
+
+                            builder.switch_to_block(try_emp1_blk);
+                            let tomb0 = builder.ins().icmp_imm(IntCC::Equal, ek0, 1);
+                            let z_c = builder.ins().iconst(types::I64, 0);
+                            let o_c = builder.ins().iconst(types::I64, 1);
+                            let saw0 = builder.ins().select(tomb0, o_c, z_c);
+                            let emp1 = builder.ins().icmp_imm(IntCC::Equal, ek1, 0);
+                            let tomb1 = builder.ins().icmp_imm(IntCC::Equal, ek1, 1);
+                            let saw01 = builder.ins().select(tomb1, o_c, saw0);
+                            let idx0_or1 = builder.ins().bor_imm(idx0, 1);
+                            let idx2_raw = builder.ins().iadd_imm(idx0_or1, 1);
+                            let idx2 = builder.ins().band(idx2_raw, mask);
+                            builder.ins().brif(emp1, check_ins_blk, &[slot1, saw0], loop_blk, &[idx2, saw01]);
+
+                            builder.switch_to_block(loop_blk);
+                            let idx64 = builder.block_params(loop_blk)[0];
+                            let saw_tomb = builder.block_params(loop_blk)[1];
+                            let idx_ptr = if ptr_ty == types::I64 { idx64 } else { builder.ins().ireduce(ptr_ty, idx64) };
+                            let slot_off = builder.ins().ishl_imm(idx_ptr, 4);
+                            let slot_addr = builder.ins().iadd(slots, slot_off);
+                            let ek = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                            let k_eq = builder.ins().icmp(IntCC::Equal, ek, k_ne);
+                            builder.ins().brif(k_eq, ow_blk, &[slot_addr], other_k_blk, &[]);
+
+                            builder.switch_to_block(other_k_blk);
+                            let is_emp = builder.ins().icmp_imm(IntCC::Equal, ek, 0);
+                            builder.ins().brif(is_emp, check_ins_blk, &[slot_addr, saw_tomb], step_other_blk, &[]);
+
+                            builder.switch_to_block(step_other_blk);
+                            let is_tomb = builder.ins().icmp_imm(IntCC::Equal, ek, 1);
+                            let one_t = builder.ins().iconst(types::I64, 1);
+                            let next_saw = builder.ins().select(is_tomb, one_t, saw_tomb);
+                            let n2 = builder.ins().iadd_imm(idx64, 1);
+                            let n2_masked = builder.ins().band(n2, mask);
+                            builder.ins().jump(loop_blk, &[n2_masked, next_saw]);
+
+                            builder.switch_to_block(check_ins_blk);
+                            let cand_slot = builder.block_params(check_ins_blk)[0];
+                            let cand_saw = builder.block_params(check_ins_blk)[1];
+                            let no_tomb = builder.ins().icmp_imm(IntCC::Equal, cand_saw, 0);
+                            let used = builder.ins().load(types::I64, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_USED);
+                            let used2 = builder.ins().ishl_imm(used, 1);
+                            let under_half = builder.ins().icmp(IntCC::UnsignedLessThan, used2, mask);
+                            let can_ins = builder.ins().band(no_tomb, under_half);
+                            builder.ins().brif(can_ins, ins_blk, &[cand_slot], slow_blk, &[]);
+
+                            builder.switch_to_block(ins_blk);
+                            let ins_slot = builder.block_params(ins_blk)[0];
+                            builder.ins().store(MemFlags::trusted(), k_ne, ins_slot, 0);
+                            builder.ins().store(MemFlags::trusted(), v_ne, ins_slot, 8);
+                            let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_LEN);
+                            let next_len = builder.ins().iadd_imm(cur_len, 1);
+                            builder.ins().store(MemFlags::trusted(), next_len, hdr, crate::process_dict::OFF_PDICT_LEN);
+                            let next_used = builder.ins().iadd_imm(used, 1);
+                            builder.ins().store(MemFlags::trusted(), next_used, hdr, crate::process_dict::OFF_PDICT_USED);
+                            let cur_bytes = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_BYTES);
+                            let next_bytes = builder.ins().iadd_imm(cur_bytes, 16);
+                            builder.ins().store(MemFlags::trusted(), next_bytes, hdr, crate::process_dict::OFF_PDICT_BYTES);
+                            let z1 = builder.ins().iconst(types::I64, 0);
+                            builder.ins().jump(done_blk, &[z1, z1]);
+
+                            builder.switch_to_block(slow_blk);
+                            let call = helpers.call_pdict_put_k8_v8_discard(&mut builder, &[ctx_ptr, k_ne, v_ne]);
+                            let status = builder.inst_results(call)[0];
+                            builder.ins().brif(status, slow_fault_blk, &[status], slow_ok_blk, &[]);
+
+                            builder.switch_to_block(slow_fault_blk);
+                            let f_st = builder.block_params(slow_fault_blk)[0];
+                            let cf_err = fuel.get(&mut builder);
+                            let nf_err = builder.ins().iadd_imm(cf_err, -2);
+                            fuel.set(&mut builder, nf_err);
+                            builder.ins().jump(fault_block, &[f_st]);
+
+                            builder.switch_to_block(slow_ok_blk);
+                            let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
+                            let s0 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 0);
+                            let s1 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 8);
+                            builder.ins().jump(done_blk, &[s0, s1]);
+
+                            builder.switch_to_block(done_blk);
+                            let cur_f = fuel.get(&mut builder);
+                            let next_f = builder.ins().iadd_imm(cur_f, -2);
+                            fuel.set(&mut builder, next_f);
+                            if let Some(dest_r) = dest {
+                                let d_params = builder.block_params(done_blk).to_vec();
+                                let layout = ShapeLayout::of(&func.kinds[dest_r.0]).ok_or("unsupported host result")?;
+                                regs[dest_r.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                                    if i >= 2 {
+                                        builder.ins().iconst(ty, 0)
+                                    } else {
+                                        unpack_slot_from_i64(&mut builder, d_params[i], ty)
+                                    }
+                                }).collect();
+                            }
+                            continue;
+                        }
+
+                        if dop == DirectTableOp::PdictErase
+                            && dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0])
+                            && ephemeral_pack_u64.contains_key(&args[0].0)
+                        {
+                            if let Some(st) = jit_stats.as_mut() {
+                                st.host_direct += 1;
+                                st.host_ephemeral_pack += 1;
+                                st.host_discard_ok += 1;
+                            }
+
+                            let (k_ne, k_sw) = try_emit_ephemeral_u64_pair(&mut builder, args[0], &regs, &const_ints, &ephemeral_pack_u64).unwrap();
+                            let mask = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_CTX_PDICT_MASK);
+                            let has_mask = builder.ins().icmp_imm(IntCC::NotEqual, mask, 0);
+                            let norm_k = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, k_ne, 2);
+                            let can_fast = builder.ins().band(has_mask, norm_k);
+
+                            let hdr_ok_blk = builder.create_block();
+                            let init_probe_blk = builder.create_block();
+                            let after_01_blk = builder.create_block();
+                            let loop_blk = builder.create_block();
+                            builder.append_block_param(loop_blk, types::I64);
+                            let other_k_blk = builder.create_block();
+                            let step_blk = builder.create_block();
+                            let miss_blk = builder.create_block();
+                            let noop_blk = builder.create_block();
+                            let del_blk = builder.create_block();
+                            builder.append_block_param(del_blk, types::I64);
+                            builder.append_block_param(del_blk, ptr_ty);
+                            let slow_blk = builder.create_block();
+                            builder.set_cold_block(slow_blk);
+                            let slow_fault_blk = builder.create_block();
+                            builder.set_cold_block(slow_fault_blk);
+                            builder.append_block_param(slow_fault_blk, types::I8);
+                            let slow_ok_blk = builder.create_block();
+                            let done_blk = builder.create_block();
+                            builder.append_block_param(done_blk, types::I64);
+                            builder.append_block_param(done_blk, types::I64);
+
+                            builder.ins().brif(can_fast, hdr_ok_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(hdr_ok_blk);
+                            let hdr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_PDICT_FAST_PTR);
+                            let slots = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_CTX_PDICT_SLOTS_PTR);
+                            let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_LEN);
+                            let small_tbl = builder.ins().icmp_imm(IntCC::UnsignedLessThan, mask, 4095);
+                            let four64 = builder.ins().iconst(types::I64, 4);
+                            let mask_div64 = builder.ins().ushr_imm(mask, 6);
+                            let min_big = builder.ins().iadd_imm(mask_div64, 5);
+                            let min_len = builder.ins().select(small_tbl, four64, min_big);
+                            let no_shrink = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cur_len, min_len);
+                            builder.ins().brif(no_shrink, init_probe_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(init_probe_blk);
+                            let hash = emit_pdict_hash_u64_swapped(&mut builder, k_ne, Some(k_sw));
+                            let idx0 = builder.ins().band(hash, mask);
+                            let idx0_ptr = if ptr_ty == types::I64 { idx0 } else { builder.ins().ireduce(ptr_ty, idx0) };
+                            let off0 = builder.ins().ishl_imm(idx0_ptr, 4);
+                            let slot0 = builder.ins().iadd(slots, off0);
+                            let ek0 = builder.ins().load(types::I64, MemFlags::trusted(), slot0, 0);
+
+                            let idx1 = builder.ins().bxor_imm(idx0, 1);
+                            let idx1_ptr = if ptr_ty == types::I64 { idx1 } else { builder.ins().ireduce(ptr_ty, idx1) };
+                            let off1 = builder.ins().ishl_imm(idx1_ptr, 4);
+                            let slot1 = builder.ins().iadd(slots, off1);
+                            let ek1 = builder.ins().load(types::I64, MemFlags::trusted(), slot1, 0);
+
+                            let eq0 = builder.ins().icmp(IntCC::Equal, ek0, k_ne);
+                            let eq1 = builder.ins().icmp(IntCC::Equal, ek1, k_ne);
+                            let hit01 = builder.ins().bor(eq0, eq1);
+                            let hit_idx = builder.ins().select(eq0, idx0, idx1);
+                            let hit_slot = builder.ins().select(eq0, slot0, slot1);
+                            builder.ins().brif(hit01, del_blk, &[hit_idx, hit_slot], after_01_blk, &[]);
+
+                            builder.switch_to_block(after_01_blk);
+                            let z0 = builder.ins().icmp_imm(IntCC::Equal, ek0, 0);
+                            let z1 = builder.ins().icmp_imm(IntCC::Equal, ek1, 0);
+                            let any_z = builder.ins().bor(z0, z1);
+                            let idx0_or1 = builder.ins().bor_imm(idx0, 1);
+                            let idx2_raw = builder.ins().iadd_imm(idx0_or1, 1);
+                            let idx2 = builder.ins().band(idx2_raw, mask);
+                            builder.ins().brif(any_z, miss_blk, &[], loop_blk, &[idx2]);
+
+                            builder.switch_to_block(loop_blk);
+                            let idx64 = builder.block_params(loop_blk)[0];
+                            let idx_ptr = if ptr_ty == types::I64 { idx64 } else { builder.ins().ireduce(ptr_ty, idx64) };
+                            let slot_off = builder.ins().ishl_imm(idx_ptr, 4);
+                            let slot_addr = builder.ins().iadd(slots, slot_off);
+                            let ek = builder.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+                            let k_eq = builder.ins().icmp(IntCC::Equal, ek, k_ne);
+                            builder.ins().brif(k_eq, del_blk, &[idx64, slot_addr], other_k_blk, &[]);
+
+                            builder.switch_to_block(other_k_blk);
+                            let is_zero = builder.ins().icmp_imm(IntCC::Equal, ek, 0);
+                            builder.ins().brif(is_zero, miss_blk, &[], step_blk, &[]);
+
+                            builder.switch_to_block(step_blk);
+                            let n_raw = builder.ins().iadd_imm(idx64, 1);
+                            let n_idx = builder.ins().band(n_raw, mask);
+                            builder.ins().jump(loop_blk, &[n_idx]);
+
+                            builder.switch_to_block(miss_blk);
+                            let gen_len = builder.ins().load(types::I64, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_GEN_LEN);
+                            let has_gen = builder.ins().icmp_imm(IntCC::NotEqual, gen_len, 0);
+                            builder.ins().brif(has_gen, slow_blk, &[], noop_blk, &[]);
+
+                            builder.switch_to_block(noop_blk);
+                            let z_n = builder.ins().iconst(types::I64, 0);
+                            builder.ins().jump(done_blk, &[z_n, z_n]);
+
+                            builder.switch_to_block(del_blk);
+                            let d_idx64 = builder.block_params(del_blk)[0];
+                            let d_slot_addr = builder.block_params(del_blk)[1];
+                            let p_idx64 = builder.ins().bxor_imm(d_idx64, 1);
+                            let p_idx_ptr = if ptr_ty == types::I64 { p_idx64 } else { builder.ins().ireduce(ptr_ty, p_idx64) };
+                            let p_slot_off = builder.ins().ishl_imm(p_idx_ptr, 4);
+                            let p_slot_addr = builder.ins().iadd(slots, p_slot_off);
+                            let p_ek = builder.ins().load(types::I64, MemFlags::trusted(), p_slot_addr, 0);
+                            let p_emp = builder.ins().icmp_imm(IntCC::Equal, p_ek, 0);
+
+                            let d_or1 = builder.ins().bor_imm(d_idx64, 1);
+                            let np_raw = builder.ins().iadd_imm(d_or1, 1);
+                            let np_idx64 = builder.ins().band(np_raw, mask);
+                            let np_idx_ptr = if ptr_ty == types::I64 { np_idx64 } else { builder.ins().ireduce(ptr_ty, np_idx64) };
+                            let np_slot_off = builder.ins().ishl_imm(np_idx_ptr, 4);
+                            let np_slot_addr = builder.ins().iadd(slots, np_slot_off);
+                            let np_ek = builder.ins().load(types::I64, MemFlags::trusted(), np_slot_addr, 0);
+                            let np_emp = builder.ins().icmp_imm(IntCC::Equal, np_ek, 0);
+
+                            let can_zero = builder.ins().band(p_emp, np_emp);
+                            let z_st = builder.ins().iconst(types::I64, 0);
+                            let o_st = builder.ins().iconst(types::I64, 1);
+                            let new_ek = builder.ins().select(can_zero, z_st, o_st);
+                            builder.ins().store(MemFlags::trusted(), new_ek, d_slot_addr, 0);
+                            let used = builder.ins().load(types::I64, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_USED);
+                            let used_dec = builder.ins().select(can_zero, o_st, z_st);
+                            let next_used = builder.ins().isub(used, used_dec);
+                            builder.ins().store(MemFlags::trusted(), next_used, hdr, crate::process_dict::OFF_PDICT_USED);
+                            let next_len = builder.ins().iadd_imm(cur_len, -1);
+                            builder.ins().store(MemFlags::trusted(), next_len, hdr, crate::process_dict::OFF_PDICT_LEN);
+                            let cur_bytes = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_BYTES);
+                            let next_bytes = builder.ins().iadd_imm(cur_bytes, -16);
+                            builder.ins().store(MemFlags::trusted(), next_bytes, hdr, crate::process_dict::OFF_PDICT_BYTES);
+                            builder.ins().jump(done_blk, &[z_st, z_st]);
+
+                            builder.switch_to_block(slow_blk);
+                            let call = helpers.call_pdict_erase_k8_discard(&mut builder, &[ctx_ptr, k_ne]);
+                            let status = builder.inst_results(call)[0];
+                            builder.ins().brif(status, slow_fault_blk, &[status], slow_ok_blk, &[]);
+
+                            builder.switch_to_block(slow_fault_blk);
+                            let f_st = builder.block_params(slow_fault_blk)[0];
+                            let cf_err = fuel.get(&mut builder);
+                            let nf_err = builder.ins().iadd_imm(cf_err, -2);
+                            fuel.set(&mut builder, nf_err);
+                            builder.ins().jump(fault_block, &[f_st]);
+
+                            builder.switch_to_block(slow_ok_blk);
+                            let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
+                            let s0 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 0);
+                            let s1 = builder.ins().load(types::I64, MemFlags::trusted(), ret_base, 8);
+                            builder.ins().jump(done_blk, &[s0, s1]);
+
+                            builder.switch_to_block(done_blk);
+                            let cur_f = fuel.get(&mut builder);
+                            let next_f = builder.ins().iadd_imm(cur_f, -2);
+                            fuel.set(&mut builder, next_f);
+                            if let Some(dest_r) = dest {
+                                let d_params = builder.block_params(done_blk).to_vec();
+                                let layout = ShapeLayout::of(&func.kinds[dest_r.0]).ok_or("unsupported host result")?;
+                                regs[dest_r.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
+                                    if i >= 2 {
+                                        builder.ins().iconst(ty, 0)
+                                    } else {
+                                        unpack_slot_from_i64(&mut builder, d_params[i], ty)
+                                    }
+                                }).collect();
+                            }
+                            continue;
+                        }
+
                         if let Some(st) = jit_stats.as_mut() {
                             st.host_direct += 1;
                             if dest.and_then(|d| fused_get_map.get(&d.0)).is_some() {
@@ -12657,26 +13512,63 @@ pub(super) fn compile_function(
                         }
                         let (call, fuel_cost) = match dop {
                             DirectTableOp::PdictGet => {
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
                                     let lflag = builder.ins().iconst(types::I8, i64::from(little));
-                                    (helpers.call_pdict_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag]), 2i64)
+                                    if let Some(k_ne) = try_emit_ephemeral_u64_ne(&mut builder, args[0], &regs, &const_ints, &ephemeral_pack_u64) {
+                                        (helpers.call_pdict_get_k8_u64(&mut builder, &[ctx_ptr, k_ne, lflag]), 2i64)
+                                    } else {
+                                        let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                        (helpers.call_pdict_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag]), 2i64)
+                                    }
                                 } else {
+                                    let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                     (helpers.call_pdict_get_bytes(&mut builder, &[ctx_ptr, kp, kl]), 2i64)
                                 }
                             }
                             DirectTableOp::PdictPut => {
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
-                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 let discard = dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
-                                let dflag = builder.ins().iconst(types::I8, i64::from(discard));
-                                (helpers.call_pdict_put_bytes(&mut builder, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
+                                if discard
+                                    && ephemeral_pack_u64.contains_key(&args[0].0)
+                                    && ephemeral_pack_u64.contains_key(&args[1].0)
+                                {
+                                    let k_ne = try_emit_ephemeral_u64_ne(&mut builder, args[0], &regs, &const_ints, &ephemeral_pack_u64).unwrap();
+                                    let v_ne = try_emit_ephemeral_u64_ne(&mut builder, args[1], &regs, &const_ints, &ephemeral_pack_u64).unwrap();
+                                    (helpers.call_pdict_put_k8_v8_discard(&mut builder, &[ctx_ptr, k_ne, v_ne]), 2i64)
+                                } else {
+                                    let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                    let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                    let dflag = builder.ins().iconst(types::I8, i64::from(discard));
+                                    (helpers.call_pdict_put_bytes(&mut builder, &[ctx_ptr, kp, kl, vp, vl, dflag]), 2i64)
+                                }
                             }
                             DirectTableOp::PdictErase => {
-                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
                                 let discard = dest.is_none_or(|d| matches!(func.kinds[d.0], ValueShape::Result(..)) && dead_ok_results[d.0]);
-                                let dflag = builder.ins().iconst(types::I8, i64::from(discard));
-                                (helpers.call_pdict_erase_bytes(&mut builder, &[ctx_ptr, kp, kl, dflag]), 2i64)
+                                if discard && ephemeral_pack_u64.contains_key(&args[0].0) {
+                                    let k_ne = try_emit_ephemeral_u64_ne(&mut builder, args[0], &regs, &const_ints, &ephemeral_pack_u64).unwrap();
+                                    (helpers.call_pdict_erase_k8_discard(&mut builder, &[ctx_ptr, k_ne]), 2i64)
+                                } else {
+                                    let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                    let dflag = builder.ins().iconst(types::I8, i64::from(discard));
+                                    (helpers.call_pdict_erase_bytes(&mut builder, &[ctx_ptr, kp, kl, dflag]), 2i64)
+                                }
+                            }
+                            DirectTableOp::PtermGet => {
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
+                                    let lflag = builder.ins().iconst(types::I8, i64::from(little));
+                                    (helpers.call_pterm_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag]), 2i64)
+                                } else {
+                                    (helpers.call_pterm_get_bytes(&mut builder, &[ctx_ptr, kp, kl]), 2i64)
+                                }
+                            }
+                            DirectTableOp::PtermPut => {
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                let (vp, vl) = emit_binary_slice_args(&mut builder, args[1], ephemeral_bin_slot1, 1, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                (helpers.call_pterm_put_bytes(&mut builder, &[ctx_ptr, kp, kl, vp, vl]), 2i64)
+                            }
+                            DirectTableOp::PtermErase => {
+                                let (kp, kl) = emit_binary_slice_args(&mut builder, args[0], ephemeral_bin_slot0, 0, &regs, &const_ints, &ephemeral_pack_u64, &ephemeral_blobs, &mut helpers, ctx_ptr, ptr_ty);
+                                (helpers.call_pterm_erase_bytes(&mut builder, &[ctx_ptr, kp, kl]), 2i64)
                             }
                             DirectTableOp::TableGet { ordered } => {
                                 let id = regs[args[0].0][0];
@@ -12781,6 +13673,27 @@ pub(super) fn compile_function(
                                 let val = regs[args[1].0][0];
                                 (helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, val]), 1i64)
                             }
+                            DirectTableOp::AtomicArrayLoadU64 => {
+                                let op_c = builder.ins().iconst(types::I8, 0);
+                                let id = regs[args[0].0][0];
+                                let idx = regs[args[1].0][0];
+                                let zero = builder.ins().iconst(types::I64, 0);
+                                (helpers.call_atomic_array_u64(&mut builder, &[ctx_ptr, op_c, id, idx, zero]), 1i64)
+                            }
+                            DirectTableOp::AtomicArrayStoreU64 => {
+                                let op_c = builder.ins().iconst(types::I8, 1);
+                                let id = regs[args[0].0][0];
+                                let idx = regs[args[1].0][0];
+                                let val = regs[args[2].0][0];
+                                (helpers.call_atomic_array_u64(&mut builder, &[ctx_ptr, op_c, id, idx, val]), 1i64)
+                            }
+                            DirectTableOp::AtomicArrayFetchAddU64 => {
+                                let op_c = builder.ins().iconst(types::I8, 2);
+                                let id = regs[args[0].0][0];
+                                let idx = regs[args[1].0][0];
+                                let val = regs[args[2].0][0];
+                                (helpers.call_atomic_array_u64(&mut builder, &[ctx_ptr, op_c, id, idx, val]), 1i64)
+                            }
                             DirectTableOp::EtsInsertU64_4 => {
                                 let id = regs[args[0].0][0];
                                 let c0 = regs[args[1].0][0];
@@ -12813,6 +13726,11 @@ pub(super) fn compile_function(
                                 let id = regs[args[0].0][0];
                                 let key = regs[args[1].0][0];
                                 (helpers.call_ets_member_u64(&mut builder, &[ctx_ptr, id, key]), 1i64)
+                            }
+                            DirectTableOp::EtsDeleteU64 => {
+                                let id = regs[args[0].0][0];
+                                let key = regs[args[1].0][0];
+                                (helpers.call_ets_delete_u64(&mut builder, &[ctx_ptr, id, key]), 1i64)
                             }
                             DirectTableOp::CacheGet => {
                                 let id = regs[args[0].0][0];
@@ -14451,7 +15369,26 @@ pub(super) fn compile_function(
                         let saved_bin = builder.use_var(v_bin);
                         let saved_text = builder.use_var(v_text);
                         let saved_heap = builder.use_var(v_heap);
+                        let saved_bin_len = builder.ins().ushr_imm(saved_bin, 20);
+                        let cur_bin_raw = builder.ins().load(mod_ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_BINARIES_LEN);
+                        let cur_bin_len = if mod_ptr_ty == types::I64 { cur_bin_raw } else { builder.ins().uextend(types::I64, cur_bin_raw) };
+                        let cur_text_raw = builder.ins().load(mod_ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_TEXTS_LEN);
+                        let cur_text_len = if mod_ptr_ty == types::I64 { cur_text_raw } else { builder.ins().uextend(types::I64, cur_text_raw) };
+                        let bin_diff = builder.ins().isub(cur_bin_len, saved_bin_len);
+                        let text_diff = builder.ins().isub(cur_text_len, saved_text);
+                        let has_bin_mark = builder.ins().icmp_imm(IntCC::NotEqual, saved_bin, -1);
+                        let bin_over = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, bin_diff, 32);
+                        let bin_need = builder.ins().band(has_bin_mark, bin_over);
+                        let text_need = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, text_diff, 32);
+                        let need_rewind = builder.ins().bor(bin_need, text_need);
+                        let rewind_blk = builder.create_block();
+                        builder.set_cold_block(rewind_blk);
+                        let after_rewind_blk = builder.create_block();
+                        builder.ins().brif(need_rewind, rewind_blk, &[], after_rewind_blk, &[]);
+                        builder.switch_to_block(rewind_blk);
                         helpers.call_loop_arena_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_text, saved_heap]);
+                        builder.ins().jump(after_rewind_blk, &[]);
+                        builder.switch_to_block(after_rewind_blk);
                     }
                 }
                 if let Some(info) = split_loops.get(&target.0) {

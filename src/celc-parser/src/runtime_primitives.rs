@@ -186,6 +186,8 @@ const PERSISTENT_OPS: &[ProtocolOp] = &[
  ("get",&[("key","Binary")],"Option<Binary>"),
  ("put",&[("key","Binary"),("value","Binary")],"bool"),
  ("erase",&[("key","Binary")],"bool"),
+ ("entries",&[],"Vec<{Binary, Binary}>"),
+ ("info",&[],"{u64,u64}"),
 ];
 pub const CONCURRENT: &[(&str, &[ProtocolOp])] = &[("atomic",atomic::OPS),("mutex",mutex::OPS),("ets",ets::OPS),("table",table::OPS),("ordered_set_table",ordered_set_table::OPS),("bag_table",bag_table::OPS),("duplicate_bag_table",bag_table::OPS),("zset_table",zset_table::OPS),("cache_table",cache_table::OPS),("process_dict",process_dict::OPS),("persistent_term",PERSISTENT_OPS),("sys",SYS_OPS),("pg",PG_OPS),("logger",LOGGER_OPS)];
 /// In-memory effects scoped to a scheduled Actor or its group.

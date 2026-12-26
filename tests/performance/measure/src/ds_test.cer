@@ -1,0 +1,2686 @@
+//! Cel Multi-Container Benchmark Suite modeled 1-to-1 on Erlang `DsTestSimple/utSTestDs.erl` & `DsTest/utTestDs.erl`.
+//!
+//! Prints the exact per-operation nanosecond & byte-size matrix across scales
+//! `V_NUM = [8, 16, 32, 64, 128, 256, 516, 1024, 2048, 4096, 8192, 16384]`
+//! using trimmed-mean aggregation (`Cnt = 12` trials, dropping min & max).
+//!
+//! Usage:
+//!   cel run-project tests/performance/measure ds_test
+//!   cel run-project tests/performance/measure ds_test -- --quick
+//!   cel run-project tests/performance/measure ds_test -- --detail --only=SPdDs,STupleDs,SVecDs,SListsDs,SMapsDs,SEtsSetDs
+//!   cel run-project tests/performance/measure ds_test -- --complex --quick
+module ds_test.
+import measure_args.
+export [
+    Metric,
+    SizeMetric,
+    TrialSample,
+    metric_is_ns/1,
+    size_bytes_or/2,
+    default_v_nums/0,
+    quick_v_nums/0,
+    default_ds_list/0,
+    complex_ds_list/0,
+    make_k/1,
+    make_v/1,
+    make_v2/1,
+    run_one/3,
+    run_suite/5,
+    start/0,
+    start_quick/0,
+    start_complex/0,
+    main/0
+].
+
+enum Metric {
+    Ns(u64),
+    NotSupport,
+    Skip
+}
+
+enum SizeMetric {
+    Bytes(u64),
+    NoSize
+}
+
+struct TrialSample {
+    insert: Metric,
+    read: Metric,
+    update: Metric,
+    traverse: Metric,
+    delete: Metric,
+    term_size: SizeMetric
+}
+
+struct BenchRow {
+    id: u64,
+    val: u64
+}
+
+metric_is_ns(m: Metric): bool ->
+    return case m of
+        Metric::Ns(_) -> true;
+        _ -> false
+    end
+.
+
+size_bytes_or(s: SizeMetric, fallback: u64): u64 ->
+    return case s of
+        SizeMetric::Bytes(b) -> b;
+        SizeMetric::NoSize -> fallback
+    end
+.
+
+sum_1_to(n: u64): u64 ->
+    return n * (n + 1) / 2
+.
+
+default_v_nums(): Vec<u64> ->
+    out: Vec<u64> = vec:new(),
+    vec:push(out, 8),
+    vec:push(out, 16),
+    vec:push(out, 32),
+    vec:push(out, 64),
+    vec:push(out, 128),
+    vec:push(out, 256),
+    vec:push(out, 516),
+    vec:push(out, 1024),
+    vec:push(out, 2048),
+    vec:push(out, 4096),
+    vec:push(out, 8192),
+    vec:push(out, 16384),
+    return out
+.
+
+quick_v_nums(): Vec<u64> ->
+    out: Vec<u64> = vec:new(),
+    vec:push(out, 8),
+    vec:push(out, 32),
+    vec:push(out, 128),
+    vec:push(out, 516),
+    vec:push(out, 2048),
+    vec:push(out, 8192),
+    return out
+.
+
+default_ds_list(): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    vec:push(out, "SPdDs"),
+    vec:push(out, "STupleDs"),
+    vec:push(out, "SVecDs"),
+    vec:push(out, "SStructDs"),
+    vec:push(out, "SListsDs"),
+    vec:push(out, "SMapsDs"),
+    vec:push(out, "SQueueDs"),
+    vec:push(out, "SStackDs"),
+    vec:push(out, "SSetsDs"),
+    vec:push(out, "SOrdsetsDs"),
+    vec:push(out, "SGb_treesDs"),
+    vec:push(out, "SEtsSetDs"),
+    vec:push(out, "SEtsOrdDs"),
+    vec:push(out, "STableSetDs"),
+    vec:push(out, "STableOrdDs"),
+    vec:push(out, "SBagTableDs"),
+    vec:push(out, "SDupBagDs"),
+    vec:push(out, "SCacheTblDs"),
+    vec:push(out, "SZsetTblDs"),
+    vec:push(out, "SPTermDs"),
+    vec:push(out, "SAtomicsDs"),
+    return out
+.
+
+complex_ds_list(): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    vec:push(out, "PdDs"),
+    vec:push(out, "TupleDs"),
+    vec:push(out, "ListsDs"),
+    vec:push(out, "MapsDs"),
+    vec:push(out, "TableSetDs"),
+    vec:push(out, "TableOrdDs"),
+    vec:push(out, "PTermDs"),
+    return out
+.
+
+// =============================================================================
+// Formatting helpers matching `utSTestDs.erl` (`printTitle` & `printAvg`)
+// =============================================================================
+
+repeat_char(ch: String, count: u64): String ->
+    out = "",
+    i: u64 = 0,
+    while i < count {
+        out = string:concat(out, ch),
+        i += 1
+    },
+    return out
+.
+
+pad_right(text: String, width: u64): String ->
+    n = string:length(text),
+    if n >= width -> begin return text end end,
+    return string:concat(text, repeat_char(" ", width - n))
+.
+
+pad_left(text: String, width: u64): String ->
+    n = string:length(text),
+    if n >= width -> begin return text end end,
+    return string:concat(repeat_char(" ", width - n), text)
+.
+
+format_hundredths(hundredths: u64, suffix: String): String ->
+    whole = hundredths / 100,
+    frac = hundredths % 100,
+    if frac < 10 -> begin
+        return io_lib:format("~B.0~B~s", {whole, frac, suffix})
+    end end,
+    return io_lib:format("~B.~B~s", {whole, frac, suffix})
+.
+
+time_to_str(m: Metric): String ->
+    return case m of
+        Metric::NotSupport -> "noSupport";
+        Metric::Skip -> "skip";
+        Metric::Ns(ns) -> begin
+            if ns > 1000000000 -> begin
+                format_hundredths((ns * 100 + 500000000) / 1000000000, "s")
+            end; ns > 1000000 -> begin
+                format_hundredths((ns * 100 + 5000) / 1000000, "ms")
+            end; ns > 1000 -> begin
+                format_hundredths((ns * 100 + 5) / 1000, "us")
+            end; _ -> begin
+                io_lib:format("~Bns", {ns})
+            end end
+        end
+    end
+.
+
+calc_per(m: Metric, num: u64): String ->
+    return case m of
+        Metric::NotSupport -> "notSupport";
+        Metric::Skip -> "skip";
+        Metric::Ns(ns) -> format_hundredths((ns * 100 + num / 2) / num, "ns")
+    end
+.
+
+size_to_str(s: SizeMetric): String ->
+    return case s of
+        SizeMetric::NoSize -> "noSize";
+        SizeMetric::Bytes(b) -> io_lib:format("~B", {b})
+    end
+.
+
+// Drops min & max when len >= 3 (matching `AvgCnt = ?Cnt - 2` in `utSTestDs.erl`).
+calc_avg_time(items: Vec<Metric>, num: u64): String ->
+    if len(items) == 0 -> begin return "skip" end end,
+    return case clone(items[0]) of
+        Metric::NotSupport -> "notSupport";
+        Metric::Skip -> "skip";
+        Metric::Ns(_) -> begin
+            vals: Vec<u64> = vec:with_capacity(len(items)),
+            for item in items {
+                case item of
+                    Metric::Ns(ns) -> vec:push(vals, ns);
+                    _ -> _ = 0
+                end
+            },
+            n = len(vals),
+            if n == 0 -> begin "skip" end; _ -> begin
+                sorted = lists:sort(vals),
+                start_idx: u64 = if n >= 3 -> 1; _ -> 0 end,
+                end_idx: u64 = if n >= 3 -> n - 1; _ -> n end,
+                avg_cnt = end_idx - start_idx,
+                sum: u64 = 0,
+                idx = start_idx,
+                while idx < end_idx {
+                    sum += sorted[idx],
+                    idx += 1
+                },
+                denom = avg_cnt * num,
+                hundredths = (sum * 100 + denom / 2) / denom,
+                format_hundredths(hundredths, "ns")
+            end end
+        end
+    end
+.
+
+calc_avg_size(items: Vec<SizeMetric>): String ->
+    if len(items) == 0 -> begin return "noSize" end end,
+    return case clone(items[0]) of
+        SizeMetric::NoSize -> "noSize";
+        SizeMetric::Bytes(_) -> begin
+            vals: Vec<u64> = vec:with_capacity(len(items)),
+            for item in items {
+                case item of
+                    SizeMetric::Bytes(b) -> vec:push(vals, b);
+                    _ -> _ = 0
+                end
+            },
+            n = len(vals),
+            if n == 0 -> begin "noSize" end; _ -> begin
+                sorted = lists:sort(vals),
+                start_idx: u64 = if n >= 3 -> 1; _ -> 0 end,
+                end_idx: u64 = if n >= 3 -> n - 1; _ -> n end,
+                avg_cnt = end_idx - start_idx,
+                sum: u64 = 0,
+                idx = start_idx,
+                while idx < end_idx {
+                    sum += sorted[idx],
+                    idx += 1
+                },
+                io_lib:format("~B", {sum / avg_cnt})
+            end end
+        end
+    end
+.
+
+print_detail_header(): void ->
+    line = string:concat("\n",
+        string:concat(pad_right("DsName", 12),
+        string:concat(" ",
+        string:concat(pad_left("V_Num", 8),
+        string:concat(" ",
+        string:concat(pad_left("insert", 12),
+        string:concat(" ",
+        string:concat(pad_left("insert/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("read", 10),
+        string:concat(" ",
+        string:concat(pad_left("read/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("update", 10),
+        string:concat(" ",
+        string:concat(pad_left("update/per", 14),
+        string:concat(" ",
+        string:concat(pad_left("for", 10),
+        string:concat(" ",
+        string:concat(pad_left("for/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("delete", 12),
+        string:concat(" ",
+        string:concat(pad_left("delete/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("termSize", 12), "\n")))))))))))))))))))))))))),
+    print(line),
+    print(string:concat(repeat_char("=", 150), "\n"))
+.
+
+print_detail_row(ds_name: String, num: u64, s: TrialSample): void ->
+    num_s = io_lib:format("~B", {num}),
+    line = string:concat(pad_right(ds_name, 12),
+        string:concat(" ",
+        string:concat(pad_left(num_s, 8),
+        string:concat(" ",
+        string:concat(pad_left(time_to_str(clone(s.insert)), 12),
+        string:concat(" ",
+        string:concat(pad_left(calc_per(clone(s.insert), num), 12),
+        string:concat(" ",
+        string:concat(pad_left(time_to_str(clone(s.read)), 10),
+        string:concat(" ",
+        string:concat(pad_left(calc_per(clone(s.read), num), 12),
+        string:concat(" ",
+        string:concat(pad_left(time_to_str(clone(s.update)), 10),
+        string:concat(" ",
+        string:concat(pad_left(calc_per(clone(s.update), num), 14),
+        string:concat(" ",
+        string:concat(pad_left(time_to_str(clone(s.traverse)), 10),
+        string:concat(" ",
+        string:concat(pad_left(calc_per(clone(s.traverse), num), 12),
+        string:concat(" ",
+        string:concat(pad_left(time_to_str(clone(s.delete)), 12),
+        string:concat(" ",
+        string:concat(pad_left(calc_per(s.delete, num), 12),
+        string:concat(" ",
+        string:concat(pad_left(size_to_str(s.term_size), 12), "\n"))))))))))))))))))))))))),
+    print(line)
+.
+
+print_avg_header(): void ->
+    line = string:concat("\n",
+        string:concat(pad_right("DsName", 12),
+        string:concat(" ",
+        string:concat(pad_left("V_Num", 8),
+        string:concat(" ",
+        string:concat(pad_left("insert/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("read/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("update/per", 14),
+        string:concat(" ",
+        string:concat(pad_left("for/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("delete/per", 12),
+        string:concat(" ",
+        string:concat(pad_left("termSize", 12), "\n")))))))))))))))),
+    print(line),
+    print(string:concat(repeat_char("=", 90), "\n"))
+.
+
+print_avg_row(ds_name: String, num: u64, trials: Vec<TrialSample>): void ->
+    ins: Vec<Metric> = vec:with_capacity(len(trials)),
+    rds: Vec<Metric> = vec:with_capacity(len(trials)),
+    ups: Vec<Metric> = vec:with_capacity(len(trials)),
+    trs: Vec<Metric> = vec:with_capacity(len(trials)),
+    dls: Vec<Metric> = vec:with_capacity(len(trials)),
+    szs: Vec<SizeMetric> = vec:with_capacity(len(trials)),
+    for tr in trials {
+        vec:push(ins, tr.insert),
+        vec:push(rds, tr.read),
+        vec:push(ups, tr.update),
+        vec:push(trs, tr.traverse),
+        vec:push(dls, tr.delete),
+        vec:push(szs, tr.term_size)
+    },
+    num_s = io_lib:format("~B", {num}),
+    line = string:concat(pad_right(ds_name, 12),
+        string:concat(" ",
+        string:concat(pad_left(num_s, 8),
+        string:concat(" ",
+        string:concat(pad_left(calc_avg_time(ins, num), 12),
+        string:concat(" ",
+        string:concat(pad_left(calc_avg_time(rds, num), 12),
+        string:concat(" ",
+        string:concat(pad_left(calc_avg_time(ups, num), 14),
+        string:concat(" ",
+        string:concat(pad_left(calc_avg_time(trs, num), 12),
+        string:concat(" ",
+        string:concat(pad_left(calc_avg_time(dls, num), 12),
+        string:concat(" ",
+        string:concat(pad_left(calc_avg_size(szs), 12), "\n"))))))))))))))),
+    print(line)
+.
+
+skipped_sample(): TrialSample ->
+    return TrialSample {
+        insert: Metric::Skip,
+        read: Metric::Skip,
+        update: Metric::Skip,
+        traverse: Metric::Skip,
+        delete: Metric::Skip,
+        term_size: SizeMetric::NoSize
+    }
+.
+
+// =============================================================================
+// Complex Term Key/Value Generators (1-to-1 port of `utTestDs:makeK/makeV/makeV2`)
+// =============================================================================
+
+make_k(n: u64): Result<term::Term, String> ->
+    rem = n % 4,
+    if rem == 0 -> begin return Ok(term:uint(n)) end end,
+    if rem == 1 -> begin
+        t = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(n))?, term:bin(binary:from_utf8("test-testDs")))?,
+        return Ok(t)
+    end end,
+    if rem == 2 -> begin
+        t = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(n))?, term:atom('test'))?,
+        return Ok(t)
+    end end,
+    l = term:push(term:push(term:empty_list(), term:uint(n))?, term:atom('test'))?,
+    return Ok(l)
+.
+
+make_nested_v(n: u64): Result<term::Term, String> ->
+    lst = term:empty_list(),
+    lst = term:push(lst, term:atom('list'))?,
+    lst = term:push(lst, term:uint(123))?,
+    lst = term:push(lst, term:float(456.789))?,
+    lst = term:push(lst, term:str("test"))?,
+    inner = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(23231))?, term:str("gggggg"))?,
+    tup = term:empty_tuple(),
+    tup = term:tuple_push(tup, term:uint(n))?,
+    tup = term:tuple_push(tup, term:atom('test'))?,
+    tup = term:tuple_push(tup, lst)?,
+    tup = term:tuple_push(tup, inner)?,
+    tup = term:tuple_push(tup, term:bin(binary:from_utf8("12345678901234567890")))?,
+    return Ok(tup)
+.
+
+make_v(n: u64): Result<term::Term, String> ->
+    rem = n % 4,
+    if rem == 0 -> begin return Ok(term:uint(n)) end end,
+    if rem == 1 -> begin
+        return term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(n))?, term:bin(binary:from_utf8("test-testDs")))
+    end end,
+    if rem == 2 -> begin
+        t = term:tuple_push(term:empty_tuple(), term:uint(n))?,
+        t = term:tuple_push(t, term:float(8787.87878))?,
+        return term:tuple_push(t, term:bin(binary:from_utf8("test-testDs")))
+    end end,
+    return make_nested_v(n)
+.
+
+make_v2(n: u64): Result<term::Term, String> ->
+    rem = n % 4,
+    if rem == 0 -> begin return make_v(2 + (n / 4) * 4) end end,
+    if rem == 1 -> begin return make_nested_v(n) end end,
+    if rem == 2 -> begin return Ok(term:uint(n)) end end,
+    return term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(n))?, term:bin(binary:from_utf8("test-testDs")))
+.
+
+// =============================================================================
+// 1. SPdDs — Process Dictionary (`utSPdDs.erl`)
+// =============================================================================
+
+decode_u64_bin(bytes: Binary): Result<u64, String> ->
+    return case bytes of
+        <<v:64/big>> -> Ok(v);
+        _ -> Err("expected 8-byte u64 binary")
+    end
+.
+
+unwrap_u64_row(opt: Option<Binary>): Result<u64, String> ->
+    return case opt of
+        Some(b) -> case b of
+            <<v:64/big>> -> Ok(v);
+            _ -> Err("expected 8-byte u64 binary")
+        end;
+        None -> Err("missing binary row")
+    end
+.
+
+sum_kv_pairs(rows: Vec<{Binary, Binary}>): Result<u64, String> ->
+    sum: u64 = 0,
+    for row in rows {
+        {_, v} = row,
+        sum += decode_u64_bin(v)?
+    },
+    return Ok(sum)
+.
+
+pd_insert(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        _ = process_dict:put(<<i:64/big>>, <<i:64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+pd_read(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += unwrap_u64_row(process_dict:get(<<i:64/big>>)?)?,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+pd_update(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        _ = process_dict:put(<<i:64/big>>, <<(i + 1):64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+pd_for(): Result<u64, String> ->
+    rows = process_dict:get()?,
+    sum: u64 = 0,
+    for row in rows {
+        {k, _} = row,
+        sum += unwrap_u64_row(process_dict:get(k)?)?
+    },
+    return Ok(sum)
+.
+
+pd_delete(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        _ = process_dict:erase(<<i:64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+bench_s_pd(num: u64): Result<TrialSample, String> ->
+    if process_dict:size()? > 0 -> begin _ = process_dict:erase()? end end,
+    defer {
+        if result:unwrap_or(process_dict:size(), 0) > 0 -> begin _ = process_dict:erase() end end
+    },
+    t1 = time:monotonic_ns(),
+    _ = pd_insert(num)?,
+    t2 = time:monotonic_ns(),
+    r_sum = pd_read(num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+    _ = pd_update(num)?,
+    t4 = time:monotonic_ns(),
+    f_sum = pd_for()?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+    _ = pd_delete(num)?,
+    t6 = time:monotonic_ns(),
+    assert(process_dict:size()? == 0),
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t2),
+        update: Metric::Ns(t4 - t3),
+        traverse: Metric::Ns(t5 - t4),
+        delete: Metric::Ns(t6 - t5),
+        term_size: SizeMetric::NoSize
+    })
+.
+
+// =============================================================================
+// 2. STupleDs — Dynamic N-Tuple (`Term::Tuple`, `utSTupleDs.erl`)
+// =============================================================================
+
+tuple_init(num: u64): Result<Vec<Heap<term::Term>>, String> ->
+    items: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    i: u64 = 0,
+    while i < num {
+        vec:push(items, term:box_term(term:nil())?),
+        i += 1
+    },
+    return Ok(items)
+.
+
+tuple_insert(items: Vec<Heap<term::Term>>, num: u64): Result<Vec<Heap<term::Term>>, String> ->
+    out = items,
+    i: u64 = 0,
+    while i < num {
+        out[i] = term:box_term(term:uint(i + 1))?,
+        i += 1
+    },
+    return Ok(out)
+.
+
+tuple_read(items: Vec<Heap<term::Term>>, num: u64): Result<u64, String> ->
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < num {
+        t = term:unbox_term(clone(items[i]))?,
+        sum += term:as_uint(t) ?? 0,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+tuple_update(items: Vec<Heap<term::Term>>, num: u64): Result<Vec<Heap<term::Term>>, String> ->
+    out = items,
+    i: u64 = 0,
+    while i < num {
+        out[i] = term:box_term(term:uint(i + 2))?,
+        i += 1
+    },
+    return Ok(out)
+.
+
+bench_s_tuple(num: u64): Result<TrialSample, String> ->
+    ds = tuple_init(num)?,
+    t1 = time:monotonic_ns(),
+    ds = tuple_insert(ds, num)?,
+    t2 = time:monotonic_ns(),
+
+    byte_sz = len(term:term_to_binary(term::Term::Tuple(clone(ds)))?),
+
+    reading = clone(ds),
+    t3_0 = time:monotonic_ns(),
+    r_sum = tuple_read(reading, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    ds = tuple_update(ds, num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = tuple_read(ds, num)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::NotSupport,
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+// =============================================================================
+// 3. SVecDs & SStructDs — Contiguous Typed Vector & Unboxed Struct Vector
+// =============================================================================
+
+svec_insert(ds: Vec<u64>, num: u64): Vec<u64> ->
+    out = ds,
+    i: u64 = 1,
+    while i <= num { vec:push(out, i), i += 1 },
+    return out
+.
+
+svec_read(ds: Vec<u64>): u64 ->
+    n = len(ds),
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < n { sum += ds[i], i += 1 },
+    return sum
+.
+
+svec_update(ds: Vec<u64>): Vec<u64> ->
+    out = ds,
+    n = len(out),
+    i: u64 = 0,
+    while i < n { out[i] = i + 2, i += 1 },
+    return out
+.
+
+svec_for(ds: Vec<u64>): u64 ->
+    sum: u64 = 0,
+    for v in ds { sum += v },
+    return sum
+.
+
+svec_delete(ds: Vec<u64>): Vec<u64> ->
+    out = ds,
+    while len(out) > 0 { _ = vec:pop(out) },
+    return out
+.
+
+bench_s_vec(num: u64): Result<TrialSample, String> ->
+    empty: Vec<u64> = vec:with_capacity(num),
+    t1 = time:monotonic_ns(),
+    ds = svec_insert(empty, num),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(ds),
+    t3_0 = time:monotonic_ns(),
+    r_sum = svec_read(reading),
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    ds = svec_update(ds),
+    t4 = time:monotonic_ns(),
+
+    walking = clone(ds),
+    t5_0 = time:monotonic_ns(),
+    f_sum = svec_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    ds = svec_delete(ds),
+    t6 = time:monotonic_ns(),
+    assert(len(ds) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + num * 8)
+    })
+.
+
+struct_insert(ds: Vec<BenchRow>, num: u64): Vec<BenchRow> ->
+    out = ds,
+    i: u64 = 1,
+    while i <= num {
+        vec:push(out, BenchRow { id: i, val: i }),
+        i += 1
+    },
+    return out
+.
+
+struct_read(ds: Vec<BenchRow>): u64 ->
+    n = len(ds),
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < n { sum += ds[i].val, i += 1 },
+    return sum
+.
+
+struct_update(ds: Vec<BenchRow>): Vec<BenchRow> ->
+    out = ds,
+    n = len(out),
+    i: u64 = 0,
+    while i < n {
+        row = out[i],
+        row.val += 1,
+        out[i] = row,
+        i += 1
+    },
+    return out
+.
+
+struct_for(ds: Vec<BenchRow>): u64 ->
+    sum: u64 = 0,
+    for row in ds { sum += row.val },
+    return sum
+.
+
+struct_delete(ds: Vec<BenchRow>): Vec<BenchRow> ->
+    out = ds,
+    while len(out) > 0 { _ = vec:pop(out) },
+    return out
+.
+
+bench_s_struct(num: u64): Result<TrialSample, String> ->
+    empty: Vec<BenchRow> = vec:with_capacity(num),
+    t1 = time:monotonic_ns(),
+    ds = struct_insert(empty, num),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(ds),
+    t3_0 = time:monotonic_ns(),
+    r_sum = struct_read(reading),
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    ds = struct_update(ds),
+    t4 = time:monotonic_ns(),
+
+    walking = clone(ds),
+    t5_0 = time:monotonic_ns(),
+    f_sum = struct_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    ds = struct_delete(ds),
+    t6 = time:monotonic_ns(),
+    assert(len(ds) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + num * 16)
+    })
+.
+
+// =============================================================================
+// 4. SListsDs — Singly-Linked Key/Value List (`utSListsDs.erl`)
+// =============================================================================
+
+list_keyfind(entries: list::List<{u64, u64}>, key: u64): Result<u64, String> ->
+    cur = entries,
+    while true {
+        case cur of
+            [head | tail] -> begin
+                {k, v} = head,
+                if k == key -> begin return Ok(v) end end,
+                cur = tail
+            end;
+            [] -> begin return Ok(0) end
+        end
+    },
+    return Ok(0)
+.
+
+list_keyedit(
+    entries: list::List<{u64, u64}>,
+    scratch: Vec<{u64, u64}>,
+    key: u64,
+    remove: bool
+): Result<{list::List<{u64, u64}>, Vec<{u64, u64}>}, String> ->
+    rem = entries,
+    prefix = scratch,
+    vec:clear(prefix),
+    searching = true,
+    while searching {
+        case rem of
+            [head | tail] -> begin
+                {k, v} = head,
+                rem = tail,
+                if k == key -> begin
+                    if not remove -> begin rem = list:cons({key, v + 1}, rem)? end end,
+                    searching = false
+                end; _ -> begin
+                    vec:push(prefix, {k, v})
+                end end
+            end;
+            [] -> begin searching = false end
+        end
+    },
+    i = len(prefix),
+    while i > 0 {
+        i -= 1,
+        rem = list:cons(prefix[i], rem)?
+    },
+    return Ok({rem, prefix})
+.
+
+list_insert(num: u64): Result<list::List<{u64, u64}>, String> ->
+    ds: list::List<{u64, u64}> = list:new(),
+    i = num,
+    while i > 0 {
+        ds = list:cons({i, i}, ds)?,
+        i -= 1
+    },
+    return Ok(ds)
+.
+
+list_read_all(ds: list::List<{u64, u64}>, num: u64): Result<u64, String> ->
+    i = num,
+    sum: u64 = 0,
+    while i > 0 {
+        sum += list_keyfind(clone(ds), i)?,
+        i -= 1
+    },
+    return Ok(sum)
+.
+
+list_update_all(ds: list::List<{u64, u64}>, num: u64): Result<list::List<{u64, u64}>, String> ->
+    cur = ds,
+    scratch: Vec<{u64, u64}> = vec:with_capacity(num),
+    i = num,
+    while i > 0 {
+        {next_cur, next_scratch} = list_keyedit(cur, scratch, i, false)?,
+        cur = next_cur,
+        scratch = next_scratch,
+        i -= 1
+    },
+    return Ok(cur)
+.
+
+list_for_all(ds: list::List<{u64, u64}>): Result<u64, String> ->
+    cur = ds,
+    sum: u64 = 0,
+    while true {
+        case cur of
+            [head | tail] -> begin
+                {_, v} = head,
+                sum += v,
+                cur = tail
+            end;
+            [] -> begin return Ok(sum) end
+        end
+    },
+    return Ok(sum)
+.
+
+list_delete_all(ds: list::List<{u64, u64}>, num: u64): Result<list::List<{u64, u64}>, String> ->
+    cur = ds,
+    scratch: Vec<{u64, u64}> = vec:with_capacity(num),
+    i = num,
+    while i > 0 {
+        {next_cur, next_scratch} = list_keyedit(cur, scratch, i, true)?,
+        cur = next_cur,
+        scratch = next_scratch,
+        i -= 1
+    },
+    return Ok(cur)
+.
+
+bench_s_lists(num: u64, max_quad: u64): Result<TrialSample, String> ->
+    if num > max_quad -> begin return Ok(skipped_sample()) end end,
+    t1 = time:monotonic_ns(),
+    ds = list_insert(num)?,
+    t2 = time:monotonic_ns(),
+
+    reading = clone(ds),
+    t3_0 = time:monotonic_ns(),
+    r_sum = list_read_all(reading, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    ds = list_update_all(ds, num)?,
+    t4 = time:monotonic_ns(),
+
+    walking = clone(ds),
+    t5_0 = time:monotonic_ns(),
+    f_sum = list_for_all(walking)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    ds = list_delete_all(ds, num)?,
+    t6 = time:monotonic_ns(),
+    assert(list:length(ds)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(num * 32)
+    })
+.
+
+// =============================================================================
+// 5. SMapsDs — Persistent Ordered Map (`utSMapsDs.erl`)
+// =============================================================================
+
+map_put_all(ds: Map<u64, u64>, num: u64, delta: u64): Map<u64, u64> ->
+    out = ds,
+    i: u64 = 1,
+    while i <= num { maps:put(out, i, i + delta), i += 1 },
+    return out
+.
+
+map_read_all(ds: Map<u64, u64>, num: u64): u64 ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += maps:get_or(ds, i, 0),
+        i += 1
+    },
+    return sum
+.
+
+map_for_all(ds: Map<u64, u64>): u64 ->
+    sum: u64 = 0,
+    for v in [val || _ := val <- ds] { sum += v },
+    return sum
+.
+
+map_del_all(ds: Map<u64, u64>, num: u64): Map<u64, u64> ->
+    out = ds,
+    i: u64 = 1,
+    while i <= num { maps:remove(out, i), i += 1 },
+    return out
+.
+
+bench_s_maps(num: u64): Result<TrialSample, String> ->
+    empty: Map<u64, u64> = maps:new(),
+    t1 = time:monotonic_ns(),
+    ds = map_put_all(empty, num, 0),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(ds),
+    t3_0 = time:monotonic_ns(),
+    r_sum = map_read_all(reading, num),
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    ds = map_put_all(ds, num, 1),
+    t4 = time:monotonic_ns(),
+
+    walking = clone(ds),
+    t5_0 = time:monotonic_ns(),
+    f_sum = map_for_all(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    ds = map_del_all(ds, num),
+    t6 = time:monotonic_ns(),
+    assert(len(ds) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(num * 24)
+    })
+.
+
+// =============================================================================
+// 6. SQueueDs & SStackDs — FIFO Queue (`utSQueueDs.erl`) & LIFO Stack (`utSUtLifoDs.erl`)
+// =============================================================================
+
+queue_insert(num: u64): queue::Queue<u64> ->
+    q: queue::Queue<u64> = queue:new(),
+    i: u64 = 1,
+    while i <= num { q = queue:push(q, i), i += 1 },
+    return q
+.
+
+queue_read(q: queue::Queue<u64>, num: u64): u64 ->
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < num {
+        sum += queue:peek(q) ?? 0,
+        i += 1
+    },
+    return sum
+.
+
+queue_for(q: queue::Queue<u64>): u64 ->
+    sum: u64 = 0,
+    for v in queue:to_list(q) { sum += v },
+    return sum
+.
+
+queue_delete(q: queue::Queue<u64>, num: u64): u64 ->
+    cur = q,
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < num {
+        {next, item} = queue:pop(cur),
+        cur = next,
+        sum += item ?? 0,
+        i += 1
+    },
+    return sum
+.
+
+bench_s_queue(num: u64): Result<TrialSample, String> ->
+    t1 = time:monotonic_ns(),
+    q = queue_insert(num),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(q),
+    t3_0 = time:monotonic_ns(),
+    r_sum = queue_read(reading, num),
+    t3 = time:monotonic_ns(),
+    assert(r_sum == num),
+
+    walking = clone(q),
+    t5_0 = time:monotonic_ns(),
+    f_sum = queue_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    d_sum = queue_delete(q, num),
+    t6 = time:monotonic_ns(),
+    assert(d_sum == sum_1_to(num)),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(48 + num * 8)
+    })
+.
+
+stack_insert(num: u64): stack::Stack<u64> ->
+    st: stack::Stack<u64> = stack:new(),
+    i: u64 = 1,
+    while i <= num { st = stack:push(st, i), i += 1 },
+    return st
+.
+
+stack_read(st: stack::Stack<u64>, num: u64): u64 ->
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < num {
+        sum += stack:peek(st) ?? 0,
+        i += 1
+    },
+    return sum
+.
+
+stack_for(st: stack::Stack<u64>): u64 ->
+    sum: u64 = 0,
+    for v in st.values { sum += v },
+    return sum
+.
+
+stack_delete(st: stack::Stack<u64>, num: u64): u64 ->
+    cur = st,
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < num {
+        {next, item} = stack:pop(cur),
+        cur = next,
+        sum += item ?? 0,
+        i += 1
+    },
+    return sum
+.
+
+bench_s_stack(num: u64): Result<TrialSample, String> ->
+    t1 = time:monotonic_ns(),
+    st = stack_insert(num),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(st),
+    t3_0 = time:monotonic_ns(),
+    r_sum = stack_read(reading, num),
+    t3 = time:monotonic_ns(),
+    assert(r_sum == num * num),
+
+    walking = clone(st),
+    t5_0 = time:monotonic_ns(),
+    f_sum = stack_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    d_sum = stack_delete(st, num),
+    t6 = time:monotonic_ns(),
+    assert(d_sum == sum_1_to(num)),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + num * 8)
+    })
+.
+
+// =============================================================================
+// 7. SSetsDs, SOrdsetsDs & SGb_treesDs (`utSSetsDs.erl`, `utSOrdsetsDs.erl`, `utSGb_treesDs.erl`)
+// =============================================================================
+
+sets_insert(num: u64): sets::Set<u64> ->
+    s: sets::Set<u64> = sets:new(),
+    i: u64 = 1,
+    while i <= num { s = sets:add_element(s, i), i += 1 },
+    return s
+.
+
+sets_read(s: sets::Set<u64>, num: u64): u64 ->
+    i: u64 = 1,
+    hits: u64 = 0,
+    while i <= num {
+        if sets:is_element(s, i) -> begin hits += 1 end end,
+        i += 1
+    },
+    return hits
+.
+
+sets_for(s: sets::Set<u64>): u64 ->
+    sum: u64 = 0,
+    for v in sets:to_list(s) { sum += v },
+    return sum
+.
+
+sets_delete(s: sets::Set<u64>, num: u64): sets::Set<u64> ->
+    out = s,
+    i: u64 = 1,
+    while i <= num { out = sets:del_element(out, i), i += 1 },
+    return out
+.
+
+bench_s_sets(num: u64): Result<TrialSample, String> ->
+    t1 = time:monotonic_ns(),
+    s = sets_insert(num),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(s),
+    t3_0 = time:monotonic_ns(),
+    hits = sets_read(reading, num),
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    walking = clone(s),
+    t5_0 = time:monotonic_ns(),
+    f_sum = sets_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    s = sets_delete(s, num),
+    t6 = time:monotonic_ns(),
+    assert(sets:size(s) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(num * 16)
+    })
+.
+
+ordsets_insert(num: u64): Vec<u64> ->
+    s: Vec<u64> = ordsets:new(),
+    i: u64 = 1,
+    while i <= num { s = ordsets:add_element(s, i), i += 1 },
+    return s
+.
+
+ordsets_read(s: Vec<u64>, num: u64): u64 ->
+    i: u64 = 1,
+    hits: u64 = 0,
+    while i <= num {
+        if ordsets:is_element(s, i) -> begin hits += 1 end end,
+        i += 1
+    },
+    return hits
+.
+
+ordsets_for(s: Vec<u64>): u64 ->
+    sum: u64 = 0,
+    for v in ordsets:to_list(s) { sum += v },
+    return sum
+.
+
+ordsets_delete(s: Vec<u64>, num: u64): Vec<u64> ->
+    out = s,
+    i = num,
+    while i > 0 { out = ordsets:del_element(out, i), i -= 1 },
+    return out
+.
+
+bench_s_ordsets(num: u64): Result<TrialSample, String> ->
+    t1 = time:monotonic_ns(),
+    s = ordsets_insert(num),
+    t2 = time:monotonic_ns(),
+
+    reading = clone(s),
+    t3_0 = time:monotonic_ns(),
+    hits = ordsets_read(reading, num),
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    walking = clone(s),
+    t5_0 = time:monotonic_ns(),
+    f_sum = ordsets_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    s = ordsets_delete(s, num),
+    t6 = time:monotonic_ns(),
+    assert(ordsets:size(s) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + num * 8)
+    })
+.
+
+gbt_insert(num: u64): gb_trees::Tree<u64, u64> ->
+    tr: gb_trees::Tree<u64, u64> = gb_trees:empty(),
+    i: u64 = 1,
+    while i <= num { tr = gb_trees:enter(tr, i, i), i += 1 },
+    return tr
+.
+
+gbt_read(tr: gb_trees::Tree<u64, u64>, num: u64): u64 ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += gb_trees:lookup(tr, i) ?? 0,
+        i += 1
+    },
+    return sum
+.
+
+gbt_update(tr: gb_trees::Tree<u64, u64>, num: u64): gb_trees::Tree<u64, u64> ->
+    out = tr,
+    i: u64 = 1,
+    while i <= num { out = gb_trees:update(out, i, i + 1), i += 1 },
+    return out
+.
+
+gbt_for(tr: gb_trees::Tree<u64, u64>): u64 ->
+    sum: u64 = 0,
+    for pair in gb_trees:to_list(tr) {
+        {_, v} = pair,
+        sum += v
+    },
+    return sum
+.
+
+gbt_delete(tr: gb_trees::Tree<u64, u64>, num: u64): gb_trees::Tree<u64, u64> ->
+    out = tr,
+    i = num,
+    while i > 0 {
+        out = gb_trees:delete_any(out, i),
+        i -= 1
+    },
+    return out
+.
+
+bench_s_gb_trees(num: u64): Result<TrialSample, String> ->
+    t1 = time:monotonic_ns(),
+    tr = gbt_insert(num),
+    t2 = time:monotonic_ns(),
+    byte_sz = 24 + gb_trees:size(clone(tr)) * 40,
+
+    reading = clone(tr),
+    t3_0 = time:monotonic_ns(),
+    r_sum = gbt_read(reading, num),
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    tr = gbt_update(tr, num),
+    t4 = time:monotonic_ns(),
+
+    walking = clone(tr),
+    t5_0 = time:monotonic_ns(),
+    f_sum = gbt_for(walking),
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    tr = gbt_delete(tr, num),
+    t6 = time:monotonic_ns(),
+    assert(gb_trees:size(tr) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+// =============================================================================
+// 8. SEtsSetDs & SEtsOrdDs — Typed Scalar ETS Row Tables (`utSEtsSetDs.erl`, `utSEtsOrdDs.erl`)
+// =============================================================================
+
+ets_insert_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        _ = ets:insert_u64_4(tbl, i, i, 0, 1)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+ets_read_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += ets:lookup_element_u64(tbl, i, 1)? ?? 0,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+ets_update_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        _ = ets:update_element_u64(tbl, i, 1, i + 1)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+ets_for_all(tbl: u64): Result<u64, String> ->
+    rows = ets:tab2list(tbl)?,
+    return Ok(len(rows))
+.
+
+ets_delete_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        _ = ets:delete_u64(tbl, i)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+bench_ets_kind(num: u64, ordered: bool): Result<TrialSample, String> ->
+    tbl = if ordered -> ets:new_ordered_set("u64,u64,u64,u64", 0)?; _ -> ets:new_set("u64,u64,u64,u64", 0)? end,
+    defer { _ = ets:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = ets_insert_all(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = ets:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    r_sum = ets_read_all(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    _ = ets_update_all(tbl, num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    row_cnt = ets_for_all(tbl)?,
+    t5 = time:monotonic_ns(),
+    assert(row_cnt == num),
+
+    t6_0 = time:monotonic_ns(),
+    _ = ets_delete_all(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(ets:len(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+// =============================================================================
+// 9. STableSetDs, STableOrdDs, SBagTableDs, SDupBagDs, SCacheTblDs, SZsetTblDs
+// =============================================================================
+
+tbl_set_insert(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = table:put(tbl, <<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+tbl_set_read(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += unwrap_u64_row(table:get(tbl, <<i:64/big>>)?)?,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+tbl_set_update(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = table:put(tbl, <<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+tbl_set_for(tbl: u64): Result<u64, String> ->
+    cursor: u64 = 0,
+    more = true,
+    sum: u64 = 0,
+    while more {
+        {next_c, rows} = table:scan(tbl, cursor, 256)?,
+        sum += sum_kv_pairs(rows)?,
+        cursor = next_c,
+        more = cursor != 0
+    },
+    return Ok(sum)
+.
+
+tbl_set_delete(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = table:remove(tbl, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+bench_table_set(num: u64): Result<TrialSample, String> ->
+    tbl = table:new()?,
+    defer { _ = table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = tbl_set_insert(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = table:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    r_sum = tbl_set_read(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    _ = tbl_set_update(tbl, num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = tbl_set_for(tbl)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    _ = tbl_set_delete(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+tbl_ord_insert(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = ordered_set_table:put(tbl, <<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+tbl_ord_read(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += unwrap_u64_row(ordered_set_table:get(tbl, <<i:64/big>>)?)?,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+tbl_ord_update(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = ordered_set_table:put(tbl, <<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+tbl_ord_for(tbl: u64): Result<u64, String> ->
+    cur = ordered_set_table:first(tbl)?,
+    sum: u64 = 0,
+    while true {
+        case cur of
+            Some(entry) -> begin
+                {k, v} = entry,
+                sum += decode_u64_bin(v)?,
+                cur = ordered_set_table:next(tbl, k)?
+            end;
+            None -> begin return Ok(sum) end
+        end
+    },
+    return Ok(sum)
+.
+
+tbl_ord_delete(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = ordered_set_table:remove(tbl, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+bench_table_ord(num: u64): Result<TrialSample, String> ->
+    tbl = ordered_set_table:new()?,
+    defer { _ = ordered_set_table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = tbl_ord_insert(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = ordered_set_table:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    r_sum = tbl_ord_read(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    _ = tbl_ord_update(tbl, num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = tbl_ord_for(tbl)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    _ = tbl_ord_delete(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(ordered_set_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+sum_bin_vec(vals: Vec<Binary>): Result<u64, String> ->
+    sum: u64 = 0,
+    for b in vals { sum += decode_u64_bin(b)? },
+    return Ok(sum)
+.
+
+bag_insert_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        k = (i - 1) / 4,
+        _ = bag_table:insert(tbl, <<k:64/big>>, <<i:64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+bag_read_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    hits: u64 = 0,
+    while i <= num {
+        k = (i - 1) / 4,
+        if bag_table:contains(tbl, <<k:64/big>>, <<i:64/big>>)? -> begin hits += 1 end end,
+        i += 1
+    },
+    return Ok(hits)
+.
+
+bag_for_all(tbl: u64, num: u64): Result<u64, String> ->
+    buckets = (num + 3) / 4,
+    k: u64 = 0,
+    sum: u64 = 0,
+    while k < buckets {
+        sum += sum_bin_vec(bag_table:lookup(tbl, <<k:64/big>>)?)?,
+        k += 1
+    },
+    return Ok(sum)
+.
+
+bag_del_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        k = (i - 1) / 4,
+        _ = bag_table:delete_object(tbl, <<k:64/big>>, <<i:64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+bench_bag_table(num: u64): Result<TrialSample, String> ->
+    tbl = bag_table:new()?,
+    defer { _ = bag_table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = bag_insert_all(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = bag_table:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    hits = bag_read_all(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = bag_for_all(tbl, num)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    _ = bag_del_all(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(bag_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+dupbag_insert_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        k = (i - 1) / 4,
+        _ = duplicate_bag_table:insert(tbl, <<k:64/big>>, <<i:64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+dupbag_read_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    hits: u64 = 0,
+    while i <= num {
+        k = (i - 1) / 4,
+        if duplicate_bag_table:contains(tbl, <<k:64/big>>, <<i:64/big>>)? -> begin hits += 1 end end,
+        i += 1
+    },
+    return Ok(hits)
+.
+
+dupbag_for_all(tbl: u64, num: u64): Result<u64, String> ->
+    buckets = (num + 3) / 4,
+    k: u64 = 0,
+    sum: u64 = 0,
+    while k < buckets {
+        sum += sum_bin_vec(duplicate_bag_table:lookup(tbl, <<k:64/big>>)?)?,
+        k += 1
+    },
+    return Ok(sum)
+.
+
+dupbag_del_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num {
+        k = (i - 1) / 4,
+        _ = duplicate_bag_table:delete_object(tbl, <<k:64/big>>, <<i:64/big>>)?,
+        i += 1
+    },
+    return Ok(num)
+.
+
+bench_dup_bag_table(num: u64): Result<TrialSample, String> ->
+    tbl = duplicate_bag_table:new()?,
+    defer { _ = duplicate_bag_table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = dupbag_insert_all(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = duplicate_bag_table:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    hits = dupbag_read_all(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = dupbag_for_all(tbl, num)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    _ = dupbag_del_all(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(duplicate_bag_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+cache_insert_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = cache_table:put_ex(tbl, <<i:64/big>>, <<i:64/big>>, 60000)?, i += 1 },
+    return Ok(num)
+.
+
+cache_read_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += unwrap_u64_row(cache_table:get(tbl, <<i:64/big>>)?)?,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+cache_update_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    hits: u64 = 0,
+    while i <= num {
+        if cache_table:touch(tbl, <<i:64/big>>)? -> begin hits += 1 end end,
+        i += 1
+    },
+    return Ok(hits)
+.
+
+cache_for_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    live: u64 = 0,
+    while i <= num {
+        if (cache_table:ttl(tbl, <<i:64/big>>)? ?? 0) > 0 -> begin live += 1 end end,
+        i += 1
+    },
+    return Ok(live)
+.
+
+cache_del_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = cache_table:remove(tbl, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+bench_cache_table(num: u64): Result<TrialSample, String> ->
+    tbl = cache_table:new(num * 2, num * 256)?,
+    defer { _ = cache_table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = cache_insert_all(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = cache_table:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    r_sum = cache_read_all(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    touched = cache_update_all(tbl, num)?,
+    t4 = time:monotonic_ns(),
+    assert(touched == num),
+
+    t5_0 = time:monotonic_ns(),
+    live = cache_for_all(tbl, num)?,
+    t5 = time:monotonic_ns(),
+    assert(live == num),
+
+    t6_0 = time:monotonic_ns(),
+    _ = cache_del_all(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(cache_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+zset_insert_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    s: f64 = 1.0,
+    while i <= num {
+        _ = zset_table:zadd(tbl, <<i:64/big>>, s)?,
+        s += 1.0,
+        i += 1
+    },
+    return Ok(num)
+.
+
+zset_read_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    hits: u64 = 0,
+    while i <= num {
+        case zset_table:zscore(tbl, <<i:64/big>>)? of
+            Some(_) -> hits += 1;
+            None -> _ = 0
+        end,
+        i += 1
+    },
+    return Ok(hits)
+.
+
+zset_update_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = zset_table:zincrby(tbl, <<i:64/big>>, 1.0)?, i += 1 },
+    return Ok(num)
+.
+
+zset_for_all(tbl: u64, num: u64): Result<u64, String> ->
+    rows = zset_table:zrange(tbl, 0, num - 1)?,
+    sum: u64 = 0,
+    for row in rows {
+        {m, _} = row,
+        sum += decode_u64_bin(m)?
+    },
+    return Ok(sum)
+.
+
+zset_del_all(tbl: u64, num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = zset_table:zrem(tbl, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+bench_zset_table(num: u64): Result<TrialSample, String> ->
+    tbl = zset_table:new(num * 2, num * 256)?,
+    defer { _ = zset_table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    _ = zset_insert_all(tbl, num)?,
+    t2 = time:monotonic_ns(),
+    byte_sz = zset_table:used_bytes(tbl)?,
+
+    t3_0 = time:monotonic_ns(),
+    hits = zset_read_all(tbl, num)?,
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    t4_0 = time:monotonic_ns(),
+    _ = zset_update_all(tbl, num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = zset_for_all(tbl, num)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num)),
+
+    t6_0 = time:monotonic_ns(),
+    _ = zset_del_all(tbl, num)?,
+    t6 = time:monotonic_ns(),
+    assert(zset_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+// =============================================================================
+// 10. SPTermDs & SAtomicsDs (`utPTermDs.erl`, `utAtomicsDs.erl`)
+// =============================================================================
+
+pterm_insert_all(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = persistent_term:put(<<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+pterm_read_all(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    sum: u64 = 0,
+    while i <= num {
+        sum += unwrap_u64_row(persistent_term:get(<<i:64/big>>)?)?,
+        i += 1
+    },
+    return Ok(sum)
+.
+
+pterm_update_all(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = persistent_term:put(<<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+pterm_for_all(): Result<u64, String> ->
+    rows = persistent_term:get()?,
+    sum: u64 = 0,
+    for row in rows {
+        {_, v} = row,
+        case v of
+            <<n:64/big>> -> sum += n;
+            _ -> return Err("expected 8-byte u64 persistent_term")
+        end
+    },
+    return Ok(sum)
+.
+
+pterm_del_all(num: u64): Result<u64, String> ->
+    i: u64 = 1,
+    while i <= num { _ = persistent_term:erase(<<i:64/big>>)?, i += 1 },
+    return Ok(num)
+.
+
+bench_pterm(num: u64): Result<TrialSample, String> ->
+    t1 = time:monotonic_ns(),
+    _ = pterm_insert_all(num)?,
+    t2 = time:monotonic_ns(),
+    {pt_cnt, byte_sz} = persistent_term:info()?,
+    assert(pt_cnt == num),
+
+    t3_0 = time:monotonic_ns(),
+    r_sum = pterm_read_all(num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    _ = pterm_update_all(num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = pterm_for_all()?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    _ = pterm_del_all(num)?,
+    t6 = time:monotonic_ns(),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+atomics_insert(arr: u64, num: u64): Result<u64, String> ->
+    i: u64 = 0,
+    while i < num { _ = atomic:array_store_u64(arr, i, i + 1)?, i += 1 },
+    return Ok(num)
+.
+
+atomics_read(arr: u64, num: u64): Result<u64, String> ->
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < num { sum += atomic:array_load_u64(arr, i)?, i += 1 },
+    return Ok(sum)
+.
+
+atomics_update(arr: u64, num: u64): Result<u64, String> ->
+    i: u64 = 0,
+    while i < num { _ = atomic:array_fetch_add_u64(arr, i, 1)?, i += 1 },
+    return Ok(num)
+.
+
+atomics_for(arr: u64): Result<u64, String> ->
+    n = atomic:array_len(arr)?,
+    i: u64 = 0,
+    sum: u64 = 0,
+    while i < n { sum += atomic:array_load_u64(arr, i)?, i += 1 },
+    return Ok(sum)
+.
+
+bench_atomics(num: u64): Result<TrialSample, String> ->
+    arr = atomic:new_u64_array(num)?,
+    defer { _ = atomic:close(arr) },
+
+    t1 = time:monotonic_ns(),
+    _ = atomics_insert(arr, num)?,
+    t2 = time:monotonic_ns(),
+
+    t3_0 = time:monotonic_ns(),
+    r_sum = atomics_read(arr, num)?,
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    t4_0 = time:monotonic_ns(),
+    _ = atomics_update(arr, num)?,
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_sum = atomics_for(arr)?,
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::NotSupport,
+        term_size: SizeMetric::Bytes(num * 8)
+    })
+.
+
+// =============================================================================
+// 11. Complex Heterogeneous Term Workloads (`DsTest/utTestDs.erl` `makeK`/`makeV`/`makeV2`)
+// =============================================================================
+
+prebuild_complex_kv(num: u64): Result<{Vec<Binary>, Vec<Binary>, Vec<Binary>, Vec<term::Term>, Vec<term::Term>}, String> ->
+    keys: Vec<Binary> = vec:with_capacity(num),
+    vals1: Vec<Binary> = vec:with_capacity(num),
+    vals2: Vec<Binary> = vec:with_capacity(num),
+    tvals1: Vec<term::Term> = vec:with_capacity(num),
+    tvals2: Vec<term::Term> = vec:with_capacity(num),
+    i: u64 = 1,
+    while i <= num {
+        k_term = make_k(i)?,
+        v1_term = make_v(i)?,
+        v2_term = make_v2(i)?,
+        vec:push(keys, table:key(k_term)?),
+        vec:push(vals1, term:term_to_binary(clone(v1_term))?),
+        vec:push(vals2, term:term_to_binary(clone(v2_term))?),
+        vec:push(tvals1, v1_term),
+        vec:push(tvals2, v2_term),
+        i += 1
+    },
+    return Ok({keys, vals1, vals2, tvals1, tvals2})
+.
+
+bench_complex_pd(num: u64): Result<TrialSample, String> ->
+    {keys, vals1, vals2, _, _} = prebuild_complex_kv(num)?,
+    _ = process_dict:erase()?,
+    defer { _ = process_dict:erase() },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { _ = process_dict:put(clone(keys[i]), clone(vals1[i]))?, i += 1 },
+    t2 = time:monotonic_ns(),
+
+    i = 0,
+    bytes_read: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        bytes_read += len(process_dict:get(clone(keys[i]))? ?? <<>>),
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(bytes_read > 0),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { _ = process_dict:put(clone(keys[i]), clone(vals2[i]))?, i += 1 },
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    entries = process_dict:get()?,
+    walk_cnt: u64 = 0,
+    for row in entries {
+        {k, _} = row,
+        if option:is_some(process_dict:get(k)?) -> begin walk_cnt += 1 end end
+    },
+    t5 = time:monotonic_ns(),
+    assert(walk_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { _ = process_dict:erase(clone(keys[i]))?, i += 1 },
+    t6 = time:monotonic_ns(),
+    assert(process_dict:size()? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::NoSize
+    })
+.
+
+bench_complex_tuple(num: u64): Result<TrialSample, String> ->
+    {_, _, _, tvals1, tvals2} = prebuild_complex_kv(num)?,
+    ds = tuple_init(num)?,
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { ds[i] = term:box_term(clone(tvals1[i]))?, i += 1 },
+    t2 = time:monotonic_ns(),
+    byte_sz = len(term:term_to_binary(term::Term::Tuple(clone(ds)))?),
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        _ = term:unbox_term(clone(ds[i]))?,
+        hits += 1,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { ds[i] = term:box_term(clone(tvals2[i]))?, i += 1 },
+    t4 = time:monotonic_ns(),
+
+    i = 0,
+    f_hits: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    while i < num {
+        _ = term:unbox_term(clone(ds[i]))?,
+        f_hits += 1,
+        i += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_hits == num),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::NotSupport,
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_maps(num: u64): Result<TrialSample, String> ->
+    {keys, vals1, vals2, tvals1, tvals2} = prebuild_complex_kv(num)?,
+    total_val_bytes: u64 = 0,
+    for b in vals1 { total_val_bytes += len(b) },
+    skeys: Vec<String> = vec:with_capacity(num),
+    for b in keys {
+        total_val_bytes += len(b),
+        vec:push(skeys, hex:encode(b))
+    },
+    _ = vals2,
+
+    ds: Map<String, Heap<term::Term>> = maps:new(),
+    boxed1: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    boxed2: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    bi: u64 = 0,
+    while bi < num {
+        vec:push(boxed1, term:box_term(clone(tvals1[bi]))?),
+        vec:push(boxed2, term:box_term(clone(tvals2[bi]))?),
+        bi += 1
+    },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { maps:put(ds, clone(skeys[i]), clone(boxed1[i])), i += 1 },
+    t2 = time:monotonic_ns(),
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(maps:get(ds, clone(skeys[i]))) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { maps:put(ds, clone(skeys[i]), clone(boxed2[i])), i += 1 },
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_cnt = len([v || _ := v <- ds]),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { maps:remove(ds, clone(skeys[i])), i += 1 },
+    t6 = time:monotonic_ns(),
+    assert(len(ds) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(total_val_bytes + num * 16)
+    })
+.
+
+clist_find(entries: list::List<{String, Heap<term::Term>}>, key: String): Result<bool, String> ->
+    return Ok(option:is_some(list:keyfind(entries, key)?))
+.
+
+clist_edit(
+    entries: list::List<{String, Heap<term::Term>}>,
+    scratch: Vec<{String, Heap<term::Term>}>,
+    key: String,
+    new_val: Option<Heap<term::Term>>
+): Result<{list::List<{String, Heap<term::Term>}>, Vec<{String, Heap<term::Term>}>}, String> ->
+    rem = entries,
+    prefix = scratch,
+    vec:clear(prefix),
+    while true {
+        case list:uncons(rem)? of
+            Some(step) -> begin
+                {head, tail} = step,
+                {k, v} = head,
+                if k == clone(key) -> begin
+                    rem = tail,
+                    case new_val of
+                        Some(nv) -> rem = list:cons({key, nv}, rem)?;
+                        None -> _ = 0
+                    end,
+                    break
+                end; _ -> begin
+                    vec:push(prefix, {k, v}),
+                    rem = tail
+                end end
+            end;
+            None -> begin break end
+        end
+    },
+    i = len(prefix),
+    while i > 0 {
+        i -= 1,
+        rem = list:cons(clone(prefix[i]), rem)?
+    },
+    return Ok({rem, prefix})
+.
+
+bench_complex_lists(num: u64, max_quad: u64): Result<TrialSample, String> ->
+    if num > max_quad -> begin return Ok(skipped_sample()) end end,
+    {keys, vals1, _, tvals1, tvals2} = prebuild_complex_kv(num)?,
+    byte_sz: u64 = num * 24,
+    for b in vals1 { byte_sz += len(b) },
+    skeys: Vec<String> = vec:with_capacity(num),
+    for b in keys {
+        byte_sz += len(b),
+        vec:push(skeys, hex:encode(b))
+    },
+    boxed1: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    boxed2: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    bi: u64 = 0,
+    while bi < num {
+        vec:push(boxed1, term:box_term(clone(tvals1[bi]))?),
+        vec:push(boxed2, term:box_term(clone(tvals2[bi]))?),
+        bi += 1
+    },
+
+    ds: list::List<{String, Heap<term::Term>}> = list:new(),
+    t1 = time:monotonic_ns(),
+    i = num,
+    while i > 0 {
+        i -= 1,
+        ds = list:cons({clone(skeys[i]), clone(boxed1[i])}, ds)?
+    },
+    t2 = time:monotonic_ns(),
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if clist_find(clone(ds), clone(skeys[i]))? -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    scratch: Vec<{String, Heap<term::Term>}> = vec:with_capacity(num),
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num {
+        {next_ds, next_scratch} = clist_edit(ds, scratch, clone(skeys[i]), Some(clone(boxed2[i])))?,
+        ds = next_ds,
+        scratch = next_scratch,
+        i += 1
+    },
+    t4 = time:monotonic_ns(),
+
+    cur = clone(ds),
+    f_cnt: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    f_cnt = list:length(cur)?,
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num {
+        {next_ds, next_scratch} = clist_edit(ds, scratch, clone(skeys[i]), None)?,
+        ds = next_ds,
+        scratch = next_scratch,
+        i += 1
+    },
+    t6 = time:monotonic_ns(),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_table(num: u64, ordered: bool): Result<TrialSample, String> ->
+    {keys, vals1, vals2, _, _} = prebuild_complex_kv(num)?,
+    if ordered -> begin
+        tbl = ordered_set_table:new()?,
+        defer { _ = ordered_set_table:close(tbl) },
+        t1 = time:monotonic_ns(),
+        i: u64 = 0,
+        while i < num { _ = ordered_set_table:put(tbl, clone(keys[i]), clone(vals1[i]))?, i += 1 },
+        t2 = time:monotonic_ns(),
+        byte_sz = ordered_set_table:used_bytes(tbl)?,
+
+        i = 0,
+        hits: u64 = 0,
+        t3_0 = time:monotonic_ns(),
+        while i < num {
+            if option:is_some(ordered_set_table:get(tbl, clone(keys[i]))?) -> begin hits += 1 end end,
+            i += 1
+        },
+        t3 = time:monotonic_ns(),
+        assert(hits == num),
+
+        i = 0,
+        t4_0 = time:monotonic_ns(),
+        while i < num { _ = ordered_set_table:put(tbl, clone(keys[i]), clone(vals2[i]))?, i += 1 },
+        t4 = time:monotonic_ns(),
+
+        cur = ordered_set_table:first(tbl)?,
+        f_cnt: u64 = 0,
+        t5_0 = time:monotonic_ns(),
+        while true {
+            case cur of
+                Some({k, _}) -> begin f_cnt += 1, cur = ordered_set_table:next(tbl, k)? end;
+                None -> begin break end
+            end
+        },
+        t5 = time:monotonic_ns(),
+        assert(f_cnt == num),
+
+        i = 0,
+        t6_0 = time:monotonic_ns(),
+        while i < num { _ = ordered_set_table:remove(tbl, clone(keys[i]))?, i += 1 },
+        t6 = time:monotonic_ns(),
+
+        return Ok(TrialSample {
+            insert: Metric::Ns(t2 - t1),
+            read: Metric::Ns(t3 - t3_0),
+            update: Metric::Ns(t4 - t4_0),
+            traverse: Metric::Ns(t5 - t5_0),
+            delete: Metric::Ns(t6 - t6_0),
+            term_size: SizeMetric::Bytes(byte_sz)
+        })
+    end end,
+
+    tbl = table:new()?,
+    defer { _ = table:close(tbl) },
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { _ = table:put(tbl, clone(keys[i]), clone(vals1[i]))?, i += 1 },
+    t2 = time:monotonic_ns(),
+    byte_sz = table:used_bytes(tbl)?,
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(table:get(tbl, clone(keys[i]))?) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { _ = table:put(tbl, clone(keys[i]), clone(vals2[i]))?, i += 1 },
+    t4 = time:monotonic_ns(),
+
+    cursor: u64 = 0,
+    more = true,
+    f_cnt: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    while more {
+        {next_c, rows} = table:scan(tbl, cursor, 256)?,
+        f_cnt += len(rows),
+        cursor = next_c,
+        more = cursor != 0
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { _ = table:remove(tbl, clone(keys[i]))?, i += 1 },
+    t6 = time:monotonic_ns(),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_pterm(num: u64): Result<TrialSample, String> ->
+    {keys, vals1, vals2, _, _} = prebuild_complex_kv(num)?,
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { _ = persistent_term:put(clone(keys[i]), clone(vals1[i]))?, i += 1 },
+    t2 = time:monotonic_ns(),
+    {pt_cnt, byte_sz} = persistent_term:info()?,
+    assert(pt_cnt == num),
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(persistent_term:get(clone(keys[i]))?) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { _ = persistent_term:put(clone(keys[i]), clone(vals2[i]))?, i += 1 },
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    entries = persistent_term:get()?,
+    f_cnt = len(entries),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { _ = persistent_term:erase(clone(keys[i]))?, i += 1 },
+    t6 = time:monotonic_ns(),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+// =============================================================================
+// Dispatcher & Runner (`utSTestDs:start/0`, `runDs/2`, `runAvg/2`)
+// =============================================================================
+
+run_one(ds_name: String, num: u64, max_quad: u64): Result<TrialSample, String> ->
+    return case ds_name of
+        "SPdDs" -> bench_s_pd(num);
+        "STupleDs" -> bench_s_tuple(num);
+        "SVecDs" -> bench_s_vec(num);
+        "SStructDs" -> bench_s_struct(num);
+        "SListsDs" -> bench_s_lists(num, max_quad);
+        "SMapsDs" -> bench_s_maps(num);
+        "SQueueDs" -> bench_s_queue(num);
+        "SStackDs" -> bench_s_stack(num);
+        "SSetsDs" -> bench_s_sets(num);
+        "SOrdsetsDs" -> bench_s_ordsets(num);
+        "SGb_treesDs" -> bench_s_gb_trees(num);
+        "SEtsSetDs" -> bench_ets_kind(num, false);
+        "SEtsOrdDs" -> bench_ets_kind(num, true);
+        "STableSetDs" -> bench_table_set(num);
+        "STableOrdDs" -> bench_table_ord(num);
+        "SBagTableDs" -> bench_bag_table(num);
+        "SDupBagDs" -> bench_dup_bag_table(num);
+        "SCacheTblDs" -> bench_cache_table(num);
+        "SZsetTblDs" -> bench_zset_table(num);
+        "SPTermDs" -> bench_pterm(num);
+        "SAtomicsDs" -> bench_atomics(num);
+        "PdDs" -> bench_complex_pd(num);
+        "TupleDs" -> bench_complex_tuple(num);
+        "ListsDs" -> bench_complex_lists(num, max_quad);
+        "MapsDs" -> bench_complex_maps(num);
+        "TableSetDs" -> bench_complex_table(num, false);
+        "TableOrdDs" -> bench_complex_table(num, true);
+        "PTermDs" -> bench_complex_pterm(num);
+        _ -> Err(string:concat("unknown container: ", ds_name))
+    end
+.
+
+run_suite(ds_list: Vec<String>, v_nums: Vec<u64>, cnt: u64, show_detail: bool, max_quad: u64): Result<u64, String> ->
+    if cnt == 0 -> begin return Err("cnt must be >= 1") end end,
+    print("Ds benchmark...\n"),
+    all_results: Vec<Vec<Vec<TrialSample>>> = vec:with_capacity(len(ds_list)),
+
+    for ds_name in clone(ds_list) {
+        // Warm JIT once on size=8 outside recorded trials so V_Num=8 has zero compile overhead.
+        _ = run_one(clone(ds_name), 8, max_quad)?,
+        if show_detail -> begin print_detail_header() end end,
+        ds_scales: Vec<Vec<TrialSample>> = vec:with_capacity(len(v_nums)),
+        for num in clone(v_nums) {
+            trials: Vec<TrialSample> = vec:with_capacity(cnt),
+            r: u64 = 0,
+            while r < cnt {
+                sample = run_one(clone(ds_name), num, max_quad)?,
+                if show_detail -> begin print_detail_row(clone(ds_name), num, clone(sample)) end end,
+                vec:push(trials, sample),
+                r += 1
+            },
+            vec:push(ds_scales, trials)
+        },
+        vec:push(all_results, ds_scales)
+    },
+
+    if show_detail -> begin
+        print("Ds benchmark...Over calculate the AVG\n")
+    end end,
+
+    d_idx: u64 = 0,
+    while d_idx < len(ds_list) {
+        ds_name = clone(ds_list[d_idx]),
+        ds_scales = clone(all_results[d_idx]),
+        print_avg_header(),
+        s_idx: u64 = 0,
+        while s_idx < len(v_nums) {
+            print_avg_row(clone(ds_name), v_nums[s_idx], clone(ds_scales[s_idx])),
+            s_idx += 1
+        },
+        d_idx += 1
+    },
+    return Ok(len(ds_list))
+.
+
+start(): Result<u64, String> ->
+    return run_suite(default_ds_list(), default_v_nums(), 12, false, 4096)
+.
+
+start_quick(): Result<u64, String> ->
+    return run_suite(default_ds_list(), quick_v_nums(), 4, false, 2048)
+.
+
+start_complex(): Result<u64, String> ->
+    return run_suite(complex_ds_list(), default_v_nums(), 12, false, 2048)
+.
+
+parse_csv_strings(raw: String): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    for item in string:split(raw, ",", 'all') {
+        trimmed = string:trim(item),
+        if string:length(trimmed) > 0 -> begin vec:push(out, trimmed) end end
+    },
+    return out
+.
+
+parse_csv_numbers(raw: String): Result<Vec<u64>, String> ->
+    out: Vec<u64> = vec:new(),
+    for item in string:split(raw, ",", 'all') {
+        trimmed = string:trim(item),
+        if string:length(trimmed) > 0 -> begin
+            vec:push(out, measure_args:number(trimmed, 1048576)?)
+        end end
+    },
+    if len(out) == 0 -> begin return Err("expected at least one V_Num in --sizes=") end end,
+    return Ok(out)
+.
+
+main(): Result<u64, String> ->
+    args = os:args(),
+    quick = false,
+    detail = false,
+    complex = false,
+    cnt_override: Option<u64> = None,
+    max_quad_override: Option<u64> = None,
+    sizes_override: Option<Vec<u64>> = None,
+    only_override: Option<Vec<String>> = None,
+
+    for arg in args {
+        if arg == "--quick" -> begin quick = true end;
+           arg == "--detail" -> begin detail = true end;
+           arg == "--complex" -> begin complex = true end;
+           string:starts_with(arg, "--cnt=") -> begin
+               val = string:slice(clone(arg), 6, string:length(arg)),
+               cnt_override = Some(measure_args:number(val, 1000)?)
+           end;
+           string:starts_with(arg, "--max-quad=") -> begin
+               val = string:slice(clone(arg), 11, string:length(arg)),
+               max_quad_override = Some(measure_args:number(val, 1048576)?)
+           end;
+           string:starts_with(arg, "--sizes=") -> begin
+               val = string:slice(clone(arg), 8, string:length(arg)),
+               sizes_override = Some(parse_csv_numbers(val)?)
+           end;
+           string:starts_with(arg, "--only=") -> begin
+               val = string:slice(clone(arg), 7, string:length(arg)),
+               only_override = Some(parse_csv_strings(val))
+           end;
+           _ -> begin
+               return Err(string:concat("unknown argument: ", arg))
+           end
+        end
+    },
+
+    ds_list = case only_override of
+        Some(items) -> items;
+        None -> if complex -> complex_ds_list(); _ -> default_ds_list() end
+    end,
+    v_nums = case sizes_override of
+        Some(nums) -> nums;
+        None -> if quick -> quick_v_nums(); _ -> default_v_nums() end
+    end,
+    cnt = cnt_override ?? (if quick -> 4; _ -> 12 end),
+    max_quad = max_quad_override ?? (if quick -> 2048; _ -> 4096 end),
+
+    return run_suite(ds_list, v_nums, cnt, detail, max_quad)
+.

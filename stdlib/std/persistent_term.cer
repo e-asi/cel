@@ -1,16 +1,28 @@
 //! 当前运行域共享的只读多、更新少的键值。原始键和值为 Binary，多个 Actor 可见同一次更新。
 module persistent_term.
-export [get/1, get/2, put/2, erase/1].
+export [get/0, get/1, get/2, put/2, erase/1, info/0].
+
+/// 列出当前运行域内全部 `{键, 值}` 常量项，对应 Erlang `persistent_term:get/0`。
+get(): Result<Vec<{Binary, Binary}>, String> ->
+    std::persistent_term::entries().
 
 /// 查找当前值，缺键时返回 None。运行域退出时释放全部常量。
-get(key: Binary): Result<Option<Binary>, String> -> std::persistent_term::get(key).
+get(key: Binary): Result<Option<Binary>, String> ->
+    std::persistent_term::get(key).
 
 /// 缺键时返回调用方给出的缺省值。
 get(key: Binary, fallback: Binary): Result<Binary, String> ->
-    stored = get(key)?, Ok(stored ?? fallback).
+    stored = get(key)?,
+    Ok(stored ?? fallback).
 
 /// 整体替换键值，预算不足时保留原值，可通过 term:term_to_binary 写入结构化值。
-put(key: Binary, value: Binary): Result<bool, String> -> std::persistent_term::put(key,value).
+put(key: Binary, value: Binary): Result<bool, String> ->
+    std::persistent_term::put(key, value).
 
 /// 原子地移除键，原先存在时返回 true。
-erase(key: Binary): Result<bool, String> -> std::persistent_term::erase(key).
+erase(key: Binary): Result<bool, String> ->
+    std::persistent_term::erase(key).
+
+/// 返回 `{条目总数, 已占用字节数}`，对应 Erlang `persistent_term:info/0`。
+info(): Result<{u64, u64}, String> ->
+    std::persistent_term::info().

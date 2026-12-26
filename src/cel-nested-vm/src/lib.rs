@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Resumable execution of verified recursive Typed MIR.
 //! Cooperative Cranelift code runs over stackless frames with owned values.
 //! Each yield retains block, operation cursor, Phi predecessor and registers.

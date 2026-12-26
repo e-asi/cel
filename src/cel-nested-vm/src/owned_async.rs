@@ -815,7 +815,8 @@ fn is_read_only_table_point(callee:&str)->bool{
   "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"len"|"zrank"|"zrevrank"|"zrange"|"zrevrange"|"zrange_by_score"|"whereis"),
   "cache_table"=>matches!(point.operation,"ttl"|"len"|"whereis"),
   "ets"=>matches!(point.operation,"lookup_element_u64"|"member_u64"|"info"|"size"|"whereis"),
-  "atomic"=>matches!(point.operation,"load_u64"),
+  "atomic"=>matches!(point.operation,"load_u64"|"array_load_u64"|"array_load_i64"|"array_len"),
+  "persistent_term"=>matches!(point.operation,"get"|"entries"|"info"),
   "process_dict"=>matches!(point.operation,"get"|"size"),
   _=>false,
  }
