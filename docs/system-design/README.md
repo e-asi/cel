@@ -15,6 +15,7 @@
 | 文档 | 核心主题 |
 | --- | --- |
 | [模式匹配与多子句函数实现原理](pattern-matching.md) | 前端列表/记录/序列模式降级、多子句与守卫求值、常量表提取（直查数组/哈希表）、`receive ... of` 选择器编译 |
+| [二进制动态位段与零分配广义推导式编译器架构设计 `[目标架构规范]`](binary-bit-segments-and-comprehensions-design.md) | `:(expr)` 受检动态长度表达式与动态整数位宽、静态类型驱动省略 `/binary`、单遍标量字节游标零分配推导、目标缓冲直写与寄存器级亚字节（1..=64b）位流累加器 |
 | [所有权、借用检查与 Clone 消除原理](ownership-and-borrowing.md) | AST 部分移动检查、MIR `borrow_shadow` 审计、`Adopt`/`Retain` RC 计划、`UCOW` 边界冻结、逆向活跃性 Clone 消除 |
 | [所有权内存安全加固与只读借用免 Clone 系统设计 `[目标架构规范]`](ownership-safety-and-clone-ergonomics-design.md) | 3 类 Arena 句柄静默串改漏洞根因修复、`VectorPlan` 投影根与入参别名唯一性守卫、移除 `READONLY_STD_PREFIXES` 的全程序单调不动点只读参数推导、根冻结只读 `case` 免 `clone` 机制 |
 | [进程内零开销 `try / catch / after` 与抗崩溃 `defer` 系统设计 `[目标架构规范]`](try-catch-after-and-defer-design.md) | Erlang 四段式异常语义闭合、`defer` 至 `try ... after` 同源归一、`BasicBlock.fault_target` CoW 别名唯一性与活跃期保护、`CodeImage.site_fault_resume` 零内存膨胀跨挂起帧展开、Cranelift 零开销状态码着陆与惰性堆栈轨迹 |
@@ -25,6 +26,7 @@
 | 文档 | 核心主题 |
 | --- | --- |
 | [百万级 Erlang-on-Cel Actor 运行时与编译器系统设计 `[目标架构规范]`](erlang-actor-c1m-architecture.md) | `spawn` 与 `gen_server` 单态化展开、`'kill'` $\rightarrow$ `'killed'` 去中心化信号、28-bit 代次 `Pid` 分页表、320B 缓存行隔离 PCB（内嵌哨兵与 128B 帧）、双槽书签无锁邮箱、Per-Worker 双分层时间轮与 4000 Reductions 公平调度 |
+| [Erlang/OTP 经典设计哲学吸收与 Cel 可靠性及分布式演进系统设计 `[目标架构规范]`](erlang-otp-architecture-lessons.md) | SASL 级结构化崩溃报告与 `sys`/`tcp` 打通 C1M `Pid`、单态化 `dynamic_supervisor` 与 `Shutdown::Infinity`、错误内核 `RejectSender` 非致命过载防线、编译器 `pure` 净/脏模块门禁与 `--opt-info` 零悬崖诊断、纪元感知 `NodeUp`/`NodeDown`、四阶段 `Probating` 可逆热升级与会话脱水休眠 |
 | [Actor 消息收发、邮箱与寻址全链路](actor-messaging.md) | 无锁分段分页 `ActorDirectory`、无锁链式 MPSC 邮箱与无 ABA 节点回收、本地直达与标量叶子、`RefMailbox` O(1) 选择性接收 |
 | [调度器、可恢复执行与时间片抢占](scheduler-and-resumable-jit.md) | Work-Stealing 分片注入器与 Dekker 位图唤醒、无栈异步 MIR、`owned_async` 帧、Cranelift 可恢复 JIT 与 Funded 标量循环 |
 | [等待登记表、取消竞争与分层时间轮定时器](wait-registry-and-timers.md) | 256 分片 `WaitRegistry` 唯一赢家状态机、4 级 64 槽位图时间轮、多 Worker 分片 64 额度租约与 Windows 高分辨率 Parker |
