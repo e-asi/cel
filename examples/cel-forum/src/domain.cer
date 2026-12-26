@@ -1,0 +1,337 @@
+//! Cel 官方社区论坛纯数据领域模型（全部标注 `codec` 支持零样板 JSON / Term 编解码与协议平滑演进）。
+module domain.
+export [
+    TrustLevel,
+    TopicKind,
+    ProposalStage,
+    ReleaseMeta,
+    CategoryInfo,
+    User,
+    UserPublic,
+    Topic,
+    WikiRevision,
+    Post,
+    PostLikedPayload,
+    TopicSolvedPayload,
+    TrustPromotedPayload,
+    ForumEvent,
+    EventEnvelope,
+    RuntimePulse,
+    TagCount,
+    LeaderEntry,
+    TopicDetailView,
+    trust_level_rank/1,
+    trust_level_label/1,
+    topic_kind_label/1,
+    user_to_public/1,
+    default_categories/0,
+    is_valid_category/1
+].
+
+enum TrustLevel codec {
+    TL0Newcomer,
+    TL1Member,
+    TL2Regular,
+    Admin,
+}
+
+enum TopicKind codec {
+    Discussion,
+    Question,
+    ProposalRfc,
+    ReleaseNote,
+    Showcase,
+    Wiki,
+}
+
+enum ProposalStage codec {
+    Idea,
+    DraftRfc,
+    FinalComment,
+    Implemented,
+}
+
+struct ReleaseMeta codec {
+    version: String,
+    git_tag: String,
+    release_date: String,
+    tracking_ids: Vec<String>,
+}
+
+struct CategoryInfo codec {
+    slug: String,
+    name_zh: String,
+    name_en: String,
+    desc_zh: String,
+    desc_en: String,
+    color_hex: String,
+    admin_only_topic: bool,
+    topic_count: u64 = 0,
+}
+
+struct User codec {
+    id: u64,
+    username: String,
+    display_name: String,
+    bio: String = "",
+    avatar_hue: u64,
+    pwd_salt_hex: String,
+    pwd_hash_hex: String,
+    trust_level: TrustLevel,
+    topics_entered: u64 = 0,
+    posts_read: u64 = 0,
+    read_seconds: u64 = 0,
+    likes_received: u64 = 0,
+    solutions_count: u64 = 0,
+    posts_created: u64 = 0,
+    created_ms: u64,
+}
+
+struct UserPublic codec {
+    id: u64,
+    username: String,
+    display_name: String,
+    bio: String,
+    avatar_hue: u64,
+    trust_level: TrustLevel,
+    trust_rank: u64,
+    topics_entered: u64,
+    posts_read: u64,
+    read_seconds: u64,
+    likes_received: u64,
+    solutions_count: u64,
+    posts_created: u64,
+    created_ms: u64,
+}
+
+struct Topic codec {
+    id: u64,
+    category_slug: String,
+    kind: TopicKind,
+    title: String,
+    excerpt: String = "",
+    author_id: u64,
+    author_username: String,
+    author_hue: u64 = 190,
+    tags: Vec<String>,
+    is_pinned: bool = false,
+    is_locked: bool = false,
+    is_wiki: bool = false,
+    has_runnable_cer: bool = false,
+    proposal_stage: Option<ProposalStage>,
+    release_meta: Option<ReleaseMeta>,
+    solution_post_id: Option<u64>,
+    first_post_id: u64,
+    reply_count: u64 = 0,
+    like_count: u64 = 0,
+    view_count: u64 = 0,
+    created_ms: u64,
+    bumped_ms: u64,
+}
+
+struct WikiRevision codec {
+    rev: u64,
+    editor_id: u64,
+    editor_username: String,
+    summary: String,
+    body_md: String,
+    edited_ms: u64,
+}
+
+struct Post codec {
+    id: u64,
+    topic_id: u64,
+    floor_no: u64,
+    author_id: u64,
+    author_username: String,
+    author_hue: u64 = 190,
+    author_trust: TrustLevel,
+    reply_to_floor: Option<u64>,
+    body_md: String,
+    has_runnable_cer: bool = false,
+    like_count: u64 = 0,
+    is_wiki_post: bool = false,
+    wiki_rev: u64 = 1,
+    created_ms: u64,
+    updated_ms: u64,
+}
+
+struct PostLikedPayload codec {
+    topic_id: u64,
+    post_id: u64,
+    like_count: u64,
+    liked: bool,
+}
+
+struct TopicSolvedPayload codec {
+    topic_id: u64,
+    solution_post_id: Option<u64>,
+}
+
+struct TrustPromotedPayload codec {
+    user_id: u64,
+    username: String,
+    trust_level: TrustLevel,
+}
+
+enum ForumEvent codec {
+    TopicCreated(Topic),
+    PostCreated(Post),
+    PostEdited(Post),
+    PostLiked(PostLikedPayload),
+    TopicSolved(TopicSolvedPayload),
+    TrustPromoted(TrustPromotedPayload),
+}
+
+struct EventEnvelope codec {
+    seq: u64,
+    topic_id: u64,
+    ts_ms: u64,
+    event: ForumEvent,
+}
+
+struct RuntimePulse codec {
+    wal_seq: u64,
+    total_topics: u64,
+    total_posts: u64,
+    total_users: u64,
+    shared_table_bytes: u64,
+    online_viewers: u64,
+    ws_url: String,
+    sandbox_enabled: bool,
+}
+
+struct TagCount codec {
+    tag: String,
+    count: u64,
+}
+
+struct LeaderEntry codec {
+    user_id: u64,
+    username: String,
+    display_name: String,
+    avatar_hue: u64,
+    trust_level: TrustLevel,
+    score: u64,
+    solutions_count: u64,
+    likes_received: u64,
+}
+
+struct TopicDetailView codec {
+    topic: Topic,
+    posts: Vec<Post>,
+    liked_post_ids: Vec<u64>,
+    viewers: u64,
+    typing_users: Vec<String>,
+}
+
+trust_level_rank(tl: TrustLevel): u64 ->
+    case tl of
+        TrustLevel::TL0Newcomer -> 0;
+        TrustLevel::TL1Member -> 1;
+        TrustLevel::TL2Regular -> 2;
+        TrustLevel::Admin -> 3
+    end.
+
+trust_level_label(tl: TrustLevel): String ->
+    case tl of
+        TrustLevel::TL0Newcomer -> "TL0";
+        TrustLevel::TL1Member -> "TL1";
+        TrustLevel::TL2Regular -> "TL2";
+        TrustLevel::Admin -> "Admin"
+    end.
+
+topic_kind_label(kind: TopicKind): String ->
+    case kind of
+        TopicKind::Discussion -> "discussion";
+        TopicKind::Question -> "question";
+        TopicKind::ProposalRfc -> "rfc";
+        TopicKind::ReleaseNote -> "release";
+        TopicKind::Showcase -> "showcase";
+        TopicKind::Wiki -> "wiki"
+    end.
+
+user_to_public(u: User): UserPublic ->
+    rank = trust_level_rank(clone(u.trust_level)),
+    UserPublic {
+        id: u.id,
+        username: u.username,
+        display_name: u.display_name,
+        bio: u.bio,
+        avatar_hue: u.avatar_hue,
+        trust_level: u.trust_level,
+        trust_rank: rank,
+        topics_entered: u.topics_entered,
+        posts_read: u.posts_read,
+        read_seconds: u.read_seconds,
+        likes_received: u.likes_received,
+        solutions_count: u.solutions_count,
+        posts_created: u.posts_created,
+        created_ms: u.created_ms
+    }.
+
+default_categories(): Vec<CategoryInfo> ->
+    cats: Vec<CategoryInfo> = vec:new(),
+    cats.push(CategoryInfo {
+        slug: "announcements",
+        name_zh: "官方公告与版本发布",
+        name_en: "Announcements & Releases",
+        desc_zh: "版本发布说明、安全通告与核心路线图更新",
+        desc_en: "Official release notes, advisories, and roadmap milestones",
+        color_hex: "#77e9f4",
+        admin_only_topic: true
+    }),
+    cats.push(CategoryInfo {
+        slug: "help",
+        name_zh: "问答与排障",
+        name_en: "Q&A & Help",
+        desc_zh: "语法、所有权、并发与 OTP 排障求助（支持标记最佳答案与一键沙箱复现）",
+        desc_en: "Syntax, ownership, C1M concurrency & OTP troubleshooting with runnable repros",
+        color_hex: "#91e5b9",
+        admin_only_topic: false
+    }),
+    cats.push(CategoryInfo {
+        slug: "proposals",
+        name_zh: "语言与标准库提案",
+        name_en: "Proposals & RFCs",
+        desc_zh: "编译器优化、语法演进与标准库 API 草案讨论（Idea -> Draft RFC -> Implemented）",
+        desc_en: "Language evolution, compiler optimizations, and stdlib RFC discussions",
+        color_hex: "#c4b5fd",
+        admin_only_topic: false
+    }),
+    cats.push(CategoryInfo {
+        slug: "showcases",
+        name_zh: "生态库与作品展示",
+        name_en: "Libraries & Showcases",
+        desc_zh: "开源库首发、版本更新日志与架构代码评审",
+        desc_en: "Package launches, release changelogs, and architecture code reviews",
+        color_hex: "#ffd49c",
+        admin_only_topic: false
+    }),
+    cats.push(CategoryInfo {
+        slug: "learning",
+        name_zh: "趣学指南与协作 Wiki",
+        name_en: "Learning & Wikis",
+        desc_zh: "《Cel 趣学指南》28 章配套交流与 TL1+ 社区协同维护 Wiki",
+        desc_en: "Learn You Some Cel companion threads and TL1+ collaborative community wikis",
+        color_hex: "#7dd3fc",
+        admin_only_topic: false
+    }),
+    cats.push(CategoryInfo {
+        slug: "meta",
+        name_zh: "性能基准与站点反馈",
+        name_en: "Meta & Benchmarks",
+        desc_zh: "JIT/C1M 压测报告、调优实践与论坛自身功能演进反馈",
+        desc_en: "JIT/C1M benchmarks, tuning notes, and Cel Forum meta feedback",
+        color_hex: "#f9a8d4",
+        admin_only_topic: false
+    }),
+    cats.
+
+is_valid_category(slug: String): bool ->
+    slug == "announcements"
+        orelse slug == "help"
+        orelse slug == "proposals"
+        orelse slug == "showcases"
+        orelse slug == "learning"
+        orelse slug == "meta".

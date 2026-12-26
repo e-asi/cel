@@ -39,3 +39,9 @@
 | [共享表与资源槽目录底层实现](shared-tables-and-slot-dir.md) | 64K 分页代次 `SlotDirectory`、24B `SmallBytes`、`OrderedSet` 动态分区、`CacheTable` 采样 LRU、`ZSet` 56B 父链 Treap、`Bag` 三态自晋升 |
 | [内存分配、逻辑内存计量与代码映像生命周期](memory-and-code-lifetime.md) | 512 KiB MiMalloc/System 分流、`BufferPool`、原生段 `Meter` 与失败防泄漏、`CodeImage` 钉住与 `epoch` 防 ABA 热更新卸载 |
 | [分布式 Wire 协议、Reactor 向量写与信用流控](distributed-wire-and-flow-control.md) | `CELVAL01/02` 逻辑值编码、`CELACT06` 零新分配编解码、`CELPHL03` 握手、`mio` Reactor 空闲直写、双向累积信用流控 |
+
+## 五、全栈自举旗舰应用与生态参考架构
+
+| 文档 | 核心主题 |
+| --- | --- |
+| [Cel 官方社区论坛（`examples/cel-forum`）全栈自举系统架构设计 `[目标架构规范]`](cel-forum-architecture.md) | 对标 Erlang Forums 6 大核心版块与信任等级/Wiki/Solved 问答闭环、`ForumRootSup`（`RestForOne`）洋葱监督树、`disk_log` WAL + `dets` 零自定义原子落盘与 8 张大端序并发共享表（`ordered_set`/`bag`/`zset`/`cache`/`ets`）、PBKDF2+CSRF+滑动限流、REST+`std::ws`+`pg` 实时推送及复用 `CelCode`/`CelEditor` 帖内一键沙箱运行的零依赖 TS 前端 |

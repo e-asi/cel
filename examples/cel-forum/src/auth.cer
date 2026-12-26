@@ -1,0 +1,147 @@
+//! 密码学认证（PBKDF2-HMAC-SHA256 + 恒定时间比对）、有状态 TTL 会话、CSRF 校验与滑动窗口限流器。
+module auth.
+import domain.
+import std.binary.
+import std.cache_table.
+import std.crypto.
+import std.hex.
+import std.string.
+export [
+    SessionPrincipal,
+    hash_password/1,
+    verify_password/3,
+    create_session/3,
+    resolve_session/2,
+    verify_csrf/2,
+    revoke_session/2,
+    parse_cookie_sid/1,
+    check_rate_limit/6
+].
+
+struct SessionPrincipal codec {
+    user_id: u64,
+    trust_rank: u64,
+    csrf_token: String,
+}
+
+pbkdf2_rounds(): u64 ->
+    20000.
+
+session_ttl_ms(): u64 ->
+    604800000.
+
+/// 生成 16 字节密码学随机盐与 32 字节 PBKDF2-HMAC-SHA256 派生密钥，返回 `{salt_hex, hash_hex}`。
+hash_password(password: String): Result<{String, String}, String> ->
+    if string:length(clone(password)) < 6 ->
+        return Err("密码长度至少为 6 个字符")
+    end,
+    if string:length(clone(password)) > 128 ->
+        return Err("密码长度超出上限")
+    end,
+    salt = crypto:strong_rand_bytes(16)?,
+    dk = crypto:pbkdf2_hmac("sha256", string:to_binary(password), clone(salt), pbkdf2_rounds(), 32)?,
+    Ok({hex:encode(salt), hex:encode(dk)}).
+
+/// 使用 `crypto:hash_equals` 恒定时间验证密码，免疫时序侧信道探测。
+verify_password(password: String, salt_hex: String, expected_hash_hex: String): bool ->
+    case hex:decode(salt_hex) of
+        Err(_) -> false;
+        Ok(salt) ->
+            case hex:decode(expected_hash_hex) of
+                Err(_) -> false;
+                Ok(expected_dk) ->
+                    case crypto:pbkdf2_hmac("sha256", string:to_binary(password), salt, pbkdf2_rounds(), 32) of
+                        Ok(actual_dk) -> crypto:hash_equals(expected_dk, actual_dk);
+                        Err(_) -> false
+                    end
+            end
+    end.
+
+session_cache_key(raw_sid_hex: String): Result<Binary, String> ->
+    digest = crypto:sha256(string:to_binary(raw_sid_hex))?,
+    Ok(<<"sess:", digest/binary>>).
+
+/// 签发 7 天有效期的会话，仅在内存 `cache_table` 保存原始令牌的 SHA-256 摘要键，返回 `{raw_sid_hex, csrf_hex}`。
+create_session(sessions_cache: u64, user_id: u64, tl: domain::TrustLevel): Result<{String, String}, String> ->
+    raw_sid = hex:encode(crypto:strong_rand_bytes(24)?),
+    csrf_hex = hex:encode(crypto:strong_rand_bytes(16)?),
+    principal = SessionPrincipal {
+        user_id: user_id,
+        trust_rank: domain:trust_level_rank(tl),
+        csrf_token: clone(csrf_hex)
+    },
+    key = session_cache_key(clone(raw_sid))?,
+    _ = cache_table:put_ex(sessions_cache, key, string:to_binary(principal.to_json()), session_ttl_ms())?,
+    Ok({raw_sid, csrf_hex}).
+
+resolve_session(sessions_cache: u64, raw_sid_hex: String): Option<SessionPrincipal> ->
+    if len(raw_sid_hex) < 16 -> return None end,
+    case session_cache_key(raw_sid_hex) of
+        Err(_) -> None;
+        Ok(key) ->
+            case cache_table:get(sessions_cache, key) of
+                Ok(Some(bytes)) ->
+                    case string:from_binary(bytes) of
+                        Ok(json_str) ->
+                            case SessionPrincipal::from_json(json_str) of
+                                Ok(p) -> Some(p);
+                                Err(_) -> None
+                            end;
+                        Err(_) -> None
+                    end;
+                _ -> None
+            end
+    end.
+
+verify_csrf(principal: SessionPrincipal, header_token: String): bool ->
+    if len(header_token) == 0 orelse len(principal.csrf_token) == 0 ->
+        false;
+       _ ->
+        crypto:hash_equals(string:to_binary(principal.csrf_token), string:to_binary(string:trim(header_token)))
+    end.
+
+revoke_session(sessions_cache: u64, raw_sid_hex: String): bool ->
+    case session_cache_key(raw_sid_hex) of
+        Err(_) -> false;
+        Ok(key) ->
+            case cache_table:remove(sessions_cache, key) of
+                Ok(removed) -> removed;
+                Err(_) -> false
+            end
+    end.
+
+/// 从 HTTP `Cookie` 请求头安全解析 `cel_forum_sid=<hex>`。
+parse_cookie_sid(cookie_header: String): String ->
+    if len(cookie_header) == 0 -> return "" end,
+    parts = string:split(cookie_header, ";", 'all'),
+    for raw_part in parts {
+        item = string:trim(raw_part),
+        if item.starts_with("cel_forum_sid=") ->
+            return string:trim(item.slice(14, len(item)));
+           _ -> _ = 0
+        end
+    },
+    "".
+
+/// 基于 `cache_table` 毫秒 TTL 固定窗口桶的轻量防刷限流器；允许放行返回 `Ok(remaining)`，超额返回 `Err(retry_ms)`。
+check_rate_limit(sessions_cache: u64, scope: String, subject: String, max_hits: u64, window_ms: u64, now_ms: u64): Result<u64, u64> ->
+    win_id = if window_ms > 0 -> now_ms / window_ms; _ -> 0 end,
+    prefix_b = string:to_binary("rl:${scope}:${subject}:"),
+    key = <<prefix_b/binary, win_id:64/big>>,
+    cur: u64 = case cache_table:get(sessions_cache, clone(key)) of
+        Ok(Some(bytes)) ->
+            case bytes of
+                <<c:64/big>> -> c;
+                _ -> 0
+            end;
+        _ -> 0
+    end,
+    if cur >= max_hits ->
+        elapsed = if window_ms > 0 -> now_ms % window_ms; _ -> 0 end,
+        retry_ms = if window_ms > elapsed -> window_ms - elapsed; _ -> 1000 end,
+        Err(retry_ms);
+       _ ->
+        next = cur + 1,
+        _ = cache_table:put_ex(sessions_cache, key, <<next:64/big>>, window_ms),
+        Ok(max_hits - next)
+    end.

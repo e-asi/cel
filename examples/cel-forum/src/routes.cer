@@ -1,0 +1,676 @@
+//! HTTP/1.1 路由总控：正面清单 `public/` 静态资源 ETag/Gzip 缓存 + `/api/v1/*` 全部 18 个 REST 控制器 + `/feed.json`。
+module routes.
+import auth.
+import domain.
+import ledger_server.
+import query_engine.
+import sandbox_proxy.
+import table_owner.
+import web_reply.
+import std.binary.
+import std.crypto.
+import std.fs.
+import std.hex.
+import std.http.
+import std.http1.
+import std.json.
+import std.maps.
+import std.string.
+import std.table.
+import std.timer.
+import std.uri_string.
+import std.vec.
+import std.zlib.
+export [
+    RouteContext,
+    serve_connection/3
+].
+
+struct RouteContext {
+    tables: table_owner::Tables,
+    runner_url: String,
+    public_ws_url: String,
+}
+
+/// 严格正面白名单：仅允许访问 `public/` 下的固定前端资产，物理阻断对 `data/*.dets` 与 `data/*.log` 的任何 HTTP 读取！
+find_asset(path_only: String): Option<{String, String}> ->
+    case path_only of
+        "/" | "/index.html" -> Some({"public/index.html", "text/html; charset=utf-8"});
+        "/site.css" -> Some({"public/site.css", "text/css; charset=utf-8"});
+        "/forum.css" -> Some({"public/forum.css", "text/css; charset=utf-8"});
+        "/editor.css" -> Some({"public/editor.css", "text/css; charset=utf-8"});
+        "/cel-code.js" -> Some({"public/cel-code.js", "text/javascript; charset=utf-8"});
+        "/forum-markdown.js" -> Some({"public/forum-markdown.js", "text/javascript; charset=utf-8"});
+        "/cel-sandbox-drawer.js" -> Some({"public/cel-sandbox-drawer.js", "text/javascript; charset=utf-8"});
+        "/forum-api.js" -> Some({"public/forum-api.js", "text/javascript; charset=utf-8"});
+        "/forum-ws.js" -> Some({"public/forum-ws.js", "text/javascript; charset=utf-8"});
+        "/forum-app.js" -> Some({"public/forum-app.js", "text/javascript; charset=utf-8"});
+        "/favicon.svg" -> Some({"public/favicon.svg", "image/svg+xml"});
+        _ -> None
+    end.
+
+is_compressible(content_type: String): bool ->
+    string:starts_with(clone(content_type), "text/")
+        orelse string:starts_with(clone(content_type), "application/json")
+        orelse string:starts_with(content_type, "image/svg+xml").
+
+wants_gzip(head: Json, content_type: String): bool ->
+    if is_compressible(content_type) ->
+        ae = string:lower_ascii(http:header(head, "accept-encoding") ?? ""),
+        string:contains(ae, "gzip");
+       _ -> false
+    end.
+
+wants_keep_alive(head: Json): bool ->
+    conn = string:lower_ascii(http:header(head, "connection") ?? ""),
+    not string:contains(conn, "close").
+
+compute_etag(bytes: Binary): String ->
+    case crypto:sha256(bytes) of
+        Ok(digest) ->
+            hex_str = hex:encode(digest),
+            short_hex = string:slice(hex_str, 0, 16),
+            "\"${short_hex}\"";
+        Err(_) -> ""
+    end.
+
+etag_matches(if_none_match: String, etag: String): bool ->
+    if len(etag) == 0 orelse len(if_none_match) == 0 -> false;
+       _ ->
+        trimmed = string:trim(if_none_match),
+        trimmed == "*" orelse string:contains(trimmed, etag)
+    end.
+
+load_cached_asset(static_cache: u64, file: String, content_type: String, want_gzip: bool, head_only: bool): Result<{Binary, bool, String}, String> ->
+    etag_k = binary:from_utf8("etag:${file}"),
+    raw_k = binary:from_utf8("raw:${file}"),
+    gz_k = binary:from_utf8("gz:${file}"),
+    if static_cache != 0 ->
+        case table:get(static_cache, clone(etag_k)) of
+            Ok(Some(etag_bytes)) ->
+                etag = case binary:to_utf8(etag_bytes) of Ok(s) -> s; Err(_) -> "" end,
+                if head_only ->
+                    return Ok({binary:from_utf8(""), false, etag});
+                   want_gzip ->
+                    case table:get(static_cache, clone(gz_k)) of
+                        Ok(Some(gz_bytes)) -> return Ok({gz_bytes, true, etag});
+                        _ -> _ = false
+                    end;
+                   _ -> _ = false
+                end,
+                case table:get(static_cache, clone(raw_k)) of
+                    Ok(Some(raw_bytes)) -> return Ok({raw_bytes, false, etag});
+                    _ -> _ = false
+                end;
+            _ -> _ = false
+        end;
+       _ -> _ = false
+    end,
+    bytes = fs:read(file)?,
+    etag = compute_etag(clone(bytes)),
+    if static_cache != 0 ->
+        _ = table:put_if_absent(static_cache, raw_k, clone(bytes)),
+        if len(etag) > 0 ->
+            _ = table:put_if_absent(static_cache, etag_k, binary:from_utf8(clone(etag)));
+           _ -> _ = false
+        end;
+       _ -> _ = false
+    end,
+    if is_compressible(content_type) andalso len(bytes) >= 512 ->
+        case zlib:gzip(clone(bytes)) of
+            Ok(gz_bytes) ->
+                if static_cache != 0 ->
+                    _ = table:put_if_absent(static_cache, gz_k, clone(gz_bytes));
+                   _ -> _ = false
+                end,
+                if head_only -> Ok({binary:from_utf8(""), false, etag});
+                   want_gzip -> Ok({gz_bytes, true, etag});
+                   _ -> Ok({bytes, false, etag})
+                end;
+            Err(_) ->
+                if head_only -> Ok({binary:from_utf8(""), false, etag});
+                   _ -> Ok({bytes, false, etag})
+                end
+        end;
+       _ ->
+        if head_only -> Ok({binary:from_utf8(""), false, etag});
+           _ -> Ok({bytes, false, etag})
+        end
+    end.
+
+split_target(target: String): {String, Map<String, String>} ->
+    qmap: Map<String, String> = maps:new(),
+    parts = string:split(target, "?"),
+    path_part = clone(parts[0]),
+    if len(parts) < 2 -> return {path_part, qmap} end,
+    qstr = clone(parts[1]),
+    pairs = string:split(qstr, "&", 'all'),
+    for pair in pairs {
+        if len(pair) > 0 ->
+            kv = string:split(pair, "="),
+            raw_k = string:replace(clone(kv[0]), "+", " ", 'all'),
+            raw_v = if len(kv) >= 2 -> string:replace(clone(kv[1]), "+", " ", 'all'); _ -> "" end,
+            k = case uri_string:percent_decode(clone(raw_k)) of Ok(s) -> s; Err(_) -> raw_k end,
+            v = case uri_string:percent_decode(clone(raw_v)) of Ok(s) -> s; Err(_) -> raw_v end,
+            if len(k) > 0 -> qmap.put(k, v); _ -> _ = 0 end;
+           _ -> _ = 0
+        end
+    },
+    {path_part, qmap}.
+
+parse_u64_str(s: String, fallback: u64): u64 ->
+    case string:to_integer(string:trim(s)) of
+        Ok({n, ""}) when n >= 0 -> (n as? u64) ?? fallback;
+        _ -> fallback
+    end.
+
+join_codec_vec_topics(items: Vec<domain::Topic>): String ->
+    parts: Vec<String> = vec:new(),
+    for it in items { parts.push(it.to_json()) },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+join_codec_vec_cats(items: Vec<domain::CategoryInfo>): String ->
+    parts: Vec<String> = vec:new(),
+    for it in items { parts.push(it.to_json()) },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+join_codec_vec_tags(items: Vec<domain::TagCount>): String ->
+    parts: Vec<String> = vec:new(),
+    for it in items { parts.push(it.to_json()) },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+join_codec_vec_leaders(items: Vec<domain::LeaderEntry>): String ->
+    parts: Vec<String> = vec:new(),
+    for it in items { parts.push(it.to_json()) },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+join_codec_vec_events(items: Vec<domain::EventEnvelope>): String ->
+    parts: Vec<String> = vec:new(),
+    for it in items { parts.push(it.to_json()) },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+build_pulse(ctx: RouteContext, ledger: ActorRef<ledger_server::LedgerServer>): domain::RuntimePulse ->
+    st = call(ledger, ledger_server::LedgerServer::Stats()),
+    domain::RuntimePulse {
+        wal_seq: st.wal_seq,
+        total_topics: st.total_topics,
+        total_posts: st.total_posts,
+        total_users: st.total_users,
+        shared_table_bytes: table_owner:total_shared_bytes(clone(ctx.tables)),
+        online_viewers: query_engine:global_online_viewers(ctx.tables),
+        ws_url: ctx.public_ws_url,
+        sandbox_enabled: sandbox_proxy:is_runner_enabled(ctx.runner_url)
+    }.
+
+extract_auth(tables: table_owner::Tables, head: Json): {String, Option<auth::SessionPrincipal>} ->
+    cookie_hdr = http:header(head, "cookie") ?? "",
+    sid = auth:parse_cookie_sid(cookie_hdr),
+    if len(sid) == 0 -> {"", None};
+       _ -> {clone(sid), auth:resolve_session(tables.sessions_cache, sid)}
+    end.
+
+require_csrf_principal(tables: table_owner::Tables, head: Json): Result<auth::SessionPrincipal, {u64, String, String}> ->
+    {_, opt_p} = extract_auth(tables, clone(head)),
+    p = case opt_p of
+        Some(found) -> found;
+        None -> return Err({401, "UNAUTHORIZED", "请先登录账号后再执行此操作。"})
+    end,
+    csrf_hdr = http:header(head, "x-csrf-token") ?? "",
+    if not auth:verify_csrf(clone(p), csrf_hdr) ->
+        return Err({403, "CSRF_INVALID", "安全令牌校验未通过，请刷新页面后重试。"})
+    end,
+    Ok(p).
+
+parse_body_json(body: Binary): Result<Json, String> ->
+    txt = binary:to_utf8(body)?,
+    json:parse(txt).
+
+parse_topic_kind(s: String): domain::TopicKind ->
+    case string:lower_ascii(string:trim(s)) of
+        "question" -> domain::TopicKind::Question;
+        "rfc" | "proposal" -> domain::TopicKind::ProposalRfc;
+        "release" -> domain::TopicKind::ReleaseNote;
+        "showcase" -> domain::TopicKind::Showcase;
+        "wiki" -> domain::TopicKind::Wiki;
+        _ -> domain::TopicKind::Discussion
+    end.
+
+parse_proposal_stage(s: String): Option<domain::ProposalStage> ->
+    case string:lower_ascii(string:trim(s)) of
+        "idea" -> Some(domain::ProposalStage::Idea);
+        "draft-rfc" | "draft" -> Some(domain::ProposalStage::DraftRfc);
+        "final-comment" | "fcp" -> Some(domain::ProposalStage::FinalComment);
+        "implemented" -> Some(domain::ProposalStage::Implemented);
+        _ -> None
+    end.
+
+extract_json_string_array(arr_opt: Option<Json>): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    arr = case arr_opt of Some(a) -> a; None -> return out end,
+    n = json:size(clone(arr)) ?? 0,
+    i: u64 = 0,
+    while i < n andalso i < 10 {
+        case json:at(clone(arr), i) of
+            Some(item) ->
+                case json:as_str(item) of
+                    Some(s) -> out.push(s);
+                    None -> _ = 0
+                end;
+            None -> _ = 0
+        end,
+        i += 1
+    },
+    out.
+
+client_ip_subject(head: Json): String ->
+    xff = http:header(head, "x-forwarded-for") ?? "",
+    if len(xff) > 0 ->
+        first_ip = string:trim(string:split(xff, ",")[0]),
+        if len(first_ip) > 0 -> return first_ip; _ -> _ = 0 end;
+       _ -> _ = 0
+    end,
+    "local".
+
+handle_api(socket: u64, ctx: RouteContext, ledger: ActorRef<ledger_server::LedgerServer>, method: String, path_only: String, qmap: Map<String, String>, head: Json, body: Binary, keep_alive: bool): Result<u64, String> ->
+    now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+
+    // 1. GET /api/v1/bootstrap
+    if method == "GET" andalso path_only == "/api/v1/bootstrap" ->
+        {_, opt_p} = extract_auth(clone(ctx.tables), clone(head)),
+        user_js = case clone(opt_p) of
+            Some(p) ->
+                case query_engine:get_user_public(clone(ctx.tables), p.user_id) of
+                    Some(u) -> u.to_json();
+                    None -> "null"
+                end;
+            None -> "null"
+        end,
+        csrf_js = case opt_p of
+            Some(p) -> json:stringify(json:str(p.csrf_token));
+            None -> "\"\""
+        end,
+        cats_js = join_codec_vec_cats(query_engine:list_categories_with_counts(clone(ctx.tables))),
+        tags_js = join_codec_vec_tags(query_engine:list_top_tags(clone(ctx.tables), 18)),
+        leaders_js = join_codec_vec_leaders(query_engine:list_leaders(clone(ctx.tables), 8)),
+        pulse_js = build_pulse(ctx, ledger).to_json(),
+        payload = "{\"ok\":true,\"user\":${user_js},\"csrf_token\":${csrf_js},\"categories\":${cats_js},\"top_tags\":${tags_js},\"leaders\":${leaders_js},\"pulse\":${pulse_js}}",
+        return web_reply:send_json(socket, 200, payload, keep_alive)
+    end,
+
+    // 2. GET /api/v1/runtime/pulse
+    if method == "GET" andalso path_only == "/api/v1/runtime/pulse" ->
+        pulse_js = build_pulse(ctx, ledger).to_json(),
+        return web_reply:send_json(socket, 200, "{\"ok\":true,\"pulse\":${pulse_js}}", keep_alive)
+    end,
+
+    // 3. POST /api/v1/auth/register
+    if method == "POST" andalso path_only == "/api/v1/auth/register" ->
+        ip_sub = client_ip_subject(clone(head)),
+        case auth:check_rate_limit(ctx.tables.sessions_cache, "register", ip_sub, 6, 60000, now_ms) of
+            Err(_) -> return web_reply:send_api_error(socket, 429, "RATE_LIMITED", "注册请求过于频繁，请稍后再试。", keep_alive);
+            Ok(_) -> _ = 0
+        end,
+        data = case parse_body_json(clone(body)) of
+            Ok(d) -> d;
+            Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+        end,
+        uname = json:as_str(json:get(clone(data), "username") ?? json:null()) ?? "",
+        dname = json:as_str(json:get(clone(data), "display_name") ?? json:null()) ?? "",
+        pwd = json:as_str(json:get(data, "password") ?? json:null()) ?? "",
+        case call(ledger, ledger_server::LedgerServer::RegisterUser(uname, dname, pwd)) of
+            Err(msg) -> return web_reply:send_api_error(socket, 400, "REGISTER_FAILED", msg, keep_alive);
+            Ok(user_pub) ->
+                case auth:create_session(ctx.tables.sessions_cache, user_pub.id, clone(user_pub.trust_level)) of
+                    Err(e) -> return web_reply:send_api_error(socket, 500, "SESSION_ERR", e, keep_alive);
+                    Ok({sid, csrf}) ->
+                        cookie = "cel_forum_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+                        u_js = user_pub.to_json(),
+                        c_js = json:stringify(json:str(csrf)),
+                        return web_reply:send_json_with_cookie(socket, 201, "{\"ok\":true,\"user\":${u_js},\"csrf_token\":${c_js}}", cookie, keep_alive)
+                end
+        end
+    end,
+
+    // 4. POST /api/v1/auth/login
+    if method == "POST" andalso path_only == "/api/v1/auth/login" ->
+        ip_sub = client_ip_subject(clone(head)),
+        case auth:check_rate_limit(ctx.tables.sessions_cache, "login", ip_sub, 8, 60000, now_ms) of
+            Err(_) -> return web_reply:send_api_error(socket, 429, "RATE_LIMITED", "登录尝试过于频繁，请 1 分钟后再试。", keep_alive);
+            Ok(_) -> _ = 0
+        end,
+        data = case parse_body_json(clone(body)) of
+            Ok(d) -> d;
+            Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+        end,
+        uname = json:as_str(json:get(clone(data), "username") ?? json:null()) ?? "",
+        pwd = json:as_str(json:get(data, "password") ?? json:null()) ?? "",
+        case call(ledger, ledger_server::LedgerServer::Authenticate(uname, pwd)) of
+            Err(msg) -> return web_reply:send_api_error(socket, 401, "AUTH_FAILED", msg, keep_alive);
+            Ok(user_pub) ->
+                case auth:create_session(ctx.tables.sessions_cache, user_pub.id, clone(user_pub.trust_level)) of
+                    Err(e) -> return web_reply:send_api_error(socket, 500, "SESSION_ERR", e, keep_alive);
+                    Ok({sid, csrf}) ->
+                        cookie = "cel_forum_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+                        u_js = user_pub.to_json(),
+                        c_js = json:stringify(json:str(csrf)),
+                        return web_reply:send_json_with_cookie(socket, 200, "{\"ok\":true,\"user\":${u_js},\"csrf_token\":${c_js}}", cookie, keep_alive)
+                end
+        end
+    end,
+
+    // 5. POST /api/v1/auth/logout
+    if method == "POST" andalso path_only == "/api/v1/auth/logout" ->
+        case require_csrf_principal(clone(ctx.tables), clone(head)) of
+            Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive);
+            Ok(_) ->
+                {sid, _} = extract_auth(clone(ctx.tables), clone(head)),
+                if len(sid) > 0 -> _ = auth:revoke_session(ctx.tables.sessions_cache, sid); _ -> _ = false end,
+                clear_cookie = "cel_forum_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+                return web_reply:send_json_with_cookie(socket, 200, "{\"ok\":true}", clear_cookie, keep_alive)
+        end
+    end,
+
+    // 6. GET /api/v1/topics
+    if method == "GET" andalso path_only == "/api/v1/topics" ->
+        feed = maps:get_or(clone(qmap), "feed", "latest"),
+        cat = maps:get_or(clone(qmap), "cat", ""),
+        tag = maps:get_or(clone(qmap), "tag", ""),
+        lim = parse_u64_str(maps:get_or(clone(qmap), "limit", "30"), 30),
+        topics = query_engine:list_topics(clone(ctx.tables), feed, cat, tag, lim),
+        t_js = join_codec_vec_topics(topics),
+        return web_reply:send_json(socket, 200, "{\"ok\":true,\"topics\":${t_js}}", keep_alive)
+    end,
+
+    // 7. GET /api/v1/search
+    if method == "GET" andalso path_only == "/api/v1/search" ->
+        q = maps:get_or(clone(qmap), "q", ""),
+        lim = parse_u64_str(maps:get_or(clone(qmap), "limit", "20"), 20),
+        hits = query_engine:search_topics(clone(ctx.tables), q, lim),
+        t_js = join_codec_vec_topics(hits),
+        return web_reply:send_json(socket, 200, "{\"ok\":true,\"topics\":${t_js}}", keep_alive)
+    end,
+
+    // 8. POST /api/v1/topics
+    if method == "POST" andalso path_only == "/api/v1/topics" ->
+        p = case require_csrf_principal(clone(ctx.tables), clone(head)) of
+            Ok(pr) -> pr;
+            Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive)
+        end,
+        quota: u64 = if p.trust_rank >= 2 -> 8; p.trust_rank == 1 -> 4; _ -> 2 end,
+        if p.trust_rank < 3 ->
+            case auth:check_rate_limit(ctx.tables.sessions_cache, "new_topic", "u:${p.user_id}", quota, 60000, now_ms) of
+                Err(_) -> return web_reply:send_api_error(socket, 429, "RATE_LIMITED", "发帖过于频繁，请稍候片刻再发布新主题。", keep_alive);
+                Ok(_) -> _ = 0
+            end;
+           _ -> _ = 0
+        end,
+        data = case parse_body_json(clone(body)) of
+            Ok(d) -> d;
+            Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+        end,
+        cat_slug = json:as_str(json:get(clone(data), "category_slug") ?? json:null()) ?? "help",
+        kind_str = json:as_str(json:get(clone(data), "kind") ?? json:null()) ?? "discussion",
+        title = json:as_str(json:get(clone(data), "title") ?? json:null()) ?? "",
+        body_md = json:as_str(json:get(clone(data), "body_md") ?? json:null()) ?? "",
+        is_wiki = json:as_bool(json:get(clone(data), "is_wiki") ?? json:null()) ?? false,
+        stage_str = json:as_str(json:get(clone(data), "proposal_stage") ?? json:null()) ?? "",
+        tags = extract_json_string_array(json:get(clone(data), "tags")),
+        rel_ver = json:as_str(json:get(clone(data), "release_version") ?? json:null()) ?? "",
+        rel_tag = json:as_str(json:get(data, "release_git_tag") ?? json:null()) ?? "",
+        rel_meta: Option<domain::ReleaseMeta> = if len(string:trim(clone(rel_ver))) > 0 ->
+            Some(domain::ReleaseMeta {
+                version: string:trim(rel_ver),
+                git_tag: if len(string:trim(clone(rel_tag))) > 0 -> string:trim(rel_tag); _ -> "HEAD" end,
+                release_date: "2026-12-26",
+                tracking_ids: vec:new()
+            });
+           _ -> None
+        end,
+        req = ledger_server::CreateTopicReq {
+            user_id: p.user_id,
+            category_slug: cat_slug,
+            kind: parse_topic_kind(kind_str),
+            title: title,
+            body_md: body_md,
+            tags: tags,
+            is_wiki: is_wiki,
+            proposal_stage: parse_proposal_stage(stage_str),
+            release_meta: rel_meta
+        },
+        case call(ledger, ledger_server::LedgerServer::CreateTopic(req)) of
+            Err(msg) -> return web_reply:send_api_error(socket, 400, "CREATE_TOPIC_FAILED", msg, keep_alive);
+            Ok({tp, fp}) ->
+                tp_js = tp.to_json(),
+                fp_js = fp.to_json(),
+                return web_reply:send_json(socket, 201, "{\"ok\":true,\"topic\":${tp_js},\"post\":${fp_js}}", keep_alive)
+        end
+    end,
+
+    // 9. GET /api/v1/events/poll
+    if method == "GET" andalso path_only == "/api/v1/events/poll" ->
+        since = parse_u64_str(maps:get_or(clone(qmap), "since", "0"), 0),
+        tid = parse_u64_str(maps:get_or(clone(qmap), "topic_id", "0"), 0),
+        evs = query_engine:poll_events_since(clone(ctx.tables), since, tid),
+        evs_js = join_codec_vec_events(evs),
+        return web_reply:send_json(socket, 200, "{\"ok\":true,\"events\":${evs_js}}", keep_alive)
+    end,
+
+    // 10. POST /api/v1/telemetry/read
+    if method == "POST" andalso path_only == "/api/v1/telemetry/read" ->
+        p = case require_csrf_principal(clone(ctx.tables), clone(head)) of
+            Ok(pr) -> pr;
+            Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive)
+        end,
+        data = case parse_body_json(clone(body)) of
+            Ok(d) -> d;
+            Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+        end,
+        floors = json:as_u64(json:get(clone(data), "read_floors") ?? json:null()) ?? 1,
+        sec = json:as_u64(json:get(data, "delta_sec") ?? json:null()) ?? 15,
+        case call(ledger, ledger_server::LedgerServer::RecordReadProgress(p.user_id, floors, sec)) of
+            Err(msg) -> return web_reply:send_api_error(socket, 400, "TELEMETRY_FAILED", msg, keep_alive);
+            Ok(updated_u) ->
+                u_js = updated_u.to_json(),
+                return web_reply:send_json(socket, 200, "{\"ok\":true,\"user\":${u_js}}", keep_alive)
+        end
+    end,
+
+    // 11. POST /api/v1/sandbox/run
+    if method == "POST" andalso path_only == "/api/v1/sandbox/run" ->
+        sub = client_ip_subject(clone(head)),
+        {st_code, payload_js} = sandbox_proxy:forward_sandbox_run(clone(ctx.tables), clone(ctx.runner_url), sub, clone(body)),
+        return web_reply:send_json(socket, st_code, payload_js, keep_alive)
+    end,
+
+    // 动态路径段解析：/api/v1/topics/:id[/posts | /solve] 与 /api/v1/posts/:id[/like | /revisions]
+    segs = string:split(path_only, "/", 'all'),
+    if len(segs) == 5 andalso segs[1] == "api" andalso segs[2] == "v1" andalso segs[3] == "topics" ->
+        tid = parse_u64_str(clone(segs[4]), 0),
+        if method == "GET" andalso tid > 0 ->
+            {_, opt_p} = extract_auth(clone(ctx.tables), clone(head)),
+            viewer_uid = case opt_p of Some(p) -> p.user_id; None -> 0 end,
+            case query_engine:get_topic_detail(clone(ctx.tables), tid, viewer_uid, true) of
+                None -> return web_reply:send_api_error(socket, 404, "NOT_FOUND", "未找到该话题。", keep_alive);
+                Some(detail) ->
+                    d_js = detail.to_json(),
+                    return web_reply:send_json(socket, 200, "{\"ok\":true,\"detail\":${d_js}}", keep_alive)
+            end;
+           _ -> _ = 0
+        end
+    end,
+
+    if len(segs) == 6 andalso segs[1] == "api" andalso segs[2] == "v1" andalso segs[3] == "topics" ->
+        tid = parse_u64_str(clone(segs[4]), 0),
+        action = clone(segs[5]),
+        if method == "POST" andalso action == "posts" andalso tid > 0 ->
+            p = case require_csrf_principal(clone(ctx.tables), clone(head)) of
+                Ok(pr) -> pr;
+                Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive)
+            end,
+            rep_quota: u64 = if p.trust_rank >= 1 -> 12; _ -> 4 end,
+            if p.trust_rank < 3 ->
+                case auth:check_rate_limit(ctx.tables.sessions_cache, "reply", "u:${p.user_id}", rep_quota, 60000, now_ms) of
+                    Err(_) -> return web_reply:send_api_error(socket, 429, "RATE_LIMITED", "回复速度过快，请稍作停顿后再发送。", keep_alive);
+                    Ok(_) -> _ = 0
+                end;
+               _ -> _ = 0
+            end,
+            data = case parse_body_json(clone(body)) of
+                Ok(d) -> d;
+                Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+            end,
+            body_md = json:as_str(json:get(clone(data), "body_md") ?? json:null()) ?? "",
+            rep_floor_u = json:as_u64(json:get(data, "reply_to_floor") ?? json:null()) ?? 0,
+            rep_opt: Option<u64> = if rep_floor_u > 0 -> Some(rep_floor_u); _ -> None end,
+            case call(ledger, ledger_server::LedgerServer::CreatePost(ledger_server::CreatePostReq {
+                user_id: p.user_id,
+                topic_id: tid,
+                body_md: body_md,
+                reply_to_floor: rep_opt
+            })) of
+                Err(msg) -> return web_reply:send_api_error(socket, 400, "REPLY_FAILED", msg, keep_alive);
+                Ok(post) ->
+                    p_js = post.to_json(),
+                    return web_reply:send_json(socket, 201, "{\"ok\":true,\"post\":${p_js}}", keep_alive)
+            end;
+           method == "POST" andalso action == "solve" andalso tid > 0 ->
+            p = case require_csrf_principal(clone(ctx.tables), clone(head)) of
+                Ok(pr) -> pr;
+                Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive)
+            end,
+            data = case parse_body_json(clone(body)) of
+                Ok(d) -> d;
+                Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+            end,
+            sol_u = json:as_u64(json:get(data, "post_id") ?? json:null()) ?? 0,
+            sol_opt: Option<u64> = if sol_u > 0 -> Some(sol_u); _ -> None end,
+            case call(ledger, ledger_server::LedgerServer::MarkSolved(p.user_id, tid, sol_opt)) of
+                Err(msg) -> return web_reply:send_api_error(socket, 400, "SOLVE_FAILED", msg, keep_alive);
+                Ok(tp) ->
+                    tp_js = tp.to_json(),
+                    return web_reply:send_json(socket, 200, "{\"ok\":true,\"topic\":${tp_js}}", keep_alive)
+            end;
+           _ -> _ = 0
+        end
+    end,
+
+    if len(segs) == 5 andalso segs[1] == "api" andalso segs[2] == "v1" andalso segs[3] == "posts" ->
+        pid = parse_u64_str(clone(segs[4]), 0),
+        if method == "PUT" andalso pid > 0 ->
+            p = case require_csrf_principal(clone(ctx.tables), clone(head)) of
+                Ok(pr) -> pr;
+                Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive)
+            end,
+            data = case parse_body_json(clone(body)) of
+                Ok(d) -> d;
+                Err(_) -> return web_reply:send_api_error(socket, 400, "BAD_JSON", "请求体须为合法 JSON。", keep_alive)
+            end,
+            body_md = json:as_str(json:get(clone(data), "body_md") ?? json:null()) ?? "",
+            summary = json:as_str(json:get(data, "summary") ?? json:null()) ?? "",
+            case call(ledger, ledger_server::LedgerServer::EditPost(ledger_server::EditPostReq {
+                user_id: p.user_id,
+                post_id: pid,
+                body_md: body_md,
+                summary: summary
+            })) of
+                Err(msg) -> return web_reply:send_api_error(socket, 403, "EDIT_DENIED", msg, keep_alive);
+                Ok(updated_p) ->
+                    p_js = updated_p.to_json(),
+                    return web_reply:send_json(socket, 200, "{\"ok\":true,\"post\":${p_js}}", keep_alive)
+            end;
+           _ -> _ = 0
+        end
+    end,
+
+    if len(segs) == 6 andalso segs[1] == "api" andalso segs[2] == "v1" andalso segs[3] == "posts" ->
+        pid = parse_u64_str(clone(segs[4]), 0),
+        action = clone(segs[5]),
+        if method == "POST" andalso action == "like" andalso pid > 0 ->
+            p = case require_csrf_principal(clone(ctx.tables), clone(head)) of
+                Ok(pr) -> pr;
+                Err({st, cd, msg}) -> return web_reply:send_api_error(socket, st, cd, msg, keep_alive)
+            end,
+            case call(ledger, ledger_server::LedgerServer::ToggleLike(p.user_id, pid)) of
+                Err(msg) -> return web_reply:send_api_error(socket, 400, "LIKE_FAILED", msg, keep_alive);
+                Ok({cnt, liked}) ->
+                    liked_str = if liked -> "true"; _ -> "false" end,
+                    return web_reply:send_json(socket, 200, "{\"ok\":true,\"like_count\":${cnt},\"liked\":${liked_str}}", keep_alive)
+            end;
+           method == "GET" andalso action == "revisions" andalso pid > 0 ->
+            revs_js = call(ledger, ledger_server::LedgerServer::WikiRevisionsJson(pid)),
+            return web_reply:send_json(socket, 200, "{\"ok\":true,\"revisions\":${revs_js}}", keep_alive);
+           _ -> _ = 0
+        end
+    end,
+
+    web_reply:send_api_error(socket, 404, "ROUTE_NOT_FOUND", "未知的 API 路径。", keep_alive).
+
+serve_single_request(socket: u64, ctx: RouteContext, ledger: ActorRef<ledger_server::LedgerServer>, msg: http1::Message, keep_alive: bool): Result<u64, String> ->
+    req_head = msg.head,
+    req_body = msg.body,
+    method = json:as_str(json:get(clone(req_head), "method") ?? json:null()) ?? "GET",
+    raw_target = json:as_str(json:get(clone(req_head), "target") ?? json:null()) ?? "/",
+    {path_only, qmap} = split_target(raw_target),
+
+    // 路径穿透硬防御：拒绝任何包含 .. 或反斜杠的畸形目标
+    if string:contains(clone(path_only), "..") orelse string:contains(clone(path_only), "\\") ->
+        return web_reply:send_api_error(socket, 404, "NOT_FOUND", "资源不存在。", false)
+    end,
+
+    if string:starts_with(clone(path_only), "/api/v1/") ->
+        return handle_api(socket, ctx, ledger, method, path_only, qmap, req_head, req_body, keep_alive)
+    end,
+
+    if method == "GET" andalso path_only == "/feed.json" ->
+        latest = query_engine:list_topics(ctx.tables, "latest", "", "", 20),
+        items_js = join_codec_vec_topics(latest),
+        feed_payload = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Cel Forums Latest\",\"items\":${items_js}}",
+        return web_reply:send_json(socket, 200, feed_payload, keep_alive)
+    end,
+
+    if method != "GET" andalso method != "HEAD" ->
+        return web_reply:send_api_error(socket, 405, "METHOD_NOT_ALLOWED", "静态资源仅支持 GET 或 HEAD。", false)
+    end,
+
+    case find_asset(clone(path_only)) of
+        None ->
+            web_reply:send_api_error(socket, 404, "NOT_FOUND", "未找到请求的页面资源。", keep_alive);
+        Some({rel_file, mime}) ->
+            head_only = method == "HEAD",
+            want_gz = wants_gzip(clone(req_head), clone(mime)),
+            cache_ctrl = if path_only == "/" orelse path_only == "/index.html" -> "no-cache"; _ -> "public, max-age=300" end,
+            case load_cached_asset(ctx.tables.static_cache, rel_file, clone(mime), want_gz, head_only) of
+                Err(_) ->
+                    web_reply:send_api_error(socket, 404, "ASSET_MISSING", "前端资源尚未构建，请先运行前端构建脚本。", keep_alive);
+                Ok({bytes, is_gz, etag}) ->
+                    inm = http:header(req_head, "if-none-match") ?? "",
+                    if etag_matches(inm, clone(etag)) ->
+                        web_reply:send_not_modified(socket, keep_alive, cache_ctrl, etag);
+                       _ ->
+                        web_reply:send_cached_asset(socket, 200, mime, bytes, keep_alive, is_gz, cache_ctrl, etag)
+                    end
+            end
+    end.
+
+serve_connection(socket: u64, ctx: RouteContext, ledger: ActorRef<ledger_server::LedgerServer>): Result<u64, String> ->
+    reqs: u64 = 0,
+    alive = true,
+    while alive andalso reqs < 100 {
+        case http1:recv_request(socket, 262144, 15000) of
+            Ok(Some(msg)) ->
+                reqs += 1,
+                ka = wants_keep_alive(clone(msg.head)) andalso reqs < 100,
+                case serve_single_request(socket, clone(ctx), clone(ledger), msg, ka) of
+                    Ok(_) -> if not ka -> alive = false; _ -> _ = 0 end;
+                    Err(_) -> alive = false
+                end;
+            _ ->
+                alive = false
+        end
+    },
+    Ok(reqs).

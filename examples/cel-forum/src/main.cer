@@ -1,0 +1,98 @@
+//! `examples/cel-forum` 纯 Cel OTP 服务主入口：与 `examples/cel-website/src/main.cer` 同构，直接运行在 `scheduled_actor` 引擎上。
+module main.
+import forum_sup.
+import ledger_server.
+import routes.
+import table_owner.
+import ws_gateway.
+import std.application.
+import std.lists.
+import std.os.
+import std.string.
+import std.tcp.
+import std.vec.
+import std.ws.
+export [main/0].
+
+actor HttpAcceptor {
+    Listen(listener: u64, ctx: routes::RouteContext, ledger: ActorRef<ledger_server::LedgerServer>) ->
+        running: bool = true,
+        while running {
+            case tcp:accept_or_shutdown(listener) of
+                Ok(socket) ->
+                    _ = routes:serve_connection(socket, clone(ctx), clone(ledger)),
+                    _ = tcp:close(socket);
+                Err(_) ->
+                    if application:is_shutdown_requested() -> running = false; _ -> _ = false end
+            end
+        }.
+
+    Done() -> return.
+}
+
+open_optional_ws(ws_addr: String): Result<Option<u64>, String> ->
+    if string:length(string:trim(clone(ws_addr))) == 0 orelse ws_addr == "disabled" ->
+        Ok(None);
+       _ ->
+        Ok(Some(ws:listen(ws_addr, "", "")?))
+    end.
+
+run_forum(http_addr: String, ws_addr: String, public_ws_url: String, runner_url: String, data_dir: String): Result<u64, String> ->
+    tables = table_owner:open_tables()?,
+    sup = spawn(forum_sup::ForumSup),
+    ledger_ref = call(clone(sup), forum_sup::ForumSup::Boot(clone(tables), data_dir))?,
+
+    http_listener = tcp:listen(http_addr)?,
+    ws_listener_opt = open_optional_ws(ws_addr)?,
+
+    ctx = routes::RouteContext {
+        tables: clone(tables),
+        runner_url: runner_url,
+        public_ws_url: public_ws_url
+    },
+
+    http_workers: Vec<ActorRef<HttpAcceptor>> = [spawn(HttpAcceptor) || _idx <- lists:seq(1, 16)],
+    for hw in clone(http_workers) {
+        send(hw, HttpAcceptor::Listen(http_listener, clone(ctx), clone(ledger_ref)))
+    },
+
+    ws_workers: Vec<ActorRef<ws_gateway::WsWorker>> = case ws_listener_opt of
+        Some(wsl) ->
+            pool: Vec<ActorRef<ws_gateway::WsWorker>> = [spawn(ws_gateway::WsWorker) || _idx <- lists:seq(1, 2)],
+            for ww in clone(pool) {
+                send(ww, ws_gateway::WsWorker::Listen(wsl, clone(tables)))
+            },
+            pool;
+        None ->
+            empty: Vec<ActorRef<ws_gateway::WsWorker>> = vec:new(),
+            empty
+    end,
+
+    application:wait_shutdown(),
+
+    _ = tcp:close(http_listener),
+    case ws_listener_opt of
+        Some(wsl) -> _ = ws:close(wsl);
+        None -> _ = false
+    end,
+    for hw in http_workers {
+        call(hw, HttpAcceptor::Done()),
+        stop(hw, HttpAcceptor)
+    },
+    for ww in ws_workers {
+        call(ww, ws_gateway::WsWorker::Done()),
+        stop(ww, ws_gateway::WsWorker)
+    },
+    _ = call(clone(sup), forum_sup::ForumSup::Shutdown()),
+    stop(sup, forum_sup::ForumSup),
+    _ = table_owner:close_tables(tables),
+    Ok(0).
+
+main(): Result<u64, String> ->
+    http_addr = os:getenv("CEL_FORUM_ADDRESS", "127.0.0.1:4820")?,
+    ws_addr = os:getenv("CEL_FORUM_WS_ADDRESS", "127.0.0.1:4821")?,
+    default_ws_url = "ws://${ws_addr}/ws",
+    public_ws_url = os:getenv("CEL_FORUM_PUBLIC_WS_URL", default_ws_url)?,
+    runner_url = os:getenv("CEL_FORUM_RUNNER_URL", "http://127.0.0.1:4822/run")?,
+    data_dir = os:getenv("CEL_FORUM_DATA_DIR", "data")?,
+    run_forum(http_addr, ws_addr, public_ws_url, runner_url, data_dir).

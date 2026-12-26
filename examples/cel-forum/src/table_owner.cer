@@ -1,0 +1,112 @@
+//! 并发共享内存表家族生命周期托管（8 张表 + `persistent_term` 零锁全局目录注册 + 运行时脉冲统计）。
+module table_owner.
+import std.bag_table.
+import std.cache_table.
+import std.ets.
+import std.ordered_set_table.
+import std.persistent_term.
+import std.table.
+import std.zset_table.
+export [
+    Tables,
+    open_tables/0,
+    close_tables/1,
+    load_tables_from_persistent_term/0,
+    total_shared_bytes/1
+].
+
+struct Tables {
+    entities_tbl: u64,
+    feed_order_tbl: u64,
+    tag_search_bag: u64,
+    hot_zset: u64,
+    leaders_zset: u64,
+    counters_ets: u64,
+    sessions_cache: u64,
+    events_ring_tbl: u64,
+    static_cache: u64,
+}
+
+publish_handle(name: Binary, handle: u64): Result<bool, String> ->
+    persistent_term:put(name, <<handle:64/big>>).
+
+read_handle(name: Binary): Result<u64, String> ->
+    case persistent_term:get(name)? of
+        Some(bytes) ->
+            case bytes of
+                <<h:64/big>> -> Ok(h);
+                _ -> Err("corrupted persistent_term handle")
+            end;
+        None -> Err("missing persistent_term table handle")
+    end.
+
+/// 创建全部并发共享内存表，并将表槽句柄发布至 `persistent_term` 供任意 Worker 进程零锁发现。
+open_tables(): Result<Tables, String> ->
+    entities_tbl = ordered_set_table:new(32768, 67108864)?,
+    feed_order_tbl = ordered_set_table:new(32768, 33554432)?,
+    tag_search_bag = bag_table:new(65536, 33554432)?,
+    hot_zset = zset_table:new(65536, 33554432)?,
+    leaders_zset = zset_table:new(16384, 16777216)?,
+    counters_ets = ets:new_set("u64,u64,u64,u64", 0)?,
+    sessions_cache = cache_table:new(65536, 33554432)?,
+    events_ring_tbl = ordered_set_table:new(8192, 16777216)?,
+    static_cache = table:new(2048, 67108864)?,
+
+    _ = publish_handle(<<"forum_entities_tbl">>, entities_tbl)?,
+    _ = publish_handle(<<"forum_feed_order_tbl">>, feed_order_tbl)?,
+    _ = publish_handle(<<"forum_tag_search_bag">>, tag_search_bag)?,
+    _ = publish_handle(<<"forum_hot_zset">>, hot_zset)?,
+    _ = publish_handle(<<"forum_leaders_zset">>, leaders_zset)?,
+    _ = publish_handle(<<"forum_counters_ets">>, counters_ets)?,
+    _ = publish_handle(<<"forum_sessions_cache">>, sessions_cache)?,
+    _ = publish_handle(<<"forum_events_ring_tbl">>, events_ring_tbl)?,
+    _ = publish_handle(<<"forum_static_cache">>, static_cache)?,
+
+    Ok(Tables {
+        entities_tbl: entities_tbl,
+        feed_order_tbl: feed_order_tbl,
+        tag_search_bag: tag_search_bag,
+        hot_zset: hot_zset,
+        leaders_zset: leaders_zset,
+        counters_ets: counters_ets,
+        sessions_cache: sessions_cache,
+        events_ring_tbl: events_ring_tbl,
+        static_cache: static_cache
+    }).
+
+load_tables_from_persistent_term(): Result<Tables, String> ->
+    Ok(Tables {
+        entities_tbl: read_handle(<<"forum_entities_tbl">>)?,
+        feed_order_tbl: read_handle(<<"forum_feed_order_tbl">>)?,
+        tag_search_bag: read_handle(<<"forum_tag_search_bag">>)?,
+        hot_zset: read_handle(<<"forum_hot_zset">>)?,
+        leaders_zset: read_handle(<<"forum_leaders_zset">>)?,
+        counters_ets: read_handle(<<"forum_counters_ets">>)?,
+        sessions_cache: read_handle(<<"forum_sessions_cache">>)?,
+        events_ring_tbl: read_handle(<<"forum_events_ring_tbl">>)?,
+        static_cache: read_handle(<<"forum_static_cache">>)?
+    }).
+
+total_shared_bytes(t: Tables): u64 ->
+    b1 = case ordered_set_table:used_bytes(t.entities_tbl) of Ok(v) -> v; Err(_) -> 0 end,
+    b2 = case ordered_set_table:used_bytes(t.feed_order_tbl) of Ok(v) -> v; Err(_) -> 0 end,
+    b3 = case bag_table:used_bytes(t.tag_search_bag) of Ok(v) -> v; Err(_) -> 0 end,
+    b4 = case zset_table:used_bytes(t.hot_zset) of Ok(v) -> v; Err(_) -> 0 end,
+    b5 = case zset_table:used_bytes(t.leaders_zset) of Ok(v) -> v; Err(_) -> 0 end,
+    b6 = case ets:used_bytes(t.counters_ets) of Ok(v) -> v; Err(_) -> 0 end,
+    b7 = case cache_table:used_bytes(t.sessions_cache) of Ok(v) -> v; Err(_) -> 0 end,
+    b8 = case ordered_set_table:used_bytes(t.events_ring_tbl) of Ok(v) -> v; Err(_) -> 0 end,
+    b9 = case table:used_bytes(t.static_cache) of Ok(v) -> v; Err(_) -> 0 end,
+    b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9.
+
+close_tables(t: Tables): bool ->
+    _ = ordered_set_table:close(t.entities_tbl),
+    _ = ordered_set_table:close(t.feed_order_tbl),
+    _ = bag_table:close(t.tag_search_bag),
+    _ = zset_table:close(t.hot_zset),
+    _ = zset_table:close(t.leaders_zset),
+    _ = ets:close(t.counters_ets),
+    _ = cache_table:close(t.sessions_cache),
+    _ = ordered_set_table:close(t.events_ring_tbl),
+    _ = table:close(t.static_cache),
+    true.

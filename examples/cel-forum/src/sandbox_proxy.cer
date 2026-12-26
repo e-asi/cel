@@ -1,0 +1,115 @@
+//! 帖内 `.cer` 代码块在线沙箱试跑隔离代理模块（含并发舱壁限制 `<= 4`、32 KiB 体积上限与滑动限流）。
+module sandbox_proxy.
+import auth.
+import table_owner.
+import web_reply.
+import std.binary.
+import std.http_client.
+import std.json.
+import std.lists.
+import std.string.
+import std.table.
+import std.timer.
+export [
+    is_runner_enabled/1,
+    forward_sandbox_run/4
+].
+
+problem_payload(message: String): String ->
+    diagnostic = json:object(#{
+        "stage" => json:str("forum-sandbox"),
+        "code" => json:str("E_SANDBOX"),
+        "message" => json:str(message)
+    }),
+    issues = lists:duplicate(1, diagnostic),
+    json:stringify(json:object(#{
+        "ok" => json:bool(false),
+        "stdout" => json:str(""),
+        "diagnostics" => json:array(issues)
+    })).
+
+is_runner_enabled(runner_url: String): bool ->
+    trimmed = string:lower_ascii(string:trim(runner_url)),
+    not (len(trimmed) == 0 orelse trimmed == "disabled" orelse trimmed == "none" orelse trimmed == "off").
+
+gate_key(): Binary ->
+    binary:from_utf8("gate:forum_runner_inflight").
+
+try_acquire_slot(static_cache: u64): bool ->
+    if static_cache == 0 -> true;
+       _ ->
+        key = gate_key(),
+        _ = table:init_counter(static_cache, clone(key), 0),
+        case table:update_counter(static_cache, clone(key), 1) of
+            Ok(inflight) ->
+                if inflight > 4 ->
+                    _ = table:update_counter(static_cache, key, -1),
+                    false;
+                   _ -> true
+                end;
+            Err(_) -> true
+        end
+    end.
+
+release_slot(static_cache: u64): bool ->
+    if static_cache == 0 -> false;
+       _ ->
+        key = gate_key(),
+        case table:update_counter(static_cache, clone(key), -1) of
+            Ok(rem) ->
+                if rem < 0 ->
+                    _ = table:put(static_cache, key, <<0:64/big-signed-integer>>),
+                    true;
+                   _ -> true
+                end;
+            Err(_) -> false
+        end
+    end.
+
+forward_sandbox_run(tables: table_owner::Tables, runner_url: String, client_subject: String, body: Binary): {u64, String} ->
+    if not is_runner_enabled(clone(runner_url)) ->
+        return {503, problem_payload("当前论坛节点未开启在线沙箱执行服务。")}
+    end,
+    now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+    case auth:check_rate_limit(tables.sessions_cache, "sandbox", client_subject, 20, 60000, now_ms) of
+        Err(_) ->
+            return {429, problem_payload("沙箱运行过于频繁，请稍候几秒再试。")};
+        Ok(_) -> _ = 0
+    end,
+    text = case binary:to_utf8(body) of
+        Ok(t) -> t;
+        Err(_) -> return {400, problem_payload("源码须使用合法 UTF-8 编码。")}
+    end,
+    data = case json:parse(text) of
+        Ok(d) -> d;
+        Err(_) -> return {400, problem_payload("请求正文须为 JSON。")}
+    end,
+    source = json:as_str(json:get(data, "source") ?? json:null()) ?? "",
+    raw_mode = json:as_str(json:get(data, "mode") ?? json:null()) ?? "program",
+    mode = if raw_mode == "snippet" -> "snippet"; _ -> "program" end,
+    if string:is_empty(string:trim(clone(source))) ->
+        return {400, problem_payload("请先输入要运行的 Cel 代码。")}
+    end,
+    if len(source) > 32768 ->
+        return {413, problem_payload("单次沙箱运行源码上限为 32 KiB。")}
+    end,
+    if not try_acquire_slot(tables.static_cache) ->
+        return {429, problem_payload("沙箱执行队列正忙，请稍后重试。")}
+    end,
+    req_json = json:stringify(json:object(#{
+        "source" => json:str(source),
+        "mode" => json:str(mode)
+    })),
+    outcome = case http_client:request("POST", runner_url, web_reply:headers("application/json"), binary:from_utf8(req_json)) of
+        Ok(resp) ->
+            status = json:as_u64(json:get(resp.head, "status") ?? json:null()) ?? 502,
+            resp_str = case binary:to_utf8(resp.body) of
+                Ok(s) -> s;
+                Err(_) -> problem_payload("沙箱响应解码失败。")
+            end,
+            {status, resp_str};
+        Err(_) ->
+            {503, problem_payload("无法连接隔离沙箱执行器，请检查 runner 服务状态。")}
+    end,
+    _ = release_slot(tables.static_cache),
+    outcome.

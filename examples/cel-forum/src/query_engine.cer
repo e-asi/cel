@@ -1,0 +1,392 @@
+//! 多核零锁并发读查询引擎：直接读取 `ordered_set_table`、`bag_table`、`zset_table`、`ets` 与 `cache_table`，零 `LedgerServer` 信箱争用。
+module query_engine.
+import domain.
+import key_codec.
+import table_owner.
+import std.bag_table.
+import std.binary.
+import std.cache_table.
+import std.ets.
+import std.lists.
+import std.maps.
+import std.ordered_set_table.
+import std.string.
+import std.vec.
+import std.zset_table.
+export [
+    get_user_public/2,
+    list_categories_with_counts/1,
+    list_top_tags/2,
+    list_leaders/2,
+    list_topics/5,
+    search_topics/3,
+    get_topic_detail/4,
+    record_typing/3,
+    poll_events_since/3,
+    adjust_room_viewers/3,
+    room_viewers_count/2,
+    global_online_viewers/1
+].
+
+with_live_counters(t: table_owner::Tables, tp: domain::Topic): domain::Topic ->
+    v = case ets:lookup_element_u64(t.counters_ets, tp.id, 1) of
+        Ok(Some(views)) -> views;
+        _ -> tp.view_count
+    end,
+    domain::Topic { view_count: v, ..tp }.
+
+load_topic(t: table_owner::Tables, tid: u64): Option<domain::Topic> ->
+    case ordered_set_table:get(t.entities_tbl, key_codec:topic_key(tid)) of
+        Ok(Some(bytes)) ->
+            case string:from_binary(bytes) of
+                Ok(s) ->
+                    case domain::Topic::from_json(s) of
+                        Ok(tp) -> Some(with_live_counters(t, tp));
+                        Err(_) -> None
+                    end;
+                Err(_) -> None
+            end;
+        _ -> None
+    end.
+
+get_user_public(t: table_owner::Tables, uid: u64): Option<domain::UserPublic> ->
+    if uid == 0 -> return None end,
+    case ordered_set_table:get(t.entities_tbl, key_codec:user_id_key(uid)) of
+        Ok(Some(bytes)) ->
+            case string:from_binary(bytes) of
+                Ok(s) ->
+                    case domain::User::from_json(s) of
+                        Ok(u) -> Some(domain:user_to_public(u));
+                        Err(_) -> None
+                    end;
+                Err(_) -> None
+            end;
+        _ -> None
+    end.
+
+list_categories_with_counts(t: table_owner::Tables): Vec<domain::CategoryInfo> ->
+    base = domain:default_categories(),
+    out: Vec<domain::CategoryInfo> = vec:new(),
+    for c in base {
+        c_slug = clone(c.slug),
+        pref = string:to_binary("cat:${c_slug}:"),
+        cnt: u64 = case ordered_set_table:prefix(t.feed_order_tbl, pref, 2000) of
+            Ok(rows) -> len(rows);
+            Err(_) -> 0
+        end,
+        out.push(domain::CategoryInfo { topic_count: cnt, ..c })
+    },
+    out.
+
+list_top_tags(t: table_owner::Tables, max_tags: u64): Vec<domain::TagCount> ->
+    counts: Map<String, u64> = maps:new(),
+    case ordered_set_table:prefix(t.feed_order_tbl, <<"all:">>, 500) of
+        Ok(rows) ->
+            for row in rows {
+                {_, val_bin} = row,
+                case key_codec:decode_u64_be(val_bin) of
+                    Some(tid) ->
+                        case load_topic(clone(t), tid) of
+                            Some(tp) ->
+                                for tg in tp.tags {
+                                    counts = maps:update_with(counts, tg, |n| n + 1, 1)
+                                };
+                            None -> _ = 0
+                        end;
+                    None -> _ = 0
+                end
+            };
+        Err(_) -> _ = 0
+    end,
+    pairs = maps:to_list(counts),
+    sorted = lists:sort(pairs, fn(a: {String, u64}, b: {String, u64}): bool ->
+        {_, ca} = a,
+        {_, cb} = b,
+        ca > cb
+    end),
+    taken = vec:take(sorted, max_tags),
+    res: Vec<domain::TagCount> = vec:new(),
+    for p in taken {
+        {tg_name, c_val} = p,
+        res.push(domain::TagCount { tag: tg_name, count: c_val })
+    },
+    res.
+
+list_leaders(t: table_owner::Tables, limit: u64): Vec<domain::LeaderEntry> ->
+    out: Vec<domain::LeaderEntry> = vec:new(),
+    stop_idx: u64 = if limit > 0 -> limit - 1; _ -> 0 end,
+    case zset_table:zrevrange(t.leaders_zset, 0, stop_idx) of
+        Ok(rows) ->
+            for row in rows {
+                {uid_bin, score_f} = row,
+                case key_codec:decode_u64_be(uid_bin) of
+                    Some(uid) ->
+                        case get_user_public(clone(t), uid) of
+                            Some(u) ->
+                                _ = score_f,
+                                sc_u: u64 = u.solutions_count * 10 + u.likes_received * 2 + (u.posts_created / 2),
+                                out.push(domain::LeaderEntry {
+                                    user_id: u.id,
+                                    username: u.username,
+                                    display_name: u.display_name,
+                                    avatar_hue: u.avatar_hue,
+                                    trust_level: u.trust_level,
+                                    score: sc_u,
+                                    solutions_count: u.solutions_count,
+                                    likes_received: u.likes_received
+                                });
+                            None -> _ = 0
+                        end;
+                    None -> _ = 0
+                end
+            };
+        Err(_) -> _ = 0
+    end,
+    out.
+
+prioritize_pinned(topics: Vec<domain::Topic>): Vec<domain::Topic> ->
+    pinned: Vec<domain::Topic> = vec:new(),
+    normal: Vec<domain::Topic> = vec:new(),
+    for tp in topics {
+        if tp.is_pinned -> pinned.push(tp); _ -> normal.push(tp) end
+    },
+    vec:concat(pinned, normal).
+
+/// 支撑四维时间流与正交过滤（`latest` / `hot` / `top` / `unsolved` + `category_slug` + `tag`）。
+list_topics(t: table_owner::Tables, feed: String, category_slug: String, tag: String, limit: u64): Vec<domain::Topic> ->
+    capped = if limit == 0 orelse limit > 100 -> 30; _ -> limit end,
+    norm_tag = key_codec:normalize_tag(tag),
+    results: Vec<domain::Topic> = vec:new(),
+
+    if len(norm_tag) >= 2 ->
+        case bag_table:lookup(t.tag_search_bag, key_codec:tag_key(clone(norm_tag))) of
+            Ok(tid_bins) ->
+                for tb in tid_bins {
+                    case key_codec:decode_u64_be(tb) of
+                        Some(tid) ->
+                            case load_topic(clone(t), tid) of
+                                Some(tp) ->
+                                    cat_ok = len(category_slug) == 0 orelse tp.category_slug == clone(category_slug),
+                                    unsolved_ok = feed != "unsolved" orelse (case tp.solution_post_id of None -> true; Some(_) -> false end),
+                                    if cat_ok andalso unsolved_ok -> results.push(tp); _ -> _ = 0 end;
+                                None -> _ = 0
+                            end;
+                        None -> _ = 0
+                    end
+                };
+            Err(_) -> _ = 0
+        end,
+        sorted = lists:sort(results, fn(a: domain::Topic, b: domain::Topic): bool -> a.bumped_ms > b.bumped_ms end),
+        return vec:take(prioritize_pinned(sorted), capped)
+    end,
+
+    if feed == "hot" orelse feed == "top" ->
+        pref_str = if feed == "hot" -> "hot:"; _ -> "top:" end,
+        case zset_table:zrevrange(t.hot_zset, 0, 200) of
+            Ok(zrows) ->
+                for zr in zrows {
+                    {member_bin, _} = zr,
+                    if binary:starts_with(clone(member_bin), string:to_binary(pref_str)) andalso len(results) < capped ->
+                        case key_codec:decode_prefixed_id(member_bin, 4) of
+                            Some(tid) ->
+                                case load_topic(clone(t), tid) of
+                                    Some(tp) ->
+                                        if len(category_slug) == 0 orelse tp.category_slug == clone(category_slug) ->
+                                            results.push(tp);
+                                           _ -> _ = 0
+                                        end;
+                                    None -> _ = 0
+                                end;
+                            None -> _ = 0
+                        end;
+                       _ -> _ = 0
+                    end
+                };
+            Err(_) -> _ = 0
+        end,
+        return results
+    end,
+
+    prefix_bin = if feed == "unsolved" ->
+        <<"unsolved:">>;
+       len(category_slug) > 0 ->
+        { cs = clone(category_slug), string:to_binary("cat:${cs}:") };
+       _ ->
+        <<"all:">>
+    end,
+    case ordered_set_table:prefix(t.feed_order_tbl, prefix_bin, capped * 2) of
+        Ok(rows) ->
+            for row in rows {
+                {_, val_bin} = row,
+                if len(results) < capped ->
+                    case key_codec:decode_u64_be(val_bin) of
+                        Some(tid) ->
+                            case load_topic(clone(t), tid) of
+                                Some(tp) ->
+                                    if len(category_slug) == 0 orelse tp.category_slug == clone(category_slug) ->
+                                        results.push(tp);
+                                       _ -> _ = 0
+                                    end;
+                                None -> _ = 0
+                            end;
+                        None -> _ = 0
+                    end;
+                   _ -> _ = 0
+                end
+            };
+        Err(_) -> _ = 0
+    end,
+    if feed == "unsolved" -> results; _ -> prioritize_pinned(results) end.
+
+/// 零外部搜索引擎的双语分词交集与词频打分检索。
+search_topics(t: table_owner::Tables, query: String, limit: u64): Vec<domain::Topic> ->
+    tokens = key_codec:tokenize_for_search(query),
+    if len(tokens) == 0 -> return vec:new() end,
+    hits: Map<u64, u64> = maps:new(),
+    for tok in tokens {
+        case bag_table:lookup(t.tag_search_bag, key_codec:kw_key(tok)) of
+            Ok(tid_bins) ->
+                for tb in tid_bins {
+                    case key_codec:decode_u64_be(tb) of
+                        Some(tid) ->
+                            hits = maps:update_with(hits, tid, |n| n + 1, 1);
+                        None -> _ = 0
+                    end
+                };
+            Err(_) -> _ = 0
+        end
+    },
+    scored = maps:to_list(hits),
+    sorted = lists:sort(scored, fn(a: {u64, u64}, b: {u64, u64}): bool ->
+        {ida, ca} = a,
+        {idb, cb} = b,
+        if ca != cb -> ca > cb; _ -> ida > idb end
+    end),
+    capped = if limit == 0 orelse limit > 50 -> 20; _ -> limit end,
+    out: Vec<domain::Topic> = vec:new(),
+    for pair in vec:take(sorted, capped) {
+        {tid, _} = pair,
+        case load_topic(clone(t), tid) of
+            Some(tp) -> out.push(tp);
+            None -> _ = 0
+        end
+    },
+    out.
+
+record_typing(t: table_owner::Tables, topic_id: u64, username: String): bool ->
+    if len(username) == 0 -> return false end,
+    key = <<"typing:", topic_id:64/big>>,
+    _ = cache_table:put_ex(t.sessions_cache, key, string:to_binary(username), 5000),
+    true.
+
+active_typing_users(t: table_owner::Tables, topic_id: u64): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    case cache_table:get(t.sessions_cache, <<"typing:", topic_id:64/big>>) of
+        Ok(Some(b)) ->
+            case string:from_binary(b) of
+                Ok(u) -> if len(u) > 0 -> out.push(u); _ -> _ = 0 end;
+                Err(_) -> _ = 0
+            end;
+        _ -> _ = 0
+    end,
+    out.
+
+adjust_room_viewers(t: table_owner::Tables, room_id: u64, delta: i64): u64 ->
+    key = 900000000 + room_id,
+    case ets:member_u64(t.counters_ets, key) of
+        Ok(false) -> _ = ets:insert_u64_4(t.counters_ets, key, 0, 0, 0);
+        _ -> _ = false
+    end,
+    case ets:update_counter_u64(t.counters_ets, key, 1, delta) of
+        Ok(v) ->
+            if v < 0 ->
+                _ = ets:update_element_u64(t.counters_ets, key, 1, 0),
+                0;
+               _ -> (v as? u64) ?? 0
+            end;
+        Err(_) -> 0
+    end.
+
+room_viewers_count(t: table_owner::Tables, room_id: u64): u64 ->
+    cnt = case ets:lookup_element_u64(t.counters_ets, 900000000 + room_id, 1) of
+        Ok(Some(n)) -> n;
+        _ -> 0
+    end,
+    if cnt == 0 -> 1; _ -> cnt end.
+
+global_online_viewers(t: table_owner::Tables): u64 ->
+    room_viewers_count(t, 0).
+
+/// 拉取话题完整楼层流，并在 `ets` 定宽计数器表上零锁原子自增浏览次数 `view_count`。
+get_topic_detail(t: table_owner::Tables, topic_id: u64, viewer_uid: u64, bump_view: bool): Option<domain::TopicDetailView> ->
+    base_tp = case load_topic(clone(t), topic_id) of
+        Some(tp) -> tp;
+        None -> return None
+    end,
+    new_views: u64 = if bump_view ->
+        case ets:update_counter_u64(t.counters_ets, topic_id, 1, 1) of
+            Ok(v_i64) -> if v_i64 > 0 -> (v_i64 as? u64) ?? base_tp.view_count; _ -> base_tp.view_count end;
+            Err(_) -> base_tp.view_count
+        end;
+       _ ->
+        base_tp.view_count
+    end,
+    topic = domain::Topic { view_count: new_views, ..base_tp },
+    posts: Vec<domain::Post> = vec:new(),
+    liked_ids: Vec<u64> = vec:new(),
+    viewer_bin = key_codec:u64_be(viewer_uid),
+    case ordered_set_table:prefix(t.entities_tbl, key_codec:post_floor_prefix(topic_id), 500) of
+        Ok(rows) ->
+            for row in rows {
+                {_, p_bytes} = row,
+                case string:from_binary(p_bytes) of
+                    Ok(js) ->
+                        case domain::Post::from_json(js) of
+                            Ok(p) ->
+                                if viewer_uid > 0 ->
+                                    case bag_table:contains(t.tag_search_bag, key_codec:like_key(p.id), clone(viewer_bin)) of
+                                        Ok(true) -> liked_ids.push(p.id);
+                                        _ -> _ = 0
+                                    end;
+                                   _ -> _ = 0
+                                end,
+                                posts.push(p);
+                            Err(_) -> _ = 0
+                        end;
+                    Err(_) -> _ = 0
+                end
+            };
+        Err(_) -> _ = 0
+    end,
+    Some(domain::TopicDetailView {
+        topic: topic,
+        posts: posts,
+        liked_post_ids: liked_ids,
+        viewers: room_viewers_count(clone(t), topic_id),
+        typing_users: active_typing_users(t, topic_id)
+    }).
+
+poll_events_since(t: table_owner::Tables, since_seq: u64, filter_topic_id: u64): Vec<domain::EventEnvelope> ->
+    out: Vec<domain::EventEnvelope> = vec:new(),
+    start_k = key_codec:event_seq_key(since_seq + 1),
+    stop_k = key_codec:event_seq_key(18446744073709551615),
+    case ordered_set_table:range(t.events_ring_tbl, start_k, stop_k, 32) of
+        Ok(rows) ->
+            for row in rows {
+                {_, ev_bytes} = row,
+                case string:from_binary(ev_bytes) of
+                    Ok(js) ->
+                        case domain::EventEnvelope::from_json(js) of
+                            Ok(env) ->
+                                if filter_topic_id == 0 orelse env.topic_id == 0 orelse env.topic_id == filter_topic_id ->
+                                    out.push(env);
+                                   _ -> _ = 0
+                                end;
+                            Err(_) -> _ = 0
+                        end;
+                    Err(_) -> _ = 0
+                end
+            };
+        Err(_) -> _ = 0
+    end,
+    out.

@@ -1,0 +1,6 @@
+data/
+data_*/
+node_modules/
+cbin/
+dist/
+cel_crash.dump

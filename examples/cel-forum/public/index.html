@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cel Forums — C1M Actor &amp; Static-Typed OTP Community</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/site.css" />
+  <link rel="stylesheet" href="/forum.css" />
+  <link rel="stylesheet" href="/editor.css" />
+</head>
+<body>
+  <div id="pulse-ribbon" class="pulse-ribbon" role="status" aria-live="polite">
+    <div class="pulse-metrics">
+      <span><span id="pulse-dot" class="pulse-dot"></span><strong id="pulse-mode">Cel OTP Node</strong></span>
+      <span id="pulse-wal">WAL #0</span>
+      <span id="pulse-mem">ETS/OrderedSet 0 KiB</span>
+      <span id="pulse-counts">0 topics · 0 posts</span>
+      <span id="pulse-online">1 online</span>
+    </div>
+    <div>
+      <span id="pulse-sandbox" class="badge badge-good">Sandbox --no-io Ready</span>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#/" id="brand-home" class="brand">
+        <img src="/favicon.svg" alt="Cel" class="brand-logo" />
+        <div>
+          <span class="brand-title">Cel Forums</span>
+          <span class="brand-sub">OTP · C1M</span>
+        </div>
+      </a>
+
+      <div class="search-box">
+        <span class="search-icon">⌕</span>
+        <input
+          id="search-input"
+          type="search"
+          class="input search-input"
+          placeholder="搜索话题、API、错误码或标签 (按 / 聚焦)…"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-lang" type="button" class="btn btn-sm" title="Switch Language">EN</button>
+        <button id="btn-new-topic" type="button" class="btn btn-primary">+ 发起话题</button>
+        <div id="auth-slot"></div>
+      </div>
+    </div>
+  </header>
+
+  <div class="shell-grid">
+    <aside class="left-rail">
+      <section class="side-card">
+        <h2 id="lbl-feeds" class="side-heading">信息流 / Feeds</h2>
+        <div id="feed-nav" class="nav-list"></div>
+      </section>
+
+      <section class="side-card">
+        <h2 id="lbl-categories" class="side-heading">六大版块 / Categories</h2>
+        <div id="category-nav" class="nav-list"></div>
+      </section>
+
+      <section class="side-card">
+        <h2 id="lbl-tags" class="side-heading">热门标签 / Tags</h2>
+        <div id="tag-cloud" class="tag-cloud"></div>
+      </section>
+    </aside>
+
+    <main id="main-stage" aria-live="polite"></main>
+
+    <aside class="right-rail">
+      <section class="side-card">
+        <h2 id="lbl-trust-card" class="side-heading">社区信任等级 / Trust</h2>
+        <div id="trust-progress-box"></div>
+      </section>
+
+      <section class="side-card">
+        <h2 id="lbl-leaders" class="side-heading">解题与贡献榜 / Contributors</h2>
+        <div id="leaders-list"></div>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Slide-out In-Post .cer Sandbox Drawer -->
+  <div id="sandbox-backdrop" class="sandbox-backdrop hidden"></div>
+  <aside id="sandbox-drawer" class="sandbox-drawer hidden" aria-label="Cel Sandbox">
+    <div class="sandbox-header">
+      <div class="sandbox-title-wrap">
+        <span id="sandbox-drawer-title" class="sandbox-title">Cel 帖内代码隔离沙箱</span>
+        <span id="sandbox-drawer-sub" class="sandbox-sub">Cranelift JIT · --no-io · 16 MiB Mem Cap · 2.8s Fuel Limit</span>
+      </div>
+      <button id="btn-sandbox-close" type="button" class="btn btn-sm">✕ 关闭</button>
+    </div>
+    <div class="sandbox-toolbar">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span id="sandbox-mode-badge" class="badge badge-accent">program</span>
+        <button id="btn-sandbox-run" type="button" class="btn btn-primary btn-sm">▶ 立即运行 (Ctrl+Enter)</button>
+        <button id="btn-sandbox-reset" type="button" class="btn btn-sm">↺ 还原帖内原代码</button>
+      </div>
+      <button id="btn-sandbox-quote" type="button" class="btn btn-good btn-sm">❝ 引用代码到回复框</button>
+    </div>
+    <div class="sandbox-body">
+      <div class="sandbox-editor-box">
+        <textarea id="sandbox-textarea" class="sandbox-code-input" spellcheck="false"></textarea>
+      </div>
+      <div id="sandbox-output" class="sandbox-output-card"></div>
+    </div>
+  </aside>
+
+  <!-- Reusable Modal Host (Auth / New Topic / Edit Wiki / Revisions) -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-card" class="modal-card" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script defer src="/cel-code.js"></script>
+  <script defer src="/forum-markdown.js"></script>
+  <script defer src="/cel-sandbox-drawer.js"></script>
+  <script defer src="/forum-api.js"></script>
+  <script defer src="/forum-ws.js"></script>
+  <script defer src="/forum-app.js"></script>
+</body>
+</html>

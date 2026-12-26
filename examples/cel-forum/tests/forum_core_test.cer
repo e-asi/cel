@@ -1,0 +1,150 @@
+module forum_core_test.
+import auth.
+import domain.
+import key_codec.
+import ledger_server.
+import query_engine.
+import table_owner.
+import std.crypto.
+import std.fs.
+import std.hex.
+import std.test.
+
+cleanup_test_dir(dir: String): bool ->
+    _ = fs:delete("${dir}/meta.dets"),
+    _ = fs:delete("${dir}/users.dets"),
+    _ = fs:delete("${dir}/topics.dets"),
+    _ = fs:delete("${dir}/posts.dets"),
+    _ = fs:delete("${dir}/likes.dets"),
+    _ = fs:delete("${dir}/wiki_revs.dets"),
+    _ = fs:delete("${dir}/events.log"),
+    _ = fs:delete(dir),
+    true.
+
+test_big_endian_key_monotonicity_and_bilingual_tokenizer(): Result<bool, String> ->
+    k_newer = key_codec:feed_all_key(2000, 10),
+    k_older = key_codec:feed_all_key(1000, 10),
+    _ = test:assert_true(key_codec:inv_ts(2000) < key_codec:inv_ts(1000), "inverted timestamp orders newest first")?,
+    _ = test:assert_eq_u64(key_codec:decode_u64_be(key_codec:u64_be(987654321)) ?? 0, 987654321, "u64 big-endian roundtrip")?,
+
+    toks = key_codec:tokenize_for_search("GenServer 监督树 ordered_set_table"),
+    _ = test:assert_true(vec:contains(clone(toks), "genserver"), "ascii word normalized")?,
+    _ = test:assert_true(vec:contains(clone(toks), "ordered_set_table"), "snake_case symbol preserved")?,
+    _ = test:assert_true(vec:contains(toks, "监督"), "CJK bigram extracted")?,
+    _ = test:assert_eq_u64(len(k_newer), len(k_older), "fixed-width feed keys")?,
+    Ok(true).
+
+test_auth_pbkdf2_sessions_csrf_and_rate_limit(): Result<bool, String> ->
+    tables = table_owner:open_tables()?,
+    defer { _ = table_owner:close_tables(tables) },
+
+    {salt, hash} = auth:hash_password("s3cr3t_cel!")?,
+    _ = test:assert_true(auth:verify_password("s3cr3t_cel!", clone(salt), clone(hash)), "valid password accepted")?,
+    _ = test:assert_false(auth:verify_password("wrong_pass", salt, hash), "wrong password rejected")?,
+
+    {sid, csrf} = auth:create_session(tables.sessions_cache, 42, domain::TrustLevel::TL1Member)?,
+    parsed_sid = auth:parse_cookie_sid("theme=dark; cel_forum_sid=${sid}; lang=zh"),
+    _ = test:assert_eq_str(parsed_sid, clone(sid), "cookie sid extraction")?,
+
+    principal = case auth:resolve_session(tables.sessions_cache, clone(sid)) of
+        Some(p) -> p;
+        None -> return Err("expected valid session")
+    end,
+    _ = test:assert_eq_u64(principal.user_id, 42, "session principal user_id")?,
+    _ = test:assert_true(auth:verify_csrf(clone(principal), csrf), "valid csrf accepted")?,
+    _ = test:assert_false(auth:verify_csrf(principal, "forged_token"), "forged csrf rejected")?,
+
+    _ = test:assert_true(result:is_ok(auth:check_rate_limit(tables.sessions_cache, "post", "ip1", 2, 60000, 1000)), "hit 1 allowed")?,
+    _ = test:assert_true(result:is_ok(auth:check_rate_limit(tables.sessions_cache, "post", "ip1", 2, 60000, 1005)), "hit 2 allowed")?,
+    _ = test:assert_true(result:is_err(auth:check_rate_limit(tables.sessions_cache, "post", "ip1", 2, 60000, 1010)), "hit 3 rate limited")?,
+
+    _ = auth:revoke_session(tables.sessions_cache, clone(sid)),
+    _ = test:assert_true(option:is_none(auth:resolve_session(tables.sessions_cache, sid)), "revoked session cleared")?,
+    Ok(true).
+
+test_ledger_wal_dets_persistence_wiki_and_trust_promotion(): Result<bool, String> ->
+    rand_suffix = hex:encode(crypto:strong_rand_bytes(6)?),
+    test_dir = "examples/cel-forum/cbin/test_${rand_suffix}",
+    _ = cleanup_test_dir(clone(test_dir)),
+    defer { _ = cleanup_test_dir(test_dir) },
+
+    t1 = table_owner:open_tables()?,
+    srv1 = spawn(ledger_server::LedgerServer),
+    stats0 = call(srv1, ledger_server::LedgerServer::Boot(clone(t1), clone(test_dir)))?,
+    _ = test:assert_eq_u64(stats0.total_topics, 6, "6 seed topics initialized")?,
+
+    alice = call(srv1, ledger_server::LedgerServer::RegisterUser("alice_dev", "Alice", "alice_pwd_99"))?,
+    _ = test:assert_eq_u64(alice.trust_rank, 0, "new user starts at TL0")?,
+
+    wiki_detail = case query_engine:get_topic_detail(clone(t1), 5, alice.id, false) of
+        Some(d) -> d;
+        None -> return Err("missing seed wiki topic 5")
+    end,
+    wiki_pid = wiki_detail.topic.first_post_id,
+    denied_wiki = call(srv1, ledger_server::LedgerServer::EditPost(ledger_server::EditPostReq {
+        user_id: alice.id,
+        post_id: wiki_pid,
+        body_md: "TL0 unauthorized edit",
+        summary: "try"
+    })),
+    _ = test:assert_true(result:is_err(denied_wiki), "TL0 blocked from editing wiki")?,
+
+    _ = call(srv1, ledger_server::LedgerServer::RecordReadProgress(alice.id, 5, 120))?,
+    _ = call(srv1, ledger_server::LedgerServer::RecordReadProgress(alice.id, 5, 120))?,
+    _ = call(srv1, ledger_server::LedgerServer::RecordReadProgress(alice.id, 5, 120))?,
+    _ = call(srv1, ledger_server::LedgerServer::RecordReadProgress(alice.id, 5, 120))?,
+    promoted_alice = call(srv1, ledger_server::LedgerServer::RecordReadProgress(alice.id, 5, 120))?,
+    _ = test:assert_eq_u64(promoted_alice.trust_rank, 1, "Alice auto-promoted to TL1")?,
+
+    edited_wiki = call(srv1, ledger_server::LedgerServer::EditPost(ledger_server::EditPostReq {
+        user_id: alice.id,
+        post_id: wiki_pid,
+        body_md: "Updated collaborative wiki with ```cer\nmain(): i64 -> 42.\n```",
+        summary: "补充沙箱验证片段"
+    }))?,
+    _ = test:assert_eq_u64(edited_wiki.wiki_rev, 2, "wiki revision incremented to 2")?,
+
+    {q_topic, _} = call(srv1, ledger_server::LedgerServer::CreateTopic(ledger_server::CreateTopicReq {
+        user_id: alice.id,
+        category_slug: "help",
+        kind: domain::TopicKind::Question,
+        title: "如何在 GenServer 中零阻塞调度外部异步计算？",
+        body_md: "求教 `bind_from` 与 `reply_to` 的配合方式！",
+        tags: vec_from(["gen-server", "async"]),
+        is_wiki: false,
+        proposal_stage: None,
+        release_meta: None
+    }))?,
+    ans_post = call(srv1, ledger_server::LedgerServer::CreatePost(ledger_server::CreatePostReq {
+        user_id: 1,
+        topic_id: q_topic.id,
+        body_md: "使用 `gen_server:bind_from(from)` 移交句柄即可。",
+        reply_to_floor: Some(1)
+    }))?,
+    {likes_after, liked_flag} = call(srv1, ledger_server::LedgerServer::ToggleLike(alice.id, ans_post.id))?,
+    _ = test:assert_true(liked_flag andalso likes_after == 1, "post like recorded")?,
+    solved_tp = call(srv1, ledger_server::LedgerServer::MarkSolved(alice.id, q_topic.id, Some(ans_post.id)))?,
+    _ = test:assert_eq_u64(solved_tp.solution_post_id ?? 0, ans_post.id, "accepted solution saved")?,
+
+    _ = call(srv1, ledger_server::LedgerServer::Shutdown()),
+    stop(srv1, ledger_server::LedgerServer),
+    _ = table_owner:close_tables(t1),
+
+    t2 = table_owner:open_tables()?,
+    defer { _ = table_owner:close_tables(t2) },
+    srv2 = spawn(ledger_server::LedgerServer),
+    stats_recovered = call(srv2, ledger_server::LedgerServer::Boot(clone(t2), clone(test_dir)))?,
+    _ = test:assert_eq_u64(stats_recovered.total_topics, 7, "7 topics recovered across restart")?,
+
+    hits = query_engine:search_topics(clone(t2), "GenServer 异步", 10),
+    _ = test:assert_true(len(hits) >= 1, "bilingual inverted index recovered and searchable")?,
+    recovered_q = case query_engine:get_topic_detail(clone(t2), q_topic.id, alice.id, true) of
+        Some(d) -> d;
+        None -> return Err("recovered question missing")
+    end,
+    _ = test:assert_eq_u64(recovered_q.topic.solution_post_id ?? 0, ans_post.id, "solution_post_id survived restart")?,
+    _ = test:assert_true(vec:contains(recovered_q.liked_post_ids, ans_post.id), "like relationship survived restart")?,
+
+    _ = call(srv2, ledger_server::LedgerServer::Shutdown()),
+    stop(srv2, ledger_server::LedgerServer),
+    Ok(true).

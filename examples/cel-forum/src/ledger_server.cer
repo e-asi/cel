@@ -1,0 +1,1055 @@
+//! 单写者错误内核 `LedgerServer`：统一串行把关业务不变量、追加 `disk_log` WAL、更新 `dets` 主表并同步刷新 8 张并发共享内存索引表。
+module ledger_server.
+import auth.
+import domain.
+import key_codec.
+import seed_data.
+import table_owner.
+import std.bag_table.
+import std.binary.
+import std.dets.
+import std.disk_log.
+import std.ets.
+import std.fs.
+import std.lists.
+import std.ordered_set_table.
+import std.string.
+import std.supervisor.
+import std.term.
+import std.timer.
+import std.vec.
+import std.zset_table.
+export [
+    CreateTopicReq,
+    CreatePostReq,
+    EditPostReq,
+    LedgerStats,
+    LedgerServer,
+    LedgerSup
+].
+
+struct CreateTopicReq codec {
+    user_id: u64,
+    category_slug: String,
+    kind: domain::TopicKind,
+    title: String,
+    body_md: String,
+    tags: Vec<String>,
+    is_wiki: bool,
+    proposal_stage: Option<domain::ProposalStage>,
+    release_meta: Option<domain::ReleaseMeta>,
+}
+
+struct CreatePostReq codec {
+    user_id: u64,
+    topic_id: u64,
+    body_md: String,
+    reply_to_floor: Option<u64>,
+}
+
+struct EditPostReq codec {
+    user_id: u64,
+    post_id: u64,
+    body_md: String,
+    summary: String,
+}
+
+struct LedgerStats codec {
+    wal_seq: u64,
+    total_users: u64,
+    total_topics: u64,
+    total_posts: u64,
+}
+
+dets_row_bin(id: u64, json_str: String): Result<term::Term, String> ->
+    t0 = term:empty_tuple(),
+    t1 = term:tuple_push(t0, term:uint(id))?,
+    term:tuple_push(t1, term:bin(string:to_binary(json_str))).
+
+dets_read_json(tbl: dets::Table, id: u64): Result<Option<String>, String> ->
+    case dets:lookup(tbl, term:uint(id))? of
+        None -> Ok(None);
+        Some(row) ->
+            case term:at(row, 1)? of
+                Some(cell) ->
+                    case term:as_bin(cell) of
+                        Some(b) -> Ok(Some(string:from_binary(b)?));
+                        None -> Ok(None)
+                    end;
+                None -> Ok(None)
+            end
+    end.
+
+dets_put_u64(tbl: dets::Table, key_id: u64, val: u64): Result<bool, String> ->
+    t0 = term:empty_tuple(),
+    t1 = term:tuple_push(t0, term:uint(key_id))?,
+    row = term:tuple_push(t1, term:uint(val))?,
+    dets:insert(tbl, row).
+
+dets_get_u64(tbl: dets::Table, key_id: u64, fallback: u64): u64 ->
+    case dets:lookup(tbl, term:uint(key_id)) of
+        Ok(Some(row)) ->
+            case term:at(row, 1) of
+                Ok(Some(cell)) -> term:as_uint(cell) ?? fallback;
+                _ -> fallback
+            end;
+        _ -> fallback
+    end.
+
+index_user_in_memory(t: table_owner::Tables, u: domain::User): Result<bool, String> ->
+    u_bin = string:to_binary(u.to_json()),
+    _ = ordered_set_table:put(t.entities_tbl, key_codec:user_id_key(u.id), u_bin)?,
+    _ = ordered_set_table:put(t.entities_tbl, key_codec:user_name_key(clone(u.username)), key_codec:u64_be(u.id))?,
+    score = key_codec:compute_leader_score(u.solutions_count, u.likes_received, u.posts_created),
+    if score > 0.0 ->
+        _ = zset_table:zadd(t.leaders_zset, key_codec:u64_be(u.id), score)?;
+       _ -> _ = false
+    end,
+    Ok(true).
+
+index_topic_tokens(t: table_owner::Tables, tid: u64, title: String, body_md: String, tags: Vec<String>): Result<bool, String> ->
+    tid_bin = key_codec:u64_be(tid),
+    for tg in clone(tags) {
+        _ = bag_table:insert(t.tag_search_bag, key_codec:tag_key(tg), clone(tid_bin))?
+    },
+    joined_tags = string:join(tags, " "),
+    full_text = "${title} ${joined_tags} ${body_md}",
+    tokens = key_codec:tokenize_for_search(full_text),
+    for tok in tokens {
+        _ = bag_table:insert(t.tag_search_bag, key_codec:kw_key(tok), clone(tid_bin))?
+    },
+    Ok(true).
+
+is_unsolved_question(topic: domain::Topic): bool ->
+    is_q = case topic.kind of domain::TopicKind::Question -> true; _ -> false end,
+    no_sol = case topic.solution_post_id of None -> true; Some(_) -> false end,
+    is_q andalso no_sol.
+
+index_topic_in_memory(t: table_owner::Tables, topic: domain::Topic, first_body_md: String, now_ms: u64): Result<bool, String> ->
+    tid = topic.id,
+    tid_bin = key_codec:u64_be(tid),
+    t_bin = string:to_binary(topic.to_json()),
+    _ = ordered_set_table:put(t.entities_tbl, key_codec:topic_key(tid), t_bin)?,
+    _ = ordered_set_table:put(t.feed_order_tbl, key_codec:feed_all_key(topic.bumped_ms, tid), clone(tid_bin))?,
+    _ = ordered_set_table:put(t.feed_order_tbl, key_codec:feed_cat_key(clone(topic.category_slug), topic.bumped_ms, tid), clone(tid_bin))?,
+    if is_unsolved_question(clone(topic)) ->
+        _ = ordered_set_table:put(t.feed_order_tbl, key_codec:feed_unsolved_key(topic.bumped_ms, tid), clone(tid_bin))?;
+       _ -> _ = false
+    end,
+    _ = bag_table:insert(t.tag_search_bag, key_codec:author_key(topic.author_id), clone(tid_bin))?,
+    if len(first_body_md) > 0 ->
+        _ = index_topic_tokens(t, tid, clone(topic.title), first_body_md, clone(topic.tags))?;
+       _ -> _ = false
+    end,
+    is_solved = case topic.solution_post_id of Some(_) -> true; None -> false end,
+    hot = key_codec:compute_hot_score(topic.like_count, topic.reply_count, is_solved, topic.has_runnable_cer, topic.created_ms, now_ms),
+    top_pts: f64 = key_codec:u64_to_f64(topic.like_count * 3 + topic.reply_count),
+    _ = zset_table:zadd(t.hot_zset, key_codec:hot_member_key(tid), hot)?,
+    _ = zset_table:zadd(t.hot_zset, key_codec:top_member_key(tid), top_pts)?,
+    _ = ets:insert_u64_4(t.counters_ets, tid, topic.view_count, topic.reply_count, topic.like_count)?,
+    Ok(true).
+
+remove_topic_feed_keys(t: table_owner::Tables, old_topic: domain::Topic): bool ->
+    tid = old_topic.id,
+    _ = ordered_set_table:remove(t.feed_order_tbl, key_codec:feed_all_key(old_topic.bumped_ms, tid)),
+    _ = ordered_set_table:remove(t.feed_order_tbl, key_codec:feed_cat_key(clone(old_topic.category_slug), old_topic.bumped_ms, tid)),
+    _ = ordered_set_table:remove(t.feed_order_tbl, key_codec:feed_unsolved_key(old_topic.bumped_ms, tid)),
+    true.
+
+index_post_in_memory(t: table_owner::Tables, p: domain::Post): Result<bool, String> ->
+    p_bin = string:to_binary(p.to_json()),
+    _ = ordered_set_table:put(t.entities_tbl, key_codec:post_floor_key(p.topic_id, p.floor_no), p_bin)?,
+    _ = ordered_set_table:put(t.entities_tbl, key_codec:post_id_key(p.id), key_codec:post_floor_key(p.topic_id, p.floor_no))?,
+    Ok(true).
+
+read_user_from_mem(t: table_owner::Tables, uid: u64): Option<domain::User> ->
+    case ordered_set_table:get(t.entities_tbl, key_codec:user_id_key(uid)) of
+        Ok(Some(bytes)) ->
+            case string:from_binary(bytes) of
+                Ok(s) ->
+                    case domain::User::from_json(s) of
+                        Ok(u) -> Some(u);
+                        Err(_) -> None
+                    end;
+                Err(_) -> None
+            end;
+        _ -> None
+    end.
+
+read_topic_from_mem(t: table_owner::Tables, tid: u64): Option<domain::Topic> ->
+    case ordered_set_table:get(t.entities_tbl, key_codec:topic_key(tid)) of
+        Ok(Some(bytes)) ->
+            case string:from_binary(bytes) of
+                Ok(s) ->
+                    case domain::Topic::from_json(s) of
+                        Ok(tp) -> Some(tp);
+                        Err(_) -> None
+                    end;
+                Err(_) -> None
+            end;
+        _ -> None
+    end.
+
+read_post_from_mem(t: table_owner::Tables, pid: u64): Option<domain::Post> ->
+    case ordered_set_table:get(t.entities_tbl, key_codec:post_id_key(pid)) of
+        Ok(Some(floor_key)) ->
+            case ordered_set_table:get(t.entities_tbl, floor_key) of
+                Ok(Some(bytes)) ->
+                    case string:from_binary(bytes) of
+                        Ok(s) ->
+                            case domain::Post::from_json(s) of
+                                Ok(p) -> Some(p);
+                                Err(_) -> None
+                            end;
+                        Err(_) -> None
+                    end;
+                _ -> None
+            end;
+        _ -> None
+    end.
+
+actor LedgerServer {
+    state {
+        ready: bool = false,
+        tables: table_owner::Tables = table_owner::Tables {
+            entities_tbl: 0, feed_order_tbl: 0, tag_search_bag: 0,
+            hot_zset: 0, leaders_zset: 0, counters_ets: 0,
+            sessions_cache: 0, events_ring_tbl: 0, static_cache: 0
+        },
+        wal: disk_log::Log = disk_log::Log { handle: 0 },
+        meta_dets: dets::Table = dets::Table { handle: 0, keypos: 1 },
+        users_dets: dets::Table = dets::Table { handle: 0, keypos: 1 },
+        topics_dets: dets::Table = dets::Table { handle: 0, keypos: 1 },
+        posts_dets: dets::Table = dets::Table { handle: 0, keypos: 1 },
+        revs_dets: dets::Table = dets::Table { handle: 0, keypos: 1 },
+        likes_dets: dets::Table = dets::Table { handle: 0, keypos: 1 },
+        next_user_id: u64 = 1,
+        next_topic_id: u64 = 1,
+        next_post_id: u64 = 1,
+        wal_seq: u64 = 0
+    }
+
+    Boot(tables: table_owner::Tables, data_dir: String): Result<LedgerStats, String> ->
+        _ = fs:ensure_dir("${data_dir}/events.log"),
+        wal = disk_log:open("${data_dir}/events.log")?,
+        meta_dets = dets:open_file("${data_dir}/meta.dets", 1)?,
+        users_dets = dets:open_file("${data_dir}/users.dets", 1)?,
+        topics_dets = dets:open_file("${data_dir}/topics.dets", 1)?,
+        posts_dets = dets:open_file("${data_dir}/posts.dets", 1)?,
+        revs_dets = dets:open_file("${data_dir}/wiki_revs.dets", 1)?,
+        likes_dets = dets:open_file("${data_dir}/likes.dets", 1)?,
+
+        state.tables = clone(tables),
+        state.wal = wal,
+        state.meta_dets = meta_dets,
+        state.users_dets = users_dets,
+        state.topics_dets = topics_dets,
+        state.posts_dets = posts_dets,
+        state.revs_dets = revs_dets,
+        state.likes_dets = likes_dets,
+
+        state.next_user_id = dets_get_u64(meta_dets, 1, 1),
+        state.next_topic_id = dets_get_u64(meta_dets, 2, 1),
+        state.next_post_id = dets_get_u64(meta_dets, 3, 1),
+        state.wal_seq = dets_get_u64(meta_dets, 4, 0),
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+
+        if state.next_user_id == 1 andalso state.next_topic_id == 1 ->
+            // 空库首次启动：注入官方创世账号与 6 大版块精选可运行种子帖
+            {s1, h1} = auth:hash_password("cel-core-2026")?,
+            core_user = domain::User {
+                id: 1,
+                username: "cel_team",
+                display_name: "Cel Core Team",
+                bio: "Compiler, C1M actor runtime & OTP standard library maintainers.",
+                avatar_hue: 188,
+                pwd_salt_hex: s1,
+                pwd_hash_hex: h1,
+                trust_level: domain::TrustLevel::Admin,
+                solutions_count: 1,
+                likes_received: 5,
+                posts_created: 7,
+                created_ms: now_ms
+            },
+            {s2, h2} = auth:hash_password("beam-veteran-2026")?,
+            helper_user = domain::User {
+                id: 2,
+                username: "fred_otp",
+                display_name: "Fred (OTP Explorer)",
+                bio: "Keep it cool. Loving static types + C1M lightweight processes.",
+                avatar_hue: 145,
+                pwd_salt_hex: s2,
+                pwd_hash_hex: h2,
+                trust_level: domain::TrustLevel::TL2Regular,
+                solutions_count: 2,
+                likes_received: 8,
+                posts_created: 3,
+                created_ms: now_ms
+            },
+            _ = dets:insert(state.users_dets, dets_row_bin(1, core_user.to_json())?)?,
+            _ = dets:insert(state.users_dets, dets_row_bin(2, helper_user.to_json())?)?,
+            _ = index_user_in_memory(clone(state.tables), core_user)?,
+            _ = index_user_in_memory(clone(state.tables), helper_user)?,
+            state.next_user_id = 3,
+
+            seeds = seed_data:initial_seed_topics(),
+            offset_idx: u64 = 0,
+            for sp in seeds {
+                tid = state.next_topic_id,
+                state.next_topic_id += 1,
+                pid1 = state.next_post_id,
+                state.next_post_id += 1,
+                t_created = if now_ms > (6 - offset_idx) * 600000 -> now_ms - (6 - offset_idx) * 600000; _ -> now_ms end,
+                offset_idx += 1,
+                author_uid: u64 = if sp.category_slug == "help" -> 2; _ -> 1 end,
+                author_uname = if author_uid == 2 -> "fred_otp"; _ -> "cel_team" end,
+                author_hue: u64 = if author_uid == 2 -> 145; _ -> 188 end,
+                author_tl = if author_uid == 2 -> domain::TrustLevel::TL2Regular; _ -> domain::TrustLevel::Admin end,
+                has_cer1 = key_codec:contains_cer_fence(clone(sp.body_md)),
+
+                first_post = domain::Post {
+                    id: pid1,
+                    topic_id: tid,
+                    floor_no: 1,
+                    author_id: author_uid,
+                    author_username: clone(author_uname),
+                    author_hue: author_hue,
+                    author_trust: author_tl,
+                    reply_to_floor: None,
+                    body_md: clone(sp.body_md),
+                    has_runnable_cer: has_cer1,
+                    like_count: 2,
+                    is_wiki_post: sp.is_wiki,
+                    wiki_rev: 1,
+                    created_ms: t_created,
+                    updated_ms: t_created
+                },
+                _ = dets:insert(state.posts_dets, dets_row_bin(pid1, first_post.to_json())?)?,
+                _ = index_post_in_memory(clone(state.tables), clone(first_post))?,
+                if sp.is_wiki ->
+                    revs0: Vec<domain::WikiRevision> = vec:new(),
+                    revs0.push(domain::WikiRevision {
+                        rev: 1,
+                        editor_id: author_uid,
+                        editor_username: clone(author_uname),
+                        summary: "初始化社区 Wiki 首版",
+                        body_md: clone(sp.body_md),
+                        edited_ms: t_created
+                    }),
+                    r0_js = revs0[0].to_json(),
+                    r_json = "[${r0_js}]",
+                    _ = dets:insert(state.revs_dets, dets_row_bin(pid1, r_json)?)?;
+                   _ -> _ = false
+                end,
+
+                sol_id: Option<u64> = None,
+                rep_cnt: u64 = 0,
+                bump_ts: u64 = t_created,
+                has_any_cer: bool = has_cer1,
+                case clone(sp.initial_reply) of
+                    Some(rep_body) ->
+                        pid2 = state.next_post_id,
+                        state.next_post_id += 1,
+                        rep_uid: u64 = if author_uid == 1 -> 2; _ -> 1 end,
+                        rep_uname = if rep_uid == 2 -> "fred_otp"; _ -> "cel_team" end,
+                        rep_hue: u64 = if rep_uid == 2 -> 145; _ -> 188 end,
+                        rep_tl = if rep_uid == 2 -> domain::TrustLevel::TL2Regular; _ -> domain::TrustLevel::Admin end,
+                        rep_cer = key_codec:contains_cer_fence(clone(rep_body)),
+                        if rep_cer -> has_any_cer = true; _ -> _ = 0 end,
+                        bump_ts = t_created + 120000,
+                        reply_post = domain::Post {
+                            id: pid2,
+                            topic_id: tid,
+                            floor_no: 2,
+                            author_id: rep_uid,
+                            author_username: rep_uname,
+                            author_hue: rep_hue,
+                            author_trust: rep_tl,
+                            reply_to_floor: Some(1),
+                            body_md: rep_body,
+                            has_runnable_cer: rep_cer,
+                            like_count: 3,
+                            is_wiki_post: false,
+                            wiki_rev: 1,
+                            created_ms: bump_ts,
+                            updated_ms: bump_ts
+                        },
+                        _ = dets:insert(state.posts_dets, dets_row_bin(pid2, reply_post.to_json())?)?,
+                        _ = index_post_in_memory(clone(state.tables), reply_post)?,
+                        rep_cnt = 1,
+                        if sp.mark_reply_solved -> sol_id = Some(pid2); _ -> _ = 0 end;
+                    None -> _ = 0
+                end,
+
+                topic = domain::Topic {
+                    id: tid,
+                    category_slug: sp.category_slug,
+                    kind: sp.kind,
+                    title: sp.title,
+                    excerpt: key_codec:make_excerpt(sp.body_md, 110),
+                    author_id: author_uid,
+                    author_username: author_uname,
+                    author_hue: author_hue,
+                    tags: key_codec:normalize_tags(sp.tags),
+                    is_pinned: sp.is_pinned,
+                    is_locked: false,
+                    is_wiki: sp.is_wiki,
+                    has_runnable_cer: has_any_cer,
+                    proposal_stage: sp.proposal_stage,
+                    release_meta: sp.release_meta,
+                    solution_post_id: sol_id,
+                    first_post_id: pid1,
+                    reply_count: rep_cnt,
+                    like_count: 2 + (rep_cnt * 3),
+                    view_count: 18 + (tid * 7),
+                    created_ms: t_created,
+                    bumped_ms: bump_ts
+                },
+                _ = dets:insert(state.topics_dets, dets_row_bin(tid, clone(topic).to_json())?)?,
+                _ = index_topic_in_memory(clone(state.tables), topic, clone(first_post.body_md), now_ms)?
+            },
+            _ = dets_put_u64(state.meta_dets, 1, state.next_user_id)?,
+            _ = dets_put_u64(state.meta_dets, 2, state.next_topic_id)?,
+            _ = dets_put_u64(state.meta_dets, 3, state.next_post_id)?,
+            _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?;
+           _ ->
+            // 从已有磁盘 DETS 全量热恢复全部共享内存表索引
+            uid: u64 = 1,
+            while uid < state.next_user_id {
+                case dets_read_json(state.users_dets, uid)? of
+                    Some(js) ->
+                        u = domain::User::from_json(js)?,
+                        _ = index_user_in_memory(clone(state.tables), u)?;
+                    None -> _ = 0
+                end,
+                uid += 1
+            },
+            pid: u64 = 1,
+            while pid < state.next_post_id {
+                case dets_read_json(state.posts_dets, pid)? of
+                    Some(js) ->
+                        p = domain::Post::from_json(js)?,
+                        _ = index_post_in_memory(clone(state.tables), p)?;
+                    None -> _ = 0
+                end,
+                pid += 1
+            },
+            tid: u64 = 1,
+            while tid < state.next_topic_id {
+                case dets_read_json(state.topics_dets, tid)? of
+                    Some(js) ->
+                        tp = domain::Topic::from_json(js)?,
+                        first_md = case read_post_from_mem(clone(state.tables), tp.first_post_id) of
+                            Some(fp) -> fp.body_md;
+                            None -> ""
+                        end,
+                        _ = index_topic_in_memory(clone(state.tables), tp, first_md, now_ms)?;
+                    None -> _ = 0
+                end,
+                tid += 1
+            },
+            // 恢复点赞去重集合
+            lpid: u64 = 1,
+            while lpid < state.next_post_id {
+                case dets_read_json(state.likes_dets, lpid)? of
+                    Some(csv) ->
+                        parts = string:split(csv, ",", 'all'),
+                        for item in parts {
+                            case string:to_integer(string:trim(item)) of
+                                Ok({n, ""}) when n > 0 ->
+                                    liked_uid: u64 = (n as? u64) ?? 0,
+                                    if liked_uid > 0 ->
+                                        _ = bag_table:insert(state.tables.tag_search_bag, key_codec:like_key(lpid), key_codec:u64_be(liked_uid))?;
+                                       _ -> _ = 0
+                                    end;
+                                _ -> _ = 0
+                            end
+                        };
+                    None -> _ = 0
+                end,
+                lpid += 1
+            }
+        end,
+        state.ready = true,
+        Ok(LedgerStats {
+            wal_seq: state.wal_seq,
+            total_users: state.next_user_id - 1,
+            total_topics: state.next_topic_id - 1,
+            total_posts: state.next_post_id - 1
+        }).
+
+    RegisterUser(username: String, display_name: String, password: String): Result<domain::UserPublic, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        uname = string:lower_ascii(string:trim(username)),
+        if not key_codec:is_valid_username(clone(uname)) ->
+            return Err("用户名须为 3-24 位小写字母、数字或下划线")
+        end,
+        case ordered_set_table:get(state.tables.entities_tbl, key_codec:user_name_key(clone(uname)))? of
+            Some(_) -> return Err("该用户名已被注册");
+            None -> _ = 0
+        end,
+        {salt_hex, hash_hex} = auth:hash_password(password)?,
+        uid = state.next_user_id,
+        state.next_user_id += 1,
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+        dname = string:trim(display_name),
+        final_dname = if len(dname) == 0 -> clone(uname); _ -> dname end,
+        tl = if uid == 1 -> domain::TrustLevel::Admin; _ -> domain::TrustLevel::TL0Newcomer end,
+        user = domain::User {
+            id: uid,
+            username: uname,
+            display_name: final_dname,
+            bio: "",
+            avatar_hue: (uid * 67 + 140) % 360,
+            pwd_salt_hex: salt_hex,
+            pwd_hash_hex: hash_hex,
+            trust_level: tl,
+            created_ms: now_ms
+        },
+        _ = dets:insert(state.users_dets, dets_row_bin(uid, clone(user).to_json())?)?,
+        _ = dets_put_u64(state.meta_dets, 1, state.next_user_id)?,
+        _ = index_user_in_memory(clone(state.tables), clone(user))?,
+        Ok(domain:user_to_public(user)).
+
+    Authenticate(username: String, password: String): Result<domain::UserPublic, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        uname = string:lower_ascii(string:trim(username)),
+        uid: u64 = case ordered_set_table:get(state.tables.entities_tbl, key_codec:user_name_key(uname))? of
+            Some(bytes) -> key_codec:decode_u64_be(bytes) ?? 0;
+            None -> 0
+        end,
+        if uid == 0 -> return Err("用户名或密码错误") end,
+        case read_user_from_mem(clone(state.tables), uid) of
+            None -> Err("用户名或密码错误");
+            Some(u) ->
+                if auth:verify_password(password, clone(u.pwd_salt_hex), clone(u.pwd_hash_hex)) ->
+                    Ok(domain:user_to_public(u));
+                   _ ->
+                    Err("用户名或密码错误")
+                end
+        end.
+
+    CreateTopic(req: CreateTopicReq): Result<{domain::Topic, domain::Post}, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        if not domain:is_valid_category(clone(req.category_slug)) ->
+            return Err("未知的版块分类")
+        end,
+        author = case read_user_from_mem(clone(state.tables), req.user_id) of
+            Some(u) -> u;
+            None -> return Err("用户不存在")
+        end,
+        rank = domain:trust_level_rank(clone(author.trust_level)),
+        if req.category_slug == "announcements" andalso rank < 3 ->
+            return Err("官方公告版块仅限管理员发布新主题")
+        end,
+        if (req.is_wiki orelse (case req.kind of domain::TopicKind::ProposalRfc -> true; _ -> false end)) andalso rank < 1 ->
+            return Err("升至 TL1 正式成员后即可发起 RFC 提案或创建协作 Wiki")
+        end,
+        title = string:trim(req.title),
+        body = string:trim(req.body_md),
+        if string:grapheme_length(clone(title)) < 4 orelse len(title) > 240 ->
+            return Err("标题长度须在 4 到 80 个字符之间")
+        end,
+        if len(body) < 4 orelse len(body) > 65536 ->
+            return Err("正文长度须在 4 字节到 64 KiB 之间")
+        end,
+        if rank == 0 andalso key_codec:count_external_links(clone(body)) > 2 ->
+            return Err("TL0 新成员单帖最多包含 2 个外部链接")
+        end,
+
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+        tid = state.next_topic_id,
+        state.next_topic_id += 1,
+        pid = state.next_post_id,
+        state.next_post_id += 1,
+        has_cer = key_codec:contains_cer_fence(clone(body)),
+        wiki_flag = req.is_wiki orelse (case req.kind of domain::TopicKind::Wiki -> true; _ -> false end),
+        norm_tags = key_codec:normalize_tags(req.tags),
+
+        first_post = domain::Post {
+            id: pid,
+            topic_id: tid,
+            floor_no: 1,
+            author_id: author.id,
+            author_username: clone(author.username),
+            author_hue: author.avatar_hue,
+            author_trust: clone(author.trust_level),
+            reply_to_floor: None,
+            body_md: clone(body),
+            has_runnable_cer: has_cer,
+            like_count: 0,
+            is_wiki_post: wiki_flag,
+            wiki_rev: 1,
+            created_ms: now_ms,
+            updated_ms: now_ms
+        },
+        topic = domain::Topic {
+            id: tid,
+            category_slug: req.category_slug,
+            kind: req.kind,
+            title: title,
+            excerpt: key_codec:make_excerpt(clone(body), 110),
+            author_id: author.id,
+            author_username: clone(author.username),
+            author_hue: author.avatar_hue,
+            tags: norm_tags,
+            is_pinned: false,
+            is_locked: false,
+            is_wiki: wiki_flag,
+            has_runnable_cer: has_cer,
+            proposal_stage: req.proposal_stage,
+            release_meta: req.release_meta,
+            solution_post_id: None,
+            first_post_id: pid,
+            reply_count: 0,
+            like_count: 0,
+            view_count: 1,
+            created_ms: now_ms,
+            bumped_ms: now_ms
+        },
+
+        state.wal_seq += 1,
+        env = domain::EventEnvelope {
+            seq: state.wal_seq,
+            topic_id: tid,
+            ts_ms: now_ms,
+            event: domain::ForumEvent::TopicCreated(clone(topic))
+        },
+        env_bin = string:to_binary(env.to_json()),
+        _ = disk_log:log(state.wal, term:bin(clone(env_bin)))?,
+        _ = ordered_set_table:put(state.tables.events_ring_tbl, key_codec:event_seq_key(state.wal_seq), env_bin)?,
+
+        _ = dets:insert(state.posts_dets, dets_row_bin(pid, clone(first_post).to_json())?)?,
+        _ = dets:insert(state.topics_dets, dets_row_bin(tid, clone(topic).to_json())?)?,
+        if wiki_flag ->
+            rev1 = domain::WikiRevision {
+                rev: 1,
+                editor_id: author.id,
+                editor_username: clone(author.username),
+                summary: "创建协作 Wiki 首版",
+                body_md: clone(body),
+                edited_ms: now_ms
+            },
+            rev1_js = rev1.to_json(),
+            _ = dets:insert(state.revs_dets, dets_row_bin(pid, "[${rev1_js}]")?)?;
+           _ -> _ = false
+        end,
+        updated_author = domain::User { posts_created: author.posts_created + 1, ..author },
+        _ = dets:insert(state.users_dets, dets_row_bin(updated_author.id, clone(updated_author).to_json())?)?,
+        _ = index_user_in_memory(clone(state.tables), updated_author)?,
+
+        _ = dets_put_u64(state.meta_dets, 2, state.next_topic_id)?,
+        _ = dets_put_u64(state.meta_dets, 3, state.next_post_id)?,
+        _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?,
+
+        _ = index_post_in_memory(clone(state.tables), clone(first_post))?,
+        _ = index_topic_in_memory(clone(state.tables), clone(topic), body, now_ms)?,
+        Ok({topic, first_post}).
+
+    CreatePost(req: CreatePostReq): Result<domain::Post, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        author = case read_user_from_mem(clone(state.tables), req.user_id) of
+            Some(u) -> u;
+            None -> return Err("用户不存在")
+        end,
+        old_topic = case read_topic_from_mem(clone(state.tables), req.topic_id) of
+            Some(tp) -> tp;
+            None -> return Err("话题不存在")
+        end,
+        if old_topic.is_locked -> return Err("该话题已锁定，无法继续回复") end,
+        body = string:trim(req.body_md),
+        if len(body) < 2 orelse len(body) > 65536 ->
+            return Err("回复内容须在 2 字节到 64 KiB 之间")
+        end,
+        rank = domain:trust_level_rank(clone(author.trust_level)),
+        if rank == 0 andalso key_codec:count_external_links(clone(body)) > 2 ->
+            return Err("TL0 新成员单条回复最多包含 2 个外部链接")
+        end,
+
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+        pid = state.next_post_id,
+        state.next_post_id += 1,
+        new_replies = old_topic.reply_count + 1,
+        floor_no = new_replies + 1,
+        has_cer = key_codec:contains_cer_fence(clone(body)),
+        post = domain::Post {
+            id: pid,
+            topic_id: old_topic.id,
+            floor_no: floor_no,
+            author_id: author.id,
+            author_username: clone(author.username),
+            author_hue: author.avatar_hue,
+            author_trust: clone(author.trust_level),
+            reply_to_floor: req.reply_to_floor,
+            body_md: clone(body),
+            has_runnable_cer: has_cer,
+            like_count: 0,
+            is_wiki_post: false,
+            wiki_rev: 1,
+            created_ms: now_ms,
+            updated_ms: now_ms
+        },
+
+        _ = remove_topic_feed_keys(clone(state.tables), clone(old_topic)),
+        live_views = ets:lookup_element_u64(state.tables.counters_ets, old_topic.id, 1)? ?? old_topic.view_count,
+        new_topic = domain::Topic {
+            reply_count: new_replies,
+            view_count: live_views,
+            has_runnable_cer: old_topic.has_runnable_cer orelse has_cer,
+            bumped_ms: now_ms,
+            ..old_topic
+        },
+
+        state.wal_seq += 1,
+        env = domain::EventEnvelope {
+            seq: state.wal_seq,
+            topic_id: new_topic.id,
+            ts_ms: now_ms,
+            event: domain::ForumEvent::PostCreated(clone(post))
+        },
+        env_bin = string:to_binary(env.to_json()),
+        _ = disk_log:log(state.wal, term:bin(clone(env_bin)))?,
+        _ = ordered_set_table:put(state.tables.events_ring_tbl, key_codec:event_seq_key(state.wal_seq), env_bin)?,
+
+        _ = dets:insert(state.posts_dets, dets_row_bin(pid, clone(post).to_json())?)?,
+        _ = dets:insert(state.topics_dets, dets_row_bin(new_topic.id, clone(new_topic).to_json())?)?,
+        updated_author = domain::User { posts_created: author.posts_created + 1, ..author },
+        _ = dets:insert(state.users_dets, dets_row_bin(updated_author.id, clone(updated_author).to_json())?)?,
+        _ = index_user_in_memory(clone(state.tables), updated_author)?,
+
+        _ = dets_put_u64(state.meta_dets, 3, state.next_post_id)?,
+        _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?,
+
+        _ = index_post_in_memory(clone(state.tables), clone(post))?,
+        _ = index_topic_tokens(clone(state.tables), new_topic.id, "", body, vec:new())?,
+        _ = index_topic_in_memory(clone(state.tables), new_topic, "", now_ms)?,
+        Ok(post).
+
+    EditPost(req: EditPostReq): Result<domain::Post, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        editor = case read_user_from_mem(clone(state.tables), req.user_id) of
+            Some(u) -> u;
+            None -> return Err("用户不存在")
+        end,
+        old_post = case read_post_from_mem(clone(state.tables), req.post_id) of
+            Some(p) -> p;
+            None -> return Err("楼层不存在")
+        end,
+        rank = domain:trust_level_rank(clone(editor.trust_level)),
+        can_edit = (old_post.author_id == editor.id)
+            orelse (rank >= 3)
+            orelse (old_post.is_wiki_post andalso rank >= 1),
+        if not can_edit ->
+            return Err("无权编辑：普通楼层仅作者可改，协作 Wiki 需达到 TL1 正式成员等级")
+        end,
+        body = string:trim(req.body_md),
+        if len(body) < 2 orelse len(body) > 65536 ->
+            return Err("正文长度须在 2 字节到 64 KiB 之间")
+        end,
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+        next_rev = if old_post.is_wiki_post -> old_post.wiki_rev + 1; _ -> old_post.wiki_rev end,
+        updated_post = domain::Post {
+            body_md: clone(body),
+            has_runnable_cer: key_codec:contains_cer_fence(clone(body)),
+            wiki_rev: next_rev,
+            updated_ms: now_ms,
+            ..old_post
+        },
+        if updated_post.is_wiki_post ->
+            sum_txt = string:trim(req.summary),
+            final_sum = if len(sum_txt) == 0 -> "协同更新 Wiki 内容"; _ -> sum_txt end,
+            new_entry = domain::WikiRevision {
+                rev: next_rev,
+                editor_id: editor.id,
+                editor_username: clone(editor.username),
+                summary: final_sum,
+                body_md: clone(body),
+                edited_ms: now_ms
+            },
+            prev_json = dets_read_json(state.revs_dets, updated_post.id)? ?? "[]",
+            trimmed_prev = string:trim(prev_json),
+            merged_json = if trimmed_prev == "[]" orelse len(trimmed_prev) < 2 ->
+                { ne_js = new_entry.to_json(), "[${ne_js}]" };
+               _ ->
+                { prefix = trimmed_prev.slice(0, len(trimmed_prev) - 1), ne_js = new_entry.to_json(), "${prefix},${ne_js}]" }
+            end,
+            _ = dets:insert(state.revs_dets, dets_row_bin(updated_post.id, merged_json)?)?;
+           _ -> _ = false
+        end,
+
+        _ = dets:insert(state.posts_dets, dets_row_bin(updated_post.id, clone(updated_post).to_json())?)?,
+        _ = index_post_in_memory(clone(state.tables), clone(updated_post))?,
+        if updated_post.floor_no == 1 ->
+            case read_topic_from_mem(clone(state.tables), updated_post.topic_id) of
+                Some(tp) ->
+                    tp2 = domain::Topic {
+                        excerpt: key_codec:make_excerpt(clone(body), 110),
+                        has_runnable_cer: tp.has_runnable_cer orelse updated_post.has_runnable_cer,
+                        ..tp
+                    },
+                    _ = dets:insert(state.topics_dets, dets_row_bin(tp2.id, clone(tp2).to_json())?)?,
+                    _ = index_topic_in_memory(clone(state.tables), tp2, body, now_ms)?;
+                None -> _ = 0
+            end;
+           _ -> _ = 0
+        end,
+        state.wal_seq += 1,
+        env = domain::EventEnvelope {
+            seq: state.wal_seq,
+            topic_id: updated_post.topic_id,
+            ts_ms: now_ms,
+            event: domain::ForumEvent::PostEdited(clone(updated_post))
+        },
+        env_bin = string:to_binary(env.to_json()),
+        _ = disk_log:log(state.wal, term:bin(clone(env_bin)))?,
+        _ = ordered_set_table:put(state.tables.events_ring_tbl, key_codec:event_seq_key(state.wal_seq), env_bin)?,
+        _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?,
+        Ok(updated_post).
+
+    ToggleLike(user_id: u64, post_id: u64): Result<{u64, bool}, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        post = case read_post_from_mem(clone(state.tables), post_id) of
+            Some(p) -> p;
+            None -> return Err("楼层不存在")
+        end,
+        topic = case read_topic_from_mem(clone(state.tables), post.topic_id) of
+            Some(tp) -> tp;
+            None -> return Err("话题不存在")
+        end,
+        lkey = key_codec:like_key(post_id),
+        ubin = key_codec:u64_be(user_id),
+        already = bag_table:contains(state.tables.tag_search_bag, clone(lkey), clone(ubin))?,
+        liked_now = not already,
+        new_post_likes: u64 = if already ->
+            _ = bag_table:delete_object(state.tables.tag_search_bag, clone(lkey), ubin)?,
+            if post.like_count > 0 -> post.like_count - 1; _ -> 0 end;
+           _ ->
+            _ = bag_table:insert(state.tables.tag_search_bag, clone(lkey), ubin)?,
+            post.like_count + 1
+        end,
+        new_topic_likes: u64 = if already ->
+            if topic.like_count > 0 -> topic.like_count - 1; _ -> 0 end;
+           _ ->
+            topic.like_count + 1
+        end,
+
+        // 持久化该楼层点赞用户 ID 列表
+        liker_bins = bag_table:lookup(state.tables.tag_search_bag, lkey)?,
+        uid_strs: Vec<String> = vec:new(),
+        for lb in liker_bins {
+            case key_codec:decode_u64_be(lb) of
+                Some(id_v) -> uid_strs.push("${id_v}");
+                None -> _ = 0
+            end
+        },
+        _ = dets:insert(state.likes_dets, dets_row_bin(post_id, string:join(uid_strs, ","))?)?,
+
+        post_author_id = post.author_id,
+        updated_post = domain::Post { like_count: new_post_likes, ..post },
+        _ = dets:insert(state.posts_dets, dets_row_bin(post_id, clone(updated_post).to_json())?)?,
+        _ = index_post_in_memory(clone(state.tables), updated_post)?,
+
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+        topic_id = topic.id,
+        live_views = ets:lookup_element_u64(state.tables.counters_ets, topic_id, 1)? ?? topic.view_count,
+        updated_topic = domain::Topic { like_count: new_topic_likes, view_count: live_views, ..topic },
+        _ = dets:insert(state.topics_dets, dets_row_bin(updated_topic.id, clone(updated_topic).to_json())?)?,
+        _ = index_topic_in_memory(clone(state.tables), updated_topic, "", now_ms)?,
+
+        // 更新作者获赞数并在达标 (>= 15 赞) 时自动晋升 TL2
+        case read_user_from_mem(clone(state.tables), post_author_id) of
+            Some(author) ->
+                next_likes = if liked_now -> author.likes_received + 1;
+                                author.likes_received > 0 -> author.likes_received - 1;
+                                _ -> 0 end,
+                cur_rank = domain:trust_level_rank(clone(author.trust_level)),
+                next_tl = if cur_rank < 2 andalso (next_likes >= 15 orelse author.solutions_count >= 3) ->
+                    domain::TrustLevel::TL2Regular;
+                   _ -> clone(author.trust_level)
+                end,
+                author2 = domain::User { likes_received: next_likes, trust_level: next_tl, ..author },
+                _ = dets:insert(state.users_dets, dets_row_bin(author2.id, clone(author2).to_json())?)?,
+                _ = index_user_in_memory(clone(state.tables), author2)?;
+            None -> _ = 0
+        end,
+
+        state.wal_seq += 1,
+        env = domain::EventEnvelope {
+            seq: state.wal_seq,
+            topic_id: topic_id,
+            ts_ms: now_ms,
+            event: domain::ForumEvent::PostLiked(domain::PostLikedPayload { topic_id: topic_id, post_id: post_id, like_count: new_post_likes, liked: liked_now })
+        },
+        env_bin = string:to_binary(env.to_json()),
+        _ = disk_log:log(state.wal, term:bin(clone(env_bin)))?,
+        _ = ordered_set_table:put(state.tables.events_ring_tbl, key_codec:event_seq_key(state.wal_seq), env_bin)?,
+        _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?,
+        Ok({new_post_likes, liked_now}).
+
+    MarkSolved(caller_id: u64, topic_id: u64, solution_post_id: Option<u64>): Result<domain::Topic, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        caller = case read_user_from_mem(clone(state.tables), caller_id) of
+            Some(u) -> u;
+            None -> return Err("用户不存在")
+        end,
+        topic = case read_topic_from_mem(clone(state.tables), topic_id) of
+            Some(tp) -> tp;
+            None -> return Err("话题不存在")
+        end,
+        rank = domain:trust_level_rank(caller.trust_level),
+        if topic.author_id != caller_id andalso rank < 3 ->
+            return Err("仅提问楼主或管理员可以标记最佳答案")
+        end,
+        solver_uid: u64 = case solution_post_id of
+            Some(spid) ->
+                case read_post_from_mem(clone(state.tables), spid) of
+                    Some(sp) ->
+                        if sp.topic_id != topic_id -> return Err("所选楼层不属于当前话题") end,
+                        sp.author_id;
+                    None -> return Err("所选答案楼层不存在")
+                end;
+            None -> 0
+        end,
+
+        now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+        _ = remove_topic_feed_keys(clone(state.tables), clone(topic)),
+        live_views = ets:lookup_element_u64(state.tables.counters_ets, topic.id, 1)? ?? topic.view_count,
+        updated_topic = domain::Topic {
+            solution_post_id: solution_post_id,
+            view_count: live_views,
+            ..topic
+        },
+        _ = dets:insert(state.topics_dets, dets_row_bin(updated_topic.id, clone(updated_topic).to_json())?)?,
+        _ = index_topic_in_memory(clone(state.tables), clone(updated_topic), "", now_ms)?,
+
+        if solver_uid > 0 ->
+            case read_user_from_mem(clone(state.tables), solver_uid) of
+                Some(solver) ->
+                    sols = solver.solutions_count + 1,
+                    s_rank = domain:trust_level_rank(clone(solver.trust_level)),
+                    s_tl = if s_rank < 2 andalso sols >= 3 -> domain::TrustLevel::TL2Regular;
+                              s_rank == 0 -> domain::TrustLevel::TL1Member;
+                              _ -> clone(solver.trust_level) end,
+                    solver2 = domain::User { solutions_count: sols, trust_level: s_tl, ..solver },
+                    _ = dets:insert(state.users_dets, dets_row_bin(solver2.id, clone(solver2).to_json())?)?,
+                    _ = index_user_in_memory(clone(state.tables), solver2)?;
+                None -> _ = 0
+            end;
+           _ -> _ = 0
+        end,
+
+        state.wal_seq += 1,
+        env = domain::EventEnvelope {
+            seq: state.wal_seq,
+            topic_id: topic_id,
+            ts_ms: now_ms,
+            event: domain::ForumEvent::TopicSolved(domain::TopicSolvedPayload { topic_id: topic_id, solution_post_id: solution_post_id })
+        },
+        env_bin = string:to_binary(env.to_json()),
+        _ = disk_log:log(state.wal, term:bin(clone(env_bin)))?,
+        _ = ordered_set_table:put(state.tables.events_ring_tbl, key_codec:event_seq_key(state.wal_seq), env_bin)?,
+        _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?,
+        Ok(updated_topic).
+
+    RecordReadProgress(user_id: u64, read_floors: u64, delta_sec: u64): Result<domain::UserPublic, String> ->
+        if not state.ready -> return Err("ledger not initialized") end,
+        u = case read_user_from_mem(clone(state.tables), user_id) of
+            Some(found) -> found;
+            None -> return Err("用户不存在")
+        end,
+        capped_sec = if delta_sec > 120 -> 120; _ -> delta_sec end,
+        capped_floors = if read_floors > 30 -> 30; _ -> read_floors end,
+        t_entered = u.topics_entered + 1,
+        p_read = u.posts_read + capped_floors,
+        r_sec = u.read_seconds + capped_sec,
+        cur_rank = domain:trust_level_rank(clone(u.trust_level)),
+        promoted = cur_rank == 0 andalso t_entered >= 5 andalso p_read >= 20 andalso r_sec >= 600,
+        next_tl = if promoted -> domain::TrustLevel::TL1Member; _ -> clone(u.trust_level) end,
+        u2 = domain::User {
+            topics_entered: t_entered,
+            posts_read: p_read,
+            read_seconds: r_sec,
+            trust_level: next_tl,
+            ..u
+        },
+        _ = dets:insert(state.users_dets, dets_row_bin(u2.id, clone(u2).to_json())?)?,
+        _ = index_user_in_memory(clone(state.tables), clone(u2))?,
+        if promoted ->
+            now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+            state.wal_seq += 1,
+            env = domain::EventEnvelope {
+                seq: state.wal_seq,
+                topic_id: 0,
+                ts_ms: now_ms,
+                event: domain::ForumEvent::TrustPromoted(domain::TrustPromotedPayload { user_id: u2.id, username: clone(u2.username), trust_level: clone(u2.trust_level) })
+            },
+            env_bin = string:to_binary(env.to_json()),
+            _ = disk_log:log(state.wal, term:bin(clone(env_bin)))?,
+            _ = ordered_set_table:put(state.tables.events_ring_tbl, key_codec:event_seq_key(state.wal_seq), env_bin)?,
+            _ = dets_put_u64(state.meta_dets, 4, state.wal_seq)?;
+           _ -> _ = false
+        end,
+        Ok(domain:user_to_public(u2)).
+
+    WikiRevisionsJson(post_id: u64): String ->
+        if not state.ready -> return "[]" end,
+        case dets_read_json(state.revs_dets, post_id) of
+            Ok(Some(js)) -> js;
+            _ -> "[]"
+        end.
+
+    Stats(): LedgerStats ->
+        LedgerStats {
+            wal_seq: state.wal_seq,
+            total_users: if state.next_user_id > 0 -> state.next_user_id - 1; _ -> 0 end,
+            total_topics: if state.next_topic_id > 0 -> state.next_topic_id - 1; _ -> 0 end,
+            total_posts: if state.next_post_id > 0 -> state.next_post_id - 1; _ -> 0 end
+        }.
+
+    Shutdown(): bool ->
+        if state.ready ->
+            _ = disk_log:sync(state.wal),
+            _ = disk_log:close(state.wal),
+            _ = dets:close(state.meta_dets),
+            _ = dets:close(state.users_dets),
+            _ = dets:close(state.topics_dets),
+            _ = dets:close(state.posts_dets),
+            _ = dets:close(state.revs_dets),
+            _ = dets:close(state.likes_dets),
+            state.ready = false;
+           _ -> _ = 0
+        end,
+        true.
+}
+
+actor LedgerSup {
+    state {
+        slots: Vec<ChildRef<LedgerServer>> = vec_new(),
+        active: Vec<ActorRef<LedgerServer>> = vec_new()
+    }
+
+    Boot(tables: table_owner::Tables, data_dir: String): Result<ActorRef<LedgerServer>, String> ->
+        flags = supervisor:flags(supervisor::Strategy::OneForOne, 5, 10),
+        slots = supervisor:start(LedgerSup, flags, LedgerServer, [
+            supervisor:with_shutdown(supervisor:permanent_child("forum-ledger-core"), 3000)
+        ]),
+        slot0 = clone(slots[0]),
+        state.slots = slots,
+        srv = child(slot0, LedgerServer),
+        _ = call(clone(srv), LedgerServer::Boot(tables, data_dir))?,
+        act: Vec<ActorRef<LedgerServer>> = vec:new(),
+        act.push(clone(srv)),
+        state.active = act,
+        Ok(srv).
+
+    CurrentLedger(): ActorRef<LedgerServer> ->
+        clone(state.active[0]).
+
+    Shutdown(): u64 ->
+        if len(state.active) > 0 ->
+            srv = clone(state.active[0]),
+            _ = call(srv, LedgerServer::Shutdown());
+           _ -> _ = false
+        end,
+        supervisor:stop(LedgerSup).
+}

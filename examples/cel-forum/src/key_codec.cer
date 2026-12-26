@@ -1,0 +1,286 @@
+//! 大端序字典序二进制复合键编解码、时间重力热度评分与中英双语倒排分词纯函数模块。
+module key_codec.
+import std.binary.
+import std.maps.
+import std.math.
+import std.string.
+import std.vec.
+export [
+    inv_ts/1,
+    u64_be/1,
+    decode_u64_be/1,
+    u64_to_f64/1,
+    user_id_key/1,
+    user_name_key/1,
+    topic_key/1,
+    post_floor_key/2,
+    post_floor_prefix/1,
+    post_id_key/1,
+    feed_all_key/2,
+    feed_cat_key/3,
+    feed_unsolved_key/2,
+    tag_key/1,
+    author_key/1,
+    kw_key/1,
+    like_key/1,
+    hot_member_key/1,
+    top_member_key/1,
+    decode_prefixed_id/2,
+    event_seq_key/1,
+    compute_hot_score/6,
+    compute_leader_score/3,
+    contains_cer_fence/1,
+    count_external_links/1,
+    make_excerpt/2,
+    normalize_tag/1,
+    normalize_tags/1,
+    is_valid_username/1,
+    tokenize_for_search/1
+].
+
+max_ts_anchor(): u64 ->
+    9999999999999.
+
+/// 翻转毫秒时间戳，使 `ordered_set_table` 按原始字节升序扫描时天然等价于最新活跃时间降序。
+inv_ts(ts_ms: u64): u64 ->
+    anchor = max_ts_anchor(),
+    if ts_ms >= anchor -> 0; _ -> anchor - ts_ms end.
+
+u64_be(v: u64): Binary ->
+    <<v:64/big>>.
+
+decode_u64_be(bytes: Binary): Option<u64> ->
+    case bytes of
+        <<v:64/big>> -> Some(v);
+        _ -> None
+    end.
+
+u64_to_f64(v: u64): f64 ->
+    capped = if v > 1000000000 -> 1000000000; _ -> v end,
+    case string:to_float("${capped}.0") of
+        Ok({f, _}) -> f;
+        Err(_) -> 0.0
+    end.
+
+user_id_key(uid: u64): Binary ->
+    <<"u:id:", uid:64/big>>.
+
+user_name_key(username: String): Binary ->
+    lower = string:lower_ascii(string:trim(username)),
+    string:to_binary("u:name:${lower}").
+
+topic_key(tid: u64): Binary ->
+    <<"t:", tid:64/big>>.
+
+post_floor_key(tid: u64, floor_no: u64): Binary ->
+    <<"p:", tid:64/big, floor_no:32/big>>.
+
+post_floor_prefix(tid: u64): Binary ->
+    <<"p:", tid:64/big>>.
+
+post_id_key(pid: u64): Binary ->
+    <<"p:id:", pid:64/big>>.
+
+feed_all_key(bumped_ms: u64, tid: u64): Binary ->
+    inv = inv_ts(bumped_ms),
+    <<"all:", inv:64/big, tid:64/big>>.
+
+feed_cat_key(cat_slug: String, bumped_ms: u64, tid: u64): Binary ->
+    inv = inv_ts(bumped_ms),
+    cb = string:to_binary(cat_slug),
+    <<"cat:", cb/binary, ":", inv:64/big, tid:64/big>>.
+
+feed_unsolved_key(bumped_ms: u64, tid: u64): Binary ->
+    inv = inv_ts(bumped_ms),
+    <<"unsolved:", inv:64/big, tid:64/big>>.
+
+tag_key(tag: String): Binary ->
+    norm = normalize_tag(tag),
+    string:to_binary("tag:${norm}").
+
+author_key(uid: u64): Binary ->
+    <<"author:", uid:64/big>>.
+
+kw_key(token: String): Binary ->
+    string:to_binary("kw:${token}").
+
+like_key(post_id: u64): Binary ->
+    <<"like:", post_id:64/big>>.
+
+hot_member_key(tid: u64): Binary ->
+    <<"hot:", tid:64/big>>.
+
+top_member_key(tid: u64): Binary ->
+    <<"top:", tid:64/big>>.
+
+decode_prefixed_id(member: Binary, prefix_len: u64): Option<u64> ->
+    total = len(member),
+    if total != prefix_len + 8 -> None;
+       _ ->
+        tail = member.slice(prefix_len, total),
+        decode_u64_be(tail)
+    end.
+
+event_seq_key(seq: u64): Binary ->
+    <<seq:64/big>>.
+
+/// 时间重力衰减热度公式：高赞、多回复、已采纳最佳答案与附带可运行 `.cer` 代码的话题获得更高权重。
+compute_hot_score(likes: u64, replies: u64, is_solved: bool, has_cer: bool, created_ms: u64, now_ms: u64): f64 ->
+    f_likes = u64_to_f64(likes),
+    f_replies = u64_to_f64(replies),
+    solved_bonus = if is_solved -> 6.0; _ -> 0.0 end,
+    cer_bonus = if has_cer -> 2.0; _ -> 0.0 end,
+    points = 1.0 + (2.5 * f_likes) + (1.8 * f_replies) + solved_bonus + cer_bonus,
+    elapsed_ms = if now_ms > created_ms -> now_ms - created_ms; _ -> 0 end,
+    age_hours = u64_to_f64(elapsed_ms / 60000) / 60.0,
+    base = age_hours + 2.0,
+    denom = base * math:sqrt(base),
+    (points * 1000.0) / denom.
+
+compute_leader_score(solutions: u64, likes: u64, posts: u64): f64 ->
+    (u64_to_f64(solutions) * 10.0)
+        + (u64_to_f64(likes) * 2.0)
+        + (u64_to_f64(posts) * 0.5).
+
+contains_cer_fence(md: String): bool ->
+    lower = string:lower_ascii(md),
+    lower.contains("```cer") orelse lower.contains("```cel").
+
+count_external_links(md: String): u64 ->
+    parts_https = string:split(clone(md), "https://", 'all'),
+    parts_http = string:split(md, "http://", 'all'),
+    c1 = if len(parts_https) > 1 -> len(parts_https) - 1; _ -> 0 end,
+    c2 = if len(parts_http) > 1 -> len(parts_http) - 1; _ -> 0 end,
+    c1 + c2.
+
+make_excerpt(md: String, max_chars: u64): String ->
+    clean0 = string:replace(md, "\r", " ", 'all'),
+    clean1 = string:replace(clean0, "\n", " ", 'all'),
+    clean2 = string:replace(clean1, "```cer", " ", 'all'),
+    clean3 = string:replace(clean2, "```", " ", 'all'),
+    trimmed = string:trim(clean3),
+    gs = string:to_graphemes(trimmed),
+    if len(gs) <= max_chars -> trimmed;
+       _ ->
+        head = vec:take(gs, max_chars),
+        joined = string:join(head, ""),
+        "${joined}…"
+    end.
+
+is_ascii_alnum_or_dash(b: u64): bool ->
+    (b >= 97 andalso b <= 122)
+        orelse (b >= 48 andalso b <= 57)
+        orelse b == 45
+        orelse b == 95.
+
+is_ascii_word_byte(b: u64): bool ->
+    (b >= 97 andalso b <= 122)
+        orelse (b >= 48 andalso b <= 57)
+        orelse b == 95.
+
+normalize_tag(raw: String): String ->
+    lower = string:lower_ascii(string:trim(raw)),
+    bytes = string:to_binary(lower),
+    out = binary_new(),
+    n = len(bytes),
+    i: u64 = 0,
+    while i < n andalso len(out) < 24 {
+        b = binary:at(clone(bytes), i) ?? 0,
+        if is_ascii_alnum_or_dash(b) -> out.push(b); _ -> _ = 0 end,
+        i += 1
+    },
+    case string:from_binary(out) of
+        Ok(s) -> s;
+        Err(_) -> ""
+    end.
+
+normalize_tags(raw_tags: Vec<String>): Vec<String> ->
+    acc: Vec<String> = vec:new(),
+    for t in raw_tags {
+        norm = normalize_tag(t),
+        if len(norm) >= 2 andalso len(acc) < 5 andalso not vec:contains(clone(acc), clone(norm)) ->
+            acc.push(norm);
+           _ -> _ = 0
+        end
+    },
+    acc.
+
+is_valid_username(name: String): bool ->
+    bytes = string:to_binary(name),
+    n = len(bytes),
+    if n < 3 orelse n > 24 -> return false end,
+    i: u64 = 0,
+    while i < n {
+        b = binary:at(clone(bytes), i) ?? 0,
+        ok = (b >= 97 andalso b <= 122)
+            orelse (b >= 48 andalso b <= 57)
+            orelse b == 95,
+        if not ok -> return false end,
+        i += 1
+    },
+    true.
+
+/// 中英双语倒排分词器：保留 ASCII 标识符（如 `gen_server`、`ordered_set_table`、`u64`）并对连续多字节中文字符提取相邻二元词（Bigram）。
+tokenize_for_search(text: String): Vec<String> ->
+    lower = string:lower_ascii(text),
+    bytes = string:to_binary(clone(lower)),
+    tokens: Vec<String> = vec:new(),
+    seen: Map<String, bool> = maps:new(),
+    cur = binary_new(),
+    n = len(bytes),
+    i: u64 = 0,
+    while i < n andalso len(tokens) < 96 {
+        b = binary:at(clone(bytes), i) ?? 0,
+        if is_ascii_word_byte(b) ->
+            if len(cur) < 32 -> cur.push(b); _ -> _ = 0 end;
+           _ ->
+            if len(cur) >= 2 ->
+                case string:from_binary(clone(cur)) of
+                    Ok(word) ->
+                        if not maps:get_or(clone(seen), clone(word), false) ->
+                            seen.put(clone(word), true),
+                            tokens.push(word);
+                           _ -> _ = 0
+                        end;
+                    Err(_) -> _ = 0
+                end;
+               _ -> _ = 0
+            end,
+            cur = binary_new()
+        end,
+        i += 1
+    },
+    if len(cur) >= 2 andalso len(tokens) < 96 ->
+        case string:from_binary(cur) of
+            Ok(word) ->
+                if not maps:get_or(clone(seen), clone(word), false) ->
+                    seen.put(clone(word), true),
+                    tokens.push(word);
+                   _ -> _ = 0
+                end;
+            Err(_) -> _ = 0
+        end;
+       _ -> _ = 0
+    end,
+    gs = string:to_graphemes(lower),
+    prev_cjk = "",
+    for g in gs {
+        if len(tokens) < 96 ->
+            if string:length(clone(g)) >= 3 ->
+                if len(prev_cjk) > 0 ->
+                    bigram = "${prev_cjk}${g}",
+                    if not maps:get_or(clone(seen), clone(bigram), false) ->
+                        seen.put(clone(bigram), true),
+                        tokens.push(bigram);
+                       _ -> _ = 0
+                    end;
+                   _ -> _ = 0
+                end,
+                prev_cjk = g;
+               _ ->
+                prev_cjk = ""
+            end;
+           _ -> _ = 0
+        end
+    },
+    tokens.

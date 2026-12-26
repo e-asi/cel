@@ -1,0 +1,156 @@
+//! 独立端口 WebSocket 实时网关（`std::ws` + `std::ets` 原子房间在场统计 + 增量事件推送）。
+module ws_gateway.
+import domain.
+import query_engine.
+import table_owner.
+import std.application.
+import std.binary.
+import std.json.
+import std.string.
+import std.timer.
+import std.vec.
+import std.ws.
+export [WsWorker].
+
+join_topic_room(tables: table_owner::Tables, topic_id: u64): bool ->
+    if topic_id == 0 -> false;
+       _ ->
+        _ = query_engine:adjust_room_viewers(tables, topic_id, 1),
+        true
+    end.
+
+leave_topic_room(tables: table_owner::Tables, topic_id: u64): bool ->
+    if topic_id == 0 -> false;
+       _ ->
+        _ = query_engine:adjust_room_viewers(tables, topic_id, -1),
+        true
+    end.
+
+encode_events_json_array(events: Vec<domain::EventEnvelope>): String ->
+    parts: Vec<String> = vec:new(),
+    for ev in events {
+        parts.push(ev.to_json())
+    },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+encode_strings_json_array(items: Vec<String>): String ->
+    parts: Vec<String> = vec:new(),
+    for it in items {
+        parts.push(json:stringify(json:str(it)))
+    },
+    inner = string:join(parts, ","),
+    "[${inner}]".
+
+build_sync_frame(tables: table_owner::Tables, topic_id: u64, since_seq: u64): {String, u64} ->
+    events = query_engine:poll_events_since(clone(tables), since_seq, topic_id),
+    max_seq = since_seq,
+    for ev in clone(events) {
+        if ev.seq > max_seq -> max_seq = ev.seq; _ -> _ = 0 end
+    },
+    viewers: u64 = if topic_id > 0 ->
+        query_engine:room_viewers_count(clone(tables), topic_id);
+       _ ->
+        query_engine:global_online_viewers(clone(tables))
+    end,
+    typing_list: Vec<String> = if topic_id > 0 ->
+        case query_engine:get_topic_detail(tables, topic_id, 0, false) of
+            Some(d) -> d.typing_users;
+            None -> vec:new()
+        end;
+       _ -> vec:new()
+    end,
+    evs_js = encode_events_json_array(events),
+    typ_js = encode_strings_json_array(typing_list),
+    now_ms = (timer:unix_ms() as? u64) ?? 1766779200000,
+    frame = "{\"ev\":\"sync\",\"topic_id\":${topic_id},\"seq\":${max_seq},\"viewers\":${viewers},\"typing\":${typ_js},\"events\":${evs_js},\"ts\":${now_ms}}",
+    {frame, max_seq}.
+
+handle_ws_session(session: u64, tables: table_owner::Tables): bool ->
+    _ = query_engine:adjust_room_viewers(clone(tables), 0, 1),
+    current_topic: u64 = 0,
+    cursor_seq: u64 = 0,
+    alive = true,
+    while alive {
+        case ws:recv(session) of
+            Err(_) ->
+                alive = false;
+            Ok(frame) ->
+                if len(frame) < 2 ->
+                    alive = false;
+                   _ ->
+                    opcode_bin = clone(frame[0]),
+                    payload_bin = clone(frame[1]),
+                    op_byte = binary:at(opcode_bin, 0) ?? 8,
+                    if op_byte == 8 ->
+                        alive = false;
+                       op_byte == 1 ->
+                        case binary:to_utf8(payload_bin) of
+                            Ok(txt) ->
+                                case json:parse(txt) of
+                                    Ok(msg) ->
+                                        op = json:as_str(json:get(clone(msg), "op") ?? json:null()) ?? "",
+                                        req_since = json:as_u64(json:get(clone(msg), "since") ?? json:null()) ?? cursor_seq,
+                                        if op == "sub" ->
+                                            new_tid = json:as_u64(json:get(msg, "topic_id") ?? json:null()) ?? 0,
+                                            if new_tid != current_topic ->
+                                                _ = leave_topic_room(clone(tables), current_topic),
+                                                _ = join_topic_room(clone(tables), new_tid),
+                                                current_topic = new_tid;
+                                               _ -> _ = 0
+                                            end,
+                                            {reply_js, next_s} = build_sync_frame(clone(tables), current_topic, req_since),
+                                            cursor_seq = next_s,
+                                            case ws:send_message(session, 1, binary:from_utf8(reply_js)) of
+                                                Ok(_) -> _ = 0;
+                                                Err(_) -> alive = false
+                                            end;
+                                           op == "typing" ->
+                                            t_id = json:as_u64(json:get(clone(msg), "topic_id") ?? json:null()) ?? current_topic,
+                                            uname = json:as_str(json:get(msg, "username") ?? json:null()) ?? "",
+                                            if t_id > 0 andalso len(uname) > 0 ->
+                                                _ = query_engine:record_typing(clone(tables), t_id, uname);
+                                               _ -> _ = 0
+                                            end,
+                                            {reply_js, next_s} = build_sync_frame(clone(tables), current_topic, req_since),
+                                            cursor_seq = next_s,
+                                            case ws:send_message(session, 1, binary:from_utf8(reply_js)) of
+                                                Ok(_) -> _ = 0;
+                                                Err(_) -> alive = false
+                                            end;
+                                           _ ->
+                                            {reply_js, next_s} = build_sync_frame(clone(tables), current_topic, req_since),
+                                            cursor_seq = next_s,
+                                            case ws:send_message(session, 1, binary:from_utf8(reply_js)) of
+                                                Ok(_) -> _ = 0;
+                                                Err(_) -> alive = false
+                                            end
+                                        end;
+                                    Err(_) -> _ = 0
+                                end;
+                            Err(_) -> _ = 0
+                        end;
+                       _ -> _ = 0
+                    end
+                end
+        end
+    },
+    _ = leave_topic_room(clone(tables), current_topic),
+    _ = query_engine:adjust_room_viewers(tables, 0, -1),
+    _ = ws:close(session),
+    true.
+
+actor WsWorker {
+    Listen(ws_listener: u64, tables: table_owner::Tables) ->
+        running: bool = true,
+        while running {
+            case ws:accept_timeout(ws_listener, 1000) of
+                Ok(session) ->
+                    _ = handle_ws_session(session, clone(tables));
+                Err(_) ->
+                    if application:is_shutdown_requested() -> running = false; _ -> _ = false end
+            end
+        }.
+
+    Done() -> return.
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cel-community-forum",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-frontend.mjs",
+    "forum:check": "node scripts/check-forum.mjs",
+    "start": "node serve.mjs",
+    "start:runner": "node runner.mjs"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

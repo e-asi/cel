@@ -1,0 +1,33 @@
+//! OTP 监督树门面：转发至与 `LedgerServer` 同模块的 `LedgerSup` (`OneForOne` 策略)，彻底保持跨模块 `ChildRef` 类型标识一致。
+module forum_sup.
+import ledger_server.
+import table_owner.
+import std.vec.
+export [ForumSup].
+
+actor ForumSup {
+    state {
+        inner: Vec<ActorRef<ledger_server::LedgerSup>> = vec_new()
+    }
+
+    Boot(tables: table_owner::Tables, data_dir: String): Result<ActorRef<ledger_server::LedgerServer>, String> ->
+        sup = spawn(ledger_server::LedgerSup),
+        srv = call(sup, ledger_server::LedgerSup::Boot(tables, data_dir))?,
+        box: Vec<ActorRef<ledger_server::LedgerSup>> = vec:new(),
+        box.push(sup),
+        state.inner = box,
+        Ok(srv).
+
+    CurrentLedger(): ActorRef<ledger_server::LedgerServer> ->
+        sup = clone(state.inner[0]),
+        call(sup, ledger_server::LedgerSup::CurrentLedger()).
+
+    Shutdown(): u64 ->
+        if len(state.inner) > 0 ->
+            sup = clone(state.inner[0]),
+            n = call(sup, ledger_server::LedgerSup::Shutdown()),
+            stop(sup, ledger_server::LedgerSup),
+            n;
+           _ -> 0
+        end.
+}
