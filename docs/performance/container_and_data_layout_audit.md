@@ -1,6 +1,6 @@
 # Cel 全仓四大有限闭集 100% 销账式全景架构审计与统一重构总方案
 
-本文档基于 `next_perf` 分支 `c769a1b2` 基线（实测平台：Intel Xeon Platinum 8481C，48 KiB L1d / 64 页 L1 dTLB / 2 MiB L2），摒弃“按微基准或局部线索抽查”的碎片化模式，对全仓 **四大有限闭集（`54/54` 个 Workspace Crate、`19/19` 种 `ValueShape` × `5/5` 套真实执行引擎、`65/65` 处 JIT 跨界 AST 慢路径、`87/87` 个 `stdlib/std/*.cer` 标准库模块）** 完成 **100% 逐项销账式源码普查**，完整归档 **48 项底层数据组织与运行时断层**、**十二大统一架构支柱（含 6 条 P0 级安全硬不变量）**、**六批次实施路线图** 与 **含零慢路径遥测硬计数器的六道自动化门禁**。
+本文档基于 `next_perf` 分支 `c769a1b2` 基线（实测平台：Intel Xeon Platinum 8481C，48 KiB L1d / 64 页 L1 dTLB / 2 MiB L2），摒弃“按微基准或局部线索抽查”的碎片化模式，对全仓 **四大有限闭集（`54/54` 个 Workspace Crate、`19/19` 种 `ValueShape` × `5/5` 套真实执行引擎、`65/65` 处 JIT 跨界 AST 慢路径、`87/87` 个 `stdlib/std/*.cer` 标准库模块）** 完成 **100% 逐项销账式源码普查**，完整归档 **48 项底层数据组织与运行时断层**、**十二大统一架构支柱（含 10 条 P0 级安全/并发硬不变量与 3 条 P1 级物理布局契约）**、**六批次实施路线图** 与 **含零慢路径遥测硬计数器的六道自动化门禁**。
 
 ---
 
@@ -125,89 +125,102 @@
 
 ---
 
-## 四、十二大统一架构支柱与六条 P0 级安全硬不变量（成批收敛全部 48 项断层）
+## 四、十二大统一架构支柱、十条 P0 级安全硬不变量与三条 P1 级物理契约
 
-所有改造均保持对外 `.cer` 语法与公开标准库签名 **100% 兼容**，不打零散补丁，按以下十二大底层架构支柱系统性收口：
+所有改造均保持对外 `.cer` 语法、公开标准库签名与现有安全单测 **100% 兼容**，不打零散补丁，按以下十二大底层架构支柱系统性收口：
 
-### 支柱一：三档数组、紧凑和类型与 `Slice` 胖指针物理布局统一——根治 #16、#17、#18、#29
+### 支柱一：三档数组、竞技场冷变体和类型与纯句柄对 `Slice` 物理布局统一——根治 #16、#17、#18、#29
 - **权威内联定长数组谓词 `is_inline_array(elem, len)`（`<=64 B` / `<=8` 槽扁平展开）**：
   - **【P0 安全不变量 1 · 全链路内联数组根扫描与五引擎一致性】**：`ShapeLayout`、`ClonePlan`、`proc_stackless.rs:761` `mark_and_remap_slots`、`FlatEnvelope`、`encode/decode_entry_value` 及全部五套存续执行引擎**必须共享同一 `is_inline_array(elem, len)`**；为 `true` 时按 $N$ 个连续 `elem` 槽原地递归扫描，严禁将 `slots[0]` 误作 `ctx.vecs` 下标覆写用户数值。
 - **`[val; N]` 单次批量初始化与只读头提升**：同值数组走 `jit_array_splat`（单次定容分配 + `memset`/字广播），异构大字面量走只读模板 `memcpy`，放开 `lower.rs:8307` 头部提升。
-- **`PackedScalar`（`1/2/4 B` 紧凑步长 `Vec<u8..f32>`）**：底层 `ArenaVec<u8>` + Cranelift `uload8..32 / sload8..32 / istore8..32`，`Vec<u8>` 内存降 **8×**。
-- **紧凑 `Option/Enum` 判别码与零分配 `Slice<T>` 视图**：为 `Option<bool/NonZero/句柄>` 引入 niche / 单槽位打包判别码；对极大冷变体不对称 `Enum` 支持自动间接装箱（Boxed cold payload）消除 `104 B` 帧膨胀；`Slice<T>` 在借用周期内表示为双字 `(base_handle_or_ptr, offset_len)` 视图。
+- **`PackedScalar`（`1/2/4 B` 紧凑步长 `Vec<u8..f32>`）**：
+  - 底层采用 8 字节对齐 `ArenaVec<u8>` + Cranelift `uload8..32 / sload8..32 / istore8..32`，`Vec<u8>` 内存降 **8×**。
+  - **【P0 对齐与配额不变量 2 · `elem_byte_stride` 统一字节偏移与配额计量】**：`JitVec` 与 `VecStorage` 必须显式携带 `elem_byte_stride`（`1`、`2`、`4` 或 `8 * K`）：① 产生 `VecStorage::Shared` 零拷贝子视图（如 `lists:sublist/split`）时，`start / end` 严格按 `elem_idx * elem_byte_stride` 计算字节偏移，确保 `u16 / u32 / f32` 子切片首指针天然满足 `2B / 4B` 对齐（杜绝非对齐访存 UB）；② 脏位长度同步与循环回卷扣减 `ctx.heap_bytes` 时严格按 `delta_elems * elem_byte_stride` 计量，严禁沿用 `vec.rs` 旧硬编码 `* 8`。
+- **紧凑 `Option/Enum` 判别码、竞技场冷变体句柄与纯句柄对 `Slice<T>`**：
+  - 为 `Option<bool/NonZero/句柄>` 引入 niche / 单槽位打包判别码。
+  - **【P0 防泄漏与扫根不变量 3 · 极大冷变体必须置入竞技场并按 `tag` 动态扫根】**：因 Cranelift JIT 寄存器槽覆写与循环回卷无任何 Rust `Drop` 析构胶水，不对称 `Enum` 的大冷变体载荷**严禁分配系统堆 `Box<[u64]>`**（否则必现内存泄漏），**必须分配于进程竞技场（`heap_cells` 或 `vecs`）中**；同时含间接冷变体的 `Enum` **不再满足 `is_self_contained_flat_shape == true`**，`mark_and_remap_slots`（GC）、`ClonePlan` 与 `FlatEnvelope` 必须读取 `tag`：命中冷变体时按竞技场句柄重映射/重定位，命中热变体时按内联标量跳过。
+  - **【P0 防悬垂不变量 4 · `Slice<T>` 槽位唯一纯句柄对表示（严禁存裸 `ptr`）】**：`Slice<T>` 在栈帧、容器与挂起帧中的双字槽位**唯一固定为 `(base_vec_handle: u64, (start << 32) | len)`（严禁在槽中存储裸指针 `ptr`）**；读取时经 `vec_headers[base_vec_handle].ptr + start * elem_byte_stride` 寻址（仅在编译器证明无重分配与无宿主回调的纯叶循环内由 Cranelift 寄存器级 LICM 临时提升 `ptr`），存活期内由所有权检查器冻结源 `Vec` 扩容，跨 `await` 挂起紧缩 GC 时按 `vecs` 句柄重映射第 0 字。
 
 ### 支柱二：扁平多槽哈希池、独占左值投影链与安全惰性 CoW——根治 #2、#3、#18、#30（`map.rs`）
 - **`MultiTable` 连续 `ArenaVec<u64>` 槽池 + 32 叉 `PersistentMultiTable` + 宿主 `JitMap::Host` 首次触达即转原生表**（消除 `map.rs` 7 处 `encode_entry_value` 回退与 `SmallSlots > 4` 堆溢出）。
-- **【P0 正确性不变量 2 · 仅父共享态降级、独占左值保 `Owned` 与紧缩 GC 去重】**：
+- **【P0 正确性不变量 5 · 仅父共享态降级、独占左值保 `Owned` 与紧缩 GC 去重】**：
   1. `Demote-on-Extract` **严格仅在外层父容器共享（`Arc::strong_count > 1` 或 `VecStorage::Shared`）时**才递归清零子句柄 `fast_cap / writable_cap`；独占父容器（`strong_count == 1`）下的嵌套链式写 `state.items[i].tags[j] = x`（Unique In-Place Lens）与 `Take-Modify-Put` 全程保 `Owned` 零深拷。
   2. `compact_ctx_from_frame_roots` 按 `Arc::as_ptr` 建立去重映射表，禁止 `Arc::make_mut` 拆散共享或将共享子缓冲误写回 `Owned`。
 
 ### 支柱三：编译器前端跨控制流/`await` 借用克隆消除与 Cranelift 全准入扩容——根治 #4、#13、#26、#27、#28
 - **升级 MIR `clone_elision.rs` 为基于支配树与 `BitSet` 活跃性的全控制流只读投影消除**：
   - 解除 `is_pure_readonly_copy_out_op` 仅限标量的封锁，支持非逃逸复合字段投影（`ReadOnlyProjection`，贯穿 `maps:get`、`gb_trees:lookup`、`stack/queue:peek`、`Some(x)` 解构与只读比较器 `lists:sort/2` / `vec:filter`）；支持跨 `Exit::Branch` 与循环不变量回边消除只读克隆；用别名根等价类 `HashSet` + `BitSet` 取代 $O(K^2)$ 线性扫描，彻底消除大函数预算熔断。
-- **跨 `await` 只读共享句柄保留（`celc-ownership` + `celc-async-mir`）**：区分“裸指针视图（不可跨挂起点）”与“只读竞技场/CoW 句柄引用（可安全保存在挂起帧并在紧缩 GC 中重映射）”，消除异步代码被迫手写的前置 `clone(...)`。
+- **跨 `await` 只读共享句柄保留（`celc-ownership` + `celc-async-mir`）**：区分“瞬态裸指针（禁跨挂起点）”与“只读竞技场/CoW 句柄引用及纯句柄对 `Slice<T>`（可安全保存在挂起帧并在紧缩 GC 中重映射）”，消除异步代码被迫手写的前置 `clone(...)`。
 - **扫除 Cranelift JIT 整函数弃权悬崖（`cranelift_jit.rs` + `proc_stackless.rs`）**：
-  - 为闭包引入统一扁平环境指针 ABI（`(fn_ptr, env_handle)`）直编入 Cranelift JIT（彻底激活 `vec:filter/map/find`、`lists:sort` 等高阶闭包原生机器码执行）；支持 `Narrow(u8..u32)` 下标自动零/符号扩展；将 `STACKTRACE`/`recoverable` 等冷特性局部化为慢路径块而非整函数弃权；按具体 `Heap<T>` 形状解耦 `lower.rs:14405` 本地 `heap_cells`。
+  - 为闭包引入统一扁平环境指针 ABI（`(fn_ptr, env_handle)`）直编入 Cranelift JIT（注意：捕获容器句柄时同步遵守【P0 不变量 9】清零源可写容量）；支持 `Narrow(u8..u32)` 下标自动零/符号扩展；将 `STACKTRACE`/`recoverable` 等冷特性局部化为慢路径块而非整函数弃权；按具体 `Heap<T>` 形状解耦 `lower.rs:14405` 本地 `heap_cells`。
 
-### 支柱四：全通道逃逸屏障与七表 + `heap_bytes` 配额循环回卷——根治 #1
-- 正向追踪五类逃逸屏障（循环头 `phi`、外层 `Vec/Map` 写、`process_dict/persistent_term/ets/table/bag/zset/cache` 写、Actor `send`、可变闭包捕获）；无逃逸时在循环回边统一回卷 **`binaries`、`texts`、`vecs`、`maps`、`term_nodes`、`jsons`、`map_strings`** 七表水位并精确扣减 `ctx.heap_bytes`；动态 `Map<String, V>` 只读查找零驻留借用比对。
+### 支柱四：全通道逃逸屏障与八表 + `heap_bytes` 配额同步循环回卷——根治 #1
+- 正向追踪五类逃逸屏障（循环头 `phi`、外层 `Vec/Map` 写、`process_dict/persistent_term/ets/table/bag/zset/cache` 写、Actor `send`、可变闭包捕获）。
+- **【P0 防溢出不变量 6 · 八表（含 `heap_cells / host_cells`）与按步长 `heap_bytes` 同步回卷】**：因支柱三已放开含宿主调用函数的本地 `heap_cells` 且支柱一将大枚举冷变体置入竞技场，无逃逸循环回边必须完整回卷 **`binaries`、`texts`、`vecs`、`maps`、`term_nodes`、`jsons`、`map_strings` 以及第 8 类 `heap_cells`（`heap_cell_words`）/ `host_cells`** 全部八表水位（失效对应 `string_key_cache`），并按实际元素字节步长精确扣减 `ctx.heap_bytes`；动态 `Map<String, V>` 只读查找零驻留借用比对。
 
 ### 支柱五：双字位打包真 16B SoA 有序树、原生 `vec_swap` 与零物化集合算法——根治 #5、#13、#42、#47
 - `gb_trees.cer` 采用双 64 位字位打包拓扑数组 `topo: Vec<{u64, u64}>` + `keys: Vec<K>` + `vals: Vec<V>` 实现严格物理 **16 B/节点**（单缓存行 4 节点，旋转与键遍历 0 次触碰 `V`）。
-- 新增编译器内联槽交换原语 `vec_swap(v, i, j)`（根治 `rand:shuffle` / 排序交换克隆）及 `Map`/`Set` 零中间 `Vec` 内部迭代/交并差原语（根治 `sets.cer`、`maps.cer`、`queue:fold` 全表临时 `Vec` 物化）；`vec:dedup`、`lists:uniq`、`proplists:get_keys` 全部升级为 $O(N)$ 哈希判重且统一预留 `with_capacity`；`lists:sublist/split` 复用 $O(1)$ `VecStorage::Shared` 切片。
+- 新增编译器内联槽交换原语 `vec_swap(v, i, j)`（根治 `rand:shuffle` / 排序交换克隆）及 `Map`/`Set` 零中间 `Vec` 内部迭代/交并差原语（根治 `sets.cer`、`maps.cer`、`queue:fold` 全表临时 `Vec` 物化）；`vec:dedup`、`lists:uniq`、`proplists:get_keys` 全部升级为 $O(N)$ 哈希判重且统一预留 `with_capacity`；`lists:sublist/split` 复用遵守 `elem_byte_stride` 的 $O(1)$ `VecStorage::Shared` 切片。
 
 ### 支柱六：B+ 树三路锚点预判 `lcp_skip` 与边界重算——根治 #7
-- **【P0 正确性不变量 3 · 查询键 vs 节点锚点前缀三路预判】**：查询键 `q` 进入节点先执行 `cmp = q[..min(q.len(), lcp_len)].cmp(&keys[0][..lcp_len])`（`<` 直返 `0`，`>` 直返 `len`，仅 `Equal` 提取 `q[lcp_len..lcp_len+8]` 二分 `prefixes`）；触及首尾槽改变 `lcp_len` 时原地刷新全部 16/32 个前缀；补齐 `contains_key` 零拷贝探针。
+- **【P0 正确性不变量 7 · 查询键 vs 节点锚点前缀三路预判】**：查询键 `q` 进入节点先执行 `cmp = q[..min(q.len(), lcp_len)].cmp(&keys[0][..lcp_len])`（`<` 直返 `0`，`>` 直返 `len`，仅 `Equal` 提取 `q[lcp_len..lcp_len+8]` 二分 `prefixes`）；触及首尾槽改变 `lcp_len` 时原地刷新全部 16/32 个前缀；补齐 `contains_key` 零拷贝探针。
 
 ### 支柱七：栈顶尾追加 `TermArena`、结构直判 `term:eq` 与防钉住 `JsonTape`——根治 #9、#10、#11、#44
 - **`TermArena` + 原生 `term:eq`**：`term_nodes: ArenaVec<u64>` 支持栈顶独占 $O(1)$ 原地尾追加与挂起紧缩 GC，`term_to_binary / binary_to_term / iolist` 无锁单趟流式直通（同步提速 `dets`、`disk_log`、`node_message`、`table:put_term` 百倍以上）；新增 `term:eq(a, b)` 在竞技场槽上直接递归判等，彻底拔除 `ets.cer:247` “两次 `term_to_binary` + `crypto:hash_equals`” 判等暗税，并为 `ets:foldl/match_object` 提供分片流式游标免 `tab2list` 全表物化。
 - **`JsonTape` 扁平索引**：`(doc_id, node_idx)` 句柄跨界导出时按子节点字节跨度切片，挂起 GC 对 `>4 KiB` 大母串仅剩 `<1/8` 存活子串时自动切出独立小文档防钉住。
 
 ### 支柱八：指数分块池 `CowText`、单趟 `StringBuilder` 与基数 $10^9 / 2^{64}$ `BigInt`——根治 #12、#14、#41、#43、#46
-- **【P0 安全不变量 4 · 指数分块固定地址防裸指针 UAF】**：`TextArena` 升级为与 `BinaryPool` 同构的永不重分配指数分块池 `chunks: Vec<Vec<CowText>>`（含 23B `CowText::Inline`，`as_string -> as_str`）。
+- **【P0 安全不变量 8 · 指数分块固定地址防裸指针 UAF】**：`TextArena` 升级为与 `BinaryPool` 同构的永不重分配指数分块池 `chunks: Vec<Vec<CowText>>`（含 23B `CowText::Inline`，`as_string -> as_str`）。
 - **单趟缓冲构建器与下沉编解码**：提供基于字节游标 `string:byte_at` 与单块预留缓冲的 `string:join / concat_parts`，一次性重写 `csv`（解析+序列化）、`toml/yaml/xml`、`template:render`、`filename:join_list`、`calendar:rfc3339_format`、`logger:format_kv`（消除全部循环 `string:concat` $O(N^2)$ 退化，同时在 `logger.cer` 缓存已格式化进程元数据后缀并用字节下标解析 `traceparent`）；`uri_string` 与 `base64` 直通 Rust `&[u8]` 切片快路径；正则采用 `Pattern { source: String, cache_id: u64 }`。
 - **`BigInt` 紧凑基数重构**：将 `bigint.cer` 从“每 `u64` 存 1 位十进制（`0..9`）”升级为 base-$10^9$（或宿主 `u64` base-$2^{64}$ limb + Knuth D 除法与零 UTF-8 往返 `Decimal` 格式化），内存立降 **19×**、乘除吞吐提升两个数量级。
 
-### 支柱九：C1M 与声明式 Actor 统一底座（$O(1)$ 挂载、严守 `128B`、砍掉 `ActorStore` 暗税、大扇出哈希升级）——根治 #19、#20、#21、#23、#34、#40
-- **24B 配对单块池 `VecArena / MapArena { hdrs_ptr, items_ptr, len, cap }`**：`mount_into_ctx` 变为纯 **$O(1)$ 结构体交换**（0 循环重建），`unmount_from_ctx` 凭 `inline_vec_dirty / inline_bin_dirty` 标志 **$O(1)$ 跳过全表长度扫描**。
-- **【P0 内存死线不变量 5 · `SlimActorHeap == 128 B` 精确账本与三级冷扩展】**：Tier 0 `SlimActorHeap` 严守 `128 B`（`16+32+24+24+8+8+8+8`）；Tier 1a `SingleBin0(32B) / FrameOnly(16B)`；Tier 1b `SlimDataArenas(<=96B)`；Tier 2 `HostBridgeCold`（隔离罕见 `host_vm_cells`）。
-- **旧版 `actor Name`（`ScheduledActor`）与遗留宿主协程统一收敛至 C1M `SlimActorHeap`**：废除 `HotState { values: Vec<Value> }`、`state_len <= 8` 限制及 `async_actor.rs:444, 459` 每回合触发的 `validate_deferred_value` + `ActorStore::commit_async_state_only`（`value_wire` 整包序列化暗税），达成与 C1M 一致的**每回合 0 次 `Value` 转换、0 次 `value_wire` 调用**；原生宿主适配层复用线程本地可增长缓冲免每回合 `4 KiB` 零初始化。
-- **大扇出 `links/monitors` 自适应哈希化、`process_dict` 直挂与 `hibernate()` 深度收缩**：`cel-proc` `ColdData` 在 `links/monitors > 8` 时自动由 `SmallVec` 升级为 `FastBuildHasher` 紧凑哈希集（$O(1)$ `demonitor/unlink`）；`actor_dedup` 增加按过期时间排序的 `VecDeque` 均摊 $O(1)$ 淘汰；`process_dict` 换用紧凑哈希表并支持竞技场直挂；`hibernate()` 强制释放尾部空分块并 `shrink_to_fit`。
+### 支柱九：C1M 与声明式 Actor 统一底座（$O(1)$ 挂载、源头部同步失效、`TaggedColdPtr` 严守 `128B`）——根治 #19、#20、#21、#23、#34、#40
+- **24B 配对单块池 `VecArena / MapArena { hdrs_ptr, items_ptr, len, cap }` 与源头部即时失效**：
+  - `mount_into_ctx` 变为纯 **$O(1)$ 结构体交换**（0 循环重建），`unmount_from_ctx` 凭脏位掩码 **$O(1)$ 跳过全表长度扫描**。
+  - **【P0 跨核并发安全不变量 9 · 持久化头部在共享跃迁（`1 -> >1`）时必须同步清零源可写容量】**：移除 `mount_into_ctx` 每回合遍历重算 `Arc::strong_count` 后，**一切令 `JitMap` 或 `JitVec` 底层引用计数从 `1` 变为 `>1` 的操作（本地 `Op::Clone`、`FlatEnvelope` 跨进程零拷贝转移 `Arc::clone`、闭包环境捕获）必须在同一执行点同步将源句柄持久化头部 `map_scalar_headers[h].writable_cap = 0` / `vec_headers[h].fast_cap = 0`**，严防发送方下一回合凭陈旧非零 `writable_cap` 无锁原地改写接收方正在另一核心并发读取的 `ScalarTable::flat` / `ArenaVec` 内存！
+- **【P1 物理内存布局契约 1 · 128B 内部 2 字节位掩码死线与 `TaggedColdPtr(usize)` 真按需分级冷分配】**：
+  1. **严守 2B 填充余量**：`SlimActorHeap` 中 `16(frame_tail) + 32(texts) + 24(VecArena) + 24(MapArena) + 8(heap_bytes) + 8(cold) + 8(rare_aux_ptr) = 120 B`，留给 `gc_threshold: u32 (4B)` 同槽的剩余空间仅有 **`4 B`**；因此原有的 `init_compacted: bool`、`has_empty_bin0: bool` 与新增的 `inline_vec_dirty`、`inline_bin_dirty` **必须合并编码为一个 `flags: u16` 位掩码（保留 2B 余量，绝不放独立脏栈 `Vec`）**，精确锁定 `size_of::<SlimActorHeap>() == 128`。
+  2. **规避 Rust `Box<Enum>` 最大变体尺寸膨胀**：Rust 中 `Box<SlimColdPayload>` 会按最大变体（`~104 B`）统一分配堆内存；为真正兑现分级内存，将 `SlimActorHeap::cold` 改为**低 2 位打标指针 `TaggedColdPtr(usize)`**：`00` 为空；`01` 指向独立 `Box<CowBinary>`（实占 **`32 B`**）；`10` 指向紧凑定长帧溢出块 `Box<Box<[u64]>>`（实占 **`16 B`** 胖指针头 + 切片，严禁用 `24 B` 的 `Vec<u64>`）；`11` 指向 `Box<SlimDataArenas>`（含 `BinaryArena 32B + frame_overflow: Box<[u64]> 16B + 4×8B Option<Box<TermArena/JsonArena/MapStrings/HostBridgeCold>> = 80 B <= 96 B`）。
+- **旧版 `actor Name`（`ScheduledActor`）与遗留宿主协程统一收敛至 C1M `SlimActorHeap`**：废除 `HotState { values: Vec<Value> }`、`state_len <= 8` 限制及 `async_actor.rs:444, 459` 每回合触发的 `validate_deferred_value` + `ActorStore::commit_async_state_only`（`value_wire` 整包序列化暗税），达成**每回合 0 次 `Value` 转换、0 次 `value_wire` 调用**；原生宿主适配层复用线程本地可增长缓冲免每回合 `4 KiB` 零初始化。
+- **大扇出 `links/monitors` 自适应哈希化、`process_dict` 直挂与 `hibernate()` 深度收缩**：`cel-proc` `ColdData` 在 `links/monitors > 8` 时自动升级为 `FastBuildHasher` 紧凑哈希集；`actor_dedup` 维护有序过期 `VecDeque` 均摊 $O(1)$ 淘汰；`process_dict` 换紧凑哈希表并支持竞技场直挂；`hibernate()` 强制释放尾部空块并 `shrink_to_fit`。
 
 ### 支柱十：统一跨进程信封 `FlatEnvelope`、双 JIT 全快路径共享与 `value_wire` `BulkBlit`——根治 #6、#8、#22、#24、#25、#30
-- **【P0 线程安全不变量 6 · 单块连续 `FlatEnvelope` 与 `SharedBytes::mark_pinned(Release)`】**：合并 C1M `UnboxedProcMsg`（消除 1K 项 `Map` 的 2,001 次分配）与 `flat_msg` 为单块连续 `Box<[u64]>` 槽带信封；发送前对 `CowBinary::Shared` 调 `mark_pinned()` 并清零写容量；含句柄复合结构经扁平重定位表在接收端 $O(1)$ 批量绑定。
+- **【P0 线程安全不变量 10 · 单块连续 `FlatEnvelope`、`mark_pinned(Release)` 与源写容量清零】**：合并 C1M `UnboxedProcMsg`（消除 1K 项 `Map` 的 2,001 次分配）与 `flat_msg` 为单块连续 `Box<[u64]>` 槽带信封；发送端对 `CowBinary::Shared` 调 `mark_pinned()`（`Ordering::Release`）并清零 `binary_caps`，对直传 `Arc` 的纯标量 `Vec/Map` 同步清零发送端持久化 `fast_cap / writable_cap`（联动【P0 不变量 9】）；含局部句柄的复合结构（含间接冷变体 `Enum` 与纯句柄 `Slice<T>`）一律经扁平重定位表在接收端 $O(1)$ 批量绑定。
 - **`shared_fast_ops.rs` 双 Cranelift 后端全对齐**：将 `Pdict*` 内联探测、非原子 `DirectTableOp/FastTableOp`、位串 `BinaryPush/Concat`、模式匹配 `BrTable` 跳表、`codecs::operation` 与 `Text*` 快路径统一共享给 `lower.rs` 与 `proc_stackless.rs`。
 - **收敛 `.cer` 隐式 `value_wire` 触发面 + 原生数值数组 `BulkBlit`**：热路径消除 `value_wire` 调用后，在 `value_wire.rs` 对原生固定位宽标量数组 `[T; N]` / `Vec<T>` 增加小端连续字节块直写 `BulkBlit`（计 1 节点配额 + 字节长度，根治 `1 MB` `Vec<u8>` 104 万次递归与配额误杀）；五套存续执行引擎共享 `ShapeLayout`，Observer 无锁原子读取 `heap_bytes`。
 
-### 支柱十一：无锁/分片并发运行时与分布式集群数据面（`ArcSwap` 常量池、TLS 缓冲池、分片 I/O & RPC）——根治 #31、#32、#33、#35、#38、#39
-- **`BufferPool` 线程本地无锁自由链表与单次按需清零**（`cel-memory`）：按线程本地 2 的幂次桶缓存缓冲，仅在需要零缓冲时清零 1 次，`SharedBytes::new` 直转 `into_boxed_slice()` 零重拷。
-- **`persistent_term` 无锁 `ArcSwap` 快照直读 + 并发表细粒度扩展**：将 `persistent_term` 的全局 `RwLock` 换为无锁读 `ArcSwap<HashMap<..., FastBuildHasher>>`（多核读 **0 锁、0 缓存行写争用**）；`ZSetTable` 拆分点查分片哈希与排名快照；`ets/duplicate_bag` 在同键行 `>8` 时建立整行哈希索引或频次计数，消除 $O(M)$ 线性 `retain`。
+### 支柱十一：无锁/分片并发运行时与分布式集群数据面（`ArcSwap` 常量池、兼容配额 `BufferPool`、分片 I/O & RPC）——根治 #31、#32、#33、#35、#38、#39
+- **【P1 标准库布局与单测兼容契约 2 · `SharedBytes` 零载荷复制表示与 `BufferPool` 安全单测 100% 兼容】**：
+  1. **规避 `Arc<[u8]>` 头部内联导致的二次 `memcpy`**：因 Rust 标准库 `Arc<[u8]>` 要求 16B 引用计数头与切片共处同一 `ArcInner` 分配块，`Arc::from(vec.into_boxed_slice())` 仍会重分配并全量复制字节载荷；须将 `cel-memory/src/lib.rs:8` 的 `SharedBytes.data` 改为 **`Arc<Vec<u8>>`（或 `Arc<Box<[u8]>>`，对齐 `sum_layout.rs:48` `ByteStorage::Vector`）**，仅分配外层小控制块，实现 **0 字节 payload 拷贝**。
+  2. **严格兼容 `BufferPool` 现有清零与 `max_pool` 配额单测（`cel-memory/src/lib.rs:112-172`）**：**仅删除 `Drop`（`:97`）中的第 1 次冗余 `data.fill(0)`**，保留默认 `checkout(len)` 的单次清零（确保防残留泄漏单测 100% 通过），同时新增专用 `checkout_for_overwrite(len)` 供套接字 `read` 直填路径免清零调用；TLS 线程本地缓存槽必须向所属 `BufferPool` 实例通过 `AtomicUsize` 预借字节配额并精确核算 `cached_bytes() / cached_buffers()` 与最小充分容量桶语义。
+- **`persistent_term` 无锁 `ArcSwap` 快照直读 + 并发表细粒度扩展**：将 `persistent_term` 全局 `RwLock` 换为无锁读 `ArcSwap<HashMap<..., FastBuildHasher>>`（多核读 **0 锁、0 缓存行写争用**）；`ZSetTable` 拆分点查分片哈希与排名快照；`ets/duplicate_bag` 在同键行 `>8` 时建立整行哈希索引或频次计数，消除 $O(M)$ 线性 `retain`。
 - **I/O、副作用池、RPC 与分布式路由全面去全局单锁**：`cel-io::OperationTable`、`cel-rpc::RpcTable`、`cel-distributed`（`monitors`、`groups`、`ReplayCache`）统一改为 `CachePadded` 分片哈希表（对接无栈续体唤醒替代阻塞 `Condvar`）；`ExportTable`、`peers`、`DiscoveryServer` 与 `rpc_pg` 改用 `ArcSwap` 读快照 + 整数 ID 扁平槽索引取代热路径字符串 `BTreeMap`；`cel-effects-executor` 换用无锁 MPMC 队列。
 
-### 支柱十二：零拷贝网络协议栈与按需单文件归档/OTP 控制面去克隆——根治 #15、#30（I/O 桥）、#36、#37、#45、#48
-- **全链路零 `Value` 套接字直通与零拷贝帧解析**：将 `host_call.rs` 的 `DirectReadBytes` 模式扩展至 TCP 写、UDP 收发（直写扁平槽 `{ip_text_id, port, bin_id}`，废除 3 元素 `Value::Record`）、WS 收发、DNS 与 Store，HTTP 桥改用脏栈替代全表长度扫描；`cel-net::read_reactor` 复用线程本地未清零读缓冲并分片 `WireIngress`；`cel-tls` 改用游标环形缓冲/`SharedBytes` 切片消除半包 `.to_vec()`；`cel-protocol` HTTP/1.1 头改用基于输入缓冲偏移的 `SmallVec` 切片视图（消除 `BTreeMap<String, String>`），WS 解掩码按 `u64` 8 字节字宽原地异或；**修复 `http1.cer:chunks` 直接拼接有效 payload 切片返回，砍掉拼回原始流再二次 `decode_chunked` 的双倍开销**。
+### 支柱十二：零拷贝网络协议栈（含 Keep-Alive 安全排空）与按需单文件归档/OTP 去克隆——根治 #15、#30（I/O 桥）、#36、#37、#45、#48
+- **全链路零 `Value` 套接字直通与零拷贝帧解析**：将 `host_call.rs` 的 `DirectReadBytes` 扩展至 TCP 写、UDP 收发（直写扁平槽 `{ip_text_id, port, bin_id}`）、WS 收发、DNS 与 Store，HTTP 桥按脏位同步长度；`cel-net::read_reactor` 复用线程本地 `checkout_for_overwrite` 读缓冲并分片 `WireIngress`；`cel-tls` 改用游标环形缓冲/`SharedBytes` 切片消除半包 `.to_vec()`；`cel-protocol` HTTP/1.1 头改用基于输入缓冲偏移的 `SmallVec` 切片视图，WS 解掩码按 `u64` 8 字节字宽原地异或。
+- **【P1 协议安全契约 3 · `http1.cer:chunks` 保留 Keep-Alive Trailer 排空并去密码学判等】**：重写 `stdlib/std/http1.cer:50-75` 时，`data_parts` 仅收集有效 chunk 正文并在末尾直接 `binary:concat_parts(data_parts)` 返回（砍掉拼回原始流再调 `http:decode_chunked` 的二次解析与二次拷贝），但**必须完整保留第 `68-74` 行的末尾 `trailer` 行循环读取排空逻辑**（严防残留 `\r\n` 或 trailer 污染 HTTP/1.1 Keep-Alive 复用连接上的下一条响应头！），同时将第 `64, 71` 行的 `crypto:hash_equals(crlf, <<13,10>>)` 改为普通字节判等 `crlf == <<13,10>>`，省去每分块一次密码学宿主调用。
 - **单文件中央目录直解 `zip:extract_file` 与 OTP/RPC 控制模块借用化**：新增宿主 `std::zip::extract_file(archive, name)` 仅解压目标条目；清理 `erpc`、`glock`（$O(W+R)$ 哈希判冲突）、`gen_statem`（直接判等 + 原地队列交换）、`application`、`pg`、`fs`、`port`、`test`、`utTc` 中的整表与循环冗余 `clone`。
 
 ---
 
-## 五、六批次实施路线图与含“零慢路径遥测硬计数器”的六道门禁
+## 五、六批次实施路线图与含“热稳态零慢路径遥测”的六道门禁
 
 ### 1. 六批次解耦交付计划
 
 | 批次 | 改造范围（对应支柱） | 根治断层编号 | 核心量化验收目标（Xeon 8481C） |
 | --- | --- | --- | --- |
-| **Batch 1 · 编译器借用消除、JIT 全准入与三档数组底座** | 支柱一、支柱三：`is_inline_array <=64B`、`[val; N]` 批量初始化、`1/2/4B` `PackedScalar`、紧凑 `Option/Enum/Slice`；升级 `clone_elision.rs`（跨分支/循环/复合投影/`BitSet`）、跨 `await` 只读共享句柄、闭包扁平环境指针与 `Narrow` 下标直入 Cranelift JIT、解耦 `heap_cells` | #4, #13(部分), #16, #17, #18, #26, #27, #28, #29 | `Vec<u8>` 内存降 **8×**；带捕获闭包的高阶 `vec:filter/lists:sort` 100% 编译进 Cranelift JIT（提速 **20×–50×**）；只读分支/循环字段读取 **0 克隆** |
+| **Batch 1 · 编译器借用消除、JIT 全准入与三档数组底座** | 支柱一、支柱三：`is_inline_array <=64B`、`[val; N]` 批量初始化、带 `elem_byte_stride` 的 `1/2/4B` `PackedScalar`、竞技场冷变体 `Enum` 与纯句柄对 `Slice<T>`；升级 `clone_elision.rs`（跨分支/循环/复合投影/`BitSet`）、跨 `await` 只读共享句柄、闭包扁平环境指针与 `Narrow` 下标直入 Cranelift JIT、解耦 `heap_cells` | #4, #13(部分), #16, #17, #18, #26, #27, #28, #29 | `Vec<u8>` 内存降 **8×** 且子切片对齐安全；带捕获闭包的高阶 `vec:filter/lists:sort` 100% 编译进 Cranelift JIT（提速 **20×–50×**）；只读分支/循环字段读取 **0 克隆** |
 | **Batch 2 · 分块 `CowText`、单趟构建器、`TermArena/JsonTape` 与 `BigInt`** | 支柱七、支柱八：指数分块 `CowText`（防 UAF）、单趟 `StringBuilder`（重写 `csv/toml/yaml/xml/template/filename/calendar/logger`）、Rust 直通 `uri_string/base64`、`Pattern {source, cache_id}`；栈顶尾追加 `TermArena` + `term:eq` + `JsonTape` + `value_wire` `BulkBlit`；base-$10^9/2^{64}$ `BigInt/Decimal` | #9, #10, #11, #12, #14, #24, #41, #43, #44, #46 | 2 层嵌套 `Term` 编解码 `<= 220 ns`（提速 **~500×**）；`ets` 复合匹配判等提速 **>200×**；`BigInt` 内存降 **19×**；模板/CSV/日志格式化彻底消除 $O(N^2)$ |
-| **Batch 3 · 安全惰性 CoW、左值链、七表回卷与标准库算法** | 支柱二、支柱四、支柱五：`MultiTable` 连续槽池 + 宿主 `Map` 直转、仅父共享态降级 CoW + 独占左值链保 `Owned` + GC `Arc::as_ptr` 去重；全逃逸屏障七表+`heap_bytes` 回卷；16B 位打包 SoA `GbTree`、`vec_swap`、零物化 `sets/maps` 迭代、$O(N)$ `vec:dedup/lists:uniq`、`zip:extract_file` 与 OTP 去克隆 | #1, #2, #3, #5, #13, #42, #47, #48 | $10^5$ 循环七表与 `heap_bytes` 零净增；`Map<u64, RichItem>` 只读查字段 `15–25 ns`；`GbTree<RichItem>` 查 `~90 ns`；`lists:sort/2` 比较 0 克隆 |
-| **Batch 4 · 生产级 Actor 统一 `128B` 底座与零 `ActorStore` 暗税** | 支柱九：24B 配对 `VecArena/MapArena` $O(1)$ 挂载 + 脏位跳过卸载扫描、`SlimActorHeap == 128B` 三级冷扩展、旧 `actor Name` 收敛至 C1M `SlimActorHeap`（砍掉每回合 `ActorStore + value_wire`）、大扇出 `links/monitors` 哈希升级、`actor_dedup` 队列淘汰、`hibernate()` 空块收缩、原生宿主缓冲复用 | #19, #20, #21, #23, #34, #40 | 600+ 句柄混合 Actor 心跳挂载+卸载 **$< 15\text{ ns}$**；声明式混合 `actor` 每回合 **0 次 `Value` 转换与 0 次 `value_wire`**；数千 `monitor` 增删 $O(1)$ |
-| **Batch 5 · 统一 `FlatEnvelope`、三路锚点 LCP 与五引擎对齐** | 支柱六、支柱十：合并 `UnboxedProcMsg` 与 `flat_msg` 为单块 `FlatEnvelope`（`mark_pinned(Release)`）、`bplus_tree.rs` 三路锚点预判 `lcp_skip`、`shared_fast_ops.rs` 补齐 `proc_stackless` 位串/`BrTable`/表/字典快路径、五引擎 `ShapeLayout` 对齐与无锁 Observer | #6, #7, #8, #22, #25, #30(JIT) | C1M 发 1K 项 `Map` 从 2,001 次分配降至 **1 次连续块分配**；`TableOrdDs` 复杂同前缀键读取 `<= 155 ns`；双 Cranelift 后端快路径 100% 等价 |
-| **Batch 6 · 无锁/分片并发底座、零拷贝网络栈与分布式去单锁** | 支柱十一、支柱十二：TLS 自由链表 `BufferPool`（单次按需清零）、`ArcSwap` 无锁读 `persistent_term`、分片 `ZSet/duplicate_bag` 哈希索引、分片 `OperationTable/RpcTable/distributed` + `ArcSwap` 导出路由表、全套接字直通槽位（免 `FiberIoReply::Value`）、零拷贝 HTTP/WS/TLS 帧解析与 `http1:chunks` 单趟直拼 | #15, #30(I/O), #31, #32, #33, #35, #36, #37, #38, #39, #45 | 多核 `persistent_term:get` 线性扩展（0 锁争用）；`http1` 分块收包内存与拷贝减半；高并发 I/O 与分布式 RPC 彻底消除单 `Mutex` 串行瓶颈 |
+| **Batch 3 · 安全惰性 CoW、左值链、八表回卷与标准库算法** | 支柱二、支柱四、支柱五：`MultiTable` 连续槽池 + 宿主 `Map` 直转、仅父共享态降级 CoW + 独占左值链保 `Owned` + GC `Arc::as_ptr` 去重；全逃逸屏障**八表（含 `heap_cells/host_cells`）**+按步长 `heap_bytes` 回卷；16B 位打包 SoA `GbTree`、`vec_swap`、零物化 `sets/maps` 迭代、$O(N)$ `vec:dedup/lists:uniq`、`zip:extract_file` 与 OTP 去克隆 | #1, #2, #3, #5, #13, #42, #47, #48 | $10^5$ 循环八表与 `heap_bytes` 零净增（零泄漏）；`Map<u64, RichItem>` 只读查字段 `15–25 ns`；`GbTree<RichItem>` 查 `~90 ns`；`lists:sort/2` 比较 0 克隆 |
+| **Batch 4 · 生产级 Actor 统一 `128B` 底座与零 `ActorStore` 暗税** | 支柱九：24B 配对 `VecArena/MapArena` $O(1)$ 挂载 + 共享跃迁源头部 `writable_cap/fast_cap` 同步清零 + `flags: u16` 脏位跳过卸载扫描、`TaggedColdPtr(usize)` 真按需分级冷分配（严守 `128B`）、旧 `actor Name` 收敛至 C1M `SlimActorHeap`（砍掉每回合 `ActorStore + value_wire`）、大扇出 `links/monitors` 哈希升级、`actor_dedup` 队列淘汰、`hibernate()` 收缩 | #19, #20, #21, #23, #34, #40 | 600+ 句柄混合 Actor 心跳挂载+卸载 **$< 15\text{ ns}$**；跨核 `Clone/Send` 零写穿竞争；`SingleBin0/FrameOnly` 堆实占 `32B/16B`；声明式 `actor` 每回合 **0 次 `value_wire`** |
+| **Batch 5 · 统一 `FlatEnvelope`、三路锚点 LCP 与五引擎对齐** | 支柱六、支柱十：合并 `UnboxedProcMsg` 与 `flat_msg` 为单块 `FlatEnvelope`（`mark_pinned(Release)` + 发送端写容量清零）、`bplus_tree.rs` 三路锚点预判 `lcp_skip`、`shared_fast_ops.rs` 补齐 `proc_stackless` 位串/`BrTable`/表/字典快路径、五引擎 `ShapeLayout` 对齐与无锁 Observer | #6, #7, #8, #22, #25, #30(JIT) | C1M 发 1K 项 `Map` 从 2,001 次分配降至 **1 次连续块分配**；`TableOrdDs` 复杂同前缀键读取 `<= 155 ns`；双 Cranelift 后端快路径 100% 等价 |
+| **Batch 6 · 无锁/分片并发底座、零拷贝网络栈与分布式去单锁** | 支柱十一、支柱十二：`SharedBytes(Arc<Vec<u8>>)` 零载荷复制、兼容单测的配额预借 TLS `BufferPool` + `checkout_for_overwrite`、`ArcSwap` 无锁读 `persistent_term`、分片 `ZSet/duplicate_bag/OperationTable/RpcTable/distributed`、全套接字去 `FiberIoReply::Value`、零拷贝 HTTP/WS/TLS 解析与保留 trailer 排空的 `http1:chunks` 单趟直拼 | #15, #30(I/O), #31, #32, #33, #35, #36, #37, #38, #39, #45 | `cel-memory` 现有单测 100% 通过且零双重清零；多核 `persistent_term:get` 线性扩展；`http1` Keep-Alive 复用连接零串包且分块拷贝减半 |
 
-### 2. 六道生产级自动化不变量与“零慢路径遥测”CI 门禁
+### 2. 六道生产级自动化不变量与“热稳态零慢路径遥测”CI 门禁
 
-1. **【新增核心防漏卡口】门禁 1 · 零慢路径硬计数器门禁（Zero-Fallback Telemetry Gate）**：在 `JitContext` 与运行时测试桩中内置原子性能遥测计数器，精确统计 `decode_entry_value`、`encode_entry_value`、`jit_value_codec_slow`、`value_wire::encode*`、`validate_deferred_value`、`cell_alloc_owned` 及 `jit_bailout_count`（整函数踢出 Cranelift JIT 次数）。**所有标准容器、高阶闭包、协议收发与混合状态 Actor 基准测试在运行期要求上述慢路径计数器严格等于 `0`**——任何未覆盖语法组合或未来新提交一旦偷偷跌回 AST 树/解释器慢路径，CI 当场红灯拦截。
-2. **门禁 2 · 内联数组×共享隔离×GC×跨进程全链路差分模糊门禁**：随机生成含 `[f64; 3]`、`Vec<u8>`、不对称 `Enum`、`Map<String, RichItem>`、`Term`、`Json` 的混合 Actor，交错执行“快照克隆 $\rightarrow$ 独占链式写 vs 共享提取 `push` $\rightarrow$ 挂起紧缩 GC $\rightarrow$ `hibernate()` $\rightarrow$ `FlatEnvelope` 投递”，在五套存续执行引擎间逐位断言一致且 `CowText` 扩容零 UAF。
-3. **门禁 3 · 混合状态 Actor 空载心跳 $O(1)$ 挂载与 `128B` 静态死线门禁**：编译期静态断言 `size_of::<SlimActorHeap>() == 128`；对常驻 1,000 个子句柄的 C1M 进程与 `>12` 字段混合声明式 `actor` 投递 $10^5$ 条标量心跳，断言单回合与空 Actor 差距 `< 10 ns`。
-4. **门禁 4 · $10^5$ 长循环七表水位与 `ctx.heap_bytes` 零净增门禁**：运行 $10^5$ 轮复合只读查询、带捕获闭包过滤、循环 `term:push`、子 JSON 导出与未命中动态键查找，断言七表水位与 `ctx.heap_bytes` 净增量 $\Delta = 0$。
-5. **门禁 5 · 大数组 `BulkBlit`、跨前缀 B+ 树与线性复杂度斜率门禁**：验证 `1 MB` `Vec<u8>` 经 `value_wire` 往返零配额误杀且达 `memcpy` 带宽；在 `BPlusTree` 中注入 `UCT\x01`、短键与异前缀边界键断言 100% 路由精确；对 `csv/template/logger/vec:dedup/lists:uniq/http1:chunks` 做规模翻倍（$N \to 4N$）耗时比断言（严格 $< 5\times$，封死 $O(N^2)$ 回退）。
-6. **门禁 6 · 多核无锁扩展、休眠回落与无锁观测门禁**：8–32 线程并发压测 `persistent_term:get`、`BufferPool`、`OperationTable` 与 `RpcTable` 吞吐近线性扩展；突发峰值后调用 `process:hibernate()` 物理容量回落基线；并发 `process:info` 与 Observer 采样零锁阻塞。
+1. **门禁 1 · 热稳态零慢路径硬计数器门禁（Warm Steady-State Zero-Fallback Telemetry Gate）**：在 `JitContext` 与运行时测试桩中内置原子性能遥测计数器，精确统计 `decode_entry_value`、`encode_entry_value`、`jit_value_codec_slow`、`value_wire::encode*`、`validate_deferred_value`、`cell_alloc_owned` 及 `jit_bailout_count`。**采样窗口严格限定于“预热后热稳态区间（Warm Steady-State Scope）”**——显式豁免编译/启动期常量求值与 CLI 最终退出时的顶层结果打印解码，而在热稳态区间内要求全部慢路径计数器严格等于 `0`，实现零误报、零漏报拦截。
+2. **门禁 2 · 跨核写穿防御×纯句柄 `Slice`×竞技场冷变体全链路模糊门禁**：多线程并发执行“独占 `Map/Vec` 写入 $\rightarrow$ `Op::Clone` / `FlatEnvelope` 跨核发送后源 Actor 立即继续原地写 $\rightarrow$ 持 `Slice<u16/u32>` 跨 `await` 紧缩 GC $\rightarrow$ 竞技场冷变体 `Enum` 覆写回卷”，校验源持久化 `writable_cap / fast_cap` 被即时清零、跨核零数据竞争、子切片对齐正确且冷变体零内存泄漏。
+3. **门禁 3 · 混合状态 Actor 空载心跳 $O(1)$ 挂载与 `128B` / `TaggedColdPtr` 尺寸死线门禁**：编译期静态断言 `size_of::<SlimActorHeap>() == 128`，运行期断言 `TaggedColdPtr` 在 `SingleBin0 / FrameOnly / SlimDataArenas` 三档下的真实堆分配字节数分别为 `32 B / 16 B+slice / <= 96 B`；常驻 1,000 个子句柄的混合 Actor 处理 $10^5$ 条标量心跳与空 Actor 单回合差距 `< 10 ns`。
+4. **门禁 4 · $10^5$ 长循环八表（含 `heap_cells`）水位与按步长 `ctx.heap_bytes` 零净增门禁**：运行 $10^5$ 轮含局部 `List/Tree`、大冷变体 `Enum`、`PackedScalar` 子切片、带捕获闭包过滤、循环 `term:push` 与子 JSON 导出的长循环，断言全部八表水位与 `ctx.heap_bytes` 净增量严格 $\Delta = 0$。
+5. **门禁 5 · 大数组 `BulkBlit`、跨前缀 B+ 树、Keep-Alive 分块流与线性斜率门禁**：验证 `1 MB` `Vec<u8>` 经 `value_wire` 往返达 `memcpy` 带宽；`BPlusTree` 混合 `UCT\x01`、短键与异前缀边界键 100% 路由精确；在同一 HTTP/1.1 Keep-Alive TCP 连接上连续收发多条带 `trailer` 的 chunked 响应断言零串包；`csv/template/logger/vec:dedup/lists:uniq/http1:chunks` 在 $N \to 4N$ 下耗时比严格 $< 5\times$。
+6. **门禁 6 · `cel-memory` 单测契约、多核无锁扩展与休眠回落门禁**：确保 `cel-memory` 全部清零防泄漏与 `max_pool` 最小充分桶单测 100% 通过；8–32 线程并发压测 `persistent_term:get`、`BufferPool`、`OperationTable` 与 `RpcTable` 近线性扩展；突发峰值后 `process:hibernate()` 物理容量回落基线且 Observer 无锁采样零阻塞。
